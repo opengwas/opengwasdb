@@ -58,6 +58,14 @@ size the store records.
      the store's r was computed from genotypes (Pan-UKB's from its samples' dosages), so it
      was a correlation matrix before it was rounded and filled; the check guards against a
      store that is not, not the clipping's size;
+   - **the clipped mass is accepted and recorded per block** (owner ruling, 3 Dec 2026). The
+     fill, not the rounding, is what clips: measured on real Pan-UKB EUR blocks (Consequences),
+     the clipped mass is 8.2% of the trace on chr5's largest block (5/42,858,112-52,881,116,
+     45,467 rows), 2.6% on the 13,548-row 7/57,315,276-63,654,184, and 0.1–0.2% on small or
+     little-filled blocks. The UKB EUR blocks are kept as they are, not split to shrink the
+     fill. Each block records the clipped mass's share of r̂'s trace beside its count and mass
+     (`negative_mass_share`, required, as `unmeasured_beyond_far_bp` is), so #428's
+     completion benchmark can judge whether it costs accuracy, block by block;
    - **counts a row's MAC by the copies the store's frequencies are over, as its provenance
      records them**: 2n on the autosomes and the PARs, n on Y and MT. On non-PAR X, a store
      built from genotypes (`source.kind` `genotypes`) records `males` and `females`, and the
@@ -67,10 +75,13 @@ size the store records.
      `dosage_mean_over_2n`, `n`, the producer's URL and commit): each frequency is mean dosage
      / 2 over its n samples, a male's X coded 0/2. A minor count D = min(f, 1 − f)·2n then
      counts each male's minor copy twice, so the true MAC lies in [D/2, D], and nothing
-     recorded narrows it. **The MAC is D/2, the lower bound**: a row kept reaches the floor
-     whoever carries its minor allele; a row whose minor copies are all females' is dropped
-     below a true MAC of 100. The basis must be `dosage_mean_over_2n` over the store's own n.
-     A store that records neither a sex split nor a basis is refused on non-PAR X. A MAC within the stored float32 frequency's precision of a whole number is that number
+     recorded narrows it. **The MAC is D/2, the lower bound** (owner ruling, 3 Dec 2026): a
+     row kept reaches the floor whoever carries its minor allele; a row whose minor copies are
+     all females' is dropped below a true MAC of 100. On #519's non-PAR X blocks that drops
+     61,837 rows the upper bound would keep, 9.0% of its 686,830 (Consequences). The basis
+     must be `dosage_mean_over_2n` (#532's `FREQUENCY_BASES`) over the store's own n. A store
+     that records neither a sex split nor a basis is refused on non-PAR X. A MAC within the
+     stored float32 frequency's precision of a whole number is that number
      (`minor_allele_counts`), so an exact MAC of 50 at n = 665, stored as 49.9999975 copies,
      keeps the floor;
    - is refused past 46,340 rows (`LAPACK_ROWS`): LAPACK built with 32-bit integers, as the
@@ -86,7 +97,7 @@ size the store records.
    checking each block's lineage by its source's kind: an LD Store block MUST record
    `quantisation` (`scale` the encoding admits, whole-number `unstored_far_pairs`,
    `unmeasured_beyond_far_bp` and `negative_eigenvalues`, finite non-negative
-   `negative_mass`), and no other block may.
+   `negative_mass` and `negative_mass_share`), and no other block may.
    `composite_parts` is the EUR split (`ld_store_holds`); `opengwasdb ld panel` takes
    `--ld-store`, alone or with `--genotypes` for the composite. `rules.regions` records each
    regions file, its SHA-256 from the same one read of its bytes its blocks are parsed from

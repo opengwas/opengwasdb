@@ -16,9 +16,11 @@ is at most 1/(2s), each filled far pair's below (floor - 1/2)/s, each unmeasured
 rounding of a correlation matrix. The bound is necessary, not sufficient: codes inside it need
 not be the rounding of any correlation matrix, and of a block with u unmeasured pairs it is at
 least sqrt(2u), so all but vacuous there. A negative eigenvalue within it is set to 0, r̂'s
-nearest positive semi-definite matrix, and counted (`negative_eigenvalues`, `negative_mass`);
-that is accepted because the store's r was computed from genotypes (Pan-UKB's from its samples'
-dosages), so it was a correlation matrix before it was rounded and filled.
+nearest positive semi-definite matrix, and counted (`negative_eigenvalues`, `negative_mass`,
+and the mass's share of r̂'s trace, `negative_mass_share`); that is accepted because the store's
+r was computed from genotypes (Pan-UKB's from its samples' dosages), so it was a correlation
+matrix before it was rounded and filled. The fill is what clips most: up to 8.2% of the trace
+of a real block (ADR 0115; owner ruling, 3 Dec 2026), recorded so #428 can judge its cost.
 
 A row's minor allele count is its stored ALT frequency's share of the copies the store's
 frequencies are over, which its provenance records (`_macs`): 2n on the autosomes and PAR, n on
@@ -332,12 +334,14 @@ def correlation_eigensystem(
     unstored_far_pairs: int = 0, far_code_floor: int = 1, unmeasured_beyond_far_bp: int = 0,
 ) -> BlockLd:
     """The eigensystem of a block's r̂ (module docstring), which it consumes: every eigenvalue,
-    descending, its negative ones set to 0 and counted; the eigenvectors of the nonzero ones;
-    their count, the rank. Refused (`InputError`) where an eigenvalue is below -`error_bound`.
+    descending, its negative ones set to 0 and counted, with their mass and its share of r̂'s
+    trace; the eigenvectors of the nonzero ones; their count, the rank. Refused (`InputError`)
+    where an eigenvalue is below -`error_bound`.
     LAPACK's `syevr` overwrites r, so a block holds r and its eigenvectors, no third copy.
     A block of more than `LAPACK_ROWS` rows is refused: LAPACK's 32-bit indices address at most
     2^31 - 1 elements of one matrix."""
     m = len(r)
+    trace = float(np.trace(r))
     if m > LAPACK_ROWS:
         raise InputError(
             f"block {span.name}: {m:,} rows, past the {LAPACK_ROWS:,} whose r LAPACK's 32-bit "
@@ -358,12 +362,14 @@ def correlation_eigensystem(
     # one is set to 0 and counted.
     tolerance = max(values.max(initial=0.0), 0.0) * m * np.finfo(np.float64).eps
     negative = values < -tolerance
+    mass = float(-values[negative].sum())
     quantisation: fmt.QuantisationRecord = {
         "scale": scale,
         "unstored_far_pairs": unstored_far_pairs,
         "unmeasured_beyond_far_bp": unmeasured_beyond_far_bp,
         "negative_eigenvalues": int(negative.sum()),
-        "negative_mass": float(-values[negative].sum()),
+        "negative_mass": mass,
+        "negative_mass_share": mass / trace if trace else 0.0,
     }
     rank = int((values > tolerance).sum())
     values = np.where(np.arange(m) < rank, values, 0.0)

@@ -6,7 +6,8 @@
   never measured, counted apart (`unmeasured_beyond_far_bp`); a block on a chromosome the store
   lacks is refused, naming it. Negative eigenvalues within the bound rounding and that fill allow
   are set to 0 and recorded in the block's required `quantisation` (`scale`, `unstored_far_pairs`,
-  `unmeasured_beyond_far_bp`, `negative_eigenvalues`, `negative_mass`); one past it is refused. A
+  `unmeasured_beyond_far_bp`, `negative_eigenvalues`, `negative_mass`, and that mass's share of
+  the trace, `negative_mass_share`); one past it is refused. A
   row's MAC is over the copies the store records: on non-PAR X 2·females + males, or, from a
   store recording Pan-UKB's frequency basis (#532), its lower bound min(f, 1 − f)·n; a store that
   records neither is refused there. Every block is checked against every refusal its span,

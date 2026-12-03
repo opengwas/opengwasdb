@@ -204,7 +204,7 @@ def test_the_ld_store_block_records_its_source_and_its_quantisation(
     assert stored.min() > -1e-12 and block["rank"] == 13
     assert block["quantisation"] == {
         "scale": SCALE, "unstored_far_pairs": 0, "unmeasured_beyond_far_bp": 0,
-        "negative_eigenvalues": 0, "negative_mass": 0.0,
+        "negative_eigenvalues": 0, "negative_mass": 0.0, "negative_mass_share": 0.0,
     }
     assert record["rules"]["ld"] == {"ld_store": fmt.LD_FROM_STORED_R}
 
@@ -229,6 +229,7 @@ def test_quantisation_s_negative_eigenvalues_are_set_to_0_and_recorded() -> None
         "scale": SCALE, "unstored_far_pairs": 0, "unmeasured_beyond_far_bp": 0,
         "negative_eigenvalues": len(negative),
         "negative_mass": pytest.approx(float(-negative.sum()), abs=1e-12),
+        "negative_mass_share": pytest.approx(float(-negative.sum()) / 12, abs=1e-12),
     }
     rebuilt = made.vectors @ np.diag(made.values[: made.rank]) @ made.vectors.T
     np.testing.assert_allclose(rebuilt, quantised, atol=-negative.min() + 1e-12)
@@ -302,7 +303,8 @@ def test_an_unstored_pair_past_the_near_band_enters_as_0_and_is_counted(
     enters as 0 and is counted in the block's quantisation; a pair past far_bp, which the store
     never measured, enters as 0 too, counted apart. Worked from the hard calls: r rounded to
     1/2047, a pair past near_bp whose code is below the floor set to 0, every pair past far_bp
-    set to 0, and the block's eigenvalues those of that matrix, its negative ones clipped."""
+    set to 0, and the block's eigenvalues those of that matrix, its negative ones clipped and
+    recorded: their count, their mass and its share of the trace (owner ruling, 3 Dec 2026)."""
     attributes = _attributes(built["ld_store"], "ld_store")
     near, far, floor = attributes["near_bp"], attributes["far_bp"], attributes["far_code_floor"]
     width = far + 500_000 if past_far_bp else 3_500_000
@@ -332,8 +334,16 @@ def test_an_unstored_pair_past_the_near_band_enters_as_0_and_is_counted(
     assert quantisation["unmeasured_beyond_far_bp"] == int(unmeasured.sum()) // 2
     with np.load(stem.with_suffix(".ldeig.npz")) as saved:
         values = saved["values"]
-    truth = np.clip(np.linalg.eigvalsh(expected)[::-1], 0, None)
-    np.testing.assert_allclose(values, truth, atol=1e-10)
+    filled = np.linalg.eigvalsh(expected)[::-1]
+    negative = filled[filled < -1e-10]
+    assert bool(len(negative)) == past_far_bp  # filled past far_bp, r̂ is indefinite
+    np.testing.assert_allclose(values, np.clip(filled, 0, None), atol=1e-10)
+    assert quantisation["negative_eigenvalues"] == len(negative)
+    mass = float(-negative.sum())
+    assert quantisation["negative_mass"] == pytest.approx(mass, rel=1e-9)
+    share = quantisation["negative_mass_share"]
+    assert share == pytest.approx(mass / np.trace(expected), rel=1e-9)
+    assert (share > 0) == past_far_bp
 
 
 class _Provenance:
@@ -770,7 +780,8 @@ def test_the_cli_generates_the_composite_and_records_its_regions_files(
 
 
 _VALID = {"scale": SCALE, "unstored_far_pairs": 0, "unmeasured_beyond_far_bp": 0,
-          "negative_eigenvalues": 0, "negative_mass": 0.0}
+          "negative_eigenvalues": 0, "negative_mass": 0.0,
+          "negative_mass_share": 0.0}
 
 
 def _gated(built: dict[str, Path], root: Path, edit: Any) -> None:
@@ -792,6 +803,9 @@ def _gated(built: dict[str, Path], root: Path, edit: Any) -> None:
      {key: value for key, value in _VALID.items() if key != "unstored_far_pairs"},
      {key: value for key, value in _VALID.items() if key != "unmeasured_beyond_far_bp"},
      {key: value for key, value in _VALID.items() if key != "negative_mass"},
+     {key: value for key, value in _VALID.items() if key != "negative_mass_share"},
+     {**_VALID, "negative_mass_share": -0.01}, {**_VALID, "negative_mass_share": float("nan")},
+     {**_VALID, "negative_mass_share": "0"},
      None],
 )
 def test_an_ld_store_block_s_quantisation_is_required_and_whole_at_the_gate(
@@ -799,7 +813,8 @@ def test_an_ld_store_block_s_quantisation_is_required_and_whole_at_the_gate(
     quantisation: dict[str, Any] | None,
 ) -> None:
     """An LD Store block's quantisation is required (None: removed), each count a whole number
-    and its mass finite and non-negative; anything else is refused at the one gate."""
+    and its mass and the mass's share of the trace finite and non-negative; anything else is
+    refused at the one gate."""
     import shutil
 
     root = tmp_path / "panel"

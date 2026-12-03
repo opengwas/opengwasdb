@@ -104,13 +104,15 @@ class QuantisationRecord(TypedDict):
     entered as 0 (`unstored_far_pairs`); the pairs past `far_bp`, which it never measured,
     entered as 0 with no measured bound (`unmeasured_beyond_far_bp`; owner rulings 2 Dec
     2026); and the count and summed magnitude of the negative eigenvalues set to 0, each within
-    the bound that rounding and that fill allow."""
+    the bound that rounding and that fill allow, and that magnitude's share of r̂'s trace
+    (`negative_mass_share`; owner ruling, 3 Dec 2026)."""
 
     scale: int
     unstored_far_pairs: int
     unmeasured_beyond_far_bp: int
     negative_eigenvalues: int
     negative_mass: float
+    negative_mass_share: float
 
 
 class RegionsRecord(TypedDict):
@@ -238,20 +240,21 @@ def _quantisation_problem(entry: Mapping[str, Any], kind: str) -> str | None:
         return (
             "is from an LD Store and records no quantisation of its scale, whole-number "
             "unstored_far_pairs, unmeasured_beyond_far_bp and negative_eigenvalues, and finite "
-            "non-negative negative_mass"
+            "non-negative negative_mass and negative_mass_share"
         )
     return None
 
 
 def _is_quantisation(record: object) -> bool:
     """An LD Store block's `QuantisationRecord`: a scale the encoding admits (ld-store §3,
-    `REncoding.admits`), three counts and a finite non-negative mass."""
+    `REncoding.admits`), three counts, and a finite non-negative mass and share of the trace."""
     if not isinstance(record, Mapping) or set(record) != set(_QUANTISATION_KEYS):
         return False
     return (
         REncoding.admits(record["scale"]) and is_count(record["negative_eigenvalues"])
         and is_count(record["unstored_far_pairs"]) and _is_mass(record["negative_mass"])
         and is_count(record["unmeasured_beyond_far_bp"])
+        and _is_mass(record["negative_mass_share"])
     )
 
 
