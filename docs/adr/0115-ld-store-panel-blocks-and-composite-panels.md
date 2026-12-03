@@ -78,7 +78,7 @@ size the store records.
      recorded narrows it. **The MAC is D/2, the lower bound** (owner ruling, 3 Dec 2026): a
      row kept reaches the floor whoever carries its minor allele; a row whose minor copies are
      all females' is dropped below a true MAC of 100. On #519's non-PAR X blocks that drops
-     61,837 rows the upper bound would keep, 9.0% of its 686,830 (Consequences). The basis
+     61,776 rows the upper bound would keep, 9.0% of its 686,704 (Consequences). The basis
      must be `dosage_mean_over_2n` (#532's `FREQUENCY_BASES`) over the store's own n. A store
      that records neither a sex split nor a basis is refused on non-PAR X. **Its non-PAR X
      `EAF` is written as stored, on that basis, and recorded** (owner ruling, 3 Dec 2026): the
@@ -157,23 +157,27 @@ size the store records.
   Genotype Store have eigenvalues within ‖E‖₂ = 0.0013 of each other, each its own r's to 1e-10
   (`tests/ld/test_cpra_panel_ld_store.py`).
 - **The EUR block set on real Pan-UKB EUR** (the 0.2.0 imports, whose rows, positions and
-  frequencies #532's CPRA Store keeps; `scratch/539/real_rulings2.py`). All 1,357 of the UKB
+  frequencies #532's CPRA Store keeps; `scratch/539/real_fix2.py`, each count by the
+  generator's own `minor_allele_counts`, frozen at e7f10fee). All 1,357 of the UKB
   panel's autosomal blocks are generated (not the 1,022 first stated): 184 have MAC ≥ 50 rows
   spanning past `near_bp`, 179 within `far_bp` and 5 past it, whose unmeasured pairs enter as 0:
-  1/119,585,475-148,441,356 (the centromere: 22,313,929 of its 53,142,895 pairs, 42.0%),
+  1/119,585,475-148,441,356 (the centromere: 22,310,838 of its 53,132,586 pairs, 42.0%),
   2/87,936,212-98,380,522 (21.5%), 5/42,858,112-52,881,116 (10.9%), 17/21,400,685-32,554,656
-  (10.0%) and 20/22,799,227-31,989,284 (4.8%). They hold a median 14,402 rows at MAC ≥ 50, at
-  most 45,467 (5/42,858,112-52,881,116, 873 under `LAPACK_ROWS`; its r read over 54,031 rows,
-  21.7 GiB). #519's 85 non-PAR X blocks are generated at the lower-bound MAC: 83 hold rows
-  (624,993 in all, at most 16,102), 2 are empty, 5 span past `near_bp` and none past `far_bp`;
-  61,837 rows whose bound is under 50 but whose count over 2n is not are dropped, rows the
-  upper bound would keep (686,830).
+  (10.0%) and 20/22,799,227-31,989,284 (4.8%). They hold 20,206,431 rows at MAC ≥ 50, a
+  median 14,400, at most 45,462 (5/42,858,112-52,881,116, 878 under `LAPACK_ROWS`; its r read
+  over 54,031 rows, 21.7 GiB). #519's 85 non-PAR X blocks are generated at the lower-bound
+  MAC: 83 hold rows (624,928 in all, at most 16,097), 2 are empty, 5 span past `near_bp` and
+  none past `far_bp`; 61,776 rows whose bound is under 50 but whose count over 2n is not are
+  dropped, rows the upper bound would keep (686,704). Rounding a count only within one float32
+  step of its frequency (fix round 2) takes 3,752 autosomal rows and 65 X rows below the
+  floor that the earlier tolerance, 0.1 copies over 2n, rounded up to it.
 - **Real decompositions past `far_bp`** (`scratch/539/real_far_fill.py`, the generator's own
   fill and `correlation_eigensystem` from a frozen copy, 16 threads): chr1's centromere block
   (10,310 rows) fills its 22,313,929 unmeasured pairs, none between `near_bp` and `far_bp`, and
   clips 2,216 negative eigenvalues of mass 10.3 (of a trace of 10,310) in 33 s; its bound is
   6,680, 2.5 without the unmeasured pairs. The largest block, 5/42,858,112-52,881,116 (45,467
-  rows, r read over 54,031, 21.7 GiB), fills 358,291,628 far pairs and 112,355,919 unmeasured
+  rows as decomposed, at the earlier rounding: 5 more than it now keeps; r read over 54,031,
+  21.7 GiB), fills 358,291,628 far pairs and 112,355,919 unmeasured
   ones, 45.5% of its 1,033,601,311 pairs, and decomposes in 1,992 s at a sampled peak of
   39.8 GiB over the process (under the schedule's 61 GiB); it clips 18,113 negative
   eigenvalues of mass 3,733, 8.2% of its trace, inside its bound (15,014; 844 without the
