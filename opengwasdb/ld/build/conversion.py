@@ -23,7 +23,7 @@ from typing import Final, NamedTuple
 import numpy as np
 
 from opengwasdb.ld.build.inputs import Samples, psam_iids
-from opengwasdb.ld.build.record import sha256, x_drops_record
+from opengwasdb.ld.build.record import sha256, x_drops_record, x_duplicates_record
 from opengwasdb.variants.ploidy import Zone, zones
 
 #: plink2's shorthand for hg38's PARs (`--split-par`), the bounds `--merge-par` undoes: the
@@ -56,6 +56,7 @@ def conversion_args(
     sex: Path | None = None,
     *,
     split_par: bool = False,
+    rm_dup: bool = False,
 ) -> list[str]:
     """The VCF/BCF-to-pgen conversion `docs/spec/build-inputs.md` §3 documents, for hard calls.
 
@@ -74,11 +75,15 @@ def conversion_args(
       every kept sample's sex in the psam.
     - `--split-par hg38`, X's first step only (`split_par`, `x_steps`): plink2 refuses a chrX
       source holding PAR variants without it.
+    - `--rm-dup exclude-mismatch list`, X's first step only (`rm_dup`, `x_steps`): a record
+      repeated by ID is kept once when every copy is identical and every copy goes when any
+      differs (ADR 0109, owner ruling 3 Dec 2026); plink2 lists the IDs in `<out>.rmdup.list`.
     """
     flag = "--bcf" if str(source).endswith(".bcf") else "--vcf"
     keep_args = ["--keep", str(keep)] if keep is not None else []
     sex_args = ["--update-sex", str(sex)] if sex is not None else []
     split_args = ["--split-par", SPLIT_PAR] if split_par else []
+    dup_args = ["--rm-dup", "exclude-mismatch", "list"] if rm_dup else []
     return [
         flag,
         str(source),
@@ -89,6 +94,7 @@ def conversion_args(
         "2",
         "--set-all-var-ids",
         "@:#:$r:$a",
+        *dup_args,
         "--new-id-max-allele-len",
         "1000",
         "--make-pgen",
@@ -106,17 +112,26 @@ X_MALE_HET_RULE: Final = (
 )
 
 
+#: What X's conversion does with a record repeated by CPRA ID, recorded beside the fileset
+#: (`record.x_duplicates_record`; ADR 0109, owner ruling 3 Dec 2026).
+X_DUPLICATE_RULE: Final = (
+    "a record duplicated by ID is kept once when every copy is identical, and every copy is "
+    "dropped when any differs (ADR 0109, owner ruling 3 Dec 2026)"
+)
+
+
 def x_steps(source: str | Path, keep: Path, out: Path, sex: Path) -> list[list[str]]:
     """X's three plink2 steps (ADR 0109 D3; build-inputs §3): convert with the PARs split off
-    (`--split-par hg38`, to `<out>.x1`); set a male's heterozygous call missing while they are
+    (`--split-par hg38`, to `<out>.x1`) and a duplicated record kept once or dropped
+    (`--rm-dup exclude-mismatch list`); set a male's heterozygous call missing while they are
     (`--set-invalid-haploid-missing`, to `<out>.x2`), so only one outside them is; then merge
     the PARs back onto X with their X positions (`--merge-par`, to `out`), leaving out the sites
     `convert_x` found a heterozygous male at (`x_exclude_path`). The exclusion is in the command,
-    so the stamp of an X conversion made before the rule is not today's."""
+    so the stamp of an X conversion made before either rule is not today's."""
     split, haploid = _x_part(out, 1), _x_part(out, 2)
     repack = ["--make-pgen", "pvar-cols=filter", "--out"]
     return [
-        conversion_args(source, keep, split, sex, split_par=True),
+        conversion_args(source, keep, split, sex, split_par=True, rm_dup=True),
         ["--pfile", str(split), "--set-invalid-haploid-missing", *repack, str(haploid)],
         [
             *["--pfile", str(haploid), "--exclude", str(x_exclude_path(out)), "--merge-par"],
@@ -145,9 +160,11 @@ def convert_x(plink2: Plink2, source: Path, keep: Path, out: Path, sex: Path, lo
     out.parent.mkdir(parents=True, exist_ok=True)
     record_path = x_drops_record(Path(f"{out}.pgen"))
     record_path.unlink(missing_ok=True)
+    x_duplicates_record(Path(f"{out}.pgen")).unlink(missing_ok=True)
     first, second, third = x_steps(source, keep, out, sex)
     try:
         plink2.run(first, _step_log(log, "1"))
+        _write_duplicates(out, _step_log(log, "1"))
         plink2.run(second, _step_log(log, "2"))
         sites = _male_het_sites(plink2, _x_part(out, 1), _x_part(out, 2), log)
         x_exclude_path(out).write_text("".join(f"{i}\n" for i, _ in sites))
@@ -165,6 +182,39 @@ def convert_x(plink2: Plink2, source: Path, keep: Path, out: Path, sex: Path, lo
             leftover.unlink(missing_ok=True)
 
 
+#: What plink2 says when `--rm-dup` found nothing to list: it then writes no list file.
+_NO_DUPLICATES: Final = "Skipping --rm-dup since no duplicate IDs are present"
+
+
+def _write_duplicates(out: Path, step_log: Path) -> None:
+    """The duplicated IDs plink2's `--rm-dup exclude-mismatch list` found in step 1, beside the
+    fileset: an ID still in step 1's pvar was kept once (its copies were identical), one gone
+    had a differing copy and every copy went. plink2 writes no list when there are none, and says
+    so in `step_log`; a missing list without that sentence stops, since it would read as none."""
+    split = _x_part(out, 1)
+    listed = _listed_duplicates(split.with_name(f"{split.name}.rmdup.list"), step_log)
+    present = {r.id for r in _pvar_records(Path(f"{split}.pvar"))}
+    kept = sorted(i for i in listed if i in present)
+    gone = sorted(i for i in listed if i not in present)
+    record = {
+        "chromosome": "X",
+        "rule": X_DUPLICATE_RULE,
+        "kept_once": len(kept),
+        "dropped": len(gone),
+        "kept_once_ids": kept,
+        "dropped_ids": gone,
+    }
+    x_duplicates_record(Path(f"{out}.pgen")).write_text(json.dumps(record, indent=1) + "\n")
+
+
+def _listed_duplicates(listing: Path, step_log: Path) -> list[str]:
+    if listing.is_file():
+        return [line for line in listing.read_text().splitlines() if line]
+    if _NO_DUPLICATES in step_log.read_text():
+        return []
+    raise ToolFailed(f"{listing} was not written and {step_log} does not say none were found")
+
+
 def _step_log(log: Path, step: str) -> Path:
     return log.with_name(f"{log.stem}.{step}{log.suffix}")
 
@@ -180,6 +230,7 @@ def _scratch(out: Path) -> list[Path]:
     suffixes = (".pgen", ".pvar", ".psam", ".log", ".miss.vmiss", ".miss.log")
     named = [Path(f"{part}{suffix}") for part in (split, haploid) for suffix in suffixes]
     named += [Path(f"{split}{suffix}") for suffix in (".sites", ".het.raw", ".het.log")]
+    named.append(Path(f"{split}.rmdup.list"))
     return [*named, x_exclude_path(out)]
 
 
