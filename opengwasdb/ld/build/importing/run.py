@@ -85,6 +85,17 @@ PANUKB_COVARIATES: Final = ["age", "sex", "age*sex", "age^2", "age^2*sex"] + [
     f"PC{i}" for i in range(1, 11)
 ]
 PANUKB_T_PARTNER: Final = 0.001
+#: How Pan-UKB computed each variant's frequency, as every import of it records it in
+#: `source.description` (ld-store §7; #539; owner, 2 December 2026): mean dosage / 2 over its n
+#: samples, a male's non-PAR X coded 0/2, so it counts twice. Its producer code, pinned by commit.
+_PANUKB_FREQUENCY_COMMIT: Final = "2dea609c1daf3db374f0fd95c7c99f0647a3df36"
+PANUKB_FREQUENCY: Final = {
+    "basis": "dosage_mean_over_2n",
+    "n": PANUKB_N,
+    "url": "https://github.com/atgu/ukbb_pan_ancestry/blob/"
+    f"{_PANUKB_FREQUENCY_COMMIT}/compute_ld_matrix.py#L217-L227",
+    "commit": _PANUKB_FREQUENCY_COMMIT,
+}
 
 
 @dataclass(frozen=True)
@@ -428,6 +439,7 @@ def _sourced(
             for name, chrom in plan["chromosomes"].items()
         },
         "qc": "Pan-UKB published QC: MAC >= 20, INFO > 0.8; not reapplied",
+        "frequency": dict(PANUKB_FREQUENCY),
     }
     return {
         "source": {

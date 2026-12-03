@@ -671,7 +671,7 @@ when it is created, since it thresholds as rows arrive, and refuses a producer's
 | `encoding.r_reserved_code` | int | −32768 |
 | `encoding.rounding` | string | `"half_to_even"` |
 | `source.kind` | string | `"genotypes"`: built from a Source Panel's genotypes; `"ld_matrix"`: imported from a published LD matrix, such as Pan-UKB's |
-| `source.description` | string | what the input was, such as the gnomAD release and files, or the matrix's location and release |
+| `source.description` | string | what the input was, such as the gnomAD release and files, or the matrix's location and release; for an `ld_matrix` source, a JSON object, which from 0.3.0 records the frequency basis (below) |
 | `source.sha256` | object | SHA-256 per input file, keyed by file name: the genotype files (each fileset's `.pgen`, `.pvar` or `.pvar.zst`, and `.psam`) and the keep file, or the matrix's files |
 | `panel.id` | string | the Source Panel's identifier, such as `"hgdp1kgp-v2-EUR"` (`docs/spec/build-inputs.md` §1) |
 | `panel.ancestry` | string | the ancestry label, such as `"EUR"` |
@@ -783,6 +783,25 @@ was not built from genotypes here, to name every covariate t_far's k counts, and
 distance it measured, which a lift to GRCh38 can shorten. These keys cost nothing now and would be
 a format change later.
 
+**An import records its frequency basis** (#539; owner, 2 December 2026). A reader that bounds
+a variant's minor allele count from its `alt_frequency` needs to know what that frequency
+divides by. From 0.3.0, an `ld_matrix` Store's `source.description` holds `frequency`, an object
+of four keys:
+
+- `basis`: how the producer computed each variant's frequency, one of
+  `opengwasdb.ld.format.FREQUENCY_BASES`. `"dosage_mean_over_2n"` is the mean dosage / 2 over the
+  n samples. A male's non-PAR X is coded 0/2, so it counts twice. This is Pan-UKB's basis.
+- `n`: the n it divides by, equal to `panel.n` (420,542 for Pan-UKB EUR).
+- `url` and `commit`: the producer's code that computes it, as an https URL at a 40-digit
+  commit. For Pan-UKB this is lines 217–227 of the compute_ld_matrix script in
+  atgu/ukbb_pan_ancestry, at commit `2dea609c1daf3db374f0fd95c7c99f0647a3df36`.
+
+The importer's `opengwasdb.ld.build.importing.run._sourced` writes it from `PANUKB_FREQUENCY`.
+`ld import` and `ld convert-legacy` both write it, so both routes record the same field. A Store
+joined onto another keeps it through the description's merge. `provenance.complete` refuses a
+0.3.0 `ld_matrix` Store that does not hold it, holds an unnamed basis, or holds an `n` other
+than `panel.n`. A 0.2.0 import predates the field and is not refused for lacking it.
+
 **A converted Store records its donor** (opengwas/opengwasdb#532; owner, 1 December 2026: Pan-UKB
 EUR is converted once, not reimported). `opengwasdb ld convert-legacy` writes a 0.3.0 Store from
 a legacy 0.2.0 import of the same source, read only, and its provenance is an import's (`source.kind`
@@ -803,6 +822,19 @@ otherwise.
   `transformation` says how a code was made.
 - `source.sha256` gains `converted_from`, the donor's `provenance_sha256`, beside the import's input
   pins and the SHA-256 of every part read.
+- **Donor rows only** (owner, 2 December 2026; for Pan-UKB EUR this supersedes keeping a source
+  import's coverage). With `--donor-rows-only`, a row that only the source holds is excluded. Its
+  diagonal and its pairs are never read, so the Store keeps the donor's rows less those that form
+  no CPRA, and adds none. The choice is explicit and recorded in four places:
+  - the plan's identity gains `donor_rows_only` (`{"ruling": "2026-12-02"}`), so a plan made
+    without it is refused for this work directory, and the reverse;
+  - each chromosome's `conversion` entry gains `source_only_excluded`: `rows` and `cpra_sha256`,
+    the SHA-256 of their CPRAs one per line, each ended by a newline;
+  - `source.description` gains `donor_rows_only`: `ruling`, `rows_excluded` and `cpra_sha256`
+    over every chromosome's excluded CPRAs in rank order;
+  - `variants_dropped` gains `source_only_excluded`.
+
+  Without the option nothing is recorded, and the Store holds a source import's rows.
 - How each code was made: a pair both Stores hold, whose donor code is a Near Band code or a Far
   Pair, is that code × s_i × s_j, s = −1 where the donor's A1 was the source's REF (§3: negating
   a code is exact). s is established for every shared row from the donor's own A1 and A2 at its
@@ -1433,7 +1465,7 @@ lists the names in this order, and `ogld.validate` returns findings keyed by the
 |---|---|
 | `envelope.arrays` | the hierarchy is Zarr v3, and every §1 array exists with its §1 dtype and the length §2, §4 and §5 give it, the Far Pairs' included and the Partner Rows' left to their own rules in 0.2.0; `n_variants` is the variant table's length. A group §1 does not name — a leftover `index/`, say — is not an array of the store and is not checked |
 | `envelope.fill` | the fill value of every array is one a valid store never holds there (§6): −32768 in every `r` array, at every scale, so an unwritten chunk can never read as r = 0, and so on for the others |
-| `provenance.complete` | every §7 key is present with its type, null only where §7 allows; other keys are allowed |
+| `provenance.complete` | every §7 key is present with its type, null only where §7 allows; other keys are allowed. From 0.3.0 an `ld_matrix` Store's `source.description` is a JSON object recording its frequency basis (§7) |
 | `provenance.encoding` | `format_version` is one this package reads, and `encoding` is one it implements: exactly the four keys, `int16`, −32768 reserved, `half_to_even`, and a whole `r_scale` from 1 to 32767 (§3). A reader refuses any other before decoding (§13) |
 | `provenance.distances` | `near_bp` is 3,000,000, and `near_bp` < `far_bp` ≤ 10,000,000 |
 | `provenance.threshold` | `adjustment.k` equals the number of `adjustment.covariates`. When a PC File was read (`pc_file` is not null), `k_min` ≤ k ≤ `k_target`; when none was, `k_min` is null, and a `genotypes` source has k = `k_target` = 0. An `ld_matrix` source has `k_target` null. `t_far` equals max(0.001, q / (n − k − 1)) recomputed from provenance, with n − k − 1 > q (so t_far < 1); and `far_code_floor` equals its value recomputed at the recorded scale |
@@ -1580,7 +1612,10 @@ findings there, though never the failure.
   its `null`, each `scan` entry's fields, `pc_diagnostic` with its `pairs` and the five quantiles
   of `near_100kb_change`, and `software`'s `ogld`, `numpy` and `zarr`. A null is allowed only
   where §7 allows it: for `panel.samples_sha256` and `pc_diagnostic` only with an `ld_matrix`
-  source, and for the two measured rates exactly when `pc_diagnostic.pairs.n_pairs` is 0.
+  source, and for the two measured rates exactly when `pc_diagnostic.pairs.n_pairs` is 0. For a
+  0.3.0 `ld_matrix` Store it also parses `source.description` and checks its `frequency`: a
+  basis of `FREQUENCY_BASES`, `n` equal to `panel.n`, a 40-digit `commit` and an https `url` at
+  that commit.
 - `provenance.threshold` also holds `t_far_q` to 20.84.
 - `partners.symmetric` reads each entry once. It adds a 64-bit hash of (earlier row, later row,
   code) to one of two sums kept for the pair's earlier row: one for the entries in that row, one
