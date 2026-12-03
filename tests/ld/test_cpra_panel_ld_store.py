@@ -477,6 +477,29 @@ def test_x_mac_on_pan_ukb_s_frequency_basis_is_its_lower_bound(
     assert f"{found.cpra[0]}\t" in table and f"{found.cpra[1]}\t" not in table
 
 
+def test_x_mac_is_read_from_the_basis_a_conversion_by_532_writes(tmp_path: Path) -> None:
+    """The frequency basis's name and place are #532's writer's, not a hand-edited fixture's:
+    `test_import_convert`'s source and legacy donor, on X, converted by `convert_panukb`. Its
+    two non-PAR X rows (3,000,010 and 8,000,010; PAR1 ends at 2,781,479) are counted over the
+    basis it records, min(f, 1 - f) x n, and the store records no sex split to count them by."""
+    import test_import_convert as convert
+
+    from opengwasdb.ld.build.importing.converting import convert_panukb
+
+    source = convert.write_source(tmp_path / "source", chromosomes=("X",))
+    convert.write_donor(source, tmp_path / "donor.store", tmp_path / "bindings")
+    inputs = convert.convert_inputs({"root": tmp_path, "source": source}, tmp_path / "work")
+    convert_panukb(inputs, tmp_path / "converted.store")
+    with LdStoreSource.open(tmp_path / "converted.store") as store:
+        ploidy = store._provenance["variant_filters"]["ploidy"]
+        assert ploidy["males"] is None and ploidy["females"] is None, "no split to count by"
+        found = store.block_rows(BlockSpan("X", 2_781_480, 8_000_013), Zone.X_HEMIZYGOUS)
+    assert found.position.tolist() == [3_000_010, 8_000_010]
+    n = convert.run.PANUKB_N
+    minor = np.minimum(found.alt_frequency, 1 - found.alt_frequency)
+    assert found.n == n and found.mac.tolist() == (minor * n).tolist()
+
+
 @pytest.mark.parametrize(
     ("edits", "named"),
     [({"source.kind": "ld_matrix", "variant_filters.ploidy.males": None,

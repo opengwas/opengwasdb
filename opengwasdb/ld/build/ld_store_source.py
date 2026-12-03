@@ -49,6 +49,7 @@ from ogquery.ld.format import InputError
 from ogquery.ld.store.tables import CpraVariants
 
 from opengwasdb.ld.build.cpra_panel import BlockLd, BlockSpan, Reopen, SourceRows
+from opengwasdb.ld.format import FREQUENCY_BASES
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.ld.format.provenance import provenance_sha256
 from opengwasdb.variants.ploidy import HAPLOID_ZONES, Zone
@@ -72,8 +73,9 @@ LAPACK_ROWS: int = math.isqrt(2**31 - 1)
 #: The precision of a stored ALT frequency (ld-store §2: `alt_frequency` is float32).
 _FREQUENCY_EPS: float = float(np.finfo(np.float32).eps)
 #: Pan-UKB's frequency basis, as #532 records it (`source.description`'s `frequency.basis`):
-#: mean dosage / 2 over its n samples, a male's non-PAR X coded 0/2.
-DOSAGE_MEAN_OVER_2N = "dosage_mean_over_2n"
+#: mean dosage / 2 over its n samples, a male's non-PAR X coded 0/2. Its name is #532's
+#: (`FREQUENCY_BASES`): were it renamed there, this import fails rather than refuse every store.
+DOSAGE_MEAN_OVER_2N = FREQUENCY_BASES[FREQUENCY_BASES.index("dosage_mean_over_2n")]
 
 
 class LdStoreSource:
