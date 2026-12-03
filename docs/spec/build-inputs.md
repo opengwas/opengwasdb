@@ -132,12 +132,17 @@ variants without `--split-par`:
 
 ```bash
 plink2 --bcf chrX.bcf --keep K --update-sex sex.tsv --split-par hg38 \
-       --max-alleles 2 --set-all-var-ids '@:#:$r:$a' --new-id-max-allele-len 1000 \
-       --make-pgen pvar-cols=filter --out P.x1
+       --max-alleles 2 --set-all-var-ids '@:#:$r:$a' --rm-dup exclude-mismatch list \
+       --new-id-max-allele-len 1000 --make-pgen pvar-cols=filter --out P.x1
 plink2 --pfile P.x1 --set-invalid-haploid-missing --make-pgen pvar-cols=filter --out P.x2
 # convert_x: --missing variant-only on P.x1 and P.x2, --keep-males --export A on P.x1 -> P.x3.exclude
 plink2 --pfile P.x2 --exclude P.x3.exclude --merge-par --make-pgen pvar-cols=filter --out P
 ```
+
+`--rm-dup exclude-mismatch list` is X's alone: **a record repeated by ID is kept once when every
+copy is byte-identical and every copy is dropped when any differs** (owner ruling 3 Dec 2026; the
+phased v2 X source holds four identical pairs; the autosomes none). Both are recorded, with
+counts (zero of each when none), in `record.x_duplicates_record` beside the fileset, not in the Store's provenance.
 
 A male's heterozygote is set missing while the PARs are split off, so only one outside them is.
 `convert_x` finds the records that call was newly missing at, by row (a repeated ID, which §2

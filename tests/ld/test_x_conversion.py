@@ -16,10 +16,15 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import pytest
-
-from opengwasdb.ld.build.conversion import Plink2, ToolFailed, convert_x
-from opengwasdb.ld.build.record import x_drops_record
+from opengwasdb.ld.build.conversion import (
+    Plink2,
+    conversion_inputs,
+    convert_x,
+    stamp_matches,
+    write_stamp,
+    x_steps,
+)
+from opengwasdb.ld.build.record import x_drops_record, x_duplicates_record
 from opengwasdb.variants.ploidy import X_PARS
 
 #: The dev environment's plink2 (pyproject's dev feature); without it these tests fail, not skip.
@@ -53,11 +58,9 @@ def convert(tmp_path: Path, rows: list[tuple[int, list[str]]]) -> Path:
     return out
 
 
-
 def pvar(out: Path) -> list[list[str]]:
     lines = Path(f"{out}.pvar").read_text().splitlines()
     return [line.split("\t")[:3] for line in lines if not line.startswith("#")]
-
 
 
 def exported(out: Path, tmp_path: Path) -> dict[str, list[str]]:
@@ -86,10 +89,8 @@ def exported(out: Path, tmp_path: Path) -> dict[str, list[str]]:
     return {row.split("\t")[1]: row.split("\t")[6:] for row in rows}
 
 
-
 def drops(out: Path) -> dict[str, object]:
     return dict(json.loads(x_drops_record(Path(f"{out}.pgen")).read_text()))
-
 
 
 def test_x_drops_a_male_s_non_par_heterozygote_and_keeps_everything_else(tmp_path: Path) -> None:
@@ -139,7 +140,6 @@ def test_x_drops_a_male_s_non_par_heterozygote_and_keeps_everything_else(tmp_pat
     }
 
 
-
 def test_no_male_heterozygote_records_zero_and_only_its_own_files_are_removed(
     tmp_path: Path,
 ) -> None:
@@ -151,22 +151,111 @@ def test_no_male_heterozygote_records_zero_and_only_its_own_files_are_removed(
     assert drops(out)["dropped"] == 0 and drops(out)["sites"] == []
     assert bystander.exists(), "a file that is not the conversion's is not deleted"
     assert sorted(p.name for p in out.parent.iterdir() if p.name.startswith("chrX.x")) == [
+        "chrX.x-duplicates.json",
         "chrX.x-male-het.json",
         "chrX.x4.qc",
     ], "the conversion's intermediate files are removed"
 
 
+def duplicates(out: Path) -> dict[str, object]:
+    return dict(json.loads(x_duplicates_record(Path(f"{out}.pgen")).read_text()))
 
-def test_repeated_ids_are_compared_by_record_and_an_ambiguous_drop_is_refused(
+
+def test_identical_duplicate_records_are_kept_once_and_recorded(tmp_path: Path) -> None:
+    """Owner ruling 3 Dec 2026 (ADR 0109): a record repeated by CPRA ID whose every copy is
+    byte-identical in its genotypes is kept once, and the record lists the ID."""
+    same = ["0/0", "1/1", "0/1", "1/1"]
+    out = convert(
+        tmp_path,
+        [(3_000_000, same), (3_000_000, same), (3_000_000, same), (3_000_100, ["1/1"] * 4)],
+    )
+    assert [row[2] for row in pvar(out)] == ["X:3000000:A:G", "X:3000100:A:G"]
+    assert exported(out, tmp_path)["F1"] == ["1", "2"]
+    assert duplicates(out) == {
+        "chromosome": "X",
+        "rule": (
+            "a record duplicated by ID is kept once when every copy is identical, and every "
+            "copy is dropped when any differs (ADR 0109, owner ruling 3 Dec 2026)"
+        ),
+        "kept_once": 1,
+        "dropped": 0,
+        "kept_once_ids": ["X:3000000:A:G"],
+        "dropped_ids": [],
+    }
+
+
+def test_duplicates_that_differ_are_all_dropped_and_recorded(tmp_path: Path) -> None:
+    """One duplicated ID whose copies differ in a genotype (every copy goes), beside one whose
+    copies are identical (kept once) and a clean record."""
+    same = ["0/0", "1/1", "0/0", "1/1"]
+    out = convert(
+        tmp_path,
+        [
+            (3_000_000, ["0/0", "1/1", "0/0", "1/1"]),
+            (3_000_000, ["0/0", "1/1", "0/1", "1/1"]),
+            (3_000_100, same),
+            (3_000_100, same),
+            (3_000_200, same),
+        ],
+    )
+    assert [row[2] for row in pvar(out)] == ["X:3000100:A:G", "X:3000200:A:G"]
+    made = duplicates(out)
+    assert (made["kept_once"], made["dropped"]) == (1, 1)
+    assert made["kept_once_ids"] == ["X:3000100:A:G"]
+    assert made["dropped_ids"] == ["X:3000000:A:G"]
+    assert drops(out)["dropped"] == 0, "no male heterozygote: the male-het record is unchanged"
+
+
+def test_no_duplicates_records_zero_of_each(tmp_path: Path) -> None:
+    out = convert(tmp_path, [(3_000_000, ["1/1"] * 4), (3_000_100, ["0/0"] * 4)])
+    made = duplicates(out)
+    assert (made["kept_once"], made["dropped"]) == (0, 0)
+    assert made["kept_once_ids"] == [] and made["dropped_ids"] == []
+    assert sorted(p.name for p in out.parent.iterdir() if p.name.startswith("chrX.x")) == [
+        "chrX.x-duplicates.json",
+        "chrX.x-male-het.json",
+    ], "only the two records remain: plink2's duplicate list is scratch and is removed"
+
+
+def test_a_duplicate_with_a_male_heterozygote_is_one_decision_not_a_refusal(
     tmp_path: Path,
 ) -> None:
-    """Two records share an ID (build-inputs §2 allows it) and only the first has a male
-    heterozygote. Keyed by ID the drop was lost; excluded by ID it would take the clean record
-    too, so the conversion stops, naming the ID."""
-    rows = [
-        (3_000_000, ["0/1", "0/0", "0/0", "1/1"]),
-        (3_000_000, ["0/0", "0/0", "0/0", "1/1"]),
-        (3_000_100, ["1/1", "0/0", "0/1", "1/1"]),
+    """Copies that differ were once refused as a shared ID with one heterozygous male; now
+    both go as duplicates before the male-het step, so nothing is left to refuse."""
+    out = convert(
+        tmp_path,
+        [
+            (3_000_000, ["0/1", "0/0", "0/0", "1/1"]),
+            (3_000_000, ["0/0", "0/0", "0/0", "1/1"]),
+            (3_000_100, ["1/1", "0/0", "0/1", "1/1"]),
+        ],
+    )
+    assert [row[2] for row in pvar(out)] == ["X:3000100:A:G"]
+    assert duplicates(out)["dropped_ids"] == ["X:3000000:A:G"]
+    assert drops(out)["dropped"] == 0
+
+
+def test_a_stamp_made_by_the_steps_before_duplicates_no_longer_matches(tmp_path: Path) -> None:
+    """The de-duplication is in X's first command, so the stamp of an X conversion made by the
+    old steps (the same command without `--rm-dup`) is not today's and the conversion is redone."""
+    assert PLINK2 is not None
+    (tmp_path / "x.vcf").write_text("##fileformat=VCFv4.2\n")
+    (tmp_path / "A.keep").write_text("#IID\nM1\n")
+    out = tmp_path / "chrX"
+    plink2 = Path(PLINK2)
+    new = x_steps(tmp_path / "x.vcf", tmp_path / "A.keep", out, tmp_path / "sex.tsv")[0]
+    assert new[new.index("--rm-dup") : new.index("--rm-dup") + 3] == [
+        "--rm-dup",
+        "exclude-mismatch",
+        "list",
     ]
-    with pytest.raises(ToolFailed, match=r"X:3000000:A:G"):
-        convert(tmp_path, rows)
+    old = [
+        a
+        for at, a in enumerate(new)
+        if at not in range(new.index("--rm-dup"), new.index("--rm-dup") + 3)
+    ]
+    keep, source = tmp_path / "A.keep", tmp_path / "x.vcf"
+    write_stamp(out, conversion_inputs(plink2, old, source, keep))
+    assert not stamp_matches(out, conversion_inputs(plink2, new, source, keep))
+    write_stamp(out, conversion_inputs(plink2, new, source, keep))
+    assert stamp_matches(out, conversion_inputs(plink2, new, source, keep))
