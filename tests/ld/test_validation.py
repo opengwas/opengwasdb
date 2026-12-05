@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import importlib
 import json
+import multiprocessing
 import re
 import shutil
 import sys
 import tracemalloc
 from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from functools import cache
 from pathlib import Path
 from types import ModuleType
@@ -461,6 +463,28 @@ def test_finish_refuses_a_store_that_breaks_a_rule_and_leaves_it_unreadable(
     ]
     with pytest.raises(InputError, match="provenance"):
         StoreReader.open(tmp_path / "bad")
+
+
+def raise_validation_failed(findings: dict[str, list[validation.Finding]]) -> None:
+    """A spawned worker's failure: what `StoreWriter.finish` raises on a chromosome's process."""
+    raise ValidationFailed(findings)
+
+
+def test_validation_failed_reaches_the_parent_of_a_spawned_worker_whole() -> None:
+    # A conversion writes each chromosome on a spawned process (#532). Its refusal is pickled
+    # there and unpickled in the parent: its findings, and so the rule and where, must arrive.
+    findings = {
+        "near.rows": [validation.Finding("near.rows", "near/4 row 7", "a code past its row")],
+        "variants.order": [],
+    }
+    spawn = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(1, mp_context=spawn) as pool:
+        arrived = pool.submit(raise_validation_failed, findings).exception()
+    # Unpicklable, it broke the pool instead (`BrokenProcessPool`), and the rule was lost.
+    assert isinstance(arrived, ValidationFailed), repr(arrived)
+    assert arrived.findings == findings
+    assert str(arrived) == str(ValidationFailed(findings))
+    assert "near.rows at near/4 row 7: a code past its row" in str(arrived)
 
 
 def test_finish_refuses_a_provenance_json_cannot_hold(tmp_path: Path) -> None:

@@ -24,7 +24,9 @@ from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
 from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
 from opengwasdb.index.release_index import ReleaseIndex
+from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
+from opengwasdb.model.record_values import is_count, is_sha256
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
@@ -36,7 +38,7 @@ from opengwasdb.validation.rules.associations import (
     tally,
     value_fold,
 )
-from opengwasdb.validation.rules.cpra_manifest import is_count
+from opengwasdb.validation.rules.cpra_manifest import _form_sequence
 from opengwasdb.validation.rules.csr import is_overflow
 from opengwasdb.validation.rules.encoding import plane_label
 from opengwasdb.validation.rules.release import REQUIRED, FoldByFormat
@@ -546,7 +548,7 @@ def panel_unrecorded(target: Target) -> Iterator[str]:
 
 def _digest_problems(record: Mapping[str, Any]) -> Iterator[str]:
     digest = record["ld_panel_digest"]
-    if not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+    if not is_sha256(digest):
         yield f"provenance.completion.ld_panel_digest {digest!r} is not a sha256"
     elif (
         record["ld_panel_id_source"] == "digest"
@@ -589,11 +591,67 @@ def panel_consistent(target: Target) -> Iterator[str]:
     yield from _component_problems(target, record)
 
 
+def panel_genome(target: Target) -> Iterator[str]:
+    """A completion against a CPRA-native panel records the panel's #327 identity (its five
+    fields), its format, the Byte Genome it was generated on and its sources, each source whole
+    with its digest; and that genome is the release's own (ADR 0114): a panel on another genome
+    names other CPRAs and signs, so every fill it made is suspect, and one that records none of
+    them cannot be checked. A completion against a panel keyed on read records none of the
+    lineage, and this holds nothing of it."""
+    record = _panel_record(target)
+    if not _read_a_native_panel(record):
+        return
+    missing = [key for key in (*PANEL_FIELDS, *LINEAGE_FIELDS) if not record.get(key)]
+    if missing:
+        yield (
+            f"provenance.completion records a CPRA-native panel but no {', '.join(missing)}: "
+            "its identity, genome or sources are unknown (ADR 0114)"
+        )
+        return
+    yield from _lineage_problems(record, _form_sequence(target).get("digest"))
+
+
+def _lineage_problems(record: Mapping[str, Any], own: object) -> Iterator[str]:
+    """A native completion's sources, each whole with its digest, and its genome the release's."""
+    sources = record["ld_panel_sources"]
+    if not isinstance(sources, list) or not all(_is_lineage_source(s) for s in sources):
+        yield (
+            "provenance.completion.ld_panel_sources must list each source's kind, id, location, "
+            "block count and digest, a SHA-256: a source without its digest cannot be checked "
+            "(ADR 0114)"
+        )
+    recorded = record["ld_panel_sequence_digest"]
+    if recorded != own:
+        yield (
+            f"provenance.completion.ld_panel_sequence_digest is {recorded!r}, but this release's "
+            f"cpra_normal_form.sequence.digest is {own!r}: its panel was generated on another "
+            "Byte Genome (ADR 0114)"
+        )
+
+
+def _is_lineage_source(source: object) -> bool:
+    """A source as a completion record repeats it: the panel's record of it, and its blocks."""
+    blocks = source.get("n_blocks") if isinstance(source, dict) else None
+    return is_source_record(source) and is_count(blocks)
+
+
+def _read_a_native_panel(record: Mapping[str, Any]) -> bool:
+    """Whether a completion record says it read a CPRA-native panel: it names any of the
+    panel's lineage fields, or its panel's rows were placed as their CPRAs."""
+    indels = record.get("panel_indels")
+    native = isinstance(indels, dict) and indels.get("reference_from") == REFERENCE_FROM
+    return native or any(key in record for key in LINEAGE_FIELDS)
+
+
 CHECKS: tuple[Rule, ...] = (
     Check(name=MASK, kinds=Kind.GRID | Kind.CSR, when=completed, after=(REQUIRED,), run=mask),
     Check(
         name="completion.ld_panel", kinds=Kind.RELEASE, when=release_completed,
         after=(REQUIRED,), run=panel_consistent,
+    ),
+    Check(
+        name="completion.ld_panel_genome", kinds=Kind.RELEASE, when=release_completed,
+        after=(REQUIRED,), run=panel_genome,
     ),
     Check(
         name="completion.ld_panel_unrecorded", kinds=Kind.RELEASE, when=release_completed,

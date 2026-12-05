@@ -51,7 +51,7 @@ from opengwasdb.store_reader.identity import AUTOSOMES
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.cpra import CpraGenome
 from opengwasdb.variants.normalise import chromosome_rank
-from opengwasdb.variants.ploidy import PloidyError, Zone, zones
+from opengwasdb.variants.ploidy import HAPLOID_ZONES, PloidyError, Zone, zones
 
 PASSING_FILTERS: Final = ("PASS", ".")
 #: Why a record forms no CPRA, by `to_cpra`'s status: its REF is not the genome's, or its span
@@ -62,7 +62,7 @@ REASONS: Final = ("filter", "mac", "info", "zero_variance", *CPRA_REASONS)
 _ALLELE = re.compile(r"[ACGTacgt]+")
 _ALLELES = re.compile(r"[ACGTacgt]+(?:\t[ACGTacgt]+)*")
 _INFO_KEYS: Final = ("R2", "INFO")
-_HAPLOID: Final = (int(Zone.Y_MALE), int(Zone.MT))
+_HAPLOID: Final = tuple(int(zone) for zone in HAPLOID_ZONES)
 
 
 @dataclass(frozen=True)

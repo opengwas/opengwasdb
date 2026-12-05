@@ -1978,23 +1978,38 @@ def ld_panel_digest_command(
         Path, typer.Argument(help="Root of LD panel (ld_dir/{ancestry}/{chr}/...)")
     ],
     ancestry: LdPanelAncestry = "EUR",
+    byte_genome: Annotated[Path | None, typer.Option(
+        "--byte-genome",
+        help=(
+            "The Byte Genome the completion keys by: required for a CPRA-native panel "
+            "(ADR 0114), which is refused, naming both digests, when it was generated on another."
+        ),
+    )] = None,
 ) -> None:
     """Print the digest a completion against this panel records as
-    `provenance.completion.ld_panel_digest`, by the function completion records it with
-    (ADR 0112 §12.6). The registry attests it in a splice's `--source-record`; it is
-    never a build-time record. A panel with no chromosome directories is refused."""
+    `provenance.completion.ld_panel_digest`, by the one gate completion opens it through
+    (ADR 0112 §12.6, ADR 0114 §2). The registry attests it in a splice's `--source-record`; it
+    is never a build-time record. A panel with no chromosome directories is refused, and so is
+    a CPRA-native panel without its `--byte-genome`, or one the gate refuses."""
+    from ogquery.genome import ByteGenome
+
     from opengwasdb.completion.ld_panel import (
         LdPanelNotFoundError,
-        PanelIdentity,
         check_panel_has_chromosomes,
+        panel_digest,
     )
 
     try:
         check_panel_has_chromosomes(ld_panel, ancestry)
-    except LdPanelNotFoundError as exc:
+        if byte_genome is None:
+            digest = panel_digest(ld_panel, ancestry)
+        else:
+            with ByteGenome.open(byte_genome) as genome:
+                digest = panel_digest(ld_panel, ancestry, genome)
+    except (LdPanelNotFoundError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
-    typer.echo(PanelIdentity.read(_panel_source(str(ld_panel), ancestry, None)).digest)
+    typer.echo(digest)
 
 
 @app.command("build-ragged-besd")

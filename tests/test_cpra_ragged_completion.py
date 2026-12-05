@@ -52,7 +52,11 @@ class _Inputs:
 def inputs(tmp_path_factory: pytest.TempPathFactory) -> _Inputs:
     """The observed 0.4.0 build and what completes it, made once. Its `destination`
     is the completion `completed` makes; a test that writes copies what it writes to."""
-    tmp_path = tmp_path_factory.mktemp("cpra-ragged")
+    return make_inputs(tmp_path_factory.mktemp("cpra-ragged"))
+
+
+def make_inputs(tmp_path: Path) -> _Inputs:
+    """The observed Ragged study, its genome, dbSNP table and on-read panel, under `tmp_path`."""
     genome = primary_genome(tmp_path / "genome.bytes")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = tmp_path / "panel"
@@ -102,7 +106,7 @@ def completed(inputs: _Inputs) -> dict:
 
 
 def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
-    inputs: _Inputs, completed: dict, tmp_path: Path,
+    inputs: _Inputs, completed: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = CliRunner()
     summary = completed
@@ -131,6 +135,14 @@ def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
         "check-observed-view", str(inputs.source), str(inputs.destination), "--seed", "2",
         "--output", str(verdict_path), "--ld-panel", str(inputs.panel),
     ])
+    assert checked.exit_code == 0, (checked.output, checked.exception)
+    assert json.loads(verdict_path.read_text())["passed"]
+    with monkeypatch.context() as relative:  # the panel named relative to the working directory
+        relative.chdir(inputs.panel.parent)
+        checked = runner.invoke(app, [
+            "check-observed-view", str(inputs.source), str(inputs.destination), "--seed", "2",
+            "--output", str(verdict_path), "--ld-panel", inputs.panel.name,
+        ])
     assert checked.exit_code == 0, (checked.output, checked.exception)
     assert json.loads(verdict_path.read_text())["passed"]
     validation = validate_store(inputs.destination, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)

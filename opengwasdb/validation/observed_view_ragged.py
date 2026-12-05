@@ -54,8 +54,9 @@ from opengwasdb.completion.genome import completion_genome
 from opengwasdb.completion.ld_panel import (
     LDBlock,
     LdPanelNotFoundError,
+    OpenedPanel,
+    bound_cpra_panel,
     check_panel_has_chromosomes,
-    panel_digest,
 )
 from opengwasdb.completion.regions import (
     analysis_regions,
@@ -261,6 +262,8 @@ class _Panel:
     table: RegionTable | None
     coverage: AssociationCoverage
     genome: ReferenceSequence | None = None
+    #: The inventory the gate verified, which the regions' blocks load with.
+    opened: OpenedPanel | None = None
 
 
 def _open_panel(
@@ -299,7 +302,8 @@ def _open_panel(
 def _verified_cpra_panel(
     panel: _Panel, source: OpenGWASDBStore, completion: dict[str, Any],
 ) -> Iterator[_Panel]:
-    """Rebuild CPRA geometry only from the verified genome and the same panel."""
+    """Rebuild CPRA geometry only from the verified genome and the same panel, its root
+    resolved once, so the inputs it binds are the ones the gate and the block loads look up."""
     if not carries_cpra(source.manifest.format_version):
         yield panel
         return
@@ -309,14 +313,15 @@ def _verified_cpra_panel(
     try:
         with completion_genome(source.manifest, path, source=str(source.path)) as genome:
             assert genome is not None
-            inputs = scan_panel_inputs(panel.path, panel.ancestry)
-            with bound_panel_inputs(inputs):
-                if panel_digest(panel.path, panel.ancestry) != completion.get("ld_panel_digest"):
-                    raise ObservedViewRefused(
-                        f"LD panel {panel.path} differs from the target's recorded panel digest"
-                    )
-                yield replace(panel, genome=genome.handle)
-                if scan_panel_inputs(panel.path, panel.ancestry).version != inputs.version:
+            gated = bound_cpra_panel(panel.path, panel.ancestry, genome.handle)
+            root = gated.opened.root.parent
+            if gated.opened.digest != completion.get("ld_panel_digest"):
+                raise ObservedViewRefused(
+                    f"LD panel {panel.path} differs from the target's recorded panel digest"
+                )
+            with bound_panel_inputs(gated.inputs):
+                yield replace(panel, path=root, genome=genome.handle, opened=gated.opened)
+                if scan_panel_inputs(root, panel.ancestry).version != gated.inputs.version:
                     raise ObservedViewRefused(f"LD panel {panel.path} changed during the check")
     except (OSError, ValueError, KeyError, IndexError) as exc:
         if isinstance(exc, ObservedViewRefused):
@@ -404,7 +409,9 @@ def _retained(
     except RegionTableError as exc:
         raise ObservedViewRefused(str(exc)) from exc
     return _Retained(
-        regions, region_blocks(regions, panel.path, panel.ancestry, genome=panel.genome).blocks,
+        regions, region_blocks(
+            regions, panel.path, panel.ancestry, genome=panel.genome, panel=panel.opened,
+        ).blocks,
     )
 
 

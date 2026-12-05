@@ -69,7 +69,9 @@ from opengwasdb.completion.genome import CompletionGenome, completion_genome
 from opengwasdb.completion.keys import SourceVariant, axis_series, source_records
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
+    BoundPanel,
     LDBlock,
+    OpenedPanel,
     PanelIdentity,
     PanelIndelReference,
     PanelPlacement,
@@ -78,6 +80,7 @@ from opengwasdb.completion.ld_panel import (
     check_panel_has_chromosomes,
     list_all_blocks,
     open_panel_indel_reference,
+    panel_chromosomes,
     panel_key_variant,
 )
 from opengwasdb.completion.manifest import (
@@ -138,7 +141,7 @@ from opengwasdb.model.analyses import (
     read_analysis_records,
     reset_top_hit_counts,
 )
-from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs, list_chromosomes
+from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
 from opengwasdb.store.arrays import SE_EXACT, compressor, create_array
 from opengwasdb.store.open import (
     OpenGWASDBStore,
@@ -228,6 +231,9 @@ class _BlockTask:
     #: The variants at this block's end the next block owns (`shared_endpoints`).
     ceded: frozenset[str] = frozenset()
     prepared_path: Path | None = None
+    #: The inventory the gate verified, which a block read in the worker loads with; a
+    #: prepared block was keyed with it in the planner.
+    panel: OpenedPanel | None = None
 
 
 def _source_row_for(src_axis: AnyVariantAxis, alid: str | None) -> int | None:
@@ -323,7 +329,7 @@ def _run_block(task: _BlockTask) -> BlockCompletionResult | None:
     prepared = None if task.prepared_path is None else read_prepared_block(task.prepared_path)
     result = run_block(
         task.tsv_path, task.thresh, task.min_cor, REGION_CAP_BP, reader,
-        ceded=lambda _analysis: task.ceded, prepared=prepared,
+        ceded=lambda _analysis: task.ceded, prepared=prepared, panel=task.panel,
     )
     if result is None:
         return None
@@ -389,8 +395,13 @@ def start_dense_completion(
     *,
     naming: BuildDbsnp | None,
     naming_checkpoint: dict[str, Any] | None = None,
+    gated: BoundPanel | None = None,
 ) -> CompletionResult:
     """Run the Dense writer with verified references shared by its Hybrid caller.
+
+    ``gated`` is the panel a Hybrid Increment's preflight gated under its bound inputs
+    (`bound_cpra_panel`): the completion binds those same inputs and reads that inventory,
+    rather than resolving the path again and gating whatever it names by then.
 
     Standalone runs pin the named table for resume. A Hybrid's temporary Dense
     Store is rebuilt as part of its enclosing atomic operation.
@@ -398,15 +409,13 @@ def start_dense_completion(
     src = source.path
     checkpoint_dir = checkpoint_dir_for(dst)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
-    ld_dir, ancestry = Path(panel.path).resolve(), panel.ancestry
-    check_panel_has_chromosomes(ld_dir, ancestry)
+    ld_dir, ancestry, panel_version = _panel_to_read(checkpoint_dir, panel, gated)
 
     if impute_analysis_ids is None:
         impute_analysis_ids = derive_impute_analysis_ids(
             read_analyses(source.analyses_path).rows, ancestry
         )
 
-    panel_version = checked_panel_version(checkpoint_dir, ld_dir, ancestry)
     (checkpoint_dir / "blocks").mkdir(parents=True)
     build_params = {
         "source_path": str(src.resolve()),
@@ -425,21 +434,31 @@ def start_dense_completion(
     }
     with bound_panel_inputs(panel_version):
         check_panel_has_chromosomes(ld_dir, ancestry)
-        start_checkpoint(checkpoint_dir, build_params, panel, read_from=ld_dir)
+        identity = start_checkpoint(
+            checkpoint_dir, build_params, panel, genome=genome, read_from=ld_dir,
+            gated=None if gated is None else gated.opened,
+        )
         result = _run_completion(
-            src,
-            dst,
-            ld_dir,
-            ancestry=ancestry,
-            panel_version=panel_version,
-            options=options,
-            checkpoint_dir=checkpoint_dir,
-            impute_analysis_ids=impute_analysis_ids,
-            genome=genome,
-            naming=naming,
+            src, dst, ld_dir, ancestry=ancestry, panel_version=panel_version,
+            opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
+            impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
         )
     shutil.rmtree(checkpoint_dir)
     return result
+
+
+def _panel_to_read(
+    checkpoint_dir: Path, panel: PanelSource, gated: BoundPanel | None
+) -> tuple[Path, str, PanelInputs]:
+    """The panel's root, resolved once, its ancestry, and the inputs the completion binds: those
+    a Hybrid Increment's preflight gated the panel under (``gated``), or captured now."""
+    if gated is not None:
+        ld_dir, ancestry = gated.opened.root.parent, gated.opened.ancestry
+        check_panel_has_chromosomes(ld_dir, ancestry)
+        return ld_dir, ancestry, gated.inputs
+    ld_dir, ancestry = Path(panel.path).resolve(), panel.ancestry
+    check_panel_has_chromosomes(ld_dir, ancestry)
+    return ld_dir, ancestry, checked_panel_version(checkpoint_dir, ld_dir, ancestry)
 
 
 def resume_dense_completion(
@@ -472,9 +491,10 @@ def resume_dense_completion(
             require_attestation=genome is not None and bool(params.get("ld_panel_digest")),
         )
         with bound_panel_inputs(panel_version):
-            require_same_panel(checkpoint_dir, params)
+            identity = require_same_panel(checkpoint_dir, params, genome=genome)
             result = _resume_dense_completion(
                 checkpoint_dir, params, src, genome, n_workers, panel_version, naming,
+                identity.opened,
             )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -483,6 +503,7 @@ def resume_dense_completion(
 def _resume_dense_completion(
     checkpoint_dir: Path, params: dict[str, Any], src: Path, genome: CompletionGenome | None,
     n_workers: int, panel_version: PanelInputs, naming: BuildDbsnp | None,
+    opened: OpenedPanel | None,
 ) -> CompletionResult:
     impute_ids = params.get("impute_analysis_ids")
     return _run_completion(
@@ -491,6 +512,7 @@ def _resume_dense_completion(
         Path(params["ld_dir"]),
         ancestry=params["ancestry"],
         panel_version=panel_version,
+        opened=opened,
         options=CompletionOptions(
             min_cor=params["min_cor"], thresh=params["thresh"],
             release_id=params["release_id"], n_workers=n_workers,
@@ -546,6 +568,8 @@ class _UnionAxis:
     block_placement: dict[Path, BlockPlacement]
     prepared_dir: Path | None = None
     dbsnp: dict[str, Any] | None = None
+    #: The inventory the gate verified, which every block is loaded with.
+    panel: OpenedPanel | None = None
 
 
 @dataclass(frozen=True)
@@ -624,20 +648,21 @@ class _CpraPanel(NamedTuple):
 
 def _blocks_by_chromosome(
     ld_dir: Path, ancestry: str, prepared: _CpraPanel | None,
-    indel_reference: PanelIndelReference | None,
+    indel_reference: PanelIndelReference | None, opened: OpenedPanel | None,
 ) -> Iterator[list[LDBlock]]:
-    for chrom in list_chromosomes(ld_dir, ancestry):
+    for chrom in panel_chromosomes(ld_dir, ancestry, opened):
         if prepared is None:
-            yield list_all_blocks(ld_dir, ancestry, chrom)
+            yield list_all_blocks(ld_dir, ancestry, chrom, panel=opened)
         else:
             yield list(cpra_blocks(
                 prepared.directory, ld_dir, ancestry, chrom, prepared.genome.handle,
-                indel_reference=indel_reference,
+                indel_reference=indel_reference, panel=opened,
             ))
 
 
 def _enumerate_panel(
-    ld_dir: Path, ancestry: str, prepared: _CpraPanel | None = None
+    ld_dir: Path, ancestry: str, prepared: _CpraPanel | None = None,
+    opened: OpenedPanel | None = None,
 ) -> _Panel:
     """Walk every LD block's TSV in chromosome order, collecting the block
     paths, the panel's keys and shared endpoints. 0.4.0 uses its prepared
@@ -650,7 +675,7 @@ def _enumerate_panel(
     with (
         nullcontext() if prepared is None else open_panel_indel_reference(ld_dir / ancestry)
     ) as indel_reference:
-        for blocks in _blocks_by_chromosome(ld_dir, ancestry, prepared, indel_reference):
+        for blocks in _blocks_by_chromosome(ld_dir, ancestry, prepared, indel_reference, opened):
             for block in blocks:
                 tsv_paths.append(block.tsv_path)
                 panel_alids.update(alid for alid in block.alids if alid is not None)
@@ -777,13 +802,14 @@ def _build_union_axis(
     impute_analysis_ids: set[str] | None,
     prepared: _CpraPanel | None = None,
     naming: BuildDbsnp | None = None,
+    opened: OpenedPanel | None = None,
 ) -> _UnionAxis:
     """Phase 1 — axis union (ADR 0022): read the source, append the panel
     variants it lacks, and seed the staged store's variant tables from the
     merged axis. A 0.4.0 source (``prepared``) is unioned by CPRA."""
     cpra = prepared is not None
     source_axis = _read_source_axis(src, impute_analysis_ids, cpra=cpra)
-    panel = _enumerate_panel(ld_dir, ancestry, prepared)
+    panel = _enumerate_panel(ld_dir, ancestry, prepared, opened)
     panel_alids = panel.alids
     merged_variants, new_canonical, new_alid_to_idx = _union_variant_table(
         source_axis.src_variants, source_axis.src_alid_to_idx, panel_alids, cpra=cpra
@@ -814,6 +840,7 @@ def _build_union_axis(
         block_placement=panel.blocks,
         prepared_dir=None if prepared is None else prepared.directory,
         dbsnp=dbsnp,
+        panel=opened,
     )
 
 
@@ -857,6 +884,7 @@ def _complete_pending_blocks(
                     prepared_path=None if axis.prepared_dir is None else prepared_block_path(
                         axis.prepared_dir, tsv_path
                     ),
+                    panel=axis.panel if axis.prepared_dir is None else None,
                 )
             )
 
@@ -1241,6 +1269,7 @@ def _run_completion(
     impute_analysis_ids: set[str] | None = None,
     genome: CompletionGenome | None = None,
     naming: BuildDbsnp | None = None,
+    opened: OpenedPanel | None = None,
 ) -> CompletionResult:
     """The Dense Reference Completion pipeline (ADR 0022, ADR 0023): a thin
     orchestrator over the five phases above, all inside one staged release so
@@ -1260,7 +1289,7 @@ def _run_completion(
         )
         with _completion_phase(timer, AXIS_PHASE):
             axis = _build_union_axis(
-                src, staged, ld_dir, ancestry, impute_analysis_ids, prepared, naming,
+                src, staged, ld_dir, ancestry, impute_analysis_ids, prepared, naming, opened,
             )
         src_root = source.arrays(mode="r")
         with _completion_phase(timer, BLOCK_PHASE):
@@ -1272,14 +1301,8 @@ def _run_completion(
             n_workers, options.report_totals,
         )
         _write_completed_manifest(
-            staged,
-            manifest,
-            source_format_version,
-            axis,
-            arrays,
-            options=options,
-            panel=checkpointed_panel(checkpoint_dir),
-            ancestry=ancestry,
+            staged, manifest, source_format_version, axis, arrays, options=options,
+            panel=checkpointed_panel(checkpoint_dir), ancestry=ancestry,
         )
         dst_analyses = _completed_analysis_rows(
             staged, axis, arrays, ancestry=ancestry, source=f"source release {src}",
