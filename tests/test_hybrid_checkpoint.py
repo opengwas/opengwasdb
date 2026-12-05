@@ -219,8 +219,13 @@ class TestRefusals:
         no lift-collision identities (opengwasdb#325). Format 6 records no lift into
         a GRCh38 gap (opengwasdb#410, #261). Formats 6 and 7, past the fold under a
         reference that names rsids, record the names that reference left blank,
-        unharvested, and null conflict counts (opengwasdb#258). A resume must refuse
-        each outright.
+        unharvested, and null conflict counts (opengwasdb#258). Format 9's Admission
+        parts have no `lift_reference_changed` count and dropped what `admission/18`
+        keeps (opengwasdb#540). Format 10's spills lack the rows its harmoniser placed
+        nowhere that `admission/18` keeps where dbSNP confirms them, and its parts have no
+        `hm_unplaced_verified` count (opengwasdb#542). Format 11's hold the lifted rows whose
+        rsid dbSNP places far away, which `admission/18` now drops as `lift_rsid_disagrees`
+        (opengwasdb#543). A resume must refuse each outright.
         """
         store = self._failed_build(tmp_path, monkeypatch)
         checkpoint_dir = checkpoint_dir_for(store)
@@ -231,6 +236,7 @@ class TestRefusals:
         path = checkpoint_dir / "build_params.json"
         params = json.loads(path.read_text(encoding="utf-8"))
         assert params["format_version"] == CHECKPOINT_FORMAT_VERSION
+        assert CHECKPOINT_FORMAT_VERSION > 11  # formats 9, 10 and 11 are among the older
         for older in range(1, CHECKPOINT_FORMAT_VERSION):
             params["format_version"] = older
             path.write_text(json.dumps(params), encoding="utf-8")

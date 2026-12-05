@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
 
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants import dbsnp
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES, RSID_INDEX_FILES
 
@@ -22,6 +26,59 @@ def dbsnp_input_paths(path: str | Path) -> dict[str, Path]:
     root = Path(path)
     names = (dbsnp.PROVENANCE, *dbsnp.TABLE_DTYPES, dbsnp.DISPUTES)
     return {f"dbsnp/{name}": root / name for name in names}
+
+
+def dbsnp_input_identities(path: str | Path) -> dict[str, dict[str, Any]]:
+    """Each consumed file's identity (path, size, mtime in ns, SHA-256), the shape a
+    checkpoint records an input in. The one place that reads the table's receipt or
+    hashes a consumed file (#536); completion, Hybrid and Increment checkpoints, their
+    resume and a splice all come here.
+
+    The provenance is read once. A table with ``order_verified`` has every file's size and
+    mtime compared with that same receipt, refusing and naming the file and what differs on
+    the first difference, and only then are the receipt's SHA-256s returned: the 19 GB are
+    not read. ``provenance.json`` itself is hashed from the bytes read. A table without
+    ``order_verified`` is hashed in full, with a warning."""
+    root = Path(path)
+    raw = (root / dbsnp.PROVENANCE).read_bytes()
+    provenance_stat = (root / dbsnp.PROVENANCE).stat()
+    try:
+        provenance = json.loads(raw)
+    except ValueError as exc:
+        raise dbsnp.UnreadableDbsnpRsids(f"{root}: no readable {dbsnp.PROVENANCE}: {exc}") from exc
+    verified = isinstance(provenance, dict) and dbsnp.ORDER_VERIFIED in provenance
+    if verified:
+        # Each file is statted once, by the comparison, and the receipt's own values are
+        # what is returned: a file that changes after it matched is not seen again.
+        problems = dbsnp.receipt_problems(root, provenance, strict=True)
+        if problems:
+            raise dbsnp.receipt_refusal(root, problems)
+    else:
+        warnings.warn(
+            f"{root}: this dbSNP table records no order_verified, so every consumed file is "
+            "hashed in full. Derive it again with this engine (derive-dbsnp-rsids)",
+            stacklevel=2,
+        )
+    identities: dict[str, dict[str, Any]] = {}
+    for name, file in dbsnp_input_paths(root).items():
+        if file.name == dbsnp.PROVENANCE:
+            size, mtime_ns, sha256 = (provenance_stat.st_size, provenance_stat.st_mtime_ns,
+                                      hashlib.sha256(raw).hexdigest())
+        elif verified:
+            recorded = provenance["outputs"][file.name]
+            size, mtime_ns, sha256 = recorded["bytes"], recorded["mtime_ns"], recorded["sha256"]
+        else:
+            stat = file.stat()
+            size, mtime_ns, sha256 = stat.st_size, stat.st_mtime_ns, compute_file_sha256(file)
+        identities[name] = {"path": str(file), "size": size, "mtime_ns": mtime_ns,
+                            "sha256": sha256}
+    return identities
+
+
+def dbsnp_input_digests(table: dbsnp.DbsnpRsids) -> dict[str, str]:
+    """The SHA-256 of each file the writer joins, by `dbsnp_input_identities`."""
+    return {name: str(identity["sha256"])
+            for name, identity in dbsnp_input_identities(table.path).items()}
 
 
 def _object(value: Any, label: str, path: Path) -> Mapping[str, Any]:
@@ -66,7 +123,7 @@ def _identity(table: dbsnp.DbsnpRsids, sequence_digest: str) -> dict[str, Any]:
         "merged": _file_identity(recorded.get("merged"), "merged", path),
         "table": {
             "format": dbsnp.FORMAT_NAME,
-            "format_version": dbsnp.FORMAT_VERSION,
+            "format_version": provenance["format_version"],
             "sequence_digest": sequence_digest,
         },
     }
@@ -85,12 +142,55 @@ def _require_source_identity(
                 f"but source provenance.dbsnp names {recorded!r}"
             )
 
-    for field in ("build", "reference", "table"):
+    for field in ("build", "reference"):
         if source.get(field) != identity[field]:
             raise dbsnp.DbsnpError(
                 f"{path}: the dbSNP table's {field} is {identity[field]!r}, "
                 f"but source provenance.dbsnp names {source.get(field)!r}"
             )
+    table = source.get("table")
+    if not _same_table(table, identity["table"]):
+        found = "none"
+        if isinstance(table, Mapping) and "format_version" in table:
+            found = repr(table["format_version"])
+        raise dbsnp.DbsnpError(
+            f"{path}: the dbSNP table is format_version {identity['table']['format_version']}, "
+            f"but the source Store was named from format_version {found} "
+            f"(provenance.dbsnp.table {table!r}; this table {identity['table']!r}). Version 1 "
+            "withheld a disputed CPRA and version 2 names it (ADR 0110 §1): rebuild the "
+            "source against this table, or name it with a table of its own"
+        )
+
+
+def _same_table(recorded: Any, supplied: Mapping[str, Any]) -> bool:
+    """Whether the source recorded exactly this table: its format, its sequence digest and
+    its format version, which must be a JSON integer (``true`` and ``2.0`` compare equal to
+    1 and 2 in Python, and are not versions)."""
+    return (
+        isinstance(recorded, Mapping)
+        and type(recorded.get("format_version")) is int
+        and dict(recorded) == dict(supplied)
+    )
+
+
+def cpra_dbsnp_identity(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The naming inputs, independent of release axis counts or paths (spec §4.0)."""
+    return {
+        "build": entry["build"],
+        "reference": entry["reference"],
+        "table": entry["table"],
+        "vcf_sha256": entry["vcf"]["sha256"],
+        "merged_sha256": entry["merged"]["sha256"],
+    }
+
+
+class AxisNames(NamedTuple):
+    """dbSNP's rs number for each row of an axis (0 where the table names none), and how
+    many rows were named by the lowest of several rsids dbSNP gives their CPRA (ADR 0110
+    §1), which a version-2 Store records as ``variants.disputed``."""
+
+    rsids: npt.NDArray[np.uint32]
+    named_by_lowest: int
 
 
 @dataclass(frozen=True)
@@ -118,27 +218,25 @@ class BuildDbsnp:
             _require_source_identity(source_provenance, identity, resource)
         return cls(table, identity)
 
-    def lookup(self, cpras: Sequence[str]) -> tuple[npt.NDArray[np.uint32], int]:
-        """Row-ordered rs numbers (zero for unnamed rows) and the dispute count."""
+    def lookup(self, cpras: Sequence[str]) -> AxisNames:
+        """Row-ordered rs numbers (zero for unnamed rows) and how many rows the lowest of
+        several rsids named; the table refuses a disputed CPRA it does not name."""
         rsids = np.empty(len(cpras), dtype=dbsnp.RSID_DTYPE)
-        disputed = 0
+        named_by_lowest = 0
         for start in range(0, len(cpras), _LOOKUP_ROWS):
             stop = min(start + _LOOKUP_ROWS, len(cpras))
-            window = cpras[start:stop]
-            found = self.table.lookup(window)
-            conflicts = np.flatnonzero(found.named & found.disputed)
-            if len(conflicts):
-                raise dbsnp.DbsnpError(
-                    f"{self.table.path}: {window[int(conflicts[0])]} is both named and disputed"
-                )
+            found = self.table.lookup(cpras[start:stop])
             rsids[start:stop] = found.rsid
-            disputed += int(found.disputed.sum())
-        return rsids, disputed
+            named_by_lowest += int(found.disputed.sum())
+        return AxisNames(rsids, named_by_lowest)
 
-    def write_indexes(
-        self, store: Path, rsids: npt.NDArray[np.uint32], disputed: int
-    ) -> dict[str, Any]:
-        """Write the canonical and alias indexes and return manifest provenance."""
+    def write_indexes(self, store: Path, names: AxisNames) -> dict[str, Any]:
+        """Write the canonical and alias indexes and return manifest provenance.
+
+        Under table format version 2 ``variants.disputed`` counts the rows named by the
+        lowest of several rsids, a subset of ``named``, so ``named + absent`` is every
+        row (spec §4.0)."""
+        rsids = names.rsids
         numbers, rows = dbsnp.rsid_index(rsids, rsids != 0)
         merged, current = dbsnp.alias_index(
             self.table.merged_rsid, self.table.merged_current_rsid, numbers
@@ -152,8 +250,8 @@ class BuildDbsnp:
         return {
             **self.identity,
             "variants": {
-                "named": len(numbers), "absent": len(rsids) - len(numbers) - disputed,
-                "disputed": disputed,
+                "named": len(numbers), "absent": len(rsids) - len(numbers),
+                "disputed": names.named_by_lowest,
             },
             "aliases": len(merged),
         }

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import methodcaller
 from typing import Protocol
 
 import numpy as np
@@ -98,6 +99,9 @@ class ReferenceDeclaration(Protocol):
 
     def unplaced_row(self, row: Mapping[str, str | None]) -> bool: ...
 
+    @property
+    def flags_unplaced(self) -> bool: ...
+
 
 @dataclass
 class IdentityFaults:
@@ -124,6 +128,17 @@ class CanonicalVariant:
     @property
     def alid(self) -> str:
         return f"{self.chromosome}:{self.position}:{self.effect_allele}:{self.other_allele}"
+
+
+def key_columns(keys: Sequence[str]) -> tuple[list[str], list[str], list[str], list[str]]:
+    """``keys`` spelt ``chrom:pos:a:b`` (a `CanonicalVariant.alid`, an ALID, a CPRA) as
+    four columns, split once: each key's chromosome, position as spelt, and two alleles
+    in the key's order. A key of other than four fields is refused, naming the first."""
+    fields = np.fromiter(map(methodcaller("count", ":"), keys), dtype=np.int64, count=len(keys))
+    if len(keys) and not (fields == 3).all():
+        raise ValueError(f"{keys[int(np.flatnonzero(fields != 3)[0])]!r} is not chrom:pos:a:b")
+    flat = ":".join(keys).split(":") if len(keys) else []
+    return flat[0::4], flat[1::4], flat[2::4], flat[3::4]
 
 
 @dataclass(frozen=True)
@@ -391,7 +406,11 @@ def orient_or_drop(
     Whether the other allele is the reference is ``declaration``'s answer for
     ``row``, the row as a mapping of its header's names to its cells, and so is
     whether its harmoniser placed it at all: a row it did not place is dropped as
-    `HmUnplaced` before anything else is judged (#410). An indel
+    `HmUnplaced` before anything else is judged (#410), unless the declaration
+    flags such rows (`flags_unplaced`, #542). One that does orients the row at its
+    raw position, for settlement to check against dbSNP, and drops it as
+    `HmUnplaced` still where it names no variant at all, so a row it cannot keep is
+    counted as it always was. An indel
     whose reference is undeclared is recorded under the declaration's fault,
     whose reason names why its source declares none (a GWAS-SSF layout).
 
@@ -404,8 +423,9 @@ def orient_or_drop(
     chromosome, position = chromosome or "", "" if position is None else position
     source_effect_allele = source_effect_allele or ""
     source_other_allele = source_other_allele or ""
+    unplaced = declaration.unplaced_row(row)
     try:
-        _refuse_unplaced(declaration, row)
+        _refuse_unplaced(declaration, unplaced)
         return orient_to_canonical(
             chromosome,
             position,
@@ -413,19 +433,34 @@ def orient_or_drop(
             source_other_allele,
             other_is_reference=declaration.of_row(row),
         )
-    except MalformedIdentity as fault:
-        if faults is not None:
+    except (MalformedIdentity, VariantNormalisationError) as fault:
+        recorded = _recorded_fault(fault, unplaced, declaration.fault)
+        if recorded is not None and faults is not None:
             key = f"{chromosome}:{position}:{source_other_allele}:{source_effect_allele}"
-            faults.record(key, _named(fault, declaration.fault))
-        return None
-    except VariantNormalisationError:
+            faults.record(key, recorded)
         return None
 
 
-def _refuse_unplaced(declaration: ReferenceDeclaration, row: Mapping[str, str | None]) -> None:
-    """Refuse ``row`` as `HmUnplaced` if its harmoniser placed it nowhere (#410)."""
-    if declaration.unplaced_row(row):
+def _refuse_unplaced(declaration: ReferenceDeclaration, unplaced: bool) -> None:
+    """Refuse a row as `HmUnplaced` if its harmoniser placed it nowhere (#410) and
+    ``declaration`` does not flag such rows for settlement to check (#542)."""
+    if unplaced and not declaration.flags_unplaced:
         raise HmUnplaced("its harmoniser placed it nowhere")
+
+
+def _recorded_fault(
+    fault: Exception, unplaced: bool, undeclared: type[UndeclaredReference]
+) -> MalformedIdentity | None:
+    """``fault`` as a row's drop is recorded, or None for a drop the reader keeps silent.
+    Any row its harmoniser placed nowhere is recorded `HmUnplaced`, which no other reason
+    may claim (#410, #542); every other malformed identity under `_named`."""
+    if unplaced:
+        if isinstance(fault, HmUnplaced):
+            return fault
+        return HmUnplaced(f"its harmoniser placed it nowhere, and {fault}")
+    if isinstance(fault, MalformedIdentity):
+        return _named(fault, undeclared)
+    return None
 
 
 def _named(fault: MalformedIdentity, undeclared: type[UndeclaredReference]) -> MalformedIdentity:

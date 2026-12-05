@@ -12,6 +12,7 @@ and never imputed (`csr.observed_only`), so none of these applies to it.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -29,13 +30,20 @@ from opengwasdb.model.record_values import is_count, is_sha256
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
-from opengwasdb.validation.rule import Check, Kind, Rule, Severity, Target
-from opengwasdb.validation.rules.associations import VALUE_KINDS, grid_counts, tally, value_fold
+from opengwasdb.validation.rule import Check, Kind, Rule, Severity, Skip, Target
+from opengwasdb.validation.rules.associations import (
+    VALUE_KINDS,
+    VALUES_AFTER,
+    grid_counts,
+    tally,
+    value_fold,
+)
 from opengwasdb.validation.rules.cpra_manifest import _form_sequence
 from opengwasdb.validation.rules.csr import is_overflow
 from opengwasdb.validation.rules.encoding import plane_label
-from opengwasdb.validation.rules.release import REQUIRED
-from opengwasdb.validation.scans import Block, sequence_offsets
+from opengwasdb.validation.rules.release import REQUIRED, FoldByFormat
+from opengwasdb.validation.rules.variants import is_0_4_0
+from opengwasdb.validation.scans import ASSOCIATIONS, Block, sequence_offsets
 from opengwasdb.validation.scans import completed as release_completed
 
 #: The rule every value rule on a completed grid runs after.
@@ -245,6 +253,105 @@ def _judge_imputed_total(target: Target, total: np.ndarray) -> Iterator[str]:
                     f" (in {path.parent.name}/{path.name})"
                 )
 
+
+#: The two lines a Dense pass printed before #545, each counting the cells it filled before an
+#: Overflow fold replaced some, in the whole format that pass printed. A published record
+#: carries them, so a stale one is still reported. Nothing else in the output is read as a
+#: total: no other line, the Ragged writer's included, and no text before or after these.
+_COUNT = r"\d[\d,]*"
+_LEGACY_DENSE_TOTALS = (
+    # layouts/dense/complete.py `_completed_arrays`: "Completion done: …"
+    re.compile(
+        rf"Completion done: (?P<imputed>{_COUNT}) imputed, {_COUNT} imputation-failed, "
+        rf"{_COUNT} off-panel missing"
+    ),
+    # layouts/dense/complete.py `_finalise_release`: "Reference completion complete: …"
+    re.compile(
+        rf"Reference completion complete: {_COUNT} variants, {_COUNT} analyses "
+        rf"\((?P<imputed>{_COUNT}) imputed, {_COUNT} off-panel missing, "
+        rf"{_COUNT} imputation-failed\)"
+    ),
+)
+
+
+def _summary_counts(text: str) -> list[object]:
+    """The `n_imputed` of each JSON summary line of the output."""
+    found: list[object] = []
+    for line in text.splitlines():
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                summary = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(summary, dict) and "n_imputed" in summary:
+                found.append(summary["n_imputed"])
+    return found
+
+
+def _legacy_totals(text: str) -> list[int]:
+    """The total each legacy Dense line of the output states."""
+    return [
+        int(match.group("imputed").replace(",", ""))
+        for line in text.splitlines()
+        for legacy in _LEGACY_DENSE_TOTALS
+        if (match := legacy.fullmatch(line))
+    ]
+
+
+def _stated_totals(text: str) -> list[int] | str:
+    """The imputed totals a completion record's output states: the CLI's JSON summary
+    `n_imputed` and each legacy Dense line; a reason where it states none, or one that is
+    not a whole number."""
+    summaries = _summary_counts(text)
+    if not summaries:
+        return "has a stdout with no JSON summary carrying n_imputed"
+    counts: list[int] = []
+    for n in summaries:
+        if not isinstance(n, int) or not is_count(n):
+            return f"has a summary whose n_imputed is {n!r}, not a count"
+        counts.append(n)
+    return [*_legacy_totals(text), *counts]
+
+
+def _recorded_imputed(record: Path) -> list[int] | str:
+    """Every imputed total a completion record states, or why it states none."""
+    try:
+        text = json.loads(record.read_text(encoding="utf-8"))["stdout"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return f"cannot be read as a completion record: {exc!r}"
+    if not isinstance(text, str) or not text.strip():
+        return "has an empty stdout"
+    return _stated_totals(text)
+
+
+def _completion_record(target: Target) -> Path:
+    """The pipeline's `records/complete.json` beside the Store; a Skip when there is none."""
+    record = target.outer_release().store.path.parent / "records" / "complete.json"
+    # Only nothing at the path is a Skip: a directory or a broken link there is a record
+    # that cannot be read, which `_recorded_imputed` reports.
+    if not record.exists() and not record.is_symlink():
+        raise Skip(f"not run: no {record.parent.name}/{record.name} beside the Store to judge")
+    return record
+
+
+def _judge_recorded_total(target: Target, total: np.ndarray) -> Iterator[str]:
+    """The imputed total the release's completion record states is the cells its mask marks
+    (#545). A Hybrid's Dense pass counts cells the Overflow fold then replaces; a record
+    that kept that figure states cells the Store does not hold. A record that states no
+    total is reported; none beside the Store is a Skip."""
+    record = _completion_record(target)
+    name = f"{record.parent.name}/{record.name}"
+    recorded = _recorded_imputed(record)
+    if isinstance(recorded, str):
+        yield f"{name} {recorded}"
+        return
+    actual = int(np.sum(total))
+    for figure in sorted(set(recorded) - {actual}):
+        yield (
+            f"{name} states {figure:,} imputed cells but "
+            f"{plane_label(target, 'imputed')} marks {actual:,}: {abs(figure - actual):,} "
+            f"{'more' if figure > actual else 'fewer'} than the release holds"
+        )
 
 def _missing_cells(target: Target, block: Block) -> np.ndarray:
     """Per Analysis, the cells the release holds no value at that its declaration counts:
@@ -588,6 +695,20 @@ RULES: tuple[Rule, ...] = (
         _imputed_per_analysis,
         _judge_imputed_total,
         when=completed,
+    ),
+    # An error from 0.4.0 on, a warning before: the published 0.3.0 records are stale and
+    # nothing rewrites them (#545, #367).
+    FoldByFormat(
+        name="completion.recorded_total",
+        deviation_lowers=False,
+        owed_from=is_0_4_0,
+        kinds=VALUE_KINDS,
+        after=VALUES_AFTER,
+        when=completed,
+        scan=ASSOCIATIONS,
+        zero=np.zeros((), dtype=np.int64),
+        measure=_imputed_per_analysis,
+        judge=_judge_recorded_total,
     ),
     value_fold(
         "completion.missing_total",

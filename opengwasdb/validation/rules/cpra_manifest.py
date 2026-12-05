@@ -32,7 +32,7 @@ from opengwasdb.admission.membership import (
     AdmissionMembershipError,
     read_membership_counts,
 )
-from opengwasdb.admission.rules import Reason
+from opengwasdb.admission.record import RULE_SET_REASONS, ReasonMismatch, reason_mismatch
 from opengwasdb.model.manifest import ADMISSION_COUNTS_SHA256
 from opengwasdb.model.record_values import is_count
 from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
@@ -57,9 +57,13 @@ _DBSNP_COUNTS = getattr(reader_format, "dbsnp_counts", None)
 #: The rule sets this validator implements, and the reasons each holds. A rule set it does
 #: not know is refused, since it cannot say which reasons that set holds (spec §20.0a).
 ADMISSION_RULE_SETS: Final[Mapping[str, frozenset[str]]] = {
-    "admission/17": frozenset(reason.value for reason in Reason),
+    rules: frozenset(reason.value for reason in reasons)
+    for rules, reasons in RULE_SET_REASONS.items()
 }
 _FIRST_RULE_SET: Final = 17
+#: The first rule set that keeps a lifted SNV whose GRCh38 REF is its source's other
+#: allele, re-signed, rather than dropping it as `lift_reference_mismatch` (#540).
+_KEEPS_CHANGED_REFERENCE: Final = 18
 
 
 def _declared(target: Target) -> Any:
@@ -191,7 +195,32 @@ def _reason_faults(where: str, entry: Mapping[str, Any]) -> Iterator[str]:
     if isinstance(reasons, str):
         yield reasons
     elif isinstance(entry.get("dropped"), dict):
-        yield from _dropped_faults(where, entry["dropped"], reasons)
+        yield from _dropped_faults(where, reason_mismatch(entry["rules"], entry["dropped"]))
+
+
+def lift_reference_changed(target: Target) -> Iterator[str]:
+    """`provenance.admission.rules` is `admission/18` or later: a release built under an
+    earlier rule set dropped every lifted SNV whose GRCh38 REF is its source's other
+    allele (#540), and every GWAS-SSF row whose `hm_code` is 14, 15 or 16, which
+    `admission/18` keeps where its raw position checks out against dbSNP (#542). It
+    reads the rule set itself and runs after nothing but `manifest.cpra_normal_form`, so
+    a fault elsewhere in the declaration, which
+    `manifest.cpra_admission` reports, hides no rebuild finding. It judges only a rule set
+    the validator reads (`ADMISSION_RULE_SETS`): one before `admission/17`, or unknown, is
+    `manifest.cpra_admission`'s finding alone."""
+    entry = _provenance(target).get("admission")
+    rules = entry.get("rules") if isinstance(entry, dict) else None
+    readable = isinstance(rules, str) and rules in ADMISSION_RULE_SETS
+    found = _RULE_SET.fullmatch(rules) if readable and isinstance(rules, str) else None
+    if found is not None and int(found["number"]) < _KEEPS_CHANGED_REFERENCE:
+        yield (
+            f"provenance.admission.rules is {rules!r}: this release was built before lifted "
+            "SNVs whose GRCh38 REF is the source's other allele were kept (#540, "
+            f"admission/{_KEEPS_CHANGED_REFERENCE}), so it dropped each as "
+            "lift_reference_mismatch; it also dropped every GWAS-SSF row whose hm_code is "
+            "14, 15 or 16 as hm_unplaced, which that rule set keeps where the row's raw "
+            "position and rsid check out against dbSNP (#542); rebuild it (spec §4.0)"
+        )
 
 
 def cpra_admission_membership(target: Target) -> Iterator[str]:
@@ -228,18 +257,21 @@ def _rule_set_reasons(where: str, rules: Any) -> frozenset[str] | str:
     return known
 
 
-def _dropped_faults(
-    where: str, dropped: Mapping[str, Any], reasons: frozenset[str]
-) -> Iterator[str]:
-    for reason in sorted(reasons - set(dropped)):
+def _dropped_faults(where: str, mismatch: ReasonMismatch) -> Iterator[str]:
+    for reason in mismatch.missing:
         yield f"{where}.dropped has no key {reason!r}, which every reason of its rule set has"
-    for reason in sorted(set(dropped) - reasons):
+    for reason in mismatch.extra:
         yield f"{where}.dropped has the key {reason!r}, which no reason of its rule set is"
 
 
 _DBSNP_KEYS: Final = ("build", "reference", "vcf", "merged", "table", "variants", "aliases")
 _FILE_KEYS: Final = ("name", "bytes", "md5", "sha256")
 _VARIANT_KEYS: Final = ("named", "absent", "disputed")
+#: The dbSNP table versions a 0.4.0 release may record. The version selects what
+#: `variants.disputed` counts (spec §4.0): under 1 the variants a dispute left unnamed, so
+#: `named + absent + disputed` is every variant; under 2 the variants named by the lowest
+#: of several rsids, a subset of `named`, so `named + absent` is (ADR 0110 §1, #541).
+_TABLE_VERSIONS: Final = (1, 2)
 
 
 def dbsnp(target: Target) -> Iterator[str]:
@@ -340,9 +372,9 @@ def _table_faults(where: str, entry: Any) -> Iterator[str]:
         return
     if entry["format"] != "opengwasdb-dbsnp-rsids":
         yield f"{where}.format must be 'opengwasdb-dbsnp-rsids'; this one is {entry['format']!r}"
-    if not is_count(entry["format_version"]) or entry["format_version"] != 1:
+    if not is_count(entry["format_version"]) or entry["format_version"] not in _TABLE_VERSIONS:
         yield (
-            f"{where}.format_version must be the integer 1; this one is "
+            f"{where}.format_version must be the integer 1 or 2; this one is "
             f"{entry['format_version']!r}"
         )
     if not isinstance(entry["sequence_digest"], str):
@@ -398,12 +430,23 @@ def _npy_length(path: Path) -> int | None:
 
 def _dbsnp_agrees(target: Target, where: str, entry: Mapping[str, Any]) -> Iterator[str]:
     variants = entry["variants"]
-    total = sum(variants[key] for key in _VARIANT_KEYS)
     n_variants = target.variant_axis.n_variants
+    if entry["table"]["format_version"] == 1:
+        total = sum(variants[key] for key in _VARIANT_KEYS)
+        terms = f"named {variants['named']} + absent {variants['absent']} + disputed " + str(
+            variants["disputed"]
+        )
+    else:
+        total = variants["named"] + variants["absent"]
+        terms = f"named {variants['named']} + absent {variants['absent']}"
+        if variants["disputed"] > variants["named"]:
+            yield (
+                f"{where}.variants.disputed is {variants['disputed']}, more than named "
+                f"{variants['named']}: under table format_version 2 it counts named variants"
+            )
     if total != n_variants:
         yield (
-            f"{where}.variants names {total} variants (named {variants['named']} + absent "
-            f"{variants['absent']} + disputed {variants['disputed']}), but the release has "
+            f"{where}.variants names {total} variants ({terms}), but the release has "
             f"{n_variants}"
         )
     path = target.store.path
@@ -437,6 +480,13 @@ RULES: tuple[Rule, ...] = (
         when=is_0_4_0,
         after=(CPRA_NORMAL_FORM,),
         run=cpra_admission,
+    ),
+    Check(
+        name="manifest.lift_reference_changed",
+        kinds=Kind.RELEASE,
+        when=is_0_4_0,
+        after=(CPRA_NORMAL_FORM,),
+        run=lift_reference_changed,
     ),
     Check(
         name="manifest.cpra_admission_membership",

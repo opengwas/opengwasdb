@@ -52,6 +52,7 @@ CONVERSION_SUFFIX: Final = ".conversion.json"
 #: An X conversion's record of the non-PAR sites it dropped, beside its fileset
 #: (`conversion.convert_x`).
 X_DROPS_SUFFIX: Final = ".x-male-het.json"
+X_DUPLICATES_SUFFIX: Final = ".x-duplicates.json"
 #: The chromosomes a fileset holds only as `haploid.convert` made it, by the owner's rule.
 CONVERTED: Final = ("Y", "MT")
 #: Those, and X, whose fileset must have its `convert_x` drop record: each is refused without
@@ -185,6 +186,12 @@ def conversion_record(pgen: Path) -> Path:
 def x_drops_record(pgen: Path) -> Path:
     """Where an X conversion records the sites it dropped beside its fileset (`convert_x`)."""
     return pgen.with_suffix(X_DROPS_SUFFIX)
+
+
+def x_duplicates_record(pgen: Path) -> Path:
+    """Where an X conversion records the duplicated records it kept once or dropped beside its
+    fileset (`convert_x`): a sidecar, since `XDrops` is a Store format type (ADR 0109)."""
+    return pgen.with_suffix(X_DUPLICATES_SUFFIX)
 
 
 def conversions(

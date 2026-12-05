@@ -1,8 +1,10 @@
 """CPRA splice through the same Build and Completion entry points as the Registry."""
 
 import json
+import os
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ogquery.cpra_query import RsidAliasWarning
@@ -11,10 +13,9 @@ from ogquery.release import open_release
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid.increment import cpra_dbsnp_identity
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store.fingerprint import release_fingerprint
-from opengwasdb.variants.dbsnp_build import dbsnp_input_paths
+from opengwasdb.variants.dbsnp_build import cpra_dbsnp_identity, dbsnp_input_paths
 from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
@@ -52,6 +53,43 @@ def _source_record(source: Path, reference: Path, dbsnp: Path, output: Path) -> 
     return output
 
 
+def _spy_hashing(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every path any hashing owner is asked to hash while ``monkeypatch`` holds (#536): the
+    dbSNP table's data files must never appear, only its provenance."""
+    from opengwasdb.completion import naming
+    from opengwasdb.layouts.hybrid import build as hybrid_build
+    from opengwasdb.layouts.hybrid import checkpoint as hybrid_checkpoint
+    from opengwasdb.layouts.hybrid import splice_cpra
+    from opengwasdb.variants import dbsnp_build
+
+    seen: list[str] = []
+    for owner, name in (
+        (dbsnp_build, "compute_file_sha256"), (splice_cpra, "compute_file_sha256"),
+        (naming, "compute_file_sha256"), (hybrid_build, "input_identity"),
+        (hybrid_checkpoint, "input_identity"),
+    ):
+        real = getattr(owner, name, None)
+        if real is None:  # the owner no longer hashes at all
+            continue
+
+        def wrapped(path: str | Path, *args: object, _real: Any = real) -> object:
+            seen.append(str(path))
+            return _real(path, *args)
+
+        monkeypatch.setattr(owner, name, wrapped)
+    return seen
+
+
+@pytest.fixture
+def hashed_files(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What is hashed while a test runs (`_spy_hashing`); `_seed` records its own build's."""
+    return _spy_hashing(monkeypatch)
+
+
+#: Where `_seed` records what its builds hashed, relative to its directory where they can be.
+SEED_HASHED = "seed-hashed-files.json"
+
+
 @pytest.fixture
 def completed_pair(_seed: Path, tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
     """A private copy, at `tmp_path`, of `_seed`'s directory: SOURCE, the Increment, the
@@ -67,6 +105,17 @@ def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A completed CPRA SOURCE of four Analyses and a completed Increment of one, built
     once for the module through the Registry's commands, against a CPRA-native panel."""
     tmp_path = tmp_path_factory.mktemp("cpra-add")
+    with pytest.MonkeyPatch.context() as patched:
+        hashed = _spy_hashing(patched)
+        _build_seed(tmp_path)
+    (tmp_path / SEED_HASHED).write_text(json.dumps([
+        str(Path(p).relative_to(tmp_path)) if Path(p).is_relative_to(tmp_path) else p
+        for p in hashed
+    ]), encoding="utf-8")
+    return tmp_path
+
+
+def _build_seed(tmp_path: Path) -> None:
     genome = primary_genome(tmp_path / "genome")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = native_panel(tmp_path / "ld-panel", _digest(genome))
@@ -102,7 +151,7 @@ def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     inc_input.write_text(_HEADER + _row("added", inc_vcf, _VCF), encoding="utf-8")
     axis = tmp_path / "axis.tsv.gz"
     reference = ["--byte-genome", str(genome), "--dbsnp", str(dbsnp)]
-    _cli("extract-variant-reference", str(source_input), "--output-path", str(axis), *reference[:2])
+    _cli("extract-variant-reference", str(source_input), "--output-path", str(axis), *reference)
     build = [*reference, "--variant-reference", str(axis), "--store-id", "fixture"]
     complete = [*reference, "--ld-panel", str(panel), "--min-cor", "0"]
     source = tmp_path / "source"
@@ -115,16 +164,16 @@ def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     increment = tmp_path / "increment"
     _cli("build-hybrid", str(inc_input), str(observed_inc), *build, "--release-id", "inc-observed",
          "--admission-record", str(tmp_path / "inc-admission"), "--increment-of", str(source),
-         "--source-record", str(record))
+         "--source-record", str(record), "--checkpoint")
     _cli("complete-hybrid", str(observed_inc), str(increment), *complete,
          "--release-id", "inc-complete", "--increment-of", str(source))
     assert (record, reference) == (tmp_path / "source.json", [
         "--byte-genome", str(genome), "--dbsnp", str(tmp_path / "dbsnp" / "table")])
-    return tmp_path
 
 
 def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+    hashed_files: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source, increment, record, references = completed_pair
     original = release_fingerprint(source), release_fingerprint(increment)
@@ -147,6 +196,16 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
         assert proof["added"]["new_alids_asked"] == 1
         assert receipt["validate"]["ok"]
     assert original == (release_fingerprint(source), release_fingerprint(increment))
+    # #536: the Increment build, its checkpoint, both completions, the full splice and its
+    # proof read the table through the recorded receipt: no data file is ever hashed. The
+    # builds ran once for the module, and `_seed` recorded what they hashed.
+    table = Path(references[3])
+    seeded = json.loads((table.parents[1] / SEED_HASHED).read_text(encoding="utf-8"))
+    assert seeded and hashed_files, "the spies saw the Byte Genome and the other inputs hashed"
+    hashed = [*hashed_files, *(str(table.parents[1] / path) for path in seeded)]
+    assert {Path(p).name for p in hashed if Path(p).is_relative_to(table)} <= {
+        "provenance.json"
+    }, hashed
     release = open_release(destination)
     source_dropped = open_release(source).manifest.provenance["admission"]["dropped"]
     increment_dropped = open_release(increment).manifest.provenance["admission"]["dropped"]
@@ -168,6 +227,34 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
         kept = query.lookup(["1:100003:T:C"], ["base-0"])
         assert kept["z"].tolist() == held["z"].tolist()
         assert kept["eaf"].tolist() == held["eaf"].tolist()
+
+    payload = table / "snv_rsid.npy"
+    stat = payload.stat()
+    os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    # These three are refused at the shared preflight; the next block moves the file after it.
+    for mode in (["--plan"], ["--prove-only"], []):
+        elsewhere = [*args[:2], str(tmp_path / "refused"), *args[3:]]
+        refused = CliRunner().invoke(app, [*elsewhere, *mode])
+        assert refused.exit_code == 1 and "snv_rsid.npy mtime_ns is" in refused.output, mode
+    os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    # A consumed file changing after preflight, before the publication or proof check.
+    from opengwasdb.layouts.hybrid.splice_cpra import CpraSpliceReferences
+
+    check = CpraSpliceReferences.require_unchanged
+
+    def moved_then_checked(self: CpraSpliceReferences) -> None:
+        os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        check(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CpraSpliceReferences, "require_unchanged", moved_then_checked)
+        for mode in ([], ["--prove-only"]):
+            late = str(tmp_path / "late") if not mode else str(destination)
+            attempt = CliRunner().invoke(app, [*args[:2], late, *args[3:], *mode])
+            assert attempt.exit_code == 1 and "snv_rsid.npy" in attempt.output, (mode, attempt)
+            assert mode or not (tmp_path / "late").exists()
+            os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
     _prove_refuses_tampering(args, increment, destination)
 
@@ -359,6 +446,31 @@ def _restates_admission(
     corrupt = tmp_path / "corrupt"
     shutil.copytree(source, corrupt)
     _refuses_bad_membership_inputs(corrupt, references, tmp_path / "unwritten")
+    older = tmp_path / "older"
+    shutil.copytree(source, older)
+    _refuses_an_earlier_rule_set(older, references, tmp_path / "unwritten-older")
+
+
+def _refuses_an_earlier_rule_set(source: Path, references: list[str], destination: Path) -> None:
+    """A Hybrid consistently built under `admission/17` reads, and validates as one to
+    rebuild, but is never spliced: the splice writes `admission/18`'s record, and the two
+    rule sets admit different rows (#540, ADR 0112)."""
+    summary = source / "admission-counts.json"
+    payload = json.loads(summary.read_text())
+    assert payload["rules"] == "admission/18", "fixture: the writer's rule set"
+    payload["rules"] = "admission/17"
+    summary.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
+    for component in (source, source / "dense"):
+        manifest = component / "manifest.json"
+        raw = json.loads(manifest.read_text())
+        raw["provenance"]["admission"]["rules"] = "admission/17"
+        raw["provenance"]["admission_counts_sha256"] = compute_file_sha256(summary)
+        manifest.write_text(json.dumps(raw))
+    fault = CliRunner().invoke(app, ["splice-release", str(source), str(destination),
+                                     *references, "--drop", "base-1", "--plan"])
+    assert fault.exit_code == 1
+    assert "was built under Admission rules 'admission/17', not 'admission/18'" in fault.output
+    assert not destination.exists()
 
 
 def _refuses_bad_membership_inputs(source: Path, references: list[str], destination: Path) -> None:

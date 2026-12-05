@@ -19,8 +19,10 @@ against this genome (`test_panel_genome_matches_grch38`, realdata).
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib
+import shutil
 import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -33,6 +35,8 @@ from ogquery.identity import is_primary_contig, normalise_chromosome
 from opengwasdb.variants.normalise import chromosome_rank
 
 _DIRECTORY: Final = Path(tempfile.mkdtemp(prefix="panel-genome-"))
+# Every pytest worker imports this; a directory left behind is up to 1.6 GB.
+atexit.register(shutil.rmtree, _DIRECTORY, True)
 _MADE: dict[str, Path] = {}
 #: Bases past the last record each contig keeps, so a span near its end is inside the contig.
 _TAIL: Final = 64

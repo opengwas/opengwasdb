@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,7 @@ import pytest
 from ogquery.cpra import to_cpra
 from ogquery.genome import ByteGenome, write_byte_genome
 
-from opengwasdb.variants import dbsnp
+from opengwasdb.variants import dbsnp, dbsnp_build
 from opengwasdb.variants.dbsnp import (
     DbsnpRsids,
     MalformedDbsnpRecord,
@@ -27,6 +28,13 @@ from opengwasdb.variants.dbsnp import (
     parse_rsid,
     read_merge_links,
     resolve_merges,
+)
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
+from opengwasdb.variants.routing.unplaced import (
+    UnplacedRoute,
+    UnplacedRoutes,
+    UnplacedSightings,
+    settle_unplaced,
 )
 
 # 1-based:  1 T, 2 T, 3 G, 4 C, 5 A, 6 C, 7 A, 8 C, 9 A, 10 G,
@@ -41,18 +49,22 @@ RECORDS_1 = [
     (3, "rs10", "G", "A,C", "150"),  # multi-allelic SNV: two rows
     (3, "rs41", "GC", "G", "151"),  # an indel already in normal form
     (4, "rs11", "C", "T", "150"),
+    (4, "rs21", "C", "A", "156"),  # rs21 alone names 1:4:C:A, though dropped at 1:15:G:T
     (5, "rs60", "G", "T", "152"),  # the genome carries A: ref_mismatch
     (7, "rs40", "ACA", "A", "153"),  # CA deleted from CACACA, right-shifted: respelt
     (12, "rs61", "C", "T", "153"),  # the genome carries N: off_sequence
     (13, "rs50", "AC", "A,ACC", "154"),  # split: AC/ACC trims to A/AC
     (13, "rs51", "AC", "A", "155"),  # 1:13:AC:A given rs50 and rs51: a dispute
     (15, "rs20", "G", "T", "156"),
-    (15, "rs21", "G", "T", "156"),  # 1:15:G:T given rs20 and rs21: a dispute
+    (15, "rs25", "G", "T", "157"),
+    (15, "rs21", "G", "T", "156"),  # 1:15:G:T given rs20, rs21 and rs25: named rs20
     (16, "rs30", "T", "A", "157"),
     (16, "rs30", "T", "A", "157"),  # the same name twice: collapsed
     (17, "rs62", "A", ".", "."),  # no ALT
     (18, "rs63", "A", "AN", "157"),  # an N in ALT
     (19, "rs64", "AA", "TA", "157"),  # a biallelic substitution trimmed to an SNV
+    (20, "rs53", "A", "G", "157"),
+    (20, "rs51", "A", "G", "155"),  # rs51 loses 1:13:AC:A to rs50 but wins 1:20:A:G
 ]
 RECORDS_2 = [(2, "rs80", "C", "G", "157")]
 RECORD_UNPLACED = (5, "rs70", "A", "G", "157")
@@ -62,13 +74,24 @@ FORMED = {
     "1:3:G:C": 10,
     "1:3:GC:G": 41,
     "1:4:C:T": 11,
+    "1:4:C:A": 21,  # rs21's own CPRA, though rs21 is dropped at 1:15:G:T
     "1:3:GCA:G": 40,  # respelt from 1:7:ACA:A
     "1:13:A:AC": 50,  # respelt from 1:13:AC:ACC
     "1:16:T:A": 30,
     "1:19:A:T": 64,  # respelt from 1:19:AA:TA
     "2:2:C:G": 80,
+    "1:13:AC:A": 50,  # disputed: the lowest of rs50 and rs51
+    "1:15:G:T": 20,  # disputed: the lowest of rs20, rs21 and rs25
+    "1:20:A:G": 51,  # disputed: the lowest of rs51 and rs53
 }
-DISPUTED = {"1:15:G:T": "rs20,rs21", "1:13:AC:A": "rs50,rs51"}
+#: Each disputed CPRA's rsids, and the one that names it: the lowest (ADR 0110 §1).
+DISPUTED = {
+    "1:15:G:T": ("rs20,rs21,rs25", "rs20"),
+    "1:13:AC:A": ("rs50,rs51", "rs50"),
+    "1:20:A:G": ("rs51,rs53", "rs51"),
+}
+#: Live rsids dropped at a disputed CPRA that name no CPRA of their own.
+DROPPED = {25, 53}
 
 
 @pytest.fixture
@@ -128,6 +151,10 @@ MERGES = [
     {"refsnp_id": "1000", "into": ["11"], "older": ["900", "1100"]},  # 1100 → 1000 → 11
     {"refsnp_id": "10", "into": ["11"]},  # 10 is live in the VCF: a name, not an alias
     {"refsnp_id": "1200", "into": ["99999"]},  # 99999 names no CPRA
+    {"refsnp_id": "1300", "into": ["20"]},  # into rs20, which names a disputed CPRA
+    {"refsnp_id": "1400", "into": ["25"]},  # into rs25, dropped at 1:15:G:T, naming nothing
+    {"refsnp_id": "1500", "into": ["21"]},  # into rs21, dropped there, naming 1:4:C:A alone
+    {"refsnp_id": "1600", "into": ["51"]},  # into rs51, which loses one dispute, wins another
 ]
 
 
@@ -191,12 +218,19 @@ def test_the_planted_rows_reach_the_derivation(genome: ByteGenome) -> None:
     assert genome.fetch("1", 11, 12) == "N"
     assert genome.fetch("1", 4, 5) == "A"  # rs60 declares G here
     assert to_cpra("1", 7, "ACA", "A", sequence=genome, declared_ref="a1").cpra == "1:3:GCA:G"
-    assert sum(len(r[3].split(",")) for r in RECORDS_1) == 17
+    assert sum(len(r[3].split(",")) for r in RECORDS_1) == 21
+    assert [r[1] for r in RECORDS_1 if r[0] == 15] == ["rs20", "rs25", "rs21"]
 
 
 def test_a_malformed_identifier_and_a_wide_rs_number_are_refused() -> None:
     assert parse_rsid("rs3") == 3
-    for bad in ("rs", "rs0", "rs01", "ss12", "rs1;rs2", "12"):
+    # Digits other than ASCII's (a superscript two, Arabic-Indic one-two) are no rs
+    # number: `int` would read the second as 12, another rsid's (#543 review). Nor is
+    # one of more digits than any rsid has, 4,301 of which `int` refuses to read.
+    for bad in (
+        "rs", "rs0", "rs01", "ss12", "rs1;rs2", "12", "rs\u00b2", "rs\u0661\u0662",
+        "rs" + "9" * 21, "rs" + "1" * 4_301,
+    ):
         with pytest.raises(MalformedDbsnpRecord):
             parse_rsid(bad)
     with pytest.raises(RsidTooWide):
@@ -211,11 +245,16 @@ def test_an_alias_is_dropped_when_its_rsid_is_live_or_its_current_names_nothing(
     merged, current = resolve_merges(merged, target, tally)
     assert {10, 1200} <= set(merged.tolist())
     live = np.array(sorted({10, 11, 20, 21}), dtype=np.uint32)
-    named = np.array([10, 11], dtype=np.uint32)
+    named = np.array([10, 11, 20, 21, 51], dtype=np.uint32)
     merged, current = keep_resolvable_merges(merged, current, live=live, named=named, tally=tally)
-    assert 10 not in merged.tolist() and 1200 not in merged.tolist()
+    assert not {10, 1200, 1400} & set(merged.tolist())
+    # A merge into a dropped duplicate follows it (ADR 0110 §3): it finds the CPRA the
+    # duplicate alone names (rs21), or the CPRA it wins in another dispute (rs51), and
+    # nothing where the duplicate names none (rs25).
+    pairs = dict(zip(merged.tolist(), current.tolist(), strict=True))
+    assert (pairs[1500], pairs[1600]) == (21, 51)
     assert tally.counts["dropped.merged_rsid_live"] == 1
-    assert tally.counts["dropped.current_not_named"] == 1
+    assert tally.counts["dropped.current_not_named"] == 2
 
 
 # --- seam 3: sorting, lookup and the derived table ------------------------------------
@@ -232,7 +271,7 @@ def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
     table = DbsnpRsids(output)
     assert np.all(np.diff(table.snv_key.astype(np.int64)) > 0)
     # 1:4:C:G and 1:3:GC:T share a site and REF with a row the table holds, not its ALT
-    asked = [*FORMED, *DISPUTED, "1:4:C:G", "1:3:GC:T", "1:3:GC:GT", "1:5:A:T", "1:7:ACA:A"]
+    asked = [*FORMED, "1:4:C:G", "1:3:GC:T", "1:3:GC:GT", "1:5:A:T", "1:7:ACA:A"]
     assert {"1:4:C:T", "1:3:GC:G"} <= set(FORMED)
     found = table.lookup(asked)
     for i, cpra in enumerate(asked):
@@ -242,6 +281,9 @@ def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
             assert int(found.rsid[i]) == expected, cpra
         assert bool(found.disputed[i]) == (cpra in DISPUTED), cpra
     assert 70 not in {int(r) for r in found.rsid}  # the unplaced contig's row
+    # A dropped rsid is no name and no alias: an rsid query finds nothing for it.
+    held = {*table.snv_rsid.tolist(), *table.other_rsid.tolist(), *table.merged_rsid.tolist()}
+    assert {20, 21, 50, 51} <= held and not DROPPED & held
     provenance = table.provenance
     assert provenance["byte_genome"]["sequence_digest"] == ByteGenome.open(genome_path).digest()
     assert provenance["dbsnp"]["dbSNP_BUILD_ID"] == "157"
@@ -250,10 +292,14 @@ def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
     assert provenance["excluded_contigs"]["records_by_contig"] == {"NT_187361.1": 1}
     assert provenance["opengwasdb_commit"] == "abc123"
     assert provenance["rows"]["snv_rows"] + provenance["rows"]["other_rows"] == len(FORMED)
+    assert provenance["disputes"] == {"resolved": 3, "rsids_dropped": 4}
+    with gzip.open(output / dbsnp.DISPUTES, "rt") as stream:
+        assert {line.split("\t")[0]: tuple(line.rstrip("\n").split("\t")[1:])
+                for line in stream} == DISPUTED
     assert provenance["max_rsid_by_dbsnp_build"]["157"] == 80
     assert dict(
         zip(table.merged_rsid.tolist(), table.merged_current_rsid.tolist(), strict=True)
-    ) == {100: 11, 200: 11, 1000: 11, 1100: 11}
+    ) == {100: 11, 200: 11, 1000: 11, 1100: 11, 1300: 20, 1500: 21, 1600: 51}
     with gzip.open(output / dbsnp.NOT_FORMED, "rt") as stream:
         assert len(stream.readlines()) == 4
     with pytest.raises(FileExistsError):
@@ -263,13 +309,14 @@ def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
 # --- a Store's indexes ---------------------------------------------------------------
 
 
-def test_collapse_withholds_a_key_given_two_rsids() -> None:
-    keys = np.array([3, 1, 2, 1, 2], dtype=np.uint64)
-    rsids = np.array([7, 5, 6, 5, 8], dtype=np.uint32)
+def test_collapse_names_a_key_given_several_rsids_by_the_lowest() -> None:
+    """Key 2 is given rs9, rs6 and rs8: rs6 names it. rs8, dropped there, alone names key 4."""
+    keys = np.array([3, 1, 2, 1, 2, 2, 4], dtype=np.uint64)
+    rsids = np.array([7, 5, 9, 5, 6, 8, 8], dtype=np.uint32)
     tally = Tally()
     kept, names, disputed = dbsnp.collapse(keys, rsids, tally)
-    assert kept.tolist() == [1, 3] and names.tolist() == [5, 7]
-    assert disputed == [(2, [6, 8])]
+    assert kept.tolist() == [1, 2, 3, 4] and names.tolist() == [5, 6, 7, 8]
+    assert disputed == [(2, [6, 8, 9])]
     assert tally.counts["duplicates_collapsed"] == 1
 
 
@@ -294,7 +341,7 @@ def test_the_cli_derives_once_and_refuses_to_overwrite(
     first = CliRunner().invoke(app, args)
     assert first.exit_code == 0, first.output
     summary = json.loads(first.stdout)
-    assert summary["disputes"] == 2
+    assert (summary["disputes"], summary["rsids_dropped"]) == (3, 4)
     assert summary["rows"]["snv_rows"] + summary["rows"]["other_rows"] == len(FORMED)
     provenance = DbsnpRsids(tmp_path / "out").provenance
     assert provenance["command"].startswith("opengwasdb derive-dbsnp-rsids ")
@@ -361,9 +408,47 @@ def test_a_failed_query_raises_with_its_diagnostic(
         list(dbsnp.contig_lines(tmp_path / "x.vcf.gz", "NC_000001.11"))
 
 
-def _derived_table(tmp_path: Path, vcf: Path, genome_path: Path) -> Path:
+def _derived_table(tmp_path: Path, vcf: Path, genome_path: Path, *, legacy: bool = False) -> Path:
+    """A derived table; ``legacy`` strips `order_verified` (as `cpra-rsids-v4` has none), so
+    opening it scans the order in full and trusts no recorded size or mtime (#536)."""
     merged_json = _write_merged(tmp_path / "refsnp-merged.json.bz2")
-    return _derive(vcf, merged_json, genome_path, tmp_path / "derived").path
+    path = _derive(vcf, merged_json, genome_path, tmp_path / "derived").path
+    if legacy:
+        provenance = json.loads((path / dbsnp.PROVENANCE).read_text())
+        assert dbsnp.ORDER_VERIFIED in provenance
+        del provenance[dbsnp.ORDER_VERIFIED]
+        (path / dbsnp.PROVENANCE).write_text(json.dumps(provenance))
+    return path
+
+
+def _spoil_lines(old: str, new: str):
+    """A spoiler of `disputes.tsv.gz` that replaces line ``old`` (which it asserts is there)
+    by ``new``, or appends ``new`` where ``old`` is empty."""
+
+    def spoil(lines: list[str]) -> list[str]:
+        if not old:
+            return [*lines, new]
+        assert old in lines
+        return [new if line == old else line for line in lines]
+
+    return spoil
+
+
+def _set_version(value: object):
+    def spoil(provenance: dict) -> dict:
+        assert provenance["format_version"] == dbsnp.FORMAT_VERSION == 2
+        if value is _ABSENT:
+            del provenance["format_version"]
+        else:
+            provenance["format_version"] = value
+        return provenance
+
+    return spoil
+
+
+_ABSENT = object()
+_NOT_LEAST = "two or more distinct rsids and name their least"
+_RS20 = "1:15:G:T\trs20,rs21,rs25\trs20"
 
 
 @pytest.mark.parametrize(
@@ -372,22 +457,292 @@ def _derived_table(tmp_path: Path, vcf: Path, genome_path: Path) -> Path:
         (dbsnp.MERGED_RSID, lambda a: a[::-1].copy(), "does not rise strictly"),
         (dbsnp.SNV_KEY, lambda a: a.astype(np.int64), "not one-dimensional"),
         (dbsnp.SNV_RSID, lambda a: np.where(np.arange(len(a)) == 0, 0, a).astype(a.dtype), "rs0"),
+        # A table derived when a dispute was withheld (version 1, `cpra-rsids-v3`), or of
+        # no version, or one whose version is not the integer 2 (ADR 0110 §1, #541).
+        (dbsnp.PROVENANCE, _set_version(1), "format_version 1; this engine reads 2"),
+        (dbsnp.PROVENANCE, _set_version(True), "format_version True; this engine reads 2"),
+        (dbsnp.PROVENANCE, _set_version(2.0), "format_version 2.0; this engine reads 2"),
+        (dbsnp.PROVENANCE, _set_version(_ABSENT), "declares no format_version"),
+        # A dispute's chosen rsid is the numeric least of those listed, and the one held.
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs20,rs21,rs25"), _NOT_LEAST),
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs20,rs21,rs25\trs21"), _NOT_LEAST),
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs25,rs20,rs21\trs25"), _NOT_LEAST),
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs20,rs20\trs20"), _NOT_LEAST),
+        (dbsnp.DISPUTES, _spoil_lines("", "1:15:G:T\trs20,rs99\trs20"), "1:15:G:T is listed twice"),
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs19,rs20\trs19"), "rs19, but .* rs20"),
+        (dbsnp.DISPUTES, _spoil_lines("", "1:4:C:G\trs7,rs8\trs7"), "1:4:C:G .*rs7, but .* none"),
     ],
 )
 def test_a_table_its_lookup_would_misread_refuses_to_open(
     tmp_path: Path, vcf: Path, genome_path: Path, name: str, spoil, message: str
 ) -> None:
-    path = _derived_table(tmp_path, vcf, genome_path)
-    DbsnpRsids(path)  # it opens as derived
-    original = np.load(path / name)
-    spoiled = spoil(original)
-    assert len(original) > 1
-    assert (spoiled.dtype, spoiled.shape) != (original.dtype, original.shape) or not (
-        np.array_equal(spoiled, original)
-    )
-    np.save(path / name, spoiled)
+    path = _derived_table(tmp_path, vcf, genome_path, legacy=True)
+    asked = ["1:15:G:T", "1:13:AC:A", "1:4:C:G"]
+    found = DbsnpRsids(path).lookup(asked)  # it opens and reads as derived
+    assert found.rsid.tolist() == [20, 50, 0] and found.disputed.tolist() == [True, True, False]
+    if name == dbsnp.DISPUTES:
+        with gzip.open(path / name, "rt") as stream:
+            lines = stream.read().splitlines()
+        with gzip.open(path / name, "wt") as stream:
+            stream.write("".join(f"{line}\n" for line in spoil(lines)))
+    elif name == dbsnp.PROVENANCE:
+        spoilt = spoil(json.loads((path / name).read_text()))
+        (path / name).write_text(json.dumps(spoilt))
+    else:
+        original = np.load(path / name)
+        spoiled = spoil(original)
+        assert len(original) > 1
+        assert (spoiled.dtype, spoiled.shape) != (original.dtype, original.shape) or not (
+            np.array_equal(spoiled, original)
+        )
+        np.save(path / name, spoiled)
     with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        DbsnpRsids(path).lookup(asked)
+    # Asked the other way, where dbSNP places an rsid, as #543's check asks: a dispute
+    # places its rsids at its CPRA only where the table names that CPRA by the chosen one,
+    # so it is refused here too, never read as placing rs7 at a CPRA the table lacks.
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        DbsnpRsids(path).placements([7, 8, 19, 20, 21, 25, 99])
+    # And asked directly what a dispute lists, as #542's check asks: never its rsids
+    # at a CPRA the table does not name by the chosen one.
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        table = DbsnpRsids(path)
+        for cpra in ("1:15:G:T", "1:4:C:G"):
+            table.listed_at(cpra)
+
+
+# --- #536: verify once at derivation, check the recorded identity on each open ----------
+
+
+def _change_keeping_size_and_mtime(path: Path, name: str, edit) -> None:
+    """Rewrite array ``name`` through ``edit`` so its size and mtime are what they were."""
+    before = (path / name).stat()
+    np.save(path / name, edit(np.load(path / name)))
+    os.utime(path / name, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = (path / name).stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+
+def _record_sha256(path: Path, name: str) -> None:
+    """Make the provenance's receipt for ``name`` match the file, as a careful forger would."""
+    import hashlib
+
+    provenance = json.loads((path / dbsnp.PROVENANCE).read_text())
+    provenance["outputs"][name]["sha256"] = hashlib.sha256((path / name).read_bytes()).hexdigest()
+    (path / dbsnp.PROVENANCE).write_text(json.dumps(provenance))
+
+
+def test_a_derived_table_records_each_files_size_mtime_and_the_order_check(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    provenance = json.loads((path / dbsnp.PROVENANCE).read_text())
+    assert provenance[dbsnp.ORDER_VERIFIED] == {"engine_version": "test"}
+    for name, entry in provenance["outputs"].items():
+        stat = (path / name).stat()
+        assert (entry["bytes"], entry["mtime_ns"]) == (stat.st_size, stat.st_mtime_ns), name
+    assert {dbsnp.SNV_KEY, dbsnp.DISPUTES} <= set(provenance["outputs"])
+
+
+def test_derivation_refuses_to_publish_a_table_whose_own_receipt_is_incomplete(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = dbsnp._output_checksums
+
+    def drops_a_key(pool: object, out: Path) -> dict:
+        outputs = real(pool, out)
+        del outputs[dbsnp.NOT_FORMED]["mtime_ns"]
+        return outputs
+
+    monkeypatch.setattr(dbsnp, "_output_checksums", drops_a_key)
+    merged_json = _write_merged(tmp_path / "refsnp-merged.json.bz2")
+    with pytest.raises(dbsnp.DbsnpError, match=rf"{dbsnp.NOT_FORMED} receipt lacks mtime_ns"):
+        _derive(vcf, merged_json, genome_path, tmp_path / "derived")
+    assert not (tmp_path / "derived").exists()
+
+
+@pytest.mark.parametrize("change", ["size", "mtime"])
+def test_opening_a_table_whose_file_size_or_mtime_changed_is_refused_naming_the_file(
+    tmp_path: Path, vcf: Path, genome_path: Path, change: str
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    DbsnpRsids(path)  # opens as derived
+    target = path / dbsnp.OTHER_RSID
+    if change == "size":
+        np.save(target, np.concatenate([np.load(target), np.array([99], dtype=np.uint32)]))
+        # np.save rewrites the mtime too: only the size is the cause being tested
+        stat = target.stat()
+        recorded = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"][dbsnp.OTHER_RSID]
+        os.utime(target, ns=(stat.st_atime_ns, recorded["mtime_ns"]))
+    else:
+        stat = target.stat()
+        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.OTHER_RSID} {change}"):
         DbsnpRsids(path)
+
+
+def test_a_verified_table_opens_without_the_order_scan_or_a_warning(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import warnings
+
+    path = _derived_table(tmp_path, vcf, genome_path)
+
+    def scanned(*args: object) -> None:
+        raise AssertionError("the order scan ran on a table derivation verified")
+
+    monkeypatch.setattr(dbsnp, "table_order_problem", scanned)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert DbsnpRsids(path).verified
+
+
+def test_a_table_without_provenance_is_refused_and_one_without_the_new_fields_scans_in_full(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path, legacy=True)
+    scans = []
+    real = dbsnp.table_order_problem
+    monkeypatch.setattr(dbsnp, "table_order_problem", lambda *a: scans.append(1) or real(*a))
+    with pytest.warns(UserWarning, match="derive it again|Derive it again"):
+        table = DbsnpRsids(path)
+    assert scans and not table.verified
+    (path / dbsnp.PROVENANCE).unlink()
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match="no readable provenance.json"):
+        DbsnpRsids(path)
+
+
+def test_validate_reference_passes_a_clean_table_and_finds_what_an_open_cannot(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    clean = _derived_table(tmp_path, vcf, genome_path)
+    assert dbsnp.validate_reference(clean) == []
+    before = {p.name: p.read_bytes() for p in clean.iterdir()}
+    # An edit that kept size and mtime: the open trusts the record, the re-check does not.
+    _change_keeping_size_and_mtime(
+        clean, dbsnp.SNV_RSID, lambda a: np.where(np.arange(len(a)) == 0, a + 1000, a)
+    )
+    assert DbsnpRsids(clean).verified
+    problems = dbsnp.validate_reference(clean)
+    assert len(problems) == 1 and problems[0].startswith(f"{dbsnp.SNV_RSID}: SHA-256")
+    assert before.keys() == {p.name for p in clean.iterdir()}  # it wrote nothing
+    assert {p.name: p.read_bytes() for p in clean.iterdir() if p.name != dbsnp.SNV_RSID} == {
+        n: b for n, b in before.items() if n != dbsnp.SNV_RSID
+    }
+
+
+def test_validate_reference_finds_a_planted_order_fault_a_forged_receipt_hides(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    _change_keeping_size_and_mtime(path, dbsnp.SNV_KEY, lambda a: a[::-1].copy())
+    _record_sha256(path, dbsnp.SNV_KEY)  # the hash now agrees; only the scan can tell
+    DbsnpRsids(path)  # an open does not look: the scan was done at derivation
+    assert any("does not rise strictly" in p for p in dbsnp.validate_reference(path))
+
+
+def test_validate_reference_reports_a_changed_mtime_and_an_order_fault_together(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    target = path / dbsnp.SNV_KEY
+    np.save(target, np.load(target)[::-1].copy())  # same size; the mtime moves with the write
+    _record_sha256(path, dbsnp.SNV_KEY)
+    recorded = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"][dbsnp.SNV_KEY]
+    assert target.stat().st_mtime_ns != recorded["mtime_ns"]
+    problems = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in problems), problems
+    assert any("does not rise strictly" in p for p in problems), problems
+
+    # A file the re-check cannot read costs it that file's findings, not the others'.
+    with gzip.open(path / dbsnp.DISPUTES, "rb") as stream:
+        whole = stream.read()
+    (path / dbsnp.DISPUTES).unlink()
+    gone = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.DISPUTES} is unreadable") for p in gone), gone
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in gone), gone
+    (path / dbsnp.DISPUTES).write_bytes(gzip.compress(whole)[:-12])  # a truncated gzip
+    cut = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.DISPUTES} is unreadable") for p in cut), cut
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in cut), cut
+    assert any("does not rise strictly" in p for p in cut), cut
+
+
+def test_the_digests_are_the_recorded_ones_only_while_the_receipt_the_files_are_held_to_agrees(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """One check on every path: a receipt replaced after the open is read, and held to the
+    files, by the same call that returns its digests."""
+    path = _derived_table(tmp_path, vcf, genome_path)
+    table = DbsnpRsids(path)
+    digests = dbsnp_build.dbsnp_input_digests(table)
+    outputs = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"]
+    assert digests[f"dbsnp/{dbsnp.SNV_RSID}"] == outputs[dbsnp.SNV_RSID]["sha256"]
+    receipt = json.loads((path / dbsnp.PROVENANCE).read_text())
+    receipt["outputs"][dbsnp.SNV_RSID].update(
+        sha256="f" * 64, mtime_ns=receipt["outputs"][dbsnp.SNV_RSID]["mtime_ns"] + 1
+    )
+    (path / dbsnp.PROVENANCE).write_text(json.dumps(receipt))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.SNV_RSID} mtime_ns is"):
+        dbsnp_build.dbsnp_input_digests(table)
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.SNV_RSID} mtime_ns is"):
+        dbsnp_build.dbsnp_input_identities(path)
+
+
+def test_the_identities_are_what_was_compared_not_a_second_look_at_the_file(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that grows after its stat matched the receipt comes back as the receipt
+    records it, never with a new size beside the old SHA-256."""
+    path = _derived_table(tmp_path, vcf, genome_path)
+    recorded = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"][dbsnp.SNV_RSID]
+    target = path / dbsnp.SNV_RSID
+    real, stats = Path.stat, []
+
+    def stat_then_grow(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        found = real(self, *args, **kwargs)
+        if self == target:
+            stats.append(found.st_size)
+            if len(stats) == 1:
+                with self.open("ab") as stream:
+                    stream.write(b"\0")
+        return found
+
+    monkeypatch.setattr(Path, "stat", stat_then_grow)
+    identity = dbsnp_build.dbsnp_input_identities(path)[f"dbsnp/{dbsnp.SNV_RSID}"]
+    monkeypatch.undo()
+    assert stats and target.stat().st_size == recorded["bytes"] + 1  # it did grow
+    assert (identity["size"], identity["mtime_ns"], identity["sha256"]) == (
+        recorded["bytes"], recorded["mtime_ns"], recorded["sha256"])
+
+
+@pytest.mark.parametrize("key", ["bytes", "mtime_ns", "sha256"])
+@pytest.mark.parametrize("name", [dbsnp.NOT_FORMED, dbsnp.RESPELT, dbsnp.SNV_KEY])
+def test_a_verified_table_whose_receipt_lacks_a_key_for_any_file_is_refused(
+    tmp_path: Path, vcf: Path, genome_path: Path, name: str, key: str
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    receipt = json.loads((path / dbsnp.PROVENANCE).read_text())
+    assert {"bytes", "mtime_ns", "sha256"} <= set(receipt["outputs"][name])
+    del receipt["outputs"][name][key]
+    (path / dbsnp.PROVENANCE).write_text(json.dumps(receipt))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{name} .*{key}"):
+        DbsnpRsids(path)
+
+
+def test_the_cli_validate_reference_exits_one_naming_the_problem(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    path = _derived_table(tmp_path, vcf, genome_path)
+    clean = CliRunner().invoke(app, ["validate-reference", "--dbsnp", str(path)])
+    assert clean.exit_code == 0, clean.output
+    _change_keeping_size_and_mtime(path, dbsnp.MERGED_RSID, lambda a: a + 1)
+    bad = CliRunner().invoke(app, ["validate-reference", "--dbsnp", str(path)])
+    assert bad.exit_code == 1 and f"{dbsnp.MERGED_RSID}: SHA-256" in bad.output
 
 
 def test_a_long_shared_prefix_is_ordered_by_its_whole_bytes() -> None:
@@ -431,3 +786,114 @@ def test_a_dispute_is_spelt_by_format_cpra(
     table = dbsnp.derive_contig("1", [_line(r) for r in RECORDS_1], genome)
     assert {line.split("\t")[0] for line in table.disputes} == set(DISPUTED)
     assert {("1", 15, "G", "T"), ("1", 13, "AC", "A")} <= set(spelt)
+
+
+# --- where dbSNP places an rsid (#543) ----------------------------------------------------
+
+
+def test_an_alias_of_a_name_a_dispute_dropped_is_dbsnps_only_to_the_rule_that_drops() -> None:
+    """`NamesAt.is_dbsnps`, which #542 keeps a row by and #543 drops one by. At the disputed
+    1:15:G:T (rs20 chosen, rs21 and rs25 dropped), with rs300 merged into rs21 and rs400 into
+    rs20: each rule takes the chosen rsid, a listed one and an alias of the chosen; only
+    #543's takes an alias of a dropped name, so each errs towards keeping its row."""
+    at = dbsnp.NamesAt(
+        ["1:15:G:T", "1:4:C:A"],
+        dbsnp.RsidLookup(np.array([20, 0], dtype=np.uint32), np.array([True, False]),
+                         np.array([True, False])),
+        {300: 21, 400: 20},
+        {"1:15:G:T": frozenset({20, 21, 25})},
+    )
+    for number, kept, dropped in ((20, True, True), (25, True, True), (400, True, True),
+                                  (300, False, True), (99, False, False)):
+        assert at.is_dbsnps(0, number, alias_of_listed=False) is kept, number
+        assert at.is_dbsnps(0, number, alias_of_listed=True) is dropped, number
+    assert not at.is_dbsnps(1, 20, alias_of_listed=True)  # a CPRA dbSNP does not name
+
+
+def test_each_rule_judges_an_alias_of_a_name_a_dispute_dropped_its_own_way(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """The fixture's rs1500 is merged into rs21, which the dispute at 1:15:G:T dropped.
+    #542 keeps no unplaced row there on rs1500 alone, though it keeps one on rs21; #543
+    keeps a lift there carrying rs1500 (dbSNP places rs21 there). #543's keep holds
+    whichever way `NamesAt.is_dbsnps` answers it: `placements` lists rs21 at 1:15:G:T,
+    so its far search finds the row there too, and the answer only saves that search."""
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "merged.json.bz2"), genome_path,
+                tmp_path / "derived").path
+    )
+    at = table.names_at(["1:15:G:T"], [1500])
+    assert at.found.disputed[0] and at.current(1500) == 21  # the fixture is meaningful
+    assert 21 in at.listed["1:15:G:T"] and at.found.rsid[0] == 20
+
+    def settled(rsid: str) -> UnplacedRoutes:
+        sightings = UnplacedSightings()
+        sightings.note("hg38", ("1", 15, "G", "T"), {rsid})
+        route = UnplacedRoute("1:15:G:T", effect_is_alt=True, flipped=False)
+        return settle_unplaced(sightings, lambda sites: dict.fromkeys(sites, route),
+                               ((), lambda _site: None), table)
+
+    assert settled("rs21").names == {"1:15:G:T": frozenset({21})}
+    assert not settled("rs1500").names and not settled("rs1500").lookup
+    assert not LiftRsidCheck(table).disagreeing(["1:15:G:T"], ["rs1500"])[0]
+
+#: Where the fixture's table places each rsid, as (contig code, position), from the records
+#: above: the CPRAs it names by the rsid, and those a dispute lists it at (ADR 0110 §1).
+PLACED = {
+    10: {(1, 3)},  # 1:3:G:A and 1:3:G:C
+    41: {(1, 3)},  # an indel, in the table of other CPRAs
+    21: {(1, 4), (1, 15)},  # names 1:4:C:A; dropped at 1:15:G:T, which still places it
+    25: {(1, 15)},  # dropped at 1:15:G:T and named nowhere: placed by the dispute alone
+    51: {(1, 13), (1, 20)},  # loses 1:13:AC:A to rs50, wins 1:20:A:G
+    80: {(2, 2)},
+    70: set(),  # its record is on a contig that is not primary
+    99999: set(),  # never in the VCF
+    1200: set(),  # merged into rs99999, which names nothing, so the table keeps no merge
+    # Wider than the table's uint32 rsids: in no table, never read as the rs10 or rs0
+    # they would wrap to (#543 review).
+    2**32 + 10: set(),
+    2**33: set(),
+}
+
+
+@pytest.mark.parametrize("chunk, bucket_bits", [(1 << 24, 22), (2, 1)])
+def test_an_rsid_is_placed_at_every_cpra_the_table_names_by_it_or_lists_it_at(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch,
+    chunk: int, bucket_bits: int,
+) -> None:
+    """The second case scans two rsids at a time through a one-bit filter, so every value
+    passes the filter and chunks end mid-contig: the answer is the same."""
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "m.json.bz2"), genome_path, tmp_path / "d").path
+    )
+    assert int(table.lookup(["1:15:G:T"]).rsid[0]) == 20 and 21 in table.listed_at("1:15:G:T")
+    monkeypatch.setattr(dbsnp, "_SCAN_CHUNK", chunk)
+    monkeypatch.setattr(dbsnp, "_SCAN_BUCKET_BITS", bucket_bits)
+    found = table.placements(PLACED)
+    assert {rsid: set(places) for rsid, places in found.items()} == PLACED
+
+
+def test_the_nearest_placement_follows_a_merge_and_says_where_none_is_on_the_contig(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """rs100 was merged (through rs200) into rs11, which names 1:4:C:T; rs1200 into rs99999,
+    which names nothing, so the table holds no merge of it; rs80 is on chr2 alone."""
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "m.json.bz2"), genome_path, tmp_path / "d").path
+    )
+    # An rsid past any table's range (one past int64's, one past uint64's, which wraps to
+    # rs100 if narrowed) merges into nothing and is placed nowhere: never an error.
+    wide = [2**63, 2**64 + 100]
+    assert table.merged_into([100, 1200, *wide]) == {100: 11}
+    assert table.placements(wide) == dict.fromkeys(wide, frozenset())
+    asked = [(21, "1", 12), (21, "1", 4), (100, "1", 10), (80, "1", 2), (80, "2", 9),
+             (1200, "1", 4), (99999, "1", 4), (25, "1", 1), (11, "1", 4), (2**32 + 11, "1", 4),
+             *((rsid, "1", 4) for rsid in wide)]
+    near = table.nearest_placements(
+        [r for r, _, _ in asked], [c for _, c, _ in asked], [p for _, _, p in asked]
+    )
+    # rs11 names 1:4:C:T; 2**32 + 11, which a uint32 would read as 11, is in no table.
+    assert near.held.tolist() == [
+        True, True, True, True, True, False, False, True, True, False, False, False,
+    ]
+    assert near.distance.tolist() == [3, 0, 6, -1, 7, -1, -1, 14, 0, -1, -1, -1]

@@ -218,6 +218,21 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      also treats X:1-10,000 and X:156,030,896 onward as PAR, so a male's heterozygote there is
      found by position and dropped too. Records are compared by row, since IDs may repeat; a
      dropped ID shared with a clean record stops the conversion.
+   - **Clarification, 3 December 2026 (owner ruling, #526 / stores#575): in X conversion a
+     record duplicated by CPRA ID is kept once when every copy is byte-identical, and every copy
+     is dropped when any copy differs; both are recorded.** The AFR one-Store build refused
+     `X:36494023:ACTT:A` twice in one Variant Set (build-inputs §6). The phased v2 X source
+     holds four variants twice as identical record pairs (X:19598229:TTTTATTTATTTA:T,
+     X:19598229:TTTTATTTATTTATTTATTTA:T, X:36494023:ACTT:A, X:36494024:CTTCT:C), which every
+     panel's X fileset carried (EUR built only because they fall below its MAC floor); the
+     autosome sources have none. X's first step now carries plink2 `--rm-dup exclude-mismatch
+     list` on the `@:#:$r:$a` IDs, so it runs before the male-heterozygote step and a duplicate
+     can no longer reach that step's shared-ID refusal (kept as a guard). The record is a
+     sidecar, `<fileset>.x-duplicates.json` (`record.x_duplicates_record`): `XDrops` is a Store
+     format type with exactly its keys, so carrying these counts in it would move
+     `format_version`. The sidecar holds the kept-once and dropped IDs and their counts (zero
+     of each when none); it does not reach the Store's provenance. An X fileset stamped before
+     this is converted again, its first command having changed.
 
 4. **Sex** comes from the psam's `SEX` column (1 male, 2 female), read by the psam reader the
    build's IIDs come from (`ld/build/inputs.psam_column`). *Taken in implementation.* It is

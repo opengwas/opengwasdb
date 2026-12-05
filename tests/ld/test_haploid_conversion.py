@@ -367,6 +367,10 @@ case "$all" in *" --missing "*)
   printf '#CHROM\\tID\\tMISSING_CT\\tOBS_CT\\tF_MISS\\n' > "$out.vmiss"
   [ "$FAKE_PLINK2" = emptymiss ] || printf 'X\\tX:100:A:G\\t0\\t3\\t0\\n' >> "$out.vmiss";;
 esac
+# --rm-dup, as plink2 does it when no ID repeats: it says so and writes no list.
+case "$all" in *" --rm-dup exclude-mismatch list "*)
+  echo "Note: Skipping --rm-dup since no duplicate IDs are present.";;
+esac
 case "$all" in *" --merge-par "*)
   [ -f "$exclude" ] || { echo "merge-par without its --exclude file" >&2; exit 8; };;
 esac
@@ -464,6 +468,7 @@ def test_x_is_converted_from_par1_non_par_and_par2_concatenated_with_sex(x_world
     at = first.index("--update-sex")
     assert first[at + 1] == str(tmp_path / "keep" / "sex.tsv")
     assert first[first.index("--split-par") + 1] == "hg38"
+    assert first[first.index("--rm-dup") :][:3] == ["--rm-dup", "exclude-mismatch", "list"]
     assert "--set-invalid-haploid-missing" in haploid and "--merge-par" in merge
     assert merge[merge.index("--out") + 1] == str(recipe.prefix("AFR", "X"))
     assert not Path(concat[3]).exists(), "the concatenation is removed once converted"

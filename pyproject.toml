@@ -44,9 +44,13 @@ dependencies = [
   # 0.6 the index-space guard (opengwas/ogquery#13): every index-taking read names the
   # space it was made in (`expect_space=`), and `digests.projected_arrays` (#521).
   # The 0.4.0 reader supplies CPRA, ALT orientation and integer dbSNP indexes (#525).
-  # TEMPORARY (epic #526): pinned by git to ogquery's orch/526/535 commit, the Genotype Store
-  # 0.3.0 reader (#538) and the CPRA-native panel's reads (#535), until ogquery releases them.
-  "ogquery>=0.10.1.dev0,<0.11",
+  # 0.11 reads dbSNP table version 2 and records an absent rsid as a miss (#541, #544).
+  # 0.12 reads Genotype Store 0.3.0: one Store per ancestry, each chromosome from its own
+  # sample mask (#538, opengwas/ogquery#31).
+  # TEMPORARY (epic #526): pinned by git to ogquery's orch/526/main-merge-ogquery commit,
+  # 0.12.0 merged under the CPRA-native panel's reads (#535: `dosages`, `chromosome_iids`,
+  # `adjusted_dosages`), until ogquery releases them.
+  "ogquery>=0.12.1.dev0,<0.13",
   "numpy>=2.0,<2.5",
   "zarr>=3.4,<4",
   # 0.17 is the first numcodecs that locks Blosc's global context on decompress
@@ -73,7 +77,7 @@ dependencies = [
 # ogquery's reader. Both import pgenlib inside those paths only, so `import opengwasdb.ld` and
 # every LD Store read work without it; a build or a Genotype Store read without it raises
 # ogquery's `GenotypeExtraMissing`, naming `ogquery[genotype]`, which this extra installs.
-ld-build = ["ogquery[genotype]>=0.10.1.dev0,<0.11"]
+ld-build = ["ogquery[genotype]>=0.12.1.dev0,<0.13"]
 # Importing a producer's LD (Pan-UKB's LD matrices, opengwasdb.ld.build.importing).
 # ogld's extra also carried pyliftover, which is a dependency of the package
 # itself here (above), so the extra is lz4 alone.
@@ -96,7 +100,7 @@ dev = [
   "pyyaml>=6",
   "pytest-timeout>=2.3",
   "hypothesis>=6.100",
-  "ogquery[genotype]>=0.10.1.dev0,<0.11",
+  "ogquery[genotype]>=0.12.1.dev0,<0.13",
   "lz4>=4",
 ]
 
@@ -319,10 +323,10 @@ opengwasdb = { path = ".", editable = true }
 # naming it keeps the pin visible beside the conda dependencies (#475).
 # The `genotype` extra gives the dev and test environments pgenlib and threadpoolctl, which the
 # Test Panel's fixtures and every Genotype Store test need.
-# TEMPORARY (epic #526): by rev, #535's reads merged onto #538's reader (9dc7374), until
-# ogquery publishes it
-# (#525's precedent, e760b0da; #538 pins its own commit the same way).
-ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "d4021de2f4ffe6dbd5a31e97fc7f52b191639ac9", extras = ["genotype"] }
+# TEMPORARY (epic #526): by rev, ogquery 0.12.0 merged under #535's reads (071d8f1, branch
+# orch/526/main-merge-ogquery), until ogquery publishes them
+# (#525's precedent, e760b0da; #538 pinned its own commit the same way).
+ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "071d8f1c4b7e3a7f02be61c1341a798652cd6480", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store

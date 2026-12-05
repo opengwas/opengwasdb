@@ -17,6 +17,9 @@ class CompletionOptions:
     release_id: str | None = None
     n_workers: int = 1
     overwrite: bool = False
+    #: Whether a Dense pass states its imputed total. A Hybrid's Dense pass does not: the
+    #: Overflow fold then replaces some of those cells, so the Hybrid states the total it holds.
+    report_totals: bool = True
 
 
 #: The defaults, for a completion asked for nothing else. Frozen, so safe to share.

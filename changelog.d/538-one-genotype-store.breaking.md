@@ -51,5 +51,4 @@
   that chromosome is refused, the same path accepted. A CLI help change for opengwasdb-stores'
   documentation. Requires ogquery's Genotype Store 0.3.0 reader, which also judges a request on a
   masked chromosome by its own t_far and judges a fileset's subset and order before it casts them:
-  pinned by git, temporarily, to ogquery `9dc7374`
-  (`>=0.10.1.dev0,<0.11`) until it is released.
+  ogquery 0.12.

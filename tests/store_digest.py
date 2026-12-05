@@ -22,7 +22,8 @@ the digest is checked, not pinned: `_panel_checked` requires the recorded
 `ld_panel_digest` to be `panel_digest` of the panel at the recorded path, and a
 digest-derived `ld_panel_id` to be its prefix, then pins both as `PANEL_DIGEST`.
 
-`matches_pin` compares a digest with `tests/golden/completion_stores.json`.
+`matches_pin` compares a digest with a golden file, by default
+`tests/golden/completion_stores.json`.
 That file was written by the code at `1ab2b09` (issue #424), before
 completion's Phase 3 streamed: running the identity tests with
 `OPENGWASDB_WRITE_PINS` set to a directory writes each fixture's digest there
@@ -151,8 +152,20 @@ def store_digest(store: Path) -> dict[str, Any]:
     return digest
 
 
-def matches_pin(name: str, store: Path, totals: dict[str, int]) -> None:
-    """Assert `store`, and the totals its completion returned, match pin `name`."""
+def files_digest(directory: Path) -> dict[str, Any]:
+    """Each file under `directory` (an Admission Record, say) by the rules `store_digest`
+    reads a Store Release's non-array files by."""
+    return {
+        p.relative_to(directory).as_posix(): _file(p)
+        for p in sorted(directory.rglob("*")) if p.is_file()
+    }
+
+
+def matches_pin(
+    name: str, store: Path, totals: dict[str, Any], golden: Path = GOLDEN,
+) -> None:
+    """Assert `store`, and the totals its build or completion returned, match pin `name`
+    of ``golden``."""
     actual = {"totals": totals, "store": store_digest(store)}
     out = os.environ.get("OPENGWASDB_WRITE_PINS")
     if out:
@@ -162,7 +175,7 @@ def matches_pin(name: str, store: Path, totals: dict[str, int]) -> None:
         Path(out).mkdir(parents=True, exist_ok=True)
         (Path(out) / f"{name}.json").write_text(json.dumps(actual, indent=1, sort_keys=True))
         return
-    expected = json.loads(GOLDEN.read_text(encoding="utf-8"))[name]
+    expected = json.loads(golden.read_text(encoding="utf-8"))[name]
     assert actual["totals"] == expected["totals"], name
     assert actual["store"].keys() == expected["store"].keys(), name
     for key, value in expected["store"].items():

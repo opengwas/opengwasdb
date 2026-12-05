@@ -39,7 +39,7 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.admission.record import ADMISSION_RULES
+from opengwasdb.admission.record import ADMISSION_RULES, reason_mismatch
 from opengwasdb.build.eaf_orientation import EafReference
 from opengwasdb.build.effect_consistency import EFFECT_CONSISTENCY_RULES
 from opengwasdb.layouts.hybrid.unassociated import UNASSOCIATED_RULES
@@ -61,7 +61,7 @@ from opengwasdb.store_reader.format import (
 )
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.release import StoreRelease, release_arrays
-from opengwasdb.variants.dbsnp_build import dbsnp_input_paths
+from opengwasdb.variants.dbsnp_build import cpra_dbsnp_identity, dbsnp_input_paths
 
 __all__ = [
     "ATTESTABLE",
@@ -318,17 +318,6 @@ def pin_mismatches(
     return found
 
 
-def cpra_dbsnp_identity(entry: Mapping[str, Any]) -> dict[str, Any]:
-    """The naming inputs, independent of release axis counts or paths (spec §4.0)."""
-    return {
-        "build": entry["build"],
-        "reference": entry["reference"],
-        "table": entry["table"],
-        "vcf_sha256": entry["vcf"]["sha256"],
-        "merged_sha256": entry["merged"]["sha256"],
-    }
-
-
 def _cpra_source_pins(
     root: StoreRelease, record: Mapping[str, Any] | None, fingerprint: Mapping[str, Any],
 ) -> SourcePins:
@@ -380,9 +369,29 @@ def _cpra_reference_pins(provenance: Mapping[str, Any]) -> str:
     byte_sha = provenance.get("reference_sequence", {}).get("sha256")
     if not is_sha256(byte_sha):
         raise PinError("SOURCE's Reference Sequence must pin its Byte Genome SHA-256")
-    if provenance.get("admission", {}).get("rules") != ADMISSION_RULES:
+    admission = provenance.get("admission", {})
+    if admission.get("rules") != ADMISSION_RULES:
         raise PinError("SOURCE's CPRA Admission rules differ from this writer's rules")
+    _require_rule_set_reasons(admission.get("dropped"))
     return str(byte_sha)
+
+
+def _require_rule_set_reasons(dropped: object) -> None:
+    """SOURCE's Admission declaration counts this writer's reasons exactly: an
+    `admission/18` one written before #543 has no `lift_rsid_disagrees`, and admitted
+    lifted rows this writer drops, so it is refused before ingest (ADR 0112 §§3, 12)."""
+    mismatch = reason_mismatch(
+        ADMISSION_RULES, dropped if isinstance(dropped, Mapping) else ()
+    )
+    if mismatch:
+        named = "; ".join(part for part in (
+            f"lacks {', '.join(mismatch.missing)}" if mismatch.missing else "",
+            f"has {', '.join(mismatch.extra)}" if mismatch.extra else "",
+        ) if part)
+        raise PinError(
+            f"SOURCE's {ADMISSION_RULES} Admission declaration {named}: it was built under "
+            "other rules than this writer's; rebuild SOURCE"
+        )
 
 
 def _require_cpra_record_inputs(

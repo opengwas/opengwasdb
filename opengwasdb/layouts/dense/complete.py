@@ -980,6 +980,7 @@ def _stream_completed_arrays(
     source_encoding: StoreEncoding,
     timer: PhaseTimer,
     n_workers: int = 1,
+    report_totals: bool = True,
 ) -> _CompletedArrays:
     """Phase 3 — stream the completed z/se/imputed matrix out of the sharded
     checkpoints into row-band writes (issue 044), across ``n_workers`` (#321),
@@ -1008,11 +1009,11 @@ def _stream_completed_arrays(
             n_workers=n_workers,
         )
     shutil.rmtree(fill_shard_dir, ignore_errors=True)
-    return _completed_arrays(axis, tallies, merged)
+    return _completed_arrays(axis, tallies, merged, report_totals)
 
 
 def _completed_arrays(
-    axis: _UnionAxis, tallies: _BandTallies, merged: _MergedFills
+    axis: _UnionAxis, tallies: _BandTallies, merged: _MergedFills, report_totals: bool = True
 ) -> _CompletedArrays:
     """The band write's counts, said once and returned for the metadata phases.
 
@@ -1036,11 +1037,12 @@ def _completed_arrays(
     n_missing_imputation_failed = tallies.n_missing_imputation_failed
     total_imputed = tallies.total_imputed
     n_missing_off_panel_total = int(n_missing_off_panel.sum())
-    print(
-        f"Completion done: {total_imputed:,} imputed, "
-        f"{n_missing_imputation_failed:,} imputation-failed, "
-        f"{n_missing_off_panel_total:,} off-panel missing"
-    )
+    if report_totals:
+        print(
+            f"Completion done: {total_imputed:,} imputed, "
+            f"{n_missing_imputation_failed:,} imputation-failed, "
+            f"{n_missing_off_panel_total:,} off-panel missing"
+        )
     return _CompletedArrays(
         encoding=merged.encoding,
         eaf_reference_present=merged.eaf_reference_present,
@@ -1217,13 +1219,13 @@ def _finalise_release(
     axis: _UnionAxis,
     arrays: _CompletedArrays,
     dst_analyses: list[Analysis],
-    n_workers: int,
+    options: CompletionOptions,
 ) -> CompletionResult:
     """Phase 5 — top-hit indexes and the final summary. The indexes read the
     completed arrays, and ``analyses.tsv``'s Top-Hit Counts read the indexes
     (ADR 0032), so both are written once, here, after Phase 3 and 4."""
     print("Building top-hit indexes...")
-    build_top_hit_indexes(staged.path, encoding=arrays.encoding, n_workers=n_workers)
+    build_top_hit_indexes(staged.path, encoding=arrays.encoding, n_workers=options.n_workers)
     write_analyses_tsv(staged.path, add_hit_counts(staged.path, dst_analyses))
     result = CompletionResult(
         output_path=dst,
@@ -1233,12 +1235,13 @@ def _finalise_release(
         n_missing_off_panel=arrays.n_missing_off_panel_total,
         n_missing_imputation_failed=arrays.n_missing_imputation_failed,
     )
-    print(
-        f"Reference completion complete: {result.n_variants:,} variants, "
-        f"{result.n_analyses:,} analyses ({result.n_imputed:,} imputed, "
-        f"{result.n_missing_off_panel:,} off-panel missing, "
-        f"{result.n_missing_imputation_failed:,} imputation-failed)"
-    )
+    if options.report_totals:
+        print(
+            f"Reference completion complete: {result.n_variants:,} variants, "
+            f"{result.n_analyses:,} analyses ({result.n_imputed:,} imputed, "
+            f"{result.n_missing_off_panel:,} off-panel missing, "
+            f"{result.n_missing_imputation_failed:,} imputation-failed)"
+        )
     return result
 
 
@@ -1295,7 +1298,7 @@ def _run_completion(
             )
         arrays = _stream_completed_arrays(
             staged, src_root, axis, blocks_dir, ld_dir, ancestry, manifest.encoding, timer,
-            n_workers,
+            n_workers, options.report_totals,
         )
         _write_completed_manifest(
             staged, manifest, source_format_version, axis, arrays, options=options,
@@ -1306,7 +1309,7 @@ def _run_completion(
             source_format_version=source_format_version,
         )
         with _completion_phase(timer, TOP_HIT_PHASE):
-            result = _finalise_release(staged, dst, axis, arrays, dst_analyses, n_workers)
+            result = _finalise_release(staged, dst, axis, arrays, dst_analyses, options)
     _log_phase_report(timer, started)
     return result
 

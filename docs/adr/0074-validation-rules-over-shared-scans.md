@@ -166,6 +166,9 @@ recorded in these places:
     this package reads, so no position can be judged against a gap table (#410).
     A release on another readable assembly is declined by its `when`: GRCh38 is
     the only assembly with a table. No rule runs after it.
+  - `completion.recorded_total`, "not run": no `records/complete.json` sits beside
+    the Store, which the pipeline writes and a standalone Store may lack (#545). No
+    rule runs after it.
   - `variant_table.ref_alt`, "not run": `validate` was given no Byte Genome
     (`--byte-genome`), which spec §20.0a records as not run, never a pass (#517).
     `variant_table.indel_left_aligned` runs exactly when it does, so it is skipped
