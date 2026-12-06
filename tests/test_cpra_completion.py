@@ -1217,3 +1217,56 @@ def test_a_second_batch_with_another_code_conflicts_with_the_fill_a_cell_holds(
             scores=FillScores(band, np.array([code], np.uint8)),
         )
         assert flags[0, 0] == held
+
+
+def test_a_valid_scored_store_vouches_for_its_subset_by_digest(
+    completed: Path, genome: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The pass digests the stored codes, as the subset does: no unit falls back to a
+    cell-by-cell comparison (ADR 0074)."""
+    import logging
+    import re
+
+    from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
+
+    release = open_release(completed)
+    axis = release.variant_axis(aliases=False)
+    cpras = list(axis.identity_by_indices(
+        np.arange(axis.n_variants, dtype=np.int64), expect_space=axis.index_space)["cpra"])
+    listing = tmp_path / "all.txt"
+    listing.write_text("\n".join(cpras) + "\n", encoding="utf-8")
+    build_indexed_subset(completed, "all", listing, reference_assembly="GRCh38")
+    with caplog.at_level(logging.INFO):
+        assert validate_store(completed, byte_genome=genome).ok
+    lines = [m for m in caplog.messages if "units compared cell by cell" in m]
+    assert lines, "the subset walk reports how many units it compared"
+    assert all(re.search(r"\b0 of \d+ units compared cell by cell", m) for m in lines), lines
+
+
+def test_a_subset_score_plane_whose_declared_fill_is_not_255_is_refused(
+    completed: Path, genome: Path, tmp_path: Path
+) -> None:
+    """The subset's `r2_pred` is held to the plane's contract (dtype and fill, spec §15.1), not
+    only to a dtype string: a fill of 0 would read every unwritten cell as a score."""
+    from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
+    from opengwasdb.store import arrays as store_arrays
+
+    release = open_release(completed)
+    axis = release.variant_axis(aliases=False)
+    cpras = list(axis.identity_by_indices(
+        np.arange(axis.n_variants, dtype=np.int64), expect_space=axis.index_space)["cpra"])
+    listing = tmp_path / "all.txt"
+    listing.write_text("\n".join(cpras) + "\n", encoding="utf-8")
+    build_indexed_subset(completed, "all", listing, reference_assembly="GRCh38")
+    assert validate_store(completed, byte_genome=genome).ok
+    subset = _data(completed)["indexed_subsets"]["all"]
+    codes = np.asarray(subset["r2_pred"][...])
+    store_arrays.create_array(
+        subset, "r2_pred", store_arrays.ArrayRole.INDEXED_SUBSET_PLANE, data=codes,
+        fill_value=0, overwrite=True,
+    )
+    found = [
+        f.message for f in validate_store(completed, byte_genome=genome).findings
+        if "indexed subset 'all' r2_pred has fill value 0, not 255" in f.message
+    ]
+    assert found

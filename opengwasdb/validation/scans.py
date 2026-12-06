@@ -38,7 +38,8 @@ import numpy as np
 
 from opengwasdb.encoding.banding import BYTES_PER_CELL, band_limits, band_rows, window_cells
 from opengwasdb.encoding.codec import StoreCodec
-from opengwasdb.encoding.r2_pred import R2_NONE
+from opengwasdb.encoding.r2_pred import imputed_from_codes as imputed_from_codes
+from opengwasdb.encoding.r2_pred import score_plane_problem as score_plane_problem
 from opengwasdb.store.arrays import R2_PRED, SE_COEFFICIENTS, SE_EXACT
 from opengwasdb.store_reader.arrays import array_length, inner_chunk_of
 from opengwasdb.store_reader.associations import Tally, non_canonical
@@ -706,24 +707,6 @@ def _read_mask(
     if codes is None:
         return None, None
     return imputed_from_codes(codes), codes
-
-
-def imputed_from_codes(codes: np.ndarray) -> np.ndarray:
-    """The one imputed predicate for a component that scores its fills: a cell is imputed
-    where its `r2_pred` code is not `R2_NONE`. Compared to the sentinel, never decoded."""
-    imputed: np.ndarray = (np.asarray(codes) != R2_NONE).astype(np.uint8)
-    return imputed
-
-
-def score_plane_problem(array: Any) -> str | None:
-    """What is wrong with an `r2_pred` array's stored type, if anything (spec §15.1): it is
-    `uint8` with fill value `R2_NONE`. Judged on the stored array, before any code is read,
-    so no copy is ever narrowed into a value it does not hold."""
-    if array.dtype != np.uint8:
-        return f"is {array.dtype}, not uint8"
-    if int(array.fill_value) != R2_NONE:
-        return f"has fill value {array.fill_value}, not {R2_NONE}"
-    return None
 
 
 def _dense_band_se(

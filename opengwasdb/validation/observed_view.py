@@ -51,7 +51,7 @@ import numpy as np
 
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
 from opengwasdb.encoding.codec import se_above_bound
-from opengwasdb.encoding.r2_pred import R2_NONE
+from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
 from opengwasdb.layouts.dense.complete import completion_band_rows
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.store.open import OpenGWASDBStore, open_store, records_se_out_of_range
@@ -179,7 +179,7 @@ class _Planes:
             return _Cells(z, se, eaf, raw)
         # A 0.4.0 completed grid stores scores: a cell is imputed where its code is not
         # `R2_NONE`, compared to it and never decoded.
-        return _Cells(z, se, eaf, (raw != R2_NONE).astype(np.uint8), raw)
+        return _Cells(z, se, eaf, imputed_from_codes(raw), raw)
 
     @property
     def n_rows(self) -> int:

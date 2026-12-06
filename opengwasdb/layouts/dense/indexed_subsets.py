@@ -81,7 +81,7 @@ from ogquery.cpra_query import SWAPPED_ALLELES, VariantMiss, parse_cpra
 
 from opengwasdb.encoding import StoreCodec
 from opengwasdb.encoding.codec import write_exact_table
-from opengwasdb.encoding.r2_pred import R2_NONE
+from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes, score_plane_problem
 from opengwasdb.encoding.timing import log_phase, log_progress, progress_every
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.arrays import R2_PRED, SE_COEFFICIENTS
@@ -1972,7 +1972,12 @@ def _check_imputed_shape(
         errors.append(
             f"indexed subset {name!r} {mask} shape {actual} does not match {expected_shape}"
         )
-    if str(group[mask].dtype) != "uint8":
+    if mask == R2_PRED:
+        # The score plane's stored type and fill are the plane's own contract (spec §15.1).
+        problem = score_plane_problem(group[mask])
+        if problem is not None:
+            errors.append(f"indexed subset {name!r} {mask} {problem}")
+    elif str(group[mask].dtype) != "uint8":
         errors.append(
             f"indexed subset {name!r} {mask} has dtype {group[mask].dtype}, not uint8"
         )
@@ -3152,8 +3157,7 @@ def _as_flags(context: _DecodeContext, mask: np.ndarray | None) -> np.ndarray | 
     code is not `R2_NONE` under 0.4.0. The EAF decoder reads flags, never a score."""
     if mask is None or not context.scored:
         return mask
-    flags: np.ndarray = (np.asarray(mask) != R2_NONE).astype(np.uint8)
-    return flags
+    return imputed_from_codes(mask)
 
 
 def _index_imputed_band(
@@ -3236,7 +3240,7 @@ def _index_mask_error(
     if context.scored:
         if (np.asarray(index_imputed) == 0).any():
             return f"indexed subset {name!r} r2_pred holds a code of 0, which no fill carries"
-        index_imputed = (np.asarray(index_imputed) != R2_NONE).astype(np.uint8)
+        index_imputed = imputed_from_codes(index_imputed)
     se_missing = (
         index_se_raw == SE_MISSING if encoding.se.is_residual else np.isnan(index_se_raw)
     )

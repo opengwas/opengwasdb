@@ -23,6 +23,7 @@ import numpy as np
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
 from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
+from opengwasdb.encoding.r2_pred import score_plane_problem
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
@@ -45,7 +46,7 @@ from opengwasdb.validation.rules.csr import is_overflow
 from opengwasdb.validation.rules.encoding import plane_label
 from opengwasdb.validation.rules.release import REQUIRED, FoldByFormat
 from opengwasdb.validation.rules.variants import is_0_4_0
-from opengwasdb.validation.scans import ASSOCIATIONS, Block, score_plane_problem, sequence_offsets
+from opengwasdb.validation.scans import ASSOCIATIONS, Block, sequence_offsets
 from opengwasdb.validation.scans import completed as release_completed
 
 #: The rule every value rule on a completed grid runs after.
