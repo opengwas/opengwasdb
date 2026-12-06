@@ -20,7 +20,8 @@ from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
-from tests.splice_releases import answer_proof_stood_down
+from tests.splice_releases import answer_proof_stood_down, scores_of
+from tests.test_cpra_completion import _project_on_the_first_eigenvector
 from tests.test_cpra_hybrid import _HEADER, _VCF, _row
 from tests.test_cpra_panel_completion import _digest, native_panel
 
@@ -128,7 +129,10 @@ def _build_seed(tmp_path: Path) -> None:
         ("1", 100_013, "C", "T", -0.9, 0.1, 0.4),
         ("1", 100_023, "C", "T", 0.2, 0.1, 0.3),  # The Byte Genome's REF here is G.
     ], key=lambda row: row[1]))
-    source_rows = sorted(common, key=lambda row: row[1])
+    # Two more of the panel's rows, so every source Analysis has tags and completion imputes
+    # its other two: scored cells for the add to carry (#562).
+    tags = [("1", 100_004, "CA", "C", 0.3, 0.1, 0.3), ("1", 100_011, "C", "T", 0.4, 0.1, 0.7)]
+    source_rows = sorted([*common, *tags], key=lambda row: row[1])
     bad_source_rows = [
         ("1", 100_023, "C", "T", 0.2, 0.1, 0.3),
         ("1", 100_024, "C", "T", 0.2, 0.1, 0.3),
@@ -158,15 +162,20 @@ def _build_seed(tmp_path: Path) -> None:
     observed = tmp_path / "source.observed"
     _cli("build-hybrid", str(source_input), str(observed), *build, "--release-id", "base-observed",
          "--admission-record", str(tmp_path / "base-admission"))
-    _cli("complete-hybrid", str(observed), str(source), *complete, "--release-id", "base-complete")
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)  # the fit's own projection, so it imputes
+        _cli("complete-hybrid", str(observed), str(source), *complete,
+             "--release-id", "base-complete")
     record = _source_record(source, axis, dbsnp, tmp_path / "source.json")
     observed_inc = tmp_path / "increment.observed"
     increment = tmp_path / "increment"
     _cli("build-hybrid", str(inc_input), str(observed_inc), *build, "--release-id", "inc-observed",
          "--admission-record", str(tmp_path / "inc-admission"), "--increment-of", str(source),
          "--source-record", str(record), "--checkpoint")
-    _cli("complete-hybrid", str(observed_inc), str(increment), *complete,
-         "--release-id", "inc-complete", "--increment-of", str(source))
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        _cli("complete-hybrid", str(observed_inc), str(increment), *complete,
+             "--release-id", "inc-complete", "--increment-of", str(source))
     assert (record, reference) == (tmp_path / "source.json", [
         "--byte-genome", str(genome), "--dbsnp", str(tmp_path / "dbsnp" / "table")])
 
@@ -177,6 +186,7 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
 ) -> None:
     source, increment, record, references = completed_pair
     original = release_fingerprint(source), release_fingerprint(increment)
+    kept_scores = scores_of(source, ["base-0", "base-1"])
     destination = tmp_path / "spliced"
     cpra = "1:100013:C:T"
     with open_release(source).query() as query:
@@ -227,6 +237,8 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
         kept = query.lookup(["1:100003:T:C"], ["base-0"])
         assert kept["z"].tolist() == held["z"].tolist()
         assert kept["eaf"].tolist() == held["eaf"].tolist()
+    # Splicing an Analysis in leaves every remaining cell its status, score and effective N.
+    assert scores_of(destination, ["base-0", "base-1"]) == kept_scores
 
     payload = table / "snv_rsid.npy"
     stat = payload.stat()

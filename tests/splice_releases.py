@@ -27,6 +27,7 @@ import shutil
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import Any
 
 from clump_stores import (
     LD_STORE,
@@ -220,3 +221,29 @@ def build_published(
 def copied(store: Path, directory: Path) -> Path:
     """A private copy of a built release, for a test that writes into it."""
     return Path(shutil.copytree(store, directory / store.name))
+
+
+def scores_of(
+    release: Path, analyses: list[str], *, imputed: bool = True
+) -> dict[tuple[str, str], tuple[str, Any, Any]]:
+    """Every cell the named Analyses hold, by (CPRA, Analysis): its status, `r2_pred` and
+    `effective_n` as the pinned reader returns them (NaN as None), so a splice that moves a
+    cell is compared by what it says and not by where it sits. Unless `imputed` is False, at
+    least one cell is imputed: a fixture with none proves nothing about a score."""
+    import numpy as np
+    from ogquery.release import open_release
+
+    found: dict[tuple[str, str], tuple[str, Any, Any]] = {}
+    with open_release(release).query() as query:
+        table = query.variants_table()
+        for analysis in analyses:
+            rows = query.analysis(analysis)
+            for i in range(rows.count):
+                scored = [float(rows[name][i]) for name in ("r2_pred", "effective_n")]
+                found[(table[int(rows["variant_index"][i])]["cpra"], analysis)] = (
+                    str(rows["association_status"][i]),
+                    *(None if np.isnan(x) else x for x in scored),
+                )
+    assert not imputed or any(
+        status == "imputed" and r2 is not None for status, r2, _ in found.values()), found
+    return found

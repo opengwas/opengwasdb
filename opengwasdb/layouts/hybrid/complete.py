@@ -62,6 +62,7 @@ from opengwasdb.encoding.association_codec import (
     storable,
 )
 from opengwasdb.encoding.planes import write_dense_cells
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.layouts.dense.build import write_analyses_tsv
@@ -85,7 +86,7 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
-from opengwasdb.store.arrays import SE_EXACT, open_group_for_write
+from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
 from opengwasdb.store.collisions import CollisionRecord, recorded
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
@@ -1056,7 +1057,7 @@ def _write_crossover_cells(
             values.z,
             values.se,
             values.eaf if "eaf" in root else None,
-            imputed=np.zeros(len(row_idx), dtype=np.uint8),
+            imputed=np.zeros(len(row_idx), dtype=np.uint8) if "imputed" in root else None,
         ),
         Placement.pairs(row_idx, col_idx, int(root["z"].shape[1])),
         where="complete-hybrid, a crossover fold",
@@ -1065,6 +1066,10 @@ def _write_crossover_cells(
     )
     _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
     write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
+    if R2_PRED in root:
+        # A 0.4.0 component marks an observed cell by code 255 and no score (§15.1): the
+        # crossover is an observation, so it stands in place of whatever fill was there.
+        write_shard_cells(root[R2_PRED], row_idx, col_idx, np.full(len(row_idx), R2_NONE, np.uint8))
     _fold_exact_se(root, row_idx, col_idx, values.se)
     se_codes: np.ndarray = encoded.se
     return se_codes

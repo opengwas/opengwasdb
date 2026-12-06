@@ -3752,6 +3752,13 @@ reads, for a 0.4.0 component, as `r2_pred`, judged by the rule below: the chunk 
 Top-Hit tiers (§18) and the completion totals (§12), where "the cells the imputed mask
 marks" are the cells whose code is not `255`.
 
+**A Hybrid's Ragged Overflow is the exception: it holds no `r2_pred`**, nor `imputed`
+(ADR 0026). Reference Completion targets only the Dense Component, so every Overflow
+association is observed and has no score; a reader treats it as code `255`. A panel crossover
+folded from the Overflow into the Dense Component is an observation too: its cell holds code
+`255`, replacing any fill that was there. A Hybrid's Dense Component stores `r2_pred` as a
+Dense release does.
+
 The presence rule above is unchanged, and the score takes the mask's place in the
 state derivation:
 
@@ -4647,7 +4654,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.mask` | grid, sequence | check | a completed component carries a mask of its shape, and a grid binary panel flags |
 | `completion.one_mask` | grid, sequence | check | a component carries one imputed mask, `imputed` or `r2_pred`, never both (§15.1) |
 | `completion.r2_pred_dtype` | grid, sequence | check | an `r2_pred` plane is `uint8` (§15.1) |
-| `completion.score_required` | grid, sequence | check | a 0.4.0 completed component of a layout whose writer stores `r2_pred` carries no `imputed` mask (§15.1); Dense since #560, Ragged since #561, Hybrid as its writer converts |
+| `completion.score_required` | grid, sequence | check | a 0.4.0 completed component carries no `imputed` mask (§15.1): every layout, a Hybrid's Dense Component as a Dense release. A Hybrid's Overflow is no completed component: it holds no mask of either kind, which `csr.observed_only` holds. Through `validate`, the pinned reader refuses a Dense Component carrying `imputed`, and an Overflow carrying either mask, at opening, reported as `manifest.loads`; these rules are the backstop for a reader that opens it |
 | `completion.ld_panel` | release | check | a completion that records any of the LD panel fields added at #327 (§12.1) records all five, the digest is a sha256, a `digest`-sourced `ld_panel_id` is the digest's `sha256:` prefix, and a Hybrid's root and Dense Component record the same panel; an error |
 | `completion.ld_panel_genome` | release | check | a completion that records a CPRA-native panel (§13.3: any of `ld_panel_format`, `ld_panel_sequence_digest`, `ld_panel_sources`, or `panel_indels.reference_from` `cpra`) records its five #327 fields and all three, each source with its `kind`, `id`, `location`, `n_blocks` and a SHA-256 `digest`, and its `ld_panel_sequence_digest` is the release's own `cpra_normal_form.sequence.digest`; an error |
 | `completion.ld_panel_unrecorded` | release | check, warning | a completion records the LD panel fields added at #327; a **warning**, since an earlier completion records only `ld_panel_id` (the one name every completion carried) and its `format_version` is unchanged |
@@ -5047,7 +5054,7 @@ than 255. So a cell the source observed must carry 255 in `TARGET` (else
 code of 0, or a code other than 255 on a cell whose Z or SE is missing. A completed 0.4.0
 `TARGET`, or its Dense Component, with no `r2_pred`, or carrying `imputed`, is refused (exit
 `2`). The 0.3 series and earlier keep the `imputed` rules as written. The Dense check, and a Hybrid's
-Dense Component through it, enforce this form (#560), and so does the Ragged check (#561).
+Dense Component through it, enforce this form (#560), and so does the Ragged check (#561). A Hybrid's Overflow holds no mask of either kind, and a crossover folded into the Dense Component carries code `255` and no score (#562).
 
 - **Exhaustive axis check.** Every `SOURCE` variant is mapped to `TARGET` by its key, and the
   map must be complete and strictly increasing (order preserved). Both releases must list the

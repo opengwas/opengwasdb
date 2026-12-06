@@ -33,7 +33,6 @@ from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
 from opengwasdb.store_reader.encoding.plan import expected_mask_array
-from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.validation.rule import Check, Kind, Rule, Severity, Skip, Target
 from opengwasdb.validation.rules.associations import (
     VALUE_KINDS,
@@ -54,18 +53,13 @@ from opengwasdb.validation.scans import completed as release_completed
 MASK = "completion.mask"
 
 
-#: The layouts whose writer stores `r2_pred`, so that a 0.4.0 completed component of one
-#: that carries `imputed` is refused (ruling 6). #560 turned it on for Dense and #561 for
-#: Ragged; #562 adds HYBRID in the commit that converts its writer, by adding the layout.
-SCORED_LAYOUTS = frozenset({PrimaryStorageLayout.DENSE, PrimaryStorageLayout.RAGGED})
-
-
 def _scored_component(target: Target) -> bool:
-    """A completed component of a layout whose writer stores `r2_pred`, in a format whose
-    completed components store it: ogquery says which array that is (`expected_mask_array`)."""
+    """A completed component of a format whose completed components store `r2_pred`: ogquery
+    says which array that is (`expected_mask_array`). Every layout is covered: Dense, Ragged,
+    and a Hybrid's Dense Component, which is a Dense release of its own; a Hybrid's Overflow
+    is observed by construction and is no completed component (`completed`)."""
     return (
         completed(target)
-        and target.layout in SCORED_LAYOUTS
         and expected_mask_array(True, target.store.manifest.format_version) == R2_PRED
     )
 

@@ -54,6 +54,7 @@ from opengwasdb.overview import write_overview_html
 from opengwasdb.store.arrays import (
     create_array,
     create_group,
+    imputed_flags,
     open_group_for_write,
     refuse_under_consolidated_metadata,
 )
@@ -235,8 +236,10 @@ def _tier_component(
     offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
     vi = np.asarray(rows.variant_index, dtype=np.int64)
     shared = vi if to_shared is None else to_shared[vi]
+    # The tier's stored mask, `imputed` flags or 0.4.0 `r2_pred` codes, as flags (never the
+    # raw codes cast to bool: 255 means observed).
     imputed = (np.zeros(len(vi), dtype=bool) if rows.imputed is None
-               else np.asarray(rows.imputed, dtype=bool))
+               else imputed_flags(tier.mask_name or "imputed", rows.imputed).astype(bool))
     return TierComponent(label, release, tier, rows, offsets, shared, overflow, imputed)
 
 

@@ -73,6 +73,7 @@ from zarr.storage import LocalStore
 # (ADR 0056), so no array is created here without it. `array_length` and
 # `open_group`'s read mode are its; `array_length` is re-exported because
 # opengwasdb-stores imports it from here.
+from opengwasdb.encoding.r2_pred import imputed_from_codes
 from opengwasdb.store_reader import arrays as reader_arrays
 from opengwasdb.store_reader.arrays import array_length as array_length
 from opengwasdb.store_reader.arrays import inner_chunk_of
@@ -752,6 +753,15 @@ def mask_plane(group: Any) -> str | None:
     """The name of the stored imputed mask a group carries: `imputed` (0.3.x), else
     `r2_pred` (0.4.0); None where it holds neither."""
     return next((name for name in MASK_PLANES if name in group), None)
+
+
+def imputed_flags(mask: str, values: Any) -> np.ndarray:
+    """The 0/1 imputed flags of a stored mask plane `mask`'s `values`: `imputed`'s own, or,
+    for `r2_pred`, the cells whose code is not `R2_NONE` (`imputed_from_codes`, the one
+    predicate)."""
+    if mask == R2_PRED:
+        return imputed_from_codes(values)
+    return np.asarray(values)
 
 #: The Dense roles, by array path, for a Dense Observed-Only or
 #: Reference-Completed `data.zarr`.  The converter walks the source tree and

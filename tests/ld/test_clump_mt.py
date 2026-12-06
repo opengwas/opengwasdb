@@ -352,6 +352,9 @@ def _x_panel(root: Path, row: tuple[Any, ...]) -> Path:
         f"CHR\tSNP\tOA\tEA\tEAF\tBP\tREF\n{chrom}\t{chrom}:{pos}:{ref}:{alt}\t{ref}\t{alt}"
         f"\t0.3\t{pos}\t{ref}\n", encoding="utf-8")
     np.savez_compressed(block / f"{pos}-{pos}.ldeig", values=np.ones(1), vectors=np.ones((1, 1)))
+    # A panel keyed on read states its block's sample count: the score shrinks by it (#556).
+    (block / f"{pos}-{pos}.provenance.json").write_text(
+        json.dumps({"n_individuals": 500}), encoding="utf-8")
     return root
 
 
@@ -443,6 +446,28 @@ def test_splice_refuses_disagreement_between_components_clump_pins(
     assert "Dense Component and Ragged Overflow" in refused.stderr
     assert not destination.exists()
 
+
+
+@pytest.mark.timeout(30)
+def test_a_0_4_0_completed_store_s_observed_tier_rows_are_not_marked_imputed(
+    haploid_source: Path,
+) -> None:
+    """A tier of a 0.4.0 completed component stores `r2_pred` codes, 255 on an observed row.
+    The clumping reads imputed as "code is not 255", never as the raw code cast to bool,
+    which would mark every row imputed (#562)."""
+    from opengwasdb.clumps import ancestries, tier_components
+    from opengwasdb.encoding.r2_pred import R2_NONE
+    from opengwasdb.store.open import open_store
+
+    opened = open_store(haploid_source)
+    assert opened.manifest.format_version == "0.4.0"
+    components = tier_components(opened, len(ancestries(opened)))
+    held = [(c, np.asarray(c.rows.imputed)) for c in components if not c.overflow]
+    assert held and all(codes.size and (codes == R2_NONE).all() for _, codes in held), (
+        "fixture: the Dense tier holds observed hits only, every code 255"
+    )
+    for component, _ in held:
+        assert not component.imputed.any()
 
 
 @pytest.mark.timeout(30)
