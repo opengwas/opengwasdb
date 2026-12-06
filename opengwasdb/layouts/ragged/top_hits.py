@@ -127,7 +127,9 @@ def _collect_ragged_candidates(
     offsets = csr.offsets
     n_analyses = len(offsets) - 1
     loosest = reader_stats.z_critical(max(thresholds))
-    mask = _mask_column(csr)
+    # The tier copies the component's mask under its own name (the reader's): `r2_pred`, the
+    # codes as stored, for a 0.4.0 completion (spec §15.1); `imputed` for a 0.3.x one.
+    mask = csr.mask_name
     has_eaf = csr.can_report_frequencies
 
     parts: dict[str, list[np.ndarray]] = {
@@ -153,15 +155,6 @@ def _collect_ragged_candidates(
 
     columns = _concat_candidate_parts(parts)
     return columns, n_analyses
-
-
-def _mask_column(csr: RaggedCSRReader) -> str | None:
-    """The tier column the component's mask is copied to: `r2_pred`, its codes as stored,
-    for a 0.4.0 completion that scores its fills (spec §15.1); `imputed` for one with a
-    0.3.x mask; none for an Observed-Only component."""
-    if not csr.has_imputed:
-        return None
-    return R2_PRED if csr.scored else "imputed"
 
 
 def build_ragged_top_hit_indexes(

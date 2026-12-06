@@ -183,3 +183,27 @@ def test_a_completion_naming_other_analyses_than_it_writes_is_refused(tmp_path):
         )
     with pytest.raises(ValueError, match="1 Analysis ids name a sequence of 2 Analyses"):
         writer.flush(tmp_path, StoreEncoding(z=PLAN.z, se=SeEncoding(kind="float16")))
+
+
+def test_a_writer_refuses_scores_it_cannot_store_and_a_second_kind_of_mask():
+    """A 0.4.0 completion's codes (#561, spec §15.1): `uint8`, never 0, and one mask per
+    sequence, whether the second kind comes beside the first or with a later Analysis."""
+    one = np.array([1], dtype=np.int32), np.array([1.0], np.float32), np.array([0.1], np.float32)
+
+    def add(writer, **mask):
+        writer.add_analysis(*one, phenotype_sd=PhenotypeSd.APPLIED, where="the test", **mask)
+
+    codes, flags = np.array([200], np.uint8), np.array([1], np.uint8)
+    with pytest.raises(ValueError, match="this writer was given both"):
+        add(RaggedCSRWriter(N_VARIANTS), imputed=flags, r2_code=codes)
+    for first, then in (({"r2_code": codes}, {"imputed": flags}),
+                        ({"imputed": flags}, {"r2_code": codes})):
+        writer = RaggedCSRWriter(N_VARIANTS)
+        add(writer, **first)
+        add(writer)  # an Analysis given no mask is neither kind
+        with pytest.raises(ValueError, match="this writer was given both"):
+            add(writer, **then)
+    with pytest.raises(ValueError, match=r"1 cell\(s\) carry r2_pred code 0"):
+        add(RaggedCSRWriter(N_VARIANTS), r2_code=np.array([0], np.uint8))
+    with pytest.raises(TypeError, match="r2_pred codes are uint8, not int64"):
+        add(RaggedCSRWriter(N_VARIANTS), r2_code=np.array([200]))

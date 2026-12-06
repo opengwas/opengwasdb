@@ -40,7 +40,7 @@ from opengwasdb.encoding.codec import (
 )
 from opengwasdb.encoding.memory import EXCEPTION_CELLS_PER_RESULT_BYTE, pool_workers
 from opengwasdb.encoding.planes import write_se_coefficients
-from opengwasdb.encoding.r2_pred import R2_NONE
+from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
@@ -240,6 +240,9 @@ class RaggedCSRWriter:
         #: completion's score plane in the imputed mask's place (epic #556, spec §15.1),
         #: held lazily as `imputed` is. A writer holds one kind of mask, never both.
         self._r2_codes: list[np.ndarray | None] = []
+        #: The mask the sequence carries, `r2_pred` or `imputed`, recorded when the first
+        #: Analysis given one is added (`_held_codes`); None while none has been.
+        self._mask_kind: str | None = None
         #: Per Analysis, how many of its associations `storable` left out for
         #: an SE above `float16`'s range (issue #338), and how many of those
         #: were a completion's imputed cells.
@@ -327,17 +330,19 @@ class RaggedCSRWriter:
         A cell is imputed where its code is not `R2_NONE`. A code of 0 is refused, since
         completion drops such a fill, and so is a writer given both kinds of mask: its
         sequence carries one."""
-        flagged = imputed is not None or any(f is not None for f in self._imputed)
-        scored = r2_code is not None or any(c is not None for c in self._r2_codes)
-        if flagged and scored:
+        offered = ((R2_PRED, r2_code), ("imputed", imputed))
+        given = [kind for kind, mask in offered if mask is not None]
+        if len(given) == 2 or (given and self._mask_kind not in (None, given[0])):
             raise ValueError(
                 f"{where}: a sequence carries one imputed mask, `imputed` or `r2_pred`; "
                 "this writer was given both"
             )
+        if given:
+            self._mask_kind = given[0]
         if r2_code is None:
             return imputed, None
         codes = _judged_codes(np.asarray(r2_code), where)
-        return (codes != R2_NONE).astype(np.uint8), codes
+        return imputed_from_codes(codes), codes
 
     @property
     def se_out_of_range(self) -> np.ndarray:
@@ -1200,18 +1205,13 @@ class RaggedCSRWriter:
     def _mask_plane(self) -> str | None:
         """The imputed mask this writer's sequence carries: `r2_pred` when an Analysis
         was given codes, `imputed` when one was given flags, else none."""
-        if any(codes is not None for codes in self._r2_codes):
-            return R2_PRED
-        if any(flags is not None for flags in self._imputed):
-            return "imputed"
-        return None
+        return self._mask_kind
 
     def _gather_imputed(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
         """The imputed flags for flat cells `[lo, hi)`; 0 for an Analysis given none.
-        A scored sequence's flags are its codes compared to `R2_NONE`, never decoded."""
+        A scored sequence's flags are the one imputed predicate's (`imputed_from_codes`)."""
         if self._mask_plane == R2_PRED:
-            flags: np.ndarray = (self._gather_r2(offsets, lo, hi) != R2_NONE).astype(np.uint8)
-            return flags
+            return imputed_from_codes(self._gather_r2(offsets, lo, hi))
         return self._gather_held(self._imputed, offsets, lo, hi, 0, np.uint8)
 
     def _gather_r2(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:

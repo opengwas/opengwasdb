@@ -61,7 +61,7 @@ def inputs(tmp_path_factory: pytest.TempPathFactory) -> _Inputs:
     return make_inputs(tmp_path_factory.mktemp("cpra-ragged"))
 
 
-#: The on-read panel's one block, `1/100005-100022`: (SNP, bp, EA, EAF of EA, REF).
+#: The on-read panel's one block, `1/100005-100022`: (variant key, bp, EA, EAF of EA, REF).
 PANEL_BLOCK = "100005-100022"
 PANEL_ROWS = [
     ("1:100005:A:AA", 100_005, "A", 0.2, "AA"),
@@ -451,24 +451,112 @@ def test_a_0_4_0_ragged_component_carrying_imputed_in_place_of_r2_pred_is_refuse
     """Ruling 6 of epic #556, for Ragged (#561): a 0.4.0 completed component scores its fills,
     and one carrying `imputed` (or nothing) in `r2_pred`'s place is refused on opening, so
     `validate` names it at its first rule and judges nothing else of it."""
-    import numpy as np
-
-    from opengwasdb.store import arrays as store_arrays
-
-    for replacement, said in (
-        ("imputed", "carries an 'imputed' mask; 0.4.0 stores 'r2_pred' in its place"),
-        (None, "carries no 'r2_pred' score plane"),
-    ):
-        store = _r2_destination(written, tmp_path / str(replacement))
-        ragged = _ragged(store)
-        flags = (np.asarray(ragged["r2_pred"][...]) != 255).astype(np.uint8)
-        del ragged["r2_pred"]
-        if replacement is not None:
-            store_arrays.create_array(
-                ragged, replacement, store_arrays.ArrayRole.ASSOCIATION_SEQUENCE, data=flags
-            )
+    for replacement, said in _MASK_REPLACEMENTS:
+        store = _replaced_mask(written, tmp_path / str(replacement), replacement)
         failed = _failed(inputs, store)
         assert set(failed) == {"manifest.loads"}
         assert len(failed["manifest.loads"]) == 1
         assert "Ragged component" in failed["manifest.loads"][0]
         assert said in failed["manifest.loads"][0]
+
+
+#: Each way a 0.4.0 completed sequence can lack its score plane, and what the reader says of it.
+_MASK_REPLACEMENTS = (
+    ("imputed", "carries an 'imputed' mask; 0.4.0 stores 'r2_pred' in its place"),
+    (None, "carries no 'r2_pred' score plane"),
+)
+
+
+def _replaced_mask(written: Path, where: Path, replacement: str | None) -> Path:
+    """A copy of the completed release whose `r2_pred` is gone, `replacement` (0/1 flags of
+    the same cells) in its place where one is named."""
+    from opengwasdb.store import arrays as store_arrays
+
+    store = _r2_destination(written, where)
+    ragged = _ragged(store)
+    flags = (np.asarray(ragged["r2_pred"][...]) != 255).astype(np.uint8)
+    del ragged["r2_pred"]
+    if replacement is not None:
+        store_arrays.create_array(
+            ragged, replacement, store_arrays.ArrayRole.ASSOCIATION_SEQUENCE, data=flags
+        )
+    return store
+
+
+# ── #561: check-observed-view judges a 0.4.0 Ragged target's r2_pred (spec §20.4) ──
+
+
+def _observed_view(inputs: _Inputs, target: Path) -> dict:
+    """The Ragged check's verdict on `target` against the source, every Analysis compared."""
+    from opengwasdb.validation.observed_view import check_observed_view
+
+    return check_observed_view(
+        inputs.source, target, seed=2, n_random=10, ld_panel=inputs.panel
+    ).record
+
+
+def _edited_codes(written: Path, where: Path, edit) -> Path:
+    """A copy of the completed release whose flat `r2_pred` codes, `z` and `se` `edit`
+    changes in place, given the release's codec to read and write missing markers (and,
+    to read only, each row's variant index and the per-variant panel frequency)."""
+    from opengwasdb.store import open_store
+    from opengwasdb.store_reader.encoding.codec import StoreDecoder
+
+    store = _r2_destination(written, where)
+    ragged = _ragged(store)
+    edited = ("r2_pred", "z", "se")
+    planes = {
+        name: np.asarray(ragged[name][...])
+        for name in (*edited, "variant_index", "eaf_reference")
+    }
+    edit(planes, StoreDecoder(open_store(store).manifest.encoding))
+    for name in edited:
+        ragged[name][...] = planes[name]
+    return store
+
+
+def test_ragged_observed_view_names_an_observed_row_carrying_a_code(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    """The handoff's seam: an observed cell with a code other than 255 is named."""
+    clean = _observed_view(inputs, written)
+    assert clean["passed"] and clean["totals"]["imputed"] == 2  # the two fills
+
+    def score_an_observed_row(planes: dict, codec) -> None:
+        # One on a panel variant, so a reader that takes it as imputed has the panel's
+        # frequency to read it with, and its residual SE decodes (ADR 0037 §4).
+        on_panel = np.isfinite(planes["eaf_reference"][planes["variant_index"]])
+        observed = (planes["r2_pred"] == 255) & ~codec.missing_mask(planes["z"]) & on_panel
+        planes["r2_pred"][np.flatnonzero(observed)[0]] = 100
+
+    verdict = _observed_view(inputs, _edited_codes(written, tmp_path, score_an_observed_row))
+    assert not verdict["passed"]
+    assert verdict["totals"]["observed_marked_imputed"] == 1
+    assert verdict["totals"]["imputed_mask_invalid"] == 0
+    assert "observed_marked_imputed" in verdict["failing_counters"]
+
+
+def test_ragged_observed_view_counts_a_code_0_on_a_missing_row_once(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    """§20.4: `imputed_mask_invalid` counts "a code of 0, or a code other than 255 on a cell
+    whose Z or SE is missing": one cell that is both is one invalid cell."""
+
+    def zero_a_missing_fill(planes: dict, codec) -> None:
+        row = np.flatnonzero(planes["r2_pred"] != 255)[0]
+        planes["r2_pred"][row] = 0
+        planes["z"][row] = codec.z_fill_value
+        planes["se"][row] = codec.se_fill_value
+
+    verdict = _observed_view(inputs, _edited_codes(written, tmp_path, zero_a_missing_fill))
+    assert not verdict["passed"]
+    assert verdict["totals"]["imputed_mask_invalid"] == 1
+
+
+def test_ragged_observed_view_refuses_a_target_without_its_score_plane(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    for replacement, said in _MASK_REPLACEMENTS:
+        store = _replaced_mask(written, tmp_path / str(replacement), replacement)
+        with pytest.raises(ObservedViewRefused, match=said):
+            _observed_view(inputs, store)

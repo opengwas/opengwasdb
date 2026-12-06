@@ -65,14 +65,13 @@ from opengwasdb.completion.regions import (
     inside,
     region_blocks,
 )
-from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.index.release_index import QUALITY_BLOCKS, ReleaseIndex, UnreadableIndex
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_inputs
 from opengwasdb.model.regions import Region, RegionTable, RegionTableError, read_store_regions
-from opengwasdb.store.arrays import R2_PRED
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.associations import Cells, CsrReader, Inspection, State, Tally
+from opengwasdb.store_reader.associations.record import resolve_mask
 from opengwasdb.store_reader.enums import AssociationCoverage
 from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.stored import sequence_arrays
@@ -83,6 +82,7 @@ from opengwasdb.validation.observed_view import (
     _AxisMap,
     _AxisRows,
     _Cells,
+    _invalid_codes,
     _map_axis,
     _observed,
     _open_pair_releases,
@@ -94,6 +94,7 @@ from opengwasdb.validation.observed_view import (
     leaves_out,
     se_out_of_range_accounting,
 )
+from opengwasdb.validation.scans import imputed_from_codes
 
 __all__ = ["FAILING_COUNTERS", "STRATA", "check_ragged"]
 
@@ -227,18 +228,16 @@ def _open_pair(source_path: Path, target_path: Path) -> _Pair:
 
 
 def _require_mask(group: Any, target: OpenGWASDBStore, path: Path) -> None:
-    """The completed target's imputed mask, by its format (spec §20.4): a 0.4.0 target
-    carries `r2_pred` and no `imputed` (§15.1); an earlier one carries `imputed`."""
-    scored = carries_cpra(target.manifest.format_version)
-    expected, other = (R2_PRED, "imputed") if scored else ("imputed", R2_PRED)
-    if other in group:
-        raise ObservedViewRefused(
-            f"target store {path} carries a `{other}` array, which a "
-            f"{target.manifest.format_version} Reference-Completed component does not hold; "
-            f"it carries `{expected}` in its place"
+    """The completed target's imputed mask, judged by the reader that owns the rule
+    (`resolve_mask`, spec §20.4): a 0.4.0 target carries `r2_pred` and no `imputed`
+    (§15.1); an earlier one carries `imputed`. Whatever it refuses, the check refuses."""
+    try:
+        resolve_mask(
+            group, required=True, format_version=target.manifest.format_version,
+            source=f"target store {path}",
         )
-    if expected not in group:
-        raise ObservedViewRefused(f"target store {path} has no `{expected}` mask to check")
+    except ValueError as exc:
+        raise ObservedViewRefused(str(exc)) from exc
 
 
 def _open_group(path: Path, role: str) -> Any:
@@ -640,7 +639,8 @@ def _check_analysis(
     admitted: bool,
     region: np.ndarray,
 ) -> tuple[dict[str, int], dict[str, float]]:
-    """One Analysis's cells, compared by ALID through the exhaustive axis map; the target's
+    """One Analysis's cells, each source variant's against its row in the target (by CPRA
+    in a 0.4.0 pair, by ALID before), through the exhaustive axis map; the target's
     imputed flags are its mask as stored (`_imputed_flags`, spec §20.4)."""
     src = _decoded(pair.source_reader, analysis, pair.source_path)
     tgt = _decoded(pair.target_reader, analysis, pair.target_path)
@@ -670,7 +670,7 @@ def _check_analysis(
         "observed_in_source": int(source_observed.sum()),
         "imputed": int(is_imputed.sum()),
         "nan_rows": target_tally.count(State.MISSING),
-        "imputed_mask_invalid": target_tally.flags_not_binary + _scored_without_values(tgt),
+        "imputed_mask_invalid": _invalid_mask(tgt, target_tally),
         **_marker_counts(source_tally, target_tally),
         # Present-but-infinite cells on both sides: reported, never a failure (issue #337).
         "infinite_cells": count_infinite_cells(source_cells) + count_infinite_cells(target_cells),
@@ -695,24 +695,24 @@ def _check_analysis(
 
 def _imputed_flags(tgt: Inspection) -> np.ndarray:
     """The target's mask as 0/1 flags (other values kept, for the binary count): a 0.4.0
-    target's `r2_pred` codes compared to `R2_NONE`, never decoded (spec §15.1)."""
+    target's flags are the one imputed predicate's (`imputed_from_codes`, spec §15.1)."""
     flags: np.ndarray
     if tgt.flags is None:
         flags = np.zeros(len(tgt.z), dtype=np.uint8)
     elif tgt.scored:
-        flags = (np.asarray(tgt.flags) != R2_NONE).astype(np.uint8)
+        flags = imputed_from_codes(tgt.flags)
     else:
         flags = np.asarray(tgt.flags)
     return flags
 
 
-def _scored_without_values(tgt: Inspection) -> int:
-    """A 0.4.0 target's cells carrying a code other than `R2_NONE` while Z or SE is missing
-    (spec §20.4's `imputed_mask_invalid`); code 0 is the tally's `flags_not_binary`."""
-    if tgt.flags is None or not tgt.scored:
-        return 0
-    coded = np.asarray(tgt.flags) != R2_NONE
-    return int((coded & (np.isnan(tgt.z) | np.isnan(tgt.se))).sum())
+def _invalid_mask(tgt: Inspection, tally: Tally) -> int:
+    """§20.4's `imputed_mask_invalid`, each cell once: a 0.3.x flag other than 0 or 1, or a
+    0.4.0 code the plane cannot hold (`_invalid_codes`: a code of 0, or a code other than
+    255 on a cell the reader reads as not present)."""
+    if not tgt.scored or tgt.flags is None:
+        return tally.flags_not_binary
+    return _invalid_codes(_Cells(tgt.z, tgt.se, tgt.eaf, codes=np.asarray(tgt.flags)))
 
 
 def _left_out(pair: _Pair, source_cells: _Cells, present: np.ndarray) -> np.ndarray:
