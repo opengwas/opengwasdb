@@ -58,8 +58,9 @@ def raw_site_key(site: SourceKey) -> str:
 
 
 def split_raw_site_key(key: str) -> SourceKey:
-    """The site `raw_site_key` spelled as ``key``."""
-    chrom, pos, ref, alt = key.split(":")
+    """The site `raw_site_key` spelled as ``key``, or a Routing Key's. It is split from
+    the right: an allele never holds a colon, but a contig name may."""
+    chrom, pos, ref, alt = key.rsplit(":", 3)
     return chrom, int(pos), ref, alt
 
 

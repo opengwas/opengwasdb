@@ -60,6 +60,7 @@ from opengwasdb.variants.routing.keys import (
     hash_tagged,
     raw_site_key,
     routing_key,
+    split_raw_site_key,
 )
 from opengwasdb.variants.routing.unplaced import rsid_number
 
@@ -577,7 +578,7 @@ class RouteTable:
         association would be misplaced in silence. The keys the integer cannot
         spell exactly are hashed by `keys.key_hash`.
         """
-        _refuse_unbuildable(axes, verdicts, drops)
+        _refuse_unbuildable_axes(axes)
         indices = [{alid: i for i, alid in enumerate(axis)} for axis in axes]
         sites, targets, axis_ids, swapped = _placed_sites(site_alid, reoriented, indices)
         del indices
@@ -892,17 +893,10 @@ class RouteTable:
         return kept, int(np.count_nonzero(changed)), int(np.count_nonzero(verified))
 
 
-def _refuse_unbuildable(
-    axes: Sequence[Sequence[str]],
-    verdicts: Callable[[SourceKey], int] | None,
-    drops: Collection[tuple[str, bool]],
-) -> None:
-    """Refuse what `RouteTable.build` cannot build: no axis, or one too long for int32,
-    and drops by declaration with no verdicts to add them to."""
+def _refuse_unbuildable_axes(axes: Sequence[Sequence[str]]) -> None:
+    """Refuse axes `RouteTable.build` cannot place on: none, or one too long for int32."""
     if not axes or max(len(axis) for axis in axes) >= np.iinfo(np.int32).max:
         raise ValueError("a route table needs one or more axes, each shorter than int32")
-    if drops and verdicts is None:
-        raise ValueError("a route table given drops by declaration needs the verdicts")
 
 
 def _split_unplaced(
@@ -948,15 +942,26 @@ def _folded_verdicts(
     (#554), so a row of that spelling is dropped under its own reason, as it is where no
     other spelling was placed. One spelling that admits a declaration and another that
     drops it cannot both stand: refused, as `_refuse_folded_conflicts` refuses two
-    places."""
-    _add_drops(keys, column, drops)
+    places. Only the entries that can conflict are checked: each folded group's, and
+    each a drop was added to; one placed spelling's own verdicts never do.
+
+    Spellings of one key on GRCh38 settle alike under one declaration (§4.0 upper-cases
+    alleles first), so a native source never meets the refusal. Two hg19 sources can:
+    their case-variant spellings lift to one CPRA, and #543 drops one by its own distant
+    rsid (`lift_rsid_disagrees`) while the other admits the same declaration. That build
+    is refused; before #554 the dropped spelling's rows were placed, in silence, through
+    the other spelling's entry."""
+    checked = [_add_drops(keys, column, drops)]
     for group in _folded_groups(keys):
         column[group] = np.bitwise_or.reduce(column[group])
-    conflicting = np.zeros(len(column), dtype=bool)
+        checked.append(group)
+    at = np.concatenate(checked)
+    verdicts = column[at]
+    conflicting = np.zeros(len(at), dtype=bool)
     for declared in (True, False):
-        conflicting |= ((column & ADMITS[declared]) != 0) & ((column & DROPS[declared]) != 0)
+        conflicting |= ((verdicts & ADMITS[declared]) != 0) & ((verdicts & DROPS[declared]) != 0)
     if conflicting.any():
-        key = key_at(int(np.flatnonzero(conflicting)[0])).decode()
+        key = key_at(int(at[conflicting].min())).decode()
         raise ValueError(
             f"source key {key} has conflicting verdicts after case folding: one spelling "
             "admits a declaration another drops (spec §4.0, #517)"
@@ -966,21 +971,22 @@ def _folded_verdicts(
 
 def _add_drops(
     keys: _KeyIndex, column: np.ndarray, drops: Collection[tuple[str, bool]]
-) -> None:
+) -> np.ndarray:
     """Each of ``drops``' declaration's drop (`DROPS`) added, in place, to the entry its
-    Routing Key has, if any: only the sightings that placed nothing are looked up, never
-    every entry. A key with no entry is left with none: its rows are unmatched, and
-    counted under the same reason (`Gate.unplaced_unmatched`)."""
+    Routing Key has, if any, and the positions it was added at: only the sightings that
+    placed nothing are looked up, never every entry. A key with no entry is left with
+    none: its rows are unmatched, and counted under the same reason
+    (`Gate.unplaced_unmatched`)."""
     held = list(drops)
     if not held or not len(keys):
-        return
-    # A Routing Key is `chrom:pos:ref:alt`; no allele holds a colon, a contig name may.
-    chroms, poss, refs, alts = zip(*(key.rsplit(":", 3) for key, _ in held), strict=True)
-    found, at = keys.find(keys.codec.encode(chroms, [int(p) for p in poss], refs, alts))
+        return np.zeros(0, dtype=np.intp)
+    chroms, poss, refs, alts = zip(*(split_raw_site_key(key) for key, _ in held), strict=True)
+    found, at = keys.find(keys.codec.encode(chroms, poss, refs, alts))
     bits = np.fromiter(
         (DROPS[declared] for _, declared in held), dtype=column.dtype, count=len(held)
     )
     np.bitwise_or.at(column, at[found], bits[found])
+    return np.unique(at[found])
 
 
 def _folded_groups(keys: _KeyIndex) -> Iterator[np.ndarray]:

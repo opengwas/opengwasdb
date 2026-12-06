@@ -32,7 +32,13 @@ from opengwasdb.readers.interface import (
 )
 from opengwasdb.variants.routing import RoutedColumn, RouteTable
 from opengwasdb.variants.routing import keys as routing_keys
-from opengwasdb.variants.routing.keys import MAX_CHROMOSOMES, IntegerKeyCodec, routing_key
+from opengwasdb.variants.routing.keys import (
+    MAX_CHROMOSOMES,
+    IntegerKeyCodec,
+    raw_site_key,
+    routing_key,
+    split_raw_site_key,
+)
 
 SD = StoredEffectScale.SD
 
@@ -217,6 +223,15 @@ def test_a_table_codes_at_most_max_chromosomes_labels():
     with pytest.raises(ValueError, match=f"names {MAX_CHROMOSOMES + 1} chromosomes"):
         IntegerKeyCodec(labels, routing_keys.key_hash)
 
+
+
+def test_a_key_splits_back_to_its_site_whatever_its_contig_is_named():
+    """`split_raw_site_key` is `raw_site_key` undone, on a Routing Key too. An allele never
+    holds a colon, but a contig name may (GRCh38's `HLA-A*01:01:01:01`): the key is split
+    from the right, never refused or misread for it (#554)."""
+    sites = [("1", 4, "c", "t"), ("HLA-A*01:01:01:01", 12, "A", "G")]
+    assert [split_raw_site_key(raw_site_key(site)) for site in sites] == sites
+    assert split_raw_site_key(routing_key(sites[0])) == ("1", 4, "C", "T")
 
 def test_a_position_the_field_cannot_hold_is_hashed_and_matched_on_the_full_key():
     """A position is 30 bits. One past them is hashed and confirmed, so it

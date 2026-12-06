@@ -9,3 +9,7 @@
   declaration's drop to its key's entry, so the row is dropped under its own reason
   (`ref_mismatch` here), as it is when no other spelling was placed: what an Analysis
   keeps no longer depends on the Analyses it is built with. No placed route changes.
+  One case is refused instead: two hg19 sources whose case-variant spellings of one key
+  lift to one CPRA, one dropped as `lift_rsid_disagrees` by its own rsid and the other
+  admitted under the same declaration ("conflicting verdicts after case folding"); before
+  this, the dropped spelling's rows were placed through the other's entry, in silence.

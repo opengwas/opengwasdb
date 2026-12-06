@@ -419,8 +419,10 @@ def test_folded_spellings_combine_their_verdicts_and_refuse_a_conflict(
     routed = dropped.route_batches([_batch(rows, [True])])
     assert (len(routed.placed[0].index), routed.n_unmatched) == (0, 1)
     assert len(dropped.route_batches([_batch(rows, [False])]).placed[0].index) == 1
-    with pytest.raises(ValueError, match="1:4:C:T.*conflicting verdicts"):
-        _folded_table({lower: ADMITS[True]}, frozenset({("1:4:C:T", True)}))
+    # One placed spelling, a singleton entry: no folded group, but the drop is checked.
+    for declared in (True, False):
+        with pytest.raises(ValueError, match="1:4:C:T.*conflicting verdicts"):
+            _folded_table({lower: ADMITS[declared]}, frozenset({("1:4:C:T", declared)}))
     # Pass 1 to Pass 2: what the declared row's Analysis keeps, and the reason its row is
     # counted under, does not depend on the other Analysis it is built with.
     alone = _ref_mismatch_dropped(genome, case_variant=False)
