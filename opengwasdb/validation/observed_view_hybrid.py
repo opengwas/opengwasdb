@@ -55,6 +55,7 @@ import numpy as np
 
 from opengwasdb.encoding import StoreCodec
 from opengwasdb.encoding.association_codec import AssociationCodec, CellValues, Placement
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.layouts.dense.complete import completion_band_rows
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.arrays import inner_chunk_of
@@ -727,6 +728,12 @@ class _CrossoversSetAside(_Planes):
         local = (self._rows[lo:hi] - r0, self._cols[lo:hi])
         for plane in (cells.z, cells.se, cells.eaf):
             plane[local] = np.nan
+        if cells.codes is not None and cells.flags is not None:
+            # A crossover's score goes with its Z and SE: a code on a cell the Dense view now
+            # holds missing would be counted a malformed mask there, when it is the crossover
+            # check's (`crossovers.observed_marked_imputed`, spec §20.4).
+            cells.codes[local] = R2_NONE
+            cells.flags[local] = 0
         self.set_aside += int(hi - lo)
         return cells
 
