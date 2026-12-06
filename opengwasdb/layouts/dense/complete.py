@@ -1404,6 +1404,22 @@ def _dense_shard_rows(staged: StagedRelease, effective_chunks: tuple[int, int]) 
     return int(shards[0]) if shards is not None else int(effective_chunks[0])
 
 
+def _create_se_plane(
+    root: Any, codec: StoreCodec, grid: tuple[int, int], chunks: tuple[int, int]
+) -> None:
+    """The completed grid's `se`, in the destination's own dtype and missing marker."""
+    create_array(
+        root,
+        "se",
+        ArrayRole.DENSE_STATISTIC_PLANE,
+        shape=grid,
+        dtype=codec.encoding.se.dtype,
+        fill_value=SE_MISSING if codec.encoding.se.is_residual else float("nan"),
+        compressor=compressor(),
+        hint=chunks,
+    )
+
+
 def _create_completed_planes(
     root: Any,
     codec: StoreCodec,
@@ -1415,8 +1431,8 @@ def _create_completed_planes(
 ) -> tuple[int, int]:
     """The completed grid's planes; returns the effective clipped chunks.
 
-    z and se are missing-filled, imputed is 0-filled (a 0.4.0 grid, ``scored``, holds
-    `r2_pred` instead, filled with `R2_NONE`), and eaf appears only when
+    z and se are missing-filled, imputed is 0-filled (``scored``, 0.4.0: `r2_pred`, filled
+    with `R2_NONE`), and eaf appears only when
     the observed store carried one (ADR 0036) -- completion adds panel rows, it
     does not invent frequencies the source never reported.  Each plane gets its
     own missing marker (spec §15).
@@ -1445,21 +1461,9 @@ def _create_completed_planes(
     # The role's layout policy clipped the chunk shape to the array dimensions
     # (ADR 0021); read the effective chunks back for the band writers.
     effective_chunks = (int(z_array.chunks[0]), int(z_array.chunks[1]))
-    residual = codec.encoding.se.is_residual
-    create_array(
-        root,
-        "se",
-        ArrayRole.DENSE_STATISTIC_PLANE,
-        shape=grid,
-        dtype=codec.encoding.se.dtype,
-        fill_value=SE_MISSING if residual else float("nan"),
-        compressor=compressor(),
-        hint=effective_chunks,
-    )
-    if scored:
-        plane(R2_PRED, ArrayRole.DENSE_IMPUTED_MASK, "uint8", R2_NONE, effective_chunks)
-    else:
-        plane("imputed", ArrayRole.DENSE_IMPUTED_MASK, "uint8", 0, effective_chunks)
+    _create_se_plane(root, codec, grid, effective_chunks)
+    mask, mask_fill = (R2_PRED, R2_NONE) if scored else ("imputed", 0)
+    plane(mask, ArrayRole.DENSE_IMPUTED_MASK, "uint8", mask_fill, effective_chunks)
     if src_has_eaf:
         plane(
             "eaf",

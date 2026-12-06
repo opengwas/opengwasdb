@@ -3152,7 +3152,8 @@ def _as_flags(context: _DecodeContext, mask: np.ndarray | None) -> np.ndarray | 
     code is not `R2_NONE` under 0.4.0. The EAF decoder reads flags, never a score."""
     if mask is None or not context.scored:
         return mask
-    return (np.asarray(mask) != R2_NONE).astype(np.uint8)
+    flags: np.ndarray = (np.asarray(mask) != R2_NONE).astype(np.uint8)
+    return flags
 
 
 def _index_imputed_band(
