@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 import numpy as np
+import numpy.typing as npt
 import zarr
 from ogquery.genome import ByteGenome, sidecar_path
 from ogquery.ld.format import Adjustment, Panel, Provenance, VariantFilters
@@ -46,7 +47,13 @@ from opengwasdb.ld.build.importing.lift import (
     lift_variants,
     variant_chromosomes,
 )
-from opengwasdb.ld.build.importing.matrix import IntArray, MatrixSource, correlation, diagonal_mask
+from opengwasdb.ld.build.importing.matrix import (
+    FloatArray,
+    IntArray,
+    MatrixSource,
+    correlation,
+    diagonal_mask,
+)
 from opengwasdb.ld.build.importing.policy import DISPLACED_CAP, FAR_TARGET_BP
 from opengwasdb.ld.build.record import sha256
 from opengwasdb.ld.format import (
@@ -57,7 +64,7 @@ from opengwasdb.ld.format import (
     provenance_sha256,
     t_far,
 )
-from opengwasdb.ld.store import StoreWriter
+from opengwasdb.ld.store import Cut, StoreWriter
 from opengwasdb.ld.store.joining import shared_problem, source_problem
 from opengwasdb.ld.store.layout import chromosomes_listed
 from opengwasdb.variants.normalise import chromosome_rank
@@ -78,6 +85,17 @@ PANUKB_COVARIATES: Final = ["age", "sex", "age*sex", "age^2", "age^2*sex"] + [
     f"PC{i}" for i in range(1, 11)
 ]
 PANUKB_T_PARTNER: Final = 0.001
+#: How Pan-UKB computed each variant's frequency, as every import of it records it in
+#: `source.description` (ld-store §7; #539; owner, 2 December 2026): mean dosage / 2 over its n
+#: samples, a male's non-PAR X coded 0/2, so it counts twice. Its producer code, pinned by commit.
+_PANUKB_FREQUENCY_COMMIT: Final = "2dea609c1daf3db374f0fd95c7c99f0647a3df36"
+PANUKB_FREQUENCY: Final = {
+    "basis": "dosage_mean_over_2n",
+    "n": PANUKB_N,
+    "url": "https://github.com/atgu/ukbb_pan_ancestry/blob/"
+    f"{_PANUKB_FREQUENCY_COMMIT}/compute_ld_matrix.py#L217-L227",
+    "commit": _PANUKB_FREQUENCY_COMMIT,
+}
 
 
 @dataclass(frozen=True)
@@ -244,6 +262,24 @@ def _checked_radius(name: str, table: Lifted) -> int:
     return radius
 
 
+def lifted_chromosome(
+    name: str,
+    rows: list[SourceVariant],
+    chain: Path,
+    genome: ByteGenome,
+    *,
+    target: int,
+    cap: int,
+) -> tuple[Lifted, dict[str, int], int]:
+    """One chromosome's rows as an import lifts them: the CPRA lift (`lift_variants`), its
+    displaced segments dropped toward `target` (`drop_displaced`), and the complete radius it
+    reaches (`far_distance`), refused if it leaves holes in the Near Band. An import's plan
+    and every comparison of another axis with it lift through here."""
+    table, losses = lift_variants(rows, chain, genome)
+    table, losses["liftover_displaced"] = drop_displaced(name, table, target=target, cap=cap)
+    return table, losses, _checked_radius(name, table)
+
+
 def _parts_of(source: MatrixSource, indices: IntArray) -> list[str]:
     blocks = {int(index) // source.size for index in indices}
     return [part for (r, c), part in source.parts.items() if r in blocks and c in blocks]
@@ -258,11 +294,9 @@ def _plan_chromosome(
 ) -> dict[str, Any]:
     if any(row.index >= source.rows for row in rows):
         raise ValueError(f"chromosome {name}: TSV index exceeds BlockMatrix")
-    table, losses = lift_variants(rows, inputs.chain, genome)
-    table, losses["liftover_displaced"] = drop_displaced(
-        name, table, target=inputs.far_target_bp, cap=inputs.displaced_cap
+    table, losses, radius = lifted_chromosome(
+        name, rows, inputs.chain, genome, target=inputs.far_target_bp, cap=inputs.displaced_cap
     )
-    radius = _checked_radius(name, table)
     names = _parts_of(source, table.index)
     _save(inputs.work / f"{name}.lifted.npz", table)
     return {
@@ -333,11 +367,15 @@ def _plan(
 def _require_joinable(onto: JoinedOnto, digest: str) -> None:
     """Refuse an incompatible target before planning chromosomes or fetching matrix parts."""
     actual = stored_form(onto.record, since=LD_CPRA_SINCE, location=str(onto.path))
-    planned = stored_form({
-        "format_version": ".".join(map(str, LD_CPRA_SINCE)),
-        "reference_assembly": "GRCh38",
-        "cpra_normal_form": cpra_entry(digest),
-    }, since=LD_CPRA_SINCE, location="the import")
+    planned = stored_form(
+        {
+            "format_version": ".".join(map(str, LD_CPRA_SINCE)),
+            "reference_assembly": "GRCh38",
+            "cpra_normal_form": cpra_entry(digest),
+        },
+        since=LD_CPRA_SINCE,
+        location="the import",
+    )
     if actual != planned:
         raise ValueError(
             f"{onto.path}: it has the form {actual.describe()}, and the import has "
@@ -352,6 +390,15 @@ _PANUKB_X_EVIDENCE: Final = (
     "the matrix, and regresses out sex, age, age2, age*sex, age2*sex and PC1-10; Pan-UKB's LD page "
     "(website/docs/ld.md L19) says males are coded 0/1, which no published code implements"
 )
+
+
+def chromosome_sourced(sourced: Sourced, name: str) -> Sourced:
+    """`sourced` for chromosome `name`'s own Store, before a join: its `variant_filters` over
+    that chromosome alone, as `provenance.ploidy` holds it and the join expects
+    (`joining.source_problem`; ADR 0109; #519 R3). Over the whole plan, an autosome's Store of a
+    genome with X claims X's ploidy and is refused, as chromosome 4's was on 3 December (#532).
+    The joined Store records the genome's (`_sourced`)."""
+    return {**sourced, "variant_filters": import_variant_filters([name])}
 
 
 def import_variant_filters(chromosomes: list[str]) -> VariantFilters:
@@ -401,6 +448,7 @@ def _sourced(
             for name, chrom in plan["chromosomes"].items()
         },
         "qc": "Pan-UKB published QC: MAC >= 20, INFO > 0.8; not reapplied",
+        "frequency": dict(PANUKB_FREQUENCY),
     }
     return {
         "source": {
@@ -474,6 +522,71 @@ def _merged(theirs: dict[str, Any], mine: dict[str, Any], label: str) -> dict[st
     return merged
 
 
+@dataclass(frozen=True)
+class Rows:
+    """A block of rows' r against their partners, as `write_rows` takes it (`StoreWriter.cut`'s
+    `r`), and the pairs (`bound`, where given) that the Store they are converted from holds as
+    a Bound: more than near_bp apart and below its far code floor, so it measured them as no
+    stored code at all (CONTEXT, Bound). r claims no value there: it is NaN."""
+
+    r: FloatArray
+    bound: npt.NDArray[np.bool_] | None = None
+
+
+def write_rows(
+    destination: Path,
+    table: Lifted,
+    far_bp: int,
+    threads: int,
+    block: Callable[[int, int, int], Rows],
+) -> StoreWriter:
+    """One chromosome's rows written through `StoreWriter` at Pan-UKB's encoding, Near Band,
+    n, k and Partner Threshold, and `far_bp`, 128 rows at a time: `block(first, last, stop)`
+    gives rows first…last − 1's r against rows first…stop − 1, `stop` being the last row's far
+    stop, and their Bounds (`Rows`, `_bounds_unstored`). The caller finishes the writer. An
+    import and a conversion both write through it."""
+    writer = StoreWriter.create(
+        destination,
+        variants=table.variants,
+        encoding=REncoding(PANUKB_SCALE),
+        near_bp=NEAR_BP,
+        far_bp=far_bp,
+        n=PANUKB_N,
+        k=len(PANUKB_COVARIATES),
+        t_partner=PANUKB_T_PARTNER,
+        compress_workers=threads,
+    )
+    far_stops = stop_within(table.variants.position, writer.far_bp)
+    for first in range(0, len(table), 128):
+        last = min(first + 128, len(table))
+        rows = block(first, last, int(far_stops[last - 1]))
+        if rows.bound is None:
+            writer.write(writer.cut(first, rows.r))
+        else:
+            writer.write(_bounds_unstored(writer, table.variants.position, first, rows))
+    return writer
+
+
+def _bounds_unstored(writer: StoreWriter, position: IntArray, first: int, rows: Rows) -> Cut:
+    """A block's cut with its Bounds stored as nothing. The writer takes r alone, and stores
+    nothing for a pair more than near_bp apart whose r is below its far code floor; so each
+    Bound, which claims no r (NaN), is handed to `cut` as 0, the one r below every floor, and
+    the cut is then held to have stored nothing for it. A Bound within near_bp, where every
+    pair is stored, or one given an r, is refused."""
+    assert rows.bound is not None
+    t, c = np.nonzero(rows.bound)
+    if np.any(~np.isnan(rows.r[t, c])):
+        raise ValueError(f"rows from {first}: a pair marked a Bound is also given an r")
+    lo, hi = first + t, first + c
+    if np.any(position[hi] - position[lo] <= NEAR_BP):
+        raise ValueError(f"rows from {first}: a pair within the Near Band is marked a Bound")
+    cut = writer.cut(first, np.where(rows.bound, 0.0, rows.r))
+    width = len(position)
+    if np.isin(lo * width + hi, cut.lo.astype(np.int64) * width + cut.hi).any():
+        raise ValueError(f"rows from {first}: the writer stored a pair marked a Bound")
+    return cut
+
+
 def _write(
     inputs: ImportInputs,
     name: str,
@@ -490,36 +603,23 @@ def _write(
     if not len(table):
         raise ValueError(f"chromosome {name}: no positive finite diagonals")
     _save(inputs.work / f"{name}.selected.npz", table)
-    writer = StoreWriter.create(
-        destination,
-        variants=table.variants,
-        encoding=REncoding(PANUKB_SCALE),
-        near_bp=NEAR_BP,
-        far_bp=plan["far_bp"],
-        n=PANUKB_N,
-        k=len(PANUKB_COVARIATES),
-        t_partner=PANUKB_T_PARTNER,
-        compress_workers=inputs.threads,
-    )
-    positions = table.variants.position
-    far_stops = stop_within(positions, writer.far_bp)
-    for first in range(0, len(table), 128):
-        last = min(first + 128, len(table))
-        stop = int(far_stops[last - 1])
+
+    def block(first: int, last: int, stop: int) -> Rows:
         raw = source.covariance(table.index[first:last], table.index[first:stop])
-        normal = correlation(
-            raw,
-            diagonal[first:last],
-            diagonal[first:stop],
-            table.sign[first:last],
-            table.sign[first:stop],
+        return Rows(
+            correlation(
+                raw,
+                diagonal[first:last],
+                diagonal[first:stop],
+                table.sign[first:last],
+                table.sign[first:stop],
+            )
         )
-        writer.write(writer.cut(first, normal))
+
+    writer = write_rows(destination, table, plan["far_bp"], inputs.threads, block)
     losses = {**plan["chromosomes"][name]["losses"], **diagonal_losses}
-    return writer.finish(
-        _sourced(inputs, plan, parts.hashes, losses, time.monotonic() - start),
-        threads=inputs.threads,
-    )
+    sourced = _sourced(inputs, plan, parts.hashes, losses, time.monotonic() - start)
+    return writer.finish(chromosome_sourced(sourced, name), threads=inputs.threads)
 
 
 def _closed(path: Path) -> Provenance | None:
@@ -612,15 +712,23 @@ def _publish(
     start: float,
     onto: JoinedOnto | None,
 ) -> Provenance:
-    assembled = inputs.work / "assembled.store"
-    if assembled.exists():
-        shutil.rmtree(assembled)
     sourced = _sourced(inputs, plan, parts.hashes, dict(losses), time.monotonic() - start)
     if onto is not None:
         sourced, paths = _onto_sourced(sourced, plan, onto), [onto.path, *paths]
-    made = StoreWriter.join(assembled, paths, sourced, threads=inputs.threads)
+    return assembled(inputs.work, out, paths, sourced, inputs.threads)
+
+
+def assembled(
+    work: Path, out: Path, paths: list[Path], sourced: Sourced, threads: int
+) -> Provenance:
+    """The closed chromosome Stores at `paths` joined in `work`, then renamed to `out`: an
+    import and a conversion publish through it."""
+    joined = work / "assembled.store"
+    if joined.exists():
+        shutil.rmtree(joined)
+    made = StoreWriter.join(joined, paths, sourced, threads=threads)
     out.parent.mkdir(parents=True, exist_ok=True)
-    assembled.rename(out)
+    joined.rename(out)
     return made
 
 

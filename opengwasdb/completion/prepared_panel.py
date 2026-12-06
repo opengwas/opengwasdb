@@ -17,8 +17,13 @@ import numpy as np
 from numpy.lib.npyio import NpzFile
 from ogquery.cpra import ReferenceSequence
 
-from opengwasdb.completion.ld_panel import LDBlock, PanelIndelReference, load_block
-from opengwasdb.model.ld_panel_files import chromosome_tables
+from opengwasdb.completion.ld_panel import (
+    LDBlock,
+    OpenedPanel,
+    PanelIndelReference,
+    load_block,
+    panel_tables,
+)
 
 log = logging.getLogger(__name__)
 
@@ -29,15 +34,17 @@ def prepared_block_path(directory: Path, table: Path) -> Path:
 
 def cpra_blocks(
     directory: Path | None, ld_dir: Path, ancestry: str, chrom: str, genome: ReferenceSequence,
-    *, indel_reference: PanelIndelReference | None = None,
+    *, indel_reference: PanelIndelReference | None = None, panel: OpenedPanel | None = None,
 ) -> Iterator[LDBlock]:
-    """Key each block once and save it when the caller supplies a checkpoint directory."""
-    for table in chromosome_tables(ld_dir, ancestry, chrom):
+    """Key each block once and save it when the caller supplies a checkpoint directory. A
+    CPRA-native block loads from ``panel``, the inventory the gate verified, and the blocks are
+    those its manifest declares (`panel_tables`)."""
+    for table in panel_tables(ld_dir, ancestry, chrom, panel):
         path = prepared_block_path(directory, table) if directory is not None else None
         if path is not None and path.exists():
             yield read_prepared_block(path)
         elif (block := load_block(
-            table, genome=genome, indel_reference=indel_reference,
+            table, genome=genome, indel_reference=indel_reference, panel=panel,
         )) is not None:
             if path is not None:
                 _save_block(path, block)

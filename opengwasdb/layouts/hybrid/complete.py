@@ -46,7 +46,7 @@ from opengwasdb import top_hits
 from opengwasdb.admission.membership import read_membership_counts
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
 from opengwasdb.completion.keys import source_records
-from opengwasdb.completion.ld_panel import PanelSource, panel_digest
+from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.naming import completion_dbsnp, dbsnp_checkpoint_inputs
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
@@ -229,9 +229,11 @@ def complete_hybrid_store(
     src_manifest = source.manifest
     with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
         naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
-        _check_increment_completion(src_manifest, dst, panel, options, genome, naming, increment_of)
+        gated = _check_increment_completion(
+            src_manifest, dst, panel, options, genome, naming, increment_of
+        )
         return _complete_hybrid(
-            src, dst, src_manifest, panel, options, genome, naming, recorded(source),
+            src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
         )
 
 
@@ -239,13 +241,15 @@ def _check_increment_completion(
     manifest: StoreManifest, destination: Path, panel: PanelSource, options: CompletionOptions,
     genome: CompletionGenome | None, naming: BuildDbsnp | None,
     increment_of: str | Path | None,
-) -> None:
+) -> BoundPanel | None:
+    """A CPRA Increment's inputs held to its SOURCE's, and the panel its preflight gated, which
+    its Dense Component completes against (`_check_increment_panel`); None for another source."""
     if genome is None or INCREMENT_OF not in manifest.provenance:
         if increment_of is not None:
             raise PinError("--increment-of on complete-hybrid applies only to a CPRA Increment")
-        return
+        return None
     target = _increment_source(manifest, destination, increment_of)
-    _check_increment_inputs(manifest, panel, options, genome, naming, target)
+    return _check_increment_inputs(manifest, panel, options, genome, naming, target)
 
 
 def _increment_source(
@@ -269,7 +273,7 @@ def _increment_source(
 def _check_increment_inputs(
     manifest: StoreManifest, panel: PanelSource, options: CompletionOptions,
     genome: CompletionGenome, naming: BuildDbsnp | None, target: IncrementTarget,
-) -> None:
+) -> BoundPanel:
     """The Increment's completion reads SOURCE's references, panel and settings."""
     if manifest.provenance[INCREMENT_OF] != target.as_record():
         raise PinError("the Increment's provenance.increment_of differs from the completed SOURCE")
@@ -279,19 +283,27 @@ def _check_increment_inputs(
         raise PinError("the Byte Genome SHA-256 differs from the Increment's SOURCE")
     if dbsnp_checkpoint_inputs(naming).get("dbsnp_inputs") != target.pins.values["dbsnp_inputs"]:
         raise PinError("the consumed dbSNP files differ from the Increment's source record")
-    _check_increment_panel(panel, options, target)
+    return _check_increment_panel(panel, options, genome, target)
 
 
 def _check_increment_panel(
-    panel: PanelSource, options: CompletionOptions, target: IncrementTarget,
-) -> None:
-    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh."""
-    if (panel.ancestry != target.pins.values["ld_ancestry"]
-            or panel_digest(panel.path, panel.ancestry) != target.pins.values["ld_panel_digest"]):
+    panel: PanelSource, options: CompletionOptions, genome: CompletionGenome,
+    target: IncrementTarget,
+) -> BoundPanel:
+    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh. The
+    panel's inputs are bound and it is opened through the one gate on the Increment's genome
+    (`bound_cpra_panel`), so a CPRA-native panel made on another is refused, naming both, before
+    any of its files is hashed. The panel it gated is the one its Dense Component reads, under
+    the same bound inputs: one check, and no path read again that may name another panel."""
+    if panel.ancestry != target.pins.values["ld_ancestry"]:
+        raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
+    gated = bound_cpra_panel(panel.path, panel.ancestry, genome.handle)
+    if gated.opened.digest != target.pins.values["ld_panel_digest"]:
         raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
     dense = open_store(target.path / "dense").manifest.provenance["completion"]
     if options.min_cor != dense.get("min_cor") or options.thresh != dense.get("pca_thresh"):
         raise PinError("the Completion min-cor or thresh differs from the Increment's SOURCE")
+    return gated
 
 
 def _complete_hybrid(
@@ -303,6 +315,7 @@ def _complete_hybrid(
     genome: CompletionGenome | None,
     naming: BuildDbsnp | None,
     collision_record: CollisionRecord | None,
+    gated: BoundPanel | None = None,
 ) -> HybridCompletionResult:
     with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:
         if genome is not None:
@@ -315,6 +328,7 @@ def _complete_hybrid(
             options,
             genome,
             naming,
+            gated,
         )
         # Phase 2: read the source overflow once, fold panel crossovers into
         # the completed component, and rebuild the shared union axis.
@@ -365,6 +379,7 @@ def _complete_dense_component(
     options: CompletionOptions,
     genome: CompletionGenome | None,
     naming: BuildDbsnp | None,
+    gated: BoundPanel | None = None,
 ) -> _CompletedDense:
     """Run the dense reference-completion pipeline unchanged on the Dense
     Component, then read back the completed axis and plan it recorded.
@@ -385,6 +400,7 @@ def _complete_dense_component(
         None,
         genome,
         naming=naming,
+        gated=gated,
     )
     dense = open_store(dense_dir)
     with closing(dense.variant_axis(aliases=False)) as dense_axis:

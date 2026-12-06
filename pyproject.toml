@@ -48,6 +48,9 @@ dependencies = [
   # 0.12 reads Genotype Store 0.3.0: one Store per ancestry, each chromosome from its own
   # sample mask (#538, opengwas/ogquery#31).
   # TEMPORARY (epic #556): pinned by Git until the r2_pred reader (opengwas/ogquery#35) is published.
+  # TEMPORARY (epic #526): pinned by git to ogquery's orch/526/main-merge-ogquery commit,
+  # 0.12.0 merged under the CPRA-native panel's reads (#535: `dosages`, `chromosome_iids`,
+  # `adjusted_dosages`), until ogquery releases them.
   "ogquery>=0.12.1.dev0,<0.13",
   "numpy>=2.0,<2.5",
   "zarr>=3.4,<4",
@@ -321,7 +324,11 @@ opengwasdb = { path = ".", editable = true }
 # naming it keeps the pin visible beside the conda dependencies (#475).
 # The `genotype` extra gives the dev and test environments pgenlib and threadpoolctl, which the
 # Test Panel's fixtures and every Genotype Store test need.
-ogquery = { git = "https://github.com/opengwas/ogquery.git", branch = "orch/556/ogquery-35", extras = ["genotype"] }
+# TEMPORARY (epic #556): by rev, ogquery's orch/556/ogquery-pin, #526's reads (071d8f1) merged under the
+# r2_pred reader (opengwas/ogquery#35), until ogquery publishes both.
+# TEMPORARY (epic #526): ogquery 0.12.0 merged under #535's reads (`dosages`, `chromosome_iids`,
+# `adjusted_dosages`) (#525's precedent, e760b0da; #538 pinned its own commit the same way).
+ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "b28c057a3965e8f27a485f5af4498f90f6433892", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store

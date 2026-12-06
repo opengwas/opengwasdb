@@ -1,4 +1,4 @@
-"""The `opengwasdb ld` commands: `build`, `import`, `validate`, `info`, `derive-partners`,
+"""The `opengwasdb ld` commands: `build`, `import`, `validate`, `info`, `derive-partners`, `panel`,
 `convert` and `mt-calls` (layer 3).
 
 A thin shell over the public functions, so a job and a person run exactly what a caller of the
@@ -25,9 +25,10 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 from ogquery.ld.format import InputError, Refusal
@@ -43,6 +44,10 @@ from opengwasdb.ld.query.validation import validate_at
 from opengwasdb.ld.store import Finding
 from opengwasdb.ld.store.assembly import derive_partners
 from opengwasdb.store_reader.identity import VariantNormalisationError
+
+if TYPE_CHECKING:
+    from opengwasdb.ld.build.cpra_panel import BlockSpan, GeneratedPanel, LdSource, Part
+    from opengwasdb.ld.format.cpra_panel import RegionsRecord
 
 ld_app = typer.Typer(
     name="ld",
@@ -279,6 +284,105 @@ def import_command(
     return 0
 
 
+_Donor = Annotated[Path, typer.Option(help="the legacy A1-signed 0.2.0 Pan-UKB Store, read only")]
+_Bindings = Annotated[
+    Path,
+    typer.Option(
+        help="directory of <chrom>.binding.npz: each donor row's source row, sign, position"
+    ),
+]
+_KeptFar = Annotated[
+    int, typer.Option(help="the donor's radius, which the conversion keeps", min=NEAR_BP + 1)
+]
+_VerifiedParts = Annotated[
+    list[Path], typer.Option(help="read-only directory of verified source parts; repeatable")
+]
+_Chromosomes = Annotated[
+    str | None, typer.Option(help="comma-separated donor chromosomes (default: all)")
+]
+_Workers = Annotated[
+    int | None, typer.Option(help="chromosomes written at once, one process each", **_THREADS)
+]
+_ConvertPlanOnly = Annotated[
+    bool,
+    typer.Option(
+        "--plan-only",
+        help="write WORK/conversion.json, after target-only rows' diagonal QC, and print the "
+        "parts it reads and those on no --parts folder, then exit: OUT not created; the same "
+        "command without it resumes from the plan",
+    ),
+]
+_DonorRowsOnly = Annotated[
+    bool,
+    typer.Option(
+        "--donor-rows-only",
+        help="keep only the rows the donor holds: a row only the source holds is excluded and "
+        "recorded, never read (owner ruling, 2 December 2026); the plan's identity records it",
+    ),
+]
+_GenomeDigest = Annotated[
+    str, typer.Option(help="the Byte Genome's pinned sequence digest; another is refused")
+]
+
+
+@ld_app.command("convert-legacy")
+@_exits("convert-legacy")
+def convert_legacy_command(
+    out: Annotated[Path, typer.Argument(help="the CPRA Store to write; it must not exist")],
+    *,
+    donor: _Donor,
+    bindings: _Bindings,
+    far_bp: _KeptFar,
+    metadata: Annotated[Path, typer.Option()],
+    variants: Annotated[Path, typer.Option()],
+    chain: Annotated[Path, typer.Option()],
+    byte_genome: _ByteGenome,
+    byte_genome_digest: _GenomeDigest,
+    work: Annotated[Path, typer.Option()],
+    ledger: Annotated[Path, typer.Option(help="part listing: the size of every part")],
+    parts: _VerifiedParts,
+    chromosomes: _Chromosomes = None,
+    threads: Annotated[int | None, typer.Option(**_THREADS)] = None,
+    workers: _Workers = None,
+    plan_only: _ConvertPlanOnly = False,
+    donor_rows_only: _DonorRowsOnly = False,
+) -> int:
+    """Convert a legacy Pan-UKB LD Store to a CPRA Store once, re-signed for ALT (#532)."""
+    from opengwasdb.ld.build.importing.converting import (
+        ConvertInputs,
+        convert_panukb,
+        plan_conversion,
+    )
+    from opengwasdb.ld.build.importing.run import ImportInputs
+
+    importing = ImportInputs(
+        metadata=metadata,
+        variants=variants,
+        chain=chain,
+        byte_genome=byte_genome,
+        work=work,
+        ledger=ledger,
+        **_given(threads=threads),
+    )
+    inputs = ConvertInputs(
+        importing=importing,
+        donor=donor,
+        bindings=bindings,
+        parts=tuple(parts),
+        far_bp=far_bp,
+        genome_digest=byte_genome_digest,
+        chromosomes=tuple(chromosomes.split(",")) if chromosomes else None,
+        donor_rows_only=donor_rows_only,
+        **_given(workers=workers),
+    )
+    try:
+        made = plan_conversion(inputs, out) if plan_only else convert_panukb(inputs, out)
+    except (ValueError, OSError) as problem:
+        raise InputError(str(problem)) from problem
+    print(json.dumps(made, indent=1))
+    return 0
+
+
 def report(findings: dict[str, list[Finding]]) -> int:
     """Print each rule's verdict and its findings; 1 when any rule failed, else 0."""
     for rule, found in findings.items():
@@ -413,6 +517,118 @@ def mt_calls_command(
     counts = mt_calls.write_mt_calls(dense, out)
     print(json.dumps({k: v for k, v in counts.items() if k != mt_calls.UNCOVERED}, indent=1))
     return 0
+
+
+@ld_app.command("panel")
+@_exits("panel")
+def panel_command(
+    out: Annotated[Path, typer.Argument(help="the panel root; OUT/ANCESTRY must not exist")],
+    *,
+    blocks: Annotated[
+        list[Path],
+        typer.Option(help="a regions file (`chr start end`, optionally `ancestry`); repeat"),
+    ],
+    ancestry: Annotated[str, typer.Option()],
+    genotypes: Annotated[
+        Path | None,
+        typer.Option(
+            help="the ancestry's one Genotype Store, format 0.3.0 or later (#538); an older "
+            "store is refused, naming its format"
+        ),
+    ] = None,
+    ld_store: Annotated[
+        Path | None,
+        typer.Option(
+            help="a CPRA LD Store (format 0.3.0), whose stored r gives a block's LD within the "
+            "Near Band; with --genotypes, the EUR composite: the autosomes and non-PAR X from "
+            "it, PAR1, PAR2, Y and MT from the Genotype Store (#539)"
+        ),
+    ] = None,
+    chromosomes: Annotated[
+        list[str] | None,
+        typer.Option("--chromosome", metavar="CHROM", help="only these; repeat; all by default"),
+    ] = None,
+    threads: Annotated[
+        int, typer.Option(help="BLAS threads for each block's decomposition", min=1)
+    ] = 4,
+    jobs: Annotated[
+        int,
+        typer.Option(
+            help="blocks decomposed at once, each in a worker process of its own using "
+            "--threads; peak memory is the blocks in flight, each its r and its eigenvectors",
+            min=1,
+        ),
+    ] = 1,
+) -> int:
+    """Generate a CPRA-native completion panel (ADR 0114) from a one-Store Genotype Store of
+    format 0.3.0 or later, a CPRA LD Store, or both as the EUR composite (#539).
+
+    Prints the panel's digest (#327), its genome's sequence digest, its sources and its block
+    counts."""
+    from threadpoolctl import threadpool_limits
+
+    from opengwasdb.ld.build.cpra_panel import Jobs
+
+    spans, regions = _panel_regions(blocks, ancestry, chromosomes)
+    workers = Jobs(jobs, threads) if jobs > 1 else None
+    with _panel_parts(spans, genotypes, ld_store) as parts, threadpool_limits(limits=threads):
+        from opengwasdb.ld.build.cpra_panel import generate_composite
+
+        made = generate_composite(parts, out, ancestry=ancestry, regions=regions, jobs=workers)
+    _print_panel(made, out / ancestry)
+    return 0
+
+
+def _print_panel(made: GeneratedPanel, panel: Path) -> None:
+    """What `panel` prints: the panel's path and digest, its genome, sources and counts."""
+    record = made.provenance
+    print(json.dumps({
+        "panel": str(panel),
+        "panel_digest": made.digest,
+        "sequence_digest": record["sequence_digest"],
+        "sources": record["sources"],
+        "n_blocks": len(record["blocks"]),
+        "n_variants": sum(block["n_variants"] for block in record["blocks"].values()),
+        "empty_blocks": record["empty_blocks"],
+    }, indent=1))
+
+
+def _panel_regions(
+    blocks: list[Path], ancestry: str, chromosomes: list[str] | None
+) -> tuple[list[BlockSpan], list[RegionsRecord]]:
+    """Each regions file's blocks of `ancestry` on `chromosomes` (all where None), and its
+    record, the SHA-256 of the one read its blocks were parsed from (`read_regions`)."""
+    from opengwasdb.ld.build.cpra_panel import read_regions
+
+    spans: list[BlockSpan] = []
+    regions: list[RegionsRecord] = []
+    for path in blocks:
+        defined, read = read_regions(path, ancestry)
+        spans += [span for span in defined if not chromosomes or span.chrom in chromosomes]
+        regions.append(read)
+    return spans, regions
+
+
+@contextmanager
+def _panel_parts(
+    spans: list[BlockSpan], genotypes: Path | None, ld_store: Path | None
+) -> Iterator[list[Part]]:
+    """The panel's parts: every span from the one source given, or the EUR composite's split
+    (`composite_parts`) when both are."""
+    from opengwasdb.ld.build.cpra_panel import GenotypeStoreSource, Part, composite_parts
+    from opengwasdb.ld.build.ld_store_source import LdStoreSource
+
+    if genotypes is None and ld_store is None:
+        raise InputError("a panel needs a source: --genotypes, --ld-store, or both")
+    with ExitStack() as stack:
+        gt = stack.enter_context(GenotypeStoreSource.open(genotypes)) if genotypes else None
+        ld = stack.enter_context(LdStoreSource.open(ld_store)) if ld_store else None
+        if gt is not None and ld is not None:
+            yield composite_parts(spans, ld_store=ld, genotypes=gt)
+        else:
+            source: LdSource | None = gt or ld
+            assert source is not None
+            yield [Part(source, spans)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

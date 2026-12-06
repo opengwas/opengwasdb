@@ -77,7 +77,7 @@ def _write_checkpoint(dst: Path, observed_store: Path, ld_panel: Path, **extra) 
         "ancestry": "EUR", "cis_window_bp": 500_000, "min_cor": 0.0, "thresh": 0.9,
         "release_id": None, "impute_analysis_ids": None, "region_cap_bp": 1_000_000, **extra,
     }
-    start_checkpoint(checkpoint_dir, params, PanelSource(ld_panel))
+    start_checkpoint(checkpoint_dir, params, PanelSource(ld_panel), genome=None)
     return checkpoint_dir
 
 

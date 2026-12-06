@@ -42,7 +42,7 @@ from opengwasdb.ld.format import (
     Sourced,
     XDrops,
 )
-from opengwasdb.ld.format.provenance import is_count, is_digest
+from opengwasdb.model.record_values import is_count, is_sha256
 from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
@@ -270,7 +270,7 @@ def _x_head(made: dict[str, object]) -> bool:
         made.get("chromosome") == "X"
         and isinstance(made.get("rule"), str)
         and is_count(made.get("dropped"))
-        and is_digest(made.get("samples_sha256"))
+        and is_sha256(made.get("samples_sha256"))
     )
 
 
