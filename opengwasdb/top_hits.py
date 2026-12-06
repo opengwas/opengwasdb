@@ -29,6 +29,7 @@ import zarr
 from numcodecs import Blosc
 
 from opengwasdb.encoding.codec import require_parallel
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.encoding.timing import log_phase
 from opengwasdb.model.analyses import TOP_HIT_COUNT_COLUMNS, Analysis
 from opengwasdb.store import arrays as store_arrays
@@ -81,8 +82,13 @@ _TIER_DTYPES = {
     "z": "float32",
     "se": "float32",
     "imputed": "uint8",
+    store_arrays.R2_PRED: "uint8",
     "eaf": "float32",
 }
+
+#: A tier array's fill value where it is not the dtype's default: `r2_pred`'s is
+#: `R2_NONE` (spec §15.1), as every copy of the score plane's is.
+_TIER_FILLS = {store_arrays.R2_PRED: R2_NONE}
 
 
 # ── write ─────────────────────────────────────────────────────────────────────
@@ -162,6 +168,7 @@ def _write_tier(
         compressor=compressor,
     )
     for name, values in kept.items():
+        fill: dict[str, Any] = {"fill_value": _TIER_FILLS[name]} if name in _TIER_FILLS else {}
         store_arrays.create_array(
             group,
             name,
@@ -170,6 +177,7 @@ def _write_tier(
             dtype=_TIER_DTYPES[name],
             compressor=compressor,
             hint=chunk_size,
+            **fill,
         )
     group.attrs["threshold"] = threshold
     group.attrs["order"] = "analysis_index,variant_index"

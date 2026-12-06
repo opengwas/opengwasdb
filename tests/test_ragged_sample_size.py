@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 from besd_fixtures import write_besd_sparse_3f, write_epi, write_esi, write_sample_size_table
 
-from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
 from opengwasdb.store_reader.encoding.plan import (
     N_MISSING,
@@ -574,14 +575,220 @@ def test_a_manifest_declaring_analysis_level_scope_for_a_sampled_probe_fails(
 # ── Completion and the CLI ──────────────────────────────────────────────────
 
 
-def test_ragged_completion_refuses_a_source_with_an_n_plane(sampled: Path, tmp_path: Path) -> None:
-    from opengwasdb.layouts.ragged.complete import complete_ragged_store
+#: A 0.4.0 BESD probe `p1` over `test_cpra_ragged_build`'s GRCh38 rows, with its first row's
+#: beta raised so a fill clears the Top-Hit tier: (row, beta, SE, N) by CPRA. rs3 (1:100003) is
+#: dropped by the build; rs4's pair is absent from the N table, so its N is missing.
+_CPRA_N = {
+    "1:100011:C:T": ("rs1", 1.2, 0.1, 1000.0),
+    "1:100009:G:A": ("rs2", 0.3, 0.1, 4000.0),
+    "1:100013:C:T": ("rs4", 0.4, 0.2, np.nan),
+}
+#: p1's recorded `sample_size`, its reference N (epic #556, ruling 2).
+_REFERENCE_N = 4000.0
 
-    with pytest.raises(ValueError, match="per-association sample-size plane"):
-        complete_ragged_store(
-            sampled, tmp_path / "completed.opengwasdb", PanelSource(tmp_path / "ld")
+
+@dataclass(frozen=True)
+class _CompletedN:
+    """A 0.4.0 Ragged source with an `n` plane, its completion, and what the kernel was given:
+    per block row position, the N it fitted each observed tag by."""
+
+    source: Path
+    completed: Path
+    genome: Path
+    dbsnp: Path
+    fitted_n: dict[int, float]
+
+
+@pytest.fixture(scope="module")
+def completed_n(tmp_path_factory: pytest.TempPathFactory) -> _CompletedN:
+    """`build-ragged-besd --sample-size-table` at 0.4.0, then `complete-ragged`, once."""
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+    from opengwasdb.completion import block
+    from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, _write_panel_block
+    from tests.test_cpra_ragged_build import _GRCH38, _file_set
+    from tests.test_cpra_ragged_completion import PANEL_BLOCK, PANEL_ROWS
+
+    root = tmp_path_factory.mktemp("cpra-n")
+    genome = primary_genome(root / "genome.bytes")
+    dbsnp = dbsnp_writer_table(root / "dbsnp", genome)
+    rows = [(_GRCH38[0][0], (1.2, 0.1)), *_GRCH38[1:]]
+    prefix = _file_set(root / "besd", rows)
+    table = _table(root, [("p1", "rs1", "1000"), ("p1", "rs2", "4000")])
+    analyses = root / "analyses.tsv"
+    analyses.write_text(f"analysis_id\tsample_size\np1\t{int(_REFERENCE_N)}\n", encoding="utf-8")
+    source = root / "observed"
+    runner = CliRunner()
+    built = runner.invoke(app, [
+        "build-ragged-besd", str(prefix), str(source), "--store-id", "n", "--release-id", "r1",
+        "--association-coverage", "cis", "--admission-record", str(root / "admission"),
+        "--store-esi-eaf", "--allow-unverified-eaf", "--sample-size-table", str(table),
+        "--analyses", str(analyses), "--byte-genome", str(genome), "--dbsnp", str(dbsnp),
+    ])
+    assert built.exit_code == 0, (built.output, built.exception)
+    panel = root / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, PANEL_ROWS)
+
+    fitted: dict[int, float] = {}
+    kernel = block.complete_block_for_analysis
+
+    def spy(z, se, eaf, positions, *args, n_dense=None, **kwargs):
+        assert n_dense is not None, "a source with an n plane gives the kernel each tag's N"
+        fitted.update(
+            {int(p): float(n) for p, n, z_ in zip(positions, n_dense, z, strict=True)
+             if np.isfinite(z_)}
         )
-    assert not (tmp_path / "completed.opengwasdb").exists()
+        return kernel(z, se, eaf, positions, *args, n_dense=n_dense, **kwargs)
+
+    completed = root / "completed"
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        patch.setattr(block, "complete_block_for_analysis", spy)
+        result = runner.invoke(app, [
+            "complete-ragged", str(source), str(completed), "--ld-panel", str(panel),
+            "--byte-genome", str(genome), "--dbsnp", str(dbsnp), "--release-id", "completed",
+        ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    return _CompletedN(source, completed, genome, dbsnp, fitted)
+
+
+def _by_cpra(store: Path, read: Any) -> dict[str, dict[str, float]]:
+    """Each row ``read(query)`` returns, by CPRA: status, n, r2_pred, effective_n, z, se, eaf."""
+    from ogquery.release import open_release
+
+    from tests.cpra_stores import axis_cpras
+
+    cpras = axis_cpras(store)
+    with open_release(store).query() as query:
+        rows = read(query)
+    return {
+        cpras[int(rows["variant_index"][k])]: {
+            "status": float(rows.status[k]),
+            **{  # an Observed-Only source has no score columns
+                key: float(rows[key][k]) if key in rows else np.nan
+                for key in ("n", "r2_pred", "effective_n", "z", "se", "eaf")
+            },
+        }
+        for k in range(rows.count)
+    }
+
+
+def test_ragged_completion_carries_source_n_and_scores_each_fill(
+    completed_n: _CompletedN,
+) -> None:
+    """Epic #556: a source with an `n` plane completes. Each observed row keeps its N exactly,
+    each imputed row holds the missing code, the kernel fitted each tag by its source N (the
+    reference N where the plane holds none), and every fill carries a score whose
+    `effective_n` and SE agree with it."""
+    from opengwasdb.completion.precision import effective_n, imputed_se, se_scale_s
+    from opengwasdb.encoding.r2_pred import R2_NONE
+    from opengwasdb.store import arrays as store_arrays
+    from opengwasdb.validation.validate import validate_store
+    from tests.cpra_stores import values
+
+    assert set(values(completed_n.source)) == set(_CPRA_N)  # the fixture holds what it names
+    assert json.loads((completed_n.source / "manifest.json").read_text())["encoding"]["n"]
+    assert completed_n.fitted_n == {
+        100_011: 1000.0, 100_009: 4000.0, 100_013: _REFERENCE_N,  # rs4's N is missing
+    }
+
+    observed = _by_cpra(completed_n.source, lambda q: q.analysis("p1"))
+    rows = _by_cpra(completed_n.completed, lambda q: q.analysis("p1"))
+    for cpra, (_, _, _, n) in _CPRA_N.items():
+        assert rows[cpra]["n"] == observed[cpra]["n"] or np.isnan(n)
+        assert np.isnan(rows[cpra]["n"]) == np.isnan(n)
+        assert np.isnan(rows[cpra]["r2_pred"]) and np.isnan(rows[cpra]["effective_n"])
+        assert (rows[cpra]["z"], rows[cpra]["se"]) == (observed[cpra]["z"], observed[cpra]["se"])
+    imputed = {cpra: row for cpra, row in rows.items() if cpra not in _CPRA_N}
+    # The panel's indels, left-aligned, and its placed SNVs; 1:100022 is not placed.
+    assert set(imputed) == {"1:100004:CA:C", "1:100004:CAA:C", "1:100016:A:G", "1:100021:A:G"}
+    for row in imputed.values():
+        assert np.isnan(row["n"])
+        assert 0 < row["r2_pred"] <= 1
+    codes = np.array([round(row["r2_pred"] * 254) for row in imputed.values()])
+    assert np.array_equal(
+        [row["effective_n"] for row in imputed.values()], effective_n(_REFERENCE_N, codes)
+    )
+    # Ruling 3's SE from the tags' own N: s is the median of se * sqrt(2pq * n) at the panel's
+    # p, then SE = s / sqrt(2pq * N_ref * r). The SE plane is float16 beside an n plane.
+    tag_p = {"1:100011:C:T": 0.2, "1:100009:G:A": 0.6, "1:100013:C:T": 0.1}
+    s = se_scale_s(
+        np.array([observed[c]["se"] for c in tag_p]), np.array(list(tag_p.values())),
+        np.array([completed_n.fitted_n[int(c.split(":")[1])] for c in tag_p]),
+    )
+    se = np.array([row["se"] for row in imputed.values()])
+    want = imputed_se(s, [row["eaf"] for row in imputed.values()], _REFERENCE_N, codes)
+    np.testing.assert_allclose(se, want, rtol=2.0**-11, atol=0)
+    assert max(abs(row["z"]) for row in imputed.values()) > 5.45  # a fill reaches the tier
+
+    ragged = store_arrays.open_group(completed_n.completed / "data.zarr", "r")["ragged"]
+    assert ragged["se"].dtype == np.float16 and "imputed" not in ragged
+    held = np.asarray(ragged["r2_pred"][...])
+    flat_n = np.asarray(ragged["n"][...])
+    assert (flat_n[held != R2_NONE] == N_MISSING).all() and (held != R2_NONE).sum() == 4
+    validation = validate_store(
+        completed_n.completed, byte_genome=completed_n.genome, dbsnp=completed_n.dbsnp
+    )
+    assert validation.ok, validation.findings
+
+
+def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
+    completed_n: _CompletedN,
+) -> None:
+    """The by-variant copy and the Top-Hit Index answer each cell as the CSR rows do."""
+    rows = _by_cpra(completed_n.completed, lambda q: q.analysis("p1"))
+    for cpra, row in rows.items():
+        by_variant = _by_cpra(completed_n.completed, lambda q, c=cpra: q.phewas(c))
+        assert by_variant.keys() == {cpra}
+        np.testing.assert_equal(by_variant[cpra], row)
+    hits = _by_cpra(completed_n.completed, lambda q: q.top_hits(analysis_id="p1"))
+    assert any(not np.isnan(hit["r2_pred"]) for hit in hits.values())  # an imputed hit
+    for cpra, hit in hits.items():
+        np.testing.assert_equal(hit, rows[cpra])
+
+
+def test_validate_rejects_an_imputed_row_holding_a_sample_size(
+    completed_n: _CompletedN, tmp_path: Path
+) -> None:
+    """An imputed row holds the missing code (spec §15.1): a size there would read as its N."""
+    import shutil
+
+    from opengwasdb.encoding.r2_pred import R2_NONE
+    from opengwasdb.store import arrays as store_arrays
+
+    store = Path(shutil.copytree(completed_n.completed, tmp_path / "corrupt"))
+    ragged = store_arrays.open_group_for_write(store / "data.zarr", "a")["ragged"]
+    at = int(np.flatnonzero(np.asarray(ragged["r2_pred"][...]) != R2_NONE)[0])
+    # One Analysis: its CSR rows and the by-variant copy are in the same (variant) order, so
+    # both orders are given the same size and still agree; only this rule can see it.
+    for group in (ragged, ragged["by_variant"]):
+        codes = np.asarray(group["n"][...])
+        assert codes[at] == N_MISSING  # what the writer stored there
+        codes[at] = 4000
+        group["n"][...] = codes
+
+    failed = _failed_rules(store, completed_n)
+    assert set(failed) == {"sample_size.imputed_missing"}
+    assert failed["sample_size.imputed_missing"] == [
+        f"data.zarr/ragged/n holds a sample size at 1 imputed row(s), which hold the missing "
+        f"code {N_MISSING}: an imputed row has no N of its own (first at flat position {at}; "
+        "spec §15.1)"
+    ]
+
+
+def _failed_rules(store: Path, completed_n: _CompletedN) -> dict[str, list[str]]:
+    """Every rule `validate` fails on ``store``, with its messages."""
+    from opengwasdb.validation.rule import Severity
+    from opengwasdb.validation.validate import validate_store
+
+    result = validate_store(store, byte_genome=completed_n.genome, dbsnp=completed_n.dbsnp)
+    failed: dict[str, list[str]] = {}
+    for finding in result.findings:
+        if finding.severity is Severity.ERROR:
+            failed.setdefault(finding.rule, []).append(finding.message)
+    return failed
 
 
 def test_the_cli_builds_the_plane_and_query_output_shows_n(tmp_path: Path) -> None:

@@ -49,6 +49,7 @@ from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
     REGION_CAP_BP,
     BlockScoring,
+    ObservedRead,
     ScoringPlan,
     read_as_planned,
     run_block,
@@ -103,6 +104,7 @@ from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RA
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts
 from opengwasdb.encoding.association_codec import log_se_out_of_range
 from opengwasdb.encoding.memory import pool_workers, resident_bytes
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, recorded_provenance
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
@@ -196,6 +198,9 @@ class _ObservedAlidMaps:
     z_by_alid: dict[str, float]
     se_by_alid: dict[str, float]
     eaf_by_alid: dict[str, float]
+    #: Each observed row's source N (NaN where the `n` plane holds its missing code), or
+    #: None for a source without an `n` plane (ADR 0067).
+    n_by_alid: dict[str, float] | None = None
 
 
 def _admitted_observed(
@@ -254,12 +259,15 @@ def _observed_alid_maps(
     obs_alid_to_z: dict[str, float] = {}
     obs_alid_to_se: dict[str, float] = {}
     obs_alid_to_eaf: dict[str, float] = {}
+    obs_alid_to_n: dict[str, float] = {}
     key_of = src_alids.get if isinstance(src_alids, dict) else src_alids.__getitem__
-    for vi_old, z_val, se_val, eaf_val in zip(
+    n = obs.n if obs.n is not None else np.full(len(obs.z), np.nan)
+    for vi_old, z_val, se_val, eaf_val, n_val in zip(
         obs.variant_index.tolist(),
         obs.z.tolist(),
         obs.se.tolist(),
         obs.eaf.tolist(),
+        n.tolist(),
         strict=True,
     ):
         alid = key_of(vi_old)
@@ -268,10 +276,12 @@ def _observed_alid_maps(
         obs_alid_to_z[alid] = float(z_val)
         obs_alid_to_se[alid] = float(se_val)
         obs_alid_to_eaf[alid] = float(eaf_val)
+        obs_alid_to_n[alid] = float(n_val)
     return _ObservedAlidMaps(
         z_by_alid=obs_alid_to_z,
         se_by_alid=obs_alid_to_se,
         eaf_by_alid=obs_alid_to_eaf,
+        n_by_alid=None if obs.n is None else obs_alid_to_n,
     )
 
 
@@ -297,6 +307,12 @@ def _make_reader(task: _BlockTask):
     z/se at a time from its CSR row, since (unlike dense's `gwas`-coverage
     matrix) only the Analyses this task was assigned even have a cis window
     touching this block.
+
+    A 0.4.0 completion of a source with an `n` plane also reads each tag's source N,
+    which the kernel fits on the reference-N scale by (epic #556, ruling 3); a tag whose
+    N the plane holds missing is given the Analysis's reference N, as a source without
+    a plane gives every tag, since the kernel refuses a tag with no N. A 0.3 completion
+    fits the observed Z and is given no N.
     """
 
     def make_reader(block, canonical_alids: list[str | None]):
@@ -304,29 +320,32 @@ def _make_reader(task: _BlockTask):
         with closing(open_store(task.source_path).variant_axis(aliases=False)) as axis:
             src_alids = _block_source_keys(axis, canonical_alids)
 
-        def read(ai: int) -> tuple[np.ndarray, np.ndarray]:
+        def dense(by_alid: dict[str, float]) -> np.ndarray:
+            return np.array(
+                [by_alid.get(a, np.nan) if a is not None else np.nan for a in canonical_alids],
+                dtype=np.float64,
+            )
+
+        def read(ai: int) -> ObservedRead:
             obs = source.read(Cells.analysis(ai), expect_spaces=source.spaces)
             observed = _observed_alid_maps(obs, src_alids)
-
-            z_dense = np.array(
-                [
-                    observed.z_by_alid.get(a, float("nan")) if a is not None else float("nan")
-                    for a in canonical_alids
-                ],
-                dtype=np.float64,
+            z_dense, se_dense = dense(observed.z_by_alid), dense(observed.se_by_alid)
+            if task.scoring is None or observed.n_by_alid is None:
+                return z_dense, se_dense
+            return z_dense, se_dense, _tag_sample_sizes(
+                dense(observed.n_by_alid), z_dense, task.scoring.reference_n[ai]
             )
-            se_dense = np.array(
-                [
-                    observed.se_by_alid.get(a, float("nan")) if a is not None else float("nan")
-                    for a in canonical_alids
-                ],
-                dtype=np.float64,
-            )
-            return z_dense, se_dense
 
         return task.analysis_indices, read
 
     return make_reader
+
+
+def _tag_sample_sizes(n_dense: np.ndarray, z_dense: np.ndarray, reference_n: float) -> np.ndarray:
+    """Each block row's N for the reference-N fit: the source N at an observed tag, the
+    Analysis's ``reference_n`` at one whose N the `n` plane holds missing, NaN elsewhere."""
+    unknown = np.isfinite(z_dense) & np.isnan(n_dense)
+    return np.where(unknown, reference_n, n_dense)
 
 
 def _outside(task: _BlockTask, analysis: int, positions: np.ndarray) -> np.ndarray:
@@ -692,6 +711,10 @@ class _AnalysisCompleted:
     imp: np.ndarray
     n_imputed: int
     n_missing: int
+    #: Each row's N (NaN where none), where the source has an `n` plane; else None.
+    n: np.ndarray | None = None
+    #: Each row's `r2_pred` code, for a 0.4.0 completion (spec §15.1); else None.
+    r2: np.ndarray | None = None
 
 
 @dataclass
@@ -766,7 +789,6 @@ def _check_completion_inputs(
     previous checkpoint: a run that is going to be refused for its source, its
     panel or its regions must not first discard what an earlier run left.
     """
-    _refuse_sample_size_source(src)
     check_panel_has_chromosomes(ld_dir, ancestry)
     table = read_store_regions(src)
     if impute_analysis_ids is None:
@@ -788,28 +810,11 @@ def _resolve_regions(
     )
 
 
-def _refuse_sample_size_source(src: Path) -> None:
-    """Refuse a source carrying a per-association sample-size plane (ADR 0067).
-
-    Completion rewrites the whole CSR from decoded `z`/`se`/`eaf`, so an `n`
-    plane would be dropped from the completed release while its Analyses still
-    declared variant-level N -- and an imputed cell has no N of its own to
-    carry. Carrying N through completion is not built, so it is refused by
-    name, before any destination or checkpoint exists.
-    """
-    if StoreManifest.load(src).encoding.n is not None:
-        raise ValueError(
-            f"source release {src} carries a per-association sample-size plane "
-            "(data.zarr/ragged/n); Ragged completion does not carry N through, and "
-            "would drop it (ADR 0067)"
-        )
-
-
 def _open_source(src: Path) -> tuple[StoreManifest, str]:
     """Open the observed-only source and refuse a format this build cannot
     write, or a stamp its features do not give, before any of the work (ADR 0038
-    §4, spec §21.3)."""
-    _refuse_sample_size_source(src)
+    §4, spec §21.3). A source with a per-association `n` plane (ADR 0067) is
+    completed: its observed rows keep their N, and its imputed rows hold none."""
     source = open_store(src)
     manifest = source.manifest
     if manifest.primary_layout is not PrimaryStorageLayout.RAGGED:
@@ -1306,11 +1311,12 @@ _ASSEMBLY_BYTES_PER_ROW = 32
 
 
 #: What the parent's writer holds for each completed row: its variant index,
-#: z, SE and EAF, and its imputed flag.
+#: z, SE and EAF, and its imputed flag (or `r2_pred` code).
 _HELD_BYTES_PER_CELL = 17
-#: What the parent holds of one completed Analysis until the writer takes it:
-#: the same 17 bytes a row, pickled and unpickled.
-_RESULT_BYTES_PER_ROW = 2 * _HELD_BYTES_PER_CELL
+#: What a row adds where the source has an `n` plane: its `uint32` N code. The
+#: parent holds one completed Analysis until the writer takes it: twice the bytes
+#: a row it holds, pickled and unpickled.
+_HELD_N_BYTES_PER_CELL = 4
 
 
 def _assembly_bytes(n_variants: int, max_rows: int) -> int:
@@ -1331,6 +1337,7 @@ def _complete_analysis(
         axis=assembly.axis,
         reference=_region_rows(assembly.plan, assembly.block_rows, ai),
         fills=fills,
+        scored=assembly.plan.state.cpra,
     )
 
 
@@ -1397,7 +1404,9 @@ def _assemble_completed_csr(
         if ai != expected:
             raise RuntimeError(f"Analysis {ai} arrived where Analysis {expected} belongs")
         writer.add_analysis(  # its source Store's cells and its fills: never standardised
-            completed.vi, completed.z, completed.se, eaf=completed.eaf, imputed=completed.imp,
+            completed.vi, completed.z, completed.se, eaf=completed.eaf, n=completed.n,
+            # A 0.4.0 completion stores its fills' scores in the mask's place (spec §15.1).
+            imputed=completed.imp if completed.r2 is None else None, r2_code=completed.r2,
             where=f"complete-ragged, Analysis {analysis_ids[ai]}", phenotype_sd=PhenotypeSd.APPLIED,
         )
         imputed_by_analysis[ai] = completed.n_imputed
@@ -1419,6 +1428,9 @@ def _assembly_workers(assembly: _Assembly, n_workers: int, added: np.ndarray) ->
     the source's rows and what completion may add to each Analysis."""
     plan, axis = assembly.plan, assembly.axis
     largest = _largest_analysis(plan.source)
+    held = _HELD_BYTES_PER_CELL + (
+        _HELD_N_BYTES_PER_CELL if StoreManifest.load(plan.state.src).encoding.n else 0
+    )
     return pool_workers(
         n_workers,
         _assembly_bytes(len(axis.variants), largest),
@@ -1426,8 +1438,8 @@ def _assembly_workers(assembly: _Assembly, n_workers: int, added: np.ndarray) ->
         unit=f"completed Analysis over {len(axis.variants):,} variants",
         units=plan.state.n_analyses,
         parent_bytes=resident_bytes()
-        + _HELD_BYTES_PER_CELL * (_source_cells(plan.source) + int(added.sum())),
-        result_bytes=_RESULT_BYTES_PER_ROW * (largest + int(added.max(initial=0))),
+        + held * (_source_cells(plan.source) + int(added.sum())),
+        result_bytes=2 * held * (largest + int(added.max(initial=0))),
     )
 
 
@@ -1464,16 +1476,21 @@ def _completed_analysis(
     axis: _MergedAxis,
     reference: list[np.ndarray],
     fills: np.ndarray,
+    scored: bool = False,
 ) -> _AnalysisCompleted:
     """One Analysis's completed rows over the merged axis, in variant order.
 
     Its rows are its block positions (`reference`, merged-axis rows of each
     block it is completed against, inside its regions) and its observed rows. An observed row is
-    carried across untouched, a stored missing one too (ADR 0036); a block
+    carried across untouched, a stored missing one too (ADR 0036), with its source N
+    where the source has an `n` plane; a block
     position the source holds no row at takes its fill, an imputed cell whose
     frequency is deferred to `eaf_reference` (ADR 0037 §4), or stays a
     missing (NaN) row. An Analysis
     no completable block touches is its source association list, remapped.
+
+    A 0.4.0 completion (``scored``) gives each imputed row its fill's `r2_pred` code
+    and every other row `R2_NONE` (spec §15.1); a 0.3 one keeps the `imputed` flags.
     """
     obs, obs_rows = _observed_rows(ai, source, src_alids, axis.src_idx_remap)
     in_reference = np.zeros(len(axis.variants), dtype=bool)
@@ -1487,14 +1504,17 @@ def _completed_analysis(
     at = np.searchsorted(rows, obs_rows)
     z[at], se[at], eaf[at] = obs.z, obs.se, obs.eaf
     imp = np.zeros(len(rows), dtype=np.uint8)
+    r2 = np.full(len(rows), R2_NONE, dtype=np.uint8)
     if len(fills):
+        if scored:
+            _require_scored_fills(ai, fills)
         # A fill lands on a block position the source holds no row at: never on
         # an observed row, a stored missing one included, which is carried as
         # it stands. Its position among the Analysis's rows is a lookup over
         # the axis, as `searchsorted` over millions of fills is not.
         landed = (in_reference & ~observed)[fills["row"]]
         position = np.cumsum(held) - 1
-        _apply_fills(ai, z, se, imp, fills[landed], position[fills["row"][landed]], axis)
+        _apply_fills(ai, z, se, imp, r2, fills[landed], position[fills["row"][landed]], axis)
     n_imputed = int(np.count_nonzero(imp))
     return _AnalysisCompleted(
         vi=rows.astype(np.int32),
@@ -1504,7 +1524,34 @@ def _completed_analysis(
         imp=imp,
         n_imputed=n_imputed,
         n_missing=int(np.count_nonzero(in_reference[rows] & ~observed[rows])) - n_imputed,
+        n=_carried_sample_sizes(obs, at, len(rows)),
+        r2=r2 if scored else None,
     )
+
+
+def _carried_sample_sizes(obs: Associations, at: np.ndarray, n_rows: int) -> np.ndarray | None:
+    """Each completed row's N where the source has an `n` plane (ADR 0067): an observed
+    row's source N exactly, NaN (the plane's missing code) on every other row, an imputed
+    one included, which holds no N of its own (spec §15.1). None without a plane."""
+    if obs.n is None:
+        return None
+    n = np.full(n_rows, np.nan, dtype=np.float64)
+    n[at] = obs.n
+    return n
+
+
+def _require_scored_fills(ai: int, fills: np.ndarray) -> None:
+    """A 0.4.0 completion's fills each carry a score code from 1 to 254 (spec §15.1). A
+    fill with `R2_NONE` would read as an observed cell, with Z and SE present and no score;
+    one with code 0 is dropped by the kernel. Either is refused, never written."""
+    codes = fills["r2_code"]
+    bad = (codes == R2_NONE) | (codes == 0)
+    if bad.any():
+        raise ValueError(
+            f"complete-ragged: Analysis {ai} has {int(bad.sum()):,} fill(s) whose r2_pred "
+            f"code is {int(codes[bad][0])}; a 0.4.0 fill carries a code from 1 to 254, since "
+            "255 would read as observed and 0 is dropped (spec §15.1)"
+        )
 
 
 def _apply_fills(
@@ -1512,6 +1559,7 @@ def _apply_fills(
     z: np.ndarray,
     se: np.ndarray,
     imp: np.ndarray,
+    r2: np.ndarray,
     fills: np.ndarray,
     lr: np.ndarray,
     axis: _MergedAxis,
@@ -1520,7 +1568,9 @@ def _apply_fills(
     rows the source holds no row at, by the shared duplicate rule (D5,
     `fill_shards.apply_fill_batch`): fills two blocks agree on are one, and
     fills they disagree on are all dropped, the cell left missing and every
-    dropped fill logged (D8, `fill_shards.log_dropped`).
+    dropped fill logged (D8, `fill_shards.log_dropped`). A kept cell's score is
+    its fills' code (`r2`); fills that agree on Z and SE but not on the code
+    disagree too, so a cell never holds one block's value under another's score.
 
     All of the Analysis's fills are one batch, so the rule compares them all at
     once, as Ragged completion always did."""
@@ -1528,7 +1578,11 @@ def _apply_fills(
     fill_shards.apply_fill_batch(
         z[:, None], se[:, None], imp[:, None], lr, column, fills["z"], fills["se"]
     )
+    kept = imp[lr] == 1
+    r2[lr[kept]] = fills["r2_code"][kept]
+    imp[lr[kept][r2[lr[kept]] != fills["r2_code"][kept]]] = fill_shards.CONFLICTED
     conflicted = imp == fill_shards.CONFLICTED
+    r2[conflicted] = R2_NONE
     if not conflicted.any():
         return
     dropped = fills[conflicted[lr]]

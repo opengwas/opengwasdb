@@ -7,6 +7,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pytest
 from ogquery.cpra_query import RsidAliasWarning
 from ogquery.genome import ByteGenome
@@ -23,7 +24,7 @@ from opengwasdb.model.regions import read_store_regions
 from opengwasdb.validation.observed_view import ObservedViewRefused
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.dbsnp import PROVENANCE, DbsnpError
-from tests.cpra_stores import assert_values, source_cpras, values
+from tests.cpra_stores import assert_values, source_cpras, values, zarr_values
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.test_cpra_completion import (
     _project_on_the_first_eigenvector,
@@ -60,21 +61,26 @@ def inputs(tmp_path_factory: pytest.TempPathFactory) -> _Inputs:
     return make_inputs(tmp_path_factory.mktemp("cpra-ragged"))
 
 
+#: The on-read panel's one block, `1/100005-100022`: (SNP, bp, EA, EAF of EA, REF).
+PANEL_BLOCK = "100005-100022"
+PANEL_ROWS = [
+    ("1:100005:A:AA", 100_005, "A", 0.2, "AA"),
+    ("1:100006:A:AAA", 100_006, "A", 0.3, "AAA"),
+    ("1:100009:A:G", 100_009, "G", 0.4, ""),
+    ("1:100011:C:T", 100_011, "C", 0.8, ""),
+    ("1:100013:C:T", 100_013, "T", 0.1, ""),
+    ("1:100016:A:G", 100_016, "A", 0.2, ""),
+    ("1:100021:A:G", 100_021, "G", 0.2, ""),
+    ("1:100022:A:G", 100_022, "A", 0.2, ""),
+]
+
+
 def make_inputs(tmp_path: Path) -> _Inputs:
     """The observed Ragged study, its genome, dbSNP table and on-read panel, under `tmp_path`."""
     genome = primary_genome(tmp_path / "genome.bytes")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = tmp_path / "panel"
-    _write_panel_block(panel, "100005-100022", [
-        ("1:100005:A:AA", 100_005, "A", 0.2, "AA"),
-        ("1:100006:A:AAA", 100_006, "A", 0.3, "AAA"),
-        ("1:100009:A:G", 100_009, "G", 0.4, ""),
-        ("1:100011:C:T", 100_011, "C", 0.8, ""),
-        ("1:100013:C:T", 100_013, "T", 0.1, ""),
-        ("1:100016:A:G", 100_016, "A", 0.2, ""),
-        ("1:100021:A:G", 100_021, "G", 0.2, ""),
-        ("1:100022:A:G", 100_022, "A", 0.2, ""),
-    ])
+    _write_panel_block(panel, PANEL_BLOCK, PANEL_ROWS)
     _source(tmp_path / "a.tsv.gz", _A)
     manifest = tmp_path / "analyses.tsv"
     manifest.write_text(
@@ -169,7 +175,7 @@ def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
 
 
 def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
-    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    inputs: _Inputs, completed: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     _project_on_the_first_eigenvector(monkeypatch)
     destination = tmp_path / "completed"
@@ -211,6 +217,13 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
     assert resumed.exit_code == 0, (resumed.output, resumed.exception)
     assert not checkpoint.exists()
     assert set(values(destination)) - set(values(inputs.source)) == {_LEFT, _NAMED}
+    # Resumed from its checkpoint, the release holds what the straight-through run wrote,
+    # every array of it: r2_pred, its by-variant copy and the Top-Hit tiers among them.
+    straight = zarr_values(inputs.destination)
+    assert {"ragged/r2_pred", "ragged/by_variant/r2_pred"} <= straight.keys()
+    scores = np.frombuffer(straight["ragged/r2_pred"][1], dtype=np.uint8)
+    assert ((scores > 0) & (scores < 255)).sum() == 2  # the two fills, scored
+    assert zarr_values(destination) == straight
 
 
 def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
@@ -241,36 +254,22 @@ def test_ragged_observed_view_refuses_a_different_reference(
 # ── #559: an r2_pred plane in a Ragged completed component and its by-variant copy ──
 
 
-#: What the Store Reader says of the Ragged writer's output until #561 converts it: the writer
-#: still writes `imputed`, which the pinned reader refuses at the end of the command.
-_WRITER_STILL_WRITES_IMPUTED = "carries an 'imputed' mask; 0.4.0 stores 'r2_pred' in its place"
-
-
 @pytest.fixture(scope="module")
-def written(inputs: _Inputs, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """`complete-ragged`'s output into a directory of its own, once; never written to.
-
-    The command's own check refuses it while the writer writes `imputed` (#561), so that one
-    refusal is allowed here and nothing else: the arrays are on disk before it."""
-    destination = tmp_path_factory.mktemp("cpra-ragged-r2") / "completed"
-    with pytest.MonkeyPatch.context() as patch:
-        _project_on_the_first_eigenvector(patch)
-        result = CliRunner().invoke(app, inputs.complete_args(destination))
-    if result.exit_code != 0:
-        assert _WRITER_STILL_WRITES_IMPUTED in str(result.exception), (
-            result.output, result.exception,
-        )
-    assert (destination / "data.zarr").is_dir()
-    return destination
+def written(inputs: _Inputs, completed: dict) -> Path:
+    """`complete-ragged`'s output (`completed`'s destination), as the writer wrote it: its
+    `r2_pred` plane, by-variant copy and Top-Hit tiers. Never written to."""
+    return inputs.destination
 
 
 def _r2_destination(written: Path, tmp_path: Path) -> Path:
-    from tests.r2_pred_planes import convert
+    """A copy of the completed Store a test may corrupt; its score planes are the writer's."""
+    from opengwasdb.store import arrays as store_arrays
 
     store = tmp_path / "r2.opengwasdb"
     shutil.copytree(written, store)
-    groups = convert(store)
-    assert "ragged" in groups and "ragged/by_variant" in groups
+    root = store_arrays.open_group(store / "data.zarr", "r")
+    assert "r2_pred" in root["ragged"] and "r2_pred" in root["ragged"]["by_variant"]
+    assert "imputed" not in root["ragged"] and "imputed" not in root["ragged"]["by_variant"]
     return store
 
 
@@ -406,3 +405,32 @@ def test_a_ragged_code_of_0_is_refused_by_name(
         "data.zarr/ragged/r2_pred holds 1 cell(s) with code 0: a fill whose score code is 0 "
         "is dropped, not stored"
     ]
+
+
+def test_a_0_4_0_ragged_component_carrying_imputed_in_place_of_r2_pred_is_refused(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    """Ruling 6 of epic #556, for Ragged (#561): a 0.4.0 completed component scores its fills,
+    and one carrying `imputed` (or nothing) in `r2_pred`'s place is refused on opening, so
+    `validate` names it at its first rule and judges nothing else of it."""
+    import numpy as np
+
+    from opengwasdb.store import arrays as store_arrays
+
+    for replacement, said in (
+        ("imputed", "carries an 'imputed' mask; 0.4.0 stores 'r2_pred' in its place"),
+        (None, "carries no 'r2_pred' score plane"),
+    ):
+        store = _r2_destination(written, tmp_path / str(replacement))
+        ragged = _ragged(store)
+        flags = (np.asarray(ragged["r2_pred"][...]) != 255).astype(np.uint8)
+        del ragged["r2_pred"]
+        if replacement is not None:
+            store_arrays.create_array(
+                ragged, replacement, store_arrays.ArrayRole.ASSOCIATION_SEQUENCE, data=flags
+            )
+        failed = _failed(inputs, store)
+        assert set(failed) == {"manifest.loads"}
+        assert len(failed["manifest.loads"]) == 1
+        assert "Ragged component" in failed["manifest.loads"][0]
+        assert said in failed["manifest.loads"][0]

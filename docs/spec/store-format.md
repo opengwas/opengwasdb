@@ -2188,7 +2188,9 @@ implement MUST reject the release (§21).
 
 `n` has no side table: its codes are its values. It is written only by
 Ragged builds, never by a Dense build or a Hybrid component, and is decoded to
-`float64` (exact for every code) with NaN for missing.
+`float64` (exact for every code) with NaN for missing. A Ragged Reference
+Completion carries it (ADR 0116): each observed row keeps its source code exactly,
+and each row completion adds, imputed or missing, holds the missing code (§15.1).
 
 Derived artifacts that hold their own copies of `z` — top-hit indexes (§18)
 and the Rho Matrix — remain decoded `float32` and are explicitly rebuildable
@@ -3385,7 +3387,9 @@ For an accepted fill at panel EAF `p`, with `h = 2p(1 − p)` and `r` its decode
 
 The SE is computed from the decoded code, never the raw score, so the stored SE and the
 `effective_n` a reader derives agree up to the SE codec's step (an `int8_residual` step is
-0.5/127 in log space). Without an `n` plane the SE is the 0.3 series' scalar-N SE,
+0.5/127 in log space). A Ragged release with an `n` plane keeps `se` in `float16` (§6a,
+ADR 0067 §4), its imputed SEs included, so there they agree to `float16`'s half-ulp, a
+relative 2⁻¹¹. Without an `n` plane the SE is the 0.3 series' scalar-N SE,
 `s / sqrt(h × reference_n)` with every tag at `reference_n`, divided by `sqrt(r)`. An
 imputed SE with r2 below about 0.37 becomes an exact SE exception under an
 `int8_residual` plan (§6a): that costs bytes, not accuracy.
@@ -4458,7 +4462,7 @@ Validators MUST check at least:
 - `variant_index` is **strictly increasing within every Analysis's segment** in a standalone Ragged or a Hybrid Overflow CSR (§11): an out-of-order segment makes the variant-side binary search answer with a plausible, wrong row, and a repeated one is a second association at a variant that Analysis already holds. It is checked on every release, not only on ones this build wrote. The check MUST be bounded and MUST NOT materialise the array: it reads the sequence in windows, the association scan's (§20.0, within one 1 GiB decoded budget), carries the preceding cell across a window boundary and resets at each Analysis boundary, so peak memory is the window and the per-Analysis offsets (`O(n_analyses)`), independent of the association count. The error names the first offending Analysis and says which of the two it found — a decrease, or a repeat;
 - the variant-centric index MUST be present on every Ragged component (a Ragged Store Release or a Hybrid Overflow) in the 0.2 series, agrees with the Analysis-sorted component and is recorded in `provenance.ragged.by_variant`: its `offsets` array is `n_axis + 1` direct offsets spanning `[0, N)`, each variant holds exactly as many index rows as the component holds at that variant, `analysis_index` is non-decreasing within each variant's block and names a real Analysis, `eaf`/`imputed`/`n` are present on both sides or neither, and the cell contents match the Analysis-sorted planes (§11.1, ADR 0060);
 - the `eaf` plane, its `eaf_baseline`, its exception table and its `eaf_reference` agree with the plan the manifest declares (§6a): a residual-coded plane has a baseline the length of its component's variant axis and an exception table, a plane of any other kind has neither, every exception cell has an entry and the table describes no other cell, and a component carrying `eaf_reference` declares it, carries an imputed mask, holds one entry per variant of its axis, and holds only frequencies in `[0, 1]`;
-- the `n` plane is present exactly when the `encoding` block declares one, in the declared dtype, and only beside a `float16` `se` plane; its length equals the CSR's; every code is a count from 1 to `2³² − 2` or the missing code; the plane holds at least one N, since an all-missing plane reads exactly like a release without one; every Analysis holding an N declares `sample_size_scope=variant_level`; and the by-variant copy is present on both sides or neither and its sampled cells equal the CSR's (§6a, §11, ADR 0067). The read is windowed, never the whole plane;
+- the `n` plane is present exactly when the `encoding` block declares one, in the declared dtype, and only beside a `float16` `se` plane; its length equals the CSR's; every code is a count from 1 to `2³² − 2` or the missing code; the plane holds at least one N, since an all-missing plane reads exactly like a release without one; every Analysis holding an N declares `sample_size_scope=variant_level`; every imputed row holds the missing code (§15.1); and the by-variant copy is present on both sides or neither and its sampled cells equal the CSR's (§6a, §11, ADR 0067). The read is windowed, never the whole plane;
 - the `se` plane, its `se_coefficients` and its exception table agree with the plan the manifest declares (§6a): a residual-coded plane has finite `float32` coefficients of shape `(n_analyses, 2)`, a sorted duplicate-free exception table whose positions lie inside the plane and whose entries are exactly the cells marked `-127`, and a complete `eaf` plane beside it; a `float16` plane has none of those arrays, and carrying one is a failure rather than a harmless relic;
 - `eaf_scope` (per Analysis) and the `encoding` block's `eaf` kind (per release) agree — a release declaring no plane while an Analysis declares `eaf_scope=association`, or the reverse, is rejected (§9, issue #106);
 - each Analysis's completion metadata describes its own cells: an Analysis declaring a nonzero `completion_n_imputed_total` holds at least one imputed cell, one that holds imputed cells declares them, and a blank `completed_against` with a nonzero count is rejected. `completion.declaration` is that categorical comparison, and it is what an ancestry-match filter (ADR 0028) applied to one and not the other looks like from outside, including the `eaf_scope` derived from the count. `completion.imputed_total` is the exact one (#362): `completion_n_imputed_total` equals the cells the imputed mask marks. It is the mask's count, not the sum of the Analysis's `completion_quality` `n_imputed`, which counts each block's own fills — a cell two LD blocks fill is counted by both blocks but is one cell (and none where their fills disagree, the duplicate rule of ADR 0072), so the sum can exceed the total, never fall below it. It fails an Analysis whose declared total differs from the mask's count in either direction, including where one is zero;
@@ -4678,6 +4682,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `se_exact.finite` | grid, sequence | fold | `se_exact` holds no `±inf` (§2c) |
 | `sample_size.codes` | sequence | fold | every `n` code is a sample size or the missing code, and some cell holds a size |
 | `sample_size.scope` | sequence | fold | an Analysis holding per-association N declares `variant_level` scope |
+| `sample_size.imputed_missing` | sequence | fold | every imputed row's `n` is the missing code: an imputed row holds no N of its own (§15.1) |
 | `top_hits.arrays` | grid, sequence | check | every tier carries the arrays a tier of its format is made of (`abs_z` and `p_value` too before 0.3.0), and from 0.3.0 neither of those two |
 | `top_hits.structure` | grid, sequence | check | every tier has parallel arrays, sound offsets and ordered slices |
 | `top_hits.threshold` | grid, sequence | check | every tier row's \|z\|, recomputed from its `z`, clears the tier's threshold (`z_critical`); a NaN z does not |

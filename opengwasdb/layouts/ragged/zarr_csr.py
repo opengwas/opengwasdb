@@ -40,11 +40,12 @@ from opengwasdb.encoding.codec import (
 )
 from opengwasdb.encoding.memory import EXCEPTION_CELLS_PER_RESULT_BYTE, pool_workers
 from opengwasdb.encoding.planes import write_se_coefficients
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
 from opengwasdb.store import arrays as store_arrays
-from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.arrays import R2_PRED, SE_EXACT
 from opengwasdb.store_reader import layout as store_layout
 from opengwasdb.store_reader.csr import RAGGED_ZARR_PATH
 from opengwasdb.store_reader.encoding.codec import (
@@ -223,6 +224,10 @@ class RaggedCSRWriter:
         #: lazily, like `n`, so a build -- whose every cell is observed -- pays
         #: nothing for the plane only a Reference Completion writes (issue #424).
         self._imputed: list[np.ndarray | None] = []
+        #: Each Analysis's `r2_pred` codes, or `None` for one given none: a 0.4.0
+        #: completion's score plane in the imputed mask's place (epic #556, spec §15.1),
+        #: held lazily as `imputed` is. A writer holds one kind of mask, never both.
+        self._r2_codes: list[np.ndarray | None] = []
         #: Per Analysis, how many of its associations `storable` left out for
         #: an SE above `float16`'s range (issue #338), and how many of those
         #: were a completion's imputed cells.
@@ -251,6 +256,7 @@ class RaggedCSRWriter:
         *,
         phenotype_sd: PhenotypeSd,
         imputed: np.ndarray | None = None,
+        r2_code: np.ndarray | None = None,
         where: str | None = None,
     ) -> None:
         """Append one analysis. Arrays must be parallel and the same length.
@@ -278,6 +284,11 @@ class RaggedCSRWriter:
         written as the `imputed` plane. A completion's out-of-range SEs are
         logged once, at the write (`ReferenceCompletion`).
 
+        `r2_code`, a 0.4.0 completion's `r2_pred` codes (spec §15.1), takes
+        `imputed`'s place: a cell is imputed where its code is not `R2_NONE`, and it is
+        written as the `r2_pred` plane. A code of 0 is refused, since completion drops
+        such a fill, and so is a writer given both kinds of mask.
+
         Every array must be as long as every other one, checked here before
         anything is cast, judged or stored: an array of another length would
         otherwise be broadcast to `z`'s cells -- one value stored under three
@@ -285,7 +296,12 @@ class RaggedCSRWriter:
         """
         where = where or f"the Ragged writer, analysis_index {self.n_analyses}"
         arrays = (("variant_index", variant_index), ("z", z), ("se", se), ("eaf", eaf))
-        require_parallel((*arrays, ("n", n), ("imputed", imputed)), where=where)
+        require_parallel(
+            (*arrays, ("n", n), ("imputed", imputed), ("r2_code", r2_code)), where=where
+        )
+        codes = self._held_codes(imputed, r2_code, where)
+        if codes is not None:
+            imputed = (codes != R2_NONE).astype(np.uint8)
         vi = _sorted_variant_indices(variant_index)
         # Judged as handed over, so a missing marker is judged before a cast
         # could make it canonical; then held as float32 and quantised once, by
@@ -298,7 +314,31 @@ class RaggedCSRWriter:
         self._imputed_out_of_range.append(int(np.sum(kept.imputed_out_of_range)))
         if self._completion is None:
             log_se_out_of_range(kept.se_out_of_range, where=where)
-        self._hold(vi, kept, n, flagged=imputed is not None)
+        self._hold(vi, kept, n, flagged=imputed is not None, codes=codes)
+
+    def _held_codes(
+        self, imputed: np.ndarray | None, r2_code: np.ndarray | None, where: str
+    ) -> np.ndarray | None:
+        """One Analysis's `r2_pred` codes, judged: `uint8`, no code 0, and never beside
+        `imputed` in this writer, whose sequence carries one mask (spec §15.1)."""
+        flagged = imputed is not None or any(f is not None for f in self._imputed)
+        scored = r2_code is not None or any(c is not None for c in self._r2_codes)
+        if flagged and scored:
+            raise ValueError(
+                f"{where}: a sequence carries one imputed mask, `imputed` or `r2_pred`; "
+                "this writer was given both"
+            )
+        if r2_code is None:
+            return None
+        codes = np.asarray(r2_code)
+        if codes.dtype != np.uint8:
+            raise TypeError(f"{where}: r2_pred codes are uint8, not {codes.dtype}")
+        if (codes == 0).any():
+            raise ValueError(
+                f"{where}: {int((codes == 0).sum()):,} cell(s) carry r2_pred code 0; a fill "
+                "whose score codes to 0 is dropped, never stored (spec §15.1)"
+            )
+        return codes
 
     @property
     def se_out_of_range(self) -> np.ndarray:
@@ -316,7 +356,8 @@ class RaggedCSRWriter:
         return np.asarray(self._imputed_out_of_range, dtype=np.int64)
 
     def _hold(
-        self, vi: np.ndarray, kept: Storable, n: np.ndarray | None, *, flagged: bool
+        self, vi: np.ndarray, kept: Storable, n: np.ndarray | None, *, flagged: bool,
+        codes: np.ndarray | None = None,
     ) -> None:
         """Hold one Analysis as `storable` returned it: the rows it stores, with
         their values, so a row it does not store leaves its frequency, its N and
@@ -329,8 +370,10 @@ class RaggedCSRWriter:
         self._eafs.append(np.asarray(cells.eaf)[rows])
         self._ns.append(None if n is None else encode_sample_sizes(np.asarray(n)[rows]))
         self._imputed.append(
-            np.asarray(kept.cells.imputed, dtype=np.uint8)[rows] if flagged else None
+            np.asarray(kept.cells.imputed, dtype=np.uint8)[rows]
+            if flagged and codes is None else None
         )
+        self._r2_codes.append(None if codes is None else codes[rows])
         self._offsets.append(self._offsets[-1] + int(np.count_nonzero(rows)))
         # A baseline is a median over every cell at its variant, so a new cell
         # can move one: a held baseline must never outlive the cells it came
@@ -565,7 +608,9 @@ class RaggedCSRWriter:
         )
 
     def _plane(self, root: Any, name: str, total: int, dtype: Any) -> Any:
-        """An empty plane at full length, to be filled region by region."""
+        """An empty plane at full length, to be filled region by region; `r2_pred`'s
+        fill value is `R2_NONE`, so a cell never written reads as holding no score."""
+        fill: dict[str, Any] = {"fill_value": R2_NONE} if name == R2_PRED else {}
         return store_arrays.create_array(
             root,
             name,
@@ -574,6 +619,7 @@ class RaggedCSRWriter:
             dtype=dtype,
             compressor=_COMPRESSOR,
             overwrite=True,
+            **fill,
         )
 
     def _flat_regions(self, total: int, region_cells: int) -> Iterator[tuple[int, int]]:
@@ -708,8 +754,10 @@ class RaggedCSRWriter:
         imputed was decoded from the source Store, so its SE is coded to decode
         to exactly its value, as an exact exception where no code does (#301).
         """
+        mask = self._mask_plane
         decoded = RaggedEafPlane.open(
-            root, encoding, imputed=root["imputed"] if "imputed" in root else None
+            root, encoding, imputed=root[mask] if mask is not None else None,
+            scored=mask == R2_PRED,
         )
         counts = SeExceptionCounts.zeros(self.n_analyses)
         carried = self._carries_observed
@@ -1049,8 +1097,8 @@ class RaggedCSRWriter:
         planes: dict[str, Any] = {"variant_index": np.int32, "z": codec.z_dtype}
         if not encoding.eaf.is_absent:
             planes["eaf"] = codec.eaf_dtype
-        if any(flags is not None for flags in self._imputed):
-            planes["imputed"] = np.uint8
+        if self._mask_plane is not None:
+            planes[self._mask_plane] = np.uint8
         if encoding.n is not None:
             planes["n"] = encoding.n.dtype
         elif any(codes is not None for codes in self._ns):
@@ -1149,9 +1197,34 @@ class RaggedCSRWriter:
         exact exception where no code reaches it (#301, #390)."""
         return self._carried
 
+    @property
+    def _mask_plane(self) -> str | None:
+        """The imputed mask this writer's sequence carries: `r2_pred` when an Analysis
+        was given codes, `imputed` when one was given flags, else none."""
+        if any(codes is not None for codes in self._r2_codes):
+            return R2_PRED
+        if any(flags is not None for flags in self._imputed):
+            return "imputed"
+        return None
+
     def _gather_imputed(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
-        """The imputed flags for flat cells `[lo, hi)`; 0 for an Analysis given none."""
+        """The imputed flags for flat cells `[lo, hi)`; 0 for an Analysis given none.
+        A scored sequence's flags are its codes compared to `R2_NONE`, never decoded."""
+        if self._mask_plane == R2_PRED:
+            flags: np.ndarray = (self._gather_r2(offsets, lo, hi) != R2_NONE).astype(np.uint8)
+            return flags
         return self._gather_held(self._imputed, offsets, lo, hi, 0, np.uint8)
+
+    def _gather_r2(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
+        """The `r2_pred` codes for flat cells `[lo, hi)`; `R2_NONE` for an Analysis
+        given none."""
+        return self._gather_held(self._r2_codes, offsets, lo, hi, R2_NONE, np.uint8)
+
+    def _gather_mask(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
+        """The stored mask plane's values for flat cells `[lo, hi)`: codes or flags."""
+        if self._mask_plane == R2_PRED:
+            return self._gather_r2(offsets, lo, hi)
+        return self._gather_imputed(offsets, lo, hi)
 
     def _gather_held(
         self,
@@ -1184,12 +1257,13 @@ class RaggedCSRWriter:
             write_eaf_reference(
                 root, reference, compressor=_COMPRESSOR, role=ArrayRole.RAGGED_PER_VARIANT
             )
-        if all(flags is None for flags in self._imputed):
+        mask = self._mask_plane
+        if mask is None:
             return
         total = self.n_associations
-        plane = self._plane(root, "imputed", total, np.uint8)
+        plane = self._plane(root, mask, total, np.uint8)
         for lo, hi in self._flat_regions(total, region_cells):
-            plane[lo:hi] = self._gather_imputed(offsets, lo, hi)
+            plane[lo:hi] = self._gather_mask(offsets, lo, hi)
 
 
 #: What one region's worker holds a cell, beside the fork's floor
@@ -1286,6 +1360,7 @@ def _write_region(plan: _RegionPlan, region: tuple[int, int]) -> _RegionOutcome:
         "z": encoded.z,
         "eaf": encoded.eaf,
         "imputed": imputed,
+        R2_PRED: writer._gather_r2(offsets, lo, hi) if R2_PRED in plan.planes else None,
         "n": writer._gather_n(offsets, lo, hi) if "n" in plan.planes else None,
         "se": encoded.se,
     }
