@@ -5037,8 +5037,9 @@ than 255. So a cell the source observed must carry 255 in `TARGET` (else
 `observed_marked_imputed`), as must a Hybrid crossover; and `imputed_mask_invalid` counts a
 code of 0, or a code other than 255 on a cell whose Z or SE is missing. A completed 0.4.0
 `TARGET`, or its Dense Component, with no `r2_pred`, or carrying `imputed`, is refused (exit
-`2`). The 0.3 series and earlier keep the `imputed` rules as written. This is the contract
-the epic's later tickets implement; until they land, the check enforces the 0.3 form only.
+`2`). The 0.3 series and earlier keep the `imputed` rules as written. The Dense check, and a Hybrid's
+Dense Component through it, enforce this form (#560); the Ragged check enforces the 0.3 form
+until its ticket (#561) lands.
 
 - **Exhaustive axis check.** Every `SOURCE` variant is mapped to `TARGET` by its key, and the
   map must be complete and strictly increasing (order preserved). Both releases must list the
