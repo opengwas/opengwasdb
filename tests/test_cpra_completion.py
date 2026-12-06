@@ -1153,6 +1153,85 @@ def test_the_top_hit_tiers_and_subsets_agree_with_the_grid_on_status_and_score(
     assert validate_store(completed, byte_genome=genome).ok
 
 
+# ── #560 fix round 1: what a fill must carry, and when two fills agree (spec §12) ──
+
+
+def _fills(*rows: tuple[int, int, float, float, int]) -> np.ndarray:
+    from opengwasdb.completion.fill_shards import FILL_RECORD_DTYPE
+
+    return np.array(list(rows), dtype=FILL_RECORD_DTYPE)
+
+
+def _apply(records: np.ndarray, tmp_path: Path, shape: tuple[int, int] = (4, 2)) -> tuple:
+    """One shard of `records` applied to an empty band, as the Dense writer applies it."""
+    from opengwasdb.completion.fill_shards import fill_shard_path
+    from opengwasdb.layouts.dense.complete import _apply_fill_shard_records
+
+    path = fill_shard_path(tmp_path, 0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fh:
+        records.tofile(fh)
+    z = np.full(shape, np.nan, dtype=np.float32)
+    se = np.full(shape, np.nan, dtype=np.float32)
+    flags = np.zeros(shape, dtype=np.uint8)
+    codes = np.full(shape, R2_NONE, dtype=np.uint8)
+    out = _apply_fill_shard_records(z, se, flags, path, 0, r2_band=codes)
+    return z, se, flags, codes, out
+
+
+@pytest.mark.parametrize("code", [R2_NONE, 0])
+def test_the_writer_refuses_a_fill_payload_with_no_usable_code(tmp_path: Path, code: int) -> None:
+    with pytest.raises(ValueError, match=rf"1 fill\(s\).*code {code}\)"):
+        _apply(_fills((1, 0, 3.0, 0.1, 100), (2, 1, 3.0, 0.1, code)), tmp_path)
+
+
+def test_the_writer_refuses_fills_that_carry_no_code_field(tmp_path: Path) -> None:
+    from opengwasdb.layouts.dense.complete import _require_scored
+
+    legacy = np.zeros(2, dtype=[("row", np.int32), ("ai", np.int32), ("z", np.float32)])
+    with pytest.raises(ValueError, match="carry no r2_pred code"):
+        _require_scored(legacy, tmp_path / "shard")
+
+
+@pytest.mark.parametrize("order", [(100, 200), (200, 100)])
+def test_fills_that_differ_only_in_their_code_disagree_and_are_all_dropped(
+    tmp_path: Path, order: tuple[int, int]
+) -> None:
+    """The score is part of what a fill says: equal Z and SE with two codes keep neither, in
+    either arrival order, so no code survives by being first."""
+    z, se, flags, codes, _ = _apply(
+        _fills((1, 0, 3.0, 0.1, order[0]), (1, 0, 3.0, 0.1, order[1])), tmp_path
+    )
+    assert flags.sum() == 0 and np.isnan(z).all() and np.isnan(se).all()
+    assert (codes == R2_NONE).all()
+
+
+def test_fills_that_agree_on_z_se_and_code_are_one(tmp_path: Path) -> None:
+    z, se, flags, codes, _ = _apply(
+        _fills((1, 0, 3.0, 0.1, 100), (1, 0, 3.0, 0.1, 100)), tmp_path
+    )
+    assert flags[1, 0] == 1 and codes[1, 0] == 100 and flags.sum() == 1
+
+
+def test_a_second_batch_with_another_code_conflicts_with_the_fill_a_cell_holds(
+    tmp_path: Path,
+) -> None:
+    """Across batches: the cell holds code 100, an agreeing fill leaves it, one that differs in
+    code alone drops it."""
+    from opengwasdb.completion.fill_shards import FillScores, apply_fill_batch
+
+    shape = (2, 1)
+    z, se = np.full(shape, np.nan, np.float32), np.full(shape, np.nan, np.float32)
+    flags, band = np.zeros(shape, np.uint8), np.full(shape, R2_NONE, np.uint8)
+    one = np.array([0])
+    for code, held in ((100, 1), (100, 1), (200, 2)):
+        apply_fill_batch(
+            z, se, flags, one, one, np.array([3.0], np.float32), np.array([0.1], np.float32),
+            scores=FillScores(band, np.array([code], np.uint8)),
+        )
+        assert flags[0, 0] == held
+
+
 def test_a_valid_scored_store_vouches_for_its_subset_by_digest(
     completed: Path, genome: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
