@@ -9,6 +9,7 @@ import os
 import shutil
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -599,8 +600,13 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     assert not (dest / "dense" / "variants.tsv.gz").exists()
     check = check_observed_view(src, dest, seed=2)
     assert check.passed, check.failures()
+    _a_scored_crossover_is_named_end_to_end(src, dest, tmp_path, panel_keys.index("1:100011:C:T"))
+    _every_query_agrees_on_the_score(dest)
     verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
     assert verdict.ok, verdict.findings
+    # The Overflow is observed by construction: it holds no mask of either kind (ADR 0026).
+    overflow = open_release(dest).arrays()["ragged"]
+    assert not {"imputed", "r2_pred"} & set(overflow)
     assert "variant_table.rsid_dbsnp" not in verdict.skipped
     assert RSID_INTEGER_FILENAMES <= {path.name for path in dest.iterdir()}
     assert "dbsnp" not in dense["provenance"]
@@ -615,6 +621,60 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
         assert [(v["cpra"], v["rsid"]) for v in named.values()] == [("1:100016:A:G", "rs16")]
         assert [r["rsid"] for r in query.variants(["rs12"]).values()] == ["rs12"]
         assert query.variants(["rs13"]) == {}
+
+
+def _a_scored_crossover_is_named_end_to_end(
+    src: Path, dest: Path, tmp_path: Path, crossover_row: int
+) -> None:
+    """A present crossover that carries a code is the crossover check's verdict, not the Dense
+    check's: `crossovers.observed_marked_imputed`, and no `dense.imputed_mask_invalid` (§20.4)."""
+    from opengwasdb.validation.observed_view import check_observed_view
+
+    marked = tmp_path / "marked"
+    shutil.copytree(dest, marked)
+    codes = open_store(marked).dense_component().arrays(mode="r+")["r2_pred"]
+    assert int(codes[crossover_row, 2]) == 255
+    codes[crossover_row, 2] = 100
+    verdict = check_observed_view(src, marked, seed=2)
+    assert not verdict.passed
+    assert "crossovers.observed_marked_imputed" in verdict.failures, verdict.failures
+    assert not [f for f in verdict.failures if f.endswith("imputed_mask_invalid")]
+    assert verdict.record["crossovers"]["totals"]["observed_marked_imputed"] == 1
+
+
+def _every_query_agrees_on_the_score(dest: Path) -> None:
+    """Through the pinned reader, the Analysis, by-variant and top-hit queries give a cell one
+    `r2_pred` and one `effective_n`, whichever component holds it: a Dense cell, an imputed one
+    and a crossover folded in from the Overflow, beside an Overflow association."""
+    answers: dict[tuple[int, int], dict[str, list[tuple[float | None, float | None, str]]]] = {}
+
+    def note(source: str, found: Any) -> None:
+        for i in range(found.count):
+            cell = (int(found["variant_index"][i]), int(found["analysis_index"][i]))
+            scored = [float(found[name][i]) for name in ("r2_pred", "effective_n")]
+            answers.setdefault(cell, {}).setdefault(source, []).append((
+                *(None if np.isnan(x) else x for x in scored), str(found["association_status"][i]),
+            ))
+
+    with open_release(dest).query() as query:
+        ids = [a["analysis_id"] for a in query.analyses_table().values()]
+        variants = query.variants_table()
+        for analysis in ids:
+            note("analysis", query.analysis(analysis))
+            note("top_hits", query.top_hits(analysis_id=analysis, threshold=5e-4))
+        for row in variants.values():
+            note("by_variant", query.phewas(row["cpra"]))
+        note("lookup", query.lookup([row["cpra"] for row in variants.values()], ids))
+    held = {cell: seen for cell, seen in answers.items() if "analysis" in seen}
+    for cell, seen in held.items():
+        for source, rows in seen.items():
+            assert rows == held[cell]["analysis"], (cell, source, seen)
+    statuses = {rows["analysis"][0][2] for rows in held.values()}
+    assert statuses >= {"observed", "imputed"}
+    for rows in held.values():
+        r2, n, status = rows["analysis"][0]
+        assert (r2 is None) == (n is None) == (status != "imputed")
+    assert any("top_hits" in rows for rows in held.values()), "the fixture's tiers hold a hit"
 
 
 

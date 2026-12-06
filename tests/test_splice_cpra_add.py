@@ -20,7 +20,7 @@ from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
-from tests.splice_releases import answer_proof_stood_down
+from tests.splice_releases import answer_proof_stood_down, scores_of
 from tests.test_cpra_hybrid import _HEADER, _VCF, _row
 from tests.test_cpra_panel_completion import _digest, native_panel
 
@@ -177,6 +177,7 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
 ) -> None:
     source, increment, record, references = completed_pair
     original = release_fingerprint(source), release_fingerprint(increment)
+    kept_scores = scores_of(source, ["base-0", "base-1"], imputed=False)
     destination = tmp_path / "spliced"
     cpra = "1:100013:C:T"
     with open_release(source).query() as query:
@@ -227,6 +228,8 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
         kept = query.lookup(["1:100003:T:C"], ["base-0"])
         assert kept["z"].tolist() == held["z"].tolist()
         assert kept["eaf"].tolist() == held["eaf"].tolist()
+    # Splicing an Analysis in leaves every remaining cell its status, score and effective N.
+    assert scores_of(destination, ["base-0", "base-1"], imputed=False) == kept_scores
 
     payload = table / "snv_rsid.npy"
     stat = payload.stat()

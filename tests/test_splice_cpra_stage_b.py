@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from ogquery.release import open_release
 from ogquery.rsid_index import MissingRsidIndex
@@ -27,7 +28,8 @@ from opengwasdb.layouts.hybrid.splice import (
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES
 from tests.pass2_fixtures import write_vcf
-from tests.test_cpra_completion import write_panel
+from tests.splice_releases import scores_of
+from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
 from tests.test_cpra_hybrid import _build_hybrid, _study
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -49,9 +51,12 @@ def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ("1", 100_015, "C", "A", 0.3, 0.1, 0.45),
     ])
     source = _build_hybrid(root, study)
-    _cli("complete-hybrid", str(source), str(root / "completed"),
-         "--ld-panel", str(write_panel(root / "ld-panel")), "--byte-genome", str(study[0]),
-         "--dbsnp", str(root / "dbsnp" / "table"), "--release-id", "completed")
+    with pytest.MonkeyPatch.context() as patch:
+        # The fit's own projection, so the completion imputes: a score to carry (#562).
+        _project_on_the_first_eigenvector(patch)
+        _cli("complete-hybrid", str(source), str(root / "completed"),
+             "--ld-panel", str(write_panel(root / "ld-panel")), "--byte-genome", str(study[0]),
+             "--dbsnp", str(root / "dbsnp" / "table"), "--release-id", "completed")
     axis = root / "legacy-axis.txt"
     axis.write_text("1:100003:C:T\n1:100011:C:T\n", encoding="utf-8")
     _cli("build-hybrid", str(study[1]), str(root / "legacy-observed"),
@@ -78,6 +83,28 @@ def study(_seed: Path, tmp_path: Path) -> tuple[Path, ...]:
 @pytest.fixture
 def completed_hybrid(study: tuple[Path, ...], tmp_path: Path) -> Path:
     return tmp_path / "completed"
+
+
+def test_a_scored_hybrid_s_imputed_cells_are_not_observations_to_the_splice(
+    completed_hybrid: Path,
+) -> None:
+    """The splice names a variant observed only where some Analysis observed it: a cell whose
+    `r2_pred` code is not 255 is a fill, read through the one predicate (#562)."""
+    from opengwasdb.layouts.hybrid.splice_add import observed_at
+    from opengwasdb.layouts.hybrid.splice_proof import _observed
+    from opengwasdb.variants.axis import VariantAxis
+
+    keys = ["1:100003:T:C", "1:100016:A:G", "1:100021:A:G"]  # observed, then the two filled
+    axis = VariantAxis(completed_hybrid)
+    try:
+        rows = [axis.by_identifier(key) for key in keys]
+        assert all(record is not None for record in rows)
+        shared = np.array([int(record.variant_index) for record in rows if record is not None])
+    finally:
+        axis.close()
+    assert "r2_pred" in open_release(completed_hybrid / "dense").arrays()
+    assert observed_at(completed_hybrid, shared).tolist() == [True, False, False]
+    assert _observed(completed_hybrid, np.sort(shared)).tolist() == [True, False, False]
 
 
 def test_remove_plan_prunes_the_cpra_owned_only_by_the_dropped_analysis(
@@ -156,6 +183,7 @@ def test_native_cpra_remove_and_prove_through_cli(
         assert query.lookup(["1:100015:C:A"], ["extra"]).count == 1
         expected = query.lookup(["1:100009:G:A"], ["vcf", "ssf"])
         assert expected.count > 0
+    kept_scores = scores_of(completed_hybrid, ["vcf", "ssf"])
     destination = tmp_path / "spliced"
     args = [
         "splice-release", str(completed_hybrid), str(destination), "--drop", "extra",
@@ -185,6 +213,8 @@ def test_native_cpra_remove_and_prove_through_cli(
         assert query.lookup(["1:100015:C:A"], ["vcf", "ssf"]).count == 0
         actual = query.lookup(["1:100009:G:A"], ["vcf", "ssf"])
         assert actual["z"].tolist() == expected["z"].tolist()
+    # Every remaining cell keeps its status, score and effective N (§15.1, #562).
+    assert scores_of(destination, ["vcf", "ssf"]) == kept_scores
 
 
     for path in (destination / "manifest.json", destination / "dense/manifest.json"):

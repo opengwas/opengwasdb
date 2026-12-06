@@ -283,10 +283,14 @@ def test_a_0_4_0_component_carrying_imputed_is_refused_where_its_layout_stores_r
         "format 0.3.x)"
     ]
     assert _score_required(_carrying_imputed(PrimaryStorageLayout.RAGGED, "0.3.0", Kind.CSR)) == []
-    # A layout whose writer has not converted yet is not in the set: #562 adds Hybrid's.
-    hybrid = _carrying_imputed(PrimaryStorageLayout.HYBRID, "0.4.0", Kind.CSR)
-    assert PrimaryStorageLayout.HYBRID not in completion.SCORED_LAYOUTS
-    assert _score_required(hybrid) == []
+    # Every layout is covered, so the rule has no layout set (#562). A Hybrid's Dense
+    # Component is a Dense release of its own, and reaches the rule as one.
+    assert not hasattr(completion, "SCORED_LAYOUTS")
+    assert _score_required(_carrying_imputed(PrimaryStorageLayout.DENSE, "0.4.0", Kind.GRID))
+    # The Hybrid's own sequence is its Overflow: observed by construction, no completed
+    # component, so it holds no mask of either kind and the rule asks nothing of it.
+    overflow = _carrying_imputed(PrimaryStorageLayout.HYBRID, "0.4.0", Kind.CSR)
+    assert _score_required(overflow) == []
 
 
 def test_a_tier_copy_of_an_r2_pred_code_is_held_to_the_plane(
