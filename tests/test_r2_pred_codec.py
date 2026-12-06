@@ -1,4 +1,4 @@
-"""The r2_pred score codec (epic #556, ADR 0114): one byte per imputed cell,
+"""The r2_pred score codec (epic #556, ADR 0116): one byte per imputed cell,
 ``code = clip(round(r2 × 254), 0, 254)``, ``code / 254`` back, 255 for no score."""
 
 from __future__ import annotations

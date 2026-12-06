@@ -1,4 +1,4 @@
-"""The precision of an imputed cell, from its r2_pred code (epic #556, ADR 0114).
+"""The precision of an imputed cell, from its r2_pred code (epic #556, ADR 0116).
 
 Ruling 3 of the epic's handoff: an accepted fill at panel EAF ``p``, with
 ``h = 2p(1 − p)`` and ``r = decode_r2(code)``, has

@@ -76,7 +76,7 @@ CHECKPOINT_FORMAT = 4
 #: Format 5 stores the prepared CPRA keys separately from other block metadata.
 #: Format 4 could settle indels through a stale cached table and subtract rounded
 #: frequencies. A panel digest alone cannot verify those earlier results.
-#: Format 6 (#557, ADR 0114): every fill carries its ``uint8`` r2_pred code
+#: Format 6 (#557, ADR 0116): every fill carries its ``uint8`` r2_pred code
 #: (``f_r2``), which a 0.4.0 Reference-Completed Store stores in place of the
 #: ``imputed`` mask. A format-5 checkpoint's fills have none, so it is refused.
 CPRA_CHECKPOINT_FORMAT = 6

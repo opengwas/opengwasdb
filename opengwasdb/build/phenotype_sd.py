@@ -96,7 +96,7 @@ def se_scale_samples(
     changes nothing about its output.
 
     With `n`, each value is `se * sqrt(2*af*(1-af) * n)` over the same filter:
-    Reference Completion's SE scale `s` (epic #556, ADR 0114), where `n` is one
+    Reference Completion's SE scale `s` (epic #556, ADR 0116), where `n` is one
     sample size or one per variant (a Ragged N plane). Every `n` a value uses
     must be finite and positive, or this raises: a caller substitutes the
     reference N for a tag with no source N, never a guess. Without `n` the

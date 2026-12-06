@@ -15,7 +15,7 @@ package release may move neither, one, or both numbers.
 | the release epic #450 merges as (after 0.16.1, `breaking` fragments) | 0.3.0 from every builder and from completion, a 0.2.2 or 0.2.3 source's completion included, and from `ogdb rewrite-release` of a 0.2.3 release (#467-#472, ADR 0105, ADR 0102); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0 |
 | the release epic #525 merges as (#517 and #524) | `build-dense`, `build-dense-vcf`, `build-hybrid`, `build-ragged-ssf` and `build-ragged-besd` write 0.4.0 with both `--byte-genome` and `--dbsnp`. `complete-dense`, `complete-hybrid` and `complete-ragged` write 0.4.0 from a 0.4.0 source using its verified Byte Genome and derived dbSNP table (§21.4, ADRs 0110 and 0111). Dense and Ragged resume reopen their recorded inputs. The builders and completion of supported older sources still write 0.3.0 without reference flags, as does `ogdb rewrite-release`. The converter writes 0.2.0 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.4.0 (through ogquery's 0.4.0 reader) |
 | the release epic #508 merges as (issues #522 and #508, ADR 0112) | 0.3.1 at a 0.3-series Hybrid root, which carries its collision record, from `build-hybrid`, `complete-hybrid` and `splice-release`; 0.3.0 for its nested Dense Component, for every other 0.3-series release and from `ogdb rewrite-release`; 0.4.0 as the release epic #525 writes it, a 0.4.0 Hybrid splice included; 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.3.1, 0.4.0 |
-| the release epic #556 merges as (ADR 0114) | as epic #508's row, except that a 0.4.0 Reference-Completed component holds `r2_pred`, a `uint8` score per cell, in place of the `imputed` mask (spec §15.1). 0.3-series completion still writes `imputed` | as epic #508's row. A 0.4.0 Reference-Completed component carrying `imputed`, or carrying no `r2_pred`, is refused; none was published |
+| the release epic #556 merges as (ADR 0116) | as epic #508's row, except that a 0.4.0 Reference-Completed component holds `r2_pred`, a `uint8` score per cell, in place of the `imputed` mask (spec §15.1). 0.3-series completion still writes `imputed` | as epic #508's row. A 0.4.0 Reference-Completed component carrying `imputed`, or carrying no `r2_pred`, is refused; none was published |
 
 **A 0.4.0 Store records the dbSNP table it was named from** (`provenance.dbsnp.table`,
 spec §4.0), and that table's own `format_version` moves apart from the Store's. Since
@@ -47,13 +47,13 @@ Dense 0.4.0 completion reuses format 6 block checkpoints after verifying the
 source identity, Byte Genome sequence digest and LD Reference Panel digest.
 Older CPRA checkpoints require a fresh completion, and the refusal names the
 format found. The 0.3 series uses format 4 block checkpoints. Both formats moved
-with #557 (ADR 0114), because every fill now carries its `r2_pred` code: a format-5
+with #557 (ADR 0116), because every fill now carries its `r2_pred` code: a format-5
 or format-3 checkpoint holds none, so it is refused rather than read with a
 made-up code.
 
 **Epic #556 replaces a 0.4.0 Reference-Completed component's `imputed` mask with
 `r2_pred`, and `format_version` stays 0.4.0** (owner ruling 6, 6 December 2026;
-ADR 0114). `r2_pred` is `uint8` with fill value 255: 1 to 254 is an imputed cell's
+ADR 0116). `r2_pred` is `uint8` with fill value 255: 1 to 254 is an imputed cell's
 coded score, and 255 is every other cell (spec §15.1). A 0.4.0 query of such a
 release adds `r2_pred` and `effective_n` (spec §19). **A 0.4.0 Reference-Completed
 `imputed` was never published.** Every 0.4.0 Store under `/data/opengwasdb/stores-0.4.0`

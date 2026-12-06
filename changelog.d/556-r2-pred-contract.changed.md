@@ -1,4 +1,4 @@
-- **The r2_pred contract for 0.4.0 Reference Completion (#557, epic #556, ADR 0114).**
+- **The r2_pred contract for 0.4.0 Reference Completion (#557, epic #556, ADR 0116).**
   A Reference-Completed 0.4.0 component will hold `r2_pred`, a `uint8` score per cell, in
   place of the `imputed` mask: `code = clip(round(r2 × 254), 0, 254)`, read as `code / 254`,
   and 255 for no score. A query will add `r2_pred` and `effective_n` (the Analysis's

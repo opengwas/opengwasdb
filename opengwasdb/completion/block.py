@@ -55,7 +55,7 @@ REGION_CAP_BP = 1_000_000
 
 # One-dimensional prepared fills, in ascending local block index. Float64 keeps
 # the kernel values exact until the checkpoint's established float32 cast.
-# ``r2_code`` is the fill's r2_pred code (`opengwasdb.encoding.r2_pred`, ADR 0114).
+# ``r2_code`` is the fill's r2_pred code (`opengwasdb.encoding.r2_pred`, ADR 0116).
 PREPARED_FILL_DTYPE = np.dtype(
     [("local_index", np.int64), ("z", np.float64), ("se", np.float64), ("r2_code", np.uint8)]
 )

@@ -3354,7 +3354,7 @@ that produced it. A Hybrid keeps no checkpoint of its own.
 
 ### 12.2 The precision of an imputed cell (0.4.0)
 
-*Introduced in 0.4.0* (epic #556, ADR 0114). A 0.4.0 Reference-Completed release gives every
+*Introduced in 0.4.0* (epic #556, ADR 0116). A 0.4.0 Reference-Completed release gives every
 imputed cell a beta and an SE that match an effective sample size, `effective_n`, derived
 from its `r2_pred` score (§15.1). A 0.3-series completion holds `imputed` and no score
 (§15), and its imputed SE is unchanged: the scalar-N SE below, with `r = 1`.
@@ -3395,7 +3395,7 @@ predicted from the Analysis's observed tags in the panel, on the panel's Gram ma
 tagged target about 4–5% conservative, and near 1 on a panel of Pan-UKB's size.
 
 **There is no score threshold and no MAF floor.** A user filters on `r2_pred` as on an
-imputation INFO score. The score was calibrated against held-out observations (ADR 0114
+imputation INFO score. The score was calibrated against held-out observations (ADR 0116
 has the method). On eQTLGen, 6,002 masked targets in 24 Analyses, the share of
 `|beta_imp − beta_true| ≤ 1.96 × SE` was:
 
@@ -3700,7 +3700,7 @@ The imputed mask is not a sparse offsets index like the top-hit significance ind
 
 ### 15.1 The r2_pred score (0.4.0 Reference-Completed)
 
-*Introduced in 0.4.0* (epic #556, ADR 0114). A Reference-Completed 0.4.0 component holds
+*Introduced in 0.4.0* (epic #556, ADR 0116). A Reference-Completed 0.4.0 component holds
 no `imputed` mask. It holds `r2_pred` instead: a `uint8` array holding, for each imputed
 cell, the coded predicted r2 of its fill, and `255` for every other cell. A 0.3-series
 release keeps `imputed` as above, and its readers and writers are unchanged.

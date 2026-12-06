@@ -1,5 +1,5 @@
 """The precision of an imputed cell from its r2_pred code (epic #556 ruling 3,
-ADR 0114): the SE scale ``s``, the imputed SE and the effective N.
+ADR 0116): the SE scale ``s``, the imputed SE and the effective N.
 
 Every expected literal below is worked by hand in the comment beside it, not by
 the helper's formula."""
