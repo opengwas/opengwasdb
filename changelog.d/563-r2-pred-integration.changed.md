@@ -1,0 +1,1 @@
+- **Planned: a later release drops support for format 0.3.0 Store Releases (epic #556); use the 0.3 reader for archived releases, or rebuild them on the 0.4.0 format, whose Reference-Completed components carry `r2_pred` in place of 0.3.0's `imputed` mask. This release still reads 0.3.0.**
