@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.store.arrays import inner_chunk_hint_for_path, role_for_array_path
+from opengwasdb.store.arrays import MASK_PLANES, inner_chunk_hint_for_path, role_for_array_path
 from opengwasdb.store_reader.arrays import array_length, inner_chunk_of
 from opengwasdb.store_reader.encoding import codec as enc_codec
 from opengwasdb.store_reader.encoding import plan as enc_plan
@@ -134,7 +134,8 @@ def offsets(target: Target) -> Iterator[str]:
 
 
 def _column_lengths(index: Any, n_assoc: int) -> Iterator[str]:
-    for name in ("z", "se", "analysis_index"):
+    # The mask planes are columns too: a trailing code is a cell the index does not hold.
+    for name in ("z", "se", "analysis_index", *(m for m in MASK_PLANES if m in index)):
         if array_length(index[name]) != n_assoc:
             yield (
                 f"{_LABEL}/{GROUP}/{name} has {array_length(index[name])} "
@@ -144,9 +145,9 @@ def _column_lengths(index: Any, n_assoc: int) -> Iterator[str]:
 
 
 def members(target: Target) -> Iterator[str]:
-    """`eaf`, `imputed` and `n` are present on exactly both sides or neither."""
+    """`eaf`, the imputed mask (`imputed` or `r2_pred`) and `n` are on both sides or neither."""
     index = _index(target)
-    for name in ("eaf", "imputed", "n"):
+    for name in ("eaf", *MASK_PLANES, "n"):
         if (name in index) != (name in target.group):
             yield (
                 f"{_LABEL}/{GROUP}/{name} is present on one side only; the "
@@ -405,8 +406,14 @@ def _check_cell_codes(
     for name, code in (("eaf", b_eaf), ("n", b_n)):
         if code is not None and _code_differs(code, root[name][src_idx]):
             return f"{tag} {name} code {code!r} != source {root[name][src_idx]!r}"
-    if b_imp is not None and b_imp != root["imputed"][src_idx]:
-        return f"{tag} imputed {b_imp!r} != source {root['imputed'][src_idx]!r}"
+    return _check_mask_code(root, b_imp, tag, src_idx)
+
+
+def _check_mask_code(root: Any, b_imp: Any, tag: str, src_idx: int) -> str | None:
+    """The imputed mask's code in the copy against the source's, whichever plane holds it."""
+    mask = next((held for held in MASK_PLANES if held in root), None)
+    if b_imp is not None and mask is not None and b_imp != root[mask][src_idx]:
+        return f"{tag} {mask} {b_imp!r} != source {root[mask][src_idx]!r}"
     return None
 
 
@@ -422,13 +429,12 @@ class _SampledCell:
 
 
 #: The index columns a sampled cell's codes are read from, in its `codes` order.
-_CODES = ("z", "se", "eaf", "imputed", "n")
 
 
 def _index_columns(root: Any, index: Any, rows: np.ndarray) -> dict[str, np.ndarray]:
     """The index's columns at `rows`, each read once. `eaf`, `imputed` and `n` are
     read only where both sides hold them, since only then are they compared."""
-    shared = [name for name in ("eaf", "imputed", "n") if name in index and name in root]
+    shared = [name for name in ("eaf", *MASK_PLANES, "n") if name in index and name in root]
     return {
         name: np.asarray(index[name].oindex[rows])
         for name in ("analysis_index", "z", "se", *shared)
@@ -436,8 +442,9 @@ def _index_columns(root: Any, index: Any, rows: np.ndarray) -> dict[str, np.ndar
 
 
 def _codes_at(columns: dict[str, np.ndarray], k: int) -> tuple[Any, Any, Any, Any, Any]:
-    z, se, eaf, imputed, n = (columns[name][k] if name in columns else None for name in _CODES)
-    return z, se, eaf, imputed, n
+    held = {name: columns[name][k] for name in columns}
+    mask = next((held[name] for name in MASK_PLANES if name in held), None)
+    return held["z"], held["se"], held.get("eaf"), mask, held.get("n")
 
 
 def _sampled_cells(
@@ -486,7 +493,7 @@ class _Gathered:
     exactly the words it always has.
     """
 
-    _PLANES = ("z", "se", "eaf", "n", "imputed")
+    _PLANES = ("z", "se", "eaf", "n", *MASK_PLANES)
 
     def __init__(self, root: Any, positions: list[int]) -> None:
         wanted = np.asarray(sorted(set(positions)), dtype=np.int64)
@@ -496,6 +503,9 @@ class _Gathered:
             for name in self._PLANES
             if name in root and len(wanted)
         }
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._codes
 
     def __getitem__(self, name: str) -> _GatheredPlane:
         return _GatheredPlane(self._codes[name], self._where)

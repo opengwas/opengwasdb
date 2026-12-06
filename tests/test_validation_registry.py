@@ -16,7 +16,7 @@ from opengwasdb.validation.rule import Fold, Kind, Severity
 SPEC = Path(__file__).resolve().parents[1] / "docs" / "spec" / "store-format.md"
 
 #: One row of §20.0's table: `| \\`name\\` | judges | kind | what it checks |`.
-_ROW = re.compile(r"^\| `(?P<name>[a-z_.]+)` \| (?P<judges>[^|]+) \| (?P<kind>[^|]+) \|")
+_ROW = re.compile(r"^\| `(?P<name>[a-z0-9_.]+)` \| (?P<judges>[^|]+) \| (?P<kind>[^|]+) \|")
 
 
 def _table() -> list[re.Match[str]]:

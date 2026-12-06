@@ -4496,6 +4496,8 @@ change to this table, which the test suite holds to the registry, in its order.
 | `grid.planes` | grid | check | `z` and `se` are present, and every plane spans the grid's axes |
 | `grid.eaf_side_lengths` | grid | check | the per-variant `eaf` side arrays are the variant axis's length |
 | `completion.mask` | grid, sequence | check | a completed component carries a mask of its shape, and a grid binary panel flags |
+| `completion.one_mask` | grid, sequence | check | a component carries one imputed mask, `imputed` or `r2_pred`, never both (§15.1) |
+| `completion.r2_pred_dtype` | grid, sequence | check | an `r2_pred` plane is `uint8` (§15.1) |
 | `completion.ld_panel` | release | check | a completion that records any of the LD panel fields added at #327 (§12.1) records all five, the digest is a sha256, a `digest`-sourced `ld_panel_id` is the digest's `sha256:` prefix, and a Hybrid's root and Dense Component record the same panel; an error |
 | `completion.ld_panel_unrecorded` | release | check, warning | a completion records the LD panel fields added at #327; a **warning**, since an earlier completion records only `ld_panel_id` (the one name every completion carried) and its `format_version` is unchanged |
 | `se_exact.increment_only` | grid, sequence | check | `se_exact` appears only in an Increment, a release recording `provenance.increment_of` (§2c) |
@@ -4514,7 +4516,9 @@ change to this table, which the test suite holds to the registry, in its order.
 | `associations.markers_paired` | grid, sequence | fold | Z and SE are missing in exactly the same cells |
 | `associations.markers_canonical` | grid, sequence | fold | every missing marker is the canonical one |
 | `completion.mask_binary` | grid, sequence | fold | the imputed mask holds only 0 and 1 (0.3 series and earlier; a 0.4.0 `r2_pred` is judged by §15.1) |
+| `completion.r2_pred_code_zero` | grid, sequence | fold | no `r2_pred` code is 0: a fill whose code is 0 is dropped, never stored (§15.1) |
 | `completion.imputed_present` | grid, sequence | fold | an imputed cell carries both Z and SE |
+| `completion.r2_pred_present` | grid, sequence | fold | a cell whose `r2_pred` code is not 255 carries both Z and SE (§15.1) |
 | `completion.off_panel` | grid | fold | no off-panel row is imputed |
 | `completion.declaration` | grid, sequence | fold | each Analysis holds imputed cells exactly when it declares them |
 | `completion.imputed_total` | grid, sequence | fold | each Analysis's `completion_n_imputed_total` is exactly the cells its imputed mask marks (§12); a cell two blocks fill is one, and one they disagree on is none; every `analyses.tsv` that declares it is judged (a 0.2.3 Hybrid's root as well as its Dense Component's), and a value that is not a non-negative integer fails |

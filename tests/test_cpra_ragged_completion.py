@@ -206,3 +206,173 @@ def test_ragged_observed_view_refuses_a_different_reference(
     panel_table.write_bytes(panel_table.read_bytes() + b"\n")
     with pytest.raises(ObservedViewRefused, match="recorded panel digest"):
         check_observed_view(inputs.source, inputs.destination, seed=2, ld_panel=panel)
+
+
+# ── #559: an r2_pred plane in a Ragged completed component and its by-variant copy ──
+
+
+#: What the Store Reader says of the Ragged writer's output until #561 converts it: the writer
+#: still writes `imputed`, which the pinned reader refuses at the end of the command.
+_WRITER_STILL_WRITES_IMPUTED = "carries an 'imputed' mask; 0.4.0 stores 'r2_pred' in its place"
+
+
+@pytest.fixture(scope="module")
+def written(inputs: _Inputs, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`complete-ragged`'s output into a directory of its own, once; never written to.
+
+    The command's own check refuses it while the writer writes `imputed` (#561), so that one
+    refusal is allowed here and nothing else: the arrays are on disk before it."""
+    destination = tmp_path_factory.mktemp("cpra-ragged-r2") / "completed"
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        result = CliRunner().invoke(app, inputs.complete_args(destination))
+    if result.exit_code != 0:
+        assert _WRITER_STILL_WRITES_IMPUTED in str(result.exception), (
+            result.output, result.exception,
+        )
+    assert (destination / "data.zarr").is_dir()
+    return destination
+
+
+def _r2_destination(written: Path, tmp_path: Path) -> Path:
+    from tests.r2_pred_planes import convert
+
+    store = tmp_path / "r2.opengwasdb"
+    shutil.copytree(written, store)
+    groups = convert(store)
+    assert "ragged" in groups and "ragged/by_variant" in groups
+    return store
+
+
+def _ragged(store: Path):
+    from opengwasdb.store import arrays as store_arrays
+
+    return store_arrays.open_group_for_write(store / "data.zarr", "a")["ragged"]
+
+
+def _failed(inputs: _Inputs, store: Path) -> dict[str, list[str]]:
+    """Every rule that failed, with its messages: the exact set a corruption must produce."""
+    from opengwasdb.validation.rule import Severity
+
+    result = validate_store(store, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    found: dict[str, list[str]] = {}
+    for f in result.findings:
+        if f.severity is Severity.ERROR:
+            found.setdefault(f.rule, []).append(f.message)
+    return found
+
+
+def test_a_ragged_component_with_an_r2_pred_plane_validates(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    store = _r2_destination(written, tmp_path)
+    assert _failed(inputs, store) == {}
+    assert (np.asarray(_ragged(store)["r2_pred"][...]) != 255).sum() == 2  # the two fills
+
+
+def test_a_disagreeing_by_variant_r2_pred_copy_is_caught(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    store = _r2_destination(written, tmp_path)
+    index = _ragged(store)["by_variant"]
+    copy = np.asarray(index["r2_pred"][...])
+    copy[int(np.flatnonzero(copy != 255)[0])] = 100  # still imputed, another score
+    index["r2_pred"][...] = copy
+
+    failed = _failed(inputs, store)
+
+    assert set(failed) == {"by_variant.sample"}
+    assert len(failed["by_variant.sample"]) == 1
+    message = failed["by_variant.sample"][0]
+    assert "r2_pred" in message and "!= source" in message
+
+
+def test_a_by_variant_copy_that_is_not_uint8_or_not_filled_with_255_is_refused(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    from opengwasdb.store import arrays as store_arrays
+
+    store = _r2_destination(written, tmp_path)
+    index = _ragged(store)["by_variant"]
+    codes = np.asarray(index["r2_pred"][...])
+    role = store_arrays.ArrayRole.ASSOCIATION_SEQUENCE
+    for data, fill, said in (
+        (codes.astype(np.int16), 255, "is int16, not uint8"),
+        (codes, 0, "has fill value 0, not 255"),
+    ):
+        store_arrays.create_array(
+            index, "r2_pred", role, data=data, fill_value=fill, overwrite=True
+        )
+        assert _failed(inputs, store) == {
+            "completion.r2_pred_dtype": [
+                f"data.zarr/ragged/by_variant/r2_pred {said} (spec §15.1)"
+            ]
+        }
+
+
+def test_a_by_variant_copy_carrying_imputed_beside_a_scored_component_is_refused(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    from opengwasdb.store import arrays as store_arrays
+
+    store = _r2_destination(written, tmp_path)
+    index = _ragged(store)["by_variant"]
+    flags = (np.asarray(index["r2_pred"][...]) != 255).astype(np.uint8)
+    del index["r2_pred"]
+    store_arrays.create_array(
+        index, "imputed", store_arrays.ArrayRole.ASSOCIATION_SEQUENCE, data=flags
+    )
+    failed = _failed(inputs, store)
+    assert set(failed) == {"by_variant.members"}
+    assert len(failed["by_variant.members"]) == 2  # present on one side only, each plane
+
+
+def test_a_by_variant_r2_pred_copy_with_a_trailing_code_is_refused_by_length(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    from opengwasdb.store import arrays as store_arrays
+
+    store = _r2_destination(written, tmp_path)
+    index = _ragged(store)["by_variant"]
+    codes = np.asarray(index["r2_pred"][...])
+    longer = np.append(codes, np.uint8(0))
+    store_arrays.create_array(
+        index, "r2_pred", store_arrays.ArrayRole.ASSOCIATION_SEQUENCE, data=longer,
+        fill_value=255, overwrite=True,
+    )
+    failed = _failed(inputs, store)
+    assert set(failed) == {"by_variant.offsets"}
+    assert failed["by_variant.offsets"] == [
+        f"data.zarr/ragged/by_variant/r2_pred has {len(longer)} entries but the component "
+        f"has {len(codes)} associations"
+    ]
+
+
+def test_a_ragged_code_of_0_is_refused_by_name(
+    inputs: _Inputs, written: Path, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    store = _r2_destination(written, tmp_path)
+    ragged = _ragged(store)
+    held = np.asarray(ragged["r2_pred"][...])
+    held[int(np.flatnonzero(held != 255)[0])] = 0
+    ragged["r2_pred"][...] = held
+
+    failed = _failed(inputs, store)
+
+    assert set(failed) == {"completion.r2_pred_code_zero", "by_variant.sample"}
+    assert failed["completion.r2_pred_code_zero"] == [
+        "data.zarr/ragged/r2_pred holds 1 cell(s) with code 0: a fill whose score code is 0 "
+        "is dropped, not stored"
+    ]
