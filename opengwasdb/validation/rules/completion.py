@@ -31,6 +31,7 @@ from opengwasdb.store.arrays import MASK_PLANES, R2_PRED, mask_plane
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
+from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.validation.rule import Check, Kind, Rule, Severity, Skip, Target
 from opengwasdb.validation.rules.associations import (
     VALUE_KINDS,
@@ -49,6 +50,32 @@ from opengwasdb.validation.scans import completed as release_completed
 
 #: The rule every value rule on a completed grid runs after.
 MASK = "completion.mask"
+
+
+#: The layouts whose writer stores `r2_pred`, so that a 0.4.0 completed component of one
+#: that carries `imputed` is refused (ruling 6). #560 turned it on for Dense; #561 adds
+#: RAGGED and #562 HYBRID, each in the commit that converts its writer, by adding the layout.
+SCORED_LAYOUTS = frozenset({PrimaryStorageLayout.DENSE})
+
+
+def _scored_component(target: Target) -> bool:
+    """A 0.4.0 completed component of a layout whose writer stores `r2_pred`."""
+    return completed(target) and is_0_4_0(target) and target.layout in SCORED_LAYOUTS
+
+
+def score_required(target: Target) -> Iterator[str]:
+    """A 0.4.0 completed component stores its imputed cells as `r2_pred`, never `imputed`.
+
+    A 0.3.x release keeps `imputed`. A 0.4.0 one that carries it was written before the
+    score existed, or by a writer that never learned it: its fills have no `effective_n`,
+    and a reader cannot tell a scored fill from an unscored one (spec §15.1, ADR 0116).
+    """
+    if "imputed" in target.group:
+        yield (
+            f"{plane_label(target, 'imputed')} is present in a 0.4.0 Reference-Completed "
+            f"component, which stores its imputed cells as {plane_label(target, R2_PRED)} "
+            "(an `imputed` mask belongs to format 0.3.x)"
+        )
 
 
 def _carries_imputed(target: Target) -> bool:
@@ -732,6 +759,10 @@ CHECKS: tuple[Rule, ...] = (
     Check(
         name="completion.r2_pred_dtype", kinds=Kind.GRID | Kind.CSR, when=completed,
         after=(REQUIRED,), run=r2_pred_dtype,
+    ),
+    Check(
+        name="completion.score_required", kinds=Kind.GRID | Kind.CSR, when=_scored_component,
+        after=(REQUIRED,), run=score_required,
     ),
     Check(
         name="completion.ld_panel", kinds=Kind.RELEASE, when=release_completed,

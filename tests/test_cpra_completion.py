@@ -16,8 +16,10 @@ arithmetic on the panel, never what the completion computed:
 - It imputes ``1:100016:A:G`` (`EA` A = REF at 100016, s -1): z = -3, its EAF the complement of
   the panel's 0.2, 0.8; and ``1:100021:A:G`` (`EA` G = ALT): z = +3, EAF 0.2.
 - Unflipped, ``1:100011:C:T`` would add -2, not +2, and every imputed |z| would be 5/3.
-- SE is the scalar-N model: every panel frequency here is 0.2 or 0.8, so
-  ``2 p (1 - p) = 0.32`` throughout and an imputed SE is the median observed SE, 0.1.
+- Every panel frequency here is 0.2 or 0.8, so ``2 p (1 - p) = 0.32`` throughout and the
+  scalar-N SE is the median observed SE, 0.1. The fill carries the score ``r`` the panel gives
+  a perfectly tagged target (``_R2_CODE``, 1 minus the panel's shrinkage, as a code), and its
+  stored SE is that SE over ``sqrt(r)`` and its Z the projection times ``sqrt(r)`` (ADR 0116).
 - ``1:100022:A:G`` has neither allele the genome's base (C): no CPRA, counted
   ``allele_not_reference`` (owner's ruling, 28 Nov 2026), never complemented.
 """
@@ -58,6 +60,7 @@ from opengwasdb.completion.ld_panel import (
 )
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.completion.r2_score import GramCacheRefused, ReferenceNMissing
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.layouts.dense.complete import complete_dense_store, resume_dense_completion
 from opengwasdb.model.ld_panel_files import (
     PanelInputChanged,
@@ -86,7 +89,13 @@ _PANEL = [
 _BLOCK = "100003-100022"
 
 #: Each imputed cell of Analysis a, (z, SE, EAF), worked in the module docstring.
-_IMPUTED = {"1:100016:A:G": (-3.0, 0.1, 0.8), "1:100021:A:G": (3.0, 0.1, 0.2)}
+#: The r2_pred code each fill carries: the panel's 5 variants shrink a perfect score by 2/sqrt(n).
+_R2_CODE = 233
+_R = _R2_CODE / 254
+_IMPUTED = {
+    "1:100016:A:G": (-3.0 * _R**0.5, 0.1 / _R**0.5, 0.8),
+    "1:100021:A:G": (3.0 * _R**0.5, 0.1 / _R**0.5, 0.2),
+}
 #: The source's cells, which completion carries unchanged, worked in `test_cpra_builds`.
 _OBSERVED = _EXPECTED
 
@@ -177,7 +186,10 @@ def _cells(store: Path) -> dict[str, tuple[str, float, float, float, int]]:
     rows = np.arange(axis.n_variants, dtype=np.int64)
     cpras = list(axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"])
     root = open_store(store).arrays(mode="r")
-    imputed = root["imputed"][:] if "imputed" in root else np.zeros((len(cpras), 2), "u1")
+    if "r2_pred" in root:
+        imputed = (root["r2_pred"][:] != R2_NONE).astype("u1")
+    else:
+        imputed = root["imputed"][:] if "imputed" in root else np.zeros((len(cpras), 2), "u1")
     out: dict[str, tuple[str, float, float, float, int]] = {}
     with release.query() as q:
         ids = [row["analysis_id"] for row in q.analyses_table().values()]
@@ -830,13 +842,11 @@ def test_the_cli_takes_byte_genome(
 
 
 def _r2_completed(completed: Path) -> Path:
-    from tests.r2_pred_planes import convert
-
-    converted = convert(completed)
-    assert converted[0] == "<root>"
-    tiers = converted[1:]
-    assert tiers, "the fixture's top-hit tiers are what carries the copies under test"
-    assert all(group.startswith("top_hits/") for group in tiers)
+    """The completed fixture, its writer's `r2_pred` plane and tiers asserted present (#560)."""
+    data = _data(completed)
+    assert "r2_pred" in data and "imputed" not in data
+    tiers = [key for key in data["top_hits"] if "r2_pred" in data["top_hits"][key]]
+    assert tiers and all("imputed" not in data["top_hits"][key] for key in tiers)
     return completed
 
 
@@ -904,6 +914,30 @@ def test_a_component_carrying_both_an_imputed_and_an_r2_pred_plane_is_refused(
     failed = _failed(completed, genome)
     assert set(failed) == {"manifest.loads"}
     assert "carries both an 'imputed' mask and an 'r2_pred' score plane" in (
+        failed["manifest.loads"][0]
+    )
+
+
+def test_a_0_4_0_completed_dense_component_carrying_imputed_is_refused(
+    completed: Path, genome: Path
+) -> None:
+    """0.4.0 never published an `imputed` mask (ruling 6): the layout's writer stores `r2_pred`,
+    so a component with the flags instead is refused, not read as a score-less completion."""
+    from opengwasdb.store import arrays as store_arrays
+
+    _r2_completed(completed)
+    group = _data(completed)
+    flags = (np.asarray(group["r2_pred"][...]) != R2_NONE).astype("uint8")
+    del group["r2_pred"]
+    store_arrays.create_array(
+        group, "imputed", store_arrays.ArrayRole.DENSE_IMPUTED_MASK, data=flags
+    )
+    # The pinned reader refuses it at open, which stops every other rule, so `manifest.loads` is
+    # the whole verdict of a full run (`completion.score_required` is the same refusal for a
+    # reader that opens it; its unit test is in test_dense_array_validation).
+    failed = _failed(completed, genome)
+    assert set(failed) == {"manifest.loads"}, failed
+    assert "carries an 'imputed' mask; 0.4.0 stores 'r2_pred' in its place" in (
         failed["manifest.loads"][0]
     )
 

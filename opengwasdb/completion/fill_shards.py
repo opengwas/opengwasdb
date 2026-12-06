@@ -438,10 +438,17 @@ def apply_fill_batch(
     z: np.ndarray,
     se: np.ndarray,
     tally: np.ndarray | None = None,
+    *,
+    r2_band: np.ndarray | None = None,
+    r2_code: np.ndarray | None = None,
 ) -> int:
     """Apply one batch of fill records; returns the net count of cells filled,
     and adds it per Analysis to ``tally`` where one is given (Ragged counts its final
     mask separately and gives none).
+
+    ``r2_band`` (with the batch's ``r2_code``) is a 0.4.0 writer's score band: each
+    cell a fill opens takes the fill's code. A cell two fills disagree on keeps
+    whatever code it holds; the caller reads a code only where the cell is imputed.
 
     A cell is a target while the source leaves it missing: unfilled, filled
     by an earlier record, or already in conflict. The batch's own repeats are
@@ -451,6 +458,8 @@ def apply_fill_batch(
     state = imputed_band[lr, ai]
     target = (state > 0) | ~np.isfinite(zb[lr, ai])
     lr, ai, z, se, state = lr[target], ai[target], z[target], se[target], state[target]
+    if r2_code is not None:
+        r2_code = r2_code[target]
     if not len(lr):
         return 0
     found = collapse_duplicates(lr.astype(np.int64) * zb.shape[1] + ai, z, se)
@@ -460,6 +469,8 @@ def apply_fill_batch(
     open_ = state == 0
     zb[lr[open_], ai[open_]] = z[open_]
     sb[lr[open_], ai[open_]] = se[open_]
+    if r2_band is not None and r2_code is not None:
+        r2_band[lr[open_], ai[open_]] = r2_code[k][open_]
     imputed_band[lr[open_], ai[open_]] = 1
     filled += int(open_.sum())
     if tally is not None:

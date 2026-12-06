@@ -24,7 +24,7 @@ from opengwasdb.store import open_store
 from opengwasdb.store_reader import top_hits as reader_top_hits
 from opengwasdb.store_reader.encoding.codec import EAF_BASELINE, EAF_REFERENCE
 from opengwasdb.store_reader.encoding.plan import SeEncoding, StoreEncoding, ZEncoding
-from opengwasdb.store_reader.enums import CompletionState
+from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.validation import RULES, validate_store
 from opengwasdb.validation.rule import Fold, Kind, Severity, Target
@@ -243,6 +243,17 @@ def test_a_component_with_both_masks_names_the_pair() -> None:
         "one imputed mask, `imputed` or `r2_pred`, not both"
     ]
     assert list(completion.one_mask(_r2_grid())) == []
+
+
+def test_a_0_4_0_component_carrying_imputed_is_refused_where_its_layout_stores_r2_pred() -> None:
+    flags = zarr.group()
+    flags.create_array("imputed", shape=(2, 2), dtype="uint8")
+    assert list(completion.score_required(_grid(flags, n_variants=2))) == [
+        "data.zarr/imputed is present in a 0.4.0 Reference-Completed component, which stores "
+        "its imputed cells as data.zarr/r2_pred (an `imputed` mask belongs to format 0.3.x)"
+    ]
+    assert list(completion.score_required(_r2_grid())) == []
+    assert PrimaryStorageLayout.DENSE in completion.SCORED_LAYOUTS
 
 
 def test_a_tier_copy_of_an_r2_pred_code_is_held_to_the_plane(
