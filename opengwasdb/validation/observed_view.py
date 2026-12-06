@@ -905,7 +905,7 @@ def _invalid_codes(cells: _Cells) -> int:
     no fill carries, or a code other than 255 on a cell whose Z or SE is missing."""
     if cells.codes is None:
         return 0
-    missing = np.isnan(cells.z) | np.isnan(cells.se)
+    missing = ~present(cells.z, cells.se)
     return int(((cells.codes == 0) | ((cells.codes != R2_NONE) & missing)).sum())
 
 

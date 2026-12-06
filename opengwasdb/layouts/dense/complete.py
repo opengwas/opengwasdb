@@ -1812,7 +1812,7 @@ def _apply_fill_shard_records(
     fills disagree on, and how many cells those are.
 
     A cell two records fill is resolved by Association Admission's duplicate
-    rule (D5): fills that agree on z and SE are one, and fills that disagree
+    rule (D5): fills that agree on z, SE and r2_pred code are one, and fills that disagree
     are all dropped, leaving the cell missing; the caller logs each (D8). The
     block that starts at a shared endpoint alone fills it (`shared_endpoints`),
     so two fills reach a cell only where two blocks overlap elsewhere.

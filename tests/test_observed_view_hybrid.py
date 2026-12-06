@@ -493,13 +493,13 @@ def test_a_crossover_set_aside_takes_its_score_with_its_z_and_se(monkeypatch) ->
     with its Z and SE: a present crossover with code 233 is the crossover check's
     (`crossovers.observed_marked_imputed`), not a code on a missing cell for the Dense check
     (`imputed_mask_invalid`). Built on the view, as no 0.4.0 Hybrid writer stores scores yet."""
-    from opengwasdb.encoding.r2_pred import R2_NONE
+    from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
     from opengwasdb.validation.observed_view import _Cells, _invalid_codes, _Planes
     from opengwasdb.validation.observed_view_hybrid import _CrossoversSetAside
 
     z = np.array([[1.0, 2.0], [3.0, np.nan]], dtype=np.float32)
     codes = np.array([[R2_NONE, R2_NONE], [233, R2_NONE]], dtype=np.uint8)  # (1, 0) the crossover
-    held = _Cells(z, z.copy(), z.copy(), (codes != R2_NONE).astype(np.uint8), codes.copy())
+    held = _Cells(z, z.copy(), z.copy(), imputed_from_codes(codes), codes.copy())
     assert _invalid_codes(_Cells(z, z.copy(), z.copy(), None, codes)) == 0  # present: not invalid
     monkeypatch.setattr(_Planes, "read", lambda self, r0, r1: held)
     aside = object.__new__(_CrossoversSetAside)

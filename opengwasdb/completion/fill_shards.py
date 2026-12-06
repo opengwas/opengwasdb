@@ -10,8 +10,8 @@ writes in: Dense writes the completed grid a variant-row band at a time
 (`by_analysis_batch`).
 
 A cell two blocks fill is resolved by Association Admission's duplicate rule
-(D5, ADR 0072) in one place, `apply_fill_batch`: fills that agree on z and SE
-are one fill, and fills that disagree are all dropped, leaving the cell missing
+(D5, ADR 0072) in one place, `apply_fill_batch`: fills that agree on z, SE and r2_pred
+code are one fill, and fills that disagree are all dropped, leaving the cell missing
 (`clear_conflicted`), every dropped fill logged by `log_dropped` (D8). The
 block that starts at a shared endpoint alone fills it (`shared_endpoints`), so
 two fills reach a cell only where two blocks overlap elsewhere.
