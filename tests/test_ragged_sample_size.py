@@ -766,6 +766,35 @@ def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
     assert any(not np.isnan(hit["r2_pred"]) for hit in hits.values())  # an imputed hit
     for cpra, hit in hits.items():
         np.testing.assert_equal(hit, rows[cpra])
+    # The tier's own copy, read as stored: a query may take a score from the CSR.
+    csr = _stored_codes(completed_n.completed / "data.zarr" / "ragged")
+    tiered = 0
+    for name, tier in _tiers(completed_n.completed):
+        assert "r2_pred" in tier, name
+        held = zip(tier["analysis_index"][...], tier["variant_index"][...], tier["r2_pred"][...])
+        for ai, vi, code in held:
+            assert code == csr[int(ai), int(vi)], (name, ai, vi)
+            tiered += code != 255
+    assert tiered, "fixture: a tier holds an imputed hit"
+
+
+def _stored_codes(ragged: Path) -> dict[tuple[int, int], int]:
+    """Each (Analysis, variant) cell's `r2_pred` code, as the CSR rows store it."""
+    import zarr
+
+    group = zarr.open_group(str(ragged), mode="r")
+    offsets = np.asarray(group["offsets"][...])
+    analysis = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+    cells = zip(analysis, group["variant_index"][...], group["r2_pred"][...])
+    return {(int(a), int(v)): int(c) for a, v, c in cells}
+
+
+def _tiers(store: Path) -> list[tuple[str, Any]]:
+    """Each Top-Hit tier group, by name."""
+    import zarr
+
+    root = zarr.open_group(str(store / "data.zarr" / "top_hits"), mode="r")
+    return sorted(root.groups())
 
 
 def test_validate_rejects_an_imputed_row_holding_a_sample_size(
@@ -788,26 +817,16 @@ def test_validate_rejects_an_imputed_row_holding_a_sample_size(
         codes[at] = 4000
         group["n"][...] = codes
 
-    failed = _failed_rules(store, completed_n)
-    assert set(failed) == {"sample_size.imputed_missing"}
-    assert failed["sample_size.imputed_missing"] == [
+    from opengwasdb.validation.validate import validate_store
+
+    result = validate_store(store, byte_genome=completed_n.genome, dbsnp=completed_n.dbsnp)
+    assert result.failed() == {"sample_size.imputed_missing"}
+    assert [f.message for f in result.of("sample_size.imputed_missing")] == [
         f"data.zarr/ragged/n holds a sample size at 1 imputed row(s), which hold the missing "
         f"code {N_MISSING}: an imputed row has no N of its own (first at flat position {at}; "
         "spec §15.1)"
     ]
 
-
-def _failed_rules(store: Path, completed_n: _CompletedN) -> dict[str, list[str]]:
-    """Every rule `validate` fails on ``store``, with its messages."""
-    from opengwasdb.validation.rule import Severity
-    from opengwasdb.validation.validate import validate_store
-
-    result = validate_store(store, byte_genome=completed_n.genome, dbsnp=completed_n.dbsnp)
-    failed: dict[str, list[str]] = {}
-    for finding in result.findings:
-        if finding.severity is Severity.ERROR:
-            failed.setdefault(finding.rule, []).append(finding.message)
-    return failed
 
 
 def test_the_cli_builds_the_plane_and_query_output_shows_n(tmp_path: Path) -> None:

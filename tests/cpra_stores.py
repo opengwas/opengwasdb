@@ -100,16 +100,12 @@ def zarr_values(store: Path) -> dict[str, tuple[str, bytes]]:
     resumed completion, say), whatever their chunk files' compressed bytes."""
     import zarr
 
-    out: dict[str, tuple[str, bytes]] = {}
+    from tests.ld.store_copies import arrays
 
-    def walk(group: Any, prefix: str) -> None:
-        for name, array in group.arrays():
-            out[f"{prefix}{name}"] = (str(array.dtype), np.asarray(array[...]).tobytes())
-        for name, child in group.groups():
-            walk(child, f"{prefix}{name}/")
-
-    walk(zarr.open_group(store / "data.zarr", mode="r"), "")
-    return out
+    return {
+        path: (str(array.dtype), np.asarray(array[...]).tobytes())
+        for path, array in arrays(zarr.open_group(store / "data.zarr", mode="r"))
+    }
 
 
 def axis_cpras(store: Path) -> list[str]:

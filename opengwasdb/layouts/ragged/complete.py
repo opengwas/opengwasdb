@@ -1592,18 +1592,17 @@ def _apply_fills(
     `fill_shards.apply_fill_batch`): fills two blocks agree on are one, and
     fills they disagree on are all dropped, the cell left missing and every
     dropped fill logged (D8, `fill_shards.log_dropped`). A kept cell's score is
-    its fills' code (`r2`); fills that agree on Z and SE but not on the code
-    disagree too, so a cell never holds one block's value under another's score.
+    its fills' code (`r2`): fills agree only when Z, SE and the code are all equal
+    (`FillScores`), so a cell never holds one block's value under another's score.
+    A 0.3 completion's fills all carry `R2_NONE`, so the code never decides.
 
     All of the Analysis's fills are one batch, so the rule compares them all at
     once, as Ragged completion always did."""
     column = np.zeros(len(lr), dtype=np.int64)
     fill_shards.apply_fill_batch(
-        z[:, None], se[:, None], imp[:, None], lr, column, fills["z"], fills["se"]
+        z[:, None], se[:, None], imp[:, None], lr, column, fills["z"], fills["se"],
+        scores=fill_shards.FillScores(r2[:, None], fills["r2_code"]),
     )
-    kept = imp[lr] == 1
-    r2[lr[kept]] = fills["r2_code"][kept]
-    imp[lr[kept][r2[lr[kept]] != fills["r2_code"][kept]]] = fill_shards.CONFLICTED
     conflicted = imp == fill_shards.CONFLICTED
     r2[conflicted] = R2_NONE
     if not conflicted.any():

@@ -220,6 +220,9 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
     # Resumed from its checkpoint, the release holds what the straight-through run wrote,
     # every array of it: r2_pred, its by-variant copy and the Top-Hit tiers among them.
     straight = zarr_values(inputs.destination)
+    tiers = {k for k in straight if k.startswith("top_hits/") and k.endswith("/z")}
+    assert tiers, "fixture: the release holds Top-Hit tiers"
+    assert {k.removesuffix("/z") + "/r2_pred" for k in tiers} <= straight.keys()
     assert {"ragged/r2_pred", "ragged/by_variant/r2_pred"} <= straight.keys()
     scores = np.frombuffer(straight["ragged/r2_pred"][1], dtype=np.uint8)
     assert ((scores > 0) & (scores < 255)).sum() == 2  # the two fills, scored
@@ -297,6 +300,31 @@ def test_a_ragged_component_with_an_r2_pred_plane_validates(
     store = _r2_destination(written, tmp_path)
     assert _failed(inputs, store) == {}
     assert (np.asarray(_ragged(store)["r2_pred"][...]) != 255).sum() == 2  # the two fills
+
+
+@pytest.mark.parametrize("codes", [(100, 200), (200, 100)])
+def test_ragged_fills_agreeing_on_z_and_se_but_not_on_the_code_are_all_dropped(
+    codes: tuple[int, int], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The duplicate rule (orchestrator ruling, epic #556): two blocks' fills of one cell
+    agree only when Z, SE and the code are all equal; otherwise the cell is left missing,
+    whichever fill comes first. A cell whose fills agree on all three keeps their code."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion import fill_shards
+
+    z, se = np.full(3, np.nan, np.float32), np.full(3, np.nan, np.float32)
+    imp, r2 = np.zeros(3, np.uint8), np.full(3, 255, np.uint8)
+    fills = np.zeros(4, dtype=fill_shards.FILL_RECORD_DTYPE)
+    fills["row"], fills["z"], fills["se"] = [10, 10, 11, 11], [1.5, 1.5, 2.0, 2.0], 0.25
+    fills["r2_code"] = [*codes, 150, 150]
+    axis = SimpleNamespace(variants={10: SimpleNamespace(alid="1:10:A:G")})
+    complete._apply_fills(0, z, se, imp, r2, fills, np.array([0, 0, 1, 1]), axis)
+
+    assert np.isnan(z[0]) and np.isnan(se[0]) and (imp[0], r2[0]) == (0, 255)
+    assert (float(z[1]), float(se[1]), imp[1], r2[1]) == (2.0, 0.25, 1, 150)
+    assert (imp[2], r2[2]) == (0, 255) and np.isnan(z[2])
+    assert "1:10:A:G" in caplog.text and "duplicate_conflicting" in caplog.text
 
 
 def test_a_completion_without_an_n_plane_reads_back_effective_n_and_its_se(
