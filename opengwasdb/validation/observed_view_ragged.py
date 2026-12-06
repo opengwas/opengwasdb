@@ -640,9 +640,8 @@ def _check_analysis(
     admitted: bool,
     region: np.ndarray,
 ) -> tuple[dict[str, int], dict[str, float]]:
-    """One Analysis's cells, compared by ALID through the exhaustive axis map. The
-    target's imputed flags are its mask as stored, read with its cells: a 0.4.0 target's
-    `r2_pred` codes, a cell imputed where its code is not `R2_NONE` (spec §20.4)."""
+    """One Analysis's cells, compared by ALID through the exhaustive axis map; the target's
+    imputed flags are its mask as stored (`_imputed_flags`, spec §20.4)."""
     src = _decoded(pair.source_reader, analysis, pair.source_path)
     tgt = _decoded(pair.target_reader, analysis, pair.target_path)
     raw_imputed = _imputed_flags(tgt)
@@ -656,7 +655,6 @@ def _check_analysis(
     mapped = axis.source_to_target[np.asarray(src.variant_index, dtype=np.int64)]
     present, at, gather = _locate(target_vi, mapped)
 
-    imputed = raw_imputed.astype(np.uint8)
     target_observed = _observed(target_cells)
     left_out = _left_out(pair, source_cells, present)
     source_observed = _observed(source_cells) & ~left_out
@@ -680,7 +678,7 @@ def _check_analysis(
         "observed_missing_in_target": int(
             (source_observed & ~(present & gather(target_observed))).sum()
         ),
-        "observed_marked_imputed": int((both & (gather(imputed) != 0)).sum()),
+        "observed_marked_imputed": int((both & (gather(raw_imputed) != 0)).sum()),
         "target_observed_not_in_source": int((clean & ~matched).sum()),
         "imputed_in_non_admitted": 0 if admitted else int(is_imputed.sum()),
         "imputed_outside_retained": int((is_imputed & outside).sum()) if admitted else 0,

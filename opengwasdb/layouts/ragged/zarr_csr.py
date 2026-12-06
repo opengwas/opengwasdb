@@ -159,6 +159,18 @@ def _float32_cells(
     )
 
 
+def _judged_codes(codes: np.ndarray, where: str) -> np.ndarray:
+    """`r2_pred` codes as a writer holds them: `uint8`, and no code 0 (spec §15.1)."""
+    if codes.dtype != np.uint8:
+        raise TypeError(f"{where}: r2_pred codes are uint8, not {codes.dtype}")
+    if (codes == 0).any():
+        raise ValueError(
+            f"{where}: {int((codes == 0).sum()):,} cell(s) carry r2_pred code 0; a fill "
+            "whose score codes to 0 is dropped, never stored (spec §15.1)"
+        )
+    return codes
+
+
 def _sorted_variant_indices(variant_index: np.ndarray) -> np.ndarray:
     """One Analysis's variant indices, refused unless ascending.
 
@@ -280,14 +292,9 @@ class RaggedCSRWriter:
         Analysis that carries it; the plane is written only when the plan
         declares one.
 
-        `imputed`, a completion's 0/1 mask, is judged with the cells and
-        written as the `imputed` plane. A completion's out-of-range SEs are
-        logged once, at the write (`ReferenceCompletion`).
-
-        `r2_code`, a 0.4.0 completion's `r2_pred` codes (spec §15.1), takes
-        `imputed`'s place: a cell is imputed where its code is not `R2_NONE`, and it is
-        written as the `r2_pred` plane. A code of 0 is refused, since completion drops
-        such a fill, and so is a writer given both kinds of mask.
+        `imputed`, a completion's 0/1 mask, or `r2_code`, a 0.4.0 one's `r2_pred` codes
+        (`_held_codes`), is judged with the cells and written as its plane. A
+        completion's out-of-range SEs are logged once, at the write (`ReferenceCompletion`).
 
         Every array must be as long as every other one, checked here before
         anything is cast, judged or stored: an array of another length would
@@ -295,13 +302,9 @@ class RaggedCSRWriter:
         variants -- or indexed with a mask of the wrong length (issue #364).
         """
         where = where or f"the Ragged writer, analysis_index {self.n_analyses}"
-        arrays = (("variant_index", variant_index), ("z", z), ("se", se), ("eaf", eaf))
-        require_parallel(
-            (*arrays, ("n", n), ("imputed", imputed), ("r2_code", r2_code)), where=where
-        )
-        codes = self._held_codes(imputed, r2_code, where)
-        if codes is not None:
-            imputed = (codes != R2_NONE).astype(np.uint8)
+        arrays = (("variant_index", variant_index), ("z", z), ("se", se), ("eaf", eaf), ("n", n))
+        require_parallel((*arrays, ("imputed", imputed), ("r2_code", r2_code)), where=where)
+        imputed, codes = self._held_codes(imputed, r2_code, where)
         vi = _sorted_variant_indices(variant_index)
         # Judged as handed over, so a missing marker is judged before a cast
         # could make it canonical; then held as float32 and quantised once, by
@@ -318,9 +321,12 @@ class RaggedCSRWriter:
 
     def _held_codes(
         self, imputed: np.ndarray | None, r2_code: np.ndarray | None, where: str
-    ) -> np.ndarray | None:
-        """One Analysis's `r2_pred` codes, judged: `uint8`, no code 0, and never beside
-        `imputed` in this writer, whose sequence carries one mask (spec §15.1)."""
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """One Analysis's imputed flags and its `r2_pred` codes (spec §15.1), judged.
+
+        A cell is imputed where its code is not `R2_NONE`. A code of 0 is refused, since
+        completion drops such a fill, and so is a writer given both kinds of mask: its
+        sequence carries one."""
         flagged = imputed is not None or any(f is not None for f in self._imputed)
         scored = r2_code is not None or any(c is not None for c in self._r2_codes)
         if flagged and scored:
@@ -329,16 +335,9 @@ class RaggedCSRWriter:
                 "this writer was given both"
             )
         if r2_code is None:
-            return None
-        codes = np.asarray(r2_code)
-        if codes.dtype != np.uint8:
-            raise TypeError(f"{where}: r2_pred codes are uint8, not {codes.dtype}")
-        if (codes == 0).any():
-            raise ValueError(
-                f"{where}: {int((codes == 0).sum()):,} cell(s) carry r2_pred code 0; a fill "
-                "whose score codes to 0 is dropped, never stored (spec §15.1)"
-            )
-        return codes
+            return imputed, None
+        codes = _judged_codes(np.asarray(r2_code), where)
+        return (codes != R2_NONE).astype(np.uint8), codes
 
     @property
     def se_out_of_range(self) -> np.ndarray:
