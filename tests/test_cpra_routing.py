@@ -360,19 +360,51 @@ def test_a_row_whose_declaration_is_none_is_refused_never_read_as_false(
     assert len(placed.index) == 1
 
 
-def _folded_table(verdicts: dict[tuple[str, int, str, str], int]) -> RouteTable:
-    """1:4 C/T spelt in two cases, one Routing Key, each with its own verdicts."""
+def _folded_table(
+    verdicts: dict[tuple[str, int, str, str], int],
+    drops: frozenset[tuple[str, bool]] = frozenset(),
+) -> RouteTable:
+    """1:4 C/T spelt in two cases, one Routing Key, each placed spelling with its own
+    verdicts; ``drops``, the Routing Keys and declarations of the sightings that placed
+    nothing (`VariantRouting.drops_by_declaration`'s keys)."""
     sites = list(verdicts)
     return RouteTable.build(
         dict.fromkeys(sites, "1:4:C:T"), (), [["1:4:C:T"]], keep_unmatched=False,
         effect_is_alt=dict.fromkeys(sites, True), verdicts=verdicts.__getitem__,
+        drops=drops,
     )
 
 
-def test_folded_spellings_combine_their_verdicts_and_refuse_a_conflict() -> None:
+def _ref_mismatch_dropped(genome: ByteGenome, *, case_variant: bool) -> dict[Reason, int]:
+    """What the Admission record counts dropped of a declared row of 1:4:T:C (GRCh38's REF
+    is C, so its own spelling forms no CPRA), routed Pass 1 to Pass 2 beside, or not, an
+    undeclared source's lower-case spelling 1:4:t:c, which is placed on 1:4:C:T (#554)."""
+    declared = [_association("1", 4, "T", "C", 2.0, 0.3)]
+    specs = [_source("declares-T", "hg38", declared)]
+    if case_variant:
+        lower = [_association("1", 4, "t", "c", 2.0, 0.3)]
+        specs.append(_source("undeclared-t", "hg38", lower, declared=False))
+    routing = route_variants(
+        specs, LiftedUnion(), readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, SiteDeclarations()),
+    )
+    assert routing.cpras == (["1:4:C:T"] if case_variant else [])
+    drops = routing.drops_by_declaration
+    table = routing.table([routing.cpras], keep_unmatched=True)
+    column = table.route_reader(_SOURCES["declares-T"], StreamTally())
+    assert len(column.placed[0].index) == 0
+    gate = counting_gate(AnalysisRules("declares-T"))
+    gate.unplaced_unmatched(column.unmatched, {}, (), lifted=False, cpra_drops=drops)
+    return dict(gate.counts.dropped)
+
+
+def test_folded_spellings_combine_their_verdicts_and_refuse_a_conflict(
+    genome: ByteGenome,
+) -> None:
     """`1:4:C:T` and `1:4:c:t` are one Routing Key. One admits the declared sighting, the
     other the undeclared: both rows are placed, whichever entry the lookup finds. One
-    that admits and one that drops the same declaration cannot both stand: refused."""
+    that admits and one that drops the same declaration cannot both stand: refused. A
+    spelling that placed nothing counts as one of its key's spellings (#554)."""
     upper, lower = ("1", 4, "C", "T"), ("1", 4, "c", "t")
     table = _folded_table({upper: ADMITS[True], lower: ADMITS[False]})
     rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
@@ -380,6 +412,22 @@ def test_folded_spellings_combine_their_verdicts_and_refuse_a_conflict() -> None
         assert len(table.route_batches([_batch(rows, [declared])]).placed[0].index) == 1
     with pytest.raises(ValueError, match="1:4:C:T.*conflicting verdicts"):
         _folded_table({upper: ADMITS[True], lower: DROPS[True]})
+    # A spelling that placed nothing is a spelling of its key too (#554): its declaration's
+    # drop joins the key's entry, so a declared row finds it dropped, not unread; an
+    # undeclared row is still placed. One that drops what a placed spelling admits: refused.
+    dropped = _folded_table({lower: ADMITS[False]}, frozenset({("1:4:C:T", True)}))
+    routed = dropped.route_batches([_batch(rows, [True])])
+    assert (len(routed.placed[0].index), routed.n_unmatched) == (0, 1)
+    assert len(dropped.route_batches([_batch(rows, [False])]).placed[0].index) == 1
+    # One placed spelling, a singleton entry: no folded group, but the drop is checked.
+    for declared in (True, False):
+        with pytest.raises(ValueError, match="1:4:C:T.*conflicting verdicts"):
+            _folded_table({lower: ADMITS[declared]}, frozenset({("1:4:C:T", declared)}))
+    # Pass 1 to Pass 2: what the declared row's Analysis keeps, and the reason its row is
+    # counted under, does not depend on the other Analysis it is built with.
+    alone = _ref_mismatch_dropped(genome, case_variant=False)
+    assert alone == {Reason.REF_MISMATCH: 1}
+    assert _ref_mismatch_dropped(genome, case_variant=True) == alone
 
 
 # -- Settlement as columns, against the per-site one (#537) --------------------------------

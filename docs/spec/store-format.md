@@ -556,6 +556,13 @@ no CPRA is dropped: every row of it, in every Analysis, is dropped and counted u
 one Admission reason the table gives (ADR 0072, rule set `admission/17`, and from #540
 `admission/18`, which keeps the lifted SNV the table's sixth row names). The table's
 last row (#543) drops a lifted site that does name a CPRA, once that CPRA is settled.
+A row of a native (GRCh38) site its own declaration dropped is dropped so, under that
+reason, whether or not another source's spelling of its Routing Key (its alleles in
+another case) was placed (#554): what an Analysis keeps never depends on the Analyses it
+is built with. Lifted spellings can disagree: where two hg19 sources' case-variant
+spellings of one key lift to one CPRA, and `lift_rsid_disagrees` drops one by its own
+rsid while the other admits the same declaration, the build is refused ("conflicting
+verdicts after case folding"), never routes one spelling's rows by the other's verdict.
 
 | site | what is done | dropped as |
 |---|---|---|

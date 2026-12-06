@@ -372,6 +372,7 @@ class VariantRouting:
             self._sites(), self._reoriented, axes, keep_unmatched=keep_unmatched,
             effect_is_alt=self._effect_is_alt, verdicts=self._verdicts,
             unplaced_names=self._unplaced.names,
+            drops=self.drops_by_declaration.keys() if self._verdicts is not None else (),
         )
         self._site_alid = None
         self._observed = None
