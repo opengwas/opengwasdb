@@ -365,7 +365,7 @@ def test_a_checkpoint_whose_r2_codes_are_not_its_fills_is_refused_by_name(
     tmp_path, block_id, damage, message
 ):
     """A current-format checkpoint carries one uint8 r2_pred code per fill (#557,
-    ADR 0114 decision 9). One without them, with codes of another dtype, or with
+    ADR 0116 decision 9). One without them, with codes of another dtype, or with
     too few, is refused, naming the checkpoint, and an empty one is held to it as
     well, rather than read with codes it never held."""
     blocks = _blocks_dir(tmp_path)

@@ -1,4 +1,4 @@
-"""The r2_pred score codec (epic #556, ADR 0114).
+"""The r2_pred score codec (epic #556, ADR 0116).
 
 A Reference-Completed 0.4.0 Store holds, per imputed cell, the predicted r2 of
 its fill as one byte: ``code = clip(round(r2 × 254), 0, 254)``, read back as

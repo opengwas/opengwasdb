@@ -18,4 +18,6 @@ from opengwasdb.completion.ld_panel import LDBlock
 def reread_with(monkeypatch: pytest.MonkeyPatch, edit: Callable[[LDBlock], LDBlock]) -> None:
     """Make every block `run_block` reads come back as `edit` of the real read."""
     read = block_module.load_block
-    monkeypatch.setattr(block_module, "load_block", lambda tsv_path: edit(read(tsv_path)))
+    monkeypatch.setattr(
+        block_module, "load_block", lambda tsv_path, **kwargs: edit(read(tsv_path, **kwargs))
+    )

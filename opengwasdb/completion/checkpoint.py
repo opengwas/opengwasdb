@@ -19,6 +19,7 @@ import numpy as np
 
 from opengwasdb.completion.genome import CompletionGenome
 from opengwasdb.completion.ld_panel import (
+    OpenedPanel,
     PanelIdentity,
     PanelSource,
     check_panel_has_chromosomes,
@@ -40,6 +41,9 @@ from opengwasdb.store_reader.manifest import StoreManifest
 #: ADR 0079) is never cut to fit: it is held whole beside them (`split_alids`),
 #: because a width taken from the longest ALID would give every row of a
 #: Store's axis that width (OGS-00013's longest is 761 bytes, its median 15).
+#: The key of ``build_params.json`` that holds a CPRA-native panel's lineage, as the one gate
+#: verified it when the checkpoint was started (ADR 0114 §5).
+LINEAGE_KEY = "ld_panel_lineage"
 ALID_WIDTH = 64
 ALID_DTYPE = f"S{ALID_WIDTH}"
 
@@ -72,7 +76,7 @@ CHECKPOINT_FORMAT = 4
 #: Format 5 stores the prepared CPRA keys separately from other block metadata.
 #: Format 4 could settle indels through a stale cached table and subtract rounded
 #: frequencies. A panel digest alone cannot verify those earlier results.
-#: Format 6 (#557, ADR 0114): every fill carries its ``uint8`` r2_pred code
+#: Format 6 (#557, ADR 0116): every fill carries its ``uint8`` r2_pred code
 #: (``f_r2``), which a 0.4.0 Reference-Completed Store stores in place of the
 #: ``imputed`` mask. A format-5 checkpoint's fills have none, so it is refused.
 CPRA_CHECKPOINT_FORMAT = 6
@@ -178,14 +182,18 @@ def _json_text(params: dict[str, Any]) -> str:
 
 def start_checkpoint(
     checkpoint_dir: Path, params: dict[str, Any], panel: PanelSource,
-    *, read_from: str | Path | None = None,
-) -> None:
-    """Write a completion's ``build_params.json`` and the identity of its panel.
+    *, genome: CompletionGenome | None, read_from: str | Path | None = None,
+    gated: OpenedPanel | None = None,
+) -> PanelIdentity:
+    """Write a completion's ``build_params.json`` and the identity of its panel, and return
+    that identity, whose inventory (`PanelIdentity.opened`) the completion loads blocks with.
 
     The parameters go down first, whole, so a run interrupted while it reads the
     panel is already a checkpoint. The panel's digest is added atomically once it
-    has been read; ``ld_panel_path`` is the path as the caller gave it, ``ld_dir`` in
-    ``params`` the one resolved to read it from, and ``ancestry`` is the panel's.
+    has been read, through the one gate (`PanelIdentity.read`), with a CPRA-native panel's
+    lineage as the gate verified it; ``ld_panel_path`` is the path as the caller gave it,
+    ``ld_dir`` in ``params`` the one resolved to read it from, and ``ancestry`` is the panel's.
+    ``gated`` is the inventory a caller's own gate verified (`PanelIdentity.read`).
     """
     path = Path(checkpoint_dir) / "build_params.json"
     params = {
@@ -193,21 +201,36 @@ def start_checkpoint(
         "ld_panel_id": panel.name,
     }
     write_atomically(path, _json_text(params))
-    identity = PanelIdentity.read(panel, read_from=read_from)
-    write_atomically(path, _json_text({**params, "ld_panel_digest": identity.digest}))
+    identity = PanelIdentity.read(
+        panel, genome=None if genome is None else genome.handle, read_from=read_from, gated=gated,
+    )
+    write_atomically(path, _json_text({
+        **params, "ld_panel_digest": identity.digest, LINEAGE_KEY: dict(identity.lineage),
+    }))
+    return identity
 
 
 def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
-    """The panel a checkpoint recorded, as `start_checkpoint` wrote it."""
+    """The panel a checkpoint recorded, as `start_checkpoint` wrote it and `require_same_panel`
+    held it to the panel the gate verified: its lineage is that panel's, never defaulted."""
     params = json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
+    if LINEAGE_KEY not in params:
+        raise ValueError(
+            f"{checkpoint_dir}: this checkpoint records no {LINEAGE_KEY}, so the panel's "
+            "lineage it would publish is unknown. Restart the completion with --overwrite"
+        )
     path = params["ld_panel_path"]
     return PanelIdentity(
-        path, params["ld_panel_digest"], str(Path(path) / params["ancestry"]), params["ld_panel_id"]
+        path, params["ld_panel_digest"], str(Path(path) / params["ancestry"]),
+        params["ld_panel_id"], params[LINEAGE_KEY],
     )
 
 
-def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
-    """Verify the recorded panel or repair its digest if preparation has yet to start."""
+def require_same_panel(
+    checkpoint_dir: Path, params: dict[str, Any], *, genome: CompletionGenome | None
+) -> PanelIdentity:
+    """Verify the recorded panel or repair its digest if preparation has yet to start, and
+    return the identity the gate verified, whose inventory the resumed run loads blocks with."""
     expected = params.get("ld_panel_digest")
     recorded = "ld_panel_path" in params  # a checkpoint before #327 names no panel but ld_dir
     source = PanelSource(
@@ -222,15 +245,45 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
                 "snapshots or completed blocks, so it cannot be shown to "
                 "resume against the same panel. Restart the completion with --overwrite"
             )
-        start_checkpoint(checkpoint_dir, params, source, read_from=params["ld_dir"])
-        return
-    panel = PanelIdentity.read(source, read_from=params["ld_dir"])
+        return start_checkpoint(
+            checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"]
+        )
+    panel = PanelIdentity.read(
+        source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"]
+    )
     if panel.digest != expected:
         raise ValueError(
             f"the LD panel at {params['ld_dir']} has digest {panel.digest}, where this "
             f"checkpoint was started against {expected}: resuming would mix blocks completed "
             "under two panels. Restore the panel, or restart the completion with --overwrite"
         )
+    _require_same_lineage(checkpoint_dir, params, panel)
+    return panel
+
+
+def _require_same_lineage(
+    checkpoint_dir: Path, params: dict[str, Any], panel: PanelIdentity
+) -> None:
+    """Hold the checkpoint's lineage to the one the gate verified (ADR 0114 §5). A checkpoint
+    of a CPRA-native panel that records none, or another, is refused: it would publish a record
+    without the panel's lineage. One of a panel keyed on read, which has none, written before
+    the key was, records it now."""
+    if LINEAGE_KEY in params:
+        if params[LINEAGE_KEY] != dict(panel.lineage):
+            raise ValueError(
+                f"this checkpoint records {LINEAGE_KEY} {params[LINEAGE_KEY]!r}, where the panel "
+                f"the gate verified has {dict(panel.lineage)!r}. Restart the completion with "
+                "--overwrite"
+            )
+        return
+    if panel.lineage:
+        raise ValueError(
+            f"this checkpoint records no {LINEAGE_KEY} of its CPRA-native panel, so the "
+            "completion it would publish could not name the panel's genome and sources. "
+            "Restart the completion with --overwrite"
+        )
+    path = Path(checkpoint_dir) / "build_params.json"
+    write_atomically(path, _json_text({**params, LINEAGE_KEY: {}}))
 
 
 def _has_panel_artifacts(checkpoint_dir: Path) -> bool:

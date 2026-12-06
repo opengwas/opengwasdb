@@ -23,6 +23,9 @@ from stat import S_ISDIR, S_ISLNK
 #: (`scripts/build_panel_indel_reference.py`).
 INDEL_REFERENCE_TABLE = "indel_reference.tsv.gz"
 INDEL_REFERENCE_PROVENANCE = "indel_reference.json"
+#: A CPRA-native panel's provenance (`opengwasdb.ld.format.cpra_panel`, ADR 0114): its genome's
+#: digest is what a completion checks, so it is an input of the panel's digest.
+CPRA_PANEL_PROVENANCE = "cpra_panel.json"
 
 
 def indel_reference_index(table: Path) -> Path:
@@ -72,7 +75,8 @@ def panel_input_files(ld_dir: str | Path, ancestry: str) -> list[Path]:
 
     In each chromosome directory `list_chromosomes` finds (links followed, as there), every
     block table `chromosome_tables` lists, each followed by its `block_matrix_files`. Then
-    the indel-reference table beside them, its tabix index and its provenance. Nothing else
+    the indel-reference table beside them, its tabix index and its provenance, then a CPRA-native
+    panel's provenance. Nothing else
     under the directory is an input: a stray ``.rds`` or log changes nothing completion does.
     """
     root = Path(ld_dir) / ancestry
@@ -98,6 +102,7 @@ def _input_files(
         path for path in (
             reference, indel_reference_index(reference),
             reference.with_name(INDEL_REFERENCE_PROVENANCE),
+            root / CPRA_PANEL_PROVENANCE,
         ) if exists(path)
     ]
     return files

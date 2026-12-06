@@ -227,7 +227,7 @@ def _resolve_checkpoint(plan: _ShardPlan, ckpt: Path) -> _ResolvedCheckpoint:
 
 def _require_r2_codes(d: Any, ckpt: Path) -> None:
     """Refuse a checkpoint whose fills do not each carry one ``uint8`` r2_pred code
-    (``f_r2``, ADR 0114 decision 9), an empty one included. A wider code is never
+    (``f_r2``, ADR 0116 decision 9), an empty one included. A wider code is never
     narrowed: 257 would read as 1."""
     if "f_r2" not in d.files:
         raise ValueError(f"{ckpt} holds no f_r2: its fills carry no r2_pred code")

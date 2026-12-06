@@ -28,11 +28,25 @@ def ld_pca(
     vals = vals[::-1]
     vecs = vecs[:, ::-1]
     vals = np.maximum(vals, 0.0)
-    total = float(vals.sum()) or 1.0
-    cumvar = np.cumsum(vals) / total
-    n_comp = int(np.searchsorted(cumvar, thresh)) + 1
-    n_comp = min(n_comp, len(vals))
+    n_comp = min(components_for(vals, thresh), len(vals))
     return vals[:n_comp], vecs[:, :n_comp]
+
+
+def cumulative_variance(values: np.ndarray) -> np.ndarray:
+    """Each leading eigenvalue count's share of a block's eigenvalue mass, ``values`` descending
+    and negatives as zero."""
+    clamped = np.maximum(values, 0.0)
+    total = float(clamped.sum()) or 1.0
+    shares: np.ndarray = np.cumsum(clamped) / total
+    return shares
+
+
+def components_for(values: np.ndarray, thresh: float) -> int:
+    """How many leading eigenvectors hold ``thresh`` of a block's eigenvalue mass: the one search
+    `ld_pca` truncates by, a completion keeps at read (`ld_panel.load_ld_eigenvectors`) and a
+    CPRA-native panel's generator stores for its own, higher, share (spec §13.1). It may name
+    one more than ``values`` holds where rounding keeps the share below ``thresh``."""
+    return int(np.searchsorted(cumulative_variance(values), thresh)) + 1
 
 
 def elastic_net_impute(

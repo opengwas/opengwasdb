@@ -54,6 +54,7 @@ from ogquery.ld.format.semantics import (
 
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_MIN, T_FAR_Q, REncoding, t_far
 from opengwasdb.ld.format.provenance import (
+    FREQUENCY_BASES,
     MISSING,
     REQUIRED_KEYS,
     VALIDATION_RULES,
@@ -73,6 +74,7 @@ __all__ = [
     "CpraNormalFormEntry",
     "FAR_BP",
     "FORMAT_VERSION",
+    "FREQUENCY_BASES",
     "MISSING",
     "NEAR_BP",
     "PARTNER_ROWS_SINCE",

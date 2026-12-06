@@ -29,6 +29,7 @@ from opengwasdb.store_reader.identity import AUTOSOMES
 
 __all__ = [
     "MALE_X_CODING",
+    "HAPLOID_ZONES",
     "NON_AUTOSOMES",
     "X_PARS",
     "Y_PARS",
@@ -60,6 +61,9 @@ MALE_X_CODING: Final = "0/2"
 #: The canonical labels off the autosomes, each with a ploidy of its own: what a build holds
 #: beyond 1-22, what `variant_filters.ploidy` names, and where a panel block must keep one zone.
 NON_AUTOSOMES: Final = ("X", "Y", "MT")
+#: The zones with one copy in each sample that has the chromosome: Y and MT, whose MAC floor is
+#: the haploid one (ADR 0109).
+HAPLOID_ZONES: Final = (Zone.Y_MALE, Zone.MT)
 #: The non-autosomes that get a Store of their own, holding one alone (ADR 0109, decision 5 and
 #: D5): Y and MT. Each clumps against its own store beside the ancestry's LD Store, and a build of
 #: either alone borrows the main Store's PC Check. X is in the ancestry's LD Store.

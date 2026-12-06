@@ -66,8 +66,13 @@ from zarr.storage import LocalStore
 from opengwasdb.ld.format import MISSING, PcCheckFrom, Ploidy, conversion_typed, lookup
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_Q, REncoding, t_far
 from opengwasdb.ld.format.geometry import near_pair_of
-from opengwasdb.ld.format.provenance import VALIDATION_RULES
+from opengwasdb.ld.format.provenance import (
+    FREQUENCY_BASES,
+    FREQUENCY_BASIS_SINCE,
+    VALIDATION_RULES,
+)
 from opengwasdb.ld.store import layout
+from opengwasdb.model.record_values import is_count
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.normalise import chromosome_rank
 from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
@@ -125,6 +130,12 @@ class ValidationFailed(Exception):
         named = "; ".join(f"{f.rule} at {f.where}: {f.message}" for f in failing)
         super().__init__(f"the LD Store breaks {len(failing)} rule(s) of ld-store §12: {named}")
         self.findings = findings
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Rebuilt from its findings, not its message, with its notes: a spawned worker's refusal
+        # crosses to the parent whole. Pickled by its message, it broke the pool and lost its
+        # rule (#532).
+        return type(self), (self.findings,), self.__dict__
 
 
 def validate(location: str | os.PathLike[str]) -> dict[str, list[Finding]]:
@@ -759,6 +770,68 @@ def _quantile_problems(provenance: dict[str, Any]) -> _Problems:
             yield f"pc_diagnostic.near_100kb_change[{q}]", problem
 
 
+def _records_frequency_basis(provenance: dict[str, Any]) -> bool:
+    """Whether ld-store §7 requires a frequency basis of this Store: an `ld_matrix` Store of
+    format 0.3.0 or later."""
+    told, since = _release(lookup(provenance, "format_version")), _release(FREQUENCY_BASIS_SINCE)
+    if lookup(provenance, "source.kind") != "ld_matrix" or told is None or since is None:
+        return False
+    return told >= since
+
+
+def _frequency_problems(provenance: dict[str, Any]) -> _Problems:
+    """An import's frequency basis (ld-store §7; #539): from 0.3.0, an `ld_matrix` Store's
+    `source.description` is a JSON object whose `frequency` names the basis its producer computed
+    each variant's frequency on, the n it divides by (`panel.n`), and that code's `url` and
+    `commit`, so a reader can bound a MAC from it. A Store without it is refused, never read as
+    if its frequencies were on some default basis."""
+    if not _records_frequency_basis(provenance):
+        return
+    text = lookup(provenance, "source.description")
+    try:
+        description = json.loads(text) if isinstance(text, str) else None
+    except json.JSONDecodeError:
+        description = None
+    if not isinstance(description, dict):
+        yield (
+            "source.description",
+            "not a JSON object, which an ld_matrix Store's is from 0.3.0 (ld-store §7)",
+        )
+    elif not isinstance(description.get("frequency"), dict):
+        yield (
+            "source.description",
+            "records no frequency basis (`frequency`), which an ld_matrix Store's does from 0.3.0: "
+            "how its producer computed each variant's frequency (ld-store §7; #539)",
+        )
+    else:
+        yield from _basis_problems(description["frequency"], lookup(provenance, "panel.n"))
+
+
+def _basis_problems(frequency: dict[str, Any], panel: object) -> _Problems:
+    """`source.description.frequency`'s four fields: a basis §7 names, n equal to `panel.n`, and
+    the producer's code as a 40-digit commit and an https URL at that commit."""
+    where = "source.description.frequency"
+    basis, n = frequency.get("basis"), frequency.get("n")
+    if basis not in FREQUENCY_BASES:
+        yield (
+            f"{where}.basis",
+            f"{basis!r} is not a frequency basis ld-store §7 names: {', '.join(FREQUENCY_BASES)}",
+        )
+    if not is_count(n) or n != panel:
+        shown = f"{panel:,}" if is_count(panel) else repr(panel)
+        yield f"{where}.n", f"{n!r}, not panel.n {shown}: the n the frequency divides by"
+    yield from _producer_problems(frequency, where)
+
+
+def _producer_problems(frequency: dict[str, Any], where: str) -> _Problems:
+    """The producer's code a frequency basis cites: a 40-digit `commit` and an https `url` at it."""
+    commit, url = frequency.get("commit"), frequency.get("url")
+    if not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)):
+        yield f"{where}.commit", f"{commit!r} is not a 40-digit commit of the producer"
+    elif not (isinstance(url, str) and url.startswith("https://") and commit in url):
+        yield f"{where}.url", f"{url!r} is not an https URL of the producer at {commit}"
+
+
 def _release(version: object) -> tuple[int, ...] | None:
     """A `MAJOR.MINOR.PATCH` version as numbers, or None for one that is not that (§13)."""
     return release_of(version)
@@ -810,6 +883,7 @@ def _provenance_complete(store: _Store) -> _Problems:
     yield from _scan_problems(provenance)
     yield from _quantile_problems(provenance)
     yield from borrowed_problems(provenance)
+    yield from _frequency_problems(provenance)
 
 
 @_rule("provenance.encoding")
