@@ -15,6 +15,7 @@ from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.layouts.dense.complete import complete_dense_store
 from opengwasdb.store.open import open_store
+from opengwasdb.store_reader.encoding.codec import StoreDecoder
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 from tests.test_cpra_builds import build_study
 from tests.test_cpra_completion import (
@@ -116,15 +117,16 @@ def _edited(tmp_path: Path, completed: Path, edit) -> Path:
     return changed
 
 
-def _missing(z: np.ndarray) -> np.ndarray:
-    return np.isnan(z) if z.dtype.kind == "f" else z == np.iinfo(z.dtype).min
+def _missing(store: Path, z: np.ndarray) -> np.ndarray:
+    """Which stored z cells are missing, as the release's own codec says (spec §15)."""
+    return StoreDecoder(open_store(store).manifest.encoding).missing_mask(z)
 
 
 def test_an_observed_cell_carrying_a_score_fails_the_observed_view(tmp_path, cpra_pair):
     observed, completed = cpra_pair
 
     def score_an_observed_cell(codes: np.ndarray, z: np.ndarray) -> None:
-        row, col = np.argwhere((codes == R2_NONE) & ~_missing(z))[0]
+        row, col = np.argwhere((codes == R2_NONE) & ~_missing(completed, z))[0]
         codes[row, col] = 100
 
     totals = _totals(tmp_path, observed, _edited(tmp_path, completed, score_an_observed_cell))
@@ -145,7 +147,7 @@ def test_a_code_of_zero_or_a_score_on_a_missing_cell_is_an_invalid_mask(tmp_path
     shutil.rmtree(tmp_path / "edited.opengwasdb")
 
     def score_a_missing_cell(codes: np.ndarray, z: np.ndarray) -> None:
-        row, col = np.argwhere((codes == R2_NONE) & _missing(z))[0]
+        row, col = np.argwhere((codes == R2_NONE) & _missing(completed, z))[0]
         codes[row, col] = 100
 
     assert _totals(tmp_path, observed, _edited(tmp_path, completed, score_a_missing_cell))[
