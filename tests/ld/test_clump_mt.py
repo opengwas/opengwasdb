@@ -448,6 +448,7 @@ def test_splice_refuses_disagreement_between_components_clump_pins(
 
 
 
+@pytest.mark.timeout(30)
 def test_a_0_4_0_completed_store_s_observed_tier_rows_are_not_marked_imputed(
     haploid_source: Path,
 ) -> None:
