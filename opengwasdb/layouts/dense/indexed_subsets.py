@@ -1835,25 +1835,18 @@ def _check_subset_arrays(
     name: str, group: Any, encoding: StoreEncoding, completed: bool, errors: list[str]
 ) -> bool:
     """The group's array members are exactly the ones its encoding defines."""
-    # ogquery#35 names the mask array; #560 moves 0.4.0 subsets to `r2_pred`.
-    expected = _expected_arrays(encoding, mask="imputed" if completed else None)
+    expected = _expected_arrays(encoding, completed=completed)
     keys = list(group.keys())
-    non_arrays = _non_array_keys(group, keys)
-    unknown = _unknown_array_keys(group, keys, expected)
-    missing = sorted(key for key in expected if key not in group)
-    if non_arrays:
-        errors.append(
-            f"indexed subset {name!r} carries unexpected groups: {', '.join(non_arrays)}"
-        )
-    if unknown:
-        errors.append(
-            f"indexed subset {name!r} carries unexpected arrays: {', '.join(unknown)}"
-        )
-    if missing:
-        errors.append(
-            f"indexed subset {name!r} is missing required arrays: {', '.join(missing)}"
-        )
-    return not (non_arrays or unknown or missing)
+    problems = [
+        ("groups", "unexpected", _non_array_keys(group, keys)),
+        ("arrays", "unexpected", _unknown_array_keys(group, keys, expected)),
+        ("arrays", "missing", sorted(key for key in expected if key not in group)),
+    ]
+    for noun, kind, found in problems:
+        if found:
+            what = "carries unexpected" if kind == "unexpected" else "is missing required"
+            errors.append(f"indexed subset {name!r} {what} {noun}: {', '.join(found)}")
+    return not any(found for _, _, found in problems)
 
 
 def _check_variant_index_attrs(
