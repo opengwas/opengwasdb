@@ -409,8 +409,11 @@ def panel_positions(block: LDBlock) -> np.ndarray:
 
 # An Analysis's observed z/se at one block's positions, as dense NaN-filled
 # arrays aligned with the block's own SNP order -- the seam ``run_block``
-# hands each layout to supply its own way of reading that.
-ObservedReader = Callable[[int], "tuple[np.ndarray, np.ndarray]"]
+# hands each layout to supply its own way of reading that. A 0.4.0 Ragged
+# source with an `n` plane adds each row's N, the kernel's ``n_dense``
+# (`complete_block_for_analysis`); every other reader returns the pair.
+ObservedRead = tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]
+ObservedReader = Callable[[int], ObservedRead]
 
 # (block, canonical_alids) -> (the Analysis indices assigned to this block,
 # a reader for each one's observed z/se). Built once per block, not once per
@@ -526,11 +529,12 @@ def _complete_loaded_block(
     named = np.array([alid is not None for alid in canonical_alids], dtype=bool)
     left_alone = _left_alone(canonical_alids, positions, ceded, outside)
     for ai in analysis_indices:
-        z_dense, se_dense = read_observed(ai)
+        z_dense, se_dense, fill_scoring, n_dense = _analysis_inputs(
+            read_observed(ai), None if scoring is None or basis is None else scoring.of(ai, basis)
+        )
         block_result = complete_block_for_analysis(
             z_dense, se_dense, eaf, positions, eigenvectors, eigenvalues,
-            min_cor=min_cor, region_cap_bp=region_cap_bp,
-            scoring=None if scoring is None or basis is None else scoring.of(ai, basis),
+            min_cor=min_cor, region_cap_bp=region_cap_bp, scoring=fill_scoring, n_dense=n_dense,
         )
         analysis_fills, quality = _owned_rows(
             ai, block_result, named, left_alone(ai), np.isnan(z_dense)
@@ -542,6 +546,16 @@ def _complete_loaded_block(
         block_id=block.block_id, quality_rows=quality_rows, alids=canonical_alids,
         fills=np.concatenate(fills) if fills else np.empty(0, dtype=BLOCK_FILL_DTYPE),
     )
+
+
+def _analysis_inputs(
+    read: ObservedRead, fill_scoring: FillScoring | None
+) -> tuple[np.ndarray, np.ndarray, FillScoring | None, np.ndarray | None]:
+    """One Analysis's Z and SE, its fills' scoring, and its tags' N: a per-tag N is fitted
+    only where fills are scored (the reference-N scale), and only a reader that has one
+    gives it (a third array)."""
+    n_dense = read[2] if len(read) == 3 and fill_scoring is not None else None
+    return read[0], read[1], fill_scoring, n_dense
 
 
 def _left_alone(

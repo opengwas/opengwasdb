@@ -71,6 +71,7 @@ from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_input
 from opengwasdb.model.regions import Region, RegionTable, RegionTableError, read_store_regions
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.associations import Cells, CsrReader, Inspection, State, Tally
+from opengwasdb.store_reader.associations.record import resolve_mask
 from opengwasdb.store_reader.enums import AssociationCoverage
 from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.stored import sequence_arrays
@@ -81,6 +82,7 @@ from opengwasdb.validation.observed_view import (
     _AxisMap,
     _AxisRows,
     _Cells,
+    _invalid_codes,
     _map_axis,
     _observed,
     _open_pair_releases,
@@ -92,6 +94,7 @@ from opengwasdb.validation.observed_view import (
     leaves_out,
     se_out_of_range_accounting,
 )
+from opengwasdb.validation.scans import imputed_from_codes
 
 __all__ = ["FAILING_COUNTERS", "STRATA", "check_ragged"]
 
@@ -211,8 +214,7 @@ def _open_pair(source_path: Path, target_path: Path) -> _Pair:
     if carries_cpra(source.manifest.format_version):
         _require_cpra_index(source)
         _require_cpra_index(target)
-    if "imputed" not in _open_group(target_path, "target"):
-        raise ObservedViewRefused(f"target store {target_path} has no `imputed` mask to check")
+    _require_mask(_open_group(target_path, "target"), target, target_path)
     rows = []
     for path, store in ((source_path, source), (target_path, target)):
         with closing(store.variant_axis(aliases=False)) as axis:
@@ -223,6 +225,19 @@ def _open_pair(source_path: Path, target_path: Path) -> _Pair:
         source_path, target_path, source, target,
         _reader(source_path, "source"), _reader(target_path, "target"), rows[0], rows[1],
     )
+
+
+def _require_mask(group: Any, target: OpenGWASDBStore, path: Path) -> None:
+    """The completed target's imputed mask, judged by the reader that owns the rule
+    (`resolve_mask`, spec §20.4): a 0.4.0 target carries `r2_pred` and no `imputed`
+    (§15.1); an earlier one carries `imputed`. Whatever it refuses, the check refuses."""
+    try:
+        resolve_mask(
+            group, required=True, format_version=target.manifest.format_version,
+            source=f"target store {path}",
+        )
+    except ValueError as exc:
+        raise ObservedViewRefused(str(exc)) from exc
 
 
 def _open_group(path: Path, role: str) -> Any:
@@ -624,11 +639,12 @@ def _check_analysis(
     admitted: bool,
     region: np.ndarray,
 ) -> tuple[dict[str, int], dict[str, float]]:
-    """One Analysis's cells, compared by ALID through the exhaustive axis map. The
-    target's imputed flags are its mask as stored, read with its cells."""
+    """One Analysis's cells, each source variant's against its row in the target (by CPRA
+    in a 0.4.0 pair, by ALID before), through the exhaustive axis map; the target's
+    imputed flags are its mask as stored (`_imputed_flags`, spec §20.4)."""
     src = _decoded(pair.source_reader, analysis, pair.source_path)
     tgt = _decoded(pair.target_reader, analysis, pair.target_path)
-    raw_imputed = np.zeros(0, dtype=np.uint8) if tgt.flags is None else tgt.flags
+    raw_imputed = _imputed_flags(tgt)
     if len(src.variant_index) and int(src.variant_index.max()) >= len(axis.source_to_target):
         raise ObservedViewRefused(
             f"source store {pair.source_path} holds a variant index past its axis"
@@ -639,7 +655,6 @@ def _check_analysis(
     mapped = axis.source_to_target[np.asarray(src.variant_index, dtype=np.int64)]
     present, at, gather = _locate(target_vi, mapped)
 
-    imputed = raw_imputed.astype(np.uint8)
     target_observed = _observed(target_cells)
     left_out = _left_out(pair, source_cells, present)
     source_observed = _observed(source_cells) & ~left_out
@@ -655,7 +670,7 @@ def _check_analysis(
         "observed_in_source": int(source_observed.sum()),
         "imputed": int(is_imputed.sum()),
         "nan_rows": target_tally.count(State.MISSING),
-        "imputed_mask_invalid": target_tally.flags_not_binary,
+        "imputed_mask_invalid": _invalid_mask(tgt, target_tally),
         **_marker_counts(source_tally, target_tally),
         # Present-but-infinite cells on both sides: reported, never a failure (issue #337).
         "infinite_cells": count_infinite_cells(source_cells) + count_infinite_cells(target_cells),
@@ -663,7 +678,7 @@ def _check_analysis(
         "observed_missing_in_target": int(
             (source_observed & ~(present & gather(target_observed))).sum()
         ),
-        "observed_marked_imputed": int((both & (gather(imputed) != 0)).sum()),
+        "observed_marked_imputed": int((both & (gather(raw_imputed) != 0)).sum()),
         "target_observed_not_in_source": int((clean & ~matched).sum()),
         "imputed_in_non_admitted": 0 if admitted else int(is_imputed.sum()),
         "imputed_outside_retained": int((is_imputed & outside).sum()) if admitted else 0,
@@ -676,6 +691,28 @@ def _check_analysis(
             getattr(source_cells, plane)[both], getattr(target_cells, plane)[at[both]]
         )
     return counts, diffs
+
+
+def _imputed_flags(tgt: Inspection) -> np.ndarray:
+    """The target's mask as 0/1 flags (other values kept, for the binary count): a 0.4.0
+    target's flags are the one imputed predicate's (`imputed_from_codes`, spec §15.1)."""
+    flags: np.ndarray
+    if tgt.flags is None:
+        flags = np.zeros(len(tgt.z), dtype=np.uint8)
+    elif tgt.scored:
+        flags = imputed_from_codes(tgt.flags)
+    else:
+        flags = np.asarray(tgt.flags)
+    return flags
+
+
+def _invalid_mask(tgt: Inspection, tally: Tally) -> int:
+    """§20.4's `imputed_mask_invalid`, each cell once: a 0.3.x flag other than 0 or 1, or a
+    0.4.0 code the plane cannot hold (`_invalid_codes`: a code of 0, or a code other than
+    255 on a cell the reader reads as not present)."""
+    if not tgt.scored or tgt.flags is None:
+        return tally.flags_not_binary
+    return _invalid_codes(_Cells(tgt.z, tgt.se, tgt.eaf, codes=np.asarray(tgt.flags)))
 
 
 def _left_out(pair: _Pair, source_cells: _Cells, present: np.ndarray) -> np.ndarray:

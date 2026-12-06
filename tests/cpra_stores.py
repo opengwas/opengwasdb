@@ -94,6 +94,20 @@ _SSF_HEADER = (
 )
 
 
+def zarr_values(store: Path) -> dict[str, tuple[str, bytes]]:
+    """Every array under the release's `data.zarr`, by path: its dtype and its values' bytes.
+    Two releases with equal digests hold the same array values (a straight-through and a
+    resumed completion, say), whatever their chunk files' compressed bytes."""
+    import zarr
+
+    from tests.ld.store_copies import arrays
+
+    return {
+        path: (str(array.dtype), np.asarray(array[...]).tobytes())
+        for path, array in arrays(zarr.open_group(store / "data.zarr", mode="r"))
+    }
+
+
 def axis_cpras(store: Path) -> list[str]:
     """The release's Variant Index, each row's CPRA, read through ogquery's 0.4.0 reader."""
     axis = open_release(store).variant_axis(aliases=False)

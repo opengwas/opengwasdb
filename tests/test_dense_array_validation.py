@@ -275,10 +275,18 @@ def test_a_0_4_0_component_carrying_imputed_is_refused_where_its_layout_stores_r
     assert list(completion.score_required(_r2_grid())) == []
     # 0.3.x keeps `imputed`: ogquery names no score plane for that format.
     assert _score_required(_carrying_imputed(PrimaryStorageLayout.DENSE, "0.3.0", Kind.GRID)) == []
-    # A layout whose writer has not converted yet is not in the set: #561 and #562 add theirs.
+    # Ragged's writer stores `r2_pred` (#561), so its sequence is held to the same form.
     ragged = _carrying_imputed(PrimaryStorageLayout.RAGGED, "0.4.0", Kind.CSR)
-    assert PrimaryStorageLayout.RAGGED not in completion.SCORED_LAYOUTS
-    assert _score_required(ragged) == []
+    assert _score_required(ragged) == [
+        "data.zarr/ragged/imputed is present in a 0.4.0 Reference-Completed component, which "
+        "stores its imputed cells as data.zarr/ragged/r2_pred (an `imputed` mask belongs to "
+        "format 0.3.x)"
+    ]
+    assert _score_required(_carrying_imputed(PrimaryStorageLayout.RAGGED, "0.3.0", Kind.CSR)) == []
+    # A layout whose writer has not converted yet is not in the set: #562 adds Hybrid's.
+    hybrid = _carrying_imputed(PrimaryStorageLayout.HYBRID, "0.4.0", Kind.CSR)
+    assert PrimaryStorageLayout.HYBRID not in completion.SCORED_LAYOUTS
+    assert _score_required(hybrid) == []
 
 
 def test_a_tier_copy_of_an_r2_pred_code_is_held_to_the_plane(

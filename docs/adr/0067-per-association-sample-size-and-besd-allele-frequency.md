@@ -1,5 +1,12 @@
 # Store per-association sample size, and the BESD allele frequency, in Ragged Stores
 
+> **Superseded in part by [ADR 0116](0116-r2-pred-scores-each-imputed-cell.md)
+> (epic #556, issue #561).** §5's refusal of a source with an `n` plane by Ragged
+> Reference Completion no longer holds: completion carries each observed row's `n`
+> exactly, gives each imputed row the missing code, and fits each block with every
+> tag's source N. Everything else below holds, §4 included: an imputed SE in such a
+> release is in the same `float16` plane as every other SE.
+
 Issue [#302](https://github.com/opengwas/opengwasdb/issues/302), stage 3 of
 opengwasdb-stores #282; its consumer is the full eQTLGen cis Store (OGS-00027).
 Additive to [ADR 0036](0036-store-effect-allele-frequency-per-association.md)
@@ -206,7 +213,8 @@ only for such a release; every other release's output is unchanged.
 
 Ragged Reference Completion refuses a source with an `n` plane, by name, before
 any destination or checkpoint exists. Completion rewrites the CSR from decoded
-planes and would drop `n`, and an imputed cell has no N of its own.
+planes and would drop `n`, and an imputed cell has no N of its own. *(Superseded
+by ADR 0116: completion carries `n`, and an imputed row holds `N_MISSING`.)*
 
 ## Measured
 
