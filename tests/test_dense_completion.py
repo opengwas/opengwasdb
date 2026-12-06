@@ -535,6 +535,61 @@ def _unseekable_tabix_handle(table: Path):
     return open_then_break_seek
 
 
+def _record_each_block(panel: Path) -> list[Path]:
+    """Each block's ``<block>.provenance.json``, as a real panel keyed on read holds them
+    (HGDP+1kGP's `n_individuals`): read by a 0.4.0 completion only. Returns them."""
+    records = []
+    for table in sorted(panel.glob("EUR/*/*.tsv")):
+        record = table.with_suffix(".provenance.json")
+        record.write_text(json.dumps({"n_individuals": 771}), encoding="utf-8")
+        records.append(record)
+    return records
+
+
+def _resume_through_the_cli(checkpoint: Path) -> None:
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    result = CliRunner().invoke(app, ["complete-dense-resume", str(checkpoint)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "LD panel changed" not in result.output
+
+
+class TestZeroThreeInventory:
+    """A 0.3 completion reads no block's provenance, so its bound inventory, and the version
+    its checkpoint records, are what they were before 0.4.0 read them (#558, fix round 2)."""
+
+    def test_a_resume_takes_the_in_progress_marker_the_base_code_wrote(
+        self, tmp_path, observed_store, ld_panel, monkeypatch
+    ):
+        """The marker of a run hard-stopped under the base code: its version is that of the
+        panel's inventory without the records, which the base code never listed."""
+        base = scan_panel_inputs(ld_panel.resolve(), "EUR").version  # before any record
+        assert _record_each_block(ld_panel)
+        dst = tmp_path / "resumed.opengwasdb"
+        _complete_until_the_crash(monkeypatch, observed_store, dst, ld_panel)
+        checkpoint = checkpoint_dir_for(dst)
+        (checkpoint / "panel-read-version").write_text(f"bound-inputs-v1:{base}\n")
+        monkeypatch.undo()
+        _resume_through_the_cli(checkpoint)
+        assert dst.exists() and not checkpoint.exists()
+
+    def test_an_edited_record_does_not_invalidate_a_0_3_checkpoint(
+        self, tmp_path, observed_store, ld_panel, monkeypatch
+    ):
+        records = _record_each_block(ld_panel)
+        reading = f"bound-inputs-v1:{scan_panel_inputs(ld_panel.resolve(), 'EUR').version}\n"
+        dst = tmp_path / "resumed.opengwasdb"
+        _complete_until_the_crash(monkeypatch, observed_store, dst, ld_panel)
+        checkpoint = checkpoint_dir_for(dst)
+        (checkpoint / "panel-read-version").write_text(reading)  # stopped hard, mid-read
+        records[0].write_text(json.dumps({"n_individuals": 600}), encoding="utf-8")
+        monkeypatch.undo()
+        _resume_through_the_cli(checkpoint)
+        assert dst.exists() and not checkpoint.exists()
+
+
 class TestResume:
     def test_cli_complete_dense_and_its_resume_report_the_coverage(
         self, tmp_path, observed_store, ld_panel, monkeypatch

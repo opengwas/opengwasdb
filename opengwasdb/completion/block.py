@@ -18,25 +18,36 @@ storage-shape difference this module has no need to know about.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from opengwasdb.admission.cells import admissible
+from opengwasdb.build.phenotype_sd import usable_sample_sizes
 from opengwasdb.completion.checkpoint import BLOCK_FILL_DTYPE, BlockCompletionResult, QualityRow
 from opengwasdb.completion.impute import impute_z_block, scalar_n_se
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
     LDBlock,
     OpenedPanel,
+    PanelSampleCounts,
     load_block,
     load_ld_eigenvectors,
 )
 from opengwasdb.completion.ld_panel import snp_position as _snp_position
-from opengwasdb.encoding.r2_pred import R2_NONE
+from opengwasdb.completion.precision import imputed_se, se_scale_s
+from opengwasdb.completion.r2_score import (
+    GramCache,
+    ScoreBasis,
+    block_score_basis,
+    predicted_r2,
+    reference_sample_sizes,
+)
+from opengwasdb.encoding.r2_pred import R2_NONE, encode_r2
 from opengwasdb.ld.format.cpra_panel import CpraPanelError
+from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.ld_panel_files import PanelInputChanged, PanelInputUnavailable
 
 log = logging.getLogger(__name__)
@@ -110,6 +121,88 @@ def _region_capped_array(
     return np.where(np.abs(z) <= caps, z, np.copysign(caps, z))
 
 
+@dataclass(frozen=True)
+class FillScoring:
+    """What a 0.4.0 completion scores one Analysis's fills in one block with: the
+    Analysis's reference N (its recorded ``sample_size``, ruling 2) and the block's
+    score basis (`opengwasdb.completion.r2_score`)."""
+
+    reference_n: float
+    basis: ScoreBasis
+
+
+@dataclass(frozen=True)
+class BlockScoring:
+    """What a 0.4.0 completion's block task scores its fills with: each assigned
+    Analysis's reference N by ``analysis_index``, the block's panel sample count
+    (`PanelSampleCounts`), and the panel's Gram cache, if one was named."""
+
+    reference_n: Mapping[int, float]
+    panel_n: int
+    cache: GramCache | None = None
+
+    def of(self, analysis: int, basis: ScoreBasis) -> FillScoring:
+        if analysis not in self.reference_n:
+            raise AssertionError(
+                f"Analysis {analysis} was assigned a block but given no reference N"
+            )
+        return FillScoring(self.reference_n[analysis], basis)
+
+
+@dataclass(frozen=True)
+class ScoringPlan:
+    """A 0.4.0 completion's scoring inputs, read once, before any block runs: each
+    Analysis to be completed's reference N (refused by name where it has none), the
+    panel's per-block sample counts, from the manifest its gate verified (refused per
+    block where it records none), and the Gram cache, if one is named (refused unless
+    ready)."""
+
+    reference_n: Mapping[int, float]
+    counts: PanelSampleCounts
+    cache: GramCache | None
+
+    @classmethod
+    def read(
+        cls, analyses: Iterable[tuple[int, Analysis]], panel: OpenedPanel | None,
+        cache: Path | None,
+    ) -> ScoringPlan:
+        """``analyses`` are the ``(analysis_index, Analysis)`` that would receive fills;
+        ``panel`` is the inventory the gate verified (None: a panel it holds none of)."""
+        return cls(
+            reference_sample_sizes(analyses), PanelSampleCounts.of_panel(panel),
+            None if cache is None else GramCache.open(cache),
+        )
+
+    @staticmethod
+    def check(
+        cache: Path | None, imputed: Callable[[], Iterable[tuple[int, Analysis]]] | None,
+        *, source_format: str,
+    ) -> None:
+        """Refuse, before a completion claims its destination, what it could not score
+        fills without: an Analysis it would fill (``imputed``) with no reference N, or a
+        Gram cache that is not ready; or, for a completion that scores none (``imputed``
+        None, a ``source_format`` source), a Gram cache named for it. Each block's panel
+        sample count is checked once the panel's gate has read its manifest (`read`)."""
+        if imputed is not None:
+            reference_sample_sizes(imputed())
+            if cache is not None:
+                GramCache.open(cache)
+        elif cache is not None:
+            raise ValueError(
+                f"an r2_pred Gram cache ({cache}) was named, but a {source_format} "
+                "completion scores no fills"
+            )
+
+    def block(self, block_id: str, analyses: Iterable[int] | None = None) -> BlockScoring:
+        """The block task's scoring: the block's panel sample count, refused where the
+        panel's manifest has none, and the reference N of ``analyses`` (every one by default)."""
+        reference_n = (
+            self.reference_n if analyses is None
+            else {analysis: self.reference_n[analysis] for analysis in analyses}
+        )
+        return BlockScoring(reference_n, self.counts.of(block_id), self.cache)
+
+
 def complete_block_for_analysis(
     z_dense: np.ndarray,
     se_dense: np.ndarray,
@@ -120,55 +213,190 @@ def complete_block_for_analysis(
     *,
     min_cor: float,
     region_cap_bp: int | None = REGION_CAP_BP,
+    scoring: FillScoring | None = None,
+    n_dense: np.ndarray | None = None,
 ) -> BlockAnalysisResult:
     """Impute one Analysis's missing positions within one LD block.
 
-    Parameters
-    ----------
-    z_dense, se_dense : float64, length = n_ld_snps_in_block.
-        NaN at positions not observed for this Analysis. Both must share the
-        same missingness pattern (a validated store invariant).
-    eaf : float64, length = n_ld_snps_in_block. Reference-panel EAF.
-    positions : int64, length = n_ld_snps_in_block. Base-pair position of
-        each block SNP, for the region z-cap.
-    eigenvectors, eigenvalues : the block's LD eigendecomposition.
-    min_cor : Pearson r quality gate (see ``impute_z_block``).
-    region_cap_bp : window for the region z-cap QC, or ``None`` to disable it.
+    ``z_dense`` and ``se_dense`` are NaN where the Analysis is not observed (they share
+    one missingness pattern, a validated store invariant); ``eaf`` is the panel's,
+    ``positions`` each row's, for the region z-cap (``region_cap_bp``, or None for
+    none); ``min_cor`` is the fit's gate (`impute_z_block`). All are per block row.
+
+    Without ``scoring`` (a 0.3 completion) the fit is on the observed Z, each fill's
+    SE is the scalar-N model's and every fill carries `R2_NONE` (`_unscored_fills`).
+    With it (0.4.0, epic #556 ruling 3) the fit is on the reference-N scale and every
+    fill is scored (`_scored_fills`); ``n_dense`` is then each row's source N (NaN
+    where it is not observed), or None where the source has none.
     """
-    obs_mask = np.isfinite(z_dense)
-    n_obs = int(obs_mask.sum())
-    n_miss_block = int((~obs_mask).sum())
-    if n_obs < 2:
-        return BlockAnalysisResult(None, np.empty(0, dtype=PREPARED_FILL_DTYPE), n_miss_block)
+    observed = _Observed(z_dense, se_dense, eaf, positions)
+    if len(observed.tags) < 2:
+        return _no_fills(None, observed)
+    if scoring is None:
+        if n_dense is not None:
+            raise ValueError(
+                "a per-tag N is fitted only on the reference-N scale, which scores fills"
+            )
+        fit = impute_z_block(z_dense, eigenvectors, eigenvalues, min_cor=min_cor)
+        return _unscored_fills(observed, fit, region_cap_bp)
+    scale = _ReferenceScale.of(observed, scoring.reference_n, n_dense)
+    fit = impute_z_block(
+        scale.z, eigenvectors, eigenvalues, min_cor=min_cor, sample_weight=scale.weights
+    )
+    return _scored_fills(observed, scale, fit, scoring, region_cap_bp)
 
-    z_imp_arr, corr = impute_z_block(z_dense, eigenvectors, eigenvalues, min_cor=min_cor)
+
+@dataclass(frozen=True)
+class _Observed:
+    """One Analysis's statistics at one block's rows, the panel's EAF and positions."""
+
+    z: np.ndarray
+    se: np.ndarray
+    eaf: np.ndarray
+    positions: np.ndarray
+
+    @property
+    def mask(self) -> np.ndarray:
+        observed: np.ndarray = np.isfinite(self.z)
+        return observed
+
+    @property
+    def tags(self) -> np.ndarray:
+        return np.flatnonzero(self.mask)
+
+    @property
+    def candidates(self) -> np.ndarray:
+        return np.flatnonzero(~self.mask)
+
+    def capped(
+        self, z: np.ndarray, rows: np.ndarray, observed_z: np.ndarray, window: int | None
+    ) -> np.ndarray:
+        """``z`` at ``rows`` under the region cap of the observed ``observed_z``."""
+        if window is None:
+            return z
+        tags = self.tags
+        order = np.argsort(self.positions[tags])
+        return _region_capped_array(
+            z, self.positions[rows], self.positions[tags][order],
+            np.abs(observed_z[tags])[order], window,
+        )
+
+
+def _no_fills(pearson_r: float | None, observed: _Observed) -> BlockAnalysisResult:
+    return BlockAnalysisResult(
+        pearson_r, np.empty(0, dtype=PREPARED_FILL_DTYPE), len(observed.candidates)
+    )
+
+
+def _unscored_fills(
+    observed: _Observed, fit: tuple[np.ndarray | None, float], region_cap_bp: int | None
+) -> BlockAnalysisResult:
+    """A 0.3 Analysis's fills: the fit's z, the scalar-N model's SE, no score."""
+    z_imp_arr, corr = fit
     if z_imp_arr is None:
-        pearson_r = float(corr) if np.isfinite(corr) else None
-        return BlockAnalysisResult(pearson_r, np.empty(0, dtype=PREPARED_FILL_DTYPE), n_miss_block)
+        return _no_fills(float(corr) if np.isfinite(corr) else None, observed)
+    obs_mask = observed.mask
+    se_all = scalar_n_se(observed.se[obs_mask], observed.eaf[obs_mask], observed.eaf)
 
-    se_all = scalar_n_se(se_dense[obs_mask], eaf[obs_mask], eaf)
-
-    candidates = np.flatnonzero(~obs_mask)
+    candidates = observed.candidates
     candidates = candidates[admissible(z_imp_arr[candidates], se_all[candidates])]
     fills = np.empty(len(candidates), dtype=PREPARED_FILL_DTYPE)
     fills["local_index"] = candidates
-    fills["z"] = z_imp_arr[candidates]
+    fills["z"] = observed.capped(z_imp_arr[candidates], candidates, observed.z, region_cap_bp)
     fills["se"] = se_all[candidates]
-    # 255 (R2_NONE) here means "not scored": the kernel scores no fill yet
-    # (#558 does). The writers (#560-#562) refuse a 255 fill: Z and SE present
-    # with no score would read as observed.
+    # A 0.3 completion's fill carries no score (R2_NONE): 0.3.x keeps `imputed`
+    # (ruling 6). A 0.4.0 completion scores every fill (`_scored_fills`), and its
+    # writers refuse a 255 fill: Z and SE present with no score read as observed.
     fills["r2_code"] = R2_NONE
-    if region_cap_bp is not None:
-        obs_idx = np.flatnonzero(obs_mask)
-        o_order = np.argsort(positions[obs_idx])
-        obs_pos_s = positions[obs_idx][o_order]
-        obs_absz_s = np.abs(z_dense[obs_idx])[o_order]
-        fills["z"] = _region_capped_array(
-            fills["z"], positions[candidates], obs_pos_s, obs_absz_s, region_cap_bp
-        )
-
     return BlockAnalysisResult(
-        pearson_r=float(corr), fills=fills, n_missing=n_miss_block - len(fills)
+        pearson_r=float(corr), fills=fills,
+        n_missing=len(observed.candidates) - len(fills),
+    )
+
+
+@dataclass(frozen=True)
+class _ReferenceScale:
+    """The tags on the reference-N scale: each tag's N (the reference N where the
+    source has none), ``z~ = z sqrt(N_ref / n)`` per block row, and the elastic net's
+    weights ``a = min(1, n / N_ref)`` (None without a source N, when ``z~`` is the
+    observed array itself). The SE side, ``se~ = se sqrt(n / N_ref)``, enters only
+    through ``s`` (`se_scale_s` of the observed SE and ``n``), which is
+    ``sqrt(N_ref)`` times the median of ``se~ sqrt(2pq)``."""
+
+    reference_n: float
+    n: float | np.ndarray
+    z: np.ndarray
+    weights: np.ndarray | None
+
+    @classmethod
+    def of(
+        cls, observed: _Observed, reference_n: float, n_dense: np.ndarray | None
+    ) -> _ReferenceScale:
+        if n_dense is None:
+            return cls(reference_n, reference_n, observed.z, None)
+        tags = observed.tags
+        n = np.asarray(n_dense, dtype=np.float64)[tags]
+        bad = ~usable_sample_sizes(n)
+        if bad.any():
+            raise ValueError(
+                f"observed block position {int(tags[bad][0])} has source N "
+                f"{float(n[bad][0])!r}: a tag fitted on the reference-N scale needs a "
+                "finite, positive N"
+            )
+        z = np.full_like(observed.z, np.nan)
+        z[tags] = observed.z[tags] * np.sqrt(reference_n / n)
+        weights = np.zeros(len(observed.z))
+        weights[tags] = np.minimum(1.0, n / reference_n)
+        return cls(reference_n, n, z, weights)
+
+
+def _scored_fills(
+    observed: _Observed, scale: _ReferenceScale, fit: tuple[np.ndarray | None, float],
+    scoring: FillScoring, region_cap_bp: int | None,
+) -> BlockAnalysisResult:
+    """A 0.4.0 Analysis's fills in one block (epic #556, ruling 3).
+
+    The fit was on ``z~`` (`_ReferenceScale`): without a source N that is ``z``, fitted
+    unweighted, so the fit's output is the 0.3 fit's, bit for bit. The region cap runs
+    on ``z~`` as it ran on ``z``. Then each fill has
+
+    - ``beta = z~_imp * s / sqrt(2pq * N_ref)``, the imputed beta at the reference N;
+    - ``code = encode_r2(r2)``, its score from the same tags and weights;
+    - ``SE = imputed_se(s, p, N_ref, code)``, from the decoded code; and
+    - ``Z = beta / SE``,
+
+    with one ``s`` for beta and SE, `se_scale_s` of the tags' observed SE and N.
+
+    A fill whose code is 0, or whose Z or SE is not a stored value, is dropped, so
+    every fill this returns carries a score, never `R2_NONE`.
+    """
+    z_imp, corr = fit
+    if z_imp is None:
+        return _no_fills(float(corr) if np.isfinite(corr) else None, observed)
+    tags, candidates, eaf = observed.tags, observed.candidates, observed.eaf
+    z_tilde = observed.capped(z_imp[candidates], candidates, scale.z, region_cap_bp)
+    s = se_scale_s(observed.se[tags], eaf[tags], scale.n)
+    p = eaf[candidates]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        beta = z_tilde * s / np.sqrt(2.0 * p * (1.0 - p) * scale.reference_n)
+
+    codes = np.zeros(len(candidates), dtype=np.uint8)
+    scored = np.isfinite(beta)
+    if scored.any():
+        weights = None if scale.weights is None else scale.weights[tags]
+        codes[scored] = encode_r2(predicted_r2(scoring.basis, tags, candidates[scored], weights))
+    se = imputed_se(s, eaf[candidates], scale.reference_n, codes)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        z = beta / se
+    keep = (codes > 0) & admissible(z, se)
+
+    fills = np.empty(int(keep.sum()), dtype=PREPARED_FILL_DTYPE)
+    fills["local_index"] = candidates[keep]
+    fills["z"] = z[keep]
+    fills["se"] = se[keep]
+    fills["r2_code"] = codes[keep]
+    return BlockAnalysisResult(
+        pearson_r=float(corr), fills=fills, n_missing=len(candidates) - len(fills)
     )
 
 
@@ -223,9 +451,13 @@ def run_block(
     outside: OutsideRegions | None = None,
     *,
     prepared: LDBlock | None = None,
+    scoring: BlockScoring | None = None,
     panel: OpenedPanel | None = None,
 ) -> BlockCompletionResult | None:
     """Complete one LD block for every Analysis its caller assigns to it.
+
+    ``scoring`` (0.4.0 only) fits each Analysis on the reference-N scale and scores
+    every fill (`complete_block_for_analysis`); without it the 0.3 fit is unchanged.
 
     Dense 0.4.0 completion supplies ``prepared``, the block the planner keyed
     by CPRA. The legacy path reads and keys the block by ALID here, with ``panel``, the
@@ -254,7 +486,8 @@ def run_block(
         return BlockCompletionResult(block_id=block.block_id, quality_rows=[])
 
     return _complete_loaded_block(
-        block, eigenvalues, eigenvectors, min_cor, region_cap_bp, make_reader, ceded, outside
+        block, eigenvalues, eigenvectors, min_cor, region_cap_bp, make_reader, ceded, outside,
+        scoring,
     )
 
 
@@ -267,6 +500,7 @@ def _complete_loaded_block(
     make_reader: BlockReaderFactory,
     ceded: CededAlids | None,
     outside: OutsideRegions | None,
+    scoring: BlockScoring | None = None,
 ) -> BlockCompletionResult:
     """Prepare and own each assigned Analysis's fills on the loaded panel axis."""
     # Each block variant's key (None where it names none): its ALID for a 0.3
@@ -282,6 +516,10 @@ def _complete_loaded_block(
     positions = panel_positions(block)
 
     analysis_indices, read_observed = make_reader(block, canonical_alids)
+    basis = (
+        None if scoring is None
+        else block_score_basis(block, scoring.panel_n, scoring.cache)
+    )
 
     quality_rows: list[QualityRow] = []
     fills: list[np.ndarray] = []
@@ -292,6 +530,7 @@ def _complete_loaded_block(
         block_result = complete_block_for_analysis(
             z_dense, se_dense, eaf, positions, eigenvectors, eigenvalues,
             min_cor=min_cor, region_cap_bp=region_cap_bp,
+            scoring=None if scoring is None or basis is None else scoring.of(ai, basis),
         )
         analysis_fills, quality = _owned_rows(
             ai, block_result, named, left_alone(ai), np.isnan(z_dense)

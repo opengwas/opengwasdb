@@ -35,6 +35,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from ogquery.genome import ByteGenome
 from ogquery.release import open_release
 
 from opengwasdb.completion.checkpoint import (
@@ -48,12 +49,15 @@ from opengwasdb.completion.genome import (
     OlderSourceRefused,
 )
 from opengwasdb.completion.ld_panel import (
+    PanelSampleCountMissing,
     PanelSource,
     load_block,
     load_ld_eigenvectors,
+    panel_digest,
     panel_input_files,
 )
 from opengwasdb.completion.options import CompletionOptions
+from opengwasdb.completion.r2_score import GramCacheRefused, ReferenceNMissing
 from opengwasdb.layouts.dense.complete import complete_dense_store, resume_dense_completion
 from opengwasdb.model.ld_panel_files import (
     PanelInputChanged,
@@ -92,10 +96,16 @@ def write_panel(root: Path) -> Path:
     return root
 
 
+#: The sample count each block of `_write_panel_block` records, as a panel keyed on read does.
+PANEL_N = 1000
+
+
 def _write_panel_block(
     root: Path, name: str, rows: list[tuple[str, int, str, float | str, str]],
-    *, with_ref: bool = True,
+    *, with_ref: bool = True, n_individuals: int | None = PANEL_N,
 ) -> None:
+    """A block of a panel keyed on read: its table, its eigendecomposition and, unless
+    ``n_individuals`` is None, its provenance recording the block's sample count."""
     block_dir = root / "EUR" / "1"
     block_dir.mkdir(parents=True, exist_ok=True)
     lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP" + ("\tREF" if with_ref else "")]
@@ -108,13 +118,17 @@ def _write_panel_block(
     np.savez_compressed(
         block_dir / f"{name}.ldeig", values=values[::-1], vectors=vectors[:, ::-1]
     )
+    if n_individuals is not None:
+        (block_dir / f"{name}.provenance.json").write_text(
+            json.dumps({"n_individuals": n_individuals}), encoding="utf-8"
+        )
 
 
 def _project_on_the_first_eigenvector(monkeypatch: pytest.MonkeyPatch) -> None:
     """The fit, replaced by the projection the module docstring works by hand."""
     from opengwasdb.completion import block
 
-    def fit(z, eigenvectors, eigenvalues, *, min_cor):
+    def fit(z, eigenvectors, eigenvalues, *, min_cor, sample_weight=None):
         v = eigenvectors[:, 0]
         seen = np.isfinite(z)
         return v * (v[seen] @ z[seen]) / (v[seen] @ v[seen]), 0.9
@@ -262,6 +276,89 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
     path.write_bytes(original)
 
 
+def _without_sample_size(source: Path, copy: Path, analysis_id: str) -> Path:
+    """A copy of ``source`` whose Analysis ``analysis_id`` records no ``sample_size``."""
+    shutil.copytree(source, copy)
+    table = copy / "analyses.tsv"
+    header, *rows = table.read_text(encoding="utf-8").splitlines()
+    names = header.split("\t")
+    lines = [header]
+    for row in rows:
+        cells = row.split("\t")
+        if cells[names.index("analysis_id")] == analysis_id:
+            cells[names.index("sample_size")] = ""
+        lines.append("\t".join(cells))
+    table.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return copy
+
+
+def test_an_analysis_to_be_completed_without_a_sample_size_is_refused_by_name(
+    source: Path, panel: Path, genome: Path, tmp_path: Path
+) -> None:
+    """Refused before the destination or a checkpoint is made, and before the panel is read:
+    the release keeps fills of every Analysis here, and each needs its reference N (#558)."""
+    blank = _without_sample_size(source, tmp_path / "blank", "b")
+    dst = tmp_path / "refused.opengwasdb"
+    with pytest.raises(ReferenceNMissing, match=r"1 Analysis.*: b \(''\)"):
+        _complete(blank, dst, panel, genome)
+    assert not dst.exists() and not checkpoint_dir_for(dst).exists()
+
+
+def test_a_0_4_0_completion_against_a_block_with_no_sample_count_is_refused_before_it_runs(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A panel keyed on read records each block's sample count in its provenance, which every
+    0.4.0 fill's score shrinks by (#558, epic #556 ruling (b)): a block without one is refused,
+    never given an assumed one. Its scores with one are `test_cpra_panel_completion`'s."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, _BLOCK, _PANEL, n_individuals=None)
+    dst = tmp_path / "refused.opengwasdb"
+    with pytest.raises(
+        PanelSampleCountMissing, match=rf"LD block 1/{_BLOCK} .*{_BLOCK}\.provenance\.json does not"
+    ):
+        _complete(source, dst, panel, genome)
+    assert not list((checkpoint_dir_for(dst) / "blocks").glob("*.npz"))
+
+
+def test_a_block_s_provenance_is_in_a_0_4_0_panel_digest_and_never_a_0_3_one(
+    panel: Path, genome: Path
+) -> None:
+    """A 0.4.0 completion reads each block's sample count from it, so its digest hashes it; a
+    0.3 completion reads none, and its digest is the one it was before the record was read."""
+    record = panel / "EUR" / "1" / f"{_BLOCK}.provenance.json"
+    assert json.loads(record.read_text()) == {"n_individuals": PANEL_N}
+
+    def digests() -> tuple[str, str]:
+        with ByteGenome.open(genome) as handle:
+            return panel_digest(panel, "EUR"), panel_digest(panel, "EUR", handle)
+
+    recorded = digests()
+    record.write_text(json.dumps({"n_individuals": PANEL_N + 1}))
+    changed = digests()
+    record.unlink()
+    absent = digests()
+    assert changed[0] == recorded[0] == absent[0]
+    assert len({recorded[1], changed[1], absent[1]}) == 3
+    assert absent[1] == absent[0]
+
+
+def test_a_gram_cache_that_is_not_ready_or_named_for_a_0_3_completion_is_refused(
+    source: Path, panel: Path, genome: Path, tmp_path: Path
+) -> None:
+    cache = tmp_path / "gram-cache"
+    dst = tmp_path / "refused.opengwasdb"
+    with pytest.raises(GramCacheRefused, match="not ready"):
+        _complete(source, dst, panel, genome, options=CompletionOptions(r2_gram_cache=cache))
+    assert not dst.exists() and not checkpoint_dir_for(dst).exists()
+    older = build_study(tmp_path / "older", None, hg19_rows=_HG19_ROWS[1:])
+    with pytest.raises(ValueError, match="0.3.0 completion scores no fills"):
+        complete_dense_store(
+            older, tmp_path / "older.opengwasdb", PanelSource(str(panel), "EUR"),
+            options=CompletionOptions(r2_gram_cache=cache),
+        )
+
+
 def _different_genome(path: Path) -> Path:
     return primary_genome(path, changed=True)
 
@@ -383,6 +480,36 @@ def _resume_without_recomputing_fills(
     assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
 
 
+def test_a_0_4_0_checkpoint_notices_an_edited_block_record(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 0.4.0 completion reads each block's sample count from its record, so the inventory its
+    checkpoint binds holds the record: one edited after a hard stop mid-read is a changed panel
+    (#558, fix round 2). A 0.3 one's is `test_dense_completion`'s `TestZeroThreeInventory`."""
+    from opengwasdb.layouts.dense import complete
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = tmp_path / "stopped.opengwasdb"
+    checkpoint = checkpoint_dir_for(dst)
+    reading: list[str] = []
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        reading.append((checkpoint / "panel-read-version").read_text())
+        raise RuntimeError("stopped mid-read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "_stream_completed_arrays", stop)
+        with pytest.raises(RuntimeError, match="stopped mid-read"):
+            _complete(source, dst, panel, genome)
+    [marker] = reading
+    assert marker.startswith("bound-inputs-v1:") and "verified" not in marker
+    (checkpoint / "panel-read-version").write_text(marker)  # as a hard stop leaves it
+    record = panel / "EUR" / "1" / f"{_BLOCK}.provenance.json"
+    record.write_text(json.dumps({"n_individuals": PANEL_N - 1}))
+    with pytest.raises(PanelInputChanged, match=f"LD panel changed at {panel.resolve()}"):
+        resume_dense_completion(checkpoint)
+
+
 def test_dense_resume_preserves_a_late_hash_change(
     source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -405,7 +532,7 @@ def test_dense_resume_preserves_a_late_hash_change(
     assert list((checkpoint / "blocks").glob("*.npz"))
     assert list((checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz"))
 
-    inputs = scan_panel_inputs(panel, "EUR")
+    inputs = scan_panel_inputs(panel, "EUR", cpra=True)
     [table, archive] = panel_input_files(panel, "EUR")
     replacement = shutil.copytree(archive.parent, tmp_path / "replacement")
     attempts: list[Path] = []
@@ -414,7 +541,7 @@ def test_dense_resume_preserves_a_late_hash_change(
         with pytest.raises(PanelInputChanged, match=archive.name):
             resume_dense_completion(checkpoint)
     assert sorted(attempts) == sorted([table, archive])
-    assert scan_panel_inputs(panel, "EUR").version == inputs.version
+    assert scan_panel_inputs(panel, "EUR", cpra=True).version == inputs.version
     with pytest.raises(PanelInputChanged, match="LD panel changed"):
         resume_dense_completion(checkpoint)
     artifacts[Path("panel-read-version")] = b"changed\n"
@@ -477,7 +604,7 @@ def test_dense_retries_eio_at_the_npz_zip_end_record(
     # #566's one-eigenpair NPZ has its ZIP end-of-central-directory record at offset 506.
     np.savez(archive, values=np.array([1.0]), vectors=np.array([[1.0]]))
     assert archive.read_bytes()[506:510] == b"PK\x05\x06"
-    with bound_panel_inputs(scan_panel_inputs(panel, "EUR")):
+    with bound_panel_inputs(scan_panel_inputs(panel, "EUR", cpra=True)):
         block = load_block(table)
         assert block is not None and block.ld_path is None
         values, vectors = load_ld_eigenvectors(block, 0.99)
@@ -500,7 +627,7 @@ def test_dense_retries_eio_at_the_npz_zip_end_record(
     assert first_fill.stat().st_size > 0 and not failed_fill.exists()
     assert len(list((checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz"))) == 2
     assert (checkpoint / "panel-read-version").read_text().strip() == (
-        "bound-inputs-v1:" + scan_panel_inputs(panel, "EUR").version
+        "bound-inputs-v1:" + scan_panel_inputs(panel, "EUR", cpra=True).version
     )
 
     run_block = complete._run_block
@@ -569,7 +696,7 @@ def test_dense_retries_a_native_tabix_reopen_without_errno(
     assert interrupted.value.filename == str(table)
     assert str(interrupted.value.__cause__).startswith("could not open file")
     artifacts[Path("panel-read-version")] = (
-        "bound-inputs-v1:" + scan_panel_inputs(panel, "EUR").version + "\n"
+        "bound-inputs-v1:" + scan_panel_inputs(panel, "EUR", cpra=True).version + "\n"
     ).encode()
     assert _checkpoint_bytes(checkpoint) == artifacts
     assert _checkpoint_bytes(dst) == old

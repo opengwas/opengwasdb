@@ -311,13 +311,15 @@ class PanelWorkerOutcomesUnknown(ValueError):
 
 
 def checked_panel_version(
-    checkpoint_dir: Path, ld_dir: Path, ancestry: str, *, require_attestation: bool = False,
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, *, cpra: bool,
+    require_attestation: bool = False,
 ) -> PanelInputs:
-    """Capture the input version before hashing and check any interrupted read."""
+    """Capture the input version before hashing and check any interrupted read: of the inputs a
+    completion of the format ``cpra`` says reads (`scan_panel_inputs`), 0.4.0's or 0.3's."""
     state = _eligible_panel_read_state(checkpoint_dir, ld_dir / ancestry, require_attestation)
     legacy = bool(state) and not state.startswith(_READING)
     try:
-        inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy)
+        inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy, cpra=cpra)
     except OSError as exc:
         if not panel_path_lost(exc):
             raise
@@ -378,7 +380,9 @@ def protect_panel_reads(
     after the original panel returns.
     """
     with record_panel_changes(checkpoint_dir):
-        current = checked_panel_version(checkpoint_dir, ld_dir, ancestry)
+        current = checked_panel_version(
+            checkpoint_dir, ld_dir, ancestry, cpra=hashed_version.cpra
+        )
         if current.version != hashed_version.version:
             raise changed_panel(ld_dir / ancestry)
         marker = checkpoint_dir / _PANEL_READ_VERSION
@@ -392,14 +396,17 @@ def protect_panel_reads(
             # Unavailability keeps the active version for a retry to verify.
             raise
         except BaseException:
-            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version)
             raise
         else:
-            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version)
 
 
-def _attest_panel_reads(checkpoint_dir: Path, ld_dir: Path, ancestry: str, version: str) -> None:
-    if checked_panel_version(checkpoint_dir, ld_dir, ancestry).version != version:
+def _attest_panel_reads(
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, hashed: PanelInputs
+) -> None:
+    current = checked_panel_version(checkpoint_dir, ld_dir, ancestry, cpra=hashed.cpra)
+    if current.version != hashed.version:
         raise changed_panel(ld_dir / ancestry)
     write_atomically(checkpoint_dir / _PANEL_READ_VERSION, _VERIFIED + "\n")
 

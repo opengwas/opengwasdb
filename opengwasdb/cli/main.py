@@ -1871,6 +1871,19 @@ CompleteByteGenome = Annotated[
     ),
 ]
 
+R2GramCache = Annotated[
+    Path | None,
+    typer.Option(
+        "--r2-gram-cache",
+        help=(
+            "The LD panel's r2_pred Gram cache directory (<dir>/<chr>/<block>.npz, ready once "
+            "it holds complete.json): a 0.4.0 completion then scores fills from it where that "
+            "is faster, with the same codes. Each block's archive is checked against the "
+            "panel's and refused if it differs. Refused for a source older than 0.4.0."
+        ),
+    ),
+]
+
 
 def _panel_source(ld_panel: str, ancestry: str, ld_panel_id: str | None) -> "PanelSource":
     """The LD panel a completion command was asked for. Imported here: reading the panel's
@@ -1884,14 +1897,16 @@ def _panel_source(ld_panel: str, ancestry: str, ld_panel_id: str | None) -> "Pan
 
 
 def _completion_options(
-    min_cor: float, release_id: str | None, n_workers: int, overwrite: bool
+    min_cor: float, release_id: str | None, n_workers: int, overwrite: bool,
+    r2_gram_cache: Path | None = None,
 ) -> "CompletionOptions":
     """The tuning a completion command was given; ``thresh`` stays the completion's own
     unless the command has the option (see `_with_thresh`)."""
     from opengwasdb.completion.options import CompletionOptions
 
     return CompletionOptions(
-        min_cor=min_cor, release_id=release_id or None, n_workers=n_workers, overwrite=overwrite
+        min_cor=min_cor, release_id=release_id or None, n_workers=n_workers, overwrite=overwrite,
+        r2_gram_cache=r2_gram_cache,
     )
 
 
@@ -1927,6 +1942,7 @@ def complete_hybrid_command(
         typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
     ] = None,
     increment_of: Path | None = _INCREMENT_OF_OPTION,
+    r2_gram_cache: R2GramCache = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component."""
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
@@ -1937,7 +1953,10 @@ def complete_hybrid_command(
         result, elapsed = _timed(
             complete_hybrid_store, source_path, dest_path,
             _panel_source(ld_panel, ancestry, ld_panel_id),
-            _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+            _with_thresh(
+                _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache),
+                thresh,
+            ),
             byte_genome=byte_genome,
             dbsnp=dbsnp,
             increment_of=increment_of,
@@ -1982,7 +2001,9 @@ def ld_panel_digest_command(
         "--byte-genome",
         help=(
             "The Byte Genome the completion keys by: required for a CPRA-native panel "
-            "(ADR 0114), which is refused, naming both digests, when it was generated on another."
+            "(ADR 0114), which is refused, naming both digests, when it was generated on another. "
+            "Given for a panel keyed on read, the digest is a 0.4.0 completion's, which hashes "
+            "each block's provenance (its sample count); without it, a 0.3 completion's."
         ),
     )] = None,
 ) -> None:
@@ -2156,6 +2177,7 @@ def complete_ragged_command(
     dbsnp: Annotated[
         Path | None, typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
     ] = None,
+    r2_gram_cache: R2GramCache = None,
 ) -> None:
     """Produce a Reference-Completed ragged store from an observed-only store.
 
@@ -2173,7 +2195,7 @@ def complete_ragged_command(
         result, elapsed = _timed(
             complete_ragged_store, source_path, dest_path,
             _panel_source(ld_panel, ancestry, ld_panel_id),
-            _completion_options(min_cor, release_id, n_workers, overwrite),
+            _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache),
             cis_window_bp=cis_window_bp, byte_genome=byte_genome, dbsnp=dbsnp,
         )
     except DbsnpError as exc:
@@ -2248,6 +2270,7 @@ def complete_dense_command(
     overwrite: bool = typer.Option(False),
     byte_genome: CompleteByteGenome = None,
     dbsnp: _BUILD_DBSNP_OPTION = None,
+    r2_gram_cache: R2GramCache = None,
 ) -> None:
     """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store.
 
@@ -2258,7 +2281,9 @@ def complete_dense_command(
     _echo_dense_completion_result(*_timed(
         complete_dense_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
-        _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+        _with_thresh(
+            _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache), thresh
+        ),
         byte_genome=byte_genome, dbsnp=dbsnp,
     ))
 

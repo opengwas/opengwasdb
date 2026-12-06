@@ -1,5 +1,7 @@
 """#535 / ADR 0114: completing a 0.4.0 Store against a CPRA-native panel: the record, `validate`,
-a Hybrid's record, and the one genome check, made before any block is read.
+a Hybrid's record, and the one genome check, made before any block is read. And #558 / ADR 0116:
+the score each fill carries, from the block's sample count the manifest records, with or without
+a Gram cache, kept through a resume.
 
 The study and the on-read panel are `test_cpra_completion`'s, less the one row no CPRA names
 (`1:100022:A:G`). The CPRA-native panel holds the same five rows as `generate_panel` writes them
@@ -37,16 +39,20 @@ from opengwasdb.cli.main import app
 from opengwasdb.completion import ld_panel
 from opengwasdb.completion.ld_panel import PanelGenomeMismatch
 from opengwasdb.completion.manifest import PANEL_FIELDS_SINCE_327
+from opengwasdb.completion.options import CompletionOptions
+from opengwasdb.completion.r2_score import GramCacheRefused
 from opengwasdb.ld.build.cpra_panel import BlockSpan, DosageSource, SourceRows, generate_panel
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.ploidy import Zone
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.gram_caches import write_gram_cache
 from tests.test_cpra_completion import (
     _BLOCK,
     _PANEL,
     _complete,
     _manifest,
+    _project_on_the_first_eigenvector,
     _write_panel_block,
     genome,
     source,
@@ -462,3 +468,148 @@ def test_a_ragged_completion_that_reads_no_block_records_the_native_panel(
 
     store = _edited(made.destination, tmp_path / "edited", strip)
     assert messages(validate_store(store, rules=[RULE]), RULE)
+
+
+# ── #558: every fill scored on the native panel ──────────────────────────────────────────────
+
+_NATIVE_BLOCK = "1/100003-100022"
+#: Analysis a's fills against the native panel (n = `SAMPLES`), under the projection fit
+#: `_project_on_the_first_eigenvector`: ``(row, analysis index, r2 code)``. The score's
+#: arithmetic is worked by hand in `test_reference_n_fit`; here it is carried through a Store.
+_SCORED = [(4, 0, 35), (5, 0, 23)]
+
+
+def _recorded_fills(monkeypatch: pytest.MonkeyPatch) -> list[npt.NDArray[np.void]]:
+    """Each Dense completion's fill records ``(row, analysis, z, se, r2_code)``, from its
+    fill shards once the block checkpoints are merged into them: one array a run."""
+    from opengwasdb.completion.fill_shards import FILL_RECORD_DTYPE
+    from opengwasdb.layouts.dense import complete
+
+    runs: list[npt.NDArray[np.void]] = []
+    merge = complete.shard_checkpoint_fills
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        merged = merge(*args, **kwargs)
+        shards = [np.fromfile(s, dtype=FILL_RECORD_DTYPE) for s in sorted(merged[0].iterdir())]
+        runs.append(np.concatenate(shards) if shards else np.empty(0, FILL_RECORD_DTYPE))
+        return merged
+
+    monkeypatch.setattr(complete, "shard_checkpoint_fills", recorded)
+    return runs
+
+
+def _scored(fills: npt.NDArray[np.void]) -> list[tuple[int, int, int]]:
+    return [(int(row), int(ai), int(code)) for row, ai, _, _, code in fills.tolist()]
+
+
+def test_a_native_completion_resumed_elsewhere_keeps_its_relative_cache_and_its_scores(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completed once without a cache; then with one named by a relative path, stopped once
+    its block is checkpointed and resumed from another directory. The resume opens the cache
+    the run named, and both runs' fills are the same, bit for bit."""
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+    from opengwasdb.layouts.dense import complete as dense
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    fills = _recorded_fills(monkeypatch)
+    panel = native_panel(tmp_path / "panel", _digest(genome))
+    _complete(source, tmp_path / "direct.opengwasdb", panel, genome)
+    archive = panel / "EUR" / f"{_NATIVE_BLOCK}.ldeig.npz"
+    write_gram_cache(tmp_path / "cache", _NATIVE_BLOCK, archive, SAMPLES)
+
+    monkeypatch.chdir(tmp_path)
+    dst = tmp_path / "cached.opengwasdb"
+    original = dense.write_block_checkpoint
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        original(*args, **kwargs)
+        raise RuntimeError("stopped after the block checkpoint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dense, "write_block_checkpoint", stop)
+        with pytest.raises(RuntimeError, match="stopped after the block checkpoint"):
+            _complete(source, dst, panel, genome, options=CompletionOptions(
+                r2_gram_cache=Path("cache")
+            ))
+    monkeypatch.chdir(panel)
+    with monkeypatch.context() as patch:
+        patch.setattr(dense, "run_block", None)  # the resume reads the checkpointed block
+        dense.resume_dense_completion(checkpoint_dir_for(dst))
+    direct, resumed = fills
+    assert _scored(direct) == _SCORED
+    assert resumed.tobytes() == direct.tobytes()
+
+
+def test_an_analysis_left_observed_only_needs_no_sample_size(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_cpra_completion import _without_sample_size
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    fills = _recorded_fills(monkeypatch)
+    blank = _without_sample_size(source, tmp_path / "blank", "b")
+    panel = native_panel(tmp_path / "panel", _digest(genome))
+    _complete(blank, tmp_path / "a-only.opengwasdb", panel, genome, impute_analysis_ids={"a"})
+    [run] = fills
+    assert _scored(run) == _SCORED
+
+
+def test_a_completion_keyed_on_read_scores_by_each_block_s_recorded_sample_count(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The on-read panel's block, its provenance recording n = `SAMPLES`, then 25: the same
+    fills, each scored lower where the shrinkage, ``2 / sqrt(n)``, is larger; and the digest
+    the completion records, of the panel it read, differs (epic #556, ruling (b))."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    fills = _recorded_fills(monkeypatch)
+    digests = []
+    for n in (SAMPLES, 25):
+        _write_panel_block(tmp_path / f"n{n}", _BLOCK, ON_READ, n_individuals=n)
+        _complete(source, tmp_path / f"n{n}.opengwasdb", tmp_path / f"n{n}", genome)
+        digests.append(_manifest(tmp_path / f"n{n}.opengwasdb")["provenance"]["completion"][
+            "ld_panel_digest"
+        ])
+    many, few = (_scored(run) for run in fills)
+    assert [fill[:2] for fill in many] == [fill[:2] for fill in few] == [(4, 0), (5, 0)]
+    assert all(0 < low[2] < high[2] for low, high in zip(few, many, strict=True))
+    assert digests[0] != digests[1]
+
+
+def test_a_gram_cache_of_another_archive_is_refused(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = native_panel(tmp_path / "panel", _digest(genome))
+    archive = panel / "EUR" / f"{_NATIVE_BLOCK}.ldeig.npz"
+    write_gram_cache(
+        tmp_path / "cache", _NATIVE_BLOCK, archive, SAMPLES, eigendecomposition_sha256="0" * 64
+    )
+    with pytest.raises(GramCacheRefused, match="eigendecomposition_sha256 is '0000"):
+        _complete(source, tmp_path / "refused.opengwasdb", panel, genome, options=(
+            CompletionOptions(r2_gram_cache=tmp_path / "cache")
+        ))
+
+
+def test_a_ragged_native_completion_scores_its_fill(
+    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Ragged study's one fill on the native panel, inside its regions: the variant the
+    Dense study's row 5 holds, scored as it is there (code 35 of `_SCORED`'s row 4: the same
+    block, tags and sample count)."""
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+    from opengwasdb.layouts.ragged import complete as ragged
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    native_panel(inputs.panel, _digest(inputs.genome))
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("stopped after the block checkpoints")
+
+    monkeypatch.setattr(ragged, "_write_completed_zarr", stop)
+    result = CliRunner().invoke(app, inputs.complete_args())
+    assert isinstance(result.exception, RuntimeError), (result.output, result.exception)
+    [block] = (checkpoint_dir_for(inputs.destination) / "blocks").glob("*.npz")
+    with np.load(block) as saved:
+        assert saved["f_alid"].tolist() == [b"1:100016:A:G"]
+        assert saved["f_r2"].tolist() == [35]

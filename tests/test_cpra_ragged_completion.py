@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
+from opengwasdb.completion.r2_score import ReferenceNMissing
 from opengwasdb.completion.regions import region_blocks
 from opengwasdb.layouts.ragged import complete
 from opengwasdb.model.regions import read_store_regions
@@ -24,7 +25,11 @@ from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.dbsnp import PROVENANCE, DbsnpError
 from tests.cpra_stores import assert_values, source_cpras, values
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
-from tests.test_cpra_completion import _project_on_the_first_eigenvector, _write_panel_block
+from tests.test_cpra_completion import (
+    _project_on_the_first_eigenvector,
+    _without_sample_size,
+    _write_panel_block,
+)
 from tests.test_cpra_ragged_build import _A, _source
 
 _LEFT = "1:100004:CAA:C"
@@ -74,8 +79,8 @@ def make_inputs(tmp_path: Path) -> _Inputs:
     manifest = tmp_path / "analyses.tsv"
     manifest.write_text(
         "analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build"
-        "\tstored_effect_scale\toriginal_sd_method\n"
-        "0\ta\ta.tsv.gz\thg38\tsd\tdeclared_standardised\n",
+        "\tstored_effect_scale\toriginal_sd_method\tsample_size_kind\tsample_size\n"
+        "0\ta\ta.tsv.gz\thg38\tsd\tdeclared_standardised\ttotal\t10000\n",
         encoding="utf-8",
     )
     regions = write_region_table(tmp_path / "regions.tsv", [
@@ -206,6 +211,19 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
     assert resumed.exit_code == 0, (resumed.output, resumed.exception)
     assert not checkpoint.exists()
     assert set(values(destination)) - set(values(inputs.source)) == {_LEFT, _NAMED}
+
+
+def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
+    inputs: _Inputs, tmp_path: Path,
+) -> None:
+    blank = _without_sample_size(inputs.source, tmp_path / "blank", "a")
+    args = inputs.complete_args(tmp_path / "refused")
+    args[1] = str(blank)
+    refused = CliRunner().invoke(app, args)
+    assert isinstance(refused.exception, ReferenceNMissing)
+    assert "a ('')" in str(refused.exception)
+    assert not (tmp_path / "refused").exists()
+    assert not checkpoint_dir_for(tmp_path / "refused").exists()
 
 
 def test_ragged_observed_view_refuses_a_different_reference(

@@ -26,6 +26,12 @@ INDEL_REFERENCE_PROVENANCE = "indel_reference.json"
 #: A CPRA-native panel's provenance (`opengwasdb.ld.format.cpra_panel`, ADR 0114): its genome's
 #: digest is what a completion checks, so it is an input of the panel's digest.
 CPRA_PANEL_PROVENANCE = "cpra_panel.json"
+#: A panel keyed on read's provenance of one block, beside its table (``<block>.provenance.json``):
+#: its ``n_individuals`` is the block's sample count, which a 0.4.0 fill's r2_pred score reads
+#: (epic #556, ruling (b)). A CPRA-native panel records the count in its manifest instead. It is
+#: an input of a 0.4.0 completion only (``cpra``, `panel_input_files`): a 0.3 completion's inputs,
+#: its checkpoint's version and its digest are what they were before 0.4.0 read it.
+BLOCK_PROVENANCE_SUFFIX = ".provenance.json"
 
 
 def indel_reference_index(table: Path) -> Path:
@@ -70,20 +76,41 @@ def _matrix_paths(table: Path) -> tuple[Path, Path]:
     return table.with_suffix(".ldeig.npz"), table.with_suffix(".unphased.vcor1.gz")
 
 
-def panel_input_files(ld_dir: str | Path, ancestry: str) -> list[Path]:
-    """Every file a completion may read from the panel, in the order it reads them.
+def block_provenance_path(table: Path) -> Path:
+    """The provenance beside a block table of a panel keyed on read (`BLOCK_PROVENANCE_SUFFIX`)."""
+    return table.with_suffix(BLOCK_PROVENANCE_SUFFIX)
+
+
+def panel_input_files(
+    ld_dir: str | Path, ancestry: str, *, cpra: bool | None = None
+) -> list[Path]:
+    """Every file a completion may read from the panel, in the order it reads them: the one
+    place that says which, for a 0.3 completion and for a 0.4.0 one (``cpra``).
 
     In each chromosome directory `list_chromosomes` finds (links followed, as there), every
-    block table `chromosome_tables` lists, each followed by its `block_matrix_files`. Then
-    the indel-reference table beside them, its tabix index and its provenance, then a CPRA-native
-    panel's provenance. Nothing else
+    block table `chromosome_tables` lists, each followed by its `block_matrix_files` and, for a
+    0.4.0 completion of a panel keyed on read, its provenance (`block_provenance_path`). Then
+    the indel-reference table beside them, its tabix index and its provenance, then a
+    CPRA-native panel's provenance. Nothing else
     under the directory is an input: a stray ``.rds`` or log changes nothing completion does.
+
+    Under bound inputs (`bound_panel_inputs`) they are the bound inventory's, which was
+    scanned for one format: asking for the other is refused. Unbound, ``cpra`` None is 0.3's.
     """
     root = Path(ld_dir) / ancestry
     if (inputs := _BOUND_INPUTS.get()) is not None:
         inputs.check_directory(root)
+        if cpra is not None and cpra != inputs.cpra:
+            raise ValueError(
+                f"the inputs bound for {root} are a {_format(inputs.cpra)} completion's, "
+                f"and a {_format(cpra)} completion's were asked for"
+            )
         return list(inputs.files)
-    return _input_files(root, _chromosome_tables(root))
+    return _input_files(root, _chromosome_tables(root), cpra=bool(cpra))
+
+
+def _format(cpra: bool) -> str:
+    return "0.4.0" if cpra else "0.3"
 
 
 def _chromosome_tables(root: Path) -> dict[str, list[Path]]:
@@ -92,11 +119,14 @@ def _chromosome_tables(root: Path) -> dict[str, list[Path]]:
 
 def _input_files(
     root: Path, tables: dict[str, list[Path]], exists: Callable[[Path], bool] = Path.exists,
+    *, cpra: bool,
 ) -> list[Path]:
     files: list[Path] = []
+    keyed_on_read = cpra and not exists(root / CPRA_PANEL_PROVENANCE)
     for paths in tables.values():
         for table in paths:
-            files += [table, *(path for path in _matrix_paths(table) if exists(path))]
+            beside = (*_matrix_paths(table), *([block_provenance_path(table)] * keyed_on_read))
+            files += [table, *(path for path in beside if exists(path))]
     reference = root / INDEL_REFERENCE_TABLE
     files += [
         path for path in (
@@ -148,6 +178,8 @@ class PanelInputs:
     directories: dict[Path, tuple[int, ...]]
     files: dict[Path, tuple[int, ...]]
     legacy_version: str | None
+    #: Whether these are a 0.4.0 completion's inputs (`panel_input_files`), else a 0.3 one's.
+    cpra: bool = False
 
     @property
     def chromosomes(self) -> list[str]:
@@ -272,12 +304,15 @@ def _scan_chromosome_tables(root: Path) -> dict[str, list[Path]]:
     }
 
 
-def scan_panel_inputs(ld_dir: Path, ancestry: str, *, legacy: bool = False) -> PanelInputs:
-    """Capture the names and file identities of precisely the inputs completion reads."""
+def scan_panel_inputs(
+    ld_dir: Path, ancestry: str, *, legacy: bool = False, cpra: bool = False
+) -> PanelInputs:
+    """Capture the names and file identities of precisely the inputs a completion of the format
+    ``cpra`` says reads (`panel_input_files`): a 0.3 one's by default."""
     root = ld_dir / ancestry
     tables = _scan_chromosome_tables(root)
     directories = (root, *(root / chrom for chrom in tables))
-    files = _input_files(root, tables, _present)
+    files = _input_files(root, tables, _present, cpra=cpra)
     entries, resolved, legacy_entries = _versioned_entries((ld_dir, *directories, *files))
     version = hashlib.sha256()
     for path, stamp in entries.items():
@@ -286,7 +321,7 @@ def scan_panel_inputs(ld_dir: Path, ancestry: str, *, legacy: bool = False) -> P
         version.hexdigest(), tables,
         {path: entries[resolved[path]] for path in directories},
         {path: entries[resolved[path]] for path in files},
-        _legacy_panel_version(ld_dir, legacy_entries) if legacy else None,
+        _legacy_panel_version(ld_dir, legacy_entries) if legacy else None, cpra,
     )
 
 

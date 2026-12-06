@@ -11,10 +11,12 @@ shared contract the later tickets build on.
 - **Ruled by the orchestrator, 6 December 2026** (#557): decisions 7, 8 and 9; decision 10,
   taken in implementation, accepted at #557's review round 1, as is the 0.3 path in
   decision 6 (decided on #558).
+- **Taken in implementation, 6 December 2026** (#558): decision 11, where the kernel finds
+  what the rulings name.
 
 What this ADR changes in other documents:
 
-- `docs/spec/store-format.md`: §12.2 (new), §15 and §15.1 (new), §19, §8, the component
+- `docs/spec/store-format.md`: §12.1's `r2_gram_cache` option (#558), §12.2 (new), §15 and §15.1 (new), §19, §8, the component
   table of §1.1, the chunk table of §10a, §10b's arrays, §11.1's By-Variant Index table and
   §21.5's table. The spec states the schema before the code writes it: the epic's lanes land
   on one integration branch, and nothing is released until all of them are in.
@@ -101,9 +103,9 @@ without a version move.
 
 9. **Fills carry their code from the kernel to the writer** (orchestrator). Every fill dtype
    (`PREPARED_FILL_DTYPE`, `BLOCK_FILL_DTYPE`, `FILL_RECORD_DTYPE`) has a `uint8` `r2_code`,
-   kept through the block checkpoints (`f_r2`) and the fill shards. Until #558 scores fills,
-   the kernel's fills carry 255, meaning not scored. The writer tickets refuse a fill whose
-   code is 255, because a 255 cell with Z and SE present would read as observed. The CPRA
+   kept through the block checkpoints (`f_r2`) and the fill shards. Since #558 a 0.4.0
+   completion scores every fill; a 0.3 completion's carry 255, meaning not scored. The
+   writer tickets refuse a 0.4.0 fill whose code is 255, because a 255 cell with Z and SE present would read as observed. The CPRA
    block checkpoint format moves from 5 to 6, and a resume refuses an older one, naming the
    format it found and the one it needs.
 
@@ -116,6 +118,56 @@ without a version move.
     checkpoint, an empty one included, must hold `f_r2` as `uint8`, one code per fill; one
     without it, of another dtype or of another shape (a scalar included) is refused by name,
     and a wider code is never narrowed.
+
+11. **Where the kernel finds what the rulings name** (#558, in implementation; revised at
+    review round 1, where the orchestrator ruled on each).
+    - *Panel n* is each block's own sample count, from the record its panel's kind keeps
+      (ruled at review round 1b): a CPRA-native panel's `cpra_panel.json`,
+      `blocks[<block id>].n` (ADR 0114), taken from the manifest the panel's one gate
+      verified (`OpenedPanel`), never read a second time; a panel keyed on read's
+      `<block>.provenance.json`, `n_individuals`, the record the calibration used (771 on
+      the HGDP+1kGP EUR panel). One owner reads both (`PanelSampleCounts.of_panel`), once,
+      before any block runs; a block whose panel has neither record, or whose record is not
+      an integer of at least five, is refused rather than given an assumed n. A block's
+      provenance is an input of a 0.4.0 completion of a panel keyed on read only: the
+      inventory's owner (`ld_panel_files.panel_input_files`) lists the inputs of the
+      completion's format, and the digest, the bound inputs and the checkpoint's version
+      are of that one list (review round 2). A 0.4.0 completion binds and hashes each
+      record; a 0.3 completion reads none, so its inventory, checkpoint version and
+      digest are the ones it had before, a 0.3 checkpoint left by the earlier code
+      resumes, and every 0.3 completion keeps its bytes.
+    - *The score's basis is 95%, required.* A block whose stored eigenvectors cannot reach
+      0.95 retained variance is refused (`EigenvectorsShort`), as #526's cache builder
+      refuses it: the Z fit's warning and fallback do not apply.
+    - *Refusals come before work.* An Analysis to be filled without a positive
+      `sample_size` and a Gram cache that is not ready are refused before the destination
+      is claimed; a block with no panel n once the gate has read the manifest, before any
+      block runs; a cache block that is not the panel's when the block that would use it
+      runs. A cache block must name the archive's SHA-256, `variance_target` and
+      `n_reference`, each equal to the panel's, and its rank, row variance and matrix
+      diagonal must be the basis's: a field it does not name is refused, never matched.
+      An older completion refuses a cache.
+    - *The Gram cache is an optimisation.* The cached path takes the non-tags, and the
+      part of a down-weighted tag's term its weight removes, out of the all-rows matrix; it
+      is used when absent plus down-weighted rows are fewer than the tags, and gives the
+      same codes. A checkpoint records the cache's resolved absolute path
+      (`gram_cache_param`), read back by one helper (`recorded_gram_cache`).
+    - *One `s` for beta and SE.* `beta = z~_imp × s / sqrt(2pq × N_ref)` with
+      `s = se_scale_s(se, p, n)`, the same `s` the SE is computed from. Without a per-tag
+      N the elastic net is called exactly as before (no `sample_weight`), so the fit's
+      output is the 0.3 kernel's bit for bit, and each fill's beta matches the 0.3 kernel's
+      to 1e-15 relative, not bit for bit: the one `s` orders the arithmetic differently
+      (accepted at review round 1b). The stored Z and SE change by design.
+    - *Only the elastic net is weighted* (decision 3: the rest of the kernel, `poly_rescale`
+      included, is unchanged and runs on `z~`). A weighted rescale was tried at review round
+      1 and not accepted: it changes a calibrated method. Through the engine kernel on the
+      eQTLGen holdout below, the unweighted rescale reproduces the calibration's weighted
+      rows exactly; weighting the rescale moved the degraded slope from 0.998 to 1.003 and
+      the relative RMSE from 0.293 to 0.292, and left the real-tag rows the same to three
+      decimals.
+    - *A 0.4.0 Dense block completes only the Analyses the release keeps fills of* (the
+      ancestry-match filter, ADR 0028), since only those have a reference N. Their fills
+      and quality rows were dropped at the merge before, so the release is unchanged.
 
 ## Evidence
 

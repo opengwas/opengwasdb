@@ -77,6 +77,7 @@ from opengwasdb.model.ld_panel_files import (
     PanelInputs,
     PanelInputUnavailable,
     block_matrix_files,
+    block_provenance_path,
     bound_panel_inputs,
     bound_panel_version,
     chromosome_tables,
@@ -1137,7 +1138,7 @@ def bound_cpra_panel(
     resolved once, here, and gated as resolved."""
     root = Path(ld_dir).resolve()
     check_panel_has_chromosomes(root, ancestry)
-    inputs = scan_panel_inputs(root, ancestry)
+    inputs = scan_panel_inputs(root, ancestry, cpra=genome is not None)
     with bound_panel_inputs(inputs):
         return BoundPanel(inputs, open_cpra_panel_at(root / ancestry, ancestry, genome))
 
@@ -1168,9 +1169,7 @@ def open_cpra_panel_at(
     directory, is never read as an ancestry of its own name."""
     manifest = _read_manifest(root)
     if manifest is None:
-        _refuse_unprovenanced_native_tables(root.parent, root.name)
-        files = panel_input_files(root.parent, root.name)
-        return OpenedPanel(root, ancestry, _digest_of(root, files, _sha256_each(files)))
+        return _opened_on_read(root, ancestry, genome)
     provenance = manifest.provenance
     if provenance["ancestry"] != ancestry:
         raise CpraPanelError(
@@ -1178,7 +1177,7 @@ def open_cpra_panel_at(
             f"completion asked for {ancestry!r}: its LD is another population's"
         )
     require_panel_genome(provenance, genome, root)
-    files = panel_input_files(root.parent, root.name)
+    files = panel_input_files(root.parent, root.name, cpra=genome is not None)
     declared = declared_files(provenance)
     _require_declared(root, files, declared)
     hashed = _require_hashes(root, [path for path in files if path != manifest.path], declared)
@@ -1189,6 +1188,15 @@ def open_cpra_panel_at(
         root, files, [hashed[path] for path in files], {manifest.path: manifest.size}
     )
     return OpenedPanel(root, ancestry, digest, provenance)
+
+
+def _opened_on_read(root: Path, ancestry: str, genome: GenomeIdentity | None) -> OpenedPanel:
+    """`open_cpra_panel_at` of a panel keyed on read: refused where a table of it is native,
+    else its digest, of the inputs a completion of its format reads (`panel_input_files`): a
+    0.4.0 one's (a ``genome``) hash each block's provenance, a 0.3 one's do not."""
+    _refuse_unprovenanced_native_tables(root.parent, root.name)
+    files = panel_input_files(root.parent, root.name, cpra=genome is not None)
+    return OpenedPanel(root, ancestry, _digest_of(root, files, _sha256_each(files)))
 
 
 def _require_hashes(
@@ -1897,6 +1905,99 @@ class _GuardedNpzReader:
             return self._handle.tell()
 
 
+def eigendecomposition_sha256(block: LDBlock) -> str | None:
+    """The SHA-256 of the block's stored eigendecomposition: for a CPRA-native block, the one
+    its manifest records, which its read is hashed against (`_declared_archive`); otherwise the
+    file read as bound (`panel_file_opener`). None for a block that stores none."""
+    if (declared := _declared_archive(block)) is not None:
+        return declared["sha256"]
+    path = block.ldeig_npz_path
+    return None if path is None else _sha256(path)
+
+
+class PanelSampleCountMissing(ValueError):
+    """A block the r2_pred score needs has no usable sample count in its panel's manifest."""
+
+
+#: Fewest samples a block's shrinkage, ``2 / sqrt(n)``, leaves a score for: at four or
+#: fewer it is 1 or more, and every target's score would be 0 or less.
+_MIN_PANEL_N = 5
+
+
+@dataclass(frozen=True)
+class PanelSampleCounts:
+    """Each block's panel sample count, from the record its panel's kind keeps: per block,
+    because X, Y and MT blocks differ (epic #556, ruling (b)). Read once, when the gated
+    panel is planned for (`of_panel`):
+
+    - a CPRA-native panel's manifest (`PROVENANCE_FILE`), ``blocks[<block id>].n``, from the
+      provenance the gate verified (`OpenedPanel`), never read again;
+    - a panel keyed on read's ``<block>.provenance.json``, ``n_individuals``
+      (`block_provenance_path`), each an input the completion binds and its digest hashes.
+
+    Never assumed: a block whose count is absent, or is not an integer of at least five, is
+    refused by name when asked for (`of`), and only then.
+    """
+
+    #: Where a block with no entry in ``counts`` was looked for.
+    where: str
+    #: Each block's recorded count, and where it was read.
+    counts: Mapping[str, tuple[object, str]]
+
+    @classmethod
+    def of_panel(cls, panel: OpenedPanel | None) -> PanelSampleCounts:
+        """The counts the gated ``panel`` records, in its manifest or beside its blocks."""
+        if panel is None:
+            return cls("no gated panel records it", {})
+        if panel.provenance is None:
+            return cls(
+                f"the panel at {panel.root} is keyed on read, and holds no table of it",
+                _block_provenance_counts(panel.root),
+            )
+        manifest = panel.root / PROVENANCE_FILE
+        return cls(f"{manifest} does not record it", {
+            block_id: (n, f"{manifest} gives it n = {n!r}")
+            for block_id, n in ((b, r.get("n")) for b, r in panel.provenance["blocks"].items())
+        })
+
+    def of(self, block_id: str) -> int:
+        """The block's sample count; refused when its record gives it none it can use."""
+        n, where = self.counts.get(block_id, (None, self.where))
+        if type(n) is not int or n < _MIN_PANEL_N:
+            raise PanelSampleCountMissing(
+                f"LD block {block_id} has no panel sample count: {where}. The r2_pred score "
+                f"shrinks by 2/sqrt(n) of the block's own samples (at least {_MIN_PANEL_N}), "
+                "never an assumed n"
+            )
+        return n
+
+
+def _block_provenance_counts(root: Path) -> dict[str, tuple[object, str]]:
+    """Each block table of the panel keyed on read at ``root``: the ``n_individuals`` its
+    provenance records, and where that was read. Read through the bound inputs, so a record
+    the completion's inventory does not hold is never read."""
+    counts: dict[str, tuple[object, str]] = {}
+    for table in panel_input_files(root.parent, root.name, cpra=True):
+        if table.suffix == ".tsv":
+            path = block_provenance_path(table)
+            counts[f"{table.parent.name}/{table.stem}"] = (
+                _recorded_individuals(path) if panel_input_exists(path)
+                else (None, f"the panel at {root} is keyed on read, and {path} does not exist")
+            )
+    return counts
+
+
+def _recorded_individuals(path: Path) -> tuple[object, str]:
+    with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
+        data = handle.read()
+    try:
+        record = json.loads(data)
+    except ValueError as exc:
+        return None, f"{path} is not JSON ({exc})"
+    n = record.get("n_individuals") if isinstance(record, dict) else None
+    return n, f"{path} gives it n_individuals = {n!r}"
+
+
 def _read_ld_npz(
     path: Path, declared: FileRecord | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1910,9 +2011,15 @@ def _read_ld_npz(
     return _from_npz(path, read, declared)
 
 
+class EigenvectorsShort(ValueError):
+    """A block whose stored eigenvectors cannot reach the variance its caller requires."""
+
+
 def load_ld_eigenvectors(
     block: LDBlock,
     thresh: float = 0.9,
+    *,
+    required: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Load (eigenvalues, eigenvectors) for a block, truncated to *thresh* variance.
 
@@ -1922,7 +2029,9 @@ def load_ld_eigenvectors(
     A panel stores a finite number of eigenvectors. When that number is too small
     to reach *thresh*, this returns what is stored and warns — proceeding silently
     would mean imputing against less variance than the caller asked for, with the
-    shortfall visible only as degraded results (spec §13.1).
+    shortfall visible only as degraded results (spec §13.1). A caller for which
+    *thresh* is ``required`` (the r2_pred score's 95% basis, which a panel's Gram cache
+    is built on) has the block refused instead (`EigenvectorsShort`).
     """
     if (path := block.ldeig_npz_path) is not None:
         try:
@@ -1933,15 +2042,10 @@ def load_ld_eigenvectors(
             k_wanted = components_for(vals, thresh)
             k = min(k_wanted, vecs.shape[1])
             if k_wanted > vecs.shape[1]:
-                log.warning(
-                    "Block %s stores %d eigenvectors but %d are needed for %.3f "
-                    "variance; using %.4f — panel is under-resolved for this "
-                    "truncation",
-                    block.block_id, vecs.shape[1], k_wanted, thresh,
-                    float(cumvar[k - 1]) if k else 0.0,
-                )
+                _under_resolved(block, vecs.shape[1], k_wanted, thresh,
+                                float(cumvar[k - 1]) if k else 0.0, required=required)
             return vals[:k], vecs[:, :k]
-        except (PanelInputChanged, PanelInputUnavailable, CpraPanelError):
+        except (PanelInputChanged, PanelInputUnavailable, CpraPanelError, EigenvectorsShort):
             raise
         except Exception as exc:  # noqa: BLE001
             if block.indel_reference == CPRA_NATIVE:
@@ -1954,6 +2058,25 @@ def load_ld_eigenvectors(
             )
 
     return _load_from_ld_matrix(block, thresh)
+
+
+def _under_resolved(
+    block: LDBlock, stored: int, wanted: int, thresh: float, held: float, *, required: bool
+) -> None:
+    """Warn that ``block`` stores ``stored`` of the ``wanted`` eigenvectors ``thresh`` needs,
+    so holds only ``held`` of its variance; or, where ``thresh`` is ``required``, refuse it."""
+    if required:
+        raise EigenvectorsShort(
+            f"LD block {block.block_id} stores {stored} eigenvectors, holding {held:.4f} of its "
+            f"variance, and {wanted} are needed for the {thresh} it is required to reach: "
+            "refused, never scored on less"
+        )
+    log.warning(
+        "Block %s stores %d eigenvectors but %d are needed for %.3f "
+        "variance; using %.4f — panel is under-resolved for this "
+        "truncation",
+        block.block_id, stored, wanted, thresh, held,
+    )
 
 
 def _declared_archive(block: LDBlock) -> FileRecord | None:
