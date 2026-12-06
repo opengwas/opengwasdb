@@ -1027,3 +1027,114 @@ def test_a_tier_that_carries_imputed_or_no_score_under_a_scored_component_is_ref
             "(spec §15.1)"
         ]
     }
+
+
+# ── #560: the Dense writer's seams: reader, resume, and the tiers beside the grid ──
+
+
+def test_the_pinned_reader_gives_each_fill_the_effective_n_and_se_its_code_implies(
+    completed: Path,
+) -> None:
+    """Writer -> reader: ``effective_n == sample_size x code / 254`` exactly, and the stored SE
+    is `imputed_se`'s within the SE codec's step (an `int8_residual` step is 0.5/127 in log
+    space), for every imputed cell, with `r2_pred` the decoded stored code."""
+    from opengwasdb.completion.precision import effective_n, imputed_se, se_scale_s
+
+    release = open_release(completed)
+    axis = release.variant_axis(aliases=False)
+    rows = np.arange(axis.n_variants, dtype=np.int64)
+    cpras = list(axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"])
+    codes = np.asarray(open_store(completed).arrays(mode="r")["r2_pred"][:])
+    with release.query() as q:
+        table = q.analyses_table()
+        ids = [row["analysis_id"] for row in table.values()]
+        sample = {row["analysis_id"]: float(row["sample_size"]) for row in table.values()}
+        found = q.lookup(cpras, ids)
+        r2, n_eff = found["r2_pred"], found["effective_n"]
+    imputed = ~np.isnan(r2)
+    assert imputed.sum() == len(_IMPUTED), "only the two fills are scored"
+    # The panel the fills were scaled on: Analysis a's three observed tags and the panel's EAFs.
+    tag_se, tag_eaf = np.array([0.1, 0.1, 0.05]), np.array([0.8, 0.8, 0.2])
+    for k in np.flatnonzero(imputed):
+        row, analysis = int(found["variant_index"][k]), int(found["analysis_index"][k])
+        code, n = codes[row, analysis], sample[ids[analysis]]
+        assert code not in (0, R2_NONE)
+        assert n_eff[k] == n * code / 254  # exactly: one multiply, one divide
+        assert n_eff[k] == effective_n(n, code)
+        assert r2[k] == code / 254
+        scale = se_scale_s(tag_se, tag_eaf, n)
+        expected = imputed_se(scale, found["eaf"][k], n, code)
+        assert scale > 0
+        assert abs(np.log(found["se"][k] / expected)) <= 0.5 / 127, (found["se"][k], expected)
+    observed = ~imputed
+    assert np.isnan(n_eff[observed]).all() and np.isnan(r2[observed]).all()
+
+
+def _arrays_of(group: Any, prefix: str = "") -> dict[str, np.ndarray]:
+    """Every array under a zarr group, by path, as its raw stored values."""
+    out = {f"{prefix}{name}": np.asarray(group[name][...]) for name in group.array_keys()}
+    for name in group.group_keys():
+        out.update(_arrays_of(group[name], f"{prefix}{name}/"))
+    return out
+
+
+def test_a_resumed_completion_holds_the_same_arrays_as_one_written_straight_through(
+    completed: Path, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resume: identical values in every array, `r2_pred` and the top-hit tiers included."""
+    from opengwasdb.completion import checkpoint
+
+    real = checkpoint.write_block_checkpoint
+    monkeypatch.setattr(
+        "opengwasdb.layouts.dense.complete.write_block_checkpoint",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash after the axis")),
+    )
+    resumed = tmp_path / "resumed.opengwasdb"
+    with pytest.raises(RuntimeError, match="crash after the axis"):
+        _complete(source, resumed, panel, genome)
+    monkeypatch.setattr("opengwasdb.layouts.dense.complete.write_block_checkpoint", real)
+    resume_dense_completion(checkpoint.checkpoint_dir_for(resumed))
+    straight, again = (_arrays_of(open_store(p).arrays(mode="r")) for p in (completed, resumed))
+    assert "r2_pred" in straight and set(straight) == set(again)
+    assert any(name.startswith("top_hits/") and name.endswith("/r2_pred") for name in straight)
+    assert (straight["r2_pred"] != R2_NONE).any(), "the fixture's fills are what is compared"
+    for name, values in straight.items():
+        assert np.array_equal(values, again[name], equal_nan=values.dtype.kind == "f"), name
+
+
+def test_the_top_hit_tiers_and_a_subset_agree_with_the_grid_on_status_and_score(
+    completed: Path, genome: Path, tmp_path: Path,
+) -> None:
+    """Agreement: a tier cell's code is the grid's at its (variant, Analysis), and an indexed
+    subset's `r2_pred` is the grid's restricted to its variants, so each says imputed where the
+    grid does and the same score."""
+    from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
+
+    root = open_store(completed).arrays(mode="r")
+    grid = np.asarray(root["r2_pred"][:])
+    assert (grid != R2_NONE).any(), "the fixture holds imputed cells to agree about"
+    n_cells = 0
+    for key in root["top_hits"]:
+        tier = root["top_hits"][key]
+        rows = np.asarray(tier["variant_index"][:]).astype(np.int64)
+        cols = np.asarray(tier["analysis_index"][:]).astype(np.int64)
+        assert "imputed" not in tier
+        assert np.array_equal(np.asarray(tier["r2_pred"][:]), grid[rows, cols]), key
+        n_cells += len(rows)
+    assert n_cells
+    release = open_release(completed)
+    axis = release.variant_axis(aliases=False)
+    cpras = list(
+        axis.identity_by_indices(
+            np.arange(axis.n_variants, dtype=np.int64), expect_space=axis.index_space
+        )["cpra"]
+    )
+    listing = tmp_path / "all.txt"
+    listing.write_text("\n".join(cpras) + "\n", encoding="utf-8")
+    build_indexed_subset(completed, "all", listing, reference_assembly="GRCh38")
+    subset = open_store(completed).arrays(mode="r")["indexed_subsets"]["all"]
+    assert "imputed" not in subset
+    picked = np.asarray(subset["variant_index"][:]).astype(np.int64)
+    assert np.array_equal(np.asarray(subset["r2_pred"][:]), grid[picked, :].T)
+    assert validate_store(completed, byte_genome=genome).ok

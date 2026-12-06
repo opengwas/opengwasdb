@@ -3139,12 +3139,20 @@ def _decode_index_eaf_codes(
             codes,
             baseline=baseline,
             positions=positions,
-            imputed=imputed,
+            imputed=_as_flags(context, imputed),
             reference=reference,
         )
     except Exception as exc:
         return None, f"indexed subset {name!r} eaf cannot be decoded: {exc}"
     return decoded, None
+
+
+def _as_flags(context: _DecodeContext, mask: np.ndarray | None) -> np.ndarray | None:
+    """The 0/1 imputed flags a stored mask says: itself under 0.3.x, 1 where an `r2_pred`
+    code is not `R2_NONE` under 0.4.0. The EAF decoder reads flags, never a score."""
+    if mask is None or not context.scored:
+        return mask
+    return (np.asarray(mask) != R2_NONE).astype(np.uint8)
 
 
 def _index_imputed_band(
