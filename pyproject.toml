@@ -325,10 +325,10 @@ opengwasdb = { path = ".", editable = true }
 # The `genotype` extra gives the dev and test environments pgenlib and threadpoolctl, which the
 # Test Panel's fixtures and every Genotype Store test need.
 # TEMPORARY (epic #556): by rev, ogquery's orch/556/ogquery-pin, #526's reads (071d8f1) merged under the
-# r2_pred reader (opengwas/ogquery#35), until ogquery publishes both.
+# r2_pred reader (opengwas/ogquery#35, with its projected sample sizes), until ogquery publishes both.
 # TEMPORARY (epic #526): ogquery 0.12.0 merged under #535's reads (`dosages`, `chromosome_iids`,
 # `adjusted_dosages`) (#525's precedent, e760b0da; #538 pinned its own commit the same way).
-ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "b28c057a3965e8f27a485f5af4498f90f6433892", extras = ["genotype"] }
+ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "42d3e7ca1a924893bb08c5292b9ed7039cc34ad0", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store
