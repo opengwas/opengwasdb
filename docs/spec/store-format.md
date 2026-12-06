@@ -3250,7 +3250,7 @@ not which cells it attempted, and it is not done.) What the release holds is jud
 `analyses.tsv`'s totals, below.
 
 A cell two LD blocks fill is one imputed cell: fills that agree are one, and fills
-that disagree are all dropped (ADR 0072). A cell two blocks attempt is in both
+that disagree are all dropped (ADR 0072); in a 0.4.0 completion fills agree only when their Z, SE and `r2_pred` code are all equal. A cell two blocks attempt is in both
 blocks' rows, so the rows' `n_imputed` and `n_missing` can sum to more than the
 Analysis holds (a dropped fill is counted imputed by each block that made it).
 `analyses.tsv`'s `completion_n_imputed_total` and `completion_n_missing_total` are the

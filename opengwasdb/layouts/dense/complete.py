@@ -62,6 +62,7 @@ from opengwasdb.completion.checkpoint import (
 from opengwasdb.completion.fill_shards import (
     CONFLICTED,
     FILL_RECORD_DTYPE,
+    FillScores,
     apply_fill_batch,
     by_row_band,
     clear_conflicted,
@@ -1771,6 +1772,12 @@ def _require_scored(records: np.ndarray, shard_path: Path) -> None:
     A fill stored beside code 255 would read as an observed cell with a statistic the source
     never held; a 0 is a fill the kernel drops, so one here is a defect upstream (#557, #558).
     """
+    if "r2_code" not in (records.dtype.names or ()):
+        raise ValueError(
+            f"complete-dense: the fills in {shard_path.name} carry no r2_pred code, which a "
+            "0.4.0 completion writes beside every fill; a cell stored without one would read "
+            "as observed"
+        )
     codes = records["r2_code"]
     bad = (codes == R2_NONE) | (codes == 0)
     if bad.any():
@@ -1829,7 +1836,7 @@ def _apply_fill_shard_records(
             _require_scored(records, shard_path)
         apply_fill_batch(
             zb, sb, imputed_band, lr, ai, records["z"], records["se"], filled,
-            r2_band=r2_band, r2_code=records["r2_code"],
+            scores=None if r2_band is None else FillScores(r2_band, records["r2_code"]),
         )
     if imputed_band.max(initial=0) < CONFLICTED:
         return filled, _NO_FILLS, 0
