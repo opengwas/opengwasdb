@@ -203,7 +203,15 @@ def test_a_writer_refuses_scores_it_cannot_store_and_a_second_kind_of_mask():
         add(writer)  # an Analysis given no mask is neither kind
         with pytest.raises(ValueError, match="this writer was given both"):
             add(writer, **then)
-    with pytest.raises(ValueError, match=r"1 cell\(s\) carry r2_pred code 0"):
-        add(RaggedCSRWriter(N_VARIANTS), r2_code=np.array([0], np.uint8))
-    with pytest.raises(TypeError, match="r2_pred codes are uint8, not int64"):
-        add(RaggedCSRWriter(N_VARIANTS), r2_code=np.array([200]))
+    refusals: tuple[tuple[np.ndarray, type[Exception], str], ...] = (
+        (np.array([0], np.uint8), ValueError, r"1 cell\(s\) carry r2_pred code 0"),
+        (np.array([200]), TypeError, "r2_pred codes are uint8, not int64"),
+    )
+    for refused, error, said in refusals:
+        writer = RaggedCSRWriter(N_VARIANTS)
+        with pytest.raises(error, match=said):
+            add(writer, r2_code=refused)
+        # A refused append holds nothing and records no mask: either kind may follow.
+        assert writer.n_analyses == 0
+        add(writer, imputed=flags)
+        assert writer.n_analyses == 1

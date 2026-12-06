@@ -241,7 +241,7 @@ class RaggedCSRWriter:
         #: held lazily as `imputed` is. A writer holds one kind of mask, never both.
         self._r2_codes: list[np.ndarray | None] = []
         #: The mask the sequence carries, `r2_pred` or `imputed`, recorded when the first
-        #: Analysis given one is added (`_held_codes`); None while none has been.
+        #: Analysis given one is held (`_hold`); None while none has been.
         self._mask_kind: str | None = None
         #: Per Analysis, how many of its associations `storable` left out for
         #: an SE above `float16`'s range (issue #338), and how many of those
@@ -337,8 +337,6 @@ class RaggedCSRWriter:
                 f"{where}: a sequence carries one imputed mask, `imputed` or `r2_pred`; "
                 "this writer was given both"
             )
-        if given:
-            self._mask_kind = given[0]
         if r2_code is None:
             return imputed, None
         codes = _judged_codes(np.asarray(r2_code), where)
@@ -378,6 +376,9 @@ class RaggedCSRWriter:
             if flagged and codes is None else None
         )
         self._r2_codes.append(None if codes is None else codes[rows])
+        if codes is not None or flagged:
+            # Recorded here, once the Analysis is held, so a refused append records none.
+            self._mask_kind = R2_PRED if codes is not None else "imputed"
         self._offsets.append(self._offsets[-1] + int(np.count_nonzero(rows)))
         # A baseline is a median over every cell at its variant, so a new cell
         # can move one: a held baseline must never outlive the cells it came
