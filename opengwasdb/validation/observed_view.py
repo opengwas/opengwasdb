@@ -51,6 +51,7 @@ import numpy as np
 
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
 from opengwasdb.encoding.codec import se_above_bound
+from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
 from opengwasdb.layouts.dense.complete import completion_band_rows
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.store.open import OpenGWASDBStore, open_store, records_se_out_of_range
@@ -126,13 +127,16 @@ class ObservedViewVerdict:
 class _Cells(NamedTuple):
     """Decoded statistics of a row band; a plane's missing marker is missing (spec §15).
 
-    `flags` is the band's imputed mask as stored, when the read carried one.
+    `flags` is the band's imputed mask when the read carried one: 0.3.x's stored `imputed`, or,
+    for a 0.4.0 target, 1 where its `r2_pred` code is not 255. `codes` is that raw `r2_pred`
+    band, None under 0.3.x's flags (spec §20.4).
     """
 
     z: np.ndarray
     se: np.ndarray
     eaf: np.ndarray
     flags: np.ndarray | None = None
+    codes: np.ndarray | None = None
 
     def marker_tally(self) -> Tally:
         """Its cells counted by their two markers, through the shared rule (ADR 0070).
@@ -167,12 +171,15 @@ class _Planes:
             Cells.variants(np.arange(r0, r1)), expect_spaces=self.reader.spaces
         )
         shape = (r1 - r0, self.n_analyses)
-        return _Cells(
-            found.z.reshape(shape),
-            found.se.reshape(shape),
-            found.eaf.reshape(shape),
-            None if found.flags is None else found.flags.reshape(shape),
-        )
+        z, se, eaf = found.z.reshape(shape), found.se.reshape(shape), found.eaf.reshape(shape)
+        if found.flags is None:
+            return _Cells(z, se, eaf)
+        raw = found.flags.reshape(shape)
+        if not self.reader.scored:
+            return _Cells(z, se, eaf, raw)
+        # A 0.4.0 completed grid stores scores: a cell is imputed where its code is not
+        # `R2_NONE`, compared to it and never decoded.
+        return _Cells(z, se, eaf, imputed_from_codes(raw), raw)
 
     @property
     def n_rows(self) -> int:
@@ -378,7 +385,10 @@ def _open_pair(source_path: Path, target_path: Path) -> _Pair:
     _refuse_if_incoherent(source_path, parent, "source")
     _refuse_if_incoherent(target_path, child, "target")
     if not child.has_imputed:
-        raise ObservedViewRefused(f"target store {target_path} has no `imputed` mask to check")
+        raise ObservedViewRefused(
+            f"target store {target_path} has no imputed mask (`r2_pred` from 0.4.0, else "
+            "`imputed`) to check"
+        )
     return _Pair(source_path, target_path, source, target, parent, child)
 
 
@@ -890,6 +900,15 @@ def _check_band(
     return _compare(parent.read(r0, r1), found, found.flags, rows - c0, leaves_out)
 
 
+def _invalid_codes(cells: _Cells) -> int:
+    """The `r2_pred` codes a 0.4.0 target cannot hold (spec §15.1, §20.4): a code of 0, which
+    no fill carries, or a code other than 255 on a cell whose Z or SE is missing."""
+    if cells.codes is None:
+        return 0
+    missing = ~present(cells.z, cells.se)
+    return int(((cells.codes == 0) | ((cells.codes != R2_NONE) & missing)).sum())
+
+
 def _compare(
     parent: _Cells,
     child: _Cells,
@@ -917,7 +936,9 @@ def _compare(
     counts = {
         "cells_compared": int(parent.z.size),
         "parent_observed": int(observed.sum()),
-        "imputed_mask_invalid": int(((raw_imputed != 0) & (raw_imputed != 1)).sum()),
+        "imputed_mask_invalid": (
+            int(((raw_imputed != 0) & (raw_imputed != 1)).sum()) + _invalid_codes(child)
+        ),
         "z_se_missingness_mismatch": (
             parent_markers.count(State.PARTIAL) + child_markers.count(State.PARTIAL)
         ),

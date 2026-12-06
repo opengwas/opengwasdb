@@ -24,7 +24,7 @@ from opengwasdb.store import open_store
 from opengwasdb.store_reader import top_hits as reader_top_hits
 from opengwasdb.store_reader.encoding.codec import EAF_BASELINE, EAF_REFERENCE
 from opengwasdb.store_reader.encoding.plan import SeEncoding, StoreEncoding, ZEncoding
-from opengwasdb.store_reader.enums import CompletionState
+from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.validation import RULES, validate_store
 from opengwasdb.validation.rule import Fold, Kind, Severity, Target
@@ -243,6 +243,42 @@ def test_a_component_with_both_masks_names_the_pair() -> None:
         "one imputed mask, `imputed` or `r2_pred`, not both"
     ]
     assert list(completion.one_mask(_r2_grid())) == []
+
+
+def _carrying_imputed(layout: PrimaryStorageLayout, format_version: str, kind: Kind) -> Target:
+    from types import SimpleNamespace
+
+    manifest = SimpleNamespace(
+        primary_layout=layout, format_version=format_version,
+        completion_state=CompletionState.REFERENCE_COMPLETED, provenance={},
+    )
+    flags = zarr.group()
+    flags.create_array("imputed", shape=(2, 2), dtype="uint8")
+    target = Target(kind, "data.zarr", SimpleNamespace(manifest=manifest), group=flags)
+    target.remember("n_variants", lambda: 2)
+    target.remember("n_analyses", lambda: 2)
+    return target
+
+
+def _score_required(target: Target) -> list[str]:
+    """What the registered rule says of `target`: its `when`, kinds and order apply."""
+    rule = next(r for r in completion.CHECKS if r.name == "completion.score_required")
+    return [f.message for f in evaluate([rule], [target]).findings if f.severity is Severity.ERROR]
+
+
+def test_a_0_4_0_component_carrying_imputed_is_refused_where_its_layout_stores_r2_pred() -> None:
+    dense_040 = _carrying_imputed(PrimaryStorageLayout.DENSE, "0.4.0", Kind.GRID)
+    assert _score_required(dense_040) == [
+        "data.zarr/imputed is present in a 0.4.0 Reference-Completed component, which stores "
+        "its imputed cells as data.zarr/r2_pred (an `imputed` mask belongs to format 0.3.x)"
+    ]
+    assert list(completion.score_required(_r2_grid())) == []
+    # 0.3.x keeps `imputed`: ogquery names no score plane for that format.
+    assert _score_required(_carrying_imputed(PrimaryStorageLayout.DENSE, "0.3.0", Kind.GRID)) == []
+    # A layout whose writer has not converted yet is not in the set: #561 and #562 add theirs.
+    ragged = _carrying_imputed(PrimaryStorageLayout.RAGGED, "0.4.0", Kind.CSR)
+    assert PrimaryStorageLayout.RAGGED not in completion.SCORED_LAYOUTS
+    assert _score_required(ragged) == []
 
 
 def test_a_tier_copy_of_an_r2_pred_code_is_held_to_the_plane(

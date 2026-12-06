@@ -486,3 +486,25 @@ def test_a_non_canonical_z_in_a_completed_crossover_fails(tmp_path, pair):
 # --- seam 4: the sample ------------------------------------------------------
 
 
+
+
+def test_a_crossover_set_aside_takes_its_score_with_its_z_and_se(monkeypatch) -> None:
+    """Spec §20.4 sets a crossover on an inserted row aside for the crossover check. Its score goes
+    with its Z and SE: a present crossover with code 233 is the crossover check's
+    (`crossovers.observed_marked_imputed`), not a code on a missing cell for the Dense check
+    (`imputed_mask_invalid`). Built on the view, as no 0.4.0 Hybrid writer stores scores yet."""
+    from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
+    from opengwasdb.validation.observed_view import _Cells, _invalid_codes, _Planes
+    from opengwasdb.validation.observed_view_hybrid import _CrossoversSetAside
+
+    z = np.array([[1.0, 2.0], [3.0, np.nan]], dtype=np.float32)
+    codes = np.array([[R2_NONE, R2_NONE], [233, R2_NONE]], dtype=np.uint8)  # (1, 0) the crossover
+    held = _Cells(z, z.copy(), z.copy(), imputed_from_codes(codes), codes.copy())
+    assert _invalid_codes(_Cells(z, z.copy(), z.copy(), None, codes)) == 0  # present: not invalid
+    monkeypatch.setattr(_Planes, "read", lambda self, r0, r1: held)
+    aside = object.__new__(_CrossoversSetAside)
+    aside._rows, aside._cols, aside.set_aside = np.array([1]), np.array([0]), 0
+    seen = aside.read(0, 2)
+    assert np.isnan(seen.z[1, 0]) and seen.codes[1, 0] == R2_NONE and seen.flags[1, 0] == 0
+    assert _invalid_codes(seen) == 0, "the set-aside crossover is not a malformed mask"
+    assert aside.set_aside == 1

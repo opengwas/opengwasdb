@@ -10,8 +10,8 @@ writes in: Dense writes the completed grid a variant-row band at a time
 (`by_analysis_batch`).
 
 A cell two blocks fill is resolved by Association Admission's duplicate rule
-(D5, ADR 0072) in one place, `apply_fill_batch`: fills that agree on z and SE
-are one fill, and fills that disagree are all dropped, leaving the cell missing
+(D5, ADR 0072) in one place, `apply_fill_batch`: fills that agree on z, SE and r2_pred
+code are one fill, and fills that disagree are all dropped, leaving the cell missing
 (`clear_conflicted`), every dropped fill logged by `log_dropped` (D8). The
 block that starts at a shared endpoint alone fills it (`shared_endpoints`), so
 two fills reach a cell only where two blocks overlap elsewhere.
@@ -429,6 +429,13 @@ def _append_to_shards(
             records.tofile(fh)
 
 
+class FillScores(NamedTuple):
+    """A 0.4.0 writer's score band, and the r2_pred code of each fill in the batch."""
+
+    band: np.ndarray
+    code: np.ndarray
+
+
 def apply_fill_batch(
     zb: np.ndarray,
     sb: np.ndarray,
@@ -438,10 +445,16 @@ def apply_fill_batch(
     z: np.ndarray,
     se: np.ndarray,
     tally: np.ndarray | None = None,
+    *,
+    scores: FillScores | None = None,
 ) -> int:
     """Apply one batch of fill records; returns the net count of cells filled,
     and adds it per Analysis to ``tally`` where one is given (Ragged counts its final
     mask separately and gives none).
+
+    ``scores`` is a 0.4.0 writer's score band with the batch's codes, as one argument so one
+    cannot arrive without the other: each cell a fill opens takes the fill's code. Fills agree
+    only when z, SE and code are all equal (spec §12), so a cell holds one code or none.
 
     A cell is a target while the source leaves it missing: unfilled, filled
     by an earlier record, or already in conflict. The batch's own repeats are
@@ -451,21 +464,26 @@ def apply_fill_batch(
     state = imputed_band[lr, ai]
     target = (state > 0) | ~np.isfinite(zb[lr, ai])
     lr, ai, z, se, state = lr[target], ai[target], z[target], se[target], state[target]
+    code = None if scores is None else scores.code[target]
     if not len(lr):
         return 0
-    found = collapse_duplicates(lr.astype(np.int64) * zb.shape[1] + ai, z, se)
+    found = collapse_duplicates(lr.astype(np.int64) * zb.shape[1] + ai, z, se, code)
     filled = -_mark_conflicted(imputed_band, lr[found.dropped], ai[found.dropped], tally)
     k = found.keep
     lr, ai, z, se, state = lr[k], ai[k], z[k], se[k], state[k]
     open_ = state == 0
     zb[lr[open_], ai[open_]] = z[open_]
     sb[lr[open_], ai[open_]] = se[open_]
+    if scores is not None and code is not None:
+        scores.band[lr[open_], ai[open_]] = code[k][open_]
     imputed_band[lr[open_], ai[open_]] = 1
     filled += int(open_.sum())
     if tally is not None:
         tally += np.bincount(ai[open_], minlength=len(tally))
     held = state == 1
     disagree = held & ((zb[lr, ai] != z) | (sb[lr, ai] != se))
+    if scores is not None and code is not None:
+        disagree |= held & (scores.band[lr, ai] != code[k])
     return filled - _mark_conflicted(imputed_band, lr[disagree], ai[disagree], tally)
 
 

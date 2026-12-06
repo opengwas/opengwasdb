@@ -109,12 +109,12 @@ def dense_vcf(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def build_study(
     tmp: Path, genome: Path | None, hg19_rows: list[tuple[Any, ...]] = _HG19_ROWS,
-    *, dbsnp: Path | None = None,
+    *, dbsnp: Path | None = None, grch38_rows: list[tuple[Any, ...]] = _GRCH38_ROWS,
 ) -> Path:
     """The study above as a Dense VCF build, with ``genome`` as its `--byte-genome` (0.4.0),
     or with none (0.3.0, which refuses a lifted indel: ``hg19_rows`` then leaves it out)."""
     tmp.mkdir(parents=True, exist_ok=True)
-    a = write_vcf(tmp / "a.vcf", _GRCH38_ROWS)
+    a = write_vcf(tmp / "a.vcf", grch38_rows)
     b = write_vcf(tmp / "b.vcf", hg19_rows)
     manifest = tmp / "manifest.tsv"
     manifest.write_text(

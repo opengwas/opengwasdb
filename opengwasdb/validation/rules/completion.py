@@ -23,6 +23,7 @@ import numpy as np
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
 from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
+from opengwasdb.encoding.r2_pred import score_plane_problem
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
@@ -31,6 +32,8 @@ from opengwasdb.store.arrays import MASK_PLANES, R2_PRED, mask_plane
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
+from opengwasdb.store_reader.encoding.plan import expected_mask_array
+from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.validation.rule import Check, Kind, Rule, Severity, Skip, Target
 from opengwasdb.validation.rules.associations import (
     VALUE_KINDS,
@@ -44,11 +47,42 @@ from opengwasdb.validation.rules.csr import is_overflow
 from opengwasdb.validation.rules.encoding import plane_label
 from opengwasdb.validation.rules.release import REQUIRED, FoldByFormat
 from opengwasdb.validation.rules.variants import is_0_4_0
-from opengwasdb.validation.scans import ASSOCIATIONS, Block, score_plane_problem, sequence_offsets
+from opengwasdb.validation.scans import ASSOCIATIONS, Block, sequence_offsets
 from opengwasdb.validation.scans import completed as release_completed
 
 #: The rule every value rule on a completed grid runs after.
 MASK = "completion.mask"
+
+
+#: The layouts whose writer stores `r2_pred`, so that a 0.4.0 completed component of one
+#: that carries `imputed` is refused (ruling 6). #560 turned it on for Dense; #561 adds
+#: RAGGED and #562 HYBRID, each in the commit that converts its writer, by adding the layout.
+SCORED_LAYOUTS = frozenset({PrimaryStorageLayout.DENSE})
+
+
+def _scored_component(target: Target) -> bool:
+    """A completed component of a layout whose writer stores `r2_pred`, in a format whose
+    completed components store it: ogquery says which array that is (`expected_mask_array`)."""
+    return (
+        completed(target)
+        and target.layout in SCORED_LAYOUTS
+        and expected_mask_array(True, target.store.manifest.format_version) == R2_PRED
+    )
+
+
+def score_required(target: Target) -> Iterator[str]:
+    """A 0.4.0 completed component stores its imputed cells as `r2_pred`, never `imputed`.
+
+    A 0.3.x release keeps `imputed`. A 0.4.0 one that carries it was written before the
+    score existed, or by a writer that never learned it: its fills have no `effective_n`,
+    and a reader cannot tell a scored fill from an unscored one (spec §15.1, ADR 0116).
+    """
+    if "imputed" in target.group:
+        yield (
+            f"{plane_label(target, 'imputed')} is present in a 0.4.0 Reference-Completed "
+            f"component, which stores its imputed cells as {plane_label(target, R2_PRED)} "
+            "(an `imputed` mask belongs to format 0.3.x)"
+        )
 
 
 def _carries_imputed(target: Target) -> bool:
@@ -732,6 +766,10 @@ CHECKS: tuple[Rule, ...] = (
     Check(
         name="completion.r2_pred_dtype", kinds=Kind.GRID | Kind.CSR, when=completed,
         after=(REQUIRED,), run=r2_pred_dtype,
+    ),
+    Check(
+        name="completion.score_required", kinds=Kind.GRID | Kind.CSR, when=_scored_component,
+        after=(REQUIRED,), run=score_required,
     ),
     Check(
         name="completion.ld_panel", kinds=Kind.RELEASE, when=release_completed,

@@ -57,3 +57,19 @@ def test_255_decodes_to_nan_beside_scored_codes() -> None:
 def test_a_code_outside_the_byte_is_refused(code: float, error: type[Exception]) -> None:
     with pytest.raises(error):
         decode_r2(np.array([code]))
+
+
+def test_the_engine_and_ogquery_agree_on_the_score_constants_and_every_decode() -> None:
+    """The seam between the two repositories (#556): one codec on each side of the file.
+
+    Every one of the 256 codes decodes to the same float64, NaN matching NaN, and the
+    constants are equal. ogquery is the pinned reader, so this fails when either side moves.
+    """
+    from ogquery.encoding import plan as reader
+
+    assert (R2_NONE, R2_SCALE) == (reader.R2_NONE, reader.R2_SCALE)
+    codes = np.arange(256, dtype=np.uint8)
+    ours, theirs = decode_r2(codes), reader.decode_r2(codes)
+    assert ours.dtype == theirs.dtype == np.float64
+    assert np.array_equal(ours, theirs, equal_nan=True)
+    assert np.isnan(ours[R2_NONE]) and not np.isnan(ours[:R2_NONE]).any()

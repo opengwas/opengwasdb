@@ -243,10 +243,14 @@ class Duplicates:
     collapsed: int
 
 
-def collapse_duplicates(place: np.ndarray, z: np.ndarray, se: np.ndarray) -> Duplicates:
+def collapse_duplicates(
+    place: np.ndarray, z: np.ndarray, se: np.ndarray, code: np.ndarray | None = None
+) -> Duplicates:
     """Resolve the rows that share a place: agreeing ones collapse, conflicting ones go.
 
-    Rows agree when z and SE are equal, NaN agreeing with NaN; the frequency is
+    Rows agree when z and SE are equal, NaN agreeing with NaN, and, where `code` is given (a
+    0.4.0 fill's r2_pred code), the codes are equal too: a fill's score is part of what it
+    says, so no code is kept by arrival order. The frequency is
     annotation, not the finding (ADR 0036), so a pair that differs only there
     is one association, and its first row's frequency is kept. A place whose
     rows disagree keeps none of them, because nothing in the rows says which
@@ -271,7 +275,7 @@ def collapse_duplicates(place: np.ndarray, z: np.ndarray, se: np.ndarray) -> Dup
     starts = np.concatenate(([True], places[1:] != places[:-1]))
     group = np.cumsum(starts) - 1
     firsts = rows[starts]  # the stable sort keeps each place's rows in stream order
-    conflicted = _disagreeing(group, rows, firsts, z, se)
+    conflicted = _disagreeing(group, rows, firsts, z, se, code)
     dropped = np.sort(rows[conflicted[group]])
     keep = np.ones(n, dtype=bool)
     keep[rows] = False
@@ -281,11 +285,18 @@ def collapse_duplicates(place: np.ndarray, z: np.ndarray, se: np.ndarray) -> Dup
 
 
 def _disagreeing(
-    group: np.ndarray, rows: np.ndarray, firsts: np.ndarray, z: np.ndarray, se: np.ndarray
+    group: np.ndarray,
+    rows: np.ndarray,
+    firsts: np.ndarray,
+    z: np.ndarray,
+    se: np.ndarray,
+    code: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Per place, whether any of its rows disagrees with its first on z or SE."""
+    """Per place, whether any of its rows disagrees with its first on z, SE or code."""
     origin = firsts[group]
     agrees = _equal(z[rows], z[origin]) & _equal(se[rows], se[origin])
+    if code is not None:
+        agrees &= code[rows] == code[origin]
     disagreeing = np.zeros(len(firsts), dtype=bool)
     disagreeing[group[~agrees]] = True
     return disagreeing
