@@ -2,7 +2,7 @@
 
 A block checkpoint records each fill by ALID, because the union variant axis is
 built by the parent. Phase 3 resolves those ALIDs to axis rows once and writes
-each fill as a compact ``(row, analysis, z, se)`` record to a shard file on
+each fill as a compact ``(row, analysis, z, se, r2_code)`` record to a shard file on
 disk, so it never holds every fill of every block in memory (1954e5d; issue
 #424). The layouts differ only in the key a fill is sharded by, the unit each
 writes in: Dense writes the completed grid a variant-row band at a time
@@ -38,8 +38,11 @@ from opengwasdb.variants.routing import collapse_duplicates
 
 log = logging.getLogger(__name__)
 
+#: ``r2_code`` is the fill's r2_pred code (`opengwasdb.encoding.r2_pred`), as
+#: its block checkpoint recorded it (``f_r2``).
 FILL_RECORD_DTYPE = np.dtype(
-    [("row", np.int32), ("ai", np.int32), ("z", np.float32), ("se", np.float32)]
+    [("row", np.int32), ("ai", np.int32), ("z", np.float32), ("se", np.float32),
+     ("r2_code", np.uint8)]
 )
 FILL_RECORD_READ_COUNT = 5_000_000
 
@@ -53,6 +56,9 @@ _QUALITY_BATCH_SIZE = 100_000
 ShardKey = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
 _QualityRow = tuple[int, str, float | None, int, int]
+
+#: One checkpoint's resolved fills: ``(rows, ai, z, se, r2_code)``.
+_Fills = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
 
 def by_row_band(band_rows: int) -> ShardKey:
@@ -161,18 +167,18 @@ def insert_completion_quality_batch(db: Any, batch: list[_QualityRow]) -> None:
 
 #: What one checkpoint's resolution holds beside the fork's floor
 #: (`FORK_FLOOR_BYTES`, which `pool_workers` adds): per byte of checkpoint
-#: about 3.3 more. A fill is 76 bytes on disk (its 64-byte ALID, its
-#: Analysis, z and SE), loaded whole; the lookup gathers an ALID and three
-#: `int64`s a fill (89 bytes), the resolved fills and their shard key take 40,
-#: and pickling them back to the parent 48. Rounded up to 4 (#321): on an
+#: about 3.3 more. A fill is 77 bytes on disk (its 64-byte ALID, its
+#: Analysis, z, SE and r2_pred code), loaded whole; the lookup gathers an ALID
+#: and three `int64`s a fill (89 bytes), the resolved fills and their shard key
+#: take 41, and pickling them back to the parent 50. Rounded up to 4 (#321): on an
 #: 8-band slice of OGS-00009, whose largest checkpoint is 1.64 GB, the budget
 #: is 6.83 GB and its merge workers held at most 4.57 GB private.
 _RESOLVE_BYTES_PER_CHECKPOINT_BYTE = 4
-#: What the parent holds of one checkpoint's result until it appends it: 24
+#: What the parent holds of one checkpoint's result until it appends it: 25
 #: bytes a fill of records and shard key, pickled and unpickled, against the
-#: 76 a fill takes in the checkpoint.
-_RESULT_BYTES_PER_FILL = 48
-_CHECKPOINT_BYTES_PER_FILL = 76
+#: 77 a fill takes in the checkpoint.
+_RESULT_BYTES_PER_FILL = 50
+_CHECKPOINT_BYTES_PER_FILL = 77
 
 
 def resolve_unit_bytes(largest_checkpoint: int) -> int:
@@ -203,7 +209,7 @@ class _ResolvedCheckpoint:
     and per Analysis the fills it left missing for an SE above `float16`'s range."""
 
     quality: list[_QualityRow]
-    fills: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+    fills: _Fills | None
     shard_ids: np.ndarray | None
     left_out: dict[int, int]
 
@@ -211,6 +217,7 @@ class _ResolvedCheckpoint:
 def _resolve_checkpoint(plan: _ShardPlan, ckpt: Path) -> _ResolvedCheckpoint:
     """Read one checkpoint and resolve its fills; runs in a pool worker."""
     with np.load(ckpt, allow_pickle=False) as d:
+        _require_r2_codes(d, ckpt)
         quality = _checkpoint_quality_rows(d, plan.impute_mask)
         fills = _resolved_fills(d, plan.union, plan.n_variants, plan.impute_mask)
     fills, quality, left_out = _without_se_out_of_range(fills, quality, ckpt)
@@ -218,12 +225,28 @@ def _resolve_checkpoint(plan: _ShardPlan, ckpt: Path) -> _ResolvedCheckpoint:
     return _ResolvedCheckpoint(quality, fills, shard_ids, left_out)
 
 
+def _require_r2_codes(d: Any, ckpt: Path) -> None:
+    """Refuse a checkpoint whose fills do not each carry one ``uint8`` r2_pred code
+    (``f_r2``, ADR 0114 decision 9), an empty one included. A wider code is never
+    narrowed: 257 would read as 1."""
+    if "f_r2" not in d.files:
+        raise ValueError(f"{ckpt} holds no f_r2: its fills carry no r2_pred code")
+    codes, fills = d["f_r2"], d["f_alid"]
+    if codes.dtype != np.uint8:
+        raise ValueError(f"{ckpt}: f_r2 is {codes.dtype}, not uint8")
+    if codes.shape != fills.shape:
+        raise ValueError(
+            f"{ckpt}: f_r2 has shape {codes.shape}; its {fills.size:,} fill(s) need "
+            f"{fills.shape}, one code per fill"
+        )
+
+
 def _without_se_out_of_range(
-    fills: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+    fills: _Fills | None,
     quality: list[_QualityRow],
     ckpt: Path,
 ) -> tuple[
-    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+    _Fills | None,
     list[_QualityRow],
     dict[int, int],
 ]:
@@ -239,7 +262,7 @@ def _without_se_out_of_range(
     """
     if fills is None:
         return None, quality, {}
-    rows, ai, z, se = fills
+    rows, ai, z, se, r2_code = fills
     n_analyses = int(ai.max()) + 1 if ai.size else 0
     judged = association_codec.storable(  # fills are imputed in SD Units: never standardised
         CellValues(z, se), ai, n_analyses, where=f"{ckpt}, the fills",
@@ -261,7 +284,7 @@ def _without_se_out_of_range(
             f"(Analyses {sorted(left_out)})"
         )
     keep = judged.stored
-    return (rows[keep], ai[keep], z[keep], se[keep]), adjusted, left_out
+    return (rows[keep], ai[keep], z[keep], se[keep], r2_code[keep]), adjusted, left_out
 
 
 def shard_checkpoint_fills(
@@ -277,7 +300,7 @@ def shard_checkpoint_fills(
 
     Checkpoints store fill rows by ALID because the union variant axis is built
     by the parent. This pass resolves those ALIDs once, writes compact
-    ``(row, analysis, z, se)`` records to per-shard files, and streams
+    ``(row, analysis, z, se, r2_code)`` records to per-shard files, and streams
     completion_quality directly into SQLite.
 
     The checkpoints are read and resolved across ``n_workers`` (#321); the
@@ -357,8 +380,8 @@ def _resolved_fills(
     union: UnionMap,
     n_variants: int,
     impute_mask: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """One checkpoint's fills as ``(rows, ai, z, se)``: each ALID resolved to its
+) -> _Fills | None:
+    """One checkpoint's fills as ``(rows, ai, z, se, r2_code)``: each ALID resolved to its
     union row, those no row names and the filtered-out Analyses' dropped."""
     f_alid = d["f_alid"]
     if not len(f_alid):
@@ -378,21 +401,22 @@ def _resolved_fills(
     ai = d["f_ai"][matched].astype(np.int32, copy=False)[in_bounds]
     z = d["f_z"][matched].astype(np.float32, copy=False)[in_bounds]
     se = d["f_se"][matched].astype(np.float32, copy=False)[in_bounds]
+    r2_code = d["f_r2"][matched][in_bounds]
     if impute_mask is not None:
         keep = impute_mask[ai]
         if not keep.any():
             return None
-        rows, ai, z, se = rows[keep], ai[keep], z[keep], se[keep]
-    return rows, ai, z, se
+        rows, ai, z, se, r2_code = rows[keep], ai[keep], z[keep], se[keep], r2_code[keep]
+    return rows, ai, z, se, r2_code
 
 
 def _append_to_shards(
     fill_shard_dir: Path,
-    fills: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    fills: _Fills,
     shard_ids: np.ndarray,
 ) -> None:
     """Append each fill's record to the shard file its key names."""
-    rows, ai, z, se = fills
+    rows, ai, z, se, r2_code = fills
     for shard_index in np.unique(shard_ids):
         selected = shard_ids == shard_index
         records = np.empty(int(selected.sum()), dtype=FILL_RECORD_DTYPE)
@@ -400,6 +424,7 @@ def _append_to_shards(
         records["ai"] = ai[selected]
         records["z"] = z[selected]
         records["se"] = se[selected]
+        records["r2_code"] = r2_code[selected]
         with open(fill_shard_path(fill_shard_dir, int(shard_index)), "ab") as fh:
             records.tofile(fh)
 

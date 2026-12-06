@@ -21,7 +21,7 @@ from ld_blocks import compress_indel_reference, write_ld_block
 
 from benchmarks.compare_top_hits import compare_top_hits
 from opengwasdb.completion import fill_shards
-from opengwasdb.completion.checkpoint import checkpoint_dir_for
+from opengwasdb.completion.checkpoint import CHECKPOINT_FORMAT, checkpoint_dir_for
 from opengwasdb.completion.ld_panel import (
     LdPanelNotFoundError,
     PanelSource,
@@ -53,23 +53,28 @@ from opengwasdb.variants.axis import VariantAxis
 
 def assert_a_resume_refuses_an_older_checkpoint(dst: Path, resume) -> None:
     """Rewrite the one block checkpoint an interrupted completion of ``dst``
-    left without its format mark, as a package before endpoint ownership wrote
-    every one, and require ``resume`` to refuse it, naming the directory and
-    both ways out, and discarding nothing."""
+    left as an older package wrote it, and require ``resume`` to refuse it,
+    naming the directory and both ways out, and discarding nothing: first as
+    format 3, whose fills carry no r2_pred code (#557), naming that format; then
+    without its format mark, as a package before endpoint ownership wrote every one."""
     checkpoint_dir = checkpoint_dir_for(dst)
     (written,) = (checkpoint_dir / "blocks").glob("*.npz")
     with np.load(written, allow_pickle=False) as checkpoint:
         arrays = {name: checkpoint[name] for name in checkpoint.files if name != "format"}
-    with open(written, "wb") as fh:
-        np.savez(fh, **arrays)
+    assert "f_r2" in arrays and "f_alid" in arrays  # fixture first: written at format 4
+    format_3 = {name: values for name, values in arrays.items() if name != "f_r2"}
+    format_3["format"] = np.array([3], dtype=np.int32)
+    for older, reason in ((format_3, r"format 3\).*r2_pred code"), (arrays, "")):
+        with open(written, "wb") as fh:
+            np.savez(fh, **older)
+        with pytest.raises(
+            ValueError,
+            match=rf"{re.escape(str(checkpoint_dir))}.*{reason}.*delete it.*--overwrite",
+        ):
+            resume(checkpoint_dir)
+        assert written.exists() and not dst.exists()
     with np.load(written, allow_pickle=False) as rewritten:
         assert "format" not in rewritten.files and "f_alid" in rewritten.files
-
-    with pytest.raises(
-        ValueError, match=rf"{re.escape(str(checkpoint_dir))}.*delete it.*--overwrite"
-    ):
-        resume(checkpoint_dir)
-    assert written.exists() and not dst.exists()
 
 
 def _crash_on_the_second_block(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -589,7 +594,7 @@ class TestResume:
         checkpointed = list((checkpoint_dir / "blocks").glob("*.npz"))
         assert len(checkpointed) == 1  # exactly one block finished before the crash
         with np.load(checkpointed[0], allow_pickle=False) as saved:
-            assert saved["format"].item() == 3
+            assert saved["format"].item() == CHECKPOINT_FORMAT == 4
         # The panel-read marker an older package left, still active.
         legacy = scan_panel_inputs(Path(ld_panel).resolve(), "EUR", legacy=True).legacy_version
         assert legacy is not None

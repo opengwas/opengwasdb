@@ -83,7 +83,9 @@ class PhenotypeSdEstimate:
     notes: str | None = None
 
 
-def se_scale_samples(se: np.ndarray, af: np.ndarray) -> np.ndarray:
+def se_scale_samples(
+    se: np.ndarray, af: np.ndarray, n: float | np.ndarray | None = None
+) -> np.ndarray:
     """Per-variant `se * sqrt(2*af*(1-af))` values behind the ADR-0029
     scalar estimator, filtered to finite `se` and `af` strictly within (0, 1).
     Empty when nothing is valid.
@@ -92,15 +94,48 @@ def se_scale_samples(se: np.ndarray, af: np.ndarray) -> np.ndarray:
     original validity mask (finite se, finite af, 0 < af < 1, no `se > 0`
     requirement) so refactoring `scalar_n_se` to call `se_scale_constant`
     changes nothing about its output.
+
+    With `n`, each value is `se * sqrt(2*af*(1-af) * n)` over the same filter:
+    Reference Completion's SE scale `s` (epic #556, ADR 0114), where `n` is one
+    sample size or one per variant (a Ragged N plane). Every `n` a value uses
+    must be finite and positive, or this raises: a caller substitutes the
+    reference N for a tag with no source N, never a guess. Without `n` the
+    values are exactly the ADR-0029 ones.
     """
     valid = np.isfinite(se) & np.isfinite(af) & (af > 0) & (af < 1)
-    samples: np.ndarray = se[valid] * np.sqrt(2.0 * af[valid] * (1.0 - af[valid]))
-    return samples
+    het = 2.0 * af[valid] * (1.0 - af[valid])
+    if n is None:
+        samples: np.ndarray = se[valid] * np.sqrt(het)
+        return samples
+    scaled: np.ndarray = se[valid] * np.sqrt(het * _sample_sizes_used(n, valid))
+    return scaled
 
 
-def se_scale_constant(se: np.ndarray, af: np.ndarray) -> float:
-    """`median(se * sqrt(2*af*(1-af)))` over valid entries. NaN when none."""
-    samples = se_scale_samples(se, af)
+def _sample_sizes_used(n: float | np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """The sample size of each valid variant, refused unless finite and positive."""
+    sizes = np.asarray(n, dtype=np.float64)
+    if sizes.ndim:
+        if sizes.shape != valid.shape:
+            raise ValueError(
+                f"{sizes.shape[0]:,} sample sizes for {valid.shape[0]:,} variants; "
+                "give one per variant, or one for all"
+            )
+        sizes = sizes[valid]
+    bad = ~usable_sample_sizes(sizes)
+    if bad.any():
+        raise ValueError(
+            f"a sample size of {sizes[bad].flat[0]!r} is not finite and positive; "
+            "a variant with no source N takes the reference N"
+        )
+    return sizes
+
+
+def se_scale_constant(
+    se: np.ndarray, af: np.ndarray, n: float | np.ndarray | None = None
+) -> float:
+    """`median(se * sqrt(2*af*(1-af)))` over valid entries, times `sqrt(n)` per
+    entry where `n` is given (`se_scale_samples`). NaN when none."""
+    samples = se_scale_samples(se, af, n)
     if samples.size == 0:
         return float("nan")
     return float(np.median(samples))
@@ -128,9 +163,17 @@ def has_usable_sample_size(sample_size: float | None) -> TypeGuard[float]:
     estimate has to ask the same question (issue #207), and two copies of this
     rule would be two chances for one to drift.
     """
-    if sample_size is None or not np.isfinite(sample_size):
+    if sample_size is None:
         return False
-    return sample_size > 0
+    return bool(usable_sample_sizes(sample_size))
+
+
+def usable_sample_sizes(sample_sizes: float | np.ndarray) -> np.ndarray:
+    """`has_usable_sample_size` for each of an array of sample sizes: finite and
+    positive. One rule for one N and for many, so the two cannot drift."""
+    n = np.asarray(sample_sizes)
+    usable: np.ndarray = np.isfinite(n) & (n > 0)
+    return usable
 
 
 def estimate_phenotype_sd(

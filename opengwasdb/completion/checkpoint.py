@@ -63,12 +63,25 @@ def is_long(encoded: bytes) -> bool:
 #: **3** (#361): a fill's ALID is held whole. Format 2 cut it to 64 bytes, so
 #: a checkpoint of it that holds a longer ALID has already lost which variant
 #: each such fill was for, and cannot be read right.
-CHECKPOINT_FORMAT = 3
+#:
+#: **4** (#557): every fill carries its ``uint8`` r2_pred code (``f_r2``). A
+#: format-3 checkpoint holds none, and nothing in it says what a fill's code
+#: would have been, so it is refused rather than read with a made-up code.
+CHECKPOINT_FORMAT = 4
 
 #: Format 5 stores the prepared CPRA keys separately from other block metadata.
 #: Format 4 could settle indels through a stale cached table and subtract rounded
 #: frequencies. A panel digest alone cannot verify those earlier results.
-CPRA_CHECKPOINT_FORMAT = 5
+#: Format 6 (#557, ADR 0114): every fill carries its ``uint8`` r2_pred code
+#: (``f_r2``), which a 0.4.0 Reference-Completed Store stores in place of the
+#: ``imputed`` mask. A format-5 checkpoint's fills have none, so it is refused.
+CPRA_CHECKPOINT_FORMAT = 6
+
+#: Why a resume refuses each earlier CPRA checkpoint format, by the format found.
+_OLDER_CPRA_FORMATS = {
+    4: "it could settle indels through a stale cached table",
+    5: "its fills carry no r2_pred code",
+}
 PREPARED_PANEL_DIR = "cpra-panel"
 
 
@@ -99,11 +112,12 @@ def require_same_cpra_inputs(
     """Refuse old CPRA checkpoints and mismatched sources before resuming any writes."""
     if genome is None and "checkpoint_format" not in params:
         return
-    if genome is None or params.get("checkpoint_format") != CPRA_CHECKPOINT_FORMAT:
+    if genome is None:
         raise ValueError(
-            "This checkpoint lacks a matching 0.4.0 source or current CPRA checkpoint format. "
+            "This checkpoint lacks a matching 0.4.0 source. "
             "Restore the source, or restart the completion with --overwrite"
         )
+    _require_current_cpra_format(params.get("checkpoint_format"))
     expected = cpra_checkpoint_inputs(source_path, manifest, genome)
     for key in ("byte_genome_digest", "source_identity"):
         if params.get(key) != expected[key]:
@@ -111,6 +125,18 @@ def require_same_cpra_inputs(
                 f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
                 f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
             )
+
+
+def _require_current_cpra_format(found: object) -> None:
+    """Refuse a CPRA checkpoint of another format, naming the one found and the one needed."""
+    if found == CPRA_CHECKPOINT_FORMAT:
+        return
+    why = _OLDER_CPRA_FORMATS.get(found) if isinstance(found, int) else None
+    raise ValueError(
+        f"This checkpoint is CPRA checkpoint format {found}; this version needs "
+        f"{CPRA_CHECKPOINT_FORMAT}{f' ({why})' if why else ''}, so it cannot be resumed. "
+        "Restart the completion with --overwrite"
+    )
 
 
 def checkpoint_dir_for(dest_path: Path) -> Path:
@@ -346,18 +372,21 @@ def require_current_checkpoints(
     directory and both ways out, as `require_fresh_destination` does.
     """
     written = sorted((Path(checkpoint_dir) / "blocks").glob("*.npz"))
-    stale = [path for path in written if _format_of(path) != format_version]
+    formats = {path: _format_of(path) for path in written}
+    stale = [path for path in written if formats[path] != format_version]
     if stale:
         reason = (
             "an older package wrote them, before a variant two LD blocks share had one owner "
-            "(ADR 0072) or before an ALID over 64 bytes was kept whole (#361)"
+            "(ADR 0072), before an ALID over 64 bytes was kept whole (#361) or before every "
+            "fill carried its r2_pred code (#557)"
             if format_version == CHECKPOINT_FORMAT
             else "they lack the current CPRA checkpoint format"
         )
         raise ValueError(
             f"The checkpoint directory {checkpoint_dir} holds {len(stale):,} of "
             f"{len(written):,} block checkpoint(s) not written in format "
-            f"{format_version} (first {stale[0].name}): {reason}, and they cannot be resumed. "
+            f"{format_version} (first {stale[0].name}, format {formats[stale[0]]}): {reason}, "
+            "and they cannot be resumed. "
             "Restart the completion: delete it, or rerun the completion with "
             "--overwrite (overwrite=True) to discard it."
         )
@@ -388,9 +417,10 @@ class QualityRow(NamedTuple):
 
 # One-dimensional owned fills, in Analysis order then ascending local index.
 # ALIDs live once on BlockCompletionResult, not once per imputed cell (#422).
+# ``r2_code`` is the fill's r2_pred code (`opengwasdb.encoding.r2_pred`).
 BLOCK_FILL_DTYPE = np.dtype([
     ("local_index", np.int64), ("analysis_index", np.int32),
-    ("z", np.float64), ("se", np.float64),
+    ("z", np.float64), ("se", np.float64), ("r2_code", np.uint8),
 ])
 
 
@@ -477,4 +507,5 @@ def _fill_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
         "f_ai": result.fills["analysis_index"],
         "f_z": result.fills["z"].astype(np.float32),
         "f_se": result.fills["se"].astype(np.float32),
+        "f_r2": result.fills["r2_code"],
     }
