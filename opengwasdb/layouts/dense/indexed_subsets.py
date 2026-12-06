@@ -1835,7 +1835,8 @@ def _check_subset_arrays(
     name: str, group: Any, encoding: StoreEncoding, completed: bool, errors: list[str]
 ) -> bool:
     """The group's array members are exactly the ones its encoding defines."""
-    expected = _expected_arrays(encoding, completed=completed)
+    # ogquery#35 names the mask array; #560 moves 0.4.0 subsets to `r2_pred`.
+    expected = _expected_arrays(encoding, mask="imputed" if completed else None)
     keys = list(group.keys())
     problems = [
         ("groups", "unexpected", _non_array_keys(group, keys)),
