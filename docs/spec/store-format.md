@@ -2188,9 +2188,10 @@ implement MUST reject the release (§21).
 
 `n` has no side table: its codes are its values. It is written only by
 Ragged builds, never by a Dense build or a Hybrid component, and is decoded to
-`float64` (exact for every code) with NaN for missing. A Ragged Reference
+`float64` (exact for every code) with NaN for missing. A 0.4.0 Ragged Reference
 Completion carries it (ADR 0116): each observed row keeps its source code exactly,
-and each row completion adds, imputed or missing, holds the missing code (§15.1).
+and each row completion adds, imputed or missing, holds the missing code (§15.1). A
+0.3-series source with an `n` plane is refused, as its completion's writers are unchanged.
 
 Derived artifacts that hold their own copies of `z` — top-hit indexes (§18)
 and the Rho Matrix — remain decoded `float32` and are explicitly rebuildable
@@ -3376,7 +3377,8 @@ For an accepted fill at panel EAF `p`, with `h = 2p(1 − p)` and `r` its decode
   `n` is the tag's source N
   where a Ragged `n` plane holds one, and `reference_n` otherwise, so a Dense release, a
   Hybrid's Dense Component and a Ragged release without an `n` plane fit as before
-  (`a = 1`, `z̃ = z`).
+  (`a = 1`, `z̃ = z`). A Ragged completion logs, per Analysis and LD block, how many tags
+  whose `n` holds the missing code it fitted at `reference_n`.
 - `s`, the Analysis's SE scale in the block, is the median, over the block's observed
   tags with a finite SE and 0 < p < 1, of `se × sqrt(h × n)`, with `n` as above. It is ADR
   0029's SE-scale median with each tag's N inside the root.
@@ -4643,7 +4645,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.mask` | grid, sequence | check | a completed component carries a mask of its shape, and a grid binary panel flags |
 | `completion.one_mask` | grid, sequence | check | a component carries one imputed mask, `imputed` or `r2_pred`, never both (§15.1) |
 | `completion.r2_pred_dtype` | grid, sequence | check | an `r2_pred` plane is `uint8` (§15.1) |
-| `completion.score_required` | grid, sequence | check | a 0.4.0 completed component of a layout whose writer stores `r2_pred` carries no `imputed` mask (§15.1); Dense since #560, Ragged and Hybrid as their writers convert |
+| `completion.score_required` | grid, sequence | check | a 0.4.0 completed component of a layout whose writer stores `r2_pred` carries no `imputed` mask (§15.1); Dense since #560, Ragged since #561, Hybrid as its writer converts |
 | `completion.ld_panel` | release | check | a completion that records any of the LD panel fields added at #327 (§12.1) records all five, the digest is a sha256, a `digest`-sourced `ld_panel_id` is the digest's `sha256:` prefix, and a Hybrid's root and Dense Component record the same panel; an error |
 | `completion.ld_panel_genome` | release | check | a completion that records a CPRA-native panel (§13.3: any of `ld_panel_format`, `ld_panel_sequence_digest`, `ld_panel_sources`, or `panel_indels.reference_from` `cpra`) records its five #327 fields and all three, each source with its `kind`, `id`, `location`, `n_blocks` and a SHA-256 `digest`, and its `ld_panel_sequence_digest` is the release's own `cpra_normal_form.sequence.digest`; an error |
 | `completion.ld_panel_unrecorded` | release | check, warning | a completion records the LD panel fields added at #327; a **warning**, since an earlier completion records only `ld_panel_id` (the one name every completion carried) and its `format_version` is unchanged |

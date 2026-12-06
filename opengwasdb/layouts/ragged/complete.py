@@ -312,8 +312,9 @@ def _make_reader(task: _BlockTask):
     A 0.4.0 completion of a source with an `n` plane also reads each tag's source N,
     which the kernel fits on the reference-N scale by (epic #556, ruling 3); a tag whose
     N the plane holds missing is given the Analysis's reference N, as a source without
-    a plane gives every tag, since the kernel refuses a tag with no N. A 0.3 completion
-    fits the observed Z and is given no N.
+    a plane gives every tag, since the kernel refuses a tag with no N; each (Analysis,
+    block) that substitutes logs how many tags it gave the reference N, so a fit made at
+    a stand-in N is never silent. A 0.3 completion fits the observed Z and is given no N.
     """
 
     def make_reader(block, canonical_alids: list[str | None]):
@@ -333,20 +334,29 @@ def _make_reader(task: _BlockTask):
             z_dense, se_dense = dense(observed.z_by_alid), dense(observed.se_by_alid)
             if task.scoring is None or observed.n_by_alid is None:
                 return z_dense, se_dense
-            return z_dense, se_dense, _tag_sample_sizes(
-                dense(observed.n_by_alid), z_dense, task.scoring.reference_n[ai]
-            )
+            reference_n = task.scoring.reference_n[ai]
+            sizes, substituted = _tag_sample_sizes(dense(observed.n_by_alid), z_dense, reference_n)
+            if substituted:
+                log.warning(
+                    "Analysis %d, LD block %s: %d tag(s) whose n holds the missing code fitted "
+                    "at the Analysis's sample_size, %g, the reference N (epic #556, ruling 3)",
+                    ai, block.block_id, substituted, reference_n,
+                )
+            return z_dense, se_dense, sizes
 
         return task.analysis_indices, read
 
     return make_reader
 
 
-def _tag_sample_sizes(n_dense: np.ndarray, z_dense: np.ndarray, reference_n: float) -> np.ndarray:
+def _tag_sample_sizes(
+    n_dense: np.ndarray, z_dense: np.ndarray, reference_n: float
+) -> tuple[np.ndarray, int]:
     """Each block row's N for the reference-N fit: the source N at an observed tag, the
-    Analysis's ``reference_n`` at one whose N the `n` plane holds missing, NaN elsewhere."""
+    Analysis's ``reference_n`` at one whose N the `n` plane holds missing, NaN elsewhere;
+    and how many tags took the reference N."""
     unknown = np.isfinite(z_dense) & np.isnan(n_dense)
-    return np.where(unknown, reference_n, n_dense)
+    return np.where(unknown, reference_n, n_dense), int(np.count_nonzero(unknown))
 
 
 def _outside(task: _BlockTask, analysis: int, positions: np.ndarray) -> np.ndarray:

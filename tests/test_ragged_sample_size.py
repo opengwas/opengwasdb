@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -616,6 +617,8 @@ class _CompletedN:
     genome: Path
     dbsnp: Path
     fitted_n: dict[int, float]
+    #: The completion's WARNING lines (`opengwasdb.layouts.ragged.complete`).
+    warnings: list[str]
 
 
 @pytest.fixture(scope="module")
@@ -662,15 +665,32 @@ def completed_n(tmp_path_factory: pytest.TempPathFactory) -> _CompletedN:
         return kernel(z, se, eaf, positions, *args, n_dense=n_dense, **kwargs)
 
     completed = root / "completed"
-    with pytest.MonkeyPatch.context() as patch:
-        _project_on_the_first_eigenvector(patch)
-        patch.setattr(block, "complete_block_for_analysis", spy)
-        result = runner.invoke(app, [
-            "complete-ragged", str(source), str(completed), "--ld-panel", str(panel),
-            "--byte-genome", str(genome), "--dbsnp", str(dbsnp), "--release-id", "completed",
-        ])
+    logged = _Recorded()
+    completion_log = logging.getLogger("opengwasdb.layouts.ragged.complete")
+    completion_log.addHandler(logged)
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            _project_on_the_first_eigenvector(patch)
+            patch.setattr(block, "complete_block_for_analysis", spy)
+            result = runner.invoke(app, [
+                "complete-ragged", str(source), str(completed), "--ld-panel", str(panel),
+                "--byte-genome", str(genome), "--dbsnp", str(dbsnp), "--release-id", "completed",
+            ])
+    finally:
+        completion_log.removeHandler(logged)
     assert result.exit_code == 0, (result.output, result.exception)
-    return _CompletedN(source, completed, genome, dbsnp, fitted)
+    return _CompletedN(source, completed, genome, dbsnp, fitted, logged.messages)
+
+
+class _Recorded(logging.Handler):
+    """Every WARNING a logger emits, as its message: what a module fixture can keep."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
 
 
 def _by_cpra(store: Path, read: Any) -> dict[str, dict[str, float]]:
@@ -712,6 +732,11 @@ def test_ragged_completion_carries_source_n_and_scores_each_fill(
     assert completed_n.fitted_n == {
         100_011: 1000.0, 100_009: 4000.0, 100_013: _REFERENCE_N,  # rs4's N is missing
     }
+    # The stand-in is never silent: the one (Analysis, block) that used it says how often.
+    assert [w for w in completed_n.warnings if "reference N" in w] == [
+        "Analysis 0, LD block 1/100005-100022: 1 tag(s) whose n holds the missing code fitted "
+        "at the Analysis's sample_size, 4000, the reference N (epic #556, ruling 3)"
+    ]
 
     observed = _by_cpra(completed_n.source, lambda q: q.analysis("p1"))
     rows = _by_cpra(completed_n.completed, lambda q: q.analysis("p1"))
@@ -771,7 +796,10 @@ def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
     tiered = 0
     for name, tier in _tiers(completed_n.completed):
         assert "r2_pred" in tier, name
-        held = zip(tier["analysis_index"][...], tier["variant_index"][...], tier["r2_pred"][...])
+        held = zip(
+            tier["analysis_index"][...], tier["variant_index"][...], tier["r2_pred"][...],
+            strict=True,
+        )
         for ai, vi, code in held:
             assert code == csr[int(ai), int(vi)], (name, ai, vi)
             tiered += code != 255
@@ -785,7 +813,7 @@ def _stored_codes(ragged: Path) -> dict[tuple[int, int], int]:
     group = zarr.open_group(str(ragged), mode="r")
     offsets = np.asarray(group["offsets"][...])
     analysis = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
-    cells = zip(analysis, group["variant_index"][...], group["r2_pred"][...])
+    cells = zip(analysis, group["variant_index"][...], group["r2_pred"][...], strict=True)
     return {(int(a), int(v)): int(c) for a, v, c in cells}
 
 
