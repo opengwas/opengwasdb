@@ -352,6 +352,9 @@ def _x_panel(root: Path, row: tuple[Any, ...]) -> Path:
         f"CHR\tSNP\tOA\tEA\tEAF\tBP\tREF\n{chrom}\t{chrom}:{pos}:{ref}:{alt}\t{ref}\t{alt}"
         f"\t0.3\t{pos}\t{ref}\n", encoding="utf-8")
     np.savez_compressed(block / f"{pos}-{pos}.ldeig", values=np.ones(1), vectors=np.ones((1, 1)))
+    # A panel keyed on read states its block's sample count: the score shrinks by it (#556).
+    (block / f"{pos}-{pos}.provenance.json").write_text(
+        json.dumps({"n_individuals": 500}), encoding="utf-8")
     return root
 
 

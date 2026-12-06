@@ -49,7 +49,7 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
-from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane
 from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import OpenGWASDBStore, open_store
@@ -555,7 +555,7 @@ def _dense_observes(path: Path, rows: np.ndarray) -> np.ndarray:
         return out
     grid = release_arrays(path / "dense")
     missing = StoreCodec(open_store(path / "dense").manifest.encoding).missing_mask
-    z, imputed = grid["z"], grid["imputed"] if "imputed" in grid else None
+    z, mask = grid["z"], mask_plane(grid)
     step = band_rows(int(z.shape[1]), inner_chunk_of(z)[0])
     order = order[np.argsort(dense[order], kind="stable")]
     bands = dense[order] // step
@@ -564,8 +564,8 @@ def _dense_observes(path: Path, rows: np.ndarray) -> np.ndarray:
         local = dense[group] - r0
         r1 = r0 + int(local.max()) + 1
         seen = ~missing(np.asarray(z[r0:r1])[local])
-        if imputed is not None:
-            seen &= np.asarray(imputed[r0:r1])[local] == 0
+        if mask is not None:
+            seen &= imputed_flags(mask, grid[mask][r0:r1])[local] == 0
         out[group] = seen.any(axis=1)
     return out
 
@@ -977,6 +977,7 @@ class AddedDense:
         from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder, StoreCodec
 
         self.held = release_arrays(increment / "dense")
+        self.mask_name = mask_plane(self.held) or "imputed"
         self.n_added = int(self.held["z"].shape[1])
         self.n_kept, self.n_after, self.encoding = n_kept, n_after, encoding
         self.codec = StoreCodec(encoding)
@@ -1060,8 +1061,10 @@ class AddedDense:
         )
 
     def imputed(self, r0: int, r1: int) -> np.ndarray:
-        """Rows `[r0, r1)`'s imputed mask, carried code for code."""
-        return np.asarray(self.held["imputed"][r0:r1])
+        """Rows `[r0, r1)`'s imputed flags: the `imputed` mask, or, where the Increment scores
+        its fills, the cells whose `r2_pred` code is not 255 (§15.1). The plane itself is
+        carried code for code (`_band`)."""
+        return imputed_flags(self.mask_name, self.held[self.mask_name][r0:r1])
 
     def se_values(self, r0: int, r1: int) -> np.ndarray:
         """Rows `[r0, r1)`'s SEs as the Increment carries them exactly: its `se_exact`,

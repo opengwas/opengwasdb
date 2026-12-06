@@ -38,7 +38,7 @@ from opengwasdb.layouts.hybrid.splice import (
     spliced_spaces,
 )
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_union_rows
-from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.arrays import MASK_PLANES, SE_EXACT, imputed_flags, mask_plane
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import UnknownAnalysisError
@@ -523,17 +523,24 @@ def _decoded_planes(release: Path) -> dict[str, Any]:
     encoding = store.manifest.encoding
     # `eaf` with or without a physical plane: an imputed cell reads the panel's EAF
     # (`eaf_reference`) either way, and that is an answer the splice must keep (§8b).
+    mask = mask_plane(group) or "imputed"  # the stored mask: `r2_pred` from 0.4.0
     return {
         "z": DenseZPlane.open(group, encoding), "se": DenseSePlane.open(group, encoding),
-        "eaf": DenseEafPlane.open(group, encoding), "imputed": group["imputed"],
+        "eaf": DenseEafPlane.open(group, encoding), mask: group[mask],
     }
+
+
+def _stored_mask(planes: Mapping[str, Any]) -> Any:
+    """The stored imputed mask of `_decoded_planes`' planes: `imputed`, or `r2_pred`."""
+    return planes[next(name for name in MASK_PLANES if name in planes)]
 
 
 def _prove_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
     """Every kept column of every Dense plane decodes to the source's, band by band."""
     source, spliced = _decoded_planes(plan.source), _decoded_planes(staged)
     kept = plan.analysis_map.kept
-    n_rows, rows = int(source["imputed"].shape[0]), int(source["imputed"].shards[0] or 1)
+    mask = _stored_mask(source)
+    n_rows, rows = int(mask.shape[0]), int(mask.shards[0] or 1)
     cells = 0
     for r0 in range(0, n_rows, rows):
         r1 = min(r0 + rows, n_rows)
@@ -876,8 +883,9 @@ def _dense_observed(path: Path, rows: np.ndarray) -> np.ndarray:
     for lo in range(0, len(rows), batch):
         part = (rows[lo : lo + batch], slice(None))
         held = ~codec.missing_mask(grid["z"].get_orthogonal_selection(part))
-        if "imputed" in grid:
-            held &= np.asarray(grid["imputed"].get_orthogonal_selection(part)) == 0
+        mask = mask_plane(grid)
+        if mask is not None:
+            held &= imputed_flags(mask, grid[mask].get_orthogonal_selection(part)) == 0
         out[lo : lo + batch] = held.any(axis=1)
     return out
 
@@ -980,8 +988,8 @@ def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
     eaf, half = _AddedEaf.dense(plan, staged), _se_half_step(plan.source)
     # Into a residual release, the Increment's exact SEs, which the splice coded (#355).
     exact = release_arrays(plan.add.path / "dense")[SE_EXACT] if half else None
-    n_rows = int(increment["imputed"].shape[0])
-    rows = int(increment["imputed"].shards[0] or 1)
+    mask = _stored_mask(increment)
+    n_rows, rows = int(mask.shape[0]), int(mask.shards[0] or 1)
     for r0 in range(0, n_rows, rows):
         r1 = min(r0 + rows, n_rows)
         for name in increment:
