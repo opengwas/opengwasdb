@@ -294,11 +294,49 @@ def _failed(inputs: _Inputs, store: Path) -> dict[str, list[str]]:
 def test_a_ragged_component_with_an_r2_pred_plane_validates(
     inputs: _Inputs, written: Path, tmp_path: Path
 ) -> None:
-    import numpy as np
-
     store = _r2_destination(written, tmp_path)
     assert _failed(inputs, store) == {}
     assert (np.asarray(_ragged(store)["r2_pred"][...]) != 255).sum() == 2  # the two fills
+
+
+def test_a_completion_without_an_n_plane_reads_back_effective_n_and_its_se(
+    inputs: _Inputs, completed: dict
+) -> None:
+    """The writer -> reader seam without an `n` plane (epic #556): through the pinned ogquery,
+    an imputed row's `effective_n` is `sample_size * code / 254` exactly, and its SE is ruling
+    3's from the decoded code, every tag at the reference N, within the SE codec's step."""
+    from ogquery.release import open_release
+
+    from opengwasdb.completion.precision import effective_n, imputed_se, se_scale_s
+    from opengwasdb.store_reader.encoding.plan import StoreEncoding
+    from tests.cpra_stores import axis_cpras
+
+    with open_release(inputs.destination).query() as query:
+        rows = query.analysis("a")
+    assert "n" not in rows
+    imputed = np.flatnonzero(~np.isnan(rows["r2_pred"]))
+    names = axis_cpras(inputs.destination)
+    assert {names[int(v)] for v in rows["variant_index"][imputed]} == {_LEFT, _NAMED}
+    codes = rows.r2_code[imputed]
+    assert np.array_equal(rows["effective_n"][imputed], effective_n(10_000.0, codes))
+
+    # The block's tags (its observed rows), each at its panel frequency; 2pq is the same
+    # for either allele. Every tag is at the reference N, the manifest's 10,000.
+    tags = {"1:100011:C:T": 0.8, "1:100009:G:A": 0.4, "1:100013:C:T": 0.1, "1:100004:CA:C": 0.2}
+    with open_release(inputs.source).query() as query:
+        source = query.analysis("a")
+    source_names = axis_cpras(inputs.source)
+    se_of = {
+        source_names[int(v)]: float(s)
+        for v, s in zip(source["variant_index"], source["se"], strict=True)
+    }
+    assert set(tags) <= set(se_of)
+    s = se_scale_s(np.array([se_of[c] for c in tags]), np.array(list(tags.values())), 10_000.0)
+    want = imputed_se(s, rows["eaf"][imputed], 10_000.0, codes)
+    manifest = json.loads((inputs.destination / "manifest.json").read_text())
+    plan = StoreEncoding.from_manifest(manifest["encoding"])
+    step = 0.5 / 127 if plan.se.is_residual else 2.0**-11  # the SE codec's step (§12.2)
+    np.testing.assert_allclose(rows["se"][imputed], want, rtol=step, atol=0)
 
 
 def test_a_disagreeing_by_variant_r2_pred_copy_is_caught(
