@@ -3252,7 +3252,7 @@ not which cells it attempted, and it is not done.) What the release holds is jud
 `analyses.tsv`'s totals, below.
 
 A cell two LD blocks fill is one imputed cell: fills that agree are one, and fills
-that disagree are all dropped (ADR 0072). A cell two blocks attempt is in both
+that disagree are all dropped (ADR 0072); in a 0.4.0 completion fills agree only when their Z, SE and `r2_pred` code are all equal. A cell two blocks attempt is in both
 blocks' rows, so the rows' `n_imputed` and `n_missing` can sum to more than the
 Analysis holds (a dropped fill is counted imputed by each block that made it).
 `analyses.tsv`'s `completion_n_imputed_total` and `completion_n_missing_total` are the
@@ -4643,6 +4643,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.mask` | grid, sequence | check | a completed component carries a mask of its shape, and a grid binary panel flags |
 | `completion.one_mask` | grid, sequence | check | a component carries one imputed mask, `imputed` or `r2_pred`, never both (§15.1) |
 | `completion.r2_pred_dtype` | grid, sequence | check | an `r2_pred` plane is `uint8` (§15.1) |
+| `completion.score_required` | grid, sequence | check | a 0.4.0 completed component of a layout whose writer stores `r2_pred` carries no `imputed` mask (§15.1); Dense since #560, Ragged and Hybrid as their writers convert |
 | `completion.ld_panel` | release | check | a completion that records any of the LD panel fields added at #327 (§12.1) records all five, the digest is a sha256, a `digest`-sourced `ld_panel_id` is the digest's `sha256:` prefix, and a Hybrid's root and Dense Component record the same panel; an error |
 | `completion.ld_panel_genome` | release | check | a completion that records a CPRA-native panel (§13.3: any of `ld_panel_format`, `ld_panel_sequence_digest`, `ld_panel_sources`, or `panel_indels.reference_from` `cpra`) records its five #327 fields and all three, each source with its `kind`, `id`, `location`, `n_blocks` and a SHA-256 `digest`, and its `ld_panel_sequence_digest` is the release's own `cpra_normal_form.sequence.digest`; an error |
 | `completion.ld_panel_unrecorded` | release | check, warning | a completion records the LD panel fields added at #327; a **warning**, since an earlier completion records only `ld_panel_id` (the one name every completion carried) and its `format_version` is unchanged |
@@ -5041,8 +5042,9 @@ than 255. So a cell the source observed must carry 255 in `TARGET` (else
 `observed_marked_imputed`), as must a Hybrid crossover; and `imputed_mask_invalid` counts a
 code of 0, or a code other than 255 on a cell whose Z or SE is missing. A completed 0.4.0
 `TARGET`, or its Dense Component, with no `r2_pred`, or carrying `imputed`, is refused (exit
-`2`). The 0.3 series and earlier keep the `imputed` rules as written. This is the contract
-the epic's later tickets implement; until they land, the check enforces the 0.3 form only.
+`2`). The 0.3 series and earlier keep the `imputed` rules as written. The Dense check, and a Hybrid's
+Dense Component through it, enforce this form (#560); the Ragged check enforces the 0.3 form
+until its ticket (#561) lands.
 
 - **Exhaustive axis check.** Every `SOURCE` variant is mapped to `TARGET` by its key, and the
   map must be complete and strictly increasing (order preserved). Both releases must list the

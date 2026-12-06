@@ -13,10 +13,19 @@ for an r2 of 255/254.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from numpy.typing import ArrayLike
 
-__all__ = ["R2_NONE", "R2_SCALE", "decode_r2", "encode_r2"]
+__all__ = [
+    "R2_NONE",
+    "R2_SCALE",
+    "decode_r2",
+    "encode_r2",
+    "imputed_from_codes",
+    "score_plane_problem",
+]
 
 #: The code of a cell that holds no score; never produced by `encode_r2`.
 R2_NONE = 255
@@ -57,3 +66,24 @@ def decode_r2(code: ArrayLike) -> np.ndarray:
     decoded: np.ndarray = np.full(codes.shape, np.nan, dtype=np.float64)
     decoded[scored] = codes[scored] / R2_SCALE
     return decoded
+
+
+def imputed_from_codes(codes: ArrayLike) -> np.ndarray:
+    """The one imputed predicate for a component that scores its fills: a cell is imputed
+    where its `r2_pred` code is not `R2_NONE`. Compared to the sentinel, never decoded.
+
+    It lives here, below the layouts and the validation both, so neither rereads the
+    sentinel for itself (`validation.scans` re-exports it)."""
+    imputed: np.ndarray = (np.asarray(codes) != R2_NONE).astype(np.uint8)
+    return imputed
+
+
+def score_plane_problem(array: Any) -> str | None:
+    """What is wrong with an `r2_pred` array's stored type, if anything (spec §15.1): it is
+    `uint8` with fill value `R2_NONE`. Judged on the stored array, before any code is read,
+    so no copy is ever narrowed into a value it does not hold."""
+    if array.dtype != np.uint8:
+        return f"is {array.dtype}, not uint8"
+    if int(array.fill_value) != R2_NONE:
+        return f"has fill value {array.fill_value}, not {R2_NONE}"
+    return None

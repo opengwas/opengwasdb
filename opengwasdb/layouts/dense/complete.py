@@ -62,6 +62,7 @@ from opengwasdb.completion.checkpoint import (
 from opengwasdb.completion.fill_shards import (
     CONFLICTED,
     FILL_RECORD_DTYPE,
+    FillScores,
     apply_fill_batch,
     by_row_band,
     clear_conflicted,
@@ -133,6 +134,7 @@ from opengwasdb.encoding.memory import (
     FORK_FLOOR_BYTES,
     pool_workers,
 )
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.encoding.timing import PhaseTimer, format_duration, log_phase, log_progress
 from opengwasdb.layouts.dense.build import write_analyses_tsv
@@ -149,7 +151,7 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
 )
 from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
-from opengwasdb.store.arrays import SE_EXACT, compressor, create_array
+from opengwasdb.store.arrays import R2_PRED, SE_EXACT, compressor, create_array
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
@@ -166,7 +168,7 @@ from opengwasdb.store_reader.encoding.codec import (
     SeExceptionTable,
     ZOverflowTable,
 )
-from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding
+from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding, expected_mask_array
 from opengwasdb.store_reader.enums import AssociationCoverage, CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.manifest import StoreManifest
@@ -967,6 +969,7 @@ def _merge_checkpoint_fills(
     ancestry: str,
     source_encoding: StoreEncoding,
     n_workers: int = 1,
+    scored: bool = False,
 ) -> _MergedFills:
     """Resolve every block checkpoint's fills to union rows and shard them by
     output row-band on disk, creating the empty completed planes alongside.
@@ -997,6 +1000,7 @@ def _merge_checkpoint_fills(
         encoding,
         src_has_eaf=src_has_eaf,
         eaf_reference=eaf_reference,
+        scored=scored,
     )
     band_rows = completion_band_rows(_dense_shard_rows(staged, effective_chunks))
     fill_shard_dir, quality_count, left_missing = shard_checkpoint_fills(
@@ -1038,6 +1042,7 @@ def _stream_completed_arrays(
     timer: PhaseTimer,
     n_workers: int = 1,
     report_totals: bool = True,
+    scored: bool = False,
 ) -> _CompletedArrays:
     """Phase 3 — stream the completed z/se/imputed matrix out of the sharded
     checkpoints into row-band writes (issue 044), across ``n_workers`` (#321),
@@ -1045,7 +1050,7 @@ def _stream_completed_arrays(
     band write are charged to ``timer`` separately."""
     with _completion_phase(timer, MERGE_PHASE):
         merged = _merge_checkpoint_fills(
-            staged, axis, blocks_dir, ld_dir, ancestry, source_encoding, n_workers
+            staged, axis, blocks_dir, ld_dir, ancestry, source_encoding, n_workers, scored
         )
     encoding, eaf_reference_present, effective_chunks, fill_shard_dir, _ = merged
     print("Writing data.zarr (band-streamed)...")
@@ -1064,6 +1069,7 @@ def _stream_completed_arrays(
             impute_mask=axis.impute_mask,
             name_row=lambda row: axis.merged_variants[row].alid,
             n_workers=n_workers,
+            scored=scored,
         )
     shutil.rmtree(fill_shard_dir, ignore_errors=True)
     return _completed_arrays(axis, tallies, merged, report_totals)
@@ -1355,6 +1361,7 @@ def _run_completion(
         arrays = _stream_completed_arrays(
             staged, src_root, axis, blocks_dir, ld_dir, ancestry, manifest.encoding, timer,
             options.n_workers, options.report_totals,
+            scored=expected_mask_array(True, source_format_version) == R2_PRED,
         )
         _write_completed_manifest(
             staged, manifest, source_format_version, axis, arrays, options=options,
@@ -1398,6 +1405,22 @@ def _dense_shard_rows(staged: StagedRelease, effective_chunks: tuple[int, int]) 
     return int(shards[0]) if shards is not None else int(effective_chunks[0])
 
 
+def _create_se_plane(
+    root: Any, codec: StoreCodec, grid: tuple[int, int], chunks: tuple[int, int]
+) -> None:
+    """The completed grid's `se`, in the destination's own dtype and missing marker."""
+    create_array(
+        root,
+        "se",
+        ArrayRole.DENSE_STATISTIC_PLANE,
+        shape=grid,
+        dtype=codec.encoding.se.dtype,
+        fill_value=SE_MISSING if codec.encoding.se.is_residual else float("nan"),
+        compressor=compressor(),
+        hint=chunks,
+    )
+
+
 def _create_completed_planes(
     root: Any,
     codec: StoreCodec,
@@ -1405,10 +1428,12 @@ def _create_completed_planes(
     n_analyses: int,
     chunk_shape: tuple[int, int],
     src_has_eaf: bool,
+    scored: bool = False,
 ) -> tuple[int, int]:
     """The completed grid's planes; returns the effective clipped chunks.
 
-    z and se are missing-filled, imputed is 0-filled, and eaf appears only when
+    z and se are missing-filled, imputed is 0-filled (``scored``, 0.4.0: `r2_pred`, filled
+    with `R2_NONE`), and eaf appears only when
     the observed store carried one (ADR 0036) -- completion adds panel rows, it
     does not invent frequencies the source never reported.  Each plane gets its
     own missing marker (spec §15).
@@ -1437,18 +1462,9 @@ def _create_completed_planes(
     # The role's layout policy clipped the chunk shape to the array dimensions
     # (ADR 0021); read the effective chunks back for the band writers.
     effective_chunks = (int(z_array.chunks[0]), int(z_array.chunks[1]))
-    residual = codec.encoding.se.is_residual
-    create_array(
-        root,
-        "se",
-        ArrayRole.DENSE_STATISTIC_PLANE,
-        shape=grid,
-        dtype=codec.encoding.se.dtype,
-        fill_value=SE_MISSING if residual else float("nan"),
-        compressor=compressor(),
-        hint=effective_chunks,
-    )
-    plane("imputed", ArrayRole.DENSE_IMPUTED_MASK, "uint8", 0, effective_chunks)
+    _create_se_plane(root, codec, grid, effective_chunks)
+    mask, mask_fill = (R2_PRED, R2_NONE) if scored else ("imputed", 0)
+    plane(mask, ArrayRole.DENSE_IMPUTED_MASK, "uint8", mask_fill, effective_chunks)
     if src_has_eaf:
         plane(
             "eaf",
@@ -1470,6 +1486,7 @@ def _create_completed_zarr(
     encoding: StoreEncoding,
     src_has_eaf: bool = False,
     eaf_reference: np.ndarray | None = None,
+    scored: bool = False,
 ) -> tuple[int, int]:
     """Create empty z/se (missing-filled), imputed (0), and the 1-D on_panel
     datasets, plus `eaf` when the observed store carried one (ADR 0036). The
@@ -1481,7 +1498,7 @@ def _create_completed_zarr(
     its own missing marker (spec §15)."""
     root = staged.arrays(mode="w")
     effective_chunks = _create_completed_planes(
-        root, StoreCodec(encoding), n_variants, n_analyses, chunk_shape, src_has_eaf
+        root, StoreCodec(encoding), n_variants, n_analyses, chunk_shape, src_has_eaf, scored
     )
     create_array(
         root,
@@ -1583,6 +1600,9 @@ class _BandPlan:
     #: are seeded from them, and every SE the band keeps is written exact beside
     #: the plan's plane.
     exact: zarr.Array | None = None
+    #: Whether the imputed cells are stored as `r2_pred` score codes (0.4.0) and not as
+    #: the 0.3.x `imputed` flags.
+    scored: bool = False
 
     def rows(self, band: int) -> tuple[int, int]:
         r0 = band * self.band_rows
@@ -1629,12 +1649,15 @@ def _complete_band(plan: _BandPlan, band: int) -> _BandOutcome:
     n_missing_off_panel = np.zeros(plan.n_analyses, dtype=np.int64)
     _count_band_off_panel_missing(n_missing_off_panel, cells.z, plan.on_panel, r0, r1)
     assert cells.imputed is not None
+    r2_band = np.full(cells.z.shape, R2_NONE, dtype=np.uint8) if plan.scored else None
     imputed_by_analysis, dropped, n_conflicted = _apply_fill_shard_records(
         cells.z, cells.se, cells.imputed, fill_shard_path(plan.fill_shard_dir, band), r0,
-        impute_mask=plan.impute_mask,
+        impute_mask=plan.impute_mask, r2_band=r2_band,
     )
     n_failed = _count_band_imputation_failed(cells.z, plan.on_panel, r0, r1)
-    codes, tables, left_out, left_out_off_panel, se_counts = _encode_band(plan, cells, r0)
+    codes, tables, left_out, left_out_off_panel, se_counts = _encode_band(
+        plan, cells, r0, r2_band
+    )
     # An off-panel cell the encode leaves out is a cell the release holds no value at.
     n_missing_off_panel += left_out_off_panel
     del cells
@@ -1743,6 +1766,30 @@ def _count_band_imputation_failed(
 _NO_FILLS = np.empty(0, dtype=FILL_RECORD_DTYPE)
 
 
+def _require_scored(records: np.ndarray, shard_path: Path) -> None:
+    """Refuse a fill record whose r2_pred code is `R2_NONE` or 0, naming the first.
+
+    A fill stored beside code 255 would read as an observed cell with a statistic the source
+    never held; a 0 is a fill the kernel drops, so one here is a defect upstream (#557, #558).
+    """
+    if "r2_code" not in (records.dtype.names or ()):
+        raise ValueError(
+            f"complete-dense: the fills in {shard_path.name} carry no r2_pred code, which a "
+            "0.4.0 completion writes beside every fill; a cell stored without one would read "
+            "as observed"
+        )
+    codes = records["r2_code"]
+    bad = (codes == R2_NONE) | (codes == 0)
+    if bad.any():
+        first = int(np.flatnonzero(bad)[0])
+        raise ValueError(
+            f"complete-dense: {int(bad.sum()):,} fill(s) in {shard_path.name} carry no usable "
+            f"r2_pred code (first: row {int(records['row'][first]):,}, Analysis "
+            f"{int(records['ai'][first])}, code {int(codes[first])}); a 0.4.0 fill needs a code "
+            f"from 1 to {R2_NONE - 1}, so the cell would otherwise read as observed or unscored"
+        )
+
+
 def _apply_fill_shard_records(
     zb: np.ndarray,
     sb: np.ndarray,
@@ -1751,8 +1798,13 @@ def _apply_fill_shard_records(
     r0: int,
     *,
     impute_mask: np.ndarray | None = None,
+    r2_band: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Stream one band's fill-shard records into its NaN-seeded z and SE bands.
+
+    A 0.4.0 band gives ``r2_band``, which each fill's score code lands in beside its cell. A
+    fill with no usable code is refused (`_require_scored`): a cell stored with code 255 would
+    read as observed, and a code 0 is a fill the kernel drops (ADR 0116).
 
     A record lands only in a cell the source left missing -- it never
     overwrites an observed value -- and fills z and SE together and marks the
@@ -1760,7 +1812,7 @@ def _apply_fill_shard_records(
     fills disagree on, and how many cells those are.
 
     A cell two records fill is resolved by Association Admission's duplicate
-    rule (D5): fills that agree on z and SE are one, and fills that disagree
+    rule (D5): fills that agree on z, SE and r2_pred code are one, and fills that disagree
     are all dropped, leaving the cell missing; the caller logs each (D8). The
     block that starts at a shared endpoint alone fills it (`shared_endpoints`),
     so two fills reach a cell only where two blocks overlap elsewhere.
@@ -1780,7 +1832,12 @@ def _apply_fill_shard_records(
                 f"(first {int(ai[~impute_mask[ai]][0])}); the filter applied at "
                 "checkpoint resolution and the one applied here disagree"
             )
-        apply_fill_batch(zb, sb, imputed_band, lr, ai, records["z"], records["se"], filled)
+        if r2_band is not None:
+            _require_scored(records, shard_path)
+        apply_fill_batch(
+            zb, sb, imputed_band, lr, ai, records["z"], records["se"], filled,
+            scores=None if r2_band is None else FillScores(r2_band, records["r2_code"]),
+        )
     if imputed_band.max(initial=0) < CONFLICTED:
         return filled, _NO_FILLS, 0
     conflicted = imputed_band == CONFLICTED
@@ -1821,12 +1878,13 @@ def _log_conflicting_fills(
 
 
 def _band_planes(plan: _BandPlan) -> tuple[str, ...]:
-    planes = ("z", "se", "imputed", "eaf") if plan.carries_eaf else ("z", "se", "imputed")
+    mask = R2_PRED if plan.scored else "imputed"
+    planes = ("z", "se", mask, "eaf") if plan.carries_eaf else ("z", "se", mask)
     return (*planes, SE_EXACT) if plan.exact is not None else planes
 
 
 def _encode_band(
-    plan: _BandPlan, cells: CellValues, r0: int
+    plan: _BandPlan, cells: CellValues, r0: int, r2_band: np.ndarray | None = None
 ) -> tuple[
     dict[str, np.ndarray],
     SideTables,
@@ -1878,7 +1936,13 @@ def _encode_band(
                 encoded.se, np.broadcast_to(np.arange(plan.n_analyses), encoded.se.shape),
                 encoded.imputed,
             )
-        held = {"z": encoded.z, "se": encoded.se, "imputed": encoded.imputed, "eaf": encoded.eaf}
+        held = {"z": encoded.z, "se": encoded.se, "eaf": encoded.eaf}
+        if r2_band is None:
+            held["imputed"] = encoded.imputed
+        else:
+            # A cell the encode left out is not imputed (its flag is 0), so it holds no score.
+            assert encoded.imputed is not None
+            held[R2_PRED] = np.where(encoded.imputed != 0, r2_band[s0:s1], R2_NONE).astype(np.uint8)
         if plan.exact is not None:
             held[SE_EXACT] = np.where(encoded.storable.stored, step.se, np.nan)
         for name in codes:
@@ -2010,6 +2074,7 @@ def _write_completed_bands(
     impute_mask: np.ndarray | None = None,
     name_row: Callable[[int], str] = str,
     n_workers: int = 1,
+    scored: bool = False,
 ) -> _BandTallies:
     """Write every row band of the completed planes, across the write pool, and
     then the side tables and per-variant arrays the bands' codes need.
@@ -2050,6 +2115,7 @@ def _write_completed_bands(
         n_analyses=n_analyses,
         carries_eaf=carries_eaf,
         exact=exact,
+        scored=scored,
     )
     tallies, tables = _run_bands(plan, n_workers, name_row)
     _write_side_arrays(root, tables, baseline, coefficients)

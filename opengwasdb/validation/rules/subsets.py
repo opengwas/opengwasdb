@@ -110,7 +110,10 @@ def _plane(block: Block, name: str) -> np.ndarray:
         return block.z
     if name == "se":
         return block.se
-    held = block.eaf if name == "eaf" else block.mask
+    # A scored component's stored mask is its `r2_pred` codes, as the subset's own is: digested
+    # as the flags, a valid Store's digests would disagree and every unit be compared cell by cell.
+    mask = block.mask if block.r2_codes is None else block.r2_codes
+    held = block.eaf if name == "eaf" else mask
     if held is None:
         raise ValueError(f"the band holds no {name} to compare")
     return held

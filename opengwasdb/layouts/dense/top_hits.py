@@ -42,6 +42,7 @@ def write_top_hit_indexes(
     imputed: np.ndarray | None = None,
     eaf: np.ndarray | None = None,
     chunk_size: int = TOP_HIT_CHUNK_SIZE,
+    mask: str = "imputed",
 ) -> None:
     """Write ranked top-hit groups from pre-collected candidate cells.
 
@@ -52,7 +53,9 @@ def write_top_hit_indexes(
     significant cells are ever held in memory — there is no full-matrix scan
     here. Cells are ordered by analysis index and canonical genomic position. When
     present, ``imputed`` is written in the same order so completed-store queries
-    can label top hits without random reads back into ``data.zarr/imputed``.
+    can label top hits without random reads back into the plane it copies. ``mask``
+    names it: `imputed` (0.3.x), or `r2_pred` for a 0.4.0 completed grid, whose
+    values are the score codes, 255 where nothing is imputed.
     """
 
     columns: dict[str, np.ndarray] = {
@@ -62,7 +65,7 @@ def write_top_hit_indexes(
         "se": np.asarray(se, dtype="float32"),
     }
     if imputed is not None:
-        columns["imputed"] = np.asarray(imputed, dtype="uint8")
+        columns[mask] = np.asarray(imputed, dtype="uint8")
     if eaf is not None:
         columns["eaf"] = np.asarray(eaf, dtype="float32")
 
@@ -203,6 +206,7 @@ def _write_scan_harvest(
     imputed_arr: Any,
     eaf_plane: DenseEafPlane,
     timer: PhaseTimer,
+    mask: str = "imputed",
 ) -> None:
     """Concatenate a scan's per-band harvests and write every tier."""
     with log_phase(log, "Top-hit index write"):
@@ -224,6 +228,7 @@ def _write_scan_harvest(
                     if eaf_plane.can_report_frequencies
                     else None
                 ),
+                mask=mask,
             )
 
 
@@ -246,15 +251,19 @@ class _ScanPlanes(NamedTuple):
     se: DenseSePlane
     imputed: zarr.Array | None
     eaf: DenseEafPlane
+    #: Which stored array `imputed` is: `imputed`, or 0.4.0's `r2_pred` (ADR 0116).
+    mask: str = "imputed"
 
 
 def _open_scan_planes(store_path: Path, encoding: StoreEncoding) -> _ScanPlanes:
     root = release_arrays(store_path)
+    mask = store_arrays.mask_plane(root)
     return _ScanPlanes(
         z=DenseZPlane.open(root, encoding),
         se=DenseSePlane.open(root, encoding),
-        imputed=root["imputed"] if "imputed" in root else None,
+        imputed=None if mask is None else root[mask],
         eaf=DenseEafPlane.open(root, encoding),
+        mask=mask or "imputed",
     )
 
 
@@ -301,7 +310,9 @@ def _run_scan(
             reader_stats.z_critical(max(thresholds)),
             n_workers,
         )
-    _write_scan_harvest(store_path, parts, thresholds, planes.imputed, planes.eaf, timer)
+    _write_scan_harvest(
+        store_path, parts, thresholds, planes.imputed, planes.eaf, timer, planes.mask
+    )
 
 
 def build_top_hit_indexes(
