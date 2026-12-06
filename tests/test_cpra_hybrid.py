@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import zarr
 from ogquery.release import open_release
 from typer.testing import CliRunner, Result
 
@@ -540,11 +541,21 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
 
     write_vcf(tmp_path / "overflow.vcf", [
         ("1", 100_011, "C", "T", -0.2, 0.1, 0.7),
-        ("1", 100_015, "C", "A", 0.3, 0.1, 0.45),
+        ("1", 100_015, "C", "A", 0.4, 0.1, 0.45),  # z = 4: inside the 5e-4 tier
+    ])
+    # z = 7 at the first tag, so the fill vcf holds at 100016 clears the 5e-4 tier: an imputed
+    # top hit (the other Analyses' values are the study's).
+    write_vcf(tmp_path / "panel.vcf", [
+        ("1", 100_003, "T", "C", 0.7, 0.1, 0.2),
+        ("1", 100_007, "AA", "A", 0.1, 0.05, 0.3),
+        ("1", 100_009, "A", "G", 0.4, 0.1, 0.2),
+        ("1", 100_017, "C", "T", 0.3, 0.1, 0.5),
+        ("1", 100_013, "CA", "TA", 0.4, 0.2, 0.1),
     ])
     src = _build_hybrid(tmp_path, study)
     genome = study[0]
-    original = _PANEL | _OVERFLOW | {"1:100015:C:A": ("extra", 3.0, 0.45)}
+    original = _PANEL | _OVERFLOW | {
+        "1:100003:T:C": ("vcf", 7.0, 0.2), "1:100015:C:A": ("extra", 4.0, 0.45)}
     assert_values(values(src), original)
     panel = write_panel(tmp_path / "ld-panel")
     _project_on_the_first_eigenvector(monkeypatch)
@@ -601,6 +612,7 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     check = check_observed_view(src, dest, seed=2)
     assert check.passed, check.failures()
     _a_scored_crossover_is_named_end_to_end(src, dest, tmp_path, panel_keys.index("1:100011:C:T"))
+    _a_fold_replaces_a_fill_with_an_observation(dest, tmp_path, panel_keys.index("1:100016:A:G"))
     _every_query_agrees_on_the_score(dest)
     verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
     assert verdict.ok, verdict.findings
@@ -623,6 +635,21 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
         assert query.variants(["rs13"]) == {}
 
 
+def _a_fold_replaces_a_fill_with_an_observation(dest: Path, tmp_path: Path, row: int) -> None:
+    """The crossover fold writes over whatever completion held at the cell. Onto a cell that
+    held a fill (code 1-254) it leaves an observation: code 255, no score (spec §15.1)."""
+    from opengwasdb.layouts.hybrid.complete import _Crossed, _write_crossover_cells
+
+    folded = tmp_path / "folded"
+    shutil.copytree(dest / "dense", folded)
+    group = zarr.open_group(folded / "data.zarr", mode="r")
+    assert 1 <= int(group["r2_pred"][row, 0]) <= 254, "fixture: the cell holds a scored fill"
+    encoding = open_store(dest).dense_component().manifest.encoding
+    values = _Crossed(*(np.array([v], dtype=np.float32) for v in (1.5, 0.1, 0.3)))
+    _write_crossover_cells(folded, encoding, np.array([row]), np.array([0]), values)
+    assert int(zarr.open_group(folded / "data.zarr", mode="r")["r2_pred"][row, 0]) == 255
+
+
 def _a_scored_crossover_is_named_end_to_end(
     src: Path, dest: Path, tmp_path: Path, crossover_row: int
 ) -> None:
@@ -643,38 +670,50 @@ def _a_scored_crossover_is_named_end_to_end(
 
 
 def _every_query_agrees_on_the_score(dest: Path) -> None:
-    """Through the pinned reader, the Analysis, by-variant and top-hit queries give a cell one
-    `r2_pred` and one `effective_n`, whichever component holds it: a Dense cell, an imputed one
-    and a crossover folded in from the Overflow, beside an Overflow association."""
-    answers: dict[tuple[int, int], dict[str, list[tuple[float | None, float | None, str]]]] = {}
+    """Through the pinned reader, the Analysis, by-variant, lookup and top-hit queries give a
+    cell one status, `r2_pred` and `effective_n`, whichever component holds it: an imputed
+    Dense cell, a crossover folded in from the Overflow, and an Overflow association."""
+    cells: dict[str, dict[tuple[str, str], tuple[Any, ...]]] = {}
 
-    def note(source: str, found: Any) -> None:
+    def note(source: str, found: Any, cpras: dict[int, str], analyses: dict[int, str]) -> None:
         for i in range(found.count):
-            cell = (int(found["variant_index"][i]), int(found["analysis_index"][i]))
             scored = [float(found[name][i]) for name in ("r2_pred", "effective_n")]
-            answers.setdefault(cell, {}).setdefault(source, []).append((
-                *(None if np.isnan(x) else x for x in scored), str(found["association_status"][i]),
-            ))
+            cell = (cpras[int(found["variant_index"][i])],
+                    analyses[int(found["analysis_index"][i])])
+            assert cell not in cells.setdefault(source, {}), (source, cell)
+            cells[source][cell] = (
+                str(found["association_status"][i]),
+                *(None if np.isnan(x) else x for x in scored), float(found["pval"][i]),
+            )
 
     with open_release(dest).query() as query:
-        ids = [a["analysis_id"] for a in query.analyses_table().values()]
-        variants = query.variants_table()
-        for analysis in ids:
-            note("analysis", query.analysis(analysis))
-            note("top_hits", query.top_hits(analysis_id=analysis, threshold=5e-4))
-        for row in variants.values():
-            note("by_variant", query.phewas(row["cpra"]))
-        note("lookup", query.lookup([row["cpra"] for row in variants.values()], ids))
-    held = {cell: seen for cell, seen in answers.items() if "analysis" in seen}
-    for cell, seen in held.items():
-        for source, rows in seen.items():
-            assert rows == held[cell]["analysis"], (cell, source, seen)
-    statuses = {rows["analysis"][0][2] for rows in held.values()}
-    assert statuses >= {"observed", "imputed"}
-    for rows in held.values():
-        r2, n, status = rows["analysis"][0]
-        assert (r2 is None) == (n is None) == (status != "imputed")
-    assert any("top_hits" in rows for rows in held.values()), "the fixture's tiers hold a hit"
+        variants = {i: row["cpra"] for i, row in query.variants_table().items()}
+        analyses = {i: row["analysis_id"] for i, row in query.analyses_table().items()}
+        for analysis in analyses.values():
+            note("analysis", query.analysis(analysis), variants, analyses)
+            note("top_hits", query.top_hits(analysis_id=analysis, threshold=5e-4), variants,
+                 analyses)
+        for cpra in variants.values():
+            note("by_variant", query.phewas(cpra), variants, analyses)
+        note("lookup", query.lookup(list(variants.values()), list(analyses.values())),
+             variants, analyses)
+    reference = cells["analysis"]
+    assert {s: len(c) for s, c in cells.items() if s in ("by_variant", "lookup")} == {
+        "by_variant": len(reference), "lookup": len(reference)}
+    for source in ("by_variant", "lookup"):
+        assert cells[source] == reference, source
+    hits = {cell for cell, held in reference.items() if held[3] <= 5e-4}
+    assert set(cells["top_hits"]) == hits and hits
+    for cell, held in cells["top_hits"].items():
+        assert held == reference[cell], cell
+    statuses = {cell: held[0] for cell, held in reference.items()}
+    for held in reference.values():
+        assert (held[1] is None) == (held[2] is None) == (held[0] != "imputed")
+    # The fixture reaches each component: an imputed hit, a folded crossover, and an Overflow
+    # association that clears the loosest tier.
+    assert any(statuses[cell] == "imputed" for cell in hits), "an imputed top hit"
+    assert ("1:100015:C:A", "extra") in hits, "an Overflow association in the tier"
+    assert statuses[("1:100011:C:T", "extra")] == "observed", "the folded crossover"
 
 
 

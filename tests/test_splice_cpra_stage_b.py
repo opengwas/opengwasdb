@@ -102,9 +102,48 @@ def test_a_scored_hybrid_s_imputed_cells_are_not_observations_to_the_splice(
         shared = np.array([int(record.variant_index) for record in rows if record is not None])
     finally:
         axis.close()
-    assert "r2_pred" in open_release(completed_hybrid / "dense").arrays()
+    with open_release(completed_hybrid).query() as query:
+        found = query.lookup(keys, ["vcf"])
+        assert list(found["association_status"]) == ["observed", "imputed", "imputed"], (
+            "fixture: the two filled variants hold an imputed cell, the first an observed one")
+        assert all(0 < r2 < 1 for r2 in found["r2_pred"][1:]), "fixture: codes 1-254"
     assert observed_at(completed_hybrid, shared).tolist() == [True, False, False]
     assert _observed(completed_hybrid, np.sort(shared)).tolist() == [True, False, False]
+
+
+@pytest.mark.parametrize("planted", ["imputed", "r2_pred"])
+def test_a_completed_0_4_0_hybrid_refuses_a_mask_where_its_component_holds_none(
+    completed_hybrid: Path, planted: str,
+) -> None:
+    """The pinned reader refuses such a component at opening (`manifest.loads`); these rules
+    are the backstop for a reader that opens it. A Hybrid's Dense Component, a Dense release
+    of its own, may not carry `imputed` (`completion.score_required`); its Overflow, observed
+    by construction, carries neither mask (`csr.observed_only`)."""
+    from opengwasdb.store.open import open_store
+    from opengwasdb.validation.rule import Kind, Severity, Target
+    from opengwasdb.validation.rules import completion, csr
+    from opengwasdb.validation.run import evaluate
+
+    def refused(rule_name: str, rules: Any, target: Target) -> list[str]:
+        rule = next(r for r in rules if r.name == rule_name)
+        return [f.message for f in evaluate([rule], [target]).findings
+                if f.severity is Severity.ERROR]
+
+    dense_store, root = open_store(completed_hybrid / "dense"), open_store(completed_hybrid)
+    dense = dense_store.arrays(mode="r+")
+    overflow = root.arrays(mode="r+")["ragged"]
+    assert "r2_pred" in dense and not {"imputed", "r2_pred"} & set(overflow), "fixture"
+    dense_target = Target(Kind.GRID, "data.zarr", dense_store, group=dense)
+    overflow_target = Target(Kind.CSR, "data.zarr/ragged", root, group=overflow)
+    assert refused("completion.score_required", completion.CHECKS, dense_target) == []
+    assert refused("csr.observed_only", csr.RULES, overflow_target) == []
+
+    for group in (dense, overflow):
+        if planted not in group:
+            group.create_array(planted, shape=group["z"].shape, dtype="uint8", fill_value=0)
+    assert bool(refused("completion.score_required", completion.CHECKS, dense_target)) == (
+        planted == "imputed")
+    assert refused("csr.observed_only", csr.RULES, overflow_target), "an Overflow holds no mask"
 
 
 def test_remove_plan_prunes_the_cpra_owned_only_by_the_dropped_analysis(
