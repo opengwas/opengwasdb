@@ -233,7 +233,8 @@ def _open_hybrid_pair(source_path: Path, target_path: Path) -> _HybridPair:
     _refuse_if_incoherent(dense_component_path(target_path), child, "target Dense Component")
     if not child.has_imputed:
         raise ObservedViewRefused(
-            f"the Dense Component of target store {target_path} has no `imputed` mask to check"
+            f"the Dense Component of target store {target_path} has no imputed mask "
+            "(`r2_pred` from 0.4.0, else `imputed`) to check"
         )
     return _HybridPair(
         _Pair(source_path, target_path, source, target, parent, child),
