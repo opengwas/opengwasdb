@@ -247,13 +247,18 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
 
 
 def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> None:
+    """Format 4 settled indels through a stale table; format 5's fills carry no
+    r2_code (#557). A resume refuses each, naming the format it found."""
     path = checkpoint / "build_params.json"
     original = path.read_bytes()
-    path.write_text(json.dumps({**params, "checkpoint_format": 4}))
-    before = _checkpoint_bytes(checkpoint)
-    with pytest.raises(ValueError, match="current CPRA checkpoint format"):
-        resume_dense_completion(checkpoint)
-    assert _checkpoint_bytes(checkpoint) == before
+    for old in (4, 5):
+        path.write_text(json.dumps({**params, "checkpoint_format": old}))
+        before = _checkpoint_bytes(checkpoint)
+        with pytest.raises(
+            ValueError, match=f"CPRA checkpoint format {old}; this version needs 6"
+        ):
+            resume_dense_completion(checkpoint)
+        assert _checkpoint_bytes(checkpoint) == before
     path.write_bytes(original)
 
 

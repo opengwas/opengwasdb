@@ -34,6 +34,7 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.completion.ld_panel import snp_position as _snp_position
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.model.ld_panel_files import PanelInputChanged, PanelInputUnavailable
 
 log = logging.getLogger(__name__)
@@ -52,7 +53,10 @@ REGION_CAP_BP = 1_000_000
 
 # One-dimensional prepared fills, in ascending local block index. Float64 keeps
 # the kernel values exact until the checkpoint's established float32 cast.
-PREPARED_FILL_DTYPE = np.dtype([("local_index", np.int64), ("z", np.float64), ("se", np.float64)])
+# ``r2_code`` is the fill's r2_pred code (`opengwasdb.encoding.r2_pred`, ADR 0114).
+PREPARED_FILL_DTYPE = np.dtype(
+    [("local_index", np.int64), ("z", np.float64), ("se", np.float64), ("r2_code", np.uint8)]
+)
 
 
 @dataclass(frozen=True)
@@ -63,7 +67,8 @@ class BlockAnalysisResult:
     two observed positions in the block) and a float (possibly NaN) once it
     was -- the same three-way distinction the ``completion_quality`` table
     records. ``fills`` holds only positions actually filled, as
-    a 1-D ``PREPARED_FILL_DTYPE`` array (int64 local index, float64 z/se) --
+    a 1-D ``PREPARED_FILL_DTYPE`` array (int64 local index, float64 z/se,
+    uint8 r2_pred code) --
     the position's index into the block's
     own SNP list, not a store-wide variant index, since that mapping is the
     caller's responsibility (dense resolves it against the union axis by
@@ -147,6 +152,10 @@ def complete_block_for_analysis(
     fills["local_index"] = candidates
     fills["z"] = z_imp_arr[candidates]
     fills["se"] = se_all[candidates]
+    # 255 (R2_NONE) here means "not scored": the kernel scores no fill yet
+    # (#558 does). The writers (#560-#562) refuse a 255 fill: Z and SE present
+    # with no score would read as observed.
+    fills["r2_code"] = R2_NONE
     if region_cap_bp is not None:
         obs_idx = np.flatnonzero(obs_mask)
         o_order = np.argsort(positions[obs_idx])
@@ -362,4 +371,5 @@ def _owned_rows(
     fills["analysis_index"] = ai
     fills["z"] = prepared["z"]
     fills["se"] = prepared["se"]
+    fills["r2_code"] = prepared["r2_code"]
     return fills, QualityRow(ai, result.pearson_r, len(fills), n_missing)

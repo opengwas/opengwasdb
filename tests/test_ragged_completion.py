@@ -683,7 +683,7 @@ def _fills(rows: list[tuple[int, float, float]]) -> np.ndarray:
 
     records = np.zeros(len(rows), dtype=FILL_RECORD_DTYPE)
     for i, (row, z, se) in enumerate(rows):
-        records[i] = (row, 0, z, se)
+        records[i] = (row, 0, z, se, 203)
     return records
 
 
