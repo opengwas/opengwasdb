@@ -212,7 +212,7 @@ def completed(
         def kept(*args: Any, _fills: Fills = fills, _run: Any = run, **kwargs: Any) -> Any:
             result = _run(*args, **kwargs)
             for fill in [] if result is None else result.fills.tolist():
-                local, _analysis, z, se, *_code = fill
+                local, _analysis, z, se, _code = fill
                 _fills[result.alids[local]] = (z, se)
             return result
 

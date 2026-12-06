@@ -38,7 +38,7 @@ from opengwasdb.layouts.hybrid.splice import (
     spliced_spaces,
 )
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_union_rows
-from opengwasdb.store.arrays import MASK_PLANES, SE_EXACT, imputed_flags, mask_plane
+from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import UnknownAnalysisError
@@ -532,7 +532,7 @@ def _decoded_planes(release: Path) -> dict[str, Any]:
 
 def _stored_mask(planes: Mapping[str, Any]) -> Any:
     """The stored imputed mask of `_decoded_planes`' planes: `imputed`, or `r2_pred`."""
-    return planes[next(name for name in MASK_PLANES if name in planes)]
+    return planes[mask_plane(planes) or "imputed"]
 
 
 def _prove_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
