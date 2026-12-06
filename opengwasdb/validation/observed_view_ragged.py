@@ -321,7 +321,8 @@ def _verified_cpra_panel(
                 )
             with bound_panel_inputs(gated.inputs):
                 yield replace(panel, path=root, genome=genome.handle, opened=gated.opened)
-                if scan_panel_inputs(root, panel.ancestry).version != gated.inputs.version:
+                rescanned = scan_panel_inputs(root, panel.ancestry, cpra=gated.inputs.cpra)
+                if rescanned.version != gated.inputs.version:
                     raise ObservedViewRefused(f"LD panel {panel.path} changed during the check")
     except (OSError, ValueError, KeyError, IndexError) as exc:
         if isinstance(exc, ObservedViewRefused):

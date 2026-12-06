@@ -3302,7 +3302,7 @@ copies them up from its Dense Component, which read the panel):
 | `ld_panel_digest` | The sha256 defined below. |
 | `ld_panel_ancestry_dir` | `ld_panel_path/<ancestry>`, the directory the blocks were read from. |
 
-A completion is asked for its panel as one `PanelSource`: the root as given, the ancestry and the caller's optional name. Its other tuning (`min_cor`, `thresh`, `release_id`, `n_workers`, `overwrite`) is one `CompletionOptions`.
+A completion is asked for its panel as one `PanelSource`: the root as given, the ancestry and the caller's optional name. Its other tuning (`min_cor`, `thresh`, `release_id`, `n_workers`, `overwrite`, and a 0.4.0 completion's `r2_gram_cache`, §12.2) is one `CompletionOptions`.
 
 **The digest** is the sha256, over the text of one record per input file, in the
 order completion reads them, of `<path relative to <panel>/<ancestry>>`, a line
@@ -3312,7 +3312,7 @@ may read, and no other file under the directory. One enumerator names them
 (`opengwasdb.model.ld_panel_files.panel_input_files`), and the block loader, the
 EAF reader and the digest all take their files from the parts it is built of:
 
-1. For each chromosome directory `list_chromosomes` finds (a link to one is followed), in its sort order, and in each, in file-name order, every `*.tsv` (the EAF reader opens all of them, whether or not a block loads from it, and what it reads becomes `eaf_reference`), each followed by its `.ldeig.npz` and its `.unphased.vcor1.gz`, each if it exists. The `.unphased.vcor1.gz` is hashed whenever it exists, though the loader reads it only where the `.npz` is missing or unreadable: a file completion may read is an input.
+1. For each chromosome directory `list_chromosomes` finds (a link to one is followed), in its sort order, and in each, in file-name order, every `*.tsv` (the EAF reader opens all of them, whether or not a block loads from it, and what it reads becomes `eaf_reference`), each followed by its `.ldeig.npz` and its `.unphased.vcor1.gz`, each if it exists, and, for a 0.4.0 completion of a panel keyed on read, its `<block>.provenance.json` if it exists. The `.unphased.vcor1.gz` is hashed whenever it exists, though the loader reads it only where the `.npz` is missing or unreadable: a file completion may read is an input. A block's `.provenance.json` is read only by a 0.4.0 completion, for the block's sample count (§12.2), so it is an input of a 0.4.0 completion only: the enumerator lists the inputs of the completion's format, and its digest and the inputs its checkpoint binds (below) are of that one list. A 0.3 completion's inputs, its checkpoint's record of them and its digest are those it had before 0.4.0 read the provenance, so a 0.3 checkpoint written before 0.4.0 resumes, and an edited `.provenance.json` changes nothing a 0.3 completion records. `ld-panel-digest` prints the 0.4.0 digest when given `--byte-genome`.
 2. Then `indel_reference.tsv.gz`, `indel_reference.tsv.gz.tbi` and `indel_reference.json` in the ancestry directory, each if it exists.
 3. Then a CPRA-native panel's `cpra_panel.json` (§13.3), if it exists.
 
@@ -3369,7 +3369,9 @@ For an accepted fill at panel EAF `p`, with `h = 2p(1 − p)` and `r` its decode
 
 - **The fit is on the reference-N scale.** Each observed tag enters the LD-block fit as
   `z̃ = z × sqrt(reference_n / n)`, with `s̃e = se × sqrt(n / reference_n)`, weighted by
-  `a = min(1, n / reference_n)` in both the fit and the score. `n` is the tag's source N
+  `a = min(1, n / reference_n)` in the elastic net and in the score. The polynomial rescale
+  after the elastic net is not weighted: the rest of the fit is the 0.3 fit, run on `z̃`.
+  `n` is the tag's source N
   where a Ragged `n` plane holds one, and `reference_n` otherwise, so a Dense release, a
   Hybrid's Dense Component and a Ragged release without an `n` plane fit as before
   (`a = 1`, `z̃ = z`).
@@ -3393,6 +3395,30 @@ predicted from the Analysis's observed tags in the panel, on the panel's Gram ma
 95% retained variance with shrinkage `2 / sqrt(panel n)`. Shrinkage caps it at
 `1 − 2 / sqrt(panel n)`: 0.928 on a 771-sample panel, which makes the SE of a perfectly
 tagged target about 4–5% conservative, and near 1 on a panel of Pan-UKB's size.
+
+`panel n` is the block's own sample count (it differs on X, Y and MT blocks), from the
+record the panel's kind keeps. A CPRA-native panel's manifest (§13.3) records it as
+`cpra_panel.json` → `blocks[<block id>].n`, taken from the manifest the panel's one gate
+verified, never read again. A panel keyed on read records it beside each block, as
+`n_individuals` in `<chr>/<block>.provenance.json` (771 throughout the HGDP+1kGP EUR
+panel), read once, before any block runs, as a bound input of the panel (§12.1). A 0.4.0
+completion refuses a block whose record gives no integer count of at least five, or whose
+panel holds no record of it: it never assumes one. The block's eigendecomposition must reach 95% retained variance; a block whose stored
+eigenvectors cannot is refused, never scored on fewer. With `w` the panel's eigenvectors at
+95% retained variance scaled by the square roots of their eigenvalues, each row scaled down
+to unit variance where it exceeds it and then by `sqrt(1 − 2 / sqrt(panel n))`, and `d` its
+row variance, a target `t`'s score from tags `T` is
+`d_t − w_t' (I + Σ_T a w w' / (1 − a d))⁻¹ w_t`. A completion may be given the panel's
+Gram cache (`--r2-gram-cache`: `<dir>/<chr>/<block>.npz`, ready once the directory holds
+`complete.json`), which holds `I + Σ w w' / (1 − d)` over every row; it then takes the
+non-tags out of that matrix where that touches fewer rows, and gives the same codes. Each
+block's cache must name the SHA-256 of the block's eigendecomposition archive, its variance
+target (0.95), the block's sample count (`n_reference`) and its rank, each equal to the
+panel block's, and hold the basis's row variance and a matrix whose diagonal is the
+basis's; a field it does not name is refused, never taken to match. A checkpoint records
+the cache's absolute path, so a resume opens the same cache from any directory. A fill
+whose code is 0, or whose Z or SE is not finite, is dropped: every fill a 0.4.0 completion
+stores is scored.
 
 **There is no score threshold and no MAF floor.** A user filters on `r2_pred` as on an
 imputation INFO score. The score was calibrated against held-out observations (ADR 0116

@@ -33,7 +33,13 @@ import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
-from opengwasdb.completion.block import REGION_CAP_BP, read_as_planned, run_block
+from opengwasdb.completion.block import (
+    REGION_CAP_BP,
+    BlockScoring,
+    ScoringPlan,
+    read_as_planned,
+    run_block,
+)
 from opengwasdb.completion.checkpoint import (
     CHECKPOINT_FORMAT,
     CPRA_CHECKPOINT_FORMAT,
@@ -100,6 +106,7 @@ from opengwasdb.completion.prepared_panel import (
     prepared_block_path,
     read_prepared_block,
 )
+from opengwasdb.completion.r2_score import gram_cache_param, recorded_gram_cache
 from opengwasdb.completion.reference_eaf import (
     available_reference_eaf,
     completed_eaf_scope,
@@ -231,6 +238,11 @@ class _BlockTask:
     #: The variants at this block's end the next block owns (`shared_endpoints`).
     ceded: frozenset[str] = frozenset()
     prepared_path: Path | None = None
+    #: A 0.4.0 completion's scoring (`BlockScoring`): it completes only the Analyses
+    #: it holds a reference N for, which are those the release keeps fills of.
+    scoring: BlockScoring | None = None
+
+
     #: The inventory the gate verified, which a block read in the worker loads with; a
     #: prepared block was keyed with it in the planner.
     panel: OpenedPanel | None = None
@@ -312,6 +324,8 @@ def _make_reader(task: _BlockTask):
         def read(ai: int) -> tuple[np.ndarray, np.ndarray]:
             return z_obs[:, ai], se_obs[:, ai]
 
+        if task.scoring is not None:
+            return sorted(task.scoring.reference_n), read
         return range(n_analyses), read
 
     return make_reader
@@ -330,6 +344,7 @@ def _run_block(task: _BlockTask) -> BlockCompletionResult | None:
     result = run_block(
         task.tsv_path, task.thresh, task.min_cor, REGION_CAP_BP, reader,
         ceded=lambda _analysis: task.ceded, prepared=prepared, panel=task.panel,
+        scoring=task.scoring,
     )
     if result is None:
         return None
@@ -408,13 +423,16 @@ def start_dense_completion(
     """
     src = source.path
     checkpoint_dir = checkpoint_dir_for(dst)
-    require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
-    ld_dir, ancestry, panel_version = _panel_to_read(checkpoint_dir, panel, gated)
-
+    ancestry = panel.ancestry if gated is None else gated.opened.ancestry
     if impute_analysis_ids is None:
         impute_analysis_ids = derive_impute_analysis_ids(
             read_analyses(source.analyses_path).rows, ancestry
         )
+    _check_scoring_inputs(source, options, impute_analysis_ids, genome)
+    require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
+    ld_dir, ancestry, panel_version = _panel_to_read(
+        checkpoint_dir, panel, gated, cpra=genome is not None
+    )
 
     (checkpoint_dir / "blocks").mkdir(parents=True)
     build_params = {
@@ -429,6 +447,7 @@ def start_dense_completion(
         if impute_analysis_ids is not None
         else None,
         "byte_genome": None,
+        **gram_cache_param(options.r2_gram_cache),
         **({} if genome is None else cpra_checkpoint_inputs(src, source.manifest, genome)),
         **(naming_checkpoint or {}),
     }
@@ -447,18 +466,46 @@ def start_dense_completion(
     return result
 
 
+def _check_scoring_inputs(
+    source: OpenGWASDBStore, options: CompletionOptions, impute_analysis_ids: set[str] | None,
+    genome: CompletionGenome | None,
+) -> None:
+    """`ScoringPlan.check`: a 0.4.0 source's Analyses to fill, by `analysis_index`."""
+
+    def imputed() -> list[tuple[int, Analysis]]:
+        analyses = sorted(
+            read_analysis_records(source.analyses_path), key=lambda a: int(a.analysis_index)
+        )
+        return _imputed(analyses, ancestry_impute_mask(analyses, impute_analysis_ids))
+
+    ScoringPlan.check(
+        options.r2_gram_cache, None if genome is None else imputed,
+        source_format=source.manifest.format_version,
+    )
+
+
+def _imputed(
+    analyses: list[Analysis], impute_mask: np.ndarray | None
+) -> list[tuple[int, Analysis]]:
+    """The ``(analysis_index, Analysis)`` the release keeps fills of (ADR 0028)."""
+    return [
+        (i, a) for i, a in enumerate(analyses) if impute_mask is None or bool(impute_mask[i])
+    ]
+
+
 def _panel_to_read(
-    checkpoint_dir: Path, panel: PanelSource, gated: BoundPanel | None
+    checkpoint_dir: Path, panel: PanelSource, gated: BoundPanel | None, *, cpra: bool
 ) -> tuple[Path, str, PanelInputs]:
     """The panel's root, resolved once, its ancestry, and the inputs the completion binds: those
-    a Hybrid Increment's preflight gated the panel under (``gated``), or captured now."""
+    a Hybrid Increment's preflight gated the panel under (``gated``), or captured now, those a
+    completion of its format (``cpra``, 0.4.0) reads."""
     if gated is not None:
         ld_dir, ancestry = gated.opened.root.parent, gated.opened.ancestry
         check_panel_has_chromosomes(ld_dir, ancestry)
         return ld_dir, ancestry, gated.inputs
     ld_dir, ancestry = Path(panel.path).resolve(), panel.ancestry
     check_panel_has_chromosomes(ld_dir, ancestry)
-    return ld_dir, ancestry, checked_panel_version(checkpoint_dir, ld_dir, ancestry)
+    return ld_dir, ancestry, checked_panel_version(checkpoint_dir, ld_dir, ancestry, cpra=cpra)
 
 
 def resume_dense_completion(
@@ -487,7 +534,7 @@ def resume_dense_completion(
         require_same_cpra_inputs(params, src, manifest, genome)
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
         panel_version = checked_panel_version(
-            checkpoint_dir, ld_dir, params["ancestry"],
+            checkpoint_dir, ld_dir, params["ancestry"], cpra=genome is not None,
             require_attestation=genome is not None and bool(params.get("ld_panel_digest")),
         )
         with bound_panel_inputs(panel_version):
@@ -516,6 +563,7 @@ def _resume_dense_completion(
         options=CompletionOptions(
             min_cor=params["min_cor"], thresh=params["thresh"],
             release_id=params["release_id"], n_workers=n_workers,
+            r2_gram_cache=recorded_gram_cache(params),
         ),
         checkpoint_dir=checkpoint_dir,
         impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
@@ -844,22 +892,30 @@ def _build_union_axis(
     )
 
 
+def _scoring_plan(axis: _UnionAxis, options: CompletionOptions) -> ScoringPlan | None:
+    """A 0.4.0 completion's `ScoringPlan` for the Analyses the release keeps fills of."""
+    if axis.prepared_dir is None:
+        return None
+    return ScoringPlan.read(
+        _imputed(axis.src_analyses, axis.impute_mask), axis.panel, options.r2_gram_cache
+    )
+
+
 def _complete_pending_blocks(
     axis: _UnionAxis,
     src: Path,
     checkpoint_dir: Path,
-    *,
-    min_cor: float,
-    thresh: float,
-    n_workers: int,
+    options: CompletionOptions,
+    scoring: ScoringPlan | None = None,
 ) -> Path:
     """Phase 2 — schedule and run the LD-block completions over the process
     pool (ADR 0023). A block whose checkpoint already exists is skipped; each
     remaining block writes its own checkpoint, so nothing per block is held in
-    the parent (issue 044)."""
+    the parent (issue 044). Every task is planned, and a block ``scoring`` has no
+    panel sample count for refused, before any runs."""
     print(
         f"Running reference completion across {len(axis.tsv_paths):,} LD blocks "
-        f"(n_workers={n_workers})..."
+        f"(n_workers={options.n_workers})..."
     )
     format_version = CHECKPOINT_FORMAT if axis.prepared_dir is None else CPRA_CHECKPOINT_FORMAT
     blocks_dir = checkpoint_blocks_dir(checkpoint_dir, format_version=format_version)
@@ -876,21 +932,22 @@ def _complete_pending_blocks(
                 _BlockTask(
                     tsv_path=tsv_path,
                     source_path=src,
-                    min_cor=min_cor,
-                    thresh=thresh,
+                    min_cor=options.min_cor,
+                    thresh=options.thresh,
                     checkpoint_path=ckpt_path,
                     placement=axis.block_placement.get(tsv_path),
                     ceded=axis.ceded.get(tsv_path, frozenset()),
                     prepared_path=None if axis.prepared_dir is None else prepared_block_path(
                         axis.prepared_dir, tsv_path
                     ),
+                    scoring=None if scoring is None else scoring.block(block_id),
                     panel=axis.panel if axis.prepared_dir is None else None,
                 )
             )
 
     if pending:
         print(f"  {n_existing:,} blocks already checkpointed, {len(pending):,} remaining")
-    run_block_tasks(pending, n_workers, _run_block)
+    run_block_tasks(pending, options.n_workers, _run_block)
     return blocks_dir
 
 
@@ -1275,7 +1332,6 @@ def _run_completion(
     orchestrator over the five phases above, all inside one staged release so
     a failure leaves no half-written store behind (resume reads the per-block
     checkpoints Phase 2 left)."""
-    min_cor, thresh, n_workers = options.min_cor, options.thresh, options.n_workers
     timer = PhaseTimer()
     started = time.monotonic()
     with _staged_completion(dst, checkpoint_dir, ld_dir, ancestry, panel_version) as staged:
@@ -1294,11 +1350,11 @@ def _run_completion(
         src_root = source.arrays(mode="r")
         with _completion_phase(timer, BLOCK_PHASE):
             blocks_dir = _complete_pending_blocks(
-                axis, src, checkpoint_dir, min_cor=min_cor, thresh=thresh, n_workers=n_workers
+                axis, src, checkpoint_dir, options, _scoring_plan(axis, options)
             )
         arrays = _stream_completed_arrays(
             staged, src_root, axis, blocks_dir, ld_dir, ancestry, manifest.encoding, timer,
-            n_workers, options.report_totals,
+            options.n_workers, options.report_totals,
         )
         _write_completed_manifest(
             staged, manifest, source_format_version, axis, arrays, options=options,

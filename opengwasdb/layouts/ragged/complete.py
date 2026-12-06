@@ -48,6 +48,8 @@ from opengwasdb.completion import checkpoint, fill_shards
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
     REGION_CAP_BP,
+    BlockScoring,
+    ScoringPlan,
     read_as_planned,
     run_block,
 )
@@ -83,6 +85,7 @@ from opengwasdb.completion.prepared_panel import (
     prepared_block_path,
     read_prepared_block,
 )
+from opengwasdb.completion.r2_score import gram_cache_param, recorded_gram_cache
 from opengwasdb.completion.reference_eaf import (
     available_reference_eaf,
     completed_eaf_scope,
@@ -173,6 +176,8 @@ class _BlockTask:
     #: Per Analysis, the variants at this block's end the next block owns.
     ceded: dict[int, frozenset[str]] = field(default_factory=dict)
     prepared_path: Path | None = None
+    #: A 0.4.0 completion's scoring of the block's Analyses (`BlockScoring`).
+    scoring: BlockScoring | None = None
     #: The inventory the gate verified, which a block read in the worker loads with; a
     #: prepared block was keyed with it in the planner.
     panel: OpenedPanel | None = None
@@ -345,7 +350,7 @@ def _run_block(task: _BlockTask) -> checkpoint.BlockCompletionResult | None:
         outside=lambda analysis, positions: _outside(
             task, analysis, positions if regional is None else regional
         ),
-        prepared=prepared, panel=task.panel,
+        prepared=prepared, panel=task.panel, scoring=task.scoring,
     )
     if result is None:
         return None
@@ -415,7 +420,7 @@ def _cpra_run(
         return None
     assert naming is not None
     version = checkpoint.checked_panel_version(
-        checkpoint_dir, ld_dir, ancestry, require_attestation=resume,
+        checkpoint_dir, ld_dir, ancestry, cpra=True, require_attestation=resume,
     )
     return _CpraRun(genome, naming, version)
 
@@ -431,6 +436,7 @@ def _start_completion(
     table, impute_analysis_ids, resolved = _check_completion_inputs(
         src, ld_dir, ancestry, cis_window_bp, impute_analysis_ids
     )
+    _check_scoring_inputs(src, options, impute_analysis_ids, genome)
     build_params = {
         "source_path": str(src.resolve()),
         "dest_path": str(dst.resolve()),
@@ -442,6 +448,7 @@ def _start_completion(
         "release_id": options.release_id,
         "impute_analysis_ids": None if impute_analysis_ids is None else sorted(impute_analysis_ids),
         "region_cap_bp": region_cap_bp,
+        **gram_cache_param(options.r2_gram_cache),
         **_region_params(table),
         **({} if genome is None else checkpoint.cpra_checkpoint_inputs(src, manifest, genome)),
         **dbsnp_checkpoint_inputs(naming),
@@ -463,6 +470,22 @@ def _start_completion(
         )
     shutil.rmtree(checkpoint_dir)
     return result
+
+
+def _check_scoring_inputs(
+    src: Path, options: CompletionOptions, impute_analysis_ids: set[str] | None,
+    genome: CompletionGenome | None,
+) -> None:
+    """`ScoringPlan.check`: a 0.4.0 source's Analyses to fill, by `analysis_index`."""
+
+    def imputed() -> list[tuple[int, Analysis]]:
+        analyses, mask = _source_analyses(src, impute_analysis_ids)
+        return [(i, analyses[i]) for i in _imputable_indices(mask, len(analyses))]
+
+    ScoringPlan.check(
+        options.r2_gram_cache, None if genome is None else imputed,
+        source_format=StoreManifest.load(src).format_version,
+    )
 
 
 def resume_ragged_completion(
@@ -516,6 +539,7 @@ def _resume_checked(
                 options=CompletionOptions(
                     min_cor=params["min_cor"], thresh=params["thresh"],
                     release_id=params["release_id"], n_workers=n_workers,
+                    r2_gram_cache=recorded_gram_cache(params),
                 ),
                 checkpoint_dir=checkpoint_dir, impute_analysis_ids=impute_ids,
                 region_cap_bp=params.get("region_cap_bp"), regions=regions, cpra=cpra,
@@ -617,8 +641,16 @@ class _BlockPlan:
     #: Per planned block's TSV, how the plan's read placed its rows (`BlockPlacement`).
     block_placement: dict[Path, BlockPlacement] = field(default_factory=dict)
     prepared_dir: Path | None = None
+    #: A 0.4.0 completion's scoring of its fills (`ScoringPlan`), read before any block runs.
+    scoring: ScoringPlan | None = None
     #: The inventory the gate verified, which every block is loaded with.
     panel: OpenedPanel | None = None
+
+    def block_scoring(self, block_id: str) -> BlockScoring | None:
+        """A 0.4.0 block task's scoring of the Analyses assigned the block (`ScoringPlan`)."""
+        if self.scoring is None:
+            return None
+        return self.scoring.block(block_id, self.block_to_analyses[block_id])
 
     def ceded(self, block_id: str) -> dict[int, frozenset[str]]:
         """Per Analysis, the variants at ``block_id``'s end the next block owns.
@@ -1062,7 +1094,8 @@ def _run_pending_blocks(
     """Phase 2: complete the LD blocks whose checkpoints do not yet exist,
     across the process pool. Each block writes its own checkpoint; the parent
     keeps nothing per block, so an interrupted run resumes from disk (ADR
-    0023, issue 044)."""
+    0023, issue 044). Every task is planned, and a block the plan's scoring has
+    no panel sample count for refused, before any runs."""
     print(
         f"Running reference completion across {len(plan.block_to_tsv):,} LD blocks "
         f"(n_workers={n_workers})..."
@@ -1096,6 +1129,7 @@ def _run_pending_blocks(
                     prepared_path=None if plan.prepared_dir is None else prepared_block_path(
                         plan.prepared_dir, tsv_path
                     ),
+                    scoring=plan.block_scoring(block_id),
                     panel=plan.panel if plan.prepared_dir is None else None,
                 )
             )
@@ -1796,10 +1830,9 @@ def _run_completion(
         axis = _merged_axis(state, plan.new_alids)
         dbsnp = _write_variant_axis(staged.path, state, axis, None if cpra is None else cpra.naming)
         encode_plan = _encode_plan(src, ld_dir, ancestry, manifest, axis, state.n_analyses, plan)
+        plan.scoring = _scoring_plan(state, options, cpra, opened)
         csr = _checkpoint_and_assemble(
-            staged, plan, axis,
-            checkpoint_dir=checkpoint_dir,
-            n_workers=n_workers,
+            staged, plan, axis, checkpoint_dir=checkpoint_dir, n_workers=n_workers,
             min_cor=min_cor,
             thresh=thresh,
             region_cap_bp=region_cap_bp,
@@ -1824,6 +1857,16 @@ def _run_completion(
             source_format_version=source_format_version,
         )
         return _completion_result(dst, state, axis, csr, plan)
+
+
+def _scoring_plan(
+    state: _SourceState, options: CompletionOptions, cpra: _CpraRun | None,
+    panel: OpenedPanel | None,
+) -> ScoringPlan | None:
+    """A 0.4.0 completion's `ScoringPlan` for the Analyses it completes."""
+    if cpra is None:
+        return None
+    return ScoringPlan.read(_imputable_analyses(state), panel, options.r2_gram_cache)
 
 
 def _source_eaf_baseline(source_path: Path) -> np.ndarray | None:

@@ -121,7 +121,7 @@ def test_block_pool_interrupted_while_joining_pending_result(
     assert str(matrix) in str(later)
     assert (checkpoint / "panel-read-version").read_text() == "unverified\n"
     with pytest.raises(ValueError, match="worker.*--overwrite"):
-        checked_panel_version(checkpoint, panel, "EUR")
+        checked_panel_version(checkpoint, panel, "EUR", cpra=False)
     assert "Restart" in str(raised.value)
 
 
