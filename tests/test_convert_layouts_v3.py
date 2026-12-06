@@ -131,8 +131,15 @@ def test_the_group_leaf_maps_accept_the_defined_members_and_refuse_the_rest():
         "p_value",
         "eaf",
         "imputed",
+        "r2_pred",
     ):
         assert role_for_array_path(f"top_hits/p_5e_04/{leaf}") is ArrayRole.TOP_HIT_INDEX
+    # The score plane sits where `imputed` does: the Dense grid and the Ragged sequence (#559).
+    assert role_for_array_path("r2_pred") is role_for_array_path("imputed")
+    assert role_for_array_path("ragged/r2_pred") is role_for_array_path("ragged/imputed")
+    assert role_for_array_path("indexed_subsets/panel/r2_pred") is ArrayRole.INDEXED_SUBSET_PLANE
+    assert role_for_array_path("indexed_subsets/r2_pred") is None
+    assert role_for_array_path("indexed_subsets/panel/mystery") is None
     for leaf in ("rho", "n_null", "variant_index"):
         assert role_for_array_path(f"rho/{leaf}") is ArrayRole.RHO_ARRAY
     # An unknown leaf, and a tier that is not exactly one segment, are refused.

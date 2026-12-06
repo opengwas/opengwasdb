@@ -247,7 +247,7 @@ def component_variant_chunk(group: Any) -> int | None:
     """
     if group is None:
         return None
-    for sibling in ("eaf", "z", "imputed", "variant_index"):
+    for sibling in ("eaf", "z", "imputed", R2_PRED, "variant_index"):
         if sibling in group and group[sibling].ndim:
             return int(inner_chunk_of(group[sibling])[0])
     return None
@@ -741,6 +741,17 @@ SE_COEFFICIENTS = ArrayRole.SE_COEFFICIENTS.value
 #: completion, so that splice codes each added SE from the value a union build codes
 #: from, never a `float16` rounding (#355). No release a reader queries holds it.
 SE_EXACT = "se_exact"
+#: The 0.4.0 Reference-Completed score plane (epic #556): one `uint8` code per cell, fill
+#: `R2_NONE`, beside or in place of `imputed`, with the same shape, chunks and alignment.
+R2_PRED = "r2_pred"
+#: The stored imputed mask: 0.3.x's boolean `imputed`, or 0.4.0's `r2_pred` score code.
+MASK_PLANES = ("imputed", R2_PRED)
+
+
+def mask_plane(group: Any) -> str | None:
+    """The name of the stored imputed mask a group carries: `imputed` (0.3.x), else
+    `r2_pred` (0.4.0); None where it holds neither."""
+    return next((name for name in MASK_PLANES if name in group), None)
 
 #: The Dense roles, by array path, for a Dense Observed-Only or
 #: Reference-Completed `data.zarr`.  The converter walks the source tree and
@@ -753,6 +764,7 @@ _DENSE_ROLES_BY_NAME: Mapping[str, ArrayRole] = MappingProxyType(
         "se": ArrayRole.DENSE_STATISTIC_PLANE,
         "eaf": ArrayRole.DENSE_STATISTIC_PLANE,
         "imputed": ArrayRole.DENSE_IMPUTED_MASK,
+        R2_PRED: ArrayRole.DENSE_IMPUTED_MASK,
         "on_panel": ArrayRole.DENSE_ON_PANEL,
         "eaf_baseline": ArrayRole.PER_VARIANT,
         "eaf_reference": ArrayRole.PER_VARIANT,
@@ -782,6 +794,7 @@ _RAGGED_ROLES_BY_NAME: Mapping[str, ArrayRole] = MappingProxyType(
         "variant_index": ArrayRole.ASSOCIATION_SEQUENCE,
         "eaf": ArrayRole.ASSOCIATION_SEQUENCE,
         "imputed": ArrayRole.ASSOCIATION_SEQUENCE,
+        R2_PRED: ArrayRole.ASSOCIATION_SEQUENCE,
         "n": ArrayRole.ASSOCIATION_SEQUENCE,
         "offsets": ArrayRole.ASSOCIATION_OFFSETS,
         "eaf_baseline": ArrayRole.RAGGED_PER_VARIANT,
@@ -816,6 +829,7 @@ _BY_VARIANT_ROLES_BY_LEAF: Mapping[str, ArrayRole] = MappingProxyType(
         "se": ArrayRole.ASSOCIATION_SEQUENCE,
         "eaf": ArrayRole.ASSOCIATION_SEQUENCE,
         "imputed": ArrayRole.ASSOCIATION_SEQUENCE,
+        R2_PRED: ArrayRole.ASSOCIATION_SEQUENCE,
         "n": ArrayRole.ASSOCIATION_SEQUENCE,
         "z_overflow_index": ArrayRole.RAGGED_EXCEPTION_TABLE,
         "z_overflow_value": ArrayRole.RAGGED_EXCEPTION_TABLE,
@@ -888,6 +902,7 @@ _TOP_HIT_ROLES_BY_LEAF: Mapping[str, ArrayRole] = MappingProxyType(
         "p_value": ArrayRole.TOP_HIT_INDEX,
         "eaf": ArrayRole.TOP_HIT_INDEX,
         "imputed": ArrayRole.TOP_HIT_INDEX,
+        R2_PRED: ArrayRole.TOP_HIT_INDEX,
     }
 )
 
@@ -916,6 +931,11 @@ def _grouped_role(head: str, rest: str) -> ArrayRole | None:
         return _top_hit_tier_role(rest)
     if head == "rho":
         return _RHO_ROLES_BY_LEAF.get(rest)
+    if head == "indexed_subsets":
+        # `indexed_subsets/<name>/r2_pred`: the score aligned with the subset's planes
+        # (spec §15.1). The other subset members are laid out by their own writer.
+        _name, _, leaf = rest.partition("/")
+        return ArrayRole.INDEXED_SUBSET_PLANE if leaf == R2_PRED and _name else None
     if head == "ragged":
         return _ragged_group_role(rest)
     return None
