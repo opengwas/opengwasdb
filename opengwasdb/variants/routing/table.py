@@ -577,10 +577,7 @@ class RouteTable:
         association would be misplaced in silence. The keys the integer cannot
         spell exactly are hashed by `keys.key_hash`.
         """
-        if not axes or max(len(axis) for axis in axes) >= np.iinfo(np.int32).max:
-            raise ValueError("a route table needs one or more axes, each shorter than int32")
-        if drops and verdicts is None:
-            raise ValueError("a route table given drops by declaration needs the verdicts")
+        _refuse_unbuildable(axes, verdicts, drops)
         indices = [{alid: i for i, alid in enumerate(axis)} for axis in axes]
         sites, targets, axis_ids, swapped = _placed_sites(site_alid, reoriented, indices)
         del indices
@@ -600,13 +597,10 @@ class RouteTable:
             ),
             unplaced_names=unplaced_names,
         )
-        hashed = int(hash_tagged(keys.values).sum())
         log.info(
             "Pass 2 lookup: %d variant keys, %d of them hashed and matched on the full key, "
             "%d re-oriented by the lift",
-            len(keys),
-            hashed,
-            int(swaps.sum()),
+            len(keys), int(hash_tagged(keys.values).sum()), int(swaps.sum()),
         )
         return table
 
@@ -896,6 +890,19 @@ class RouteTable:
         changed = admits & (said == ADMITS[True]) & ((verdict & CHANGED) != 0)
         verified = admits & (said == ADMITS_UNPLACED)
         return kept, int(np.count_nonzero(changed)), int(np.count_nonzero(verified))
+
+
+def _refuse_unbuildable(
+    axes: Sequence[Sequence[str]],
+    verdicts: Callable[[SourceKey], int] | None,
+    drops: Collection[tuple[str, bool]],
+) -> None:
+    """Refuse what `RouteTable.build` cannot build: no axis, or one too long for int32,
+    and drops by declaration with no verdicts to add them to."""
+    if not axes or max(len(axis) for axis in axes) >= np.iinfo(np.int32).max:
+        raise ValueError("a route table needs one or more axes, each shorter than int32")
+    if drops and verdicts is None:
+        raise ValueError("a route table given drops by declaration needs the verdicts")
 
 
 def _split_unplaced(
