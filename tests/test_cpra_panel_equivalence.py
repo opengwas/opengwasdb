@@ -21,6 +21,7 @@ float64, before the checkpoint encodes them: an encoding's rounding would hide a
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +144,10 @@ def panels(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     (legacy / stem.with_suffix(".tsv").name).write_text("\n".join(lines) + "\n")
     np.savez(legacy / stem.with_suffix(".ldeig.npz").name, values=values,
              vectors=sign[:, None] * vectors)
+    # A panel keyed on read states each block's sample count, the native one's N: the score
+    # shrinks by it, and z and SE follow the score (#556).
+    (legacy / f"{stem.name}.provenance.json").write_text(
+        json.dumps({"n_individuals": N}), encoding="utf-8")
     return stem.with_suffix(".tsv"), legacy / stem.with_suffix(".tsv").name
 
 
@@ -207,7 +212,7 @@ def completed(
         def kept(*args: Any, _fills: Fills = fills, _run: Any = run, **kwargs: Any) -> Any:
             result = _run(*args, **kwargs)
             for fill in [] if result is None else result.fills.tolist():
-                local, _analysis, z, se = fill
+                local, _analysis, z, se, *_code = fill
                 _fills[result.alids[local]] = (z, se)
             return result
 

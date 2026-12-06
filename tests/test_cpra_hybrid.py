@@ -591,9 +591,10 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     mapped = np.load(dest / "dense" / "dense_to_shared.npy")
     panel_keys = [keys[row] for row in mapped]
     assert "1:100011:C:T" in panel_keys and "1:100015:C:A" not in panel_keys
-    imputed = open_release(dest / "dense").arrays()["imputed"]
-    assert int(imputed[panel_keys.index("1:100011:C:T"), 2]) == 0
-    assert all(int(imputed[panel_keys.index(key), 0]) == 1 for key in added)
+    codes = open_release(dest / "dense").arrays()["r2_pred"]
+    # The crossover is an observation (code 255, no score); an added cell holds its fill's.
+    assert int(codes[panel_keys.index("1:100011:C:T"), 2]) == 255
+    assert all(0 < int(codes[panel_keys.index(key), 0]) < 255 for key in added)
     assert not list((dest / "dense").glob("variant_*.npy"))
     assert not (dest / "dense" / "variants.tsv.gz").exists()
     check = check_observed_view(src, dest, seed=2)
