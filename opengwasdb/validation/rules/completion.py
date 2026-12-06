@@ -32,6 +32,7 @@ from opengwasdb.store.arrays import MASK_PLANES, R2_PRED, mask_plane
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
+from opengwasdb.store_reader.encoding.plan import expected_mask_array
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.validation.rule import Check, Kind, Rule, Severity, Skip, Target
 from opengwasdb.validation.rules.associations import (
@@ -60,8 +61,13 @@ SCORED_LAYOUTS = frozenset({PrimaryStorageLayout.DENSE})
 
 
 def _scored_component(target: Target) -> bool:
-    """A 0.4.0 completed component of a layout whose writer stores `r2_pred`."""
-    return completed(target) and is_0_4_0(target) and target.layout in SCORED_LAYOUTS
+    """A completed component of a layout whose writer stores `r2_pred`, in a format whose
+    completed components store it: ogquery says which array that is (`expected_mask_array`)."""
+    return (
+        completed(target)
+        and target.layout in SCORED_LAYOUTS
+        and expected_mask_array(True, target.store.manifest.format_version) == R2_PRED
+    )
 
 
 def score_required(target: Target) -> Iterator[str]:

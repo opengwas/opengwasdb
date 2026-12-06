@@ -245,15 +245,40 @@ def test_a_component_with_both_masks_names_the_pair() -> None:
     assert list(completion.one_mask(_r2_grid())) == []
 
 
-def test_a_0_4_0_component_carrying_imputed_is_refused_where_its_layout_stores_r2_pred() -> None:
+def _carrying_imputed(layout: PrimaryStorageLayout, format_version: str, kind: Kind) -> Target:
+    from types import SimpleNamespace
+
+    manifest = SimpleNamespace(
+        primary_layout=layout, format_version=format_version,
+        completion_state=CompletionState.REFERENCE_COMPLETED, provenance={},
+    )
     flags = zarr.group()
     flags.create_array("imputed", shape=(2, 2), dtype="uint8")
-    assert list(completion.score_required(_grid(flags, n_variants=2))) == [
+    target = Target(kind, "data.zarr", SimpleNamespace(manifest=manifest), group=flags)
+    target.remember("n_variants", lambda: 2)
+    target.remember("n_analyses", lambda: 2)
+    return target
+
+
+def _score_required(target: Target) -> list[str]:
+    """What the registered rule says of `target`: its `when`, kinds and order apply."""
+    rule = next(r for r in completion.CHECKS if r.name == "completion.score_required")
+    return [f.message for f in evaluate([rule], [target]).findings if f.severity is Severity.ERROR]
+
+
+def test_a_0_4_0_component_carrying_imputed_is_refused_where_its_layout_stores_r2_pred() -> None:
+    dense_040 = _carrying_imputed(PrimaryStorageLayout.DENSE, "0.4.0", Kind.GRID)
+    assert _score_required(dense_040) == [
         "data.zarr/imputed is present in a 0.4.0 Reference-Completed component, which stores "
         "its imputed cells as data.zarr/r2_pred (an `imputed` mask belongs to format 0.3.x)"
     ]
     assert list(completion.score_required(_r2_grid())) == []
-    assert PrimaryStorageLayout.DENSE in completion.SCORED_LAYOUTS
+    # 0.3.x keeps `imputed`: ogquery names no score plane for that format.
+    assert _score_required(_carrying_imputed(PrimaryStorageLayout.DENSE, "0.3.0", Kind.GRID)) == []
+    # A layout whose writer has not converted yet is not in the set: #561 and #562 add theirs.
+    ragged = _carrying_imputed(PrimaryStorageLayout.RAGGED, "0.4.0", Kind.CSR)
+    assert PrimaryStorageLayout.RAGGED not in completion.SCORED_LAYOUTS
+    assert _score_required(ragged) == []
 
 
 def test_a_tier_copy_of_an_r2_pred_code_is_held_to_the_plane(
