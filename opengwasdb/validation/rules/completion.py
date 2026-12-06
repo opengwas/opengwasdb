@@ -27,6 +27,7 @@ from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
 from opengwasdb.model.record_values import is_count, is_sha256
+from opengwasdb.store.arrays import MASK_PLANES, R2_PRED, mask_plane
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
@@ -43,11 +44,20 @@ from opengwasdb.validation.rules.csr import is_overflow
 from opengwasdb.validation.rules.encoding import plane_label
 from opengwasdb.validation.rules.release import REQUIRED, FoldByFormat
 from opengwasdb.validation.rules.variants import is_0_4_0
-from opengwasdb.validation.scans import ASSOCIATIONS, Block, sequence_offsets
+from opengwasdb.validation.scans import ASSOCIATIONS, Block, score_plane_problem, sequence_offsets
 from opengwasdb.validation.scans import completed as release_completed
 
 #: The rule every value rule on a completed grid runs after.
 MASK = "completion.mask"
+
+
+def _carries_imputed(target: Target) -> bool:
+    """A completed component whose mask is `imputed`'s: not one that scores its fills."""
+    return completed(target) and R2_PRED not in target.group
+
+
+def _carries_r2_pred(target: Target) -> bool:
+    return completed(target) and R2_PRED in target.group
 
 
 def completed(target: Target) -> bool:
@@ -66,14 +76,21 @@ def mask(target: Target) -> Iterator[str]:
 def _grid_mask(target: Target) -> Iterator[str]:
     """`on_panel` is a 1-D array of about `n_variants` bytes, read once for the run."""
     group = target.group
-    missing = [name for name in ("imputed", "on_panel") if name not in group]
+    plane = mask_plane(group)
+    missing = [name for name in (plane or "imputed", "on_panel") if name not in group]
     if missing:
         yield from (f"reference-completed store is missing data.zarr/{name}" for name in missing)
         return
     n_variants, n_analyses = grid_counts(target)
-    shape = tuple(group["imputed"].shape)
-    if shape != (n_variants, n_analyses):
-        yield f"data.zarr/imputed shape {shape} does not match {(n_variants, n_analyses)}"
+    for name in _held_planes(group):
+        shape = tuple(group[name].shape)
+        if shape != (n_variants, n_analyses):
+            yield f"data.zarr/{name} shape {shape} does not match {(n_variants, n_analyses)}"
+    yield from _on_panel_problems(target, n_variants)
+
+
+def _on_panel_problems(target: Target, n_variants: int) -> Iterator[str]:
+    group = target.group
     on_panel = target.remember("on_panel", lambda: np.asarray(group["on_panel"][:]))
     if len(on_panel) != n_variants:
         yield f"data.zarr/on_panel has {len(on_panel)} entries but expected {n_variants}"
@@ -84,18 +101,77 @@ def _grid_mask(target: Target) -> Iterator[str]:
 def _sequence_mask(target: Target) -> Iterator[str]:
     """A completed sequence carries an `imputed` flag for every association."""
     group = target.group
-    if "imputed" not in group:
+    if mask_plane(group) is None:
         yield "reference-completed store is missing data.zarr/ragged/imputed"
         return
     n_assoc = int(sequence_offsets(target)[-1])
-    held = array_length(group["imputed"])
-    if held != n_assoc:
-        yield f"data.zarr/ragged/imputed has {held} entries but offsets imply {n_assoc}"
+    for name in _held_planes(group):
+        held = array_length(group[name])
+        if held != n_assoc:
+            yield f"data.zarr/ragged/{name} has {held} entries but offsets imply {n_assoc}"
+
+
+def _mask_label(target: Target) -> str:
+    """The stored mask a message names: the plane the component carries."""
+    return plane_label(target, mask_plane(target.group) or "imputed")
+
+
+def _held_planes(group: Any) -> list[str]:
+    return [name for name in MASK_PLANES if name in group]
+
+
+def one_mask(target: Target) -> Iterator[str]:
+    """A component carries one imputed mask: `imputed` or `r2_pred`, never both.
+
+    Which would the readers believe? A release that holds both says two things about
+    the same cells, and the scan judges only `imputed` then.
+    """
+    if len(_held_planes(target.group)) > 1:
+        yield (
+            f"{plane_label(target, 'imputed')} and {plane_label(target, R2_PRED)} are both "
+            "present: a component carries one imputed mask, `imputed` or `r2_pred`, not both"
+        )
+
+
+def r2_pred_dtype(target: Target) -> Iterator[str]:
+    """Every `r2_pred` array of the component, the Ragged by-variant copy included, is `uint8`
+    with fill value 255, so a code reads back as the byte it was written as (spec §15.1)."""
+    group = target.group
+    copies = [(R2_PRED, group[R2_PRED])] if R2_PRED in group else []
+    if target.kind is Kind.CSR and "by_variant" in group and R2_PRED in group["by_variant"]:
+        copies.append((f"by_variant/{R2_PRED}", group["by_variant"][R2_PRED]))
+    for name, array in copies:
+        problem = score_plane_problem(array)
+        if problem is not None:
+            yield f"{plane_label(target, name)} {problem} (spec §15.1)"
+
+
+def _code_zero_cells(_target: Target, block: Block) -> int:
+    if block.r2_codes is None:
+        return 0
+    return int(np.count_nonzero(block.r2_codes == 0))
+
+
+def _judge_code_zero(target: Target, n: int) -> Iterator[str]:
+    """A fill whose code is 0 is dropped, never stored (spec §15)."""
+    if n:
+        yield (
+            f"{plane_label(target, R2_PRED)} holds {n:,} cell(s) with code 0: "
+            "a fill whose score code is 0 is dropped, not stored"
+        )
 
 
 def _judge_binary(target: Target, total: Tally) -> Iterator[str]:
     if total.flags_not_binary:
         yield f"{plane_label(target, 'imputed')} contains values other than 0 and 1"
+
+
+def _missing_value_findings(total: Tally, held: str, cells: str) -> Iterator[str]:
+    """The presence verdict both forms of the mask share: what an imputed cell lacks."""
+    if total.imputed_z_missing:
+        yield f"{held} {cells} have missing z-scores"
+    if total.imputed_se_missing:
+        yield f"{held} {cells} have NaN se values"
 
 
 def _judge_present(target: Target, total: Tally) -> Iterator[str]:
@@ -106,12 +182,16 @@ def _judge_present(target: Target, total: Tally) -> Iterator[str]:
     `validate --format json`; #378 can drop it (ADR 0074).
     """
     cells = "cells" if target.kind is Kind.GRID else "rows"
-    if total.imputed_z_missing:
-        yield f"imputed=1 {cells} have missing z-scores"
-    if total.imputed_se_missing:
-        yield f"imputed=1 {cells} have NaN se values"
+    yield from _missing_value_findings(total, "imputed=1", cells)
     if target.kind is Kind.CSR and total.imputed_z_missing:
         yield "missing z rows have imputed=1 (inconsistent)"
+
+
+def _judge_r2_present(target: Target, total: Tally) -> Iterator[str]:
+    """The same presence rule for a component that scores its fills: a code other than
+    255 marks a cell imputed, and an imputed cell carries both Z and SE (spec §15)."""
+    cells = "cells" if target.kind is Kind.GRID else "rows"
+    yield from _missing_value_findings(total, "r2_pred code != 255", cells)
 
 
 def _off_panel_imputed(_target: Target, block: Block) -> int:
@@ -134,7 +214,7 @@ def _imputed_per_analysis(_target: Target, block: Block) -> np.ndarray:
 def _judge_declaration(target: Target, total: np.ndarray) -> Iterator[str]:
     counts = np.zeros(_n_analyses(target), dtype=np.int64) + total
     errors: list[str] = []
-    label = plane_label(target, "imputed")
+    label = _mask_label(target)
     for path in _analyses_paths(target):
         declaration_matches_mask(path, counts, errors, label)
     yield from errors
@@ -238,7 +318,7 @@ def _judge_imputed_total(target: Target, total: np.ndarray) -> Iterator[str]:
     notices it is high. Every `analyses.tsv` that declares it is judged.
     """
     counts = np.zeros(_n_analyses(target), dtype=np.int64) + total
-    label = plane_label(target, "imputed")
+    label = _mask_label(target)
     for path in _analyses_paths(target):
         declared_rows, problems = _declared_totals(path, len(counts))
         yield from problems
@@ -349,7 +429,7 @@ def _judge_recorded_total(target: Target, total: np.ndarray) -> Iterator[str]:
     for figure in sorted(set(recorded) - {actual}):
         yield (
             f"{name} states {figure:,} imputed cells but "
-            f"{plane_label(target, 'imputed')} marks {actual:,}: {abs(figure - actual):,} "
+            f"{_mask_label(target)} marks {actual:,}: {abs(figure - actual):,} "
             f"{'more' if figure > actual else 'fewer'} than the release holds"
         )
 
@@ -646,6 +726,14 @@ def _read_a_native_panel(record: Mapping[str, Any]) -> bool:
 CHECKS: tuple[Rule, ...] = (
     Check(name=MASK, kinds=Kind.GRID | Kind.CSR, when=completed, after=(REQUIRED,), run=mask),
     Check(
+        name="completion.one_mask", kinds=Kind.GRID | Kind.CSR, when=completed,
+        after=(REQUIRED,), run=one_mask,
+    ),
+    Check(
+        name="completion.r2_pred_dtype", kinds=Kind.GRID | Kind.CSR, when=completed,
+        after=(REQUIRED,), run=r2_pred_dtype,
+    ),
+    Check(
         name="completion.ld_panel", kinds=Kind.RELEASE, when=release_completed,
         after=(REQUIRED,), run=panel_consistent,
     ),
@@ -665,13 +753,26 @@ RULES: tuple[Rule, ...] = (
     value_fold(
         "completion.mask_binary", Tally(), tally, _judge_binary, when=completed, witnesses=()
     ),
+    # A fill whose code is 0 is dropped before it is stored.
+    value_fold(
+        "completion.r2_pred_code_zero", 0, _code_zero_cells, _judge_code_zero,
+        when=_carries_r2_pred,
+    ),
     # Completion admits an imputed cell only with a finite Z and a finite, positive SE.
     value_fold(
         "completion.imputed_present",
         Tally(),
         tally,
         _judge_present,
-        when=completed,
+        when=_carries_imputed,
+        witnesses=("z_nonfinite", "se_unusable"),
+    ),
+    value_fold(
+        "completion.r2_pred_present",
+        Tally(),
+        tally,
+        _judge_r2_present,
+        when=_carries_r2_pred,
         witnesses=("z_nonfinite", "se_unusable"),
     ),
     value_fold(

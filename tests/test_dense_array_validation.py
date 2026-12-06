@@ -19,14 +19,16 @@ from typing import Any
 import numpy as np
 import zarr
 
+from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store import open_store
 from opengwasdb.store_reader import top_hits as reader_top_hits
 from opengwasdb.store_reader.encoding.codec import EAF_BASELINE, EAF_REFERENCE
 from opengwasdb.store_reader.encoding.plan import SeEncoding, StoreEncoding, ZEncoding
 from opengwasdb.store_reader.enums import CompletionState
+from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.validation import RULES, validate_store
-from opengwasdb.validation.rule import Fold, Kind, Target
-from opengwasdb.validation.rules import associations
+from opengwasdb.validation.rule import Fold, Kind, Severity, Target
+from opengwasdb.validation.rules import associations, completion
 from opengwasdb.validation.run import evaluate
 from opengwasdb.validation.scans import Block
 
@@ -188,6 +190,128 @@ def test_an_off_panel_row_with_an_imputed_cell_fails() -> None:
     ]
     on_panel_only = Block.of(z, z, imputed=imputed[::-1].copy(), on_panel=on_panel)
     assert _judged("completion.off_panel", [on_panel_only]) == []
+
+
+def _r2_grid() -> Target:
+    """A grid target whose group carries an `r2_pred` plane, so its rules word themselves so."""
+    group = zarr.group()
+    group.create_array("r2_pred", shape=(2, 2), dtype="uint8", fill_value=255)
+    return _grid(group, n_variants=2)
+
+
+def test_a_code_below_255_is_an_imputed_cell_to_every_imputed_rule() -> None:
+    """One imputed predicate (#559): the existing rules judge `r2_pred` unchanged."""
+    codes = np.array([[255, 200], [7, 255]], dtype=np.uint8)
+    on_panel = np.array([1, 0], dtype=np.uint8)
+    z = np.ones((2, 2), dtype=np.float32)
+    block = Block.of(z, z, r2_codes=codes, on_panel=on_panel)
+    assert block.imputed_cells.tolist() == [1, 1]  # a 200 and a 7, one in each Analysis
+    assert block.imputed is not None and block.imputed.tolist() == [[0, 1], [1, 0]]
+    assert _judged("completion.off_panel", [block], _r2_grid()) == [
+        "off-panel (on_panel=0) rows have imputed=1 cells — off-panel is never imputable"
+    ]
+
+
+def test_a_code_of_0_fails_by_name() -> None:
+    clean = Block.of([[1.0, 1.0]], [[1.0, 1.0]], r2_codes=[[255, 3]])
+    zero = Block.of([[1.0, 1.0]], [[1.0, 1.0]], r2_codes=[[0, 3]], offset=2)
+    assert _judged("completion.r2_pred_code_zero", [clean], _r2_grid()) == []
+    assert _judged("completion.r2_pred_code_zero", [clean, zero], _r2_grid()) == [
+        "data.zarr/r2_pred holds 1 cell(s) with code 0: a fill whose score code is 0 is "
+        "dropped, not stored"
+    ]
+
+
+def test_a_code_where_z_or_se_is_missing_fails_by_name() -> None:
+    z = np.array([[np.nan, 1.0]], dtype=np.float32)
+    se = np.array([[np.nan, np.nan]], dtype=np.float32)
+    block = Block.of(z, se, r2_codes=[[10, 255]])
+    assert _judged("completion.r2_pred_present", [block], _r2_grid()) == [
+        "r2_pred code != 255 cells have missing z-scores",
+        "r2_pred code != 255 cells have NaN se values",
+    ]
+    present = Block.of([[1.0, 1.0]], [[1.0, 1.0]], r2_codes=[[10, 255]])
+    assert _judged("completion.r2_pred_present", [present], _r2_grid()) == []
+
+
+def test_a_component_with_both_masks_names_the_pair() -> None:
+    both = zarr.group()
+    both.create_array("imputed", shape=(2, 2), dtype="uint8")
+    both.create_array("r2_pred", shape=(2, 2), dtype="uint8")
+    assert list(completion.one_mask(_grid(both, n_variants=2))) == [
+        "data.zarr/imputed and data.zarr/r2_pred are both present: a component carries "
+        "one imputed mask, `imputed` or `r2_pred`, not both"
+    ]
+    assert list(completion.one_mask(_r2_grid())) == []
+
+
+def test_a_tier_copy_of_an_r2_pred_code_is_held_to_the_plane(
+    dense_store_path: pathlib.Path,
+) -> None:
+    """A tier copies the plane's code, so another score for an imputed cell, or a score
+    on a cell the plane leaves unscored, is a disagreeing copy (#559)."""
+    root = open_store(dense_store_path).arrays(mode="r+")
+    tiers = reader_top_hits.index_group(root)
+    keys = list(tiers)
+    row, col = int(tiers[keys[0]]["variant_index"][0]), int(tiers[keys[0]]["analysis_index"][0])
+    codes = np.full(root["z"].shape, 255, dtype=np.uint8)
+    codes[row, col] = 100
+    store_arrays.create_array(
+        root, "r2_pred", ArrayRole.DENSE_IMPUTED_MASK, data=codes, fill_value=255
+    )
+    for key in keys:
+        n = int(tiers[key]["variant_index"].shape[0])
+        copy = np.full(n, 255, dtype=np.uint8)
+        copy[tiers[key]["variant_index"][:] == row] = 100
+        store_arrays.create_array(
+            tiers[key], "r2_pred", ArrayRole.TOP_HIT_INDEX, data=copy, fill_value=255
+        )
+    assert validate_store(dense_store_path).ok
+
+    for key in keys:
+        copy = np.asarray(tiers[key]["r2_pred"][:])
+        copy[copy != 255] = 101  # still imputed, another score
+        tiers[key]["r2_pred"][:] = copy
+
+    result = validate_store(dense_store_path)
+    failed = {f.rule for f in result.findings if f.severity is Severity.ERROR}
+    assert failed == {"top_hits.imputed"}, result.findings
+    assert sorted(f.message for f in result.of("top_hits.imputed")) == sorted(
+        f"top-hit index {key} contains imputed value inconsistent with imputed array"
+        for key in keys
+    )
+
+
+def test_a_tier_score_copy_must_have_the_tier_s_shape(
+    dense_store_path: pathlib.Path,
+) -> None:
+    """Aligned, not only typed: a copy of any other shape is refused, a (1, 1) and a (1, 2) one
+    as surely as a longer one."""
+    root = open_store(dense_store_path).arrays(mode="r+")
+    tiers = reader_top_hits.index_group(root)
+    key = sorted(tiers)[0]
+    n = int(tiers[key]["variant_index"].shape[0])
+    for shape in ((1, 1), (1, 2), (n, 2), (n + 1,)):
+        if "r2_pred" in tiers[key]:
+            del tiers[key]["r2_pred"]
+        # The seam lays out only a 1-D tier column, so a 2-D copy is made by hand, and its
+        # layout is a `zarr.format` finding of its own.
+        if len(shape) == 1:
+            store_arrays.create_array(
+                tiers[key], "r2_pred", ArrayRole.TOP_HIT_INDEX, shape=shape, dtype="uint8",
+                fill_value=255,
+            )
+        else:
+            tiers[key].create_array("r2_pred", shape=shape, dtype="uint8", fill_value=255)
+        result = validate_store(dense_store_path)
+        failed = {
+            f.rule: [x.message for x in result.of(f.rule)]
+            for f in result.findings if f.severity is Severity.ERROR
+        }
+        assert set(failed) == {"top_hits.structure", *(["zarr.format"] if len(shape) == 2 else [])}
+        assert failed["top_hits.structure"] == [
+            f"top-hit index {key} r2_pred has shape {shape}, not ({n},) (spec §15.1)"
+        ], shape
 
 
 def test_a_decoded_frequency_outside_0_1_fails() -> None:

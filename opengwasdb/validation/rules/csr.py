@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+from opengwasdb.store.arrays import mask_plane
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
@@ -82,7 +83,7 @@ def analyses_match(target: Target) -> Iterator[str]:
 
 def observed_only(target: Target) -> Iterator[str]:
     """A Ragged Overflow is off-panel, so nothing in it can have been imputed."""
-    if "imputed" in target.group:
+    if mask_plane(target.group) is not None:
         yield (
             "Ragged Overflow has an imputed array — the overflow is off-panel and "
             "must never be imputed (always observed)"

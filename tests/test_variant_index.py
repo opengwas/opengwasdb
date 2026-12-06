@@ -106,7 +106,7 @@ def test_path_mapper_learns_the_index_leaves() -> None:
     assert store_arrays.role_for_array_path("ragged/by_variant/offsets") is (
         store_layout.ArrayRole.RAGGED_PER_VARIANT
     )
-    for leaf in _CORE_LEAVES + ("eaf", "imputed"):
+    for leaf in _CORE_LEAVES + ("eaf", "imputed", "r2_pred"):
         assert store_arrays.role_for_array_path(f"ragged/by_variant/{leaf}") is (
             store_layout.ArrayRole.ASSOCIATION_SEQUENCE
         )

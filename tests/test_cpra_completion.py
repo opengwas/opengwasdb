@@ -697,3 +697,172 @@ def test_the_cli_takes_byte_genome(
     assert _manifest(dst)["format_version"] == "0.4.0"
     assert {k for k, v in _cells(dst).items() if v[4]} == set(_IMPUTED)
     shutil.rmtree(dst)
+
+
+# ── #559: an r2_pred plane beside the cells, judged by the rules that judge `imputed` ──
+
+
+def _r2_completed(completed: Path) -> Path:
+    from tests.r2_pred_planes import convert
+
+    converted = convert(completed)
+    assert converted[0] == "<root>"
+    tiers = converted[1:]
+    assert tiers, "the fixture's top-hit tiers are what carries the copies under test"
+    assert all(group.startswith("top_hits/") for group in tiers)
+    return completed
+
+
+def _data(store: Path) -> Any:
+    from opengwasdb.store import arrays as store_arrays
+
+    return store_arrays.open_group_for_write(store / "data.zarr", "a")
+
+
+def _failed(store: Path, genome: Path) -> dict[str, list[str]]:
+    """Every rule that failed, with its messages: the exact set a corruption must produce."""
+    from opengwasdb.validation.rule import Severity
+
+    found: dict[str, list[str]] = {}
+    for f in validate_store(store, byte_genome=genome).findings:
+        if f.severity is Severity.ERROR:
+            found.setdefault(f.rule, []).append(f.message)
+    return found
+
+
+def test_a_completed_dense_component_with_an_r2_pred_plane_validates(
+    completed: Path, genome: Path
+) -> None:
+    _r2_completed(completed)
+    result = validate_store(completed, byte_genome=genome)
+    assert result.ok, result.findings
+
+
+def _edit_r2(store: Path, edit: Any) -> None:
+    plane = _data(store)["r2_pred"]
+    codes = np.asarray(plane[...])
+    edit(codes)
+    plane[...] = codes
+
+
+def test_a_code_of_0_is_refused_by_name(completed: Path, genome: Path) -> None:
+    _r2_completed(completed)
+
+    def zero(codes: np.ndarray) -> None:
+        codes[np.argwhere(codes != 255)[0][0], np.argwhere(codes != 255)[0][1]] = 0
+
+    _edit_r2(completed, zero)
+    assert _failed(completed, genome) == {
+        "completion.r2_pred_code_zero": [
+            "data.zarr/r2_pred holds 1 cell(s) with code 0: a fill whose score code is 0 is "
+            "dropped, not stored"
+        ]
+    }
+
+
+def test_a_component_carrying_both_an_imputed_and_an_r2_pred_plane_is_refused(
+    completed: Path, genome: Path
+) -> None:
+    from opengwasdb.store import arrays as store_arrays
+
+    _r2_completed(completed)
+    group = _data(completed)
+    shape = group["r2_pred"].shape
+    store_arrays.create_array(
+        group, "imputed", store_arrays.ArrayRole.DENSE_IMPUTED_MASK, data=np.zeros(shape, "uint8")
+    )
+    # The pinned reader refuses to open it, which stops every other rule: `manifest.loads` is
+    # the whole verdict of a full run, and names the problem (`completion.one_mask` is the
+    # same check for a reader that opens it; its own unit test is in test_dense_array_validation).
+    failed = _failed(completed, genome)
+    assert set(failed) == {"manifest.loads"}
+    assert "carries both an 'imputed' mask and an 'r2_pred' score plane" in (
+        failed["manifest.loads"][0]
+    )
+
+
+def _replace(group: Any, name: str, role: Any, data: np.ndarray, fill: Any) -> None:
+    from opengwasdb.store import arrays as store_arrays
+
+    store_arrays.create_array(group, name, role, data=data, fill_value=fill, overwrite=True)
+
+
+def test_an_r2_pred_plane_that_is_not_uint8_or_not_filled_with_255_is_refused(
+    completed: Path, genome: Path
+) -> None:
+    from opengwasdb.store import arrays as store_arrays
+
+    _r2_completed(completed)
+    group = _data(completed)
+    codes = np.asarray(group["r2_pred"][...])
+    role = store_arrays.ArrayRole.DENSE_IMPUTED_MASK
+    _replace(group, "r2_pred", role, codes.astype(np.int16), 255)
+    assert _failed(completed, genome) == {
+        "completion.r2_pred_dtype": ["data.zarr/r2_pred is int16, not uint8 (spec §15.1)"]
+    }
+    _replace(group, "r2_pred", role, codes, 0)
+    assert _failed(completed, genome) == {
+        "completion.r2_pred_dtype": ["data.zarr/r2_pred has fill value 0, not 255 (spec §15.1)"]
+    }
+
+
+def test_a_wrong_shape_does_not_hide_a_wrong_type(completed: Path, genome: Path) -> None:
+    """`one_mask` and `r2_pred_dtype` read no shape, so a shape failure does not suppress them."""
+    from opengwasdb.store import arrays as store_arrays
+
+    _r2_completed(completed)
+    group = _data(completed)
+    codes = np.asarray(group["r2_pred"][...])
+    wide = np.concatenate([codes, codes[:, :1]], axis=1).astype(np.int16)
+    _replace(group, "r2_pred", store_arrays.ArrayRole.DENSE_IMPUTED_MASK, wide, 255)
+    failed = _failed(completed, genome)
+    # `layout.recorded` is genuinely expected: the manifest records the grid the plane left.
+    assert set(failed) == {"completion.mask", "completion.r2_pred_dtype", "layout.recorded"}
+    assert failed["completion.r2_pred_dtype"] == [
+        "data.zarr/r2_pred is int16, not uint8 (spec §15.1)"
+    ]
+
+
+def _a_tier(store: Path) -> Any:
+    tiers = _data(store)["top_hits"]
+    key = sorted(tiers.group_keys())[0]
+    assert int(tiers[key]["variant_index"].shape[0]) > 0, "the tier must hold cells"
+    return key, tiers[key]
+
+
+def test_a_tier_copy_narrowed_from_a_wider_type_is_refused_not_read(
+    completed: Path, genome: Path
+) -> None:
+    """An int16 511 is not the sentinel: a copy of another type is refused before any read."""
+    from opengwasdb.store import arrays as store_arrays
+
+    _r2_completed(completed)
+    key, tier = _a_tier(completed)
+    wide = np.asarray(tier["r2_pred"][...]).astype(np.int16)
+    wide[0] = 511
+    _replace(tier, "r2_pred", store_arrays.ArrayRole.TOP_HIT_INDEX, wide, 255)
+    assert _failed(completed, genome) == {
+        "top_hits.structure": [f"top-hit index {key} r2_pred is int16, not uint8 (spec §15.1)"]
+    }
+
+
+def test_a_tier_that_carries_imputed_or_no_score_under_a_scored_component_is_refused(
+    completed: Path, genome: Path
+) -> None:
+    from opengwasdb.store import arrays as store_arrays
+
+    _r2_completed(completed)
+    key, tier = _a_tier(completed)
+    flags = (np.asarray(tier["r2_pred"][...]) != 255).astype(np.uint8)
+    del tier["r2_pred"]
+    store_arrays.create_array(tier, "imputed", store_arrays.ArrayRole.TOP_HIT_INDEX, data=flags)
+    failed = _failed(completed, genome)  # the pinned reader refuses the tier at open
+    assert set(failed) == {"manifest.loads"}
+    assert f"top-hit tier {key!r}" in failed["manifest.loads"][0]
+    del tier["imputed"]  # a tier with no score at all is this validator's to refuse
+    assert _failed(completed, genome) == {
+        "top_hits.structure": [
+            f"top-hit index {key} carries no r2_pred beside a component that scores its fills "
+            "(spec §15.1)"
+        ]
+    }
