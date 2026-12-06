@@ -82,13 +82,9 @@ _TIER_DTYPES = {
     "z": "float32",
     "se": "float32",
     "imputed": "uint8",
-    store_arrays.R2_PRED: "uint8",
+    "r2_pred": "uint8",
     "eaf": "float32",
 }
-
-#: A tier array's fill value where it is not the dtype's default: `r2_pred`'s is
-#: `R2_NONE` (spec §15.1), as every copy of the score plane's is.
-_TIER_FILLS = {store_arrays.R2_PRED: R2_NONE}
 
 
 # ── write ─────────────────────────────────────────────────────────────────────
@@ -168,7 +164,8 @@ def _write_tier(
         compressor=compressor,
     )
     for name, values in kept.items():
-        fill: dict[str, Any] = {"fill_value": _TIER_FILLS[name]} if name in _TIER_FILLS else {}
+        # A score copy's fill is the sentinel, as the plane's (spec §15.1); others default.
+        fill: dict[str, Any] = {"fill_value": R2_NONE} if name == "r2_pred" else {}
         store_arrays.create_array(
             group,
             name,
