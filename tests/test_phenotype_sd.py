@@ -5,7 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from opengwasdb.build.phenotype_sd import estimate_phenotype_sd
+from opengwasdb.build.phenotype_sd import (
+    estimate_phenotype_sd,
+    has_usable_sample_size,
+    usable_sample_sizes,
+)
 from opengwasdb.model.enums import OriginalSdMethod
 
 
@@ -50,3 +54,12 @@ def test_rejects_beta_method_missing_beta():
         estimate_phenotype_sd(OriginalSdMethod.ESTIMATED_FROM_BETA_DISTRIBUTION, 10_000.0)
 
 
+
+
+def test_one_rule_judges_one_sample_size_and_many():
+    """A sample size is usable when finite and positive, alone or in an array (#557)."""
+    sizes = [10_000.0, 1.0, 0.0, -5.0, np.nan, np.inf, -np.inf]
+    expected = [True, True, False, False, False, False, False]
+    assert [has_usable_sample_size(n) for n in sizes] == expected
+    assert usable_sample_sizes(np.array(sizes)).tolist() == expected
+    assert not has_usable_sample_size(None)
