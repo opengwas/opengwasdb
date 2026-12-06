@@ -3377,8 +3377,10 @@ For an accepted fill at panel EAF `p`, with `h = 2p(1 − p)` and `r` its decode
   `n` is the tag's source N
   where a Ragged `n` plane holds one, and `reference_n` otherwise, so a Dense release, a
   Hybrid's Dense Component and a Ragged release without an `n` plane fit as before
-  (`a = 1`, `z̃ = z`). A Ragged completion logs, per Analysis and LD block, how many tags
-  whose `n` holds the missing code it fitted at `reference_n`.
+  (`a = 1`, `z̃ = z`). A Ragged completion logs, per Analysis and LD block, how many
+  observed tags whose `n` holds the missing code it gave `reference_n` while preparing the
+  fit: a count of substitutions, not of fits, since the kernel may still skip the block
+  (fewer than two tags).
 - `s`, the Analysis's SE scale in the block, is the median, over the block's observed
   tags with a finite SE and 0 < p < 1, of `se × sqrt(h × n)`, with `n` as above. It is ADR
   0029's SE-scale median with each tag's N inside the root.

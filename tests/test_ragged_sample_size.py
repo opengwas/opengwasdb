@@ -734,8 +734,9 @@ def test_ragged_completion_carries_source_n_and_scores_each_fill(
     }
     # The stand-in is never silent: the one (Analysis, block) that used it says how often.
     assert [w for w in completed_n.warnings if "reference N" in w] == [
-        "Analysis 0, LD block 1/100005-100022: 1 tag(s) whose n holds the missing code fitted "
-        "at the Analysis's sample_size, 4000, the reference N (epic #556, ruling 3)"
+        "Analysis 0, LD block 1/100005-100022: 1 observed tag(s) whose n holds the missing "
+        "code given the Analysis's sample_size, 4000, as their N while preparing the fit (the "
+        "reference N; epic #556, ruling 3)"
     ]
 
     observed = _by_cpra(completed_n.source, lambda q: q.analysis("p1"))

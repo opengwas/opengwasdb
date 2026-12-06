@@ -313,8 +313,10 @@ def _make_reader(task: _BlockTask):
     which the kernel fits on the reference-N scale by (epic #556, ruling 3); a tag whose
     N the plane holds missing is given the Analysis's reference N, as a source without
     a plane gives every tag, since the kernel refuses a tag with no N; each (Analysis,
-    block) that substitutes logs how many tags it gave the reference N, so a fit made at
-    a stand-in N is never silent. A 0.3 completion fits the observed Z and is given no N.
+    block) that substitutes logs how many tags it gave the reference N while preparing
+    the fit, so a stand-in N is never silent. That counts substitutions, not fits: the
+    kernel may still skip the block (fewer than two tags). A 0.3 completion fits the
+    observed Z and is given no N.
     """
 
     def make_reader(block, canonical_alids: list[str | None]):
@@ -338,8 +340,9 @@ def _make_reader(task: _BlockTask):
             sizes, substituted = _tag_sample_sizes(dense(observed.n_by_alid), z_dense, reference_n)
             if substituted:
                 log.warning(
-                    "Analysis %d, LD block %s: %d tag(s) whose n holds the missing code fitted "
-                    "at the Analysis's sample_size, %g, the reference N (epic #556, ruling 3)",
+                    "Analysis %d, LD block %s: %d observed tag(s) whose n holds the missing "
+                    "code given the Analysis's sample_size, %g, as their N while preparing the "
+                    "fit (the reference N; epic #556, ruling 3)",
                     ai, block.block_id, substituted, reference_n,
                 )
             return z_dense, se_dense, sizes

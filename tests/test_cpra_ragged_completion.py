@@ -497,12 +497,14 @@ _MASK_REPLACEMENTS = (
 
 def _replaced_mask(written: Path, where: Path, replacement: str | None) -> Path:
     """A copy of the completed release whose `r2_pred` is gone, `replacement` (0/1 flags of
-    the same cells) in its place where one is named."""
+    the same cells, by the one imputed predicate) in its place where one is named."""
+    from opengwasdb.encoding.r2_pred import imputed_from_codes
     from opengwasdb.store import arrays as store_arrays
 
     store = _r2_destination(written, where)
     ragged = _ragged(store)
-    flags = (np.asarray(ragged["r2_pred"][...]) != 255).astype(np.uint8)
+    flags = imputed_from_codes(ragged["r2_pred"][...])
+    assert flags.dtype == np.uint8 and flags.sum() == 2  # the two fills
     del ragged["r2_pred"]
     if replacement is not None:
         store_arrays.create_array(
