@@ -556,6 +556,9 @@ no CPRA is dropped: every row of it, in every Analysis, is dropped and counted u
 one Admission reason the table gives (ADR 0072, rule set `admission/17`, and from #540
 `admission/18`, which keeps the lifted SNV the table's sixth row names). The table's
 last row (#543) drops a lifted site that does name a CPRA, once that CPRA is settled.
+A row of a site its own declaration dropped is dropped so, under that reason, whether or
+not another source's spelling of its Routing Key (its alleles in another case) was placed
+(#554): what an Analysis keeps never depends on the Analyses it is built with.
 
 | site | what is done | dropped as |
 |---|---|---|

@@ -553,6 +553,7 @@ class RouteTable:
         effect_is_alt: Mapping[SourceKey, bool] | None = None,
         verdicts: Callable[[SourceKey], int] | None = None,
         unplaced_names: Mapping[str, frozenset[int]] | None = None,
+        drops: Collection[tuple[str, bool]] = (),
     ) -> RouteTable:
         """Place every routed site on the first axis that holds its ALID.
 
@@ -560,7 +561,10 @@ class RouteTable:
         declaration it was sighted under (`declaration_verdicts`): a row is placed only
         where its own declaration admits its site, one its declaration drops matches
         nothing and is counted under its own reason, and one whose declaration Pass 1
-        never read there is refused.
+        never read there is refused. ``drops``, the Routing Key and declaration of each
+        sighting that placed nothing under its declaration (the keys of
+        `VariantRouting.drops_by_declaration`), adds its drop to the entry a placed
+        spelling of its key has (#554): a key's verdict is every sighting's of it.
 
         ``effect_is_alt``, on a CPRA routing (#517), says for each site whether its
         effect allele is its CPRA's ALT; each entry carries it beside its flip (spec §5).
@@ -575,6 +579,8 @@ class RouteTable:
         """
         if not axes or max(len(axis) for axis in axes) >= np.iinfo(np.int32).max:
             raise ValueError("a route table needs one or more axes, each shorter than int32")
+        if drops and verdicts is None:
+            raise ValueError("a route table given drops by declaration needs the verdicts")
         indices = [{alid: i for i, alid in enumerate(axis)} for axis in axes]
         sites, targets, axis_ids, swapped = _placed_sites(site_alid, reoriented, indices)
         del indices
@@ -590,7 +596,7 @@ class RouteTable:
             keys, target, axis, swaps, n_axes=len(axes), keep_unmatched=keep_unmatched,
             effect_is_alt=alt,
             verdicts=None if verdicts is None else _folded_verdicts(
-                keys, _verdict_column(sites, order, verdicts), key_at
+                keys, _verdict_column(sites, order, verdicts), key_at, drops
             ),
             unplaced_names=unplaced_names,
         )
@@ -922,27 +928,52 @@ def _verdict_column(
 
 
 def _folded_verdicts(
-    keys: _KeyIndex, column: np.ndarray, key_at: Callable[[int], bytes]
+    keys: _KeyIndex, column: np.ndarray, key_at: Callable[[int], bytes],
+    drops: Collection[tuple[str, bool]] = (),
 ) -> np.ndarray:
     """``column`` with each Routing Key's verdicts combined across its spellings (#517).
 
     Two sites one key spells after case folding are one entry to a lookup, which finds
     either; each declaration's verdict is the union of theirs, so the row's own verdict
-    does not depend on which is found. One spelling that admits a declaration and another
-    that drops it cannot both stand: refused, as `_refuse_folded_conflicts` refuses two
+    does not depend on which is found. A spelling that placed nothing is one of its
+    key's spellings too: each of ``drops`` (a Routing Key and the declaration a sighting
+    of it was dropped under) joins its key's entry, where a placed spelling gives it one
+    (#554), so a row of that spelling is dropped under its own reason, as it is where no
+    other spelling was placed. One spelling that admits a declaration and another that
+    drops it cannot both stand: refused, as `_refuse_folded_conflicts` refuses two
     places."""
+    _add_drops(keys, column, drops)
     for group in _folded_groups(keys):
-        combined = int(np.bitwise_or.reduce(column[group]))
-        if (combined & ADMITS[True]) and (combined & DROPS[True]) or (
-            (combined & ADMITS[False]) and (combined & DROPS[False])
-        ):
-            key = key_at(int(group[0])).decode()
-            raise ValueError(
-                f"source key {key} has conflicting verdicts after case folding: one spelling "
-                "admits a declaration another drops (spec §4.0, #517)"
-            )
-        column[group] = combined
+        column[group] = np.bitwise_or.reduce(column[group])
+    conflicting = np.zeros(len(column), dtype=bool)
+    for declared in (True, False):
+        conflicting |= ((column & ADMITS[declared]) != 0) & ((column & DROPS[declared]) != 0)
+    if conflicting.any():
+        key = key_at(int(np.flatnonzero(conflicting)[0])).decode()
+        raise ValueError(
+            f"source key {key} has conflicting verdicts after case folding: one spelling "
+            "admits a declaration another drops (spec §4.0, #517)"
+        )
     return column
+
+
+def _add_drops(
+    keys: _KeyIndex, column: np.ndarray, drops: Collection[tuple[str, bool]]
+) -> None:
+    """Each of ``drops``' declaration's drop (`DROPS`) added, in place, to the entry its
+    Routing Key has, if any: only the sightings that placed nothing are looked up, never
+    every entry. A key with no entry is left with none: its rows are unmatched, and
+    counted under the same reason (`Gate.unplaced_unmatched`)."""
+    held = list(drops)
+    if not held or not len(keys):
+        return
+    # A Routing Key is `chrom:pos:ref:alt`; no allele holds a colon, a contig name may.
+    chroms, poss, refs, alts = zip(*(key.rsplit(":", 3) for key, _ in held), strict=True)
+    found, at = keys.find(keys.codec.encode(chroms, [int(p) for p in poss], refs, alts))
+    bits = np.fromiter(
+        (DROPS[declared] for _, declared in held), dtype=column.dtype, count=len(held)
+    )
+    np.bitwise_or.at(column, at[found], bits[found])
 
 
 def _folded_groups(keys: _KeyIndex) -> Iterator[np.ndarray]:
