@@ -132,6 +132,7 @@ from opengwasdb.store.open import (
 from opengwasdb.store_reader.associations import Associations, Cells, CsrReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
+from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
@@ -789,6 +790,7 @@ def _check_completion_inputs(
     previous checkpoint: a run that is going to be refused for its source, its
     panel or its regions must not first discard what an earlier run left.
     """
+    _refuse_legacy_sample_size_source(src)
     check_panel_has_chromosomes(ld_dir, ancestry)
     table = read_store_regions(src)
     if impute_analysis_ids is None:
@@ -810,11 +812,32 @@ def _resolve_regions(
     )
 
 
+def _refuse_legacy_sample_size_source(src: Path) -> None:
+    """Refuse a 0.3-series source carrying a per-association sample-size plane (ADR 0067).
+
+    A 0.3 completion rewrites the whole CSR from decoded `z`/`se`/`eaf` and its writers
+    are unchanged (spec §15.1): it does not carry N through, so a plane would be dropped
+    while its Analyses still declared variant-level N. Carrying N, and fitting each tag at
+    its own N, is 0.4.0's (epic #556). Refused by name, before any destination or
+    checkpoint exists.
+    """
+    manifest = StoreManifest.load(src)
+    if manifest.encoding.n is not None and not carries_cpra(manifest.format_version):
+        raise ValueError(
+            f"source release {src} carries a per-association sample-size plane "
+            f"(data.zarr/ragged/n) at format {manifest.format_version}; Ragged completion "
+            "carries N through from format 0.4.0 only, and a 0.3 completion would drop it "
+            "(ADR 0067)"
+        )
+
+
 def _open_source(src: Path) -> tuple[StoreManifest, str]:
     """Open the observed-only source and refuse a format this build cannot
     write, or a stamp its features do not give, before any of the work (ADR 0038
-    §4, spec §21.3). A source with a per-association `n` plane (ADR 0067) is
-    completed: its observed rows keep their N, and its imputed rows hold none."""
+    §4, spec §21.3). A 0.4.0 source with a per-association `n` plane (ADR 0067) is
+    completed: its observed rows keep their N, and its imputed rows hold none; a 0.3
+    one is refused (`_refuse_legacy_sample_size_source`)."""
+    _refuse_legacy_sample_size_source(src)
     source = open_store(src)
     manifest = source.manifest
     if manifest.primary_layout is not PrimaryStorageLayout.RAGGED:

@@ -578,6 +578,25 @@ def test_a_manifest_declaring_analysis_level_scope_for_a_sampled_probe_fails(
 #: A 0.4.0 BESD probe `p1` over `test_cpra_ragged_build`'s GRCh38 rows, with its first row's
 #: beta raised so a fill clears the Top-Hit tier: (row, beta, SE, N) by CPRA. rs3 (1:100003) is
 #: dropped by the build; rs4's pair is absent from the N table, so its N is missing.
+def test_ragged_completion_refuses_a_0_3_source_with_an_n_plane(
+    sampled: Path, tmp_path: Path
+) -> None:
+    """Spec §15.1: a 0.3-series release's writers are unchanged, so a 0.3 source with an
+    `n` plane is refused, as before epic #556; carrying N through is 0.4.0's (below)."""
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.ragged.complete import complete_ragged_store
+    from opengwasdb.store_reader.format import carries_cpra
+    from opengwasdb.store_reader.manifest import StoreManifest
+
+    manifest = StoreManifest.load(sampled)
+    assert manifest.encoding.n is not None and not carries_cpra(manifest.format_version)
+    with pytest.raises(ValueError, match=r"sample-size plane .* format 0\.4\.0 only"):
+        complete_ragged_store(
+            sampled, tmp_path / "completed.opengwasdb", PanelSource(tmp_path / "ld")
+        )
+    assert not (tmp_path / "completed.opengwasdb").exists()
+
+
 _CPRA_N = {
     "1:100011:C:T": ("rs1", 1.2, 0.1, 1000.0),
     "1:100009:G:A": ("rs2", 0.3, 0.1, 4000.0),

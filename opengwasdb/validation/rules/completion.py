@@ -55,9 +55,9 @@ MASK = "completion.mask"
 
 
 #: The layouts whose writer stores `r2_pred`, so that a 0.4.0 completed component of one
-#: that carries `imputed` is refused (ruling 6). #560 turned it on for Dense; #561 adds
-#: RAGGED and #562 HYBRID, each in the commit that converts its writer, by adding the layout.
-SCORED_LAYOUTS = frozenset({PrimaryStorageLayout.DENSE})
+#: that carries `imputed` is refused (ruling 6). #560 turned it on for Dense and #561 for
+#: Ragged; #562 adds HYBRID in the commit that converts its writer, by adding the layout.
+SCORED_LAYOUTS = frozenset({PrimaryStorageLayout.DENSE, PrimaryStorageLayout.RAGGED})
 
 
 def _scored_component(target: Target) -> bool:
