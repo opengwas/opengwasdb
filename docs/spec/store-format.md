@@ -3348,7 +3348,14 @@ because that worker may already have detected a replacement.
 
 The `build_params.json` of a Dense or Ragged checkpoint is written first, and
 the digest is added to it atomically once computed. Resume verifies the
-recorded digest against the panel. A checkpoint with no digest can recover by
+recorded digest against the panel. A 0.4.0 completion's checkpoint also records
+what its fit reads of the source's Analysis table, `analysis_sample_sizes`: each
+Analysis's `analysis_id` and recorded `sample_size`, as written, in `analysis_index`
+order, and their SHA-256. Its fills were fitted, scored and scaled at those reference N
+(§12.2), so a resume whose table records others, a blank filled in or moved included, is
+refused, naming each Analysis whose `sample_size` changed, and the completion restarts;
+so is a checkpoint that records none. A 0.3 completion's fit reads no `sample_size`, and
+its checkpoint records none. A checkpoint with no digest can recover by
 hashing and recording the panel while it contains neither prepared CPRA
 snapshots nor completed fills. Either artifact needs the digest of the panel
 that produced it. A Hybrid keeps no checkpoint of its own.

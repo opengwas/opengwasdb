@@ -487,7 +487,7 @@ def _start_completion(
         "region_cap_bp": region_cap_bp,
         **gram_cache_param(options.r2_gram_cache),
         **_region_params(table),
-        **({} if genome is None else checkpoint.cpra_checkpoint_inputs(src, manifest, genome)),
+        **checkpoint.cpra_checkpoint_inputs(src, manifest, genome, src / "analyses.tsv"),
         **dbsnp_checkpoint_inputs(naming),
     }
     checkpoint_dir = checkpoint.checkpoint_dir_for(dst)
@@ -540,7 +540,7 @@ def resume_ragged_completion(
     manifest = StoreManifest.load(src)
     where = f"source release {src}"
     with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
-        checkpoint.require_same_cpra_inputs(params, src, manifest, genome)
+        checkpoint.require_same_cpra_inputs(params, src, manifest, genome, src / "analyses.tsv")
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Ragged")
         result = _resume_checked(checkpoint_dir, params, src, ld_dir, genome, naming, n_workers)
     shutil.rmtree(checkpoint_dir)

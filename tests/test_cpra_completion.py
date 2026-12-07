@@ -32,6 +32,7 @@ import os
 import resource
 import shutil
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ from ogquery.release import open_release
 from opengwasdb.completion.checkpoint import (
     CPRA_CHECKPOINT_FORMAT,
     PREPARED_PANEL_DIR,
+    SAMPLE_SIZES_KEY,
     checkpoint_dir_for,
 )
 from opengwasdb.completion.genome import (
@@ -275,7 +277,13 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
     _assert_old_checkpoint_refused(checkpoint.checkpoint_dir_for(dst), params)
     monkeypatch.setattr(complete_module, "_stream_completed_arrays", real)
     monkeypatch.chdir(tmp_path.parent)
-    resume_dense_completion(checkpoint.checkpoint_dir_for(dst))
+    # The fills of Analysis a were fitted at its reference N: a changed one is refused.
+    assert_resume_refuses_changed_sample_sizes(
+        source / "analyses.tsv", "a",
+        lambda: resume_dense_completion(checkpoint.checkpoint_dir_for(dst)),
+        checkpoint.checkpoint_dir_for(dst),
+    )
+    resume_dense_completion(checkpoint.checkpoint_dir_for(dst))  # the table as it was
     cells = _cells(dst)
     assert {k for k, v in cells.items() if v[4]} == set(_IMPUTED)
     for cpra, (z, se, eaf) in _IMPUTED.items():
@@ -304,23 +312,53 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
         ):
             resume_dense_completion(checkpoint)
         assert _checkpoint_bytes(checkpoint) == before
+    # One that records no Analysis sample sizes says nothing of the N its fills were fitted at.
+    path.write_text(json.dumps({k: v for k, v in params.items() if k != SAMPLE_SIZES_KEY}))
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(ValueError, match="records no Analysis sample sizes"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
     path.write_bytes(original)
 
 
 def _without_sample_size(source: Path, copy: Path, analysis_id: str) -> Path:
     """A copy of ``source`` whose Analysis ``analysis_id`` records no ``sample_size``."""
     shutil.copytree(source, copy)
-    table = copy / "analyses.tsv"
+    set_sample_size(copy / "analyses.tsv", analysis_id, "")
+    return copy
+
+
+def set_sample_size(table: Path, analysis_id: str, value: str) -> None:
+    """Record ``value`` as Analysis ``analysis_id``'s ``sample_size`` in ``table``."""
     header, *rows = table.read_text(encoding="utf-8").splitlines()
     names = header.split("\t")
     lines = [header]
     for row in rows:
         cells = row.split("\t")
         if cells[names.index("analysis_id")] == analysis_id:
-            cells[names.index("sample_size")] = ""
+            cells[names.index("sample_size")] = value
         lines.append("\t".join(cells))
     table.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return copy
+
+
+def assert_resume_refuses_changed_sample_sizes(
+    table: Path, analysis_id: str, resume: Callable[[], object], checkpoint: Path
+) -> None:
+    """A resume after Analysis ``analysis_id``'s ``sample_size`` in ``table`` is blanked, or
+    changed, is refused by name, the checkpoint left as it was: its fills were fitted at the
+    old reference N (§12.1). The table is restored after."""
+    original = table.read_bytes()
+    before = _checkpoint_bytes(checkpoint)
+    try:
+        for value in ("", "20000"):
+            set_sample_size(table, analysis_id, value)
+            with pytest.raises(ValueError, match=(
+                rf"sample_size of Analysis {analysis_id} \(.*\) changed .*restart the completion"
+            )):
+                resume()
+            assert _checkpoint_bytes(checkpoint) == before
+    finally:
+        table.write_bytes(original)
 
 
 def test_an_analysis_to_be_completed_without_a_sample_size_is_refused_by_name(

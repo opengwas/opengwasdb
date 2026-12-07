@@ -107,7 +107,14 @@ without a version move.
    completion scores every fill; a 0.3 completion's carry 255, meaning not scored. The
    writer tickets refuse a 0.4.0 fill whose code is 255, because a 255 cell with Z and SE present would read as observed. The CPRA
    block checkpoint format moves from 5 to 6, and a resume refuses an older one, naming the
-   format it found and the one it needs.
+   format it found and the one it needs. A format-6 checkpoint also records what the fit
+   read of the Analysis table, each Analysis's id and recorded `sample_size` in
+   `analysis_index` order with their SHA-256, because its fills were fitted, scored and
+   scaled at those reference N; a resume whose table records others is refused, naming each
+   Analysis whose `sample_size` changed, and the completion restarts (the final review,
+   round 2, which found a resume with a moved blank writing fills fitted at the old N).
+   Format 6 is new in this release, so the binding moves no published format. A 0.3 fit
+   reads no `sample_size`, so a 0.3 checkpoint records none.
 
 10. **The 0.3 block checkpoint format moves from 3 to 4** (orchestrator, review round 1).
     The 0.3 completion shares the kernel and the checkpoint writer, so its checkpoints carry

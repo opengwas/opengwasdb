@@ -6,6 +6,7 @@ atomically, independent of every other block's.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ from opengwasdb.completion.ld_panel import (
     PanelSource,
     check_panel_has_chromosomes,
 )
+from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
 from opengwasdb.model.ld_panel_files import (
@@ -89,14 +91,23 @@ _OLDER_CPRA_FORMATS = {
 PREPARED_PANEL_DIR = "cpra-panel"
 
 
+#: The `build_params.json` key binding a CPRA checkpoint to its Analyses' reference N.
+SAMPLE_SIZES_KEY = "analysis_sample_sizes"
+
+
 def cpra_checkpoint_inputs(
-    source_path: Path, manifest: StoreManifest, genome: CompletionGenome
+    source_path: Path, manifest: StoreManifest, genome: CompletionGenome | None,
+    analyses_path: Path,
 ) -> dict[str, object]:
-    """Identity of the immutable source release and the verified genome.
+    """Identity of the immutable source release, the verified genome, and what the fit reads
+    of the source's Analysis table (`analysis_sample_sizes`); nothing for a 0.3 completion
+    (no ``genome``).
 
     The source and genome paths are recorded separately for reopening. The
     manifest hash also distinguishes replacements declaring the same IDs.
     """
+    if genome is None:
+        return {}
     return {
         "checkpoint_format": CPRA_CHECKPOINT_FORMAT,
         "byte_genome": str(genome.path),
@@ -106,12 +117,24 @@ def cpra_checkpoint_inputs(
             "release_id": manifest.release_id,
             "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
         },
+        SAMPLE_SIZES_KEY: analysis_sample_sizes(analyses_path),
     }
+
+
+def analysis_sample_sizes(analyses_path: Path) -> dict[str, Any]:
+    """What a 0.4.0 fit reads of the Analysis table at ``analyses_path``: each Analysis's id
+    and recorded ``sample_size``, as written, in ``analysis_index`` order (its reference N,
+    §12.2), and their SHA-256. A block checkpoint's fills were fitted, scored and scaled at
+    those N, so a resume is held to them (`require_same_cpra_inputs`)."""
+    records = sorted(read_analysis_records(analyses_path), key=lambda a: int(a.analysis_index))
+    sizes = [[a.analysis_id, str(a.sample_size)] for a in records]
+    text = json.dumps(sizes, separators=(",", ":"))
+    return {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "analyses": sizes}
 
 
 def require_same_cpra_inputs(
     params: dict[str, Any], source_path: Path, manifest: StoreManifest,
-    genome: CompletionGenome | None,
+    genome: CompletionGenome | None, analyses_path: Path,
 ) -> None:
     """Refuse old CPRA checkpoints and mismatched sources before resuming any writes."""
     if genome is None and "checkpoint_format" not in params:
@@ -122,13 +145,44 @@ def require_same_cpra_inputs(
             "Restore the source, or restart the completion with --overwrite"
         )
     _require_current_cpra_format(params.get("checkpoint_format"))
-    expected = cpra_checkpoint_inputs(source_path, manifest, genome)
+    expected = cpra_checkpoint_inputs(source_path, manifest, genome, analyses_path)
     for key in ("byte_genome_digest", "source_identity"):
         if params.get(key) != expected[key]:
             raise ValueError(
                 f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
                 f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
             )
+    _require_same_sample_sizes(params.get(SAMPLE_SIZES_KEY), expected[SAMPLE_SIZES_KEY])
+
+
+def _require_same_sample_sizes(recorded: object, current: Any) -> None:
+    """Refuse a resume whose Analysis table records other reference N than the checkpoint's
+    fills were fitted at, naming each Analysis whose ``sample_size`` changed."""
+    if recorded == current:
+        return
+    if not isinstance(recorded, dict) or "analyses" not in recorded:
+        raise ValueError(
+            "This checkpoint records no Analysis sample sizes, so the reference N its fills "
+            "were fitted at is unknown; restart the completion with --overwrite"
+        )
+    changed = _changed_sample_sizes(recorded["analyses"], current["analyses"])
+    raise ValueError(
+        f"The sample_size of Analysis {', '.join(changed)} changed since this checkpoint was "
+        "written: its fills were fitted, scored and scaled at the reference N it recorded. "
+        "Restore analyses.tsv, or restart the completion with --overwrite"
+    )
+
+
+def _changed_sample_sizes(recorded: list[list[str]], current: list[list[str]]) -> list[str]:
+    """Each Analysis whose ``sample_size`` differs, as ``id ('old' -> 'new')``, ``absent``
+    where one side has no such Analysis; ``their order`` where only the order differs."""
+    was: dict[str, str] = {analysis: size for analysis, size in recorded}
+    now: dict[str, str] = {analysis: size for analysis, size in current}
+    names = [*was, *(a for a in now if a not in was)]
+    return [
+        f"{a} ({was.get(a, 'absent')!r} -> {now.get(a, 'absent')!r})"
+        for a in names if was.get(a) != now.get(a)
+    ] or ["their order"]
 
 
 def _require_current_cpra_format(found: object) -> None:

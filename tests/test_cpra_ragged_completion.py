@@ -31,6 +31,7 @@ from tests.test_cpra_completion import (
     _project_on_the_first_eigenvector,
     _without_sample_size,
     _write_panel_block,
+    assert_resume_refuses_changed_sample_sizes,
 )
 from tests.test_cpra_ragged_build import _A, _source
 
@@ -214,6 +215,11 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
     def must_reuse(*args, **kwargs):
         raise AssertionError("resuming should reuse the already completed CPRA block")
 
+    # Its fills were fitted at Analysis a's reference N: a changed one is refused by name.
+    assert_resume_refuses_changed_sample_sizes(
+        inputs.source / "analyses.tsv", "a",
+        lambda: complete.resume_ragged_completion(checkpoint), checkpoint,
+    )
     monkeypatch.setattr(complete, "_run_block", must_reuse)
     resumed = runner.invoke(app, ["complete-ragged-resume", str(checkpoint)])
     assert resumed.exit_code == 0, (resumed.output, resumed.exception)

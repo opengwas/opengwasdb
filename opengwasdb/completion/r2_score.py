@@ -295,7 +295,9 @@ class ReferenceSampleSizes:
         if analysis in self.missing:
             raise ReferenceNMissing(
                 f"Analysis {self.missing[analysis]} has fills to fit but records no "
-                "positive sample_size: each imputed cell's beta, SE and effective N scale by it"
+                "positive sample_size: each imputed cell's beta, SE and effective N scale by "
+                "it. Record it in analyses.tsv and restart the completion with --overwrite: "
+                "a checkpoint is bound to the sample sizes it was written with"
             )
         return self.sizes[analysis]
 

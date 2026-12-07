@@ -21,7 +21,10 @@
   earlier version is refused by name and the completion restarts. A 0.4.0 completion also refuses, by name, an
   Analysis whose `sample_size` is blank or not positive once it reaches an LD block where
   that Analysis has fills to fit, and writes no release; an Analysis that receives no
-  fills completes without one. `complete-dense`, `complete-ragged` and `complete-hybrid`
+  fills completes without one. Its checkpoint records each Analysis's `sample_size`, so
+  resuming after `analyses.tsv` changes one (a blank filled in or moved included) is
+  refused, naming the Analyses, and the completion restarts with `--overwrite`: the
+  checkpoint's fills were fitted at the old reference N. `complete-dense`, `complete-ragged` and `complete-hybrid`
   gain `--r2-gram-cache`, a panel Gram cache that scores faster; one its builder wrote
   gives the direct path's codes, to rounding. A cache is bound to its block by its
   provenance and its diagonal, not every entry: one that is not ready, or does not name

@@ -457,7 +457,7 @@ def start_dense_completion(
         else None,
         "byte_genome": None,
         **gram_cache_param(options.r2_gram_cache),
-        **({} if genome is None else cpra_checkpoint_inputs(src, source.manifest, genome)),
+        **cpra_checkpoint_inputs(src, source.manifest, genome, source.analyses_path),
         **(naming_checkpoint or {}),
     }
     with bound_panel_inputs(panel_version):
@@ -526,13 +526,14 @@ def resume_dense_completion(
     params = json.loads((checkpoint_dir / "build_params.json").read_text(encoding="utf-8"))
     src = Path(params["source_path"])
     ld_dir = Path(params["ld_dir"])
-    manifest = open_store(src).manifest
+    source_store = open_store(src)
+    manifest = source_store.manifest
     source = f"source release {src}"
     with (
         completion_genome(manifest, params.get("byte_genome"), source=source) as genome,
         record_panel_changes(checkpoint_dir),
     ):
-        require_same_cpra_inputs(params, src, manifest, genome)
+        require_same_cpra_inputs(params, src, manifest, genome, source_store.analyses_path)
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
         panel_version = checked_panel_version(
             checkpoint_dir, ld_dir, params["ancestry"], cpra=genome is not None,
