@@ -325,6 +325,18 @@ def test_validate_rejects_a_by_variant_n_that_disagrees_with_the_csr(
     _rewrite(store, "by_variant/n", copied)
     errors = _errors(store)
     assert any("by_variant" in e and "n code" in e for e in errors), errors
+    # A copy is held whole, not by sample: a row the sampled comparison does not read is
+    # refused by name (`by_variant.planes`), the Analysis-sorted N standing as it is.
+    copied[0] = 1000
+    copied[-1] = copied[-1] + 1
+    _rewrite(store, "by_variant/n", copied)
+    from opengwasdb.validation.rules import by_variant
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(by_variant, "_sample_non_empty_variants", lambda offsets, _n: offsets[:1] * 0)
+        errors = _errors(store)
+    assert not any("n code" in e for e in errors), "fixture: the sample reads variant 0 only"
+    assert any("ragged/by_variant/n: its codes are not" in e for e in errors), errors
 
 
 # ── The `.esi` frequency, stored per association when asked ─────────────────

@@ -22,6 +22,7 @@ import numpy as np
 
 from opengwasdb.store.arrays import (
     MASK_PLANES,
+    R2_PRED,
     inner_chunk_hint_for_path,
     mask_plane,
     role_for_array_path,
@@ -186,6 +187,9 @@ class IndexWindow:
     variant: np.ndarray
     #: The `(variant, analysis)` of the row before the window, when there is one.
     previous: tuple[int, int] | None
+    #: The index rows the window holds, `[lo, hi)`.
+    lo: int = 0
+    hi: int = 0
 
 
 def _window_limits(n_rows: int) -> Iterator[tuple[int, int]]:
@@ -208,7 +212,7 @@ def _index_windows(target: Target) -> Iterator[IndexWindow]:
         analysis = np.asarray(column[lo:hi], dtype=np.int64)
         rows = np.arange(lo, hi, dtype=np.int64)
         variant = np.searchsorted(bounds, rows, side="right") - 1
-        yield IndexWindow(analysis, variant, previous)
+        yield IndexWindow(analysis, variant, previous, lo, hi)
         previous = (int(variant[-1]), int(analysis[-1]))
 
 
@@ -633,6 +637,93 @@ CHECKS: tuple[Rule, ...] = (
     ),
 )
 
+#: What `_mix` multiplies a cell's Analysis by before adding its variant.
+_ANALYSIS_STRIDE = np.uint64(0x9E3779B97F4A7C15)
+
+
+def _mix(x: np.ndarray) -> np.ndarray:
+    """SplitMix64's finaliser over ``uint64`` values, wrapping, element-wise."""
+    x = x ^ (x >> np.uint64(30))
+    x = x * np.uint64(0xBF58476D1CE4E5B9)
+    x = x ^ (x >> np.uint64(27))
+    x = x * np.uint64(0x94D049BB133111EB)
+    return np.asarray(x ^ (x >> np.uint64(31)), dtype=np.uint64)
+
+
+def _cells_digest(analysis: np.ndarray, variant: np.ndarray, codes: np.ndarray) -> int:
+    """The wrapping sum of one hash per cell of `(Analysis, variant, code)`: the same for
+    the same cells in any order. A code is hashed by its value as `float64`, NaN as one NaN,
+    so a plane's missing code is one code whichever copy holds it."""
+    values = np.asarray(codes).astype(np.float64)
+    values = np.where(np.isnan(values), np.nan, values)
+    key = _mix(
+        np.asarray(analysis).astype(np.uint64) * _ANALYSIS_STRIDE
+        + np.asarray(variant).astype(np.uint64)
+    )
+    return int(np.sum(_mix(key ^ values.view(np.uint64)), dtype=np.uint64))
+
+
+@dataclasses.dataclass(frozen=True)
+class PlaneDigest:
+    """Per plane, the order-independent digest of every cell's code (`_cells_digest`)."""
+
+    sums: tuple[tuple[str, int], ...] = ()
+
+    def __add__(self, other: PlaneDigest) -> PlaneDigest:
+        merged = dict(self.sums)
+        for name, value in other.sums:
+            merged[name] = (merged.get(name, 0) + value) % 2**64
+        return PlaneDigest(tuple(sorted(merged.items())))
+
+
+def _copied_planes(target: Target) -> tuple[str, ...]:
+    """The per-association planes both the sequence and its index hold, whose codes the
+    index must copy: `n` and the mask plane (`imputed` or `r2_pred`)."""
+    index = _index(target)
+    return tuple(p for p in ("n", *MASK_PLANES) if p in target.group and p in index)
+
+
+def _sequence_codes(block: Block, plane: str) -> np.ndarray | None:
+    """One block's stored codes of `plane`, as the scan read them."""
+    if plane == "n":
+        return None if block.read_n is None else block.read_n()
+    return block.r2_codes if plane == R2_PRED else block.mask
+
+
+def _sequence_digest(target: Target, block: Block) -> PlaneDigest:
+    assert block.analysis is not None and block.variant is not None
+    sums = []
+    for plane in _copied_planes(target):
+        codes = _sequence_codes(block, plane)
+        if codes is not None:
+            sums.append((plane, _cells_digest(block.analysis, block.variant, codes)))
+    return PlaneDigest(tuple(sorted(sums)))
+
+
+def _index_digest(target: Target) -> PlaneDigest:
+    """The same digest of the index's rows, read a window at a time, never whole."""
+    index, total = _index(target), PlaneDigest()
+    planes = _copied_planes(target)
+    for window in _index_windows(target):
+        total = total + PlaneDigest(tuple(sorted(
+            (p, _cells_digest(window.analysis, window.variant, index[p][window.lo:window.hi]))
+            for p in planes
+        )))
+    return total
+
+
+def _judge_planes(target: Target, sequence: PlaneDigest) -> Iterator[str]:
+    """The index holds each association's `n` and mask codes as the sequence does: every
+    row, where `by_variant.sample` compares a sample (spec §11.1)."""
+    held = dict(_index_digest(target).sums)
+    for plane, digest in sequence.sums:
+        if held.get(plane) != digest:
+            yield (
+                f"{_LABEL}/{GROUP}/{plane}: its codes are not the Analysis-sorted planes' "
+                f"for the same associations ({_LABEL}/{plane})"
+            )
+
+
 #: The rule holding each variant's run to the sequence, over its one read.
 COUNTS: Rule = Fold(
     name="by_variant.counts",
@@ -642,6 +733,18 @@ COUNTS: Rule = Fold(
     zero=Histogram(),
     measure=_variant_counts,
     judge=_judge_counts,
+)
+
+#: The index's copies of `n` and the mask plane held to the sequence's, every row of
+#: them, once each variant's run holds as many rows as the sequence holds cells.
+PLANES: Rule = Fold(
+    name="by_variant.planes",
+    kinds=Kind.CSR,
+    after=(ARRAYS, LENGTHS, *PLAN, *_INDEXED, "by_variant.counts"),
+    scan=ASSOCIATIONS,
+    zero=PlaneDigest(),
+    measure=_sequence_digest,
+    judge=_judge_planes,
 )
 
 #: The sampled comparison, once every rule about the index's shape has passed, and

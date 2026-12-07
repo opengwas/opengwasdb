@@ -46,6 +46,7 @@ STOPPED = {
     "by_variant.members",
     "by_variant.offsets",
     "by_variant.order",
+    "by_variant.planes",
     "by_variant.provenance",
     "by_variant.sample",
     "hybrid.overflow_associated",

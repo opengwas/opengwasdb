@@ -4683,6 +4683,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `csr.shared_rows` | sequence | fold | an Overflow's `variant_index` addresses rows of the shared variant table |
 | `hybrid.partition` | sequence | fold | no Overflow association is at a Dense Component variant |
 | `by_variant.counts` | sequence | fold | each variant holds as many index rows as the sequence holds cells |
+| `by_variant.planes` | sequence | fold | every index row holds the `n` and mask (`imputed` or `r2_pred`) codes its association holds in the sequence, each plane both hold: an order-independent digest of each association's (Analysis, variant, code), folded over the sequence's one read and compared with the index's, read a window at a time; names the plane that differs. Every row, where `by_variant.sample` reads a sample |
 | `hybrid.overflow_associated` | sequence | check, warning | every shared row off the Dense Component holds a Ragged Overflow association: a Hybrid release's Ragged Overflow holds only variants with a stored association (§4, #257). Read from the variant-centric index's runs, after `by_variant.counts` holds them to the sequence; names the count and the first such shared row. A **warning**, since `format_version` did not move with #257 and a two-pass release built before it may hold such variants, with their rsids and no association |
 | `associations.decodable` | grid, sequence | fold | every block's SE decodes under the declared plan |
 | `associations.se_infinite` | grid, sequence | fold, warning | names the cells of a `float16` `se` plane holding `+inf`, in a release before `format_version` 0.2.3 |
@@ -5307,6 +5308,12 @@ completion rebuilds the union variant axis, so every comparison is by variant id
   read through each plane's missing marker: panel positions inside a region that completion
   could not fill, or a source's own missing rows) are counted as `nan_rows`; an infinite value
   is not one of them.
+- **The Analysis-sorted sequence only.** The check reads each release's Analysis-sorted
+  sequence, never its variant-centric index (`ragged/by_variant/`, §11.1), which is a copy of
+  the same associations. `validate` holds that copy to the sequence: every row's `n` and mask
+  codes (`by_variant.planes`, §20.0) and its `r2_pred` plane's dtype and fill
+  (`completion.r2_pred_dtype`). A by-variant `n`, or a by-variant score plane, that differs
+  from the sequence's is refused there, by name, and passes this check.
 - **Retained regions need the LD panel and the source's region table.** A release's arrays
   hold no region, only block ids and counts in `completion_quality`; the regions are the
   `regions.tsv` `SOURCE`'s manifest declares (section 17), and their rows the panel's.

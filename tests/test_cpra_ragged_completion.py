@@ -445,10 +445,15 @@ def test_a_disagreeing_by_variant_r2_pred_copy_is_caught(
 
     failed = _failed(inputs, store)
 
-    assert set(failed) == {"by_variant.sample"}
+    assert set(failed) == {"by_variant.sample", "by_variant.planes"}
     assert len(failed["by_variant.sample"]) == 1
     message = failed["by_variant.sample"][0]
     assert "r2_pred" in message and "!= source" in message
+    # Held whole, not by sample: `by_variant.planes` reads every row of the copy.
+    assert failed["by_variant.planes"] == [
+        "data.zarr/ragged/by_variant/r2_pred: its codes are not the Analysis-sorted "
+        "planes' for the same associations (data.zarr/ragged/r2_pred)"
+    ]
 
 
 def test_a_by_variant_copy_that_is_not_uint8_or_not_filled_with_255_is_refused(
@@ -531,7 +536,10 @@ def test_a_ragged_code_of_0_is_refused_by_name(
 
     failed = _failed(inputs, store)
 
-    assert set(failed) == {"completion.r2_pred_code_zero", "by_variant.sample"}
+    # The copy, left as it was, now differs from the sequence: both copy rules say so.
+    assert set(failed) == {
+        "completion.r2_pred_code_zero", "by_variant.sample", "by_variant.planes"
+    }
     assert failed["completion.r2_pred_code_zero"] == [
         "data.zarr/ragged/r2_pred holds 1 cell(s) with code 0: a fill whose score code is 0 "
         "is dropped, not stored"
