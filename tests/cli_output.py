@@ -36,5 +36,6 @@ def tsv_records(stdout: str) -> tuple[list[str], list[dict[str, str]]]:
     return header, [dict(zip(header, line, strict=True)) for line in lines]
 
 
-#: The last columns of a 0.4.0 Reference-Completed release's TSV (spec §19).
-SCORED_TSV_TAIL = ["association_status", "r2_pred", "effective_n"]
+#: The last columns of a 0.4.0 Reference-Completed release's TSV (spec §19): the optional
+#: columns sit before `association_status`, which is always last (#556).
+SCORED_TSV_TAIL = ["r2_pred", "effective_n", "association_status"]

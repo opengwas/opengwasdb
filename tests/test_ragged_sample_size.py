@@ -954,11 +954,12 @@ def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
                 want = answered[cpra][key]
                 assert row[key] == (None if np.isnan(want) else want), (command, cpra, key)
         assert any(row["r2_pred"] is not None for row in json_rows.values()), command
-        # The TSV adds both as its last two columns, `.` where the row is not imputed.
+        # The TSV adds both just before association_status, after `n` (one rule for the
+        # optional columns, spec §19), `.` where the row is not imputed.
         tsv = CliRunner().invoke(app, [command, str(completed_n.completed), *args])
         assert tsv.exit_code == 0, (tsv.output, tsv.exception)
         header, records = tsv_records(tsv.stdout)
-        assert header[-3:] == SCORED_TSV_TAIL, (command, header)
+        assert header[-5:] == ["eaf", "n", *SCORED_TSV_TAIL], (command, header)
         assert {row["cpra"] for row in records} == answered.keys(), command
         for row in records:
             for key in ("r2_pred", "effective_n"):

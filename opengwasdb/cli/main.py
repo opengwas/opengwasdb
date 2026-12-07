@@ -3198,7 +3198,8 @@ def _format_eaf(eaf: object) -> str:
     return "." if not math.isfinite(value) else f"{value:.6g}"
 
 
-#: A 0.4.0 Reference-Completed release's score columns, last in its TSV (spec §19).
+#: A 0.4.0 Reference-Completed release's score columns, just before `association_status`
+#: in its TSV (spec §19).
 _TSV_SCORE_COLUMNS = ("r2_pred", "effective_n")
 
 
@@ -3209,19 +3210,18 @@ def _tsv_header(
 
     A 0.4.0 release names each variant by its CPRA, REF and ALT, and the rsid is always a
     column: every statistic is for ALT, so there is no effect allele to name (spec §19).
-    `n` is a column only for a release carrying per-association sample sizes, just before
-    association_status (ADR 0067). `r2_pred` and `effective_n` are the last two columns,
-    after association_status, only for a release whose answer carries them (a 0.4.0
+    One rule places every optional column: after eaf, in the order `n`, `r2_pred`,
+    `effective_n`, and before association_status, which is always the last column (#556).
+    `n` is a column only for a release carrying per-association sample sizes (ADR 0067);
+    `r2_pred` and `effective_n` only for a release whose answer carries them (a 0.4.0
     Reference-Completed one, spec §19); every other release's output is unchanged."""
     if cpra_keyed:
         header, identity = list(_TSV_COLUMNS_CPRA), _TSV_IDENTITY_CPRA
     else:
         header = list(_TSV_COLUMNS_WITH_VARIANT_INFO if include_variant_info else _TSV_COLUMNS)
         identity = _TSV_IDENTITY_ALID
-    if with_n:
-        header.insert(len(header) - 1, "n")
-    if scored:
-        header.extend(_TSV_SCORE_COLUMNS)
+    optional = [*(["n"] if with_n else []), *(_TSV_SCORE_COLUMNS if scored else ())]
+    header[-1:-1] = optional
     return header, identity
 
 
@@ -3283,11 +3283,11 @@ def _tsv_fields(
     ]
     if include_variant_info:
         fields.insert(2, row["rsid"])
-    # eaf always sits before association_status; only the scores come after it.
+    # eaf, then the optional columns, then association_status, always last (`_tsv_header`).
     fields.append(_format_eaf(row.get("eaf")))
     if with_n:
         fields.append(row["n"])
-    fields.append(row["association_status"])
     if scored:
         fields.extend(_format_score(row[name]) for name in _TSV_SCORE_COLUMNS)
+    fields.append(row["association_status"])
     return fields

@@ -4332,8 +4332,8 @@ A Ragged release with an `n` plane (§6a) adds `n` to **every** query result --
 `float64`, NaN where the build was given no N for the pair, and present on an
 empty result too, so "this release holds no sample sizes" and "no rows" never
 read alike. A release without the plane never has the key. The CLI's resolved
-output prints an `n` column immediately before `association_status` (`.` where
-missing) only for such a release (ADR 0067).
+output prints an `n` column after `eaf` and before `association_status` (`.` where
+missing) only for such a release (ADR 0067); with the score columns below, it comes first.
 
 **A 0.4.0 Reference-Completed release adds `r2_pred` and `effective_n`** (epic #556,
 §15.1, §12.2) to its query results, Analysis, by-variant and top-hit alike. Both are
@@ -4360,9 +4360,14 @@ its integer form, and `r2_pred` and `effective_n` on a 0.4.0 Reference-Completed
 underflows. The resolved TSV prints `beta` after `se`, and its `p` column is
 `pval` to three significant figures, or `<1e-300` where `log10_p` is below -300.
 On a 0.4.0 Reference-Completed release the resolved TSV adds `r2_pred` and `effective_n`
-as its last two columns, after `association_status`, so every other column keeps its
-position: each value in its shortest exact decimal form, and the reader's `.` on a row
-that is not imputed. A release before 0.4.0, and an Observed-Only one, has neither column.
+just before `association_status`: each value in its shortest exact decimal form, and the
+reader's `.` on a row that is not imputed. A release before 0.4.0, and an Observed-Only one,
+has neither column. One rule places every optional column: after `eaf`, in the order `n`,
+`r2_pred`, `effective_n`, and before `association_status`, which is always the resolved
+TSV's last column, so a filter on the last column (`$NF`) reads the status on every release.
+A 0.4.0 Reference-Completed release's columns therefore end
+`… p  eaf  [n]  r2_pred  effective_n  association_status` (#556; until then the two
+scores followed `association_status`).
 The output is RFC 8259 JSON, so it never holds `NaN` or `Infinity` as a bare
 token. A cell that is not there is `null`, and ±inf is the string `"Infinity"`
 or `"-Infinity"`, because an infinite value is a value (§15) and a `null`
