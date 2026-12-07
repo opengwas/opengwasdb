@@ -364,17 +364,26 @@ def shard_checkpoint_fills(
             for analysis, count in resolved.left_out.items():
                 left_out[analysis] = left_out.get(analysis, 0) + count
             quality_count += len(resolved.quality)
-            quality_batch.extend(resolved.quality)
-            if len(quality_batch) >= _QUALITY_BATCH_SIZE:
-                insert_completion_quality_batch(dst_db, quality_batch)
-                quality_batch.clear()
-            if resolved.fills is not None:
-                assert resolved.shard_ids is not None
-                _append_to_shards(fill_shard_dir, resolved.fills, resolved.shard_ids)
+            _take_resolved(resolved, quality_batch, dst_db, fill_shard_dir)
 
         insert_completion_quality_batch(dst_db, quality_batch)
 
     return fill_shard_dir, quality_count, left_out
+
+
+def _take_resolved(
+    resolved: _ResolvedCheckpoint, quality_batch: list[_QualityRow], dst_db: Any,
+    fill_shard_dir: Path,
+) -> None:
+    """One resolved checkpoint's quality rows into the batch, written once it is full, and
+    its fills into the shard files."""
+    quality_batch.extend(resolved.quality)
+    if len(quality_batch) >= _QUALITY_BATCH_SIZE:
+        insert_completion_quality_batch(dst_db, quality_batch)
+        quality_batch.clear()
+    if resolved.fills is not None:
+        assert resolved.shard_ids is not None
+        _append_to_shards(fill_shard_dir, resolved.fills, resolved.shard_ids)
 
 
 def _resolve_workers(checkpoints: list[Path], n_workers: int) -> int:

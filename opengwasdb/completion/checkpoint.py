@@ -642,19 +642,22 @@ def write_block_checkpoint(
 def _quality_arrays(rows: list[QualityRow], *, floored: bool) -> dict[str, np.ndarray]:
     """The rows' arrays; ``q_nfloor`` only for a 0.4.0 result, so a 0.3 checkpoint is
     written as it always was (#565)."""
-    if not floored and any(r.n_below_floor for r in rows):
+    below = _row_column(rows, "n_below_floor", np.int32)
+    if not floored and below.any():
         raise AssertionError("a 0.3 completion floors no target")
+    pearson = [np.nan if r.pearson_r is None else r.pearson_r for r in rows]
     arrays: dict[str, np.ndarray] = {
-        "q_ai": np.array([r.analysis_index for r in rows], dtype=np.int32),
-        "q_pearson": np.array(
-            [r.pearson_r if r.pearson_r is not None else np.nan for r in rows], dtype=np.float64
-        ),
-        "q_nimp": np.array([r.n_imputed for r in rows], dtype=np.int32),
-        "q_nmiss": np.array([r.n_missing for r in rows], dtype=np.int32),
+        "q_ai": _row_column(rows, "analysis_index", np.int32),
+        "q_pearson": np.array(pearson, dtype=np.float64),
+        "q_nimp": _row_column(rows, "n_imputed", np.int32),
+        "q_nmiss": _row_column(rows, "n_missing", np.int32),
     }
-    if floored:
-        arrays[QUALITY_BELOW_FLOOR] = np.array([r.n_below_floor for r in rows], dtype=np.int32)
-    return arrays
+    return arrays | ({QUALITY_BELOW_FLOOR: below} if floored else {})
+
+
+def _row_column(rows: list[QualityRow], name: str, dtype: type) -> np.ndarray:
+    """One integer field of every row, as an array of ``dtype``."""
+    return np.array([getattr(r, name) for r in rows], dtype=dtype)
 
 
 #: A 0.4.0 checkpoint's count of each row's targets below the floor (#565).

@@ -578,10 +578,7 @@ def _complete_loaded_block(
     positions = panel_positions(block)
 
     analysis_indices, read_observed = make_reader(block, canonical_alids)
-    basis = (
-        None if scoring is None
-        else block_score_basis(block, scoring.panel_n, scoring.cache)
-    )
+    basis = None if scoring is None else block_score_basis(block, scoring.panel_n, scoring.cache)
 
     quality_rows: list[QualityRow] = []
     fills: list[np.ndarray] = []
@@ -606,15 +603,24 @@ def _complete_loaded_block(
         quality_rows.append(quality)
         skipped.append(_skip_records(ai, below))
 
+    skip_cells, owned = _recorded_skips(skips, skipped, lambda: _owned_frequencies(
+        eaf, named, left_alone(_EVERY_ANALYSIS)
+    ))
     return BlockCompletionResult(
         block_id=block.block_id, quality_rows=quality_rows, alids=canonical_alids,
         fills=np.concatenate(fills) if fills else np.empty(0, dtype=BLOCK_FILL_DTYPE),
-        floored=skips is not None,
-        skips=_skipped_cells(skipped) if skips == "cells" else None,
-        owned=(
-            _owned_frequencies(eaf, named, left_alone(_EVERY_ANALYSIS))
-            if skips == "positions" else None
-        ),
+        floored=skips is not None, skips=skip_cells, owned=owned,
+    )
+
+
+def _recorded_skips(
+    skips: SkipRecord | None, skipped: list[np.ndarray], owned: Callable[[], OwnedFrequencies],
+) -> tuple[np.ndarray | None, OwnedFrequencies | None]:
+    """A block result's record of its skips, as ``skips`` asks (`run_block`): the skipped
+    cells, or the positions every Analysis owns with their panel MAF; neither for 0.3."""
+    return (
+        _skipped_cells(skipped) if skips == "cells" else None,
+        owned() if skips == "positions" else None,
     )
 
 

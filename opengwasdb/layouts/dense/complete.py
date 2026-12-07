@@ -2349,12 +2349,8 @@ def _write_completed_bands(
         ),
         impute_mask=impute_mask,
         band_rows=completion_band_rows(_dense_shard_rows(staged, effective_chunks)),
-        n_variants=n_variants,
-        n_analyses=n_analyses,
-        carries_eaf=carries_eaf,
-        exact=exact,
-        mask=mask,
-        skips=skips,
+        n_variants=n_variants, n_analyses=n_analyses, carries_eaf=carries_eaf,
+        exact=exact, mask=mask, skips=skips,
     )
     tallies, tables = _run_bands(plan, n_workers, name_row)
     _write_side_arrays(root, tables, baseline, coefficients)

@@ -614,19 +614,37 @@ def _judge_attempts(
     `(imputed, missing)` cells held and the `(imputed, missing)` attempts a crossover
     overwrote. A grid holds a missing cell at each skipped target, besides each failed one,
     so its attempts are all three (#565); a sequence holds no row at a skipped target."""
+    yield from _judge_imputed_attempts(analysis, int(row[0]), held, overwritten, ragged=ragged)
+    if judge_sum:
+        yield from _judge_attempt_sum(analysis, row, held, overwritten, ragged=ragged)
+
+
+def _judge_imputed_attempts(
+    analysis: int, n_imputed: int, held: np.ndarray, overwritten: np.ndarray, *, ragged: bool,
+) -> Iterator[str]:
+    """A row's `n_imputed` against the imputed cells held: exact on a grid, and on a sequence
+    bounded above by those plus the missing rows, any of which a superseded fill can be."""
     imputed, missing = int(held[0]), int(held[1])
-    attempts = int(row[0] + row[1]) + (0 if ragged else int(row[2]))
     low = imputed + int(overwritten[0])
     high = low + (missing if ragged else 0)
-    if not low <= row[0] <= high:
+    if not low <= n_imputed <= high:
         yield (
-            f"completion_quality analysis {analysis}: n_imputed={row[0]} but the imputed "
+            f"completion_quality analysis {analysis}: n_imputed={n_imputed} but the imputed "
             f"plane marks {imputed} cell(s)"
             + (f" and a superseded fill could be any of {missing} missing row(s)" if ragged else "")
             + (f" beside {int(overwritten[0])} overwritten by an observation"
                if overwritten[0] else "")
         )
-    if judge_sum and attempts != imputed + missing + int(overwritten.sum()):
+
+
+def _judge_attempt_sum(
+    analysis: int, row: np.ndarray, held: np.ndarray, overwritten: np.ndarray, *, ragged: bool,
+) -> Iterator[str]:
+    """A row's attempts against the imputed and missing cells held, and those a crossover
+    overwrote: a grid's skips are among its missing cells, a sequence's hold no row."""
+    imputed, missing = int(held[0]), int(held[1])
+    attempts = int(row[0] + row[1]) + (0 if ragged else int(row[2]))
+    if attempts != imputed + missing + int(overwritten.sum()):
         yield (
             f"completion_quality analysis {analysis}: n_imputed + n_missing"
             f"{'' if ragged else ' + n_below_floor'}={attempts} but "

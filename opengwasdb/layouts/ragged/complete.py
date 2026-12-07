@@ -1358,12 +1358,8 @@ def _checkpoint_and_assemble(
     # (ADR 0028), since an Analysis it excludes is given no block, so its
     # checkpoints hold neither fills nor completion_quality rows to drop.
     fill_shard_dir, quality_count, left_missing = fill_shards.shard_checkpoint_fills(
-        checkpoint_dir / "blocks",
-        staged,
-        union,
-        len(axis.variants),
-        fill_shards.by_analysis_batch(batch_of),
-        n_workers=n_workers,
+        checkpoint_dir / "blocks", staged, union, len(axis.variants),
+        fill_shards.by_analysis_batch(batch_of), n_workers=n_workers,
         floored=plan.scoring is not None,
     )
     print(f"Wrote {quality_count:,} completion quality rows")
@@ -1622,13 +1618,7 @@ def _completed_analysis(
     imp = np.zeros(len(rows), dtype=np.uint8)
     r2 = np.full(len(rows), R2_NONE, dtype=np.uint8)
     if len(fills):
-        # A fill lands on a block position the source holds no row at: never on
-        # an observed row, a stored missing one included, which is carried as
-        # it stands. Its position among the Analysis's rows is a lookup over
-        # the axis, as `searchsorted` over millions of fills is not.
-        landed = (in_reference & ~observed)[fills["row"]]
-        position = np.cumsum(held) - 1
-        at_rows = position[fills["row"][landed]]
+        landed, at_rows = _landed_fills(fills, in_reference & ~observed, held)
         _apply_fills(ai, z, se, imp, r2, fills[landed], at_rows, axis, scored=scored)
     n_imputed = int(np.count_nonzero(imp))
     return _AnalysisCompleted(
@@ -1643,6 +1633,20 @@ def _completed_analysis(
         r2=r2 if scored else None,
         n_below_floor=len(skipped),
     )
+
+
+def _landed_fills(
+    fills: np.ndarray, unobserved: np.ndarray, held: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Which fills land, and the position of each that does among the Analysis's rows.
+
+    A fill lands on a block position the source holds no row at (``unobserved``): never on
+    an observed row, a stored missing one included, which is carried as it stands. Its
+    position among the Analysis's rows (``held``) is a lookup over the axis, as
+    `searchsorted` over millions of fills is not."""
+    landed = unobserved[fills["row"]]
+    position = np.cumsum(held) - 1
+    return landed, position[fills["row"][landed]]
 
 
 def _skipped_rows(
