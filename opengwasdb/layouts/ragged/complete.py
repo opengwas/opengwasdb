@@ -1454,8 +1454,7 @@ def _batch_skips(fill_shard_dir: Path, batch: int) -> dict[int, np.ndarray]:
     """One batch's skipped axis rows, by Analysis."""
     records = fill_shards.read_skip_records(fill_shards.skip_shard_path(fill_shard_dir, batch))
     return {
-        int(a): records["row"][records["ai"] == a].astype(np.int64)
-        for a in np.unique(records["ai"])
+        ai: rows["row"].astype(np.int64) for ai, rows in _by_analysis(records).items()
     }
 
 
@@ -1464,9 +1463,15 @@ def _batch_fills(fill_shard_dir: Path, batch: int) -> dict[int, np.ndarray]:
     checkpoints gave them (checkpoint order, then block order)."""
     shard = fill_shards.fill_shard_path(fill_shard_dir, batch)
     parts = list(fill_shards.iter_fill_records(shard))
-    if not parts:
+    return _by_analysis(np.concatenate(parts)) if parts else {}
+
+
+def _by_analysis(records: np.ndarray) -> dict[int, np.ndarray]:
+    """``records`` grouped by their ``ai`` field, each Analysis's in the order ``records``
+    holds them: one stable sort and a split, linear in the records whatever the number of
+    Analyses (a scan per Analysis took 79 minutes on OGS-00027's skips, #565)."""
+    if not len(records):
         return {}
-    records = np.concatenate(parts)
     records = records[np.argsort(records["ai"], kind="stable")]
     analyses, starts = np.unique(records["ai"], return_index=True)
     ends = np.append(starts[1:], len(records))

@@ -460,6 +460,44 @@ def _below_by_block(store: Path) -> dict[str, int]:
         }
 
 
+def test_assembly_gathers_each_analysis_s_fills_and_skips_in_record_order_across_batches(
+    tmp_path: Path,
+) -> None:
+    """Assembly reads one batch's shards at a time and hands each Analysis exactly its own
+    fill and skip records, in the order the shards hold them (checkpoint order, then block
+    order), grouped by one stable sort rather than a scan per Analysis (#565 follow-up: the
+    scan took 79 minutes over OGS-00027's 129 million skip records). Analyses 0 and 1 are
+    batch 0 and Analysis 2 batch 1; each shard is appended in two parts, interleaved, with
+    each Analysis's rows out of ascending order, so a grouping that sorted by row or lost
+    the record order would differ. Analysis 3, batch 2, has shards that hold nothing."""
+    from opengwasdb.completion import fill_shards
+
+    def shard(dtype: np.dtype, records: list[tuple[int, int]]) -> np.ndarray:
+        out = np.zeros(len(records), dtype=dtype)
+        if records:
+            out["ai"], out["row"] = zip(*records, strict=True)
+        return out
+
+    parts = {  # batch -> two appended parts of (ai, row)
+        0: [[(1, 9), (0, 7), (1, 2)], [(0, 3), (1, 5), (0, 8)]],
+        1: [[(2, 6), (2, 1)], [(2, 4)]],
+        2: [[]],
+    }
+    for batch, chunks in parts.items():
+        for chunk in chunks:
+            with open(fill_shards.skip_shard_path(tmp_path, batch), "ab") as fh:
+                shard(fill_shards.SKIP_RECORD_DTYPE, chunk).tofile(fh)
+            with open(fill_shards.fill_shard_path(tmp_path, batch), "ab") as fh:
+                shard(fill_shards.FILL_RECORD_DTYPE, chunk).tofile(fh)
+
+    gathered = {
+        ai: (fills["row"].tolist(), skips.tolist())
+        for ai, fills, skips in complete._analysis_fills(tmp_path, np.array([0, 0, 1, 2]))
+    }
+    expected = {0: [7, 3, 8], 1: [9, 2, 5], 2: [6, 1, 4], 3: []}
+    assert gathered == {ai: (rows, rows) for ai, rows in expected.items()}
+
+
 def test_validate_fails_a_ragged_imputed_row_rarer_than_its_analysis_s_recorded_floor(
     inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
