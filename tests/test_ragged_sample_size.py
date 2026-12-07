@@ -807,6 +807,28 @@ def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
             tiered += code != 255
     assert tiered, "fixture: a tier holds an imputed hit"
 
+    # The CLI prints what the reader answers (spec §19): each row's `r2_pred` and
+    # `effective_n` under `--format json`, `null` where the row is not imputed.
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    for command, args, answered in [
+        ("query-analysis", ("p1",), rows),
+        ("query-top-hits", (), hits),  # p1 is the release's one Analysis
+    ]:
+        printed = CliRunner().invoke(
+            app, [command, str(completed_n.completed), *args, "--format", "json"]
+        )
+        assert printed.exit_code == 0, (printed.output, printed.exception)
+        json_rows = {row["cpra"]: row for row in json.loads(printed.stdout)}
+        assert json_rows.keys() == answered.keys(), command
+        for cpra, row in json_rows.items():
+            for key in ("r2_pred", "effective_n"):
+                want = answered[cpra][key]
+                assert row[key] == (None if np.isnan(want) else want), (command, cpra, key)
+        assert any(row["r2_pred"] is not None for row in json_rows.values()), command
+
 
 def _stored_codes(ragged: Path) -> dict[tuple[int, int], int]:
     """Each (Analysis, variant) cell's `r2_pred` code, as the CSR rows store it."""

@@ -3057,6 +3057,9 @@ def _emit_json(
     `log10_p` rides beside `pval` because `pval` is 0.0 where p is below
     float64's range, and `log10_p` is still exact there.
 
+    A 0.4.0 Reference-Completed release's rows add `r2_pred` and `effective_n`, each
+    `null` where the row is not imputed; a release before 0.4.0 has neither key.
+
     `allow_nan=False`: a value `_json_cell` did not turn into `null` or a string
     stops the command instead of printing a token no JSON parser reads.
     """
@@ -3095,6 +3098,12 @@ def _emit_json(
     if "n" in result:
         for row, n in zip(rows, result["n"], strict=True):
             row["n"] = int(n) if math.isfinite(float(n)) else None
+    # Only from a 0.4.0 Reference-Completed release (spec §19, §15.1): the decoded score and
+    # the effective sample size the reader derives, `null` on a row that is not imputed.
+    for key in ("r2_pred", "effective_n"):
+        if key in result:
+            for row, value in zip(rows, result[key], strict=True):
+                row[key] = _json_cell(float(value))
     typer.echo(json.dumps(rows, sort_keys=True, allow_nan=False))
 
 
