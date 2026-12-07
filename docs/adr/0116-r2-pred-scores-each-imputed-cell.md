@@ -13,10 +13,15 @@ shared contract the later tickets build on.
   decision 6 (decided on #558).
 - **Taken in implementation, 6 December 2026** (#558): decision 11, where the kernel finds
   what the rulings name.
+- **Amended in place, 7 December 2026** (#565): decision 4 and the considered options. The
+  owner ruled a per-Analysis observed MAF floor after #563's real-data evidence; decision 4
+  had said there is no MAF floor. This ADR was unreleased, so it is amended rather than
+  superseded. There is still no `r2_pred` threshold.
 
 What this ADR changes in other documents:
 
-- `docs/spec/store-format.md`: §12.1's `r2_gram_cache` option (#558), §12.2 (new), §15 and §15.1 (new), §19, §8, the component
+- `docs/spec/store-format.md`: §12.1's `r2_gram_cache` option (#558) and its binding of the
+  observed MAF floors (#565), §7a's floor columns (#565), §12.2 (new), §15 and §15.1 (new), §19, §8, the component
   table of §1.1, the chunk table of §10a, §10b's arrays, §11.1's By-Variant Index table and
   §21.5's table. The spec states the schema before the code writes it: the epic's lanes land
   on one integration branch, and nothing is released until all of them are in.
@@ -69,8 +74,20 @@ without a version move.
    - the SE is computed from the decoded code, never the raw score, so the stored SE and the
      reader's `effective_n` agree up to the SE codec's step.
 
-4. **No MAF floor and no r2_pred emission threshold** (owner). Users filter on `r2_pred` as on
-   an imputation INFO score. The spec documents the calibration by band.
+4. **A per-Analysis observed MAF floor, and no r2_pred emission threshold** (owner; the floor
+   ruled 7 December 2026, #565, amending the 6 December "no MAF floor"). Users filter on
+   `r2_pred` as on an imputation INFO score, and the spec documents the calibration by band.
+   An Analysis's **observed MAF floor** is the smallest `min(f, 1 − f)` over its observed
+   associations with a usable frequency; a target whose panel MAF is below it is skipped,
+   with no cell, no row and no score, and counted apart from the missing and the failed
+   imputations (spec §12.2). An
+   Analysis with no usable observed frequency is refused, by name, where it would receive
+   fills. The evidence is #563's: on the composite EUR panel, which carries Pan-UKB down to
+   an allele count of 50, 84.7% of OGS-00027's (eQTLGen's) imputed cells sat at panel MAF
+   below 1%, where eQTLGen publishes nothing, so no held-out calibration could reach them,
+   and the harness's nearest proxy, its 2,172 targets at panel MAF below 1%, covered 0.843
+   with a beta slope of 0.516. The floor bounds completion to the frequencies the Analysis
+   itself was measured at.
 
 5. **The score is not rescaled** (owner). Panel shrinkage caps it at `1 − 2/sqrt(panel n)`:
    0.928 on the 771-sample HGDP+1kGP EUR panel the calibration used, which makes the SE about
@@ -107,7 +124,14 @@ without a version move.
    completion scores every fill; a 0.3 completion's carry 255, meaning not scored. The
    writer tickets refuse a 0.4.0 fill whose code is 255, because a 255 cell with Z and SE present would read as observed. The CPRA
    block checkpoint format moves from 5 to 6, and a resume refuses an older one, naming the
-   format it found and the one it needs.
+   format it found and the one it needs. A format-6 checkpoint also records what the fit
+   read of the Analysis table, each Analysis's id and recorded `sample_size` in
+   `analysis_index` order with their SHA-256, because its fills were fitted, scored and
+   scaled at those reference N; a resume whose table records others is refused, naming each
+   Analysis whose `sample_size` changed, and the completion restarts (the final review,
+   round 2, which found a resume with a moved blank writing fills fitted at the old N).
+   Format 6 is new in this release, so the binding moves no published format. A 0.3 fit
+   reads no `sample_size`, so a 0.3 checkpoint records none.
 
 10. **The 0.3 block checkpoint format moves from 3 to 4** (orchestrator, review round 1).
     The 0.3 completion shares the kernel and the checkpoint writer, so its checkpoints carry
@@ -133,15 +157,22 @@ without a version move.
       inventory's owner (`ld_panel_files.panel_input_files`) lists the inputs of the
       completion's format, and the digest, the bound inputs and the checkpoint's version
       are of that one list (review round 2). A 0.4.0 completion binds and hashes each
-      record; a 0.3 completion reads none, so its inventory, checkpoint version and
-      digest are the ones it had before, a 0.3 checkpoint left by the earlier code
-      resumes, and every 0.3 completion keeps its bytes.
+      record; a 0.3 completion reads none, so its inventory and digest are the ones it had
+      before, and every 0.3 completion keeps its bytes. Its block checkpoints are format 4
+      (¶10), so a 0.3 checkpoint left by the code before this release (format 3) is refused
+      by name, and that completion restarts (corrected at the final review: an earlier
+      draft said it resumes).
     - *The score's basis is 95%, required.* A block whose stored eigenvectors cannot reach
       0.95 retained variance is refused (`EigenvectorsShort`), as #526's cache builder
       refuses it: the Z fit's warning and fallback do not apply.
-    - *Refusals come before work.* An Analysis to be filled without a positive
-      `sample_size` and a Gram cache that is not ready are refused before the destination
-      is claimed; a block with no panel n once the gate has read the manifest, before any
+    - *Refusals come before work, where the input says enough.* A Gram cache that is not
+      ready is refused before the destination is claimed. An Analysis without a positive
+      `sample_size` is refused, by name, at the first block where it has fills to fit (a
+      missing row it owns, and the four observed tags the fit's polynomial rescale needs,
+      `impute.min_observed_points`), and no release is written; one
+      that receives no fills completes without it, as §12.2 says (the final review, which
+      found the earlier rule, refusing every Analysis to be completed before the
+      destination was claimed, refused Ragged Analyses whose regions meet no panel block); a block with no panel n once the gate has read the manifest, before any
       block runs; a cache block that is not the panel's when the block that would use it
       runs. A cache block must name the archive's SHA-256, `variance_target` and
       `n_reference`, each equal to the panel's, and its rank, row variance and matrix
@@ -149,8 +180,12 @@ without a version move.
       An older completion refuses a cache.
     - *The Gram cache is an optimisation.* The cached path takes the non-tags, and the
       part of a down-weighted tag's term its weight removes, out of the all-rows matrix; it
-      is used when absent plus down-weighted rows are fewer than the tags, and gives the
-      same codes. A checkpoint records the cache's resolved absolute path
+      is used when absent plus down-weighted rows are fewer than the tags. A cache built by
+      the recipe gives the direct path's codes, to rounding; what binds a cache to its block
+      is its provenance (archive SHA-256, variance target, `n_reference`, rank) and its row
+      variance and diagonal, not every entry, so a cache whose off-diagonal entries were
+      changed while those held is accepted and gives other codes (the final review: 11 of
+      12 codes moved). The cache is trusted as its builder wrote it. A checkpoint records the cache's resolved absolute path
       (`gram_cache_param`), read back by one helper (`recorded_gram_cache`).
     - *One `s` for beta and SE.* `beta = z~_imp × s / sqrt(2pq × N_ref)` with
       `s = se_scale_s(se, p, n)`, the same `s` the SE is computed from. Without a per-tag
@@ -224,9 +259,18 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
   disagree. The score's sentinel already says which cells are imputed.
 - **Store the score as `float16` or `float32`.** One byte holds it in steps of 1/254, finer
   than the calibration resolves, in half or a quarter of the bytes.
-- **Rescale the score, or set a MAF floor or a score threshold.** Ruled out by decisions 4
-  and 5: a threshold hides cells a user could filter for themselves, and rescaling would
-  change what the number means between panels.
+- **Rescale the score, or set a score threshold.** Ruled out by decisions 4 and 5: a
+  threshold hides cells a user could filter for themselves, and rescaling would change what
+  the number means between panels.
+- **No MAF floor** (decision 4 as first ruled, 6 December 2026). Overturned on 7 December
+  (#565): the score is calibrated only where held-out observations exist, and a source with
+  a MAF threshold of its own has none below it. A user could not filter out what no one had
+  measured, and the rare targets were most of what one Analysis gained (#563).
+- **A fixed panel-MAF floor, or a quantile of the Analysis's frequencies.** A constant would
+  be tuned to one Store; a quantile would discard frequencies the Analysis did measure. The
+  floor is the Analysis's own minimum, which needs no tuning. Whether Stores that publish
+  rare variants also need a fixed floor is measured on one of them in #565, and is a
+  decision of its own.
 - **An LD-mismatch term in the SE, SSimp's Z kernel, or the Z fit at 95% variance.** Out of
   the epic's scope; each is a method change of its own.
 - **Read a format-3 checkpoint with code 255 for every fill.** True for a 0.3 Store, which
@@ -237,6 +281,14 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
 
 - A 0.4.0 query of a Reference-Completed release returns `r2_pred` and `effective_n` (spec
   §19), and a user can weigh or filter imputed rows by them.
+- A 0.4.0 completion imputes no target rarer in the panel than its Analysis's observed
+  associations (decision 4). `analyses.tsv` records each Analysis's floor and how many
+  targets it skipped below it, each once; `completion_quality` the skips per block, as
+  attempts; a Dense manifest's `n_missing_imputation_failed` none of them.
+  `completion.below_floor` fails a release holding an imputed cell below a recorded floor,
+  or imputed cells beside a blank one, `completion.imputed_eaf` an imputed cell with no
+  frequency to judge, and `completion.failed_total` a record that counts a skip as a failure.
+  On OGS-00027 this removes most imputed cells (#563).
 - An imputed SE with r2 below about 0.37 becomes an exact SE exception under `int8_residual`,
   which costs bytes, not accuracy.
 - A strong imputed signal at a low score can be LD mismatch rather than association; the spec

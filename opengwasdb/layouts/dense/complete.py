@@ -24,7 +24,7 @@ import logging
 import shutil
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -63,12 +63,14 @@ from opengwasdb.completion.fill_shards import (
     CONFLICTED,
     FILL_RECORD_DTYPE,
     FillScores,
+    OwnedRowFrequencies,
     apply_fill_batch,
     by_row_band,
     clear_conflicted,
     fill_shard_path,
     iter_fill_records,
     log_dropped,
+    owned_row_frequencies,
     shard_checkpoint_fills,
     sorted_union_map,
 )
@@ -99,6 +101,13 @@ from opengwasdb.completion.naming import (
     dbsnp_checkpoint_inputs,
     resume_completion_dbsnp,
 )
+from opengwasdb.completion.observed_maf_floor import (
+    FloorReader,
+    ObservedMafFloors,
+    below_floor_note,
+    below_floor_total,
+    with_floor_columns,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.parallel import run_block_tasks
 from opengwasdb.completion.prepared_panel import (
@@ -113,7 +122,11 @@ from opengwasdb.completion.reference_eaf import (
     completed_eaf_scope,
     panel_reference_eaf,
 )
-from opengwasdb.completion.schema import completion_quality_rollup, create_completion_quality_table
+from opengwasdb.completion.schema import (
+    below_floor_totals,
+    completion_quality_rollup,
+    create_completion_quality_table,
+)
 from opengwasdb.completion.se_exceptions import report_se_exceptions, se_exception_record
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts
@@ -151,7 +164,14 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
 )
 from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
-from opengwasdb.store.arrays import R2_PRED, SE_EXACT, compressor, create_array
+from opengwasdb.store.arrays import (
+    R2_PRED,
+    SE_EXACT,
+    completed_mask_plane,
+    compressor,
+    create_array,
+    mask_fill_value,
+)
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
@@ -168,8 +188,9 @@ from opengwasdb.store_reader.encoding.codec import (
     SeExceptionTable,
     ZOverflowTable,
 )
-from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding, expected_mask_array
+from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, CompletionState, PrimaryStorageLayout
+from opengwasdb.store_reader.hybrid import DENSE_SUBDIR
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis
@@ -223,6 +244,12 @@ class CompletionResult:
     n_imputed: int
     n_missing_off_panel: int
     n_missing_imputation_failed: int
+    #: The cells its blocks skipped below their Analysis's observed MAF floor (#565), each
+    #: once: panel-row cells left missing, and not among `n_missing_imputation_failed`.
+    #: None for a 0.3 completion, which floors nothing.
+    n_below_floor: int | None = None
+    #: What judged those cells (`FloorSkips`), for a Hybrid's crossover fold; None for 0.3.
+    skips: FloorSkips | None = None
 
 
 # ── Phase 2: per-block worker ───────────────────────────────────────────────
@@ -413,12 +440,16 @@ def start_dense_completion(
     naming: BuildDbsnp | None,
     naming_checkpoint: dict[str, Any] | None = None,
     gated: BoundPanel | None = None,
+    also_observed: ObservedMafFloors | None = None,
 ) -> CompletionResult:
     """Run the Dense writer with verified references shared by its Hybrid caller.
 
     ``gated`` is the panel a Hybrid Increment's preflight gated under its bound inputs
     (`bound_cpra_panel`): the completion binds those same inputs and reads that inventory,
     rather than resolving the path again and gating whatever it names by then.
+
+    ``also_observed`` is the observed MAF floors of the Analyses' associations outside this
+    grid, a Hybrid's Overflow: an Analysis's floor is of everything it observes (#565).
 
     Standalone runs pin the named table for resume. A Hybrid's temporary Dense
     Store is rebuilt as part of its enclosing atomic operation.
@@ -430,27 +461,17 @@ def start_dense_completion(
         impute_analysis_ids = derive_impute_analysis_ids(
             read_analyses(source.analyses_path).rows, ancestry
         )
-    _check_scoring_inputs(source, options, impute_analysis_ids, genome)
+    _check_scoring_inputs(source, options, genome)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
+    floors = _completion_floors(source, genome, also_observed)
     ld_dir, ancestry, panel_version = _panel_to_read(
         checkpoint_dir, panel, gated, cpra=genome is not None
     )
 
     (checkpoint_dir / "blocks").mkdir(parents=True)
     build_params = {
-        "source_path": str(src.resolve()),
-        "dest_path": str(dst.resolve()),
-        "ld_dir": str(ld_dir),
-        "ancestry": ancestry,
-        "min_cor": options.min_cor,
-        "thresh": options.thresh,
-        "release_id": options.release_id,
-        "impute_analysis_ids": sorted(impute_analysis_ids)
-        if impute_analysis_ids is not None
-        else None,
-        "byte_genome": None,
-        **gram_cache_param(options.r2_gram_cache),
-        **({} if genome is None else cpra_checkpoint_inputs(src, source.manifest, genome)),
+        **_run_params(source, dst, ld_dir, ancestry, options, impute_analysis_ids),
+        **cpra_checkpoint_inputs(src, source.manifest, genome, source.analyses_path, floors),
         **(naming_checkpoint or {}),
     }
     with bound_panel_inputs(panel_version):
@@ -463,25 +484,73 @@ def start_dense_completion(
             src, dst, ld_dir, ancestry=ancestry, panel_version=panel_version,
             opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
+            floors=floors,
         )
     shutil.rmtree(checkpoint_dir)
     return result
 
 
-def _check_scoring_inputs(
-    source: OpenGWASDBStore, options: CompletionOptions, impute_analysis_ids: set[str] | None,
-    genome: CompletionGenome | None,
-) -> None:
-    """`ScoringPlan.check`: a 0.4.0 source's Analyses to fill, by `analysis_index`."""
+def _run_params(
+    source: OpenGWASDBStore, dst: Path, ld_dir: Path, ancestry: str,
+    options: CompletionOptions, impute_analysis_ids: set[str] | None,
+) -> dict[str, Any]:
+    """What a checkpoint's `build_params.json` records of the run itself: its paths, panel
+    and options; `cpra_checkpoint_inputs` adds what it binds of the source."""
+    return {
+        "source_path": str(source.path.resolve()),
+        "dest_path": str(dst.resolve()),
+        "ld_dir": str(ld_dir),
+        "ancestry": ancestry,
+        "min_cor": options.min_cor,
+        "thresh": options.thresh,
+        "release_id": options.release_id,
+        "impute_analysis_ids": sorted(impute_analysis_ids)
+        if impute_analysis_ids is not None
+        else None,
+        "byte_genome": None,
+        **gram_cache_param(options.r2_gram_cache),
+    }
 
-    def imputed() -> list[tuple[int, Analysis]]:
-        analyses = sorted(
-            read_analysis_records(source.analyses_path), key=lambda a: int(a.analysis_index)
+
+def _completion_floors(
+    source: OpenGWASDBStore, genome: CompletionGenome | None,
+    also_observed: ObservedMafFloors | None = None,
+) -> ObservedMafFloors | None:
+    """A 0.4.0 completion's observed MAF floors (`observed_maf_floor_of`), the lower of the
+    grid's and ``also_observed``'s; None for a 0.3 completion, which has none."""
+    if genome is None:
+        return None
+    floors = observed_maf_floor_of(source)
+    return floors if also_observed is None else floors.lower(also_observed)
+
+
+def observed_maf_floor_of(source: OpenGWASDBStore) -> ObservedMafFloors:
+    """Each Analysis's observed MAF floor over the Dense grid's observed cells, read a band
+    of rows at a time through the Association Reader (#565): the smallest MAF of its cells
+    with a usable frequency, none for one with no such cell."""
+    ids = [a.analysis_id for a in read_analysis_records(source.analyses_path)]
+    reader = DenseGridReader.open(source.arrays(mode="r"), source.manifest.encoding, source=_SOURCE)
+    floors = FloorReader(ids)
+    step = _step_rows(reader.n_analyses)
+    for r0 in range(0, reader.n_variants, step):
+        rows = np.arange(r0, min(r0 + step, reader.n_variants), dtype=np.int64)
+        cells = reader.inspect(Cells.variants(rows), expect_spaces=reader.spaces).associations(
+            _SOURCE
         )
-        return _imputed(analyses, ancestry_impute_mask(analyses, impute_analysis_ids))
+        if cells.eaf is None:
+            break
+        eaf = _by_row(cells.eaf, reader.n_analyses).astype(np.float64)
+        eaf[np.isnan(_by_row(cells.z, reader.n_analyses))] = np.nan
+        floors.add_grid(eaf)
+    return floors.floors()
 
+
+def _check_scoring_inputs(
+    source: OpenGWASDBStore, options: CompletionOptions, genome: CompletionGenome | None,
+) -> None:
+    """`ScoringPlan.check`: a 0.4.0 source's completion scores its fills."""
     ScoringPlan.check(
-        options.r2_gram_cache, None if genome is None else imputed,
+        options.r2_gram_cache, scores=genome is not None,
         source_format=source.manifest.format_version,
     )
 
@@ -527,13 +596,18 @@ def resume_dense_completion(
     params = json.loads((checkpoint_dir / "build_params.json").read_text(encoding="utf-8"))
     src = Path(params["source_path"])
     ld_dir = Path(params["ld_dir"])
-    manifest = open_store(src).manifest
+    source_store = open_store(src)
+    manifest = source_store.manifest
     source = f"source release {src}"
     with (
         completion_genome(manifest, params.get("byte_genome"), source=source) as genome,
         record_panel_changes(checkpoint_dir),
     ):
-        require_same_cpra_inputs(params, src, manifest, genome)
+        floors = _completion_floors(source_store, genome)
+        require_same_cpra_inputs(
+            params, src, manifest, genome, source_store.analyses_path, floors,
+            floors_recovery=_hybrid_recovery(src),
+        )
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
         panel_version = checked_panel_version(
             checkpoint_dir, ld_dir, params["ancestry"], cpra=genome is not None,
@@ -543,16 +617,33 @@ def resume_dense_completion(
             identity = require_same_panel(checkpoint_dir, params, genome=genome)
             result = _resume_dense_completion(
                 checkpoint_dir, params, src, genome, n_workers, panel_version, naming,
-                identity.opened,
+                identity.opened, floors,
             )
     shutil.rmtree(checkpoint_dir)
     return result
 
 
+def _hybrid_recovery(src: Path) -> str | None:
+    """How to recover a checkpoint whose source is a Hybrid's Dense Component, None for any
+    other: a Hybrid keeps no checkpoint of its own (spec §12.1), and its Dense pass floored
+    each Analysis by its Overflow's observations too (#565), which this resume does not read,
+    so the Hybrid's completion is run again."""
+    root = src.parent
+    if src.name != DENSE_SUBDIR or not (root / "manifest.json").is_file():
+        return None
+    if open_store(root).manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
+        return None
+    return (
+        "This checkpoint is a Hybrid's Dense pass, whose floors are of its Overflow's "
+        "observations as well, which complete-dense-resume does not read: rerun "
+        f"complete-hybrid on {root}, which derives them again"
+    )
+
+
 def _resume_dense_completion(
     checkpoint_dir: Path, params: dict[str, Any], src: Path, genome: CompletionGenome | None,
     n_workers: int, panel_version: PanelInputs, naming: BuildDbsnp | None,
-    opened: OpenedPanel | None,
+    opened: OpenedPanel | None, floors: ObservedMafFloors | None,
 ) -> CompletionResult:
     impute_ids = params.get("impute_analysis_ids")
     return _run_completion(
@@ -571,6 +662,7 @@ def _resume_dense_completion(
         impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
         genome=genome,
         naming=naming,
+        floors=floors,
     )
 
 
@@ -642,6 +734,10 @@ class _CompletedArrays:
     #: Per Analysis, the SEs held as exact exceptions; None for a plane that holds
     #: no residual SE (#390, as Ragged completion has recorded since #301).
     se_counts: SeExceptionCounts | None
+    #: Per Analysis, the cells its blocks skipped below its observed MAF floor and the
+    #: release leaves missing, each once (#565), and what judged them; None for 0.3.
+    below_by_analysis: np.ndarray | None = None
+    skips: FloorSkips | None = None
 
 
 def _read_source_axis(
@@ -837,7 +933,7 @@ def _write_union_axis_tables(
     print("Writing index.sqlite...")
     # From 0.3.0 `index.sqlite` holds `completion_quality` and nothing else (ADR 0102).
     with staged.index_connection() as dst_db:
-        create_completion_quality_table(dst_db)
+        create_completion_quality_table(dst_db, floored=cpra)
         dst_db.commit()
         # analyses.tsv is written after the band write, once
         # n_missing_off_panel is known (issue 044; issue #22).
@@ -894,12 +990,16 @@ def _build_union_axis(
     )
 
 
-def _scoring_plan(axis: _UnionAxis, options: CompletionOptions) -> ScoringPlan | None:
+def _scoring_plan(
+    axis: _UnionAxis, options: CompletionOptions, floors: ObservedMafFloors | None
+) -> ScoringPlan | None:
     """A 0.4.0 completion's `ScoringPlan` for the Analyses the release keeps fills of."""
     if axis.prepared_dir is None:
         return None
+    assert floors is not None, "a 0.4.0 completion floors its targets"
     return ScoringPlan.read(
-        _imputed(axis.src_analyses, axis.impute_mask), axis.panel, options.r2_gram_cache
+        _imputed(axis.src_analyses, axis.impute_mask), axis.panel, options.r2_gram_cache,
+        floors,
     )
 
 
@@ -969,7 +1069,8 @@ def _merge_checkpoint_fills(
     ancestry: str,
     source_encoding: StoreEncoding,
     n_workers: int = 1,
-    scored: bool = False,
+    mask: str = "imputed",
+    floored: bool = False,
 ) -> _MergedFills:
     """Resolve every block checkpoint's fills to union rows and shard them by
     output row-band on disk, creating the empty completed planes alongside.
@@ -1000,7 +1101,7 @@ def _merge_checkpoint_fills(
         encoding,
         src_has_eaf=src_has_eaf,
         eaf_reference=eaf_reference,
-        scored=scored,
+        mask=mask,
     )
     band_rows = completion_band_rows(_dense_shard_rows(staged, effective_chunks))
     fill_shard_dir, quality_count, left_missing = shard_checkpoint_fills(
@@ -1011,11 +1112,13 @@ def _merge_checkpoint_fills(
         by_row_band(band_rows),
         impute_mask=axis.impute_mask,
         n_workers=n_workers,
+        floored=floored,
     )
     print(f"Wrote {quality_count:,} completion quality rows")
     return _MergedFills(
         encoding, eaf_reference is not None, effective_chunks, fill_shard_dir,
         LeftOut.from_merge(left_missing, axis.n_analyses),
+        owned_row_frequencies(blocks_dir, union, axis.n_variants) if floored else None,
     )
 
 
@@ -1029,6 +1132,8 @@ class _MergedFills(NamedTuple):
     effective_chunks: tuple[int, int]
     fill_shard_dir: Path
     left_missing: np.ndarray
+    #: Each axis row's owning blocks' judged panel MAF, for a 0.4.0 completion (#565).
+    owned: OwnedRowFrequencies | None = None
 
 
 def _stream_completed_arrays(
@@ -1042,17 +1147,25 @@ def _stream_completed_arrays(
     timer: PhaseTimer,
     n_workers: int = 1,
     report_totals: bool = True,
-    scored: bool = False,
+    mask: str = "imputed",
+    floors: ObservedMafFloors | None = None,
 ) -> _CompletedArrays:
     """Phase 3 — stream the completed z/se/imputed matrix out of the sharded
     checkpoints into row-band writes (issue 044), across ``n_workers`` (#321),
     returning the counts the metadata phases must state. The merge and the
-    band write are charged to ``timer`` separately."""
+    band write are charged to ``timer`` separately. A 0.4.0 completion (``floors``)
+    counts each cell its blocks skipped below the Analysis's observed MAF floor once,
+    apart from the failed ones (`_band_skips`, #565)."""
     with _completion_phase(timer, MERGE_PHASE):
         merged = _merge_checkpoint_fills(
-            staged, axis, blocks_dir, ld_dir, ancestry, source_encoding, n_workers, scored
+            staged, axis, blocks_dir, ld_dir, ancestry, source_encoding, n_workers, mask,
+            floored=floors is not None,
         )
-    encoding, eaf_reference_present, effective_chunks, fill_shard_dir, _ = merged
+    encoding, eaf_reference_present, effective_chunks, fill_shard_dir = merged[:4]
+    skips = (
+        None if floors is None or merged.owned is None
+        else FloorSkips(merged.owned, _floor_vector(floors, axis))
+    )
     print("Writing data.zarr (band-streamed)...")
     with _completion_phase(timer, BAND_PHASE):
         tallies = _write_completed_bands(
@@ -1069,10 +1182,37 @@ def _stream_completed_arrays(
             impute_mask=axis.impute_mask,
             name_row=lambda row: axis.merged_variants[row].alid,
             n_workers=n_workers,
-            scored=scored,
+            mask=mask,
+            skips=skips,
         )
     shutil.rmtree(fill_shard_dir, ignore_errors=True)
-    return _completed_arrays(axis, tallies, merged, report_totals)
+    if tallies.below_attempts is not None:
+        _require_skips_counted(staged, tallies.below_attempts)
+    return replace(_completed_arrays(axis, tallies, merged, report_totals), skips=skips)
+
+
+def _floor_vector(floors: ObservedMafFloors, axis: _UnionAxis) -> np.ndarray:
+    """Each Analysis's observed MAF floor, NaN where it has none or is not completed."""
+    vector = np.full(axis.n_analyses, np.nan, dtype=np.float64)
+    for analysis, floor in floors.floors.items():
+        if axis.impute_mask is None or axis.impute_mask[analysis]:
+            vector[analysis] = floor
+    return vector
+
+
+def _require_skips_counted(staged: StagedRelease, attempts: np.ndarray) -> None:
+    """Refuse a release whose cells, judged again by each owning block's panel MAF, give
+    other skips below the floor than the blocks' `completion_quality` rows count: the
+    per-cell count is the release's, and it must be the kernel's."""
+    with closing(staged.index_connection()) as db:
+        counted = below_floor_totals(db, len(attempts))
+    if counted is None or not np.array_equal(counted, attempts):
+        first = int(np.flatnonzero(counted != attempts)[0]) if counted is not None else 0
+        raise RuntimeError(
+            f"complete-dense: Analysis {first}'s blocks count "
+            f"{'no' if counted is None else int(counted[first])} target(s) skipped below its "
+            f"observed MAF floor, but its cells give {int(attempts[first])}"
+        )
 
 
 def _completed_arrays(
@@ -1116,6 +1256,7 @@ def _completed_arrays(
         imputed_by_analysis=tallies.imputed_by_analysis,
         left_out=left_out,
         se_counts=tallies.se_counts,
+        below_by_analysis=tallies.below_by_analysis,
     )
 
 
@@ -1240,12 +1381,15 @@ def _completed_analysis_rows(
     ancestry: str,
     source: str,
     source_format_version: str,
+    floors: ObservedMafFloors | None = None,
 ) -> list[Analysis]:
     """Phase 4b — the completed ``analyses.tsv`` rows: the source's rows with
     the completion rollup columns refreshed, ``n_missing_se_out_of_range`` the
     source's carried forward plus what this completion left out (issue #338),
     and the pre-completion Top-Hit Counts zeroed so ``add_hit_counts`` sets
-    fresh post-completion counts rather than adding onto stale ones."""
+    fresh post-completion counts rather than adding onto stale ones. A 0.4.0
+    completion (``floors``) records each completed Analysis's observed MAF floor and
+    the targets its blocks skipped below it (#565, `floor_columns`)."""
     carried = carried_counts(axis.src_analyses, source_format_version, source=source)
     print("Writing analyses.tsv...")
     with staged.index_connection() as dst_db:
@@ -1257,7 +1401,7 @@ def _completed_analysis_rows(
         )
     return reset_top_hit_counts(arrays.left_out.recorded(
         [
-            replace(
+            with_floor_columns(replace(
                 a,
                 completed_against=(
                     ancestry if axis.impute_mask is None or axis.impute_mask[i] else ""
@@ -1269,11 +1413,16 @@ def _completed_analysis_rows(
                 completion_median_pearson_r=quality_rollup[i].median_pearson_r,
                 completion_n_imputed_total=quality_rollup[i].n_imputed_total,
                 completion_n_missing_total=quality_rollup[i].n_missing_total,
-            )
+            ), floors, i, _below(arrays, i), axis.impute_mask is None or axis.impute_mask[i])
             for i, a in enumerate(axis.src_analyses)
         ],
         carried,
     ))
+
+
+def _below(arrays: _CompletedArrays, analysis: int) -> int | None:
+    """An Analysis's cells skipped below its observed MAF floor; None for a 0.3 completion."""
+    return None if arrays.below_by_analysis is None else int(arrays.below_by_analysis[analysis])
 
 
 def _finalise_release(
@@ -1297,13 +1446,16 @@ def _finalise_release(
         n_imputed=arrays.total_imputed,
         n_missing_off_panel=arrays.n_missing_off_panel_total,
         n_missing_imputation_failed=arrays.n_missing_imputation_failed,
+        n_below_floor=below_floor_total(dst_analyses),
+        skips=arrays.skips,
     )
     if options.report_totals:
         print(
             f"Reference completion complete: {result.n_variants:,} variants, "
             f"{result.n_analyses:,} analyses ({result.n_imputed:,} imputed, "
             f"{result.n_missing_off_panel:,} off-panel missing, "
-            f"{result.n_missing_imputation_failed:,} imputation-failed)"
+            f"{result.n_missing_imputation_failed:,} imputation-failed"
+            f"{below_floor_note(result.n_below_floor)})"
         )
     return result
 
@@ -1333,6 +1485,7 @@ def _run_completion(
     genome: CompletionGenome | None = None,
     naming: BuildDbsnp | None = None,
     opened: OpenedPanel | None = None,
+    floors: ObservedMafFloors | None = None,
 ) -> CompletionResult:
     """The Dense Reference Completion pipeline (ADR 0022, ADR 0023): a thin
     orchestrator over the five phases above, all inside one staged release so
@@ -1356,12 +1509,12 @@ def _run_completion(
         src_root = source.arrays(mode="r")
         with _completion_phase(timer, BLOCK_PHASE):
             blocks_dir = _complete_pending_blocks(
-                axis, src, checkpoint_dir, options, _scoring_plan(axis, options)
+                axis, src, checkpoint_dir, options, _scoring_plan(axis, options, floors)
             )
         arrays = _stream_completed_arrays(
             staged, src_root, axis, blocks_dir, ld_dir, ancestry, manifest.encoding, timer,
             options.n_workers, options.report_totals,
-            scored=expected_mask_array(True, source_format_version) == R2_PRED,
+            mask=completed_mask_plane(source_format_version), floors=floors,
         )
         _write_completed_manifest(
             staged, manifest, source_format_version, axis, arrays, options=options,
@@ -1369,7 +1522,7 @@ def _run_completion(
         )
         dst_analyses = _completed_analysis_rows(
             staged, axis, arrays, ancestry=ancestry, source=f"source release {src}",
-            source_format_version=source_format_version,
+            source_format_version=source_format_version, floors=floors,
         )
         with _completion_phase(timer, TOP_HIT_PHASE):
             result = _finalise_release(staged, dst, axis, arrays, dst_analyses, options)
@@ -1428,12 +1581,12 @@ def _create_completed_planes(
     n_analyses: int,
     chunk_shape: tuple[int, int],
     src_has_eaf: bool,
-    scored: bool = False,
+    mask: str = "imputed",
 ) -> tuple[int, int]:
     """The completed grid's planes; returns the effective clipped chunks.
 
-    z and se are missing-filled, imputed is 0-filled (``scored``, 0.4.0: `r2_pred`, filled
-    with `R2_NONE`), and eaf appears only when
+    z and se are missing-filled, the ``mask`` plane is 0-filled (`imputed`) or filled with
+    `R2_NONE` (0.4.0 `r2_pred`), and eaf appears only when
     the observed store carried one (ADR 0036) -- completion adds panel rows, it
     does not invent frequencies the source never reported.  Each plane gets its
     own missing marker (spec §15).
@@ -1463,8 +1616,7 @@ def _create_completed_planes(
     # (ADR 0021); read the effective chunks back for the band writers.
     effective_chunks = (int(z_array.chunks[0]), int(z_array.chunks[1]))
     _create_se_plane(root, codec, grid, effective_chunks)
-    mask, mask_fill = (R2_PRED, R2_NONE) if scored else ("imputed", 0)
-    plane(mask, ArrayRole.DENSE_IMPUTED_MASK, "uint8", mask_fill, effective_chunks)
+    plane(mask, ArrayRole.DENSE_IMPUTED_MASK, "uint8", mask_fill_value(mask), effective_chunks)
     if src_has_eaf:
         plane(
             "eaf",
@@ -1486,7 +1638,7 @@ def _create_completed_zarr(
     encoding: StoreEncoding,
     src_has_eaf: bool = False,
     eaf_reference: np.ndarray | None = None,
-    scored: bool = False,
+    mask: str = "imputed",
 ) -> tuple[int, int]:
     """Create empty z/se (missing-filled), imputed (0), and the 1-D on_panel
     datasets, plus `eaf` when the observed store carried one (ADR 0036). The
@@ -1498,7 +1650,7 @@ def _create_completed_zarr(
     its own missing marker (spec §15)."""
     root = staged.arrays(mode="w")
     effective_chunks = _create_completed_planes(
-        root, StoreCodec(encoding), n_variants, n_analyses, chunk_shape, src_has_eaf, scored
+        root, StoreCodec(encoding), n_variants, n_analyses, chunk_shape, src_has_eaf, mask
     )
     create_array(
         root,
@@ -1600,9 +1752,16 @@ class _BandPlan:
     #: are seeded from them, and every SE the band keeps is written exact beside
     #: the plan's plane.
     exact: zarr.Array | None = None
-    #: Whether the imputed cells are stored as `r2_pred` score codes (0.4.0) and not as
-    #: the 0.3.x `imputed` flags.
-    scored: bool = False
+    #: The mask plane the band writes (`completed_mask_plane`): `r2_pred` score codes
+    #: (0.4.0) or the 0.3.x `imputed` flags.
+    mask: str = "imputed"
+    #: A 0.4.0 completion's skips below the floor, judged again per cell (#565).
+    skips: FloorSkips | None = None
+
+    @property
+    def scored(self) -> bool:
+        """Whether the imputed cells are stored as `r2_pred` score codes."""
+        return self.mask == R2_PRED
 
     def rows(self, band: int) -> tuple[int, int]:
         r0 = band * self.band_rows
@@ -1636,6 +1795,85 @@ class _BandOutcome:
     n_conflicted_cells: int
     #: The band's SEs held as exact exceptions per Analysis, None unless residual.
     se_counts: SeExceptionCounts | None
+    #: Per Analysis, its blocks' skips below the floor in this band, as attempts and as
+    #: cells (`_band_skips`); None for a 0.3 completion.
+    skips: _BandSkips | None = None
+
+
+class FloorSkips(NamedTuple):
+    """What a 0.4.0 Dense completion judges its cells' skips below the floor by (#565): each
+    row's owning blocks' judged panel MAF, and each Analysis's floor (NaN where it has none
+    or is not completed). A cell the source left missing is skipped when some owning block
+    judged it below its Analysis's floor (`_band_skips`)."""
+
+    owned: OwnedRowFrequencies
+    floors: np.ndarray
+
+    def skipped(self, rows: np.ndarray, analyses: np.ndarray) -> np.ndarray:
+        """Whether each target cell ``(rows[k], analyses[k])`` was skipped below the floor."""
+        return self.owned.skipped(rows, self.floors[analyses])
+
+
+class _BandSkips(NamedTuple):
+    """One band's skips below the floor per Analysis: as its blocks' rows count them, one
+    per owning block (``attempts``), and as the release holds them, one per cell
+    (``cells``)."""
+
+    attempts: np.ndarray
+    cells: np.ndarray
+
+
+def _band_skips(
+    skips: FloorSkips, z: np.ndarray, imputed: np.ndarray, r0: int, r1: int
+) -> _BandSkips:
+    """Each cell its blocks skipped below its Analysis's observed MAF floor (#565): a target
+    (a cell the source left missing, so now missing or imputed) some owning block judged
+    rarer in the panel than the floor, as `completion.block` judged it. Skipped, it is left
+    missing; one another block filled is a CPRA its blocks give conflicting frequencies,
+    which is refused."""
+    n_analyses = z.shape[1]
+    attempts = np.zeros(n_analyses, dtype=np.int64)
+    cells = np.zeros(n_analyses, dtype=np.int64)
+    highest = np.nanmax(skips.floors) if np.isfinite(skips.floors).any() else -np.inf
+    owned = skips.owned
+    with np.errstate(invalid="ignore"):
+        rare = owned.lowest(r0, r1) < highest
+    local = np.flatnonzero(rare)
+    step = _step_rows(n_analyses)
+    for s0 in range(0, len(local), step):
+        at = local[s0 : s0 + step]
+        owners = owned.rare_owners(r0 + at, skips.floors)
+        target = np.isnan(z[at, :]) | (imputed[at, :] != 0)
+        skipped = (owners > 0) & target
+        filled = skipped & (imputed[at, :] != 0)
+        if filled.any():
+            row, analysis = (int(i[0]) for i in np.nonzero(filled))
+            raise RuntimeError(
+                _filled_below_floor(owned, r0 + int(at[row]), analysis, owners[row, analysis])
+            )
+        attempts += (owners * target).sum(axis=0)
+        cells += skipped.sum(axis=0)
+    return _BandSkips(attempts, cells)
+
+
+def _filled_below_floor(
+    owned: OwnedRowFrequencies, row: int, analysis: int, rare_owners: int
+) -> str:
+    """Why a cell some owning block skipped below the floor holds a fill: another owner,
+    judging it at another frequency, filled it; or, where every owner skipped it, a fill
+    the kernel's gate did not stop."""
+    judged = owned.judged(row)
+    cause = (
+        "one LD block filled it and another skipped it: its blocks give it conflicting "
+        f"panel MAF {judged!r}"
+        if rare_owners < len(judged) else
+        f"every block that owns it judged it below the floor (panel MAF {judged[0]!r}), so "
+        "the fill is one the floor's gate did not stop"
+    )
+    return (
+        f"complete-dense: axis row {row:,} holds a fill for Analysis {analysis} below its "
+        f"observed MAF floor: {cause}"
+    )
 
 
 def _complete_band(plan: _BandPlan, band: int) -> _BandOutcome:
@@ -1655,6 +1893,12 @@ def _complete_band(plan: _BandPlan, band: int) -> _BandOutcome:
         impute_mask=plan.impute_mask, r2_band=r2_band,
     )
     n_failed = _count_band_imputation_failed(cells.z, plan.on_panel, r0, r1)
+    skips = (
+        None if plan.skips is None
+        else _band_skips(plan.skips, cells.z, cells.imputed, r0, r1)
+    )
+    if skips is not None:  # a skipped target is no failed imputation (#565)
+        n_failed -= int(skips.cells.sum())
     codes, tables, left_out, left_out_off_panel, se_counts = _encode_band(
         plan, cells, r0, r2_band
     )
@@ -1668,6 +1912,7 @@ def _complete_band(plan: _BandPlan, band: int) -> _BandOutcome:
         dropped,
         n_conflicted,
         se_counts,
+        skips,
     )
 
 
@@ -1766,30 +2011,6 @@ def _count_band_imputation_failed(
 _NO_FILLS = np.empty(0, dtype=FILL_RECORD_DTYPE)
 
 
-def _require_scored(records: np.ndarray, shard_path: Path) -> None:
-    """Refuse a fill record whose r2_pred code is `R2_NONE` or 0, naming the first.
-
-    A fill stored beside code 255 would read as an observed cell with a statistic the source
-    never held; a 0 is a fill the kernel drops, so one here is a defect upstream (#557, #558).
-    """
-    if "r2_code" not in (records.dtype.names or ()):
-        raise ValueError(
-            f"complete-dense: the fills in {shard_path.name} carry no r2_pred code, which a "
-            "0.4.0 completion writes beside every fill; a cell stored without one would read "
-            "as observed"
-        )
-    codes = records["r2_code"]
-    bad = (codes == R2_NONE) | (codes == 0)
-    if bad.any():
-        first = int(np.flatnonzero(bad)[0])
-        raise ValueError(
-            f"complete-dense: {int(bad.sum()):,} fill(s) in {shard_path.name} carry no usable "
-            f"r2_pred code (first: row {int(records['row'][first]):,}, Analysis "
-            f"{int(records['ai'][first])}, code {int(codes[first])}); a 0.4.0 fill needs a code "
-            f"from 1 to {R2_NONE - 1}, so the cell would otherwise read as observed or unscored"
-        )
-
-
 def _apply_fill_shard_records(
     zb: np.ndarray,
     sb: np.ndarray,
@@ -1803,8 +2024,8 @@ def _apply_fill_shard_records(
     """Stream one band's fill-shard records into its NaN-seeded z and SE bands.
 
     A 0.4.0 band gives ``r2_band``, which each fill's score code lands in beside its cell. A
-    fill with no usable code is refused (`_require_scored`): a cell stored with code 255 would
-    read as observed, and a code 0 is a fill the kernel drops (ADR 0116).
+    fill with no usable code is refused (`FillScores.judged`): a cell stored with code 255
+    would read as observed, and a code 0 is a fill the kernel drops (ADR 0116).
 
     A record lands only in a cell the source left missing -- it never
     overwrites an observed value -- and fills z and SE together and marks the
@@ -1832,11 +2053,11 @@ def _apply_fill_shard_records(
                 f"(first {int(ai[~impute_mask[ai]][0])}); the filter applied at "
                 "checkpoint resolution and the one applied here disagree"
             )
-        if r2_band is not None:
-            _require_scored(records, shard_path)
         apply_fill_batch(
             zb, sb, imputed_band, lr, ai, records["z"], records["se"], filled,
-            scores=None if r2_band is None else FillScores(r2_band, records["r2_code"]),
+            scores=None if r2_band is None else FillScores.judged(
+                r2_band, records, f"complete-dense: {shard_path.name}"
+            ),
         )
     if imputed_band.max(initial=0) < CONFLICTED:
         return filled, _NO_FILLS, 0
@@ -1878,8 +2099,7 @@ def _log_conflicting_fills(
 
 
 def _band_planes(plan: _BandPlan) -> tuple[str, ...]:
-    mask = R2_PRED if plan.scored else "imputed"
-    planes = ("z", "se", mask, "eaf") if plan.carries_eaf else ("z", "se", mask)
+    planes = ("z", "se", plan.mask, "eaf") if plan.carries_eaf else ("z", "se", plan.mask)
     return (*planes, SE_EXACT) if plan.exact is not None else planes
 
 
@@ -1938,11 +2158,13 @@ def _encode_band(
             )
         held = {"z": encoded.z, "se": encoded.se, "eaf": encoded.eaf}
         if r2_band is None:
-            held["imputed"] = encoded.imputed
+            held[plan.mask] = encoded.imputed
         else:
             # A cell the encode left out is not imputed (its flag is 0), so it holds no score.
             assert encoded.imputed is not None
-            held[R2_PRED] = np.where(encoded.imputed != 0, r2_band[s0:s1], R2_NONE).astype(np.uint8)
+            held[plan.mask] = np.where(
+                encoded.imputed != 0, r2_band[s0:s1], R2_NONE
+            ).astype(np.uint8)
         if plan.exact is not None:
             held[SE_EXACT] = np.where(encoded.storable.stored, step.se, np.nan)
         for name in codes:
@@ -1975,8 +2197,17 @@ class _BandTallies:
     total_imputed: int = 0
     n_missing_imputation_failed: int = 0
     se_counts: SeExceptionCounts | None = None
+    #: Per Analysis, its skips below the floor as attempts and as cells (`_BandSkips`).
+    below_attempts: np.ndarray | None = None
+    below_by_analysis: np.ndarray | None = None
 
     def add(self, outcome: _BandOutcome) -> None:
+        if outcome.skips is not None:
+            if self.below_attempts is None or self.below_by_analysis is None:
+                self.below_attempts = np.zeros_like(outcome.skips.attempts)
+                self.below_by_analysis = np.zeros_like(outcome.skips.cells)
+            self.below_attempts += outcome.skips.attempts
+            self.below_by_analysis += outcome.skips.cells
         if outcome.se_counts is not None:
             if self.se_counts is None:
                 self.se_counts = SeExceptionCounts.zeros(len(outcome.imputed_by_analysis))
@@ -2074,7 +2305,8 @@ def _write_completed_bands(
     impute_mask: np.ndarray | None = None,
     name_row: Callable[[int], str] = str,
     n_workers: int = 1,
-    scored: bool = False,
+    mask: str = "imputed",
+    skips: FloorSkips | None = None,
 ) -> _BandTallies:
     """Write every row band of the completed planes, across the write pool, and
     then the side tables and per-variant arrays the bands' codes need.
@@ -2111,11 +2343,8 @@ def _write_completed_bands(
         ),
         impute_mask=impute_mask,
         band_rows=completion_band_rows(_dense_shard_rows(staged, effective_chunks)),
-        n_variants=n_variants,
-        n_analyses=n_analyses,
-        carries_eaf=carries_eaf,
-        exact=exact,
-        scored=scored,
+        n_variants=n_variants, n_analyses=n_analyses, carries_eaf=carries_eaf,
+        exact=exact, mask=mask, skips=skips,
     )
     tallies, tables = _run_bands(plan, n_workers, name_row)
     _write_side_arrays(root, tables, baseline, coefficients)

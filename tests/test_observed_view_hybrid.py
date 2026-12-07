@@ -492,7 +492,9 @@ def test_a_crossover_set_aside_takes_its_score_with_its_z_and_se(monkeypatch) ->
     """Spec §20.4 sets a crossover on an inserted row aside for the crossover check. Its score goes
     with its Z and SE: a present crossover with code 233 is the crossover check's
     (`crossovers.observed_marked_imputed`), not a code on a missing cell for the Dense check
-    (`imputed_mask_invalid`). Built on the view, as no 0.4.0 Hybrid writer stores scores yet."""
+    (`imputed_mask_invalid`). Built on the view, to place the crossover on an inserted row; the
+    end-to-end case on `complete-hybrid`'s output is `test_cpra_hybrid`'s
+    `_a_scored_crossover_is_named_end_to_end`."""
     from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
     from opengwasdb.validation.observed_view import _Cells, _invalid_codes, _Planes
     from opengwasdb.validation.observed_view_hybrid import _CrossoversSetAside

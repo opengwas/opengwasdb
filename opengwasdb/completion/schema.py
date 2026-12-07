@@ -13,6 +13,11 @@ COMPLETION_QUALITY_COLUMNS = frozenset(
     {"analysis_index", "block_id", "pearson_r", "n_imputed", "n_missing"}
 )
 
+#: The column a 0.4.0 completion's table adds: the targets each (Analysis, block) skipped
+#: as rarer in the panel than the Analysis's observed MAF floor (#565, spec §12.2). A 0.3
+#: table has none, so a 0.3 completion's `index.sqlite` is unchanged.
+N_BELOW_FLOOR = "n_below_floor"
+
 
 @dataclass(frozen=True)
 class CompletionQualityRollup:
@@ -23,6 +28,8 @@ class CompletionQualityRollup:
     median_pearson_r: str
     n_imputed_total: str
     n_missing_total: str
+    #: The sum of its blocks' `n_below_floor`; None where the table has no such column.
+    n_below_floor_total: str | None = None
 
 CREATE_COMPLETION_QUALITY_SQL = """
     CREATE TABLE completion_quality (
@@ -35,9 +42,24 @@ CREATE_COMPLETION_QUALITY_SQL = """
     )
 """
 
+#: A 0.4.0 completion's table: the same, and `N_BELOW_FLOOR` after the counts.
+CREATE_FLOORED_COMPLETION_QUALITY_SQL = CREATE_COMPLETION_QUALITY_SQL.replace(
+    "n_missing      INTEGER NOT NULL,",
+    f"n_missing      INTEGER NOT NULL,\n        {N_BELOW_FLOOR}  INTEGER NOT NULL,",
+)
 
-def create_completion_quality_table(connection: Any) -> None:
-    connection.execute(CREATE_COMPLETION_QUALITY_SQL)
+
+def create_completion_quality_table(connection: Any, *, floored: bool = False) -> None:
+    """The table, with `N_BELOW_FLOOR` where the completion floors its targets (0.4.0)."""
+    connection.execute(
+        CREATE_FLOORED_COMPLETION_QUALITY_SQL if floored else CREATE_COMPLETION_QUALITY_SQL
+    )
+
+
+def has_floor_column(connection: Any) -> bool:
+    """Whether the connection's `completion_quality` counts targets below the floor."""
+    columns = connection.execute("PRAGMA table_info(completion_quality)").fetchall()
+    return any(row[1] == N_BELOW_FLOOR for row in columns)
 
 
 def completion_quality_rollup(
@@ -59,6 +81,7 @@ def completion_quality_rollup(
         "SELECT analysis_index, pearson_r FROM completion_quality WHERE pearson_r IS NOT NULL"
     ):
         per_analysis_r.setdefault(int(row["analysis_index"]), []).append(float(row["pearson_r"]))
+    below = below_floor_totals(connection, n_analyses)
     rollup: dict[int, CompletionQualityRollup] = {}
     for idx in range(n_analyses):
         r_values = per_analysis_r.get(idx, [])
@@ -67,5 +90,23 @@ def completion_quality_rollup(
             median_pearson_r=median_r,
             n_imputed_total=str(int(imputed[idx])),
             n_missing_total=str(int(missing[idx])),
+            n_below_floor_total=None if below is None else str(int(below[idx])),
         )
     return rollup
+
+
+def below_floor_totals(connection: Any, n_analyses: int) -> np.ndarray | None:
+    """Per Analysis, the sum of its blocks' `n_below_floor`; None for a table without it.
+
+    A sum of attempts, like the rows themselves: a target two overlapping blocks both skip is
+    counted by each, though a shared endpoint only by the block that owns it (ADR 0072). No
+    cell records a skip, so no count of cells can stand in for it."""
+    if not has_floor_column(connection):
+        return None
+    totals = np.zeros(n_analyses, dtype=np.int64)
+    for row in connection.execute(
+        f"SELECT analysis_index, SUM({N_BELOW_FLOOR}) FROM completion_quality "
+        "GROUP BY analysis_index"
+    ):
+        totals[int(row[0])] = int(row[1])
+    return totals

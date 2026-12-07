@@ -120,6 +120,7 @@ __all__ = [
     "SourceRows",
     "Verdict",
     "judge",
+    "usable_frequencies",
 ]
 
 
@@ -456,7 +457,7 @@ def judge(rows: SourceRows, rules: AnalysisRules) -> Verdict:
     associations = np.flatnonzero(codes == 0)
     info = _judge_info(codes, rows, associations, rules.info)
     eaf = rows.eaf[associations]
-    usable_frequency = np.isfinite(eaf) & (eaf >= 0.0) & (eaf <= 1.0)
+    usable_frequency = usable_frequencies(eaf)
     if rules.maf.state is MafState.FILTERED:
         _judge_maf(codes, associations, eaf, usable_frequency, rules.maf)
     # A policy that declared no MAF filter records no MAF dispositions, exactly as
@@ -474,6 +475,24 @@ def judge(rows: SourceRows, rules: AnalysisRules) -> Verdict:
             maf_missing=maf_missing,
         ),
     )
+
+
+def usable_frequencies(eaf: np.ndarray) -> np.ndarray:
+    """Which of ``eaf`` are usable frequencies: finite and in [0, 1]. The one rule the
+    declared MAF filter judges a row's frequency by, and Reference Completion an observed
+    association's when it derives an Analysis's observed MAF floor (#565)."""
+    usable: np.ndarray = np.isfinite(eaf) & (eaf >= 0.0) & (eaf <= 1.0)
+    return usable
+
+
+def minor_allele_frequencies(eaf: np.ndarray) -> np.ndarray:
+    """``min(f, 1 - f)`` of each of ``eaf``, in its own dtype: the minor allele frequency the
+    declared MAF filter judges a row by (`_judge_maf`), and Reference Completion an
+    Analysis's observed MAF floor and a target's panel MAF (`completion.observed_maf_floor`,
+    #565), each at the precision it gives."""
+    f = np.asarray(eaf)
+    maf: np.ndarray = np.minimum(f, 1.0 - f)
+    return maf
 
 
 def _value_codes(rows: SourceRows) -> np.ndarray:
@@ -539,7 +558,7 @@ def _judge_maf(
     # how rare variation flooded a common-variant Store.
     codes[associations[open_rows & ~usable_frequency]] = _CODE[Reason.MAF_MISSING]
     with np.errstate(invalid="ignore"):
-        below = usable_frequency & (np.minimum(eaf, 1.0 - eaf) < threshold)
+        below = usable_frequency & (minor_allele_frequencies(eaf) < threshold)
     codes[associations[open_rows & below]] = _CODE[Reason.MAF_BELOW_THRESHOLD]
 
 

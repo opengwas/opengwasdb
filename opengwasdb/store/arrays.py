@@ -73,10 +73,11 @@ from zarr.storage import LocalStore
 # (ADR 0056), so no array is created here without it. `array_length` and
 # `open_group`'s read mode are its; `array_length` is re-exported because
 # opengwasdb-stores imports it from here.
-from opengwasdb.encoding.r2_pred import imputed_from_codes
+from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
 from opengwasdb.store_reader import arrays as reader_arrays
 from opengwasdb.store_reader.arrays import array_length as array_length
 from opengwasdb.store_reader.arrays import inner_chunk_of
+from opengwasdb.store_reader.encoding.plan import expected_mask_array
 
 # The format's physical layout -- each role's inner chunk and shard -- is the Store
 # Reader's (`opengwasdb.store_reader.layout`, #464); arrays are created on it here.
@@ -743,7 +744,8 @@ SE_COEFFICIENTS = ArrayRole.SE_COEFFICIENTS.value
 #: from, never a `float16` rounding (#355). No release a reader queries holds it.
 SE_EXACT = "se_exact"
 #: The 0.4.0 Reference-Completed score plane (epic #556): one `uint8` code per cell, fill
-#: `R2_NONE`, beside or in place of `imputed`, with the same shape, chunks and alignment.
+#: `R2_NONE`, in place of `imputed` (a component never holds both), with the same shape,
+#: chunks and alignment.
 R2_PRED = "r2_pred"
 #: The stored imputed mask: 0.3.x's boolean `imputed`, or 0.4.0's `r2_pred` score code.
 MASK_PLANES = ("imputed", R2_PRED)
@@ -753,6 +755,30 @@ def mask_plane(group: Any) -> str | None:
     """The name of the stored imputed mask a group carries: `imputed` (0.3.x), else
     `r2_pred` (0.4.0); None where it holds neither."""
     return next((name for name in MASK_PLANES if name in group), None)
+
+
+def completed_mask_plane(format_version: str | None) -> str:
+    """The mask plane a completion writes for a ``format_version`` release: the array
+    the release's format says holds a Reference-Completed component's imputed cells
+    (`expected_mask_array`, the reader's one rule), `r2_pred` from 0.4.0, else `imputed`."""
+    mask = expected_mask_array(True, format_version)
+    assert mask in MASK_PLANES, mask
+    return mask
+
+
+def mask_fill_value(mask: str) -> int:
+    """A mask plane's fill value: `R2_NONE` for `r2_pred` (no score), 0 for `imputed`."""
+    return R2_NONE if mask == R2_PRED else 0
+
+
+def observed_cells(z_missing: np.ndarray, mask: str | None, mask_values: Any) -> np.ndarray:
+    """Which cells hold an observation: Z present (``z_missing`` False, by the release's
+    codec) and, where the grid holds a mask plane ``mask``, not imputed (`imputed_flags` of
+    its ``mask_values``, the same cells). The one form of "held and not imputed"."""
+    seen: np.ndarray = ~np.asarray(z_missing, dtype=bool)
+    if mask is not None:
+        seen &= imputed_flags(mask, mask_values) == 0
+    return seen
 
 
 def imputed_flags(mask: str, values: Any) -> np.ndarray:

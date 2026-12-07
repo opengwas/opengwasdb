@@ -29,6 +29,7 @@ from opengwasdb.store_reader.encoding.plan import (
     StoreEncoding,
     UnsupportedEncoding,
 )
+from tests.cli_output import SCORED_TSV_TAIL, tsv_records
 
 P1 = "ENSG00000000001"
 P2 = "ENSG00000000002"
@@ -324,6 +325,18 @@ def test_validate_rejects_a_by_variant_n_that_disagrees_with_the_csr(
     _rewrite(store, "by_variant/n", copied)
     errors = _errors(store)
     assert any("by_variant" in e and "n code" in e for e in errors), errors
+    # A copy is held whole, not by sample: a row the sampled comparison does not read is
+    # refused by name (`by_variant.planes`), the Analysis-sorted N standing as it is.
+    copied[0] = 1000
+    copied[-1] = copied[-1] + 1
+    _rewrite(store, "by_variant/n", copied)
+    from opengwasdb.validation.rules import by_variant
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(by_variant, "_sample_non_empty_variants", lambda offsets, _n: offsets[:1] * 0)
+        errors = _errors(store)
+    assert not any("n code" in e for e in errors), "fixture: the sample reads variant 0 only"
+    assert any("ragged/by_variant/n: its codes are not" in e for e in errors), errors
 
 
 # ── The `.esi` frequency, stored per association when asked ─────────────────
@@ -616,6 +629,7 @@ class _CompletedN:
     completed: Path
     genome: Path
     dbsnp: Path
+    panel: Path
     fitted_n: dict[int, float]
     #: The completion's WARNING lines (`opengwasdb.layouts.ragged.complete`).
     warnings: list[str]
@@ -679,7 +693,7 @@ def completed_n(tmp_path_factory: pytest.TempPathFactory) -> _CompletedN:
     finally:
         completion_log.removeHandler(logged)
     assert result.exit_code == 0, (result.output, result.exception)
-    return _CompletedN(source, completed, genome, dbsnp, fitted, logged.messages)
+    return _CompletedN(source, completed, genome, dbsnp, panel, fitted, logged.messages)
 
 
 class _Recorded(logging.Handler):
@@ -779,6 +793,119 @@ def test_ragged_completion_carries_source_n_and_scores_each_fill(
     assert validation.ok, validation.findings
 
 
+#: The epic's motivation (#556): one true beta, read at two tags in perfect LD.
+_TRUE_BETA = 0.05
+#: Every panel row's ALT frequency, so the tags and the targets share one 2pq.
+_PQ_EAF = 0.3
+_MOTIVATION_N = 10_000.0
+#: Each Analysis's two tags' N: both small, both large, and one of each.
+_TAG_N = {"low": (1_000, 1_000), "high": (10_000, 10_000), "mixed": (1_000, 10_000)}
+
+
+def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
+    tmp_path: Path,
+) -> None:
+    """Epic #556's motivation, end to end: a Ragged source with an `n` plane, two tags in
+    perfect LD carrying the same true beta, at n = 1,000 and n = 10,000. Their Z differ by
+    sqrt(10); `complete-ragged` imputes the same beta whichever N each tag carries, read back
+    through ogquery, and each fill's SE is s / sqrt(2pq * N_ref * decode(code)), within the
+    `float16` SE's step. Fitted on the raw Z (0.3), the n = 1,000 Analysis's beta would be
+    sqrt(10) times smaller. The fit is the hand-worked projection, so this tests the
+    reference-N scale, `s`, the score and the SE around it; the elastic net's weights are
+    `test_reference_n_fit`'s."""
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+    from opengwasdb.completion.precision import effective_n, imputed_se, se_scale_s
+    from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, _write_panel_block
+    from tests.test_cpra_ragged_completion import PANEL_BLOCK
+
+    h = 2 * _PQ_EAF * (1 - _PQ_EAF)
+    genome = primary_genome(tmp_path / "genome.bytes")
+    dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
+    besd = tmp_path / "besd"
+    besd.mkdir()
+    # rs1 is 1:100011:C:T and rs2 1:100009:G:A, each with its ALT as a1.
+    write_esi(besd / "test.esi", [
+        {"chr": "1", "snp_id": "rs1", "bp": 100_011, "a1": "T", "a2": "C", "freq": _PQ_EAF},
+        {"chr": "1", "snp_id": "rs2", "bp": 100_009, "a1": "A", "a2": "G", "freq": _PQ_EAF},
+    ])
+    write_epi(besd / "test.epi", [
+        {"chr": "1", "probe_id": name, "bp": 100_000} for name in _TAG_N
+    ])
+    # Each tag's SE is 1 / sqrt(2pq * n), so s is 1 up to the `float16` SE's rounding, and
+    # its z = beta / SE.
+    write_besd_sparse_3f(besd / "test.besd", len(_TAG_N), [
+        [(tag, _TRUE_BETA, 1 / np.sqrt(h * n)) for tag, n in enumerate(ns)]
+        for ns in _TAG_N.values()
+    ])
+    table = _table(tmp_path, [
+        (name, f"rs{tag + 1}", str(n)) for name, ns in _TAG_N.items() for tag, n in enumerate(ns)
+    ])
+    analyses = tmp_path / "analyses.tsv"
+    analyses.write_text(
+        "analysis_id\tsample_size\n"
+        + "".join(f"{name}\t{int(_MOTIVATION_N)}\n" for name in _TAG_N),
+        encoding="utf-8",
+    )
+    source, completed = tmp_path / "observed", tmp_path / "completed"
+    runner = CliRunner()
+    built = runner.invoke(app, [
+        "build-ragged-besd", str(besd / "test"), str(source), "--store-id", "m",
+        "--release-id", "r1", "--association-coverage", "cis",
+        "--admission-record", str(tmp_path / "admission"), "--store-esi-eaf",
+        "--allow-unverified-eaf", "--sample-size-table", str(table),
+        "--analyses", str(analyses), "--byte-genome", str(genome), "--dbsnp", str(dbsnp),
+    ])
+    assert built.exit_code == 0, (built.output, built.exception)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (cpra, int(cpra.split(":")[1]), cpra.split(":")[3], _PQ_EAF, "")
+        for cpra in ("1:100009:G:A", "1:100011:C:T", "1:100016:A:G", "1:100021:A:G")
+    ])
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        result = runner.invoke(app, [
+            "complete-ragged", str(source), str(completed), "--ld-panel", str(panel),
+            "--byte-genome", str(genome), "--dbsnp", str(dbsnp), "--release-id", "completed",
+        ])
+    assert result.exit_code == 0, (result.output, result.exception)
+
+    targets = {"1:100016:A:G", "1:100021:A:G"}
+    beta: dict[str, float] = {}
+    codes: dict[str, int] = {}
+    tags = ("1:100011:C:T", "1:100009:G:A")
+    for name, ns in _TAG_N.items():
+        observed = _by_cpra(source, lambda q, a=name: q.analysis(a))
+        # The fixture: one beta at both tags, whose Z differ by sqrt(10) where their N do.
+        tag_z = [observed[c]["z"] for c in tags]
+        assert [observed[c]["n"] for c in tags] == list(ns)
+        assert tag_z[1] / tag_z[0] == pytest.approx(np.sqrt(ns[1] / ns[0]), rel=1e-3)
+        # Ruling 3's s, from the tags' stored SEs and their own N, as the kernel reads them.
+        scale = float(se_scale_s(
+            np.array([observed[c]["se"] for c in tags]), np.full(2, _PQ_EAF), np.array(ns, float)
+        ))
+        assert scale == pytest.approx(1.0, rel=2.0**-10)
+        rows = _by_cpra(completed, lambda q, a=name: q.analysis(a))
+        imputed = {c: row for c, row in rows.items() if not np.isnan(row["r2_pred"])}
+        assert imputed.keys() == targets, name
+        for cpra, row in imputed.items():
+            code = round(row["r2_pred"] * 254)
+            assert row["effective_n"] == effective_n(_MOTIVATION_N, code)
+            # The SE is from the decoded code, and the beta the tags' shared one, times s.
+            want = imputed_se(scale, _PQ_EAF, _MOTIVATION_N, code)
+            assert row["se"] == pytest.approx(float(want), rel=2.0**-11), (name, cpra)
+            beta[f"{name} {cpra}"] = row["z"] * row["se"]
+            assert beta[f"{name} {cpra}"] == pytest.approx(_TRUE_BETA * scale, rel=2.0**-10)
+            codes[f"{name} {cpra}"] = code
+    # One beta, whichever N the tags carry: on the raw Z, `low`'s would be sqrt(10) smaller.
+    np.testing.assert_allclose(list(beta.values()), _TRUE_BETA, rtol=2.0**-9)
+    # Weighted by min(1, n / N_ref), tags at n = 1,000 predict less: a smaller score, a larger
+    # SE, the same beta.
+    assert codes["low 1:100016:A:G"] < codes["mixed 1:100016:A:G"] < codes["high 1:100016:A:G"]
+
+
 def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
     completed_n: _CompletedN,
 ) -> None:
@@ -805,6 +932,38 @@ def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
             assert code == csr[int(ai), int(vi)], (name, ai, vi)
             tiered += code != 255
     assert tiered, "fixture: a tier holds an imputed hit"
+
+    # The CLI prints what the reader answers (spec §19): each row's `r2_pred` and
+    # `effective_n` under `--format json`, `null` where the row is not imputed.
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    for command, args, answered in [
+        ("query-analysis", ("p1",), rows),
+        ("query-top-hits", (), hits),  # p1 is the release's one Analysis
+    ]:
+        printed = CliRunner().invoke(
+            app, [command, str(completed_n.completed), *args, "--format", "json"]
+        )
+        assert printed.exit_code == 0, (printed.output, printed.exception)
+        json_rows = {row["cpra"]: row for row in json.loads(printed.stdout)}
+        assert json_rows.keys() == answered.keys(), command
+        for cpra, row in json_rows.items():
+            for key in ("r2_pred", "effective_n"):
+                want = answered[cpra][key]
+                assert row[key] == (None if np.isnan(want) else want), (command, cpra, key)
+        assert any(row["r2_pred"] is not None for row in json_rows.values()), command
+        # The TSV adds both as its last two columns, `.` where the row is not imputed.
+        tsv = CliRunner().invoke(app, [command, str(completed_n.completed), *args])
+        assert tsv.exit_code == 0, (tsv.output, tsv.exception)
+        header, records = tsv_records(tsv.stdout)
+        assert header[-3:] == SCORED_TSV_TAIL, (command, header)
+        assert {row["cpra"] for row in records} == answered.keys(), command
+        for row in records:
+            for key in ("r2_pred", "effective_n"):
+                want = float(answered[row["cpra"]][key])
+                assert row[key] == ("." if np.isnan(want) else repr(want)), (command, key)
 
 
 def _stored_codes(ragged: Path) -> dict[tuple[int, int], int]:
@@ -856,6 +1015,38 @@ def test_validate_rejects_an_imputed_row_holding_a_sample_size(
         "spec §15.1)"
     ]
 
+
+
+def test_the_observed_view_check_holds_each_observed_rows_n_to_the_source(
+    completed_n: _CompletedN, tmp_path: Path
+) -> None:
+    """§15.1: an observed row keeps its source N exactly. A completion that changed one, in
+    both CSR orders so that they still agree, fails `check-observed-view` by `n_mismatch`."""
+    import shutil
+
+    from opengwasdb.store import arrays as store_arrays
+    from opengwasdb.validation.observed_view import check_observed_view
+
+    def verdict(target: Path) -> dict:
+        return check_observed_view(
+            completed_n.source, target, seed=2, n_random=10, ld_panel=completed_n.panel
+        ).record
+
+    clean = verdict(completed_n.completed)
+    assert clean["passed"] and clean["totals"]["n_mismatch"] == 0
+    assert "n_mismatch" in clean["failing_counters"]
+
+    store = Path(shutil.copytree(completed_n.completed, tmp_path / "changed-n"))
+    ragged = store_arrays.open_group_for_write(store / "data.zarr", "a")["ragged"]
+    for group in (ragged, ragged["by_variant"]):  # one Analysis: both orders alike
+        codes = np.asarray(group["n"][...])
+        assert (codes == 1000).sum() == 1, "fixture: rs1, the one observed row at n = 1,000"
+        codes[codes == 1000] = 2000
+        group["n"][...] = codes
+    changed = verdict(store)
+    assert not changed["passed"]
+    assert changed["totals"]["n_mismatch"] == 1
+    assert changed["failures"] == ["n_mismatch"]
 
 
 def test_the_cli_builds_the_plane_and_query_output_shows_n(tmp_path: Path) -> None:

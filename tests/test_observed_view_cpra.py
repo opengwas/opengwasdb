@@ -168,3 +168,15 @@ def test_a_0_4_0_target_carrying_imputed_is_refused_by_the_observed_view(tmp_pat
     )
     out = tmp_path / "verdict.json"
     _assert_refused(_run(observed, changed, out), out, "'imputed' mask; 0.4.0 stores 'r2_pred'")
+
+    # The score plane is judged as stored, before a reader narrows it: an int16 plane
+    # holding 511 at an observed cell would read as 255, a code it does not hold.
+    changed = copytree(completed, tmp_path / "int16.opengwasdb")
+    root = open_store(changed).arrays(mode="r+")
+    codes = np.asarray(root["r2_pred"][...]).astype(np.int16)
+    codes[tuple(np.argwhere(codes == R2_NONE)[0])] = 511
+    store_arrays.create_array(
+        root, "r2_pred", store_arrays.ArrayRole.DENSE_IMPUTED_MASK, data=codes,
+        dtype=np.int16, fill_value=255, overwrite=True,
+    )
+    _assert_refused(_run(observed, changed, out), out, "r2_pred is int16, not uint8")

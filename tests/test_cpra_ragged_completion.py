@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +17,8 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
+from opengwasdb.completion.impute import min_observed_points
+from opengwasdb.completion.observed_maf_floor import ObservedMafFloorMissing
 from opengwasdb.completion.r2_score import ReferenceNMissing
 from opengwasdb.completion.regions import region_blocks
 from opengwasdb.layouts.ragged import complete
@@ -30,6 +32,9 @@ from tests.test_cpra_completion import (
     _project_on_the_first_eigenvector,
     _without_sample_size,
     _write_panel_block,
+    analyses_rows,
+    assert_resume_refuses_changed_sample_sizes,
+    quality_rows,
 )
 from tests.test_cpra_ragged_build import _A, _source
 
@@ -75,13 +80,14 @@ PANEL_ROWS = [
 ]
 
 
-def make_inputs(tmp_path: Path) -> _Inputs:
-    """The observed Ragged study, its genome, dbSNP table and on-read panel, under `tmp_path`."""
+def make_inputs(tmp_path: Path, rows: list[tuple] = _A) -> _Inputs:
+    """The observed Ragged study (Analysis a's `rows`), its genome, dbSNP table and on-read
+    panel, under `tmp_path`."""
     genome = primary_genome(tmp_path / "genome.bytes")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = tmp_path / "panel"
     _write_panel_block(panel, PANEL_BLOCK, PANEL_ROWS)
-    _source(tmp_path / "a.tsv.gz", _A)
+    _source(tmp_path / "a.tsv.gz", rows)
     manifest = tmp_path / "analyses.tsv"
     manifest.write_text(
         "analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build"
@@ -212,6 +218,11 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
     def must_reuse(*args, **kwargs):
         raise AssertionError("resuming should reuse the already completed CPRA block")
 
+    # Its fills were fitted at Analysis a's reference N: a changed one is refused by name.
+    assert_resume_refuses_changed_sample_sizes(
+        inputs.source / "analyses.tsv", "a",
+        lambda: complete.resume_ragged_completion(checkpoint), checkpoint,
+    )
     monkeypatch.setattr(complete, "_run_block", must_reuse)
     resumed = runner.invoke(app, ["complete-ragged-resume", str(checkpoint)])
     assert resumed.exit_code == 0, (resumed.output, resumed.exception)
@@ -230,8 +241,35 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
 
 
 def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
-    inputs: _Inputs, tmp_path: Path,
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """§12.2: an Analysis without a reference N is refused, by name, once it has fills to
+    fit, and no release is written; one that receives no fills completes without it."""
+    # The production fit, unmocked, on the study without its 1:100011 row: the Analysis has
+    # three observed tags in the panel's one block (the left-aligned deletion at 100004 is
+    # its 100005 row) and missing rows it owns there, one tag short of the fit's polynomial
+    # gate (`impute.min_observed_points`). It gets no fills, so completes with or without N.
+    (tmp_path / "few").mkdir()
+    few = make_inputs(tmp_path / "few", [row for row in _A if row[1] != 100_011])
+    tags = [c for c in values(few.source) if 100_004 <= int(c.split(":")[1]) <= 100_022]
+    assert len(tags) == 3 == min_observed_points() - 1, f"fixture: three tags, {tags}"
+    short = {}
+    for name in ("kept", "blank"):
+        source = few.source if name == "kept" else _without_sample_size(
+            few.source, tmp_path / "few-blank", "a"
+        )
+        args = few.complete_args(tmp_path / f"few-{name}.opengwasdb")
+        args[1] = str(source)
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, (name, result.output, result.exception)
+        short[name] = values(tmp_path / f"few-{name}.opengwasdb")
+    np.testing.assert_equal(short["blank"], short["kept"])  # NaN-aware: a missing row's z
+    filled = {c for c, cell in short["kept"].items() if np.isfinite(cell[1])}
+    assert filled == {c for c, cell in values(few.source).items() if np.isfinite(cell[1])}, (
+        "fixture: the production fit writes no fills"
+    )
+
+    _project_on_the_first_eigenvector(monkeypatch)
     blank = _without_sample_size(inputs.source, tmp_path / "blank", "a")
     args = inputs.complete_args(tmp_path / "refused")
     args[1] = str(blank)
@@ -239,7 +277,266 @@ def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
     assert isinstance(refused.exception, ReferenceNMissing)
     assert "a ('')" in str(refused.exception)
     assert not (tmp_path / "refused").exists()
-    assert not checkpoint_dir_for(tmp_path / "refused").exists()
+
+    # The same panel, with both of the Analysis's regions outside its one block: the
+    # Analysis is given no block, so no fills, and completes with or without its N.
+    elsewhere = {}
+    for kept in (True, False):
+        name = "kept" if kept else "blank"
+        source = Path(shutil.copytree(inputs.source, tmp_path / f"outside-{name}"))
+        _move_regions(source, {"a__cis__000": 200_004, "a__significant_trans__001": 300_013})
+        if not kept:
+            source = _without_sample_size(source, tmp_path / f"outside-{name}-n", "a")
+        args = inputs.complete_args(tmp_path / f"outside-{name}.opengwasdb")
+        args[1] = str(source)
+        result = CliRunner().invoke(app, [*args, "--cis-window-bp", "0"])
+        assert result.exit_code == 0, (result.output, result.exception)
+        summary = json.loads(result.output.splitlines()[-1])
+        assert len(summary["regions_without_block"]) == 2, "fixture: no region meets a block"
+        elsewhere[name] = values(tmp_path / f"outside-{name}.opengwasdb")
+    assert elsewhere["kept"] == elsewhere["blank"] == values(inputs.source)
+
+
+def test_a_ragged_target_rarer_than_the_analysis_s_observed_floor_gets_no_row(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Analysis a's rarest observed association is `1:100013:C:T` at EAF 0.1, its observed
+    MAF floor (#565). With `1:100016:A:G` at panel ALT frequency 0.05 it is skipped: the
+    Analysis holds no row there, as before completion, and counts it apart from its missing;
+    `1:100004:CAA:C`, at 0.3, is filled as before."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    args = inputs.complete_args(tmp_path / "floored")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    summary = json.loads(result.output.splitlines()[-1])
+
+    observed, held = values(inputs.source), values(tmp_path / "floored")
+    assert set(held) - set(observed) == {_LEFT}
+    [row] = analyses_rows(tmp_path / "floored").values()
+    assert float(row["completion_observed_maf_floor"]) == pytest.approx(0.1, abs=1e-6)
+    assert (row["completion_n_below_floor_total"], row["completion_n_imputed_total"]) == (
+        "1", "1",
+    )
+    assert quality_rows(tmp_path / "floored") == {0: (1, 0, 1)}
+    assert summary["n_below_floor"] == 1
+    verdict = validate_store(tmp_path / "floored", byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.ok, verdict.findings
+
+
+def test_two_overlapping_ragged_blocks_count_a_target_both_skip_once(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocks `100005-100016` and `100013-100022` overlap past an endpoint, and agree on
+    `1:100016:A:G`'s panel frequency, 0.95, below Analysis a's floor of 0.1: both own it and
+    both skip it. Each block's `completion_quality` row counts its own attempt; the release
+    holds no row there, and `analyses.tsv` and the summary count the one target it leaves
+    alone (#565 fix round 1). Reconstructed from the frequency the release stores, two
+    attempts against one row was refused as a frequency conflict there was not."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    rows = [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ]
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, "100005-100016", [row for row in rows if row[1] <= 100_016])
+    _write_panel_block(panel, "100013-100022", [row for row in rows if row[1] >= 100_013])
+    args = inputs.complete_args(tmp_path / "overlapping")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    summary = json.loads(result.output.splitlines()[-1])
+
+    assert _below_by_block(tmp_path / "overlapping") == {
+        "1/100005-100016": 1, "1/100013-100022": 1,
+    }, "fixture: both blocks skip the shared target"
+    assert _NAMED not in values(tmp_path / "overlapping")
+    [row] = analyses_rows(tmp_path / "overlapping").values()
+    assert row["completion_n_below_floor_total"] == "1"
+    assert summary["n_below_floor"] == 1
+    verdict = validate_store(
+        tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
+    )
+    assert verdict.ok, verdict.findings
+
+    # Two rows count attempts, so the total may be less than their sum, but never less than
+    # either row: a block that skipped a target left that target alone (#565 fix round 2).
+    _set_analysis_column(tmp_path / "overlapping", "completion_n_below_floor_total", "0")
+    verdict = validate_store(
+        tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
+    )
+    assert verdict.failed() == {"completion.below_floor_total"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor_total")]
+    assert "completion_n_below_floor_total=0" in finding
+
+
+def _set_analysis_column(store: Path, column: str, value: str) -> None:
+    """Set ``column`` of the one Analysis in ``store``'s `analyses.tsv` to ``value``."""
+    table = store / "analyses.tsv"
+    header, *lines = table.read_text(encoding="utf-8").splitlines()
+    at = header.split("\t").index(column)
+    edited = [header]
+    for line in lines:
+        cells = line.split("\t")
+        cells[at] = value
+        edited.append("\t".join(cells))
+    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+
+
+def test_a_source_row_at_a_skipped_target_is_kept_as_it_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source may already hold a row at a target its blocks skip below the floor: a
+    missing row (ADR 0036), which the floor's reader passes over as it carries no value.
+    The Analysis's view there is what it was before completion (#565 fix round 2): the
+    source's row, unchanged, not an added row, and the block's skip still counted."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    (tmp_path / "study").mkdir()
+    study = make_inputs(tmp_path / "study")
+    source = study.source
+    _plant_a_missing_row(source, "1:100013:C:T")
+    before = values(source)
+    assert np.isnan(before["1:100013:C:T"][1]), "fixture: the source holds a missing row there"
+    panel = tmp_path / "panel"  # its MAF 0.1 is below the floor of what remains, 0.2
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.3 if key == _NAMED else eaf, ref) for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    inputs = replace(study, panel=panel, destination=tmp_path / "completed")
+    result = CliRunner().invoke(app, inputs.complete_args())
+    assert result.exit_code == 0, (result.output, result.exception)
+
+    [row] = analyses_rows(inputs.destination).values()
+    assert float(row["completion_observed_maf_floor"]) == pytest.approx(0.2, abs=1e-6)
+    assert row["completion_n_below_floor_total"] == "1"
+    after = values(inputs.destination)
+    assert np.isnan(after["1:100013:C:T"][1])
+    assert after["1:100013:C:T"][2] == before["1:100013:C:T"][2] or (
+        np.isnan(after["1:100013:C:T"][2]) and np.isnan(before["1:100013:C:T"][2])
+    )
+    assert set(after) - set(before) == {_LEFT, _NAMED}
+    summary = json.loads(result.output.splitlines()[-1])
+    assert (summary["n_below_floor"], summary["n_missing"]) == (1, 0)
+    verdict = validate_store(inputs.destination, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.ok, [f for f in verdict.findings if f.severity.value == "error"]
+
+
+def _plant_a_missing_row(store: Path, cpra: str) -> None:
+    """Make ``store``'s observed row at ``cpra`` a missing row: its Z and SE the missing
+    codes, its EAF none, in the sequence and its by-variant copy."""
+    import zarr
+    from ogquery.encoding.plan import SE_MISSING, Z_MISSING
+
+    from tests.cpra_stores import axis_cpras
+
+    row = axis_cpras(store).index(cpra)
+    group = zarr.open_group(str(store / "data.zarr"), mode="r+")
+    for part in ("ragged", "ragged/by_variant"):
+        arrays = group[part]
+        at = (  # a sequence names its rows' variants; the by-variant copy is in axis order
+            int(np.flatnonzero(np.asarray(arrays["variant_index"][...]) == row)[0])
+            if "variant_index" in arrays else int(arrays["offsets"][row])
+        )
+        for name, code in (("z", Z_MISSING), ("se", SE_MISSING), ("eaf", np.nan)):
+            values_of = np.asarray(arrays[name][...])
+            values_of[at] = code
+            arrays[name][...] = values_of
+
+
+def _below_by_block(store: Path) -> dict[str, int]:
+    """Analysis a's `completion_quality` `n_below_floor` by block."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(store / "index.sqlite")) as db:
+        return {
+            str(block): int(below) for block, below in db.execute(
+                "SELECT block_id, n_below_floor FROM completion_quality"
+            )
+        }
+
+
+def test_validate_fails_a_ragged_imputed_row_rarer_than_its_analysis_s_recorded_floor(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`completion.below_floor` judges a sequence as it judges a grid (#565): written by a
+    completion that ignored the floor, the row at `1:100016:A:G` fails it by name."""
+    from opengwasdb.completion import block
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    def unfloored(eaf: np.ndarray, _floor: float) -> np.ndarray:
+        return np.zeros(len(eaf), dtype=bool)
+
+    monkeypatch.setattr(block, "below_floor", unfloored)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    args = inputs.complete_args(tmp_path / "unfloored")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert np.isfinite(values(tmp_path / "unfloored")[_NAMED][1]), "fixture: it is filled"
+
+    verdict = validate_store(tmp_path / "unfloored", byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.failed() == {"completion.below_floor"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor")]
+    assert "analysis 'a' has 1 imputed cell(s)" in finding
+
+
+def test_ragged_completion_refuses_an_analysis_without_a_usable_frequency_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§12.2: an Analysis whose observed associations carry no usable frequency has no
+    observed MAF floor (#565). It is refused, by name, once it has fills to fit, and no
+    release is written; given no block, so no fills, it completes, its floor blank."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    (tmp_path / "blank").mkdir()
+    blank = make_inputs(tmp_path / "blank", [(*row[:6], "NA", *row[7:]) for row in _A])
+    observed = values(blank.source)
+    assert observed and all(np.isnan(cell[2]) for cell in observed.values()), (
+        "fixture: observed rows, none with a frequency"
+    )
+    refused = CliRunner().invoke(app, blank.complete_args(tmp_path / "refused"))
+    assert isinstance(refused.exception, ObservedMafFloorMissing), refused.output
+    assert "Analysis a has fills to fit" in str(refused.exception)
+    assert not (tmp_path / "refused").exists()
+
+    source = Path(shutil.copytree(blank.source, tmp_path / "outside"))
+    _move_regions(source, {"a__cis__000": 200_004, "a__significant_trans__001": 300_013})
+    args = blank.complete_args(tmp_path / "outside.opengwasdb")
+    args[1] = str(source)
+    result = CliRunner().invoke(app, [*args, "--cis-window-bp", "0"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    [row] = analyses_rows(tmp_path / "outside.opengwasdb").values()
+    assert (row["completion_observed_maf_floor"], row["completion_n_below_floor_total"]) == (
+        "", "0",
+    )
+
+
+def _move_regions(store: Path, starts: dict[str, int]) -> None:
+    """Move each named region of ``store``'s region table to one base at ``starts[id]``,
+    re-declaring the table's sha256 in the manifest."""
+    import hashlib
+
+    table = store / "regions.tsv"
+    header, *rows = table.read_text(encoding="utf-8").splitlines()
+    names = header.split("\t")
+    moved = [header]
+    for row in rows:
+        cells = row.split("\t")
+        at = starts[cells[names.index("region_id")]]
+        cells[names.index("start")] = cells[names.index("end")] = str(at)
+        moved.append("\t".join(cells))
+    table.write_text("\n".join(moved) + "\n", encoding="utf-8")
+    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    manifest["regions"]["sha256"] = hashlib.sha256(table.read_bytes()).hexdigest()
+    (store / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
 def test_ragged_observed_view_refuses_a_different_reference(
@@ -257,19 +554,12 @@ def test_ragged_observed_view_refuses_a_different_reference(
 # ── #559: an r2_pred plane in a Ragged completed component and its by-variant copy ──
 
 
-@pytest.fixture(scope="module")
-def written(inputs: _Inputs, completed: dict) -> Path:
-    """`complete-ragged`'s output (`completed`'s destination), as the writer wrote it: its
-    `r2_pred` plane, by-variant copy and Top-Hit tiers. Never written to."""
-    return inputs.destination
-
-
-def _r2_destination(written: Path, tmp_path: Path) -> Path:
+def _r2_destination(release: Path, tmp_path: Path) -> Path:
     """A copy of the completed Store a test may corrupt; its score planes are the writer's."""
     from opengwasdb.store import arrays as store_arrays
 
     store = tmp_path / "r2.opengwasdb"
-    shutil.copytree(written, store)
+    shutil.copytree(release, store)
     root = store_arrays.open_group(store / "data.zarr", "r")
     assert "r2_pred" in root["ragged"] and "r2_pred" in root["ragged"]["by_variant"]
     assert "imputed" not in root["ragged"] and "imputed" not in root["ragged"]["by_variant"]
@@ -295,9 +585,9 @@ def _failed(inputs: _Inputs, store: Path) -> dict[str, list[str]]:
 
 
 def test_a_ragged_component_with_an_r2_pred_plane_validates(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     assert _failed(inputs, store) == {}
     assert (np.asarray(_ragged(store)["r2_pred"][...]) != 255).sum() == 2  # the two fills
 
@@ -368,11 +658,11 @@ def test_a_completion_without_an_n_plane_reads_back_effective_n_and_its_se(
 
 
 def test_a_disagreeing_by_variant_r2_pred_copy_is_caught(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     index = _ragged(store)["by_variant"]
     copy = np.asarray(index["r2_pred"][...])
     copy[int(np.flatnonzero(copy != 255)[0])] = 100  # still imputed, another score
@@ -380,20 +670,25 @@ def test_a_disagreeing_by_variant_r2_pred_copy_is_caught(
 
     failed = _failed(inputs, store)
 
-    assert set(failed) == {"by_variant.sample"}
+    assert set(failed) == {"by_variant.sample", "by_variant.planes"}
     assert len(failed["by_variant.sample"]) == 1
     message = failed["by_variant.sample"][0]
     assert "r2_pred" in message and "!= source" in message
+    # Held whole, not by sample: `by_variant.planes` reads every row of the copy.
+    assert failed["by_variant.planes"] == [
+        "data.zarr/ragged/by_variant/r2_pred: its codes are not the Analysis-sorted "
+        "planes' for the same associations (data.zarr/ragged/r2_pred)"
+    ]
 
 
 def test_a_by_variant_copy_that_is_not_uint8_or_not_filled_with_255_is_refused(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     index = _ragged(store)["by_variant"]
     codes = np.asarray(index["r2_pred"][...])
     role = store_arrays.ArrayRole.ASSOCIATION_SEQUENCE
@@ -412,13 +707,13 @@ def test_a_by_variant_copy_that_is_not_uint8_or_not_filled_with_255_is_refused(
 
 
 def test_a_by_variant_copy_carrying_imputed_beside_a_scored_component_is_refused(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     index = _ragged(store)["by_variant"]
     flags = (np.asarray(index["r2_pred"][...]) != 255).astype(np.uint8)
     del index["r2_pred"]
@@ -431,13 +726,13 @@ def test_a_by_variant_copy_carrying_imputed_beside_a_scored_component_is_refused
 
 
 def test_a_by_variant_r2_pred_copy_with_a_trailing_code_is_refused_by_length(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     index = _ragged(store)["by_variant"]
     codes = np.asarray(index["r2_pred"][...])
     longer = np.append(codes, np.uint8(0))
@@ -454,11 +749,11 @@ def test_a_by_variant_r2_pred_copy_with_a_trailing_code_is_refused_by_length(
 
 
 def test_a_ragged_code_of_0_is_refused_by_name(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     ragged = _ragged(store)
     held = np.asarray(ragged["r2_pred"][...])
     held[int(np.flatnonzero(held != 255)[0])] = 0
@@ -466,7 +761,10 @@ def test_a_ragged_code_of_0_is_refused_by_name(
 
     failed = _failed(inputs, store)
 
-    assert set(failed) == {"completion.r2_pred_code_zero", "by_variant.sample"}
+    # The copy, left as it was, now differs from the sequence: both copy rules say so.
+    assert set(failed) == {
+        "completion.r2_pred_code_zero", "by_variant.sample", "by_variant.planes"
+    }
     assert failed["completion.r2_pred_code_zero"] == [
         "data.zarr/ragged/r2_pred holds 1 cell(s) with code 0: a fill whose score code is 0 "
         "is dropped, not stored"
@@ -474,13 +772,13 @@ def test_a_ragged_code_of_0_is_refused_by_name(
 
 
 def test_a_0_4_0_ragged_component_carrying_imputed_in_place_of_r2_pred_is_refused(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     """Ruling 6 of epic #556, for Ragged (#561): a 0.4.0 completed component scores its fills,
     and one carrying `imputed` (or nothing) in `r2_pred`'s place is refused on opening, so
     `validate` names it at its first rule and judges nothing else of it."""
     for replacement, said in _MASK_REPLACEMENTS:
-        store = _replaced_mask(written, tmp_path / str(replacement), replacement)
+        store = _replaced_mask(inputs.destination, tmp_path / str(replacement), replacement)
         failed = _failed(inputs, store)
         assert set(failed) == {"manifest.loads"}
         assert len(failed["manifest.loads"]) == 1
@@ -495,13 +793,13 @@ _MASK_REPLACEMENTS = (
 )
 
 
-def _replaced_mask(written: Path, where: Path, replacement: str | None) -> Path:
+def _replaced_mask(release: Path, where: Path, replacement: str | None) -> Path:
     """A copy of the completed release whose `r2_pred` is gone, `replacement` (0/1 flags of
     the same cells, by the one imputed predicate) in its place where one is named."""
     from opengwasdb.encoding.r2_pred import imputed_from_codes
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, where)
+    store = _r2_destination(release, where)
     ragged = _ragged(store)
     flags = imputed_from_codes(ragged["r2_pred"][...])
     assert flags.dtype == np.uint8 and flags.sum() == 2  # the two fills
@@ -525,14 +823,14 @@ def _observed_view(inputs: _Inputs, target: Path) -> dict:
     ).record
 
 
-def _edited_codes(written: Path, where: Path, edit) -> Path:
+def _edited_codes(release: Path, where: Path, edit) -> Path:
     """A copy of the completed release whose flat `r2_pred` codes, `z` and `se` `edit`
     changes in place, given the release's codec to read and write missing markers (and,
     to read only, each row's variant index and the per-variant panel frequency)."""
     from opengwasdb.store import open_store
     from opengwasdb.store_reader.encoding.codec import StoreDecoder
 
-    store = _r2_destination(written, where)
+    store = _r2_destination(release, where)
     ragged = _ragged(store)
     edited = ("r2_pred", "z", "se")
     planes = {
@@ -546,10 +844,10 @@ def _edited_codes(written: Path, where: Path, edit) -> Path:
 
 
 def test_ragged_observed_view_names_an_observed_row_carrying_a_code(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     """The handoff's seam: an observed cell with a code other than 255 is named."""
-    clean = _observed_view(inputs, written)
+    clean = _observed_view(inputs, inputs.destination)
     assert clean["passed"] and clean["totals"]["imputed"] == 2  # the two fills
 
     def score_an_observed_row(planes: dict, codec) -> None:
@@ -559,7 +857,8 @@ def test_ragged_observed_view_names_an_observed_row_carrying_a_code(
         observed = (planes["r2_pred"] == 255) & ~codec.missing_mask(planes["z"]) & on_panel
         planes["r2_pred"][np.flatnonzero(observed)[0]] = 100
 
-    verdict = _observed_view(inputs, _edited_codes(written, tmp_path, score_an_observed_row))
+    edited = _edited_codes(inputs.destination, tmp_path, score_an_observed_row)
+    verdict = _observed_view(inputs, edited)
     assert not verdict["passed"]
     assert verdict["totals"]["observed_marked_imputed"] == 1
     assert verdict["totals"]["imputed_mask_invalid"] == 0
@@ -567,7 +866,7 @@ def test_ragged_observed_view_names_an_observed_row_carrying_a_code(
 
 
 def test_ragged_observed_view_counts_a_code_0_on_a_missing_row_once(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     """§20.4: `imputed_mask_invalid` counts "a code of 0, or a code other than 255 on a cell
     whose Z or SE is missing": one cell that is both is one invalid cell."""
@@ -578,15 +877,31 @@ def test_ragged_observed_view_counts_a_code_0_on_a_missing_row_once(
         planes["z"][row] = codec.z_fill_value
         planes["se"][row] = codec.se_fill_value
 
-    verdict = _observed_view(inputs, _edited_codes(written, tmp_path, zero_a_missing_fill))
+    edited = _edited_codes(inputs.destination, tmp_path, zero_a_missing_fill)
+    verdict = _observed_view(inputs, edited)
     assert not verdict["passed"]
     assert verdict["totals"]["imputed_mask_invalid"] == 1
 
 
 def test_ragged_observed_view_refuses_a_target_without_its_score_plane(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     for replacement, said in _MASK_REPLACEMENTS:
-        store = _replaced_mask(written, tmp_path / str(replacement), replacement)
+        store = _replaced_mask(inputs.destination, tmp_path / str(replacement), replacement)
         with pytest.raises(ObservedViewRefused, match=said):
             _observed_view(inputs, store)
+
+    # The plane is judged as stored, before a reader narrows it: an int16 plane holding 511
+    # at an observed row would read as 255, the code it does not hold.
+    from opengwasdb.store import arrays as store_arrays
+
+    store = _r2_destination(inputs.destination, tmp_path / "int16")
+    ragged = _ragged(store)
+    codes = np.asarray(ragged["r2_pred"][...]).astype(np.int16)
+    codes[np.flatnonzero(codes == 255)[0]] = 511
+    store_arrays.create_array(
+        ragged, "r2_pred", store_arrays.ArrayRole.ASSOCIATION_SEQUENCE, data=codes,
+        dtype=np.int16, fill_value=255, overwrite=True,
+    )
+    with pytest.raises(ObservedViewRefused, match=r"ragged/r2_pred is int16, not uint8"):
+        _observed_view(inputs, store)

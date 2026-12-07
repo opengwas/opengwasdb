@@ -38,7 +38,7 @@ from opengwasdb.layouts.hybrid.splice import (
     spliced_spaces,
 )
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_union_rows
-from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane
+from opengwasdb.store.arrays import SE_EXACT, mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import UnknownAnalysisError
@@ -882,10 +882,11 @@ def _dense_observed(path: Path, rows: np.ndarray) -> np.ndarray:
     out = np.zeros(len(rows), dtype=bool)
     for lo in range(0, len(rows), batch):
         part = (rows[lo : lo + batch], slice(None))
-        held = ~codec.missing_mask(grid["z"].get_orthogonal_selection(part))
         mask = mask_plane(grid)
-        if mask is not None:
-            held &= imputed_flags(mask, grid[mask].get_orthogonal_selection(part)) == 0
+        held = observed_cells(
+            codec.missing_mask(grid["z"].get_orthogonal_selection(part)), mask,
+            None if mask is None else grid[mask].get_orthogonal_selection(part),
+        )
         out[lo : lo + batch] = held.any(axis=1)
     return out
 

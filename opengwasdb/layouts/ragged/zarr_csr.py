@@ -40,7 +40,7 @@ from opengwasdb.encoding.codec import (
 )
 from opengwasdb.encoding.memory import EXCEPTION_CELLS_PER_RESULT_BYTE, pool_workers
 from opengwasdb.encoding.planes import write_se_coefficients
-from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
+from opengwasdb.encoding.r2_pred import R2_DROPPED, R2_NONE, dropped_codes, imputed_from_codes
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
@@ -163,10 +163,11 @@ def _judged_codes(codes: np.ndarray, where: str) -> np.ndarray:
     """`r2_pred` codes as a writer holds them: `uint8`, and no code 0 (spec §15.1)."""
     if codes.dtype != np.uint8:
         raise TypeError(f"{where}: r2_pred codes are uint8, not {codes.dtype}")
-    if (codes == 0).any():
+    dropped = dropped_codes(codes)
+    if dropped.any():
         raise ValueError(
-            f"{where}: {int((codes == 0).sum()):,} cell(s) carry r2_pred code 0; a fill "
-            "whose score codes to 0 is dropped, never stored (spec §15.1)"
+            f"{where}: {int(dropped.sum()):,} cell(s) carry r2_pred code {R2_DROPPED}; a fill "
+            "whose score codes to it is dropped, never stored (spec §15.1)"
         )
     return codes
 

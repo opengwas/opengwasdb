@@ -65,6 +65,7 @@ from opengwasdb.completion.regions import (
     inside,
     region_blocks,
 )
+from opengwasdb.encoding.r2_pred import imputed_from_codes, score_plane_problem
 from opengwasdb.index.release_index import QUALITY_BLOCKS, ReleaseIndex, UnreadableIndex
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_inputs
@@ -94,7 +95,6 @@ from opengwasdb.validation.observed_view import (
     leaves_out,
     se_out_of_range_accounting,
 )
-from opengwasdb.validation.scans import imputed_from_codes
 
 __all__ = ["FAILING_COUNTERS", "STRATA", "check_ragged"]
 
@@ -108,6 +108,7 @@ FAILING_COUNTERS = (
     "z_mismatch",
     "se_mismatch",
     "eaf_mismatch",
+    "n_mismatch",
     "observed_marked_imputed",
     "observed_missing_in_target",
     "target_observed_not_in_source",
@@ -230,14 +231,21 @@ def _open_pair(source_path: Path, target_path: Path) -> _Pair:
 def _require_mask(group: Any, target: OpenGWASDBStore, path: Path) -> None:
     """The completed target's imputed mask, judged by the reader that owns the rule
     (`resolve_mask`, spec §20.4): a 0.4.0 target carries `r2_pred` and no `imputed`
-    (§15.1); an earlier one carries `imputed`. Whatever it refuses, the check refuses."""
+    (§15.1); an earlier one carries `imputed`. Whatever it refuses, the check refuses.
+
+    A 0.4.0 target's `r2_pred` is then judged as stored (`score_plane_problem`: `uint8`,
+    fill 255), before any reader narrows a copy of it: an `int16` plane holding 511 would
+    otherwise be read as a code it does not hold."""
     try:
-        resolve_mask(
+        name, scored = resolve_mask(
             group, required=True, format_version=target.manifest.format_version,
             source=f"target store {path}",
         )
     except ValueError as exc:
         raise ObservedViewRefused(str(exc)) from exc
+    problem = score_plane_problem(group[name]) if scored and name is not None else None
+    if problem is not None:
+        raise ObservedViewRefused(f"target store {path}: its ragged/{name} {problem} (§15.1)")
 
 
 def _open_group(path: Path, role: str) -> Any:
@@ -685,12 +693,36 @@ def _check_analysis(
         "missing_outside_retained": int((added & (tgt.state == State.MISSING) & outside).sum()),
         "se_out_of_range_left_out": int(left_out.sum()),
     }
+    diffs = _plane_mismatches(counts, source_cells, target_cells, both, at)
+    counts["n_mismatch"] = _n_mismatch(src.n, tgt.n, both, at)
+    return counts, diffs
+
+
+def _plane_mismatches(
+    counts: dict[str, int], source: _Cells, target: _Cells, both: np.ndarray, at: np.ndarray
+) -> dict[str, float]:
+    """Each plane's mismatch count, into `counts`, over the source-observed cells the target
+    holds (`both`, at target rows `at`); returned, each plane's largest difference."""
     diffs: dict[str, float] = {}
     for plane in _DIFF_PLANES:
         counts[f"{plane}_mismatch"], diffs[plane] = _plane_difference(
-            getattr(source_cells, plane)[both], getattr(target_cells, plane)[at[both]]
+            getattr(source, plane)[both], getattr(target, plane)[at[both]]
         )
-    return counts, diffs
+    return diffs
+
+
+def _n_mismatch(
+    source_n: np.ndarray | None, target_n: np.ndarray | None, both: np.ndarray, at: np.ndarray
+) -> int:
+    """Source-observed associations whose N the target does not hold exactly (spec §15.1:
+    an observed row keeps its source `n`), the missing code equal to itself. A target that
+    lost, or gained, the `n` plane holds no observed row's N."""
+    if source_n is None and target_n is None:
+        return 0
+    if source_n is None or target_n is None:
+        return int(both.sum())
+    held, kept = np.asarray(source_n)[both], np.asarray(target_n)[at[both]]
+    return int((~((held == kept) | (np.isnan(held) & np.isnan(kept)))).sum())
 
 
 def _imputed_flags(tgt: Inspection) -> np.ndarray:
