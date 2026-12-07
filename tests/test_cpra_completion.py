@@ -1190,16 +1190,31 @@ def _apply(records: np.ndarray, tmp_path: Path, shape: tuple[int, int] = (4, 2))
 
 @pytest.mark.parametrize("code", [R2_NONE, 0])
 def test_the_writer_refuses_a_fill_payload_with_no_usable_code(tmp_path: Path, code: int) -> None:
-    with pytest.raises(ValueError, match=rf"1 fill\(s\).*code {code}\)"):
+    """Dense and Ragged judge a fill's code in one place (`FillScores.judged`)."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion.fill_shards import FILL_RECORD_DTYPE
+    from opengwasdb.layouts.ragged import complete as ragged
+
+    with pytest.raises(ValueError, match=rf"dense: .*1 fill\(s\).*code {code}\)"):
         _apply(_fills((1, 0, 3.0, 0.1, 100), (2, 1, 3.0, 0.1, code)), tmp_path)
+
+    fills = np.zeros(2, dtype=FILL_RECORD_DTYPE)
+    fills["row"], fills["z"], fills["se"], fills["r2_code"] = [10, 11], 3.0, 0.1, [100, code]
+    cells = [np.full(2, np.nan, np.float32), np.full(2, np.nan, np.float32)]
+    flags, codes = np.zeros(2, np.uint8), np.full(2, R2_NONE, np.uint8)
+    axis = SimpleNamespace(variants={})
+    with pytest.raises(ValueError, match=rf"ragged: Analysis 3: 1 fill\(s\).*code {code}\)"):
+        ragged._apply_fills(3, *cells, flags, codes, fills, np.arange(2), axis, scored=True)
 
 
 def test_the_writer_refuses_fills_that_carry_no_code_field(tmp_path: Path) -> None:
-    from opengwasdb.layouts.dense.complete import _require_scored
+    from opengwasdb.completion.fill_shards import FillScores
 
     legacy = np.zeros(2, dtype=[("row", np.int32), ("ai", np.int32), ("z", np.float32)])
-    with pytest.raises(ValueError, match="carry no r2_pred code"):
-        _require_scored(legacy, tmp_path / "shard")
+    band = np.full((2, 1), R2_NONE, np.uint8)
+    with pytest.raises(ValueError, match="shard: the fills carry no r2_pred code"):
+        FillScores.judged(band, legacy, "shard")
 
 
 @pytest.mark.parametrize("order", [(100, 200), (200, 100)])

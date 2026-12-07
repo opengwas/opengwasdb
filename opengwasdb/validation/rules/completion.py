@@ -23,7 +23,7 @@ import numpy as np
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
 from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
-from opengwasdb.encoding.r2_pred import score_plane_problem
+from opengwasdb.encoding.r2_pred import dropped_codes, score_plane_problem
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
@@ -177,7 +177,7 @@ def r2_pred_dtype(target: Target) -> Iterator[str]:
 def _code_zero_cells(_target: Target, block: Block) -> int:
     if block.r2_codes is None:
         return 0
-    return int(np.count_nonzero(block.r2_codes == 0))
+    return int(np.count_nonzero(dropped_codes(block.r2_codes)))
 
 
 def _judge_code_zero(target: Target, n: int) -> Iterator[str]:

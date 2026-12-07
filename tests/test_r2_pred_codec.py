@@ -6,13 +6,32 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from opengwasdb.encoding.r2_pred import R2_NONE, R2_SCALE, decode_r2, encode_r2
+from opengwasdb.encoding.r2_pred import (
+    R2_DROPPED,
+    R2_NONE,
+    R2_SCALE,
+    decode_r2,
+    dropped_codes,
+    encode_r2,
+    imputed_from_codes,
+    stored_scores,
+)
 
 EVERY_SCORED_CODE = np.arange(0, 255, dtype=np.uint8)
 
 
 def test_the_constants_are_the_contract_s() -> None:
     assert (R2_NONE, R2_SCALE) == (255, 254)
+
+
+def test_each_code_is_a_stored_score_dropped_or_none() -> None:
+    """Every byte is one of: `R2_NONE` (not imputed), `R2_DROPPED` (a fill completion drops,
+    never stored) or a score from 1 to 254 a fill is stored with."""
+    codes = np.arange(256, dtype=np.uint8)
+    assert R2_DROPPED == 0
+    assert np.flatnonzero(dropped_codes(codes)).tolist() == [R2_DROPPED]
+    assert np.flatnonzero(stored_scores(codes)).tolist() == list(range(1, R2_SCALE + 1))
+    assert np.flatnonzero(imputed_from_codes(codes) == 0).tolist() == [R2_NONE]
 
 
 def test_every_code_from_0_to_254_round_trips_through_decode_then_encode() -> None:

@@ -1539,15 +1539,16 @@ def _completed_analysis(
     imp = np.zeros(len(rows), dtype=np.uint8)
     r2 = np.full(len(rows), R2_NONE, dtype=np.uint8)
     if len(fills):
-        if scored:
-            _require_scored_fills(ai, fills)
         # A fill lands on a block position the source holds no row at: never on
         # an observed row, a stored missing one included, which is carried as
         # it stands. Its position among the Analysis's rows is a lookup over
         # the axis, as `searchsorted` over millions of fills is not.
         landed = (in_reference & ~observed)[fills["row"]]
         position = np.cumsum(held) - 1
-        _apply_fills(ai, z, se, imp, r2, fills[landed], position[fills["row"][landed]], axis)
+        _apply_fills(
+            ai, z, se, imp, r2, fills[landed], position[fills["row"][landed]], axis,
+            scored=scored,
+        )
     n_imputed = int(np.count_nonzero(imp))
     return _AnalysisCompleted(
         vi=rows.astype(np.int32),
@@ -1573,20 +1574,6 @@ def _carried_sample_sizes(obs: Associations, at: np.ndarray, n_rows: int) -> np.
     return n
 
 
-def _require_scored_fills(ai: int, fills: np.ndarray) -> None:
-    """A 0.4.0 completion's fills each carry a score code from 1 to 254 (spec §15.1). A
-    fill with `R2_NONE` would read as an observed cell, with Z and SE present and no score;
-    one with code 0 is dropped by the kernel. Either is refused, never written."""
-    codes = fills["r2_code"]
-    bad = (codes == R2_NONE) | (codes == 0)
-    if bad.any():
-        raise ValueError(
-            f"complete-ragged: Analysis {ai} has {int(bad.sum()):,} fill(s) whose r2_pred "
-            f"code is {int(codes[bad][0])}; a 0.4.0 fill carries a code from 1 to 254, since "
-            "255 would read as observed and 0 is dropped (spec §15.1)"
-        )
-
-
 def _apply_fills(
     ai: int,
     z: np.ndarray,
@@ -1596,6 +1583,8 @@ def _apply_fills(
     fills: np.ndarray,
     lr: np.ndarray,
     axis: _MergedAxis,
+    *,
+    scored: bool = False,
 ) -> None:
     """Land one Analysis's fills, at positions `lr` among its rows, on the
     rows the source holds no row at, by the shared duplicate rule (D5,
@@ -1604,14 +1593,20 @@ def _apply_fills(
     dropped fill logged (D8, `fill_shards.log_dropped`). A kept cell's score is
     its fills' code (`r2`): fills agree only when Z, SE and the code are all equal
     (`FillScores`), so a cell never holds one block's value under another's score.
-    A 0.3 completion's fills all carry `R2_NONE`, so the code never decides.
+    A 0.4.0 completion's (``scored``) fills are judged first (`FillScores.judged`): each
+    carries a code from 1 to 254. A 0.3 completion's fills all carry `R2_NONE`, so the code
+    never decides.
 
     All of the Analysis's fills are one batch, so the rule compares them all at
     once, as Ragged completion always did."""
     column = np.zeros(len(lr), dtype=np.int64)
+    scores = (
+        fill_shards.FillScores.judged(r2[:, None], fills, f"complete-ragged: Analysis {ai}")
+        if scored else fill_shards.FillScores(r2[:, None], fills["r2_code"])
+    )
     fill_shards.apply_fill_batch(
         z[:, None], se[:, None], imp[:, None], lr, column, fills["z"], fills["se"],
-        scores=fill_shards.FillScores(r2[:, None], fills["r2_code"]),
+        scores=scores,
     )
     conflicted = imp == fill_shards.CONFLICTED
     r2[conflicted] = R2_NONE

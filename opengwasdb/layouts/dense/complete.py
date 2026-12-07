@@ -1758,30 +1758,6 @@ def _count_band_imputation_failed(
 _NO_FILLS = np.empty(0, dtype=FILL_RECORD_DTYPE)
 
 
-def _require_scored(records: np.ndarray, shard_path: Path) -> None:
-    """Refuse a fill record whose r2_pred code is `R2_NONE` or 0, naming the first.
-
-    A fill stored beside code 255 would read as an observed cell with a statistic the source
-    never held; a 0 is a fill the kernel drops, so one here is a defect upstream (#557, #558).
-    """
-    if "r2_code" not in (records.dtype.names or ()):
-        raise ValueError(
-            f"complete-dense: the fills in {shard_path.name} carry no r2_pred code, which a "
-            "0.4.0 completion writes beside every fill; a cell stored without one would read "
-            "as observed"
-        )
-    codes = records["r2_code"]
-    bad = (codes == R2_NONE) | (codes == 0)
-    if bad.any():
-        first = int(np.flatnonzero(bad)[0])
-        raise ValueError(
-            f"complete-dense: {int(bad.sum()):,} fill(s) in {shard_path.name} carry no usable "
-            f"r2_pred code (first: row {int(records['row'][first]):,}, Analysis "
-            f"{int(records['ai'][first])}, code {int(codes[first])}); a 0.4.0 fill needs a code "
-            f"from 1 to {R2_NONE - 1}, so the cell would otherwise read as observed or unscored"
-        )
-
-
 def _apply_fill_shard_records(
     zb: np.ndarray,
     sb: np.ndarray,
@@ -1795,8 +1771,8 @@ def _apply_fill_shard_records(
     """Stream one band's fill-shard records into its NaN-seeded z and SE bands.
 
     A 0.4.0 band gives ``r2_band``, which each fill's score code lands in beside its cell. A
-    fill with no usable code is refused (`_require_scored`): a cell stored with code 255 would
-    read as observed, and a code 0 is a fill the kernel drops (ADR 0116).
+    fill with no usable code is refused (`FillScores.judged`): a cell stored with code 255
+    would read as observed, and a code 0 is a fill the kernel drops (ADR 0116).
 
     A record lands only in a cell the source left missing -- it never
     overwrites an observed value -- and fills z and SE together and marks the
@@ -1824,11 +1800,11 @@ def _apply_fill_shard_records(
                 f"(first {int(ai[~impute_mask[ai]][0])}); the filter applied at "
                 "checkpoint resolution and the one applied here disagree"
             )
-        if r2_band is not None:
-            _require_scored(records, shard_path)
         apply_fill_batch(
             zb, sb, imputed_band, lr, ai, records["z"], records["se"], filled,
-            scores=None if r2_band is None else FillScores(r2_band, records["r2_code"]),
+            scores=None if r2_band is None else FillScores.judged(
+                r2_band, records, f"complete-dense: {shard_path.name}"
+            ),
         )
     if imputed_band.max(initial=0) < CONFLICTED:
         return filled, _NO_FILLS, 0

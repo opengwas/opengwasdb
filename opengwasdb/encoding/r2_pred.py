@@ -3,7 +3,8 @@
 A Reference-Completed 0.4.0 Store holds, per imputed cell, the predicted r2 of
 its fill as one byte: ``code = clip(round(r2 × 254), 0, 254)``, read back as
 ``code / 254``. Code 255 (`R2_NONE`) holds no score: an observed cell, an empty
-cell, or (in the completion kernel until #558 scores fills) a fill not scored.
+cell, or a 0.3-series completion's fill, which is never scored. Code 0 (`R2_DROPPED`)
+is a fill whose score rounds to 0, which completion drops.
 
 This module is the one definition every layer encodes and decodes with. ogquery
 carries the same constants and decode, and a test holds the two equal. Decoding
@@ -19,18 +20,23 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 __all__ = [
+    "R2_DROPPED",
     "R2_NONE",
     "R2_SCALE",
     "decode_r2",
+    "dropped_codes",
     "encode_r2",
     "imputed_from_codes",
     "score_plane_problem",
+    "stored_scores",
 ]
 
 #: The code of a cell that holds no score; never produced by `encode_r2`.
 R2_NONE = 255
 #: The code of an r2 of 1: the step is ``1 / R2_SCALE``.
 R2_SCALE = 254
+#: The code of a fill whose score rounds to 0: completion drops it, so no plane holds it.
+R2_DROPPED = 0
 
 
 def encode_r2(r2: ArrayLike) -> np.ndarray:
@@ -76,6 +82,20 @@ def imputed_from_codes(codes: ArrayLike) -> np.ndarray:
     sentinel for itself (`validation.scans` re-exports it)."""
     imputed: np.ndarray = (np.asarray(codes) != R2_NONE).astype(np.uint8)
     return imputed
+
+
+def dropped_codes(codes: ArrayLike) -> np.ndarray:
+    """Where a code is `R2_DROPPED`: a fill completion drops, which no stored cell holds."""
+    dropped: np.ndarray = np.asarray(codes) == R2_DROPPED
+    return dropped
+
+
+def stored_scores(codes: ArrayLike) -> np.ndarray:
+    """Where a code is a score a fill may be stored with, 1 to 254: neither `R2_NONE`, which
+    reads as an observed cell, nor `R2_DROPPED`, a fill completion drops."""
+    codes = np.asarray(codes)
+    stored: np.ndarray = (codes != R2_NONE) & (codes != R2_DROPPED)
+    return stored
 
 
 def score_plane_problem(array: Any) -> str | None:

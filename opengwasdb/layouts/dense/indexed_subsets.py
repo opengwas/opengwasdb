@@ -81,7 +81,13 @@ from ogquery.cpra_query import SWAPPED_ALLELES, VariantMiss, parse_cpra
 
 from opengwasdb.encoding import StoreCodec
 from opengwasdb.encoding.codec import write_exact_table
-from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes, score_plane_problem
+from opengwasdb.encoding.r2_pred import (
+    R2_DROPPED,
+    R2_NONE,
+    dropped_codes,
+    imputed_from_codes,
+    score_plane_problem,
+)
 from opengwasdb.encoding.timing import log_phase, log_progress, progress_every
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.arrays import R2_PRED, SE_COEFFICIENTS
@@ -3238,8 +3244,11 @@ def _index_mask_error(
     """
     index_z_raw, index_se_raw, index_imputed = cells
     if context.scored:
-        if (np.asarray(index_imputed) == 0).any():
-            return f"indexed subset {name!r} r2_pred holds a code of 0, which no fill carries"
+        if dropped_codes(index_imputed).any():
+            return (
+                f"indexed subset {name!r} r2_pred holds a code of {R2_DROPPED}, which no fill "
+                "carries"
+            )
         index_imputed = imputed_from_codes(index_imputed)
     se_missing = (
         index_se_raw == SE_MISSING if encoding.se.is_residual else np.isnan(index_se_raw)

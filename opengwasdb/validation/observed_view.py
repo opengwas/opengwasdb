@@ -51,7 +51,11 @@ import numpy as np
 
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
 from opengwasdb.encoding.codec import se_above_bound
-from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes, score_plane_problem
+from opengwasdb.encoding.r2_pred import (
+    dropped_codes,
+    imputed_from_codes,
+    score_plane_problem,
+)
 from opengwasdb.layouts.dense.complete import completion_band_rows
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.store.arrays import R2_PRED
@@ -916,7 +920,8 @@ def _invalid_codes(cells: _Cells) -> int:
     if cells.codes is None:
         return 0
     missing = ~present(cells.z, cells.se)
-    return int(((cells.codes == 0) | ((cells.codes != R2_NONE) & missing)).sum())
+    scored = imputed_from_codes(cells.codes).astype(bool)
+    return int((dropped_codes(cells.codes) | (scored & missing)).sum())
 
 
 def _compare(
