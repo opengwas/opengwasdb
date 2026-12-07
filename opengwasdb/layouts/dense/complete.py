@@ -99,6 +99,13 @@ from opengwasdb.completion.naming import (
     dbsnp_checkpoint_inputs,
     resume_completion_dbsnp,
 )
+from opengwasdb.completion.observed_maf_floor import (
+    FloorReader,
+    ObservedMafFloors,
+    below_floor_note,
+    below_floor_total,
+    with_floor_columns,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.parallel import run_block_tasks
 from opengwasdb.completion.prepared_panel import (
@@ -230,6 +237,9 @@ class CompletionResult:
     n_imputed: int
     n_missing_off_panel: int
     n_missing_imputation_failed: int
+    #: Targets skipped as rarer than their Analysis's observed MAF floor (0.4.0, #565);
+    #: None for a 0.3 completion, which has no floor.
+    n_below_floor: int | None = None
 
 
 # ── Phase 2: per-block worker ───────────────────────────────────────────────
@@ -420,12 +430,16 @@ def start_dense_completion(
     naming: BuildDbsnp | None,
     naming_checkpoint: dict[str, Any] | None = None,
     gated: BoundPanel | None = None,
+    also_observed: ObservedMafFloors | None = None,
 ) -> CompletionResult:
     """Run the Dense writer with verified references shared by its Hybrid caller.
 
     ``gated`` is the panel a Hybrid Increment's preflight gated under its bound inputs
     (`bound_cpra_panel`): the completion binds those same inputs and reads that inventory,
     rather than resolving the path again and gating whatever it names by then.
+
+    ``also_observed`` is the observed MAF floors of the Analyses' associations outside this
+    grid, a Hybrid's Overflow: an Analysis's floor is of everything it observes (#565).
 
     Standalone runs pin the named table for resume. A Hybrid's temporary Dense
     Store is rebuilt as part of its enclosing atomic operation.
@@ -439,6 +453,7 @@ def start_dense_completion(
         )
     _check_scoring_inputs(source, options, genome)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
+    floors = _completion_floors(source, genome, also_observed)
     ld_dir, ancestry, panel_version = _panel_to_read(
         checkpoint_dir, panel, gated, cpra=genome is not None
     )
@@ -457,7 +472,7 @@ def start_dense_completion(
         else None,
         "byte_genome": None,
         **gram_cache_param(options.r2_gram_cache),
-        **cpra_checkpoint_inputs(src, source.manifest, genome, source.analyses_path),
+        **cpra_checkpoint_inputs(src, source.manifest, genome, source.analyses_path, floors),
         **(naming_checkpoint or {}),
     }
     with bound_panel_inputs(panel_version):
@@ -470,9 +485,43 @@ def start_dense_completion(
             src, dst, ld_dir, ancestry=ancestry, panel_version=panel_version,
             opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
+            floors=floors,
         )
     shutil.rmtree(checkpoint_dir)
     return result
+
+
+def _completion_floors(
+    source: OpenGWASDBStore, genome: CompletionGenome | None,
+    also_observed: ObservedMafFloors | None = None,
+) -> ObservedMafFloors | None:
+    """A 0.4.0 completion's observed MAF floors (`observed_maf_floor_of`), the lower of the
+    grid's and ``also_observed``'s; None for a 0.3 completion, which has none."""
+    if genome is None:
+        return None
+    floors = observed_maf_floor_of(source)
+    return floors if also_observed is None else floors.lower(also_observed)
+
+
+def observed_maf_floor_of(source: OpenGWASDBStore) -> ObservedMafFloors:
+    """Each Analysis's observed MAF floor over the Dense grid's observed cells, read a band
+    of rows at a time through the Association Reader (#565): the smallest MAF of its cells
+    with a usable frequency, none for one with no such cell."""
+    ids = [a.analysis_id for a in read_analysis_records(source.analyses_path)]
+    reader = DenseGridReader.open(source.arrays(mode="r"), source.manifest.encoding, source=_SOURCE)
+    floors = FloorReader(ids)
+    step = _step_rows(reader.n_analyses)
+    for r0 in range(0, reader.n_variants, step):
+        rows = np.arange(r0, min(r0 + step, reader.n_variants), dtype=np.int64)
+        cells = reader.inspect(Cells.variants(rows), expect_spaces=reader.spaces).associations(
+            _SOURCE
+        )
+        if cells.eaf is None:
+            break
+        eaf = _by_row(cells.eaf, reader.n_analyses).astype(np.float64)
+        eaf[np.isnan(_by_row(cells.z, reader.n_analyses))] = np.nan
+        floors.add_grid(eaf)
+    return floors.floors()
 
 
 def _check_scoring_inputs(
@@ -533,7 +582,10 @@ def resume_dense_completion(
         completion_genome(manifest, params.get("byte_genome"), source=source) as genome,
         record_panel_changes(checkpoint_dir),
     ):
-        require_same_cpra_inputs(params, src, manifest, genome, source_store.analyses_path)
+        floors = _completion_floors(source_store, genome)
+        require_same_cpra_inputs(
+            params, src, manifest, genome, source_store.analyses_path, floors
+        )
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
         panel_version = checked_panel_version(
             checkpoint_dir, ld_dir, params["ancestry"], cpra=genome is not None,
@@ -543,7 +595,7 @@ def resume_dense_completion(
             identity = require_same_panel(checkpoint_dir, params, genome=genome)
             result = _resume_dense_completion(
                 checkpoint_dir, params, src, genome, n_workers, panel_version, naming,
-                identity.opened,
+                identity.opened, floors,
             )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -552,7 +604,7 @@ def resume_dense_completion(
 def _resume_dense_completion(
     checkpoint_dir: Path, params: dict[str, Any], src: Path, genome: CompletionGenome | None,
     n_workers: int, panel_version: PanelInputs, naming: BuildDbsnp | None,
-    opened: OpenedPanel | None,
+    opened: OpenedPanel | None, floors: ObservedMafFloors | None,
 ) -> CompletionResult:
     impute_ids = params.get("impute_analysis_ids")
     return _run_completion(
@@ -571,6 +623,7 @@ def _resume_dense_completion(
         impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
         genome=genome,
         naming=naming,
+        floors=floors,
     )
 
 
@@ -837,7 +890,7 @@ def _write_union_axis_tables(
     print("Writing index.sqlite...")
     # From 0.3.0 `index.sqlite` holds `completion_quality` and nothing else (ADR 0102).
     with staged.index_connection() as dst_db:
-        create_completion_quality_table(dst_db)
+        create_completion_quality_table(dst_db, floored=cpra)
         dst_db.commit()
         # analyses.tsv is written after the band write, once
         # n_missing_off_panel is known (issue 044; issue #22).
@@ -894,12 +947,16 @@ def _build_union_axis(
     )
 
 
-def _scoring_plan(axis: _UnionAxis, options: CompletionOptions) -> ScoringPlan | None:
+def _scoring_plan(
+    axis: _UnionAxis, options: CompletionOptions, floors: ObservedMafFloors | None
+) -> ScoringPlan | None:
     """A 0.4.0 completion's `ScoringPlan` for the Analyses the release keeps fills of."""
     if axis.prepared_dir is None:
         return None
+    assert floors is not None, "a 0.4.0 completion floors its targets"
     return ScoringPlan.read(
-        _imputed(axis.src_analyses, axis.impute_mask), axis.panel, options.r2_gram_cache
+        _imputed(axis.src_analyses, axis.impute_mask), axis.panel, options.r2_gram_cache,
+        floors,
     )
 
 
@@ -1240,12 +1297,15 @@ def _completed_analysis_rows(
     ancestry: str,
     source: str,
     source_format_version: str,
+    floors: ObservedMafFloors | None = None,
 ) -> list[Analysis]:
     """Phase 4b — the completed ``analyses.tsv`` rows: the source's rows with
     the completion rollup columns refreshed, ``n_missing_se_out_of_range`` the
     source's carried forward plus what this completion left out (issue #338),
     and the pre-completion Top-Hit Counts zeroed so ``add_hit_counts`` sets
-    fresh post-completion counts rather than adding onto stale ones."""
+    fresh post-completion counts rather than adding onto stale ones. A 0.4.0
+    completion (``floors``) records each completed Analysis's observed MAF floor and
+    the targets its blocks skipped below it (#565, `floor_columns`)."""
     carried = carried_counts(axis.src_analyses, source_format_version, source=source)
     print("Writing analyses.tsv...")
     with staged.index_connection() as dst_db:
@@ -1257,7 +1317,7 @@ def _completed_analysis_rows(
         )
     return reset_top_hit_counts(arrays.left_out.recorded(
         [
-            replace(
+            with_floor_columns(replace(
                 a,
                 completed_against=(
                     ancestry if axis.impute_mask is None or axis.impute_mask[i] else ""
@@ -1269,7 +1329,7 @@ def _completed_analysis_rows(
                 completion_median_pearson_r=quality_rollup[i].median_pearson_r,
                 completion_n_imputed_total=quality_rollup[i].n_imputed_total,
                 completion_n_missing_total=quality_rollup[i].n_missing_total,
-            )
+            ), floors, i, quality_rollup[i], axis.impute_mask is None or axis.impute_mask[i])
             for i, a in enumerate(axis.src_analyses)
         ],
         carried,
@@ -1297,13 +1357,15 @@ def _finalise_release(
         n_imputed=arrays.total_imputed,
         n_missing_off_panel=arrays.n_missing_off_panel_total,
         n_missing_imputation_failed=arrays.n_missing_imputation_failed,
+        n_below_floor=below_floor_total(dst_analyses),
     )
     if options.report_totals:
         print(
             f"Reference completion complete: {result.n_variants:,} variants, "
             f"{result.n_analyses:,} analyses ({result.n_imputed:,} imputed, "
             f"{result.n_missing_off_panel:,} off-panel missing, "
-            f"{result.n_missing_imputation_failed:,} imputation-failed)"
+            f"{result.n_missing_imputation_failed:,} imputation-failed"
+            f"{below_floor_note(result.n_below_floor)})"
         )
     return result
 
@@ -1333,6 +1395,7 @@ def _run_completion(
     genome: CompletionGenome | None = None,
     naming: BuildDbsnp | None = None,
     opened: OpenedPanel | None = None,
+    floors: ObservedMafFloors | None = None,
 ) -> CompletionResult:
     """The Dense Reference Completion pipeline (ADR 0022, ADR 0023): a thin
     orchestrator over the five phases above, all inside one staged release so
@@ -1356,7 +1419,7 @@ def _run_completion(
         src_root = source.arrays(mode="r")
         with _completion_phase(timer, BLOCK_PHASE):
             blocks_dir = _complete_pending_blocks(
-                axis, src, checkpoint_dir, options, _scoring_plan(axis, options)
+                axis, src, checkpoint_dir, options, _scoring_plan(axis, options, floors)
             )
         arrays = _stream_completed_arrays(
             staged, src_root, axis, blocks_dir, ld_dir, ancestry, manifest.encoding, timer,
@@ -1369,7 +1432,7 @@ def _run_completion(
         )
         dst_analyses = _completed_analysis_rows(
             staged, axis, arrays, ancestry=ancestry, source=f"source release {src}",
-            source_format_version=source_format_version,
+            source_format_version=source_format_version, floors=floors,
         )
         with _completion_phase(timer, TOP_HIT_PHASE):
             result = _finalise_release(staged, dst, axis, arrays, dst_analyses, options)

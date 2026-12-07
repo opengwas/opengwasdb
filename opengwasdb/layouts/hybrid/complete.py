@@ -49,6 +49,7 @@ from opengwasdb.completion.keys import source_records
 from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.naming import completion_dbsnp, dbsnp_checkpoint_inputs
+from opengwasdb.completion.observed_maf_floor import ObservedMafFloors, below_floor_note
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
@@ -76,6 +77,7 @@ from opengwasdb.layouts.hybrid.increment import (
     PinError,
 )
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, with_variant_index
+from opengwasdb.layouts.ragged.complete import observed_maf_floor_of_sequence
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.model.analyses import (
@@ -129,6 +131,9 @@ class HybridCompletionResult:
     n_off_panel: int
     n_overflow: int
     n_imputed: int
+    #: The targets its Dense Component's blocks skipped below an Analysis's observed MAF
+    #: floor (#565); None for a 0.3 completion, which has none.
+    n_below_floor: int | None = None
 
 
 @dataclass(frozen=True)
@@ -142,6 +147,7 @@ class _CompletedDense:
     alid_to_row: dict[str, int]
     encoding: StoreEncoding
     n_imputed: int
+    n_below_floor: int | None = None
 
 
 @dataclass(frozen=True)
@@ -350,6 +356,7 @@ def _complete_hybrid(
     print(
         f"Hybrid completion done: {axis.n_imputed:,} imputed dense cells held after the "
         f"Overflow fold, {written.n_associations:,} overflow associations"
+        f"{below_floor_note(dense.n_below_floor)}"
     )
     return HybridCompletionResult(
         output_path=dst,
@@ -359,6 +366,7 @@ def _complete_hybrid(
         n_off_panel=axis.n_off_panel,
         n_overflow=written.n_associations,
         n_imputed=axis.n_imputed,
+        n_below_floor=dense.n_below_floor,
     )
 
 
@@ -391,6 +399,7 @@ def _complete_dense_component(
     """
     log.info("Completing Dense Component via the dense reference-completion pipeline")
     dense_dir = dense_component_path(staged_path)
+    overflow_floors = None if genome is None else _overflow_floors(src)
     dense_result = start_dense_completion(
         open_store(dense_component_path(src)),
         dense_dir,
@@ -402,6 +411,7 @@ def _complete_dense_component(
         genome,
         naming=naming,
         gated=gated,
+        also_observed=overflow_floors,
     )
     dense = open_store(dense_dir)
     with closing(dense.variant_axis(aliases=False)) as dense_axis:
@@ -415,7 +425,19 @@ def _complete_dense_component(
         # the `eaf_reference` completion added.
         encoding=dense.manifest.encoding,
         n_imputed=dense_result.n_imputed,
+        n_below_floor=dense_result.n_below_floor,
     )
+
+
+def _overflow_floors(src: Path) -> ObservedMafFloors:
+    """The observed MAF floors of the source's Ragged Overflow (#565): an Analysis's floor
+    is of every association it observes, its Overflow's with its Dense Component's, which
+    the Dense pipeline takes the lower of (`start_dense_completion`'s ``also_observed``)."""
+    reader = CsrReader.open(
+        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
+    )
+    ids = [a.analysis_id for a in read_analysis_records(src / "analyses.tsv")]
+    return observed_maf_floor_of_sequence(reader, ids)
 
 
 # ── Phase 2: crossover fold + shared-axis rebuild ───────────────────────────

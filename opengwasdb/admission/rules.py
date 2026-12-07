@@ -120,6 +120,7 @@ __all__ = [
     "SourceRows",
     "Verdict",
     "judge",
+    "usable_frequencies",
 ]
 
 
@@ -456,7 +457,7 @@ def judge(rows: SourceRows, rules: AnalysisRules) -> Verdict:
     associations = np.flatnonzero(codes == 0)
     info = _judge_info(codes, rows, associations, rules.info)
     eaf = rows.eaf[associations]
-    usable_frequency = np.isfinite(eaf) & (eaf >= 0.0) & (eaf <= 1.0)
+    usable_frequency = usable_frequencies(eaf)
     if rules.maf.state is MafState.FILTERED:
         _judge_maf(codes, associations, eaf, usable_frequency, rules.maf)
     # A policy that declared no MAF filter records no MAF dispositions, exactly as
@@ -474,6 +475,14 @@ def judge(rows: SourceRows, rules: AnalysisRules) -> Verdict:
             maf_missing=maf_missing,
         ),
     )
+
+
+def usable_frequencies(eaf: np.ndarray) -> np.ndarray:
+    """Which of ``eaf`` are usable frequencies: finite and in [0, 1]. The one rule the
+    declared MAF filter judges a row's frequency by, and Reference Completion an observed
+    association's when it derives an Analysis's observed MAF floor (#565)."""
+    usable: np.ndarray = np.isfinite(eaf) & (eaf >= 0.0) & (eaf <= 1.0)
+    return usable
 
 
 def _value_codes(rows: SourceRows) -> np.ndarray:

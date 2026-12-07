@@ -30,6 +30,7 @@ import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.completion.checkpoint import ALID_DTYPE, is_long
+from opengwasdb.completion.schema import N_BELOW_FLOOR, has_floor_column
 from opengwasdb.encoding import association_codec
 from opengwasdb.encoding.association_codec import CellValues
 from opengwasdb.encoding.memory import pool_workers
@@ -56,7 +57,8 @@ _QUALITY_BATCH_SIZE = 100_000
 #: The shard each fill record goes to, from its axis rows and Analysis indices.
 ShardKey = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
-_QualityRow = tuple[int, str, float | None, int, int]
+#: ``(analysis_index, block_id, pearson_r, n_imputed, n_missing, n_below_floor)``.
+_QualityRow = tuple[int, str, float | None, int, int, int]
 
 #: One checkpoint's resolved fills: ``(rows, ai, z, se, r2_code)``.
 _Fills = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -155,14 +157,30 @@ def iter_fill_records(path: Path) -> Iterator[np.ndarray]:
 
 
 def insert_completion_quality_batch(db: Any, batch: list[_QualityRow]) -> None:
+    """Insert ``batch``; a table without `N_BELOW_FLOOR` (a 0.3 completion's) takes the
+    rows without it, and refuses a row that counts a target below a floor it cannot hold."""
     if not batch:
         return
-    db.executemany(
-        "INSERT INTO completion_quality "
-        "(analysis_index, block_id, pearson_r, n_imputed, n_missing) "
-        "VALUES (?, ?, ?, ?, ?)",
-        batch,
-    )
+    if has_floor_column(db):
+        db.executemany(
+            "INSERT INTO completion_quality "
+            f"(analysis_index, block_id, pearson_r, n_imputed, n_missing, {N_BELOW_FLOOR}) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            batch,
+        )
+    else:
+        floored = [row for row in batch if row[5]]
+        if floored:
+            raise ValueError(
+                f"Analysis {floored[0][0]}, LD block {floored[0][1]}: {floored[0][5]:,} "
+                "target(s) below its observed MAF floor, which a 0.3 completion has none of"
+            )
+        db.executemany(
+            "INSERT INTO completion_quality "
+            "(analysis_index, block_id, pearson_r, n_imputed, n_missing) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [row[:5] for row in batch],
+        )
     db.commit()
 
 
@@ -276,7 +294,9 @@ def _without_se_out_of_range(
     adjusted = []
     for row in quality:
         k = left_out.get(row[0], 0)
-        adjusted.append(row if not k else (row[0], row[1], row[2], row[3] - k, row[4] + k))
+        adjusted.append(
+            row if not k else (row[0], row[1], row[2], row[3] - k, row[4] + k, row[5])
+        )
     unaccounted = set(left_out) - {row[0] for row in quality}
     if unaccounted or any(row[3] < 0 for row in adjusted):
         raise ValueError(
@@ -365,12 +385,20 @@ def _resolve_workers(checkpoints: list[Path], n_workers: int) -> int:
 
 
 def _checkpoint_quality_rows(d: Any, impute_mask: np.ndarray | None) -> list[_QualityRow]:
-    """One checkpoint's completion_quality rows, the filtered-out Analyses' left out."""
+    """One checkpoint's completion_quality rows, the filtered-out Analyses' left out. A
+    checkpoint that does not count its targets below the floor (``q_nfloor``, #565) is
+    refused: a count it does not hold is never taken to be zero."""
     bid = str(d["block_id"][0])
+    if "q_nfloor" not in d.files:
+        raise ValueError(
+            f"the checkpoint of LD block {bid} holds no q_nfloor: it was written before "
+            "completion counted the targets below each Analysis's observed MAF floor. "
+            "Restart the completion with --overwrite"
+        )
     return [
-        (int(ai), bid, None if not np.isfinite(p) else float(p), int(ni), int(nm))
-        for ai, p, ni, nm in zip(
-            d["q_ai"], d["q_pearson"], d["q_nimp"], d["q_nmiss"], strict=True
+        (int(ai), bid, None if not np.isfinite(p) else float(p), int(ni), int(nm), int(nf))
+        for ai, p, ni, nm, nf in zip(
+            d["q_ai"], d["q_pearson"], d["q_nimp"], d["q_nmiss"], d["q_nfloor"], strict=True
         )
         if impute_mask is None or impute_mask[int(ai)]
     ]

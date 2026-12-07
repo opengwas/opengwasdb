@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 from opengwasdb.cli.main import app
 from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
 from opengwasdb.completion.impute import min_observed_points
+from opengwasdb.completion.observed_maf_floor import ObservedMafFloorMissing
 from opengwasdb.completion.r2_score import ReferenceNMissing
 from opengwasdb.completion.regions import region_blocks
 from opengwasdb.layouts.ragged import complete
@@ -31,7 +32,9 @@ from tests.test_cpra_completion import (
     _project_on_the_first_eigenvector,
     _without_sample_size,
     _write_panel_block,
+    analyses_rows,
     assert_resume_refuses_changed_sample_sizes,
+    quality_rows,
 )
 from tests.test_cpra_ragged_build import _A, _source
 
@@ -292,6 +295,67 @@ def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
         assert len(summary["regions_without_block"]) == 2, "fixture: no region meets a block"
         elsewhere[name] = values(tmp_path / f"outside-{name}.opengwasdb")
     assert elsewhere["kept"] == elsewhere["blank"] == values(inputs.source)
+
+
+def test_a_ragged_target_rarer_than_the_analysis_s_observed_floor_gets_no_row(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Analysis a's rarest observed association is `1:100013:C:T` at EAF 0.1, its observed
+    MAF floor (#565). With `1:100016:A:G` at panel ALT frequency 0.05 it is skipped: the
+    Analysis holds no row there, as before completion, and counts it apart from its missing;
+    `1:100004:CAA:C`, at 0.3, is filled as before."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    args = inputs.complete_args(tmp_path / "floored")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    summary = json.loads(result.output.splitlines()[-1])
+
+    observed, held = values(inputs.source), values(tmp_path / "floored")
+    assert set(held) - set(observed) == {_LEFT}
+    [row] = analyses_rows(tmp_path / "floored").values()
+    assert float(row["completion_observed_maf_floor"]) == pytest.approx(0.1, abs=1e-6)
+    assert (row["completion_n_below_floor_total"], row["completion_n_imputed_total"]) == (
+        "1", "1",
+    )
+    assert quality_rows(tmp_path / "floored") == {0: (1, 0, 1)}
+    assert summary["n_below_floor"] == 1
+    verdict = validate_store(tmp_path / "floored", byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.ok, verdict.findings
+
+
+def test_ragged_completion_refuses_an_analysis_without_a_usable_frequency_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§12.2: an Analysis whose observed associations carry no usable frequency has no
+    observed MAF floor (#565). It is refused, by name, once it has fills to fit, and no
+    release is written; given no block, so no fills, it completes, its floor blank."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    (tmp_path / "blank").mkdir()
+    blank = make_inputs(tmp_path / "blank", [(*row[:6], "NA", *row[7:]) for row in _A])
+    assert all(np.isnan(cell[2]) for cell in values(blank.source).values()), (
+        "fixture: no observed frequency"
+    )
+    refused = CliRunner().invoke(app, blank.complete_args(tmp_path / "refused"))
+    assert isinstance(refused.exception, ObservedMafFloorMissing), refused.output
+    assert "Analysis a has fills to fit" in str(refused.exception)
+    assert not (tmp_path / "refused").exists()
+
+    source = Path(shutil.copytree(blank.source, tmp_path / "outside"))
+    _move_regions(source, {"a__cis__000": 200_004, "a__significant_trans__001": 300_013})
+    args = blank.complete_args(tmp_path / "outside.opengwasdb")
+    args[1] = str(source)
+    result = CliRunner().invoke(app, [*args, "--cis-window-bp", "0"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    [row] = analyses_rows(tmp_path / "outside.opengwasdb").values()
+    assert (row["completion_observed_maf_floor"], row["completion_n_below_floor_total"]) == (
+        "", "0",
+    )
 
 
 def _move_regions(store: Path, starts: dict[str, int]) -> None:

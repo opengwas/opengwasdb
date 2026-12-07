@@ -22,9 +22,9 @@ import numpy as np
 
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
-from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
+from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS, N_BELOW_FLOOR
 from opengwasdb.encoding.r2_pred import dropped_codes, score_plane_problem
-from opengwasdb.index.release_index import ReleaseIndex
+from opengwasdb.index.release_index import QUALITY_COUNTS, QUALITY_FLOORED_COUNTS, ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
 from opengwasdb.model.record_values import is_count, is_sha256
@@ -518,6 +518,10 @@ def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray]:
     Count rows as well as attempts: multiple rows cannot prove whether attempted
     cells overlap (owner ruling, 16 Nov 2026, #307). A Store Release must validate
     without an external LD panel or guesses from arbitrary block names.
+
+    A 0.4.0 row also counts the targets it skipped below the Analysis's observed MAF
+    floor (#565). A grid holds a missing cell at each, so they join its missing; a
+    sequence holds no row at one, so they join nothing.
     """
     n = _n_analyses(target)
     errors: list[str] = []
@@ -527,14 +531,17 @@ def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray]:
         _validate_completion_quality_table(index, n, errors)
         if errors:
             raise ValueError("completion_quality cannot be counted: " + "; ".join(errors))
-        rows = index.completion_quality()
-    for analysis, block_id, imputed, missing in rows:
-        if not all(isinstance(value, int) and value >= 0 for value in (imputed, missing)):
+        floored = N_BELOW_FLOOR in index.completion_quality_columns()
+        rows = index.completion_quality(QUALITY_FLOORED_COUNTS if floored else QUALITY_COUNTS)
+    grid = target.kind is Kind.GRID
+    for analysis, block_id, imputed, missing, *below in rows:
+        if not all(isinstance(value, int) and value >= 0 for value in (imputed, missing, *below)):
             raise ValueError(
                 f"completion_quality for analysis {analysis}, block {block_id!r} "
                 "has non-integer or negative n_imputed/n_missing"
+                f"{f'/{N_BELOW_FLOOR}' if floored else ''}"
             )
-        totals[:, analysis] += (imputed, missing)
+        totals[:, analysis] += (imputed, missing + (sum(below) if grid else 0))
         row_counts[analysis] += 1
     return totals, row_counts
 

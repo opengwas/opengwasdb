@@ -13,10 +13,15 @@ shared contract the later tickets build on.
   decision 6 (decided on #558).
 - **Taken in implementation, 6 December 2026** (#558): decision 11, where the kernel finds
   what the rulings name.
+- **Amended in place, 7 December 2026** (#565): decision 4 and the considered options. The
+  owner ruled a per-Analysis observed MAF floor after #563's real-data evidence; decision 4
+  had said there is no MAF floor. This ADR was unreleased, so it is amended rather than
+  superseded. There is still no `r2_pred` threshold.
 
 What this ADR changes in other documents:
 
-- `docs/spec/store-format.md`: §12.1's `r2_gram_cache` option (#558), §12.2 (new), §15 and §15.1 (new), §19, §8, the component
+- `docs/spec/store-format.md`: §12.1's `r2_gram_cache` option (#558) and its binding of the
+  observed MAF floors (#565), §7a's floor columns (#565), §12.2 (new), §15 and §15.1 (new), §19, §8, the component
   table of §1.1, the chunk table of §10a, §10b's arrays, §11.1's By-Variant Index table and
   §21.5's table. The spec states the schema before the code writes it: the epic's lanes land
   on one integration branch, and nothing is released until all of them are in.
@@ -69,8 +74,19 @@ without a version move.
    - the SE is computed from the decoded code, never the raw score, so the stored SE and the
      reader's `effective_n` agree up to the SE codec's step.
 
-4. **No MAF floor and no r2_pred emission threshold** (owner). Users filter on `r2_pred` as on
-   an imputation INFO score. The spec documents the calibration by band.
+4. **A per-Analysis observed MAF floor, and no r2_pred emission threshold** (owner; the floor
+   ruled 7 December 2026, #565, amending the 6 December "no MAF floor"). Users filter on
+   `r2_pred` as on an imputation INFO score, and the spec documents the calibration by band.
+   An Analysis's **observed MAF floor** is the smallest `min(f, 1 − f)` over its observed
+   associations with a usable frequency; a target whose panel MAF is below it is skipped,
+   with no cell, no row and no score, and counted apart from the missing (spec §12.2). An
+   Analysis with no usable observed frequency is refused, by name, where it would receive
+   fills. The evidence is #563's: on the composite EUR panel, which carries Pan-UKB down to
+   an allele count of 50, 84.7% of OGS-00027's (eQTLGen's) imputed cells sat at panel MAF
+   below 1%, where eQTLGen publishes nothing, so no held-out calibration could reach them,
+   and the harness's nearest proxy, its 2,172 targets at panel MAF below 1%, covered 0.843
+   with a beta slope of 0.516. The floor bounds completion to the frequencies the Analysis
+   itself was measured at.
 
 5. **The score is not rescaled** (owner). Panel shrinkage caps it at `1 − 2/sqrt(panel n)`:
    0.928 on the 771-sample HGDP+1kGP EUR panel the calibration used, which makes the SE about
@@ -242,9 +258,18 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
   disagree. The score's sentinel already says which cells are imputed.
 - **Store the score as `float16` or `float32`.** One byte holds it in steps of 1/254, finer
   than the calibration resolves, in half or a quarter of the bytes.
-- **Rescale the score, or set a MAF floor or a score threshold.** Ruled out by decisions 4
-  and 5: a threshold hides cells a user could filter for themselves, and rescaling would
-  change what the number means between panels.
+- **Rescale the score, or set a score threshold.** Ruled out by decisions 4 and 5: a
+  threshold hides cells a user could filter for themselves, and rescaling would change what
+  the number means between panels.
+- **No MAF floor** (decision 4 as first ruled, 6 December 2026). Overturned on 7 December
+  (#565): the score is calibrated only where held-out observations exist, and a source with
+  a MAF threshold of its own has none below it. A user could not filter out what no one had
+  measured, and the rare targets were most of what one Analysis gained (#563).
+- **A fixed panel-MAF floor, or a quantile of the Analysis's frequencies.** A constant would
+  be tuned to one Store; a quantile would discard frequencies the Analysis did measure. The
+  floor is the Analysis's own minimum, which needs no tuning. Whether Stores that publish
+  rare variants also need a fixed floor is measured on one of them in #565, and is a
+  decision of its own.
 - **An LD-mismatch term in the SE, SSimp's Z kernel, or the Z fit at 95% variance.** Out of
   the epic's scope; each is a method change of its own.
 - **Read a format-3 checkpoint with code 255 for every fill.** True for a 0.3 Store, which
@@ -255,6 +280,10 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
 
 - A 0.4.0 query of a Reference-Completed release returns `r2_pred` and `effective_n` (spec
   §19), and a user can weigh or filter imputed rows by them.
+- A 0.4.0 completion imputes no target rarer in the panel than its Analysis's observed
+  associations (decision 4). `analyses.tsv` records each Analysis's floor and how many
+  targets its blocks skipped below it, and `completion_quality` the skips per block.
+  On OGS-00027 this removes most imputed cells (#563).
 - An imputed SE with r2 below about 0.37 becomes an exact SE exception under `int8_residual`,
   which costs bytes, not accuracy.
 - A strong imputed signal at a low score can be LD mismatch rather than association; the spec

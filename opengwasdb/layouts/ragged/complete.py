@@ -79,6 +79,14 @@ from opengwasdb.completion.naming import (
     dbsnp_checkpoint_inputs,
     resume_completion_dbsnp,
 )
+from opengwasdb.completion.observed_maf_floor import (
+    FloorReader,
+    ObservedMafFloors,
+    below_floor,
+    below_floor_note,
+    below_floor_total,
+    with_floor_columns,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.parallel import run_block_tasks
 from opengwasdb.completion.prepared_panel import (
@@ -98,7 +106,11 @@ from opengwasdb.completion.regions import (
     inside,
     region_blocks,
 )
-from opengwasdb.completion.schema import completion_quality_rollup, create_completion_quality_table
+from opengwasdb.completion.schema import (
+    below_floor_totals,
+    completion_quality_rollup,
+    create_completion_quality_table,
+)
 from opengwasdb.completion.se_exceptions import report_se_exceptions, se_exception_record
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts
@@ -157,6 +169,9 @@ class CompletionResult:
     #: The `region_id` of each region no LD block of the panel overlaps, which is
     #: therefore completed nowhere (issue #430): a panel gap, reported, not refused.
     regions_without_block: tuple[str, ...] = ()
+    #: Targets skipped as rarer than their Analysis's observed MAF floor (0.4.0, #565);
+    #: None for a 0.3 completion, which has no floor.
+    n_below_floor: int | None = None
 
 
 # ── Phase 2: per-block worker ───────────────────────────────────────────────
@@ -291,6 +306,32 @@ def _open_source_sequence(src: Path) -> CsrReader:
     """The source release's association sequence, read through the Association
     Reader: every Analysis completion reads meets the presence rule (ADR 0070)."""
     return CsrReader.open(src, source=f"complete-ragged's source {src}")
+
+
+def observed_maf_floor_of_sequence(reader: CsrReader, ids: list[str]) -> ObservedMafFloors:
+    """Each Analysis's observed MAF floor over a sequence's observed rows (#565), read a
+    window at a time: the smallest MAF of its rows with a usable frequency and a Z, none
+    for one with no such row. ``ids`` are the Analyses' ids in ``analysis_index`` order."""
+    offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
+    floors = FloorReader(ids)
+    for window in reader.windows():
+        found = reader.read(window, expect_spaces=reader.spaces)
+        if found.eaf is None:
+            break
+        assert window.pos is not None
+        analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
+        eaf = np.where(np.isnan(found.z), np.nan, found.eaf)
+        floors.add_cells(analysis, eaf)
+    return floors.floors()
+
+
+def _source_floors(src: Path, genome: CompletionGenome | None) -> ObservedMafFloors | None:
+    """A 0.4.0 completion's observed MAF floors, from its source's sequence; None for a 0.3
+    completion, which has no floor."""
+    if genome is None:
+        return None
+    ids = [row["analysis_id"] for row in _read_analyses_rows(src)]
+    return observed_maf_floor_of_sequence(_open_source_sequence(src), ids)
 
 
 def _block_source_keys(
@@ -447,19 +488,22 @@ class _CpraRun:
     genome: CompletionGenome
     naming: BuildDbsnp
     panel: PanelInputs
+    #: Each Analysis's observed MAF floor, which the checkpoint binds (#565).
+    floors: ObservedMafFloors
 
 
 def _cpra_run(
     checkpoint_dir: Path, ld_dir: Path, ancestry: str,
-    genome: CompletionGenome | None, naming: BuildDbsnp | None, *, resume: bool = False,
+    genome: CompletionGenome | None, naming: BuildDbsnp | None,
+    floors: ObservedMafFloors | None, *, resume: bool = False,
 ) -> _CpraRun | None:
     if genome is None:
         return None
-    assert naming is not None
+    assert naming is not None and floors is not None
     version = checkpoint.checked_panel_version(
         checkpoint_dir, ld_dir, ancestry, cpra=True, require_attestation=resume,
     )
-    return _CpraRun(genome, naming, version)
+    return _CpraRun(genome, naming, version, floors)
 
 
 def _start_completion(
@@ -474,6 +518,7 @@ def _start_completion(
         src, ld_dir, ancestry, cis_window_bp, impute_analysis_ids
     )
     _check_scoring_inputs(src, options, genome)
+    floors = _source_floors(src, genome)
     build_params = {
         "source_path": str(src.resolve()),
         "dest_path": str(dst.resolve()),
@@ -487,14 +532,14 @@ def _start_completion(
         "region_cap_bp": region_cap_bp,
         **gram_cache_param(options.r2_gram_cache),
         **_region_params(table),
-        **checkpoint.cpra_checkpoint_inputs(src, manifest, genome, src / "analyses.tsv"),
+        **checkpoint.cpra_checkpoint_inputs(src, manifest, genome, src / "analyses.tsv", floors),
         **dbsnp_checkpoint_inputs(naming),
     }
     checkpoint_dir = checkpoint.checkpoint_dir_for(dst)
     checkpoint.require_fresh_destination(
         dst, checkpoint_dir, options.overwrite, "resume_ragged_completion"
     )
-    cpra = _cpra_run(checkpoint_dir, ld_dir, ancestry, genome, naming)
+    cpra = _cpra_run(checkpoint_dir, ld_dir, ancestry, genome, naming, floors)
     (checkpoint_dir / "blocks").mkdir(parents=True)
     with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
         identity = checkpoint.start_checkpoint(
@@ -540,9 +585,14 @@ def resume_ragged_completion(
     manifest = StoreManifest.load(src)
     where = f"source release {src}"
     with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
-        checkpoint.require_same_cpra_inputs(params, src, manifest, genome, src / "analyses.tsv")
+        floors = _source_floors(src, genome)
+        checkpoint.require_same_cpra_inputs(
+            params, src, manifest, genome, src / "analyses.tsv", floors
+        )
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Ragged")
-        result = _resume_checked(checkpoint_dir, params, src, ld_dir, genome, naming, n_workers)
+        result = _resume_checked(
+            checkpoint_dir, params, src, ld_dir, genome, naming, n_workers, floors
+        )
     shutil.rmtree(checkpoint_dir)
     return result
 
@@ -550,6 +600,7 @@ def resume_ragged_completion(
 def _resume_checked(
     checkpoint_dir: Path, params: dict[str, Any], src: Path, ld_dir: Path,
     genome: CompletionGenome | None, naming: BuildDbsnp | None, n_workers: int,
+    floors: ObservedMafFloors | None,
 ) -> CompletionResult:
     _open_source(src)
     impute_ids = params.get("impute_analysis_ids")
@@ -559,7 +610,7 @@ def _resume_checked(
     )
     with checkpoint.record_panel_changes(checkpoint_dir):
         cpra = _cpra_run(
-            checkpoint_dir, ld_dir, params["ancestry"], genome, naming,
+            checkpoint_dir, ld_dir, params["ancestry"], genome, naming, floors,
             resume=bool(params.get("ld_panel_digest")),
         )
         with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
@@ -729,6 +780,9 @@ class _AnalysisCompleted:
     n: np.ndarray | None = None
     #: Each row's `r2_pred` code, for a 0.4.0 completion (spec §15.1); else None.
     r2: np.ndarray | None = None
+    #: The block positions it holds no row at, as rarer in the panel than its observed
+    #: MAF floor (#565, `_floor_skipped`).
+    n_below_floor: int = 0
 
 
 @dataclass
@@ -1287,7 +1341,7 @@ def _checkpoint_and_assemble(
     rows of the whole Store are ever held at once (issue #424)."""
     print("Writing index.sqlite...")
     with closing(staged.index_connection()) as dst_db:
-        create_completion_quality_table(dst_db)
+        create_completion_quality_table(dst_db, floored=plan.scoring is not None)
         dst_db.commit()
 
     _run_pending_blocks(
@@ -1315,9 +1369,11 @@ def _checkpoint_and_assemble(
         n_workers=n_workers,
     )
     print(f"Wrote {quality_count:,} completion quality rows")
+    with closing(staged.index_connection()) as dst_db:
+        below = below_floor_totals(dst_db, plan.state.n_analyses)
     csr = _assemble_completed_csr(
-        _Assembly(plan, axis, block_rows), fill_shard_dir, batch_of, eaf_reference,
-        n_workers=n_workers, added=cells,
+        _Assembly(plan, axis, block_rows, eaf_reference), fill_shard_dir, batch_of,
+        eaf_reference, n_workers=n_workers, added=cells, below=below,
     )
     shutil.rmtree(fill_shard_dir)
     print(f"Completion done: {csr.total_imputed:,} imputed, {csr.total_missing:,} missing")
@@ -1335,6 +1391,8 @@ class _Assembly:
     plan: _BlockPlan
     axis: _MergedAxis
     block_rows: dict[str, _BlockRows]
+    #: The panel's frequency of each axis variant, as an imputed cell stores it.
+    eaf_reference: np.ndarray | None = None
 
 
 #: An Analysis's worker holds a few masks and an `int64` position over the
@@ -1376,7 +1434,15 @@ def _complete_analysis(
         reference=_region_rows(assembly.plan, assembly.block_rows, ai),
         fills=fills,
         mask=assembly.plan.state.mask,
+        floor=_floor_of(assembly.plan, ai),
+        eaf_reference=assembly.eaf_reference,
     )
+
+
+def _floor_of(plan: _BlockPlan, ai: int) -> float | None:
+    """Analysis ``ai``'s observed MAF floor; None for a 0.3 completion or an Analysis
+    without one, which the kernel gave no fill and skipped nothing for."""
+    return None if plan.scoring is None else plan.scoring.floors.get(ai)
 
 
 def _analysis_fills(
@@ -1412,6 +1478,7 @@ def _assemble_completed_csr(
     *,
     n_workers: int,
     added: np.ndarray,
+    below: np.ndarray | None = None,
 ) -> _CompletedCsr:
     """Phase 3 assembly: each Analysis's completed rows -- remapped observed
     rows, its fills and its missing block positions, sorted by variant index --
@@ -1425,7 +1492,9 @@ def _assemble_completed_csr(
     the sequence, its offsets and every side table keyed on a flat position are
     the ones one worker writes. The writer holds every completed row by the
     end, at most the source's rows and the rows completion may add to each
-    Analysis (``added``, `_analysis_cells`), and the pool is sized beside that."""
+    Analysis (``added``, `_analysis_cells`), and the pool is sized beside that. ``below``
+    is each Analysis's targets skipped below its observed MAF floor, as its blocks counted
+    them (None for a 0.3 completion), which its completed rows must leave out exactly."""
     print("Assembling completed CSR per analysis...")
     plan, axis = assembly.plan, assembly.axis
     analysis_ids = [a.analysis_id for a in plan.state.src_analyses]
@@ -1449,6 +1518,7 @@ def _assemble_completed_csr(
         )
         imputed_by_analysis[ai] = completed.n_imputed
         missing_by_analysis[ai] = completed.n_missing
+        _check_below_floor(analysis_ids[ai], completed.n_below_floor, below, ai)
         if (ai + 1) % 500 == 0:
             print(
                 f"  {ai + 1:,} / {plan.state.n_analyses:,} analyses | "
@@ -1459,6 +1529,24 @@ def _assemble_completed_csr(
         writer=writer, imputed_by_analysis=imputed_by_analysis,
         missing_by_analysis=missing_by_analysis,
     )
+
+
+def _check_below_floor(
+    analysis_id: str, held_back: int, below: np.ndarray | None, ai: int
+) -> None:
+    """Refuse an Analysis whose completed rows leave out other than the targets its blocks
+    skipped below its observed MAF floor (their `completion_quality` `n_below_floor`)."""
+    if below is None:
+        if held_back:
+            raise AssertionError("a 0.3 completion floors no target")
+        return
+    if held_back != int(below[ai]):
+        raise RuntimeError(
+            f"Analysis {analysis_id}: its blocks skipped {int(below[ai]):,} target(s) below "
+            f"its observed MAF floor, but {held_back:,} of its block positions are below it "
+            "at the panel frequency the release stores: a CPRA whose blocks give it "
+            "conflicting frequencies was skipped by its block (spec §12.2)"
+        )
 
 
 def _assembly_workers(assembly: _Assembly, n_workers: int, added: np.ndarray) -> int:
@@ -1515,6 +1603,8 @@ def _completed_analysis(
     reference: list[np.ndarray],
     fills: np.ndarray,
     mask: str = "imputed",
+    floor: float | None = None,
+    eaf_reference: np.ndarray | None = None,
 ) -> _AnalysisCompleted:
     """One Analysis's completed rows over the merged axis, in variant order.
 
@@ -1530,10 +1620,15 @@ def _completed_analysis(
     A 0.4.0 completion (``mask`` `r2_pred`, `completed_mask_plane`) gives each imputed row
     its fill's `r2_pred` code and every other row `R2_NONE` (spec §15.1); a 0.3 one keeps the
     `imputed` flags.
+
+    A 0.4.0 completion (``floor``) holds no row at a block position rarer in the panel than
+    the Analysis's observed MAF floor: its blocks skipped it (`_floor_skipped`, #565).
     """
     scored = mask == R2_PRED
     obs, obs_rows = _observed_rows(ai, source, src_alids, axis.src_idx_remap)
     in_reference, observed = _row_flags(reference, obs_rows, len(axis.variants))
+    skipped = _floor_skipped(ai, in_reference & ~observed, fills, floor, eaf_reference)
+    in_reference[skipped] = False
     held = in_reference | observed
     rows = np.flatnonzero(held)
     z, se, eaf = (np.full(len(rows), np.nan, dtype=np.float32) for _ in range(3))
@@ -1563,7 +1658,33 @@ def _completed_analysis(
         n_missing=int(np.count_nonzero(in_reference[rows] & ~observed[rows])) - n_imputed,
         n=_carried_sample_sizes(obs, at, len(rows)),
         r2=r2 if scored else None,
+        n_below_floor=len(skipped),
     )
+
+
+def _floor_skipped(
+    ai: int, unobserved: np.ndarray, fills: np.ndarray, floor: float | None,
+    eaf_reference: np.ndarray | None,
+) -> np.ndarray:
+    """The axis rows of Analysis ``ai``'s block positions (``unobserved``: those it observes
+    no row at) that its blocks skipped as rarer in the panel than its observed MAF ``floor``.
+
+    The kernel judges a target by its block's frequency at the ``float32`` an imputed cell
+    stores (`observed_maf_floor.panel_maf`), so judged here by ``eaf_reference`` it is the
+    same target. A CPRA whose blocks give conflicting frequencies has none here, and is kept;
+    the parent checks the count against the blocks' (`_check_below_floor`), so a skip judged
+    differently fails the completion rather than leaving a missing row."""
+    if floor is None or eaf_reference is None:
+        return np.empty(0, dtype=np.int64)
+    rows = np.flatnonzero(unobserved)
+    skipped: np.ndarray = rows[below_floor(eaf_reference[rows], floor)]
+    filled = np.isin(skipped, fills["row"])
+    if filled.any():
+        raise AssertionError(
+            f"Analysis {ai} has a fill at axis row {int(skipped[filled][0])}, which is rarer "
+            f"in the panel than its observed MAF floor {floor!r}: the kernel skips such a target"
+        )
+    return skipped
 
 
 def _row_flags(
@@ -1753,14 +1874,16 @@ def _write_top_hits_and_analyses(
     left_out: LeftOut,
     csr: _CompletedCsr,
     source_format_version: str,
-) -> None:
+    floors: ObservedMafFloors | None = None,
+) -> list[Analysis]:
     """Phase 5 metadata: top-hit indexes built with the completed encoding,
     and analyses.tsv -- rollup from index.sqlite (ADR 0030), `eaf_scope` from
     what the release holds, completion columns refreshed,
     `n_missing_se_out_of_range` the source's plus what `left_out` counts (issue
     #338), and the source's pre-completion hit counts zeroed so add_hit_counts
     recomputes them; and the source's regions.tsv, carried unchanged
-    (`_carry_regions`)."""
+    (`_carry_regions`). A 0.4.0 completion (``floors``) records each completed Analysis's
+    observed MAF floor and its blocks' skips below it (#565, `floor_columns`)."""
     ids = [a.analysis_id for a in state.src_analyses]
     log_se_out_of_range(left_out.total, ids, where="complete-ragged")
     carried = carried_counts(
@@ -1779,7 +1902,7 @@ def _write_top_hits_and_analyses(
         )
     dst_analyses = reset_top_hit_counts(left_out.recorded(
         [
-            replace(
+            with_floor_columns(replace(
                 a,
                 completed_against=(
                     ancestry if state.impute_mask is None or bool(state.impute_mask[i]) else ""
@@ -1794,7 +1917,8 @@ def _write_top_hits_and_analyses(
                 completion_median_pearson_r=quality_rollup[i].median_pearson_r,
                 completion_n_imputed_total=quality_rollup[i].n_imputed_total,
                 completion_n_missing_total=quality_rollup[i].n_missing_total,
-            )
+            ), floors, i, quality_rollup[i],
+                state.impute_mask is None or bool(state.impute_mask[i]))
             for i, a in enumerate(state.src_analyses)
         ],
         carried,
@@ -1803,6 +1927,7 @@ def _write_top_hits_and_analyses(
         staged.path / "analyses.tsv", top_hits.add_hit_counts(staged.path, dst_analyses)
     )
     _carry_regions(state.src, staged.path)
+    return dst_analyses
 
 
 def _carry_regions(src: Path, dst: Path) -> None:
@@ -1875,7 +2000,8 @@ def _uncovered_line(uncovered: tuple[str, ...]) -> str:
 
 
 def _completion_result(
-    dst: Path, state: _SourceState, axis: _MergedAxis, csr: _CompletedCsr, plan: _BlockPlan
+    dst: Path, state: _SourceState, axis: _MergedAxis, csr: _CompletedCsr, plan: _BlockPlan,
+    analyses: list[Analysis],
 ) -> CompletionResult:
     result = CompletionResult(
         output_path=dst,
@@ -1885,11 +2011,13 @@ def _completion_result(
         n_imputed=csr.total_imputed,
         n_missing=csr.total_missing,
         regions_without_block=plan.uncovered,
+        n_below_floor=below_floor_total(analyses),
     )
     print(
         f"Reference completion complete: {result.n_variants:,} variants, "
         f"{result.n_analyses:,} analyses, {result.n_associations:,} associations "
-        f"({result.n_imputed:,} imputed, {result.n_missing:,} missing)"
+        f"({result.n_imputed:,} imputed, {result.n_missing:,} missing"
+        f"{below_floor_note(result.n_below_floor)})"
     )
     print(_uncovered_line(result.regions_without_block))
     return result
@@ -1931,6 +2059,7 @@ def _run_completion(
         dbsnp = _write_variant_axis(staged.path, state, axis, None if cpra is None else cpra.naming)
         encode_plan = _encode_plan(src, ld_dir, ancestry, manifest, axis, state.n_analyses, plan)
         plan.scoring = _scoring_plan(state, options, cpra, opened)
+        floors = None if cpra is None else cpra.floors
         csr = _checkpoint_and_assemble(
             staged, plan, axis, checkpoint_dir=checkpoint_dir, n_workers=n_workers,
             min_cor=min_cor, thresh=thresh, region_cap_bp=region_cap_bp,
@@ -1949,11 +2078,11 @@ def _run_completion(
                 se_exceptions=se_exceptions, genome=genome, dbsnp=dbsnp,
             )
         )
-        _write_top_hits_and_analyses(
+        written = _write_top_hits_and_analyses(
             staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out,
-            csr=csr, source_format_version=source_format_version,
+            csr=csr, source_format_version=source_format_version, floors=floors,
         )
-        return _completion_result(dst, state, axis, csr, plan)
+        return _completion_result(dst, state, axis, csr, plan, written)
 
 
 def _scoring_plan(
@@ -1963,7 +2092,9 @@ def _scoring_plan(
     """A 0.4.0 completion's `ScoringPlan` for the Analyses it completes."""
     if cpra is None:
         return None
-    return ScoringPlan.read(_imputable_analyses(state), panel, options.r2_gram_cache)
+    return ScoringPlan.read(
+        _imputable_analyses(state), panel, options.r2_gram_cache, cpra.floors
+    )
 
 
 def _source_eaf_baseline(source_path: Path) -> np.ndarray | None:

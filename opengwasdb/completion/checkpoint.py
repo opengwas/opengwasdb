@@ -25,6 +25,7 @@ from opengwasdb.completion.ld_panel import (
     PanelSource,
     check_panel_has_chromosomes,
 )
+from opengwasdb.completion.observed_maf_floor import FLOORS_KEY, ObservedMafFloors
 from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
@@ -97,17 +98,20 @@ SAMPLE_SIZES_KEY = "analysis_sample_sizes"
 
 def cpra_checkpoint_inputs(
     source_path: Path, manifest: StoreManifest, genome: CompletionGenome | None,
-    analyses_path: Path,
+    analyses_path: Path, floors: ObservedMafFloors | None,
 ) -> dict[str, object]:
-    """Identity of the immutable source release, the verified genome, and what the fit reads
-    of the source's Analysis table (`analysis_sample_sizes`); nothing for a 0.3 completion
-    (no ``genome``).
+    """Identity of the immutable source release, the verified genome, what the fit reads
+    of the source's Analysis table (`analysis_sample_sizes`), and each Analysis's observed
+    MAF floor (``floors``, `FLOORS_KEY`, #565); nothing for a 0.3 completion (no
+    ``genome``), which has no floor.
 
     The source and genome paths are recorded separately for reopening. The
     manifest hash also distinguishes replacements declaring the same IDs.
     """
     if genome is None:
         return {}
+    if floors is None:
+        raise AssertionError("a 0.4.0 completion floors its targets, so it binds its floors")
     return {
         "checkpoint_format": CPRA_CHECKPOINT_FORMAT,
         "byte_genome": str(genome.path),
@@ -118,6 +122,7 @@ def cpra_checkpoint_inputs(
             "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
         },
         SAMPLE_SIZES_KEY: analysis_sample_sizes(analyses_path),
+        FLOORS_KEY: floors.record(),
     }
 
 
@@ -135,8 +140,11 @@ def analysis_sample_sizes(analyses_path: Path) -> dict[str, Any]:
 def require_same_cpra_inputs(
     params: dict[str, Any], source_path: Path, manifest: StoreManifest,
     genome: CompletionGenome | None, analyses_path: Path,
+    floors: ObservedMafFloors | None = None,
 ) -> None:
-    """Refuse old CPRA checkpoints and mismatched sources before resuming any writes."""
+    """Refuse old CPRA checkpoints and mismatched sources before resuming any writes:
+    ``floors`` are the observed MAF floors the source gives now, which must be those the
+    checkpoint's fills were floored by."""
     if genome is None and "checkpoint_format" not in params:
         return
     if genome is None:
@@ -145,7 +153,7 @@ def require_same_cpra_inputs(
             "Restore the source, or restart the completion with --overwrite"
         )
     _require_current_cpra_format(params.get("checkpoint_format"))
-    expected = cpra_checkpoint_inputs(source_path, manifest, genome, analyses_path)
+    expected = cpra_checkpoint_inputs(source_path, manifest, genome, analyses_path, floors)
     for key in ("byte_genome_digest", "source_identity"):
         if params.get(key) != expected[key]:
             raise ValueError(
@@ -153,6 +161,27 @@ def require_same_cpra_inputs(
                 f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
             )
     _require_same_sample_sizes(params.get(SAMPLE_SIZES_KEY), expected[SAMPLE_SIZES_KEY])
+    _require_same_floors(params.get(FLOORS_KEY), expected[FLOORS_KEY])
+
+
+def _require_same_floors(recorded: object, current: Any) -> None:
+    """Refuse a resume whose source gives other observed MAF floors than the checkpoint's
+    fills were floored by, naming each Analysis whose floor changed; or whose checkpoint
+    records none, as one written before completion floored its targets did (#565)."""
+    if recorded == current:
+        return
+    if not isinstance(recorded, dict) or "analyses" not in recorded:
+        raise ValueError(
+            f"This checkpoint records no {FLOORS_KEY}: its fills were not floored by the "
+            "observed MAF floor of each Analysis, so they cannot be resumed beside fills that "
+            "are. Restart the completion with --overwrite"
+        )
+    changed = _changed_values(recorded["analyses"], current["analyses"])
+    raise ValueError(
+        f"The observed MAF floor of Analysis {', '.join(changed)} changed since this "
+        "checkpoint was written: its fills were floored by the floor it recorded. Restore the "
+        "source, or restart the completion with --overwrite"
+    )
 
 
 def _require_same_sample_sizes(recorded: object, current: Any) -> None:
@@ -165,7 +194,7 @@ def _require_same_sample_sizes(recorded: object, current: Any) -> None:
             "This checkpoint records no Analysis sample sizes, so the reference N its fills "
             "were fitted at is unknown; restart the completion with --overwrite"
         )
-    changed = _changed_sample_sizes(recorded["analyses"], current["analyses"])
+    changed = _changed_values(recorded["analyses"], current["analyses"])
     raise ValueError(
         f"The sample_size of Analysis {', '.join(changed)} changed since this checkpoint was "
         "written: its fills were fitted, scored and scaled at the reference N it recorded. "
@@ -173,9 +202,10 @@ def _require_same_sample_sizes(recorded: object, current: Any) -> None:
     )
 
 
-def _changed_sample_sizes(recorded: list[list[str]], current: list[list[str]]) -> list[str]:
-    """Each Analysis whose ``sample_size`` differs, as ``id ('old' -> 'new')``, ``absent``
-    where one side has no such Analysis; ``their order`` where only the order differs."""
+def _changed_values(recorded: list[list[str]], current: list[list[str]]) -> list[str]:
+    """Each Analysis whose recorded value (its ``sample_size``, or its floor) differs, as
+    ``id ('old' -> 'new')``, ``absent`` where one side has no such Analysis; ``their
+    order`` where only the order differs."""
     was: dict[str, str] = {analysis: size for analysis, size in recorded}
     now: dict[str, str] = {analysis: size for analysis, size in current}
     names = [*was, *(a for a in now if a not in was)]
@@ -521,12 +551,15 @@ class QualityRow(NamedTuple):
     """One ``completion_quality`` row: one (LD block, Analysis) pair's
     imputation outcome. ``pearson_r`` is ``None`` when imputation was never
     attempted (see ``BlockAnalysisResult``); ``n_missing`` is however many of
-    the block's positions are still unfilled for this Analysis."""
+    the block's positions are still unfilled for this Analysis; ``n_below_floor``
+    how many it skipped as rarer in the panel than its observed MAF floor, which
+    only a 0.4.0 completion has (#565)."""
 
     analysis_index: int
     pearson_r: float | None
     n_imputed: int
     n_missing: int
+    n_below_floor: int = 0
 
 
 # One-dimensional owned fills, in Analysis order then ascending local index.
@@ -578,6 +611,7 @@ def _quality_arrays(rows: list[QualityRow]) -> dict[str, np.ndarray]:
         ),
         "q_nimp": np.array([r.n_imputed for r in rows], dtype=np.int32),
         "q_nmiss": np.array([r.n_missing for r in rows], dtype=np.int32),
+        "q_nfloor": np.array([r.n_below_floor for r in rows], dtype=np.int32),
     }
 
 

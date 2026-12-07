@@ -1,0 +1,18 @@
+- **A 0.4.0 Reference Completion imputes no target rarer than the Analysis's own
+  observed associations (#565, epic #556).** The owner ruled on 7 Dec 2026, after #563
+  found that 84.7% of OGS-00027's (eQTLGen's) imputed cells on the composite EUR panel sat
+  at panel MAF below 1%, where eQTLGen publishes nothing and no held-out calibration can
+  reach (the nearest proxy covered 0.843 with a beta slope of 0.516). Each Analysis's
+  **observed MAF floor** is the smallest `min(f, 1 − f)` over its observed associations
+  with a usable frequency, a Hybrid's over both its components. A target whose panel MAF
+  is below it is skipped in Dense, Ragged and a Hybrid's Dense Component: no cell, no row,
+  no score; a target at the floor is kept. An Analysis with no usable frequency is refused,
+  by name (`ObservedMafFloorMissing`), where it would receive fills. `analyses.tsv` gains
+  `completion_observed_maf_floor` and `completion_n_below_floor_total` after
+  `completion_n_missing_total`, `index.sqlite`'s `completion_quality` gains
+  `n_below_floor`, and the `complete-dense`, `complete-ragged` and `complete-hybrid` JSON
+  summaries gain `n_below_floor` (null for a 0.3 completion). A 0.4.0 checkpoint binds
+  the floors (`analysis_observed_maf_floors`); a resume whose floors changed, or whose
+  checkpoint records none, is refused, so a 0.4.0 completion begun before this version
+  restarts. A 0.3 completion is unchanged. Spec §7a, §12, §12.1, §12.2
+  and §20.0; ADR 0116 decision 4 amended. There is still no `r2_pred` threshold.

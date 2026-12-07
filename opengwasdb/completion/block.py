@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -38,6 +38,7 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.completion.ld_panel import snp_position as _snp_position
+from opengwasdb.completion.observed_maf_floor import ObservedMafFloors, below_floor
 from opengwasdb.completion.precision import imputed_se, se_scale_s
 from opengwasdb.completion.r2_score import (
     GramCache,
@@ -89,12 +90,16 @@ class BlockAnalysisResult:
     caller's responsibility (dense resolves it against the union axis by
     ALID; ragged resolves it the same way). ``n_missing`` is the count of
     block positions still unfilled after this call (the full block-missing
-    count when nothing could be imputed).
+    count when nothing could be imputed). ``below_floor`` is the block positions
+    a 0.4.0 completion skipped as rarer in the panel than the Analysis's observed
+    MAF floor (`completion.observed_maf_floor`): neither filled nor missing, and
+    none in a 0.3 completion.
     """
 
     pearson_r: float | None
     fills: np.ndarray
     n_missing: int
+    below_floor: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
 
 
 def _region_capped_array(
@@ -126,11 +131,13 @@ def _region_capped_array(
 @dataclass(frozen=True)
 class FillScoring:
     """What a 0.4.0 completion scores one Analysis's fills in one block with: the
-    Analysis's reference N (its recorded ``sample_size``, ruling 2) and the block's
-    score basis (`opengwasdb.completion.r2_score`)."""
+    Analysis's reference N (its recorded ``sample_size``, ruling 2), the block's
+    score basis (`opengwasdb.completion.r2_score`), and the Analysis's observed MAF
+    floor, below which a target gets no fill (`completion.observed_maf_floor`, #565)."""
 
     reference_n: float
     basis: ScoreBasis
+    maf_floor: float
 
 
 @dataclass(frozen=True)
@@ -141,40 +148,53 @@ class BlockScoring:
 
     reference_n: ReferenceSampleSizes
     panel_n: int
+    floors: ObservedMafFloors
     cache: GramCache | None = None
 
     def of(self, analysis: int, basis: ScoreBasis) -> FillScoring:
         """``analysis``'s scoring in this block, which it has fills to fit in: refused, by
-        name, where it records no reference N (`ReferenceSampleSizes.of`)."""
+        name, where it records no reference N (`ReferenceSampleSizes.of`) or has no observed
+        MAF floor (`ObservedMafFloors.of`)."""
         if analysis not in self.reference_n:
             raise AssertionError(
                 f"Analysis {analysis} was assigned a block but given no reference N"
             )
-        return FillScoring(self.reference_n.of(analysis), basis)
+        return FillScoring(
+            self.reference_n.of(analysis), basis, self.floors.of(analysis)
+        )
+
+    def known(self, analysis: int) -> bool:
+        """Whether ``analysis`` has everything its fills are scored and floored by."""
+        return self.reference_n.known(analysis) and self.floors.known(analysis)
 
 
 @dataclass(frozen=True)
 class ScoringPlan:
     """A 0.4.0 completion's scoring inputs, read once, before any block runs: each
     Analysis to be completed's reference N (`ReferenceSampleSizes`: refused by name once
-    an Analysis without one has fills to fit), the panel's per-block sample counts, from
-    the manifest its gate verified (refused per block where it records none), and the
-    Gram cache, if one is named (refused unless ready)."""
+    an Analysis without one has fills to fit) and observed MAF floor (`ObservedMafFloors`,
+    refused the same way), the panel's per-block sample counts, from the manifest its gate
+    verified (refused per block where it records none), and the Gram cache, if one is
+    named (refused unless ready)."""
 
     reference_n: ReferenceSampleSizes
     counts: PanelSampleCounts
     cache: GramCache | None
+    floors: ObservedMafFloors
 
     @classmethod
     def read(
         cls, analyses: Iterable[tuple[int, Analysis]], panel: OpenedPanel | None,
-        cache: Path | None,
+        cache: Path | None, floors: ObservedMafFloors,
     ) -> ScoringPlan:
         """``analyses`` are the ``(analysis_index, Analysis)`` that would receive fills;
-        ``panel`` is the inventory the gate verified (None: a panel it holds none of)."""
+        ``panel`` is the inventory the gate verified (None: a panel it holds none of);
+        ``floors`` every Analysis's, from its layout's observed frequencies."""
+        to_complete = list(analyses)
         return cls(
-            reference_sample_sizes(analyses), PanelSampleCounts.of_panel(panel),
+            reference_sample_sizes(to_complete), PanelSampleCounts.of_panel(panel),
             None if cache is None else GramCache.open(cache),
+            floors.subset(index for index, _ in to_complete),
         )
 
     @staticmethod
@@ -197,10 +217,13 @@ class ScoringPlan:
     def block(self, block_id: str, analyses: Iterable[int] | None = None) -> BlockScoring:
         """The block task's scoring: the block's panel sample count, refused where the
         panel's manifest has none, and the reference N of ``analyses`` (every one by default)."""
-        reference_n = (
-            self.reference_n if analyses is None else self.reference_n.subset(analyses)
-        )
-        return BlockScoring(reference_n, self.counts.of(block_id), self.cache)
+        if analyses is None:
+            reference_n, floors = self.reference_n, self.floors
+        else:
+            assigned = list(analyses)
+            reference_n = self.reference_n.subset(assigned)
+            floors = self.floors.subset(assigned)
+        return BlockScoring(reference_n, self.counts.of(block_id), floors, self.cache)
 
 
 def complete_block_for_analysis(
@@ -227,9 +250,14 @@ def complete_block_for_analysis(
     SE is the scalar-N model's and every fill carries `R2_NONE` (`_unscored_fills`).
     With it (0.4.0, epic #556 ruling 3) the fit is on the reference-N scale and every
     fill is scored (`_scored_fills`); ``n_dense`` is then each row's source N (NaN
-    where it is not observed), or None where the source has none.
+    where it is not observed), or None where the source has none. A 0.4.0 completion
+    skips each target whose panel MAF is below the Analysis's observed MAF floor (#565):
+    the fit is the same, and the target is neither filled nor missing (``below_floor``).
     """
-    observed = _Observed(z_dense, se_dense, eaf, positions)
+    observed = _Observed(
+        z_dense, se_dense, eaf, positions,
+        None if scoring is None else below_floor(eaf, scoring.maf_floor),
+    )
     if len(observed.tags) < 2:
         return _no_fills(None, observed)
     if scoring is None:
@@ -248,12 +276,15 @@ def complete_block_for_analysis(
 
 @dataclass(frozen=True)
 class _Observed:
-    """One Analysis's statistics at one block's rows, the panel's EAF and positions."""
+    """One Analysis's statistics at one block's rows, the panel's EAF and positions, and
+    the rows rarer in the panel than its observed MAF floor (None: a 0.3 completion). The
+    tags are every observed row; the candidates every other row not below the floor."""
 
     z: np.ndarray
     se: np.ndarray
     eaf: np.ndarray
     positions: np.ndarray
+    rare: np.ndarray | None = None
 
     @property
     def mask(self) -> np.ndarray:
@@ -266,7 +297,16 @@ class _Observed:
 
     @property
     def candidates(self) -> np.ndarray:
-        return np.flatnonzero(~self.mask)
+        if self.rare is None:
+            return np.flatnonzero(~self.mask)
+        return np.flatnonzero(~self.mask & ~self.rare)
+
+    @property
+    def below_floor(self) -> np.ndarray:
+        """The targets the floor skips: unobserved rows below it."""
+        if self.rare is None:
+            return np.empty(0, dtype=np.int64)
+        return np.flatnonzero(~self.mask & self.rare).astype(np.int64)
 
     def capped(
         self, z: np.ndarray, rows: np.ndarray, observed_z: np.ndarray, window: int | None
@@ -284,7 +324,8 @@ class _Observed:
 
 def _no_fills(pearson_r: float | None, observed: _Observed) -> BlockAnalysisResult:
     return BlockAnalysisResult(
-        pearson_r, np.empty(0, dtype=PREPARED_FILL_DTYPE), len(observed.candidates)
+        pearson_r, np.empty(0, dtype=PREPARED_FILL_DTYPE), len(observed.candidates),
+        observed.below_floor,
     )
 
 
@@ -396,7 +437,8 @@ def _scored_fills(
     fills["se"] = se[keep]
     fills["r2_code"] = codes[keep]
     return BlockAnalysisResult(
-        pearson_r=float(corr), fills=fills, n_missing=len(candidates) - len(fills)
+        pearson_r=float(corr), fills=fills, n_missing=len(candidates) - len(fills),
+        below_floor=observed.below_floor,
     )
 
 
@@ -577,7 +619,7 @@ def _fits(
     where it may have fills to fit, a missing row it owns and as many observed tags as the
     fit's polynomial gate needs (`impute.min_observed_points`: below it the fit writes no
     fill), and there `BlockScoring.of` refuses it by name (§12.2)."""
-    if scoring.reference_n.known(ai):
+    if scoring.known(ai):
         return True
     observed = np.isfinite(z_dense)
     owned = ~observed if unowned is None else ~observed & ~unowned
@@ -652,14 +694,19 @@ def _owned_rows(
     """One Analysis's array fills and quality, leaving unowned positions alone.
 
     Ceded, out-of-region and unnamed positions count as neither filled nor
-    missing here (ADR 0072 and the owner's 11 Nov 2026 ruling, ADR 0039).
+    missing here (ADR 0072 and the owner's 11 Nov 2026 ruling, ADR 0039), nor as
+    below the floor: a target the floor skips counts only where it is owned.
     """
     n_missing = result.n_missing
     prepared = result.fills
+    below = result.below_floor
     if ceded is not None:
         keep = ~ceded[prepared["local_index"]]
-        n_missing += int((~keep).sum()) - int((ceded & missing).sum())
+        skipped = np.zeros(len(ceded), dtype=bool)
+        skipped[below] = True
+        n_missing += int((~keep).sum()) - int((ceded & missing & ~skipped).sum())
         prepared = prepared[keep]
+        below = below[~ceded[below]]
     local = prepared["local_index"]
     unnamed = ~named[local]
     if unnamed.any():
@@ -672,4 +719,4 @@ def _owned_rows(
     fills["z"] = prepared["z"]
     fills["se"] = prepared["se"]
     fills["r2_code"] = prepared["r2_code"]
-    return fills, QualityRow(ai, result.pearson_r, len(fills), n_missing)
+    return fills, QualityRow(ai, result.pearson_r, len(fills), n_missing, len(below))
