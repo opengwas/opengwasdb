@@ -297,19 +297,12 @@ def test_ragged_observed_view_refuses_a_different_reference(
 # ── #559: an r2_pred plane in a Ragged completed component and its by-variant copy ──
 
 
-@pytest.fixture(scope="module")
-def written(inputs: _Inputs, completed: dict) -> Path:
-    """`complete-ragged`'s output (`completed`'s destination), as the writer wrote it: its
-    `r2_pred` plane, by-variant copy and Top-Hit tiers. Never written to."""
-    return inputs.destination
-
-
-def _r2_destination(written: Path, tmp_path: Path) -> Path:
+def _r2_destination(release: Path, tmp_path: Path) -> Path:
     """A copy of the completed Store a test may corrupt; its score planes are the writer's."""
     from opengwasdb.store import arrays as store_arrays
 
     store = tmp_path / "r2.opengwasdb"
-    shutil.copytree(written, store)
+    shutil.copytree(release, store)
     root = store_arrays.open_group(store / "data.zarr", "r")
     assert "r2_pred" in root["ragged"] and "r2_pred" in root["ragged"]["by_variant"]
     assert "imputed" not in root["ragged"] and "imputed" not in root["ragged"]["by_variant"]
@@ -335,9 +328,9 @@ def _failed(inputs: _Inputs, store: Path) -> dict[str, list[str]]:
 
 
 def test_a_ragged_component_with_an_r2_pred_plane_validates(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     assert _failed(inputs, store) == {}
     assert (np.asarray(_ragged(store)["r2_pred"][...]) != 255).sum() == 2  # the two fills
 
@@ -408,11 +401,11 @@ def test_a_completion_without_an_n_plane_reads_back_effective_n_and_its_se(
 
 
 def test_a_disagreeing_by_variant_r2_pred_copy_is_caught(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     index = _ragged(store)["by_variant"]
     copy = np.asarray(index["r2_pred"][...])
     copy[int(np.flatnonzero(copy != 255)[0])] = 100  # still imputed, another score
@@ -427,13 +420,13 @@ def test_a_disagreeing_by_variant_r2_pred_copy_is_caught(
 
 
 def test_a_by_variant_copy_that_is_not_uint8_or_not_filled_with_255_is_refused(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     index = _ragged(store)["by_variant"]
     codes = np.asarray(index["r2_pred"][...])
     role = store_arrays.ArrayRole.ASSOCIATION_SEQUENCE
@@ -452,13 +445,13 @@ def test_a_by_variant_copy_that_is_not_uint8_or_not_filled_with_255_is_refused(
 
 
 def test_a_by_variant_copy_carrying_imputed_beside_a_scored_component_is_refused(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     index = _ragged(store)["by_variant"]
     flags = (np.asarray(index["r2_pred"][...]) != 255).astype(np.uint8)
     del index["r2_pred"]
@@ -471,13 +464,13 @@ def test_a_by_variant_copy_carrying_imputed_beside_a_scored_component_is_refused
 
 
 def test_a_by_variant_r2_pred_copy_with_a_trailing_code_is_refused_by_length(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     index = _ragged(store)["by_variant"]
     codes = np.asarray(index["r2_pred"][...])
     longer = np.append(codes, np.uint8(0))
@@ -494,11 +487,11 @@ def test_a_by_variant_r2_pred_copy_with_a_trailing_code_is_refused_by_length(
 
 
 def test_a_ragged_code_of_0_is_refused_by_name(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     import numpy as np
 
-    store = _r2_destination(written, tmp_path)
+    store = _r2_destination(inputs.destination, tmp_path)
     ragged = _ragged(store)
     held = np.asarray(ragged["r2_pred"][...])
     held[int(np.flatnonzero(held != 255)[0])] = 0
@@ -514,13 +507,13 @@ def test_a_ragged_code_of_0_is_refused_by_name(
 
 
 def test_a_0_4_0_ragged_component_carrying_imputed_in_place_of_r2_pred_is_refused(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     """Ruling 6 of epic #556, for Ragged (#561): a 0.4.0 completed component scores its fills,
     and one carrying `imputed` (or nothing) in `r2_pred`'s place is refused on opening, so
     `validate` names it at its first rule and judges nothing else of it."""
     for replacement, said in _MASK_REPLACEMENTS:
-        store = _replaced_mask(written, tmp_path / str(replacement), replacement)
+        store = _replaced_mask(inputs.destination, tmp_path / str(replacement), replacement)
         failed = _failed(inputs, store)
         assert set(failed) == {"manifest.loads"}
         assert len(failed["manifest.loads"]) == 1
@@ -535,13 +528,13 @@ _MASK_REPLACEMENTS = (
 )
 
 
-def _replaced_mask(written: Path, where: Path, replacement: str | None) -> Path:
+def _replaced_mask(release: Path, where: Path, replacement: str | None) -> Path:
     """A copy of the completed release whose `r2_pred` is gone, `replacement` (0/1 flags of
     the same cells, by the one imputed predicate) in its place where one is named."""
     from opengwasdb.encoding.r2_pred import imputed_from_codes
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, where)
+    store = _r2_destination(release, where)
     ragged = _ragged(store)
     flags = imputed_from_codes(ragged["r2_pred"][...])
     assert flags.dtype == np.uint8 and flags.sum() == 2  # the two fills
@@ -565,14 +558,14 @@ def _observed_view(inputs: _Inputs, target: Path) -> dict:
     ).record
 
 
-def _edited_codes(written: Path, where: Path, edit) -> Path:
+def _edited_codes(release: Path, where: Path, edit) -> Path:
     """A copy of the completed release whose flat `r2_pred` codes, `z` and `se` `edit`
     changes in place, given the release's codec to read and write missing markers (and,
     to read only, each row's variant index and the per-variant panel frequency)."""
     from opengwasdb.store import open_store
     from opengwasdb.store_reader.encoding.codec import StoreDecoder
 
-    store = _r2_destination(written, where)
+    store = _r2_destination(release, where)
     ragged = _ragged(store)
     edited = ("r2_pred", "z", "se")
     planes = {
@@ -586,10 +579,10 @@ def _edited_codes(written: Path, where: Path, edit) -> Path:
 
 
 def test_ragged_observed_view_names_an_observed_row_carrying_a_code(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     """The handoff's seam: an observed cell with a code other than 255 is named."""
-    clean = _observed_view(inputs, written)
+    clean = _observed_view(inputs, inputs.destination)
     assert clean["passed"] and clean["totals"]["imputed"] == 2  # the two fills
 
     def score_an_observed_row(planes: dict, codec) -> None:
@@ -599,7 +592,8 @@ def test_ragged_observed_view_names_an_observed_row_carrying_a_code(
         observed = (planes["r2_pred"] == 255) & ~codec.missing_mask(planes["z"]) & on_panel
         planes["r2_pred"][np.flatnonzero(observed)[0]] = 100
 
-    verdict = _observed_view(inputs, _edited_codes(written, tmp_path, score_an_observed_row))
+    edited = _edited_codes(inputs.destination, tmp_path, score_an_observed_row)
+    verdict = _observed_view(inputs, edited)
     assert not verdict["passed"]
     assert verdict["totals"]["observed_marked_imputed"] == 1
     assert verdict["totals"]["imputed_mask_invalid"] == 0
@@ -607,7 +601,7 @@ def test_ragged_observed_view_names_an_observed_row_carrying_a_code(
 
 
 def test_ragged_observed_view_counts_a_code_0_on_a_missing_row_once(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     """§20.4: `imputed_mask_invalid` counts "a code of 0, or a code other than 255 on a cell
     whose Z or SE is missing": one cell that is both is one invalid cell."""
@@ -618,16 +612,17 @@ def test_ragged_observed_view_counts_a_code_0_on_a_missing_row_once(
         planes["z"][row] = codec.z_fill_value
         planes["se"][row] = codec.se_fill_value
 
-    verdict = _observed_view(inputs, _edited_codes(written, tmp_path, zero_a_missing_fill))
+    edited = _edited_codes(inputs.destination, tmp_path, zero_a_missing_fill)
+    verdict = _observed_view(inputs, edited)
     assert not verdict["passed"]
     assert verdict["totals"]["imputed_mask_invalid"] == 1
 
 
 def test_ragged_observed_view_refuses_a_target_without_its_score_plane(
-    inputs: _Inputs, written: Path, tmp_path: Path
+    inputs: _Inputs, completed: dict, tmp_path: Path
 ) -> None:
     for replacement, said in _MASK_REPLACEMENTS:
-        store = _replaced_mask(written, tmp_path / str(replacement), replacement)
+        store = _replaced_mask(inputs.destination, tmp_path / str(replacement), replacement)
         with pytest.raises(ObservedViewRefused, match=said):
             _observed_view(inputs, store)
 
@@ -635,7 +630,7 @@ def test_ragged_observed_view_refuses_a_target_without_its_score_plane(
     # at an observed row would read as 255, the code it does not hold.
     from opengwasdb.store import arrays as store_arrays
 
-    store = _r2_destination(written, tmp_path / "int16")
+    store = _r2_destination(inputs.destination, tmp_path / "int16")
     ragged = _ragged(store)
     codes = np.asarray(ragged["r2_pred"][...]).astype(np.int16)
     codes[np.flatnonzero(codes == 255)[0]] = 511
