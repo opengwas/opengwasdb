@@ -1345,12 +1345,8 @@ def _checkpoint_and_assemble(
         dst_db.commit()
 
     _run_pending_blocks(
-        plan,
-        checkpoint_dir=checkpoint_dir,
-        n_workers=n_workers,
-        min_cor=min_cor,
-        thresh=thresh,
-        region_cap_bp=region_cap_bp,
+        plan, checkpoint_dir=checkpoint_dir, n_workers=n_workers, min_cor=min_cor,
+        thresh=thresh, region_cap_bp=region_cap_bp,
     )
     print("Merging block results from checkpoints...")
     union = fill_shards.sorted_union_map(axis.new_alid_to_idx)
@@ -1369,22 +1365,17 @@ def _checkpoint_and_assemble(
         n_workers=n_workers,
     )
     print(f"Wrote {quality_count:,} completion quality rows")
+    with closing(staged.index_connection()) as dst_db:  # the skips its blocks counted
+        below = below_floor_totals(dst_db, plan.state.n_analyses)
     csr = _assemble_completed_csr(
         _Assembly(plan, axis, block_rows, eaf_reference), fill_shard_dir, batch_of,
-        eaf_reference, n_workers=n_workers, added=cells, below=_skips(staged, plan),
+        eaf_reference, n_workers=n_workers, added=cells, below=below,
     )
     shutil.rmtree(fill_shard_dir)
     print(f"Completion done: {csr.total_imputed:,} imputed, {csr.total_missing:,} missing")
     return replace(
         csr, left_missing=LeftOut.from_merge(left_missing, plan.state.n_analyses)
     )
-
-
-def _skips(staged: StagedRelease, plan: _BlockPlan) -> np.ndarray | None:
-    """Each Analysis's targets its blocks skipped below its observed MAF floor, as the
-    `completion_quality` rows just written count them; None for a 0.3 completion."""
-    with closing(staged.index_connection()) as dst_db:
-        return below_floor_totals(dst_db, plan.state.n_analyses)
 
 
 @dataclass(frozen=True)

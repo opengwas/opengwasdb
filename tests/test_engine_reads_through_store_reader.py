@@ -109,7 +109,8 @@ WRITER_FUNCTIONS = {
         "rolls up the completion_quality rows it staged"
     ),
     ("opengwasdb/layouts/ragged/complete.py", "_checkpoint_and_assemble"): (
-        "creates the staged release's completion_quality table"
+        "creates the staged release's completion_quality table, and reads back the skips "
+        "below the observed MAF floor its rows count (#565)"
     ),
     ("opengwasdb/layouts/ragged/complete.py", "_write_top_hits_and_analyses"): (
         "rolls up the completion_quality rows it staged"
@@ -140,6 +141,7 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/layouts/dense/complete.py", "_record_effective_dense_chunk_shape"),
         ("opengwasdb/layouts/dense/complete.py", "_run_completion"),
         ("opengwasdb/layouts/dense/complete.py", "_dense_shard_rows"),
+        ("opengwasdb/layouts/dense/complete.py", "observed_maf_floor_of"),
         ("opengwasdb/layouts/dense/rho.py", "_open_grid"),
         ("opengwasdb/layouts/hybrid/complete.py", "_Overwritten.read"),
         ("opengwasdb/store/legacy_conversion.py", "_grid"),
