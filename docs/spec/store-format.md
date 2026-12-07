@@ -3509,8 +3509,10 @@ a skip as a failure (`completion.failed_total`). A 0.3 completion has no floor.
 
 A user filters on `r2_pred` as on an
 imputation INFO score. The score was calibrated against held-out observations (ADR 0116
-has the method). On eQTLGen, 6,002 masked targets in 24 Analyses, the share of
-`|beta_imp − beta_true| ≤ 1.96 × SE` was:
+has the method). Two tables follow. The first is the 6 December 2026 run that set the
+score, on the 771-sample HGDP+1kGP EUR panel, before the reference-N fit and the observed
+MAF floor. The second is the code that ships, on the production EUR panel. On eQTLGen,
+6,002 masked targets in 24 Analyses, the share of `|beta_imp − beta_true| ≤ 1.96 × SE` was:
 
 | r2_pred | share of targets | coverage at 1.96 SE |
 |---|---|---|
@@ -3526,6 +3528,25 @@ betas are from a fit on raw Z; its SEs are the ones above. eQTLGen's tags are ne
 uniform in N. Where half of them were replaced by a 10% subsample of the same cohort, a
 fit on raw Z made imputed betas about a third too large (slope of true on imputed beta
 0.627, of imputed on true 1.346), and the weighted reference-N fit gave a slope of 0.998.
+
+The production table is the same 24 eQTLGen Analyses and masking (seed 67), built with
+`build-ragged-besd` and completed with `complete-ragged` at each Analysis's observed MAF
+floor, with the reference-N fit, on the composite EUR panel
+`panukb-hgdp1kgp-cpra-eur-ld-f22266a1`, every value read back from the stored release (#563's
+harness, rerun for #565). Of the 8,140 held-out targets the code before the floor filled,
+the floor skips 2,236, 2,172 of them at panel MAF below 1%; the rest are:
+
+| r2_pred | targets | share of targets | coverage at 1.96 SE | slope of true on imputed beta |
+|---|---:|---:|---:|---:|
+| all | 5,904 | 100% | 0.961 | 0.985 |
+| ≥ 0.8 | 5,131 | 87% | 0.975 | 0.973 |
+| 0.6 to 0.8 | 519 | 9% | 0.898 | 1.008 |
+| < 0.6 | 254 | 4% | 0.795 | 1.254 |
+
+With half of each block's tags replaced by a 10% subsample of the same cohort, the same
+production run filled 1,665 targets (the floor skipped 767), with coverage 0.948 and slope
+0.998. The slope is through the origin. Above 1 at low score it means imputed betas there
+are too small, not too large.
 
 **Known limitation: LD mismatch.** The SE carries the panel's uncertainty about the
 target, not the difference between the panel's LD and the cohort's. At low score the
