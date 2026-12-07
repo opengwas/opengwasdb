@@ -29,7 +29,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
-from opengwasdb.completion.checkpoint import ALID_DTYPE, is_long
+from opengwasdb.completion.checkpoint import ALID_DTYPE, QUALITY_BELOW_FLOOR, is_long
 from opengwasdb.completion.schema import N_BELOW_FLOOR, has_floor_column
 from opengwasdb.encoding import association_codec
 from opengwasdb.encoding.association_codec import CellValues
@@ -95,12 +95,13 @@ class UnionMap(NamedTuple):
     long_alids: np.ndarray
     long_rows: np.ndarray
 
-    def resolve(self, d: Any) -> np.ndarray:
-        """The union row of each fill of one checkpoint, ``-1`` where no row has its ALID."""
-        short: np.ndarray = d["f_alid"]
+    def resolve(self, d: Any, prefix: str = "f") -> np.ndarray:
+        """The union row of each fill of one checkpoint (or each of its records ``prefix``
+        names, `checkpoint._alid_arrays`), ``-1`` where no row has its ALID."""
+        short: np.ndarray = d[f"{prefix}_alid"]
         rows = _lookup(self.alids, self.rows, short)
-        long_at: np.ndarray = d["f_long_at"]
-        rows[long_at] = _lookup(self.long_alids, self.long_rows, d["f_long_alid"])
+        long_at: np.ndarray = d[f"{prefix}_long_at"]
+        rows[long_at] = _lookup(self.long_alids, self.long_rows, d[f"{prefix}_long_alid"])
         return rows
 
 
@@ -220,6 +221,7 @@ class _ShardPlan:
     n_variants: int
     shard_key: ShardKey
     impute_mask: np.ndarray | None
+    floored: bool = False
 
 
 @dataclass(frozen=True)
@@ -237,7 +239,7 @@ def _resolve_checkpoint(plan: _ShardPlan, ckpt: Path) -> _ResolvedCheckpoint:
     """Read one checkpoint and resolve its fills; runs in a pool worker."""
     with np.load(ckpt, allow_pickle=False) as d:
         _require_r2_codes(d, ckpt)
-        quality = _checkpoint_quality_rows(d, plan.impute_mask)
+        quality = _checkpoint_quality_rows(d, plan.impute_mask, floored=plan.floored)
         fills = _resolved_fills(d, plan.union, plan.n_variants, plan.impute_mask)
     fills, quality, left_out = _without_se_out_of_range(fills, quality, ckpt)
     shard_ids = None if fills is None else plan.shard_key(fills[0], fills[1])
@@ -316,8 +318,13 @@ def shard_checkpoint_fills(
     shard_key: ShardKey,
     impute_mask: np.ndarray | None = None,
     n_workers: int = 1,
+    *,
+    floored: bool = False,
 ) -> tuple[Path, int, dict[int, int]]:
     """Resolve checkpoint fills into raw shard files, one per `shard_key` value.
+
+    ``floored`` is a 0.4.0 completion's: its checkpoints' rows count the targets below
+    each Analysis's observed MAF floor, and one that does not is refused (#565).
 
     Checkpoints store fill rows by ALID because the union variant axis is built
     by the parent. This pass resolves those ALIDs once, writes compact
@@ -349,7 +356,7 @@ def shard_checkpoint_fills(
     quality_batch: list[_QualityRow] = []
     left_out: dict[int, int] = {}
     checkpoints = sorted(blocks_dir.glob("*.npz"))
-    plan = _ShardPlan(union, n_variants, shard_key, impute_mask)
+    plan = _ShardPlan(union, n_variants, shard_key, impute_mask, floored)
     workers = _resolve_workers(checkpoints, n_workers)
 
     with staged.index_connection() as dst_db:
@@ -384,21 +391,32 @@ def _resolve_workers(checkpoints: list[Path], n_workers: int) -> int:
     )
 
 
-def _checkpoint_quality_rows(d: Any, impute_mask: np.ndarray | None) -> list[_QualityRow]:
-    """One checkpoint's completion_quality rows, the filtered-out Analyses' left out. A
-    checkpoint that does not count its targets below the floor (``q_nfloor``, #565) is
-    refused: a count it does not hold is never taken to be zero."""
+def _checkpoint_quality_rows(
+    d: Any, impute_mask: np.ndarray | None, *, floored: bool
+) -> list[_QualityRow]:
+    """One checkpoint's completion_quality rows, the filtered-out Analyses' left out.
+
+    A 0.4.0 checkpoint (``floored``) that does not count its targets below the floor
+    (``q_nfloor``, #565) is refused: a count it does not hold is never taken to be zero. A
+    0.3 checkpoint counts none and holds none, as it always has; one that holds the count
+    was written by a 0.4.0 completion and is refused."""
     bid = str(d["block_id"][0])
-    if "q_nfloor" not in d.files:
+    held = QUALITY_BELOW_FLOOR in d.files
+    if held != floored:
         raise ValueError(
-            f"the checkpoint of LD block {bid} holds no q_nfloor: it was written before "
-            "completion counted the targets below each Analysis's observed MAF floor. "
+            f"the checkpoint of LD block {bid} holds no {QUALITY_BELOW_FLOOR}: it was written "
+            "before completion counted the targets below each Analysis's observed MAF floor. "
             "Restart the completion with --overwrite"
+            if floored else
+            f"the checkpoint of LD block {bid} holds {QUALITY_BELOW_FLOOR}, which a 0.4.0 "
+            "completion writes and a 0.3 one cannot resume. Restart the completion with "
+            "--overwrite"
         )
+    below = d[QUALITY_BELOW_FLOOR] if floored else np.zeros(len(d["q_ai"]), dtype=np.int32)
     return [
         (int(ai), bid, None if not np.isfinite(p) else float(p), int(ni), int(nm), int(nf))
         for ai, p, ni, nm, nf in zip(
-            d["q_ai"], d["q_pearson"], d["q_nimp"], d["q_nmiss"], d["q_nfloor"], strict=True
+            d["q_ai"], d["q_pearson"], d["q_nimp"], d["q_nmiss"], below, strict=True
         )
         if impute_mask is None or impute_mask[int(ai)]
     ]
@@ -588,3 +606,119 @@ def log_dropped(what: str, rows: Iterable[tuple[int, str, float, float]]) -> int
         )
         n_rows += 1
     return n_rows
+
+
+# ── Skips below the observed MAF floor (#565) ───────────────────────────────
+
+#: One target a 0.4.0 block skipped below its Analysis's observed MAF floor, as the merge
+#: resolved it: its union row and its Analysis.
+SKIP_RECORD_DTYPE = np.dtype([("row", np.int32), ("ai", np.int32)])
+
+
+def skip_shard_path(fill_shard_dir: Path, shard: int) -> Path:
+    """The file one shard's skip records are in, beside its fills."""
+    return fill_shard_dir / f"skips_{shard:06d}.bin"
+
+
+def read_skip_records(path: Path) -> np.ndarray:
+    """A shard's skip records; none where its blocks skipped none."""
+    if not path.exists():
+        return np.empty(0, dtype=SKIP_RECORD_DTYPE)
+    return np.fromfile(path, dtype=SKIP_RECORD_DTYPE)
+
+
+def shard_checkpoint_skips(
+    blocks_dir: Path, fill_shard_dir: Path, union: UnionMap, shard_key: ShardKey,
+) -> None:
+    """Resolve each checkpoint's skipped cells (``s_``, `checkpoint._skip_arrays`) into
+    skip shards beside the fill shards, keyed as they are.
+
+    Each Analysis's records in a checkpoint are as many as its row counts
+    (``q_nfloor``), and each names a variant of the axis: a block's skips are what its
+    rows count, so a disagreement, or a skip the axis has no row for, fails the merge.
+    """
+    for ckpt in sorted(blocks_dir.glob("*.npz")):
+        with np.load(ckpt, allow_pickle=False) as d:
+            rows, ai = _resolved_skips(d, union, ckpt)
+        if len(rows):
+            ids = shard_key(rows, ai)
+            for shard in np.unique(ids):
+                selected = ids == shard
+                records = np.empty(int(selected.sum()), dtype=SKIP_RECORD_DTYPE)
+                records["row"], records["ai"] = rows[selected], ai[selected]
+                with open(skip_shard_path(fill_shard_dir, int(shard)), "ab") as fh:
+                    records.tofile(fh)
+
+
+def _resolved_skips(d: Any, union: UnionMap, ckpt: Path) -> tuple[np.ndarray, np.ndarray]:
+    """One checkpoint's skipped cells as ``(rows, ai)``, checked against its rows' counts."""
+    if "s_ai" not in d.files:
+        raise ValueError(f"{ckpt} records no skipped cells (s_ai): it cannot be merged")
+    ai = d["s_ai"].astype(np.int32, copy=False)
+    counted = np.zeros(int(max(ai.max(initial=-1), d["q_ai"].max(initial=-1))) + 1, np.int64)
+    np.add.at(counted, d["q_ai"], d[QUALITY_BELOW_FLOOR])
+    recorded = np.bincount(ai, minlength=len(counted))
+    if not np.array_equal(recorded, counted):
+        first = int(np.flatnonzero(recorded != counted)[0])
+        raise ValueError(
+            f"{ckpt}: Analysis {first} has {int(recorded[first]):,} skipped cell(s) recorded "
+            f"but its rows count {int(counted[first]):,} below its observed MAF floor"
+        )
+    rows = union.resolve(d, "s") if len(ai) else np.empty(0, dtype=np.int64)
+    if (rows < 0).any():
+        raise ValueError(
+            f"{ckpt}: a skipped cell names a variant the completed axis does not hold"
+        )
+    return rows.astype(np.int32), ai
+
+
+class OwnedRowFrequencies(NamedTuple):
+    """Per axis row, the panel MAF each Dense block that owns it judged it by (`float32`,
+    NaN where none), the first owner's and the second's: a variant two blocks share past
+    an endpoint is owned by both (`ld_panel.shared_endpoints`), and a third owner is
+    refused, as no supported panel has one."""
+
+    first: np.ndarray
+    second: np.ndarray
+
+    def rare_owners(self, rows: np.ndarray, floors: np.ndarray) -> np.ndarray:
+        """How many of each row's owners judged it below each Analysis's floor (``floors``,
+        NaN for none): ``(len(rows), len(floors))``."""
+        with np.errstate(invalid="ignore"):
+            first = self.first[rows][:, None] < floors[None, :]
+            second = self.second[rows][:, None] < floors[None, :]
+        counts: np.ndarray = first.astype(np.int8) + second.astype(np.int8)
+        return counts
+
+
+def owned_row_frequencies(
+    blocks_dir: Path, union: UnionMap, n_variants: int
+) -> OwnedRowFrequencies:
+    """Each Dense checkpoint's owned positions (``p_``, `checkpoint._skip_arrays`),
+    resolved to the axis rows each block owns."""
+    first = np.full(n_variants, np.nan, dtype=np.float32)
+    second = np.full(n_variants, np.nan, dtype=np.float32)
+    owners = np.zeros(n_variants, dtype=np.int64)
+    for ckpt in sorted(blocks_dir.glob("*.npz")):
+        with np.load(ckpt, allow_pickle=False) as d:
+            if "p_maf" not in d.files:
+                raise ValueError(
+                    f"{ckpt} records no owned positions (p_maf): it cannot be merged"
+                )
+            maf = d["p_maf"]
+            rows = union.resolve(d, "p") if len(maf) else np.empty(0, dtype=np.int64)
+        held = rows >= 0
+        order = np.argsort(rows[held], kind="stable")
+        rows, maf = rows[held][order], maf[held][order]
+        starts = np.flatnonzero(np.r_[True, rows[1:] != rows[:-1]]) if len(rows) else rows
+        rank = np.arange(len(rows)) - np.repeat(starts, np.diff(np.r_[starts, len(rows)]))
+        slot = owners[rows] + rank
+        if (slot > 1).any():
+            raise ValueError(
+                f"{ckpt}: axis row {int(rows[slot > 1][0]):,} is owned by more than two LD "
+                "block positions, which no supported panel has"
+            )
+        first[rows[slot == 0]] = maf[slot == 0]
+        second[rows[slot == 1]] = maf[slot == 1]
+        np.add.at(owners, rows, 1)
+    return OwnedRowFrequencies(first, second)

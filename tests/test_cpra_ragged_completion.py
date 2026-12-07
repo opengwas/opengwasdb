@@ -329,6 +329,55 @@ def test_a_ragged_target_rarer_than_the_analysis_s_observed_floor_gets_no_row(
     assert verdict.ok, verdict.findings
 
 
+def test_two_overlapping_ragged_blocks_count_a_target_both_skip_once(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocks `100005-100016` and `100013-100022` overlap past an endpoint, and agree on
+    `1:100016:A:G`'s panel frequency, 0.95, below Analysis a's floor of 0.1: both own it and
+    both skip it. Each block's `completion_quality` row counts its own attempt; the release
+    holds no row there, and `analyses.tsv` and the summary count the one target it leaves
+    alone (#565 fix round 1). Reconstructed from the frequency the release stores, two
+    attempts against one row was refused as a frequency conflict there was not."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    rows = [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ]
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, "100005-100016", [row for row in rows if row[1] <= 100_016])
+    _write_panel_block(panel, "100013-100022", [row for row in rows if row[1] >= 100_013])
+    args = inputs.complete_args(tmp_path / "overlapping")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    summary = json.loads(result.output.splitlines()[-1])
+
+    assert _below_by_block(tmp_path / "overlapping") == {
+        "1/100005-100016": 1, "1/100013-100022": 1,
+    }, "fixture: both blocks skip the shared target"
+    assert _NAMED not in values(tmp_path / "overlapping")
+    [row] = analyses_rows(tmp_path / "overlapping").values()
+    assert row["completion_n_below_floor_total"] == "1"
+    assert summary["n_below_floor"] == 1
+    verdict = validate_store(
+        tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
+    )
+    assert verdict.ok, verdict.findings
+
+
+def _below_by_block(store: Path) -> dict[str, int]:
+    """Analysis a's `completion_quality` `n_below_floor` by block."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(store / "index.sqlite")) as db:
+        return {
+            str(block): int(below) for block, below in db.execute(
+                "SELECT block_id, n_below_floor FROM completion_quality"
+            )
+        }
+
+
 def test_validate_fails_a_ragged_imputed_row_rarer_than_its_analysis_s_recorded_floor(
     inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -341,7 +390,6 @@ def test_validate_fails_a_ragged_imputed_row_rarer_than_its_analysis_s_recorded_
         return np.zeros(len(eaf), dtype=bool)
 
     monkeypatch.setattr(block, "below_floor", unfloored)
-    monkeypatch.setattr(complete, "below_floor", unfloored)
     panel = tmp_path / "panel"
     _write_panel_block(panel, PANEL_BLOCK, [
         (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
@@ -368,8 +416,9 @@ def test_ragged_completion_refuses_an_analysis_without_a_usable_frequency_by_nam
     _project_on_the_first_eigenvector(monkeypatch)
     (tmp_path / "blank").mkdir()
     blank = make_inputs(tmp_path / "blank", [(*row[:6], "NA", *row[7:]) for row in _A])
-    assert all(np.isnan(cell[2]) for cell in values(blank.source).values()), (
-        "fixture: no observed frequency"
+    observed = values(blank.source)
+    assert observed and all(np.isnan(cell[2]) for cell in observed.values()), (
+        "fixture: observed rows, none with a frequency"
     )
     refused = CliRunner().invoke(app, blank.complete_args(tmp_path / "refused"))
     assert isinstance(refused.exception, ObservedMafFloorMissing), refused.output

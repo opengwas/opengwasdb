@@ -79,7 +79,8 @@ without a version move.
    `r2_pred` as on an imputation INFO score, and the spec documents the calibration by band.
    An Analysis's **observed MAF floor** is the smallest `min(f, 1 − f)` over its observed
    associations with a usable frequency; a target whose panel MAF is below it is skipped,
-   with no cell, no row and no score, and counted apart from the missing (spec §12.2). An
+   with no cell, no row and no score, and counted apart from the missing and the failed
+   imputations (spec §12.2). An
    Analysis with no usable observed frequency is refused, by name, where it would receive
    fills. The evidence is #563's: on the composite EUR panel, which carries Pan-UKB down to
    an allele count of 50, 84.7% of OGS-00027's (eQTLGen's) imputed cells sat at panel MAF
@@ -282,8 +283,11 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
   §19), and a user can weigh or filter imputed rows by them.
 - A 0.4.0 completion imputes no target rarer in the panel than its Analysis's observed
   associations (decision 4). `analyses.tsv` records each Analysis's floor and how many
-  targets its blocks skipped below it, `completion_quality` the skips per block, and
-  `completion.below_floor` fails a release holding an imputed cell below a recorded floor.
+  targets it skipped below it, each once; `completion_quality` the skips per block, as
+  attempts; a Dense manifest's `n_missing_imputation_failed` none of them.
+  `completion.below_floor` fails a release holding an imputed cell below a recorded floor,
+  or imputed cells beside a blank one, `completion.imputed_eaf` an imputed cell with no
+  frequency to judge, and `completion.failed_total` a record that counts a skip as a failure.
   On OGS-00027 this removes most imputed cells (#563).
 - An imputed SE with r2 below about 0.37 becomes an exact SE exception under `int8_residual`,
   which costs bytes, not accuracy.

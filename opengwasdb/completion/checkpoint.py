@@ -122,7 +122,7 @@ def cpra_checkpoint_inputs(
             "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
         },
         SAMPLE_SIZES_KEY: analysis_sample_sizes(analyses_path),
-        FLOORS_KEY: floors.record(),
+        FLOORS_KEY: analysis_record(floors.texts()),
     }
 
 
@@ -132,19 +132,29 @@ def analysis_sample_sizes(analyses_path: Path) -> dict[str, Any]:
     §12.2), and their SHA-256. A block checkpoint's fills were fitted, scored and scaled at
     those N, so a resume is held to them (`require_same_cpra_inputs`)."""
     records = sorted(read_analysis_records(analyses_path), key=lambda a: int(a.analysis_index))
-    sizes = [[a.analysis_id, str(a.sample_size)] for a in records]
-    text = json.dumps(sizes, separators=(",", ":"))
-    return {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "analyses": sizes}
+    return analysis_record((a.analysis_id, str(a.sample_size)) for a in records)
+
+
+def analysis_record(values: Iterable[tuple[str, str]]) -> dict[str, Any]:
+    """Each Analysis's id and one value of it as text, in ``analysis_index`` order, and their
+    SHA-256: how a 0.4.0 checkpoint binds what its fills depend on of each Analysis, its
+    reference N (`SAMPLE_SIZES_KEY`) and its observed MAF floor (`FLOORS_KEY`)."""
+    pairs = [[name, value] for name, value in values]
+    text = json.dumps(pairs, separators=(",", ":"))
+    return {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "analyses": pairs}
 
 
 def require_same_cpra_inputs(
     params: dict[str, Any], source_path: Path, manifest: StoreManifest,
     genome: CompletionGenome | None, analyses_path: Path,
     floors: ObservedMafFloors | None = None,
+    *,
+    floors_recovery: str | None = None,
 ) -> None:
     """Refuse old CPRA checkpoints and mismatched sources before resuming any writes:
     ``floors`` are the observed MAF floors the source gives now, which must be those the
-    checkpoint's fills were floored by."""
+    checkpoint's fills were floored by; ``floors_recovery`` says how to recover where they
+    are not, if not by restoring the source (a Hybrid's Dense pass, #565)."""
     if genome is None and "checkpoint_format" not in params:
         return
     if genome is None:
@@ -161,10 +171,10 @@ def require_same_cpra_inputs(
                 f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
             )
     _require_same_sample_sizes(params.get(SAMPLE_SIZES_KEY), expected[SAMPLE_SIZES_KEY])
-    _require_same_floors(params.get(FLOORS_KEY), expected[FLOORS_KEY])
+    _require_same_floors(params.get(FLOORS_KEY), expected[FLOORS_KEY], floors_recovery)
 
 
-def _require_same_floors(recorded: object, current: Any) -> None:
+def _require_same_floors(recorded: object, current: Any, recovery: str | None) -> None:
     """Refuse a resume whose source gives other observed MAF floors than the checkpoint's
     fills were floored by, naming each Analysis whose floor changed; or whose checkpoint
     records none, as one written before completion floored its targets did (#565)."""
@@ -179,8 +189,8 @@ def _require_same_floors(recorded: object, current: Any) -> None:
     changed = _changed_values(recorded["analyses"], current["analyses"])
     raise ValueError(
         f"The observed MAF floor of Analysis {', '.join(changed)} changed since this "
-        "checkpoint was written: its fills were floored by the floor it recorded. Restore the "
-        "source, or restart the completion with --overwrite"
+        "checkpoint was written: its fills were floored by the floor it recorded. "
+        + (recovery or "Restore the source, or restart the completion with --overwrite")
     )
 
 
@@ -571,6 +581,24 @@ BLOCK_FILL_DTYPE = np.dtype([
 ])
 
 
+#: One target a 0.4.0 block skipped below its Analysis's observed MAF floor, owned by the
+#: block for that Analysis (`completion.block.run_block`'s ``"cells"``).
+BLOCK_SKIP_DTYPE = np.dtype([("local_index", np.int64), ("analysis_index", np.int32)])
+
+
+class OwnedFrequencies(NamedTuple):
+    """The block positions every Analysis owns (``local_index``), each with the panel MAF
+    the observed MAF floor's gate judged it by (``maf``, `float32`): a Dense block's record
+    of its skips, which the merge judges each cell by again (`run_block`'s ``"positions"``)."""
+
+    local_index: np.ndarray
+    maf: np.ndarray
+
+    @classmethod
+    def none(cls) -> OwnedFrequencies:
+        return cls(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32))
+
+
 @dataclass(frozen=True)
 class BlockCompletionResult:
     """One block's fills indexed into its ALIDs; no fill may name a None ALID.
@@ -578,12 +606,19 @@ class BlockCompletionResult:
     ``fills`` is a 1-D BLOCK_FILL_DTYPE array. The float64 kernel values narrow
     only when written to the unchanged float32 checkpoint fields. Empty results
     need no ALIDs, including the worker's acknowledgement after checkpointing.
+
+    ``floored`` marks a 0.4.0 result, whose rows count the targets below each Analysis's
+    observed MAF floor (#565), and which records them by ``skips`` (BLOCK_SKIP_DTYPE,
+    Ragged) or ``owned`` (Dense); a 0.3 result has neither and writes neither.
     """
 
     block_id: str
     quality_rows: list[QualityRow]
     fills: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=BLOCK_FILL_DTYPE))
     alids: list[str | None] = field(default_factory=list)
+    floored: bool = False
+    skips: np.ndarray | None = None
+    owned: OwnedFrequencies | None = None
 
 
 def write_block_checkpoint(
@@ -594,8 +629,9 @@ def write_block_checkpoint(
     arrays: dict[str, Any] = {
         "format": np.array([format_version], dtype=np.int32),
         "block_id": np.array([result.block_id]),
-        **_quality_arrays(result.quality_rows),
+        **_quality_arrays(result.quality_rows, floored=result.floored),
         **_fill_arrays(result),
+        **_skip_arrays(result),
     }
     tmp_path = path.with_name(path.name + ".tmp")
     with open(tmp_path, "wb") as fh:
@@ -603,16 +639,26 @@ def write_block_checkpoint(
     os.replace(tmp_path, path)
 
 
-def _quality_arrays(rows: list[QualityRow]) -> dict[str, np.ndarray]:
-    return {
+def _quality_arrays(rows: list[QualityRow], *, floored: bool) -> dict[str, np.ndarray]:
+    """The rows' arrays; ``q_nfloor`` only for a 0.4.0 result, so a 0.3 checkpoint is
+    written as it always was (#565)."""
+    if not floored and any(r.n_below_floor for r in rows):
+        raise AssertionError("a 0.3 completion floors no target")
+    arrays: dict[str, np.ndarray] = {
         "q_ai": np.array([r.analysis_index for r in rows], dtype=np.int32),
         "q_pearson": np.array(
             [r.pearson_r if r.pearson_r is not None else np.nan for r in rows], dtype=np.float64
         ),
         "q_nimp": np.array([r.n_imputed for r in rows], dtype=np.int32),
         "q_nmiss": np.array([r.n_missing for r in rows], dtype=np.int32),
-        "q_nfloor": np.array([r.n_below_floor for r in rows], dtype=np.int32),
     }
+    if floored:
+        arrays[QUALITY_BELOW_FLOOR] = np.array([r.n_below_floor for r in rows], dtype=np.int32)
+    return arrays
+
+
+#: A 0.4.0 checkpoint's count of each row's targets below the floor (#565).
+QUALITY_BELOW_FLOOR = "q_nfloor"
 
 
 def split_alids(alids: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -631,10 +677,36 @@ def split_alids(alids: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarra
 
 
 def _fill_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
+    return {
+        **_alid_arrays(result.alids, result.fills["local_index"], "f"),
+        "f_ai": result.fills["analysis_index"],
+        "f_z": result.fills["z"].astype(np.float32),
+        "f_se": result.fills["se"].astype(np.float32),
+        "f_r2": result.fills["r2_code"],
+    }
+
+
+def _skip_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
+    """A 0.4.0 result's record of its skips below the floor: each skipped cell (``s_``) or
+    each owned position's judged MAF (``p_``); nothing for a 0.3 result."""
+    arrays: dict[str, np.ndarray] = {}
+    if result.skips is not None:
+        arrays |= _alid_arrays(result.alids, result.skips["local_index"], "s")
+        arrays["s_ai"] = result.skips["analysis_index"]
+    if result.owned is not None:
+        arrays |= _alid_arrays(result.alids, result.owned.local_index, "p")
+        arrays["p_maf"] = result.owned.maf
+    return arrays
+
+
+def _alid_arrays(
+    alids: list[str | None], local: np.ndarray, prefix: str
+) -> dict[str, np.ndarray]:
+    """The ALID of each of ``local`` (block positions), as ``{prefix}_alid``,
+    ``{prefix}_long_at`` and ``{prefix}_long_alid``."""
     # Encode once per panel row. Gather by integer index for every fill, keeping
     # long ALIDs out of the fixed-width array exactly as format 3 requires.
-    short, long_at, long_ = split_alids(alid or "" for alid in result.alids)
-    local = result.fills["local_index"]
+    short, long_at, long_ = split_alids(alid or "" for alid in alids)
     long_slot = np.full(len(short), -1, dtype=np.int64)
     long_slot[long_at] = np.arange(len(long_at))
     selected = long_slot[local]
@@ -649,11 +721,7 @@ def _fill_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
     # np.take(out=...) still allocates at its input dtype before the output cast.
     fill_long = long_.astype(f"S{width}")[long_indices]
     return {
-        "f_alid": short[local],
-        "f_long_at": fill_long_at,
-        "f_long_alid": fill_long,
-        "f_ai": result.fills["analysis_index"],
-        "f_z": result.fills["z"].astype(np.float32),
-        "f_se": result.fills["se"].astype(np.float32),
-        "f_r2": result.fills["r2_code"],
+        f"{prefix}_alid": short[local],
+        f"{prefix}_long_at": fill_long_at,
+        f"{prefix}_long_alid": fill_long,
     }

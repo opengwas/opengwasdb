@@ -650,6 +650,13 @@ class TestResume:
         assert len(checkpointed) == 1  # exactly one block finished before the crash
         with np.load(checkpointed[0], allow_pickle=False) as saved:
             assert saved["format"].item() == CHECKPOINT_FORMAT == 4
+            # A 0.3 checkpoint is written as before #565: no count of targets below an
+            # observed MAF floor, and no record of them, so one an older package wrote and
+            # one this version writes resume alike.
+            assert set(saved.files) == {
+                "format", "block_id", "q_ai", "q_pearson", "q_nimp", "q_nmiss",
+                "f_alid", "f_long_at", "f_long_alid", "f_ai", "f_z", "f_se", "f_r2",
+            }
         # The panel-read marker an older package left, still active.
         legacy = scan_panel_inputs(Path(ld_panel).resolve(), "EUR", legacy=True).legacy_version
         assert legacy is not None

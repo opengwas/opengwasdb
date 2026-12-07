@@ -6,14 +6,23 @@
   **observed MAF floor** is the smallest `min(f, 1 − f)` over its observed associations
   with a usable frequency, a Hybrid's over both its components. A target whose panel MAF
   is below it is skipped in Dense, Ragged and a Hybrid's Dense Component: no cell, no row,
-  no score; a target at the floor is kept. An Analysis with no usable frequency is refused,
+  no score, and no failed imputation (a Dense manifest's `n_missing_imputation_failed`
+  excludes it, and so does the one a Hybrid splice restates); a target at the floor is
+  kept. An Analysis with no usable frequency is refused,
   by name (`ObservedMafFloorMissing`), where it would receive fills. `analyses.tsv` gains
   `completion_observed_maf_floor` and `completion_n_below_floor_total` after
-  `completion_n_missing_total`, `index.sqlite`'s `completion_quality` gains
-  `n_below_floor`, and the `complete-dense`, `complete-ragged` and `complete-hybrid` JSON
+  `completion_n_missing_total` (the total counting each skipped target once),
+  `index.sqlite`'s `completion_quality` gains `n_below_floor` (each block's skips, as
+  attempts), and the `complete-dense`, `complete-ragged` and `complete-hybrid` JSON
   summaries gain `n_below_floor` (null for a 0.3 completion). A 0.4.0 checkpoint binds
   the floors (`analysis_observed_maf_floors`); a resume whose floors changed, or whose
   checkpoint records none, is refused, so a 0.4.0 completion begun before this version
-  restarts. `validate` fails an imputed cell below its Analysis's recorded floor
-  (`completion.below_floor`). A 0.3 completion is unchanged. Spec §7a, §12, §12.1, §12.2
+  restarts; a 0.3 checkpoint is unchanged and resumes as before. An interrupted Hybrid is
+  recovered by running `complete-hybrid` again, which `complete-dense-resume` says when its
+  floors differ. `validate` fails an imputed cell below its Analysis's recorded floor, or
+  imputed cells beside a blank floor (`completion.below_floor`), an imputed cell with no
+  EAF (`completion.imputed_eaf`), a Dense record counting a skip as a failure
+  (`completion.failed_total`), a skip total its quality rows cannot hold
+  (`completion.below_floor_total`), and a 0.4.0 `completion_quality` without
+  `n_below_floor` (`completion.quality_table`). A 0.3 completion is unchanged. Spec §7a, §12, §12.1, §12.2
   and §20.0; ADR 0116 decision 4 amended. There is still no `r2_pred` threshold.

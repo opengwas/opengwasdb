@@ -485,6 +485,16 @@ def usable_frequencies(eaf: np.ndarray) -> np.ndarray:
     return usable
 
 
+def minor_allele_frequencies(eaf: np.ndarray) -> np.ndarray:
+    """``min(f, 1 - f)`` of each of ``eaf``, in its own dtype: the minor allele frequency the
+    declared MAF filter judges a row by (`_judge_maf`), and Reference Completion an
+    Analysis's observed MAF floor and a target's panel MAF (`completion.observed_maf_floor`,
+    #565), each at the precision it gives."""
+    f = np.asarray(eaf)
+    maf: np.ndarray = np.minimum(f, 1.0 - f)
+    return maf
+
+
 def _value_codes(rows: SourceRows) -> np.ndarray:
     """Each row's code from the rules that decide whether it is an association."""
     codes = np.zeros(len(rows), dtype=np.uint8)
@@ -548,7 +558,7 @@ def _judge_maf(
     # how rare variation flooded a common-variant Store.
     codes[associations[open_rows & ~usable_frequency]] = _CODE[Reason.MAF_MISSING]
     with np.errstate(invalid="ignore"):
-        below = usable_frequency & (np.minimum(eaf, 1.0 - eaf) < threshold)
+        below = usable_frequency & (minor_allele_frequencies(eaf) < threshold)
     codes[associations[open_rows & below]] = _CODE[Reason.MAF_BELOW_THRESHOLD]
 
 

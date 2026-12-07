@@ -29,15 +29,12 @@ reaches the kernel's answer exactly (`completion.below_floor`).
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
 
 import numpy as np
 
-from opengwasdb.admission.rules import usable_frequencies
+from opengwasdb.admission.rules import minor_allele_frequencies, usable_frequencies
 from opengwasdb.model.analyses import Analysis
 
 __all__ = [
@@ -49,7 +46,6 @@ __all__ = [
     "below_floor_note",
     "below_floor_total",
     "floor_text",
-    "minor_allele_frequencies",
     "panel_maf",
     "with_floor_columns",
 ]
@@ -62,23 +58,19 @@ class ObservedMafFloorMissing(ValueError):
     """An Analysis that has fills to fit has no usable observed frequency to floor them by."""
 
 
-def minor_allele_frequencies(eaf: np.ndarray) -> np.ndarray:
-    """``min(f, 1 - f)`` of each frequency, in float64."""
-    f = np.asarray(eaf, dtype=np.float64)
-    maf: np.ndarray = np.minimum(f, 1.0 - f)
-    return maf
-
-
 def panel_maf(panel_eaf: np.ndarray) -> np.ndarray:
-    """Each panel frequency's MAF, at the ``float32`` the release stores it in
+    """Each panel frequency's MAF, in float64, of the ``float32`` the release stores it in
     (`completion.reference_eaf`); NaN where the panel gives none."""
-    return minor_allele_frequencies(np.asarray(panel_eaf, dtype=np.float32))
+    stored = np.asarray(panel_eaf, dtype=np.float32).astype(np.float64)
+    return minor_allele_frequencies(stored)
 
 
-def below_floor(panel_eaf: np.ndarray, floor: float) -> np.ndarray:
+def below_floor(panel_eaf: np.ndarray, floor: float | np.ndarray) -> np.ndarray:
     """Which targets are rarer in the panel than ``floor``: panel MAF strictly below it.
     A target the panel gives no frequency is not below it (the kernel drops it, as it
-    drops every target whose beta cannot be computed)."""
+    drops every target whose beta cannot be computed; `validate` fails an imputed cell that
+    stores none, `completion.imputed_eaf`). ``floor`` may be one per target, as `validate`
+    judges a band of several Analyses' cells; a NaN floor judges nothing below it."""
     with np.errstate(invalid="ignore"):
         below: np.ndarray = panel_maf(panel_eaf) < floor
     return below
@@ -139,12 +131,10 @@ class ObservedMafFloors:
         without = {a: name for a, name in names.items() if a not in floors}
         return ObservedMafFloors(floors, without, self.ids or other.ids)
 
-    def record(self) -> dict[str, Any]:
-        """What a checkpoint binds (`FLOORS_KEY`): each Analysis's id and floor as text
-        (`floor_text`), in ``analysis_index`` order, and their SHA-256."""
-        floors = [[name, floor_text(self.get(i))] for i, name in enumerate(self.ids)]
-        text = json.dumps(floors, separators=(",", ":"))
-        return {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "analyses": floors}
+    def texts(self) -> list[tuple[str, str]]:
+        """Each Analysis's id and floor as text (`floor_text`), in ``analysis_index`` order:
+        what a checkpoint binds (`FLOORS_KEY`, `checkpoint.analysis_record`)."""
+        return [(name, floor_text(self.get(i))) for i, name in enumerate(self.ids)]
 
 
 class FloorReader:
@@ -184,23 +174,23 @@ class FloorReader:
 
 
 def with_floor_columns(
-    analysis: Analysis, floors: ObservedMafFloors | None, index: int, rollup: Any,
+    analysis: Analysis, floors: ObservedMafFloors | None, index: int, below: int | None,
     completed: bool,
 ) -> Analysis:
     """``analysis`` with its `analyses.tsv` record of its observed MAF floor (#565): the
-    floor, blank where it was not completed or has none, and its blocks' skips below it
-    (``rollup``'s, `completion_quality_rollup`); neither column for a 0.3 completion
-    (``floors`` None), which has no floor."""
+    floor, blank where it was not completed or has none, and ``below``, the targets its
+    blocks skipped below it that the release leaves alone, each counted once; neither
+    column for a 0.3 completion (``floors`` None), which has no floor."""
     if floors is None:
         return replace(
             analysis, completion_observed_maf_floor=None, completion_n_below_floor_total=None
         )
-    if rollup.n_below_floor_total is None:
-        raise AssertionError("a 0.4.0 completion_quality table counts the skips by the floor")
+    if below is None:
+        raise AssertionError("a 0.4.0 completion counts the targets it skipped below a floor")
     return replace(
         analysis,
         completion_observed_maf_floor=floor_text(floors.get(index) if completed else None),
-        completion_n_below_floor_total=rollup.n_below_floor_total,
+        completion_n_below_floor_total=str(int(below)),
     )
 
 
