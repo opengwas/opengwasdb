@@ -4285,6 +4285,10 @@ its integer form, and `r2_pred` and `effective_n` on a 0.4.0 Reference-Completed
 (above; `null` on a row that is not imputed). `log10_p` rides beside `pval` because `pval` is 0.0 where p
 underflows. The resolved TSV prints `beta` after `se`, and its `p` column is
 `pval` to three significant figures, or `<1e-300` where `log10_p` is below -300.
+On a 0.4.0 Reference-Completed release the resolved TSV adds `r2_pred` and `effective_n`
+as its last two columns, after `association_status`, so every other column keeps its
+position: each value in its shortest exact decimal form, and the reader's `.` on a row
+that is not imputed. A release before 0.4.0, and an Observed-Only one, has neither column.
 The output is RFC 8259 JSON, so it never holds `NaN` or `Infinity` as a bare
 token. A cell that is not there is `null`, and ±inf is the string `"Infinity"`
 or `"-Infinity"`, because an infinite value is a value (§15) and a `null`

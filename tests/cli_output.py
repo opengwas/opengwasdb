@@ -27,3 +27,14 @@ def normalize_cli_output(output: str) -> str:
     """ANSI-stripped, whitespace-collapsed CLI output for substring matching."""
     plain = strip_ansi(output).translate(_FRAME_TO_SPACE)
     return " ".join(plain.split())
+
+
+def tsv_records(stdout: str) -> tuple[list[str], list[dict[str, str]]]:
+    """A query command's TSV output: its header, and each row keyed by it."""
+    header, *lines = (line.split("\t") for line in stdout.splitlines())
+    assert all(len(line) == len(header) for line in lines), stdout
+    return header, [dict(zip(header, line, strict=True)) for line in lines]
+
+
+#: The last columns of a 0.4.0 Reference-Completed release's TSV (spec §19).
+SCORED_TSV_TAIL = ["association_status", "r2_pred", "effective_n"]

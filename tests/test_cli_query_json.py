@@ -19,6 +19,7 @@ import opengwasdb.cli.main as cli
 from opengwasdb.cli.main import _emit_json, app
 from opengwasdb.store_reader.associations import Associations
 from opengwasdb.store_reader.stats import association_statistics
+from tests.cli_output import SCORED_TSV_TAIL, tsv_records
 
 #: The keys the Store Reader derives rather than reads (ADR 0104).
 DERIVED = ("beta", "pval", "log10_p")
@@ -334,7 +335,7 @@ def test_0_4_0_completed_json_rows_carry_r2_pred_and_effective_n(
 ) -> None:
     """Spec §19: on a 0.4.0 Reference-Completed release every command that prints
     associations adds `r2_pred` and `effective_n`, the reader's own values on an imputed
-    row and `null` on any other."""
+    row and `null` on any other; the TSV as its last two columns, `.` on any other row."""
     from ogquery.release import open_release
 
     result = _run(command, str(scored_dense_store), *args, "--format", "json")
@@ -355,12 +356,23 @@ def test_0_4_0_completed_json_rows_carry_r2_pred_and_effective_n(
             assert row["r2_pred"] is None and row["effective_n"] is None
     assert imputed, f"fixture: {command} answers an imputed row"
 
+    for variant_info in ([], ["--variant-info"]):
+        printed = _run(command, str(scored_dense_store), *args, *variant_info)
+        assert printed.exit_code == 0, (printed.output, printed.exception)
+        header, records = tsv_records(printed.stdout)
+        assert header[-3:] == SCORED_TSV_TAIL, header
+        assert len(records) == record.count
+        for k, tsv_row in enumerate(records):
+            for key in ("r2_pred", "effective_n"):
+                value = float(record[key][k])
+                assert tsv_row[key] == ("." if np.isnan(value) else repr(value)), (k, key)
+
 
 def test_a_0_3_completed_release_prints_neither_score_key(
     digest_releases: dict[str, Path],
 ) -> None:
     """A 0.3-series Reference-Completed release keeps `imputed` and has no score: its
-    JSON rows carry neither `r2_pred` nor `effective_n`."""
+    JSON rows carry neither `r2_pred` nor `effective_n`, and its TSV has neither column."""
     from ogquery.release import open_release
 
     store = digest_releases["dense_completed"]
@@ -373,3 +385,8 @@ def test_a_0_3_completed_release_prints_neither_score_key(
         printed.extend(_strict(result.stdout))
     assert any(row["association_status"] == "imputed" for row in printed), "fixture: completed"
     assert not any({"r2_pred", "effective_n"} & set(row) for row in printed)
+    for variant_info in ([], ["--variant-info"]):
+        tsv = _run("query-analysis", str(store), ids[0], *variant_info)
+        assert tsv.exit_code == 0, (tsv.output, tsv.exception)
+        header, _ = tsv_records(tsv.stdout)
+        assert header[-1] == "association_status" and not {"r2_pred", "effective_n"} & set(header)

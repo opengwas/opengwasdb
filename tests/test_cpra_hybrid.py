@@ -36,7 +36,7 @@ from opengwasdb.variants.reference import (
 )
 from opengwasdb.variants.routing import route
 from opengwasdb.variants.routing.cpra import CpraSettlement
-from tests.cli_output import normalize_cli_output
+from tests.cli_output import SCORED_TSV_TAIL, normalize_cli_output, tsv_records
 from tests.cpra_stores import (
     assert_subset,
     assert_values,
@@ -700,6 +700,17 @@ def _the_reader_gives_each_fill_its_effective_n_and_se(src: Path, dest: Path) ->
         (float(found["r2_pred"][k]), float(found["effective_n"][k])) for k in answered
     )
     assert all(row["r2_pred"] is None for row in rows if row not in scored)
+    tsv = CliRunner().invoke(app, ["query-analysis", str(dest), ids[first]])
+    assert tsv.exit_code == 0, (tsv.output, tsv.exception)
+    header, records = tsv_records(tsv.stdout)
+    assert header[-3:] == SCORED_TSV_TAIL, header
+    assert sorted(
+        (row["r2_pred"], row["effective_n"]) for row in records
+        if row["association_status"] == "imputed"
+    ) == sorted((repr(float(found["r2_pred"][k])), repr(float(found["effective_n"][k])))
+                for k in answered)
+    assert all(row["r2_pred"] == row["effective_n"] == "." for row in records
+               if row["association_status"] != "imputed")
 
 
 def _a_fold_replaces_a_fill_with_an_observation(dest: Path, tmp_path: Path, row: int) -> None:

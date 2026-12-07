@@ -29,6 +29,7 @@ from opengwasdb.store_reader.encoding.plan import (
     StoreEncoding,
     UnsupportedEncoding,
 )
+from tests.cli_output import SCORED_TSV_TAIL, tsv_records
 
 P1 = "ENSG00000000001"
 P2 = "ENSG00000000002"
@@ -941,6 +942,16 @@ def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
                 want = answered[cpra][key]
                 assert row[key] == (None if np.isnan(want) else want), (command, cpra, key)
         assert any(row["r2_pred"] is not None for row in json_rows.values()), command
+        # The TSV adds both as its last two columns, `.` where the row is not imputed.
+        tsv = CliRunner().invoke(app, [command, str(completed_n.completed), *args])
+        assert tsv.exit_code == 0, (tsv.output, tsv.exception)
+        header, records = tsv_records(tsv.stdout)
+        assert header[-3:] == SCORED_TSV_TAIL, (command, header)
+        assert {row["cpra"] for row in records} == answered.keys(), command
+        for row in records:
+            for key in ("r2_pred", "effective_n"):
+                want = float(answered[row["cpra"]][key])
+                assert row[key] == ("." if np.isnan(want) else repr(want)), (command, key)
 
 
 def _stored_codes(ragged: Path) -> dict[tuple[int, int], int]:
