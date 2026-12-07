@@ -32,6 +32,7 @@ from opengwasdb.clumps import (
     HAPLOID_MT,
     HAPLOID_Y,
     IMPUTED,
+    KB,
     MANIFEST_ENTRY,
     MANIFEST_KEY,
     NO_ASSIGNED_ANCESTRY,
@@ -39,7 +40,8 @@ from opengwasdb.clumps import (
     NO_R,
     NOT_CLUMPED,
     TIER,
-    WINDOW_BP,
+    UNASSIGNED_AS,
+    WRITTEN_KB,
     ClumpRefusal,
     ClumpResult,
     HaploidChromosome,
@@ -48,6 +50,7 @@ from opengwasdb.clumps import (
     ancestries,
     close_haploid_ld_stores,
     close_ld_stores,
+    clumped_ancestries,
     compute_clumps,
     held_haploid,
     open_all_haploid_ld_stores,
@@ -128,11 +131,19 @@ class _View:
 
     tiers: Tiers
     clumps: list[TierClumps]
+    #: The ancestry each Analysis was clumped as (`clumped_ancestries`): its
+    #: `assigned_ancestry`, or the recorded `unassigned_as` where that is blank.
     ancestry: list[str]
     entries: dict[str, Any]
     #: The `ld_stores_y` and `ld_stores_mt` entries, by chromosome: each ancestry's Y and MT
     #: Store, if it has one. An absent key reads as no store of that chromosome.
     haploid_entries: dict[str, dict[str, Any]]
+    #: Each Analysis's `assigned_ancestry` as `analyses.tsv` holds it, blank where Unassigned.
+    assigned: list[str]
+    #: The recorded ancestry Unassigned Analyses were clumped as, or None.
+    unassigned_as: str | None
+    #: The recorded window, kb: a release is judged at its own (`WRITTEN_KB`).
+    kb: int
 
     def own_entries(self, ancestry: str) -> dict[str, dict[str, Any] | None]:
         """The ancestry's entry for each haploid chromosome's store, None where it has none."""
@@ -186,13 +197,22 @@ def _read_view(root: Target) -> _View | None:
     clumps = [c.clumps for c in stored if c.clumps is not None]
     if not stored or len(clumps) != len(stored):
         return None
+    attribute = clumps[0].attribute
+    assigned = ancestries(root.store)
+    # A value `clumps.structure` refuses is read as none, or as the current window, so the
+    # other rules still judge the arrays; structure names the value.
+    unassigned_as = attribute.get(UNASSIGNED_AS)
+    unassigned_as = unassigned_as if isinstance(unassigned_as, str) and unassigned_as else None
+    kb = attribute.get("kb")
     return _View(
         tiers=Tiers.read(root.store, [c.tier for c in stored]),
         clumps=clumps,
-        ancestry=ancestries(root.store),
-        entries=dict(clumps[0].attribute.get("ld_stores", {})),
-        haploid_entries={h.chromosome: dict(clumps[0].attribute.get(h.key, {}))
-                         for h in HAPLOID},
+        ancestry=clumped_ancestries(assigned, unassigned_as),
+        entries=dict(attribute.get("ld_stores", {})),
+        haploid_entries={h.chromosome: dict(attribute.get(h.key, {})) for h in HAPLOID},
+        assigned=assigned,
+        unassigned_as=unassigned_as,
+        kb=kb if kb in WRITTEN_KB else KB,
     )
 
 
@@ -308,6 +328,9 @@ def structure(target: Target) -> Iterator[str]:
     assembly = target.store.manifest.reference_assembly
     for ancestry, entry in sorted(dict(attribute.get("ld_stores", {})).items()):
         yield from _entry_problems(f"ld_stores[{ancestry!r}]", entry, assembly, CLUMPS_ENTRY_KEYS)
+    problem = _unassigned_as_problem(attribute)
+    if problem:
+        yield problem
     for haploid in HAPLOID:
         yield from _haploid_entry_problems(haploid, attribute, assembly)
 
@@ -317,8 +340,25 @@ def _attribute_problems(attribute: dict[str, Any], n_rows: int) -> Iterator[str]
         yield (f"the {CLUMPS_ATTRIBUTE} attribute's tier_rows is {attribute.get('tier_rows')}, "
                f"the tier {n_rows}")
     for key, value in CONFIGURATION_ATTRIBUTE.items():
-        if attribute[key] != value:
+        if key == "kb":
+            # A release keeps the window it was clumped at; only one the step wrote is valid.
+            if attribute[key] not in WRITTEN_KB:
+                yield (f"the {CLUMPS_ATTRIBUTE} attribute's kb is {attribute[key]!r}, not one "
+                       f"of {list(WRITTEN_KB)}")
+        elif attribute[key] != value:
             yield f"the {CLUMPS_ATTRIBUTE} attribute's {key} is {attribute[key]!r}, not {value!r}"
+
+
+def _unassigned_as_problem(attribute: dict[str, Any]) -> str | None:
+    """An `unassigned_as` that is neither null (or absent, written before it) nor an
+    ancestry the attribute records an LD Store for."""
+    value = attribute.get(UNASSIGNED_AS)
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in dict(attribute.get("ld_stores", {})):
+        return (f"the {CLUMPS_ATTRIBUTE} attribute's {UNASSIGNED_AS} is {value!r}, not null or "
+                "an ancestry its ld_stores records")
+    return None
 
 
 def _entry_problems(
@@ -441,9 +481,10 @@ def _reach_problem(
     ident = view.tiers.slice(index).identity
     chrom = view.tiers.identity.chromosome[ident]
     position = view.tiers.identity.position[ident]
+    window_bp = view.kb * 1_000
     if (chrom[leads] != chrom[rows]).any() or \
-            (np.abs(position[leads] - position[rows]) >= WINDOW_BP).any():
-        return f"a member off its lead's chromosome or {WINDOW_BP:,} bp or more from it"
+            (np.abs(position[leads] - position[rows]) >= window_bp).any():
+        return f"a member off its lead's chromosome or {window_bp:,} bp or more from it"
     r = view.r_of(index).astype(np.int64)
     scale = int(entry["r_scale"])
     own = leads == rows
@@ -506,13 +547,15 @@ def ancestry(target: Target) -> Iterator[str]:
     view = _view(target)
     yield from _recorded_ancestries(view)
     rows = {int(r["analysis_index"]): r for r in target.analyses.rows}
-    for index, assigned in enumerate(view.ancestry):
+    for index, clumped_as in enumerate(view.ancestry):
         blank = [rows[index].get(c, "") == "" for c in CLUMP_COUNT_COLUMNS]
         marked = view.lead_of(index) == NOT_CLUMPED
-        problem = (_clumped_problem(bool(marked.any()), any(blank)) if assigned in view.entries
+        problem = (_clumped_problem(bool(marked.any()), any(blank)) if clumped_as in view.entries
                    else _unclumped_problem(bool(marked.all()), all(blank)))
         if problem:
-            yield f"{rows[index]['analysis_id']}: assigned_ancestry {assigned!r} {problem}"
+            assigned = view.assigned[index]
+            as_ = f" (clumped as {clumped_as!r})" if clumped_as != assigned else ""
+            yield f"{rows[index]['analysis_id']}: assigned_ancestry {assigned!r}{as_} {problem}"
 
 
 def _recorded_ancestries(view: _View) -> Iterator[str]:
@@ -526,6 +569,9 @@ def _recorded_ancestries(view: _View) -> Iterator[str]:
         if attribute.get("not_clumped") != expected:
             yield (f"{label} records not_clumped {attribute.get('not_clumped')}, "
                    f"the Analyses {expected}")
+        if attribute.get(UNASSIGNED_AS) != view.unassigned_as:
+            yield (f"{label} records {UNASSIGNED_AS} {attribute.get(UNASSIGNED_AS)!r}, "
+                   f"another {view.unassigned_as!r}")
 
 
 def _clumped_problem(any_marked: bool, any_blank: bool) -> str | None:
@@ -671,7 +717,7 @@ def _reclump_opened(
         sample = _sample(_reclumpable(view, opened, haploid), seed)
         result = compute_clumps(root.store, opened, y_stores=haploid[HAPLOID_Y.chromosome],
                                 mt_stores=haploid[HAPLOID_MT.chromosome], tiers=view.tiers,
-                                analyses=sample)
+                                analyses=sample, unassigned_as=view.unassigned_as, kb=view.kb)
     finally:
         close_haploid_ld_stores(haploid)
     return _Reclump(problems, result, sample, seed)

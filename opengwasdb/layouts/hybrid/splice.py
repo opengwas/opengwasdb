@@ -75,6 +75,7 @@ from opengwasdb.clumps import (
     HAPLOID_MT,
     HAPLOID_Y,
     TIER,
+    UNASSIGNED_AS,
     ClumpRefusal,
     MappedLDStore,
     close_haploid_ld_stores,
@@ -988,6 +989,8 @@ class PostInputs:
     clump_pins: _ClumpPins | None = None
     subset_lists: dict[str, VariantList] = field(default_factory=dict)
     cpra: CpraSpliceReferences | None = None
+    #: SOURCE's recorded ancestry for its Unassigned Analyses' Clumps, kept by the splice.
+    unassigned_as: str | None = None
 
 
 def refuse_post_inputs(
@@ -1027,6 +1030,7 @@ def refuse_post_inputs(
         clump_pins=pins,
         subset_lists=_pinned_subset_lists(root, subsets),
         cpra=cpra,
+        unassigned_as=dense.get(UNASSIGNED_AS) if dense is not None else None,
     )
 
 
@@ -1070,6 +1074,12 @@ def _recorded_clumping(
                 f"{root.path}: {role}'s Dense Component and Ragged Overflow Clumps "
                 f"record different ancestries in {key}"
             )
+    if dense.get(UNASSIGNED_AS) != overflow.get(UNASSIGNED_AS):
+        raise SpliceError(
+            f"{root.path}: {role}'s Dense Component and Ragged Overflow Clumps record "
+            f"different {UNASSIGNED_AS}: {dense.get(UNASSIGNED_AS)!r} and "
+            f"{overflow.get(UNASSIGNED_AS)!r}"
+        )
     return dense, overflow
 
 
@@ -2501,7 +2511,8 @@ def _post_steps(
     if inputs.ld_stores is not None:
         with phases.phase("clumps"):
             clumped = clump_store(
-                staged, inputs.ld_stores, y_stores=inputs.ld_stores_y, mt_stores=inputs.ld_stores_mt
+                staged, inputs.ld_stores, y_stores=inputs.ld_stores_y,
+                mt_stores=inputs.ld_stores_mt, unassigned_as=inputs.unassigned_as,
             )
     if inputs.subsets:
         with phases.phase("indexed_subsets"):

@@ -67,9 +67,14 @@ from opengwasdb.validation.rules.clumps import (
 )
 
 EUR = {"EUR": LD_STORE}
-#: The stored Clumping Configuration's window, as spec §18.1 states it: kb 10,000, so
-#: W = 10,000,000 bp. Written here, never imported from the code it checks.
-SPEC_KB = 10_000
+#: The stored Clumping Configuration's window, as spec §18.1 states it: kb 8,000, so
+#: W = 8,000,000 bp (owner, 7 Dec 2026; #566). Written here, never imported from the code it
+#: checks.
+SPEC_KB = 8_000
+#: The window releases clumped before #566 record, which stays valid for them.
+EARLIER_KB = 10_000
+#: The Pan-UKB EUR + X CPRA LD Store's recorded far_bp: its Far Pairs' shortest reach (chr9).
+PAN_UKB_FAR_BP = 8_032_456
 CLUMP_RULES = [rule.name for rule in RULES]
 CLUMPS = Path("data.zarr/top_hits/p_5e_08/clumps/default")
 #: The rules a clumps/ group inside a tier could upset besides its own: the closed envelope,
@@ -308,6 +313,29 @@ def test_an_ld_store_refusing_the_configuration_is_refused(
 
 
 
+def test_an_ld_store_reaching_as_far_as_pan_ukb_answers_the_window(
+    built: dict[str, Path], tmp_path: Path
+) -> None:
+    """Pan-UKB EUR's Far Pairs reach 8,032,456 bp: the stored window answers it, where the
+    10,000 kb window before #566 was refused (`window_over_far`)."""
+    store = copied(built["dense"], tmp_path)
+    reach = _ld_store_copy(tmp_path, far_bp=PAN_UKB_FAR_BP)
+    clump_store(store, {"EUR": reach})
+    assert _attribute(store)["kb"] == SPEC_KB
+    assert _failed(store) == set()
+
+
+@pytest.mark.parametrize("ancestry", ["AFR", " "])
+def test_an_unassigned_ancestry_without_an_ld_store_is_refused(
+    built: dict[str, Path], tmp_path: Path, ancestry: str
+) -> None:
+    store = copied(built["dense"], tmp_path)
+    before = (store / "manifest.json").read_text()
+    with pytest.raises(ClumpRefusal, match="Unassigned Analyses are to be clumped as"):
+        clump_store(store, EUR, unassigned_as=ancestry)
+    _unchanged(store, before)
+
+
 def test_a_store_with_no_5e_8_tier_is_refused(built: dict[str, Path], tmp_path: Path) -> None:
     store = copied(built["dense"], tmp_path)
     shutil.rmtree(store / "data.zarr" / "top_hits" / "p_5e_08")
@@ -359,6 +387,17 @@ def test_a_genotype_store_without_pgenlib_is_a_refusal_naming_the_ancestry_and_t
     monkeypatch.setitem(sys.modules, "pgenlib", None)
     with pytest.raises(ClumpRefusal, match=r"\(for EUR\).*pip install 'ogquery\[genotype\]'"):
         open_ld_stores({"EUR": genotype_store}, reference_assembly="GRCh38")
+
+
+
+def _attribute(store: Path) -> dict[str, Any]:
+    return dict(zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"])
+
+
+
+def _set_attribute(store: Path, **changes: object) -> None:
+    group = zarr.open_group(str(store / CLUMPS), mode="r+")
+    group.attrs["clumps"] = {**dict(group.attrs["clumps"]), **changes}
 
 
 
@@ -694,6 +733,76 @@ def test_an_analysis_without_an_ld_store_counted_as_0_fails_ancestry(
     store = copied(clumped["completed"], tmp_path)
     _set_counts(store, "c", "0")
     assert _failed(store) == {"clumps.ancestry"}
+
+
+
+@pytest.fixture(scope="module")
+def unassigned_as_eur(built: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The completed Store clumped with its Unassigned Analysis `c` clumped as EUR (owner,
+    7 Dec 2026; #566). Never written to: a test copies it to change it."""
+    store = copied(built["completed"], tmp_path_factory.mktemp("unassigned-as-eur"))
+    clump_store(store, EUR, unassigned_as="EUR")
+    return store
+
+
+
+def test_an_unassigned_analysis_is_clumped_as_the_ancestry_given(
+    unassigned_as_eur: Path, clumped: dict[str, Path]
+) -> None:
+    rows = {r["analysis_id"]: r for r in read_analyses(unassigned_as_eur / "analyses.tsv").rows}
+    assert ANCESTRY["c"] == "" and rows["c"]["assigned_ancestry"] == "", (
+        "analyses.tsv keeps the blank: no ancestry was assigned"
+    )
+    assert int(rows["c"]["n_loci_5e8"]) > 0
+    assert rows["d"]["n_loci_5e8"] == "", "AFR names an ancestry without an LD Store"
+    attribute = _attribute(unassigned_as_eur)
+    assert attribute["unassigned_as"] == "EUR"
+    assert attribute["not_clumped"] == {"no_assigned_ancestry": 0, "no_ld_store": {"AFR": 1}}
+    assert attribute["ld_stores"]["EUR"]["analyses"] == 3
+    part = _slices(unassigned_as_eur)["c"]
+    lead, r = _independent(part, _ambiguous())
+    assert part["lead"].tolist() == lead.tolist() and part["r"].tolist() == r.tolist()
+    # Without the option, as before: `c` is not clumped, and the attribute says so.
+    before = read_analyses(clumped["completed"] / "analyses.tsv").rows
+    assert next(r for r in before if r["analysis_id"] == "c")["n_loci_5e8"] == ""
+    assert _attribute(clumped["completed"])["unassigned_as"] is None
+
+
+
+def test_a_store_clumping_unassigned_analyses_is_valid_and_its_reclump_agrees(
+    unassigned_as_eur: Path,
+) -> None:
+    result = validate_store(unassigned_as_eur, rules=[*CLUMP_RULES, *NEIGHBOURS], ld_stores=EUR)
+    assert result.ok, result.errors
+
+
+
+@pytest.mark.parametrize(("value", "failed"), [
+    # The rows were clumped as EUR: an attribute saying otherwise leaves `c` clumped without
+    # an LD Store (ancestry) and its rows counted under none (counts).
+    (None, {"clumps.ancestry", "clumps.counts"}),
+    ("AFR", {"clumps.structure", "clumps.ancestry", "clumps.counts"}),
+    (7, {"clumps.structure", "clumps.ancestry", "clumps.counts"}),
+])
+def test_an_unassigned_as_the_rows_disagree_with_fails(
+    unassigned_as_eur: Path, tmp_path: Path, value: object, failed: set[str]
+) -> None:
+    store = copied(unassigned_as_eur, tmp_path)
+    _set_attribute(store, unassigned_as=value)
+    assert _failed(store) == failed
+
+
+
+@pytest.mark.parametrize(("kb", "failed"), [(EARLIER_KB, set()), (9_000, {"clumps.structure"})])
+def test_a_release_keeps_the_window_it_was_clumped_at(
+    clumped: dict[str, Path], tmp_path: Path, kb: int, failed: set[str]
+) -> None:
+    """A release clumped before #566 records kb 10,000 and is judged, and re-clumped, at it;
+    a window the step never wrote is refused by name."""
+    store = copied(clumped["completed"], tmp_path)
+    _set_attribute(store, kb=kb)
+    assert _failed(store) == failed
+    assert _failed(store, ld_stores=EUR) == failed
 
 
 
