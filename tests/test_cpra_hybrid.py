@@ -614,6 +614,7 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     _a_scored_crossover_is_named_end_to_end(src, dest, tmp_path, panel_keys.index("1:100011:C:T"))
     _a_fold_replaces_a_fill_with_an_observation(dest, tmp_path, panel_keys.index("1:100016:A:G"))
     _every_query_agrees_on_the_score(dest)
+    _the_reader_gives_each_fill_its_effective_n_and_se(src, dest)
     verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
     assert verdict.ok, verdict.findings
     # The Overflow is observed by construction: it holds no mask of either kind (ADR 0026).
@@ -633,6 +634,72 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
         assert [(v["cpra"], v["rsid"]) for v in named.values()] == [("1:100016:A:G", "rs16")]
         assert [r["rsid"] for r in query.variants(["rs12"]).values()] == ["rs12"]
         assert query.variants(["rs13"]) == {}
+
+
+#: The panel block's tags (`test_cpra_completion.write_panel`) by CPRA, with the panel's
+#: frequency of the allele it reports; `2pq` is the same for either allele.
+_PANEL_TAG_EAF = {"1:100003:T:C": 0.8, "1:100004:CA:C": 0.2, "1:100011:C:T": 0.8}
+
+
+def _the_reader_gives_each_fill_its_effective_n_and_se(src: Path, dest: Path) -> None:
+    """Writer -> reader, as Dense and Ragged assert it: through the pinned reader every imputed
+    cell's `effective_n` is `sample_size x code / 254` exactly, its `r2_pred` the decoded stored
+    code, and its SE `imputed_se`'s from the Analysis's observed tags in the block (a Hybrid's
+    Dense Component has no `n` plane: every tag at the reference N) within the SE codec's step.
+    `query-analysis --format json` prints both keys as the reader answers them (spec §19)."""
+    from opengwasdb.completion.precision import effective_n, imputed_se, se_scale_s
+
+    with open_release(dest).query() as query:
+        table = query.analyses_table()
+        ids = [row["analysis_id"] for row in table.values()]
+        sample = {row["analysis_id"]: float(row["sample_size"]) for row in table.values()}
+        cpras = [row["cpra"] for row in query.variants_table().values()]
+        found = query.lookup(cpras, ids)
+    codes = np.asarray(open_store(dest).dense_component().arrays(mode="r")["r2_pred"][:])
+    to_dense = {int(shared): dense for dense, shared in enumerate(
+        np.load(dest / "dense" / "dense_to_shared.npy"))}
+    with open_release(src).query() as query:
+        tags = query.lookup(list(_PANEL_TAG_EAF), ids)
+        tag_cpras = [row["cpra"] for row in query.variants_table().values()]
+    imputed = np.flatnonzero(np.asarray(found["association_status"]) == "imputed")
+    assert len(imputed) >= 2, "fixture: the Analyses' fills"
+    for k in imputed:
+        row, analysis = int(found["variant_index"][k]), int(found["analysis_index"][k])
+        code, n = int(codes[to_dense[row], analysis]), sample[ids[analysis]]
+        assert 0 < code < 255
+        assert found["effective_n"][k] == n * code / 254 == effective_n(n, code)
+        assert found["r2_pred"][k] == code / 254
+        held = [
+            i for i in range(tags.count)
+            if int(tags["analysis_index"][i]) == analysis
+            and str(tags["association_status"][i]) == "observed"
+        ]
+        assert len(held) >= 2, "fixture: the Analysis's fit had two tags"
+        scale = se_scale_s(
+            np.array([float(tags["se"][i]) for i in held]),
+            np.array([_PANEL_TAG_EAF[tag_cpras[int(tags["variant_index"][i])]] for i in held]),
+            n,
+        )
+        expected = imputed_se(scale, float(found["eaf"][k]), n, code)
+        assert abs(np.log(float(found["se"][k]) / float(expected))) <= 0.5 / 127, (
+            found["se"][k], expected)
+    observed = np.ones(found.count, dtype=bool)
+    observed[imputed] = False
+    assert np.isnan(found["effective_n"][observed]).all()
+    assert np.isnan(found["r2_pred"][observed]).all()
+
+    first = int(found["analysis_index"][imputed[0]])
+    printed = CliRunner().invoke(
+        app, ["query-analysis", str(dest), ids[first], "--format", "json"]
+    )
+    assert printed.exit_code == 0, (printed.output, printed.exception)
+    rows = json.loads(printed.stdout)
+    scored = [row for row in rows if row["association_status"] == "imputed"]
+    answered = [k for k in imputed if int(found["analysis_index"][k]) == first]
+    assert sorted((row["r2_pred"], row["effective_n"]) for row in scored) == sorted(
+        (float(found["r2_pred"][k]), float(found["effective_n"][k])) for k in answered
+    )
+    assert all(row["r2_pred"] is None for row in rows if row not in scored)
 
 
 def _a_fold_replaces_a_fill_with_an_observation(dest: Path, tmp_path: Path, row: int) -> None:
