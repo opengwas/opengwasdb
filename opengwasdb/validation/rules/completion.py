@@ -518,7 +518,7 @@ def _quality_cells(_target: Target, block: Block) -> np.ndarray:
     return np.stack((block.imputed_cells, block.per_analysis(on_panel)))
 
 
-def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray]:
+def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The Store records block ids and counts, but no block-to-cell membership.
 
     Count rows as well as attempts: multiple rows cannot prove whether attempted
@@ -527,12 +527,13 @@ def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray]:
 
     A 0.4.0 row also counts, apart, the targets it skipped below the Analysis's observed
     MAF floor (#565): its third total, never part of its missing. A 0.3 table has no such
-    column, and counts none.
+    column, and counts none. Last, per Analysis, the most skips any one of its rows counts.
     """
     n = _n_analyses(target)
     errors: list[str] = []
     totals = np.zeros((3, n), dtype=np.int64)
     row_counts = np.zeros(n, dtype=np.int64)
+    largest = np.zeros(n, dtype=np.int64)
     floored = _scored_component(target)
     with ReleaseIndex(target.store.path) as index:
         _validate_completion_quality_table(index, n, errors, floored=floored)
@@ -543,7 +544,8 @@ def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray]:
         analysis, *counts = _row_counts(row)
         totals[:, analysis] += counts
         row_counts[analysis] += 1
-    return totals, row_counts
+        largest[analysis] = max(int(largest[analysis]), counts[2])
+    return totals, row_counts, largest
 
 
 def _row_counts(row: tuple[Any, ...]) -> tuple[int, int, int, int]:
@@ -589,7 +591,7 @@ def _judge_quality_counts(target: Target, total: np.ndarray) -> Iterator[str]:
     `analyses.tsv` judge the release: `completion.imputed_total` and
     `completion.missing_total`.
     """
-    expected, row_counts = _quality_totals(target)
+    expected, row_counts, _largest = _quality_totals(target)
     excluded = _ancestry_exclusions(target)
     held = np.zeros((2, expected.shape[1]), dtype=np.int64) + total
     overwritten, problems = _crossover_record(target, expected.shape[1])
@@ -641,16 +643,21 @@ def _judge_attempt_sum(
     analysis: int, row: np.ndarray, held: np.ndarray, overwritten: np.ndarray, *, ragged: bool,
 ) -> Iterator[str]:
     """A row's attempts against the imputed and missing cells held, and those a crossover
-    overwrote: a grid's skips are among its missing cells, a sequence's hold no row."""
+    overwrote: a grid's skips are among its missing cells. A sequence holds no row of its
+    own at a skipped target, but one the source stored there is carried (#565 fix round 2),
+    a missing row no attempt counts: its attempts are at most its skips fewer than held."""
     imputed, missing = int(held[0]), int(held[1])
     attempts = int(row[0] + row[1]) + (0 if ragged else int(row[2]))
-    if attempts != imputed + missing + int(overwritten.sum()):
+    found = imputed + missing + int(overwritten.sum())
+    if not attempts <= found <= attempts + (int(row[2]) if ragged else 0):
         yield (
             f"completion_quality analysis {analysis}: n_imputed + n_missing"
             f"{'' if ragged else ' + n_below_floor'}={attempts} but "
             f"the planes hold {imputed + missing} imputed or missing panel cell(s)"
             + (f" and {int(overwritten.sum())} overwritten by an observation"
                if overwritten.any() else "")
+            + (f", more than its {int(row[2])} skipped target(s) a source row may hold"
+               if ragged and row[2] else "")
         )
 
 
@@ -669,6 +676,24 @@ def _crossover_record(target: Target, n_analyses: int) -> tuple[np.ndarray, list
             f"(n_imputed, n_missing) of {n_analyses} non-negative integers"
         ]
     return np.array(columns, dtype=np.int64), []
+
+
+def _crossover_skips(target: Target, n_analyses: int) -> tuple[np.ndarray, list[str]]:
+    """Per Analysis, the skipped cells a Hybrid's crossover overwrote, from its Dense
+    Component's `crossover_overwritten.n_below_floor`, which a 0.4.0 one records wherever it
+    records a crossover (#565 fix round 2); zeros where it records none."""
+    none = np.zeros(n_analyses, dtype=np.int64)
+    record = target.store.manifest.provenance.get("completion", {}).get("crossover_overwritten")
+    if not target.is_component or record is None:
+        return none, []
+    column = _counts_column(record, N_BELOW_FLOOR, n_analyses)
+    if column is None:
+        return none, [
+            f"provenance.completion.crossover_overwritten.{N_BELOW_FLOOR} is not a list of "
+            f"{n_analyses} non-negative integers: a 0.4.0 crossover records the skipped "
+            "cells it overwrote"
+        ]
+    return np.array(column, dtype=np.int64), []
 
 
 def _counts_column(record: object, key: str, n: int) -> list[int] | None:
@@ -951,16 +976,18 @@ def _judge_failed_total(target: Target, total: np.ndarray) -> Iterator[str]:
 
 def below_floor_total(target: Target) -> Iterator[str]:
     """Each Analysis's `completion_n_below_floor_total` counts the targets it skipped once
-    (#565 fix round 1, spec §12): no more than its blocks' rows, which count attempts, and,
-    where one block holds them all, that row's less any a Hybrid's crossover filled with an
-    observation (`crossover_overwritten`)."""
+    (#565, spec §12), less the skipped cells a Hybrid's crossover filled with an observation
+    (`crossover_overwritten.n_below_floor`). Where one block's row holds every skip it is
+    that row's less those, exactly; where rows overlap, at most their sum less those, and at
+    least the largest row's less those, as a target one block skipped is skipped (#565 fix
+    round 2)."""
     n = _n_analyses(target)
     try:
-        totals, row_counts = _quality_totals(target)
+        totals, row_counts, largest = _quality_totals(target)
     except ValueError as error:
         yield str(error)
         return
-    overwritten, problems = _crossover_record(target, n)
+    overwritten, problems = _crossover_skips(target, n)
     yield from problems
     path = target.store.analyses_path
     if COMPLETION_N_BELOW_FLOOR_TOTAL not in target.analyses.fieldnames:
@@ -972,15 +999,18 @@ def below_floor_total(target: Target) -> Iterator[str]:
     declared, problems = _declared_totals(path, n, COMPLETION_N_BELOW_FLOOR_TOTAL)
     yield from problems
     for row, at, count in declared:
-        high = int(totals[2, at])
-        low = high - int(overwritten[1, at]) if row_counts[at] == 1 else 0
+        less = int(overwritten[at])
+        high = int(totals[2, at]) - less
+        low = high if row_counts[at] == 1 else int(largest[at]) - less
         if not low <= count <= high:
             yield (
                 f"analysis {row.get('analysis_id', '')!r} declares "
                 f"{COMPLETION_N_BELOW_FLOOR_TOTAL}={count} but its {int(row_counts[at])} "
-                f"completion_quality row(s) count {high} skipped attempt(s)"
-                + (f", {int(overwritten[1, at])} of its missing attempts overwritten by an "
-                   "observation" if row_counts[at] == 1 and overwritten[1, at] else "")
+                f"completion_quality row(s) count {int(totals[2, at])} skipped attempt(s), "
+                f"the most in one {int(largest[at])}"
+                + (f", {less} of its skipped cells overwritten by an observation"
+                   if less else "")
+                + (", so it must equal that less those" if low == high else "")
             )
 
 

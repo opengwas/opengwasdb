@@ -342,6 +342,34 @@ def test_two_overlapping_blocks_count_a_target_both_skip_once(
     assert validate_store(dst, byte_genome=genome).ok
 
 
+def test_three_overlapping_blocks_count_a_target_all_skip_once(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`ld panel` with user windows can give a CPRA three owning blocks (#565 fix round 2:
+    the reviewer's three chr1 windows over real HGDP+1kGP genotypes shared 52). Each
+    block's row counts its attempt at `1:100021:A:G`, below Analysis a's floor; the release
+    leaves the one cell alone and `analyses.tsv` counts it once, after every block ran."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    rows = [
+        (snp, bp, ea, 0.05 if bp == 100_021 else eaf, reference)
+        for snp, bp, ea, eaf, reference in _PANEL
+    ]
+    panel = tmp_path / "panel"
+    for name, start in (("100003-100022", 100_003), ("100011-100022", 100_011),
+                        ("100016-100022", 100_016)):
+        _write_panel_block(panel, name, [row for row in rows if row[1] >= start])
+    dst = tmp_path / "three.opengwasdb"
+    result = _complete(source, dst, panel, genome)
+
+    attempts = _quality_by_block(dst)
+    skips = sum(below for (analysis, _), (_i, _m, below) in attempts.items() if analysis == 0)
+    assert skips == 3, ("fixture: all three blocks skip the shared target", attempts)
+    assert "1:100021:A:G" not in _cells(dst)
+    assert analyses_rows(dst)["a"]["completion_n_below_floor_total"] == "1"
+    assert result.n_missing_imputation_failed == 0
+    assert validate_store(dst, byte_genome=genome).ok
+
+
 def _quality_by_block(store: Path) -> dict[tuple[int, str], tuple[int, int, int]]:
     """Each `completion_quality` row by (Analysis, block), as (imputed, missing, below)."""
     import sqlite3

@@ -452,6 +452,13 @@ def _echo_summary(payload: dict[str, Any]) -> None:
     typer.echo(json.dumps(payload, sort_keys=True))
 
 
+def _below_floor(n_below_floor: int | None) -> dict[str, int]:
+    """A completion summary's `n_below_floor` (#565): the targets skipped below the observed
+    MAF floor, on a 0.4.0 completion; a 0.3 one has no floor, and its summary is as it was,
+    with no such key (#565 fix round 2)."""
+    return {} if n_below_floor is None else {"n_below_floor": n_below_floor}
+
+
 def _echo_ragged_summary(result: RaggedBuildResult) -> None:
     """A Ragged build's stdout JSON: where it wrote, its counts, and its coverage."""
     _echo_summary(
@@ -1974,8 +1981,7 @@ def complete_hybrid_command(
             "n_off_panel": result.n_off_panel,
             "n_overflow": result.n_overflow,
             "n_imputed": result.n_imputed,
-            # null for a 0.3 completion, which has no observed MAF floor (#565).
-            "n_below_floor": result.n_below_floor,
+            **_below_floor(result.n_below_floor),
             "association_coverage": _written_association_coverage(result.output_path),
             "elapsed_s": round(elapsed, 1),
         },
@@ -2229,8 +2235,7 @@ def _echo_ragged_completion_result(result: Any, elapsed: float) -> None:
             "n_associations": result.n_associations,
             "n_imputed": result.n_imputed,
             "n_missing": result.n_missing,
-            # null for a 0.3 completion, which has no observed MAF floor (#565).
-            "n_below_floor": result.n_below_floor,
+            **_below_floor(result.n_below_floor),
             "n_regions_without_block": len(result.regions_without_block),
             "regions_without_block": list(result.regions_without_block),
             "association_coverage": _written_association_coverage(result.output_path),
@@ -2254,8 +2259,7 @@ def _echo_dense_completion_result(result: Any, elapsed: float) -> None:
             "n_imputed": result.n_imputed,
             "n_missing_off_panel": result.n_missing_off_panel,
             "n_missing_imputation_failed": result.n_missing_imputation_failed,
-            # null for a 0.3 completion, which has no observed MAF floor (#565).
-            "n_below_floor": result.n_below_floor,
+            **_below_floor(result.n_below_floor),
             "association_coverage": _written_association_coverage(result.output_path),
             "elapsed_s": round(elapsed, 1),
         }

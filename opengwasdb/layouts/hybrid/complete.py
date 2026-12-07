@@ -56,6 +56,7 @@ from opengwasdb.completion.observed_maf_floor import (
 )
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
+from opengwasdb.completion.schema import N_BELOW_FLOOR
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
@@ -740,7 +741,9 @@ def _publish_crossover_records(
     completion = dict(store.manifest.provenance["completion"])
     if overwritten is not None:
         analyses = _unskipped(_reclaimed(analyses, dense, src, overwritten.imputed), overwritten)
-        completion |= _less_overwritten(completion, overwritten, folded_se)
+        completion |= _less_overwritten(
+            completion, overwritten, folded_se, floored=dense.skips is not None
+        )
     if left_out.any():
         log_se_out_of_range(
             left_out, [a.analysis_id for a in analyses], where="complete-hybrid, the crossovers"
@@ -758,7 +761,7 @@ def _publish_crossover_records(
 
 def _less_overwritten(
     completion: Mapping[str, Any], overwritten: _Overwritten,
-    folded_se: SeExceptionCounts | None,
+    folded_se: SeExceptionCounts | None, *, floored: bool,
 ) -> dict[str, Any]:
     """The completion record's totals less the cells the fold overwrote, and its
     `se_exceptions` less theirs plus the fold's own, for a residual SE (#362, #390)."""
@@ -776,6 +779,10 @@ def _less_overwritten(
             "n_missing": overwritten.missing.tolist(),
         },
     }
+    if floored:
+        # Of the missing ones, those skipped below the floor: `completion.below_floor_total`
+        # holds the skip total to the blocks' rows less these (#565 fix round 2).
+        corrected["crossover_overwritten"][N_BELOW_FLOOR] = overwritten.skipped.tolist()
     if overwritten.se is not None and folded_se is not None:
         record = corrected_se_exception_record(
             completion["se_exceptions"], overwritten.se, folded_se

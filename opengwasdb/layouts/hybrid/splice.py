@@ -677,10 +677,10 @@ def _failed_dropped(
     path: Path, ids: Sequence[str], dropped: np.ndarray, rows: Sequence[Mapping[str, str]],
 ) -> int | None:
     """The imputation-failed cells the `dropped` Analyses hold: on-panel cells their own
-    Dense columns hold missing, less the imputed cells completion left out for their SE
-    (#338), which are on-panel and missing too, and less the targets a 0.4.0 completion
-    skipped below their observed MAF floor (`_skipped_dropped`, #565), which are missing
-    and no failure. The Dense manifest's
+    Dense columns hold missing, less the targets a 0.4.0 completion skipped below their
+    observed MAF floor (`_skipped_dropped`, #565), which are missing and no failure. A fill
+    completion left out for its SE (#338) is on-panel and missing too, and Dense counts it
+    among its failures, so it is one here (#565 fix round 2). The Dense manifest's
     `n_missing_imputation_failed` is restated as SOURCE's less this (owner's ruling,
     #522): kept columns are carried unchanged and a pruned variant is off-panel, where
     nothing is imputed, so the delta is exact whenever SOURCE's total is. Only the dropped
@@ -712,8 +712,7 @@ def _failed_dropped(
     on_panel = np.asarray(group["on_panel"][:]) == 1
     z = DenseZPlane.open(group, open_store(path / "dense").manifest.encoding)
     return sum(
-        int(np.isnan(z.column(int(a))[on_panel]).sum()) - int(left_out.imputed[int(a)])
-        for a in dropped
+        int(np.isnan(z.column(int(a))[on_panel]).sum()) for a in dropped
     ) - _skipped_dropped(path, rows, dropped)
 
 

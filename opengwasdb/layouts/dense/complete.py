@@ -1811,12 +1811,7 @@ class FloorSkips(NamedTuple):
 
     def skipped(self, rows: np.ndarray, analyses: np.ndarray) -> np.ndarray:
         """Whether each target cell ``(rows[k], analyses[k])`` was skipped below the floor."""
-        with np.errstate(invalid="ignore"):
-            floors = self.floors[analyses]
-            judged: np.ndarray = (self.owned.first[rows] < floors) | (
-                self.owned.second[rows] < floors
-            )
-        return judged
+        return self.owned.skipped(rows, self.floors[analyses])
 
 
 class _BandSkips(NamedTuple):
@@ -1842,7 +1837,7 @@ def _band_skips(
     highest = np.nanmax(skips.floors) if np.isfinite(skips.floors).any() else -np.inf
     owned = skips.owned
     with np.errstate(invalid="ignore"):
-        rare = np.fmin(owned.first[r0:r1], owned.second[r0:r1]) < highest
+        rare = owned.lowest(r0, r1) < highest
     local = np.flatnonzero(rare)
     step = _step_rows(n_analyses)
     for s0 in range(0, len(local), step):
@@ -1867,12 +1862,11 @@ def _filled_below_floor(
     """Why a cell some owning block skipped below the floor holds a fill: another owner,
     judging it at another frequency, filled it; or, where every owner skipped it, a fill
     the kernel's gate did not stop."""
-    judged = (float(owned.first[row]), float(owned.second[row]))
-    owners = sum(not np.isnan(value) for value in judged)
+    judged = owned.judged(row)
     cause = (
         "one LD block filled it and another skipped it: its blocks give it conflicting "
         f"panel MAF {judged!r}"
-        if rare_owners < owners else
+        if rare_owners < len(judged) else
         f"every block that owns it judged it below the floor (panel MAF {judged[0]!r}), so "
         "the fill is one the floor's gate did not stop"
     )

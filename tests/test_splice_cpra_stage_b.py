@@ -280,6 +280,37 @@ def test_native_cpra_remove_and_prove_through_cli(
     assert "cpra_reference_inputs differ" in refused.output
 
 
+def test_dropping_an_analysis_with_a_fill_left_out_for_its_se_keeps_the_failures_right(
+    study: tuple[Path, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fill whose SE is above float16's range is left missing (#338), and Dense counts that
+    cell among its failures. Dropping its Analysis takes exactly its failures with it, that
+    cell among them (#565 fix round 2): `vcf`'s three fills all left out, the source's
+    eight failures are `ssf`'s five once `vcf` is dropped, and the splice validates."""
+    from opengwasdb.completion import block
+
+    real = block.imputed_se
+    monkeypatch.setattr(block, "imputed_se", lambda *a, **k: np.asarray(real(*a, **k)) * 1e9)
+    _project_on_the_first_eigenvector(monkeypatch)
+    source, completed = tmp_path / "hybrid.opengwasdb", tmp_path / "left-out"
+    _cli("complete-hybrid", str(source), str(completed),
+         "--ld-panel", str(tmp_path / "ld-panel"), "--byte-genome", str(study[0]),
+         "--dbsnp", str(tmp_path / "dbsnp" / "table"), "--release-id", "left-out")
+    recorded = _dense_completion(completed)
+    assert recorded["se_out_of_range"]["imputed"] == [3, 0, 0], "fixture: vcf's fills left out"
+    assert recorded["n_missing_imputation_failed"] == 8, "fixture: counted as failures"
+    monkeypatch.undo()
+
+    spliced = tmp_path / "spliced"
+    result = CliRunner().invoke(app, [
+        "splice-release", str(completed), str(spliced), "--drop", "vcf",
+        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    assert _dense_completion(spliced)["n_missing_imputation_failed"] == 5
+
+
 def test_cpra_splice_refuses_changed_naming_bytes_before_staging(
     completed_hybrid: Path, study: tuple[Path, ...], tmp_path: Path,
 ) -> None:

@@ -1608,8 +1608,8 @@ def _completed_analysis(
     scored = mask == R2_PRED
     obs, obs_rows = _observed_rows(ai, source, src_alids, axis.src_idx_remap)
     in_reference, observed = _row_flags(reference, obs_rows, len(axis.variants))
-    skipped = _skipped_rows(ai, skipped, in_reference & ~observed, fills)
-    in_reference[skipped] = False
+    skipped = _skipped_rows(ai, skipped, in_reference, fills)
+    in_reference[skipped] = False  # a row the source stored there is carried, as observed
     held = in_reference | observed
     rows = np.flatnonzero(held)
     z, se, eaf = (np.full(len(rows), np.nan, dtype=np.float32) for _ in range(3))
@@ -1650,21 +1650,22 @@ def _landed_fills(
 
 
 def _skipped_rows(
-    ai: int, recorded: np.ndarray | None, unobserved: np.ndarray, fills: np.ndarray
+    ai: int, recorded: np.ndarray | None, positions: np.ndarray, fills: np.ndarray
 ) -> np.ndarray:
     """The axis rows Analysis ``ai``'s blocks skipped below its observed MAF floor
     (``recorded``, one per owning block, so a row two blocks own and skip is there twice),
-    each once. Each must be one of its block positions it observes no row at
-    (``unobserved``), and none may hold a fill: a row one block filled and another skipped
-    is a CPRA its blocks give conflicting panel frequencies, which is refused."""
+    each once. Each must be one of its block positions (``positions``): one the source
+    holds a missing row at is a target too, skipped, and that row is carried as it stands
+    (ADR 0036, #565 fix round 2). None may hold a fill: a row one block filled and another
+    skipped is a CPRA its blocks give conflicting panel frequencies, which is refused."""
     if recorded is None:
         return np.empty(0, dtype=np.int64)
     rows = np.unique(recorded)
-    stray = rows[~unobserved[rows]]
+    stray = rows[~positions[rows]]
     if len(stray):
         raise RuntimeError(
             f"Analysis {ai}: its blocks skipped axis row {int(stray[0]):,} below its observed "
-            "MAF floor, which is not one of its block positions it observes no row at"
+            "MAF floor, which is not one of its block positions"
         )
     filled = rows[np.isin(rows, fills["row"])]
     if len(filled):

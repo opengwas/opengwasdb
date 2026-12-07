@@ -621,6 +621,7 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     assert verdict.ok, verdict.findings
     _the_floor_is_of_every_association_an_analysis_observes(dest)
     _a_crossover_onto_a_skipped_cell_is_neither_a_skip_nor_a_failure(dest)
+    _a_skip_recorded_as_a_failure_s_crossover_fails(dest, genome, table)
     # The Overflow is observed by construction: it holds no mask of either kind (ADR 0026).
     overflow = open_release(dest).arrays()["ragged"]
     assert not {"imputed", "r2_pred"} & set(overflow)
@@ -723,6 +724,36 @@ def _a_crossover_onto_a_skipped_cell_is_neither_a_skip_nor_a_failure(dest: Path)
     rows = analyses_rows(dest)
     skipped = sum(int(r["completion_n_below_floor_total"]) for r in rows.values())
     assert dense["completion"]["n_missing_imputation_failed"] == missing_on_panel - skipped
+
+
+def _a_skip_recorded_as_a_failure_s_crossover_fails(dest: Path, genome: Path, table: Path) -> None:
+    """The crossover overwrote one of `extra`'s skipped cells, so its one quality row's five
+    skips are four held (§20.0: equal, not at most). A record that says the overwritten cell
+    was a failure instead, its skips 5 and the Dense failures 4, leaves every total in its
+    bounds, and only the crossover's own count of the skips it overwrote can say otherwise
+    (#565 fix round 2). Last, as it edits ``dest``."""
+    from opengwasdb.validation.validate import validate_store
+    from tests.test_cpra_completion import analyses_rows
+
+    assert analyses_rows(dest)["extra"]["completion_n_below_floor_total"] == "4", "fixture"
+    lines = (dest / "analyses.tsv").read_text(encoding="utf-8").splitlines()
+    names = lines[0].split("\t")
+    at, id_at = names.index("completion_n_below_floor_total"), names.index("analysis_id")
+    for k, line in enumerate(lines[1:], start=1):
+        cells = line.split("\t")
+        if cells[id_at] == "extra":
+            cells[at] = "5"
+        lines[k] = "\t".join(cells)
+    (dest / "analyses.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    manifest = json.loads((dest / "dense" / "manifest.json").read_text())
+    completion = manifest["provenance"]["completion"]
+    assert completion["n_missing_imputation_failed"] == 5, "fixture"
+    completion["n_missing_imputation_failed"] = 4
+    (dest / "dense" / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
+    assert verdict.failed() == {"completion.below_floor_total"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor_total")]
+    assert "analysis 'extra' declares completion_n_below_floor_total=5" in finding
 
 
 def _the_floor_skips_are_summed(dest: Path, summary: dict) -> None:

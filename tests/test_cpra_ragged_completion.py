@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -363,6 +363,88 @@ def test_two_overlapping_ragged_blocks_count_a_target_both_skip_once(
         tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
     )
     assert verdict.ok, verdict.findings
+
+    # Two rows count attempts, so the total may be less than their sum, but never less than
+    # either row: a block that skipped a target left that target alone (#565 fix round 2).
+    _set_analysis_column(tmp_path / "overlapping", "completion_n_below_floor_total", "0")
+    verdict = validate_store(
+        tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
+    )
+    assert verdict.failed() == {"completion.below_floor_total"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor_total")]
+    assert "completion_n_below_floor_total=0" in finding
+
+
+def _set_analysis_column(store: Path, column: str, value: str) -> None:
+    """Set ``column`` of the one Analysis in ``store``'s `analyses.tsv` to ``value``."""
+    table = store / "analyses.tsv"
+    header, *lines = table.read_text(encoding="utf-8").splitlines()
+    at = header.split("\t").index(column)
+    edited = [header]
+    for line in lines:
+        cells = line.split("\t")
+        cells[at] = value
+        edited.append("\t".join(cells))
+    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+
+
+def test_a_source_row_at_a_skipped_target_is_kept_as_it_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source may already hold a row at a target its blocks skip below the floor: a
+    missing row (ADR 0036), which the floor's reader passes over as it carries no value.
+    The Analysis's view there is what it was before completion (#565 fix round 2): the
+    source's row, unchanged, not an added row, and the block's skip still counted."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    (tmp_path / "study").mkdir()
+    study = make_inputs(tmp_path / "study")
+    source = study.source
+    _plant_a_missing_row(source, "1:100013:C:T")
+    before = values(source)
+    assert np.isnan(before["1:100013:C:T"][1]), "fixture: the source holds a missing row there"
+    panel = tmp_path / "panel"  # its MAF 0.1 is below the floor of what remains, 0.2
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.3 if key == _NAMED else eaf, ref) for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    inputs = replace(study, panel=panel, destination=tmp_path / "completed")
+    result = CliRunner().invoke(app, inputs.complete_args())
+    assert result.exit_code == 0, (result.output, result.exception)
+
+    [row] = analyses_rows(inputs.destination).values()
+    assert float(row["completion_observed_maf_floor"]) == pytest.approx(0.2, abs=1e-6)
+    assert row["completion_n_below_floor_total"] == "1"
+    after = values(inputs.destination)
+    assert np.isnan(after["1:100013:C:T"][1])
+    assert after["1:100013:C:T"][2] == before["1:100013:C:T"][2] or (
+        np.isnan(after["1:100013:C:T"][2]) and np.isnan(before["1:100013:C:T"][2])
+    )
+    assert set(after) - set(before) == {_LEFT, _NAMED}
+    summary = json.loads(result.output.splitlines()[-1])
+    assert (summary["n_below_floor"], summary["n_missing"]) == (1, 0)
+    verdict = validate_store(inputs.destination, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.ok, [f for f in verdict.findings if f.severity.value == "error"]
+
+
+def _plant_a_missing_row(store: Path, cpra: str) -> None:
+    """Make ``store``'s observed row at ``cpra`` a missing row: its Z and SE the missing
+    codes, its EAF none, in the sequence and its by-variant copy."""
+    import zarr
+    from ogquery.encoding.plan import SE_MISSING, Z_MISSING
+
+    from tests.cpra_stores import axis_cpras
+
+    row = axis_cpras(store).index(cpra)
+    group = zarr.open_group(str(store / "data.zarr"), mode="r+")
+    for part in ("ragged", "ragged/by_variant"):
+        arrays = group[part]
+        at = (  # a sequence names its rows' variants; the by-variant copy is in axis order
+            int(np.flatnonzero(np.asarray(arrays["variant_index"][...]) == row)[0])
+            if "variant_index" in arrays else int(arrays["offsets"][row])
+        )
+        for name, code in (("z", Z_MISSING), ("se", SE_MISSING), ("eaf", np.nan)):
+            values_of = np.asarray(arrays[name][...])
+            values_of[at] = code
+            arrays[name][...] = values_of
 
 
 def _below_by_block(store: Path) -> dict[str, int]:

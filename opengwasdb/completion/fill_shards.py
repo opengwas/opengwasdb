@@ -683,51 +683,69 @@ def _resolved_skips(d: Any, union: UnionMap, ckpt: Path) -> tuple[np.ndarray, np
 
 class OwnedRowFrequencies(NamedTuple):
     """Per axis row, the panel MAF each Dense block that owns it judged it by (`float32`,
-    NaN where none), the first owner's and the second's: a variant two blocks share past
-    an endpoint is owned by both (`ld_panel.shared_endpoints`), and a third owner is
-    refused, as no supported panel has one."""
+    NaN where none), one array per owner slot: the first owner's, the second's, and so on.
+    A variant two blocks share past an endpoint is owned by both
+    (`ld_panel.shared_endpoints`), and blocks that overlap further own their shared rows
+    as many times as they overlap: every owner is recorded (#565 fix round 2)."""
 
-    first: np.ndarray
-    second: np.ndarray
+    slots: tuple[np.ndarray, ...]
 
     def rare_owners(self, rows: np.ndarray, floors: np.ndarray) -> np.ndarray:
         """How many of each row's owners judged it below each Analysis's floor (``floors``,
         NaN for none): ``(len(rows), len(floors))``."""
+        counts = np.zeros((len(rows), len(floors)), dtype=np.int16)
         with np.errstate(invalid="ignore"):
-            first = self.first[rows][:, None] < floors[None, :]
-            second = self.second[rows][:, None] < floors[None, :]
-        counts: np.ndarray = first.astype(np.int8) + second.astype(np.int8)
+            for slot in self.slots:
+                counts += slot[rows][:, None] < floors[None, :]
         return counts
+
+    def skipped(self, rows: np.ndarray, floors: np.ndarray) -> np.ndarray:
+        """Whether some owner judged each ``rows[k]`` below ``floors[k]``."""
+        judged = np.zeros(len(rows), dtype=bool)
+        with np.errstate(invalid="ignore"):
+            for slot in self.slots:
+                judged |= slot[rows] < floors
+        return judged
+
+    def lowest(self, r0: int, r1: int) -> np.ndarray:
+        """Each row's lowest judged panel MAF over its owners, NaN where none owns it."""
+        lowest = np.full(r1 - r0, np.nan, dtype=np.float32)
+        for slot in self.slots:
+            lowest = np.fmin(lowest, slot[r0:r1])
+        return lowest
+
+    def judged(self, row: int) -> tuple[float, ...]:
+        """The panel MAF each of ``row``'s owners judged it by."""
+        return tuple(float(slot[row]) for slot in self.slots if not np.isnan(slot[row]))
 
 
 def owned_row_frequencies(
     blocks_dir: Path, union: UnionMap, n_variants: int
 ) -> OwnedRowFrequencies:
     """Each Dense checkpoint's owned positions (``p_``, `checkpoint._skip_arrays`),
-    resolved to the axis rows each block owns."""
-    first = np.full(n_variants, np.nan, dtype=np.float32)
-    second = np.full(n_variants, np.nan, dtype=np.float32)
+    resolved to the axis rows each block owns, every owner of a row in a slot of its own."""
+    slots: list[np.ndarray] = []
     owners = np.zeros(n_variants, dtype=np.int64)
     for ckpt in sorted(blocks_dir.glob("*.npz")):
-        with np.load(ckpt, allow_pickle=False) as d:
-            if "p_maf" not in d.files:
-                raise ValueError(
-                    f"{ckpt} records no owned positions (p_maf): it cannot be merged"
-                )
-            maf = d["p_maf"]
-            rows = union.resolve(d, "p") if len(maf) else np.empty(0, dtype=np.int64)
-        held = rows >= 0
-        order = np.argsort(rows[held], kind="stable")
-        rows, maf = rows[held][order], maf[held][order]
+        rows, maf = _owned_positions(ckpt, union)
         starts = np.flatnonzero(np.r_[True, rows[1:] != rows[:-1]]) if len(rows) else rows
         rank = np.arange(len(rows)) - np.repeat(starts, np.diff(np.r_[starts, len(rows)]))
         slot = owners[rows] + rank
-        if (slot > 1).any():
-            raise ValueError(
-                f"{ckpt}: axis row {int(rows[slot > 1][0]):,} is owned by more than two LD "
-                "block positions, which no supported panel has"
-            )
-        first[rows[slot == 0]] = maf[slot == 0]
-        second[rows[slot == 1]] = maf[slot == 1]
+        while len(rows) and len(slots) <= int(slot.max()):
+            slots.append(np.full(n_variants, np.nan, dtype=np.float32))
+        for k, frequencies in enumerate(slots):
+            frequencies[rows[slot == k]] = maf[slot == k]
         np.add.at(owners, rows, 1)
-    return OwnedRowFrequencies(first, second)
+    return OwnedRowFrequencies(tuple(slots))
+
+
+def _owned_positions(ckpt: Path, union: UnionMap) -> tuple[np.ndarray, np.ndarray]:
+    """One checkpoint's owned axis rows, sorted, and the panel MAF it judged each by."""
+    with np.load(ckpt, allow_pickle=False) as d:
+        if "p_maf" not in d.files:
+            raise ValueError(f"{ckpt} records no owned positions (p_maf): it cannot be merged")
+        maf = d["p_maf"]
+        rows = union.resolve(d, "p") if len(maf) else np.empty(0, dtype=np.int64)
+    held = rows >= 0
+    order = np.argsort(rows[held], kind="stable")
+    return rows[held][order], maf[held][order]

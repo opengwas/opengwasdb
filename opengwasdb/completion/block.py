@@ -579,6 +579,7 @@ def _complete_loaded_block(
 
     analysis_indices, read_observed = make_reader(block, canonical_alids)
     basis = None if scoring is None else block_score_basis(block, scoring.panel_n, scoring.cache)
+    scored = None if scoring is None or basis is None else (scoring, basis)
 
     quality_rows: list[QualityRow] = []
     fills: list[np.ndarray] = []
@@ -592,16 +593,14 @@ def _complete_loaded_block(
     for ai in analysis_indices:
         read = read_observed(ai)
         unowned = left_alone(ai)
-        block_result = _fit_analysis(
-            fit, read, unowned, ai,
-            None if scoring is None or basis is None else (scoring, basis), eaf,
-        )
+        block_result = _fit_analysis(fit, read, unowned, ai, scored, eaf)
         analysis_fills, quality, below = _owned_rows(
             ai, block_result, named, unowned, np.isnan(read[0])
         )
         fills.append(analysis_fills)
         quality_rows.append(quality)
-        skipped.append(_skip_records(ai, below))
+        if skips == "cells":  # a Dense block records its owned positions instead
+            skipped.append(_skip_records(ai, below))
 
     skip_cells, owned = _recorded_skips(skips, skipped, lambda: _owned_frequencies(
         eaf, named, left_alone(_EVERY_ANALYSIS)

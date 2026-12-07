@@ -615,6 +615,8 @@ class TestResume:
         assert completed.exit_code == 0, completed.output
         payload = json.loads(completed.output.strip().splitlines()[-1])
         assert payload["association_coverage"] == "gwas"
+        # A 0.3 completion's summary is as it was: no floor, so no key (#565 fix round 2).
+        assert "n_below_floor" not in payload
         assert json.loads((dst / "manifest.json").read_text())[
             "association_coverage"
         ] == "gwas"
@@ -635,6 +637,7 @@ class TestResume:
         assert resumed.exit_code == 0, resumed.output
         resumed_payload = json.loads(resumed.output.strip().splitlines()[-1])
         assert resumed_payload["association_coverage"] == "gwas"
+        assert "n_below_floor" not in resumed_payload
 
     def test_resume_completes_after_simulated_crash(
         self, tmp_path, observed_store, ld_panel, monkeypatch
