@@ -19,6 +19,7 @@ import opengwasdb.cli.main as cli
 from opengwasdb.cli.main import _emit_json, app
 from opengwasdb.store_reader.associations import Associations
 from opengwasdb.store_reader.stats import association_statistics
+from tests.cli_output import SCORED_TSV_TAIL, tsv_records
 
 #: The keys the Store Reader derives rather than reads (ADR 0104).
 DERIVED = ("beta", "pval", "log10_p")
@@ -281,3 +282,111 @@ def test_0_4_0_json_rows_carry_the_cpra_and_the_rsid(
     by_cpra = {row["cpra"]: row["rsid"] for row in rows}
     assert by_cpra["1:100003:T:C"] == "rs10"
     assert by_cpra.get("1:100009:G:A") is None
+
+
+# --- a 0.4.0 Reference-Completed Store: each row's score and effective N (spec §19) ---------
+
+
+@pytest.fixture(scope="module")
+def scored_dense_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`cpra_dense_store`'s study, completed so that Analysis a's 1:100016:A:G and
+    1:100021:A:G are imputed, each with a score (`test_cpra_completion`'s projection)."""
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.dense.complete import complete_dense_store
+    from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+    from tests.test_cpra_builds import build_study
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+
+    work = tmp_path_factory.mktemp("scored-dense-json")
+    observed = build_study(work / "observed", primary_genome(work / "grch38.bytes"))
+    completed = work / "completed.opengwasdb"
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        complete_dense_store(
+            observed, completed, PanelSource(write_panel(work / "panel"), "EUR"),
+            CompletionOptions(min_cor=0), byte_genome=work / "grch38.bytes",
+            dbsnp=study_dbsnp(work / "grch38.bytes"),
+        )
+    return completed
+
+
+#: Each command that prints associations, asked of `scored_dense_store` so that its answer
+#: holds an imputed row: (command, arguments, ogquery's question of the same rows).
+SCORED_COMMANDS = [
+    ("query-phewas", ("1:100016:A:G",), lambda q: q.phewas("1:100016:A:G")),
+    (
+        "query-range-phewas", ("1", "100000", "100030"),
+        lambda q: q.range_phewas("1", 100_000, 100_030),
+    ),
+    ("query-analysis", ("a",), lambda q: q.analysis("a")),
+    (
+        "query-lookup", ("1:100016:A:G,1:100003:T:C", "a,b"),
+        lambda q: q.lookup(["1:100016:A:G", "1:100003:T:C"], ["a", "b"]),
+    ),
+]
+# `query-top-hits` is asked of a Ragged release, whose imputed hit reaches a tier:
+# `test_ragged_sample_size.test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n`.
+
+
+@pytest.mark.parametrize(("command", "args", "ask"), SCORED_COMMANDS)
+def test_0_4_0_completed_json_rows_carry_r2_pred_and_effective_n(
+    scored_dense_store: Path, command: str, args: tuple[str, ...], ask
+) -> None:
+    """Spec §19: on a 0.4.0 Reference-Completed release every command that prints
+    associations adds `r2_pred` and `effective_n`, the reader's own values on an imputed
+    row and `null` on any other; the TSV as its last two columns, `.` on any other row."""
+    from ogquery.release import open_release
+
+    result = _run(command, str(scored_dense_store), *args, "--format", "json")
+    assert result.exit_code == 0, (result.output, result.exception)
+    rows = _strict(result.stdout)
+    with open_release(scored_dense_store).query() as query:
+        record = ask(query)
+    assert len(rows) == record.count
+    imputed = 0
+    for k, row in enumerate(rows):
+        assert {"r2_pred", "effective_n"} <= set(row)
+        if row["association_status"] == "imputed":
+            imputed += 1
+            assert row["r2_pred"] == float(record["r2_pred"][k])
+            assert row["effective_n"] == float(record["effective_n"][k])
+            assert 0 < row["r2_pred"] < 1 and row["effective_n"] > 0
+        else:
+            assert row["r2_pred"] is None and row["effective_n"] is None
+    assert imputed, f"fixture: {command} answers an imputed row"
+
+    for variant_info in ([], ["--variant-info"]):
+        printed = _run(command, str(scored_dense_store), *args, *variant_info)
+        assert printed.exit_code == 0, (printed.output, printed.exception)
+        header, records = tsv_records(printed.stdout)
+        assert header[-3:] == SCORED_TSV_TAIL, header
+        assert len(records) == record.count
+        for k, tsv_row in enumerate(records):
+            for key in ("r2_pred", "effective_n"):
+                value = float(record[key][k])
+                assert tsv_row[key] == ("." if np.isnan(value) else repr(value)), (k, key)
+
+
+def test_a_0_3_completed_release_prints_neither_score_key(
+    digest_releases: dict[str, Path],
+) -> None:
+    """A 0.3-series Reference-Completed release keeps `imputed` and has no score: its
+    JSON rows carry neither `r2_pred` nor `effective_n`, and its TSV has neither column."""
+    from ogquery.release import open_release
+
+    store = digest_releases["dense_completed"]
+    with open_release(store).query() as query:
+        ids = [str(row["analysis_id"]) for row in query.analyses_table().values()]
+    printed = []
+    for analysis in ids:
+        result = _run("query-analysis", str(store), analysis, "--format", "json")
+        assert result.exit_code == 0, (result.output, result.exception)
+        printed.extend(_strict(result.stdout))
+    assert any(row["association_status"] == "imputed" for row in printed), "fixture: completed"
+    assert not any({"r2_pred", "effective_n"} & set(row) for row in printed)
+    for variant_info in ([], ["--variant-info"]):
+        tsv = _run("query-analysis", str(store), ids[0], *variant_info)
+        assert tsv.exit_code == 0, (tsv.output, tsv.exception)
+        header, _ = tsv_records(tsv.stdout)
+        assert header[-1] == "association_status" and not {"r2_pred", "effective_n"} & set(header)

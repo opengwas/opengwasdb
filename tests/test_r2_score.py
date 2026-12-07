@@ -7,6 +7,7 @@ from a small eigendecomposition the test writes beside a panel block.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, cast
 
@@ -312,6 +313,10 @@ def test_an_analysis_to_be_completed_without_a_positive_sample_size_is_refused_b
         (2, Analysis(analysis_id="zero", sample_size="0")),
         (3, Analysis(analysis_id="text", sample_size="NA")),
     ]
-    with pytest.raises(ReferenceNMissing, match=r"3 Analysis.*blank \(''\), zero \('0'\), text"):
-        reference_sample_sizes(analyses)
-    assert reference_sample_sizes(analyses[:1]) == {0: 12_000.0}
+    sizes = reference_sample_sizes(analyses)
+    assert list(sizes) == [0, 1, 2, 3] and sizes.of(0) == 12_000.0
+    for index, name in [(1, "blank ('')"), (2, "zero ('0')"), (3, "text ('NA')")]:
+        assert not sizes.known(index)
+        with pytest.raises(ReferenceNMissing, match=rf"Analysis {re.escape(name)} has fills"):
+            sizes.of(index)
+    assert list(sizes.subset([0, 2])) == [0, 2]

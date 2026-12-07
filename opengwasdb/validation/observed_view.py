@@ -51,9 +51,14 @@ import numpy as np
 
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
 from opengwasdb.encoding.codec import se_above_bound
-from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
+from opengwasdb.encoding.r2_pred import (
+    dropped_codes,
+    imputed_from_codes,
+    score_plane_problem,
+)
 from opengwasdb.layouts.dense.complete import completion_band_rows
 from opengwasdb.model.analyses import Analysis, read_analysis_records
+from opengwasdb.store.arrays import R2_PRED
 from opengwasdb.store.open import OpenGWASDBStore, open_store, records_se_out_of_range
 from opengwasdb.store_reader.alid_index import UNINDEXED, AlidIndex, open_alid_index
 from opengwasdb.store_reader.arrays import inner_chunk_of
@@ -156,6 +161,11 @@ class _Planes:
         self.z_array = root["z"]
         self.reader = DenseGridReader.open(
             root, store.manifest.encoding, source=f"Dense Store Release {store.path}"
+        )
+        #: What is wrong with a scored grid's `r2_pred` as stored (`score_plane_problem`),
+        #: judged before the reader narrows a copy of it; None where nothing is.
+        self.score_problem = (
+            score_plane_problem(root[R2_PRED]) if self.reader.scored else None
         )
 
     @property
@@ -388,6 +398,10 @@ def _open_pair(source_path: Path, target_path: Path) -> _Pair:
         raise ObservedViewRefused(
             f"target store {target_path} has no imputed mask (`r2_pred` from 0.4.0, else "
             "`imputed`) to check"
+        )
+    if child.score_problem is not None:
+        raise ObservedViewRefused(
+            f"target store {target_path}: its {R2_PRED} {child.score_problem} (§15.1)"
         )
     return _Pair(source_path, target_path, source, target, parent, child)
 
@@ -906,7 +920,8 @@ def _invalid_codes(cells: _Cells) -> int:
     if cells.codes is None:
         return 0
     missing = ~present(cells.z, cells.se)
-    return int(((cells.codes == 0) | ((cells.codes != R2_NONE) & missing)).sum())
+    scored = imputed_from_codes(cells.codes).astype(bool)
+    return int((dropped_codes(cells.codes) | (scored & missing)).sum())
 
 
 def _compare(

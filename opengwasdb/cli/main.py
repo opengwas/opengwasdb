@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
@@ -3057,6 +3057,9 @@ def _emit_json(
     `log10_p` rides beside `pval` because `pval` is 0.0 where p is below
     float64's range, and `log10_p` is still exact there.
 
+    A 0.4.0 Reference-Completed release's rows add `r2_pred` and `effective_n`, each
+    `null` where the row is not imputed; a release before 0.4.0 has neither key.
+
     `allow_nan=False`: a value `_json_cell` did not turn into `null` or a string
     stops the command instead of printing a token no JSON parser reads.
     """
@@ -3086,16 +3089,41 @@ def _emit_json(
             strict=True,
         )
     ]
-    # A 0.4.0 release names each variant by its CPRA, with its rsid beside it (spec §19).
+    _add_optional_json_keys(rows, result, names)
+    typer.echo(json.dumps(rows, sort_keys=True, allow_nan=False))
+
+
+def _add_optional_json_keys(
+    rows: list[dict[str, object]],
+    result: dict[str, np.ndarray],
+    names: Sequence[tuple[object, object]] | None,
+) -> None:
+    """The keys only some releases' rows carry (spec §19), added to `rows` in place."""
+    # A 0.4.0 release names each variant by its CPRA, with its rsid beside it.
     if names is not None:
         for row, (cpra, rsid) in zip(rows, names, strict=True):
             row["cpra"], row["rsid"] = cpra, rsid
-    # Only from a release with a per-association sample-size plane (ADR 0067);
-    # null where the build was given no N for the pair.
-    if "n" in result:
-        for row, n in zip(rows, result["n"], strict=True):
-            row["n"] = int(n) if math.isfinite(float(n)) else None
-    typer.echo(json.dumps(rows, sort_keys=True, allow_nan=False))
+    # `n` only from a release with a per-association sample-size plane (ADR 0067), null
+    # where the build was given no N for the pair. `r2_pred` and `effective_n` only from a
+    # 0.4.0 Reference-Completed release (§15.1): the decoded score and the effective sample
+    # size the reader derives, `null` on a row that is not imputed.
+    cells: tuple[tuple[str, Callable[[Any], object]], ...] = (
+        ("n", _json_n), ("r2_pred", _json_float), ("effective_n", _json_float),
+    )
+    for key, cell in cells:
+        if key in result:
+            for row, value in zip(rows, result[key], strict=True):
+                row[key] = cell(value)
+
+
+def _json_n(n: Any) -> int | None:
+    """One stored N as JSON: an integer, or `null` where the pair has none."""
+    return int(n) if math.isfinite(float(n)) else None
+
+
+def _json_float(value: Any) -> object:
+    """One float plane's cell as JSON (`_json_cell`)."""
+    return _json_cell(float(value))
 
 
 _TSV_COLUMNS = (
@@ -3160,15 +3188,21 @@ def _format_eaf(eaf: object) -> str:
     return "." if not math.isfinite(value) else f"{value:.6g}"
 
 
+#: A 0.4.0 Reference-Completed release's score columns, last in its TSV (spec §19).
+_TSV_SCORE_COLUMNS = ("r2_pred", "effective_n")
+
+
 def _tsv_header(
-    include_variant_info: bool, cpra_keyed: bool, *, with_n: bool
+    include_variant_info: bool, cpra_keyed: bool, *, with_n: bool, scored: bool
 ) -> tuple[list[str], tuple[str, ...]]:
     """The TSV's header and the identity columns its rows print.
 
     A 0.4.0 release names each variant by its CPRA, REF and ALT, and the rsid is always a
     column: every statistic is for ALT, so there is no effect allele to name (spec §19).
     `n` is a column only for a release carrying per-association sample sizes, just before
-    association_status (ADR 0067); every other release's output is unchanged."""
+    association_status (ADR 0067). `r2_pred` and `effective_n` are the last two columns,
+    after association_status, only for a release whose answer carries them (a 0.4.0
+    Reference-Completed one, spec §19); every other release's output is unchanged."""
     if cpra_keyed:
         header, identity = list(_TSV_COLUMNS_CPRA), _TSV_IDENTITY_CPRA
     else:
@@ -3176,7 +3210,16 @@ def _tsv_header(
         identity = _TSV_IDENTITY_ALID
     if with_n:
         header.insert(len(header) - 1, "n")
+    if scored:
+        header.extend(_TSV_SCORE_COLUMNS)
     return header, identity
+
+
+def _format_score(value: object) -> str:
+    """One resolved `r2_pred` or `effective_n` cell: the reader's ``.`` where the row is not
+    imputed, else the float's shortest exact form (`repr`), so the TSV holds the reader's
+    bits as the JSON does."""
+    return value if isinstance(value, str) else repr(float(cast(float, value)))
 
 
 def _emit_tsv(
@@ -3196,25 +3239,45 @@ def _emit_tsv(
     # by contrast, came back in the query result itself, so it is always a
     # column now (issue #136) and never costs a new read.
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    header, identity = _tsv_header(include_variant_info, cpra_keyed, with_n="n" in result)
+    scored = all(name in result for name in _TSV_SCORE_COLUMNS)
+    header, identity = _tsv_header(
+        include_variant_info, cpra_keyed, with_n="n" in result, scored=scored
+    )
     include_variant_info = include_variant_info or cpra_keyed
     with_n = "n" in result
     writer.writerow(header)
     for row in query.resolve(result, include_variant_info=include_variant_info):
-        fields: list[object] = [
-            row["analysis_id"],
-            row["analysis_label"],
-            *(row[name] for name in identity),
-            f"{row['z']:.6g}",
-            f"{row['se']:.6g}",
-            f"{row['beta']:.6g}",
-            _format_p(cast(float, row["pval"]), cast(float, row["log10_p"])),
-        ]
-        if include_variant_info:
-            fields.insert(2, row["rsid"])
-        # eaf always sits before association_status, which stays the last column.
-        fields.append(_format_eaf(row.get("eaf")))
-        if with_n:
-            fields.append(row["n"])
-        fields.append(row["association_status"])
-        writer.writerow(fields)
+        writer.writerow(_tsv_fields(
+            row, identity, include_variant_info=include_variant_info, with_n=with_n,
+            scored=scored,
+        ))
+
+
+def _tsv_fields(
+    row: dict[str, object],
+    identity: tuple[str, ...],
+    *,
+    include_variant_info: bool,
+    with_n: bool,
+    scored: bool,
+) -> list[object]:
+    """One resolved row's TSV fields, in `_tsv_header`'s order."""
+    fields: list[object] = [
+        row["analysis_id"],
+        row["analysis_label"],
+        *(row[name] for name in identity),
+        f"{row['z']:.6g}",
+        f"{row['se']:.6g}",
+        f"{row['beta']:.6g}",
+        _format_p(cast(float, row["pval"]), cast(float, row["log10_p"])),
+    ]
+    if include_variant_info:
+        fields.insert(2, row["rsid"])
+    # eaf always sits before association_status; only the scores come after it.
+    fields.append(_format_eaf(row.get("eaf")))
+    if with_n:
+        fields.append(row["n"])
+    fields.append(row["association_status"])
+    if scored:
+        fields.extend(_format_score(row[name]) for name in _TSV_SCORE_COLUMNS)
+    return fields

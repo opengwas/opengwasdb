@@ -32,6 +32,7 @@ import os
 import resource
 import shutil
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ from ogquery.release import open_release
 from opengwasdb.completion.checkpoint import (
     CPRA_CHECKPOINT_FORMAT,
     PREPARED_PANEL_DIR,
+    SAMPLE_SIZES_KEY,
     checkpoint_dir_for,
 )
 from opengwasdb.completion.genome import (
@@ -135,7 +137,9 @@ def _write_panel_block(
 
 
 def _project_on_the_first_eigenvector(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fit, replaced by the projection the module docstring works by hand."""
+    """The fit, replaced by the projection the module docstring works by hand, and the
+    fit's gate with it: the projection fits from one observed tag, where the polynomial
+    rescale needs `impute.min_observed_points`."""
     from opengwasdb.completion import block
 
     def fit(z, eigenvectors, eigenvalues, *, min_cor, sample_weight=None):
@@ -144,6 +148,7 @@ def _project_on_the_first_eigenvector(monkeypatch: pytest.MonkeyPatch) -> None:
         return v * (v[seen] @ z[seen]) / (v[seen] @ v[seen]), 0.9
 
     monkeypatch.setattr(block, "impute_z_block", fit)
+    monkeypatch.setattr(block, "min_observed_points", lambda: 1)
 
 
 @pytest.fixture(scope="module")
@@ -272,7 +277,13 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
     _assert_old_checkpoint_refused(checkpoint.checkpoint_dir_for(dst), params)
     monkeypatch.setattr(complete_module, "_stream_completed_arrays", real)
     monkeypatch.chdir(tmp_path.parent)
-    resume_dense_completion(checkpoint.checkpoint_dir_for(dst))
+    # The fills of Analysis a were fitted at its reference N: a changed one is refused.
+    assert_resume_refuses_changed_sample_sizes(
+        source / "analyses.tsv", "a",
+        lambda: resume_dense_completion(checkpoint.checkpoint_dir_for(dst)),
+        checkpoint.checkpoint_dir_for(dst),
+    )
+    resume_dense_completion(checkpoint.checkpoint_dir_for(dst))  # the table as it was
     cells = _cells(dst)
     assert {k for k, v in cells.items() if v[4]} == set(_IMPUTED)
     for cpra, (z, se, eaf) in _IMPUTED.items():
@@ -301,35 +312,74 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
         ):
             resume_dense_completion(checkpoint)
         assert _checkpoint_bytes(checkpoint) == before
+    # One that records no Analysis sample sizes says nothing of the N its fills were fitted at.
+    path.write_text(json.dumps({k: v for k, v in params.items() if k != SAMPLE_SIZES_KEY}))
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(ValueError, match="records no Analysis sample sizes"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
     path.write_bytes(original)
 
 
 def _without_sample_size(source: Path, copy: Path, analysis_id: str) -> Path:
     """A copy of ``source`` whose Analysis ``analysis_id`` records no ``sample_size``."""
     shutil.copytree(source, copy)
-    table = copy / "analyses.tsv"
+    set_sample_size(copy / "analyses.tsv", analysis_id, "")
+    return copy
+
+
+def set_sample_size(table: Path, analysis_id: str, value: str) -> None:
+    """Record ``value`` as Analysis ``analysis_id``'s ``sample_size`` in ``table``."""
     header, *rows = table.read_text(encoding="utf-8").splitlines()
     names = header.split("\t")
     lines = [header]
     for row in rows:
         cells = row.split("\t")
         if cells[names.index("analysis_id")] == analysis_id:
-            cells[names.index("sample_size")] = ""
+            cells[names.index("sample_size")] = value
         lines.append("\t".join(cells))
     table.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return copy
+
+
+def assert_resume_refuses_changed_sample_sizes(
+    table: Path, analysis_id: str, resume: Callable[[], object], checkpoint: Path
+) -> None:
+    """A resume after Analysis ``analysis_id``'s ``sample_size`` in ``table`` is blanked, or
+    changed, is refused by name, the checkpoint left as it was: its fills were fitted at the
+    old reference N (§12.1). The table is restored after."""
+    original = table.read_bytes()
+    before = _checkpoint_bytes(checkpoint)
+    try:
+        for value in ("", "20000"):
+            set_sample_size(table, analysis_id, value)
+            with pytest.raises(ValueError, match=(
+                rf"sample_size of Analysis {analysis_id} \(.*\) changed .*restart the completion"
+            )):
+                resume()
+            assert _checkpoint_bytes(checkpoint) == before
+    finally:
+        table.write_bytes(original)
 
 
 def test_an_analysis_to_be_completed_without_a_sample_size_is_refused_by_name(
-    source: Path, panel: Path, genome: Path, tmp_path: Path
+    source: Path, panel: Path, genome: Path, tmp_path: Path, completed: Path
 ) -> None:
-    """Refused before the destination or a checkpoint is made, and before the panel is read:
-    the release keeps fills of every Analysis here, and each needs its reference N (#558)."""
-    blank = _without_sample_size(source, tmp_path / "blank", "b")
+    """Refused, by name, once it has fills to fit, and no release is written: each fill's
+    beta, SE and effective N scale by its reference N (#558, §12.2). Analysis b, observed
+    only on chromosome 3, where the panel has no block, has none, and completes without it."""
+    blank = _without_sample_size(source, tmp_path / "blank", "a")
     dst = tmp_path / "refused.opengwasdb"
-    with pytest.raises(ReferenceNMissing, match=r"1 Analysis.*: b \(''\)"):
+    with pytest.raises(ReferenceNMissing, match=r"Analysis a \(''\) has fills to fit"):
         _complete(blank, dst, panel, genome)
-    assert not dst.exists() and not checkpoint_dir_for(dst).exists()
+    assert not dst.exists()
+
+    without_fills = _without_sample_size(source, tmp_path / "blank-b", "b")
+    _complete(without_fills, tmp_path / "b.opengwasdb", panel, genome)
+    cells = _cells(tmp_path / "b.opengwasdb")
+    assert cells == _cells(completed)
+    assert {analysis for analysis, *_rest in cells.values() if _rest[-1]} == {"a"}, (
+        "fixture: Analysis a, not b, receives fills"
+    )
 
 
 def test_a_0_4_0_completion_against_a_block_with_no_sample_count_is_refused_before_it_runs(
@@ -1181,16 +1231,31 @@ def _apply(records: np.ndarray, tmp_path: Path, shape: tuple[int, int] = (4, 2))
 
 @pytest.mark.parametrize("code", [R2_NONE, 0])
 def test_the_writer_refuses_a_fill_payload_with_no_usable_code(tmp_path: Path, code: int) -> None:
-    with pytest.raises(ValueError, match=rf"1 fill\(s\).*code {code}\)"):
+    """Dense and Ragged judge a fill's code in one place (`FillScores.judged`)."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion.fill_shards import FILL_RECORD_DTYPE
+    from opengwasdb.layouts.ragged import complete as ragged
+
+    with pytest.raises(ValueError, match=rf"dense: .*1 fill\(s\).*code {code}\)"):
         _apply(_fills((1, 0, 3.0, 0.1, 100), (2, 1, 3.0, 0.1, code)), tmp_path)
+
+    fills = np.zeros(2, dtype=FILL_RECORD_DTYPE)
+    fills["row"], fills["z"], fills["se"], fills["r2_code"] = [10, 11], 3.0, 0.1, [100, code]
+    cells = [np.full(2, np.nan, np.float32), np.full(2, np.nan, np.float32)]
+    flags, codes = np.zeros(2, np.uint8), np.full(2, R2_NONE, np.uint8)
+    axis = SimpleNamespace(variants={})
+    with pytest.raises(ValueError, match=rf"ragged: Analysis 3: 1 fill\(s\).*code {code}\)"):
+        ragged._apply_fills(3, *cells, flags, codes, fills, np.arange(2), axis, scored=True)
 
 
 def test_the_writer_refuses_fills_that_carry_no_code_field(tmp_path: Path) -> None:
-    from opengwasdb.layouts.dense.complete import _require_scored
+    from opengwasdb.completion.fill_shards import FillScores
 
     legacy = np.zeros(2, dtype=[("row", np.int32), ("ai", np.int32), ("z", np.float32)])
-    with pytest.raises(ValueError, match="carry no r2_pred code"):
-        _require_scored(legacy, tmp_path / "shard")
+    band = np.full((2, 1), R2_NONE, np.uint8)
+    with pytest.raises(ValueError, match="shard: the fills carry no r2_pred code"):
+        FillScores.judged(band, legacy, "shard")
 
 
 @pytest.mark.parametrize("order", [(100, 200), (200, 100)])

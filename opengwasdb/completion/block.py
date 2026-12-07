@@ -18,8 +18,9 @@ storage-shape difference this module has no need to know about.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +28,7 @@ import numpy as np
 from opengwasdb.admission.cells import admissible
 from opengwasdb.build.phenotype_sd import usable_sample_sizes
 from opengwasdb.completion.checkpoint import BLOCK_FILL_DTYPE, BlockCompletionResult, QualityRow
-from opengwasdb.completion.impute import impute_z_block, scalar_n_se
+from opengwasdb.completion.impute import impute_z_block, min_observed_points, scalar_n_se
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
     LDBlock,
@@ -40,6 +41,7 @@ from opengwasdb.completion.ld_panel import snp_position as _snp_position
 from opengwasdb.completion.precision import imputed_se, se_scale_s
 from opengwasdb.completion.r2_score import (
     GramCache,
+    ReferenceSampleSizes,
     ScoreBasis,
     block_score_basis,
     predicted_r2,
@@ -134,30 +136,32 @@ class FillScoring:
 @dataclass(frozen=True)
 class BlockScoring:
     """What a 0.4.0 completion's block task scores its fills with: each assigned
-    Analysis's reference N by ``analysis_index``, the block's panel sample count
-    (`PanelSampleCounts`), and the panel's Gram cache, if one was named."""
+    Analysis's reference N by ``analysis_index`` (`ReferenceSampleSizes`), the block's
+    panel sample count (`PanelSampleCounts`), and the panel's Gram cache, if one was named."""
 
-    reference_n: Mapping[int, float]
+    reference_n: ReferenceSampleSizes
     panel_n: int
     cache: GramCache | None = None
 
     def of(self, analysis: int, basis: ScoreBasis) -> FillScoring:
+        """``analysis``'s scoring in this block, which it has fills to fit in: refused, by
+        name, where it records no reference N (`ReferenceSampleSizes.of`)."""
         if analysis not in self.reference_n:
             raise AssertionError(
                 f"Analysis {analysis} was assigned a block but given no reference N"
             )
-        return FillScoring(self.reference_n[analysis], basis)
+        return FillScoring(self.reference_n.of(analysis), basis)
 
 
 @dataclass(frozen=True)
 class ScoringPlan:
     """A 0.4.0 completion's scoring inputs, read once, before any block runs: each
-    Analysis to be completed's reference N (refused by name where it has none), the
-    panel's per-block sample counts, from the manifest its gate verified (refused per
-    block where it records none), and the Gram cache, if one is named (refused unless
-    ready)."""
+    Analysis to be completed's reference N (`ReferenceSampleSizes`: refused by name once
+    an Analysis without one has fills to fit), the panel's per-block sample counts, from
+    the manifest its gate verified (refused per block where it records none), and the
+    Gram cache, if one is named (refused unless ready)."""
 
-    reference_n: Mapping[int, float]
+    reference_n: ReferenceSampleSizes
     counts: PanelSampleCounts
     cache: GramCache | None
 
@@ -174,17 +178,14 @@ class ScoringPlan:
         )
 
     @staticmethod
-    def check(
-        cache: Path | None, imputed: Callable[[], Iterable[tuple[int, Analysis]]] | None,
-        *, source_format: str,
-    ) -> None:
-        """Refuse, before a completion claims its destination, what it could not score
-        fills without: an Analysis it would fill (``imputed``) with no reference N, or a
-        Gram cache that is not ready; or, for a completion that scores none (``imputed``
-        None, a ``source_format`` source), a Gram cache named for it. Each block's panel
-        sample count is checked once the panel's gate has read its manifest (`read`)."""
-        if imputed is not None:
-            reference_sample_sizes(imputed())
+    def check(cache: Path | None, *, scores: bool, source_format: str) -> None:
+        """Refuse, before a completion claims its destination, a Gram cache that is not
+        ready; or, for a completion that scores no fills (``scores`` False, a
+        ``source_format`` source), a Gram cache named for it. Each block's panel sample
+        count is checked once the panel's gate has read its manifest (`read`), and an
+        Analysis's reference N once it has fills to fit (`BlockScoring.of`): one that
+        receives none completes without one (§12.2)."""
+        if scores:
             if cache is not None:
                 GramCache.open(cache)
         elif cache is not None:
@@ -197,8 +198,7 @@ class ScoringPlan:
         """The block task's scoring: the block's panel sample count, refused where the
         panel's manifest has none, and the reference N of ``analyses`` (every one by default)."""
         reference_n = (
-            self.reference_n if analyses is None
-            else {analysis: self.reference_n[analysis] for analysis in analyses}
+            self.reference_n if analyses is None else self.reference_n.subset(analyses)
         )
         return BlockScoring(reference_n, self.counts.of(block_id), self.cache)
 
@@ -528,16 +528,18 @@ def _complete_loaded_block(
     fills: list[np.ndarray] = []
     named = np.array([alid is not None for alid in canonical_alids], dtype=bool)
     left_alone = _left_alone(canonical_alids, positions, ceded, outside)
+    fit = partial(
+        complete_block_for_analysis, eaf=eaf, positions=positions, eigenvectors=eigenvectors,
+        eigenvalues=eigenvalues, min_cor=min_cor, region_cap_bp=region_cap_bp,
+    )
     for ai in analysis_indices:
-        z_dense, se_dense, fill_scoring, n_dense = _analysis_inputs(
-            read_observed(ai), None if scoring is None or basis is None else scoring.of(ai, basis)
-        )
-        block_result = complete_block_for_analysis(
-            z_dense, se_dense, eaf, positions, eigenvectors, eigenvalues,
-            min_cor=min_cor, region_cap_bp=region_cap_bp, scoring=fill_scoring, n_dense=n_dense,
+        read = read_observed(ai)
+        unowned = left_alone(ai)
+        block_result = _fit_analysis(
+            fit, read, unowned, ai, None if scoring is None or basis is None else (scoring, basis)
         )
         analysis_fills, quality = _owned_rows(
-            ai, block_result, named, left_alone(ai), np.isnan(z_dense)
+            ai, block_result, named, unowned, np.isnan(read[0])
         )
         fills.append(analysis_fills)
         quality_rows.append(quality)
@@ -545,6 +547,47 @@ def _complete_loaded_block(
     return BlockCompletionResult(
         block_id=block.block_id, quality_rows=quality_rows, alids=canonical_alids,
         fills=np.concatenate(fills) if fills else np.empty(0, dtype=BLOCK_FILL_DTYPE),
+    )
+
+
+def _fit_analysis(
+    fit: Callable[..., BlockAnalysisResult],
+    read: ObservedRead,
+    unowned: np.ndarray | None,
+    ai: int,
+    scored: tuple[BlockScoring, ScoreBasis] | None,
+) -> BlockAnalysisResult:
+    """Analysis ``ai``'s fit in this block (``fit``, `complete_block_for_analysis` with the
+    block's panel bound), or none where a scored completion has nothing to fit (`_fits`)."""
+    fill_scoring = None
+    if scored is not None:
+        scoring, basis = scored
+        if not _fits(scoring, ai, read[0], unowned):
+            return _nothing_to_fit(read[0])
+        fill_scoring = scoring.of(ai, basis)
+    z_dense, se_dense, fill_scoring, n_dense = _analysis_inputs(read, fill_scoring)
+    return fit(z_dense, se_dense, scoring=fill_scoring, n_dense=n_dense)
+
+
+def _fits(
+    scoring: BlockScoring, ai: int, z_dense: np.ndarray, unowned: np.ndarray | None
+) -> bool:
+    """Whether a 0.4.0 completion fits Analysis ``ai`` in this block: always where it
+    records a reference N, so a completion with one runs as it always has; otherwise only
+    where it may have fills to fit, a missing row it owns and as many observed tags as the
+    fit's polynomial gate needs (`impute.min_observed_points`: below it the fit writes no
+    fill), and there `BlockScoring.of` refuses it by name (§12.2)."""
+    if scoring.reference_n.known(ai):
+        return True
+    observed = np.isfinite(z_dense)
+    owned = ~observed if unowned is None else ~observed & ~unowned
+    return int(observed.sum()) >= min_observed_points() and bool(owned.any())
+
+
+def _nothing_to_fit(z_dense: np.ndarray) -> BlockAnalysisResult:
+    """No fills, for an Analysis without a reference N that has none to fit (`_fits`)."""
+    return BlockAnalysisResult(
+        None, np.empty(0, dtype=PREPARED_FILL_DTYPE), int(np.isnan(z_dense).sum())
     )
 
 

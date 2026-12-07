@@ -121,6 +121,7 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
 from opengwasdb.model.regions import REGIONS_FILE, Region, RegionTable, read_store_regions
+from opengwasdb.store.arrays import R2_PRED, completed_mask_plane
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
@@ -315,8 +316,8 @@ def _make_reader(task: _BlockTask):
     a plane gives every tag, since the kernel refuses a tag with no N; each (Analysis,
     block) that substitutes logs how many tags it gave the reference N while preparing
     the fit, so a stand-in N is never silent. That counts substitutions, not fits: the
-    kernel may still skip the block (fewer than two tags). A 0.3 completion fits the
-    observed Z and is given no N.
+    kernel may still skip the block (fewer than `impute.min_observed_points` tags). A 0.3
+    completion fits the observed Z and is given no N.
     """
 
     def make_reader(block, canonical_alids: list[str | None]):
@@ -336,7 +337,10 @@ def _make_reader(task: _BlockTask):
             z_dense, se_dense = dense(observed.z_by_alid), dense(observed.se_by_alid)
             if task.scoring is None or observed.n_by_alid is None:
                 return z_dense, se_dense
-            reference_n = task.scoring.reference_n[ai]
+            if not task.scoring.reference_n.known(ai):
+                # Fitted only where it has fills to fit, and refused there (§12.2).
+                return z_dense, se_dense, dense(observed.n_by_alid)
+            reference_n = task.scoring.reference_n.of(ai)
             sizes, substituted = _tag_sample_sizes(dense(observed.n_by_alid), z_dense, reference_n)
             if substituted:
                 log.warning(
@@ -469,7 +473,7 @@ def _start_completion(
     table, impute_analysis_ids, resolved = _check_completion_inputs(
         src, ld_dir, ancestry, cis_window_bp, impute_analysis_ids
     )
-    _check_scoring_inputs(src, options, impute_analysis_ids, genome)
+    _check_scoring_inputs(src, options, genome)
     build_params = {
         "source_path": str(src.resolve()),
         "dest_path": str(dst.resolve()),
@@ -483,7 +487,7 @@ def _start_completion(
         "region_cap_bp": region_cap_bp,
         **gram_cache_param(options.r2_gram_cache),
         **_region_params(table),
-        **({} if genome is None else checkpoint.cpra_checkpoint_inputs(src, manifest, genome)),
+        **checkpoint.cpra_checkpoint_inputs(src, manifest, genome, src / "analyses.tsv"),
         **dbsnp_checkpoint_inputs(naming),
     }
     checkpoint_dir = checkpoint.checkpoint_dir_for(dst)
@@ -506,17 +510,11 @@ def _start_completion(
 
 
 def _check_scoring_inputs(
-    src: Path, options: CompletionOptions, impute_analysis_ids: set[str] | None,
-    genome: CompletionGenome | None,
+    src: Path, options: CompletionOptions, genome: CompletionGenome | None,
 ) -> None:
-    """`ScoringPlan.check`: a 0.4.0 source's Analyses to fill, by `analysis_index`."""
-
-    def imputed() -> list[tuple[int, Analysis]]:
-        analyses, mask = _source_analyses(src, impute_analysis_ids)
-        return [(i, analyses[i]) for i in _imputable_indices(mask, len(analyses))]
-
+    """`ScoringPlan.check`: a 0.4.0 source's completion scores its fills."""
     ScoringPlan.check(
-        options.r2_gram_cache, None if genome is None else imputed,
+        options.r2_gram_cache, scores=genome is not None,
         source_format=StoreManifest.load(src).format_version,
     )
 
@@ -542,7 +540,7 @@ def resume_ragged_completion(
     manifest = StoreManifest.load(src)
     where = f"source release {src}"
     with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
-        checkpoint.require_same_cpra_inputs(params, src, manifest, genome)
+        checkpoint.require_same_cpra_inputs(params, src, manifest, genome, src / "analyses.tsv")
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Ragged")
         result = _resume_checked(checkpoint_dir, params, src, ld_dir, genome, naming, n_workers)
     shutil.rmtree(checkpoint_dir)
@@ -644,6 +642,8 @@ class _SourceState:
     n_analyses: int
     impute_mask: np.ndarray | None
     cpra: bool = False
+    #: The mask plane the completion writes (`completed_mask_plane`): `r2_pred` from 0.4.0.
+    mask: str = "imputed"
 
 
 @dataclass
@@ -871,6 +871,7 @@ def _open_source(src: Path) -> tuple[StoreManifest, str]:
 
 def _read_source_state(
     src: Path, impute_analysis_ids: set[str] | None, *, cpra: bool = False,
+    mask: str = "imputed",
 ) -> _SourceState:
     """Phase 1 read: the source's variant axis and Analytical Metadata (ADR
     0034), and the per-Analysis ancestry-match impute mask derived from it."""
@@ -893,6 +894,7 @@ def _read_source_state(
         n_analyses=n_analyses,
         impute_mask=impute_mask,
         cpra=cpra,
+        mask=mask,
     )
 
 
@@ -1373,7 +1375,7 @@ def _complete_analysis(
         axis=assembly.axis,
         reference=_region_rows(assembly.plan, assembly.block_rows, ai),
         fills=fills,
-        scored=assembly.plan.state.cpra,
+        mask=assembly.plan.state.mask,
     )
 
 
@@ -1512,7 +1514,7 @@ def _completed_analysis(
     axis: _MergedAxis,
     reference: list[np.ndarray],
     fills: np.ndarray,
-    scored: bool = False,
+    mask: str = "imputed",
 ) -> _AnalysisCompleted:
     """One Analysis's completed rows over the merged axis, in variant order.
 
@@ -1525,15 +1527,13 @@ def _completed_analysis(
     missing (NaN) row. An Analysis
     no completable block touches is its source association list, remapped.
 
-    A 0.4.0 completion (``scored``) gives each imputed row its fill's `r2_pred` code
-    and every other row `R2_NONE` (spec §15.1); a 0.3 one keeps the `imputed` flags.
+    A 0.4.0 completion (``mask`` `r2_pred`, `completed_mask_plane`) gives each imputed row
+    its fill's `r2_pred` code and every other row `R2_NONE` (spec §15.1); a 0.3 one keeps the
+    `imputed` flags.
     """
+    scored = mask == R2_PRED
     obs, obs_rows = _observed_rows(ai, source, src_alids, axis.src_idx_remap)
-    in_reference = np.zeros(len(axis.variants), dtype=bool)
-    for rows_of_block in reference:
-        in_reference[rows_of_block] = True
-    observed = np.zeros(len(axis.variants), dtype=bool)
-    observed[obs_rows] = True
+    in_reference, observed = _row_flags(reference, obs_rows, len(axis.variants))
     held = in_reference | observed
     rows = np.flatnonzero(held)
     z, se, eaf = (np.full(len(rows), np.nan, dtype=np.float32) for _ in range(3))
@@ -1542,15 +1542,16 @@ def _completed_analysis(
     imp = np.zeros(len(rows), dtype=np.uint8)
     r2 = np.full(len(rows), R2_NONE, dtype=np.uint8)
     if len(fills):
-        if scored:
-            _require_scored_fills(ai, fills)
         # A fill lands on a block position the source holds no row at: never on
         # an observed row, a stored missing one included, which is carried as
         # it stands. Its position among the Analysis's rows is a lookup over
         # the axis, as `searchsorted` over millions of fills is not.
         landed = (in_reference & ~observed)[fills["row"]]
         position = np.cumsum(held) - 1
-        _apply_fills(ai, z, se, imp, r2, fills[landed], position[fills["row"][landed]], axis)
+        _apply_fills(
+            ai, z, se, imp, r2, fills[landed], position[fills["row"][landed]], axis,
+            scored=scored,
+        )
     n_imputed = int(np.count_nonzero(imp))
     return _AnalysisCompleted(
         vi=rows.astype(np.int32),
@@ -1565,6 +1566,19 @@ def _completed_analysis(
     )
 
 
+def _row_flags(
+    reference: list[np.ndarray], obs_rows: np.ndarray, n_variants: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Which merged-axis rows are the Analysis's block positions, and which its observed
+    rows, as two masks over the axis."""
+    in_reference = np.zeros(n_variants, dtype=bool)
+    for rows_of_block in reference:
+        in_reference[rows_of_block] = True
+    observed = np.zeros(n_variants, dtype=bool)
+    observed[obs_rows] = True
+    return in_reference, observed
+
+
 def _carried_sample_sizes(obs: Associations, at: np.ndarray, n_rows: int) -> np.ndarray | None:
     """Each completed row's N where the source has an `n` plane (ADR 0067): an observed
     row's source N exactly, NaN (the plane's missing code) on every other row, an imputed
@@ -1576,20 +1590,6 @@ def _carried_sample_sizes(obs: Associations, at: np.ndarray, n_rows: int) -> np.
     return n
 
 
-def _require_scored_fills(ai: int, fills: np.ndarray) -> None:
-    """A 0.4.0 completion's fills each carry a score code from 1 to 254 (spec §15.1). A
-    fill with `R2_NONE` would read as an observed cell, with Z and SE present and no score;
-    one with code 0 is dropped by the kernel. Either is refused, never written."""
-    codes = fills["r2_code"]
-    bad = (codes == R2_NONE) | (codes == 0)
-    if bad.any():
-        raise ValueError(
-            f"complete-ragged: Analysis {ai} has {int(bad.sum()):,} fill(s) whose r2_pred "
-            f"code is {int(codes[bad][0])}; a 0.4.0 fill carries a code from 1 to 254, since "
-            "255 would read as observed and 0 is dropped (spec §15.1)"
-        )
-
-
 def _apply_fills(
     ai: int,
     z: np.ndarray,
@@ -1599,6 +1599,8 @@ def _apply_fills(
     fills: np.ndarray,
     lr: np.ndarray,
     axis: _MergedAxis,
+    *,
+    scored: bool = False,
 ) -> None:
     """Land one Analysis's fills, at positions `lr` among its rows, on the
     rows the source holds no row at, by the shared duplicate rule (D5,
@@ -1607,14 +1609,20 @@ def _apply_fills(
     dropped fill logged (D8, `fill_shards.log_dropped`). A kept cell's score is
     its fills' code (`r2`): fills agree only when Z, SE and the code are all equal
     (`FillScores`), so a cell never holds one block's value under another's score.
-    A 0.3 completion's fills all carry `R2_NONE`, so the code never decides.
+    A 0.4.0 completion's (``scored``) fills are judged first (`FillScores.judged`): each
+    carries a code from 1 to 254. A 0.3 completion's fills all carry `R2_NONE`, so the code
+    never decides.
 
     All of the Analysis's fills are one batch, so the rule compares them all at
     once, as Ragged completion always did."""
     column = np.zeros(len(lr), dtype=np.int64)
+    scores = (
+        fill_shards.FillScores.judged(r2[:, None], fills, f"complete-ragged: Analysis {ai}")
+        if scored else fill_shards.FillScores(r2[:, None], fills["r2_code"])
+    )
     fill_shards.apply_fill_batch(
         z[:, None], se[:, None], imp[:, None], lr, column, fills["z"], fills["se"],
-        scores=fill_shards.FillScores(r2[:, None], fills["r2_code"]),
+        scores=scores,
     )
     conflicted = imp == fill_shards.CONFLICTED
     r2[conflicted] = R2_NONE
@@ -1914,7 +1922,10 @@ def _run_completion(
         checkpoint_dir, ld_dir, ancestry, cpra.panel,
     )
     with OpenGWASDBStore.staging(dst, overwrite=True) as staged, guard:
-        state = _read_source_state(src, impute_analysis_ids, cpra=cpra is not None)
+        state = _read_source_state(
+            src, impute_analysis_ids, cpra=cpra is not None,
+            mask=completed_mask_plane(source_format_version),
+        )
         plan = _plan_blocks(state, ld_dir, ancestry, regions, genome, prepared, opened)
         axis = _merged_axis(state, plan.new_alids)
         dbsnp = _write_variant_axis(staged.path, state, axis, None if cpra is None else cpra.naming)
@@ -1922,9 +1933,7 @@ def _run_completion(
         plan.scoring = _scoring_plan(state, options, cpra, opened)
         csr = _checkpoint_and_assemble(
             staged, plan, axis, checkpoint_dir=checkpoint_dir, n_workers=n_workers,
-            min_cor=min_cor,
-            thresh=thresh,
-            region_cap_bp=region_cap_bp,
+            min_cor=min_cor, thresh=thresh, region_cap_bp=region_cap_bp,
             eaf_reference=encode_plan.eaf_reference,
         )
         se_exceptions = _write_completed_zarr(
@@ -1942,8 +1951,7 @@ def _run_completion(
         )
         _write_top_hits_and_analyses(
             staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out,
-            csr=csr,
-            source_format_version=source_format_version,
+            csr=csr, source_format_version=source_format_version,
         )
         return _completion_result(dst, state, axis, csr, plan)
 

@@ -107,7 +107,14 @@ without a version move.
    completion scores every fill; a 0.3 completion's carry 255, meaning not scored. The
    writer tickets refuse a 0.4.0 fill whose code is 255, because a 255 cell with Z and SE present would read as observed. The CPRA
    block checkpoint format moves from 5 to 6, and a resume refuses an older one, naming the
-   format it found and the one it needs.
+   format it found and the one it needs. A format-6 checkpoint also records what the fit
+   read of the Analysis table, each Analysis's id and recorded `sample_size` in
+   `analysis_index` order with their SHA-256, because its fills were fitted, scored and
+   scaled at those reference N; a resume whose table records others is refused, naming each
+   Analysis whose `sample_size` changed, and the completion restarts (the final review,
+   round 2, which found a resume with a moved blank writing fills fitted at the old N).
+   Format 6 is new in this release, so the binding moves no published format. A 0.3 fit
+   reads no `sample_size`, so a 0.3 checkpoint records none.
 
 10. **The 0.3 block checkpoint format moves from 3 to 4** (orchestrator, review round 1).
     The 0.3 completion shares the kernel and the checkpoint writer, so its checkpoints carry
@@ -133,15 +140,22 @@ without a version move.
       inventory's owner (`ld_panel_files.panel_input_files`) lists the inputs of the
       completion's format, and the digest, the bound inputs and the checkpoint's version
       are of that one list (review round 2). A 0.4.0 completion binds and hashes each
-      record; a 0.3 completion reads none, so its inventory, checkpoint version and
-      digest are the ones it had before, a 0.3 checkpoint left by the earlier code
-      resumes, and every 0.3 completion keeps its bytes.
+      record; a 0.3 completion reads none, so its inventory and digest are the ones it had
+      before, and every 0.3 completion keeps its bytes. Its block checkpoints are format 4
+      (¶10), so a 0.3 checkpoint left by the code before this release (format 3) is refused
+      by name, and that completion restarts (corrected at the final review: an earlier
+      draft said it resumes).
     - *The score's basis is 95%, required.* A block whose stored eigenvectors cannot reach
       0.95 retained variance is refused (`EigenvectorsShort`), as #526's cache builder
       refuses it: the Z fit's warning and fallback do not apply.
-    - *Refusals come before work.* An Analysis to be filled without a positive
-      `sample_size` and a Gram cache that is not ready are refused before the destination
-      is claimed; a block with no panel n once the gate has read the manifest, before any
+    - *Refusals come before work, where the input says enough.* A Gram cache that is not
+      ready is refused before the destination is claimed. An Analysis without a positive
+      `sample_size` is refused, by name, at the first block where it has fills to fit (a
+      missing row it owns, and the four observed tags the fit's polynomial rescale needs,
+      `impute.min_observed_points`), and no release is written; one
+      that receives no fills completes without it, as §12.2 says (the final review, which
+      found the earlier rule, refusing every Analysis to be completed before the
+      destination was claimed, refused Ragged Analyses whose regions meet no panel block); a block with no panel n once the gate has read the manifest, before any
       block runs; a cache block that is not the panel's when the block that would use it
       runs. A cache block must name the archive's SHA-256, `variance_target` and
       `n_reference`, each equal to the panel's, and its rank, row variance and matrix
@@ -149,8 +163,12 @@ without a version move.
       An older completion refuses a cache.
     - *The Gram cache is an optimisation.* The cached path takes the non-tags, and the
       part of a down-weighted tag's term its weight removes, out of the all-rows matrix; it
-      is used when absent plus down-weighted rows are fewer than the tags, and gives the
-      same codes. A checkpoint records the cache's resolved absolute path
+      is used when absent plus down-weighted rows are fewer than the tags. A cache built by
+      the recipe gives the direct path's codes, to rounding; what binds a cache to its block
+      is its provenance (archive SHA-256, variance target, `n_reference`, rank) and its row
+      variance and diagonal, not every entry, so a cache whose off-diagonal entries were
+      changed while those held is accepted and gives other codes (the final review: 11 of
+      12 codes moved). The cache is trusted as its builder wrote it. A checkpoint records the cache's resolved absolute path
       (`gram_cache_param`), read back by one helper (`recorded_gram_cache`).
     - *One `s` for beta and SE.* `beta = z~_imp × s / sqrt(2pq × N_ref)` with
       `s = se_scale_s(se, p, n)`, the same `s` the SE is computed from. Without a per-tag

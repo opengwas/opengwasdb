@@ -33,6 +33,7 @@ from opengwasdb.completion.checkpoint import ALID_DTYPE, is_long
 from opengwasdb.encoding import association_codec
 from opengwasdb.encoding.association_codec import CellValues
 from opengwasdb.encoding.memory import pool_workers
+from opengwasdb.encoding.r2_pred import R2_DROPPED, R2_NONE, stored_scores
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.variants.routing import collapse_duplicates
 
@@ -430,10 +431,40 @@ def _append_to_shards(
 
 
 class FillScores(NamedTuple):
-    """A 0.4.0 writer's score band, and the r2_pred code of each fill in the batch."""
+    """A 0.4.0 writer's score band, and the r2_pred code of each fill in the batch.
+
+    Built with `judged`, the one place a fill's score is judged for writing."""
 
     band: np.ndarray
     code: np.ndarray
+
+    @classmethod
+    def judged(cls, band: np.ndarray, fills: np.ndarray, where: str) -> FillScores:
+        """``fills``' codes beside ``band``, refused unless every fill carries a stored score
+        (`stored_scores`, spec §15.1): a fill with `R2_NONE` would read as an observed cell,
+        with a statistic the source never held, and one with `R2_DROPPED` is a fill the
+        kernel drops, so either is a defect upstream. ``where`` names the batch."""
+        if "r2_code" not in (fills.dtype.names or ()):
+            raise ValueError(
+                f"{where}: the fills carry no r2_pred code, which a 0.4.0 completion writes "
+                "beside every fill; a cell stored without one would read as observed"
+            )
+        codes = fills["r2_code"]
+        bad = ~stored_scores(codes)
+        if bad.any():
+            first = int(np.flatnonzero(bad)[0])
+            at = ", ".join(
+                f"{label} {int(fills[field][first]):,}"
+                for field, label in (("row", "row"), ("ai", "Analysis"))
+                if field in (fills.dtype.names or ())
+            )
+            raise ValueError(
+                f"{where}: {int(bad.sum()):,} fill(s) carry no usable r2_pred code (first: "
+                f"{at + ', ' if at else ''}code {int(codes[first])}); a 0.4.0 fill carries a "
+                f"code from 1 to {R2_NONE - 1}, since {R2_NONE} would read as observed and "
+                f"{R2_DROPPED} is dropped (spec §15.1)"
+            )
+        return cls(band, codes)
 
 
 def apply_fill_batch(
