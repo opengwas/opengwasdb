@@ -22,11 +22,12 @@ import numpy as np
 
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
+from opengwasdb.completion.observed_maf_floor import panel_maf
 from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS, N_BELOW_FLOOR
 from opengwasdb.encoding.r2_pred import dropped_codes, score_plane_problem
 from opengwasdb.index.release_index import QUALITY_COUNTS, QUALITY_FLOORED_COUNTS, ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
-from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
+from opengwasdb.model.analyses import COMPLETION_OBSERVED_MAF_FLOOR, NON_NEGATIVE_INTEGER_OR_BLANK
 from opengwasdb.model.record_values import is_count, is_sha256
 from opengwasdb.store.arrays import MASK_PLANES, R2_PRED, mask_plane
 from opengwasdb.store_reader.analyses import read_analyses
@@ -46,7 +47,7 @@ from opengwasdb.validation.rules.csr import is_overflow
 from opengwasdb.validation.rules.encoding import plane_label
 from opengwasdb.validation.rules.release import REQUIRED, FoldByFormat
 from opengwasdb.validation.rules.variants import is_0_4_0
-from opengwasdb.validation.scans import ASSOCIATIONS, Block, sequence_offsets
+from opengwasdb.validation.scans import ASSOCIATIONS, SCAN_NAME, Block, sequence_offsets
 from opengwasdb.validation.scans import completed as release_completed
 
 #: The rule every value rule on a completed grid runs after.
@@ -758,6 +759,82 @@ def _read_a_native_panel(record: Mapping[str, Any]) -> bool:
     return native or any(key in record for key in LINEAGE_FIELDS)
 
 
+def _recorded_floors(target: Target) -> np.ndarray | str:
+    """Each Analysis's observed MAF floor as its `analyses.tsv` records it (#565), NaN where
+    it records none; or, where the table cannot say, why."""
+    def read() -> np.ndarray | str:
+        table = target.analyses
+        if COMPLETION_OBSERVED_MAF_FLOOR not in table.fieldnames:
+            return (
+                f"{target.store.analyses_path.name} records no {COMPLETION_OBSERVED_MAF_FLOOR}: "
+                "a 0.4.0 completion records the floor it skipped each Analysis's rarer targets "
+                "below (spec §12.2)"
+            )
+        floors = np.full(_n_analyses(target), np.nan)
+        for row in table.rows:
+            text = row.get(COMPLETION_OBSERVED_MAF_FLOOR) or ""
+            index = _count(row.get("analysis_index"))
+            floor = _floor_value(text)
+            if floor is None:
+                return (
+                    f"analysis {row.get('analysis_id', '')!r} has "
+                    f"{COMPLETION_OBSERVED_MAF_FLOOR}={text!r}, which is not a frequency"
+                )
+            if index is not None and index < len(floors):
+                floors[index] = floor
+        return floors
+
+    return target.remember(_FLOORS, read, until=SCAN_NAME)
+
+
+#: What `_recorded_floors` remembers for the association scan.
+_FLOORS = "completion.recorded_observed_maf_floors"
+
+
+def _floor_value(text: str) -> float | None:
+    """A recorded floor: NaN for a blank, None for anything but a frequency."""
+    if not text:
+        return float("nan")
+    try:
+        floor = float(text)
+    except ValueError:
+        return None
+    return floor if 0.0 <= floor <= 0.5 else None
+
+
+def _below_floor_imputed(target: Target, block: Block) -> np.ndarray:
+    """Per Analysis, its imputed cells whose stored frequency, the panel's, is rarer than its
+    recorded floor (`observed_maf_floor.below_floor`); a cell storing none is not."""
+    floors = _recorded_floors(target)
+    if isinstance(floors, str) or block.imputed is None or block.eaf is None:
+        return np.zeros(block.n_analyses, dtype=np.int64)
+    floor = floors if block.analysis is None else floors[block.analysis]
+    with np.errstate(invalid="ignore"):
+        below = (block.imputed == 1) & (panel_maf(block.eaf) < floor)
+    return block.per_analysis(below)
+
+
+def _judge_below_floor(target: Target, total: np.ndarray) -> Iterator[str]:
+    """A 0.4.0 completion imputes no target rarer in the panel than its Analysis's observed
+    MAF floor (#565, spec §12.2): a cell that is was filled by a writer that ignored it."""
+    floors = _recorded_floors(target)
+    if isinstance(floors, str):
+        yield floors
+        return
+    counts = np.zeros(_n_analyses(target), dtype=np.int64) + total
+    ids = {
+        index: row.get("analysis_id", "") for row in target.analyses.rows
+        if (index := _count(row.get("analysis_index"))) is not None
+    }
+    for at in np.flatnonzero(counts).tolist():
+        yield (
+            f"analysis {ids.get(at, str(at))!r} has {int(counts[at])} imputed "
+            f"cell(s) in {_mask_label(target)} whose panel MAF is below its "
+            f"{COMPLETION_OBSERVED_MAF_FLOOR} ({float(floors[at])!r}); a 0.4.0 completion "
+            "imputes no target rarer than its Analysis's observed associations"
+        )
+
+
 CHECKS: tuple[Rule, ...] = (
     Check(name=MASK, kinds=Kind.GRID | Kind.CSR, when=completed, after=(REQUIRED,), run=mask),
     Check(
@@ -856,6 +933,13 @@ RULES: tuple[Rule, ...] = (
         _missing_cells,
         _judge_missing_total,
         when=completed,
+    ),
+    value_fold(
+        "completion.below_floor",
+        np.zeros((), dtype=np.int64),
+        _below_floor_imputed,
+        _judge_below_floor,
+        when=_scored_component,
     ),
     value_fold(
         "completion.quality_counts",

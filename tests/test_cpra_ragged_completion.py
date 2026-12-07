@@ -329,6 +329,34 @@ def test_a_ragged_target_rarer_than_the_analysis_s_observed_floor_gets_no_row(
     assert verdict.ok, verdict.findings
 
 
+def test_validate_fails_a_ragged_imputed_row_rarer_than_its_analysis_s_recorded_floor(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`completion.below_floor` judges a sequence as it judges a grid (#565): written by a
+    completion that ignored the floor, the row at `1:100016:A:G` fails it by name."""
+    from opengwasdb.completion import block
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    unfloored = lambda eaf, _floor: np.zeros(len(eaf), dtype=bool)  # noqa: E731
+    monkeypatch.setattr(block, "below_floor", unfloored)
+    monkeypatch.setattr(complete, "below_floor", unfloored)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    args = inputs.complete_args(tmp_path / "unfloored")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert np.isfinite(values(tmp_path / "unfloored")[_NAMED][1]), "fixture: it is filled"
+
+    verdict = validate_store(tmp_path / "unfloored", byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.failed() == {"completion.below_floor"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor")]
+    assert "analysis 'a' has 1 imputed cell(s)" in finding
+
+
 def test_ragged_completion_refuses_an_analysis_without_a_usable_frequency_by_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

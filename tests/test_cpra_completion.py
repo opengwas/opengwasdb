@@ -297,6 +297,64 @@ def test_a_target_rarer_than_the_analysis_s_observed_floor_gets_no_fill(
     assert validate_store(dst, byte_genome=genome).ok
 
 
+def test_validate_fails_an_imputed_cell_rarer_than_its_analysis_s_recorded_floor(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`completion.below_floor` (#565, §12.2): the panel frequency an imputed cell stores is
+    the one the kernel floored it by, so a release whose fills ignored the floor its
+    `analyses.tsv` records fails by name, and fails nothing else."""
+    from opengwasdb.completion import block
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, _BLOCK, [
+        (snp, bp, ea, 0.05 if bp == 100_021 else eaf, reference)
+        for snp, bp, ea, eaf, reference in _PANEL
+    ])
+    monkeypatch.setattr(block, "below_floor", lambda eaf, _floor: np.zeros(len(eaf), bool))
+    dst = tmp_path / "unfloored.opengwasdb"
+    _complete(source, dst, panel, genome)
+    assert _cells(dst)["1:100021:A:G"][4] == 1, "fixture: the unfloored writer fills it"
+    assert float(analyses_rows(dst)["a"]["completion_observed_maf_floor"]) == pytest.approx(
+        0.1, abs=1e-6
+    )
+
+    verdict = validate_store(dst, byte_genome=genome)
+    assert verdict.failed() == {"completion.below_floor"}, verdict.findings
+    [finding] = messages(verdict, "completion.below_floor")
+    assert "analysis 'a' has 1 imputed cell(s)" in finding
+    assert "completion_observed_maf_floor" in finding
+
+
+@pytest.mark.parametrize(
+    ("floor", "message"),
+    [
+        (None, "records no completion_observed_maf_floor"),
+        ("0.7", "has completion_observed_maf_floor='0.7', which is not a frequency"),
+    ],
+)
+def test_validate_fails_a_0_4_0_completion_whose_floor_it_cannot_read(
+    completed: Path, genome: Path, floor: str | None, message: str
+) -> None:
+    """`completion.below_floor` judges no cell against a floor it cannot read: a 0.4.0
+    completed release whose `analyses.tsv` records none, or one that is no MAF, fails it."""
+    table = completed / "analyses.tsv"
+    header, *rows = table.read_text(encoding="utf-8").splitlines()
+    names = header.split("\t")
+    at = names.index("completion_observed_maf_floor")
+    edited = []
+    for line in [header, *rows]:
+        cells = line.split("\t")
+        if floor is None:
+            del cells[at]
+        elif line is not header and cells[names.index("analysis_id")] == "a":
+            cells[at] = floor
+        edited.append("\t".join(cells))
+    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+    [finding] = messages(validate_store(completed, byte_genome=genome), "completion.below_floor")
+    assert message in finding
+
+
 @pytest.mark.parametrize(
     ("corrupt", "rule", "message"),
     [

@@ -14,5 +14,6 @@
   summaries gain `n_below_floor` (null for a 0.3 completion). A 0.4.0 checkpoint binds
   the floors (`analysis_observed_maf_floors`); a resume whose floors changed, or whose
   checkpoint records none, is refused, so a 0.4.0 completion begun before this version
-  restarts. A 0.3 completion is unchanged. Spec §7a, §12, §12.1, §12.2
+  restarts. `validate` fails an imputed cell below its Analysis's recorded floor
+  (`completion.below_floor`). A 0.3 completion is unchanged. Spec §7a, §12, §12.1, §12.2
   and §20.0; ADR 0116 decision 4 amended. There is still no `r2_pred` threshold.

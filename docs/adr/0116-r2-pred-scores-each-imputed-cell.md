@@ -282,7 +282,8 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
   §19), and a user can weigh or filter imputed rows by them.
 - A 0.4.0 completion imputes no target rarer in the panel than its Analysis's observed
   associations (decision 4). `analyses.tsv` records each Analysis's floor and how many
-  targets its blocks skipped below it, and `completion_quality` the skips per block.
+  targets its blocks skipped below it, `completion_quality` the skips per block, and
+  `completion.below_floor` fails a release holding an imputed cell below a recorded floor.
   On OGS-00027 this removes most imputed cells (#563).
 - An imputed SE with r2 below about 0.37 becomes an exact SE exception under `int8_residual`,
   which costs bytes, not accuracy.
