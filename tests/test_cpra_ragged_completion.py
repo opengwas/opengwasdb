@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 from opengwasdb.cli.main import app
 from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
 from opengwasdb.completion.impute import min_observed_points
+from opengwasdb.completion.observed_maf_floor import ObservedMafFloorMissing
 from opengwasdb.completion.r2_score import ReferenceNMissing
 from opengwasdb.completion.regions import region_blocks
 from opengwasdb.layouts.ragged import complete
@@ -31,7 +32,9 @@ from tests.test_cpra_completion import (
     _project_on_the_first_eigenvector,
     _without_sample_size,
     _write_panel_block,
+    analyses_rows,
     assert_resume_refuses_changed_sample_sizes,
+    quality_rows,
 )
 from tests.test_cpra_ragged_build import _A, _source
 
@@ -292,6 +295,228 @@ def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
         assert len(summary["regions_without_block"]) == 2, "fixture: no region meets a block"
         elsewhere[name] = values(tmp_path / f"outside-{name}.opengwasdb")
     assert elsewhere["kept"] == elsewhere["blank"] == values(inputs.source)
+
+
+def test_a_ragged_target_rarer_than_the_analysis_s_observed_floor_gets_no_row(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Analysis a's rarest observed association is `1:100013:C:T` at EAF 0.1, its observed
+    MAF floor (#565). With `1:100016:A:G` at panel ALT frequency 0.05 it is skipped: the
+    Analysis holds no row there, as before completion, and counts it apart from its missing;
+    `1:100004:CAA:C`, at 0.3, is filled as before."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    args = inputs.complete_args(tmp_path / "floored")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    summary = json.loads(result.output.splitlines()[-1])
+
+    observed, held = values(inputs.source), values(tmp_path / "floored")
+    assert set(held) - set(observed) == {_LEFT}
+    [row] = analyses_rows(tmp_path / "floored").values()
+    assert float(row["completion_observed_maf_floor"]) == pytest.approx(0.1, abs=1e-6)
+    assert (row["completion_n_below_floor_total"], row["completion_n_imputed_total"]) == (
+        "1", "1",
+    )
+    assert quality_rows(tmp_path / "floored") == {0: (1, 0, 1)}
+    assert summary["n_below_floor"] == 1
+    verdict = validate_store(tmp_path / "floored", byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.ok, verdict.findings
+
+
+def test_two_overlapping_ragged_blocks_count_a_target_both_skip_once(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocks `100005-100016` and `100013-100022` overlap past an endpoint, and agree on
+    `1:100016:A:G`'s panel frequency, 0.95, below Analysis a's floor of 0.1: both own it and
+    both skip it. Each block's `completion_quality` row counts its own attempt; the release
+    holds no row there, and `analyses.tsv` and the summary count the one target it leaves
+    alone (#565 fix round 1). Reconstructed from the frequency the release stores, two
+    attempts against one row was refused as a frequency conflict there was not."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    rows = [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ]
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, "100005-100016", [row for row in rows if row[1] <= 100_016])
+    _write_panel_block(panel, "100013-100022", [row for row in rows if row[1] >= 100_013])
+    args = inputs.complete_args(tmp_path / "overlapping")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    summary = json.loads(result.output.splitlines()[-1])
+
+    assert _below_by_block(tmp_path / "overlapping") == {
+        "1/100005-100016": 1, "1/100013-100022": 1,
+    }, "fixture: both blocks skip the shared target"
+    assert _NAMED not in values(tmp_path / "overlapping")
+    [row] = analyses_rows(tmp_path / "overlapping").values()
+    assert row["completion_n_below_floor_total"] == "1"
+    assert summary["n_below_floor"] == 1
+    verdict = validate_store(
+        tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
+    )
+    assert verdict.ok, verdict.findings
+
+    # Two rows count attempts, so the total may be less than their sum, but never less than
+    # either row: a block that skipped a target left that target alone (#565 fix round 2).
+    _set_analysis_column(tmp_path / "overlapping", "completion_n_below_floor_total", "0")
+    verdict = validate_store(
+        tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
+    )
+    assert verdict.failed() == {"completion.below_floor_total"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor_total")]
+    assert "completion_n_below_floor_total=0" in finding
+
+
+def _set_analysis_column(store: Path, column: str, value: str) -> None:
+    """Set ``column`` of the one Analysis in ``store``'s `analyses.tsv` to ``value``."""
+    table = store / "analyses.tsv"
+    header, *lines = table.read_text(encoding="utf-8").splitlines()
+    at = header.split("\t").index(column)
+    edited = [header]
+    for line in lines:
+        cells = line.split("\t")
+        cells[at] = value
+        edited.append("\t".join(cells))
+    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+
+
+def test_a_source_row_at_a_skipped_target_is_kept_as_it_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source may already hold a row at a target its blocks skip below the floor: a
+    missing row (ADR 0036), which the floor's reader passes over as it carries no value.
+    The Analysis's view there is what it was before completion (#565 fix round 2): the
+    source's row, unchanged, not an added row, and the block's skip still counted."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    (tmp_path / "study").mkdir()
+    study = make_inputs(tmp_path / "study")
+    source = study.source
+    _plant_a_missing_row(source, "1:100013:C:T")
+    before = values(source)
+    assert np.isnan(before["1:100013:C:T"][1]), "fixture: the source holds a missing row there"
+    panel = tmp_path / "panel"  # its MAF 0.1 is below the floor of what remains, 0.2
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.3 if key == _NAMED else eaf, ref) for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    inputs = replace(study, panel=panel, destination=tmp_path / "completed")
+    result = CliRunner().invoke(app, inputs.complete_args())
+    assert result.exit_code == 0, (result.output, result.exception)
+
+    [row] = analyses_rows(inputs.destination).values()
+    assert float(row["completion_observed_maf_floor"]) == pytest.approx(0.2, abs=1e-6)
+    assert row["completion_n_below_floor_total"] == "1"
+    after = values(inputs.destination)
+    assert np.isnan(after["1:100013:C:T"][1])
+    assert after["1:100013:C:T"][2] == before["1:100013:C:T"][2] or (
+        np.isnan(after["1:100013:C:T"][2]) and np.isnan(before["1:100013:C:T"][2])
+    )
+    assert set(after) - set(before) == {_LEFT, _NAMED}
+    summary = json.loads(result.output.splitlines()[-1])
+    assert (summary["n_below_floor"], summary["n_missing"]) == (1, 0)
+    verdict = validate_store(inputs.destination, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.ok, [f for f in verdict.findings if f.severity.value == "error"]
+
+
+def _plant_a_missing_row(store: Path, cpra: str) -> None:
+    """Make ``store``'s observed row at ``cpra`` a missing row: its Z and SE the missing
+    codes, its EAF none, in the sequence and its by-variant copy."""
+    import zarr
+    from ogquery.encoding.plan import SE_MISSING, Z_MISSING
+
+    from tests.cpra_stores import axis_cpras
+
+    row = axis_cpras(store).index(cpra)
+    group = zarr.open_group(str(store / "data.zarr"), mode="r+")
+    for part in ("ragged", "ragged/by_variant"):
+        arrays = group[part]
+        at = (  # a sequence names its rows' variants; the by-variant copy is in axis order
+            int(np.flatnonzero(np.asarray(arrays["variant_index"][...]) == row)[0])
+            if "variant_index" in arrays else int(arrays["offsets"][row])
+        )
+        for name, code in (("z", Z_MISSING), ("se", SE_MISSING), ("eaf", np.nan)):
+            values_of = np.asarray(arrays[name][...])
+            values_of[at] = code
+            arrays[name][...] = values_of
+
+
+def _below_by_block(store: Path) -> dict[str, int]:
+    """Analysis a's `completion_quality` `n_below_floor` by block."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(store / "index.sqlite")) as db:
+        return {
+            str(block): int(below) for block, below in db.execute(
+                "SELECT block_id, n_below_floor FROM completion_quality"
+            )
+        }
+
+
+def test_validate_fails_a_ragged_imputed_row_rarer_than_its_analysis_s_recorded_floor(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`completion.below_floor` judges a sequence as it judges a grid (#565): written by a
+    completion that ignored the floor, the row at `1:100016:A:G` fails it by name."""
+    from opengwasdb.completion import block
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    def unfloored(eaf: np.ndarray, _floor: float) -> np.ndarray:
+        return np.zeros(len(eaf), dtype=bool)
+
+    monkeypatch.setattr(block, "below_floor", unfloored)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    args = inputs.complete_args(tmp_path / "unfloored")
+    args[args.index("--ld-panel") + 1] = str(panel)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert np.isfinite(values(tmp_path / "unfloored")[_NAMED][1]), "fixture: it is filled"
+
+    verdict = validate_store(tmp_path / "unfloored", byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.failed() == {"completion.below_floor"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor")]
+    assert "analysis 'a' has 1 imputed cell(s)" in finding
+
+
+def test_ragged_completion_refuses_an_analysis_without_a_usable_frequency_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§12.2: an Analysis whose observed associations carry no usable frequency has no
+    observed MAF floor (#565). It is refused, by name, once it has fills to fit, and no
+    release is written; given no block, so no fills, it completes, its floor blank."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    (tmp_path / "blank").mkdir()
+    blank = make_inputs(tmp_path / "blank", [(*row[:6], "NA", *row[7:]) for row in _A])
+    observed = values(blank.source)
+    assert observed and all(np.isnan(cell[2]) for cell in observed.values()), (
+        "fixture: observed rows, none with a frequency"
+    )
+    refused = CliRunner().invoke(app, blank.complete_args(tmp_path / "refused"))
+    assert isinstance(refused.exception, ObservedMafFloorMissing), refused.output
+    assert "Analysis a has fills to fit" in str(refused.exception)
+    assert not (tmp_path / "refused").exists()
+
+    source = Path(shutil.copytree(blank.source, tmp_path / "outside"))
+    _move_regions(source, {"a__cis__000": 200_004, "a__significant_trans__001": 300_013})
+    args = blank.complete_args(tmp_path / "outside.opengwasdb")
+    args[1] = str(source)
+    result = CliRunner().invoke(app, [*args, "--cis-window-bp", "0"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    [row] = analyses_rows(tmp_path / "outside.opengwasdb").values()
+    assert (row["completion_observed_maf_floor"], row["completion_n_below_floor_total"]) == (
+        "", "0",
+    )
 
 
 def _move_regions(store: Path, starts: dict[str, int]) -> None:

@@ -33,6 +33,8 @@ import resource
 import shutil
 import threading
 from collections.abc import Callable
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,11 @@ from opengwasdb.completion.ld_panel import (
     panel_digest,
     panel_input_files,
 )
+from opengwasdb.completion.observed_maf_floor import (
+    FLOORS_KEY,
+    ObservedMafFloorMissing,
+    ObservedMafFloors,
+)
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.completion.r2_score import GramCacheRefused, ReferenceNMissing
 from opengwasdb.encoding.r2_pred import R2_NONE
@@ -72,10 +79,11 @@ from opengwasdb.model.ld_panel_files import (
     scan_panel_inputs,
 )
 from opengwasdb.store.open import open_store
+from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.validation.validate import validate_store
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 from tests.ld_blocks import compress_indel_reference
-from tests.test_cpra_builds import _EXPECTED, _HG19_ROWS, build_study
+from tests.test_cpra_builds import _EXPECTED, _GRCH38_ROWS, _HG19_ROWS, build_study
 from tests.test_validation_cpra import _wrong_ref, messages
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -229,6 +237,268 @@ def test_a_0_4_0_source_completes_to_0_4_0_with_alt_signed_values(completed: Pat
         assert cells[cpra][3] == pytest.approx(eaf, abs=1e-3), cpra
 
 
+def analyses_rows(store: Path) -> dict[str, dict[str, str]]:
+    """Each Analysis's `analyses.tsv` row, by `analysis_id`."""
+    return {row["analysis_id"]: row for row in read_analyses(store / "analyses.tsv").rows}
+
+
+def quality_rows(store: Path) -> dict[int, tuple[int, int, int]]:
+    """Each Analysis's `completion_quality` row of the one block, as (imputed, missing,
+    below floor)."""
+    import sqlite3
+
+    with closing(sqlite3.connect(store / "index.sqlite")) as db:
+        return {
+            int(a): (int(i), int(m), int(f)) for a, i, m, f in db.execute(
+                "SELECT analysis_index, n_imputed, n_missing, n_below_floor "
+                "FROM completion_quality"
+            )
+        }
+
+
+def test_a_target_rarer_than_the_analysis_s_observed_floor_gets_no_fill(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Analysis a's rarest observed association is `1:100013:C:T` at EAF 0.1, so its floor
+    is 0.1 (#565). With `1:100021:A:G` at panel ALT frequency 0.05 it is skipped: no cell,
+    no score, counted apart from the missing; `1:100016:A:G`, at 0.2, is filled as before.
+    Analysis b's floor is 0.4 (`3:100004:CA:C` at 0.6), above every target here, and it
+    observes nothing on chromosome 1: its five targets are all below its floor."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, _BLOCK, [
+        (snp, bp, ea, 0.05 if bp == 100_021 else eaf, reference)
+        for snp, bp, ea, eaf, reference in _PANEL
+    ])
+    dst = tmp_path / "floored.opengwasdb"
+    result = _complete(source, dst, panel, genome)
+
+    cells = _cells(dst)
+    assert "1:100021:A:G" not in cells
+    assert cells["1:100016:A:G"][4] == 1
+    assert cells["1:100016:A:G"][1] == pytest.approx(_IMPUTED["1:100016:A:G"][0], abs=2e-3)
+    row = list(_cpras_of(dst)).index("1:100021:A:G")
+    data = _data(dst)
+    assert (data["r2_pred"][row, :] == R2_NONE).all()
+
+    records = analyses_rows(dst)
+    floor_a = records["a"]["completion_observed_maf_floor"]
+    assert float(floor_a) == pytest.approx(0.1, abs=1e-6) and repr(float(floor_a)) == floor_a
+    assert float(records["b"]["completion_observed_maf_floor"]) == pytest.approx(0.4, abs=1e-6)
+    assert {k: r["completion_n_below_floor_total"] for k, r in records.items()} == {
+        "a": "1", "b": "5",
+    }
+    assert {k: r["completion_n_imputed_total"] for k, r in records.items()} == {
+        "a": "1", "b": "0",
+    }
+    assert quality_rows(dst) == {0: (1, 0, 1), 1: (0, 0, 5)}
+    assert result.n_below_floor == 6
+    # A skipped target is not a failed imputation (#565 fix round 1): the six are skips.
+    assert result.n_missing_imputation_failed == 0
+    assert _manifest(dst)["provenance"]["completion"]["n_missing_imputation_failed"] == 0
+    assert validate_store(dst, byte_genome=genome).ok
+
+    # A record that counts the six skips as failures as well, the conflation the first
+    # 0.4.0 writer made, holds more failures than the planes can (#565 fix round 1).
+    manifest = _manifest(dst)
+    manifest["provenance"]["completion"]["n_missing_imputation_failed"] = 6
+    (dst / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    verdict = validate_store(dst, byte_genome=genome)
+    assert verdict.failed() == {"completion.failed_total"}, verdict.findings
+    [finding] = messages(verdict, "completion.failed_total")
+    assert "n_missing_imputation_failed=6" in finding and "6 of them skipped" in finding
+
+
+def test_two_overlapping_blocks_count_a_target_both_skip_once(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocks `100003-100021` and `100016-100022` overlap past an endpoint, so both own
+    `1:100016:A:G` and `1:100021:A:G`. Each block's `completion_quality` row counts its own
+    attempts, so both rows count the skip at `1:100021:A:G`, at panel ALT frequency 0.05, below
+    Analysis a's floor of 0.1; `analyses.tsv` and the summary count the cells the release
+    leaves alone, so it is one skip there, as a cell two blocks fill is one imputed cell (§12).
+    Analysis b skips its five targets, two of them twice."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    rows = [
+        (snp, bp, ea, 0.05 if bp == 100_021 else eaf, reference)
+        for snp, bp, ea, eaf, reference in _PANEL
+    ]
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, "100003-100021", [row for row in rows if row[1] <= 100_021])
+    _write_panel_block(panel, "100016-100022", [row for row in rows if row[1] >= 100_016])
+    dst = tmp_path / "overlapping.opengwasdb"
+    result = _complete(source, dst, panel, genome)
+
+    attempts = _quality_by_block(dst)
+    assert {key: below for key, (_imputed, _missing, below) in attempts.items()} == {
+        (0, "1/100003-100021"): 1, (0, "1/100016-100022"): 1,
+        (1, "1/100003-100021"): 5, (1, "1/100016-100022"): 2,
+    }, "fixture: both blocks skip the shared targets"
+    assert "1:100021:A:G" not in _cells(dst)
+    assert {k: r["completion_n_below_floor_total"] for k, r in analyses_rows(dst).items()} == {
+        "a": "1", "b": "5",
+    }
+    assert (result.n_below_floor, result.n_missing_imputation_failed) == (6, 0)
+    assert validate_store(dst, byte_genome=genome).ok
+
+
+def test_three_overlapping_blocks_count_a_target_all_skip_once(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`ld panel` with user windows can give a CPRA three owning blocks (#565 fix round 2:
+    the reviewer's three chr1 windows over real HGDP+1kGP genotypes shared 52). Each
+    block's row counts its attempt at `1:100021:A:G`, below Analysis a's floor; the release
+    leaves the one cell alone and `analyses.tsv` counts it once, after every block ran."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    rows = [
+        (snp, bp, ea, 0.05 if bp == 100_021 else eaf, reference)
+        for snp, bp, ea, eaf, reference in _PANEL
+    ]
+    panel = tmp_path / "panel"
+    for name, start in (("100003-100022", 100_003), ("100011-100022", 100_011),
+                        ("100016-100022", 100_016)):
+        _write_panel_block(panel, name, [row for row in rows if row[1] >= start])
+    dst = tmp_path / "three.opengwasdb"
+    result = _complete(source, dst, panel, genome)
+
+    attempts = _quality_by_block(dst)
+    skips = sum(below for (analysis, _), (_i, _m, below) in attempts.items() if analysis == 0)
+    assert skips == 3, ("fixture: all three blocks skip the shared target", attempts)
+    assert "1:100021:A:G" not in _cells(dst)
+    assert analyses_rows(dst)["a"]["completion_n_below_floor_total"] == "1"
+    assert result.n_missing_imputation_failed == 0
+    assert validate_store(dst, byte_genome=genome).ok
+
+
+def _quality_by_block(store: Path) -> dict[tuple[int, str], tuple[int, int, int]]:
+    """Each `completion_quality` row by (Analysis, block), as (imputed, missing, below)."""
+    import sqlite3
+
+    with closing(sqlite3.connect(store / "index.sqlite")) as db:
+        return {
+            (int(a), str(b)): (int(i), int(m), int(f)) for a, b, i, m, f in db.execute(
+                "SELECT analysis_index, block_id, n_imputed, n_missing, n_below_floor "
+                "FROM completion_quality"
+            )
+        }
+
+
+def test_validate_fails_an_imputed_cell_rarer_than_its_analysis_s_recorded_floor(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`completion.below_floor` (#565, §12.2): the panel frequency an imputed cell stores is
+    the one the kernel floored it by, so a release whose fills ignored the floor its
+    `analyses.tsv` records fails by name, and fails nothing else."""
+    from opengwasdb.completion import block
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, _BLOCK, [
+        (snp, bp, ea, 0.05 if bp == 100_021 else eaf, reference)
+        for snp, bp, ea, eaf, reference in _PANEL
+    ])
+    # A writer that ignores the floor: its gate passes every target, and the panel MAF it
+    # records for each position it owns is no floor's concern.
+    monkeypatch.setattr(block, "below_floor", lambda eaf, _floor: np.zeros(len(eaf), bool))
+    monkeypatch.setattr(block, "panel_maf", lambda eaf: np.full(len(eaf), 0.5, np.float32))
+    dst = tmp_path / "unfloored.opengwasdb"
+    _complete(source, dst, panel, genome)
+    assert _cells(dst)["1:100021:A:G"][4] == 1, "fixture: the unfloored writer fills it"
+    assert float(analyses_rows(dst)["a"]["completion_observed_maf_floor"]) == pytest.approx(
+        0.1, abs=1e-6
+    )
+
+    verdict = validate_store(dst, byte_genome=genome)
+    assert verdict.failed() == {"completion.below_floor"}, verdict.findings
+    [finding] = messages(verdict, "completion.below_floor")
+    assert "analysis 'a' has 1 imputed cell(s)" in finding
+    assert "completion_observed_maf_floor" in finding
+
+
+@pytest.mark.parametrize(
+    ("floor", "message"),
+    [
+        (None, "records no completion_observed_maf_floor"),
+        ("0.7", "has completion_observed_maf_floor='0.7', which is not a frequency"),
+        ("", "but a blank completion_observed_maf_floor, so none can be judged"),
+    ],
+)
+def test_validate_fails_a_0_4_0_completion_whose_floor_it_cannot_read(
+    completed: Path, genome: Path, floor: str | None, message: str
+) -> None:
+    """`completion.below_floor` judges no cell against a floor it cannot read: a 0.4.0
+    completed release whose `analyses.tsv` records none, one that is no MAF, or a blank one
+    for an Analysis with imputed cells (#565 fix round 1: blank is absence, which only an
+    Analysis completion gave nothing may record), fails it, and fails nothing else."""
+    assert analyses_rows(completed)["a"]["completion_n_imputed_total"] == "2", (
+        "fixture: Analysis a has imputed cells"
+    )
+    table = completed / "analyses.tsv"
+    header, *rows = table.read_text(encoding="utf-8").splitlines()
+    names = header.split("\t")
+    at = names.index("completion_observed_maf_floor")
+    edited = []
+    for line in [header, *rows]:
+        cells = line.split("\t")
+        if floor is None:
+            del cells[at]
+        elif line is not header and cells[names.index("analysis_id")] == "a":
+            cells[at] = floor
+        edited.append("\t".join(cells))
+    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+    verdict = validate_store(completed, byte_genome=genome)
+    assert verdict.failed() == {"completion.below_floor"}, verdict.findings
+    [finding] = messages(verdict, "completion.below_floor")
+    assert message in finding
+
+
+def test_validate_requires_a_0_4_0_quality_table_to_count_its_skips(
+    completed: Path, genome: Path
+) -> None:
+    """A 0.4.0 `completion_quality` carries `n_below_floor` (#565, spec §20.0): one without
+    it fails by name, never read as a table that skipped nothing."""
+    import sqlite3
+
+    with closing(sqlite3.connect(completed / "index.sqlite")) as db:
+        assert "n_below_floor" in {row[1] for row in db.execute(
+            "PRAGMA table_info(completion_quality)"
+        )}, "fixture: a 0.4.0 table"
+        db.execute("ALTER TABLE completion_quality DROP COLUMN n_below_floor")
+        db.commit()
+    verdict = validate_store(completed, byte_genome=genome)
+    assert "completion.quality_table" in verdict.failed(), verdict.findings
+    [finding] = messages(verdict, "completion.quality_table")
+    assert "missing columns: n_below_floor" in finding
+
+
+def test_validate_fails_a_skip_total_its_quality_rows_cannot_hold(
+    completed: Path, genome: Path
+) -> None:
+    """`completion_n_below_floor_total` counts each target an Analysis skipped once; its
+    blocks' rows count attempts, so it is no greater than their sum, and equals the one
+    row's where there is one (#565 fix round 1). Nor can the planes hold that many skipped
+    cells beside the failures the manifest records, which `completion.failed_total` says."""
+    rows = analyses_rows(completed)
+    assert rows["a"]["completion_n_below_floor_total"] == "0", "fixture: nothing skipped"
+    table = completed / "analyses.tsv"
+    header, *lines = table.read_text(encoding="utf-8").splitlines()
+    names = header.split("\t")
+    at, id_at = names.index("completion_n_below_floor_total"), names.index("analysis_id")
+    edited = [header]
+    for line in lines:
+        cells = line.split("\t")
+        if cells[id_at] == "a":
+            cells[at] = "9999"
+        edited.append("\t".join(cells))
+    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+    verdict = validate_store(completed, byte_genome=genome)
+    assert verdict.failed() == {
+        "completion.below_floor_total", "completion.failed_total",
+    }, verdict.findings
+    [finding] = messages(verdict, "completion.below_floor_total")
+    assert "analysis 'a' declares completion_n_below_floor_total=9999" in finding
+
+
 @pytest.mark.parametrize(
     ("corrupt", "rule", "message"),
     [
@@ -277,10 +547,15 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
     _assert_old_checkpoint_refused(checkpoint.checkpoint_dir_for(dst), params)
     monkeypatch.setattr(complete_module, "_stream_completed_arrays", real)
     monkeypatch.chdir(tmp_path.parent)
+    _assert_uncounted_block_refused(checkpoint.checkpoint_dir_for(dst))
     # The fills of Analysis a were fitted at its reference N: a changed one is refused.
     assert_resume_refuses_changed_sample_sizes(
         source / "analyses.tsv", "a",
         lambda: resume_dense_completion(checkpoint.checkpoint_dir_for(dst)),
+        checkpoint.checkpoint_dir_for(dst),
+    )
+    assert_resume_refuses_changed_floors(
+        monkeypatch, lambda: resume_dense_completion(checkpoint.checkpoint_dir_for(dst)),
         checkpoint.checkpoint_dir_for(dst),
     )
     resume_dense_completion(checkpoint.checkpoint_dir_for(dst))  # the table as it was
@@ -318,7 +593,50 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
     with pytest.raises(ValueError, match="records no Analysis sample sizes"):
         resume_dense_completion(checkpoint)
     assert _checkpoint_bytes(checkpoint) == before
+    # One that records no observed MAF floors was not floored by them (#565).
+    path.write_text(json.dumps({k: v for k, v in params.items() if k != FLOORS_KEY}))
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(ValueError, match=f"records no {FLOORS_KEY}: its fills were not floored"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
     path.write_bytes(original)
+
+
+def _assert_uncounted_block_refused(checkpoint: Path) -> None:
+    """A 0.4.0 block checkpoint whose rows do not count their targets below the floor is
+    refused by name at the merge, never read as counting none (#565)."""
+    block = sorted((checkpoint / "blocks").glob("*.npz"))[0]
+    saved = block.read_bytes()
+    with np.load(block, allow_pickle=False) as arrays:
+        kept = {name: arrays[name] for name in arrays.files if name != "q_nfloor"}
+    assert len(kept) < len(arrays.files), "fixture: a 0.4.0 checkpoint counts its skips"
+    with open(block, "wb") as handle:
+        np.savez(handle, **kept)
+    with pytest.raises(ValueError, match=r"LD block .* holds no q_nfloor"):
+        resume_dense_completion(checkpoint)
+    block.write_bytes(saved)
+
+
+def assert_resume_refuses_changed_floors(
+    monkeypatch: pytest.MonkeyPatch, resume: Callable[[], object], checkpoint: Path
+) -> None:
+    """A resume whose source gives Analysis a another observed MAF floor than its checkpoint
+    recorded is refused by name, the checkpoint left as it was: its fills were floored by the
+    recorded one (#565, §12.1)."""
+    real = complete_module.observed_maf_floor_of
+
+    def lowered(source: Any) -> ObservedMafFloors:
+        floors = real(source)
+        return replace(floors, floors={**floors.floors, 0: floors.floors[0] / 2})
+
+    before = _checkpoint_bytes(checkpoint)
+    with monkeypatch.context() as patched:
+        patched.setattr(complete_module, "observed_maf_floor_of", lowered)
+        with pytest.raises(ValueError, match=(
+            r"observed MAF floor of Analysis a \('0\.1.*' -> '0\.05.*'\) changed"
+        )):
+            resume()
+    assert _checkpoint_bytes(checkpoint) == before
 
 
 def _without_sample_size(source: Path, copy: Path, analysis_id: str) -> Path:
@@ -380,6 +698,40 @@ def test_an_analysis_to_be_completed_without_a_sample_size_is_refused_by_name(
     assert {analysis for analysis, *_rest in cells.values() if _rest[-1]} == {"a"}, (
         "fixture: Analysis a, not b, receives fills"
     )
+
+
+def _without_frequencies(rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    """``rows`` (GWAS-VCF records) with no allele frequency: AF ``.``."""
+    return [(*row[:-1], ".") for row in rows]
+
+
+def test_an_analysis_to_be_completed_without_a_usable_frequency_is_refused_by_name(
+    genome: Path, panel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Analysis that observes no usable frequency has no observed MAF floor (#565, §12.2).
+    Refused, by name, once it has fills to fit, and no release is written; Analysis b, which
+    has none (the panel has no block on chromosome 3), completes without one, its floor
+    recorded blank."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    blank = build_study(tmp_path / "blank-a", genome, grch38_rows=_without_frequencies(
+        _GRCH38_ROWS
+    ))
+    dst = tmp_path / "refused.opengwasdb"
+    with pytest.raises(ObservedMafFloorMissing, match="Analysis a has fills to fit but no "
+                       "observed association with a usable frequency"):
+        _complete(blank, dst, panel, genome)
+    assert not dst.exists()
+
+    without_fills = build_study(
+        tmp_path / "blank-b", genome, hg19_rows=_without_frequencies(_HG19_ROWS)
+    )
+    _complete(without_fills, tmp_path / "b.opengwasdb", panel, genome)
+    records = analyses_rows(tmp_path / "b.opengwasdb")
+    assert records["b"]["completed_against"] == "EUR", "fixture: b is completed"
+    assert records["b"]["completion_n_imputed_total"] == "0"
+    assert records["b"]["completion_observed_maf_floor"] == ""
+    assert float(records["a"]["completion_observed_maf_floor"]) == pytest.approx(0.1, abs=1e-6)
+    assert validate_store(tmp_path / "b.opengwasdb", byte_genome=genome).ok
 
 
 def test_a_0_4_0_completion_against_a_block_with_no_sample_count_is_refused_before_it_runs(
@@ -840,7 +1192,7 @@ def _write_indel_evidence(directory: Path, ref: str, outcome: str) -> None:
 def test_shared_cpras_keep_only_unambiguous_alt_frequencies(
     source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    alt, ref = "0.0000000001", "0.9999999999"
+    alt, ref = "0.3", "0.7"
     # Both copies of 100021 imply the same ALT EAF in the input text.
     # At 100016 the first block implies ALT EAF 0.8 and this one 0.6.
     _write_panel_block(panel, _BLOCK, [
@@ -858,6 +1210,14 @@ def test_shared_cpras_keep_only_unambiguous_alt_frequencies(
     assert cells["1:100021:A:G"][3:] == (float(np.float32(alt)), 1)
     assert cells["1:100016:A:G"][4] == 1
     assert np.isnan(cells["1:100016:A:G"][3])
+    # No CPRA panel built from LD blocks holds two frequencies for one CPRA (#565 fix round
+    # 1: of 4,550 CPRAs in two blocks across the five HGDP+1kGP panels, every one is at an
+    # endpoint and none differs), so a release whose imputed cell stores no EAF cannot be
+    # judged against its floor and fails by name rather than passing.
+    verdict = validate_store(dst, byte_genome=genome)
+    assert verdict.failed() == {"completion.imputed_eaf"}, verdict.findings
+    [finding] = messages(verdict, "completion.imputed_eaf")
+    assert "analysis 'a' has 1 imputed cell(s)" in finding and "no EAF" in finding
 
 
 def _checkpoint_bytes(directory: Path) -> dict[Path, bytes | None]:
@@ -938,7 +1298,7 @@ def test_a_completed_dense_component_with_an_r2_pred_plane_validates(
 ) -> None:
     _r2_completed(completed)
     result = validate_store(completed, byte_genome=genome)
-    assert result.ok, result.findings
+    assert result.ok, [f for f in result.findings if f.severity.name == "ERROR"]
 
 
 def _edit_r2(store: Path, edit: Any) -> None:

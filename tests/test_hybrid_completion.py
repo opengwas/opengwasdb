@@ -545,7 +545,9 @@ def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
     output = run.output
     assert "imputed, " not in output
     assert output.count("1 imputed dense cells held after the Overflow fold") == 1, output
-    assert json.loads(output.strip().splitlines()[-1])["n_imputed"] == 1  # the CLI's summary
+    summary = json.loads(output.strip().splitlines()[-1])
+    assert summary["n_imputed"] == 1  # the CLI's summary
+    assert "n_below_floor" not in summary, "a 0.3 completion's summary is unchanged (#565)"
     file_ops.rmtree(panel)
     result = validate_store(completed)
     assert result.ok, result.errors

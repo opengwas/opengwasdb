@@ -308,7 +308,7 @@ def test_a_block_s_owned_fills_keep_their_r2_codes_into_the_shards(tmp_path):
     assert len(set(prepared["r2_code"].tolist())) == len(prepared)  # fixture first
     ceded = np.array([False, False, False, False, True])  # the block's end goes to the next
     missing = np.array([True, True, False, True, True])
-    fills, quality = _owned_rows(
+    fills, quality, _skipped = _owned_rows(
         2, BlockAnalysisResult(0.9, prepared, 0), np.ones(5, dtype=bool), ceded, missing
     )
     assert fills["r2_code"].tolist() == [254, 7, 128]

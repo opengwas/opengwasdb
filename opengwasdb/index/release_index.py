@@ -39,6 +39,9 @@ UnreadableIndex = sqlite3.OperationalError
 
 #: The `completion_quality` columns a count of its rows reads, in this order.
 QUALITY_COUNTS = ("analysis_index", "block_id", "n_imputed", "n_missing")
+#: The same, and the targets each row skipped below its Analysis's observed MAF floor, in a
+#: 0.4.0 completion's table (#565).
+QUALITY_FLOORED_COUNTS = (*QUALITY_COUNTS, "n_below_floor")
 #: The `completion_quality` columns that say which blocks it records.
 QUALITY_BLOCKS = ("analysis_index", "block_id")
 
@@ -104,8 +107,11 @@ class ReleaseIndex:
         a count column still says which blocks it records. `UnreadableIndex` when
         the table, or one of the columns, is not there.
         """
-        if columns not in (QUALITY_COUNTS, QUALITY_BLOCKS):
-            raise ValueError(f"completion_quality reads {QUALITY_COUNTS} or {QUALITY_BLOCKS}")
+        if columns not in (QUALITY_COUNTS, QUALITY_FLOORED_COUNTS, QUALITY_BLOCKS):
+            raise ValueError(
+                f"completion_quality reads {QUALITY_COUNTS}, {QUALITY_FLOORED_COUNTS} or "
+                f"{QUALITY_BLOCKS}"
+            )
         query = f"SELECT {', '.join(columns)} FROM completion_quality"
         return [tuple(row) for row in self._connection.execute(query)]
 

@@ -2289,6 +2289,8 @@ completed_against   (Reference-Completed releases only; null when unimputed)
 completion_median_pearson_r   (Reference-Completed releases only)
 completion_n_imputed_total
 completion_n_missing_total
+completion_observed_maf_floor    (0.4.0 Reference-Completed releases only, §12.2: the Analysis's observed MAF floor; blank where it has none or was not completed)
+completion_n_below_floor_total   (0.4.0 Reference-Completed releases only, §12.2: targets its LD blocks skipped below that floor)
 n_missing_se_out_of_range   (associations not stored for an SE above 65,504; required from format 0.2.3)
 eaf_orientation      (see §9.1; `passed`, `failed` or `unverified`; blank only on a store built before the check existed)
 eaf_orientation_r    (the observed correlation; blank when none was computed)
@@ -3246,7 +3248,9 @@ overwritten by an observation (a Hybrid crossover), or superseded by a missing r
 the source stored and completion carried (Ragged, ADR 0036). A Hybrid's Dense
 Component records how many attempts its crossover overwrote, per Analysis, in
 `provenance.completion.crossover_overwritten` (`n_imputed` and `n_missing`, one
-non-negative integer per Analysis; absent where there is no crossover). (Superseded 28 Nov 2026, #362: #307
+non-negative integer per Analysis; absent where there is no crossover; a 0.4.0 one adds
+`n_below_floor`, of the missing ones those skipped below the Analysis's observed MAF floor,
+#565). (Superseded 28 Nov 2026, #362: #307
 had the crossover remove the overwritten attempt from each owning block's row. That
 could not be done right where blocks overlap, since a block's row records counts and
 not which cells it attempted, and it is not done.) What the release holds is judged by
@@ -3272,6 +3276,33 @@ definitions:
   missing. It excludes a missing row the source stored and completion carried (ADR
   0036), which the release cannot tell from a failed attempt, so it is held to a bound:
   a non-negative integer no greater than the missing rows the release holds.
+
+A 0.4.0 completion also records, per Analysis, its observed MAF floor and the targets its
+blocks skipped below it (§12.2): `completion_observed_maf_floor`, the floor as the
+shortest decimal text that reads back as the same 64-bit float, blank where the Analysis has
+none or was not completed; and `completion_n_below_floor_total`, the targets it skipped,
+each counted once, as `completion_n_imputed_total` counts a cell two blocks fill once. Each
+block's `completion_quality` row counts its own skips, as `n_below_floor`, which are
+attempts, as its other counts are: a target overlapping blocks all skip is in each one's
+row, however many blocks own it, so the total is no greater than their sum and no less than
+the largest row's, and equals the one row's where an Analysis has one; each less the skipped
+cells a Hybrid's crossover overwrote (`crossover_overwritten.n_below_floor`). A shared
+endpoint (ADR 0072) is attempted, so skipped, only by the block that owns it. A skipped
+target holds nothing of its own: a Dense or Hybrid Dense Component cell stays the missing
+cell it was on a panel row, unscored (`r2_pred` 255), and a Ragged release adds no row
+there, so it is in neither `completion_n_missing_total`; a missing row the source stored
+there is carried as it stands (ADR 0036), and the target is still a skip. Nor is it a failed
+imputation: a Dense release's `n_missing_imputation_failed` counts the panel-row cells left
+missing less the skipped ones (#565 fix round 1). The CLI summary states the skips apart,
+as `n_below_floor`, the totals summed; a 0.3 completion's summary has no such key, and
+is as it was. So `analyses.tsv` carries
+each Analysis's floor and its skips, and the quality rows and the summary carry skip counts
+but no floor (ruling 5, as built). A Hybrid's crossover over a skipped cell takes it off the
+Analysis's skip total, as it takes a failed one off `n_missing_imputation_failed`; the
+row keeps it among its attempts. The table's row gains `n_below_floor INTEGER NOT NULL`
+after `n_missing` in a 0.4.0 completion, and a 0.4.0 table without it is refused (§20.0
+`completion.quality_table`); a 0.3 completion's table and `analyses.tsv` have neither
+column, and are unchanged.
 
 A Hybrid's
 crossover takes each cell it overwrites off the totals and the manifest's counts once,
@@ -3355,10 +3386,21 @@ order, and their SHA-256. Its fills were fitted, scored and scaled at those refe
 (§12.2), so a resume whose table records others, a blank filled in or moved included, is
 refused, naming each Analysis whose `sample_size` changed, and the completion restarts;
 so is a checkpoint that records none. A 0.3 completion's fit reads no `sample_size`, and
-its checkpoint records none. A checkpoint with no digest can recover by
+its checkpoint records none. A 0.4.0 checkpoint likewise records its fills' observed MAF
+floors (§12.2), `analysis_observed_maf_floors`: each Analysis's `analysis_id` and floor
+as `analyses.tsv` writes it (blank for none), in `analysis_index` order, and their SHA-256,
+the floors read again from the source on resume. A resume whose floors differ is refused,
+naming each Analysis whose floor changed; so is a checkpoint that records none. A 0.4.0
+block checkpoint also records each (Analysis, block)'s skips, `q_nfloor`, and a resume
+refuses one without them, by name; a 0.3 block checkpoint records none, and resumes as it
+did before #565. A checkpoint with no digest can recover by
 hashing and recording the panel while it contains neither prepared CPRA
 snapshots nor completed fills. Either artifact needs the digest of the panel
-that produced it. A Hybrid keeps no checkpoint of its own.
+that produced it. A Hybrid keeps no checkpoint of its own. Its Dense pass's checkpoint is in
+the staged release, which an interrupted completion discards; one a killed process leaves
+there floored each Analysis by its Overflow's observations as well (§12.2), which
+`complete-dense-resume` does not read, so that resume refuses it on the floors and says how
+to recover: run `complete-hybrid` again, which derives them anew.
 
 `completion.ld_panel` (§20.0) judges the fields on a completed release.
 
@@ -3441,7 +3483,31 @@ the cache's absolute path, so a resume opens the same cache from any directory. 
 whose code is 0, or whose Z or SE is not finite, is dropped: every fill a 0.4.0 completion
 stores is scored.
 
-**There is no score threshold and no MAF floor.** A user filters on `r2_pred` as on an
+**An observed MAF floor per Analysis, and no score threshold** (owner ruling, 7 December
+2026, #565, amending ADR 0116 decision 4). An Analysis's **observed MAF floor** is the
+smallest minor allele frequency, `min(f, 1 − f)`, over its observed associations with a
+usable frequency (finite, in `[0, 1]`: the rule admission judges a frequency by), a Hybrid's
+over both its components. A target whose panel MAF, `min(p, 1 − p)` with `p` at the
+`float32` an imputed cell stores, is below the floor is skipped: it is not a fill and not a
+failed attempt, and the Analysis's view at it is what it was before completion; a target at
+the floor is kept. A Dense or Hybrid Dense Component keeps there the missing cell its source
+held (`r2_pred` 255), as at a panel row completion never attempted; a failed attempt also
+leaves a missing cell, but `n_missing` and `n_missing_imputation_failed` count it and never a
+skip. A Ragged release holds no row at a skipped target, where a failed attempt holds a
+missing row. Skips are counted per block apart from `n_missing` (§12). An Analysis
+with no usable observed frequency has no floor, and none is assumed: completion refuses it,
+naming it, at the first LD block where it has fills to fit, as it refuses a blank reference
+N, and one that receives no fills completes, its floor blank. The evidence is #563's: on
+the composite EUR panel, which carries Pan-UKB to an allele count of 50, 84.7% of
+OGS-00027's (eQTLGen's) imputed cells sat at panel MAF below 1%, where eQTLGen publishes
+nothing and held-out calibration cannot reach; the harness's nearest proxy, its 2,172
+targets at panel MAF below 1%, covered 0.843 with a beta slope of 0.516. `validate` fails a
+release holding an imputed cell below its Analysis's recorded floor, or one with imputed
+cells and a blank floor (§20.0 `completion.below_floor`); an imputed cell that stores no
+frequency, which no floor can judge (`completion.imputed_eaf`); and a Dense record counting
+a skip as a failure (`completion.failed_total`). A 0.3 completion has no floor.
+
+A user filters on `r2_pred` as on an
 imputation INFO score. The score was calibrated against held-out observations (ADR 0116
 has the method). On eQTLGen, 6,002 masked targets in 24 Analyses, the share of
 `|beta_imp − beta_true| ≤ 1.96 × SE` was:
@@ -3921,9 +3987,9 @@ cis window, whole; both rules are withdrawn.
 
 Each completed region contains:
 
-- the full slice of Reference Variant Set variants within the region boundary;
+- the full slice of Reference Variant Set variants within the region boundary, but for a 0.4.0 completion's targets rarer in the panel than the Analysis's observed MAF floor (§12.2), at which it holds no row;
 - observed off-panel variants inside the same boundary;
-- missing-marked statistic rows (§6a, §15) for reference-panel variants that were neither observed nor imputed.
+- missing-marked statistic rows (§6a, §15) for reference-panel variants that were neither observed nor imputed, a target skipped below the floor excepted.
 
 Observed, imputed, and missing rows belong to the same ragged association sequence. Ragged Reference-Completed stores do not create a separate imputed-ragged component.
 
@@ -4700,7 +4766,10 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.imputed_total` | grid, sequence | fold | each Analysis's `completion_n_imputed_total` is exactly the cells its imputed mask marks (§12); a cell two blocks fill is one, and one they disagree on is none; every `analyses.tsv` that declares it is judged (a 0.2.3 Hybrid's root as well as its Dense Component's), and a value that is not a non-negative integer fails |
 | `completion.recorded_total` | grid, sequence | fold | an error from 0.4.0, a warning before it: when `records/complete.json` sits beside the Store, every imputed total it states is the cells the imputed mask marks (#545). The totals it states are the CLI's JSON summary `n_imputed` and the two legacy Dense lines (`Completion done: N imputed,` and `Reference completion complete: … (N imputed,`), read line by line and nothing else; a Dense pass's total counts cells an Overflow fold then replaces, so `complete-hybrid` states only the post-fold total (`CompletionOptions.report_totals`). A record with an empty stdout, no summary, or an `n_imputed` that is not a count is reported; no record beside the Store is a Skip, not a pass |
 | `completion.missing_total` | grid, sequence | fold | each Analysis's `completion_n_missing_total` against the cells the release holds no value at (§12): a Dense release's off-panel missing cells exactly, a Ragged release's missing rows as an upper bound; unreadable values fail, in every `analyses.tsv` that declares it |
-| `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's counts equal the stored cells; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held; ancestry exclusion qualifies missing-cell comparison |
+| `completion.below_floor` | grid, sequence | fold | on a 0.4.0 completed component, no imputed cell's stored frequency, the panel's, has a MAF below its Analysis's `completion_observed_maf_floor` by the kernel's own gate (`below_floor`, §12.2); an Analysis with imputed cells and a blank floor fails, as does an `analyses.tsv` without the column or with a floor that is not a frequency in `[0, 0.5]` |
+| `completion.imputed_eaf` | grid, sequence | fold | on a 0.4.0 completed component, every imputed cell stores a frequency (the panel's, §12.2): one storing none cannot be judged against a floor, and fails |
+| `completion.failed_total` | grid | fold | on a 0.4.0 completed Dense component, `provenance.completion.n_missing_imputation_failed` is the on-panel missing cells less the targets skipped below a floor (the `completion_n_below_floor_total` sum), less at most the cells left out for their SE (`se_out_of_range`): a record that counts a skip as a failure fails (§12.2) |
+| `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's `n_imputed + n_missing + n_below_floor` equal the stored imputed and on-panel missing cells, each count apart; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held less at most its `n_below_floor` (a missing row the source stored at a skipped target, carried); ancestry exclusion qualifies missing-cell comparison |
 | `associations.eaf_range` | grid, sequence | fold | no decoded frequency falls outside `[0, 1]`; skipped on a component holding none, and behind `side_tables.eaf_exceptions` where the plane cannot be decoded |
 | `associations.z_plausible` | grid, sequence | fold | on a genome-wide release -- one whose manifest declares `association_coverage` `gwas`; a cis, cis-and-signals or signals-only release is not judged -- no Analysis with at least 1,000 observed associations has more than 30% of them at 5e-8 (\|z\| ≥ `z_critical(5e-8)`); imputed cells are not counted, and a Hybrid's Analysis is judged on its counts summed over the Dense Component and the Overflow, reported once, by the component whose pass ends second. An error from `format_version` 0.2.2, a warning before it. The measured gap: the twelve mis-scaled Analyses have 81% or more of their sources' rows at 5e-8, sound ones at most 9.7% (GCST90245992, height, OGS-00011); over every published Store only GCST002047 (OGS-00005) is flagged (`benchmarks/measure_z_plausibility.py`, `docs/benchmark-output/opengwasdb_510_z_plausibility.json`; §9.2, #510). A share above \|z\| 3 is not judged: it flags sound sources published only below a p threshold (GCST90444395, GCST90271757). Catches an odds ratio stored as a log-odds ratio and a mis-scaled effect in a Store built before builds checked effects |
 | `side_tables.z_overflow` | grid, sequence | fold | the `z` overflow table describes exactly the overflow cells |
@@ -4731,7 +4800,8 @@ change to this table, which the test suite holds to the registry, in its order.
 | `clumps.counts` | release | check | for each clumped Analysis, `n_loci_5e8` equals its rows whose `lead` is their own offset and `n_unclumped_5e8` its rows marked −1 or −3, both non-negative integers with `n_loci_5e8 + n_unclumped_5e8 ≤ n_hits_5e8`; a Hybrid's, in its one `analyses.tsv`, count both components' rows; each entry's `rows_absent` and `rows_ambiguous` equal the markers' counts. Catches counts that disagree with the arrays they count, imputed rows counted as unclumped, a Hybrid that counts one component, and more loci than hits |
 | `clumps.reclump` | grid, sequence | check | runs only when `validate` is given the LD Stores (`--ld-store ANCESTRY=PATH`, each recorded Y Store with `--ld-store-y ANCESTRY=PATH` and each recorded MT Store with `--ld-store-mt ANCESTRY=PATH`), and is recorded as not run otherwise, which is not a pass. An ancestry whose recorded Y or MT Store is not given is not re-clumped, and the finding says so. Each given store's recomputed `provenance_sha256` equals its entry's; and for a seeded sample of clumped Analyses (at most 25 of those whose ancestry was given, drawn with the run's fidelity seed, `validate --fidelity-seed`, 0 unless given), clumped again from that LD Store as §18.1 says, `lead` and `r` agree row for row. The finding names the seed and the sample. It re-clumps with the step's own code (`opengwasdb.clumps.compute_clumps`), so it catches arrays changed after they were written, or clumped against another LD Store, not a defect in the step itself, which would write and re-derive the same wrong arrays; `clumps.greedy` and the tests' independent re-clump are the checks of the step. Catches the wrong LD Store, an absent row made its own lead, a present row marked absent, and a sign not flipped where a translated indel's A1 swaps |
 | `by_variant.sample` | sequence | check | sampled index cells hold the codes and exact values the sequence holds |
-| `completion.quality_table` | grid, sequence | check | the `completion_quality` table is complete and names real Analyses |
+| `completion.quality_table` | grid, sequence | check | the `completion_quality` table is complete, carries the columns its format writes (`n_below_floor` from 0.4.0), and names real Analyses |
+| `completion.below_floor_total` | grid, sequence | check | on a 0.4.0 completed component, each Analysis's `completion_n_below_floor_total` is a count, no greater than its quality rows' `n_below_floor` sum and no less than the largest one row's, and, where it has one row, equal to it; each less the skipped cells a Hybrid's crossover overwrote, which a 0.4.0 `crossover_overwritten` must record as `n_below_floor` (§12) |
 | `completion.n_missing_column` | grid, sequence | check | `analyses.tsv` carries `completion_n_imputed_total` and `completion_n_missing_total`; the rules judging each total skip a table without it |
 | `rho.members` | grid | check | a Rho Matrix records its provenance and carries its arrays |
 | `rho.analyses` | grid | check | the matrix was estimated over the release's Analyses |
@@ -4752,7 +4822,11 @@ change to this table, which the test suite holds to the registry, in its order.
 `completion.quality_counts` counts cells on the existing `ASSOCIATIONS` scan,
 without another plane read. An Analysis with **one quality row** is judged against
 the final planes as a row of attempts (§12): `n_imputed` equals the imputed mask's
-count, and `n_imputed + n_missing` equals imputed plus missing panel cells, each
+count, and the row's attempts equal imputed plus missing panel cells: on a grid, which
+holds a missing cell at each skipped target, `n_imputed + n_missing + n_below_floor` (the
+third from 0.4.0, each count read apart), and on a sequence, which holds no row at one,
+`n_imputed + n_missing`, which may fall short of the rows held by as many as its
+`n_below_floor`, as a missing row the source stored at a skipped target is carried; each
 plus, on a Hybrid's Dense Component, the attempts its crossover overwrote
 (`provenance.completion.crossover_overwritten`). A Ragged row's `n_imputed` is bounded
 instead, since a fill superseded by a carried missing row is held as missing: at least

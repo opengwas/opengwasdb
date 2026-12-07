@@ -26,6 +26,7 @@ from opengwasdb.layouts.hybrid.splice import (
     splice_release,
 )
 from opengwasdb.store.fingerprint import release_fingerprint
+from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES
 from tests.pass2_fixtures import write_vcf
 from tests.splice_releases import scores_of
@@ -66,6 +67,13 @@ def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
          "--ld-panel", str(write_panel(root / "legacy-ld-panel")),
          "--release-id", "legacy-completed")
     return root
+
+
+def _dense_completion(release: Path) -> dict[str, Any]:
+    """The Dense Component's `provenance.completion`."""
+    manifest = json.loads((release / "dense" / "manifest.json").read_text(encoding="utf-8"))
+    completion: dict[str, Any] = manifest["provenance"]["completion"]
+    return completion
 
 
 def _cli(*args: str) -> None:
@@ -222,6 +230,11 @@ def test_native_cpra_remove_and_prove_through_cli(
         assert query.lookup(["1:100015:C:A"], ["extra"]).count == 1
         expected = query.lookup(["1:100009:G:A"], ["vcf", "ssf"])
         assert expected.count > 0
+    skips = {row["analysis_id"]: row["completion_n_below_floor_total"]
+             for row in read_analyses(completed_hybrid / "analyses.tsv").rows}
+    failed = _dense_completion(completed_hybrid)["n_missing_imputation_failed"]
+    assert (skips, failed) == ({"vcf": "0", "ssf": "0", "extra": "4"}, 5), (
+        "fixture: extra skips four targets below its floor and fails none; ssf fails five")
     kept_scores = scores_of(completed_hybrid, ["vcf", "ssf"])
     destination = tmp_path / "spliced"
     args = [
@@ -246,6 +259,8 @@ def test_native_cpra_remove_and_prove_through_cli(
     assert spliced.manifest.format_version == "0.4.0"
     assert spliced.manifest.release_id != source.manifest.release_id
     assert spliced.manifest.provenance["lineage"][-1]["dropped"] == ["extra"]
+    # Dropping extra takes none of the failures with it: its missing cells are skips (#565).
+    assert _dense_completion(destination)["n_missing_imputation_failed"] == 5
     source_dbsnp = source.manifest.provenance["dbsnp"]
     assert spliced.manifest.provenance["dbsnp"]["build"] == source_dbsnp["build"]
     with spliced.query() as query:
@@ -263,6 +278,37 @@ def test_native_cpra_remove_and_prove_through_cli(
     refused = CliRunner().invoke(app, [*args, "--prove-only"])
     assert refused.exit_code == 1
     assert "cpra_reference_inputs differ" in refused.output
+
+
+def test_dropping_an_analysis_with_a_fill_left_out_for_its_se_keeps_the_failures_right(
+    study: tuple[Path, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fill whose SE is above float16's range is left missing (#338), and Dense counts that
+    cell among its failures. Dropping its Analysis takes exactly its failures with it, that
+    cell among them (#565 fix round 2): `vcf`'s three fills all left out, the source's
+    eight failures are `ssf`'s five once `vcf` is dropped, and the splice validates."""
+    from opengwasdb.completion import block
+
+    real = block.imputed_se
+    monkeypatch.setattr(block, "imputed_se", lambda *a, **k: np.asarray(real(*a, **k)) * 1e9)
+    _project_on_the_first_eigenvector(monkeypatch)
+    source, completed = tmp_path / "hybrid.opengwasdb", tmp_path / "left-out"
+    _cli("complete-hybrid", str(source), str(completed),
+         "--ld-panel", str(tmp_path / "ld-panel"), "--byte-genome", str(study[0]),
+         "--dbsnp", str(tmp_path / "dbsnp" / "table"), "--release-id", "left-out")
+    recorded = _dense_completion(completed)
+    assert recorded["se_out_of_range"]["imputed"] == [3, 0, 0], "fixture: vcf's fills left out"
+    assert recorded["n_missing_imputation_failed"] == 8, "fixture: counted as failures"
+    monkeypatch.undo()
+
+    spliced = tmp_path / "spliced"
+    result = CliRunner().invoke(app, [
+        "splice-release", str(completed), str(spliced), "--drop", "vcf",
+        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    assert _dense_completion(spliced)["n_missing_imputation_failed"] == 5
 
 
 def test_cpra_splice_refuses_changed_naming_bytes_before_staging(

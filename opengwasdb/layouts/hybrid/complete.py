@@ -49,8 +49,14 @@ from opengwasdb.completion.keys import source_records
 from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.naming import completion_dbsnp, dbsnp_checkpoint_inputs
+from opengwasdb.completion.observed_maf_floor import (
+    ObservedMafFloors,
+    below_floor_note,
+    below_floor_total,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
+from opengwasdb.completion.schema import N_BELOW_FLOOR
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
@@ -66,7 +72,7 @@ from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.layouts.dense.build import write_analyses_tsv
-from opengwasdb.layouts.dense.complete import start_dense_completion
+from opengwasdb.layouts.dense.complete import FloorSkips, start_dense_completion
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes as build_dense_top_hit_indexes
 from opengwasdb.layouts.hybrid.build import require_panel_mapped, write_variant_table
 from opengwasdb.layouts.hybrid.increment import (
@@ -76,6 +82,7 @@ from opengwasdb.layouts.hybrid.increment import (
     PinError,
 )
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, with_variant_index
+from opengwasdb.layouts.ragged.complete import observed_maf_floor_of_sequence
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.model.analyses import (
@@ -129,6 +136,9 @@ class HybridCompletionResult:
     n_off_panel: int
     n_overflow: int
     n_imputed: int
+    #: The targets its Dense Component's blocks skipped below an Analysis's observed MAF
+    #: floor (#565); None for a 0.3 completion, which has none.
+    n_below_floor: int | None = None
 
 
 @dataclass(frozen=True)
@@ -142,6 +152,9 @@ class _CompletedDense:
     alid_to_row: dict[str, int]
     encoding: StoreEncoding
     n_imputed: int
+    n_below_floor: int | None = None
+    #: What judged the cells the Dense pass skipped below the floor (#565); None for 0.3.
+    skips: FloorSkips | None = None
 
 
 @dataclass(frozen=True)
@@ -347,9 +360,12 @@ def _complete_hybrid(
             _root_analyses(src, analyses, written.left_out), axis, overflow, written,
         )
 
+    # The skips the fold left: a crossover over a skipped cell takes it off (`_unskipped`).
+    n_below_floor = None if dense.n_below_floor is None else below_floor_total(analyses)
     print(
         f"Hybrid completion done: {axis.n_imputed:,} imputed dense cells held after the "
         f"Overflow fold, {written.n_associations:,} overflow associations"
+        f"{below_floor_note(n_below_floor)}"
     )
     return HybridCompletionResult(
         output_path=dst,
@@ -359,6 +375,7 @@ def _complete_hybrid(
         n_off_panel=axis.n_off_panel,
         n_overflow=written.n_associations,
         n_imputed=axis.n_imputed,
+        n_below_floor=n_below_floor,
     )
 
 
@@ -391,6 +408,7 @@ def _complete_dense_component(
     """
     log.info("Completing Dense Component via the dense reference-completion pipeline")
     dense_dir = dense_component_path(staged_path)
+    overflow_floors = None if genome is None else _overflow_floors(src)
     dense_result = start_dense_completion(
         open_store(dense_component_path(src)),
         dense_dir,
@@ -402,6 +420,7 @@ def _complete_dense_component(
         genome,
         naming=naming,
         gated=gated,
+        also_observed=overflow_floors,
     )
     dense = open_store(dense_dir)
     with closing(dense.variant_axis(aliases=False)) as dense_axis:
@@ -415,7 +434,20 @@ def _complete_dense_component(
         # the `eaf_reference` completion added.
         encoding=dense.manifest.encoding,
         n_imputed=dense_result.n_imputed,
+        n_below_floor=dense_result.n_below_floor,
+        skips=dense_result.skips,
     )
+
+
+def _overflow_floors(src: Path) -> ObservedMafFloors:
+    """The observed MAF floors of the source's Ragged Overflow (#565): an Analysis's floor
+    is of every association it observes, its Overflow's with its Dense Component's, which
+    the Dense pipeline takes the lower of (`start_dense_completion`'s ``also_observed``)."""
+    reader = CsrReader.open(
+        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
+    )
+    ids = [a.analysis_id for a in read_analysis_records(src / "analyses.tsv")]
+    return observed_maf_floor_of_sequence(reader, ids)
 
 
 # ── Phase 2: crossover fold + shared-axis rebuild ───────────────────────────
@@ -642,13 +674,15 @@ def _root_analyses(
 @dataclass(frozen=True)
 class _Overwritten:
     """The Dense cells the crossover fold is about to replace, read once before it
-    writes, per Analysis: how many are imputed and how many missing (#362), and their SE
-    codes counted as the Dense pass counted them (#390), None for a plane with no
-    residual SE."""
+    writes, per Analysis: how many are imputed and how many missing (#362), how many of
+    the missing ones the Dense pass skipped below the Analysis's observed MAF floor rather
+    than failed to impute (#565, `FloorSkips`), and their SE codes counted as the Dense pass
+    counted them (#390), None for a plane with no residual SE."""
 
     imputed: np.ndarray
     missing: np.ndarray
     se: SeExceptionCounts | None
+    skipped: np.ndarray
 
     @classmethod
     def read(
@@ -669,10 +703,16 @@ class _Overwritten:
         if dense.encoding.se.is_residual:
             se = SeExceptionCounts.zeros(overflow.n_analyses)
             se.add(root["se"].vindex[rows, analyses], analyses, imputed.astype(np.uint8))
+        missing = status == Status.MISSING
+        skipped = (
+            missing & dense.skips.skipped(rows, analyses) if dense.skips is not None
+            else np.zeros(len(rows), dtype=bool)
+        )
         return cls(
             np.bincount(analyses[imputed], minlength=overflow.n_analyses),
-            np.bincount(analyses[status == Status.MISSING], minlength=overflow.n_analyses),
+            np.bincount(analyses[missing], minlength=overflow.n_analyses),
             se,
+            np.bincount(analyses[skipped], minlength=overflow.n_analyses),
         )
 
 
@@ -700,8 +740,10 @@ def _publish_crossover_records(
     analyses = _read_analyses(dense.dir)
     completion = dict(store.manifest.provenance["completion"])
     if overwritten is not None:
-        analyses = _reclaimed(analyses, dense, src, overwritten.imputed)
-        completion |= _less_overwritten(completion, overwritten, folded_se)
+        analyses = _unskipped(_reclaimed(analyses, dense, src, overwritten.imputed), overwritten)
+        completion |= _less_overwritten(
+            completion, overwritten, folded_se, floored=dense.skips is not None
+        )
     if left_out.any():
         log_se_out_of_range(
             left_out, [a.analysis_id for a in analyses], where="complete-hybrid, the crossovers"
@@ -719,14 +761,16 @@ def _publish_crossover_records(
 
 def _less_overwritten(
     completion: Mapping[str, Any], overwritten: _Overwritten,
-    folded_se: SeExceptionCounts | None,
+    folded_se: SeExceptionCounts | None, *, floored: bool,
 ) -> dict[str, Any]:
     """The completion record's totals less the cells the fold overwrote, and its
     `se_exceptions` less theirs plus the fold's own, for a residual SE (#362, #390)."""
     corrected: dict[str, Any] = {
         "n_imputed": int(completion["n_imputed"]) - int(overwritten.imputed.sum()),
+        # A skipped cell is not among the failed ones (#565), so only a failed one is taken off.
         "n_missing_imputation_failed": (
-            int(completion["n_missing_imputation_failed"]) - int(overwritten.missing.sum())
+            int(completion["n_missing_imputation_failed"])
+            - int((overwritten.missing - overwritten.skipped).sum())
         ),
         # What the crossover overwrote, which a block's quality row still counts as an
         # attempt (spec §12): `completion.quality_counts` needs it to judge the row.
@@ -735,6 +779,10 @@ def _less_overwritten(
             "n_missing": overwritten.missing.tolist(),
         },
     }
+    if floored:
+        # Of the missing ones, those skipped below the floor: `completion.below_floor_total`
+        # holds the skip total to the blocks' rows less these (#565 fix round 2).
+        corrected["crossover_overwritten"][N_BELOW_FLOOR] = overwritten.skipped.tolist()
     if overwritten.se is not None and folded_se is not None:
         record = corrected_se_exception_record(
             completion["se_exceptions"], overwritten.se, folded_se
@@ -742,6 +790,20 @@ def _less_overwritten(
         report_se_exceptions(record, where="complete-hybrid")
         corrected["se_exceptions"] = record
     return corrected
+
+
+def _unskipped(analyses: list[Analysis], overwritten: _Overwritten) -> list[Analysis]:
+    """``analyses`` with each skip total below the floor less the skipped cells the crossover
+    filled with an observation (#565); a 0.3 completion's records none."""
+    return [
+        a if a.completion_n_below_floor_total is None else replace(
+            a, completion_n_below_floor_total=str(
+                int(a.completion_n_below_floor_total)
+                - int(overwritten.skipped[int(a.analysis_index)])
+            ),
+        )
+        for a in analyses
+    ]
 
 
 def _reclaimed(

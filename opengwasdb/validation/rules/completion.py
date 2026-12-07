@@ -22,11 +22,17 @@ import numpy as np
 
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
-from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
+from opengwasdb.completion.observed_maf_floor import below_floor
+from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS, N_BELOW_FLOOR
+from opengwasdb.completion.se_out_of_range import LeftOut
 from opengwasdb.encoding.r2_pred import dropped_codes, score_plane_problem
-from opengwasdb.index.release_index import ReleaseIndex
+from opengwasdb.index.release_index import QUALITY_COUNTS, QUALITY_FLOORED_COUNTS, ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
-from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
+from opengwasdb.model.analyses import (
+    COMPLETION_N_BELOW_FLOOR_TOTAL,
+    COMPLETION_OBSERVED_MAF_FLOOR,
+    NON_NEGATIVE_INTEGER_OR_BLANK,
+)
 from opengwasdb.model.record_values import is_count, is_sha256
 from opengwasdb.store.arrays import MASK_PLANES, R2_PRED, mask_plane
 from opengwasdb.store_reader.analyses import read_analyses
@@ -46,7 +52,7 @@ from opengwasdb.validation.rules.csr import is_overflow
 from opengwasdb.validation.rules.encoding import plane_label
 from opengwasdb.validation.rules.release import REQUIRED, FoldByFormat
 from opengwasdb.validation.rules.variants import is_0_4_0
-from opengwasdb.validation.scans import ASSOCIATIONS, Block, sequence_offsets
+from opengwasdb.validation.scans import ASSOCIATIONS, SCAN_NAME, Block, sequence_offsets
 from opengwasdb.validation.scans import completed as release_completed
 
 #: The rule every value rule on a completed grid runs after.
@@ -512,31 +518,48 @@ def _quality_cells(_target: Target, block: Block) -> np.ndarray:
     return np.stack((block.imputed_cells, block.per_analysis(on_panel)))
 
 
-def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray]:
+def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The Store records block ids and counts, but no block-to-cell membership.
 
     Count rows as well as attempts: multiple rows cannot prove whether attempted
     cells overlap (owner ruling, 16 Nov 2026, #307). A Store Release must validate
     without an external LD panel or guesses from arbitrary block names.
+
+    A 0.4.0 row also counts, apart, the targets it skipped below the Analysis's observed
+    MAF floor (#565): its third total, never part of its missing. A 0.3 table has no such
+    column, and counts none. Last, per Analysis, the most skips any one of its rows counts.
     """
     n = _n_analyses(target)
     errors: list[str] = []
-    totals = np.zeros((2, n), dtype=np.int64)
+    totals = np.zeros((3, n), dtype=np.int64)
     row_counts = np.zeros(n, dtype=np.int64)
+    largest = np.zeros(n, dtype=np.int64)
+    floored = _scored_component(target)
     with ReleaseIndex(target.store.path) as index:
-        _validate_completion_quality_table(index, n, errors)
+        _validate_completion_quality_table(index, n, errors, floored=floored)
         if errors:
             raise ValueError("completion_quality cannot be counted: " + "; ".join(errors))
-        rows = index.completion_quality()
-    for analysis, block_id, imputed, missing in rows:
-        if not all(isinstance(value, int) and value >= 0 for value in (imputed, missing)):
-            raise ValueError(
-                f"completion_quality for analysis {analysis}, block {block_id!r} "
-                "has non-integer or negative n_imputed/n_missing"
-            )
-        totals[:, analysis] += (imputed, missing)
+        rows = index.completion_quality(QUALITY_FLOORED_COUNTS if floored else QUALITY_COUNTS)
+    for row in rows:
+        analysis, *counts = _row_counts(row)
+        totals[:, analysis] += counts
         row_counts[analysis] += 1
-    return totals, row_counts
+        largest[analysis] = max(int(largest[analysis]), counts[2])
+    return totals, row_counts, largest
+
+
+def _row_counts(row: tuple[Any, ...]) -> tuple[int, int, int, int]:
+    """One `completion_quality` row's Analysis and counts, its `N_BELOW_FLOOR` 0 where the
+    table has none; refused unless each count is a non-negative integer."""
+    analysis, block_id, *counts = row
+    if not all(isinstance(value, int) and value >= 0 for value in counts):
+        names = "/".join(["n_imputed", "n_missing", N_BELOW_FLOOR][: len(counts)])
+        raise ValueError(
+            f"completion_quality for analysis {analysis}, block {block_id!r} "
+            f"has non-integer or negative {names}"
+        )
+    imputed, missing, *below = counts
+    return analysis, imputed, missing, sum(below)
 
 
 def _ancestry_exclusions(target: Target) -> set[int]:
@@ -568,9 +591,9 @@ def _judge_quality_counts(target: Target, total: np.ndarray) -> Iterator[str]:
     `analyses.tsv` judge the release: `completion.imputed_total` and
     `completion.missing_total`.
     """
-    expected, row_counts = _quality_totals(target)
+    expected, row_counts, _largest = _quality_totals(target)
     excluded = _ancestry_exclusions(target)
-    held = np.zeros_like(expected) + total
+    held = np.zeros((2, expected.shape[1]), dtype=np.int64) + total
     overwritten, problems = _crossover_record(target, expected.shape[1])
     yield from problems
     for analysis in range(expected.shape[1]):
@@ -589,25 +612,52 @@ def _judge_attempts(
     analysis: int, row: np.ndarray, held: np.ndarray, overwritten: np.ndarray,
     *, ragged: bool, judge_sum: bool,
 ) -> Iterator[str]:
-    """One Analysis's row of `(n_imputed, n_missing)` against the `(imputed, missing)` cells
-    held and the `(imputed, missing)` attempts a crossover overwrote."""
+    """One Analysis's row of `(n_imputed, n_missing, n_below_floor)` against the
+    `(imputed, missing)` cells held and the `(imputed, missing)` attempts a crossover
+    overwrote. A grid holds a missing cell at each skipped target, besides each failed one,
+    so its attempts are all three (#565); a sequence holds no row at a skipped target."""
+    yield from _judge_imputed_attempts(analysis, int(row[0]), held, overwritten, ragged=ragged)
+    if judge_sum:
+        yield from _judge_attempt_sum(analysis, row, held, overwritten, ragged=ragged)
+
+
+def _judge_imputed_attempts(
+    analysis: int, n_imputed: int, held: np.ndarray, overwritten: np.ndarray, *, ragged: bool,
+) -> Iterator[str]:
+    """A row's `n_imputed` against the imputed cells held: exact on a grid, and on a sequence
+    bounded above by those plus the missing rows, any of which a superseded fill can be."""
     imputed, missing = int(held[0]), int(held[1])
     low = imputed + int(overwritten[0])
     high = low + (missing if ragged else 0)
-    if not low <= row[0] <= high:
+    if not low <= n_imputed <= high:
         yield (
-            f"completion_quality analysis {analysis}: n_imputed={row[0]} but the imputed "
+            f"completion_quality analysis {analysis}: n_imputed={n_imputed} but the imputed "
             f"plane marks {imputed} cell(s)"
             + (f" and a superseded fill could be any of {missing} missing row(s)" if ragged else "")
             + (f" beside {int(overwritten[0])} overwritten by an observation"
                if overwritten[0] else "")
         )
-    if judge_sum and row.sum() != imputed + missing + int(overwritten.sum()):
+
+
+def _judge_attempt_sum(
+    analysis: int, row: np.ndarray, held: np.ndarray, overwritten: np.ndarray, *, ragged: bool,
+) -> Iterator[str]:
+    """A row's attempts against the imputed and missing cells held, and those a crossover
+    overwrote: a grid's skips are among its missing cells. A sequence holds no row of its
+    own at a skipped target, but one the source stored there is carried (#565 fix round 2),
+    a missing row no attempt counts: its attempts are at most its skips fewer than held."""
+    imputed, missing = int(held[0]), int(held[1])
+    attempts = int(row[0] + row[1]) + (0 if ragged else int(row[2]))
+    found = imputed + missing + int(overwritten.sum())
+    if not attempts <= found <= attempts + (int(row[2]) if ragged else 0):
         yield (
-            f"completion_quality analysis {analysis}: n_imputed + n_missing={row.sum()} but "
+            f"completion_quality analysis {analysis}: n_imputed + n_missing"
+            f"{'' if ragged else ' + n_below_floor'}={attempts} but "
             f"the planes hold {imputed + missing} imputed or missing panel cell(s)"
             + (f" and {int(overwritten.sum())} overwritten by an observation"
                if overwritten.any() else "")
+            + (f", more than its {int(row[2])} skipped target(s) a source row may hold"
+               if ragged and row[2] else "")
         )
 
 
@@ -626,6 +676,24 @@ def _crossover_record(target: Target, n_analyses: int) -> tuple[np.ndarray, list
             f"(n_imputed, n_missing) of {n_analyses} non-negative integers"
         ]
     return np.array(columns, dtype=np.int64), []
+
+
+def _crossover_skips(target: Target, n_analyses: int) -> tuple[np.ndarray, list[str]]:
+    """Per Analysis, the skipped cells a Hybrid's crossover overwrote, from its Dense
+    Component's `crossover_overwritten.n_below_floor`, which a 0.4.0 one records wherever it
+    records a crossover (#565 fix round 2); zeros where it records none."""
+    none = np.zeros(n_analyses, dtype=np.int64)
+    record = target.store.manifest.provenance.get("completion", {}).get("crossover_overwritten")
+    if not target.is_component or record is None:
+        return none, []
+    column = _counts_column(record, N_BELOW_FLOOR, n_analyses)
+    if column is None:
+        return none, [
+            f"provenance.completion.crossover_overwritten.{N_BELOW_FLOOR} is not a list of "
+            f"{n_analyses} non-negative integers: a 0.4.0 crossover records the skipped "
+            "cells it overwrote"
+        ]
+    return np.array(column, dtype=np.int64), []
 
 
 def _counts_column(record: object, key: str, n: int) -> list[int] | None:
@@ -751,6 +819,201 @@ def _read_a_native_panel(record: Mapping[str, Any]) -> bool:
     return native or any(key in record for key in LINEAGE_FIELDS)
 
 
+def _recorded_floors(target: Target) -> np.ndarray | str:
+    """Each Analysis's observed MAF floor as its `analyses.tsv` records it (#565), NaN where
+    it records none; or, where the table cannot say, why."""
+    def read() -> np.ndarray | str:
+        table = target.analyses
+        if COMPLETION_OBSERVED_MAF_FLOOR not in table.fieldnames:
+            return (
+                f"{target.store.analyses_path.name} records no {COMPLETION_OBSERVED_MAF_FLOOR}: "
+                "a 0.4.0 completion records the floor it skipped each Analysis's rarer targets "
+                "below (spec §12.2)"
+            )
+        floors = np.full(_n_analyses(target), np.nan)
+        for row in table.rows:
+            text = row.get(COMPLETION_OBSERVED_MAF_FLOOR) or ""
+            index = _count(row.get("analysis_index"))
+            floor = _floor_value(text)
+            if floor is None:
+                return (
+                    f"analysis {row.get('analysis_id', '')!r} has "
+                    f"{COMPLETION_OBSERVED_MAF_FLOOR}={text!r}, which is not a frequency"
+                )
+            if index is not None and index < len(floors):
+                floors[index] = floor
+        return floors
+
+    return target.remember(_FLOORS, read, until=SCAN_NAME)
+
+
+#: What `_recorded_floors` remembers for the association scan.
+_FLOORS = "completion.recorded_observed_maf_floors"
+
+
+def _floor_value(text: str) -> float | None:
+    """A recorded floor: NaN for a blank, None for anything but a frequency."""
+    if not text:
+        return float("nan")
+    try:
+        floor = float(text)
+    except ValueError:
+        return None
+    return floor if 0.0 <= floor <= 0.5 else None
+
+
+def _below_floor_imputed(target: Target, block: Block) -> np.ndarray:
+    """Per Analysis, its imputed cells, and those whose stored frequency, the panel's, is
+    rarer than its recorded floor, by the kernel's own gate (`observed_maf_floor.below_floor`).
+    A cell storing no frequency is `completion.imputed_eaf`'s to report."""
+    floors = _recorded_floors(target)
+    if isinstance(floors, str) or block.imputed is None:
+        return np.zeros((2, block.n_analyses), dtype=np.int64)
+    imputed = block.imputed == 1
+    if block.eaf is None:
+        return np.stack((block.per_analysis(imputed), np.zeros(block.n_analyses, np.int64)))
+    floor = floors if block.analysis is None else floors[block.analysis]
+    below = imputed & below_floor(block.eaf, floor)
+    return np.stack((block.per_analysis(imputed), block.per_analysis(below)))
+
+
+def _judge_below_floor(target: Target, total: np.ndarray) -> Iterator[str]:
+    """A 0.4.0 completion imputes no target rarer in the panel than its Analysis's observed
+    MAF floor (#565, spec §12.2): a cell that is was filled by a writer that ignored it. An
+    Analysis with imputed cells records its floor: a blank one is absence, which only an
+    Analysis completion gave no fill may record, and no cell is judged against it."""
+    floors = _recorded_floors(target)
+    if isinstance(floors, str):
+        yield floors
+        return
+    imputed, below = np.zeros((2, _n_analyses(target)), dtype=np.int64) + total
+    ids = _analysis_ids(target)
+    for at in np.flatnonzero((imputed > 0) & np.isnan(floors)).tolist():
+        yield (
+            f"analysis {ids.get(at, str(at))!r} has {int(imputed[at])} imputed cell(s) in "
+            f"{_mask_label(target)} but a blank {COMPLETION_OBSERVED_MAF_FLOOR}, so none can "
+            "be judged against it; a 0.4.0 completion records the floor of every Analysis it "
+            "fills (spec §12.2)"
+        )
+    for at in np.flatnonzero(below).tolist():
+        yield (
+            f"analysis {ids.get(at, str(at))!r} has {int(below[at])} imputed "
+            f"cell(s) in {_mask_label(target)} whose panel MAF is below its "
+            f"{COMPLETION_OBSERVED_MAF_FLOOR} ({float(floors[at])!r}); a 0.4.0 completion "
+            "imputes no target rarer than its Analysis's observed associations"
+        )
+
+
+def _analysis_ids(target: Target) -> dict[int, str]:
+    """Each Analysis's id by its `analysis_index`."""
+    return {
+        index: row.get("analysis_id", "") for row in target.analyses.rows
+        if (index := _count(row.get("analysis_index"))) is not None
+    }
+
+
+def _imputed_without_eaf(_target: Target, block: Block) -> np.ndarray:
+    """Per Analysis, its imputed cells that store no frequency: none can be judged against
+    the floor, and a 0.4.0 imputed cell stores the panel's (`completion.reference_eaf`)."""
+    if block.imputed is None:
+        return np.zeros(block.n_analyses, dtype=np.int64)
+    imputed = block.imputed == 1
+    return block.per_analysis(imputed if block.eaf is None else imputed & np.isnan(block.eaf))
+
+
+def _judge_imputed_eaf(target: Target, total: np.ndarray) -> Iterator[str]:
+    """An imputed cell of a 0.4.0 completion stores the panel's frequency (#565 fix round 1):
+    one with no EAF passes no floor it was never judged by."""
+    counts = np.zeros(_n_analyses(target), dtype=np.int64) + total
+    ids = _analysis_ids(target)
+    for at in np.flatnonzero(counts).tolist():
+        yield (
+            f"analysis {ids.get(at, str(at))!r} has {int(counts[at])} imputed cell(s) in "
+            f"{_mask_label(target)} with no EAF, so none can be judged against its "
+            f"{COMPLETION_OBSERVED_MAF_FLOOR}; a 0.4.0 completion stores the panel's frequency "
+            "at each cell it fills (spec §12.2)"
+        )
+
+
+def _on_panel_missing(_target: Target, block: Block) -> np.ndarray:
+    """Per Analysis, the cells a grid holds missing on a panel row."""
+    if block.on_panel is None:
+        return np.zeros(block.n_analyses, dtype=np.int64)
+    return block.per_analysis(block.z_missing & (block.on_panel[:, None] == 1))
+
+
+def _judge_failed_total(target: Target, total: np.ndarray) -> Iterator[str]:
+    """A 0.4.0 Dense completion's `n_missing_imputation_failed` counts the on-panel cells it
+    left missing, less the targets it skipped below a floor, which `analyses.tsv` counts
+    apart (#565 fix round 1, spec §12.2), and less at most the cells it left out for their
+    SE (#338), which are missing too and may sit on a panel row. A record that counts a
+    skip as a failure as well holds more failures than the planes can."""
+    completion = _panel_record(target)
+    failed = completion.get("n_missing_imputation_failed")
+    if not isinstance(failed, int) or not is_count(failed):
+        yield f"provenance.completion.n_missing_imputation_failed is {failed!r}, not a count"
+        return
+    n = _n_analyses(target)
+    declared, problems = _declared_totals(
+        target.store.analyses_path, n, COMPLETION_N_BELOW_FLOOR_TOTAL
+    )
+    if problems:  # `completion.below_floor_total` reports them
+        return
+    try:
+        left = int(LeftOut.from_provenance(completion, n).total.sum())
+    except ValueError as error:
+        yield str(error)
+        return
+    missing, skipped = int(np.sum(total)), sum(count for _row, _at, count in declared)
+    if not missing - skipped - left <= failed <= missing - skipped:
+        yield (
+            f"provenance.completion.n_missing_imputation_failed={failed} but the planes hold "
+            f"{missing} on-panel missing cell(s), {skipped} of them skipped below an "
+            f"Analysis's observed MAF floor ({COMPLETION_N_BELOW_FLOOR_TOTAL}) and at most "
+            f"{left} left out for their SE: a skipped target is no failed imputation"
+        )
+
+
+def below_floor_total(target: Target) -> Iterator[str]:
+    """Each Analysis's `completion_n_below_floor_total` counts the targets it skipped once
+    (#565, spec §12), less the skipped cells a Hybrid's crossover filled with an observation
+    (`crossover_overwritten.n_below_floor`). Where one block's row holds every skip it is
+    that row's less those, exactly; where rows overlap, at most their sum less those, and at
+    least the largest row's less those, as a target one block skipped is skipped (#565 fix
+    round 2)."""
+    n = _n_analyses(target)
+    try:
+        totals, row_counts, largest = _quality_totals(target)
+    except ValueError as error:
+        yield str(error)
+        return
+    overwritten, problems = _crossover_skips(target, n)
+    yield from problems
+    path = target.store.analyses_path
+    if COMPLETION_N_BELOW_FLOOR_TOTAL not in target.analyses.fieldnames:
+        yield (
+            f"{path.name} records no {COMPLETION_N_BELOW_FLOOR_TOTAL}: a 0.4.0 completion "
+            "counts the targets it skipped below each Analysis's observed MAF floor"
+        )
+        return
+    declared, problems = _declared_totals(path, n, COMPLETION_N_BELOW_FLOOR_TOTAL)
+    yield from problems
+    for row, at, count in declared:
+        less = int(overwritten[at])
+        high = int(totals[2, at]) - less
+        low = high if row_counts[at] == 1 else int(largest[at]) - less
+        if not low <= count <= high:
+            yield (
+                f"analysis {row.get('analysis_id', '')!r} declares "
+                f"{COMPLETION_N_BELOW_FLOOR_TOTAL}={count} but its {int(row_counts[at])} "
+                f"completion_quality row(s) count {int(totals[2, at])} skipped attempt(s), "
+                f"the most in one {int(largest[at])}"
+                + (f", {less} of its skipped cells overwritten by an observation"
+                   if less else "")
+                + (", so it must equal that less those" if low == high else "")
+            )
+
+
 CHECKS: tuple[Rule, ...] = (
     Check(name=MASK, kinds=Kind.GRID | Kind.CSR, when=completed, after=(REQUIRED,), run=mask),
     Check(
@@ -851,6 +1114,28 @@ RULES: tuple[Rule, ...] = (
         when=completed,
     ),
     value_fold(
+        "completion.below_floor",
+        np.zeros((), dtype=np.int64),
+        _below_floor_imputed,
+        _judge_below_floor,
+        when=_scored_component,
+    ),
+    value_fold(
+        "completion.imputed_eaf",
+        np.zeros((), dtype=np.int64),
+        _imputed_without_eaf,
+        _judge_imputed_eaf,
+        when=_scored_component,
+    ),
+    value_fold(
+        "completion.failed_total",
+        np.zeros((), dtype=np.int64),
+        _on_panel_missing,
+        _judge_failed_total,
+        when=_scored_component,
+        kinds=Kind.GRID,
+    ),
+    value_fold(
         "completion.quality_counts",
         np.zeros((), dtype=np.int64),
         _quality_cells,
@@ -868,10 +1153,13 @@ def _n_analyses(target: Target) -> int:
 
 
 def quality_table(target: Target) -> Iterator[str]:
-    """A completed component's `completion_quality` table, against its Analyses."""
+    """A completed component's `completion_quality` table, against its Analyses and the
+    columns its format writes."""
     errors: list[str] = []
     with ReleaseIndex(target.store.path) as index:
-        _validate_completion_quality_table(index, _n_analyses(target), errors)
+        _validate_completion_quality_table(
+            index, _n_analyses(target), errors, floored=_scored_component(target)
+        )
     yield from errors
 
 
@@ -886,7 +1174,7 @@ def n_missing_column(target: Target) -> Iterator[str]:
 
 
 def _validate_completion_quality_table(
-    index: ReleaseIndex, n_analyses: int, errors: list[str]
+    index: ReleaseIndex, n_analyses: int, errors: list[str], *, floored: bool
 ) -> None:
     """Seam: the completion_quality table exists, is complete, and is in range.
 
@@ -895,6 +1183,8 @@ def _validate_completion_quality_table(
     validator rule that decision says must stand in for the database engine's
     constraint, and it is shared by Dense and Ragged Reference-Completed
     stores so a quality row can never describe an Analysis that does not exist.
+    A 0.4.0 (``floored``) table also counts each row's skipped targets (#565): one
+    without the column is refused, never read as a table that skipped none.
     """
     if "completion_quality" not in index.names(tables_only=True):
         errors.append(
@@ -902,7 +1192,7 @@ def _validate_completion_quality_table(
         )
         return
     cols = index.completion_quality_columns()
-    required = COMPLETION_QUALITY_COLUMNS
+    required = COMPLETION_QUALITY_COLUMNS | ({N_BELOW_FLOOR} if floored else set())
     missing_cols = required - cols
     if missing_cols:
         errors.append(
@@ -925,6 +1215,13 @@ METADATA_RULES: tuple[Rule, ...] = (
         when=completed,
         after=(REQUIRED,),
         run=quality_table,
+    ),
+    Check(
+        name="completion.below_floor_total",
+        kinds=VALUE_KINDS,
+        when=_scored_component,
+        after=(REQUIRED, "analyses.readable"),
+        run=below_floor_total,
     ),
     Check(
         name="completion.n_missing_column",

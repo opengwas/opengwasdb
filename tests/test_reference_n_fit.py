@@ -62,7 +62,7 @@ def _complete(z, se, values, vectors, *, n=None, scoring=True):
     positions = np.arange(len(z), dtype=np.int64) * 100 + 1_000
     return complete_block_for_analysis(
         z, se, eaf, positions, vectors, values, min_cor=0.7,
-        scoring=FillScoring(_REFERENCE_N, score_basis(values, vectors, 10_000))
+        scoring=FillScoring(_REFERENCE_N, score_basis(values, vectors, 10_000), 0.0)
         if scoring else None,
         n_dense=n,
     )
@@ -169,7 +169,7 @@ def test_without_a_per_tag_n_the_fit_and_beta_are_the_0_3_kernels(
     basis = score_basis(*load_ld_eigenvectors(block, 0.95), 500)
     scored = complete_block_for_analysis(
         z, se, eaf, positions, vectors, values, min_cor=0.7,
-        scoring=FillScoring(_REFERENCE_N, basis),
+        scoring=FillScoring(_REFERENCE_N, basis, 0.0),
     )
 
     # The fixture is a real fit: every target passes the gate, as the base branch's did.
@@ -224,7 +224,7 @@ def _worked(
     monkeypatch.setattr(kernel, "impute_z_block", fit)
     result = complete_block_for_analysis(
         z, se, _WORKED_EAF, np.arange(7, dtype=np.int64), vectors, values, min_cor=0.7,
-        scoring=FillScoring(_REFERENCE_N, score_basis(values, vectors, panel_n)),
+        scoring=FillScoring(_REFERENCE_N, score_basis(values, vectors, panel_n), 0.0),
         n_dense=n_dense,
     )
     assert result.n_missing == 4 - len(result.fills)
@@ -276,3 +276,51 @@ def test_a_larger_panel_shrinks_the_score_less(monkeypatch: pytest.MonkeyPatch) 
     148, and a target in the group scores 0.98 - 0.98/148 = 0.973378: code 247."""
     fills = _worked(monkeypatch, panel_n=10_000)
     assert fills["r2_code"].tolist() == [247, 247]
+
+
+# ── Seam 5: the Analysis's observed MAF floor (#565) ──────────────────────────────────────
+
+#: The floor of an Analysis whose rarest observed association has EAF 0.05, as the Store
+#: holds it (a `float32`): rows 0-2 are its tags, row 3 a tag at panel MAF 0.001, which is
+#: fitted like any other; rows 4-7 are targets at panel MAF 0.004, 0.05 (the floor itself),
+#: 0.05 from the other allele, and 0.3.
+_FLOOR = float(np.float32(0.05))
+_FLOORED_EAF = np.array([0.2, 0.2, 0.2, 0.999, 0.004, 0.05, 0.95, 0.3])
+
+
+def test_a_target_rarer_than_the_analysis_s_observed_floor_is_skipped_and_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every target is in perfect LD with the tags, so each would be filled: the one at
+    panel MAF 0.004 is below the floor, skipped and counted apart from the missing; the
+    one at the floor, and the one at it from the other allele, are kept."""
+    vectors = np.full((8, 1), 1 / np.sqrt(8))
+    values = np.array([8.0])
+    z = np.array([3.0, 3.0, 3.0, 3.0, *[np.nan] * 4])
+    se = np.where(np.isnan(z), np.nan, 0.1)
+    monkeypatch.setattr(
+        kernel, "impute_z_block", lambda *_a, **_k: (np.full(8, 3.0), 0.95)
+    )
+
+    def complete(floor: float):
+        return complete_block_for_analysis(
+            z, se, _FLOORED_EAF, np.arange(8, dtype=np.int64), vectors, values, min_cor=0.7,
+            scoring=FillScoring(_REFERENCE_N, score_basis(values, vectors, 400), floor),
+        )
+
+    unfloored = complete(0.0)
+    assert unfloored.fills["local_index"].tolist() == [4, 5, 6, 7], "fixture: all filled"
+    assert len(unfloored.below_floor) == 0 and unfloored.n_missing == 0
+
+    floored = complete(_FLOOR)
+    assert floored.fills["local_index"].tolist() == [5, 6, 7]
+    assert floored.below_floor.tolist() == [4]
+    assert floored.n_missing == 0
+    # What it keeps is what the unfloored kernel gave: the floor gates targets, not the fit.
+    assert floored.fills.tolist() == unfloored.fills[1:].tolist()
+
+
+def test_a_0_3_completion_has_no_floor() -> None:
+    z, se, _n, values, vectors, _ = _groups()
+    result = _complete(z, se, values, vectors, scoring=False)
+    assert len(result.fills) == 1 and len(result.below_floor) == 0

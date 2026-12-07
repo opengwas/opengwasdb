@@ -26,6 +26,7 @@ from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store.open import open_store
+from opengwasdb.store_reader.associations import Cells, DenseGridReader, Status
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.dbsnp import PROVENANCE, SNV_RSID, DbsnpError, DbsnpRsids
 from opengwasdb.variants.reference import (
@@ -592,6 +593,7 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     assert root["cpra_normal_form"] == dense["cpra_normal_form"]
     for key in ("reference_sequence", "admission"):
         assert root["provenance"][key] == dense["provenance"][key]
+    _the_floor_skips_are_summed(dest, json.loads(completed.output.splitlines()[-1]))
     for manifest in (root, dense):
         assert manifest["provenance"]["source_release_id"] == "r"
     root_completion = root["provenance"]["completion"]
@@ -617,6 +619,9 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     _the_reader_gives_each_fill_its_effective_n_and_se(src, dest)
     verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
     assert verdict.ok, verdict.findings
+    _the_floor_is_of_every_association_an_analysis_observes(dest)
+    _a_crossover_onto_a_skipped_cell_is_neither_a_skip_nor_a_failure(dest)
+    _a_skip_recorded_as_a_failure_s_crossover_fails(dest, genome, table)
     # The Overflow is observed by construction: it holds no mask of either kind (ADR 0026).
     overflow = open_release(dest).arrays()["ragged"]
     assert not {"imputed", "r2_pred"} & set(overflow)
@@ -634,6 +639,129 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
         assert [(v["cpra"], v["rsid"]) for v in named.values()] == [("1:100016:A:G", "rs16")]
         assert [r["rsid"] for r in query.variants(["rs12"]).values()] == ["rs12"]
         assert query.variants(["rs13"]) == {}
+
+
+def test_an_interrupted_hybrid_completion_is_recovered_by_running_it_again(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Hybrid keeps no checkpoint of its own (§12.1): its Dense pass's is in the staged
+    release, and a process killed mid-pass leaves it there. That pass floored each Analysis
+    by its Overflow's observations too (`extra`'s floor is its Overflow's alone, #565), which
+    `complete-dense-resume` does not read, so it refuses the checkpoint and says to rerun
+    `complete-hybrid`, never to restore the source or `--overwrite` (#565 fix round 1); a
+    rerun completes."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.dense.complete import resume_dense_completion
+    from opengwasdb.store import open as store_open
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+
+    write_vcf(tmp_path / "overflow.vcf", [("1", 100_011, "C", "T", -0.2, 0.1, 0.7)])
+    src = _build_hybrid(tmp_path, study)
+    panel = write_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    args = [
+        "complete-hybrid", str(src), str(tmp_path / "completed"), "--ld-panel", str(panel),
+        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+    ]
+
+    def killed(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated kill after the block checkpoints")
+
+    with monkeypatch.context() as kill:
+        kill.setattr(dense_complete, "_stream_completed_arrays", killed)
+        kill.setattr(store_open, "_discard_staging_work_dir", lambda *_args: None)
+        interrupted = CliRunner().invoke(app, args)
+    assert isinstance(interrupted.exception, RuntimeError), interrupted.output
+    [checkpoint] = tmp_path.glob(".completed.tmp.*/.dense.checkpoint")
+    assert list((checkpoint / "blocks").iterdir()), "fixture: the pass checkpointed its blocks"
+
+    with pytest.raises(ValueError, match=r"Analysis extra .*changed") as refused:
+        resume_dense_completion(checkpoint)
+    assert f"rerun complete-hybrid on {src}" in str(refused.value)
+    assert "--overwrite" not in str(refused.value) and "Restore" not in str(refused.value)
+
+    rerun = CliRunner().invoke(app, args)
+    assert rerun.exit_code == 0, (rerun.output, rerun.exception)
+
+
+def _the_floor_is_of_every_association_an_analysis_observes(dest: Path) -> None:
+    """Analysis `extra` observes nothing in the source's Dense Component: its observed MAF
+    floor is its Overflow's, 0.3 (`1:100011:C:T` at 0.7; `1:100015:C:A` is at 0.45), and the
+    Hybrid's one `analyses.tsv` records it (#565). The others' are their grids'."""
+    from tests.test_cpra_completion import analyses_rows
+
+    rows = analyses_rows(dest)
+    assert not (dest / "dense" / "analyses.tsv").exists()
+    floors = {k: row["completion_observed_maf_floor"] for k, row in rows.items()}
+    assert float(floors["extra"]) == pytest.approx(0.3, abs=1e-6), floors
+    assert float(floors["vcf"]) == pytest.approx(0.1, abs=1e-6), floors
+    assert all(row["completion_n_below_floor_total"].isdigit() for row in rows.values())
+
+
+def _a_crossover_onto_a_skipped_cell_is_neither_a_skip_nor_a_failure(dest: Path) -> None:
+    """Analysis `extra`'s floor, 0.3, is above every panel MAF of the block, so the Dense
+    pass skipped each of its targets, `1:100011:C:T` (panel MAF 0.2) among them; the
+    crossover then folds its Overflow observation into that cell (#565 fix round 1). The
+    fold takes it off `extra`'s skips, as it takes an overwritten fill off its imputed
+    total, and off nothing else: a skipped cell was never a failed imputation, so the
+    manifest's `n_missing_imputation_failed` is the Dense pass's, the panel-row cells left
+    missing less the skips."""
+    from tests.test_cpra_completion import analyses_rows
+
+    dense = json.loads((dest / "dense" / "manifest.json").read_text())["provenance"]
+    overwritten = dense["completion"]["crossover_overwritten"]
+    assert overwritten["n_missing"][2] == 1, "fixture: the crossover lands on extra's skip"
+    rows = analyses_rows(dest)
+    assert rows["extra"]["completion_n_below_floor_total"] == "4"
+    component = open_store(dest / "dense")
+    arrays = component.arrays(mode="r")
+    grid = DenseGridReader.open(arrays, component.manifest.encoding, source="the test")
+    on_panel = np.flatnonzero(np.asarray(arrays["on_panel"][...]))
+    cells = np.stack(np.meshgrid(on_panel, np.arange(grid.n_analyses), indexing="ij"))
+    pairs = Cells.pairs(cells[0].ravel(), cells[1].ravel())
+    status = grid.read(pairs, expect_spaces=grid.spaces).status
+    missing_on_panel = int((status == Status.MISSING).sum())
+    rows = analyses_rows(dest)
+    skipped = sum(int(r["completion_n_below_floor_total"]) for r in rows.values())
+    assert dense["completion"]["n_missing_imputation_failed"] == missing_on_panel - skipped
+
+
+def _a_skip_recorded_as_a_failure_s_crossover_fails(dest: Path, genome: Path, table: Path) -> None:
+    """The crossover overwrote one of `extra`'s skipped cells, so its one quality row's five
+    skips are four held (§20.0: equal, not at most). A record that says the overwritten cell
+    was a failure instead, its skips 5 and the Dense failures 4, leaves every total in its
+    bounds, and only the crossover's own count of the skips it overwrote can say otherwise
+    (#565 fix round 2). Last, as it edits ``dest``."""
+    from opengwasdb.validation.validate import validate_store
+    from tests.test_cpra_completion import analyses_rows
+
+    assert analyses_rows(dest)["extra"]["completion_n_below_floor_total"] == "4", "fixture"
+    lines = (dest / "analyses.tsv").read_text(encoding="utf-8").splitlines()
+    names = lines[0].split("\t")
+    at, id_at = names.index("completion_n_below_floor_total"), names.index("analysis_id")
+    for k, line in enumerate(lines[1:], start=1):
+        cells = line.split("\t")
+        if cells[id_at] == "extra":
+            cells[at] = "5"
+        lines[k] = "\t".join(cells)
+    (dest / "analyses.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    manifest = json.loads((dest / "dense" / "manifest.json").read_text())
+    completion = manifest["provenance"]["completion"]
+    assert completion["n_missing_imputation_failed"] == 5, "fixture"
+    completion["n_missing_imputation_failed"] = 4
+    (dest / "dense" / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
+    assert verdict.failed() == {"completion.below_floor_total"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor_total")]
+    assert "analysis 'extra' declares completion_n_below_floor_total=5" in finding
+
+
+def _the_floor_skips_are_summed(dest: Path, summary: dict) -> None:
+    """The CLI summary's `n_below_floor` is the Analyses' recorded skips, summed (#565)."""
+    from tests.test_cpra_completion import analyses_rows
+
+    rows = analyses_rows(dest).values()
+    assert summary["n_below_floor"] == sum(int(r["completion_n_below_floor_total"]) for r in rows)
 
 
 #: The panel block's tags (`test_cpra_completion.write_panel`) by CPRA, with the panel's
