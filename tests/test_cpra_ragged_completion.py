@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
+from opengwasdb.completion.impute import min_observed_points
 from opengwasdb.completion.r2_score import ReferenceNMissing
 from opengwasdb.completion.regions import region_blocks
 from opengwasdb.layouts.ragged import complete
@@ -75,13 +76,14 @@ PANEL_ROWS = [
 ]
 
 
-def make_inputs(tmp_path: Path) -> _Inputs:
-    """The observed Ragged study, its genome, dbSNP table and on-read panel, under `tmp_path`."""
+def make_inputs(tmp_path: Path, rows: list[tuple] = _A) -> _Inputs:
+    """The observed Ragged study (Analysis a's `rows`), its genome, dbSNP table and on-read
+    panel, under `tmp_path`."""
     genome = primary_genome(tmp_path / "genome.bytes")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = tmp_path / "panel"
     _write_panel_block(panel, PANEL_BLOCK, PANEL_ROWS)
-    _source(tmp_path / "a.tsv.gz", _A)
+    _source(tmp_path / "a.tsv.gz", rows)
     manifest = tmp_path / "analyses.tsv"
     manifest.write_text(
         "analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build"
@@ -234,6 +236,30 @@ def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
 ) -> None:
     """§12.2: an Analysis without a reference N is refused, by name, once it has fills to
     fit, and no release is written; one that receives no fills completes without it."""
+    # The production fit, unmocked, on the study without its 1:100011 row: the Analysis has
+    # three observed tags in the panel's one block (the left-aligned deletion at 100004 is
+    # its 100005 row) and missing rows it owns there, one tag short of the fit's polynomial
+    # gate (`impute.min_observed_points`). It gets no fills, so completes with or without N.
+    (tmp_path / "few").mkdir()
+    few = make_inputs(tmp_path / "few", [row for row in _A if row[1] != 100_011])
+    tags = [c for c in values(few.source) if 100_004 <= int(c.split(":")[1]) <= 100_022]
+    assert len(tags) == 3 == min_observed_points() - 1, f"fixture: three tags, {tags}"
+    short = {}
+    for name in ("kept", "blank"):
+        source = few.source if name == "kept" else _without_sample_size(
+            few.source, tmp_path / "few-blank", "a"
+        )
+        args = few.complete_args(tmp_path / f"few-{name}.opengwasdb")
+        args[1] = str(source)
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, (name, result.output, result.exception)
+        short[name] = values(tmp_path / f"few-{name}.opengwasdb")
+    np.testing.assert_equal(short["blank"], short["kept"])  # NaN-aware: a missing row's z
+    filled = {c for c, cell in short["kept"].items() if np.isfinite(cell[1])}
+    assert filled == {c for c, cell in values(few.source).items() if np.isfinite(cell[1])}, (
+        "fixture: the production fit writes no fills"
+    )
+
     _project_on_the_first_eigenvector(monkeypatch)
     blank = _without_sample_size(inputs.source, tmp_path / "blank", "a")
     args = inputs.complete_args(tmp_path / "refused")

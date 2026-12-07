@@ -143,8 +143,9 @@ without a version move.
       refuses it: the Z fit's warning and fallback do not apply.
     - *Refusals come before work, where the input says enough.* A Gram cache that is not
       ready is refused before the destination is claimed. An Analysis without a positive
-      `sample_size` is refused, by name, at the first block where it has fills to fit (at
-      least two observed tags and a missing row it owns), and no release is written; one
+      `sample_size` is refused, by name, at the first block where it has fills to fit (a
+      missing row it owns, and the four observed tags the fit's polynomial rescale needs,
+      `impute.min_observed_points`), and no release is written; one
       that receives no fills completes without it, as §12.2 says (the final review, which
       found the earlier rule, refusing every Analysis to be completed before the
       destination was claimed, refused Ragged Analyses whose regions meet no panel block); a block with no panel n once the gate has read the manifest, before any

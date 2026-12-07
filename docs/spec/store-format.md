@@ -3366,7 +3366,8 @@ from its `r2_pred` score (§15.1). A 0.3-series completion holds `imputed` and n
 `sample_size_kind`: `total`, `case_control`, `effective` or `variant_level`. There is no
 other column. Completion refuses, naming the Analysis, to give fills to an Analysis whose
 `sample_size` is blank or not positive. It refuses when it reaches the first LD block where
-that Analysis has fills to fit (at least two observed tags and a missing row it owns), so
+that Analysis has fills to fit (a missing row it owns, and the four observed tags the fit's
+polynomial rescale needs, `impute.min_observed_points`), so
 no release is written; an Analysis that receives no fills completes without one. The case-control scale cancels out of the SE,
 because `s` below is measured on the Analysis's own SEs.
 
@@ -3382,7 +3383,7 @@ For an accepted fill at panel EAF `p`, with `h = 2p(1 − p)` and `r` its decode
   (`a = 1`, `z̃ = z`). A Ragged completion logs, per Analysis and LD block, how many
   observed tags whose `n` holds the missing code it gave `reference_n` while preparing the
   fit: a count of substitutions, not of fits, since the kernel may still skip the block
-  (fewer than two tags).
+  (fewer than four tags, the polynomial rescale's minimum).
 - `s`, the Analysis's SE scale in the block, is the median, over the block's observed
   tags with a finite SE and 0 < p < 1, of `se × sqrt(h × n)`, with `n` as above. It is ADR
   0029's SE-scale median with each tag's N inside the root.

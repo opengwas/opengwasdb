@@ -28,7 +28,7 @@ import numpy as np
 from opengwasdb.admission.cells import admissible
 from opengwasdb.build.phenotype_sd import usable_sample_sizes
 from opengwasdb.completion.checkpoint import BLOCK_FILL_DTYPE, BlockCompletionResult, QualityRow
-from opengwasdb.completion.impute import impute_z_block, scalar_n_se
+from opengwasdb.completion.impute import impute_z_block, min_observed_points, scalar_n_se
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
     LDBlock,
@@ -574,13 +574,14 @@ def _fits(
 ) -> bool:
     """Whether a 0.4.0 completion fits Analysis ``ai`` in this block: always where it
     records a reference N, so a completion with one runs as it always has; otherwise only
-    where it has fills to fit, at least two observed tags and a missing row it owns, and
-    there `BlockScoring.of` refuses it by name (§12.2)."""
+    where it may have fills to fit, a missing row it owns and as many observed tags as the
+    fit's polynomial gate needs (`impute.min_observed_points`: below it the fit writes no
+    fill), and there `BlockScoring.of` refuses it by name (§12.2)."""
     if scoring.reference_n.known(ai):
         return True
     observed = np.isfinite(z_dense)
     owned = ~observed if unowned is None else ~observed & ~unowned
-    return int(observed.sum()) >= 2 and bool(owned.any())
+    return int(observed.sum()) >= min_observed_points() and bool(owned.any())
 
 
 def _nothing_to_fit(z_dense: np.ndarray) -> BlockAnalysisResult:

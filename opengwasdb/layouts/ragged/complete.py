@@ -316,8 +316,8 @@ def _make_reader(task: _BlockTask):
     a plane gives every tag, since the kernel refuses a tag with no N; each (Analysis,
     block) that substitutes logs how many tags it gave the reference N while preparing
     the fit, so a stand-in N is never silent. That counts substitutions, not fits: the
-    kernel may still skip the block (fewer than two tags). A 0.3 completion fits the
-    observed Z and is given no N.
+    kernel may still skip the block (fewer than `impute.min_observed_points` tags). A 0.3
+    completion fits the observed Z and is given no N.
     """
 
     def make_reader(block, canonical_alids: list[str | None]):

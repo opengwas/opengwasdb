@@ -135,7 +135,9 @@ def _write_panel_block(
 
 
 def _project_on_the_first_eigenvector(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fit, replaced by the projection the module docstring works by hand."""
+    """The fit, replaced by the projection the module docstring works by hand, and the
+    fit's gate with it: the projection fits from one observed tag, where the polynomial
+    rescale needs `impute.min_observed_points`."""
     from opengwasdb.completion import block
 
     def fit(z, eigenvectors, eigenvalues, *, min_cor, sample_weight=None):
@@ -144,6 +146,7 @@ def _project_on_the_first_eigenvector(monkeypatch: pytest.MonkeyPatch) -> None:
         return v * (v[seen] @ z[seen]) / (v[seen] @ v[seen]), 0.9
 
     monkeypatch.setattr(block, "impute_z_block", fit)
+    monkeypatch.setattr(block, "min_observed_points", lambda: 1)
 
 
 @pytest.fixture(scope="module")
