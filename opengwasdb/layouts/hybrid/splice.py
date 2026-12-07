@@ -1030,8 +1030,13 @@ def refuse_post_inputs(
         clump_pins=pins,
         subset_lists=_pinned_subset_lists(root, subsets),
         cpra=cpra,
-        unassigned_as=dense.get(UNASSIGNED_AS) if dense is not None else None,
+        unassigned_as=_recorded_unassigned_as(dense),
     )
+
+
+def _recorded_unassigned_as(recorded: Mapping[str, Any] | None) -> str | None:
+    """SOURCE's recorded ancestry for its Unassigned Analyses' Clumps; the step judges it."""
+    return None if recorded is None else recorded.get(UNASSIGNED_AS)
 
 
 def _open_reference_pair(

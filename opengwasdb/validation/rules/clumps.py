@@ -199,11 +199,7 @@ def _read_view(root: Target) -> _View | None:
         return None
     attribute = clumps[0].attribute
     assigned = ancestries(root.store)
-    # A value `clumps.structure` refuses is read as none, or as the current window, so the
-    # other rules still judge the arrays; structure names the value.
-    unassigned_as = attribute.get(UNASSIGNED_AS)
-    unassigned_as = unassigned_as if isinstance(unassigned_as, str) and unassigned_as else None
-    kb = attribute.get("kb")
+    unassigned_as, kb = _recorded_configuration(attribute)
     return _View(
         tiers=Tiers.read(root.store, [c.tier for c in stored]),
         clumps=clumps,
@@ -212,8 +208,18 @@ def _read_view(root: Target) -> _View | None:
         haploid_entries={h.chromosome: dict(attribute.get(h.key, {})) for h in HAPLOID},
         assigned=assigned,
         unassigned_as=unassigned_as,
-        kb=kb if kb in WRITTEN_KB else KB,
+        kb=kb,
     )
+
+
+def _recorded_configuration(attribute: Mapping[str, Any]) -> tuple[str | None, int]:
+    """The recorded `unassigned_as` and window. A value `clumps.structure` refuses is read as
+    none, or as the current window, so the other rules still judge the arrays; structure names
+    the value."""
+    unassigned_as = attribute.get(UNASSIGNED_AS)
+    kb = attribute.get("kb")
+    return (unassigned_as if isinstance(unassigned_as, str) and unassigned_as else None,
+            kb if kb in WRITTEN_KB else KB)
 
 
 def _analysis_ids(target: Target) -> list[str]:

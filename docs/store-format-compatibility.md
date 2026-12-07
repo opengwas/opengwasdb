@@ -312,6 +312,22 @@ The #529 package reports the same on both. 0.29.0 ignores
 `pc_check_from`'s shape, so a malformed borrowed record passes it, and only this package's
 `provenance.complete` reports it.
 
+**#566 stores the Clumps at kb 8,000 and adds `unassigned_as` to the `clumps` attribute, and
+`format_version` does not move (spec §18.1, ADR 0106 as amended 7 Dec 2026).** A release
+clumped before #566 records kb 10,000 and no `unassigned_as`; this package still validates it,
+at the window it records, and reads the missing key as null. What package v0.34.2 (`bd4796b3`), which
+knows only kb 10,000, does with releases this package clumped was measured on 7 Dec 2026, on the
+Clumps fixture's Reference-Completed Dense release (`tests/clump_stores.py`) clumped against the
+Test Panel's LD Store:
+- clumped without `--unassigned-ancestry`: `validate` fails `clumps.structure` ("the clumps
+  attribute's kb is 8000, not 10000"), with and without `--ld-store`;
+- clumped with `--unassigned-ancestry EUR`: it also fails `clumps.ancestry` ("c: assigned_ancestry
+  '' has no LD Store, and rows not marked −4") and `clumps.counts`;
+- in both, its Store Reader reads the Clumps (`read_clumps`): the extra key is ignored.
+
+Nothing is misread: the older package refuses the new Clumps by name. The fix is to upgrade.
+ogquery 0.12.0 reads the group too, since it requires only the keys it knows.
+
 **#522 adds 0.3.1 for the Hybrid collision record** (owner ruling, 30 Nov 2026,
 ADR 0112 §9). A Hybrid root declares `source_alid_collisions` and holds the sidecar
 files beside its shared Variant Table. Its Dense Component retains 0.3.0. The builder
