@@ -616,6 +616,7 @@ class _CompletedN:
     completed: Path
     genome: Path
     dbsnp: Path
+    panel: Path
     fitted_n: dict[int, float]
     #: The completion's WARNING lines (`opengwasdb.layouts.ragged.complete`).
     warnings: list[str]
@@ -679,7 +680,7 @@ def completed_n(tmp_path_factory: pytest.TempPathFactory) -> _CompletedN:
     finally:
         completion_log.removeHandler(logged)
     assert result.exit_code == 0, (result.output, result.exception)
-    return _CompletedN(source, completed, genome, dbsnp, fitted, logged.messages)
+    return _CompletedN(source, completed, genome, dbsnp, panel, fitted, logged.messages)
 
 
 class _Recorded(logging.Handler):
@@ -856,6 +857,38 @@ def test_validate_rejects_an_imputed_row_holding_a_sample_size(
         "spec §15.1)"
     ]
 
+
+
+def test_the_observed_view_check_holds_each_observed_rows_n_to_the_source(
+    completed_n: _CompletedN, tmp_path: Path
+) -> None:
+    """§15.1: an observed row keeps its source N exactly. A completion that changed one, in
+    both CSR orders so that they still agree, fails `check-observed-view` by `n_mismatch`."""
+    import shutil
+
+    from opengwasdb.store import arrays as store_arrays
+    from opengwasdb.validation.observed_view import check_observed_view
+
+    def verdict(target: Path) -> dict:
+        return check_observed_view(
+            completed_n.source, target, seed=2, n_random=10, ld_panel=completed_n.panel
+        ).record
+
+    clean = verdict(completed_n.completed)
+    assert clean["passed"] and clean["totals"]["n_mismatch"] == 0
+    assert "n_mismatch" in clean["failing_counters"]
+
+    store = Path(shutil.copytree(completed_n.completed, tmp_path / "changed-n"))
+    ragged = store_arrays.open_group_for_write(store / "data.zarr", "a")["ragged"]
+    for group in (ragged, ragged["by_variant"]):  # one Analysis: both orders alike
+        codes = np.asarray(group["n"][...])
+        assert (codes == 1000).sum() == 1, "fixture: rs1, the one observed row at n = 1,000"
+        codes[codes == 1000] = 2000
+        group["n"][...] = codes
+    changed = verdict(store)
+    assert not changed["passed"]
+    assert changed["totals"]["n_mismatch"] == 1
+    assert changed["failures"] == ["n_mismatch"]
 
 
 def test_the_cli_builds_the_plane_and_query_output_shows_n(tmp_path: Path) -> None:

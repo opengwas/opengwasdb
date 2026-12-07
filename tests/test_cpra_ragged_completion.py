@@ -630,3 +630,18 @@ def test_ragged_observed_view_refuses_a_target_without_its_score_plane(
         store = _replaced_mask(written, tmp_path / str(replacement), replacement)
         with pytest.raises(ObservedViewRefused, match=said):
             _observed_view(inputs, store)
+
+    # The plane is judged as stored, before a reader narrows it: an int16 plane holding 511
+    # at an observed row would read as 255, the code it does not hold.
+    from opengwasdb.store import arrays as store_arrays
+
+    store = _r2_destination(written, tmp_path / "int16")
+    ragged = _ragged(store)
+    codes = np.asarray(ragged["r2_pred"][...]).astype(np.int16)
+    codes[np.flatnonzero(codes == 255)[0]] = 511
+    store_arrays.create_array(
+        ragged, "r2_pred", store_arrays.ArrayRole.ASSOCIATION_SEQUENCE, data=codes,
+        dtype=np.int16, fill_value=255, overwrite=True,
+    )
+    with pytest.raises(ObservedViewRefused, match=r"ragged/r2_pred is int16, not uint8"):
+        _observed_view(inputs, store)

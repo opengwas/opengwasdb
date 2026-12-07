@@ -5054,7 +5054,9 @@ cell one with Z and SE present and a code from 1 to 254. Where the text says
 than 255. So a cell the source observed must carry 255 in `TARGET` (else
 `observed_marked_imputed`), as must a Hybrid crossover; and `imputed_mask_invalid` counts a
 code of 0, or a code other than 255 on a cell whose Z or SE is missing. A completed 0.4.0
-`TARGET`, or its Dense Component, with no `r2_pred`, or carrying `imputed`, is refused (exit
+`TARGET`, or its Dense Component, with no `r2_pred`, or carrying `imputed`, or whose `r2_pred`
+is not stored as `uint8` with fill value 255 (judged on the array as stored, before any code
+is read, so a wider plane is never narrowed into a code it does not hold), is refused (exit
 `2`). The 0.3 series and earlier keep the `imputed` rules as written. The Dense check, and a Hybrid's
 Dense Component through it, enforce this form (#560), and so does the Ragged check (#561). A Hybrid's Overflow holds no mask of either kind, and a crossover folded into the Dense Component carries code `255` and no score (#562).
 
@@ -5277,7 +5279,9 @@ completion rebuilds the union variant axis, so every comparison is by variant id
   5 with none) and `trait_less` (the first 5 without a Trait position). An Analysis is
   *not admitted* when its `TARGET` `completed_against` is empty (ADR 0028).
 - **Per Analysis.** Each source-observed association (Z and SE both present, §15) is in
-  `TARGET` with identical decoded Z, SE and EAF (NaN equal to NaN) and `imputed == 0`
+  `TARGET` with identical decoded Z, SE and EAF (NaN equal to NaN), the same `n` where either
+  release has an `n` plane (§15.1; the missing code equal to itself, and a `TARGET` that lost
+  or gained the plane holds none of them: `n_mismatch`), and `imputed == 0`
   (0.4.0: code 255); `TARGET` holds no association with Z and SE both present and
   `imputed == 0` (0.4.0: code 255) that `SOURCE` lacks (`target_observed_not_in_source`);
   every `imputed` value is 0 or 1 (0.4.0: every `r2_pred` code valid by §15.1); every imputed
@@ -5315,7 +5319,7 @@ completion rebuilds the union variant axis, so every comparison is by variant id
   exactly: `se_out_of_range_unaccounted` there also counts recorded ones not found, beside
   `se_out_of_range_miscounted`, both as the Dense check decides them (the verdict's
   `se_out_of_range` record). Failing: `z_mismatch`, `se_mismatch`,
-  `eaf_mismatch`, `observed_marked_imputed`, `observed_missing_in_target`,
+  `eaf_mismatch`, `n_mismatch`, `observed_marked_imputed`, `observed_missing_in_target`,
   `target_observed_not_in_source`, `imputed_outside_retained`, `missing_outside_retained`,
   `imputed_in_non_admitted`,
   `imputed_mask_invalid`, `z_se_missingness_mismatch`, `non_canonical_marker` (a cell, in
