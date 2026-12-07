@@ -314,7 +314,10 @@ def scored_dense_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
 #: holds an imputed row: (command, arguments, ogquery's question of the same rows).
 SCORED_COMMANDS = [
     ("query-phewas", ("1:100016:A:G",), lambda q: q.phewas("1:100016:A:G")),
-    ("query-range-phewas", ("1", "100000", "100030"), lambda q: q.range_phewas("1", 100_000, 100_030)),
+    (
+        "query-range-phewas", ("1", "100000", "100030"),
+        lambda q: q.range_phewas("1", 100_000, 100_030),
+    ),
     ("query-analysis", ("a",), lambda q: q.analysis("a")),
     (
         "query-lookup", ("1:100016:A:G,1:100003:T:C", "a,b"),
