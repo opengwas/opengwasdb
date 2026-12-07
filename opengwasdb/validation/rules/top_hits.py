@@ -87,7 +87,8 @@ def _with_r2_pred(group: Any) -> dict[str, Any]:
     # A copy whose stored type is wrong is read as nothing: `_score_problem` refuses it, and
     # narrowing it to `uint8` would read an int16 511 as the sentinel.
     if R2_PRED in group and score_plane_problem(group[R2_PRED]) is None:
-        codes = np.asarray(group[R2_PRED][:])
+        codes = reader_top_hits.tier_scores(group)  # the reader's own read of a tier's codes
+        assert codes is not None
         loaded["r2_codes"] = codes
         if loaded["imputed_values"] is None:
             loaded["imputed_values"] = imputed_from_codes(codes)

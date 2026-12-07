@@ -20,7 +20,12 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.store.arrays import MASK_PLANES, inner_chunk_hint_for_path, role_for_array_path
+from opengwasdb.store.arrays import (
+    MASK_PLANES,
+    inner_chunk_hint_for_path,
+    mask_plane,
+    role_for_array_path,
+)
 from opengwasdb.store_reader.arrays import array_length, inner_chunk_of
 from opengwasdb.store_reader.encoding import codec as enc_codec
 from opengwasdb.store_reader.encoding import plan as enc_plan
@@ -411,7 +416,7 @@ def _check_cell_codes(
 
 def _check_mask_code(root: Any, b_imp: Any, tag: str, src_idx: int) -> str | None:
     """The imputed mask's code in the copy against the source's, whichever plane holds it."""
-    mask = next((held for held in MASK_PLANES if held in root), None)
+    mask = mask_plane(root)
     if b_imp is not None and mask is not None and b_imp != root[mask][src_idx]:
         return f"{tag} {mask} {b_imp!r} != source {root[mask][src_idx]!r}"
     return None
@@ -443,8 +448,9 @@ def _index_columns(root: Any, index: Any, rows: np.ndarray) -> dict[str, np.ndar
 
 def _codes_at(columns: dict[str, np.ndarray], k: int) -> tuple[Any, Any, Any, Any, Any]:
     held = {name: columns[name][k] for name in columns}
-    mask = next((held[name] for name in MASK_PLANES if name in held), None)
-    return held["z"], held["se"], held.get("eaf"), mask, held.get("n")
+    mask = mask_plane(held)
+    code = None if mask is None else held[mask]
+    return held["z"], held["se"], held.get("eaf"), code, held.get("n")
 
 
 def _sampled_cells(

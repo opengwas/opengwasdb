@@ -49,7 +49,7 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
-from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane
+from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane, observed_cells
 from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import OpenGWASDBStore, open_store
@@ -563,9 +563,8 @@ def _dense_observes(path: Path, rows: np.ndarray) -> np.ndarray:
         r0 = int(dense[group[0]] // step) * step
         local = dense[group] - r0
         r1 = r0 + int(local.max()) + 1
-        seen = ~missing(np.asarray(z[r0:r1])[local])
-        if mask is not None:
-            seen &= imputed_flags(mask, grid[mask][r0:r1])[local] == 0
+        held = None if mask is None else np.asarray(grid[mask][r0:r1])[local]
+        seen = observed_cells(missing(np.asarray(z[r0:r1])[local]), mask, held)
         out[group] = seen.any(axis=1)
     return out
 

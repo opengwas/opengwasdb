@@ -121,6 +121,7 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
 from opengwasdb.model.regions import REGIONS_FILE, Region, RegionTable, read_store_regions
+from opengwasdb.store.arrays import R2_PRED, completed_mask_plane
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
@@ -641,6 +642,8 @@ class _SourceState:
     n_analyses: int
     impute_mask: np.ndarray | None
     cpra: bool = False
+    #: The mask plane the completion writes (`completed_mask_plane`): `r2_pred` from 0.4.0.
+    mask: str = "imputed"
 
 
 @dataclass
@@ -868,6 +871,7 @@ def _open_source(src: Path) -> tuple[StoreManifest, str]:
 
 def _read_source_state(
     src: Path, impute_analysis_ids: set[str] | None, *, cpra: bool = False,
+    mask: str = "imputed",
 ) -> _SourceState:
     """Phase 1 read: the source's variant axis and Analytical Metadata (ADR
     0034), and the per-Analysis ancestry-match impute mask derived from it."""
@@ -890,6 +894,7 @@ def _read_source_state(
         n_analyses=n_analyses,
         impute_mask=impute_mask,
         cpra=cpra,
+        mask=mask,
     )
 
 
@@ -1370,7 +1375,7 @@ def _complete_analysis(
         axis=assembly.axis,
         reference=_region_rows(assembly.plan, assembly.block_rows, ai),
         fills=fills,
-        scored=assembly.plan.state.cpra,
+        mask=assembly.plan.state.mask,
     )
 
 
@@ -1509,7 +1514,7 @@ def _completed_analysis(
     axis: _MergedAxis,
     reference: list[np.ndarray],
     fills: np.ndarray,
-    scored: bool = False,
+    mask: str = "imputed",
 ) -> _AnalysisCompleted:
     """One Analysis's completed rows over the merged axis, in variant order.
 
@@ -1522,9 +1527,11 @@ def _completed_analysis(
     missing (NaN) row. An Analysis
     no completable block touches is its source association list, remapped.
 
-    A 0.4.0 completion (``scored``) gives each imputed row its fill's `r2_pred` code
-    and every other row `R2_NONE` (spec §15.1); a 0.3 one keeps the `imputed` flags.
+    A 0.4.0 completion (``mask`` `r2_pred`, `completed_mask_plane`) gives each imputed row
+    its fill's `r2_pred` code and every other row `R2_NONE` (spec §15.1); a 0.3 one keeps the
+    `imputed` flags.
     """
+    scored = mask == R2_PRED
     obs, obs_rows = _observed_rows(ai, source, src_alids, axis.src_idx_remap)
     in_reference = np.zeros(len(axis.variants), dtype=bool)
     for rows_of_block in reference:
@@ -1906,7 +1913,10 @@ def _run_completion(
         checkpoint_dir, ld_dir, ancestry, cpra.panel,
     )
     with OpenGWASDBStore.staging(dst, overwrite=True) as staged, guard:
-        state = _read_source_state(src, impute_analysis_ids, cpra=cpra is not None)
+        state = _read_source_state(
+            src, impute_analysis_ids, cpra=cpra is not None,
+            mask=completed_mask_plane(source_format_version),
+        )
         plan = _plan_blocks(state, ld_dir, ancestry, regions, genome, prepared, opened)
         axis = _merged_axis(state, plan.new_alids)
         dbsnp = _write_variant_axis(staged.path, state, axis, None if cpra is None else cpra.naming)
