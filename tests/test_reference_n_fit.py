@@ -130,6 +130,12 @@ _BASE_FILLS = [
     (28, -0.021016210248063424, 0.020686437406000843),
 ]
 _BASE_PEARSON = 0.9982457209939998
+#: How far a recorded literal above may sit from this machine's run. The fit goes through
+#: BLAS, whose last bits differ between machines (CI printed pearson 0.998245720994 for
+#: 0.9982457209939998: 2 ulp, 2e-16 relative). 1e-12 relative absorbs that and still fails
+#: on any real change to the kernel, whose effects on these values are many orders larger.
+#: Comparisons within one run (legacy against scored) stay exact.
+_BASE_RTOL = 1e-12
 
 
 def _fixture_block(tmp: Path) -> tuple[LDBlock, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -173,8 +179,13 @@ def test_without_a_per_tag_n_the_fit_and_beta_are_the_0_3_kernels(
     )
 
     # The fixture is a real fit: every target passes the gate, as the base branch's did.
-    assert legacy.pearson_r == _BASE_PEARSON
-    assert legacy.fills[["local_index", "z", "se"]].tolist() == _BASE_FILLS
+    assert legacy.pearson_r == pytest.approx(_BASE_PEARSON, rel=_BASE_RTOL, abs=0)
+    fills = legacy.fills[["local_index", "z", "se"]].tolist()
+    assert [index for index, _z, _se in fills] == [index for index, _z, _se in _BASE_FILLS]
+    assert [(z_out, se_out) for _i, z_out, se_out in fills] == [
+        pytest.approx((z_base, se_base), rel=_BASE_RTOL, abs=0)
+        for _i, z_base, se_base in _BASE_FILLS
+    ]
     assert set(legacy.fills["r2_code"]) == {R2_NONE}
     # The elastic net is called with the same z and no weight, and returns the same bits.
     (legacy_z, legacy_r, _), (scored_z, scored_r, kwargs) = fits
