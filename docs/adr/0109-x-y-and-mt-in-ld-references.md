@@ -8,6 +8,11 @@
 > Stores, which keep one sample axis, and `--ld-store-y` and `--ld-store-mt` stay. Decisions 6,
 > 7 and 13 stand unchanged.
 
+> **Decision 9 (D4) is amended (6 December 2026, issue #428): PAR1 is 16 blocks of about equal
+> panel-row counts, on one frozen boundary set, not one block.** PAR2, Y and MT stay one block
+> each. See [Amendment: PAR1 is 16 blocks](#amendment-par1-is-16-blocks-issue-428); the text of
+> decision 9 below is kept as the record of what it replaced.
+
 ## Status
 
 Accepted. Issue [#519](https://github.com/opengwas/opengwasdb/issues/519), under epic #526, in
@@ -36,6 +41,9 @@ Each decision below is marked with who took it:
   main Store's passed PC Check in place of running one (decision 6); and, choosing option B of
   the R3 costing, Pan-UKB EUR's X reaches a Store Release by an X import joined onto the
   published autosomes, read only (decision 11).
+- **Ruled by the owner, 6 December 2026** (issue #428, on the PAR1 split experiment): PAR1 is
+  split into 16 blocks on one boundary set for every panel, and all five completion panels are
+  regenerated in full (decision 9, amended).
 - **Taken in implementation**, open to review: where sex comes from (decision 4), the zones'
   bounds (decision 2), the Y Store's refusals, the `ld_stores_y` key and that the step always
   writes it (decision 5), the conversion's owner and subcommands and where its drops go in
@@ -340,7 +348,8 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
    - About 85 non-PAR X blocks, cut from the HapMap2 map that Eagle ships with X
      (`reference/genetic-map/eagle-hapmap2-hg38/original/genetic_map_hg38_withX.txt.gz`; the
      derived `HapMap2.tsv.gz` and pyrho have no X). One set serves every ancestry.
-   - One block each for PAR1, PAR2, Y and MT.
+   - One block each for PAR1, PAR2, Y and MT. *(Amended for PAR1, issue #428: 16 blocks. See the
+     amendment below.)*
    - A completion refuses, on reading it, a block whose extent crosses a PAR boundary, because the
      2·EAF·(1 − EAF) SE scale cancels only within one ploidy model.
    - The panel's `EAF` on X, Y and MT is over allele copies.
@@ -457,6 +466,57 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
     - A completion panel's Y and MT are converted (decision 13) from the run's own unrelated
       keep (`ogld/keep`).
     - The AMR panel gets Y and MT, as the other four do.
+
+## Amendment: PAR1 is 16 blocks (issue #428)
+
+**What decision 9 missed.** One block for PAR1 gives a block of 11,003–18,164 panel rows, 2.77 Mb
+of high recombination, larger than any autosomal block. In all five completion panels (AFR, AMR,
+EAS and SAS from #428, EUR from #539) PAR1 had the highest components/n of any block, 0.91–0.94,
+against at most 0.88 on the autosomes and 0.24–0.50 for the median non-PAR X block. Completion
+could not use it:
+
+- **Calibration** (genotype-held-out, production `complete_block_for_analysis` at min_cor 0.7, 20
+  replicates): the gate passed **0–15%** of whole-PAR1 replicates, 0% in AFR. Each ancestry's 20
+  autosomal blocks passed 93–99%.
+- **Real data:** the AFR test completion refused PAR1 for all 9 observing Analyses. The EAS test
+  completion accepted it for 10 of 30 and wrote 117,422 PAR1 cells, at held-out median r **0.397**.
+
+**The owner's decision (6 December 2026).** "Split PAR1 into 16 pieces", with "one boundary set for
+every panel", frozen in the regions file, and all five panels regenerated in full. So:
+
+- **PAR1 is 16 contiguous blocks**, cut at equal counts of the union of the five panels' PAR1 row
+  positions (20,832). They give 564–1,220 rows a block in each panel. The blocks do not share
+  boundary positions: each starts one past the previous block's end.
+  - The boundaries are frozen, not derived. opengwasdb-stores
+    `tools/ld-panel/make_non_autosomal_regions.py` writes them as `PAR1_BLOCKS`.
+  - They do not come from the HapMap2 map, which has no PAR1 point below 233 kb and is nearly flat
+    over PAR1's densest stretch. Cut from the map, PAR1 left one weak block, at r 0.69–0.86.
+- **The regions file** `ld_regions_non_autosomal_hg38.tsv` goes from 89 blocks (sha256
+  `1ad80ecf…`) to 104 (`79009f45…`). Every non-PAR1 row is unchanged.
+- **PAR2, Y and MT stay one block each.** PAR2 calibrated at 100% gate pass and r 0.96–0.99 whole.
+- **A PAR1 block still lies in one ploidy zone**, as decision 9's PAR-boundary refusal requires.
+
+**The evidence** (issue #428, the owner-ruling comment of 6 December 2026, from the epic #526
+PAR1 split experiment):
+- **Calibration of the 16 blocks:** gate pass **97–100%** in all five ancestries.
+  - Median held-out r: EUR 0.938, AFR 0.863, AMR 0.922, EAS 0.946 and SAS 0.932, against the
+    ancestries' autosomal references of 0.951, 0.864, 0.930, 0.925 and 0.947.
+  - Every block's median r is at least 0.776. Components/n is 0.42–0.67.
+- **Real data:** an EAS X-only panel with the split, on the same 30 Analyses.
+  - Held-out r rose from 0.397 to 0.577, and the gate pass rate from 0.507 to 0.859.
+  - The one densely observed Analysis scored 0.862, against 0.846 on its own chr22.
+
+**Rejected:**
+- **8 or 12 blocks.** Weaker: the worst block scored 0.67 in AFR at 8, and 0.75 at 12.
+- **24 blocks.** Its blocks (358–818 rows) are smaller than any autosomal block. The calibration
+  also flatters small blocks, because it never puts a signal's LD partners across a cut.
+- **Per-ancestry boundaries.** No better (0.858–0.948), and the pipeline uses one shared file.
+- **Refusing PAR1 in completion.** It loses every PAR1 fill, while real Stores observe PAR1.
+
+**Costs.**
+- Every panel generated from the old file records its sha256 in `rules.regions`, so every
+  panel's digest changes, and all five are regenerated in full. The generator has no block reuse.
+- A completion run against an old digest must be rerun to record the new one.
 
 ## Considered options
 
