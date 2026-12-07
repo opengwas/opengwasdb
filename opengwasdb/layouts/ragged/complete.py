@@ -38,7 +38,7 @@ from collections.abc import Iterator
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -166,12 +166,12 @@ class CompletionResult:
     n_associations: int
     n_imputed: int
     n_missing: int
+    #: Its blocks' targets rarer in the panel than their Analysis's observed MAF floor
+    #: (#565), at which it holds no row; None for a 0.3 completion, which floors nothing.
+    n_below_floor: int | None = None
     #: The `region_id` of each region no LD block of the panel overlaps, which is
     #: therefore completed nowhere (issue #430): a panel gap, reported, not refused.
     regions_without_block: tuple[str, ...] = ()
-    #: Targets skipped as rarer than their Analysis's observed MAF floor (0.4.0, #565);
-    #: None for a 0.3 completion, which has no floor.
-    n_below_floor: int | None = None
 
 
 # ── Phase 2: per-block worker ───────────────────────────────────────────────
@@ -1369,17 +1369,22 @@ def _checkpoint_and_assemble(
         n_workers=n_workers,
     )
     print(f"Wrote {quality_count:,} completion quality rows")
-    with closing(staged.index_connection()) as dst_db:
-        below = below_floor_totals(dst_db, plan.state.n_analyses)
     csr = _assemble_completed_csr(
         _Assembly(plan, axis, block_rows, eaf_reference), fill_shard_dir, batch_of,
-        eaf_reference, n_workers=n_workers, added=cells, below=below,
+        eaf_reference, n_workers=n_workers, added=cells, below=_skips(staged, plan),
     )
     shutil.rmtree(fill_shard_dir)
     print(f"Completion done: {csr.total_imputed:,} imputed, {csr.total_missing:,} missing")
     return replace(
         csr, left_missing=LeftOut.from_merge(left_missing, plan.state.n_analyses)
     )
+
+
+def _skips(staged: StagedRelease, plan: _BlockPlan) -> np.ndarray | None:
+    """Each Analysis's targets its blocks skipped below its observed MAF floor, as the
+    `completion_quality` rows just written count them; None for a 0.3 completion."""
+    with closing(staged.index_connection()) as dst_db:
+        return below_floor_totals(dst_db, plan.state.n_analyses)
 
 
 @dataclass(frozen=True)
@@ -1434,15 +1439,17 @@ def _complete_analysis(
         reference=_region_rows(assembly.plan, assembly.block_rows, ai),
         fills=fills,
         mask=assembly.plan.state.mask,
-        floor=_floor_of(assembly.plan, ai),
-        eaf_reference=assembly.eaf_reference,
+        floored=_floored(assembly, ai),
     )
 
 
-def _floor_of(plan: _BlockPlan, ai: int) -> float | None:
-    """Analysis ``ai``'s observed MAF floor; None for a 0.3 completion or an Analysis
-    without one, which the kernel gave no fill and skipped nothing for."""
-    return None if plan.scoring is None else plan.scoring.floors.get(ai)
+def _floored(assembly: _Assembly, ai: int) -> _Floored | None:
+    """Analysis ``ai``'s observed MAF floor and the panel frequencies it judges; None for a
+    0.3 completion, a panel giving no frequency, or an Analysis without a floor, for which
+    the kernel skipped nothing."""
+    scoring, reference = assembly.plan.scoring, assembly.eaf_reference
+    floor = None if scoring is None else scoring.floors.get(ai)
+    return None if floor is None or reference is None else _Floored(floor, reference)
 
 
 def _analysis_fills(
@@ -1603,8 +1610,7 @@ def _completed_analysis(
     reference: list[np.ndarray],
     fills: np.ndarray,
     mask: str = "imputed",
-    floor: float | None = None,
-    eaf_reference: np.ndarray | None = None,
+    floored: _Floored | None = None,
 ) -> _AnalysisCompleted:
     """One Analysis's completed rows over the merged axis, in variant order.
 
@@ -1614,20 +1620,17 @@ def _completed_analysis(
     where the source has an `n` plane; a block
     position the source holds no row at takes its fill, an imputed cell whose
     frequency is deferred to `eaf_reference` (ADR 0037 §4), or stays a
-    missing (NaN) row. An Analysis
-    no completable block touches is its source association list, remapped.
+    missing (NaN) row, unless its blocks skipped it below the Analysis's observed MAF floor
+    (``floored``, #565). An Analysis no completable block touches is its source list, remapped.
 
     A 0.4.0 completion (``mask`` `r2_pred`, `completed_mask_plane`) gives each imputed row
     its fill's `r2_pred` code and every other row `R2_NONE` (spec §15.1); a 0.3 one keeps the
     `imputed` flags.
-
-    A 0.4.0 completion (``floor``) holds no row at a block position rarer in the panel than
-    the Analysis's observed MAF floor: its blocks skipped it (`_floor_skipped`, #565).
     """
     scored = mask == R2_PRED
     obs, obs_rows = _observed_rows(ai, source, src_alids, axis.src_idx_remap)
     in_reference, observed = _row_flags(reference, obs_rows, len(axis.variants))
-    skipped = _floor_skipped(ai, in_reference & ~observed, fills, floor, eaf_reference)
+    skipped = _floor_skipped(ai, in_reference & ~observed, fills, floored)
     in_reference[skipped] = False
     held = in_reference | observed
     rows = np.flatnonzero(held)
@@ -1643,10 +1646,8 @@ def _completed_analysis(
         # the axis, as `searchsorted` over millions of fills is not.
         landed = (in_reference & ~observed)[fills["row"]]
         position = np.cumsum(held) - 1
-        _apply_fills(
-            ai, z, se, imp, r2, fills[landed], position[fills["row"][landed]], axis,
-            scored=scored,
-        )
+        at_rows = position[fills["row"][landed]]
+        _apply_fills(ai, z, se, imp, r2, fills[landed], at_rows, axis, scored=scored)
     n_imputed = int(np.count_nonzero(imp))
     return _AnalysisCompleted(
         vi=rows.astype(np.int32),
@@ -1662,20 +1663,28 @@ def _completed_analysis(
     )
 
 
+class _Floored(NamedTuple):
+    """An Analysis's observed MAF floor and the panel frequency an imputed cell of each axis
+    variant stores (`eaf_reference`), which the floor judges it by."""
+
+    floor: float
+    eaf_reference: np.ndarray
+
+
 def _floor_skipped(
-    ai: int, unobserved: np.ndarray, fills: np.ndarray, floor: float | None,
-    eaf_reference: np.ndarray | None,
+    ai: int, unobserved: np.ndarray, fills: np.ndarray, floored: _Floored | None
 ) -> np.ndarray:
     """The axis rows of Analysis ``ai``'s block positions (``unobserved``: those it observes
-    no row at) that its blocks skipped as rarer in the panel than its observed MAF ``floor``.
+    no row at) that its blocks skipped as rarer in the panel than its observed MAF floor.
 
     The kernel judges a target by its block's frequency at the ``float32`` an imputed cell
     stores (`observed_maf_floor.panel_maf`), so judged here by ``eaf_reference`` it is the
     same target. A CPRA whose blocks give conflicting frequencies has none here, and is kept;
     the parent checks the count against the blocks' (`_check_below_floor`), so a skip judged
     differently fails the completion rather than leaving a missing row."""
-    if floor is None or eaf_reference is None:
+    if floored is None:
         return np.empty(0, dtype=np.int64)
+    floor, eaf_reference = floored
     rows = np.flatnonzero(unobserved)
     skipped: np.ndarray = rows[below_floor(eaf_reference[rows], floor)]
     filled = np.isin(skipped, fills["row"])
@@ -1883,7 +1892,7 @@ def _write_top_hits_and_analyses(
     #338), and the source's pre-completion hit counts zeroed so add_hit_counts
     recomputes them; and the source's regions.tsv, carried unchanged
     (`_carry_regions`). A 0.4.0 completion (``floors``) records each completed Analysis's
-    observed MAF floor and its blocks' skips below it (#565, `floor_columns`)."""
+    observed MAF floor and its blocks' skips below it (#565, `with_floor_columns`)."""
     ids = [a.analysis_id for a in state.src_analyses]
     log_se_out_of_range(left_out.total, ids, where="complete-ragged")
     carried = carried_counts(
@@ -1900,25 +1909,13 @@ def _write_top_hits_and_analyses(
             quality_db, state.n_analyses,
             imputed=csr.imputed_by_analysis, missing=csr.missing_by_analysis,
         )
+    carries_reference = encode_plan.eaf_reference is not None
     dst_analyses = reset_top_hit_counts(left_out.recorded(
         [
-            with_floor_columns(replace(
-                a,
-                completed_against=(
-                    ancestry if state.impute_mask is None or bool(state.impute_mask[i]) else ""
-                ),
-                # An Analysis that gained imputed cells in a release carrying
-                # reference EAF now stores a frequency for them, whatever its
-                # source reported (ADR 0037 §4), so `eaf_scope` follows what
-                # the release holds rather than being copied forward.
-                eaf_scope=completed_eaf_scope(
-                    a, quality_rollup[i], encode_plan.eaf_reference is not None
-                ),
-                completion_median_pearson_r=quality_rollup[i].median_pearson_r,
-                completion_n_imputed_total=quality_rollup[i].n_imputed_total,
-                completion_n_missing_total=quality_rollup[i].n_missing_total,
-            ), floors, i, quality_rollup[i],
-                state.impute_mask is None or bool(state.impute_mask[i]))
+            _completed_record(
+                a, i, quality_rollup[i], state.impute_mask is None or bool(state.impute_mask[i]),
+                ancestry=ancestry, carries_reference=carries_reference, floors=floors,
+            )
             for i, a in enumerate(state.src_analyses)
         ],
         carried,
@@ -1928,6 +1925,25 @@ def _write_top_hits_and_analyses(
     )
     _carry_regions(state.src, staged.path)
     return dst_analyses
+
+
+def _completed_record(
+    a: Analysis, i: int, rollup: Any, completed: bool, *, ancestry: str,
+    carries_reference: bool, floors: ObservedMafFloors | None,
+) -> Analysis:
+    """Analysis ``a``'s completion columns, refreshed from its quality ``rollup``."""
+    return with_floor_columns(replace(
+        a,
+        completed_against=ancestry if completed else "",
+        # An Analysis that gained imputed cells in a release carrying
+        # reference EAF now stores a frequency for them, whatever its
+        # source reported (ADR 0037 §4), so `eaf_scope` follows what
+        # the release holds rather than being copied forward.
+        eaf_scope=completed_eaf_scope(a, rollup, carries_reference),
+        completion_median_pearson_r=rollup.median_pearson_r,
+        completion_n_imputed_total=rollup.n_imputed_total,
+        completion_n_missing_total=rollup.n_missing_total,
+    ), floors, i, rollup, completed)
 
 
 def _carry_regions(src: Path, dst: Path) -> None:

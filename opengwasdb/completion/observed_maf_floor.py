@@ -132,12 +132,11 @@ class ObservedMafFloors:
     def lower(self, other: ObservedMafFloors) -> ObservedMafFloors:
         """The floors of one set of Analyses observed in two places (a Hybrid's Dense
         Component and its Overflow): each the lower of the two, absent only where both are."""
-        indices = {*self.floors, *self.without, *other.floors, *other.without}
-        floors = {
-            a: min(f for f in (self.floors.get(a), other.floors.get(a)) if f is not None)
-            for a in indices if a in self.floors or a in other.floors
-        }
-        without = {a: self.without.get(a) or other.without[a] for a in indices - set(floors)}
+        floors = dict(other.floors)
+        for analysis, floor in self.floors.items():
+            floors[analysis] = min(floor, floors.get(analysis, floor))
+        names = {**other.without, **self.without}
+        without = {a: name for a, name in names.items() if a not in floors}
         return ObservedMafFloors(floors, without, self.ids or other.ids)
 
     def record(self) -> dict[str, Any]:

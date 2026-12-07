@@ -337,7 +337,9 @@ def test_validate_fails_a_ragged_imputed_row_rarer_than_its_analysis_s_recorded_
     from opengwasdb.completion import block
 
     _project_on_the_first_eigenvector(monkeypatch)
-    unfloored = lambda eaf, _floor: np.zeros(len(eaf), dtype=bool)  # noqa: E731
+    def unfloored(eaf: np.ndarray, _floor: float) -> np.ndarray:
+        return np.zeros(len(eaf), dtype=bool)
+
     monkeypatch.setattr(block, "below_floor", unfloored)
     monkeypatch.setattr(complete, "below_floor", unfloored)
     panel = tmp_path / "panel"

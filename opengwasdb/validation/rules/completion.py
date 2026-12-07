@@ -534,17 +534,26 @@ def _quality_totals(target: Target) -> tuple[np.ndarray, np.ndarray]:
             raise ValueError("completion_quality cannot be counted: " + "; ".join(errors))
         floored = N_BELOW_FLOOR in index.completion_quality_columns()
         rows = index.completion_quality(QUALITY_FLOORED_COUNTS if floored else QUALITY_COUNTS)
-    grid = target.kind is Kind.GRID
-    for analysis, block_id, imputed, missing, *below in rows:
-        if not all(isinstance(value, int) and value >= 0 for value in (imputed, missing, *below)):
-            raise ValueError(
-                f"completion_quality for analysis {analysis}, block {block_id!r} "
-                "has non-integer or negative n_imputed/n_missing"
-                f"{f'/{N_BELOW_FLOOR}' if floored else ''}"
-            )
-        totals[:, analysis] += (imputed, missing + (sum(below) if grid else 0))
+    held_missing = int(target.kind is Kind.GRID)  # a grid holds a skipped target missing
+    for row in rows:
+        analysis, imputed, missing, below = _row_counts(row)
+        totals[:, analysis] += (imputed, missing + held_missing * below)
         row_counts[analysis] += 1
     return totals, row_counts
+
+
+def _row_counts(row: tuple[Any, ...]) -> tuple[int, int, int, int]:
+    """One `completion_quality` row's Analysis and counts, its `N_BELOW_FLOOR` 0 where the
+    table has none; refused unless each count is a non-negative integer."""
+    analysis, block_id, *counts = row
+    if not all(isinstance(value, int) and value >= 0 for value in counts):
+        names = "/".join(["n_imputed", "n_missing", N_BELOW_FLOOR][: len(counts)])
+        raise ValueError(
+            f"completion_quality for analysis {analysis}, block {block_id!r} "
+            f"has non-integer or negative {names}"
+        )
+    imputed, missing, *below = counts
+    return analysis, imputed, missing, sum(below)
 
 
 def _ancestry_exclusions(target: Target) -> set[int]:

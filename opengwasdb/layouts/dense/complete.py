@@ -237,8 +237,9 @@ class CompletionResult:
     n_imputed: int
     n_missing_off_panel: int
     n_missing_imputation_failed: int
-    #: Targets skipped as rarer than their Analysis's observed MAF floor (0.4.0, #565);
-    #: None for a 0.3 completion, which has no floor.
+    #: Its blocks' targets rarer in the panel than their Analysis's observed MAF floor
+    #: (#565): panel-row cells left missing, so among `n_missing_imputation_failed` too.
+    #: None for a 0.3 completion, which floors nothing.
     n_below_floor: int | None = None
 
 
@@ -460,18 +461,7 @@ def start_dense_completion(
 
     (checkpoint_dir / "blocks").mkdir(parents=True)
     build_params = {
-        "source_path": str(src.resolve()),
-        "dest_path": str(dst.resolve()),
-        "ld_dir": str(ld_dir),
-        "ancestry": ancestry,
-        "min_cor": options.min_cor,
-        "thresh": options.thresh,
-        "release_id": options.release_id,
-        "impute_analysis_ids": sorted(impute_analysis_ids)
-        if impute_analysis_ids is not None
-        else None,
-        "byte_genome": None,
-        **gram_cache_param(options.r2_gram_cache),
+        **_run_params(source, dst, ld_dir, ancestry, options, impute_analysis_ids),
         **cpra_checkpoint_inputs(src, source.manifest, genome, source.analyses_path, floors),
         **(naming_checkpoint or {}),
     }
@@ -489,6 +479,28 @@ def start_dense_completion(
         )
     shutil.rmtree(checkpoint_dir)
     return result
+
+
+def _run_params(
+    source: OpenGWASDBStore, dst: Path, ld_dir: Path, ancestry: str,
+    options: CompletionOptions, impute_analysis_ids: set[str] | None,
+) -> dict[str, Any]:
+    """What a checkpoint's `build_params.json` records of the run itself: its paths, panel
+    and options; `cpra_checkpoint_inputs` adds what it binds of the source."""
+    return {
+        "source_path": str(source.path.resolve()),
+        "dest_path": str(dst.resolve()),
+        "ld_dir": str(ld_dir),
+        "ancestry": ancestry,
+        "min_cor": options.min_cor,
+        "thresh": options.thresh,
+        "release_id": options.release_id,
+        "impute_analysis_ids": sorted(impute_analysis_ids)
+        if impute_analysis_ids is not None
+        else None,
+        "byte_genome": None,
+        **gram_cache_param(options.r2_gram_cache),
+    }
 
 
 def _completion_floors(
