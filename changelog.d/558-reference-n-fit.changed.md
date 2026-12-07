@@ -22,9 +22,12 @@
   Analysis whose `sample_size` is blank or not positive once it reaches an LD block where
   that Analysis has fills to fit, and writes no release; an Analysis that receives no
   fills completes without one. `complete-dense`, `complete-ragged` and `complete-hybrid`
-  gain `--r2-gram-cache`, a panel Gram cache that scores the same codes faster; a
-  cache that is not ready, or does not name and match the block's archive SHA-256,
-  variance target and sample count (and its rank, row variance and matrix
-  diagonal), is refused, and an older completion refuses one. A checkpoint records
+  gain `--r2-gram-cache`, a panel Gram cache that scores faster; one its builder wrote
+  gives the direct path's codes, to rounding. A cache is bound to its block by its
+  provenance and its diagonal, not every entry: one that is not ready, or does not name
+  and match the block's archive SHA-256, variance target and sample count (and its rank,
+  row variance and matrix diagonal), is refused, but its off-diagonal entries are not
+  checked, so a cache changed only there is accepted and gives other codes. An older
+  completion refuses a cache. A checkpoint records
   the cache's absolute path. A 0.3 completion is unchanged: same fit, same scalar
   SE, no score.
