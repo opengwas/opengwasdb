@@ -780,6 +780,119 @@ def test_ragged_completion_carries_source_n_and_scores_each_fill(
     assert validation.ok, validation.findings
 
 
+#: The epic's motivation (#556): one true beta, read at two tags in perfect LD.
+_TRUE_BETA = 0.05
+#: Every panel row's ALT frequency, so the tags and the targets share one 2pq.
+_PQ_EAF = 0.3
+_MOTIVATION_N = 10_000.0
+#: Each Analysis's two tags' N: both small, both large, and one of each.
+_TAG_N = {"low": (1_000, 1_000), "high": (10_000, 10_000), "mixed": (1_000, 10_000)}
+
+
+def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
+    tmp_path: Path,
+) -> None:
+    """Epic #556's motivation, end to end: a Ragged source with an `n` plane, two tags in
+    perfect LD carrying the same true beta, at n = 1,000 and n = 10,000. Their Z differ by
+    sqrt(10); `complete-ragged` imputes the same beta whichever N each tag carries, read back
+    through ogquery, and each fill's SE is s / sqrt(2pq * N_ref * decode(code)), within the
+    `float16` SE's step. Fitted on the raw Z (0.3), the n = 1,000 Analysis's beta would be
+    sqrt(10) times smaller. The fit is the hand-worked projection, so this tests the
+    reference-N scale, `s`, the score and the SE around it; the elastic net's weights are
+    `test_reference_n_fit`'s."""
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+    from opengwasdb.completion.precision import effective_n, imputed_se, se_scale_s
+    from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, _write_panel_block
+    from tests.test_cpra_ragged_completion import PANEL_BLOCK
+
+    h = 2 * _PQ_EAF * (1 - _PQ_EAF)
+    genome = primary_genome(tmp_path / "genome.bytes")
+    dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
+    besd = tmp_path / "besd"
+    besd.mkdir()
+    # rs1 is 1:100011:C:T and rs2 1:100009:G:A, each with its ALT as a1.
+    write_esi(besd / "test.esi", [
+        {"chr": "1", "snp_id": "rs1", "bp": 100_011, "a1": "T", "a2": "C", "freq": _PQ_EAF},
+        {"chr": "1", "snp_id": "rs2", "bp": 100_009, "a1": "A", "a2": "G", "freq": _PQ_EAF},
+    ])
+    write_epi(besd / "test.epi", [
+        {"chr": "1", "probe_id": name, "bp": 100_000} for name in _TAG_N
+    ])
+    # Each tag's SE is 1 / sqrt(2pq * n), so s is 1 up to the `float16` SE's rounding, and
+    # its z = beta / SE.
+    write_besd_sparse_3f(besd / "test.besd", len(_TAG_N), [
+        [(tag, _TRUE_BETA, 1 / np.sqrt(h * n)) for tag, n in enumerate(ns)]
+        for ns in _TAG_N.values()
+    ])
+    table = _table(tmp_path, [
+        (name, f"rs{tag + 1}", str(n)) for name, ns in _TAG_N.items() for tag, n in enumerate(ns)
+    ])
+    analyses = tmp_path / "analyses.tsv"
+    analyses.write_text(
+        "analysis_id\tsample_size\n"
+        + "".join(f"{name}\t{int(_MOTIVATION_N)}\n" for name in _TAG_N),
+        encoding="utf-8",
+    )
+    source, completed = tmp_path / "observed", tmp_path / "completed"
+    runner = CliRunner()
+    built = runner.invoke(app, [
+        "build-ragged-besd", str(besd / "test"), str(source), "--store-id", "m",
+        "--release-id", "r1", "--association-coverage", "cis",
+        "--admission-record", str(tmp_path / "admission"), "--store-esi-eaf",
+        "--allow-unverified-eaf", "--sample-size-table", str(table),
+        "--analyses", str(analyses), "--byte-genome", str(genome), "--dbsnp", str(dbsnp),
+    ])
+    assert built.exit_code == 0, (built.output, built.exception)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (cpra, int(cpra.split(":")[1]), cpra.split(":")[3], _PQ_EAF, "")
+        for cpra in ("1:100009:G:A", "1:100011:C:T", "1:100016:A:G", "1:100021:A:G")
+    ])
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        result = runner.invoke(app, [
+            "complete-ragged", str(source), str(completed), "--ld-panel", str(panel),
+            "--byte-genome", str(genome), "--dbsnp", str(dbsnp), "--release-id", "completed",
+        ])
+    assert result.exit_code == 0, (result.output, result.exception)
+
+    targets = {"1:100016:A:G", "1:100021:A:G"}
+    beta: dict[str, float] = {}
+    codes: dict[str, int] = {}
+    tags = ("1:100011:C:T", "1:100009:G:A")
+    for name, ns in _TAG_N.items():
+        observed = _by_cpra(source, lambda q, a=name: q.analysis(a))
+        # The fixture: one beta at both tags, whose Z differ by sqrt(10) where their N do.
+        tag_z = [observed[c]["z"] for c in tags]
+        assert [observed[c]["n"] for c in tags] == list(ns)
+        assert tag_z[1] / tag_z[0] == pytest.approx(np.sqrt(ns[1] / ns[0]), rel=1e-3)
+        # Ruling 3's s, from the tags' stored SEs and their own N, as the kernel reads them.
+        scale = float(se_scale_s(
+            np.array([observed[c]["se"] for c in tags]), np.full(2, _PQ_EAF), np.array(ns, float)
+        ))
+        assert scale == pytest.approx(1.0, rel=2.0**-10)
+        rows = _by_cpra(completed, lambda q, a=name: q.analysis(a))
+        imputed = {c: row for c, row in rows.items() if not np.isnan(row["r2_pred"])}
+        assert imputed.keys() == targets, name
+        for cpra, row in imputed.items():
+            code = round(row["r2_pred"] * 254)
+            assert row["effective_n"] == effective_n(_MOTIVATION_N, code)
+            # The SE is from the decoded code, and the beta the tags' shared one, times s.
+            want = imputed_se(scale, _PQ_EAF, _MOTIVATION_N, code)
+            assert row["se"] == pytest.approx(float(want), rel=2.0**-11), (name, cpra)
+            beta[f"{name} {cpra}"] = row["z"] * row["se"]
+            assert beta[f"{name} {cpra}"] == pytest.approx(_TRUE_BETA * scale, rel=2.0**-10)
+            codes[f"{name} {cpra}"] = code
+    # One beta, whichever N the tags carry: on the raw Z, `low`'s would be sqrt(10) smaller.
+    np.testing.assert_allclose(list(beta.values()), _TRUE_BETA, rtol=2.0**-9)
+    # Weighted by min(1, n / N_ref), tags at n = 1,000 predict less: a smaller score, a larger
+    # SE, the same beta.
+    assert codes["low 1:100016:A:G"] < codes["mixed 1:100016:A:G"] < codes["high 1:100016:A:G"]
+
+
 def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
     completed_n: _CompletedN,
 ) -> None:
