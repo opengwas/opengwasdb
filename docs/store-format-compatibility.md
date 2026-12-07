@@ -63,6 +63,13 @@ on opening, and no reader reads 0.4.0 both ways. 0.3-series releases keep `imput
 read and written as before. An Observed-Only 0.4.0 release holds neither array and is
 unchanged.
 
+**Reading a 0.4.0 Reference-Completed release needs the score-aware ogquery**: the
+ogquery release carrying opengwas/ogquery#35, which reads `r2_pred`, answers
+`r2_pred` and `effective_n`, and refuses a 0.4.0 Reference-Completed component that
+carries `imputed` or no `r2_pred`. An earlier ogquery does not read `r2_pred`, so it
+is not a reader of such a release. An Observed-Only 0.4.0 release and every 0.3-series
+release read as before with either.
+
 The two `format_version` values in that table are different formats despite
 reading alike: `0.1` is the pre-release format 0.2.0 wrote, and `0.1.0` is the
 reset (#143, ADR 0041). Nothing supported reads `0.1`, and the shapes cannot be

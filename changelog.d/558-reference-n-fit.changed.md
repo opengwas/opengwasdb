@@ -2,9 +2,9 @@
   fill (issue #558, epic #556, ADR 0116).** Each imputed cell's beta is now on the
   scale of its Analysis's recorded `sample_size`: a tag with its own N enters the
   fit as `z·sqrt(N_ref/n)`, and the elastic net is weighted by `min(1, n/N_ref)`;
-  the polynomial rescale after it is unchanged (the kernel takes the per-tag N; a
-  Ragged N plane feeds it in #561). Without a per-tag N, as in every Dense and Hybrid completion
-  today, the fit is bit-identical to before. Every fill now carries an r2_pred code,
+  the polynomial rescale after it is unchanged (a Ragged source's `n` plane gives each
+  tag its N). Without a per-tag N, as in every Dense and Hybrid completion, the fit is
+  bit-identical to before. Every fill now carries an r2_pred code,
   scored on the block's LD at 95% retained variance shrunk by `2/sqrt(panel n)`, and
   `beta = z·s/sqrt(2pq·N_ref)`, `SE = s/sqrt(2pq·N_ref·r2)` with one `s`, and
   `Z = beta/SE`, so a 0.4.0 completion stores a larger SE and smaller |Z| for a
@@ -16,8 +16,9 @@
   reach 95% of its variance. A 0.4.0 completion of a panel keyed on read binds
   those block provenance files as panel inputs and its `ld_panel_digest` hashes
   them, so it differs from a 0.3 completion's of the same panel; `ld-panel-digest`
-  prints it given `--byte-genome`. A 0.3 completion's panel inputs, checkpoint and
-  digest are unchanged, and its checkpoints from earlier versions resume. A 0.4.0 completion also refuses, by name, an
+  prints it given `--byte-genome`. A 0.3 completion's panel inputs and digest are
+  unchanged; its block checkpoints carry each fill's code (format 4), so one written by an
+  earlier version is refused by name and the completion restarts. A 0.4.0 completion also refuses, by name, an
   Analysis whose `sample_size` is blank or not positive once it reaches an LD block where
   that Analysis has fills to fit, and writes no release; an Analysis that receives no
   fills completes without one. `complete-dense`, `complete-ragged` and `complete-hybrid`

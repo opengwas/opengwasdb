@@ -3315,7 +3315,7 @@ may read, and no other file under the directory. One enumerator names them
 (`opengwasdb.model.ld_panel_files.panel_input_files`), and the block loader, the
 EAF reader and the digest all take their files from the parts it is built of:
 
-1. For each chromosome directory `list_chromosomes` finds (a link to one is followed), in its sort order, and in each, in file-name order, every `*.tsv` (the EAF reader opens all of them, whether or not a block loads from it, and what it reads becomes `eaf_reference`), each followed by its `.ldeig.npz` and its `.unphased.vcor1.gz`, each if it exists, and, for a 0.4.0 completion of a panel keyed on read, its `<block>.provenance.json` if it exists. The `.unphased.vcor1.gz` is hashed whenever it exists, though the loader reads it only where the `.npz` is missing or unreadable: a file completion may read is an input. A block's `.provenance.json` is read only by a 0.4.0 completion, for the block's sample count (§12.2), so it is an input of a 0.4.0 completion only: the enumerator lists the inputs of the completion's format, and its digest and the inputs its checkpoint binds (below) are of that one list. A 0.3 completion's inputs, its checkpoint's record of them and its digest are those it had before 0.4.0 read the provenance, so a 0.3 checkpoint written before 0.4.0 resumes, and an edited `.provenance.json` changes nothing a 0.3 completion records. `ld-panel-digest` prints the 0.4.0 digest when given `--byte-genome`.
+1. For each chromosome directory `list_chromosomes` finds (a link to one is followed), in its sort order, and in each, in file-name order, every `*.tsv` (the EAF reader opens all of them, whether or not a block loads from it, and what it reads becomes `eaf_reference`), each followed by its `.ldeig.npz` and its `.unphased.vcor1.gz`, each if it exists, and, for a 0.4.0 completion of a panel keyed on read, its `<block>.provenance.json` if it exists. The `.unphased.vcor1.gz` is hashed whenever it exists, though the loader reads it only where the `.npz` is missing or unreadable: a file completion may read is an input. A block's `.provenance.json` is read only by a 0.4.0 completion, for the block's sample count (§12.2), so it is an input of a 0.4.0 completion only: the enumerator lists the inputs of the completion's format, and its digest and the inputs its checkpoint binds (below) are of that one list. A 0.3 completion's inputs, its checkpoint's record of them and its digest are those it had before 0.4.0 read the provenance, so an edited `.provenance.json` changes nothing a 0.3 completion records. Its block checkpoints carry each fill's score code (format 4, ADR 0116), so a 0.3 checkpoint written by a version before this one (format 3) is refused by name, and the completion restarts. `ld-panel-digest` prints the 0.4.0 digest when given `--byte-genome`.
 2. Then `indel_reference.tsv.gz`, `indel_reference.tsv.gz.tbi` and `indel_reference.json` in the ancestry directory, each if it exists.
 3. Then a CPRA-native panel's `cpra_panel.json` (§13.3), if it exists.
 
@@ -3421,11 +3421,14 @@ row variance, a target `t`'s score from tags `T` is
 `d_t − w_t' (I + Σ_T a w w' / (1 − a d))⁻¹ w_t`. A completion may be given the panel's
 Gram cache (`--r2-gram-cache`: `<dir>/<chr>/<block>.npz`, ready once the directory holds
 `complete.json`), which holds `I + Σ w w' / (1 − d)` over every row; it then takes the
-non-tags out of that matrix where that touches fewer rows, and gives the same codes. Each
-block's cache must name the SHA-256 of the block's eigendecomposition archive, its variance
-target (0.95), the block's sample count (`n_reference`) and its rank, each equal to the
-panel block's, and hold the basis's row variance and a matrix whose diagonal is the
-basis's; a field it does not name is refused, never taken to match. A checkpoint records
+non-tags out of that matrix where that touches fewer rows. A cache its builder wrote gives
+the direct path's codes, to rounding. What binds a cache to its block is its provenance and
+its diagonal, not every entry: each block's cache must name the SHA-256 of the block's
+eigendecomposition archive, its variance target (0.95), the block's sample count
+(`n_reference`) and its rank, each equal to the panel block's, and hold the basis's row
+variance and a matrix whose diagonal is the basis's; a field it does not name is refused,
+never taken to match. Its off-diagonal entries are not checked, so a cache changed there
+while those hold is accepted and gives other codes. A checkpoint records
 the cache's absolute path, so a resume opens the same cache from any directory. A fill
 whose code is 0, or whose Z or SE is not finite, is dropped: every fill a 0.4.0 completion
 stores is scored.
