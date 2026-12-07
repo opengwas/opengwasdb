@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
@@ -3089,22 +3089,41 @@ def _emit_json(
             strict=True,
         )
     ]
-    # A 0.4.0 release names each variant by its CPRA, with its rsid beside it (spec §19).
+    _add_optional_json_keys(rows, result, names)
+    typer.echo(json.dumps(rows, sort_keys=True, allow_nan=False))
+
+
+def _add_optional_json_keys(
+    rows: list[dict[str, object]],
+    result: dict[str, np.ndarray],
+    names: Sequence[tuple[object, object]] | None,
+) -> None:
+    """The keys only some releases' rows carry (spec §19), added to `rows` in place."""
+    # A 0.4.0 release names each variant by its CPRA, with its rsid beside it.
     if names is not None:
         for row, (cpra, rsid) in zip(rows, names, strict=True):
             row["cpra"], row["rsid"] = cpra, rsid
-    # Only from a release with a per-association sample-size plane (ADR 0067);
-    # null where the build was given no N for the pair.
-    if "n" in result:
-        for row, n in zip(rows, result["n"], strict=True):
-            row["n"] = int(n) if math.isfinite(float(n)) else None
-    # Only from a 0.4.0 Reference-Completed release (spec §19, §15.1): the decoded score and
-    # the effective sample size the reader derives, `null` on a row that is not imputed.
-    for key in ("r2_pred", "effective_n"):
+    # `n` only from a release with a per-association sample-size plane (ADR 0067), null
+    # where the build was given no N for the pair. `r2_pred` and `effective_n` only from a
+    # 0.4.0 Reference-Completed release (§15.1): the decoded score and the effective sample
+    # size the reader derives, `null` on a row that is not imputed.
+    cells: tuple[tuple[str, Callable[[Any], object]], ...] = (
+        ("n", _json_n), ("r2_pred", _json_float), ("effective_n", _json_float),
+    )
+    for key, cell in cells:
         if key in result:
             for row, value in zip(rows, result[key], strict=True):
-                row[key] = _json_cell(float(value))
-    typer.echo(json.dumps(rows, sort_keys=True, allow_nan=False))
+                row[key] = cell(value)
+
+
+def _json_n(n: Any) -> int | None:
+    """One stored N as JSON: an integer, or `null` where the pair has none."""
+    return int(n) if math.isfinite(float(n)) else None
+
+
+def _json_float(value: Any) -> object:
+    """One float plane's cell as JSON (`_json_cell`)."""
+    return _json_cell(float(value))
 
 
 _TSV_COLUMNS = (

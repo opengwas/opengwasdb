@@ -1533,11 +1533,7 @@ def _completed_analysis(
     """
     scored = mask == R2_PRED
     obs, obs_rows = _observed_rows(ai, source, src_alids, axis.src_idx_remap)
-    in_reference = np.zeros(len(axis.variants), dtype=bool)
-    for rows_of_block in reference:
-        in_reference[rows_of_block] = True
-    observed = np.zeros(len(axis.variants), dtype=bool)
-    observed[obs_rows] = True
+    in_reference, observed = _row_flags(reference, obs_rows, len(axis.variants))
     held = in_reference | observed
     rows = np.flatnonzero(held)
     z, se, eaf = (np.full(len(rows), np.nan, dtype=np.float32) for _ in range(3))
@@ -1568,6 +1564,19 @@ def _completed_analysis(
         n=_carried_sample_sizes(obs, at, len(rows)),
         r2=r2 if scored else None,
     )
+
+
+def _row_flags(
+    reference: list[np.ndarray], obs_rows: np.ndarray, n_variants: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Which merged-axis rows are the Analysis's block positions, and which its observed
+    rows, as two masks over the axis."""
+    in_reference = np.zeros(n_variants, dtype=bool)
+    for rows_of_block in reference:
+        in_reference[rows_of_block] = True
+    observed = np.zeros(n_variants, dtype=bool)
+    observed[obs_rows] = True
+    return in_reference, observed
 
 
 def _carried_sample_sizes(obs: Associations, at: np.ndarray, n_rows: int) -> np.ndarray | None:
@@ -1924,9 +1933,7 @@ def _run_completion(
         plan.scoring = _scoring_plan(state, options, cpra, opened)
         csr = _checkpoint_and_assemble(
             staged, plan, axis, checkpoint_dir=checkpoint_dir, n_workers=n_workers,
-            min_cor=min_cor,
-            thresh=thresh,
-            region_cap_bp=region_cap_bp,
+            min_cor=min_cor, thresh=thresh, region_cap_bp=region_cap_bp,
             eaf_reference=encode_plan.eaf_reference,
         )
         se_exceptions = _write_completed_zarr(
@@ -1944,8 +1951,7 @@ def _run_completion(
         )
         _write_top_hits_and_analyses(
             staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out,
-            csr=csr,
-            source_format_version=source_format_version,
+            csr=csr, source_format_version=source_format_version,
         )
         return _completion_result(dst, state, axis, csr, plan)
 

@@ -693,13 +693,22 @@ def _check_analysis(
         "missing_outside_retained": int((added & (tgt.state == State.MISSING) & outside).sum()),
         "se_out_of_range_left_out": int(left_out.sum()),
     }
+    diffs = _plane_mismatches(counts, source_cells, target_cells, both, at)
+    counts["n_mismatch"] = _n_mismatch(src.n, tgt.n, both, at)
+    return counts, diffs
+
+
+def _plane_mismatches(
+    counts: dict[str, int], source: _Cells, target: _Cells, both: np.ndarray, at: np.ndarray
+) -> dict[str, float]:
+    """Each plane's mismatch count, into `counts`, over the source-observed cells the target
+    holds (`both`, at target rows `at`); returned, each plane's largest difference."""
     diffs: dict[str, float] = {}
     for plane in _DIFF_PLANES:
         counts[f"{plane}_mismatch"], diffs[plane] = _plane_difference(
-            getattr(source_cells, plane)[both], getattr(target_cells, plane)[at[both]]
+            getattr(source, plane)[both], getattr(target, plane)[at[both]]
         )
-    counts["n_mismatch"] = _n_mismatch(src.n, tgt.n, both, at)
-    return counts, diffs
+    return diffs
 
 
 def _n_mismatch(

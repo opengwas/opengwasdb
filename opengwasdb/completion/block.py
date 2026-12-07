@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -527,20 +528,16 @@ def _complete_loaded_block(
     fills: list[np.ndarray] = []
     named = np.array([alid is not None for alid in canonical_alids], dtype=bool)
     left_alone = _left_alone(canonical_alids, positions, ceded, outside)
+    fit = partial(
+        complete_block_for_analysis, eaf=eaf, positions=positions, eigenvectors=eigenvectors,
+        eigenvalues=eigenvalues, min_cor=min_cor, region_cap_bp=region_cap_bp,
+    )
     for ai in analysis_indices:
         read = read_observed(ai)
         unowned = left_alone(ai)
-        if scoring is not None and basis is not None and not _fits(scoring, ai, read[0], unowned):
-            block_result = _nothing_to_fit(read[0])
-        else:
-            z_dense, se_dense, fill_scoring, n_dense = _analysis_inputs(
-                read, None if scoring is None or basis is None else scoring.of(ai, basis)
-            )
-            block_result = complete_block_for_analysis(
-                z_dense, se_dense, eaf, positions, eigenvectors, eigenvalues,
-                min_cor=min_cor, region_cap_bp=region_cap_bp, scoring=fill_scoring,
-                n_dense=n_dense,
-            )
+        block_result = _fit_analysis(
+            fit, read, unowned, ai, None if scoring is None or basis is None else (scoring, basis)
+        )
         analysis_fills, quality = _owned_rows(
             ai, block_result, named, unowned, np.isnan(read[0])
         )
@@ -551,6 +548,25 @@ def _complete_loaded_block(
         block_id=block.block_id, quality_rows=quality_rows, alids=canonical_alids,
         fills=np.concatenate(fills) if fills else np.empty(0, dtype=BLOCK_FILL_DTYPE),
     )
+
+
+def _fit_analysis(
+    fit: Callable[..., BlockAnalysisResult],
+    read: ObservedRead,
+    unowned: np.ndarray | None,
+    ai: int,
+    scored: tuple[BlockScoring, ScoreBasis] | None,
+) -> BlockAnalysisResult:
+    """Analysis ``ai``'s fit in this block (``fit``, `complete_block_for_analysis` with the
+    block's panel bound), or none where a scored completion has nothing to fit (`_fits`)."""
+    fill_scoring = None
+    if scored is not None:
+        scoring, basis = scored
+        if not _fits(scoring, ai, read[0], unowned):
+            return _nothing_to_fit(read[0])
+        fill_scoring = scoring.of(ai, basis)
+    z_dense, se_dense, fill_scoring, n_dense = _analysis_inputs(read, fill_scoring)
+    return fit(z_dense, se_dense, scoring=fill_scoring, n_dense=n_dense)
 
 
 def _fits(
