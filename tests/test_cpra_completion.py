@@ -321,15 +321,24 @@ def _without_sample_size(source: Path, copy: Path, analysis_id: str) -> Path:
 
 
 def test_an_analysis_to_be_completed_without_a_sample_size_is_refused_by_name(
-    source: Path, panel: Path, genome: Path, tmp_path: Path
+    source: Path, panel: Path, genome: Path, tmp_path: Path, completed: Path
 ) -> None:
-    """Refused before the destination or a checkpoint is made, and before the panel is read:
-    the release keeps fills of every Analysis here, and each needs its reference N (#558)."""
-    blank = _without_sample_size(source, tmp_path / "blank", "b")
+    """Refused, by name, once it has fills to fit, and no release is written: each fill's
+    beta, SE and effective N scale by its reference N (#558, §12.2). Analysis b, observed
+    only on chromosome 3, where the panel has no block, has none, and completes without it."""
+    blank = _without_sample_size(source, tmp_path / "blank", "a")
     dst = tmp_path / "refused.opengwasdb"
-    with pytest.raises(ReferenceNMissing, match=r"1 Analysis.*: b \(''\)"):
+    with pytest.raises(ReferenceNMissing, match=r"Analysis a \(''\) has fills to fit"):
         _complete(blank, dst, panel, genome)
-    assert not dst.exists() and not checkpoint_dir_for(dst).exists()
+    assert not dst.exists()
+
+    without_fills = _without_sample_size(source, tmp_path / "blank-b", "b")
+    _complete(without_fills, tmp_path / "b.opengwasdb", panel, genome)
+    cells = _cells(tmp_path / "b.opengwasdb")
+    assert cells == _cells(completed)
+    assert {analysis for analysis, *_rest in cells.values() if _rest[-1]} == {"a"}, (
+        "fixture: Analysis a, not b, receives fills"
+    )
 
 
 def test_a_0_4_0_completion_against_a_block_with_no_sample_count_is_refused_before_it_runs(

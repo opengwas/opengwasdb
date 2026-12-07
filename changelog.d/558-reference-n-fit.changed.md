@@ -17,9 +17,10 @@
   those block provenance files as panel inputs and its `ld_panel_digest` hashes
   them, so it differs from a 0.3 completion's of the same panel; `ld-panel-digest`
   prints it given `--byte-genome`. A 0.3 completion's panel inputs, checkpoint and
-  digest are unchanged, and its checkpoints from earlier versions resume. A 0.4.0 completion also refuses, by name and
-  before claiming its destination, an Analysis it would fill whose `sample_size` is
-  blank or not positive. `complete-dense`, `complete-ragged` and `complete-hybrid`
+  digest are unchanged, and its checkpoints from earlier versions resume. A 0.4.0 completion also refuses, by name, an
+  Analysis whose `sample_size` is blank or not positive once it reaches an LD block where
+  that Analysis has fills to fit, and writes no release; an Analysis that receives no
+  fills completes without one. `complete-dense`, `complete-ragged` and `complete-hybrid`
   gain `--r2-gram-cache`, a panel Gram cache that scores the same codes faster; a
   cache that is not ready, or does not name and match the block's archive SHA-256,
   variance target and sample count (and its rank, row variance and matrix

@@ -336,7 +336,10 @@ def _make_reader(task: _BlockTask):
             z_dense, se_dense = dense(observed.z_by_alid), dense(observed.se_by_alid)
             if task.scoring is None or observed.n_by_alid is None:
                 return z_dense, se_dense
-            reference_n = task.scoring.reference_n[ai]
+            if not task.scoring.reference_n.known(ai):
+                # Fitted only where it has fills to fit, and refused there (§12.2).
+                return z_dense, se_dense, dense(observed.n_by_alid)
+            reference_n = task.scoring.reference_n.of(ai)
             sizes, substituted = _tag_sample_sizes(dense(observed.n_by_alid), z_dense, reference_n)
             if substituted:
                 log.warning(
@@ -469,7 +472,7 @@ def _start_completion(
     table, impute_analysis_ids, resolved = _check_completion_inputs(
         src, ld_dir, ancestry, cis_window_bp, impute_analysis_ids
     )
-    _check_scoring_inputs(src, options, impute_analysis_ids, genome)
+    _check_scoring_inputs(src, options, genome)
     build_params = {
         "source_path": str(src.resolve()),
         "dest_path": str(dst.resolve()),
@@ -506,17 +509,11 @@ def _start_completion(
 
 
 def _check_scoring_inputs(
-    src: Path, options: CompletionOptions, impute_analysis_ids: set[str] | None,
-    genome: CompletionGenome | None,
+    src: Path, options: CompletionOptions, genome: CompletionGenome | None,
 ) -> None:
-    """`ScoringPlan.check`: a 0.4.0 source's Analyses to fill, by `analysis_index`."""
-
-    def imputed() -> list[tuple[int, Analysis]]:
-        analyses, mask = _source_analyses(src, impute_analysis_ids)
-        return [(i, analyses[i]) for i in _imputable_indices(mask, len(analyses))]
-
+    """`ScoringPlan.check`: a 0.4.0 source's completion scores its fills."""
     ScoringPlan.check(
-        options.r2_gram_cache, None if genome is None else imputed,
+        options.r2_gram_cache, scores=genome is not None,
         source_format=StoreManifest.load(src).format_version,
     )
 

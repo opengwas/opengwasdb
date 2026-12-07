@@ -230,8 +230,11 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
 
 
 def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
-    inputs: _Inputs, tmp_path: Path,
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """§12.2: an Analysis without a reference N is refused, by name, once it has fills to
+    fit, and no release is written; one that receives no fills completes without it."""
+    _project_on_the_first_eigenvector(monkeypatch)
     blank = _without_sample_size(inputs.source, tmp_path / "blank", "a")
     args = inputs.complete_args(tmp_path / "refused")
     args[1] = str(blank)
@@ -239,7 +242,44 @@ def test_ragged_completion_refuses_an_analysis_without_a_sample_size_by_name(
     assert isinstance(refused.exception, ReferenceNMissing)
     assert "a ('')" in str(refused.exception)
     assert not (tmp_path / "refused").exists()
-    assert not checkpoint_dir_for(tmp_path / "refused").exists()
+
+    # The same panel, with both of the Analysis's regions outside its one block: the
+    # Analysis is given no block, so no fills, and completes with or without its N.
+    elsewhere = {}
+    for kept in (True, False):
+        name = "kept" if kept else "blank"
+        source = Path(shutil.copytree(inputs.source, tmp_path / f"outside-{name}"))
+        _move_regions(source, {"a__cis__000": 200_004, "a__significant_trans__001": 300_013})
+        if not kept:
+            source = _without_sample_size(source, tmp_path / f"outside-{name}-n", "a")
+        args = inputs.complete_args(tmp_path / f"outside-{name}.opengwasdb")
+        args[1] = str(source)
+        result = CliRunner().invoke(app, [*args, "--cis-window-bp", "0"])
+        assert result.exit_code == 0, (result.output, result.exception)
+        summary = json.loads(result.output.splitlines()[-1])
+        assert len(summary["regions_without_block"]) == 2, "fixture: no region meets a block"
+        elsewhere[name] = values(tmp_path / f"outside-{name}.opengwasdb")
+    assert elsewhere["kept"] == elsewhere["blank"] == values(inputs.source)
+
+
+def _move_regions(store: Path, starts: dict[str, int]) -> None:
+    """Move each named region of ``store``'s region table to one base at ``starts[id]``,
+    re-declaring the table's sha256 in the manifest."""
+    import hashlib
+
+    table = store / "regions.tsv"
+    header, *rows = table.read_text(encoding="utf-8").splitlines()
+    names = header.split("\t")
+    moved = [header]
+    for row in rows:
+        cells = row.split("\t")
+        at = starts[cells[names.index("region_id")]]
+        cells[names.index("start")] = cells[names.index("end")] = str(at)
+        moved.append("\t".join(cells))
+    table.write_text("\n".join(moved) + "\n", encoding="utf-8")
+    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    manifest["regions"]["sha256"] = hashlib.sha256(table.read_bytes()).hexdigest()
+    (store / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
 def test_ragged_observed_view_refuses_a_different_reference(

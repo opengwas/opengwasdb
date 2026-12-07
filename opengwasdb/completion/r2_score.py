@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import importlib
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -44,6 +44,7 @@ __all__ = [
     "GramCache",
     "GramCacheRefused",
     "ReferenceNMissing",
+    "ReferenceSampleSizes",
     "ScoreBasis",
     "block_score_basis",
     "gram_cache_param",
@@ -73,7 +74,7 @@ _GRAM_TOLERANCE = 1e-8
 
 
 class ReferenceNMissing(ValueError):
-    """An Analysis that would receive fills records no usable ``sample_size``."""
+    """An Analysis that has fills to fit records no usable ``sample_size``."""
 
 
 class GramCacheRefused(ValueError):
@@ -262,16 +263,57 @@ def _same_basis(
     return gram
 
 
-def reference_sample_sizes(analyses: Iterable[tuple[int, Analysis]]) -> Mapping[int, float]:
-    """Each Analysis's reference N by ``analysis_index``: its recorded ``sample_size``,
-    whatever its ``sample_size_kind`` (ruling 2).
+@dataclass(frozen=True)
+class ReferenceSampleSizes:
+    """Each Analysis to be completed's reference N by ``analysis_index``: its recorded
+    ``sample_size``, whatever its ``sample_size_kind`` (ruling 2), or, for one whose
+    ``sample_size`` is blank, not a number, or not finite and positive, its name.
 
-    Given the Analyses that would receive fills, refuses, naming them, every one whose
-    ``sample_size`` is blank, not a number, or not finite and positive: a fill's beta,
-    SE and effective N all scale by it, and no default stands in for it.
+    No default stands in for a missing one: `of` refuses, naming the Analysis, when it
+    is asked for the N of an Analysis that has fills to fit (§12.2), since a fill's
+    beta, SE and effective N all scale by it. An Analysis that receives no fills
+    completes without one.
     """
+
+    sizes: Mapping[int, float]
+    #: ``analysis_index`` -> ``"<analysis_id> ('<sample_size>')"`` of each without one.
+    missing: Mapping[int, str]
+
+    def __iter__(self) -> Iterator[int]:
+        """Every Analysis to be completed, by ``analysis_index``, with an N or without."""
+        return iter(sorted({*self.sizes, *self.missing}))
+
+    def __contains__(self, analysis: object) -> bool:
+        return analysis in self.sizes or analysis in self.missing
+
+    def known(self, analysis: int) -> bool:
+        """Whether ``analysis`` records a usable reference N."""
+        return analysis in self.sizes
+
+    def of(self, analysis: int) -> float:
+        """``analysis``'s reference N; refused, by name, where it records none."""
+        if analysis in self.missing:
+            raise ReferenceNMissing(
+                f"Analysis {self.missing[analysis]} has fills to fit but records no "
+                "positive sample_size: each imputed cell's beta, SE and effective N scale by it"
+            )
+        return self.sizes[analysis]
+
+    def subset(self, analyses: Iterable[int]) -> ReferenceSampleSizes:
+        """The same, for ``analyses`` only."""
+        keep = set(analyses)
+        return ReferenceSampleSizes(
+            {i: n for i, n in self.sizes.items() if i in keep},
+            {i: name for i, name in self.missing.items() if i in keep},
+        )
+
+
+def reference_sample_sizes(analyses: Iterable[tuple[int, Analysis]]) -> ReferenceSampleSizes:
+    """The `ReferenceSampleSizes` of ``analyses``, the ``(analysis_index, Analysis)`` that
+    would receive fills. Refuses nothing: an Analysis without a usable ``sample_size`` is
+    refused only once it has fills to fit (`ReferenceSampleSizes.of`)."""
     sizes: dict[int, float] = {}
-    refused: list[str] = []
+    missing: dict[int, str] = {}
     for index, analysis in analyses:
         try:
             n = float(analysis.sample_size)
@@ -280,15 +322,8 @@ def reference_sample_sizes(analyses: Iterable[tuple[int, Analysis]]) -> Mapping[
         if usable_sample_sizes(n):
             sizes[index] = n
         else:
-            refused.append(f"{analysis.analysis_id} ({analysis.sample_size!r})")
-    if refused:
-        more = f" and {len(refused) - 5:,} more" if len(refused) > 5 else ""
-        raise ReferenceNMissing(
-            f"{len(refused):,} Analysis(es) to be completed record no positive sample_size: "
-            f"{', '.join(refused[:5])}{more}. Each imputed cell's beta, SE and effective N "
-            "scale by it"
-        )
-    return sizes
+            missing[index] = f"{analysis.analysis_id} ({analysis.sample_size!r})"
+    return ReferenceSampleSizes(sizes, missing)
 
 
 def gram_cache_param(cache: Path | None) -> dict[str, str | None]:

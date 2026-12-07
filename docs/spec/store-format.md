@@ -3365,7 +3365,9 @@ from its `r2_pred` score (§15.1). A 0.3-series completion holds `imputed` and n
 **Reference N** is the Analysis's recorded `sample_size` (§7a, §8), whatever its
 `sample_size_kind`: `total`, `case_control`, `effective` or `variant_level`. There is no
 other column. Completion refuses, naming the Analysis, to give fills to an Analysis whose
-`sample_size` is blank or not positive. The case-control scale cancels out of the SE,
+`sample_size` is blank or not positive. It refuses when it reaches the first LD block where
+that Analysis has fills to fit (at least two observed tags and a missing row it owns), so
+no release is written; an Analysis that receives no fills completes without one. The case-control scale cancels out of the SE,
 because `s` below is measured on the Analysis's own SEs.
 
 For an accepted fill at panel EAF `p`, with `h = 2p(1 − p)` and `r` its decoded code:

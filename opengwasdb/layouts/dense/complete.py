@@ -430,7 +430,7 @@ def start_dense_completion(
         impute_analysis_ids = derive_impute_analysis_ids(
             read_analyses(source.analyses_path).rows, ancestry
         )
-    _check_scoring_inputs(source, options, impute_analysis_ids, genome)
+    _check_scoring_inputs(source, options, genome)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
     ld_dir, ancestry, panel_version = _panel_to_read(
         checkpoint_dir, panel, gated, cpra=genome is not None
@@ -469,19 +469,11 @@ def start_dense_completion(
 
 
 def _check_scoring_inputs(
-    source: OpenGWASDBStore, options: CompletionOptions, impute_analysis_ids: set[str] | None,
-    genome: CompletionGenome | None,
+    source: OpenGWASDBStore, options: CompletionOptions, genome: CompletionGenome | None,
 ) -> None:
-    """`ScoringPlan.check`: a 0.4.0 source's Analyses to fill, by `analysis_index`."""
-
-    def imputed() -> list[tuple[int, Analysis]]:
-        analyses = sorted(
-            read_analysis_records(source.analyses_path), key=lambda a: int(a.analysis_index)
-        )
-        return _imputed(analyses, ancestry_impute_mask(analyses, impute_analysis_ids))
-
+    """`ScoringPlan.check`: a 0.4.0 source's completion scores its fills."""
     ScoringPlan.check(
-        options.r2_gram_cache, None if genome is None else imputed,
+        options.r2_gram_cache, scores=genome is not None,
         source_format=source.manifest.format_version,
     )
 
