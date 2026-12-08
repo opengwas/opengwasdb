@@ -20,9 +20,11 @@ Analysis's recorded ``sample_size`` (ruling 2, `reference_sample_sizes`).
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 from collections.abc import Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -36,8 +38,10 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.model.analyses import Analysis
+from opengwasdb.model.digests import compute_file_sha256
 
 __all__ = [
+    "GRAM_CACHE_DIGEST_PARAM",
     "GRAM_CACHE_PARAM",
     "GRAM_CACHE_READY",
     "SCORE_VARIANCE",
@@ -62,6 +66,12 @@ GRAM_CACHE_READY = "complete.json"
 
 #: The key a completion's checkpoint (``build_params.json``) records its Gram cache under.
 GRAM_CACHE_PARAM = "r2_gram_cache"
+
+#: The key it records the SHA-256 of that cache's files under (`gram_cache_digest`).
+GRAM_CACHE_DIGEST_PARAM = "r2_gram_cache_sha256"
+
+#: How many of a cache's files are hashed at once: 34.5 GB of the EUR cache in 4 s, read warm.
+_HASH_THREADS = 16
 
 #: What a cache block must name, each equal to the panel block's own, to be bound to it.
 _BINDING = ("eigendecomposition_sha256", "variance_target", "n_reference", "components")
@@ -330,14 +340,54 @@ def reference_sample_sizes(analyses: Iterable[tuple[int, Analysis]]) -> Referenc
 
 def gram_cache_param(cache: Path | None) -> dict[str, str | None]:
     """The checkpoint's record of a completion's Gram cache: its absolute path, resolved when
-    the completion starts, so a resume from any working directory opens the same cache."""
-    return {GRAM_CACHE_PARAM: None if cache is None else str(Path(cache).resolve())}
+    the completion starts, so a resume from any working directory opens the same cache; and
+    the SHA-256 of what it holds (`gram_cache_digest`), so a resume is held to that cache."""
+    if cache is None:
+        return {GRAM_CACHE_PARAM: None}
+    path = Path(cache).resolve()
+    return {GRAM_CACHE_PARAM: str(path), GRAM_CACHE_DIGEST_PARAM: gram_cache_digest(path)}
 
 
 def recorded_gram_cache(params: Mapping[str, Any]) -> Path | None:
-    """The Gram cache a checkpoint's ``params`` record (`gram_cache_param`), or None."""
+    """The Gram cache a checkpoint's ``params`` record (`gram_cache_param`), or None; refused,
+    by name, where it no longer holds what it held when the checkpoint was written, or the
+    checkpoint records no digest of it (#569). The checkpoint's fills were scored by that
+    cache, and a changed matrix entry passes every binding a block's cache is held to
+    (`GramCache.bind`), so a resume reading it would mix scores from two caches."""
     recorded = params.get(GRAM_CACHE_PARAM)
-    return None if recorded is None else Path(recorded)
+    if recorded is None:
+        return None
+    path = Path(recorded)
+    expected = params.get(GRAM_CACHE_DIGEST_PARAM)
+    if expected is None:
+        raise GramCacheRefused(
+            f"This checkpoint names Gram cache {path} but records no {GRAM_CACHE_DIGEST_PARAM},"
+            " so the cache its fills were scored by is unknown. Restart the completion with "
+            "--overwrite"
+        )
+    if gram_cache_digest(path) != expected:
+        raise GramCacheRefused(
+            f"Gram cache {path} changed since this checkpoint was written: its fills were "
+            "scored by the cache as it was. Restore the cache, or restart the completion "
+            "with --overwrite"
+        )
+    return path
+
+
+def gram_cache_digest(directory: Path) -> str:
+    """The SHA-256, over the line ``<path under directory>\n<size>\n<sha256>\n`` of each
+    file a completion reads of the Gram cache at ``directory`` (its `GRAM_CACHE_READY`
+    record and every block's ``.npz``), in path order: one changed byte changes it. The
+    cache is refused first unless it is ready (`GramCache.open`)."""
+    root = GramCache.open(directory).directory
+    files = [root / GRAM_CACHE_READY, *sorted(root.rglob("*.npz"))]
+    with ThreadPoolExecutor(_HASH_THREADS) as pool:
+        digests = list(pool.map(lambda path: compute_file_sha256(path, 1 << 20), files))
+    outer = hashlib.sha256()
+    for path, digest in zip(files, digests, strict=True):
+        name, size = path.relative_to(root).as_posix(), path.stat().st_size
+        outer.update(f"{name}\n{size}\n{digest}\n".encode())
+    return outer.hexdigest()
 
 
 class _Linalg(Protocol):
