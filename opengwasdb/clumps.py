@@ -18,10 +18,17 @@ sex) its MT rows are clumped against. A Genotype Store of format 0.3.0 reads eac
 from its own sample mask, with its own n and t_far, so given as an ancestry's LD Store it is
 also its Y and MT Store (`held_haploid`; #538, ADR 0113). A Y or MT row goes to that store
 alone: without one, it is marked absent, never given to the ancestry's LD Store. Each mapped store
-answers at r2 = its own t_far and kb = 10,000; one that refuses that, or whose reference
+answers at r2 = its own t_far and kb = 8,000; one that refuses that, or whose reference
 assembly is not the release's, fails the step before anything is written, as does a release of
 any format but 0.3.0, one with no 5e-8 tier, and a Reference-Completed one whose tier has no
 `imputed` array (§18.1, *Refusals*).
+
+An Unassigned Analysis (a blank `assigned_ancestry`) is not clumped, unless the step is given
+an ancestry to clump Unassigned Analyses as (`unassigned_as`, the CLI's
+`--unassigned-ancestry`; owner, 7 Dec 2026). That is an input like the mapping, never a
+default the engine holds, and the group's attribute records it, so a reader repeats the
+step's lookup: an Analysis's `assigned_ancestry`, or `unassigned_as` where that is blank.
+`analyses.tsv` keeps the blank: no ancestry was assigned.
 
 `compute_clumps` is the compute path without the writes and without the format refusal, so the
 same code measures a published 0.2 Store (#418's parity run). `read_clumps` reads what was
@@ -103,9 +110,14 @@ _Store = TypeVar("_Store")
 #: The tier clumped, and its group's name (§18.1).
 THRESHOLD: Final = 5e-8
 TIER: Final = threshold_key(THRESHOLD)
-#: The one stored Clumping Configuration's window: kb, and W in bp (ADR 0106 §2).
-KB: Final = 10_000
+#: The one stored Clumping Configuration's window: kb, and W in bp (ADR 0106 §2). 8,000 kb
+#: since the owner's ruling of 7 Dec 2026: the Pan-UKB EUR LD Store's Far Pairs reach
+#: 8,032,456 bp, and it refuses 10,000 (opengwas/opengwasdb#566).
+KB: Final = 8_000
 WINDOW_BP: Final = KB * 1_000
+#: Every window the step has written, oldest first: a release records its own, and is
+#: judged and re-clumped at it. 10,000 kb before opengwas/opengwasdb#566.
+WRITTEN_KB: Final = (10_000, KB)
 #: The formats a release carrying Clumps may be (ADR 0106 §10, ADR 0112 §9).
 CLUMPS_FORMAT_VERSIONS: Final = (
     ALID_SIDECAR_FORMAT_VERSION,
@@ -142,6 +154,9 @@ MANIFEST_ENTRY: Final = {"tier": TIER, "configuration": CLUMPS_CONFIGURATION}
 #: An Analysis's rows are not clumped for one of these reasons (§18.1, `not_clumped`).
 NO_ASSIGNED_ANCESTRY: Final = "no_assigned_ancestry"
 NO_LD_STORE: Final = "no_ld_store"
+#: The attribute's key for the ancestry Unassigned Analyses were clumped as, null where they
+#: were not clumped (§18.1). Written always; a group written before it reads as null.
+UNASSIGNED_AS: Final = "unassigned_as"
 
 
 class ClumpRefusal(ValueError):
@@ -307,7 +322,7 @@ def open_ld_stores(
 ) -> dict[str, MappedLDStore]:
     """Open each mapped LD Store and judge it before anything is clumped: its reference
     assembly must be the release's, it must record every value §18.1's entry copies, and it
-    must answer r2 = its t_far at kb 10,000 (ADR 0106 §2). Given the `release`, its variants
+    must answer r2 = its t_far at kb 8,000 (ADR 0106 §2). Given the `release`, its variants
     must be joinable with the store's (`require_ld_joinable`, ADR 0108 §9): a 0.4.0 release
     joins a CPRA LD Store on its sequence, a 0.3 one a sorted LD Store. `compute_clumps` judges
     the same before it looks a key up, for a caller that opened the stores without the release.
@@ -682,6 +697,8 @@ class ClumpResult:
     n_loci: list[int | None]
     n_unclumped: list[int | None]
     not_clumped: dict[str, Any]
+    #: The ancestry Unassigned Analyses were clumped as, or None (`UNASSIGNED_AS`).
+    unassigned_as: str | None = None
 
     def markers(self) -> dict[str, int]:
         """How many rows hold each marker, every component together."""
@@ -838,6 +855,14 @@ def ancestries(release: StoreRelease) -> list[str]:
     return [by_index[i].strip() for i in range(len(by_index))]
 
 
+def clumped_ancestries(assigned: Sequence[str], unassigned_as: str | None) -> list[str]:
+    """The ancestry each Analysis is clumped as: its `assigned_ancestry`, or `unassigned_as`
+    where that is blank and one was given (module docstring). Blank stays blank otherwise."""
+    if unassigned_as is not None and not unassigned_as.strip():
+        raise ClumpRefusal("the ancestry Unassigned Analyses are clumped as is blank")
+    return [a or (unassigned_as or "") for a in assigned]
+
+
 def compute_clumps(
     release: StoreRelease,
     ld_stores: Mapping[str, MappedLDStore],
@@ -846,6 +871,8 @@ def compute_clumps(
     mt_stores: Mapping[str, MappedLDStore],
     tiers: Tiers | None = None,
     analyses: Sequence[int] | None = None,
+    unassigned_as: str | None = None,
+    kb: int = KB,
 ) -> ClumpResult:
     """Clump each Analysis's 5e-8 rows as §18.1 says, writing nothing.
 
@@ -856,8 +883,10 @@ def compute_clumps(
     read (`Tiers.read`); they are read here if not. `analyses` restricts the work to those
     Analyses (validation's seeded re-clump); every other Analysis's rows are left −4 and its
     counts None, and are not counted. The format is not judged here (`refuse_format`), so a 0.2
-    Store's tier can be measured too."""
-    assigned = ancestries(release)
+    Store's tier can be measured too. `unassigned_as` is the ancestry an Unassigned Analysis is
+    clumped as, or None (module docstring); `kb` the window, the stored configuration's
+    unless validation re-clumps a release that recorded an earlier one (`WRITTEN_KB`)."""
+    assigned = clumped_ancestries(ancestries(release), unassigned_as)
     # The join guard, before any key is looked up (ADR 0108 §9): every caller, the step and
     # validation's re-clump alike, compares keys only in a store its release joins.
     for mapped in (*ld_stores.values(), *y_stores.values(), *mt_stores.values()):
@@ -870,11 +899,12 @@ def compute_clumps(
         [None] * len(assigned),
         [None] * len(assigned),
         {NO_ASSIGNED_ANCESTRY: 0, NO_LD_STORE: {}},
+        unassigned_as,
     )
     wanted = range(len(assigned)) if analyses is None else sorted(set(analyses))
     haploid = _haploid_stores(y_stores, mt_stores)
     for done, index in enumerate(wanted):
-        _clump_analysis(result, tiers, ld_stores, assigned[index], index, haploid)
+        _clump_analysis(result, tiers, ld_stores, assigned[index], index, haploid, kb)
         if (done + 1) % 500 == 0:
             log.info("clumped %d of %d Analyses", done + 1, len(wanted))
     return result
@@ -889,7 +919,7 @@ def _haploid_stores(
 
 def _clump_analysis(
     result: ClumpResult, tiers: Tiers, ld_stores: Mapping[str, MappedLDStore], ancestry: str,
-    index: int, haploid: Mapping[str, Mapping[str, MappedLDStore]],
+    index: int, haploid: Mapping[str, Mapping[str, MappedLDStore]], kb: int = KB,
 ) -> None:
     """Clump Analysis `index` into `result`, or count it among those not clumped."""
     mapped = ld_stores.get(ancestry) if ancestry else None
@@ -898,7 +928,7 @@ def _clump_analysis(
         return
     part = tiers.slice(index)
     own = {chromosome: stores.get(ancestry) for chromosome, stores in haploid.items()}
-    lead, r = _clump_routed(part, tiers.identity, mapped, own)
+    lead, r = _clump_routed(part, tiers.identity, mapped, own, kb)
     result.n_loci[index] = int((lead == np.arange(len(part))).sum())
     result.n_unclumped[index] = int(np.isin(lead, (ABSENT, AMBIGUOUS)).sum())
     _scatter(part, lead, r, tiers.identity, result.clumps, ancestry)
@@ -932,13 +962,13 @@ def _clump_slice(
 
 def _clump_routed(
     part: Slice, identity: Identity, mapped: MappedLDStore,
-    own: Mapping[str, MappedLDStore | None],
+    own: Mapping[str, MappedLDStore | None], kb: int = KB,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """One clumped Analysis's `lead` and `r`, by offset in its clump slice. A row on a haploid
-    chromosome goes to its store in `own` (by chromosome) when given, and is absent otherwise:
-    never to `mapped`, so no Y or MT row is clumped where the group records no store of its
-    chromosome (`clumps.greedy`). A clump never crosses a chromosome, so the stores never
-    meet."""
+    """One clumped Analysis's `lead` and `r`, by offset in its clump slice, at window `kb`. A
+    row on a haploid chromosome goes to its store in `own` (by chromosome) when given, and is
+    absent otherwise: never to `mapped`, so no Y or MT row is clumped where the group records
+    no store of its chromosome (`clumps.greedy`). A clump never crosses a chromosome, so the
+    stores never meet."""
     n = len(part)
     lead = np.full(n, ABSENT, dtype=np.int32)
     r = np.full(n, NO_R, dtype=np.int16)
@@ -948,16 +978,16 @@ def _clump_routed(
     given = np.flatnonzero(~part.imputed & ~ambiguous)
     chromosome = identity.chromosome[part.identity[given]]
     on_haploid = np.isin(chromosome, list(HAPLOID_BY_NAME))
-    _clump_rows(part, identity, mapped, given[~on_haploid], lead, r)
+    _clump_rows(part, identity, mapped, given[~on_haploid], lead, r, kb)
     for name, store in own.items():
         if store is not None:
-            _clump_rows(part, identity, store, given[chromosome == name], lead, r)
+            _clump_rows(part, identity, store, given[chromosome == name], lead, r, kb)
     return lead, r
 
 
 def _clump_rows(
     part: Slice, identity: Identity, mapped: MappedLDStore, given: np.ndarray,
-    lead: np.ndarray, r: np.ndarray,
+    lead: np.ndarray, r: np.ndarray, kb: int = KB,
 ) -> None:
     """Clump the slice's rows `given` against `mapped`, into `lead` and `r`."""
     if len(given) == 0:
@@ -969,7 +999,7 @@ def _clump_rows(
             f"{sorted({n for n in names if list(names).count(n) > 1})[:5]}"
         )
     score = clump_order(part.abs_z[given], part.shared[given])
-    found = mapped.store.clump(list(names), score, r2=mapped.r2, kb=KB)
+    found = mapped.store.clump(list(names), score, r2=mapped.r2, kb=kb)
     absent = set(found.absent)
     present = given[np.array([name not in absent for name in names], dtype=bool)]
     offset_of = {str(name): int(offset) for name, offset in zip(names, given, strict=True)}
@@ -1023,6 +1053,7 @@ def group_attribute(
             for ancestry, mapped in sorted(ld_stores.items())
         },
         "not_clumped": result.not_clumped,
+        UNASSIGNED_AS: result.unassigned_as,
         "opengwasdb": installed_version(),
         "created_at": created_at,
     }
@@ -1116,6 +1147,7 @@ class ClumpRun:
     ld_stores: dict[str, dict[str, Any]]
     ld_stores_y: dict[str, dict[str, Any]]
     ld_stores_mt: dict[str, dict[str, Any]]
+    unassigned_as: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1124,6 +1156,7 @@ class ClumpRun:
             "n_unclumped_5e8": self.n_unclumped_5e8, "markers": self.markers,
             "not_clumped": self.not_clumped, "ld_stores": self.ld_stores,
             "ld_stores_y": self.ld_stores_y, "ld_stores_mt": self.ld_stores_mt,
+            UNASSIGNED_AS: self.unassigned_as,
         }
 
 
@@ -1132,12 +1165,14 @@ def clump_store(
     ld_stores: Mapping[str, str | Path],
     y_stores: Mapping[str, str | Path] | None = None,
     mt_stores: Mapping[str, str | Path] | None = None,
+    unassigned_as: str | None = None,
 ) -> ClumpRun:
     """Clump the 5e-8 tier of a supported Store Release at `store_path` in place, each
     Analysis against its Assigned Ancestry's LD Store in `ld_stores` (ADR 0106, §18.1), its Y
     rows against its ancestry's Y Store in `y_stores` and its MT rows against its ancestry's MT
     Store in `mt_stores`, where it has one (ADR 0109). None maps no ancestry. Every mapped
-    store must be joinable with the release (ADR 0108 §9).
+    store must be joinable with the release (ADR 0108 §9). An Unassigned Analysis is clumped
+    as `unassigned_as`, which must be an ancestry of `ld_stores`, or not at all when None.
 
     Every refusal comes before anything is written. Running the step again replaces the
     Clumps, the two columns, `overview.html` and the manifest entry whole."""
@@ -1147,6 +1182,7 @@ def clump_store(
     except UnsupportedFormatVersion as exc:
         raise ClumpRefusal(str(exc)) from exc
     refuse_format(release)
+    refuse_unassigned_as(unassigned_as, ld_stores)
     n_analyses = len(ancestries(release))
     components = tier_components(release, n_analyses)
     opened, haploid = _open_every_store(
@@ -1156,12 +1192,26 @@ def clump_store(
     try:
         tiers = Tiers.read(release, components)
         result = compute_clumps(release, opened, y_stores=y_opened, mt_stores=mt_opened,
-                                tiers=tiers)
+                                tiers=tiers, unassigned_as=unassigned_as)
         write_clumps(release, result, opened, y_opened, mt_opened)
         return _ran(release, started, n_analyses, result, opened, haploid)
     finally:
         close_haploid_ld_stores(haploid)
         close_ld_stores(opened)
+
+
+def refuse_unassigned_as(unassigned_as: str | None, ld_stores: Mapping[str, object]) -> None:
+    """Refuse an ancestry to clump Unassigned Analyses as that is blank or has no LD Store:
+    every Unassigned Analysis would be left unclumped while the attribute said otherwise."""
+    if unassigned_as is None:
+        return
+    if not isinstance(unassigned_as, str) or not unassigned_as.strip() \
+            or unassigned_as not in ld_stores:
+        raise ClumpRefusal(
+            f"Unassigned Analyses are to be clumped as {unassigned_as!r}, which has no LD Store "
+            f"(the mapping holds {sorted(ld_stores)}); give it one with --ld-store "
+            f"{unassigned_as or 'ANCESTRY'}=PATH"
+        )
 
 
 def _ran(
@@ -1184,6 +1234,7 @@ def _ran(
         ld_stores=identities(opened),
         ld_stores_y=identities(haploid[HAPLOID_Y.chromosome]),
         ld_stores_mt=identities(haploid[HAPLOID_MT.chromosome]),
+        unassigned_as=result.unassigned_as,
     )
 
 

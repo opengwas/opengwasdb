@@ -1,5 +1,10 @@
 # The 5e-8 tier is clumped at build time, into a Clumps component and `n_loci_5e8`
 
+> **Amended, 7 December 2026 (owner; #566).** The stored window is 8,000 kb, not 10,000, and
+> an Unassigned Analysis is clumped as an ancestry the registry passes, where one is passed.
+> Decisions 2 and 3 are amended in place; [the amendment](#amendment-7-december-2026-owner-566)
+> gives the context, the evidence and what was rejected.
+
 > **Moved, 26 November 2026 (#475).** The Store Reader is now the `ogquery` package. Where the
 > text below names `opengwasdb/store_reader/<module>.py` (`panel_axis`, `manifest`, `format`,
 > `top_hits`), the code is in `ogquery/<module>.py`; the opengwasdb file re-exports it.
@@ -144,6 +149,66 @@ the scripts and their records are in `benchmarks/clumps/`, never Store data):
   that joins plink2's clumps, for the remaining 8%. 420 rows of OGS-00011, a 0.2.3 Store whose
   indels are spelt reference first, are ambiguous reversed indels.
 
+## Amendment, 7 December 2026 (owner; #566)
+
+The owner made two rulings for the 0.4.0 Clumps (opengwas/opengwasdb-stores#601, recorded
+there and on #566) on 7 December 2026.
+
+**1. The stored window is 8,000 kb, for every ancestry.** The 0.4.0 Store Releases are
+clumped against the CPRA LD references, and EUR's is the Pan-UKB EUR + X LD Store
+(`panukb-EUR-X-k15-cpra-ld-0.3.0-9a85199a`, n = 420,542). Its Far Pairs reach 8,032,456 bp, the
+shortest reach of any chromosome (chr9), so it refuses 10,000 kb (`window_over_far`, ogquery
+0.12.0), and the step stopped before writing anything. Rejected:
+
+- **Stored EUR Clumps against the HGDP+1kGP EUR Genotype Store** (n = 665), as at 0.3.0. For
+  BMI (ukb-b-19953, 68,977 hits) that leaves 8,730 hits (12.7%) absent, against 243 (0.4%) on
+  Pan-UKB at 8,000 kb.
+- **Re-importing Pan-UKB's Far Pairs out to 10 Mb on every chromosome**: days of import and
+  about 13.9 TB downloaded.
+- **A window per ancestry.** The attribute records one `kb`, and a release holding several
+  ancestries would then hold Clumps of different windows; 8,000 kb applies to every LD Store.
+
+The window changes the Clumps very little. Measured with this change's own compute path
+(`compute_clumps`, `kb` 8,000 and 10,000) on the 5e-8 tier of every Analysis of two published
+0.3.0 Stores, against the HGDP+1kGP LD Stores they were clumped with, which answer both windows
+(7 Dec 2026):
+
+| Store | Analyses | tier rows | loci at 10,000 kb | loci at 8,000 kb | Analyses whose `n_loci_5e8` changes | rows whose lead changes |
+|---|---|---|---|---|---|---|
+| OGS-00009 (ukb-b), EUR | 2,514 | 6,439,000 | 76,821 | 76,830 (+9) | 8, each by +1 or +2 | 2,752 (0.04%) |
+| OGS-00013 (MVP AFR), AFR | 1,368 | 2,738,794 | 67,395 | 67,428 (+33) | 12, by +1 to +7 | 627 (0.02%) |
+
+The 10,000 kb totals equal each Store's published `n_loci_5e8`, so the harness is the step. Every
+change measured is a gain. A narrower window can also lose a locus (a member it releases may
+lead and absorb two former leads), but neither Store shows one. No
+row changes marker: the absent and imputed counts are the same at both windows.
+
+**2. An Unassigned Analysis is clumped as an ancestry the registry passes.** At 0.3.0 no
+Analysis of OGS-00017 (FinnGen, 2,754) or OGS-00016 (MVP meta, 1,691) had an Assigned
+Ancestry, nor 203 of OGS-00014's 1,053, so none was clumped. The owner ruled: "use EUR by
+default when no ancestry available". The ruling is carried out without a default in the
+engine (decision 2):
+
+- the step takes the ancestry as an input, `opengwasdb clump --unassigned-ancestry EUR`, which
+  the Build Recipe passes; it must also have an `--ld-store`, or the step refuses;
+- the group's attribute records it, `unassigned_as`, so a reader repeats the step's lookup
+  (decision 3): the Analysis's `assigned_ancestry`, or `unassigned_as` where that is blank;
+- `analyses.tsv` keeps the blank: no ancestry was assigned, and completion, `overview.html`
+  and the registry still see an Unassigned Analysis;
+- an Analysis naming an ancestry the mapping does not hold is still not clumped (`no_ld_store`):
+  the ruling is about no ancestry, not about an unmapped one.
+
+Rejected: **writing EUR into `assigned_ancestry`**, which would record an ancestry assignment
+that never happened; and **a default in the engine**, which decision 2 and *Considered
+options* already reject.
+
+**Releases clumped before #566 keep their Clumps.** They record `kb` 10,000 and no
+`unassigned_as`. Validation judges a release at the window it records, when that is one the
+step has written (`WRITTEN_KB`: 10,000, then 8,000), and re-clumps it at that window; a group
+without `unassigned_as` reads as null. A package from before #566 refuses a release clumped
+after it by name (`clumps.structure`: "kb is 8000, not 10000"; and `clumps.ancestry` for an
+Unassigned Analysis clumped), and reads its Clumps unchanged (store-format-compatibility).
+
 ## Decision
 
 ### 1. Only the 5e-8 tier is clumped and stored, in one configuration (owner)
@@ -166,13 +231,16 @@ ancestry's default and passes it (opengwas/opengwasdb-stores#454). The default w
 store silently. An Analysis whose `assigned_ancestry` is blank (Unassigned), or names an
 ancestry the mapping does not hold, is not clumped: its rows are marked (decision 7) and its two
 counts are blank, never 0 (decision 8). 4,668 of the 38,221 published Analyses have no Assigned
-Ancestry (#417).
+Ancestry (#417). *Amended 7 Dec 2026:* an Unassigned Analysis is clumped as the ancestry the
+step is given for them (`--unassigned-ancestry`), when one is given, and the attribute records
+it (*Amendment*).
 
-**r² is the LD Store's own t_far, and the window is 10,000 kb** (owner). The owner set r² to
-the lowest the LD Store answers at the window, and the window to 10,000 kb. At 10 Mb that is,
-by the refusal table of ld-store §9 (`judge_partner_request`), the store's t_far, read from its provenance, never a constant in the engine: HGDP+1kGP
+**r² is the LD Store's own t_far, and the window is 8,000 kb** (owner; 10,000 kb until the
+amendment of 7 Dec 2026). The owner set r² to the lowest the LD Store answers at the window,
+and the window first to 10,000 kb, then to 8,000 kb, the widest Pan-UKB EUR answers. At 8 Mb
+that is, by the refusal table of ld-store §9 (`judge_partner_request`), the store's t_far, read from its provenance, never a constant in the engine: HGDP+1kGP
 EUR 0.0319, AMR 0.0632, UK Biobank EUR 0.001. ld-store §9 answers r2 = t_far exactly. A store
-that refuses the configuration, such as one whose recorded `far_bp` is under 10 Mb, fails the
+that refuses the configuration, such as one whose recorded `far_bp` is under 8 Mb, fails the
 step, naming the store and its Refusal; the Analyses are not silently left unclumped. So does an
 LD Store whose Reference Assembly is not the Store's.
 
@@ -185,7 +253,9 @@ Analysis.
 
 **Chosen: the group's attributes record one entry per ancestry the step clumped,
 keyed by the `assigned_ancestry` value, holding that LD Store's identity and settings.** A
-reader reads the Analysis's `assigned_ancestry` from `analyses.tsv` and looks it up. That
+reader reads the Analysis's `assigned_ancestry` from `analyses.tsv` and looks it up; where it
+is blank, it looks up the attribute's `unassigned_as` instead, when that is not null (amended
+7 Dec 2026). That
 lookup is the rule the step applied, so a reader repeats the step's own choice rather than
 trusting a second copy of it. Validation checks both directions: every Analysis whose ancestry
 has an entry is clumped, and every other Analysis is marked not clumped (`clumps.ancestry`,

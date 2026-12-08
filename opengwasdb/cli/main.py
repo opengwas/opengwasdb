@@ -613,6 +613,15 @@ _VALIDATE_LD_STORE_OPTION = typer.Option(
     help=_LD_STORE_HELP + " Given, the clumps.reclump rule re-clumps a seeded sample.",
 )
 _CLUMP_LD_STORE_OPTION = typer.Option(..., "--ld-store", help=_LD_STORE_HELP)
+# Owner, 7 Dec 2026: Unassigned Analyses are clumped as an ancestry the Build Recipe names. An
+# input, recorded in the Clumps attribute, never a default the engine holds (ADR 0106 §2).
+_UNASSIGNED_ANCESTRY_OPTION = typer.Option(
+    None,
+    "--unassigned-ancestry",
+    help="ANCESTRY: clump the Analyses whose assigned_ancestry is blank as ANCESTRY, which must "
+    "also have an --ld-store. Recorded in the Clumps; analyses.tsv keeps the blank. Without "
+    "it, they are not clumped.",
+)
 # ADR 0109: an ancestry's Y Store, the males-only LD or Genotype Store its Analyses' Y rows
 # are clumped against. Without one, Y rows are absent from the ancestry's LD Store and marked
 # so.
@@ -691,6 +700,7 @@ def clump_command(
     ld_store: list[str] = _CLUMP_LD_STORE_OPTION,
     ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
     ld_store_mt: list[str] | None = _LD_STORE_MT_OPTION,
+    unassigned_ancestry: str | None = _UNASSIGNED_ANCESTRY_OPTION,
 ) -> None:
     """Clump a 0.3.0, 0.3.1 or 0.4.0 Store Release's 5e-8 tier in place: the Clumps, n_loci_5e8 and
     n_unclumped_5e8 (spec §18.1, ADR 0106). Prints what it did as JSON."""
@@ -699,7 +709,8 @@ def clump_command(
     y_stores = _ld_store_mapping(ld_store_y, "--ld-store-y")
     mt_stores = _ld_store_mapping(ld_store_mt, "--ld-store-mt")
     try:
-        run = clump_store(store_path, _ld_store_mapping(ld_store), y_stores, mt_stores)
+        run = clump_store(store_path, _ld_store_mapping(ld_store), y_stores, mt_stores,
+                          unassigned_as=unassigned_ancestry)
     except ClumpRefusal as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc

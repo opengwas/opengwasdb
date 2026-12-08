@@ -464,6 +464,28 @@ def test_clumps_are_recomputed_for_the_kept_analyses(
     assert rows["c"]["n_loci_5e8"] == ""
 
 
+def test_a_splice_keeps_the_ancestry_the_source_clumped_unassigned_analyses_as(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """SOURCE recorded `unassigned_as` EUR (#566): the splice re-clumps with SOURCE's own
+    configuration, so the Unassigned `c` stays clumped, in both components."""
+    from opengwasdb.clumps import clump_store
+
+    source = copied(splice_seed, tmp_path)
+    clump_store(source, EUR, unassigned_as="EUR")
+    assert _rows(source)["c"]["assigned_ancestry"] == "" != _rows(source)["c"]["n_loci_5e8"]
+    out = tmp_path / "spliced.opengwasdb"
+    with answer_proof_stood_down():
+        splice_release(source, out, drop=DROPPED, ld_stores=EUR,
+                       indexed_subsets=_subsets(splice_seed))
+    for component in (".", "dense"):
+        attrs = zarr.open_group(
+            str(out / component / "data.zarr" / "top_hits" / "p_5e_08" / "clumps" / "default"),
+            mode="r").attrs["clumps"]
+        assert attrs["unassigned_as"] == "EUR", component
+    assert _rows(out)["c"]["n_loci_5e8"] == _rows(source)["c"]["n_loci_5e8"]
+
+
 def test_the_indexed_subset_is_rebuilt_for_the_spliced_release(
     splice_seed: Path, spliced: dict[str, Any]
 ) -> None:
