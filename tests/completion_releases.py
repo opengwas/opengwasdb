@@ -47,8 +47,10 @@ def _manifest_without_timestamp(release: Path) -> dict[str, Any]:
     return manifest
 
 
-def assert_same_release(left: Path, right: Path) -> None:
-    """The release comparison tool finds nothing, and neither does the rest."""
+def assert_same_release(left: Path, right: Path, *, quality: bool = True) -> None:
+    """The release comparison tool finds nothing, and neither does the rest. ``quality``
+    False for a completed Hybrid's root, whose `completion_quality` is its Dense
+    Component's: the root's index holds none."""
     report = compare_releases(left, right)
     assert report["arrays_only_left"] == [] and report["arrays_only_right"] == []
     assert report["arrays_with_metadata_differences"] == []
@@ -61,5 +63,6 @@ def assert_same_release(left: Path, right: Path) -> None:
         # own are its, compared where the Hybrid is.
         assert "analyses_tsv" not in report and "variants_tsv_gz" not in report
     assert report["encoding_plan"]["left"] == report["encoding_plan"]["right"]
-    assert quality_rows(left) == quality_rows(right)
+    if quality:
+        assert quality_rows(left) == quality_rows(right)
     assert _manifest_without_timestamp(left) == _manifest_without_timestamp(right)

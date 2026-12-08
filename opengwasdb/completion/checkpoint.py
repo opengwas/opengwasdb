@@ -6,11 +6,13 @@ atomically, independent of every other block's.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import shutil
-from collections.abc import Iterable, Iterator
+import uuid
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +27,8 @@ from opengwasdb.completion.ld_panel import (
     PanelSource,
     check_panel_has_chromosomes,
 )
+from opengwasdb.completion.options import CompletionOptions
+from opengwasdb.completion.r2_score import recorded_gram_cache
 from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
@@ -116,13 +120,28 @@ def cpra_checkpoint_inputs(
         "checkpoint_format": CPRA_CHECKPOINT_FORMAT,
         "byte_genome": str(genome.path),
         "byte_genome_digest": genome.digest,
-        "source_identity": {
-            "store_id": manifest.store_id,
-            "release_id": manifest.release_id,
-            "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
-        },
+        SOURCE_IDENTITY_KEY: source_identity(source_path, manifest),
         SAMPLE_SIZES_KEY: analysis_sample_sizes(analyses_path),
         FLOORS_KEY: analysis_record(floors.texts()),
+    }
+
+
+#: The `build_params.json` key under which a Hybrid completion records itself in its Dense
+#: pass's checkpoint (#569): what `complete-hybrid-resume` reopens, and what
+#: `complete-dense-resume` refuses by.
+HYBRID_COMPLETION_KEY = "hybrid_completion"
+
+#: The `build_params.json` key binding a checkpoint to the release it completes.
+SOURCE_IDENTITY_KEY = "source_identity"
+
+
+def source_identity(source_path: Path, manifest: StoreManifest) -> dict[str, str]:
+    """The identity a checkpoint records of the release at ``source_path``: its ids and its
+    manifest's SHA-256, which also distinguishes replacements declaring the same ids."""
+    return {
+        "store_id": manifest.store_id,
+        "release_id": manifest.release_id,
+        "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
     }
 
 
@@ -148,13 +167,10 @@ def require_same_cpra_inputs(
     params: dict[str, Any], source_path: Path, manifest: StoreManifest,
     genome: CompletionGenome | None, analyses_path: Path,
     floors: ObservedMafFloors | None = None,
-    *,
-    floors_recovery: str | None = None,
 ) -> None:
     """Refuse old CPRA checkpoints and mismatched sources before resuming any writes:
     ``floors`` are the observed MAF floors the source gives now, which must be those the
-    checkpoint's fills were floored by; ``floors_recovery`` says how to recover where they
-    are not, if not by restoring the source (a Hybrid's Dense pass, #565)."""
+    checkpoint's fills were floored by."""
     if genome is None and "checkpoint_format" not in params:
         return
     if genome is None:
@@ -164,17 +180,23 @@ def require_same_cpra_inputs(
         )
     _require_current_cpra_format(params.get("checkpoint_format"))
     expected = cpra_checkpoint_inputs(source_path, manifest, genome, analyses_path, floors)
-    for key in ("byte_genome_digest", "source_identity"):
-        if params.get(key) != expected[key]:
-            raise ValueError(
-                f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
-                f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
-            )
+    for key in ("byte_genome_digest", SOURCE_IDENTITY_KEY):
+        require_recorded(params, key, expected[key])
     _require_same_sample_sizes(params.get(SAMPLE_SIZES_KEY), expected[SAMPLE_SIZES_KEY])
-    _require_same_floors(params.get(FLOORS_KEY), expected[FLOORS_KEY], floors_recovery)
+    _require_same_floors(params.get(FLOORS_KEY), expected[FLOORS_KEY])
 
 
-def _require_same_floors(recorded: object, current: Any, recovery: str | None) -> None:
+def require_recorded(params: Mapping[str, Any], key: str, expected: object) -> None:
+    """Refuse a checkpoint whose ``params`` record another ``key`` than the verified input
+    has, naming both: a resume would mix work done on two inputs."""
+    if params.get(key) != expected:
+        raise ValueError(
+            f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
+            f"has {expected!r}. Restore the input, or restart with --overwrite"
+        )
+
+
+def _require_same_floors(recorded: object, current: Any) -> None:
     """Refuse a resume whose source gives other observed MAF floors than the checkpoint's
     fills were floored by, naming each Analysis whose floor changed; or whose checkpoint
     records none, as one written before completion floored its targets did (#565)."""
@@ -190,7 +212,7 @@ def _require_same_floors(recorded: object, current: Any, recovery: str | None) -
     raise ValueError(
         f"The observed MAF floor of Analysis {', '.join(changed)} changed since this "
         "checkpoint was written: its fills were floored by the floor it recorded. "
-        + (recovery or "Restore the source, or restart the completion with --overwrite")
+        "Restore the source, or restart the completion with --overwrite"
     )
 
 
@@ -243,14 +265,16 @@ def checkpoint_dir_for(dest_path: Path) -> Path:
 
 
 def require_fresh_destination(
-    dst: Path, checkpoint_dir: Path, overwrite: bool, resume_fn: str
+    dst: Path, checkpoint_dir: Path, overwrite: bool, resume: str
 ) -> None:
     """Raise unless *dst* and *checkpoint_dir* are clear to write into.
 
     Shared by `complete_dense_store` and `complete_ragged_store`, which faced
     off identically here before this was extracted: only the resume function
     named in the checkpoint's error message differed between them; the Hybrid
-    build passes `resume_hybrid_build` (issue #227).
+    build passes `resume_hybrid_build()` (issue #227), and a Hybrid completion the command
+    that resumes it, `complete-hybrid-resume <checkpoint>` (#569). ``resume`` is said as
+    given.
 
     A checkpoint directory is never overwritten in silence, whichever build
     finds it, so the refusal names both ways out: the resume function, and the
@@ -264,7 +288,7 @@ def require_fresh_destination(
         if not overwrite:
             raise FileExistsError(
                 f"A checkpoint directory already exists at {checkpoint_dir}. Use "
-                f"{resume_fn}() to continue it, or --overwrite (overwrite=True) to "
+                f"{resume} to continue it, or --overwrite (overwrite=True) to "
                 f"discard it."
             )
         shutil.rmtree(checkpoint_dir)
@@ -277,7 +301,7 @@ def _json_text(params: dict[str, Any]) -> str:
 def start_checkpoint(
     checkpoint_dir: Path, params: dict[str, Any], panel: PanelSource,
     *, genome: CompletionGenome | None, read_from: str | Path | None = None,
-    gated: OpenedPanel | None = None,
+    gated: OpenedPanel | None = None, claim: bool = True,
 ) -> PanelIdentity:
     """Write a completion's ``build_params.json`` and the identity of its panel, and return
     that identity, whose inventory (`PanelIdentity.opened`) the completion loads blocks with.
@@ -288,13 +312,18 @@ def start_checkpoint(
     lineage as the gate verified it; ``ld_panel_path`` is the path as the caller gave it,
     ``ld_dir`` in ``params`` the one resolved to read it from, and ``ancestry`` is the panel's.
     ``gated`` is the inventory a caller's own gate verified (`PanelIdentity.read`).
+    A new checkpoint is claimed with its parameters in it (`_claim_checkpoint`); ``claim``
+    False records them in one that exists, a resume's whose panel was not yet hashed.
     """
     path = Path(checkpoint_dir) / "build_params.json"
     params = {
         **params, "ancestry": panel.ancestry, "ld_panel_path": str(panel.path),
         "ld_panel_id": panel.name,
     }
-    write_atomically(path, _json_text(params))
+    if claim:
+        _claim_checkpoint(Path(checkpoint_dir), _json_text(params))
+    else:
+        write_atomically(path, _json_text(params))
     identity = PanelIdentity.read(
         panel, genome=None if genome is None else genome.handle, read_from=read_from, gated=gated,
     )
@@ -304,10 +333,60 @@ def start_checkpoint(
     return identity
 
 
+#: What a rename onto a directory that holds anything raises: another claim's checkpoint.
+_CLAIMED = frozenset({errno.ENOTEMPTY, errno.EEXIST})
+
+
+def _claim_checkpoint(checkpoint_dir: Path, text: str) -> None:
+    """Create the checkpoint with its `build_params.json` in it, or not at all (#569 fix
+    round 1): the parameters are written in a sibling of its own and renamed into place, so
+    an interrupted start leaves no checkpoint that refuses a fresh start and no resume can
+    read. The rename fails with `_CLAIMED` where another invocation claimed the checkpoint
+    meanwhile, and that checkpoint is kept: only ``--overwrite``, before a start, discards
+    one. Any other failure (a permission, a full disk) raises as itself. Either way the
+    staging directory is removed."""
+    staging = checkpoint_dir.with_name(
+        f"{checkpoint_dir.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
+    )
+    staging.mkdir(parents=True)
+    try:
+        write_atomically(staging / "build_params.json", text)
+        try:
+            staging.rename(checkpoint_dir)
+        except OSError as exc:
+            if exc.errno not in _CLAIMED:
+                raise
+            raise FileExistsError(
+                f"A checkpoint directory already exists at {checkpoint_dir}: another "
+                "completion claimed it after this one started, and it is kept"
+            ) from exc
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def read_checkpoint_params(checkpoint_dir: Path) -> dict[str, Any]:
+    """The checkpoint's `build_params.json`, as `start_checkpoint` wrote it."""
+    return dict(
+        json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
+    )
+
+
+def checkpoint_options(params: Mapping[str, Any], n_workers: int) -> CompletionOptions:
+    """The options a checkpoint's ``params`` record of the run that wrote it, but for
+    ``n_workers``, which a resume may change: the fills do not depend on it. The Gram cache
+    is the one the run read, held to what it held then (`recorded_gram_cache`)."""
+    return CompletionOptions(
+        min_cor=params["min_cor"], thresh=params["thresh"],
+        release_id=params["release_id"], n_workers=n_workers,
+        r2_gram_cache=recorded_gram_cache(params),
+    )
+
+
 def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
     """The panel a checkpoint recorded, as `start_checkpoint` wrote it and `require_same_panel`
     held it to the panel the gate verified: its lineage is that panel's, never defaulted."""
-    params = json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
+    params = read_checkpoint_params(checkpoint_dir)
     if LINEAGE_KEY not in params:
         raise ValueError(
             f"{checkpoint_dir}: this checkpoint records no {LINEAGE_KEY}, so the panel's "
@@ -340,7 +419,8 @@ def require_same_panel(
                 "resume against the same panel. Restart the completion with --overwrite"
             )
         return start_checkpoint(
-            checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"]
+            checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"],
+            claim=False,
         )
     panel = PanelIdentity.read(
         source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"]

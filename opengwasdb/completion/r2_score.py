@@ -23,6 +23,7 @@ from __future__ import annotations
 import importlib
 import json
 from collections.abc import Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -36,8 +37,10 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.model.analyses import Analysis
+from opengwasdb.model.digests import compute_file_sha256, files_sha256
 
 __all__ = [
+    "GRAM_CACHE_DIGEST_PARAM",
     "GRAM_CACHE_PARAM",
     "GRAM_CACHE_READY",
     "SCORE_VARIANCE",
@@ -62,6 +65,12 @@ GRAM_CACHE_READY = "complete.json"
 
 #: The key a completion's checkpoint (``build_params.json``) records its Gram cache under.
 GRAM_CACHE_PARAM = "r2_gram_cache"
+
+#: The key it records the SHA-256 of that cache's files under (`gram_cache_digest`).
+GRAM_CACHE_DIGEST_PARAM = "r2_gram_cache_sha256"
+
+#: How many of a cache's files are hashed at once: 34.5 GB of the EUR cache in 4 s, read warm.
+_HASH_THREADS = 16
 
 #: What a cache block must name, each equal to the panel block's own, to be bound to it.
 _BINDING = ("eigendecomposition_sha256", "variance_target", "n_reference", "components")
@@ -181,13 +190,28 @@ class GramCache:
             )
         return cls(path)
 
+    def block_path(self, block_id: str) -> Path:
+        """Where the cache holds LD block ``block_id`` (``<chr>/<block>``): the one place
+        `bind` reads a block from."""
+        return self.directory / f"{block_id}.npz"
+
+    def block_paths(self) -> list[Path]:
+        """Every block the cache holds, each as `block_path` names it, in path order: each
+        ``<chr>/<block>.npz`` under the cache, a chromosome directory or block that is a
+        symlink included, since `bind` reads through one (#569 fix round 2)."""
+        return sorted(
+            path
+            for chromosome in self.directory.iterdir() if chromosome.is_dir()
+            for path in chromosome.glob("*.npz") if path.is_file()
+        )
+
     def bind(self, block: LDBlock, panel_n: int, basis: ScoreBasis) -> ScoreBasis:
         """``basis`` with the block's cached matrix, once the cache is shown to be of
         this panel block: it names the SHA-256 of the block's eigendecomposition archive,
         `SCORE_VARIANCE`, the block's panel sample count and the basis's rank, each equal to
         the panel's, and its row variance and its matrix's diagonal are the basis's. A field
         it does not name is refused, never taken to match."""
-        path = self.directory / f"{block.block_id}.npz"
+        path = self.block_path(block.block_id)
         cached = _cached_arrays(path, self.directory, block)
         _require_binding(path, block, cached, {
             "eigendecomposition_sha256": _archive_sha256(block),
@@ -330,14 +354,54 @@ def reference_sample_sizes(analyses: Iterable[tuple[int, Analysis]]) -> Referenc
 
 def gram_cache_param(cache: Path | None) -> dict[str, str | None]:
     """The checkpoint's record of a completion's Gram cache: its absolute path, resolved when
-    the completion starts, so a resume from any working directory opens the same cache."""
-    return {GRAM_CACHE_PARAM: None if cache is None else str(Path(cache).resolve())}
+    the completion starts, so a resume from any working directory opens the same cache; and
+    the SHA-256 of what it holds (`gram_cache_digest`), so a resume is held to that cache."""
+    if cache is None:
+        return {GRAM_CACHE_PARAM: None}
+    path = Path(cache).resolve()
+    return {GRAM_CACHE_PARAM: str(path), GRAM_CACHE_DIGEST_PARAM: gram_cache_digest(path)}
 
 
 def recorded_gram_cache(params: Mapping[str, Any]) -> Path | None:
-    """The Gram cache a checkpoint's ``params`` record (`gram_cache_param`), or None."""
+    """The Gram cache a checkpoint's ``params`` record (`gram_cache_param`), or None; refused,
+    by name, where it no longer holds what it held when the checkpoint was written, or the
+    checkpoint records no digest of it (#569). The checkpoint's fills were scored by that
+    cache, and a changed matrix entry passes every binding a block's cache is held to
+    (`GramCache.bind`), so a resume reading it would mix scores from two caches."""
     recorded = params.get(GRAM_CACHE_PARAM)
-    return None if recorded is None else Path(recorded)
+    if recorded is None:
+        return None
+    path = Path(recorded)
+    expected = params.get(GRAM_CACHE_DIGEST_PARAM)
+    if expected is None:
+        raise GramCacheRefused(
+            f"This checkpoint names Gram cache {path} but records no {GRAM_CACHE_DIGEST_PARAM},"
+            " so the cache its fills were scored by is unknown. Restart the completion with "
+            "--overwrite"
+        )
+    if gram_cache_digest(path) != expected:
+        raise GramCacheRefused(
+            f"Gram cache {path} changed since this checkpoint was written: its fills were "
+            "scored by the cache as it was. Restore the cache, or restart the completion "
+            "with --overwrite"
+        )
+    return path
+
+
+def gram_cache_digest(directory: Path) -> str:
+    """The identity (`files_sha256`) of each file a completion reads of the Gram cache at
+    ``directory``: its `GRAM_CACHE_READY` record and every block, as the cache lists them
+    (`GramCache.block_paths`), so one changed byte of any block `bind` can read changes it.
+    The cache is refused first unless it is ready (`GramCache.open`)."""
+    cache = GramCache.open(directory)
+    root = cache.directory
+    files = [root / GRAM_CACHE_READY, *cache.block_paths()]
+    with ThreadPoolExecutor(_HASH_THREADS) as pool:
+        digests = list(pool.map(lambda path: compute_file_sha256(path, 1 << 20), files))
+    return files_sha256(
+        (path.relative_to(root).as_posix(), path.stat().st_size, digest)
+        for path, digest in zip(files, digests, strict=True)
+    )
 
 
 class _Linalg(Protocol):

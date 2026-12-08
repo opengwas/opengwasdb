@@ -3420,13 +3420,32 @@ refuses one without them, by name; a 0.3 block checkpoint records none, and resu
 did before #565. A checkpoint with no digest can recover by
 hashing and recording the panel while it contains neither prepared CPRA
 snapshots nor completed fills. Either artifact needs the digest of the panel
-that produced it. A Hybrid keeps no checkpoint of its own. Its Dense pass's checkpoint is in
-the staged release, which an interrupted completion discards; one a killed process leaves
-there, from a source built before #568, floored each Analysis by its Overflow's observations
-as well (§12.2), which `complete-dense-resume` does not read, so that resume refuses it on
-the floors and says how to recover: run `complete-hybrid` again, which derives them anew. A
-source recording its floors (#568) gives that resume the Hybrid's own, from the root's
-`analyses.tsv`, so the floors no longer refuse it; resuming a Hybrid is #569's.
+that produced it.
+
+**Resuming a Hybrid completion** (#569). A 0.4.0 `complete-hybrid` checkpoints its Dense
+pass beside the Hybrid's destination, at `.{name}.checkpoint`, not in the staged release
+an interrupted completion discards, and keeps it until the Hybrid is published. Its
+`build_params.json` is the Dense pass's, as above, with the dbSNP files the pass pins and
+`hybrid_completion`: the Hybrid source's path and identity (its ids and its manifest's
+SHA-256), the destination, `overwrite` and any `--increment-of`. The floors it binds are the
+whole Analysis's, its Overflow's observations included (§12.2): the source's recorded
+`observed_maf_floor` where it records one (#568), else derived over both components as at
+the start. `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
+checkpoint records, refuses by name a changed Hybrid source, dbSNP file or Increment pin,
+then resumes the Dense pass by the Dense resume's own checks (its component, its Analyses'
+sample sizes and floors, its panel, its Gram cache) and from its checkpointed blocks, and
+runs the Hybrid's own phases, the crossover fold and the Overflow carry-through, as the
+uninterrupted completion runs them, to the same release. `complete-hybrid` refuses to start
+where that checkpoint exists: resume it, or discard it with `--overwrite`. A completion
+claims its checkpoint by renaming a staged directory that already holds `build_params.json`
+into place, so a second invocation that finds the checkpoint claimed after its own check is
+refused, and the first's checkpoint is kept; only `--overwrite` discards one.
+`complete-dense-resume` refuses a Hybrid's checkpoint by name, since it would publish the
+Dense Component alone, without the crossover or the Overflow: it names
+`complete-hybrid-resume` for one that records `hybrid_completion`, and, for a Dense pass
+checkpoint left in a staged Hybrid release by a version before #569 (or by a 0.3
+completion, whose pass still checkpoints there), says to run `complete-hybrid` again. A 0.3
+Hybrid completion has no resume.
 
 `completion.ld_panel` (§20.0) judges the fields on a completed release.
 
@@ -3505,7 +3524,14 @@ eigendecomposition archive, its variance target (0.95), the block's sample count
 variance and a matrix whose diagonal is the basis's; a field it does not name is refused,
 never taken to match. Its off-diagonal entries are not checked, so a cache changed there
 while those hold is accepted and gives other codes. A checkpoint records
-the cache's absolute path, so a resume opens the same cache from any directory. A fill
+the cache's absolute path, so a resume opens the same cache from any directory, and the
+cache's content as `r2_gram_cache_sha256` (#569): a SHA-256 over `complete.json` and every
+block's `.npz` the cache lists (`GramCache.block_paths`, a block under a symlinked chromosome
+directory included, as the completion reads it), each by its relative path, size and SHA-256,
+framed as a panel's digest is (`files_sha256`). A resume refuses by name a cache
+whose content differs, off-diagonal entries included, or a checkpoint that names a cache and
+records no digest. Hashing the HGDP+1kGP EUR cache (34.5 GB, 1,460 files), its files in the
+page cache, took 4.1 s on 16 threads. A fill
 whose code is 0, or whose Z or SE is not finite, is dropped: every fill a 0.4.0 completion
 stores is scored.
 

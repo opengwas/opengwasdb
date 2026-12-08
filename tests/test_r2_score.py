@@ -291,14 +291,34 @@ def test_a_block_whose_panel_has_neither_record_is_refused(tmp_path: Path) -> No
 # ── What a checkpoint records of the cache ─────────────────────────────────────────────────
 
 
-def test_a_checkpoint_records_the_cache_s_absolute_path(
+def test_a_checkpoint_records_the_cache_s_absolute_path_and_its_content(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The path, resolved, so a resume from any directory opens the same cache; and the
+    SHA-256 of its files, so a resume whose cache changed since the checkpoint was written is
+    refused by name (#569 fix round 1): its fills were scored by the cache as it was, and a
+    changed off-diagonal entry passes every binding `GramCache.bind` checks."""
+    archive = tmp_path / "block.ldeig.npz"
+    np.savez(archive, values=np.array([2.0, 1.0]), vectors=np.eye(2))
+    block = write_gram_cache(tmp_path / "cache", "1/100-200", archive, 1000)
     monkeypatch.chdir(tmp_path)
     params = gram_cache_param(Path("cache"))
-    assert params == {"r2_gram_cache": str(tmp_path.resolve() / "cache")}
+    assert params["r2_gram_cache"] == str(tmp_path.resolve() / "cache")
+    assert re.fullmatch("[0-9a-f]{64}", str(params["r2_gram_cache_sha256"]))
     monkeypatch.chdir("/")
     assert recorded_gram_cache(params) == tmp_path.resolve() / "cache"
+    with np.load(block) as saved:
+        arrays = {name: saved[name] for name in saved.files}
+    assert arrays["gram_lower"].size > 1, "fixture: the matrix has an off-diagonal entry"
+    original = block.read_bytes()
+    arrays["gram_lower"][1] += 0.25
+    np.savez(block, **arrays)
+    with pytest.raises(GramCacheRefused, match=r"Gram cache .*cache changed since"):
+        recorded_gram_cache(params)
+    block.write_bytes(original)
+    assert recorded_gram_cache(params) == tmp_path.resolve() / "cache"
+    with pytest.raises(GramCacheRefused, match="records no r2_gram_cache_sha256"):
+        recorded_gram_cache({"r2_gram_cache": params["r2_gram_cache"]})
     assert gram_cache_param(None) == {"r2_gram_cache": None}
     assert recorded_gram_cache({}) is None
 

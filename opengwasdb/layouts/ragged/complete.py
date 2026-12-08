@@ -31,7 +31,6 @@ of them:
 
 from __future__ import annotations
 
-import json
 import logging
 import shutil
 from collections.abc import Iterator
@@ -86,7 +85,7 @@ from opengwasdb.completion.prepared_panel import (
     prepared_block_path,
     read_prepared_block,
 )
-from opengwasdb.completion.r2_score import gram_cache_param, recorded_gram_cache
+from opengwasdb.completion.r2_score import gram_cache_param
 from opengwasdb.completion.reference_eaf import (
     available_reference_eaf,
     completed_eaf_scope,
@@ -523,10 +522,9 @@ def _start_completion(
     }
     checkpoint_dir = checkpoint.checkpoint_dir_for(dst)
     checkpoint.require_fresh_destination(
-        dst, checkpoint_dir, options.overwrite, "resume_ragged_completion"
+        dst, checkpoint_dir, options.overwrite, "resume_ragged_completion()"
     )
     cpra = _cpra_run(checkpoint_dir, ld_dir, ancestry, genome, naming, floors)
-    (checkpoint_dir / "blocks").mkdir(parents=True)
     with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
         identity = checkpoint.start_checkpoint(
             checkpoint_dir, build_params, panel, genome=genome, read_from=ld_dir
@@ -566,7 +564,7 @@ def resume_ragged_completion(
     per-block results need to survive on disk to make resume skip work.
     """
     checkpoint_dir = Path(checkpoint_dir)
-    params = json.loads((checkpoint_dir / "build_params.json").read_text())
+    params = checkpoint.read_checkpoint_params(checkpoint_dir)
     src, ld_dir = Path(params["source_path"]), Path(params["ld_dir"])
     manifest = StoreManifest.load(src)
     where = f"source release {src}"
@@ -604,11 +602,7 @@ def _resume_checked(
             return _run_completion(
                 src, Path(params["dest_path"]), ld_dir,
                 ancestry=params["ancestry"], cis_window_bp=params["cis_window_bp"],
-                options=CompletionOptions(
-                    min_cor=params["min_cor"], thresh=params["thresh"],
-                    release_id=params["release_id"], n_workers=n_workers,
-                    r2_gram_cache=recorded_gram_cache(params),
-                ),
+                options=checkpoint.checkpoint_options(params, n_workers),
                 checkpoint_dir=checkpoint_dir, impute_analysis_ids=impute_ids,
                 region_cap_bp=params.get("region_cap_bp"), regions=regions, cpra=cpra,
                 opened=identity.opened,

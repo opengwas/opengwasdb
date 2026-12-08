@@ -267,6 +267,47 @@ class TestCompletionFiles:
                 CompletionOptions(min_cor=0.0),
             )
 
+    def test_a_start_interrupted_before_its_parameters_leaves_no_checkpoint_in_the_way(
+        self, tmp_path, observed_store, ld_panel, monkeypatch
+    ):
+        """A completion claims its checkpoint with its parameters in it, or not at all (#569
+        fix round 1): one interrupted before its `build_params.json` is written, a full disk
+        here, leaves nothing a fresh start is refused by. A bare `blocks/` left there refused
+        the fresh start, and no resume could read it. A claim whose rename fails for any reason
+        but another claim's checkpoint in its place, a permission here, raises as itself, never
+        as that contention (#569 fix round 2), and leaves nothing either."""
+        import errno
+
+        from opengwasdb.completion import checkpoint
+
+        dst = tmp_path / "interrupted.opengwasdb"
+        rename = Path.rename
+
+        def full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def denied(self, target):
+            if Path(target).name == f".{dst.name}.checkpoint":
+                raise OSError(errno.EACCES, "Permission denied", str(target))
+            return rename(self, target)
+
+        for owner, name, failing, raised in (
+            (checkpoint, "write_atomically", full, OSError),
+            (Path, "rename", denied, PermissionError),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, name, failing)
+                with pytest.raises(raised) as interrupted:
+                    complete_dense_store(
+                        observed_store, dst, PanelSource(ld_panel), CompletionOptions(min_cor=0.0)
+                    )
+            assert not isinstance(interrupted.value, FileExistsError), interrupted.value
+            assert list(tmp_path.glob(f".{dst.name}.checkpoint*")) == [], name
+        complete_dense_store(
+            observed_store, dst, PanelSource(ld_panel), CompletionOptions(min_cor=0.0)
+        )
+        assert dst.exists()
+
     def test_ld_dir_already_holding_the_ancestry_directory_raises(
         self, tmp_path, observed_store, ld_panel
     ):

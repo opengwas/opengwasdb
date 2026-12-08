@@ -1962,12 +1962,15 @@ def complete_hybrid_command(
     increment_of: Path | None = _INCREMENT_OF_OPTION,
     r2_gram_cache: R2GramCache = None,
 ) -> None:
-    """Reference-complete a Hybrid store — impute only the Dense Component."""
-    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-    from opengwasdb.layouts.hybrid.increment import PinError
-    from opengwasdb.variants.dbsnp import DbsnpError
+    """Reference-complete a Hybrid store — impute only the Dense Component.
 
-    try:
+    A format 0.4.0 completion checkpoints its Dense Component's LD blocks in
+    .DEST_PATH.checkpoint beside DEST_PATH, which it keeps until the Hybrid is
+    published: an interrupted run is resumed with complete-hybrid-resume, or
+    discarded by running again with --overwrite."""
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+    with _hybrid_completion_errors("--increment-of", "--dbsnp"):
         result, elapsed = _timed(
             complete_hybrid_store, source_path, dest_path,
             _panel_source(ld_panel, ancestry, ld_panel_id),
@@ -1979,10 +1982,45 @@ def complete_hybrid_command(
             dbsnp=dbsnp,
             increment_of=increment_of,
         )
+    _echo_hybrid_completion_result(result, elapsed)
+
+
+@app.command("complete-hybrid-resume")
+def complete_hybrid_resume_command(
+    checkpoint_dir: Path,
+    n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
+) -> None:
+    """Resume an interrupted format 0.4.0 complete-hybrid from its checkpoint directory.
+
+    Takes only the checkpoint directory (.DEST_PATH.checkpoint); the source, destination,
+    panel, options, Byte Genome, dbSNP table and --increment-of are those the interrupted run
+    recorded there. It finishes the Dense Component from the LD blocks already checkpointed,
+    then folds the panel crossovers and carries the Overflow through, as an uninterrupted run
+    does. A changed source, panel, Gram cache, sample size, Observed MAF Floor or dbSNP file
+    is refused by name: restore it, or rerun complete-hybrid with --overwrite."""
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+
+    with _hybrid_completion_errors("checkpoint_dir", "checkpoint_dir"):
+        result, elapsed = _timed(resume_hybrid_completion, checkpoint_dir, n_workers=n_workers)
+    _echo_hybrid_completion_result(result, elapsed)
+
+
+@contextmanager
+def _hybrid_completion_errors(increment_hint: str, dbsnp_hint: str) -> Iterator[None]:
+    """Present a Hybrid completion's Increment pin and dbSNP refusals as option errors."""
+    from opengwasdb.layouts.hybrid.increment import PinError
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        yield
     except PinError as exc:
-        raise typer.BadParameter(str(exc), param_hint="--increment-of") from exc
+        raise typer.BadParameter(str(exc), param_hint=increment_hint) from exc
     except DbsnpError as exc:
-        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
+        raise typer.BadParameter(str(exc), param_hint=dbsnp_hint) from exc
+
+
+def _echo_hybrid_completion_result(result: Any, elapsed: float) -> None:
+    """Echo one Hybrid completion's summary, `complete-hybrid`'s and its resume's alike."""
     _echo_summary(
         {
             "output_path": str(result.output_path),

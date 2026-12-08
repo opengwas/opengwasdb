@@ -70,6 +70,7 @@ from opengwasdb.ld.format.cpra_panel import (
     parse_provenance,
 )
 from opengwasdb.ld.format.cpra_panel import lineage as cpra_panel_lineage
+from opengwasdb.model.digests import files_sha256
 from opengwasdb.model.ld_panel_files import (
     INDEL_REFERENCE_PROVENANCE,
     INDEL_REFERENCE_TABLE,
@@ -1694,12 +1695,14 @@ def _digest_of(
 ) -> str:
     """`panel_digest` of `files` under `root`, given each one's SHA-256, and the size of any
     the caller read whole (a manifest, of the bytes it parsed)."""
-    outer = hashlib.sha256()
-    for path, digest in zip(files, digests, strict=True):
+    def size_of(path: Path) -> int:
         size = (sizes or {}).get(path)
-        size = panel_input_size(path) if size is None else size
-        outer.update(f"{path.relative_to(root).as_posix()}\n{size}\n{digest}\n".encode())
-    return outer.hexdigest()
+        return panel_input_size(path) if size is None else size
+
+    return files_sha256(
+        (path.relative_to(root).as_posix(), size_of(path), digest)
+        for path, digest in zip(files, digests, strict=True)
+    )
 
 
 @dataclass(frozen=True)

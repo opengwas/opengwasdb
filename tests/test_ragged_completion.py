@@ -69,7 +69,6 @@ def _write_checkpoint(dst: Path, observed_store: Path, ld_panel: Path, **extra) 
     from opengwasdb.completion.checkpoint import checkpoint_dir_for, start_checkpoint
 
     checkpoint_dir = checkpoint_dir_for(dst)
-    (checkpoint_dir / "blocks").mkdir(parents=True)
     params = {
         "source_path": str(Path(observed_store).resolve()),
         "dest_path": str(dst.resolve()),
@@ -78,6 +77,7 @@ def _write_checkpoint(dst: Path, observed_store: Path, ld_panel: Path, **extra) 
         "release_id": None, "impute_analysis_ids": None, "region_cap_bp": 1_000_000, **extra,
     }
     start_checkpoint(checkpoint_dir, params, PanelSource(ld_panel), genome=None)
+    (checkpoint_dir / "blocks").mkdir()
     return checkpoint_dir
 
 
