@@ -43,8 +43,7 @@
   `validate` gains `completion.ld_panel_genome`: a CPRA-native completion must record its five
   panel fields and all three, each source with its digest, with the release's own genome digest.
   ogquery's `GenotypeReader` gains `dosages` and `chromosome_iids`, and its `adjusted_dosages`
-  refuses a store before 0.3.0: pinned by git, temporarily, to ogquery `071d8f1`, those reads
-  merged with ogquery 0.12.0 (`>=0.12.1.dev0,<0.13`), until it is released. Panels keyed on read (ADR 0111 §6)
+  refuses a store before 0.3.0; opengwasdb requires ogquery 0.13. Panels keyed on read (ADR 0111 §6)
   complete as before.
 
   Behaviour change for panels keyed on read: a block table whose header is readable but whose
