@@ -20,7 +20,6 @@ Analysis's recorded ``sample_size`` (ruling 2, `reference_sample_sizes`).
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 from collections.abc import Iterable, Iterator, Mapping
@@ -38,7 +37,7 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.model.analyses import Analysis
-from opengwasdb.model.digests import compute_file_sha256
+from opengwasdb.model.digests import compute_file_sha256, files_sha256
 
 __all__ = [
     "GRAM_CACHE_DIGEST_PARAM",
@@ -191,13 +190,28 @@ class GramCache:
             )
         return cls(path)
 
+    def block_path(self, block_id: str) -> Path:
+        """Where the cache holds LD block ``block_id`` (``<chr>/<block>``): the one place
+        `bind` reads a block from."""
+        return self.directory / f"{block_id}.npz"
+
+    def block_paths(self) -> list[Path]:
+        """Every block the cache holds, each as `block_path` names it, in path order: each
+        ``<chr>/<block>.npz`` under the cache, a chromosome directory or block that is a
+        symlink included, since `bind` reads through one (#569 fix round 2)."""
+        return sorted(
+            path
+            for chromosome in self.directory.iterdir() if chromosome.is_dir()
+            for path in chromosome.glob("*.npz") if path.is_file()
+        )
+
     def bind(self, block: LDBlock, panel_n: int, basis: ScoreBasis) -> ScoreBasis:
         """``basis`` with the block's cached matrix, once the cache is shown to be of
         this panel block: it names the SHA-256 of the block's eigendecomposition archive,
         `SCORE_VARIANCE`, the block's panel sample count and the basis's rank, each equal to
         the panel's, and its row variance and its matrix's diagonal are the basis's. A field
         it does not name is refused, never taken to match."""
-        path = self.directory / f"{block.block_id}.npz"
+        path = self.block_path(block.block_id)
         cached = _cached_arrays(path, self.directory, block)
         _require_binding(path, block, cached, {
             "eigendecomposition_sha256": _archive_sha256(block),
@@ -375,19 +389,19 @@ def recorded_gram_cache(params: Mapping[str, Any]) -> Path | None:
 
 
 def gram_cache_digest(directory: Path) -> str:
-    """The SHA-256, over the line ``<path under directory>\n<size>\n<sha256>\n`` of each
-    file a completion reads of the Gram cache at ``directory`` (its `GRAM_CACHE_READY`
-    record and every block's ``.npz``), in path order: one changed byte changes it. The
-    cache is refused first unless it is ready (`GramCache.open`)."""
-    root = GramCache.open(directory).directory
-    files = [root / GRAM_CACHE_READY, *sorted(root.rglob("*.npz"))]
+    """The identity (`files_sha256`) of each file a completion reads of the Gram cache at
+    ``directory``: its `GRAM_CACHE_READY` record and every block, as the cache lists them
+    (`GramCache.block_paths`), so one changed byte of any block `bind` can read changes it.
+    The cache is refused first unless it is ready (`GramCache.open`)."""
+    cache = GramCache.open(directory)
+    root = cache.directory
+    files = [root / GRAM_CACHE_READY, *cache.block_paths()]
     with ThreadPoolExecutor(_HASH_THREADS) as pool:
         digests = list(pool.map(lambda path: compute_file_sha256(path, 1 << 20), files))
-    outer = hashlib.sha256()
-    for path, digest in zip(files, digests, strict=True):
-        name, size = path.relative_to(root).as_posix(), path.stat().st_size
-        outer.update(f"{name}\n{size}\n{digest}\n".encode())
-    return outer.hexdigest()
+    return files_sha256(
+        (path.relative_to(root).as_posix(), path.stat().st_size, digest)
+        for path, digest in zip(files, digests, strict=True)
+    )
 
 
 class _Linalg(Protocol):

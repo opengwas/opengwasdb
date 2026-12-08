@@ -3526,7 +3526,9 @@ never taken to match. Its off-diagonal entries are not checked, so a cache chang
 while those hold is accepted and gives other codes. A checkpoint records
 the cache's absolute path, so a resume opens the same cache from any directory, and the
 cache's content as `r2_gram_cache_sha256` (#569): a SHA-256 over `complete.json` and every
-block's `.npz`, each by its relative path, size and SHA-256. A resume refuses by name a cache
+block's `.npz` the cache lists (`GramCache.block_paths`, a block under a symlinked chromosome
+directory included, as the completion reads it), each by its relative path, size and SHA-256,
+framed as a panel's digest is (`files_sha256`). A resume refuses by name a cache
 whose content differs, off-diagonal entries included, or a checkpoint that names a cache and
 records no digest. Hashing the HGDP+1kGP EUR cache (34.5 GB, 1,460 files), its files in the
 page cache, took 4.1 s on 16 threads. A fill

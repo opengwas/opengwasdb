@@ -507,8 +507,9 @@ def test_a_native_completion_resumed_elsewhere_keeps_its_relative_cache_and_its_
 ) -> None:
     """Completed once without a cache; then with one named by a relative path, stopped once
     its block is checkpointed and resumed from another directory. The resume opens the cache
-    the run named, refusing it by name while it differs from the cache the run read, and
-    both runs' fills are the same, bit for bit."""
+    the run named, refusing it by name while it differs from the cache the run read, a block
+    under a symlinked chromosome directory, which `GramCache.bind` reads through, included
+    (#569 fix round 2), and both runs' fills are the same, bit for bit."""
     from opengwasdb.completion.checkpoint import checkpoint_dir_for
     from opengwasdb.layouts.dense import complete as dense
 
@@ -518,6 +519,9 @@ def test_a_native_completion_resumed_elsewhere_keeps_its_relative_cache_and_its_
     _complete(source, tmp_path / "direct.opengwasdb", panel, genome)
     archive = panel / "EUR" / f"{_NATIVE_BLOCK}.ldeig.npz"
     write_gram_cache(tmp_path / "cache", _NATIVE_BLOCK, archive, SAMPLES)
+    chromosome = tmp_path / "cache" / _NATIVE_BLOCK.split("/")[0]
+    elsewhere = chromosome.rename(tmp_path / "chromosome-elsewhere")
+    chromosome.symlink_to(elsewhere, target_is_directory=True)
 
     monkeypatch.chdir(tmp_path)
     dst = tmp_path / "cached.opengwasdb"
@@ -536,6 +540,7 @@ def test_a_native_completion_resumed_elsewhere_keeps_its_relative_cache_and_its_
     monkeypatch.chdir(panel)
     # A cache changed since the checkpoint, one matrix entry, is refused by name (#569).
     cached = tmp_path / "cache" / f"{_NATIVE_BLOCK}.npz"
+    assert cached.parent.is_symlink() and cached.is_file(), "fixture: read through the link"
     original = cached.read_bytes()
     with np.load(cached) as saved:
         arrays = {name: saved[name] for name in saved.files}
