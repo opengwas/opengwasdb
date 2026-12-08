@@ -682,8 +682,7 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
     runs both and takes the lower. Both complete to the same records, skips, quality rows
     and arrays, `extra`'s
     floor its Overflow's 0.3 in each, recorded as the completion's: a completed release
-    drops `observed_maf_floor`, as its crossover recodes Overflow observations under the
-    Dense plan."""
+    drops `observed_maf_floor`, an Observed-Only release's record."""
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
     from tests.test_cpra_completion import (
@@ -729,6 +728,39 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
         assert zarr_values(tmp_path / "recorded" / component) == zarr_values(
             tmp_path / "derived" / component
         ), component
+
+
+def test_validate_fails_a_hybrid_completion_that_trusted_a_wrong_recorded_floor(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Hybrid completion carries every observation code for code, its crossover's too
+    (#390), and no splice added an Analysis, so each applied floor is its observed minimum
+    exactly (#568 fix round 2): `vcf`'s recorded 0.10000002384185791, edited to 0.0999 and
+    trusted, completes, and validate on the completed release fails `vcf` by name, never
+    excused by the Dense plan's half step."""
+    from opengwasdb.validation.validate import validate_store
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+
+    src = _build_hybrid(tmp_path, study)
+    assert analyses_column(src, "observed_maf_floor")["vcf"] == "0.10000002384185791", "fixture"
+    set_analyses_cells(src, "observed_maf_floor", "0.0999", only="vcf")
+    _project_on_the_first_eigenvector(monkeypatch)
+    table = tmp_path / "dbsnp" / "table"
+    result = CliRunner().invoke(app, [
+        "complete-hybrid", str(src), str(tmp_path / "completed"),
+        "--ld-panel", str(write_panel(tmp_path / "ld-panel")), "--byte-genome", str(study[0]),
+        "--dbsnp", str(table), "--release-id", "completed",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    verdict = validate_store(
+        tmp_path / "completed", byte_genome=study[0], dbsnp=table,
+        rules={"analyses.observed_maf_floor"},
+    )
+    assert verdict.failed() == {"analyses.observed_maf_floor"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("analyses.observed_maf_floor")]
+    assert "analysis 'vcf' was completed with completion_observed_maf_floor=0.0999, but" in (
+        finding
+    )
 
 
 def test_an_interrupted_hybrid_completion_is_recovered_by_running_it_again(

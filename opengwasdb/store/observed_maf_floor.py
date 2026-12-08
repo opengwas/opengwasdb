@@ -344,9 +344,9 @@ def with_floor_columns(
     release's record of what it stores, for its completion to read, and a completed release
     is no completion's source. Its `completion_observed_maf_floor` is that floor, the one
     the completion read (or derived, for a source built before #568), where it completed
-    the Analysis. A Hybrid's crossover codes an Overflow observation under the Dense plan,
-    which may move the stored minimum by the plan's step, so the column would no longer be
-    what the release stores."""
+    the Analysis. A splice codes an added Analysis's frequencies again under SOURCE's plan,
+    which may move its stored minimum by the plan's half step, so the column would no
+    longer be what the release stores."""
     if floors is None:
         return replace(
             analysis, completion_observed_maf_floor=None, completion_n_below_floor_total=None

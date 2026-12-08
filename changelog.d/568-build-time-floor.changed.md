@@ -15,8 +15,8 @@
   the floor it applied. `validate` fails a recorded floor that is not the stored
   frequencies' minimum, by Analysis (`analyses.observed_maf_floor`); on a completed
   release the same rule holds each completed Analysis's `completion_observed_maf_floor`
-  to its observed frequencies there (exactly for Dense and Ragged, within the re-coding
-  plan's decode error for a Hybrid), so a completion that trusted a wrong recorded floor
+  to its observed frequencies there (exactly, but for an Analysis a splice added, which
+  may differ by its plan's decode error), so a completion that trusted a wrong recorded floor
   fails validation, and it fails a completed release that carries `observed_maf_floor`. 0.3.x builds and
   completions are unchanged, and `format_version` does not move: the column is derived and
   rebuildable (spec §21.1). Spec §7a, §12.1, §12.2, §20.0 and §21.1, ADR 0116 and
