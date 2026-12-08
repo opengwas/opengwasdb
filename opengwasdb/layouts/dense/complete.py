@@ -101,13 +101,6 @@ from opengwasdb.completion.naming import (
     dbsnp_checkpoint_inputs,
     resume_completion_dbsnp,
 )
-from opengwasdb.completion.observed_maf_floor import (
-    FloorReader,
-    ObservedMafFloors,
-    below_floor_note,
-    below_floor_total,
-    with_floor_columns,
-)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.parallel import run_block_tasks
 from opengwasdb.completion.prepared_panel import (
@@ -171,6 +164,14 @@ from opengwasdb.store.arrays import (
     compressor,
     create_array,
     mask_fill_value,
+)
+from opengwasdb.store.observed_maf_floor import (
+    ObservedMafFloors,
+    below_floor_note,
+    below_floor_total,
+    grid_floors,
+    recorded_floors,
+    with_floor_columns,
 )
 from opengwasdb.store.open import (
     OpenGWASDBStore,
@@ -525,24 +526,15 @@ def _completion_floors(
 
 
 def observed_maf_floor_of(source: OpenGWASDBStore) -> ObservedMafFloors:
-    """Each Analysis's observed MAF floor over the Dense grid's observed cells, read a band
-    of rows at a time through the Association Reader (#565): the smallest MAF of its cells
-    with a usable frequency, none for one with no such cell."""
-    ids = [a.analysis_id for a in read_analysis_records(source.analyses_path)]
-    reader = DenseGridReader.open(source.arrays(mode="r"), source.manifest.encoding, source=_SOURCE)
-    floors = FloorReader(ids)
-    step = _step_rows(reader.n_analyses)
-    for r0 in range(0, reader.n_variants, step):
-        rows = np.arange(r0, min(r0 + step, reader.n_variants), dtype=np.int64)
-        cells = reader.inspect(Cells.variants(rows), expect_spaces=reader.spaces).associations(
-            _SOURCE
-        )
-        if cells.eaf is None:
-            break
-        eaf = _by_row(cells.eaf, reader.n_analyses).astype(np.float64)
-        eaf[np.isnan(_by_row(cells.z, reader.n_analyses))] = np.nan
-        floors.add_grid(eaf)
-    return floors.floors()
+    """Each Analysis's observed MAF floor: the one its source's `analyses.tsv` records
+    (#568), which a Hybrid's records over both its components; or, for a source built before
+    #568, the one derived over the Dense grid's observed cells (`grid_floors`, #565), a pass
+    over every frequency before any block runs."""
+    analyses = read_analysis_records(source.analyses_path)
+    recorded = recorded_floors(analyses)
+    if recorded is not None:
+        return recorded
+    return grid_floors(source, [a.analysis_id for a in analyses])
 
 
 def _check_scoring_inputs(

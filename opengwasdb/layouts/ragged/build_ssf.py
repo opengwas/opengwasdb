@@ -88,6 +88,7 @@ from opengwasdb.readers.gwas_ssf import GWAS_SSF_CAPABILITY
 from opengwasdb.readers.interface import StreamTally, reader_declaration
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.readers.rows import ReaderBatch
+from opengwasdb.store.observed_maf_floor import with_sequence_floors
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
@@ -494,7 +495,7 @@ def _build_ssf_release(
     )
     _write_indexes_and_metadata(
         staged, analytes, eaf_scopes, encoding=encoding, eaf_report=eaf_report,
-        consistency=consistency, csr=csr,
+        consistency=consistency, csr=csr, floors=request.cpra is not None,
         identity=ReleaseIdentity(request.store_id, request.release_id),
     )
     regions = None
@@ -1218,6 +1219,7 @@ def _write_indexes_and_metadata(
     consistency: EffectConsistencyReport,
     csr: RaggedCSRWriter,
     identity: ReleaseIdentity,
+    floors: bool = False,
 ) -> None:
     """Build the top-hit index and write analyses.tsv from the manifest.
 
@@ -1226,7 +1228,8 @@ def _write_indexes_and_metadata(
     each analysis earned in Phase 2 is stamped onto its row with its
     effect-consistency evidence (#510), the hit counts
     are added from the just-built index, and `csr` counts what it left out of
-    each (issue #338).
+    each (issue #338). A 0.4.0 build (``floors``) records each Analysis's Observed MAF
+    Floor from the sequence it wrote (#568).
     """
     build_ragged_top_hit_indexes(staged.path, encoding=encoding, identity=identity)
 
@@ -1250,6 +1253,8 @@ def _write_indexes_and_metadata(
         )
         for a, eaf_scope in zip(analytes, eaf_scopes, strict=True)
     ]
+    if floors:
+        analyses = with_sequence_floors(staged.path, analyses, encoding, identity)
     write_analysis_records(
         staged.path / "analyses.tsv",
         csr.counted(

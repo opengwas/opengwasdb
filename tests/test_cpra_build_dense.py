@@ -25,6 +25,7 @@ from opengwasdb.cli.main import app
 from tests.cpra_genome import BACKGROUND, contig
 from tests.cpra_stores import (
     DENSE_STUDY_ROWS,
+    assert_records_its_observed_floors,
     assert_subset,
     assert_values,
     dense_study,
@@ -157,6 +158,12 @@ def test_build_dense_stamps_0_4_0_and_writes_no_0_3_name(cpra_dense_store: Path)
     assert "variant_rsid_index.npy" in names
     assert "variant_rsid_bytes.npy" not in names
     assert not {n for n in names if "alid" in n}
+
+
+def test_build_dense_records_each_analysis_s_observed_maf_floor(cpra_dense_store: Path) -> None:
+    """`build-dense` records each Analysis's Observed MAF Floor (#568): a's rarest stored
+    association is `1:100013:C:T` at EAF 0.1; b stores one, at 0.2."""
+    assert_records_its_observed_floors(cpra_dense_store, {"a": 0.1, "b": 0.2})
 
 
 def test_build_dense_refuses_a_0_4_0_release_off_grch38(genome: Path, tmp_path: Path) -> None:

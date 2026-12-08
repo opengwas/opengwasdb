@@ -34,6 +34,7 @@ from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.dbsnp import DbsnpRsids
 from opengwasdb.variants.reference import CPRA_MARKER
 from tests.cpra_stores import (
+    assert_records_its_observed_floors,
     assert_values,
     axis_cpras,
     dropped,
@@ -142,6 +143,18 @@ def test_a_dense_vcf_build_records_each_source_cpra(dense_vcf: Path) -> None:
     for row, cpra in enumerate(identity["cpra"]):
         chrom, pos, ref, alt = cpra.split(":")
         assert (identity["ref"][row], identity["alt"][row]) == (ref, alt)
+
+
+def test_a_0_4_0_dense_vcf_build_records_each_analysis_s_observed_maf_floor(
+    dense_vcf: Path, tmp_path: Path
+) -> None:
+    """`analyses.tsv` records each Analysis's Observed MAF Floor at build time (#568): a's
+    rarest stored association is `1:100013:C:T` at EAF 0.1, b's `3:100004:CA:C` at 0.6
+    (MAF 0.4). A 0.3 build records none, so its `analyses.tsv` is as before."""
+    assert_records_its_observed_floors(dense_vcf, {"a": 0.1, "b": 0.4})
+    older = build_study(tmp_path / "older", None, hg19_rows=_HG19_ROWS[1:])
+    assert json.loads((older / "manifest.json").read_text())["format_version"] == "0.3.0"
+    assert "observed_maf_floor" not in (older / "analyses.tsv").read_text().split("\n")[0]
 
 
 def test_a_0_4_0_manifest_declares_its_form_reference_and_admission(

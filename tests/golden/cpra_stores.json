@@ -1,7 +1,7 @@
 {
  "dense_declared_and_not": {
   "store": {
-   "analyses.tsv": "189e0acd50e8d9c4658d1c9dcf50572d8ae8e2f099acc9ba684ba573a40e034a",
+   "analyses.tsv": "71cab2639f99cb995303aab0dba9e4927bede15e5ca3cbac6e9068df08c17b1a",
    "attrs": {
     "data.zarr": {
      "chunk_shape": [
@@ -230,7 +230,7 @@
     "release_id": "r1",
     "store_id": "cpra"
    },
-   "overview.html": "4da90406d91f2294329a15687567a05f39ed7a4f5d183111a1e33b1f15c2488d",
+   "overview.html": "e4ee371adf35ca2f4de79d047e2e40bcae6e813910b506c6e57bef4fd1413653",
    "variant_cpra_keys.npy": "652b3e3ed188e5d7366a681012b7cc98d80d6988fe81a3a6e710ed6d478c852d",
    "variant_cpra_offsets.npy": "fd246a3fc96aa59e406f41da3ff2804661424f7f274343d61ae67b48af030265",
    "variant_cpra_order.npy": "28d4b63fdadd72ed19f8fad1638746569959d59ee50d3e10d67810fced9dc78f",
@@ -841,11 +841,11 @@
     }
    }
   },
-  "written_by": "7e7c2f8 (#537's base)"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
  },
  "dense_lift_rsid": {
   "store": {
-   "analyses.tsv": "d2035927deb982388717250dfca9988196f01245b79ae01fd54caf0e37db28cc",
+   "analyses.tsv": "41f6128a34248bb0ad6e2d4d2c0924b5ab9d556c7ce5dcb1d5669be94a309fd8",
    "attrs": {
     "data.zarr": {
      "chunk_shape": [
@@ -1074,7 +1074,7 @@
     "release_id": "r1",
     "store_id": "cpra"
    },
-   "overview.html": "f67f3bec6a613609a4b8eb10138a6d371526271a14834977375952cc51df25eb",
+   "overview.html": "a1f3883bbc39015ce48878812ffc19095cfb0dc978bb72ec03dcb2e5eaf027ea",
    "variant_cpra_keys.npy": "2c3351860627b38a7bbac4b326f9e35ba270a341b3f685b8d7d47b9978c55349",
    "variant_cpra_offsets.npy": "0a936488ff03df334e135c69f585475f8ffc52d5049bd06a73eff9226b912dc0",
    "variant_cpra_order.npy": "ee5a0000237abb3ebffc65b6b5125ec806a02f3f889bd2fb48141107ebfce4c8",
@@ -1681,11 +1681,11 @@
     "native": {}
    }
   },
-  "written_by": "7e7c2f8 (#537's base)"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
  },
  "dense_study": {
   "store": {
-   "analyses.tsv": "7bd31fa14762b3d8829668d7fbf272456ba4a9d4489ab8f893c1221d2f2b64bc",
+   "analyses.tsv": "422c3ad7ccf450b45398a39d699cdd2b9122e09f49d8b453332c41311addbbca",
    "attrs": {
     "data.zarr": {
      "chunk_shape": [
@@ -1914,7 +1914,7 @@
     "release_id": "r1",
     "store_id": "cpra"
    },
-   "overview.html": "63ca022d9e4b968ab151a32dad3e36482329d03fd5e9f6c208e1a9b61892ee12",
+   "overview.html": "033733028ec1ef70a936ab7f45a3011285ea2d2066b6f0c0ab6f2f24942083a7",
    "variant_cpra_keys.npy": "d06a1139704ec271251b2017d05a90dd23ae0441aa75cdd2f629a12a654b73b6",
    "variant_cpra_offsets.npy": "0467612d8c2a520d2bb011bcadd96dfd4c819c85393c1fed8dd8a7d0a7940e0c",
    "variant_cpra_order.npy": "7631a0b68229b1971c0c928f2b8ad40cc1a96172f614d902e23d96a1238cc255",
@@ -2521,11 +2521,11 @@
     "b": {}
    }
   },
-  "written_by": "7e7c2f8 (#537's base)"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
  },
  "dense_unplaced": {
   "store": {
-   "analyses.tsv": "fe52b8df51cc6f251f2a0f2b317190a51fc7dad2138c88f2e4f78beb6f22d0ad",
+   "analyses.tsv": "f64c8f00c722ebb4f563a85e89d7d73ee59dedd7683ea268df0cf09925f5ab83",
    "attrs": {
     "data.zarr": {
      "chunk_shape": [
@@ -2745,7 +2745,7 @@
     "release_id": "r",
     "store_id": "s"
    },
-   "overview.html": "886185682e97c1b5c63265e2e0efaefc94143c466b5a68616880ea2edb396f3b",
+   "overview.html": "ec20edbf5e3ccd864add15d04088be8462127229f9761697b0864a79d2422fdb",
    "variant_cpra_keys.npy": "edc44d8b630ee55085f5db98fa2503f708dce6a0c6c934a225d4623c78988232",
    "variant_cpra_offsets.npy": "0e37a01909321e1eae416f3c95d2c8a537423337b0e1414c69f5ae83f738b300",
    "variant_cpra_order.npy": "bdad22b13216ce0addbaa0baf0ba8b8451f87b11f2cba01509cd75d9d1d235aa",
@@ -3288,12 +3288,12 @@
     }
    }
   },
-  "written_by": "7e7c2f8 (#537's base)"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
  },
  "hybrid_lift_rsid": {
   "store": {
    "admission-counts.json": "eba2a8f33f96669b1ef42fc3b08523b61bbdfb18bc10b085c956c8414f1087d3",
-   "analyses.tsv": "d2035927deb982388717250dfca9988196f01245b79ae01fd54caf0e37db28cc",
+   "analyses.tsv": "41f6128a34248bb0ad6e2d4d2c0924b5ab9d556c7ce5dcb1d5669be94a309fd8",
    "attrs": {
     "data.zarr": {},
     "data.zarr/ragged": {
@@ -3694,7 +3694,7 @@
     "release_id": "r1",
     "store_id": "cpra"
    },
-   "overview.html": "d267e65e952a216c74e2300d5266f480c106943a72d1f340f92c5d6b148aea04",
+   "overview.html": "4a1730e3beb20e206718fa1779407a30153a357edefc9ec3ed6dad7fb19fb983",
    "variant_cpra_keys.npy": "2c3351860627b38a7bbac4b326f9e35ba270a341b3f685b8d7d47b9978c55349",
    "variant_cpra_offsets.npy": "0a936488ff03df334e135c69f585475f8ffc52d5049bd06a73eff9226b912dc0",
    "variant_cpra_order.npy": "ee5a0000237abb3ebffc65b6b5125ec806a02f3f889bd2fb48141107ebfce4c8",
@@ -4935,12 +4935,12 @@
     "native": {}
    }
   },
-  "written_by": "7e7c2f8 (#537's base)"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
  },
  "hybrid_study": {
   "store": {
    "admission-counts.json": "a03e78342301cccce5b5b93b8558c53a54b95afa76a916158b1e2be65a768ed0",
-   "analyses.tsv": "ade3c57f330039298813a546dd60b1aedb09d31ea6a127c967392acac6f5a535",
+   "analyses.tsv": "4aa70ef3a6b03ce63bc25043e64ef2f0c7943918cc0d579722cf67d9a79be36e",
    "attrs": {
     "data.zarr": {},
     "data.zarr/ragged": {
@@ -5359,7 +5359,7 @@
     "release_id": "r",
     "store_id": "s"
    },
-   "overview.html": "6ebadfe1e495747391db0acad8b68908a98848a5d6628d2fa8c4eabe1eca401e",
+   "overview.html": "30522207e896968f2be912568d310397091d2370e6a2ef1c3e77c82575a6383f",
    "variant_cpra_keys.npy": "db8d5f7ca6f5f6cc500feb8b33791342bbc3645c11723c74b1b0c65ae4ba6603",
    "variant_cpra_offsets.npy": "5027c8159e81a68d9df99e58504ca24994d6064f62340a1e5a4b2ce619079cbf",
    "variant_cpra_order.npy": "bdad22b13216ce0addbaa0baf0ba8b8451f87b11f2cba01509cd75d9d1d235aa",
@@ -6769,12 +6769,12 @@
     }
    }
   },
-  "written_by": "re-derived at #546's final review, fix 1, which records the dbSNP table in the extracted Variant Reference: only provenance.build_inputs.variant_reference_sha256 differs from 7e7c2f8's"
+  "written_by": "re-derived at #546's final review, fix 1, which records the dbSNP table in the extracted Variant Reference: only provenance.build_inputs.variant_reference_sha256 differs from 7e7c2f8's; analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
  },
  "hybrid_unplaced": {
   "store": {
    "admission-counts.json": "568fdb34ed16338030c0b206f7f9042e99c7e1239e7d88b24acafee2ed517284",
-   "analyses.tsv": "fe52b8df51cc6f251f2a0f2b317190a51fc7dad2138c88f2e4f78beb6f22d0ad",
+   "analyses.tsv": "f64c8f00c722ebb4f563a85e89d7d73ee59dedd7683ea268df0cf09925f5ab83",
    "attrs": {
     "data.zarr": {},
     "data.zarr/ragged": {
@@ -7159,7 +7159,7 @@
     "release_id": "r",
     "store_id": "s"
    },
-   "overview.html": "6ac27c3c574960c80713bc4e5fe478bb641a760f30b3abe5326e4bc7ddd82b3b",
+   "overview.html": "6c3824743f021453bb81ca73ed2178ef6d1ae95802c705c03380d75506b4e1a7",
    "variant_cpra_keys.npy": "edc44d8b630ee55085f5db98fa2503f708dce6a0c6c934a225d4623c78988232",
    "variant_cpra_offsets.npy": "0e37a01909321e1eae416f3c95d2c8a537423337b0e1414c69f5ae83f738b300",
    "variant_cpra_order.npy": "bdad22b13216ce0addbaa0baf0ba8b8451f87b11f2cba01509cd75d9d1d235aa",
@@ -8398,6 +8398,6 @@
     }
    }
   },
-  "written_by": "7e7c2f8 (#537's base)"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
  }
 }

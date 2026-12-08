@@ -11,8 +11,14 @@ declared MAF filter judges a row's frequency by), and a target whose panel MAF i
 gets no fill: it is not a fill, not a missing cell, and the Analysis's view at it is what it
 was before completion. A target at the floor is kept.
 
-This module owns the floor and the gate; the shared kernel (`completion.block`) calls them,
-and each layout supplies only its Analyses' observed frequencies (`FloorReader`). A 0.3
+This module owns the floor and the gate; the shared kernel (`completion.block`) calls them.
+The floor is derived here alone, from the frequencies a release stores (`FloorReader`, by
+`grid_floors` for a Dense grid and `sequence_floors` for an association sequence), and
+recorded where a 0.4.0 build writes `analyses.tsv` (`observed_maf_floor`, #568), so a
+completion reads it (`recorded_floors`) rather than passing over every frequency first. A
+source built before #568 records none, and its completion derives the floors here as #565
+did. `validate` holds a recorded floor to the stored frequencies (`analyses.observed_maf_floor`).
+It lives in the Store Release envelope's layer, below the builders that record it. A 0.3
 completion reads no frequency and has no floor, so its output is unchanged.
 
 An Analysis with no usable observed frequency has no floor. None is assumed for it: it is
@@ -29,13 +35,19 @@ reaches the kernel's answer exactly (`completion.below_floor`).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import numpy as np
 
 from opengwasdb.admission.rules import minor_allele_frequencies, usable_frequencies
-from opengwasdb.model.analyses import Analysis
+from opengwasdb.model.analyses import OBSERVED_MAF_FLOOR, Analysis, read_analysis_records
+from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader
+from opengwasdb.store_reader.encoding.plan import StoreEncoding
+from opengwasdb.store_reader.enums import PrimaryStorageLayout
+from opengwasdb.store_reader.guard import ReleaseIdentity
 
 __all__ = [
     "FLOORS_KEY",
@@ -46,9 +58,21 @@ __all__ = [
     "below_floor_note",
     "below_floor_total",
     "floor_text",
+    "floor_value",
+    "grid_floors",
     "panel_maf",
+    "recorded_floors",
+    "release_floors",
+    "sequence_floors",
     "with_floor_columns",
+    "with_observed_floors",
+    "with_release_floors",
+    "with_sequence_floors",
 ]
+
+#: Cells one step of `grid_floors` reads at a time, so its decoded and ``float64``
+#: intermediates are bounded whatever the grid's width (the Dense completion's step).
+_STEP_CELLS = 1 << 24
 
 #: The `build_params.json` key binding a 0.4.0 checkpoint to its Analyses' floors.
 FLOORS_KEY = "analysis_observed_maf_floors"
@@ -80,6 +104,18 @@ def floor_text(floor: float | None) -> str:
     """A floor as `analyses.tsv` and a checkpoint record it: the shortest text that reads
     back as the same float64, blank where there is none."""
     return "" if floor is None else repr(float(floor))
+
+
+def floor_value(text: str) -> float | None:
+    """A floor `floor_text` wrote, read back as the same float64: NaN for a blank, None for
+    anything that is no minor allele frequency (not a number in [0, 0.5])."""
+    if not text:
+        return float("nan")
+    try:
+        floor = float(text)
+    except ValueError:
+        return None
+    return floor if 0.0 <= floor <= 0.5 else None
 
 
 @dataclass(frozen=True)
@@ -164,6 +200,11 @@ class FloorReader:
             minor_allele_frequencies(f[usable]),
         )
 
+    def lowest(self) -> np.ndarray:
+        """Each Analysis's smallest MAF so far, ``inf`` where it has none: what `validate`
+        adds up a block at a time (`analyses.observed_maf_floor`)."""
+        return self._floor.copy()
+
     def floors(self) -> ObservedMafFloors:
         finite = np.isfinite(self._floor)
         return ObservedMafFloors(
@@ -173,6 +214,130 @@ class FloorReader:
         )
 
 
+def grid_floors(store: OpenGWASDBStore, ids: Sequence[str]) -> ObservedMafFloors:
+    """Each Analysis's observed MAF floor over a Dense grid's observed cells (a Dense
+    release's, or a Hybrid's Dense Component's), read a band of rows at a time through the
+    Association Reader: the smallest MAF of its cells with a usable frequency and a Z, none
+    for one with no such cell. ``ids`` are the Analyses' ids in ``analysis_index`` order."""
+    reader = DenseGridReader.open(
+        store.arrays(mode="r"), store.manifest.encoding,
+        source=f"the observed MAF floors of {store.path}",
+    )
+    floors = FloorReader(ids)
+    n = reader.n_analyses
+    step = max(1, _STEP_CELLS // max(n, 1))
+    for r0 in range(0, reader.n_variants, step):
+        rows = np.arange(r0, min(r0 + step, reader.n_variants), dtype=np.int64)
+        cells = reader.inspect(Cells.variants(rows), expect_spaces=reader.spaces).associations(
+            f"the observed MAF floors of {store.path}"
+        )
+        if cells.eaf is None:
+            break
+        eaf = cells.eaf.reshape(-1, n).astype(np.float64)
+        eaf[np.isnan(cells.z.reshape(-1, n))] = np.nan
+        floors.add_grid(eaf)
+    return floors.floors()
+
+
+def sequence_floors(reader: CsrReader, ids: Sequence[str]) -> ObservedMafFloors:
+    """Each Analysis's observed MAF floor over a sequence's observed rows (a Ragged
+    release's, or a Hybrid's Overflow), read a window at a time: the smallest MAF of its rows
+    with a usable frequency and a Z, none for one with no such row. ``ids`` are the
+    Analyses' ids in ``analysis_index`` order."""
+    offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
+    floors = FloorReader(ids)
+    for window in reader.windows():
+        found = reader.read(window, expect_spaces=reader.spaces)
+        if found.eaf is None:
+            break
+        assert window.pos is not None
+        analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
+        eaf = np.where(np.isnan(found.z), np.nan, found.eaf)
+        floors.add_cells(analysis, eaf)
+    return floors.floors()
+
+
+def release_floors(path: str | Path, ids: Sequence[str] | None = None) -> ObservedMafFloors:
+    """Each Analysis's observed MAF floor over every association the release at ``path``
+    stores, in any layout: a Hybrid's the lower of its Dense Component's and its Overflow's,
+    as an Analysis's floor is of all it observes. ``ids`` default to its `analyses.tsv`'s; a
+    build passes them before it has written one."""
+    store = open_store(path)
+    if ids is None:
+        ids = [a.analysis_id for a in read_analysis_records(store.analyses_path)]
+    layout = store.manifest.primary_layout
+    if layout is PrimaryStorageLayout.DENSE:
+        return grid_floors(store, ids)
+    source = f"the observed MAF floors of {store.path}"
+    if layout is PrimaryStorageLayout.RAGGED:
+        return sequence_floors(CsrReader.open(store.path, source=source), ids)
+    overflow = sequence_floors(CsrReader.open(store.path, source=source, requires_mask=False), ids)
+    return grid_floors(store.dense_component(), ids).lower(overflow)
+
+
+def recorded_floors(analyses: Sequence[Analysis]) -> ObservedMafFloors | None:
+    """The floors a release's `analyses.tsv` records (#568), by ``analysis_index``; None
+    where it records none, a release built before #568, whose floors are derived instead. A
+    blank is an Analysis with no usable frequency. A recorded value that is no minor allele
+    frequency is refused by name, never read as no floor or derived again in its place."""
+    if all(a.observed_maf_floor is None for a in analyses):
+        return None
+    floors: dict[int, float] = {}
+    without: dict[int, str] = {}
+    for index, analysis in enumerate(analyses):
+        text = analysis.observed_maf_floor or ""
+        floor = floor_value(text)
+        if floor is None:
+            raise ValueError(
+                f"Analysis {analysis.analysis_id} records {OBSERVED_MAF_FLOOR}={text!r}, which "
+                "is no minor allele frequency: its build records the smallest MAF of its "
+                "stored frequencies, or a blank (spec §7a). Validate the release"
+            )
+        if np.isnan(floor):
+            without[index] = analysis.analysis_id
+        else:
+            floors[index] = floor
+    return ObservedMafFloors(floors, without, tuple(a.analysis_id for a in analyses))
+
+
+def with_observed_floors(
+    analyses: Sequence[Analysis], floors: ObservedMafFloors | None
+) -> list[Analysis]:
+    """``analyses`` with each one's `observed_maf_floor` recorded (#568), blank where it has
+    none; unchanged where ``floors`` is None (a 0.3 build, which records none)."""
+    if floors is None:
+        return list(analyses)
+    return [
+        replace(analysis, observed_maf_floor=floor_text(floors.get(index)))
+        for index, analysis in enumerate(analyses)
+    ]
+
+
+def with_release_floors(path: str | Path, analyses: Sequence[Analysis]) -> list[Analysis]:
+    """``analyses`` with the floors a 0.4.0 Dense or Hybrid build records (#568): derived
+    from the frequencies the release it is writing at ``path`` stores, once its arrays and
+    manifest are written, so the record is of exactly what a completion would read."""
+    return with_observed_floors(
+        analyses, release_floors(path, [a.analysis_id for a in analyses])
+    )
+
+
+def with_sequence_floors(
+    path: str | Path, analyses: Sequence[Analysis], encoding: StoreEncoding,
+    identity: ReleaseIdentity,
+) -> list[Analysis]:
+    """``analyses`` with the floors a 0.4.0 Ragged build records (#568), derived from the
+    sequence it has written at ``path``: before its manifest, so read under the build's own
+    ``encoding`` and ``identity``, as its top-hit indexes are."""
+    reader = CsrReader.open(
+        path, encoding, source=f"the observed MAF floors of {path}", requires_mask=False,
+        identity=identity,
+    )
+    return with_observed_floors(
+        analyses, sequence_floors(reader, [a.analysis_id for a in analyses])
+    )
+
+
 def with_floor_columns(
     analysis: Analysis, floors: ObservedMafFloors | None, index: int, below: int | None,
     completed: bool,
@@ -180,7 +345,14 @@ def with_floor_columns(
     """``analysis`` with its `analyses.tsv` record of its observed MAF floor (#565): the
     floor, blank where it was not completed or has none, and ``below``, the targets its
     blocks skipped below it that the release leaves alone, each counted once; neither
-    column for a 0.3 completion (``floors`` None), which has no floor."""
+    column for a 0.3 completion (``floors`` None), which has no floor. A 0.4.0 completed
+    release does not carry its source's `observed_maf_floor` (#568): that is an Observed-Only
+    release's record of what it stores, for its completion to read, and a completed release
+    is no completion's source. Its `completion_observed_maf_floor` is that floor, the one
+    the completion read (or derived, for a source built before #568), where it completed
+    the Analysis. A Hybrid's crossover codes an Overflow observation under the Dense plan,
+    which may move the stored minimum by the plan's step, so the column would no longer be
+    what the release stores."""
     if floors is None:
         return replace(
             analysis, completion_observed_maf_floor=None, completion_n_below_floor_total=None
@@ -189,6 +361,7 @@ def with_floor_columns(
         raise AssertionError("a 0.4.0 completion counts the targets it skipped below a floor")
     return replace(
         analysis,
+        observed_maf_floor=None,
         completion_observed_maf_floor=floor_text(floors.get(index) if completed else None),
         completion_n_below_floor_total=str(int(below)),
     )

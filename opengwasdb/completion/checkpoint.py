@@ -25,7 +25,6 @@ from opengwasdb.completion.ld_panel import (
     PanelSource,
     check_panel_has_chromosomes,
 )
-from opengwasdb.completion.observed_maf_floor import FLOORS_KEY, ObservedMafFloors
 from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
@@ -37,6 +36,7 @@ from opengwasdb.model.ld_panel_files import (
     panel_path_lost,
     scan_panel_inputs,
 )
+from opengwasdb.store.observed_maf_floor import FLOORS_KEY, ObservedMafFloors
 from opengwasdb.store_reader.manifest import StoreManifest
 
 #: Most ALIDs are short (chr:pos:a1:a2), and a fixed-width byte string holds

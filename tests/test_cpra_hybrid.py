@@ -39,14 +39,19 @@ from opengwasdb.variants.routing import route
 from opengwasdb.variants.routing.cpra import CpraSettlement
 from tests.cli_output import SCORED_TSV_TAIL, normalize_cli_output, tsv_records
 from tests.cpra_stores import (
+    analyses_column,
+    assert_records_its_observed_floors,
     assert_subset,
     assert_values,
     dropped,
     harmonised_ssf,
     matches_cpra_pin,
+    set_analyses_cells,
     source_cpras,
     unharmonised_ssf,
     values,
+    without_observed_floors,
+    zarr_values,
 )
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome, study_dbsnp
 from tests.extraction_fixtures import extract_from_manifest
@@ -641,6 +646,78 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
         assert query.variants(["rs13"]) == {}
 
 
+def test_a_hybrid_build_records_each_analysis_s_floor_over_both_components(
+    built: tuple[tuple[Path, Path, Path, Path], Path], tmp_path: Path,
+) -> None:
+    """A Hybrid's one `analyses.tsv` records each Analysis's Observed MAF Floor over every
+    association it observes (#568): `extra` observes nothing in the Dense Component, so its
+    floor is its Overflow's, 0.3 (`1:100011:C:T` at 0.7); vcf's is `1:100013:C:T` at 0.1,
+    ssf's `1:100009:G:A` at 0.8. `analyses.observed_maf_floor` judges the two components
+    together: each alone would fail `extra` or pass a floor neither holds."""
+    from opengwasdb.validation.validate import validate_store
+
+    study, store = built
+    assert_records_its_observed_floors(store, {"vcf": 0.1, "ssf": 0.2, "extra": 0.3})
+    table = store.parent / "dbsnp" / "table"
+    assert validate_store(store, byte_genome=study[0], dbsnp=table).ok
+    for analysis, floor in (("extra", "0.35"), ("vcf", "0.2")):
+        tampered = Path(shutil.copytree(store, tmp_path / f"tampered-{analysis}"))
+        set_analyses_cells(tampered, "observed_maf_floor", floor, only=analysis)
+        verdict = validate_store(tampered, byte_genome=study[0], dbsnp=table)
+        assert verdict.failed() == {"analyses.observed_maf_floor"}, verdict.findings
+        [finding] = [f.message for f in verdict.of("analyses.observed_maf_floor")]
+        assert f"analysis {analysis!r} records observed_maf_floor={floor}, but" in finding
+
+
+def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_passes(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`complete-hybrid` of a source recording its floors (#568) runs neither pre-pass, the
+    Dense Component's or the Overflow's; a copy without the column, as built before #568,
+    runs both and takes the lower. Both complete to the same records and arrays, `extra`'s
+    floor its Overflow's 0.3 in each, recorded as the completion's: a completed release
+    drops `observed_maf_floor`, as its crossover recodes Overflow observations under the
+    Dense plan."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import (
+        _project_on_the_first_eigenvector,
+        analyses_rows,
+        counting,
+        write_panel,
+    )
+
+    src = _build_hybrid(tmp_path, study)
+    older = Path(shutil.copytree(src, tmp_path / "older.opengwasdb"))
+    without_observed_floors(older)
+    panel = write_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    grid = counting(monkeypatch, dense_complete, "grid_floors")
+    sequence = counting(monkeypatch, hybrid_complete, "sequence_floors")
+    for name, source in (("recorded", src), ("derived", older)):
+        result = CliRunner().invoke(app, [
+            "complete-hybrid", str(source), str(tmp_path / name), "--ld-panel", str(panel),
+            "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+            "--release-id", "completed",
+        ])
+        assert result.exit_code == 0, (name, result.output, result.exception)
+        assert (grid, sequence) == (([], []) if name == "recorded" else ([1], [1])), name
+
+    recorded, derived = analyses_rows(tmp_path / "recorded"), analyses_rows(tmp_path / "derived")
+    assert recorded == derived
+    assert float(recorded["extra"]["completion_observed_maf_floor"]) == pytest.approx(
+        0.3, abs=1e-3
+    )
+    assert {k: r["completion_observed_maf_floor"] for k, r in recorded.items()} == (
+        analyses_column(src, "observed_maf_floor")
+    )
+    assert all("observed_maf_floor" not in row for row in recorded.values())
+    for component in (Path("."), Path("dense")):
+        assert zarr_values(tmp_path / "recorded" / component) == zarr_values(
+            tmp_path / "derived" / component
+        ), component
+
+
 def test_an_interrupted_hybrid_completion_is_recovered_by_running_it_again(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -657,6 +734,9 @@ def test_an_interrupted_hybrid_completion_is_recovered_by_running_it_again(
 
     write_vcf(tmp_path / "overflow.vcf", [("1", 100_011, "C", "T", -0.2, 0.1, 0.7)])
     src = _build_hybrid(tmp_path, study)
+    # A source built before #568, which records no floor: its Dense pass derives the floors,
+    # and a resume of it alone derives them without the Overflow's.
+    without_observed_floors(src)
     panel = write_panel(tmp_path / "ld-panel")
     _project_on_the_first_eigenvector(monkeypatch)
     args = [

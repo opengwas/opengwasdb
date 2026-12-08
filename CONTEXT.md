@@ -149,7 +149,7 @@ The sample size an Imputed Association's SE matches: the Analysis's recorded `sa
 _Avoid_: N or sample size, unqualified; reference N, which is the Analysis's `sample_size` it is scaled from.
 
 **Observed MAF Floor**:
-The smallest minor allele frequency among an Analysis's observed associations that carry a usable frequency. A Reference-Completed 0.4.0 Store Release imputes no target whose panel minor allele frequency is below it: such a target is skipped, not filled and not counted missing, and `analyses.tsv` records the floor (`completion_observed_maf_floor`) and the skips (`completion_n_below_floor_total`). An Analysis with no usable frequency has none, and is refused where it would receive fills (spec §12.2, ADR 0116 decision 4, #565).
+The smallest minor allele frequency among an Analysis's observed associations that carry a usable frequency. A Reference-Completed 0.4.0 Store Release imputes no target whose panel minor allele frequency is below it: such a target is skipped, not filled and not counted missing, and `analyses.tsv` records the floor it applied (`completion_observed_maf_floor`) and the skips (`completion_n_below_floor_total`). It is recorded when a 0.4.0 Observed-Only release is built, in `observed_maf_floor`, derived from the frequencies the release stores, so its completion reads it rather than passing over every frequency; a completed release drops that column (spec §7a, #568). An Analysis with no usable frequency has none, recorded blank, and is refused where it would receive fills (spec §12.2, ADR 0116 decision 4, #565).
 _Avoid_: MAF threshold, which is a source's declared filter (`maf_threshold`); `maf_floor`, the reference-variant MAF option of `assign-ancestry`.
 
 **Association Status**:

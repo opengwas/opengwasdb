@@ -49,11 +49,6 @@ from opengwasdb.completion.keys import source_records
 from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.naming import completion_dbsnp, dbsnp_checkpoint_inputs
-from opengwasdb.completion.observed_maf_floor import (
-    ObservedMafFloors,
-    below_floor_note,
-    below_floor_total,
-)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
 from opengwasdb.completion.schema import N_BELOW_FLOOR
@@ -82,7 +77,6 @@ from opengwasdb.layouts.hybrid.increment import (
     PinError,
 )
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, with_variant_index
-from opengwasdb.layouts.ragged.complete import observed_maf_floor_of_sequence
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.model.analyses import (
@@ -95,6 +89,13 @@ from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
 from opengwasdb.store.collisions import CollisionRecord, recorded
+from opengwasdb.store.observed_maf_floor import (
+    ObservedMafFloors,
+    below_floor_note,
+    below_floor_total,
+    recorded_floors,
+    sequence_floors,
+)
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
     OpenGWASDBStore,
@@ -439,15 +440,19 @@ def _complete_dense_component(
     )
 
 
-def _overflow_floors(src: Path) -> ObservedMafFloors:
+def _overflow_floors(src: Path) -> ObservedMafFloors | None:
     """The observed MAF floors of the source's Ragged Overflow (#565): an Analysis's floor
     is of every association it observes, its Overflow's with its Dense Component's, which
-    the Dense pipeline takes the lower of (`start_dense_completion`'s ``also_observed``)."""
+    the Dense pipeline takes the lower of (`start_dense_completion`'s ``also_observed``).
+    None where the source's `analyses.tsv` records the floors (#568): a Hybrid build records
+    each over both components, and the Dense pipeline reads them from it."""
+    analyses = read_analysis_records(src / "analyses.tsv")
+    if recorded_floors(analyses) is not None:
+        return None
     reader = CsrReader.open(
         src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
     )
-    ids = [a.analysis_id for a in read_analysis_records(src / "analyses.tsv")]
-    return observed_maf_floor_of_sequence(reader, ids)
+    return sequence_floors(reader, [a.analysis_id for a in analyses])
 
 
 # ── Phase 2: crossover fold + shared-axis rebuild ───────────────────────────

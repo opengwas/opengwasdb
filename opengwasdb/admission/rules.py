@@ -488,7 +488,7 @@ def usable_frequencies(eaf: np.ndarray) -> np.ndarray:
 def minor_allele_frequencies(eaf: np.ndarray) -> np.ndarray:
     """``min(f, 1 - f)`` of each of ``eaf``, in its own dtype: the minor allele frequency the
     declared MAF filter judges a row by (`_judge_maf`), and Reference Completion an
-    Analysis's observed MAF floor and a target's panel MAF (`completion.observed_maf_floor`,
+    Analysis's observed MAF floor and a target's panel MAF (`store.observed_maf_floor`,
     #565), each at the precision it gives."""
     f = np.asarray(eaf)
     maf: np.ndarray = np.minimum(f, 1.0 - f)

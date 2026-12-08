@@ -192,6 +192,56 @@ def manifest_drops(store: Path) -> dict[str, int]:
     return {k: v for k, v in manifest["provenance"]["admission"]["dropped"].items() if v}
 
 
+def analyses_column(store: Path, column: str) -> dict[str, str]:
+    """Each Analysis's ``column`` in the release's `analyses.tsv`, by `analysis_id`; the
+    column must be there."""
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    table = read_analyses(store / "analyses.tsv")
+    assert column in table.fieldnames, f"{store.name}'s analyses.tsv records no {column}"
+    return {row["analysis_id"]: row[column] for row in table.rows}
+
+
+def assert_records_its_observed_floors(store: Path, worked: Mapping[str, float]) -> None:
+    """A 0.4.0 build records each Analysis's Observed MAF Floor in `analyses.tsv` (#568):
+    the floor ``worked`` by hand from its source rows, to the stored frequency's precision
+    (so the fixture holds a floor, not a blank), and, exactly, the owner's derivation from
+    the frequencies the release stores (`observed_maf_floor.release_floors`)."""
+    from opengwasdb.model.analyses import OBSERVED_MAF_FLOOR
+    from opengwasdb.store.observed_maf_floor import release_floors
+
+    recorded = analyses_column(store, OBSERVED_MAF_FLOOR)
+    assert {k: float(recorded[k]) for k in worked} == pytest.approx(worked, abs=1e-3), recorded
+    assert recorded == dict(release_floors(store).texts())
+
+
+def without_observed_floors(store: Path) -> None:
+    """``store`` as a 0.4.0 build before #568 wrote it: no `observed_maf_floor` column."""
+    from opengwasdb.model.analyses import OBSERVED_MAF_FLOOR
+
+    set_analyses_cells(store, OBSERVED_MAF_FLOOR, None)
+
+
+def set_analyses_cells(
+    store: Path, column: str, value: str | None, only: str | None = None
+) -> None:
+    """Rewrite `analyses.tsv` with ``column`` set to ``value`` for Analysis ``only`` (every
+    Analysis when None), or, with ``value`` None, without ``column``: a tampered record."""
+    table = store / "analyses.tsv"
+    header, *rows = table.read_text(encoding="utf-8").splitlines()
+    names = header.split("\t")
+    at, id_at = names.index(column), names.index("analysis_id")
+    edited = []
+    for line in [header, *rows]:
+        cells = line.split("\t")
+        if value is None:
+            del cells[at]
+        elif line is not header and only in (None, cells[id_at]):
+            cells[at] = value
+        edited.append("\t".join(cells))
+    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+
+
 #: The pins `matches_cpra_pin` compares 0.4.0 fixture builds with (#537).
 CPRA_GOLDEN = Path(__file__).parent / "golden" / "cpra_stores.json"
 

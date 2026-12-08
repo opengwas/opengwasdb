@@ -63,6 +63,14 @@ on opening, and no reader reads 0.4.0 both ways. 0.3-series releases keep `imput
 read and written as before. An Observed-Only 0.4.0 release holds neither array and is
 unchanged.
 
+**#568 adds `observed_maf_floor` to a 0.4.0 Observed-Only release's `analyses.tsv`, and
+`format_version` stays 0.4.0** (spec §7a, §21.1). The column records each Analysis's
+Observed MAF Floor, derived at build time from the frequencies the release stores, so a
+completion reads it instead of passing over every frequency first. It is derived and
+rebuildable: a 0.4.0 release built before #568 has none, and its completion derives the
+same floors. An earlier package, or ogquery, reads such a release as before and ignores the
+column. A completed release does not carry it.
+
 **Reading a 0.4.0 Reference-Completed release needs the score-aware ogquery**: the
 ogquery release carrying opengwas/ogquery#35, which reads `r2_pred`, answers
 `r2_pred` and `effective_n`, and refuses a 0.4.0 Reference-Completed component that

@@ -62,11 +62,6 @@ from opengwasdb.completion.ld_panel import (
     panel_digest,
     panel_input_files,
 )
-from opengwasdb.completion.observed_maf_floor import (
-    FLOORS_KEY,
-    ObservedMafFloorMissing,
-    ObservedMafFloors,
-)
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.completion.r2_score import GramCacheRefused, ReferenceNMissing
 from opengwasdb.encoding.r2_pred import R2_NONE
@@ -78,9 +73,20 @@ from opengwasdb.model.ld_panel_files import (
     bound_panel_inputs,
     scan_panel_inputs,
 )
+from opengwasdb.store.observed_maf_floor import (
+    FLOORS_KEY,
+    ObservedMafFloorMissing,
+    ObservedMafFloors,
+)
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.validation.validate import validate_store
+from tests.cpra_stores import (
+    analyses_column,
+    set_analyses_cells,
+    without_observed_floors,
+    zarr_values,
+)
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 from tests.ld_blocks import compress_indel_reference
 from tests.test_cpra_builds import _EXPECTED, _GRCH38_ROWS, _HG19_ROWS, build_study
@@ -450,6 +456,108 @@ def test_validate_fails_a_0_4_0_completion_whose_floor_it_cannot_read(
     assert verdict.failed() == {"completion.below_floor"}, verdict.findings
     [finding] = messages(verdict, "completion.below_floor")
     assert message in finding
+
+
+def _floored_panel(root: Path) -> Path:
+    """The one-block panel with `1:100021:A:G` at ALT frequency 0.05, below Analysis a's
+    floor of 0.1 (`test_a_target_rarer_than_the_analysis_s_observed_floor_gets_no_fill`)."""
+    _write_panel_block(root, _BLOCK, [
+        (snp, bp, ea, 0.05 if bp == 100_021 else eaf, reference)
+        for snp, bp, ea, eaf, reference in _PANEL
+    ])
+    return root
+
+
+def counting(monkeypatch: pytest.MonkeyPatch, module: Any, name: str) -> list[int]:
+    """Count the calls of ``module.name``, which still runs: a floor pre-pass (#568)."""
+    calls: list[int] = []
+    real = getattr(module, name)
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, counted)
+    return calls
+
+
+def test_a_recorded_floor_completes_as_a_derived_one_without_the_pre_pass(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 0.4.0 build records each Analysis's Observed MAF Floor (#568), so a completion reads
+    it and runs no pass over the grid's frequencies first; a source built before #568
+    records none, and its completion derives the floors as #565 did. Both complete to the
+    same skips, records and arrays. Each completed release records the floor it used as
+    `completion_observed_maf_floor`, the source's, and drops `observed_maf_floor`, an
+    Observed-Only release's record for its completion to read."""
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = _floored_panel(tmp_path / "panel")
+    older = tmp_path / "older.opengwasdb"
+    shutil.copytree(source, older)
+    without_observed_floors(older)
+    assert set(analyses_column(source, "observed_maf_floor")) == {"a", "b"}, "fixture"
+
+    passes = counting(monkeypatch, complete_module, "grid_floors")
+    recorded = _complete(source, tmp_path / "recorded.opengwasdb", panel, genome)
+    assert passes == [], "a completion of a source recording its floors read every frequency"
+    derived = _complete(older, tmp_path / "derived.opengwasdb", panel, genome)
+    assert passes == [1], "a source recording no floor is completed without one"
+
+    assert (recorded.n_below_floor, derived.n_below_floor) == (6, 6), "fixture: it skips"
+    assert analyses_rows(tmp_path / "recorded.opengwasdb") == analyses_rows(
+        tmp_path / "derived.opengwasdb"
+    )
+    assert quality_rows(tmp_path / "recorded.opengwasdb") == quality_rows(
+        tmp_path / "derived.opengwasdb"
+    )
+    assert zarr_values(tmp_path / "recorded.opengwasdb") == zarr_values(
+        tmp_path / "derived.opengwasdb"
+    )
+    assert analyses_column(
+        tmp_path / "derived.opengwasdb", "completion_observed_maf_floor"
+    ) == analyses_column(source, "observed_maf_floor")
+    for store in ("recorded", "derived"):
+        header = (tmp_path / f"{store}.opengwasdb" / "analyses.tsv").read_text().split("\n")[0]
+        assert "observed_maf_floor" not in header.split("\t"), store
+        verdict = validate_store(tmp_path / f"{store}.opengwasdb", byte_genome=genome)
+        assert verdict.ok, verdict.findings
+
+
+def test_a_completion_refuses_a_recorded_floor_that_is_no_frequency(
+    source: Path, genome: Path, panel: Path, tmp_path: Path
+) -> None:
+    """A recorded floor the completion cannot read as a frequency is refused, by name, before
+    any block runs; it is never read as no floor, or derived again in its place (#568)."""
+    tampered = tmp_path / "tampered.opengwasdb"
+    shutil.copytree(source, tampered)
+    set_analyses_cells(tampered, "observed_maf_floor", "0.7", only="b")
+    with pytest.raises(ValueError, match=r"Analysis b .*observed_maf_floor='0\.7'"):
+        _complete(tampered, tmp_path / "out.opengwasdb", panel, genome)
+
+
+@pytest.mark.parametrize(
+    ("column", "floor", "message"),
+    [
+        ("observed_maf_floor", "0.2", "records observed_maf_floor=0.2, but"),
+        ("observed_maf_floor", "", "records a blank observed_maf_floor, but"),
+        ("observed_maf_floor", "0.7", "observed_maf_floor='0.7', which is not a frequency"),
+    ],
+)
+def test_validate_fails_a_recorded_floor_unlike_the_stored_frequencies(
+    source: Path, genome: Path, tmp_path: Path, column: str, floor: str, message: str
+) -> None:
+    """`analyses.observed_maf_floor` (#568, spec §20.0): an Analysis's recorded Observed MAF
+    Floor is the minimum MAF of the frequencies its release stores. A release recording
+    another floor, a blank where there are frequencies, or no frequency at all, fails it by
+    name, and fails nothing else."""
+    tampered = tmp_path / "tampered.opengwasdb"
+    shutil.copytree(source, tampered)
+    assert validate_store(tampered, byte_genome=genome).ok, "fixture"
+    set_analyses_cells(tampered, column, floor, only="a")
+    verdict = validate_store(tampered, byte_genome=genome)
+    assert verdict.failed() == {"analyses.observed_maf_floor"}, verdict.findings
+    [finding] = messages(verdict, "analyses.observed_maf_floor")
+    assert "analysis 'a'" in finding and message in finding
 
 
 def test_validate_requires_a_0_4_0_quality_table_to_count_its_skips(
