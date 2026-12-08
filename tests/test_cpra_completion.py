@@ -568,6 +568,16 @@ def test_validate_fails_a_completed_release_whose_floor_its_observations_do_not_
     assert "0.10000002384185791" in finding
 
 
+def test_a_tampered_record_names_an_analysis_the_release_holds(
+    source: Path, tmp_path: Path
+) -> None:
+    """`set_analyses_cells` refuses an Analysis the release does not hold, rather than
+    rewriting nothing and leaving a tampering test to pass on an untampered release."""
+    copy = Path(shutil.copytree(source, tmp_path / "copy.opengwasdb"))
+    with pytest.raises(AssertionError, match="holds no Analysis 'c'"):
+        set_analyses_cells(copy, "observed_maf_floor", "0.3", only="c")
+
+
 def test_validate_fails_a_completed_release_carrying_observed_maf_floor(
     completed: Path, genome: Path
 ) -> None:

@@ -234,6 +234,8 @@ def set_analyses_cells(
     path = store / "analyses.tsv"
     table = read_analyses(path)
     assert column in table.fieldnames, f"fixture: {path} has no {column}"
+    held = {row["analysis_id"] for row in table.rows}
+    assert only is None or only in held, f"fixture: {path} holds no Analysis {only!r}"
     if value is None:
         fieldnames = tuple(name for name in table.fieldnames if name != column)
         rows = tuple({k: v for k, v in row.items() if k != column} for row in table.rows)
