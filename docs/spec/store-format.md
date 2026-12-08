@@ -2501,9 +2501,9 @@ release is no completion's source, and its own observations can differ from its 
 an encoding step: a Hybrid's crossover codes an Overflow observation under the Dense plan,
 and a splice codes an Increment's frequencies under SOURCE's (measured on the splice fixture:
 0.1 stored as 0.100122 under `int8_residual`), so the column would no longer be what it
-stores. `validate` holds a recorded floor to the stored frequencies, exactly
-(`analyses.observed_maf_floor`, §20.0). The column is derived and rebuildable, and moves no
-`format_version` (§21.1).
+stores. `validate` holds a recorded floor to the stored frequencies, exactly, and fails a
+completed release that carries the column (`analyses.observed_maf_floor`, §20.0). The column
+is derived and rebuildable, and moves no `format_version` (§21.1).
 
 ## 8. Sample size metadata
 
@@ -3548,7 +3548,18 @@ reads as a minor allele frequency, and refuses, by name, one that does not (a va
 place. Whether the recorded floor is the stored frequencies' is `validate`'s to judge
 (`analyses.observed_maf_floor`), not the completion's: checking it there would need the
 pass the record saves, and `validate` already reads every frequency, so it judges the
-record in its association scan at no extra read.
+record in its association scan at no extra read. **A wrong floor is caught on both sides of
+the completion** (#568 fix round 1). On the source, `validate` fails a recorded floor that
+is not its stored minimum. On the completed release, which records the floor it applied as
+`completion_observed_maf_floor`, the same rule holds that to the smallest MAF of each
+completed Analysis's observed associations in the release (imputed cells are not
+observations): exactly for a Dense or Ragged completion, which keeps its source's observed
+codes; for a Hybrid, whose crossover and splice code observations again, within the decode
+error of the plan that coded them, half an `int8_residual` step in logit units
+(`EafEncoding.worst_case_relative_error`) and the decode's `float32` rounding, and exactly
+under a `float32` plan. So a completion that trusted a wrong recorded floor (one edited
+from 0.10000002384185791 to 0.01 fills a target its observations do not reach) writes a
+release that fails `validate`, by Analysis, before it is published.
 
 A user filters on `r2_pred` as on an
 imputation INFO score. The score was calibrated against held-out observations (ADR 0116
@@ -4847,7 +4858,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.failed_total` | grid | fold | on a 0.4.0 completed Dense component, `provenance.completion.n_missing_imputation_failed` is the on-panel missing cells less the targets skipped below a floor (the `completion_n_below_floor_total` sum), less at most the cells left out for their SE (`se_out_of_range`): a record that counts a skip as a failure fails (§12.2) |
 | `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's `n_imputed + n_missing + n_below_floor` equal the stored imputed and on-panel missing cells, each count apart; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held less at most its `n_below_floor` (a missing row the source stored at a skipped target, carried); ancestry exclusion qualifies missing-cell comparison |
 | `associations.eaf_range` | grid, sequence | fold | no decoded frequency falls outside `[0, 1]`; skipped on a component holding none, and behind `side_tables.eaf_exceptions` where the plane cannot be decoded |
-| `analyses.observed_maf_floor` | grid, sequence | fold | where `analyses.tsv` records `observed_maf_floor` (a 0.4.0 Observed-Only release built since #568, §7a), each Analysis's is exactly the smallest MAF of its stored observed associations with a usable frequency, a Hybrid's over both its components, judged once the second component's pass ends; blank only where it stores none; a value that is no MAF fails. A completion reads the recorded floor and does not check it (§12.2) |
+| `analyses.observed_maf_floor` | grid, sequence | fold | where `analyses.tsv` records `observed_maf_floor` (a 0.4.0 Observed-Only release built since #568, §7a), each Analysis's is exactly the smallest MAF of its stored observed associations with a usable frequency, a Hybrid's over both its components, judged once the second component's pass ends; blank only where it stores none; a value that is no MAF fails. A completion reads the recorded floor and does not check it (§12.2), so on a completed 0.4.0 release recording `completion_observed_maf_floor` each completed Analysis's is held to the smallest MAF of its observed associations in the release: exactly for Dense and Ragged, within the decode error of the re-coding plan for a Hybrid (§12.2). A completed release carrying `observed_maf_floor` fails (§7a) |
 | `associations.z_plausible` | grid, sequence | fold | on a genome-wide release -- one whose manifest declares `association_coverage` `gwas`; a cis, cis-and-signals or signals-only release is not judged -- no Analysis with at least 1,000 observed associations has more than 30% of them at 5e-8 (\|z\| ≥ `z_critical(5e-8)`); imputed cells are not counted, and a Hybrid's Analysis is judged on its counts summed over the Dense Component and the Overflow, reported once, by the component whose pass ends second. An error from `format_version` 0.2.2, a warning before it. The measured gap: the twelve mis-scaled Analyses have 81% or more of their sources' rows at 5e-8, sound ones at most 9.7% (GCST90245992, height, OGS-00011); over every published Store only GCST002047 (OGS-00005) is flagged (`benchmarks/measure_z_plausibility.py`, `docs/benchmark-output/opengwasdb_510_z_plausibility.json`; §9.2, #510). A share above \|z\| 3 is not judged: it flags sound sources published only below a p threshold (GCST90444395, GCST90271757). Catches an odds ratio stored as a log-odds ratio and a mis-scaled effect in a Store built before builds checked effects |
 | `side_tables.z_overflow` | grid, sequence | fold | the `z` overflow table describes exactly the overflow cells |
 | `side_tables.eaf_exceptions` | grid, sequence | fold | the `eaf` exception table describes exactly the exception cells, and a plane that cannot be decoded is reported |
@@ -5678,11 +5689,14 @@ class too: derived from the release's own stored frequencies, by the owner every
 derives it with when the column is absent, so deleting it changes no answer. A completion of
 a 0.4.0 release without it derives the same floors and writes the same release (tested per
 layout); a 0.4.0 release with it and one without are both 0.4.0. A package that knows 0.4.0
-and nothing of it reads every column it knew and ignores this one (ADR 0034's superset
-rule), its `validate` passes it unjudged, and its completion derives the floors, as it
-always did, and writes a completed release, which carries no such column (§7a). A 0.4.1
-would buy no reader anything and would make every 0.4.0 reader, ogquery's included, meet a
-version it does not know.
+and nothing of it does not ignore the column: it reads every column it knew and carries this
+one as one more (ADR 0034's superset rule), so the pinned ogquery's `analyses_table()`,
+which returns every `analyses.tsv` column, shows it. Nothing else it answers moves: no
+association value is read differently, its `validate` passes the column unjudged, and its
+completion derives the floors from the stored frequencies, as it always did, so for a
+correct floor it writes the same completed release, which carries no such column (§7a). A
+0.4.1 would buy no reader anything and would make every 0.4.0 reader, ogquery's included,
+meet a version it does not know.
 
 **A record of how a release was made** is a `provenance` block that no reader needs to
 decode an array or answer a query, and that only says how the release came to be: from

@@ -68,8 +68,12 @@ unchanged.
 Observed MAF Floor, derived at build time from the frequencies the release stores, so a
 completion reads it instead of passing over every frequency first. It is derived and
 rebuildable: a 0.4.0 release built before #568 has none, and its completion derives the
-same floors. An earlier package, or ogquery, reads such a release as before and ignores the
-column. A completed release does not carry it.
+same floors. An earlier package, or the pinned ogquery, reads such a release as before and
+shows the column as one more field: `analyses_table()` returns every `analyses.tsv` column,
+so it does not ignore it. No association value it reads changes, and for a correct floor
+its completion, which derives the floors from the stored frequencies, writes the same
+release. A completed release does not carry the column; `validate` fails one that does,
+and holds its `completion_observed_maf_floor` to its observed frequencies (spec §12.2).
 
 **Reading a 0.4.0 Reference-Completed release needs the score-aware ogquery**: the
 ogquery release carrying opengwas/ogquery#35, which reads `r2_pred`, answers

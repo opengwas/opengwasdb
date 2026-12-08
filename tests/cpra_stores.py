@@ -225,21 +225,25 @@ def without_observed_floors(store: Path) -> None:
 def set_analyses_cells(
     store: Path, column: str, value: str | None, only: str | None = None
 ) -> None:
-    """Rewrite `analyses.tsv` with ``column`` set to ``value`` for Analysis ``only`` (every
-    Analysis when None), or, with ``value`` None, without ``column``: a tampered record."""
-    table = store / "analyses.tsv"
-    header, *rows = table.read_text(encoding="utf-8").splitlines()
-    names = header.split("\t")
-    at, id_at = names.index(column), names.index("analysis_id")
-    edited = []
-    for line in [header, *rows]:
-        cells = line.split("\t")
-        if value is None:
-            del cells[at]
-        elif line is not header and only in (None, cells[id_at]):
-            cells[at] = value
-        edited.append("\t".join(cells))
-    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+    """Rewrite ``store``'s `analyses.tsv` with ``column`` set to ``value`` for Analysis
+    ``only`` (every Analysis when None), or, with ``value`` None, without ``column``: a
+    tampered record, read and written back by the package's own reader and writer."""
+    from opengwasdb.model.analyses import write_analyses
+    from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+
+    path = store / "analyses.tsv"
+    table = read_analyses(path)
+    assert column in table.fieldnames, f"fixture: {path} has no {column}"
+    if value is None:
+        fieldnames = tuple(name for name in table.fieldnames if name != column)
+        rows = tuple({k: v for k, v in row.items() if k != column} for row in table.rows)
+    else:
+        fieldnames = table.fieldnames
+        rows = tuple(
+            {**row, column: value} if only in (None, row["analysis_id"]) else row
+            for row in table.rows
+        )
+    write_analyses(path, AnalysesTable(fieldnames=fieldnames, rows=rows))
 
 
 #: The pins `matches_cpra_pin` compares 0.4.0 fixture builds with (#537).

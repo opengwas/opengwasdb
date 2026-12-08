@@ -301,7 +301,10 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
 - Each 0.4.0 Observed-Only release records its Analyses' floors (#568), and
   `analyses.observed_maf_floor` fails one that is not its stored frequencies' minimum. The
   completion trusts the record, so it skips the pass over every observed frequency before its
-  first block; `validate` is what checks it, in the scan it already makes. The column moves
+  first block; `validate` is what checks it, in the scan it already makes, on the source and
+  again on the completed release, whose `completion_observed_maf_floor` it holds to the
+  release's observed frequencies (#568 fix round 1), so a wrong floor a completion trusted
+  is not published silently. The column moves
   no `format_version`: it is derived and rebuildable, and a release without it completes the
   same (spec §21.1).
 - An imputed SE with r2 below about 0.37 becomes an exact SE exception under `int8_residual`,

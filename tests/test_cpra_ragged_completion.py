@@ -29,6 +29,7 @@ from opengwasdb.variants.dbsnp import PROVENANCE, DbsnpError
 from tests.cpra_stores import (
     analyses_column,
     assert_values,
+    set_analyses_cells,
     source_cpras,
     values,
     without_observed_floors,
@@ -373,7 +374,7 @@ def test_two_overlapping_ragged_blocks_count_a_target_both_skip_once(
 
     # Two rows count attempts, so the total may be less than their sum, but never less than
     # either row: a block that skipped a target left that target alone (#565 fix round 2).
-    _set_analysis_column(tmp_path / "overlapping", "completion_n_below_floor_total", "0")
+    set_analyses_cells(tmp_path / "overlapping", "completion_n_below_floor_total", "0")
     verdict = validate_store(
         tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
     )
@@ -426,24 +427,11 @@ def test_validate_fails_a_ragged_recorded_floor_unlike_its_stored_frequencies(
     """`analyses.observed_maf_floor` judges a sequence as it judges a grid (#568): Analysis
     a's rarest stored row is at 0.1, so a recorded 0.3 fails by name."""
     tampered = Path(shutil.copytree(inputs.source, tmp_path / "tampered"))
-    _set_analysis_column(tampered, "observed_maf_floor", "0.3")
+    set_analyses_cells(tampered, "observed_maf_floor", "0.3")
     verdict = validate_store(tampered, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
     assert verdict.failed() == {"analyses.observed_maf_floor"}, verdict.findings
     [finding] = [f.message for f in verdict.of("analyses.observed_maf_floor")]
     assert "analysis 'a' records observed_maf_floor=0.3, but" in finding
-
-
-def _set_analysis_column(store: Path, column: str, value: str) -> None:
-    """Set ``column`` of the one Analysis in ``store``'s `analyses.tsv` to ``value``."""
-    table = store / "analyses.tsv"
-    header, *lines = table.read_text(encoding="utf-8").splitlines()
-    at = header.split("\t").index(column)
-    edited = [header]
-    for line in lines:
-        cells = line.split("\t")
-        cells[at] = value
-        edited.append("\t".join(cells))
-    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
 
 
 def test_a_source_row_at_a_skipped_target_is_kept_as_it_stands(
