@@ -764,6 +764,13 @@ def test_validate_fails_a_hybrid_completion_that_trusted_a_wrong_recorded_floor(
     )
 
 
+#: The validation rules on a completion's floors and its skips (#565, #568).
+_FLOOR_RULES = frozenset({
+    "analyses.observed_maf_floor", "completion.below_floor", "completion.below_floor_total",
+    "completion.quality_table",
+})
+
+
 def _two_block_panel(root: Path) -> Path:
     """`test_cpra_completion.write_panel`'s rows over two LD blocks, so a completion can be
     killed between them, and a ready Gram cache of each block beside it (`root / "gram"`)."""
@@ -852,14 +859,14 @@ def test_an_interrupted_hybrid_completion_resumes_to_the_uninterrupted_release(
 ) -> None:
     """A Hybrid completion killed after its first LD block's checkpoint resumes with
     `complete-hybrid-resume` to the release an uninterrupted run writes (#569), crossover and
-    Overflow carry-through included, and it validates. `extra` observes nothing in the Dense
-    Component, so its Observed MAF Floor is its Overflow's, 0.3 (#565): the floors the
-    checkpoint binds are the whole Analysis's, recorded by the build (#568). A fresh start is
-    refused while the checkpoint is there, naming the command that resumes it, and so is
-    `complete-dense-resume`; a second invocation never discards the first's checkpoint. Before
-    it resumes, the resume refuses by name, the checkpoint untouched, what only a Hybrid's
-    checkpoint records (its root, its dbSNP files) and a changed Gram cache; the mismatches a
-    Dense resume refuses are its tests'."""
+    Overflow carry-through included, and its floors and skips validate. `extra` observes
+    nothing in the Dense Component, so its Observed MAF Floor is its Overflow's, 0.3 (#565):
+    the floors the checkpoint binds are the whole Analysis's, recorded by the build (#568). A
+    fresh start is refused while the checkpoint is there, naming the command that resumes it,
+    and so is `complete-dense-resume`; a second invocation never discards the first's
+    checkpoint. Before it resumes, the resume refuses by name, the checkpoint untouched, what
+    only a Hybrid's checkpoint records (its root, its dbSNP files) and a changed Gram cache;
+    the mismatches a Dense resume refuses are its tests'."""
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.validation.validate import validate_store
     from tests.test_cpra_completion import counting
@@ -885,9 +892,13 @@ def test_an_interrupted_hybrid_completion_resumes_to_the_uninterrupted_release(
     _same_hybrid_release(straight, dst)
     assert summary["n_below_floor"] == json.loads(done.output.splitlines()[-1])["n_below_floor"]
     assert summary["n_below_floor"] > 0, "fixture: the floors skip targets"
-    verdict = validate_store(dst, byte_genome=study[0], dbsnp=tmp_path / "dbsnp" / "table")
+    # Its arrays, tables and manifests are the uninterrupted run's, which other tests validate
+    # whole (test_hybrid_cli_completes_the_shared_cpra_axis): here, the floors and skips.
+    verdict = validate_store(
+        dst, byte_genome=study[0], dbsnp=tmp_path / "dbsnp" / "table", rules=_FLOOR_RULES,
+    )
     assert verdict.ok, verdict.findings
-    assert "analyses.observed_maf_floor" not in verdict.skipped
+    assert not set(verdict.skipped) & _FLOOR_RULES, verdict.skipped
 
 
 def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
