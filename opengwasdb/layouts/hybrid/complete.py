@@ -53,6 +53,7 @@ from opengwasdb.completion.checkpoint import (
     HYBRID_COMPLETION_KEY,
     SOURCE_IDENTITY_KEY,
     checkpoint_dir_for,
+    checkpoint_options,
     read_checkpoint_params,
     require_fresh_destination,
     require_recorded,
@@ -88,7 +89,6 @@ from opengwasdb.layouts.dense.build import write_analyses_tsv
 from opengwasdb.layouts.dense.complete import (
     CompletionResult,
     FloorSkips,
-    recorded_options,
     resume_dense_pass,
     start_dense_completion,
 )
@@ -273,7 +273,7 @@ def complete_hybrid_store(
     src_manifest = source.manifest
     with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
         naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
-        dense_pass = _DensePass.start(src, src_manifest, dst, options, genome, naming, increment_of)
+        dense_pass = _StartedPass.of(src, src_manifest, dst, options, genome, naming, increment_of)
         gated = _check_increment_completion(
             src_manifest, dst, panel, options, genome, naming, increment_of
         )
@@ -308,7 +308,7 @@ def resume_hybrid_completion(
     src_manifest = source.manifest
     require_recorded(record, SOURCE_IDENTITY_KEY, source_identity(src, src_manifest))
     panel = PanelSource(params["ld_dir"], params["ancestry"], params["ld_panel_id"])
-    options = replace(recorded_options(params, n_workers), overwrite=bool(record["overwrite"]))
+    options = replace(checkpoint_options(params, n_workers), overwrite=bool(record["overwrite"]))
     where = f"source release {src}"
     with completion_genome(src_manifest, params.get("byte_genome"), source=where) as genome:
         naming = resume_completion_dbsnp(src_manifest, genome, params, layout="Hybrid")
@@ -317,37 +317,41 @@ def resume_hybrid_completion(
         )
         return _complete_hybrid(
             src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
-            _DensePass(checkpoint, params, resuming=True),
+            _ResumedPass(checkpoint, params),
         )
 
 
 @dataclass(frozen=True)
-class _DensePass:
-    """How a Hybrid completion runs its Dense pass. A 0.4.0 one checkpoints it beside the
+class _StartedPass:
+    """A Hybrid completion's Dense pass from its start. A 0.4.0 one checkpoints beside the
     Hybrid's destination (`checkpoint_dir_for`), not in the staged release an interrupted
     completion discards, and records itself there (`HYBRID_COMPLETION_KEY`) with the dbSNP
-    files it pins, so it can be resumed (#569); the checkpoint is removed once the Hybrid is
-    published. A 0.3 one checkpoints in the staged release, as it always has."""
+    files it pins, so it can be resumed (`_ResumedPass`, #569); the checkpoint is removed
+    once the Hybrid is published. A 0.3 one checkpoints in the staged release, as it always
+    has (``checkpoint`` None)."""
 
     checkpoint: Path | None = None
-    #: What the pass adds to its checkpoint's `build_params.json`; resuming, the whole of it.
+    #: What the pass adds to its checkpoint's `build_params.json`.
     params: dict[str, Any] = field(default_factory=dict)
-    resuming: bool = False
 
     @classmethod
-    def start(
+    def of(
         cls, src: Path, src_manifest: StoreManifest, dst: Path, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None,
         increment_of: str | Path | None,
-    ) -> _DensePass:
-        """A new pass, its checkpoint refused where one is there already, as the Dense and
-        Ragged completions refuse theirs: resume it, or discard it with ``--overwrite``."""
+    ) -> _StartedPass:
+        """A new pass, refused where its checkpoint is there already, naming the command that
+        resumes it, unless ``--overwrite`` discards it, as `complete-dense` refuses its own.
+        The pass then claims the checkpoint (`start_checkpoint`), and never discards one."""
         if genome is None:
             return cls()
         checkpoint = checkpoint_dir_for(dst)
-        require_fresh_destination(dst, checkpoint, options.overwrite, "resume_hybrid_completion")
+        require_fresh_destination(
+            dst, checkpoint, options.overwrite, f"complete-hybrid-resume {checkpoint}"
+        )
         record = {
             "source_path": str(src.resolve()),
+            # As `complete-dense` records its destination (`_run_params`).
             "dest_path": str(dst.resolve()),
             "overwrite": options.overwrite,
             "increment_of": None if increment_of is None else str(Path(increment_of).resolve()),
@@ -360,13 +364,7 @@ class _DensePass:
         genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
         also_observed: ObservedMafFloors | None,
     ) -> CompletionResult:
-        """Complete ``source``, the Dense Component, to ``dst``: from the start, or from the
-        checkpoint, under the same options and the same floors."""
-        if self.resuming and self.checkpoint is not None:
-            return resume_dense_pass(
-                self.checkpoint, self.params, source, genome, naming, options, dst=dst,
-                also_observed=also_observed,
-            )
+        """Complete ``source``, the Dense Component, to ``dst`` from the start."""
         return start_dense_completion(
             source, dst, panel, options, None, genome, naming=naming,
             checkpoint_params=self.params, gated=gated, also_observed=also_observed,
@@ -377,6 +375,36 @@ class _DensePass:
         """The Hybrid release is published: its checkpoint has nothing left to resume."""
         if self.checkpoint is not None:
             shutil.rmtree(self.checkpoint)
+
+
+@dataclass(frozen=True)
+class _ResumedPass:
+    """A Hybrid completion's Dense pass resumed from the checkpoint at ``checkpoint``, whose
+    `build_params.json` is ``params``, under the same options and the same floors."""
+
+    checkpoint: Path
+    params: dict[str, Any]
+
+    def run(
+        self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
+        genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
+        also_observed: ObservedMafFloors | None,
+    ) -> CompletionResult:
+        """Complete ``source``, the Dense Component, to ``dst`` from the checkpoint. The
+        resumed pass verifies the panel against the checkpoint itself, so ``panel`` and
+        ``gated`` are not read."""
+        return resume_dense_pass(
+            self.checkpoint, self.params, source, genome, naming, options, dst=dst,
+            also_observed=also_observed,
+        )
+
+    def published(self) -> None:
+        """The Hybrid release is published: its checkpoint has nothing left to resume."""
+        shutil.rmtree(self.checkpoint)
+
+
+#: How a Hybrid completion runs its Dense pass: from the start, or from a checkpoint.
+_DensePass = _StartedPass | _ResumedPass
 
 
 def _check_increment_completion(
@@ -546,8 +574,9 @@ def _complete_dense_component(
         dense_dir,
         panel,
         # The Overflow fold replaces some of this pass's imputed cells, so the total is the
-        # Hybrid's to state, after it (#545).
-        replace(options, overwrite=True, report_totals=False),
+        # Hybrid's to state, after it (#545). The pass never discards a checkpoint: only the
+        # caller's --overwrite does, before it starts (`_StartedPass.of`).
+        replace(options, report_totals=False),
         genome,
         naming,
         gated,

@@ -4063,7 +4063,7 @@ def _require_clear_checkpoint(out: Path, overwrite: bool) -> None:
     continues it. Without a checkpoint directory this says nothing, so a plain
     build with nothing to resume behaves exactly as it always did.
     """
-    require_fresh_destination(out, checkpoint_dir_for(out), overwrite, RESUME_FUNCTION)
+    require_fresh_destination(out, checkpoint_dir_for(out), overwrite, f"{RESUME_FUNCTION}()")
 
 
 def _open_checkpoint(

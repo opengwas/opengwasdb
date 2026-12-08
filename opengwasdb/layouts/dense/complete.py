@@ -48,6 +48,7 @@ from opengwasdb.completion.checkpoint import (
     checked_panel_version,
     checkpoint_blocks_dir,
     checkpoint_dir_for,
+    checkpoint_options,
     checkpointed_panel,
     cpra_checkpoint_inputs,
     protect_panel_reads,
@@ -110,7 +111,7 @@ from opengwasdb.completion.prepared_panel import (
     prepared_block_path,
     read_prepared_block,
 )
-from opengwasdb.completion.r2_score import gram_cache_param, recorded_gram_cache
+from opengwasdb.completion.r2_score import gram_cache_param
 from opengwasdb.completion.reference_eaf import (
     available_reference_eaf,
     completed_eaf_scope,
@@ -463,18 +464,16 @@ def start_dense_completion(
     Standalone runs pin the named table for resume, and so does a Hybrid's.
     """
     src = source.path
-    owned = checkpoint_dir is None
-    checkpoint_dir = checkpoint_dir_for(dst) if checkpoint_dir is None else checkpoint_dir
     if impute_analysis_ids is None:
         impute_analysis_ids = _ancestry_matched(source, panel, gated)
     _check_scoring_inputs(source, options, genome)
-    require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
+    owned = checkpoint_dir is None
+    checkpoint_dir = _pass_checkpoint(dst, checkpoint_dir, options.overwrite)
     floors = _completion_floors(source, genome, also_observed)
     ld_dir, ancestry, panel_version = _panel_to_read(
         checkpoint_dir, panel, gated, cpra=genome is not None
     )
 
-    (checkpoint_dir / "blocks").mkdir(parents=True)
     build_params = {
         **_run_params(source, dst, ld_dir, ancestry, options, impute_analysis_ids),
         **cpra_checkpoint_inputs(src, source.manifest, genome, source.analyses_path, floors),
@@ -495,6 +494,17 @@ def start_dense_completion(
     if owned:
         shutil.rmtree(checkpoint_dir)
     return result
+
+
+def _pass_checkpoint(dst: Path, checkpoint_dir: Path | None, overwrite: bool) -> Path:
+    """The checkpoint a Dense pass writes: a Hybrid's own, given (#569), which its caller
+    has already found clear; else the one beside ``dst``, refused unless ``dst`` and it are
+    clear to write into, or ``overwrite`` discards them (`require_fresh_destination`)."""
+    if checkpoint_dir is not None:
+        return checkpoint_dir
+    checkpoint_dir = checkpoint_dir_for(dst)
+    require_fresh_destination(dst, checkpoint_dir, overwrite, "resume_dense_completion()")
+    return checkpoint_dir
 
 
 def _ancestry_matched(
@@ -610,7 +620,7 @@ def resume_dense_completion(
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
         result = resume_dense_pass(
             checkpoint_dir, params, source_store, genome, naming,
-            recorded_options(params, n_workers), dst=Path(params["dest_path"]),
+            checkpoint_options(params, n_workers), dst=Path(params["dest_path"]),
         )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -648,16 +658,6 @@ def resume_dense_pass(
             )
 
 
-def recorded_options(params: dict[str, Any], n_workers: int) -> CompletionOptions:
-    """The options a checkpoint's ``params`` record of the run that wrote it, but for
-    ``n_workers``, which a resume may change: the fills do not depend on it."""
-    return CompletionOptions(
-        min_cor=params["min_cor"], thresh=params["thresh"],
-        release_id=params["release_id"], n_workers=n_workers,
-        r2_gram_cache=recorded_gram_cache(params),
-    )
-
-
 def _refuse_a_hybrid_pass(checkpoint_dir: Path, params: dict[str, Any]) -> None:
     """Refuse the checkpoint of a Hybrid's Dense pass, naming how to recover: resumed alone,
     it would complete the Dense Component and publish no Hybrid, with neither the crossover
@@ -675,7 +675,8 @@ def _refuse_a_hybrid_pass(checkpoint_dir: Path, params: dict[str, Any]) -> None:
     root = src.parent
     if src.name != DENSE_SUBDIR or not (root / "manifest.json").is_file():
         return
-    if open_store(root).manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
+    # The manifest alone: a refusal must not depend on opening the release's arrays.
+    if StoreManifest.load(root).primary_layout is not PrimaryStorageLayout.HYBRID:
         return
     raise ValueError(
         "This checkpoint is a Hybrid's Dense pass from a version before complete-hybrid-resume, "

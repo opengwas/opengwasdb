@@ -267,6 +267,34 @@ class TestCompletionFiles:
                 CompletionOptions(min_cor=0.0),
             )
 
+    def test_a_start_interrupted_before_its_parameters_leaves_no_checkpoint_in_the_way(
+        self, tmp_path, observed_store, ld_panel, monkeypatch
+    ):
+        """A completion claims its checkpoint with its parameters in it, or not at all (#569
+        fix round 1): one interrupted before its `build_params.json` is written, a full disk
+        here, leaves nothing a fresh start is refused by. A bare `blocks/` left there refused
+        the fresh start, and no resume could read it."""
+        import errno
+
+        from opengwasdb.completion import checkpoint
+
+        dst = tmp_path / "interrupted.opengwasdb"
+
+        def full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(checkpoint, "write_atomically", full)
+            with pytest.raises(OSError, match="No space left on device"):
+                complete_dense_store(
+                    observed_store, dst, PanelSource(ld_panel), CompletionOptions(min_cor=0.0)
+                )
+        assert list(tmp_path.glob(f".{dst.name}.checkpoint*")) == []
+        complete_dense_store(
+            observed_store, dst, PanelSource(ld_panel), CompletionOptions(min_cor=0.0)
+        )
+        assert dst.exists()
+
     def test_ld_dir_already_holding_the_ancestry_directory_raises(
         self, tmp_path, observed_store, ld_panel
     ):

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -25,6 +26,8 @@ from opengwasdb.completion.ld_panel import (
     PanelSource,
     check_panel_has_chromosomes,
 )
+from opengwasdb.completion.options import CompletionOptions
+from opengwasdb.completion.r2_score import recorded_gram_cache
 from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
@@ -261,14 +264,16 @@ def checkpoint_dir_for(dest_path: Path) -> Path:
 
 
 def require_fresh_destination(
-    dst: Path, checkpoint_dir: Path, overwrite: bool, resume_fn: str
+    dst: Path, checkpoint_dir: Path, overwrite: bool, resume: str
 ) -> None:
     """Raise unless *dst* and *checkpoint_dir* are clear to write into.
 
     Shared by `complete_dense_store` and `complete_ragged_store`, which faced
     off identically here before this was extracted: only the resume function
     named in the checkpoint's error message differed between them; the Hybrid
-    build passes `resume_hybrid_build` (issue #227).
+    build passes `resume_hybrid_build()` (issue #227), and a Hybrid completion the command
+    that resumes it, `complete-hybrid-resume <checkpoint>` (#569). ``resume`` is said as
+    given.
 
     A checkpoint directory is never overwritten in silence, whichever build
     finds it, so the refusal names both ways out: the resume function, and the
@@ -282,7 +287,7 @@ def require_fresh_destination(
         if not overwrite:
             raise FileExistsError(
                 f"A checkpoint directory already exists at {checkpoint_dir}. Use "
-                f"{resume_fn}() to continue it, or --overwrite (overwrite=True) to "
+                f"{resume} to continue it, or --overwrite (overwrite=True) to "
                 f"discard it."
             )
         shutil.rmtree(checkpoint_dir)
@@ -295,7 +300,7 @@ def _json_text(params: dict[str, Any]) -> str:
 def start_checkpoint(
     checkpoint_dir: Path, params: dict[str, Any], panel: PanelSource,
     *, genome: CompletionGenome | None, read_from: str | Path | None = None,
-    gated: OpenedPanel | None = None,
+    gated: OpenedPanel | None = None, claim: bool = True,
 ) -> PanelIdentity:
     """Write a completion's ``build_params.json`` and the identity of its panel, and return
     that identity, whose inventory (`PanelIdentity.opened`) the completion loads blocks with.
@@ -306,13 +311,18 @@ def start_checkpoint(
     lineage as the gate verified it; ``ld_panel_path`` is the path as the caller gave it,
     ``ld_dir`` in ``params`` the one resolved to read it from, and ``ancestry`` is the panel's.
     ``gated`` is the inventory a caller's own gate verified (`PanelIdentity.read`).
+    A new checkpoint is claimed with its parameters in it (`_claim_checkpoint`); ``claim``
+    False records them in one that exists, a resume's whose panel was not yet hashed.
     """
     path = Path(checkpoint_dir) / "build_params.json"
     params = {
         **params, "ancestry": panel.ancestry, "ld_panel_path": str(panel.path),
         "ld_panel_id": panel.name,
     }
-    write_atomically(path, _json_text(params))
+    if claim:
+        _claim_checkpoint(Path(checkpoint_dir), _json_text(params))
+    else:
+        write_atomically(path, _json_text(params))
     identity = PanelIdentity.read(
         panel, genome=None if genome is None else genome.handle, read_from=read_from, gated=gated,
     )
@@ -322,10 +332,45 @@ def start_checkpoint(
     return identity
 
 
+def _claim_checkpoint(checkpoint_dir: Path, text: str) -> None:
+    """Create the checkpoint with its `build_params.json` in it, or not at all (#569 fix
+    round 1): the parameters are written in a sibling of its own and renamed into place, so
+    an interrupted start leaves no checkpoint that refuses a fresh start and no resume can
+    read. The rename fails where another invocation claimed the checkpoint meanwhile, and
+    that checkpoint is kept: only ``--overwrite``, before a start, discards one."""
+    staging = checkpoint_dir.with_name(
+        f"{checkpoint_dir.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
+    )
+    staging.mkdir(parents=True)
+    try:
+        write_atomically(staging / "build_params.json", text)
+        try:
+            staging.rename(checkpoint_dir)
+        except OSError as exc:
+            raise FileExistsError(
+                f"A checkpoint directory already exists at {checkpoint_dir}: another "
+                "completion claimed it after this one started, and it is kept"
+            ) from exc
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
 def read_checkpoint_params(checkpoint_dir: Path) -> dict[str, Any]:
     """The checkpoint's `build_params.json`, as `start_checkpoint` wrote it."""
     return dict(
         json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
+    )
+
+
+def checkpoint_options(params: Mapping[str, Any], n_workers: int) -> CompletionOptions:
+    """The options a checkpoint's ``params`` record of the run that wrote it, but for
+    ``n_workers``, which a resume may change: the fills do not depend on it. The Gram cache
+    is the one the run read, held to what it held then (`recorded_gram_cache`)."""
+    return CompletionOptions(
+        min_cor=params["min_cor"], thresh=params["thresh"],
+        release_id=params["release_id"], n_workers=n_workers,
+        r2_gram_cache=recorded_gram_cache(params),
     )
 
 
@@ -365,7 +410,8 @@ def require_same_panel(
                 "resume against the same panel. Restart the completion with --overwrite"
             )
         return start_checkpoint(
-            checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"]
+            checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"],
+            claim=False,
         )
     panel = PanelIdentity.read(
         source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"]
