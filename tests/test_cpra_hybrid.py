@@ -777,6 +777,20 @@ def _two_block_panel(root: Path) -> Path:
     return root
 
 
+def _completed_straight_through(
+    src: Path, study: tuple[Path, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, Result]:
+    """The two-block panel, and ``src`` completed against it uninterrupted, at `straight`."""
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    panel = _two_block_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    straight = tmp_path / "straight"
+    done = CliRunner().invoke(app, _complete_hybrid_args(src, straight, panel, study))
+    assert done.exit_code == 0, (done.output, done.exception)
+    return panel, straight, done
+
+
 def _complete_hybrid_args(src: Path, dst: Path, panel: Path, study: tuple[Path, ...]) -> list[str]:
     return [
         "complete-hybrid", str(src), str(dst), "--ld-panel", str(panel),
@@ -847,18 +861,13 @@ def test_an_interrupted_hybrid_completion_resumes_to_the_uninterrupted_release(
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
     from opengwasdb.validation.validate import validate_store
-    from tests.test_cpra_completion import _project_on_the_first_eigenvector, counting
+    from tests.test_cpra_completion import counting
 
     src = _build_hybrid(tmp_path, study)
     assert float(analyses_column(src, "observed_maf_floor")["extra"]) == pytest.approx(
         0.3, abs=1e-3
     ), "fixture: extra's floor is its Overflow's"
-    panel = _two_block_panel(tmp_path / "ld-panel")
-    _project_on_the_first_eigenvector(monkeypatch)
-    straight = tmp_path / "straight"
-    done = CliRunner().invoke(app, _complete_hybrid_args(src, straight, panel, study))
-    assert done.exit_code == 0, (done.output, done.exception)
-
+    panel, straight, done = _completed_straight_through(src, study, tmp_path, monkeypatch)
     dst = tmp_path / "completed"
     args = _complete_hybrid_args(src, dst, panel, study)
     checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
@@ -895,19 +904,11 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     gives `extra` another floor. Resumed, it writes the uninterrupted run's release."""
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
-    from tests.test_cpra_completion import (
-        _checkpoint_bytes,
-        _project_on_the_first_eigenvector,
-        counting,
-    )
+    from tests.test_cpra_completion import _checkpoint_bytes, counting
 
     src = _build_hybrid(tmp_path, study)
     without_observed_floors(src)
-    panel = _two_block_panel(tmp_path / "ld-panel")
-    _project_on_the_first_eigenvector(monkeypatch)
-    straight = tmp_path / "straight"
-    done = CliRunner().invoke(app, _complete_hybrid_args(src, straight, panel, study))
-    assert done.exit_code == 0, (done.output, done.exception)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
     dst = tmp_path / "completed"
     checkpoint = _killed(
         monkeypatch, _complete_hybrid_args(src, dst, panel, study), dense_complete, "_run_block",

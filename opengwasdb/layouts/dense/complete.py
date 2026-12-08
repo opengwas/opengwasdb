@@ -450,9 +450,8 @@ def start_dense_completion(
 
     ``checkpoint_params`` are what the caller adds to the checkpoint's `build_params.json`:
     the dbSNP files it pins, and a Hybrid's own record (`HYBRID_COMPLETION_KEY`).
-    ``checkpoint_dir`` is where a caller that resumes the pass itself keeps its checkpoint, a
-    Hybrid's (#569), which the caller removes once its own release is published; by default
-    it is beside ``dst``, and removed once the pass publishes ``dst``.
+    ``checkpoint_dir`` is a Hybrid's checkpoint (#569), which it removes once it publishes;
+    by default the checkpoint is beside ``dst``, and removed once the pass publishes ``dst``.
 
     ``gated`` is the panel a Hybrid Increment's preflight gated under its bound inputs
     (`bound_cpra_panel`): the completion binds those same inputs and reads that inventory,
@@ -466,11 +465,8 @@ def start_dense_completion(
     src = source.path
     owned = checkpoint_dir is None
     checkpoint_dir = checkpoint_dir_for(dst) if checkpoint_dir is None else checkpoint_dir
-    ancestry = panel.ancestry if gated is None else gated.opened.ancestry
     if impute_analysis_ids is None:
-        impute_analysis_ids = derive_impute_analysis_ids(
-            read_analyses(source.analyses_path).rows, ancestry
-        )
+        impute_analysis_ids = _ancestry_matched(source, panel, gated)
     _check_scoring_inputs(source, options, genome)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
     floors = _completion_floors(source, genome, also_observed)
@@ -499,6 +495,14 @@ def start_dense_completion(
     if owned:
         shutil.rmtree(checkpoint_dir)
     return result
+
+
+def _ancestry_matched(
+    source: OpenGWASDBStore, panel: PanelSource, gated: BoundPanel | None,
+) -> set[str] | None:
+    """The Analyses whose ancestry matches the panel's, which are imputed (ADR 0028)."""
+    ancestry = panel.ancestry if gated is None else gated.opened.ancestry
+    return derive_impute_analysis_ids(read_analyses(source.analyses_path).rows, ancestry)
 
 
 def _run_params(
