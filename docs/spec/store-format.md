@@ -3436,7 +3436,10 @@ then resumes the Dense pass by the Dense resume's own checks (its component, its
 sample sizes and floors, its panel, its Gram cache) and from its checkpointed blocks, and
 runs the Hybrid's own phases, the crossover fold and the Overflow carry-through, as the
 uninterrupted completion runs them, to the same release. `complete-hybrid` refuses to start
-where that checkpoint exists: resume it, or discard it with `--overwrite`.
+where that checkpoint exists: resume it, or discard it with `--overwrite`. A completion
+claims its checkpoint by renaming a staged directory that already holds `build_params.json`
+into place, so a second invocation that finds the checkpoint claimed after its own check is
+refused, and the first's checkpoint is kept; only `--overwrite` discards one.
 `complete-dense-resume` refuses a Hybrid's checkpoint by name, since it would publish the
 Dense Component alone, without the crossover or the Overflow: it names
 `complete-hybrid-resume` for one that records `hybrid_completion`, and, for a Dense pass
@@ -3521,7 +3524,12 @@ eigendecomposition archive, its variance target (0.95), the block's sample count
 variance and a matrix whose diagonal is the basis's; a field it does not name is refused,
 never taken to match. Its off-diagonal entries are not checked, so a cache changed there
 while those hold is accepted and gives other codes. A checkpoint records
-the cache's absolute path, so a resume opens the same cache from any directory. A fill
+the cache's absolute path, so a resume opens the same cache from any directory, and the
+cache's content as `r2_gram_cache_sha256` (#569): a SHA-256 over `complete.json` and every
+block's `.npz`, each by its relative path, size and SHA-256. A resume refuses by name a cache
+whose content differs, off-diagonal entries included, or a checkpoint that names a cache and
+records no digest. Hashing the HGDP+1kGP EUR cache (34.5 GB, 1,460 files), its files in the
+page cache, took 4.1 s on 16 threads. A fill
 whose code is 0, or whose Z or SE is not finite, is dropped: every fill a 0.4.0 completion
 stores is scored.
 

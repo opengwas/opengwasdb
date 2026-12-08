@@ -20,9 +20,9 @@
   summaries gain `n_below_floor` (absent from a 0.3 completion's, which is unchanged). A 0.4.0 checkpoint binds
   the floors (`analysis_observed_maf_floors`); a resume whose floors changed, or whose
   checkpoint records none, is refused, so a 0.4.0 completion begun before this version
-  restarts; a 0.3 checkpoint is unchanged and resumes as before. An interrupted Hybrid is
-  recovered by running `complete-hybrid` again, which `complete-dense-resume` says when its
-  floors differ. `validate` fails an imputed cell below its Analysis's recorded floor, or
+  restarts; a 0.3 checkpoint is unchanged and resumes as before. An interrupted 0.4.0 Hybrid
+  is resumed with `complete-hybrid-resume` (#569), which binds the floors of the whole
+  Analysis, Overflow included. `validate` fails an imputed cell below its Analysis's recorded floor, or
   imputed cells beside a blank floor (`completion.below_floor`), an imputed cell with no
   EAF (`completion.imputed_eaf`), a Dense record counting a skip as a failure
   (`completion.failed_total`), a skip total its quality rows cannot hold
