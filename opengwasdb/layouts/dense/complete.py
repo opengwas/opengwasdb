@@ -19,7 +19,6 @@ Pipeline shape:
 
 from __future__ import annotations
 
-import json
 import logging
 import shutil
 import time
@@ -43,6 +42,7 @@ from opengwasdb.completion.block import (
 from opengwasdb.completion.checkpoint import (
     CHECKPOINT_FORMAT,
     CPRA_CHECKPOINT_FORMAT,
+    HYBRID_COMPLETION_KEY,
     PREPARED_PANEL_DIR,
     BlockCompletionResult,
     checked_panel_version,
@@ -51,6 +51,7 @@ from opengwasdb.completion.checkpoint import (
     checkpointed_panel,
     cpra_checkpoint_inputs,
     protect_panel_reads,
+    read_checkpoint_params,
     record_panel_changes,
     require_fresh_destination,
     require_same_cpra_inputs,
@@ -431,7 +432,7 @@ def complete_dense_store(
         naming = completion_dbsnp(source.manifest, genome, dbsnp, layout="Dense")
         return start_dense_completion(
             source, Path(dest_path), panel, options, impute_analysis_ids, genome,
-            naming=naming, naming_checkpoint=dbsnp_checkpoint_inputs(naming),
+            naming=naming, checkpoint_params=dbsnp_checkpoint_inputs(naming),
         )
 
 
@@ -440,11 +441,18 @@ def start_dense_completion(
     impute_analysis_ids: set[str] | None, genome: CompletionGenome | None,
     *,
     naming: BuildDbsnp | None,
-    naming_checkpoint: dict[str, Any] | None = None,
+    checkpoint_params: dict[str, Any] | None = None,
     gated: BoundPanel | None = None,
     also_observed: ObservedMafFloors | None = None,
+    checkpoint_dir: Path | None = None,
 ) -> CompletionResult:
     """Run the Dense writer with verified references shared by its Hybrid caller.
+
+    ``checkpoint_params`` are what the caller adds to the checkpoint's `build_params.json`:
+    the dbSNP files it pins, and a Hybrid's own record (`HYBRID_COMPLETION_KEY`).
+    ``checkpoint_dir`` is where a caller that resumes the pass itself keeps its checkpoint, a
+    Hybrid's (#569), which the caller removes once its own release is published; by default
+    it is beside ``dst``, and removed once the pass publishes ``dst``.
 
     ``gated`` is the panel a Hybrid Increment's preflight gated under its bound inputs
     (`bound_cpra_panel`): the completion binds those same inputs and reads that inventory,
@@ -453,11 +461,11 @@ def start_dense_completion(
     ``also_observed`` is the observed MAF floors of the Analyses' associations outside this
     grid, a Hybrid's Overflow: an Analysis's floor is of everything it observes (#565).
 
-    Standalone runs pin the named table for resume. A Hybrid's temporary Dense
-    Store is rebuilt as part of its enclosing atomic operation.
+    Standalone runs pin the named table for resume, and so does a Hybrid's.
     """
     src = source.path
-    checkpoint_dir = checkpoint_dir_for(dst)
+    owned = checkpoint_dir is None
+    checkpoint_dir = checkpoint_dir_for(dst) if checkpoint_dir is None else checkpoint_dir
     ancestry = panel.ancestry if gated is None else gated.opened.ancestry
     if impute_analysis_ids is None:
         impute_analysis_ids = derive_impute_analysis_ids(
@@ -474,7 +482,7 @@ def start_dense_completion(
     build_params = {
         **_run_params(source, dst, ld_dir, ancestry, options, impute_analysis_ids),
         **cpra_checkpoint_inputs(src, source.manifest, genome, source.analyses_path, floors),
-        **(naming_checkpoint or {}),
+        **(checkpoint_params or {}),
     }
     with bound_panel_inputs(panel_version):
         check_panel_has_chromosomes(ld_dir, ancestry)
@@ -488,7 +496,8 @@ def start_dense_completion(
             impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
             floors=floors,
         )
-    shutil.rmtree(checkpoint_dir)
+    if owned:
+        shutil.rmtree(checkpoint_dir)
     return result
 
 
@@ -584,78 +593,90 @@ def resume_dense_completion(
     run can never silently apply a different parameter set than the one its
     existing per-block checkpoints were computed under. The Byte Genome it
     recorded is verified again against the source, along with the pinned dbSNP table.
+    A Hybrid's Dense pass is refused: it is resumed with the Hybrid (`_refuse_a_hybrid_pass`).
     """
     checkpoint_dir = Path(checkpoint_dir)
-    params = json.loads((checkpoint_dir / "build_params.json").read_text(encoding="utf-8"))
+    params = read_checkpoint_params(checkpoint_dir)
+    _refuse_a_hybrid_pass(checkpoint_dir, params)
     src = Path(params["source_path"])
-    ld_dir = Path(params["ld_dir"])
     source_store = open_store(src)
     manifest = source_store.manifest
-    source = f"source release {src}"
-    with (
-        completion_genome(manifest, params.get("byte_genome"), source=source) as genome,
-        record_panel_changes(checkpoint_dir),
-    ):
-        floors = _completion_floors(source_store, genome)
-        require_same_cpra_inputs(
-            params, src, manifest, genome, source_store.analyses_path, floors,
-            floors_recovery=_hybrid_recovery(src),
-        )
+    where = f"source release {src}"
+    with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
+        result = resume_dense_pass(
+            checkpoint_dir, params, source_store, genome, naming,
+            recorded_options(params, n_workers), dst=Path(params["dest_path"]),
+        )
+    shutil.rmtree(checkpoint_dir)
+    return result
+
+
+def resume_dense_pass(
+    checkpoint_dir: Path, params: dict[str, Any], source: OpenGWASDBStore,
+    genome: CompletionGenome | None, naming: BuildDbsnp | None, options: CompletionOptions,
+    *, dst: Path, also_observed: ObservedMafFloors | None = None,
+) -> CompletionResult:
+    """Check the checkpoint at ``checkpoint_dir`` against what its fills depend on (its
+    source, sample sizes and floors, its panel), then complete the pass from it to ``dst``:
+    `resume_dense_completion`'s, and a Hybrid's Dense pass (`resume_hybrid_completion`),
+    whose ``also_observed`` are its Overflow's floors, as at the start (#569). The caller
+    removes the checkpoint."""
+    src = source.path
+    ld_dir = Path(params["ld_dir"])
+    with record_panel_changes(checkpoint_dir):
+        floors = _completion_floors(source, genome, also_observed)
+        require_same_cpra_inputs(
+            params, src, source.manifest, genome, source.analyses_path, floors
+        )
         panel_version = checked_panel_version(
             checkpoint_dir, ld_dir, params["ancestry"], cpra=genome is not None,
             require_attestation=genome is not None and bool(params.get("ld_panel_digest")),
         )
         with bound_panel_inputs(panel_version):
             identity = require_same_panel(checkpoint_dir, params, genome=genome)
-            result = _resume_dense_completion(
-                checkpoint_dir, params, src, genome, n_workers, panel_version, naming,
-                identity.opened, floors,
+            impute_ids = params.get("impute_analysis_ids")
+            return _run_completion(
+                src, dst, ld_dir, ancestry=params["ancestry"], panel_version=panel_version,
+                opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
+                impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
+                genome=genome, naming=naming, floors=floors,
             )
-    shutil.rmtree(checkpoint_dir)
-    return result
 
 
-def _hybrid_recovery(src: Path) -> str | None:
-    """How to recover a checkpoint whose source is a Hybrid's Dense Component, None for any
-    other: a Hybrid keeps no checkpoint of its own (spec §12.1), and its Dense pass floored
-    each Analysis by its Overflow's observations too (#565), which this resume does not read,
-    so the Hybrid's completion is run again."""
-    root = src.parent
-    if src.name != DENSE_SUBDIR or not (root / "manifest.json").is_file():
-        return None
-    if open_store(root).manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
-        return None
-    return (
-        "This checkpoint is a Hybrid's Dense pass, whose floors are of its Overflow's "
-        "observations as well, which complete-dense-resume does not read: rerun "
-        f"complete-hybrid on {root}, which derives them again"
+def recorded_options(params: dict[str, Any], n_workers: int) -> CompletionOptions:
+    """The options a checkpoint's ``params`` record of the run that wrote it, but for
+    ``n_workers``, which a resume may change: the fills do not depend on it."""
+    return CompletionOptions(
+        min_cor=params["min_cor"], thresh=params["thresh"],
+        release_id=params["release_id"], n_workers=n_workers,
+        r2_gram_cache=recorded_gram_cache(params),
     )
 
 
-def _resume_dense_completion(
-    checkpoint_dir: Path, params: dict[str, Any], src: Path, genome: CompletionGenome | None,
-    n_workers: int, panel_version: PanelInputs, naming: BuildDbsnp | None,
-    opened: OpenedPanel | None, floors: ObservedMafFloors | None,
-) -> CompletionResult:
-    impute_ids = params.get("impute_analysis_ids")
-    return _run_completion(
-        src,
-        Path(params["dest_path"]),
-        Path(params["ld_dir"]),
-        ancestry=params["ancestry"],
-        panel_version=panel_version,
-        opened=opened,
-        options=CompletionOptions(
-            min_cor=params["min_cor"], thresh=params["thresh"],
-            release_id=params["release_id"], n_workers=n_workers,
-            r2_gram_cache=recorded_gram_cache(params),
-        ),
-        checkpoint_dir=checkpoint_dir,
-        impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
-        genome=genome,
-        naming=naming,
-        floors=floors,
+def _refuse_a_hybrid_pass(checkpoint_dir: Path, params: dict[str, Any]) -> None:
+    """Refuse the checkpoint of a Hybrid's Dense pass, naming how to recover: resumed alone,
+    it would complete the Dense Component and publish no Hybrid, with neither the crossover
+    fold nor the Overflow carried through (#569). One that records the Hybrid
+    (`HYBRID_COMPLETION_KEY`) is resumed by `complete-hybrid-resume`; one left in a staged
+    Hybrid release by a version before #569, which records none, by running `complete-hybrid`
+    again."""
+    if HYBRID_COMPLETION_KEY in params:
+        raise ValueError(
+            "This checkpoint is a Hybrid completion's: complete-dense-resume would publish its "
+            "Dense Component alone, without the crossover or the Overflow. Resume it with "
+            f"complete-hybrid-resume {checkpoint_dir}"
+        )
+    src = Path(params["source_path"])
+    root = src.parent
+    if src.name != DENSE_SUBDIR or not (root / "manifest.json").is_file():
+        return
+    if open_store(root).manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
+        return
+    raise ValueError(
+        "This checkpoint is a Hybrid's Dense pass from a version before complete-hybrid-resume, "
+        "which records no Hybrid to resume: complete-dense-resume would publish its Dense "
+        f"Component alone, without the crossover or the Overflow: rerun complete-hybrid on {root}"
     )
 
 

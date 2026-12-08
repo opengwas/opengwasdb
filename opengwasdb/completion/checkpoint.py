@@ -10,7 +10,7 @@ import hashlib
 import json
 import os
 import shutil
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -116,13 +116,28 @@ def cpra_checkpoint_inputs(
         "checkpoint_format": CPRA_CHECKPOINT_FORMAT,
         "byte_genome": str(genome.path),
         "byte_genome_digest": genome.digest,
-        "source_identity": {
-            "store_id": manifest.store_id,
-            "release_id": manifest.release_id,
-            "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
-        },
+        SOURCE_IDENTITY_KEY: source_identity(source_path, manifest),
         SAMPLE_SIZES_KEY: analysis_sample_sizes(analyses_path),
         FLOORS_KEY: analysis_record(floors.texts()),
+    }
+
+
+#: The `build_params.json` key under which a Hybrid completion records itself in its Dense
+#: pass's checkpoint (#569): what `complete-hybrid-resume` reopens, and what
+#: `complete-dense-resume` refuses by.
+HYBRID_COMPLETION_KEY = "hybrid_completion"
+
+#: The `build_params.json` key binding a checkpoint to the release it completes.
+SOURCE_IDENTITY_KEY = "source_identity"
+
+
+def source_identity(source_path: Path, manifest: StoreManifest) -> dict[str, str]:
+    """The identity a checkpoint records of the release at ``source_path``: its ids and its
+    manifest's SHA-256, which also distinguishes replacements declaring the same ids."""
+    return {
+        "store_id": manifest.store_id,
+        "release_id": manifest.release_id,
+        "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
     }
 
 
@@ -148,13 +163,10 @@ def require_same_cpra_inputs(
     params: dict[str, Any], source_path: Path, manifest: StoreManifest,
     genome: CompletionGenome | None, analyses_path: Path,
     floors: ObservedMafFloors | None = None,
-    *,
-    floors_recovery: str | None = None,
 ) -> None:
     """Refuse old CPRA checkpoints and mismatched sources before resuming any writes:
     ``floors`` are the observed MAF floors the source gives now, which must be those the
-    checkpoint's fills were floored by; ``floors_recovery`` says how to recover where they
-    are not, if not by restoring the source (a Hybrid's Dense pass, #565)."""
+    checkpoint's fills were floored by."""
     if genome is None and "checkpoint_format" not in params:
         return
     if genome is None:
@@ -164,17 +176,23 @@ def require_same_cpra_inputs(
         )
     _require_current_cpra_format(params.get("checkpoint_format"))
     expected = cpra_checkpoint_inputs(source_path, manifest, genome, analyses_path, floors)
-    for key in ("byte_genome_digest", "source_identity"):
-        if params.get(key) != expected[key]:
-            raise ValueError(
-                f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
-                f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
-            )
+    for key in ("byte_genome_digest", SOURCE_IDENTITY_KEY):
+        require_recorded(params, key, expected[key])
     _require_same_sample_sizes(params.get(SAMPLE_SIZES_KEY), expected[SAMPLE_SIZES_KEY])
-    _require_same_floors(params.get(FLOORS_KEY), expected[FLOORS_KEY], floors_recovery)
+    _require_same_floors(params.get(FLOORS_KEY), expected[FLOORS_KEY])
 
 
-def _require_same_floors(recorded: object, current: Any, recovery: str | None) -> None:
+def require_recorded(params: Mapping[str, Any], key: str, expected: object) -> None:
+    """Refuse a checkpoint whose ``params`` record another ``key`` than the verified input
+    has, naming both: a resume would mix work done on two inputs."""
+    if params.get(key) != expected:
+        raise ValueError(
+            f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
+            f"has {expected!r}. Restore the input, or restart with --overwrite"
+        )
+
+
+def _require_same_floors(recorded: object, current: Any) -> None:
     """Refuse a resume whose source gives other observed MAF floors than the checkpoint's
     fills were floored by, naming each Analysis whose floor changed; or whose checkpoint
     records none, as one written before completion floored its targets did (#565)."""
@@ -190,7 +208,7 @@ def _require_same_floors(recorded: object, current: Any, recovery: str | None) -
     raise ValueError(
         f"The observed MAF floor of Analysis {', '.join(changed)} changed since this "
         "checkpoint was written: its fills were floored by the floor it recorded. "
-        + (recovery or "Restore the source, or restart the completion with --overwrite")
+        "Restore the source, or restart the completion with --overwrite"
     )
 
 
@@ -304,10 +322,17 @@ def start_checkpoint(
     return identity
 
 
+def read_checkpoint_params(checkpoint_dir: Path) -> dict[str, Any]:
+    """The checkpoint's `build_params.json`, as `start_checkpoint` wrote it."""
+    return dict(
+        json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
+    )
+
+
 def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
     """The panel a checkpoint recorded, as `start_checkpoint` wrote it and `require_same_panel`
     held it to the panel the gate verified: its lineage is that panel's, never defaulted."""
-    params = json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
+    params = read_checkpoint_params(checkpoint_dir)
     if LINEAGE_KEY not in params:
         raise ValueError(
             f"{checkpoint_dir}: this checkpoint records no {LINEAGE_KEY}, so the panel's "

@@ -9,6 +9,7 @@ import os
 import shutil
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -763,50 +764,247 @@ def test_validate_fails_a_hybrid_completion_that_trusted_a_wrong_recorded_floor(
     )
 
 
-def test_an_interrupted_hybrid_completion_is_recovered_by_running_it_again(
-    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A Hybrid keeps no checkpoint of its own (§12.1): its Dense pass's is in the staged
-    release, and a process killed mid-pass leaves it there. That pass floored each Analysis
-    by its Overflow's observations too (`extra`'s floor is its Overflow's alone, #565), which
-    `complete-dense-resume` does not read, so it refuses the checkpoint and says to rerun
-    `complete-hybrid`, never to restore the source or `--overwrite` (#565 fix round 1); a
-    rerun completes."""
-    from opengwasdb.layouts.dense import complete as dense_complete
-    from opengwasdb.layouts.dense.complete import resume_dense_completion
-    from opengwasdb.store import open as store_open
-    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+def _two_block_panel(root: Path) -> Path:
+    """`test_cpra_completion.write_panel`'s rows over two LD blocks, so a completion can be
+    killed between them, and a ready Gram cache of each block beside it (`root / "gram"`)."""
+    from tests.gram_caches import write_gram_cache
+    from tests.test_cpra_completion import _PANEL, PANEL_N, _write_panel_block
 
-    write_vcf(tmp_path / "overflow.vcf", [("1", 100_011, "C", "T", -0.2, 0.1, 0.7)])
-    src = _build_hybrid(tmp_path, study)
-    # A source built before #568, which records no floor: its Dense pass derives the floors,
-    # and a resume of it alone derives them without the Overflow's.
-    without_observed_floors(src)
-    panel = write_panel(tmp_path / "ld-panel")
-    _project_on_the_first_eigenvector(monkeypatch)
-    args = [
-        "complete-hybrid", str(src), str(tmp_path / "completed"), "--ld-panel", str(panel),
-        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+    for name, rows in (("100003-100011", _PANEL[:3]), ("100016-100022", _PANEL[3:])):
+        _write_panel_block(root, name, rows)
+        archive = root / "EUR" / "1" / f"{name}.ldeig.npz"
+        write_gram_cache(root.parent / "gram", f"1/{name}", archive, PANEL_N)
+    return root
+
+
+def _complete_hybrid_args(src: Path, dst: Path, panel: Path, study: tuple[Path, ...]) -> list[str]:
+    return [
+        "complete-hybrid", str(src), str(dst), "--ld-panel", str(panel),
+        "--byte-genome", str(study[0]), "--dbsnp", str(dst.parent / "dbsnp" / "table"),
+        "--release-id", "completed", "--r2-gram-cache", str(panel.parent / "gram"),
     ]
 
-    def killed(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("simulated kill after the block checkpoints")
+
+def _killed(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], module: Any, name: str, *, after: int = 0,
+) -> Path:
+    """Run ``args`` with ``module.name`` raising once it has run ``after`` times, as a kill
+    there would; return the checkpoint the completion left (`checkpoint_dir_for`)."""
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+
+    real, calls = getattr(module, name), []
+
+    def killed(*a: object, **k: object) -> object:
+        calls.append(1)
+        if len(calls) > after:
+            raise RuntimeError(f"killed in {name}")
+        return real(*a, **k)
 
     with monkeypatch.context() as kill:
-        kill.setattr(dense_complete, "_stream_completed_arrays", killed)
-        kill.setattr(store_open, "_discard_staging_work_dir", lambda *_args: None)
+        kill.setattr(module, name, killed)
         interrupted = CliRunner().invoke(app, args)
     assert isinstance(interrupted.exception, RuntimeError), interrupted.output
-    [checkpoint] = tmp_path.glob(".completed.tmp.*/.dense.checkpoint")
-    assert list((checkpoint / "blocks").iterdir()), "fixture: the pass checkpointed its blocks"
+    assert f"killed in {name}" in str(interrupted.exception)
+    assert not Path(args[2]).exists()
+    return checkpoint_dir_for(Path(args[2]))
 
-    with pytest.raises(ValueError, match=r"Analysis extra .*changed") as refused:
-        resume_dense_completion(checkpoint)
-    assert f"rerun complete-hybrid on {src}" in str(refused.value)
-    assert "--overwrite" not in str(refused.value) and "Restore" not in str(refused.value)
 
-    rerun = CliRunner().invoke(app, args)
-    assert rerun.exit_code == 0, (rerun.output, rerun.exception)
+def _resumed(checkpoint: Path) -> dict[str, Any]:
+    """`complete-hybrid-resume` of ``checkpoint``, which it removes once it publishes."""
+    resumed = CliRunner().invoke(app, ["complete-hybrid-resume", str(checkpoint)])
+    assert resumed.exit_code == 0, (resumed.output, resumed.exception)
+    assert not checkpoint.exists()
+    return json.loads(resumed.output.splitlines()[-1])
+
+
+def _same_hybrid_release(straight: Path, resumed: Path) -> None:
+    """Every array value, `analyses.tsv`, the quality rows and the manifests but for when
+    each was written, the crossover's record among them, of the root and its Dense
+    Component (`completion_releases.assert_same_release`)."""
+    from tests.completion_releases import assert_same_release
+
+    for component, quality in ((Path("."), False), (Path("dense"), True)):
+        assert_same_release(straight / component, resumed / component, quality=quality)
+        assert zarr_values(straight / component) == zarr_values(resumed / component)
+    assert (straight / "analyses.tsv").read_bytes() == (resumed / "analyses.tsv").read_bytes()
+    overwritten = json.loads((resumed / "dense" / "manifest.json").read_text())["provenance"][
+        "completion"
+    ]["crossover_overwritten"]
+    assert overwritten["n_missing"][2] == 1, "fixture: the crossover lands on extra's skip"
+
+
+def test_an_interrupted_hybrid_completion_resumes_to_the_uninterrupted_release(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Hybrid completion killed after its first LD block's checkpoint, or after its whole
+    Dense pass, resumes with `complete-hybrid-resume` to the release an uninterrupted run
+    writes (#569), crossover and Overflow carry-through included, and it validates. `extra`
+    observes nothing in the Dense Component, so its Observed MAF Floor is its Overflow's,
+    0.3 (#565): the floors the checkpoint binds are the whole Analysis's, recorded by the
+    build (#568). Before it resumes, it refuses by name, the checkpoint untouched, a changed
+    source, panel, Gram cache, sample size, floor or dbSNP table; and `complete-dense-resume`
+    refuses the checkpoint, naming the command that resumes it."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from opengwasdb.validation.validate import validate_store
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, counting
+
+    src = _build_hybrid(tmp_path, study)
+    assert float(analyses_column(src, "observed_maf_floor")["extra"]) == pytest.approx(
+        0.3, abs=1e-3
+    ), "fixture: extra's floor is its Overflow's"
+    panel = _two_block_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    straight = tmp_path / "straight"
+    done = CliRunner().invoke(app, _complete_hybrid_args(src, straight, panel, study))
+    assert done.exit_code == 0, (done.output, done.exception)
+
+    dst = tmp_path / "completed"
+    args = _complete_hybrid_args(src, dst, panel, study)
+    checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
+    assert len(list((checkpoint / "blocks").iterdir())) == 1, "fixture: one block of two"
+    _a_dense_resume_refuses_a_hybrid_checkpoint(checkpoint, src)
+    _a_hybrid_resume_refuses_what_it_must_not_mix(checkpoint, src, panel, monkeypatch)
+    blocks = counting(monkeypatch, dense_complete, "_run_block")
+    summary = _resumed(checkpoint)
+    assert blocks == [1], "the resume runs the block the kill left, and only it"
+    _same_hybrid_release(straight, dst)
+    assert summary["n_below_floor"] == json.loads(done.output.splitlines()[-1])["n_below_floor"]
+    assert summary["n_below_floor"] > 0, "fixture: the floors skip targets"
+    table = tmp_path / "dbsnp" / "table"
+    verdict = validate_store(dst, byte_genome=study[0], dbsnp=table)
+    assert verdict.ok, verdict.findings
+    assert "analyses.observed_maf_floor" not in verdict.skipped
+
+    # Killed after its Dense pass, in the Hybrid's own phases: the checkpoint outlives the pass.
+    shutil.rmtree(dst)
+    checkpoint = _killed(monkeypatch, args, hybrid_complete, "_write_shared_tables_and_overflow")
+    assert len(list((checkpoint / "blocks").iterdir())) == 2, "fixture: both blocks"
+    blocks.clear()
+    _resumed(checkpoint)
+    assert blocks == [], "the resume runs no block: the pass checkpointed each"
+    _same_hybrid_release(straight, dst)
+
+
+def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source recording no floor (built before #568): its completion derives each
+    Analysis's floor over both components, the Overflow's `sequence_floors` among them, and
+    the resume derives them again by the same owner, refusing by name an Overflow that now
+    gives `extra` another floor. Resumed, it writes the uninterrupted run's release."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import (
+        _checkpoint_bytes,
+        _project_on_the_first_eigenvector,
+        counting,
+    )
+
+    src = _build_hybrid(tmp_path, study)
+    without_observed_floors(src)
+    panel = _two_block_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    straight = tmp_path / "straight"
+    done = CliRunner().invoke(app, _complete_hybrid_args(src, straight, panel, study))
+    assert done.exit_code == 0, (done.output, done.exception)
+    dst = tmp_path / "completed"
+    checkpoint = _killed(
+        monkeypatch, _complete_hybrid_args(src, dst, panel, study), dense_complete, "_run_block",
+        after=1,
+    )
+    real = hybrid_complete.sequence_floors
+
+    def lowered(*a: Any, **k: Any) -> Any:
+        floors = real(*a, **k)
+        return replace(floors, floors={**floors.floors, 2: floors.floors[2] / 2})
+
+    before = _checkpoint_bytes(checkpoint)
+    with monkeypatch.context() as patched:
+        patched.setattr(hybrid_complete, "sequence_floors", lowered)
+        with pytest.raises(ValueError, match=r"observed MAF floor of Analysis extra \(.*\) chan"):
+            hybrid_complete.resume_hybrid_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
+    grid = counting(monkeypatch, dense_complete, "grid_floors")
+    sequence = counting(monkeypatch, hybrid_complete, "sequence_floors")
+    _resumed(checkpoint)
+    assert (grid, sequence) == ([1], [1]), "one derivation of each, as the start made"
+    _same_hybrid_release(straight, dst)
+
+
+def _a_dense_resume_refuses_a_hybrid_checkpoint(checkpoint: Path, src: Path) -> None:
+    """`complete-dense-resume` would complete the Dense pass alone and publish no Hybrid, with
+    neither the crossover nor the Overflow (#569): it refuses, naming the command that
+    resumes it. So it does a Hybrid's Dense pass checkpoint from before #569, left in the
+    staged release, which records no Hybrid: rerun `complete-hybrid`."""
+    from opengwasdb.completion.checkpoint import HYBRID_COMPLETION_KEY
+    from tests.test_cpra_completion import _checkpoint_bytes
+
+    before = _checkpoint_bytes(checkpoint)
+    refused = CliRunner().invoke(app, ["complete-dense-resume", str(checkpoint)])
+    assert refused.exit_code != 0
+    assert f"complete-hybrid-resume {checkpoint}" in str(refused.exception), refused.exception
+    assert _checkpoint_bytes(checkpoint) == before
+
+    older = checkpoint.parent / ".completed.tmp.1.older" / ".dense.checkpoint"
+    shutil.copytree(checkpoint, older)
+    params = json.loads((older / "build_params.json").read_text())
+    params.pop(HYBRID_COMPLETION_KEY)
+    (older / "build_params.json").write_text(json.dumps(params))
+    refused = CliRunner().invoke(app, ["complete-dense-resume", str(older)])
+    assert f"rerun complete-hybrid on {src}" in str(refused.exception), refused.exception
+    shutil.rmtree(older.parent)
+
+
+def _a_hybrid_resume_refuses_what_it_must_not_mix(
+    checkpoint: Path, src: Path, panel: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each input the checkpoint's fills depend on, changed, is refused by name before any
+    write, the checkpoint untouched; each is restored after."""
+    from opengwasdb.completion.r2_score import GRAM_CACHE_READY, GramCacheRefused
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+    from tests.test_cpra_completion import (
+        _checkpoint_bytes,
+        assert_resume_refuses_changed_sample_sizes,
+    )
+
+    before = _checkpoint_bytes(checkpoint)
+    ready = panel.parent / "gram" / GRAM_CACHE_READY
+    edits: list[tuple[Path, bytes, type[Exception], str]] = [
+        (src / "manifest.json", b"\n", ValueError, "records source_identity="),
+        (src / "dense" / "manifest.json", b"\n", ValueError, "records source_identity="),
+        (panel / "EUR" / "1" / "100016-100022.tsv", b"\n", ValueError, "has digest"),
+        (src.parent / "dbsnp" / "table" / PROVENANCE, b"\n", DbsnpError, "dbSNP files changed"),
+    ]
+    for path, appended, error, message in edits:
+        original = path.read_bytes()
+        path.write_bytes(original + appended)
+        try:
+            with pytest.raises(error, match=message):
+                resume_hybrid_completion(checkpoint)
+        finally:
+            path.write_bytes(original)
+        assert _checkpoint_bytes(checkpoint) == before, path
+    marker = ready.read_bytes()
+    ready.unlink()
+    try:
+        with pytest.raises(GramCacheRefused, match="not ready"):
+            resume_hybrid_completion(checkpoint)
+    finally:
+        ready.write_bytes(marker)
+    assert_resume_refuses_changed_sample_sizes(
+        src / "analyses.tsv", "vcf", lambda: resume_hybrid_completion(checkpoint), checkpoint,
+    )
+    floor = analyses_column(src, "observed_maf_floor")["vcf"]
+    set_analyses_cells(src, "observed_maf_floor", "0.05", only="vcf")
+    try:
+        with pytest.raises(ValueError, match=(
+            rf"observed MAF floor of Analysis vcf \('{floor}' -> '0.05'\) changed"
+        )):
+            resume_hybrid_completion(checkpoint)
+    finally:
+        set_analyses_cells(src, "observed_maf_floor", floor, only="vcf")
+    assert _checkpoint_bytes(checkpoint) == before
 
 
 def _the_floor_is_of_every_association_an_analysis_observes(dest: Path) -> None:
