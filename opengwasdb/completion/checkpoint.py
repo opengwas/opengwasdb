@@ -6,6 +6,7 @@ atomically, independent of every other block's.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -332,12 +333,18 @@ def start_checkpoint(
     return identity
 
 
+#: What a rename onto a directory that holds anything raises: another claim's checkpoint.
+_CLAIMED = frozenset({errno.ENOTEMPTY, errno.EEXIST})
+
+
 def _claim_checkpoint(checkpoint_dir: Path, text: str) -> None:
     """Create the checkpoint with its `build_params.json` in it, or not at all (#569 fix
     round 1): the parameters are written in a sibling of its own and renamed into place, so
     an interrupted start leaves no checkpoint that refuses a fresh start and no resume can
-    read. The rename fails where another invocation claimed the checkpoint meanwhile, and
-    that checkpoint is kept: only ``--overwrite``, before a start, discards one."""
+    read. The rename fails with `_CLAIMED` where another invocation claimed the checkpoint
+    meanwhile, and that checkpoint is kept: only ``--overwrite``, before a start, discards
+    one. Any other failure (a permission, a full disk) raises as itself. Either way the
+    staging directory is removed."""
     staging = checkpoint_dir.with_name(
         f"{checkpoint_dir.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
     )
@@ -347,6 +354,8 @@ def _claim_checkpoint(checkpoint_dir: Path, text: str) -> None:
         try:
             staging.rename(checkpoint_dir)
         except OSError as exc:
+            if exc.errno not in _CLAIMED:
+                raise
             raise FileExistsError(
                 f"A checkpoint directory already exists at {checkpoint_dir}: another "
                 "completion claimed it after this one started, and it is kept"
