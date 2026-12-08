@@ -140,6 +140,18 @@ An association whose statistics come from the source dataset after OpenGWASDB no
 **Imputed Association**:
 An association whose Z and SE were inferred during reference completion rather than reported by the source dataset. Imputed associations must remain distinguishable from observed associations.
 
+**r2_pred Score**:
+How well an Imputed Association's value is predicted: the r² of the target from the Analysis's observed tags in the LD Reference Panel, read like an imputation INFO score. A Reference-Completed 0.4.0 Store Release stores it per cell as one byte, `r2_pred` (`code / 254`; 255 holds no score), in place of the 0.3 series' `imputed` mask, so a cell with a code is imputed and every other cell holds 255. It is not rescaled, and nothing is withheld for a low one; users filter on it (spec §15.1, ADR 0116).
+_Avoid_: INFO score, which a source reports for its own imputation; `imputed` mask, for a 0.4.0 release.
+
+**Effective N**:
+The sample size an Imputed Association's SE matches: the Analysis's recorded `sample_size` times its **r2_pred Score**, returned as `effective_n` by a query of a Reference-Completed 0.4.0 release, NaN on every row that is not imputed. It is derived, never stored, and not a participant count: an observed row keeps its own `n` (spec §12.2, §19).
+_Avoid_: N or sample size, unqualified; reference N, which is the Analysis's `sample_size` it is scaled from.
+
+**Observed MAF Floor**:
+The smallest minor allele frequency among an Analysis's observed associations that carry a usable frequency. A Reference-Completed 0.4.0 Store Release imputes no target whose panel minor allele frequency is below it: such a target is skipped, not filled and not counted missing, and `analyses.tsv` records the floor it applied (`completion_observed_maf_floor`) and the skips (`completion_n_below_floor_total`). It is recorded when a 0.4.0 Observed-Only release is built, in `observed_maf_floor`, derived from the frequencies the release stores, so its completion reads it rather than passing over every frequency; a completed release drops that column (spec §7a, #568). An Analysis with no usable frequency has none, recorded blank, and is refused where it would receive fills (spec §12.2, ADR 0116 decision 4, #565).
+_Avoid_: MAF threshold, which is a source's declared filter (`maf_threshold`); `maf_floor`, the reference-variant MAF option of `assign-ancestry`.
+
 **Association Status**:
 The origin state of an association in a Reference-Completed Store Release: Missing, Observed, or Imputed. Missing means the association was not observed and reference completion did not impute it.
 

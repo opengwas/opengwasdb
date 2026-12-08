@@ -1206,7 +1206,9 @@ OGS-00011's increment is superseded when the Store is rebuilt at 0.4.0 (ruling 1
    as `provenance.completion.ld_panel_digest`, from the same function, so the two always
    agree. The registry puts it in `--source-record` as `ld_panel_digest` (§3). That is an
    attestation that the panel at the recorded path is the one completion read, which the
-   owner accepts. The command never makes it a build-time record.
+   owner accepts. The command never makes it a build-time record. *Amended by
+   [ADR 0114](0114-cpra-native-completion-panels.md) §2:* the function is the panel gate, so a
+   CPRA-native panel's digest is printed only given `--byte-genome`, on the genome it was made on.
 
 ### 13. What #521's drop settles in code *(#521)*
 
@@ -1238,13 +1240,17 @@ above left a choice to the code:
   *attempts*, a crossover's overwritten ones included, so its sums are not the cells held.
   **`n_missing_imputation_failed` is a delta** (owner's ruling, 28 Nov 2026, #522):
   SOURCE's total, less the on-panel cells each dropped Analysis's own Dense column holds
-  missing (less its imputed cells left out for their SE, which are on-panel and missing
-  too), plus, for an add, the Increment's total. Kept columns are carried unchanged and a
+  missing, plus, for an add, the Increment's total. (Amended 7 Dec 2026, #565: less, too,
+  the targets a 0.4.0 completion skipped below the Analysis's observed MAF floor, which are
+  missing and no failure; and *not* less its fills left out for their SE, as first
+  written: Dense counts such a fill among its failures, so taking it off again restated
+  too few.) Kept columns are carried unchanged and a
   pruned variant is off-panel, so the delta is exact whenever SOURCE's total is. A
   dropped Analysis with an *observed* cell left out for its SE is refused: in the planes it
-  is indistinguishable from an imputation-failed cell. No `validate` rule recounts this
+  is indistinguishable from an imputation-failed cell. No `validate` rule recounted this
   total against the planes (#362's exact rules judge `analyses.tsv`'s per-Analysis
-  totals), and none is added here.
+  totals), and none was added here; since #565, `completion.failed_total` bounds it on a
+  0.4.0 completed Dense component (spec §20.0).
 - **Rho is carried only under this package's estimator record.** A matrix whose
   `grid_n` or `method` differs is refused: `write_rho_group` would restamp it. So is one
   whose `overflow_only` record ogquery's `recorded_overflow_only` refuses, missing

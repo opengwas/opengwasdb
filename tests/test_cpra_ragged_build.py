@@ -26,7 +26,14 @@ from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
 from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
 from tests.admission_helpers import lift_collision_ledger
 from tests.besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
-from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
+from tests.cpra_stores import (
+    assert_records_its_observed_floors,
+    assert_values,
+    dropped,
+    manifest_drops,
+    source_cpras,
+    values,
+)
 from tests.dbsnp_writer_fixtures import (
     LIFT_RSID_CASES,
     dbsnp_writer_table,
@@ -191,6 +198,16 @@ def test_a_ragged_ssf_build_reads_back_as_cpras_signed_for_alt(
         ):
             _build(tmp_path / "collided", genome, {"b": ("hg19", _B), "c": ("hg19", collided)},
                    chain=chain)
+
+
+def test_each_ragged_build_records_each_analysis_s_observed_maf_floor(
+    ragged: Path, besd: Path
+) -> None:
+    """`build-ragged-ssf` and `build-ragged-besd` record each Analysis's Observed MAF Floor
+    (#568): in the SSF study a's rarest stored row is `1:100013:C:T` at 0.1 and b's
+    `3:100015:C:T` at 0.8 (MAF 0.2); the BESD probe's is `1:100013:C:T` at 0.1."""
+    assert_records_its_observed_floors(ragged, {"a": 0.1, "b": 0.2})
+    assert_records_its_observed_floors(besd, {"p1": 0.1})
 
 
 def test_a_ragged_ssf_build_records_each_source_cpra(ragged: Path) -> None:

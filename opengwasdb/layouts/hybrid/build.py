@@ -216,6 +216,7 @@ from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_
 from opengwasdb.readers.interface import StreamTally
 from opengwasdb.readers.registry import open_source, open_source_flagging_unplaced
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
+from opengwasdb.store.observed_maf_floor import with_release_floors
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
     OpenGWASDBStore,
@@ -2838,7 +2839,10 @@ def _write_shared_metadata(
         dbsnp_provenance=dbsnp_provenance,
         records=_build_records(prepared, options, collisions),
     )
-    dense_counted = add_hit_counts(prepared.dense_dir, components.analyses)
+    analyses = components.analyses
+    if components.cpra is not None:  # a 0.4.0 build records each Observed MAF Floor (#568)
+        analyses = with_release_floors(prepared.staged.path, analyses)
+    dense_counted = add_hit_counts(prepared.dense_dir, analyses)
     shared_analyses = add_hit_counts(prepared.staged.path, dense_counted)
     write_analyses_tsv(prepared.staged.path, shared_analyses)
     _require_written_axes(prepared, components)
@@ -4059,7 +4063,7 @@ def _require_clear_checkpoint(out: Path, overwrite: bool) -> None:
     continues it. Without a checkpoint directory this says nothing, so a plain
     build with nothing to resume behaves exactly as it always did.
     """
-    require_fresh_destination(out, checkpoint_dir_for(out), overwrite, RESUME_FUNCTION)
+    require_fresh_destination(out, checkpoint_dir_for(out), overwrite, f"{RESUME_FUNCTION}()")
 
 
 def _open_checkpoint(

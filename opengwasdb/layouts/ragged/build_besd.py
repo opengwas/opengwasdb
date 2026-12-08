@@ -83,6 +83,7 @@ from opengwasdb.readers.interface import SourceReader, StreamTally
 from opengwasdb.readers.orientation import a1_frequencies, flipped_for_alt, swap
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.readers.rows import ReaderBatch
+from opengwasdb.store.observed_maf_floor import with_sequence_floors
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
@@ -619,6 +620,8 @@ def _write_besd_outputs(
     print("Building top-hit indexes ...")
     identity = ReleaseIdentity(request.store_id, request.release_id)
     build_ragged_top_hit_indexes(staged.path, encoding=encoding, identity=identity)
+    if request.cpra is not None:  # a 0.4.0 build records each Observed MAF Floor (#568)
+        analyses = with_sequence_floors(staged.path, analyses, encoding, identity)
     print("Writing analyses.tsv ...")
     write_analysis_records(staged.path / "analyses.tsv", add_hit_counts(staged.path, analyses))
 

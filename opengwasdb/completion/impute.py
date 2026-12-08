@@ -28,22 +28,42 @@ def ld_pca(
     vals = vals[::-1]
     vecs = vecs[:, ::-1]
     vals = np.maximum(vals, 0.0)
-    total = float(vals.sum()) or 1.0
-    cumvar = np.cumsum(vals) / total
-    n_comp = int(np.searchsorted(cumvar, thresh)) + 1
-    n_comp = min(n_comp, len(vals))
+    n_comp = min(components_for(vals, thresh), len(vals))
     return vals[:n_comp], vecs[:, :n_comp]
+
+
+def cumulative_variance(values: np.ndarray) -> np.ndarray:
+    """Each leading eigenvalue count's share of a block's eigenvalue mass, ``values`` descending
+    and negatives as zero."""
+    clamped = np.maximum(values, 0.0)
+    total = float(clamped.sum()) or 1.0
+    shares: np.ndarray = np.cumsum(clamped) / total
+    return shares
+
+
+def components_for(values: np.ndarray, thresh: float) -> int:
+    """How many leading eigenvectors hold ``thresh`` of a block's eigenvalue mass: the one search
+    `ld_pca` truncates by, a completion keeps at read (`ld_panel.load_ld_eigenvectors`) and a
+    CPRA-native panel's generator stores for its own, higher, share (spec §13.1). It may name
+    one more than ``values`` holds where rounding keeps the share below ``thresh``."""
+    return int(np.searchsorted(cumulative_variance(values), thresh)) + 1
 
 
 def elastic_net_impute(
     z: np.ndarray,
     eigenvectors: np.ndarray,
     n_comp: int,
+    sample_weight: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Predict z-scores for all positions using elastic-net on LD eigenvectors.
 
     Fits on observed (non-NaN) rows; predicts for every row.
     Returns None when fitting is not possible (< 2 observed or all z identical).
+
+    ``sample_weight`` (one per position, read at the observed rows) weights each
+    observed row's fit: a tag's precision relative to the reference N, ``min(1, n /
+    reference_n)`` (epic #556, ruling 3). Without it the fit is called exactly as it
+    always was, so its output is bit-identical to an unweighted fit's.
     """
     mask_obs = np.isfinite(z)
     if mask_obs.sum() < 2:
@@ -59,7 +79,10 @@ def elastic_net_impute(
     cv = min(5, max(2, n_obs - 1))
     try:
         model = ElasticNetCV(l1_ratio=0.5, fit_intercept=False, cv=cv, max_iter=2000)
-        model.fit(E[mask_obs], z_obs)
+        if sample_weight is None:
+            model.fit(E[mask_obs], z_obs)
+        else:
+            model.fit(E[mask_obs], z_obs, sample_weight=sample_weight[mask_obs])
         return model.predict(E).astype(np.float64)
     except Exception as exc:  # noqa: BLE001
         log.debug("elastic_net_impute failed: %s", exc)
@@ -148,6 +171,8 @@ def impute_z_block(
     eigenvectors: np.ndarray,
     eigenvalues: np.ndarray,
     min_cor: float = 0.7,
+    *,
+    sample_weight: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, float]:
     """Impute z-scores for one LD block using elastic-net on eigenvectors.
 
@@ -158,6 +183,8 @@ def impute_z_block(
     eigenvectors : (n_ld_snps, n_comp) float64 array.
     eigenvalues : (n_comp,) float64 array.
     min_cor : Pearson r quality gate.
+    sample_weight : the elastic net's per-position weights (`elastic_net_impute`),
+        or None for the unweighted fit. `poly_rescale` is never weighted.
 
     Returns
     -------
@@ -165,10 +192,11 @@ def impute_z_block(
     pearson_r is NaN when imputation is skipped before the quality gate.
     """
     n_comp = len(eigenvalues)
-    z_pred = elastic_net_impute(z_obs_dense, eigenvectors, n_comp)
+    z_pred = elastic_net_impute(z_obs_dense, eigenvectors, n_comp, sample_weight)
     if z_pred is None:
         return None, float("nan")
 
+    # The rescale is unweighted whatever the fit's weights (epic #556, ruling 3).
     z_adj, corr = poly_rescale(z_obs_dense, z_pred)
 
     # Clamp to observed |z| range to prevent polynomial extrapolation spikes.

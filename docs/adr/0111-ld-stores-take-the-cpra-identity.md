@@ -1,5 +1,11 @@
 # LD Stores and completion panels take the CPRA identity: LD Store format 0.3.0
 
+> **Superseded in part, §6 (completion panels keyed on read), by
+> [ADR 0114](0114-cpra-native-completion-panels.md)** for every panel generated from now on: a
+> CPRA-native panel is keyed by CPRA and signed for ALT when it is generated, and a completion
+> checks its genome digest once and reads its rows as written. §6 stays for the panels built
+> before, until the 0.4.0 cutover (#526 stage 7).
+
 **Status: Accepted (29 Nov 2026).** The owner ruled on
 [#462](https://github.com/opengwas/opengwasdb/issues/462) (29 Nov 2026) that completion
 panels and LD Stores are built once, at the CPRA identity. The orchestrator of epic #525

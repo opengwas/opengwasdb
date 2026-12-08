@@ -129,7 +129,7 @@ from opengwasdb.layouts.hybrid.splice_se import (
     se_exception_entries,
 )
 from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
-from opengwasdb.model.analyses import write_analyses
+from opengwasdb.model.analyses import COMPLETION_N_BELOW_FLOOR_TOTAL, write_analyses
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
@@ -480,7 +480,7 @@ def plan_splice(
                                         "completion_n_missing_total"),
         n_imputed_held=_with_added(_imputed_held(path, table.rows, keep), side,
                                    "completion_n_imputed_total"),
-        n_failed_dropped=_failed_dropped(path, ids, np.flatnonzero(~keep)),
+        n_failed_dropped=_failed_dropped(path, ids, np.flatnonzero(~keep), table.rows),
         rho_overflow_only=_carried_rho(path, analysis_map),
         clumped=_declares_clumping(root),
         subsets=tuple(sorted(_held_subsets(path))),
@@ -674,10 +674,14 @@ def _imputed_held(
     return _kept_total(path, rows, keep, "completion_n_imputed_total", "n_imputed")
 
 
-def _failed_dropped(path: Path, ids: Sequence[str], dropped: np.ndarray) -> int | None:
+def _failed_dropped(
+    path: Path, ids: Sequence[str], dropped: np.ndarray, rows: Sequence[Mapping[str, str]],
+) -> int | None:
     """The imputation-failed cells the `dropped` Analyses hold: on-panel cells their own
-    Dense columns hold missing, less the imputed cells completion left out for their SE
-    (#338), which are on-panel and missing too. The Dense manifest's
+    Dense columns hold missing, less the targets a 0.4.0 completion skipped below their
+    observed MAF floor (`_skipped_dropped`, #565), which are missing and no failure. A fill
+    completion left out for its SE (#338) is on-panel and missing too, and Dense counts it
+    among its failures, so it is one here (#565 fix round 2). The Dense manifest's
     `n_missing_imputation_failed` is restated as SOURCE's less this (owner's ruling,
     #522): kept columns are carried unchanged and a pruned variant is off-panel, where
     nothing is imputed, so the delta is exact whenever SOURCE's total is. Only the dropped
@@ -709,8 +713,19 @@ def _failed_dropped(path: Path, ids: Sequence[str], dropped: np.ndarray) -> int 
     on_panel = np.asarray(group["on_panel"][:]) == 1
     z = DenseZPlane.open(group, open_store(path / "dense").manifest.encoding)
     return sum(
-        int(np.isnan(z.column(int(a))[on_panel]).sum()) - int(left_out.imputed[int(a)])
-        for a in dropped
+        int(np.isnan(z.column(int(a))[on_panel]).sum()) for a in dropped
+    ) - _skipped_dropped(path, rows, dropped)
+
+
+def _skipped_dropped(path: Path, rows: Sequence[Mapping[str, str]], dropped: np.ndarray) -> int:
+    """The targets the `dropped` Analyses' completion skipped below their observed MAF floor
+    and left missing (#565): each one's `completion_n_below_floor_total`, which must be a
+    count. A table without the column (a 0.3 completion) skipped none."""
+    if not rows or COMPLETION_N_BELOW_FLOOR_TOTAL not in rows[0]:
+        return 0
+    return _kept_total(
+        path, rows, np.isin(np.arange(len(rows)), dropped), COMPLETION_N_BELOW_FLOOR_TOTAL,
+        "n_missing_imputation_failed",
     )
 
 

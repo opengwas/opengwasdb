@@ -11,6 +11,7 @@ import numpy as np
 from opengwasdb import top_hits
 from opengwasdb.encoding.timing import log_phase
 from opengwasdb.store.arrays import (
+    R2_PRED,
     open_group_for_write,
 )
 from opengwasdb.store_reader import stats as reader_stats
@@ -28,14 +29,15 @@ log = logging.getLogger(__name__)
 DEFAULT_TOP_HIT_SCAN_CELLS = 1 << 21
 
 #: The dtype each candidate array is gathered as. One table, so an optional
-#: array (`imputed`, `eaf`) cannot acquire a different dtype from the required
-#: ones by being gathered at a separate site.
+#: array (`imputed` or a 0.4.0 completion's `r2_pred`, `eaf`) cannot acquire a
+#: different dtype from the required ones by being gathered at a separate site.
 _CANDIDATE_DTYPES = {
     "variant_index": "int32",
     "analysis_index": "int32",
     "z": "float32",
     "se": "float32",
     "imputed": "uint8",
+    R2_PRED: "uint8",
     "eaf": "float32",
 }
 
@@ -65,7 +67,7 @@ def _gather_slice_candidates(
     lo: int,
     hi: int,
     loosest: float,
-    has_imputed: bool,
+    mask: str | None,
     has_eaf: bool,
 ) -> dict[str, np.ndarray] | None:
     """The candidate cells of one flat CSR slice, or None when none pass.
@@ -84,8 +86,8 @@ def _gather_slice_candidates(
         "z": z[keep],
         "se": csr.se_at(positions),
     }
-    if has_imputed:
-        columns["imputed"] = csr.imputed_at(positions)
+    if mask is not None:
+        columns[mask] = csr.imputed_at(positions)
     if has_eaf:
         columns["eaf"] = csr.eaf_at(positions)
     return columns
@@ -125,7 +127,9 @@ def _collect_ragged_candidates(
     offsets = csr.offsets
     n_analyses = len(offsets) - 1
     loosest = reader_stats.z_critical(max(thresholds))
-    has_imputed = csr.has_imputed
+    # The tier copies the component's mask under its own name (the reader's): `r2_pred`, the
+    # codes as stored, for a 0.4.0 completion (spec §15.1); `imputed` for a 0.3.x one.
+    mask = csr.mask_name
     has_eaf = csr.can_report_frequencies
 
     parts: dict[str, list[np.ndarray]] = {
@@ -134,15 +138,15 @@ def _collect_ragged_candidates(
         "z": [],
         "se": [],
     }
-    if has_imputed:
-        parts["imputed"] = []
+    if mask is not None:
+        parts[mask] = []
     if has_eaf:
         parts["eaf"] = []
 
     step = max(1, int(slice_cells))
     for lo in range(0, total, step):
         slice_columns = _gather_slice_candidates(
-            csr, offsets, lo, min(lo + step, total), loosest, has_imputed, has_eaf
+            csr, offsets, lo, min(lo + step, total), loosest, mask, has_eaf
         )
         if slice_columns is None:
             continue

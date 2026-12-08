@@ -3,9 +3,10 @@
 Every rule here is one way the `n` plane could read as a plausible sample size
 while being wrong: a length out of step with the sequence, so every later cell is
 another association's N; a code that is neither a count nor the missing code; a
-plane that holds no N at all, which reads exactly like a source without one; and
-an Analysis whose `sample_size_scope` claims one N describes all its associations
-while the plane holds a different one per association. A plane the plan does not
+plane that holds no N at all, which reads exactly like a source without one; an
+Analysis whose `sample_size_scope` claims one N describes all its associations
+while the plane holds a different one per association; and an imputed row holding a
+size, which would read as the N its fill was measured at (spec §15.1). A plane the plan does not
 declare, or one it declares and the component lacks, is `encoding.n`'s.
 """
 
@@ -108,7 +109,32 @@ CHECKS: tuple[Rule, ...] = (
 )
 
 
-def _value_rule(name: str, judge: Callable[[Target, Held], Iterable[str]]) -> Fold[Block, Held]:
+def _imputed_with_n(_target: Target, block: Block) -> Held:
+    """The imputed cells whose `n` is not the missing code, and the first one's position."""
+    codes, imputed = block.n_codes, block.imputed
+    if codes is None or imputed is None:
+        return Held()
+    held = (np.asarray(imputed) != 0) & (codes != N_MISSING)
+    count = int(np.count_nonzero(held))
+    first = block.offset + int(np.argmax(held)) if count else None
+    return Held(n_invalid=count, first_invalid=first)
+
+
+def _judge_imputed_missing(_target: Target, total: Held) -> Iterator[str]:
+    """An imputed row holds no N of its own (spec §15.1, epic #556): its `n` is the missing
+    code, and a sample size there would read as the N its fill was measured at."""
+    if total.n_invalid:
+        yield (
+            f"data.zarr/ragged/n holds a sample size at {total.n_invalid} imputed row(s), "
+            f"which hold the missing code {N_MISSING}: an imputed row has no N of its own "
+            f"(first at flat position {total.first_invalid}; spec §15.1)"
+        )
+
+
+def _value_rule(
+    name: str, judge: Callable[[Target, Held], Iterable[str]],
+    measure: Callable[[Target, Block], Held] = _held,
+) -> Fold[Block, Held]:
     return Fold(
         name=name,
         kinds=Kind.CSR,
@@ -116,7 +142,7 @@ def _value_rule(name: str, judge: Callable[[Target, Held], Iterable[str]]) -> Fo
         after=(*VALUES_AFTER, LENGTH),
         scan=ASSOCIATIONS,
         zero=Held(),
-        measure=_held,
+        measure=measure,
         judge=judge,
     )
 
@@ -125,4 +151,5 @@ def _value_rule(name: str, judge: Callable[[Target, Held], Iterable[str]]) -> Fo
 RULES: tuple[Rule, ...] = (
     _value_rule("sample_size.codes", _judge_codes),
     _value_rule("sample_size.scope", _judge_scope),
+    _value_rule("sample_size.imputed_missing", _judge_imputed_missing, _imputed_with_n),
 )

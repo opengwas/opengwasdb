@@ -21,6 +21,7 @@ WITNESSES = {
     "associations.markers_paired",
     "associations.markers_canonical",
     "completion.imputed_present",
+    "completion.r2_pred_present",
     "completion.mask_binary",
     "csr.segment_order",
     "associations.se_negative",

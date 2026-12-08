@@ -88,6 +88,7 @@ from opengwasdb.readers.column_map import ColumnMap
 from opengwasdb.readers.interface import StreamTally
 from opengwasdb.readers.registry import SourceSpec, open_source, open_source_flagging_unplaced
 from opengwasdb.store.arrays import compressor, create_array
+from opengwasdb.store.observed_maf_floor import with_release_floors
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.encoding.codec import EafExceptionTable, positions_row_band
 from opengwasdb.store_reader.encoding.plan import (
@@ -949,6 +950,8 @@ def _finalize_store(
     analyses = apply_build_evidence(
         apply_eaf_scope(axis.analyses, encoded.column_has_eaf), eaf_report, consistency
     )
+    if prepared.cpra is not None:  # a 0.4.0 build records each Observed MAF Floor (#568)
+        analyses = with_release_floors(staged.path, analyses)
     write_analyses_tsv(
         staged.path,
         with_se_out_of_range(add_hit_counts(staged.path, analyses), encoded.se_out_of_range),

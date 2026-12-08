@@ -30,7 +30,6 @@ resemblance.
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -44,6 +43,7 @@ from opengwasdb.admission.record import ADMISSION_RULES, reason_mismatch
 from opengwasdb.build.eaf_orientation import EafReference
 from opengwasdb.build.effect_consistency import EFFECT_CONSISTENCY_RULES
 from opengwasdb.layouts.hybrid.unassociated import UNASSOCIATED_RULES
+from opengwasdb.model.record_values import is_sha256
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecordError, entry_fault, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import (
@@ -318,10 +318,6 @@ def pin_mismatches(
     return found
 
 
-def _sha256_digest(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
 def _cpra_source_pins(
     root: StoreRelease, record: Mapping[str, Any] | None, fingerprint: Mapping[str, Any],
 ) -> SourcePins:
@@ -361,7 +357,7 @@ def _cpra_completion_pins(root: StoreRelease) -> tuple[str, str]:
     digest = completion.get("ld_panel_digest")
     dense = root.dense_component().manifest.provenance.get("completion", {})
     ancestry = completion.get("ancestry")
-    if (not _sha256_digest(digest) or digest != dense.get("ld_panel_digest")
+    if (not is_sha256(digest) or digest != dense.get("ld_panel_digest")
             or not ancestry or ancestry != dense.get("ancestry")):
         raise PinError("SOURCE's root and Dense Completion must pin the same LD panel and ancestry")
     return digest, ancestry
@@ -371,7 +367,7 @@ def _cpra_reference_pins(provenance: Mapping[str, Any]) -> str:
     """SOURCE's Byte Genome SHA-256, after its Admission rules are found to be this
     writer's."""
     byte_sha = provenance.get("reference_sequence", {}).get("sha256")
-    if not _sha256_digest(byte_sha):
+    if not is_sha256(byte_sha):
         raise PinError("SOURCE's Reference Sequence must pin its Byte Genome SHA-256")
     admission = provenance.get("admission", {})
     if admission.get("rules") != ADMISSION_RULES:
@@ -416,7 +412,7 @@ def _require_cpra_record_inputs(
 
 def _require_cpra_dbsnp_inputs(files: object) -> None:
     if (not isinstance(files, Mapping) or files.keys() != dbsnp_input_paths(Path(".")).keys()
-            or not all(_sha256_digest(value) for value in files.values())):
+            or not all(is_sha256(value) for value in files.values())):
         raise PinError("CPRA --source-record dbsnp_inputs must pin every consumed dbSNP file")
 
 
@@ -425,7 +421,7 @@ def _require_cpra_input_digest(
 ) -> None:
     key = f"{name}_sha256"
     value = record.get(key)
-    if key not in record or (value is not None and not _sha256_digest(value)):
+    if key not in record or (value is not None and not is_sha256(value)):
         raise PinError(f"CPRA --source-record must give {key} as SHA-256 or explicit null")
     if (name == "variant_reference" or name in provenance) and (
         bool(provenance.get(name)) != (value is not None)

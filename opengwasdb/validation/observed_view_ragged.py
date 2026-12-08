@@ -54,8 +54,9 @@ from opengwasdb.completion.genome import completion_genome
 from opengwasdb.completion.ld_panel import (
     LDBlock,
     LdPanelNotFoundError,
+    OpenedPanel,
+    bound_cpra_panel,
     check_panel_has_chromosomes,
-    panel_digest,
 )
 from opengwasdb.completion.regions import (
     analysis_regions,
@@ -64,12 +65,14 @@ from opengwasdb.completion.regions import (
     inside,
     region_blocks,
 )
+from opengwasdb.encoding.r2_pred import imputed_from_codes, score_plane_problem
 from opengwasdb.index.release_index import QUALITY_BLOCKS, ReleaseIndex, UnreadableIndex
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_inputs
 from opengwasdb.model.regions import Region, RegionTable, RegionTableError, read_store_regions
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.associations import Cells, CsrReader, Inspection, State, Tally
+from opengwasdb.store_reader.associations.record import resolve_mask
 from opengwasdb.store_reader.enums import AssociationCoverage
 from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.stored import sequence_arrays
@@ -80,6 +83,7 @@ from opengwasdb.validation.observed_view import (
     _AxisMap,
     _AxisRows,
     _Cells,
+    _invalid_codes,
     _map_axis,
     _observed,
     _open_pair_releases,
@@ -104,6 +108,7 @@ FAILING_COUNTERS = (
     "z_mismatch",
     "se_mismatch",
     "eaf_mismatch",
+    "n_mismatch",
     "observed_marked_imputed",
     "observed_missing_in_target",
     "target_observed_not_in_source",
@@ -210,8 +215,7 @@ def _open_pair(source_path: Path, target_path: Path) -> _Pair:
     if carries_cpra(source.manifest.format_version):
         _require_cpra_index(source)
         _require_cpra_index(target)
-    if "imputed" not in _open_group(target_path, "target"):
-        raise ObservedViewRefused(f"target store {target_path} has no `imputed` mask to check")
+    _require_mask(_open_group(target_path, "target"), target, target_path)
     rows = []
     for path, store in ((source_path, source), (target_path, target)):
         with closing(store.variant_axis(aliases=False)) as axis:
@@ -222,6 +226,26 @@ def _open_pair(source_path: Path, target_path: Path) -> _Pair:
         source_path, target_path, source, target,
         _reader(source_path, "source"), _reader(target_path, "target"), rows[0], rows[1],
     )
+
+
+def _require_mask(group: Any, target: OpenGWASDBStore, path: Path) -> None:
+    """The completed target's imputed mask, judged by the reader that owns the rule
+    (`resolve_mask`, spec §20.4): a 0.4.0 target carries `r2_pred` and no `imputed`
+    (§15.1); an earlier one carries `imputed`. Whatever it refuses, the check refuses.
+
+    A 0.4.0 target's `r2_pred` is then judged as stored (`score_plane_problem`: `uint8`,
+    fill 255), before any reader narrows a copy of it: an `int16` plane holding 511 would
+    otherwise be read as a code it does not hold."""
+    try:
+        name, scored = resolve_mask(
+            group, required=True, format_version=target.manifest.format_version,
+            source=f"target store {path}",
+        )
+    except ValueError as exc:
+        raise ObservedViewRefused(str(exc)) from exc
+    problem = score_plane_problem(group[name]) if scored and name is not None else None
+    if problem is not None:
+        raise ObservedViewRefused(f"target store {path}: its ragged/{name} {problem} (§15.1)")
 
 
 def _open_group(path: Path, role: str) -> Any:
@@ -261,6 +285,8 @@ class _Panel:
     table: RegionTable | None
     coverage: AssociationCoverage
     genome: ReferenceSequence | None = None
+    #: The inventory the gate verified, which the regions' blocks load with.
+    opened: OpenedPanel | None = None
 
 
 def _open_panel(
@@ -299,7 +325,8 @@ def _open_panel(
 def _verified_cpra_panel(
     panel: _Panel, source: OpenGWASDBStore, completion: dict[str, Any],
 ) -> Iterator[_Panel]:
-    """Rebuild CPRA geometry only from the verified genome and the same panel."""
+    """Rebuild CPRA geometry only from the verified genome and the same panel, its root
+    resolved once, so the inputs it binds are the ones the gate and the block loads look up."""
     if not carries_cpra(source.manifest.format_version):
         yield panel
         return
@@ -309,14 +336,16 @@ def _verified_cpra_panel(
     try:
         with completion_genome(source.manifest, path, source=str(source.path)) as genome:
             assert genome is not None
-            inputs = scan_panel_inputs(panel.path, panel.ancestry)
-            with bound_panel_inputs(inputs):
-                if panel_digest(panel.path, panel.ancestry) != completion.get("ld_panel_digest"):
-                    raise ObservedViewRefused(
-                        f"LD panel {panel.path} differs from the target's recorded panel digest"
-                    )
-                yield replace(panel, genome=genome.handle)
-                if scan_panel_inputs(panel.path, panel.ancestry).version != inputs.version:
+            gated = bound_cpra_panel(panel.path, panel.ancestry, genome.handle)
+            root = gated.opened.root.parent
+            if gated.opened.digest != completion.get("ld_panel_digest"):
+                raise ObservedViewRefused(
+                    f"LD panel {panel.path} differs from the target's recorded panel digest"
+                )
+            with bound_panel_inputs(gated.inputs):
+                yield replace(panel, path=root, genome=genome.handle, opened=gated.opened)
+                rescanned = scan_panel_inputs(root, panel.ancestry, cpra=gated.inputs.cpra)
+                if rescanned.version != gated.inputs.version:
                     raise ObservedViewRefused(f"LD panel {panel.path} changed during the check")
     except (OSError, ValueError, KeyError, IndexError) as exc:
         if isinstance(exc, ObservedViewRefused):
@@ -404,7 +433,9 @@ def _retained(
     except RegionTableError as exc:
         raise ObservedViewRefused(str(exc)) from exc
     return _Retained(
-        regions, region_blocks(regions, panel.path, panel.ancestry, genome=panel.genome).blocks,
+        regions, region_blocks(
+            regions, panel.path, panel.ancestry, genome=panel.genome, panel=panel.opened,
+        ).blocks,
     )
 
 
@@ -616,11 +647,12 @@ def _check_analysis(
     admitted: bool,
     region: np.ndarray,
 ) -> tuple[dict[str, int], dict[str, float]]:
-    """One Analysis's cells, compared by ALID through the exhaustive axis map. The
-    target's imputed flags are its mask as stored, read with its cells."""
+    """One Analysis's cells, each source variant's against its row in the target (by CPRA
+    in a 0.4.0 pair, by ALID before), through the exhaustive axis map; the target's
+    imputed flags are its mask as stored (`_imputed_flags`, spec §20.4)."""
     src = _decoded(pair.source_reader, analysis, pair.source_path)
     tgt = _decoded(pair.target_reader, analysis, pair.target_path)
-    raw_imputed = np.zeros(0, dtype=np.uint8) if tgt.flags is None else tgt.flags
+    raw_imputed = _imputed_flags(tgt)
     if len(src.variant_index) and int(src.variant_index.max()) >= len(axis.source_to_target):
         raise ObservedViewRefused(
             f"source store {pair.source_path} holds a variant index past its axis"
@@ -631,7 +663,6 @@ def _check_analysis(
     mapped = axis.source_to_target[np.asarray(src.variant_index, dtype=np.int64)]
     present, at, gather = _locate(target_vi, mapped)
 
-    imputed = raw_imputed.astype(np.uint8)
     target_observed = _observed(target_cells)
     left_out = _left_out(pair, source_cells, present)
     source_observed = _observed(source_cells) & ~left_out
@@ -647,7 +678,7 @@ def _check_analysis(
         "observed_in_source": int(source_observed.sum()),
         "imputed": int(is_imputed.sum()),
         "nan_rows": target_tally.count(State.MISSING),
-        "imputed_mask_invalid": target_tally.flags_not_binary,
+        "imputed_mask_invalid": _invalid_mask(tgt, target_tally),
         **_marker_counts(source_tally, target_tally),
         # Present-but-infinite cells on both sides: reported, never a failure (issue #337).
         "infinite_cells": count_infinite_cells(source_cells) + count_infinite_cells(target_cells),
@@ -655,19 +686,65 @@ def _check_analysis(
         "observed_missing_in_target": int(
             (source_observed & ~(present & gather(target_observed))).sum()
         ),
-        "observed_marked_imputed": int((both & (gather(imputed) != 0)).sum()),
+        "observed_marked_imputed": int((both & (gather(raw_imputed) != 0)).sum()),
         "target_observed_not_in_source": int((clean & ~matched).sum()),
         "imputed_in_non_admitted": 0 if admitted else int(is_imputed.sum()),
         "imputed_outside_retained": int((is_imputed & outside).sum()) if admitted else 0,
         "missing_outside_retained": int((added & (tgt.state == State.MISSING) & outside).sum()),
         "se_out_of_range_left_out": int(left_out.sum()),
     }
+    diffs = _plane_mismatches(counts, source_cells, target_cells, both, at)
+    counts["n_mismatch"] = _n_mismatch(src.n, tgt.n, both, at)
+    return counts, diffs
+
+
+def _plane_mismatches(
+    counts: dict[str, int], source: _Cells, target: _Cells, both: np.ndarray, at: np.ndarray
+) -> dict[str, float]:
+    """Each plane's mismatch count, into `counts`, over the source-observed cells the target
+    holds (`both`, at target rows `at`); returned, each plane's largest difference."""
     diffs: dict[str, float] = {}
     for plane in _DIFF_PLANES:
         counts[f"{plane}_mismatch"], diffs[plane] = _plane_difference(
-            getattr(source_cells, plane)[both], getattr(target_cells, plane)[at[both]]
+            getattr(source, plane)[both], getattr(target, plane)[at[both]]
         )
-    return counts, diffs
+    return diffs
+
+
+def _n_mismatch(
+    source_n: np.ndarray | None, target_n: np.ndarray | None, both: np.ndarray, at: np.ndarray
+) -> int:
+    """Source-observed associations whose N the target does not hold exactly (spec §15.1:
+    an observed row keeps its source `n`), the missing code equal to itself. A target that
+    lost, or gained, the `n` plane holds no observed row's N."""
+    if source_n is None and target_n is None:
+        return 0
+    if source_n is None or target_n is None:
+        return int(both.sum())
+    held, kept = np.asarray(source_n)[both], np.asarray(target_n)[at[both]]
+    return int((~((held == kept) | (np.isnan(held) & np.isnan(kept)))).sum())
+
+
+def _imputed_flags(tgt: Inspection) -> np.ndarray:
+    """The target's mask as 0/1 flags (other values kept, for the binary count): a 0.4.0
+    target's flags are the one imputed predicate's (`imputed_from_codes`, spec §15.1)."""
+    flags: np.ndarray
+    if tgt.flags is None:
+        flags = np.zeros(len(tgt.z), dtype=np.uint8)
+    elif tgt.scored:
+        flags = imputed_from_codes(tgt.flags)
+    else:
+        flags = np.asarray(tgt.flags)
+    return flags
+
+
+def _invalid_mask(tgt: Inspection, tally: Tally) -> int:
+    """§20.4's `imputed_mask_invalid`, each cell once: a 0.3.x flag other than 0 or 1, or a
+    0.4.0 code the plane cannot hold (`_invalid_codes`: a code of 0, or a code other than
+    255 on a cell the reader reads as not present)."""
+    if not tgt.scored or tgt.flags is None:
+        return tally.flags_not_binary
+    return _invalid_codes(_Cells(tgt.z, tgt.se, tgt.eaf, codes=np.asarray(tgt.flags)))
 
 
 def _left_out(pair: _Pair, source_cells: _Cells, present: np.ndarray) -> np.ndarray:

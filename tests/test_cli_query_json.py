@@ -19,6 +19,7 @@ import opengwasdb.cli.main as cli
 from opengwasdb.cli.main import _emit_json, app
 from opengwasdb.store_reader.associations import Associations
 from opengwasdb.store_reader.stats import association_statistics
+from tests.cli_output import SCORED_TSV_TAIL, tsv_records
 
 #: The keys the Store Reader derives rather than reads (ADR 0104).
 DERIVED = ("beta", "pval", "log10_p")
@@ -281,3 +282,154 @@ def test_0_4_0_json_rows_carry_the_cpra_and_the_rsid(
     by_cpra = {row["cpra"]: row["rsid"] for row in rows}
     assert by_cpra["1:100003:T:C"] == "rs10"
     assert by_cpra.get("1:100009:G:A") is None
+
+
+# --- a 0.4.0 Reference-Completed Store: each row's score and effective N (spec §19) ---------
+
+
+@pytest.fixture(scope="module")
+def scored_dense_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`cpra_dense_store`'s study, completed so that Analysis a's 1:100016:A:G and
+    1:100021:A:G are imputed, each with a score (`test_cpra_completion`'s projection)."""
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.dense.complete import complete_dense_store
+    from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+    from tests.test_cpra_builds import build_study
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+
+    work = tmp_path_factory.mktemp("scored-dense-json")
+    observed = build_study(work / "observed", primary_genome(work / "grch38.bytes"))
+    completed = work / "completed.opengwasdb"
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        complete_dense_store(
+            observed, completed, PanelSource(write_panel(work / "panel"), "EUR"),
+            CompletionOptions(min_cor=0), byte_genome=work / "grch38.bytes",
+            dbsnp=study_dbsnp(work / "grch38.bytes"),
+        )
+    return completed
+
+
+#: Each command that prints associations, asked of `scored_dense_store` so that its answer
+#: holds an imputed row: (command, arguments, ogquery's question of the same rows).
+SCORED_COMMANDS = [
+    ("query-phewas", ("1:100016:A:G",), lambda q: q.phewas("1:100016:A:G")),
+    (
+        "query-range-phewas", ("1", "100000", "100030"),
+        lambda q: q.range_phewas("1", 100_000, 100_030),
+    ),
+    ("query-analysis", ("a",), lambda q: q.analysis("a")),
+    (
+        "query-lookup", ("1:100016:A:G,1:100003:T:C", "a,b"),
+        lambda q: q.lookup(["1:100016:A:G", "1:100003:T:C"], ["a", "b"]),
+    ),
+]
+# `query-top-hits` is asked of a Ragged release, whose imputed hit reaches a tier:
+# `test_ragged_sample_size.test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n`.
+
+
+@pytest.mark.parametrize(("command", "args", "ask"), SCORED_COMMANDS)
+def test_0_4_0_completed_json_rows_carry_r2_pred_and_effective_n(
+    scored_dense_store: Path, command: str, args: tuple[str, ...], ask
+) -> None:
+    """Spec §19: on a 0.4.0 Reference-Completed release every command that prints
+    associations adds `r2_pred` and `effective_n`, the reader's own values on an imputed
+    row and `null` on any other; the TSV as the two columns just before
+    `association_status`, which stays last (#556), `.` on any other row."""
+    from ogquery.release import open_release
+
+    result = _run(command, str(scored_dense_store), *args, "--format", "json")
+    assert result.exit_code == 0, (result.output, result.exception)
+    rows = _strict(result.stdout)
+    with open_release(scored_dense_store).query() as query:
+        record = ask(query)
+    assert len(rows) == record.count
+    imputed = 0
+    for k, row in enumerate(rows):
+        assert {"r2_pred", "effective_n"} <= set(row)
+        if row["association_status"] == "imputed":
+            imputed += 1
+            assert row["r2_pred"] == float(record["r2_pred"][k])
+            assert row["effective_n"] == float(record["effective_n"][k])
+            assert 0 < row["r2_pred"] < 1 and row["effective_n"] > 0
+        else:
+            assert row["r2_pred"] is None and row["effective_n"] is None
+    assert imputed, f"fixture: {command} answers an imputed row"
+
+    for variant_info in ([], ["--variant-info"]):
+        printed = _run(command, str(scored_dense_store), *args, *variant_info)
+        assert printed.exit_code == 0, (printed.output, printed.exception)
+        header, records = tsv_records(printed.stdout)
+        assert header[-4:] == ["eaf", *SCORED_TSV_TAIL], header
+        assert len(records) == record.count
+        for k, tsv_row in enumerate(records):
+            for key in ("r2_pred", "effective_n"):
+                value = float(record[key][k])
+                assert tsv_row[key] == ("." if np.isnan(value) else repr(value)), (k, key)
+
+
+def test_a_0_3_completed_release_prints_neither_score_key(
+    digest_releases: dict[str, Path],
+) -> None:
+    """A 0.3-series Reference-Completed release keeps `imputed` and has no score: its
+    JSON rows carry neither `r2_pred` nor `effective_n`, and its TSV has neither column."""
+    from ogquery.release import open_release
+
+    store = digest_releases["dense_completed"]
+    with open_release(store).query() as query:
+        ids = [str(row["analysis_id"]) for row in query.analyses_table().values()]
+    printed = []
+    for analysis in ids:
+        result = _run("query-analysis", str(store), analysis, "--format", "json")
+        assert result.exit_code == 0, (result.output, result.exception)
+        printed.extend(_strict(result.stdout))
+    assert any(row["association_status"] == "imputed" for row in printed), "fixture: completed"
+    assert not any({"r2_pred", "effective_n"} & set(row) for row in printed)
+    for variant_info in ([], ["--variant-info"]):
+        tsv = _run("query-analysis", str(store), ids[0], *variant_info)
+        assert tsv.exit_code == 0, (tsv.output, tsv.exception)
+        header, _ = tsv_records(tsv.stdout)
+        assert header[-1] == "association_status" and not {"r2_pred", "effective_n"} & set(header)
+
+
+#: SHA-256 of each 0.3 Reference-Completed digest release's `query-analysis` TSV, every
+#: Analysis in turn, without and with `--variant-info`, as printed before #556 placed the
+#: 0.4.0 score columns: a 0.3 release's TSV is byte-unchanged by them.
+_TSV_0_3_SHA256 = {
+    ("dense_completed", False):
+        "9253123dee2d14f5f51375b2e280e516ba2e90b2b6144709083698198cfcb3c7",
+    ("dense_completed", True):
+        "33e1b78e28e1e45fbca570a1e81458004ce8c1dfb7264da49f37c62126a7e6d1",
+    ("ragged_completed", False):
+        "3821b4ba01b95506fccdb86cc9c283d36d6f9b2de91f1e7ac659ea132215cda3",
+    ("ragged_completed", True):
+        "d6d4724c40225c3c3495ccc77ff6a8b42d22ed6a550ff3b11737102d871e9217",
+    ("hybrid_completed", False):
+        "d363f98e0f8f716a8475bc7474233ac012e59f268d80254070e23edad3c3fb83",
+    ("hybrid_completed", True):
+        "7550abc3a9e8759e00207e9bea94f5d889d42b58a61c7042f7d8f4d338bd72e7",
+}
+
+
+@pytest.mark.parametrize(("release", "variant_info"), sorted(_TSV_0_3_SHA256))
+def test_a_0_3_completed_release_s_tsv_is_byte_unchanged(
+    digest_releases: dict[str, Path], release: str, variant_info: bool,
+) -> None:
+    """The 0.4.0 score columns' place (spec §19) touches no 0.3 release's TSV: each Analysis's
+    `query-analysis` output is the bytes it was, its last column `association_status`."""
+    import hashlib
+
+    from ogquery.release import open_release
+
+    store = digest_releases[release]
+    with open_release(store).query() as query:
+        ids = [str(row["analysis_id"]) for row in query.analyses_table().values()]
+    digest = hashlib.sha256()
+    for analysis in ids:
+        tsv = _run("query-analysis", str(store), analysis, *(["--variant-info"] * variant_info))
+        assert tsv.exit_code == 0, (tsv.output, tsv.exception)
+        header, records = tsv_records(tsv.stdout)
+        assert header[-1] == "association_status" and records, "fixture: rows to pin"
+        digest.update(tsv.stdout.encode())
+    assert digest.hexdigest() == _TSV_0_3_SHA256[release, variant_info], digest.hexdigest()

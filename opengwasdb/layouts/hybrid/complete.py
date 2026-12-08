@@ -28,14 +28,19 @@ observation, not a guess) in place of whatever dense completion computed there,
 and excludes it from the rebuilt overflow -- so no association ever needs to
 choose between the two components, and no real observation is ever discarded in
 favour of an estimate (issue #99).
+
+A 0.4.0 completion checkpoints its Dense pass beside the destination and keeps it until the
+Hybrid is published, so an interrupted one is resumed (`resume_hybrid_completion`, #569):
+the Dense pass from its checkpointed blocks, then the phases above, unchanged.
 """
 
 from __future__ import annotations
 
 import logging
+import shutil
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -44,13 +49,28 @@ import numpy as np
 
 from opengwasdb import top_hits
 from opengwasdb.admission.membership import read_membership_counts
+from opengwasdb.completion.checkpoint import (
+    HYBRID_COMPLETION_KEY,
+    SOURCE_IDENTITY_KEY,
+    checkpoint_dir_for,
+    checkpoint_options,
+    read_checkpoint_params,
+    require_fresh_destination,
+    require_recorded,
+    source_identity,
+)
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
 from opengwasdb.completion.keys import source_records
-from opengwasdb.completion.ld_panel import PanelSource, panel_digest
+from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
-from opengwasdb.completion.naming import completion_dbsnp, dbsnp_checkpoint_inputs
+from opengwasdb.completion.naming import (
+    completion_dbsnp,
+    dbsnp_checkpoint_inputs,
+    resume_completion_dbsnp,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
+from opengwasdb.completion.schema import N_BELOW_FLOOR
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
@@ -62,10 +82,16 @@ from opengwasdb.encoding.association_codec import (
     storable,
 )
 from opengwasdb.encoding.planes import write_dense_cells
+from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.layouts.dense.build import write_analyses_tsv
-from opengwasdb.layouts.dense.complete import start_dense_completion
+from opengwasdb.layouts.dense.complete import (
+    CompletionResult,
+    FloorSkips,
+    resume_dense_pass,
+    start_dense_completion,
+)
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes as build_dense_top_hit_indexes
 from opengwasdb.layouts.hybrid.build import require_panel_mapped, write_variant_table
 from opengwasdb.layouts.hybrid.increment import (
@@ -85,8 +111,15 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
-from opengwasdb.store.arrays import SE_EXACT, open_group_for_write
+from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
 from opengwasdb.store.collisions import CollisionRecord, recorded
+from opengwasdb.store.observed_maf_floor import (
+    ObservedMafFloors,
+    below_floor_note,
+    below_floor_total,
+    recorded_floors,
+    sequence_floors,
+)
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
     OpenGWASDBStore,
@@ -116,7 +149,12 @@ class HybridCompletionError(RuntimeError):
     """A completed Hybrid release cannot be written as the format requires."""
 
 
-__all__ = ["HybridCompletionError", "HybridCompletionResult", "complete_hybrid_store"]
+__all__ = [
+    "HybridCompletionError",
+    "HybridCompletionResult",
+    "complete_hybrid_store",
+    "resume_hybrid_completion",
+]
 
 
 @dataclass(frozen=True)
@@ -128,6 +166,9 @@ class HybridCompletionResult:
     n_off_panel: int
     n_overflow: int
     n_imputed: int
+    #: The targets its Dense Component's blocks skipped below an Analysis's observed MAF
+    #: floor (#565); None for a 0.3 completion, which has none.
+    n_below_floor: int | None = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +182,9 @@ class _CompletedDense:
     alid_to_row: dict[str, int]
     encoding: StoreEncoding
     n_imputed: int
+    n_below_floor: int | None = None
+    #: What judged the cells the Dense pass skipped below the floor (#565); None for 0.3.
+    skips: FloorSkips | None = None
 
 
 @dataclass(frozen=True)
@@ -229,23 +273,153 @@ def complete_hybrid_store(
     src_manifest = source.manifest
     with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
         naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
-        _check_increment_completion(src_manifest, dst, panel, options, genome, naming, increment_of)
-        return _complete_hybrid(
-            src, dst, src_manifest, panel, options, genome, naming, recorded(source),
+        dense_pass = _StartedPass.of(src, src_manifest, dst, options, genome, naming, increment_of)
+        gated = _check_increment_completion(
+            src_manifest, dst, panel, options, genome, naming, increment_of
         )
+        return _complete_hybrid(
+            src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
+            dense_pass,
+        )
+
+
+def resume_hybrid_completion(
+    checkpoint_dir: str | Path, *, n_workers: int = 1,
+) -> HybridCompletionResult:
+    """Resume an interrupted 0.4.0 `complete_hybrid_store` from its checkpoint (#569): the
+    Dense pass from the blocks it checkpointed (`resume_dense_pass`), then the Hybrid's own
+    phases, as the uninterrupted run makes them. Everything else is what the checkpoint
+    records: the source, destination, panel, options, Byte Genome, dbSNP table and any
+    `--increment-of`. Each is held to the checkpoint before the pass resumes, and refused by
+    name where it changed: the Hybrid source's manifest (`SOURCE_IDENTITY_KEY`), the dbSNP
+    files, a CPRA Increment's pins, and, by the Dense resume's own checks, its component, its
+    Analyses' sample sizes and floors (the whole Analysis's, its Overflow's included), its
+    panel and its Gram cache."""
+    checkpoint = Path(checkpoint_dir)
+    params = read_checkpoint_params(checkpoint)
+    record = params.get(HYBRID_COMPLETION_KEY)
+    if not isinstance(record, Mapping):
+        raise ValueError(
+            f"{checkpoint} records no Hybrid completion ({HYBRID_COMPLETION_KEY}): a Dense "
+            "completion's checkpoint is resumed with complete-dense-resume"
+        )
+    src, dst = Path(record["source_path"]), Path(record["dest_path"])
+    source = _open_observed_hybrid_source(src)
+    src_manifest = source.manifest
+    require_recorded(record, SOURCE_IDENTITY_KEY, source_identity(src, src_manifest))
+    panel = PanelSource(params["ld_dir"], params["ancestry"], params["ld_panel_id"])
+    options = replace(checkpoint_options(params, n_workers), overwrite=bool(record["overwrite"]))
+    where = f"source release {src}"
+    with completion_genome(src_manifest, params.get("byte_genome"), source=where) as genome:
+        naming = resume_completion_dbsnp(src_manifest, genome, params, layout="Hybrid")
+        gated = _check_increment_completion(
+            src_manifest, dst, panel, options, genome, naming, record["increment_of"]
+        )
+        return _complete_hybrid(
+            src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
+            _ResumedPass(checkpoint, params),
+        )
+
+
+@dataclass(frozen=True)
+class _StartedPass:
+    """A Hybrid completion's Dense pass from its start. A 0.4.0 one checkpoints beside the
+    Hybrid's destination (`checkpoint_dir_for`), not in the staged release an interrupted
+    completion discards, and records itself there (`HYBRID_COMPLETION_KEY`) with the dbSNP
+    files it pins, so it can be resumed (`_ResumedPass`, #569); the checkpoint is removed
+    once the Hybrid is published. A 0.3 one checkpoints in the staged release, as it always
+    has (``checkpoint`` None)."""
+
+    checkpoint: Path | None = None
+    #: What the pass adds to its checkpoint's `build_params.json`.
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def of(
+        cls, src: Path, src_manifest: StoreManifest, dst: Path, options: CompletionOptions,
+        genome: CompletionGenome | None, naming: BuildDbsnp | None,
+        increment_of: str | Path | None,
+    ) -> _StartedPass:
+        """A new pass, refused where its checkpoint is there already, naming the command that
+        resumes it, unless ``--overwrite`` discards it, as `complete-dense` refuses its own.
+        The pass then claims the checkpoint (`start_checkpoint`), and never discards one."""
+        if genome is None:
+            return cls()
+        checkpoint = checkpoint_dir_for(dst)
+        require_fresh_destination(
+            dst, checkpoint, options.overwrite, f"complete-hybrid-resume {checkpoint}"
+        )
+        record = {
+            "source_path": str(src.resolve()),
+            # As `complete-dense` records its destination (`_run_params`).
+            "dest_path": str(dst.resolve()),
+            "overwrite": options.overwrite,
+            "increment_of": None if increment_of is None else str(Path(increment_of).resolve()),
+            SOURCE_IDENTITY_KEY: source_identity(src, src_manifest),
+        }
+        return cls(checkpoint, {**dbsnp_checkpoint_inputs(naming), HYBRID_COMPLETION_KEY: record})
+
+    def run(
+        self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
+        genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
+        also_observed: ObservedMafFloors | None,
+    ) -> CompletionResult:
+        """Complete ``source``, the Dense Component, to ``dst`` from the start."""
+        return start_dense_completion(
+            source, dst, panel, options, None, genome, naming=naming,
+            checkpoint_params=self.params, gated=gated, also_observed=also_observed,
+            checkpoint_dir=self.checkpoint,
+        )
+
+    def published(self) -> None:
+        """The Hybrid release is published: its checkpoint has nothing left to resume."""
+        if self.checkpoint is not None:
+            shutil.rmtree(self.checkpoint)
+
+
+@dataclass(frozen=True)
+class _ResumedPass:
+    """A Hybrid completion's Dense pass resumed from the checkpoint at ``checkpoint``, whose
+    `build_params.json` is ``params``, under the same options and the same floors."""
+
+    checkpoint: Path
+    params: dict[str, Any]
+
+    def run(
+        self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
+        genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
+        also_observed: ObservedMafFloors | None,
+    ) -> CompletionResult:
+        """Complete ``source``, the Dense Component, to ``dst`` from the checkpoint. The
+        resumed pass verifies the panel against the checkpoint itself, so ``panel`` and
+        ``gated`` are not read."""
+        return resume_dense_pass(
+            self.checkpoint, self.params, source, genome, naming, options, dst=dst,
+            also_observed=also_observed,
+        )
+
+    def published(self) -> None:
+        """The Hybrid release is published: its checkpoint has nothing left to resume."""
+        shutil.rmtree(self.checkpoint)
+
+
+#: How a Hybrid completion runs its Dense pass: from the start, or from a checkpoint.
+_DensePass = _StartedPass | _ResumedPass
 
 
 def _check_increment_completion(
     manifest: StoreManifest, destination: Path, panel: PanelSource, options: CompletionOptions,
     genome: CompletionGenome | None, naming: BuildDbsnp | None,
     increment_of: str | Path | None,
-) -> None:
+) -> BoundPanel | None:
+    """A CPRA Increment's inputs held to its SOURCE's, and the panel its preflight gated, which
+    its Dense Component completes against (`_check_increment_panel`); None for another source."""
     if genome is None or INCREMENT_OF not in manifest.provenance:
         if increment_of is not None:
             raise PinError("--increment-of on complete-hybrid applies only to a CPRA Increment")
-        return
+        return None
     target = _increment_source(manifest, destination, increment_of)
-    _check_increment_inputs(manifest, panel, options, genome, naming, target)
+    return _check_increment_inputs(manifest, panel, options, genome, naming, target)
 
 
 def _increment_source(
@@ -269,7 +443,7 @@ def _increment_source(
 def _check_increment_inputs(
     manifest: StoreManifest, panel: PanelSource, options: CompletionOptions,
     genome: CompletionGenome, naming: BuildDbsnp | None, target: IncrementTarget,
-) -> None:
+) -> BoundPanel:
     """The Increment's completion reads SOURCE's references, panel and settings."""
     if manifest.provenance[INCREMENT_OF] != target.as_record():
         raise PinError("the Increment's provenance.increment_of differs from the completed SOURCE")
@@ -279,19 +453,27 @@ def _check_increment_inputs(
         raise PinError("the Byte Genome SHA-256 differs from the Increment's SOURCE")
     if dbsnp_checkpoint_inputs(naming).get("dbsnp_inputs") != target.pins.values["dbsnp_inputs"]:
         raise PinError("the consumed dbSNP files differ from the Increment's source record")
-    _check_increment_panel(panel, options, target)
+    return _check_increment_panel(panel, options, genome, target)
 
 
 def _check_increment_panel(
-    panel: PanelSource, options: CompletionOptions, target: IncrementTarget,
-) -> None:
-    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh."""
-    if (panel.ancestry != target.pins.values["ld_ancestry"]
-            or panel_digest(panel.path, panel.ancestry) != target.pins.values["ld_panel_digest"]):
+    panel: PanelSource, options: CompletionOptions, genome: CompletionGenome,
+    target: IncrementTarget,
+) -> BoundPanel:
+    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh. The
+    panel's inputs are bound and it is opened through the one gate on the Increment's genome
+    (`bound_cpra_panel`), so a CPRA-native panel made on another is refused, naming both, before
+    any of its files is hashed. The panel it gated is the one its Dense Component reads, under
+    the same bound inputs: one check, and no path read again that may name another panel."""
+    if panel.ancestry != target.pins.values["ld_ancestry"]:
+        raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
+    gated = bound_cpra_panel(panel.path, panel.ancestry, genome.handle)
+    if gated.opened.digest != target.pins.values["ld_panel_digest"]:
         raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
     dense = open_store(target.path / "dense").manifest.provenance["completion"]
     if options.min_cor != dense.get("min_cor") or options.thresh != dense.get("pca_thresh"):
         raise PinError("the Completion min-cor or thresh differs from the Increment's SOURCE")
+    return gated
 
 
 def _complete_hybrid(
@@ -303,6 +485,8 @@ def _complete_hybrid(
     genome: CompletionGenome | None,
     naming: BuildDbsnp | None,
     collision_record: CollisionRecord | None,
+    gated: BoundPanel | None,
+    dense_pass: _DensePass,
 ) -> HybridCompletionResult:
     with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:
         if genome is not None:
@@ -315,6 +499,8 @@ def _complete_hybrid(
             options,
             genome,
             naming,
+            gated,
+            dense_pass,
         )
         # Phase 2: read the source overflow once, fold panel crossovers into
         # the completed component, and rebuild the shared union axis.
@@ -331,10 +517,14 @@ def _complete_hybrid(
             staged, src_manifest, options.release_id,
             _root_analyses(src, analyses, written.left_out), axis, overflow, written,
         )
+    dense_pass.published()
 
+    # The skips the fold left: a crossover over a skipped cell takes it off (`_unskipped`).
+    n_below_floor = None if dense.n_below_floor is None else below_floor_total(analyses)
     print(
         f"Hybrid completion done: {axis.n_imputed:,} imputed dense cells held after the "
         f"Overflow fold, {written.n_associations:,} overflow associations"
+        f"{below_floor_note(n_below_floor)}"
     )
     return HybridCompletionResult(
         output_path=dst,
@@ -344,6 +534,7 @@ def _complete_hybrid(
         n_off_panel=axis.n_off_panel,
         n_overflow=written.n_associations,
         n_imputed=axis.n_imputed,
+        n_below_floor=n_below_floor,
     )
 
 
@@ -365,6 +556,8 @@ def _complete_dense_component(
     options: CompletionOptions,
     genome: CompletionGenome | None,
     naming: BuildDbsnp | None,
+    gated: BoundPanel | None,
+    dense_pass: _DensePass,
 ) -> _CompletedDense:
     """Run the dense reference-completion pipeline unchanged on the Dense
     Component, then read back the completed axis and plan it recorded.
@@ -375,16 +568,19 @@ def _complete_dense_component(
     """
     log.info("Completing Dense Component via the dense reference-completion pipeline")
     dense_dir = dense_component_path(staged_path)
-    dense_result = start_dense_completion(
+    overflow_floors = None if genome is None else _overflow_floors(src)
+    dense_result = dense_pass.run(
         open_store(dense_component_path(src)),
         dense_dir,
         panel,
         # The Overflow fold replaces some of this pass's imputed cells, so the total is the
-        # Hybrid's to state, after it (#545).
-        replace(options, overwrite=True, report_totals=False),
-        None,
+        # Hybrid's to state, after it (#545). The pass never discards a checkpoint: only the
+        # caller's --overwrite does, before it starts (`_StartedPass.of`).
+        replace(options, report_totals=False),
         genome,
-        naming=naming,
+        naming,
+        gated,
+        overflow_floors,
     )
     dense = open_store(dense_dir)
     with closing(dense.variant_axis(aliases=False)) as dense_axis:
@@ -398,7 +594,24 @@ def _complete_dense_component(
         # the `eaf_reference` completion added.
         encoding=dense.manifest.encoding,
         n_imputed=dense_result.n_imputed,
+        n_below_floor=dense_result.n_below_floor,
+        skips=dense_result.skips,
     )
+
+
+def _overflow_floors(src: Path) -> ObservedMafFloors | None:
+    """The observed MAF floors of the source's Ragged Overflow (#565): an Analysis's floor
+    is of every association it observes, its Overflow's with its Dense Component's, which
+    the Dense pipeline takes the lower of (`start_dense_completion`'s ``also_observed``).
+    None where the source's `analyses.tsv` records the floors (#568): a Hybrid build records
+    each over both components, and the Dense pipeline reads them from it."""
+    analyses = read_analysis_records(src / "analyses.tsv")
+    if recorded_floors(analyses) is not None:
+        return None
+    reader = CsrReader.open(
+        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
+    )
+    return sequence_floors(reader, [a.analysis_id for a in analyses])
 
 
 # ── Phase 2: crossover fold + shared-axis rebuild ───────────────────────────
@@ -625,13 +838,15 @@ def _root_analyses(
 @dataclass(frozen=True)
 class _Overwritten:
     """The Dense cells the crossover fold is about to replace, read once before it
-    writes, per Analysis: how many are imputed and how many missing (#362), and their SE
-    codes counted as the Dense pass counted them (#390), None for a plane with no
-    residual SE."""
+    writes, per Analysis: how many are imputed and how many missing (#362), how many of
+    the missing ones the Dense pass skipped below the Analysis's observed MAF floor rather
+    than failed to impute (#565, `FloorSkips`), and their SE codes counted as the Dense pass
+    counted them (#390), None for a plane with no residual SE."""
 
     imputed: np.ndarray
     missing: np.ndarray
     se: SeExceptionCounts | None
+    skipped: np.ndarray
 
     @classmethod
     def read(
@@ -652,10 +867,16 @@ class _Overwritten:
         if dense.encoding.se.is_residual:
             se = SeExceptionCounts.zeros(overflow.n_analyses)
             se.add(root["se"].vindex[rows, analyses], analyses, imputed.astype(np.uint8))
+        missing = status == Status.MISSING
+        skipped = (
+            missing & dense.skips.skipped(rows, analyses) if dense.skips is not None
+            else np.zeros(len(rows), dtype=bool)
+        )
         return cls(
             np.bincount(analyses[imputed], minlength=overflow.n_analyses),
-            np.bincount(analyses[status == Status.MISSING], minlength=overflow.n_analyses),
+            np.bincount(analyses[missing], minlength=overflow.n_analyses),
             se,
+            np.bincount(analyses[skipped], minlength=overflow.n_analyses),
         )
 
 
@@ -683,8 +904,10 @@ def _publish_crossover_records(
     analyses = _read_analyses(dense.dir)
     completion = dict(store.manifest.provenance["completion"])
     if overwritten is not None:
-        analyses = _reclaimed(analyses, dense, src, overwritten.imputed)
-        completion |= _less_overwritten(completion, overwritten, folded_se)
+        analyses = _unskipped(_reclaimed(analyses, dense, src, overwritten.imputed), overwritten)
+        completion |= _less_overwritten(
+            completion, overwritten, folded_se, floored=dense.skips is not None
+        )
     if left_out.any():
         log_se_out_of_range(
             left_out, [a.analysis_id for a in analyses], where="complete-hybrid, the crossovers"
@@ -702,14 +925,16 @@ def _publish_crossover_records(
 
 def _less_overwritten(
     completion: Mapping[str, Any], overwritten: _Overwritten,
-    folded_se: SeExceptionCounts | None,
+    folded_se: SeExceptionCounts | None, *, floored: bool,
 ) -> dict[str, Any]:
     """The completion record's totals less the cells the fold overwrote, and its
     `se_exceptions` less theirs plus the fold's own, for a residual SE (#362, #390)."""
     corrected: dict[str, Any] = {
         "n_imputed": int(completion["n_imputed"]) - int(overwritten.imputed.sum()),
+        # A skipped cell is not among the failed ones (#565), so only a failed one is taken off.
         "n_missing_imputation_failed": (
-            int(completion["n_missing_imputation_failed"]) - int(overwritten.missing.sum())
+            int(completion["n_missing_imputation_failed"])
+            - int((overwritten.missing - overwritten.skipped).sum())
         ),
         # What the crossover overwrote, which a block's quality row still counts as an
         # attempt (spec §12): `completion.quality_counts` needs it to judge the row.
@@ -718,6 +943,10 @@ def _less_overwritten(
             "n_missing": overwritten.missing.tolist(),
         },
     }
+    if floored:
+        # Of the missing ones, those skipped below the floor: `completion.below_floor_total`
+        # holds the skip total to the blocks' rows less these (#565 fix round 2).
+        corrected["crossover_overwritten"][N_BELOW_FLOOR] = overwritten.skipped.tolist()
     if overwritten.se is not None and folded_se is not None:
         record = corrected_se_exception_record(
             completion["se_exceptions"], overwritten.se, folded_se
@@ -725,6 +954,20 @@ def _less_overwritten(
         report_se_exceptions(record, where="complete-hybrid")
         corrected["se_exceptions"] = record
     return corrected
+
+
+def _unskipped(analyses: list[Analysis], overwritten: _Overwritten) -> list[Analysis]:
+    """``analyses`` with each skip total below the floor less the skipped cells the crossover
+    filled with an observation (#565); a 0.3 completion's records none."""
+    return [
+        a if a.completion_n_below_floor_total is None else replace(
+            a, completion_n_below_floor_total=str(
+                int(a.completion_n_below_floor_total)
+                - int(overwritten.skipped[int(a.analysis_index)])
+            ),
+        )
+        for a in analyses
+    ]
 
 
 def _reclaimed(
@@ -1040,7 +1283,7 @@ def _write_crossover_cells(
             values.z,
             values.se,
             values.eaf if "eaf" in root else None,
-            imputed=np.zeros(len(row_idx), dtype=np.uint8),
+            imputed=np.zeros(len(row_idx), dtype=np.uint8) if "imputed" in root else None,
         ),
         Placement.pairs(row_idx, col_idx, int(root["z"].shape[1])),
         where="complete-hybrid, a crossover fold",
@@ -1049,6 +1292,10 @@ def _write_crossover_cells(
     )
     _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
     write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
+    if R2_PRED in root:
+        # A 0.4.0 component marks an observed cell by code 255 and no score (§15.1): the
+        # crossover is an observation, so it stands in place of whatever fill was there.
+        write_shard_cells(root[R2_PRED], row_idx, col_idx, np.full(len(row_idx), R2_NONE, np.uint8))
     _fold_exact_se(root, row_idx, col_idx, values.se)
     se_codes: np.ndarray = encoded.se
     return se_codes

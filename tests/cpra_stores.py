@@ -94,6 +94,20 @@ _SSF_HEADER = (
 )
 
 
+def zarr_values(store: Path) -> dict[str, tuple[str, bytes]]:
+    """Every array under the release's `data.zarr`, by path: its dtype and its values' bytes.
+    Two releases with equal digests hold the same array values (a straight-through and a
+    resumed completion, say), whatever their chunk files' compressed bytes."""
+    import zarr
+
+    from tests.ld.store_copies import arrays
+
+    return {
+        path: (str(array.dtype), np.asarray(array[...]).tobytes())
+        for path, array in arrays(zarr.open_group(store / "data.zarr", mode="r"))
+    }
+
+
 def axis_cpras(store: Path) -> list[str]:
     """The release's Variant Index, each row's CPRA, read through ogquery's 0.4.0 reader."""
     axis = open_release(store).variant_axis(aliases=False)
@@ -176,6 +190,62 @@ def manifest_drops(store: Path) -> dict[str, int]:
     """The non-zero reasons of the manifest's `provenance.admission`."""
     manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
     return {k: v for k, v in manifest["provenance"]["admission"]["dropped"].items() if v}
+
+
+def analyses_column(store: Path, column: str) -> dict[str, str]:
+    """Each Analysis's ``column`` in the release's `analyses.tsv`, by `analysis_id`; the
+    column must be there."""
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    table = read_analyses(store / "analyses.tsv")
+    assert column in table.fieldnames, f"{store.name}'s analyses.tsv records no {column}"
+    return {row["analysis_id"]: row[column] for row in table.rows}
+
+
+def assert_records_its_observed_floors(store: Path, worked: Mapping[str, float]) -> None:
+    """A 0.4.0 build records each Analysis's Observed MAF Floor in `analyses.tsv` (#568):
+    the floor ``worked`` by hand from its source rows, to the stored frequency's precision
+    (so the fixture holds a floor, not a blank), and, exactly, the owner's derivation from
+    the frequencies the release stores (`observed_maf_floor.release_floors`)."""
+    from opengwasdb.model.analyses import OBSERVED_MAF_FLOOR
+    from opengwasdb.store.observed_maf_floor import release_floors
+
+    recorded = analyses_column(store, OBSERVED_MAF_FLOOR)
+    assert {k: float(recorded[k]) for k in worked} == pytest.approx(worked, abs=1e-3), recorded
+    assert recorded == dict(release_floors(store).texts())
+
+
+def without_observed_floors(store: Path) -> None:
+    """``store`` as a 0.4.0 build before #568 wrote it: no `observed_maf_floor` column."""
+    from opengwasdb.model.analyses import OBSERVED_MAF_FLOOR
+
+    set_analyses_cells(store, OBSERVED_MAF_FLOOR, None)
+
+
+def set_analyses_cells(
+    store: Path, column: str, value: str | None, only: str | None = None
+) -> None:
+    """Rewrite ``store``'s `analyses.tsv` with ``column`` set to ``value`` for Analysis
+    ``only`` (every Analysis when None), or, with ``value`` None, without ``column``: a
+    tampered record, read and written back by the package's own reader and writer."""
+    from opengwasdb.model.analyses import write_analyses
+    from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+
+    path = store / "analyses.tsv"
+    table = read_analyses(path)
+    assert column in table.fieldnames, f"fixture: {path} has no {column}"
+    held = {row["analysis_id"] for row in table.rows}
+    assert only is None or only in held, f"fixture: {path} holds no Analysis {only!r}"
+    if value is None:
+        fieldnames = tuple(name for name in table.fieldnames if name != column)
+        rows = tuple({k: v for k, v in row.items() if k != column} for row in table.rows)
+    else:
+        fieldnames = table.fieldnames
+        rows = tuple(
+            {**row, column: value} if only in (None, row["analysis_id"]) else row
+            for row in table.rows
+        )
+    write_analyses(path, AnalysesTable(fieldnames=fieldnames, rows=rows))
 
 
 #: The pins `matches_cpra_pin` compares 0.4.0 fixture builds with (#537).

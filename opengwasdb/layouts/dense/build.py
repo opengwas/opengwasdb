@@ -57,6 +57,7 @@ from opengwasdb.readers.interface import StreamTally, undeclared_rows
 from opengwasdb.readers.orientation import swap_one
 from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.arrays import compressor
+from opengwasdb.store.observed_maf_floor import with_release_floors
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
@@ -204,10 +205,21 @@ def build_dense_observed_store(
         )
         _write_zarr(staged, (z, se, eaf), coefficients, chunk_shape, encoding)
         build_top_hit_indexes(staged.path, encoding=encoding)
-        write_analyses_tsv(
-            staged.path, with_se_out_of_range(add_hit_counts(staged.path, analyses), left_out)
-        )
+        _write_analyses(staged.path, analyses, left_out, floors=cpra is not None)
         return DenseBuildResult(output_path=out, n_variants=len(variants), n_analyses=len(analyses))
+
+
+def _write_analyses(
+    path: Path, analyses: list[Analysis], left_out: np.ndarray, *, floors: bool
+) -> None:
+    """Write analyses.tsv once the arrays and top-hit index are in place.
+
+    A 0.4.0 build (``floors``) records each Analysis's Observed MAF Floor, read back
+    from the frequencies it stored (#568).
+    """
+    if floors:
+        analyses = with_release_floors(path, analyses)
+    write_analyses_tsv(path, with_se_out_of_range(add_hit_counts(path, analyses), left_out))
 
 
 def _require_naming(cpra: CpraBuild | None, dbsnp: BuildDbsnp | None) -> None:

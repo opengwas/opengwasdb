@@ -6,10 +6,13 @@ atomically, independent of every other block's.
 """
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import shutil
-from collections.abc import Iterable, Iterator
+import uuid
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,10 +22,14 @@ import numpy as np
 
 from opengwasdb.completion.genome import CompletionGenome
 from opengwasdb.completion.ld_panel import (
+    OpenedPanel,
     PanelIdentity,
     PanelSource,
     check_panel_has_chromosomes,
 )
+from opengwasdb.completion.options import CompletionOptions
+from opengwasdb.completion.r2_score import recorded_gram_cache
+from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
 from opengwasdb.model.ld_panel_files import (
@@ -33,6 +40,7 @@ from opengwasdb.model.ld_panel_files import (
     panel_path_lost,
     scan_panel_inputs,
 )
+from opengwasdb.store.observed_maf_floor import FLOORS_KEY, ObservedMafFloors
 from opengwasdb.store_reader.manifest import StoreManifest
 
 #: Most ALIDs are short (chr:pos:a1:a2), and a fixed-width byte string holds
@@ -40,6 +48,9 @@ from opengwasdb.store_reader.manifest import StoreManifest
 #: ADR 0079) is never cut to fit: it is held whole beside them (`split_alids`),
 #: because a width taken from the longest ALID would give every row of a
 #: Store's axis that width (OGS-00013's longest is 761 bytes, its median 15).
+#: The key of ``build_params.json`` that holds a CPRA-native panel's lineage, as the one gate
+#: verified it when the checkpoint was started (ADR 0114 §5).
+LINEAGE_KEY = "ld_panel_lineage"
 ALID_WIDTH = 64
 ALID_DTYPE = f"S{ALID_WIDTH}"
 
@@ -63,54 +74,189 @@ def is_long(encoded: bytes) -> bool:
 #: **3** (#361): a fill's ALID is held whole. Format 2 cut it to 64 bytes, so
 #: a checkpoint of it that holds a longer ALID has already lost which variant
 #: each such fill was for, and cannot be read right.
-CHECKPOINT_FORMAT = 3
+#:
+#: **4** (#557): every fill carries its ``uint8`` r2_pred code (``f_r2``). A
+#: format-3 checkpoint holds none, and nothing in it says what a fill's code
+#: would have been, so it is refused rather than read with a made-up code.
+CHECKPOINT_FORMAT = 4
 
 #: Format 5 stores the prepared CPRA keys separately from other block metadata.
 #: Format 4 could settle indels through a stale cached table and subtract rounded
 #: frequencies. A panel digest alone cannot verify those earlier results.
-CPRA_CHECKPOINT_FORMAT = 5
+#: Format 6 (#557, ADR 0116): every fill carries its ``uint8`` r2_pred code
+#: (``f_r2``), which a 0.4.0 Reference-Completed Store stores in place of the
+#: ``imputed`` mask. A format-5 checkpoint's fills have none, so it is refused.
+CPRA_CHECKPOINT_FORMAT = 6
+
+#: Why a resume refuses each earlier CPRA checkpoint format, by the format found.
+_OLDER_CPRA_FORMATS = {
+    4: "it could settle indels through a stale cached table",
+    5: "its fills carry no r2_pred code",
+}
 PREPARED_PANEL_DIR = "cpra-panel"
 
 
+#: The `build_params.json` key binding a CPRA checkpoint to its Analyses' reference N.
+SAMPLE_SIZES_KEY = "analysis_sample_sizes"
+
+
 def cpra_checkpoint_inputs(
-    source_path: Path, manifest: StoreManifest, genome: CompletionGenome
+    source_path: Path, manifest: StoreManifest, genome: CompletionGenome | None,
+    analyses_path: Path, floors: ObservedMafFloors | None,
 ) -> dict[str, object]:
-    """Identity of the immutable source release and the verified genome.
+    """Identity of the immutable source release, the verified genome, what the fit reads
+    of the source's Analysis table (`analysis_sample_sizes`), and each Analysis's observed
+    MAF floor (``floors``, `FLOORS_KEY`, #565); nothing for a 0.3 completion (no
+    ``genome``), which has no floor.
 
     The source and genome paths are recorded separately for reopening. The
     manifest hash also distinguishes replacements declaring the same IDs.
     """
+    if genome is None:
+        return {}
+    if floors is None:
+        raise AssertionError("a 0.4.0 completion floors its targets, so it binds its floors")
     return {
         "checkpoint_format": CPRA_CHECKPOINT_FORMAT,
         "byte_genome": str(genome.path),
         "byte_genome_digest": genome.digest,
-        "source_identity": {
-            "store_id": manifest.store_id,
-            "release_id": manifest.release_id,
-            "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
-        },
+        SOURCE_IDENTITY_KEY: source_identity(source_path, manifest),
+        SAMPLE_SIZES_KEY: analysis_sample_sizes(analyses_path),
+        FLOORS_KEY: analysis_record(floors.texts()),
     }
+
+
+#: The `build_params.json` key under which a Hybrid completion records itself in its Dense
+#: pass's checkpoint (#569): what `complete-hybrid-resume` reopens, and what
+#: `complete-dense-resume` refuses by.
+HYBRID_COMPLETION_KEY = "hybrid_completion"
+
+#: The `build_params.json` key binding a checkpoint to the release it completes.
+SOURCE_IDENTITY_KEY = "source_identity"
+
+
+def source_identity(source_path: Path, manifest: StoreManifest) -> dict[str, str]:
+    """The identity a checkpoint records of the release at ``source_path``: its ids and its
+    manifest's SHA-256, which also distinguishes replacements declaring the same ids."""
+    return {
+        "store_id": manifest.store_id,
+        "release_id": manifest.release_id,
+        "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
+    }
+
+
+def analysis_sample_sizes(analyses_path: Path) -> dict[str, Any]:
+    """What a 0.4.0 fit reads of the Analysis table at ``analyses_path``: each Analysis's id
+    and recorded ``sample_size``, as written, in ``analysis_index`` order (its reference N,
+    §12.2), and their SHA-256. A block checkpoint's fills were fitted, scored and scaled at
+    those N, so a resume is held to them (`require_same_cpra_inputs`)."""
+    records = sorted(read_analysis_records(analyses_path), key=lambda a: int(a.analysis_index))
+    return analysis_record((a.analysis_id, str(a.sample_size)) for a in records)
+
+
+def analysis_record(values: Iterable[tuple[str, str]]) -> dict[str, Any]:
+    """Each Analysis's id and one value of it as text, in ``analysis_index`` order, and their
+    SHA-256: how a 0.4.0 checkpoint binds what its fills depend on of each Analysis, its
+    reference N (`SAMPLE_SIZES_KEY`) and its observed MAF floor (`FLOORS_KEY`)."""
+    pairs = [[name, value] for name, value in values]
+    text = json.dumps(pairs, separators=(",", ":"))
+    return {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "analyses": pairs}
 
 
 def require_same_cpra_inputs(
     params: dict[str, Any], source_path: Path, manifest: StoreManifest,
-    genome: CompletionGenome | None,
+    genome: CompletionGenome | None, analyses_path: Path,
+    floors: ObservedMafFloors | None = None,
 ) -> None:
-    """Refuse old CPRA checkpoints and mismatched sources before resuming any writes."""
+    """Refuse old CPRA checkpoints and mismatched sources before resuming any writes:
+    ``floors`` are the observed MAF floors the source gives now, which must be those the
+    checkpoint's fills were floored by."""
     if genome is None and "checkpoint_format" not in params:
         return
-    if genome is None or params.get("checkpoint_format") != CPRA_CHECKPOINT_FORMAT:
+    if genome is None:
         raise ValueError(
-            "This checkpoint lacks a matching 0.4.0 source or current CPRA checkpoint format. "
+            "This checkpoint lacks a matching 0.4.0 source. "
             "Restore the source, or restart the completion with --overwrite"
         )
-    expected = cpra_checkpoint_inputs(source_path, manifest, genome)
-    for key in ("byte_genome_digest", "source_identity"):
-        if params.get(key) != expected[key]:
-            raise ValueError(
-                f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
-                f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
-            )
+    _require_current_cpra_format(params.get("checkpoint_format"))
+    expected = cpra_checkpoint_inputs(source_path, manifest, genome, analyses_path, floors)
+    for key in ("byte_genome_digest", SOURCE_IDENTITY_KEY):
+        require_recorded(params, key, expected[key])
+    _require_same_sample_sizes(params.get(SAMPLE_SIZES_KEY), expected[SAMPLE_SIZES_KEY])
+    _require_same_floors(params.get(FLOORS_KEY), expected[FLOORS_KEY])
+
+
+def require_recorded(params: Mapping[str, Any], key: str, expected: object) -> None:
+    """Refuse a checkpoint whose ``params`` record another ``key`` than the verified input
+    has, naming both: a resume would mix work done on two inputs."""
+    if params.get(key) != expected:
+        raise ValueError(
+            f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
+            f"has {expected!r}. Restore the input, or restart with --overwrite"
+        )
+
+
+def _require_same_floors(recorded: object, current: Any) -> None:
+    """Refuse a resume whose source gives other observed MAF floors than the checkpoint's
+    fills were floored by, naming each Analysis whose floor changed; or whose checkpoint
+    records none, as one written before completion floored its targets did (#565)."""
+    if recorded == current:
+        return
+    if not isinstance(recorded, dict) or "analyses" not in recorded:
+        raise ValueError(
+            f"This checkpoint records no {FLOORS_KEY}: its fills were not floored by the "
+            "observed MAF floor of each Analysis, so they cannot be resumed beside fills that "
+            "are. Restart the completion with --overwrite"
+        )
+    changed = _changed_values(recorded["analyses"], current["analyses"])
+    raise ValueError(
+        f"The observed MAF floor of Analysis {', '.join(changed)} changed since this "
+        "checkpoint was written: its fills were floored by the floor it recorded. "
+        "Restore the source, or restart the completion with --overwrite"
+    )
+
+
+def _require_same_sample_sizes(recorded: object, current: Any) -> None:
+    """Refuse a resume whose Analysis table records other reference N than the checkpoint's
+    fills were fitted at, naming each Analysis whose ``sample_size`` changed."""
+    if recorded == current:
+        return
+    if not isinstance(recorded, dict) or "analyses" not in recorded:
+        raise ValueError(
+            "This checkpoint records no Analysis sample sizes, so the reference N its fills "
+            "were fitted at is unknown; restart the completion with --overwrite"
+        )
+    changed = _changed_values(recorded["analyses"], current["analyses"])
+    raise ValueError(
+        f"The sample_size of Analysis {', '.join(changed)} changed since this checkpoint was "
+        "written: its fills were fitted, scored and scaled at the reference N it recorded. "
+        "Restore analyses.tsv, or restart the completion with --overwrite"
+    )
+
+
+def _changed_values(recorded: list[list[str]], current: list[list[str]]) -> list[str]:
+    """Each Analysis whose recorded value (its ``sample_size``, or its floor) differs, as
+    ``id ('old' -> 'new')``, ``absent`` where one side has no such Analysis; ``their
+    order`` where only the order differs."""
+    was: dict[str, str] = {analysis: size for analysis, size in recorded}
+    now: dict[str, str] = {analysis: size for analysis, size in current}
+    names = [*was, *(a for a in now if a not in was)]
+    return [
+        f"{a} ({was.get(a, 'absent')!r} -> {now.get(a, 'absent')!r})"
+        for a in names if was.get(a) != now.get(a)
+    ] or ["their order"]
+
+
+def _require_current_cpra_format(found: object) -> None:
+    """Refuse a CPRA checkpoint of another format, naming the one found and the one needed."""
+    if found == CPRA_CHECKPOINT_FORMAT:
+        return
+    why = _OLDER_CPRA_FORMATS.get(found) if isinstance(found, int) else None
+    raise ValueError(
+        f"This checkpoint is CPRA checkpoint format {found}; this version needs "
+        f"{CPRA_CHECKPOINT_FORMAT}{f' ({why})' if why else ''}, so it cannot be resumed. "
+        "Restart the completion with --overwrite"
+    )
 
 
 def checkpoint_dir_for(dest_path: Path) -> Path:
@@ -119,14 +265,16 @@ def checkpoint_dir_for(dest_path: Path) -> Path:
 
 
 def require_fresh_destination(
-    dst: Path, checkpoint_dir: Path, overwrite: bool, resume_fn: str
+    dst: Path, checkpoint_dir: Path, overwrite: bool, resume: str
 ) -> None:
     """Raise unless *dst* and *checkpoint_dir* are clear to write into.
 
     Shared by `complete_dense_store` and `complete_ragged_store`, which faced
     off identically here before this was extracted: only the resume function
     named in the checkpoint's error message differed between them; the Hybrid
-    build passes `resume_hybrid_build` (issue #227).
+    build passes `resume_hybrid_build()` (issue #227), and a Hybrid completion the command
+    that resumes it, `complete-hybrid-resume <checkpoint>` (#569). ``resume`` is said as
+    given.
 
     A checkpoint directory is never overwritten in silence, whichever build
     finds it, so the refusal names both ways out: the resume function, and the
@@ -140,7 +288,7 @@ def require_fresh_destination(
         if not overwrite:
             raise FileExistsError(
                 f"A checkpoint directory already exists at {checkpoint_dir}. Use "
-                f"{resume_fn}() to continue it, or --overwrite (overwrite=True) to "
+                f"{resume} to continue it, or --overwrite (overwrite=True) to "
                 f"discard it."
             )
         shutil.rmtree(checkpoint_dir)
@@ -152,36 +300,110 @@ def _json_text(params: dict[str, Any]) -> str:
 
 def start_checkpoint(
     checkpoint_dir: Path, params: dict[str, Any], panel: PanelSource,
-    *, read_from: str | Path | None = None,
-) -> None:
-    """Write a completion's ``build_params.json`` and the identity of its panel.
+    *, genome: CompletionGenome | None, read_from: str | Path | None = None,
+    gated: OpenedPanel | None = None, claim: bool = True,
+) -> PanelIdentity:
+    """Write a completion's ``build_params.json`` and the identity of its panel, and return
+    that identity, whose inventory (`PanelIdentity.opened`) the completion loads blocks with.
 
     The parameters go down first, whole, so a run interrupted while it reads the
     panel is already a checkpoint. The panel's digest is added atomically once it
-    has been read; ``ld_panel_path`` is the path as the caller gave it, ``ld_dir`` in
-    ``params`` the one resolved to read it from, and ``ancestry`` is the panel's.
+    has been read, through the one gate (`PanelIdentity.read`), with a CPRA-native panel's
+    lineage as the gate verified it; ``ld_panel_path`` is the path as the caller gave it,
+    ``ld_dir`` in ``params`` the one resolved to read it from, and ``ancestry`` is the panel's.
+    ``gated`` is the inventory a caller's own gate verified (`PanelIdentity.read`).
+    A new checkpoint is claimed with its parameters in it (`_claim_checkpoint`); ``claim``
+    False records them in one that exists, a resume's whose panel was not yet hashed.
     """
     path = Path(checkpoint_dir) / "build_params.json"
     params = {
         **params, "ancestry": panel.ancestry, "ld_panel_path": str(panel.path),
         "ld_panel_id": panel.name,
     }
-    write_atomically(path, _json_text(params))
-    identity = PanelIdentity.read(panel, read_from=read_from)
-    write_atomically(path, _json_text({**params, "ld_panel_digest": identity.digest}))
+    if claim:
+        _claim_checkpoint(Path(checkpoint_dir), _json_text(params))
+    else:
+        write_atomically(path, _json_text(params))
+    identity = PanelIdentity.read(
+        panel, genome=None if genome is None else genome.handle, read_from=read_from, gated=gated,
+    )
+    write_atomically(path, _json_text({
+        **params, "ld_panel_digest": identity.digest, LINEAGE_KEY: dict(identity.lineage),
+    }))
+    return identity
 
 
-def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
-    """The panel a checkpoint recorded, as `start_checkpoint` wrote it."""
-    params = json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
-    path = params["ld_panel_path"]
-    return PanelIdentity(
-        path, params["ld_panel_digest"], str(Path(path) / params["ancestry"]), params["ld_panel_id"]
+#: What a rename onto a directory that holds anything raises: another claim's checkpoint.
+_CLAIMED = frozenset({errno.ENOTEMPTY, errno.EEXIST})
+
+
+def _claim_checkpoint(checkpoint_dir: Path, text: str) -> None:
+    """Create the checkpoint with its `build_params.json` in it, or not at all (#569 fix
+    round 1): the parameters are written in a sibling of its own and renamed into place, so
+    an interrupted start leaves no checkpoint that refuses a fresh start and no resume can
+    read. The rename fails with `_CLAIMED` where another invocation claimed the checkpoint
+    meanwhile, and that checkpoint is kept: only ``--overwrite``, before a start, discards
+    one. Any other failure (a permission, a full disk) raises as itself. Either way the
+    staging directory is removed."""
+    staging = checkpoint_dir.with_name(
+        f"{checkpoint_dir.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
+    )
+    staging.mkdir(parents=True)
+    try:
+        write_atomically(staging / "build_params.json", text)
+        try:
+            staging.rename(checkpoint_dir)
+        except OSError as exc:
+            if exc.errno not in _CLAIMED:
+                raise
+            raise FileExistsError(
+                f"A checkpoint directory already exists at {checkpoint_dir}: another "
+                "completion claimed it after this one started, and it is kept"
+            ) from exc
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def read_checkpoint_params(checkpoint_dir: Path) -> dict[str, Any]:
+    """The checkpoint's `build_params.json`, as `start_checkpoint` wrote it."""
+    return dict(
+        json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
     )
 
 
-def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
-    """Verify the recorded panel or repair its digest if preparation has yet to start."""
+def checkpoint_options(params: Mapping[str, Any], n_workers: int) -> CompletionOptions:
+    """The options a checkpoint's ``params`` record of the run that wrote it, but for
+    ``n_workers``, which a resume may change: the fills do not depend on it. The Gram cache
+    is the one the run read, held to what it held then (`recorded_gram_cache`)."""
+    return CompletionOptions(
+        min_cor=params["min_cor"], thresh=params["thresh"],
+        release_id=params["release_id"], n_workers=n_workers,
+        r2_gram_cache=recorded_gram_cache(params),
+    )
+
+
+def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
+    """The panel a checkpoint recorded, as `start_checkpoint` wrote it and `require_same_panel`
+    held it to the panel the gate verified: its lineage is that panel's, never defaulted."""
+    params = read_checkpoint_params(checkpoint_dir)
+    if LINEAGE_KEY not in params:
+        raise ValueError(
+            f"{checkpoint_dir}: this checkpoint records no {LINEAGE_KEY}, so the panel's "
+            "lineage it would publish is unknown. Restart the completion with --overwrite"
+        )
+    path = params["ld_panel_path"]
+    return PanelIdentity(
+        path, params["ld_panel_digest"], str(Path(path) / params["ancestry"]),
+        params["ld_panel_id"], params[LINEAGE_KEY],
+    )
+
+
+def require_same_panel(
+    checkpoint_dir: Path, params: dict[str, Any], *, genome: CompletionGenome | None
+) -> PanelIdentity:
+    """Verify the recorded panel or repair its digest if preparation has yet to start, and
+    return the identity the gate verified, whose inventory the resumed run loads blocks with."""
     expected = params.get("ld_panel_digest")
     recorded = "ld_panel_path" in params  # a checkpoint before #327 names no panel but ld_dir
     source = PanelSource(
@@ -196,15 +418,46 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
                 "snapshots or completed blocks, so it cannot be shown to "
                 "resume against the same panel. Restart the completion with --overwrite"
             )
-        start_checkpoint(checkpoint_dir, params, source, read_from=params["ld_dir"])
-        return
-    panel = PanelIdentity.read(source, read_from=params["ld_dir"])
+        return start_checkpoint(
+            checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"],
+            claim=False,
+        )
+    panel = PanelIdentity.read(
+        source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"]
+    )
     if panel.digest != expected:
         raise ValueError(
             f"the LD panel at {params['ld_dir']} has digest {panel.digest}, where this "
             f"checkpoint was started against {expected}: resuming would mix blocks completed "
             "under two panels. Restore the panel, or restart the completion with --overwrite"
         )
+    _require_same_lineage(checkpoint_dir, params, panel)
+    return panel
+
+
+def _require_same_lineage(
+    checkpoint_dir: Path, params: dict[str, Any], panel: PanelIdentity
+) -> None:
+    """Hold the checkpoint's lineage to the one the gate verified (ADR 0114 §5). A checkpoint
+    of a CPRA-native panel that records none, or another, is refused: it would publish a record
+    without the panel's lineage. One of a panel keyed on read, which has none, written before
+    the key was, records it now."""
+    if LINEAGE_KEY in params:
+        if params[LINEAGE_KEY] != dict(panel.lineage):
+            raise ValueError(
+                f"this checkpoint records {LINEAGE_KEY} {params[LINEAGE_KEY]!r}, where the panel "
+                f"the gate verified has {dict(panel.lineage)!r}. Restart the completion with "
+                "--overwrite"
+            )
+        return
+    if panel.lineage:
+        raise ValueError(
+            f"this checkpoint records no {LINEAGE_KEY} of its CPRA-native panel, so the "
+            "completion it would publish could not name the panel's genome and sources. "
+            "Restart the completion with --overwrite"
+        )
+    path = Path(checkpoint_dir) / "build_params.json"
+    write_atomically(path, _json_text({**params, LINEAGE_KEY: {}}))
 
 
 def _has_panel_artifacts(checkpoint_dir: Path) -> bool:
@@ -232,13 +485,15 @@ class PanelWorkerOutcomesUnknown(ValueError):
 
 
 def checked_panel_version(
-    checkpoint_dir: Path, ld_dir: Path, ancestry: str, *, require_attestation: bool = False,
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, *, cpra: bool,
+    require_attestation: bool = False,
 ) -> PanelInputs:
-    """Capture the input version before hashing and check any interrupted read."""
+    """Capture the input version before hashing and check any interrupted read: of the inputs a
+    completion of the format ``cpra`` says reads (`scan_panel_inputs`), 0.4.0's or 0.3's."""
     state = _eligible_panel_read_state(checkpoint_dir, ld_dir / ancestry, require_attestation)
     legacy = bool(state) and not state.startswith(_READING)
     try:
-        inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy)
+        inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy, cpra=cpra)
     except OSError as exc:
         if not panel_path_lost(exc):
             raise
@@ -299,7 +554,9 @@ def protect_panel_reads(
     after the original panel returns.
     """
     with record_panel_changes(checkpoint_dir):
-        current = checked_panel_version(checkpoint_dir, ld_dir, ancestry)
+        current = checked_panel_version(
+            checkpoint_dir, ld_dir, ancestry, cpra=hashed_version.cpra
+        )
         if current.version != hashed_version.version:
             raise changed_panel(ld_dir / ancestry)
         marker = checkpoint_dir / _PANEL_READ_VERSION
@@ -313,14 +570,17 @@ def protect_panel_reads(
             # Unavailability keeps the active version for a retry to verify.
             raise
         except BaseException:
-            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version)
             raise
         else:
-            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version)
 
 
-def _attest_panel_reads(checkpoint_dir: Path, ld_dir: Path, ancestry: str, version: str) -> None:
-    if checked_panel_version(checkpoint_dir, ld_dir, ancestry).version != version:
+def _attest_panel_reads(
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, hashed: PanelInputs
+) -> None:
+    current = checked_panel_version(checkpoint_dir, ld_dir, ancestry, cpra=hashed.cpra)
+    if current.version != hashed.version:
         raise changed_panel(ld_dir / ancestry)
     write_atomically(checkpoint_dir / _PANEL_READ_VERSION, _VERIFIED + "\n")
 
@@ -346,18 +606,21 @@ def require_current_checkpoints(
     directory and both ways out, as `require_fresh_destination` does.
     """
     written = sorted((Path(checkpoint_dir) / "blocks").glob("*.npz"))
-    stale = [path for path in written if _format_of(path) != format_version]
+    formats = {path: _format_of(path) for path in written}
+    stale = [path for path in written if formats[path] != format_version]
     if stale:
         reason = (
             "an older package wrote them, before a variant two LD blocks share had one owner "
-            "(ADR 0072) or before an ALID over 64 bytes was kept whole (#361)"
+            "(ADR 0072), before an ALID over 64 bytes was kept whole (#361) or before every "
+            "fill carried its r2_pred code (#557)"
             if format_version == CHECKPOINT_FORMAT
             else "they lack the current CPRA checkpoint format"
         )
         raise ValueError(
             f"The checkpoint directory {checkpoint_dir} holds {len(stale):,} of "
             f"{len(written):,} block checkpoint(s) not written in format "
-            f"{format_version} (first {stale[0].name}): {reason}, and they cannot be resumed. "
+            f"{format_version} (first {stale[0].name}, format {formats[stale[0]]}): {reason}, "
+            "and they cannot be resumed. "
             "Restart the completion: delete it, or rerun the completion with "
             "--overwrite (overwrite=True) to discard it."
         )
@@ -378,20 +641,42 @@ class QualityRow(NamedTuple):
     """One ``completion_quality`` row: one (LD block, Analysis) pair's
     imputation outcome. ``pearson_r`` is ``None`` when imputation was never
     attempted (see ``BlockAnalysisResult``); ``n_missing`` is however many of
-    the block's positions are still unfilled for this Analysis."""
+    the block's positions are still unfilled for this Analysis; ``n_below_floor``
+    how many it skipped as rarer in the panel than its observed MAF floor, which
+    only a 0.4.0 completion has (#565)."""
 
     analysis_index: int
     pearson_r: float | None
     n_imputed: int
     n_missing: int
+    n_below_floor: int = 0
 
 
 # One-dimensional owned fills, in Analysis order then ascending local index.
 # ALIDs live once on BlockCompletionResult, not once per imputed cell (#422).
+# ``r2_code`` is the fill's r2_pred code (`opengwasdb.encoding.r2_pred`).
 BLOCK_FILL_DTYPE = np.dtype([
     ("local_index", np.int64), ("analysis_index", np.int32),
-    ("z", np.float64), ("se", np.float64),
+    ("z", np.float64), ("se", np.float64), ("r2_code", np.uint8),
 ])
+
+
+#: One target a 0.4.0 block skipped below its Analysis's observed MAF floor, owned by the
+#: block for that Analysis (`completion.block.run_block`'s ``"cells"``).
+BLOCK_SKIP_DTYPE = np.dtype([("local_index", np.int64), ("analysis_index", np.int32)])
+
+
+class OwnedFrequencies(NamedTuple):
+    """The block positions every Analysis owns (``local_index``), each with the panel MAF
+    the observed MAF floor's gate judged it by (``maf``, `float32`): a Dense block's record
+    of its skips, which the merge judges each cell by again (`run_block`'s ``"positions"``)."""
+
+    local_index: np.ndarray
+    maf: np.ndarray
+
+    @classmethod
+    def none(cls) -> OwnedFrequencies:
+        return cls(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32))
 
 
 @dataclass(frozen=True)
@@ -401,12 +686,19 @@ class BlockCompletionResult:
     ``fills`` is a 1-D BLOCK_FILL_DTYPE array. The float64 kernel values narrow
     only when written to the unchanged float32 checkpoint fields. Empty results
     need no ALIDs, including the worker's acknowledgement after checkpointing.
+
+    ``floored`` marks a 0.4.0 result, whose rows count the targets below each Analysis's
+    observed MAF floor (#565), and which records them by ``skips`` (BLOCK_SKIP_DTYPE,
+    Ragged) or ``owned`` (Dense); a 0.3 result has neither and writes neither.
     """
 
     block_id: str
     quality_rows: list[QualityRow]
     fills: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=BLOCK_FILL_DTYPE))
     alids: list[str | None] = field(default_factory=list)
+    floored: bool = False
+    skips: np.ndarray | None = None
+    owned: OwnedFrequencies | None = None
 
 
 def write_block_checkpoint(
@@ -417,8 +709,9 @@ def write_block_checkpoint(
     arrays: dict[str, Any] = {
         "format": np.array([format_version], dtype=np.int32),
         "block_id": np.array([result.block_id]),
-        **_quality_arrays(result.quality_rows),
+        **_quality_arrays(result.quality_rows, floored=result.floored),
         **_fill_arrays(result),
+        **_skip_arrays(result),
     }
     tmp_path = path.with_name(path.name + ".tmp")
     with open(tmp_path, "wb") as fh:
@@ -426,15 +719,29 @@ def write_block_checkpoint(
     os.replace(tmp_path, path)
 
 
-def _quality_arrays(rows: list[QualityRow]) -> dict[str, np.ndarray]:
-    return {
-        "q_ai": np.array([r.analysis_index for r in rows], dtype=np.int32),
-        "q_pearson": np.array(
-            [r.pearson_r if r.pearson_r is not None else np.nan for r in rows], dtype=np.float64
-        ),
-        "q_nimp": np.array([r.n_imputed for r in rows], dtype=np.int32),
-        "q_nmiss": np.array([r.n_missing for r in rows], dtype=np.int32),
+def _quality_arrays(rows: list[QualityRow], *, floored: bool) -> dict[str, np.ndarray]:
+    """The rows' arrays; ``q_nfloor`` only for a 0.4.0 result, so a 0.3 checkpoint is
+    written as it always was (#565)."""
+    below = _row_column(rows, "n_below_floor", np.int32)
+    if not floored and below.any():
+        raise AssertionError("a 0.3 completion floors no target")
+    pearson = [np.nan if r.pearson_r is None else r.pearson_r for r in rows]
+    arrays: dict[str, np.ndarray] = {
+        "q_ai": _row_column(rows, "analysis_index", np.int32),
+        "q_pearson": np.array(pearson, dtype=np.float64),
+        "q_nimp": _row_column(rows, "n_imputed", np.int32),
+        "q_nmiss": _row_column(rows, "n_missing", np.int32),
     }
+    return arrays | ({QUALITY_BELOW_FLOOR: below} if floored else {})
+
+
+def _row_column(rows: list[QualityRow], name: str, dtype: type) -> np.ndarray:
+    """One integer field of every row, as an array of ``dtype``."""
+    return np.array([getattr(r, name) for r in rows], dtype=dtype)
+
+
+#: A 0.4.0 checkpoint's count of each row's targets below the floor (#565).
+QUALITY_BELOW_FLOOR = "q_nfloor"
 
 
 def split_alids(alids: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -453,10 +760,36 @@ def split_alids(alids: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarra
 
 
 def _fill_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
+    return {
+        **_alid_arrays(result.alids, result.fills["local_index"], "f"),
+        "f_ai": result.fills["analysis_index"],
+        "f_z": result.fills["z"].astype(np.float32),
+        "f_se": result.fills["se"].astype(np.float32),
+        "f_r2": result.fills["r2_code"],
+    }
+
+
+def _skip_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
+    """A 0.4.0 result's record of its skips below the floor: each skipped cell (``s_``) or
+    each owned position's judged MAF (``p_``); nothing for a 0.3 result."""
+    arrays: dict[str, np.ndarray] = {}
+    if result.skips is not None:
+        arrays |= _alid_arrays(result.alids, result.skips["local_index"], "s")
+        arrays["s_ai"] = result.skips["analysis_index"]
+    if result.owned is not None:
+        arrays |= _alid_arrays(result.alids, result.owned.local_index, "p")
+        arrays["p_maf"] = result.owned.maf
+    return arrays
+
+
+def _alid_arrays(
+    alids: list[str | None], local: np.ndarray, prefix: str
+) -> dict[str, np.ndarray]:
+    """The ALID of each of ``local`` (block positions), as ``{prefix}_alid``,
+    ``{prefix}_long_at`` and ``{prefix}_long_alid``."""
     # Encode once per panel row. Gather by integer index for every fill, keeping
     # long ALIDs out of the fixed-width array exactly as format 3 requires.
-    short, long_at, long_ = split_alids(alid or "" for alid in result.alids)
-    local = result.fills["local_index"]
+    short, long_at, long_ = split_alids(alid or "" for alid in alids)
     long_slot = np.full(len(short), -1, dtype=np.int64)
     long_slot[long_at] = np.arange(len(long_at))
     selected = long_slot[local]
@@ -471,10 +804,7 @@ def _fill_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
     # np.take(out=...) still allocates at its input dtype before the output cast.
     fill_long = long_.astype(f"S{width}")[long_indices]
     return {
-        "f_alid": short[local],
-        "f_long_at": fill_long_at,
-        "f_long_alid": fill_long,
-        "f_ai": result.fills["analysis_index"],
-        "f_z": result.fills["z"].astype(np.float32),
-        "f_se": result.fills["se"].astype(np.float32),
+        f"{prefix}_alid": short[local],
+        f"{prefix}_long_at": fill_long_at,
+        f"{prefix}_long_alid": fill_long,
     }

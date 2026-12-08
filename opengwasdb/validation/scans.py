@@ -38,7 +38,9 @@ import numpy as np
 
 from opengwasdb.encoding.banding import BYTES_PER_CELL, band_limits, band_rows, window_cells
 from opengwasdb.encoding.codec import StoreCodec
-from opengwasdb.store.arrays import SE_COEFFICIENTS, SE_EXACT
+from opengwasdb.encoding.r2_pred import imputed_from_codes as imputed_from_codes
+from opengwasdb.encoding.r2_pred import score_plane_problem as score_plane_problem
+from opengwasdb.store.arrays import R2_PRED, SE_COEFFICIENTS, SE_EXACT
 from opengwasdb.store_reader.arrays import array_length, inner_chunk_of
 from opengwasdb.store_reader.associations import Tally, non_canonical
 from opengwasdb.store_reader.encoding.codec import (
@@ -257,6 +259,9 @@ class Block:
     eaf_undecodable: bool = False
     imputed: np.ndarray | None = None
     mask: np.ndarray | None = None
+    #: The stored `r2_pred` codes, when the component carries that plane; `imputed` and
+    #: `mask` are then derived from them as `code != R2_NONE`, never by decoding.
+    r2_codes: np.ndarray | None = None
     on_panel: np.ndarray | None = None
     analysis: np.ndarray | None = None
     variant: np.ndarray | None = None
@@ -290,14 +295,19 @@ class Block:
         imputed: np.ndarray | None = None,
         eaf: np.ndarray | None = None,
         on_panel: np.ndarray | None = None,
+        r2_codes: np.ndarray | None = None,
     ) -> Block:
         """A band from decoded arrays, its codes the values themselves: for tests.
 
-        Its stored mask is `imputed`, as a completed component's is.
+        Its stored mask is `imputed`, as a completed component's is; given `r2_codes`
+        instead, the mask is derived from them as a scan derives it.
         """
         z = np.asarray(z, dtype=np.float32)
         se = np.asarray(se, dtype=np.float32)
         mask = None if imputed is None else np.asarray(imputed)
+        codes = None if r2_codes is None else np.asarray(r2_codes, dtype=np.uint8)
+        if codes is not None:
+            mask = imputed_from_codes(codes)
         return cls(
             offset=offset,
             n_analyses=int(z.shape[1]),
@@ -308,6 +318,7 @@ class Block:
             eaf=None if eaf is None else np.asarray(eaf, dtype=np.float32),
             imputed=mask,
             mask=mask,
+            r2_codes=codes,
             on_panel=None if on_panel is None else np.asarray(on_panel),
         )
 
@@ -478,6 +489,7 @@ class _Opened(NamedTuple):
     se: Any
     eaf: Any | None
     imputed: Any | None
+    r2: Any | None
     se_exact: Any | None
     eaf_codec: StoreCodec
     se_codec: StoreCodec
@@ -491,6 +503,7 @@ class _Opened(NamedTuple):
             group["se"],
             group["eaf"] if "eaf" in group else None,
             group["imputed"] if "imputed" in group else None,
+            group[R2_PRED] if R2_PRED in group else None,
             group[SE_EXACT] if SE_EXACT in group else None,
             StoreCodec(encoding, eaf_exceptions=EafExceptionTable.open(group)),
             StoreCodec(encoding, se_exceptions=SeExceptionTable.open(group)),
@@ -592,13 +605,13 @@ class _DenseGrid:
         z_codes = np.asarray(opened.z[r0:r1])
         se_codes = np.asarray(opened.se[r0:r1])
         eaf_codes = None if opened.eaf is None else np.asarray(opened.eaf[r0:r1])
-        imputed = None if opened.imputed is None else np.asarray(opened.imputed[r0:r1])
+        imputed, r2_codes = _read_mask(opened.imputed, opened.r2, r0, r1)
         eaf, failure = self._eaf(eaf_codes, imputed, r0, r1, span)
         return Block(
             offset=r0 * self.shape[1],
             n_analyses=self.shape[1],
             se_codes=se_codes,
-            **_read_planes(self, z_codes, eaf_codes, (eaf, failure), imputed),
+            **_read_planes(self, z_codes, eaf_codes, (eaf, failure), imputed, r2_codes),
             on_panel=None if self.on_panel is None else self.on_panel[r0:r1],
             z_decoder=partial(self._z, r0, r1),
             se_decoder=partial(_dense_band_se, self, eaf=eaf, eaf_failure=failure, r0=r0, r1=r1),
@@ -657,6 +670,7 @@ def _read_planes(
     eaf_codes: np.ndarray | None,
     decoded_eaf: tuple[np.ndarray | None, Exception | None],
     imputed: np.ndarray | None,
+    r2_codes: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """The `Block` fields a band and a window fill alike, from the planes they read.
 
@@ -672,7 +686,27 @@ def _read_planes(
         "eaf_undecodable": failure is not None,
         "imputed": imputed if source.completed else None,
         "mask": imputed,
+        "r2_codes": r2_codes,
     }
+
+
+def _read_mask(
+    imputed: Any | None, r2: Any | None, lo: int, hi: int
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """One window of the component's imputed mask, and of its `r2_pred` codes if it has them.
+
+    The one imputed predicate: a component carrying `r2_pred` has imputed cells where the
+    code is not `R2_NONE`, compared to the sentinel and never decoded. Every rule that
+    reads `Block.imputed` then judges either form. A stored `imputed` plane is read as
+    stored, so a component carrying both is judged on its `imputed` here and refused by
+    the rule that names the pair.
+    """
+    codes = None if r2 is None else np.asarray(r2[lo:hi])
+    if imputed is not None:
+        return np.asarray(imputed[lo:hi]), codes
+    if codes is None:
+        return None, None
+    return imputed_from_codes(codes), codes
 
 
 def _dense_band_se(
@@ -909,6 +943,7 @@ class _Sequence:
         self.completed = completed(target)
         self.z, self.se_array, self.variant_index = group["z"], group["se"], group["variant_index"]
         self.imputed = _parallel(group, "imputed", self.n_cells)
+        self.r2_array = _parallel(group, R2_PRED, self.n_cells)
         self.n_array = _parallel(group, "n", self.n_cells) if encoding.n is not None else None
         self.se_exact = group[SE_EXACT] if SE_EXACT in group else None
         self.decodes_eaf = holds_frequencies(target)
@@ -949,7 +984,7 @@ class _Sequence:
     def window(self, lo: int, hi: int, previous: tuple[int, int] | None) -> Block:
         z_codes = np.asarray(self.z[lo:hi])
         variant = np.asarray(self.variant_index[lo:hi])
-        imputed = None if self.imputed is None else np.asarray(self.imputed[lo:hi])
+        imputed, r2_codes = _read_mask(self.imputed, self.r2_array, lo, hi)
         eaf_codes = None if self.eaf_array is None else np.asarray(self.eaf_array[lo:hi])
         span: list[tuple[np.ndarray, np.ndarray] | None] = [None]
         eaf, failure = self._eaf(eaf_codes, variant, imputed, (lo, hi), span)
@@ -958,7 +993,7 @@ class _Sequence:
             offset=lo,
             n_analyses=self.n_analyses,
             se_codes=np.asarray(self.se_array[lo:hi]),
-            **_read_planes(self, z_codes, eaf_codes, (eaf, failure), imputed),
+            **_read_planes(self, z_codes, eaf_codes, (eaf, failure), imputed, r2_codes),
             analysis=analysis,
             variant=variant,
             previous=previous,

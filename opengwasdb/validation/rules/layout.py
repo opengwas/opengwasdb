@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from opengwasdb.index.release_index import ReleaseIndex
-from opengwasdb.store.arrays import COMPRESSOR_RECORD, SHARDED_COMPRESSOR_RECORD
+from opengwasdb.store.arrays import COMPRESSOR_RECORD, MASK_PLANES, SHARDED_COMPRESSOR_RECORD
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.format import carries_index_metadata
 from opengwasdb.store_reader.layout import ArrayRole, shard_layout
@@ -208,7 +208,7 @@ def _recorded_dense_planes(
     The imputed mask is present only in a Reference-Completed release.
     """
     planes: list[tuple[str, tuple[int, ...], tuple[int, ...], tuple[int, ...] | None]] = []
-    for name in ("z", "se", "eaf", "imputed"):
+    for name in ("z", "se", "eaf", *MASK_PLANES):
         if name not in root:
             continue
         plane = root[name]

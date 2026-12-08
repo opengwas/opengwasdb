@@ -81,9 +81,16 @@ from ogquery.cpra_query import SWAPPED_ALLELES, VariantMiss, parse_cpra
 
 from opengwasdb.encoding import StoreCodec
 from opengwasdb.encoding.codec import write_exact_table
+from opengwasdb.encoding.r2_pred import (
+    R2_DROPPED,
+    R2_NONE,
+    dropped_codes,
+    imputed_from_codes,
+    score_plane_problem,
+)
 from opengwasdb.encoding.timing import log_phase, log_progress, progress_every
 from opengwasdb.store import arrays as store_arrays
-from opengwasdb.store.arrays import SE_COEFFICIENTS
+from opengwasdb.store.arrays import R2_PRED, SE_COEFFICIENTS
 from opengwasdb.store.open import (
     DestinationExistsError,
     destination_lock,
@@ -110,7 +117,7 @@ from opengwasdb.store_reader.encoding.codec import (
     positions_at,
     positions_rows_cols,
 )
-from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding
+from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding, expected_mask_array
 from opengwasdb.store_reader.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
@@ -120,7 +127,6 @@ from opengwasdb.store_reader.format import (
 )
 from opengwasdb.store_reader.hybrid import dense_component_path
 from opengwasdb.store_reader.indexed import (
-    _IMPUTED_MASK,
     _SE_EXCEPTION_INDEX,
     _SE_EXCEPTION_VALUE,
     _SUBSET_ORDER,
@@ -400,7 +406,9 @@ class _SubsetPlan:
     n_analyses: int
     n_variants: int
     fmt: int
-    completed: bool
+    #: The array that holds the release's imputed cells (`imputed`, or 0.4.0's `r2_pred`), or
+    #: None for an Observed-Only release.
+    mask: str | None
     attrs: dict[str, Any]
 
 
@@ -643,6 +651,21 @@ def _read_side(root: Any, name: str) -> np.ndarray:
     return np.asarray(root[name][:], dtype=np.int64 if name.endswith("index") else np.float32)
 
 
+def _release_mask(manifest: StoreManifest) -> str | None:
+    """The array that holds this release's imputed cells, by ogquery's rule: `r2_pred` for a
+    0.4.0 Reference-Completed release, `imputed` for an earlier one, None where it is
+    Observed-Only."""
+    return expected_mask_array(
+        manifest.completion_state is CompletionState.REFERENCE_COMPLETED, manifest.format_version
+    )
+
+
+def _mask_array(group: Any) -> Any | None:
+    """The mask array a group (the release's data group, or a subset) stores, or None."""
+    name = store_arrays.mask_plane(group)
+    return None if name is None else group[name]
+
+
 def _create_subset_arrays(
     group: Any,
     encoding: StoreEncoding,
@@ -650,12 +673,13 @@ def _create_subset_arrays(
     n_analyses: int,
     n_subset: int,
     *,
-    completed: bool,
+    mask: str | None,
 ) -> tuple[Any, Any, Any | None, Any | None]:
     """Create the Analysis-major statistic planes, filled with each plane's marker.
 
-    A Reference-Completed release additionally gains the `imputed` mask, which
-    is per cell: Association Status is not an Analysis-level fact (#266).
+    A Reference-Completed release additionally gains the mask its release stores (`mask`:
+    `imputed`, or 0.4.0's `r2_pred` score, fill `R2_NONE`), which is per cell: Association
+    Status is not an Analysis-level fact (#266).
     """
     comp = store_arrays.compressor()
     z = store_arrays.create_array(
@@ -688,14 +712,14 @@ def _create_subset_arrays(
             compressor=comp,
         )
     imputed = None
-    if completed:
+    if mask is not None:
         imputed = store_arrays.create_array(
             group,
-            _IMPUTED_MASK,
+            mask,
             ArrayRole.INDEXED_SUBSET_PLANE,
             shape=(n_analyses, n_subset),
             dtype="uint8",
-            fill_value=0,
+            fill_value=R2_NONE if mask == R2_PRED else 0,
             compressor=comp,
         )
     return z, se, eaf, imputed
@@ -738,6 +762,7 @@ def _copy_plane_bands(
     subset: np.ndarray,
     n_analyses: int,
     band_cells: int,
+    mask: str | None = None,
 ) -> tuple[int, list[tuple[str, int, str]]]:
     """Copy every plane and return the largest block and each (plane, cells, dtype)."""
     planes: dict[str, tuple[Any, Any]] = {
@@ -746,8 +771,8 @@ def _copy_plane_bands(
     }
     if eaf_target is not None:
         planes["eaf"] = (eaf_target, root["eaf"])
-    if imputed_target is not None:
-        planes["imputed"] = (imputed_target, root[_IMPUTED_MASK])
+    if imputed_target is not None and mask is not None:
+        planes[mask] = (imputed_target, root[mask])
     max_cells = 0
     buffers: list[tuple[str, int, str]] = []
     for name, (target, source) in planes.items():
@@ -859,7 +884,7 @@ def write_indexed_subset_group(
     attrs: dict[str, Any],
     band_cells: int,
     *,
-    completed: bool,
+    mask: str | None,
 ) -> _WriteStats:
     """Write one complete Indexed Variant Subset group from the primary planes.
 
@@ -872,9 +897,9 @@ def write_indexed_subset_group(
     Returns the invariant and the measured maximum source block for the build
     result: ``max_materialized <= max(band_cells, write_unit)``.
 
-    ``completed`` is the release's Completion State, passed in rather than
-    re-derived from the presence of a primary array: a Reference-Completed
-    index must carry the imputed mask, and an Observed-Only one must not.
+    ``mask`` is the array the release's Completion State and format say hold its imputed
+    cells (`_release_mask`), passed in rather than re-derived from the presence of a primary
+    array: a Reference-Completed index must carry that mask, and an Observed-Only one none.
     """
     subset = np.asarray(subset, dtype=np.int64)
     n_subset = len(subset)
@@ -888,7 +913,7 @@ def write_indexed_subset_group(
         compressor=store_arrays.compressor(),
     )
     z_target, se_target, eaf_target, imputed_target = _create_subset_arrays(
-        group, encoding, codec, n_analyses, n_subset, completed=completed
+        group, encoding, codec, n_analyses, n_subset, mask=mask
     )
     max_materialized, buffers = _copy_plane_bands(
         z_target,
@@ -899,6 +924,7 @@ def write_indexed_subset_group(
         subset,
         n_analyses,
         band_cells,
+        mask,
     )
     _write_z_side_tables(group, root, encoding, subset, n_analyses)
     _write_eaf_side_tables(group, root, encoding, subset, n_analyses)
@@ -936,9 +962,9 @@ def _check_layout(manifest: StoreManifest, root: Any) -> None:
 
     Observed-Only and Reference-Completed Dense are both supported (#264,
     #266).  Ragged and Hybrid remain explicit failures (ADR 0061).  A
-    Reference-Completed release must carry its per-cell `imputed` mask: without
-    it the index cannot reproduce Association Status, so it is refused here
-    rather than written incompletely.
+    Reference-Completed release must carry its per-cell mask (`imputed`, or 0.4.0's
+    `r2_pred`): without it the index cannot reproduce Association Status, so it is
+    refused here rather than written incompletely.
     """
     if manifest.primary_layout is not PrimaryStorageLayout.DENSE:
         raise IndexedSubsetError(
@@ -953,7 +979,7 @@ def _check_layout(manifest: StoreManifest, root: Any) -> None:
                 "index that cannot reproduce the release's ordinary result"
             )
         return
-    if _IMPUTED_MASK not in root:
+    if _release_mask(manifest) not in root:
         raise IndexedSubsetError(
             "this Reference-Completed release carries no per-cell imputed mask; an "
             "Indexed Variant Subset cannot reproduce Association Status without it"
@@ -1201,7 +1227,7 @@ def _prepare_subset(
         n_analyses=n_analyses,
         n_variants=n_variants,
         fmt=zarr_format_for_version(manifest.format_version, source=f"release at {target_path}"),
-        completed=manifest.completion_state is CompletionState.REFERENCE_COMPLETED,
+        mask=_release_mask(manifest),
         attrs=attrs,
     )
 
@@ -1258,7 +1284,7 @@ def _publish_subset(plan: _SubsetPlan, overwrite: bool, band_cells: int) -> Inde
                 plan.n_analyses,
                 plan.attrs,
                 band_cells,
-                completed=plan.completed,
+                mask=plan.mask,
             )
             write_seconds = time.perf_counter() - started
             started = time.perf_counter()
@@ -1745,17 +1771,17 @@ def _validate_subset_structure(
     declared = _read_declared_encoding(name, attrs, context.manifest, errors)
     if declared is None:
         return None
-    completed = context.manifest.completion_state is CompletionState.REFERENCE_COMPLETED
+    mask = _release_mask(context.manifest)
     _check_identity_attrs(name, attrs, context.manifest, context.n_analyses, errors)
     if errors:
         return None
-    if not _check_subset_arrays(name, group, declared, completed, errors):
+    if not _check_subset_arrays(name, group, declared, mask, errors):
         return None
     n_subset = _check_variant_index(name, group, attrs, context.n_variants, errors)
     if n_subset is None:
         return None
     if not _check_plane_shapes(
-        name, group, declared, context.n_analyses, n_subset, completed, errors
+        name, group, declared, context.n_analyses, n_subset, mask, errors
     ):
         return None
     _check_array_layouts(name, group, context.zarr_format, errors)
@@ -1832,27 +1858,21 @@ def _unknown_array_keys(group: Any, keys: list[str], expected: frozenset[str]) -
 
 
 def _check_subset_arrays(
-    name: str, group: Any, encoding: StoreEncoding, completed: bool, errors: list[str]
+    name: str, group: Any, encoding: StoreEncoding, mask: str | None, errors: list[str]
 ) -> bool:
     """The group's array members are exactly the ones its encoding defines."""
-    expected = _expected_arrays(encoding, completed=completed)
+    expected = _expected_arrays(encoding, mask=mask)
     keys = list(group.keys())
-    non_arrays = _non_array_keys(group, keys)
-    unknown = _unknown_array_keys(group, keys, expected)
-    missing = sorted(key for key in expected if key not in group)
-    if non_arrays:
-        errors.append(
-            f"indexed subset {name!r} carries unexpected groups: {', '.join(non_arrays)}"
-        )
-    if unknown:
-        errors.append(
-            f"indexed subset {name!r} carries unexpected arrays: {', '.join(unknown)}"
-        )
-    if missing:
-        errors.append(
-            f"indexed subset {name!r} is missing required arrays: {', '.join(missing)}"
-        )
-    return not (non_arrays or unknown or missing)
+    problems = [
+        ("groups", "unexpected", _non_array_keys(group, keys)),
+        ("arrays", "unexpected", _unknown_array_keys(group, keys, expected)),
+        ("arrays", "missing", sorted(key for key in expected if key not in group)),
+    ]
+    for noun, kind, found in problems:
+        if found:
+            what = "carries unexpected" if kind == "unexpected" else "is missing required"
+            errors.append(f"indexed subset {name!r} {what} {noun}: {', '.join(found)}")
+    return not any(found for _, _, found in problems)
 
 
 def _check_variant_index_attrs(
@@ -1916,7 +1936,7 @@ def _check_plane_shapes(
     encoding: StoreEncoding,
     n_analyses: int,
     n_subset: int,
-    completed: bool,
+    mask: str | None,
     errors: list[str],
 ) -> bool:
     """Each plane spans ``(n_analyses, n_subset)`` in its declared dtype."""
@@ -1928,8 +1948,8 @@ def _check_plane_shapes(
     }
     for plane, declared in encodings.items():
         _check_one_plane_shape(name, group, plane, declared, expected_shape, errors)
-    if completed:
-        _check_imputed_shape(name, group, expected_shape, errors)
+    if mask is not None:
+        _check_imputed_shape(name, group, mask, expected_shape, errors)
     return not errors
 
 
@@ -1949,17 +1969,23 @@ def _check_one_plane_shape(
 
 
 def _check_imputed_shape(
-    name: str, group: Any, expected_shape: tuple[int, int], errors: list[str]
+    name: str, group: Any, mask: str, expected_shape: tuple[int, int], errors: list[str]
 ) -> None:
-    """The Reference-Completed index's status mask has the plane shape and dtype."""
-    actual = tuple(int(size) for size in group[_IMPUTED_MASK].shape)
+    """The Reference-Completed index's status mask (`imputed`, or 0.4.0's `r2_pred`) has the
+    plane shape and dtype."""
+    actual = tuple(int(size) for size in group[mask].shape)
     if actual != expected_shape:
         errors.append(
-            f"indexed subset {name!r} imputed shape {actual} does not match {expected_shape}"
+            f"indexed subset {name!r} {mask} shape {actual} does not match {expected_shape}"
         )
-    if str(group[_IMPUTED_MASK].dtype) != "uint8":
+    if mask == R2_PRED:
+        # The score plane's stored type and fill are the plane's own contract (spec §15.1).
+        problem = score_plane_problem(group[mask])
+        if problem is not None:
+            errors.append(f"indexed subset {name!r} {mask} {problem}")
+    elif str(group[mask].dtype) != "uint8":
         errors.append(
-            f"indexed subset {name!r} imputed has dtype {group[_IMPUTED_MASK].dtype}, not uint8"
+            f"indexed subset {name!r} {mask} has dtype {group[mask].dtype}, not uint8"
         )
 
 
@@ -2226,6 +2252,8 @@ class _DecodeContext:
     coefficients: np.ndarray
     baseline: np.ndarray | None
     primary_imputed: Any | None
+    #: Whether the release stores `r2_pred` score codes (0.4.0), not `imputed` flags.
+    scored: bool = False
 
 
 def _open_decode_context(
@@ -2264,9 +2292,10 @@ def _open_decode_context(
         if encoding.eaf.is_residual
         else None
     )
-    primary_imputed = root[_IMPUTED_MASK] if _IMPUTED_MASK in root else None
+    primary_imputed = _mask_array(root)
     return _DecodeContext(
-        codec, z_plane, se_plane, eaf_plane, coefficients, baseline, primary_imputed
+        codec, z_plane, se_plane, eaf_plane, coefficients, baseline, primary_imputed,
+        scored=store_arrays.mask_plane(root) == R2_PRED,
     )
 
 
@@ -2646,9 +2675,9 @@ def _ride_facts(group: Any, root: Any, encoding: StoreEncoding) -> tuple[bool, .
     reference = bool(encoding.eaf.reference)
     return (
         "eaf" in group or reference,
-        _IMPUTED_MASK in group,
+        store_arrays.mask_plane(group) is not None,
         "eaf" in root or reference,
-        _IMPUTED_MASK in root,
+        store_arrays.mask_plane(root) is not None,
     )
 
 
@@ -3121,7 +3150,7 @@ def _decode_index_eaf_codes(
             codes,
             baseline=baseline,
             positions=positions,
-            imputed=imputed,
+            imputed=_as_flags(context, imputed),
             reference=reference,
         )
     except Exception as exc:
@@ -3129,13 +3158,22 @@ def _decode_index_eaf_codes(
     return decoded, None
 
 
+def _as_flags(context: _DecodeContext, mask: np.ndarray | None) -> np.ndarray | None:
+    """The 0/1 imputed flags a stored mask says: itself under 0.3.x, 1 where an `r2_pred`
+    code is not `R2_NONE` under 0.4.0. The EAF decoder reads flags, never a score."""
+    if mask is None or not context.scored:
+        return mask
+    return imputed_from_codes(mask)
+
+
 def _index_imputed_band(
     group: Any, start: int, stop: int, a0: int, a1: int
 ) -> np.ndarray | None:
     """The index's own `imputed` band, or None on an Observed-Only index."""
-    if _IMPUTED_MASK not in group:
+    mask = _mask_array(group)
+    if mask is None:
         return None
-    return np.asarray(group[_IMPUTED_MASK][a0:a1, start:stop], dtype=np.uint8)
+    return np.asarray(mask[a0:a1, start:stop], dtype=np.uint8)
 
 
 def _imputed_band_error(
@@ -3199,12 +3237,19 @@ def _imputed_mask_message(
 def _index_mask_error(
     name: str, context: _DecodeContext, encoding: StoreEncoding, cells: tuple[np.ndarray, ...]
 ) -> str | None:
-    """What is wrong with the index's mask on its own: values that are not 0 or 1, or
-    a missing cell marked imputed. Neither needs the primary to say.
+    """What is wrong with the index's mask on its own: values that are not 0 or 1 (a score
+    copy: a code 0), or a missing cell marked imputed. Neither needs the primary to say.
 
     `cells` is the band's index codes, `(z, se, imputed)`.
     """
     index_z_raw, index_se_raw, index_imputed = cells
+    if context.scored:
+        if dropped_codes(index_imputed).any():
+            return (
+                f"indexed subset {name!r} r2_pred holds a code of {R2_DROPPED}, which no fill "
+                "carries"
+            )
+        index_imputed = imputed_from_codes(index_imputed)
     se_missing = (
         index_se_raw == SE_MISSING if encoding.se.is_residual else np.isnan(index_se_raw)
     )
@@ -3363,9 +3408,10 @@ def _index_imputed_points(
     group: Any, analyses: np.ndarray, slots: np.ndarray
 ) -> np.ndarray | None:
     """The index's own `imputed` cells for the sample, or None without one."""
-    if _IMPUTED_MASK not in group:
+    mask = _mask_array(group)
+    if mask is None:
         return None
-    return np.asarray(group[_IMPUTED_MASK].vindex[analyses, slots], dtype=np.uint8)
+    return np.asarray(mask.vindex[analyses, slots], dtype=np.uint8)
 
 
 def _imputed_points_error(

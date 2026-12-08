@@ -28,13 +28,20 @@ from typing import Any
 import numpy as np
 
 from opengwasdb import top_hits
+from opengwasdb.store.arrays import R2_PRED, mask_plane
 from opengwasdb.store_reader import top_hits as reader_top_hits
 from opengwasdb.store_reader.format import carries_stored_p
 from opengwasdb.store_reader.stats import z_critical
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER, frequencies
 from opengwasdb.validation.rules.release import REQUIRED
-from opengwasdb.validation.scans import ASSOCIATIONS, Block, CellIndex
+from opengwasdb.validation.scans import (
+    ASSOCIATIONS,
+    Block,
+    CellIndex,
+    imputed_from_codes,
+    score_plane_problem,
+)
 
 #: The targets whose Top-Hit Index the folds check against the planes.
 CHECKED_AGAINST_PLANES = Kind.GRID | Kind.CSR
@@ -64,8 +71,48 @@ def _tier_arrays(target: Target, key: str) -> dict[str, Any]:
     """
     group = reader_top_hits.index_group(tier_root(target))[key]
     return target.remember(
-        f"top_hits/{key}", lambda: reader_top_hits.tier_arrays(group), until=ASSOCIATIONS.name
+        f"top_hits/{key}", lambda: _with_r2_pred(group), until=ASSOCIATIONS.name
     )
+
+
+def _with_r2_pred(group: Any) -> dict[str, Any]:
+    """The reader's arrays for a tier, and its `r2_pred` codes when it carries them.
+
+    A tier with `r2_pred` is judged as one with `imputed`: its imputed cells are the codes
+    that are not `R2_NONE`, compared to the sentinel and never decoded. The codes are kept
+    beside, for the rule that holds the tier's copy to the plane's.
+    """
+    loaded = reader_top_hits.tier_arrays(group)
+    loaded["r2_codes"] = None
+    # A copy whose stored type is wrong is read as nothing: `_score_problem` refuses it, and
+    # narrowing it to `uint8` would read an int16 511 as the sentinel.
+    if R2_PRED in group and score_plane_problem(group[R2_PRED]) is None:
+        codes = reader_top_hits.tier_scores(group)  # the reader's own read of a tier's codes
+        assert codes is not None
+        loaded["r2_codes"] = codes
+        if loaded["imputed_values"] is None:
+            loaded["imputed_values"] = imputed_from_codes(codes)
+    return loaded
+
+
+def _score_problem(target: Target, group: Any) -> str | None:
+    """What is wrong with a tier's score beside the component's, if anything: its stored type,
+    or a tier that does not carry what the component it indexes carries."""
+    if R2_PRED in group:
+        problem = score_plane_problem(group[R2_PRED])
+        if problem is not None:
+            return f"{R2_PRED} {problem} (spec §15.1)"
+        # Aligned with the tier's cells, exactly: one code per cell, not merely as many rows.
+        shape, rows = tuple(group[R2_PRED].shape), tuple(group["variant_index"].shape)
+        if shape != rows:
+            return f"{R2_PRED} has shape {shape}, not {rows} (spec §15.1)"
+    if mask_plane(target.group) != R2_PRED:
+        return None
+    if R2_PRED not in group:
+        # Beside a tier that carries `imputed` instead, the Store Reader refuses the release
+        # on opening; a tier that carries no mask at all is only this rule's to refuse.
+        return "carries no r2_pred beside a component that scores its fills (spec §15.1)"
+    return None
 
 
 def _problem(target: Target, key: str) -> str | None:
@@ -73,7 +120,8 @@ def _problem(target: Target, key: str) -> str | None:
     group = reader_top_hits.index_group(tier_root(target))[key]
     return target.remember(
         f"top_hits/{key}/problem",
-        lambda: top_hits.structural_problem(
+        lambda: _score_problem(target, group)
+        or top_hits.structural_problem(
             _tier_arrays(target, key), group, _n_analyses(target), _expects_imputed(target)
         ),
     )
@@ -179,7 +227,7 @@ def _n_analyses(target: Target) -> int:
 
 
 def _expects_imputed(target: Target) -> bool:
-    return "imputed" in target.group
+    return mask_plane(target.group) is not None
 
 
 def structure(target: Target) -> Iterator[str]:
@@ -204,6 +252,7 @@ class Tier:
     se: np.ndarray
     imputed: np.ndarray | None
     eaf: np.ndarray | None
+    r2: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -281,11 +330,12 @@ def _built(target: Target, key: str, group: Any) -> Tier | None:
         se=loaded["se_values"],
         imputed=loaded["imputed_values"],
         eaf=loaded["eaf_values"],
+        r2=loaded["r2_codes"],
     )
 
 
 #: A tier's arrays parallel to its cells, that a check against the planes reads.
-_CELL_ARRAYS = ("rows", "cols", "z_values", "se_values", "imputed_values", "eaf_values")
+_CELL_ARRAYS = ("rows", "cols", "z_values", "se_values", "imputed_values", "eaf_values", "r2_codes")
 
 
 def _in_row_order(loaded: dict[str, Any]) -> dict[str, Any]:
@@ -356,6 +406,10 @@ def _imputed_disagrees(block: Block) -> Callable[[Tier, np.ndarray, np.ndarray],
     # Against the stored mask whatever the Completion State: a tier copies the
     # mask as written, and an Observed-Only grid that holds one is no exception.
     def count(tier: Tier, found: np.ndarray, flat: np.ndarray) -> int:
+        if tier.r2 is not None and block.r2_codes is not None:
+            # The copy is the plane's code, not only its predicate: a tier holding another
+            # score for an imputed cell disagrees as surely as one holding another status.
+            return int(np.count_nonzero(block.r2_codes.ravel()[flat] != tier.r2[found]))
         if tier.imputed is None or block.mask is None:
             return 0
         stored = block.mask.ravel()[flat].astype(np.uint8)

@@ -12,7 +12,7 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -294,6 +294,19 @@ def _in_parallel(work: Callable[[str], Path], names: list[str], workers: int) ->
     return _settled(futures)
 
 
+def verified_bytes(path: Path, size: int, pins: Iterable[str]) -> str:
+    """`path`'s SHA-256, refused unless the file is `size` bytes (the listing's) and the digest
+    is every pin's: what a part must be before anything reads it (`Parts`, and a conversion's
+    `converting.verified_parts`, which pins one part several ways)."""
+    if path.stat().st_size != size:
+        raise ValueError(f"{path.name}: byte count differs from listing ({path})")
+    digest = sha256(path)
+    other = sorted({pin for pin in pins if pin != digest})
+    if other:
+        raise ValueError(f"{path.name}: SHA-256 {digest} differs from its pin {other} ({path})")
+    return digest
+
+
 class Parts:
     """A read-only supplied parts directory plus an owned cache and hash receipts.
 
@@ -385,12 +398,9 @@ class Parts:
         return _in_parallel(self.ensure, names, workers)
 
     def _verify(self, path: Path, record: dict[str, Any]) -> str:
-        if path.stat().st_size != record["bytes"]:
-            raise ValueError(f"{path.name}: byte count differs from listing")
-        digest = sha256(path)
-        if "sha256" in record and digest != record["sha256"]:
-            raise ValueError(f"{path.name}: SHA-256 differs from ledger")
-        return digest
+        return verified_bytes(
+            path, int(record["bytes"]), [record["sha256"]] if "sha256" in record else []
+        )
 
     def _download(self, name: str, record: dict[str, Any], path: Path) -> None:
         temporary = path.with_name(name + ".partial")

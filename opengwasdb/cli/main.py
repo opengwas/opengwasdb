@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
@@ -450,6 +450,13 @@ _MAX_ROWS_OPTION = typer.Option(
 
 def _echo_summary(payload: dict[str, Any]) -> None:
     typer.echo(json.dumps(payload, sort_keys=True))
+
+
+def _below_floor(n_below_floor: int | None) -> dict[str, int]:
+    """A completion summary's `n_below_floor` (#565): the targets skipped below the observed
+    MAF floor, on a 0.4.0 completion; a 0.3 one has no floor, and its summary is as it was,
+    with no such key (#565 fix round 2)."""
+    return {} if n_below_floor is None else {"n_below_floor": n_below_floor}
 
 
 def _echo_ragged_summary(result: RaggedBuildResult) -> None:
@@ -1882,6 +1889,19 @@ CompleteByteGenome = Annotated[
     ),
 ]
 
+R2GramCache = Annotated[
+    Path | None,
+    typer.Option(
+        "--r2-gram-cache",
+        help=(
+            "The LD panel's r2_pred Gram cache directory (<dir>/<chr>/<block>.npz, ready once "
+            "it holds complete.json): a 0.4.0 completion then scores fills from it where that "
+            "is faster, with the same codes. Each block's archive is checked against the "
+            "panel's and refused if it differs. Refused for a source older than 0.4.0."
+        ),
+    ),
+]
+
 
 def _panel_source(ld_panel: str, ancestry: str, ld_panel_id: str | None) -> "PanelSource":
     """The LD panel a completion command was asked for. Imported here: reading the panel's
@@ -1895,14 +1915,16 @@ def _panel_source(ld_panel: str, ancestry: str, ld_panel_id: str | None) -> "Pan
 
 
 def _completion_options(
-    min_cor: float, release_id: str | None, n_workers: int, overwrite: bool
+    min_cor: float, release_id: str | None, n_workers: int, overwrite: bool,
+    r2_gram_cache: Path | None = None,
 ) -> "CompletionOptions":
     """The tuning a completion command was given; ``thresh`` stays the completion's own
     unless the command has the option (see `_with_thresh`)."""
     from opengwasdb.completion.options import CompletionOptions
 
     return CompletionOptions(
-        min_cor=min_cor, release_id=release_id or None, n_workers=n_workers, overwrite=overwrite
+        min_cor=min_cor, release_id=release_id or None, n_workers=n_workers, overwrite=overwrite,
+        r2_gram_cache=r2_gram_cache,
     )
 
 
@@ -1938,25 +1960,67 @@ def complete_hybrid_command(
         typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
     ] = None,
     increment_of: Path | None = _INCREMENT_OF_OPTION,
+    r2_gram_cache: R2GramCache = None,
 ) -> None:
-    """Reference-complete a Hybrid store — impute only the Dense Component."""
-    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-    from opengwasdb.layouts.hybrid.increment import PinError
-    from opengwasdb.variants.dbsnp import DbsnpError
+    """Reference-complete a Hybrid store — impute only the Dense Component.
 
-    try:
+    A format 0.4.0 completion checkpoints its Dense Component's LD blocks in
+    .DEST_PATH.checkpoint beside DEST_PATH, which it keeps until the Hybrid is
+    published: an interrupted run is resumed with complete-hybrid-resume, or
+    discarded by running again with --overwrite."""
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+    with _hybrid_completion_errors("--increment-of", "--dbsnp"):
         result, elapsed = _timed(
             complete_hybrid_store, source_path, dest_path,
             _panel_source(ld_panel, ancestry, ld_panel_id),
-            _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+            _with_thresh(
+                _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache),
+                thresh,
+            ),
             byte_genome=byte_genome,
             dbsnp=dbsnp,
             increment_of=increment_of,
         )
+    _echo_hybrid_completion_result(result, elapsed)
+
+
+@app.command("complete-hybrid-resume")
+def complete_hybrid_resume_command(
+    checkpoint_dir: Path,
+    n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
+) -> None:
+    """Resume an interrupted format 0.4.0 complete-hybrid from its checkpoint directory.
+
+    Takes only the checkpoint directory (.DEST_PATH.checkpoint); the source, destination,
+    panel, options, Byte Genome, dbSNP table and --increment-of are those the interrupted run
+    recorded there. It finishes the Dense Component from the LD blocks already checkpointed,
+    then folds the panel crossovers and carries the Overflow through, as an uninterrupted run
+    does. A changed source, panel, Gram cache, sample size, Observed MAF Floor or dbSNP file
+    is refused by name: restore it, or rerun complete-hybrid with --overwrite."""
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+
+    with _hybrid_completion_errors("checkpoint_dir", "checkpoint_dir"):
+        result, elapsed = _timed(resume_hybrid_completion, checkpoint_dir, n_workers=n_workers)
+    _echo_hybrid_completion_result(result, elapsed)
+
+
+@contextmanager
+def _hybrid_completion_errors(increment_hint: str, dbsnp_hint: str) -> Iterator[None]:
+    """Present a Hybrid completion's Increment pin and dbSNP refusals as option errors."""
+    from opengwasdb.layouts.hybrid.increment import PinError
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        yield
     except PinError as exc:
-        raise typer.BadParameter(str(exc), param_hint="--increment-of") from exc
+        raise typer.BadParameter(str(exc), param_hint=increment_hint) from exc
     except DbsnpError as exc:
-        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
+        raise typer.BadParameter(str(exc), param_hint=dbsnp_hint) from exc
+
+
+def _echo_hybrid_completion_result(result: Any, elapsed: float) -> None:
+    """Echo one Hybrid completion's summary, `complete-hybrid`'s and its resume's alike."""
     _echo_summary(
         {
             "output_path": str(result.output_path),
@@ -1966,6 +2030,7 @@ def complete_hybrid_command(
             "n_off_panel": result.n_off_panel,
             "n_overflow": result.n_overflow,
             "n_imputed": result.n_imputed,
+            **_below_floor(result.n_below_floor),
             "association_coverage": _written_association_coverage(result.output_path),
             "elapsed_s": round(elapsed, 1),
         },
@@ -1989,23 +2054,40 @@ def ld_panel_digest_command(
         Path, typer.Argument(help="Root of LD panel (ld_dir/{ancestry}/{chr}/...)")
     ],
     ancestry: LdPanelAncestry = "EUR",
+    byte_genome: Annotated[Path | None, typer.Option(
+        "--byte-genome",
+        help=(
+            "The Byte Genome the completion keys by: required for a CPRA-native panel "
+            "(ADR 0114), which is refused, naming both digests, when it was generated on another. "
+            "Given for a panel keyed on read, the digest is a 0.4.0 completion's, which hashes "
+            "each block's provenance (its sample count); without it, a 0.3 completion's."
+        ),
+    )] = None,
 ) -> None:
     """Print the digest a completion against this panel records as
-    `provenance.completion.ld_panel_digest`, by the function completion records it with
-    (ADR 0112 §12.6). The registry attests it in a splice's `--source-record`; it is
-    never a build-time record. A panel with no chromosome directories is refused."""
+    `provenance.completion.ld_panel_digest`, by the one gate completion opens it through
+    (ADR 0112 §12.6, ADR 0114 §2). The registry attests it in a splice's `--source-record`; it
+    is never a build-time record. A panel with no chromosome directories is refused, and so is
+    a CPRA-native panel without its `--byte-genome`, or one the gate refuses."""
+    from ogquery.genome import ByteGenome
+
     from opengwasdb.completion.ld_panel import (
         LdPanelNotFoundError,
-        PanelIdentity,
         check_panel_has_chromosomes,
+        panel_digest,
     )
 
     try:
         check_panel_has_chromosomes(ld_panel, ancestry)
-    except LdPanelNotFoundError as exc:
+        if byte_genome is None:
+            digest = panel_digest(ld_panel, ancestry)
+        else:
+            with ByteGenome.open(byte_genome) as genome:
+                digest = panel_digest(ld_panel, ancestry, genome)
+    except (LdPanelNotFoundError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
-    typer.echo(PanelIdentity.read(_panel_source(str(ld_panel), ancestry, None)).digest)
+    typer.echo(digest)
 
 
 @app.command("build-ragged-besd")
@@ -2152,6 +2234,7 @@ def complete_ragged_command(
     dbsnp: Annotated[
         Path | None, typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
     ] = None,
+    r2_gram_cache: R2GramCache = None,
 ) -> None:
     """Produce a Reference-Completed ragged store from an observed-only store.
 
@@ -2169,7 +2252,7 @@ def complete_ragged_command(
         result, elapsed = _timed(
             complete_ragged_store, source_path, dest_path,
             _panel_source(ld_panel, ancestry, ld_panel_id),
-            _completion_options(min_cor, release_id, n_workers, overwrite),
+            _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache),
             cis_window_bp=cis_window_bp, byte_genome=byte_genome, dbsnp=dbsnp,
         )
     except DbsnpError as exc:
@@ -2201,6 +2284,7 @@ def _echo_ragged_completion_result(result: Any, elapsed: float) -> None:
             "n_associations": result.n_associations,
             "n_imputed": result.n_imputed,
             "n_missing": result.n_missing,
+            **_below_floor(result.n_below_floor),
             "n_regions_without_block": len(result.regions_without_block),
             "regions_without_block": list(result.regions_without_block),
             "association_coverage": _written_association_coverage(result.output_path),
@@ -2224,6 +2308,7 @@ def _echo_dense_completion_result(result: Any, elapsed: float) -> None:
             "n_imputed": result.n_imputed,
             "n_missing_off_panel": result.n_missing_off_panel,
             "n_missing_imputation_failed": result.n_missing_imputation_failed,
+            **_below_floor(result.n_below_floor),
             "association_coverage": _written_association_coverage(result.output_path),
             "elapsed_s": round(elapsed, 1),
         }
@@ -2244,6 +2329,7 @@ def complete_dense_command(
     overwrite: bool = typer.Option(False),
     byte_genome: CompleteByteGenome = None,
     dbsnp: _BUILD_DBSNP_OPTION = None,
+    r2_gram_cache: R2GramCache = None,
 ) -> None:
     """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store.
 
@@ -2254,7 +2340,9 @@ def complete_dense_command(
     _echo_dense_completion_result(*_timed(
         complete_dense_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
-        _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+        _with_thresh(
+            _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache), thresh
+        ),
         byte_genome=byte_genome, dbsnp=dbsnp,
     ))
 
@@ -3028,6 +3116,9 @@ def _emit_json(
     `log10_p` rides beside `pval` because `pval` is 0.0 where p is below
     float64's range, and `log10_p` is still exact there.
 
+    A 0.4.0 Reference-Completed release's rows add `r2_pred` and `effective_n`, each
+    `null` where the row is not imputed; a release before 0.4.0 has neither key.
+
     `allow_nan=False`: a value `_json_cell` did not turn into `null` or a string
     stops the command instead of printing a token no JSON parser reads.
     """
@@ -3057,16 +3148,41 @@ def _emit_json(
             strict=True,
         )
     ]
-    # A 0.4.0 release names each variant by its CPRA, with its rsid beside it (spec §19).
+    _add_optional_json_keys(rows, result, names)
+    typer.echo(json.dumps(rows, sort_keys=True, allow_nan=False))
+
+
+def _add_optional_json_keys(
+    rows: list[dict[str, object]],
+    result: dict[str, np.ndarray],
+    names: Sequence[tuple[object, object]] | None,
+) -> None:
+    """The keys only some releases' rows carry (spec §19), added to `rows` in place."""
+    # A 0.4.0 release names each variant by its CPRA, with its rsid beside it.
     if names is not None:
         for row, (cpra, rsid) in zip(rows, names, strict=True):
             row["cpra"], row["rsid"] = cpra, rsid
-    # Only from a release with a per-association sample-size plane (ADR 0067);
-    # null where the build was given no N for the pair.
-    if "n" in result:
-        for row, n in zip(rows, result["n"], strict=True):
-            row["n"] = int(n) if math.isfinite(float(n)) else None
-    typer.echo(json.dumps(rows, sort_keys=True, allow_nan=False))
+    # `n` only from a release with a per-association sample-size plane (ADR 0067), null
+    # where the build was given no N for the pair. `r2_pred` and `effective_n` only from a
+    # 0.4.0 Reference-Completed release (§15.1): the decoded score and the effective sample
+    # size the reader derives, `null` on a row that is not imputed.
+    cells: tuple[tuple[str, Callable[[Any], object]], ...] = (
+        ("n", _json_n), ("r2_pred", _json_float), ("effective_n", _json_float),
+    )
+    for key, cell in cells:
+        if key in result:
+            for row, value in zip(rows, result[key], strict=True):
+                row[key] = cell(value)
+
+
+def _json_n(n: Any) -> int | None:
+    """One stored N as JSON: an integer, or `null` where the pair has none."""
+    return int(n) if math.isfinite(float(n)) else None
+
+
+def _json_float(value: Any) -> object:
+    """One float plane's cell as JSON (`_json_cell`)."""
+    return _json_cell(float(value))
 
 
 _TSV_COLUMNS = (
@@ -3131,23 +3247,38 @@ def _format_eaf(eaf: object) -> str:
     return "." if not math.isfinite(value) else f"{value:.6g}"
 
 
+#: A 0.4.0 Reference-Completed release's score columns, just before `association_status`
+#: in its TSV (spec §19).
+_TSV_SCORE_COLUMNS = ("r2_pred", "effective_n")
+
+
 def _tsv_header(
-    include_variant_info: bool, cpra_keyed: bool, *, with_n: bool
+    include_variant_info: bool, cpra_keyed: bool, *, with_n: bool, scored: bool
 ) -> tuple[list[str], tuple[str, ...]]:
     """The TSV's header and the identity columns its rows print.
 
     A 0.4.0 release names each variant by its CPRA, REF and ALT, and the rsid is always a
     column: every statistic is for ALT, so there is no effect allele to name (spec §19).
-    `n` is a column only for a release carrying per-association sample sizes, just before
-    association_status (ADR 0067); every other release's output is unchanged."""
+    One rule places every optional column: after eaf, in the order `n`, `r2_pred`,
+    `effective_n`, and before association_status, which is always the last column (#556).
+    `n` is a column only for a release carrying per-association sample sizes (ADR 0067);
+    `r2_pred` and `effective_n` only for a release whose answer carries them (a 0.4.0
+    Reference-Completed one, spec §19); every other release's output is unchanged."""
     if cpra_keyed:
         header, identity = list(_TSV_COLUMNS_CPRA), _TSV_IDENTITY_CPRA
     else:
         header = list(_TSV_COLUMNS_WITH_VARIANT_INFO if include_variant_info else _TSV_COLUMNS)
         identity = _TSV_IDENTITY_ALID
-    if with_n:
-        header.insert(len(header) - 1, "n")
+    optional = [*(["n"] if with_n else []), *(_TSV_SCORE_COLUMNS if scored else ())]
+    header[-1:-1] = optional
     return header, identity
+
+
+def _format_score(value: object) -> str:
+    """One resolved `r2_pred` or `effective_n` cell: the reader's ``.`` where the row is not
+    imputed, else the float's shortest exact form (`repr`), so the TSV holds the reader's
+    bits as the JSON does."""
+    return value if isinstance(value, str) else repr(float(cast(float, value)))
 
 
 def _emit_tsv(
@@ -3167,25 +3298,45 @@ def _emit_tsv(
     # by contrast, came back in the query result itself, so it is always a
     # column now (issue #136) and never costs a new read.
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    header, identity = _tsv_header(include_variant_info, cpra_keyed, with_n="n" in result)
+    scored = all(name in result for name in _TSV_SCORE_COLUMNS)
+    header, identity = _tsv_header(
+        include_variant_info, cpra_keyed, with_n="n" in result, scored=scored
+    )
     include_variant_info = include_variant_info or cpra_keyed
     with_n = "n" in result
     writer.writerow(header)
     for row in query.resolve(result, include_variant_info=include_variant_info):
-        fields: list[object] = [
-            row["analysis_id"],
-            row["analysis_label"],
-            *(row[name] for name in identity),
-            f"{row['z']:.6g}",
-            f"{row['se']:.6g}",
-            f"{row['beta']:.6g}",
-            _format_p(cast(float, row["pval"]), cast(float, row["log10_p"])),
-        ]
-        if include_variant_info:
-            fields.insert(2, row["rsid"])
-        # eaf always sits before association_status, which stays the last column.
-        fields.append(_format_eaf(row.get("eaf")))
-        if with_n:
-            fields.append(row["n"])
-        fields.append(row["association_status"])
-        writer.writerow(fields)
+        writer.writerow(_tsv_fields(
+            row, identity, include_variant_info=include_variant_info, with_n=with_n,
+            scored=scored,
+        ))
+
+
+def _tsv_fields(
+    row: dict[str, object],
+    identity: tuple[str, ...],
+    *,
+    include_variant_info: bool,
+    with_n: bool,
+    scored: bool,
+) -> list[object]:
+    """One resolved row's TSV fields, in `_tsv_header`'s order."""
+    fields: list[object] = [
+        row["analysis_id"],
+        row["analysis_label"],
+        *(row[name] for name in identity),
+        f"{row['z']:.6g}",
+        f"{row['se']:.6g}",
+        f"{row['beta']:.6g}",
+        _format_p(cast(float, row["pval"]), cast(float, row["log10_p"])),
+    ]
+    if include_variant_info:
+        fields.insert(2, row["rsid"])
+    # eaf, then the optional columns, then association_status, always last (`_tsv_header`).
+    fields.append(_format_eaf(row.get("eaf")))
+    if with_n:
+        fields.append(row["n"])
+    if scored:
+        fields.extend(_format_score(row[name]) for name in _TSV_SCORE_COLUMNS)
+    fields.append(row["association_status"])
+    return fields

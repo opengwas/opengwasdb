@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from opengwasdb.encoding import per_variant_chunk_size
+from opengwasdb.store.arrays import mask_plane
 from opengwasdb.store_reader.arrays import array_length, inner_chunk_of
 from opengwasdb.store_reader.encoding.codec import (
     EAF_BASELINE,
@@ -433,7 +434,7 @@ def _declared_reference(
             f"{label} declares reference EAF for its imputed cells but carries no "
             f"{EAF_REFERENCE} array"
         )
-    if "imputed" not in group:
+    if mask_plane(group) is None:
         yield (
             f"{label} declares reference EAF but carries no imputed mask to say which "
             "cells it describes (spec §9, §15)"

@@ -60,10 +60,13 @@ _FULL_ANALYSIS = Analysis(
     completion_median_pearson_r="0.91",
     completion_n_imputed_total="1200",
     completion_n_missing_total="3",
+    completion_observed_maf_floor="0.0123",
+    completion_n_below_floor_total="7",
     n_missing_se_out_of_range="2",
     eaf_orientation="passed",
     eaf_orientation_r="0.999200",
     eaf_orientation_n="18422",
+    observed_maf_floor="0.0123",
     # `refused` is the one outcome that fills every column; no Store holds it.
     effect_consistency="refused",
     effect_consistency_reason="median_abs_delta",
@@ -84,7 +87,10 @@ def test_analysis_columns_match_the_adr_0035_order():
     # `eaf_orientation*` joined it for issue #115, alongside the other
     # build-time evidence columns a store carries and a manifest cannot, and
     # `n_missing_se_out_of_range` for issue #338, beside the completion counts,
-    # and `effect_consistency*` for issue #510, beside the orientation evidence.
+    # and `effect_consistency*` for issue #510, beside the orientation evidence;
+    # `completion_observed_maf_floor` and `completion_n_below_floor_total` for #565,
+    # after the completion counts; `observed_maf_floor` for #568, beside the orientation
+    # evidence, the other build-time fact about the frequencies a release stores.
     assert ANALYSIS_COLUMNS == (
         "analysis_index",
         "analysis_id",
@@ -117,10 +123,13 @@ def test_analysis_columns_match_the_adr_0035_order():
         "completion_median_pearson_r",
         "completion_n_imputed_total",
         "completion_n_missing_total",
+        "completion_observed_maf_floor",
+        "completion_n_below_floor_total",
         "n_missing_se_out_of_range",
         "eaf_orientation",
         "eaf_orientation_r",
         "eaf_orientation_n",
+        "observed_maf_floor",
         "effect_consistency",
         "effect_consistency_reason",
         "effect_consistency_median_abs_delta",

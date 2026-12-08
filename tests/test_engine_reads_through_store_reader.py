@@ -108,8 +108,13 @@ WRITER_FUNCTIONS = {
     ("opengwasdb/layouts/dense/complete.py", "_completed_analysis_rows"): (
         "rolls up the completion_quality rows it staged"
     ),
+    ("opengwasdb/layouts/dense/complete.py", "_require_skips_counted"): (
+        "reads back the skips below the observed MAF floor the completion_quality rows it "
+        "staged count, to hold them to the cells' (#565)"
+    ),
     ("opengwasdb/layouts/ragged/complete.py", "_checkpoint_and_assemble"): (
-        "creates the staged release's completion_quality table"
+        "creates the staged release's completion_quality table, and reads back the skips "
+        "below the observed MAF floor its rows count (#565)"
     ),
     ("opengwasdb/layouts/ragged/complete.py", "_write_top_hits_and_analyses"): (
         "rolls up the completion_quality rows it staged"
@@ -147,6 +152,7 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/store/legacy_conversion.py", "_refuse_other_planes"),
         ("opengwasdb/store/legacy_expected.py", "_ExpectedStoreQuery.__init__"),
         ("opengwasdb/store/legacy_quality.py", "_on_panel"),
+        ("opengwasdb/store/observed_maf_floor.py", "grid_floors"),
         ("opengwasdb/validation/observed_view.py", "_Planes.__init__"),
         ("opengwasdb/validation/observed_view_hybrid.py", "_open_overflow"),
         ("opengwasdb/validation/observed_view_hybrid.py", "_DenseCodec.of"),

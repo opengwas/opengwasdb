@@ -7,11 +7,15 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
+import zarr
 from ogquery.release import open_release
 from typer.testing import CliRunner, Result
 
@@ -24,6 +28,7 @@ from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store.open import open_store
+from opengwasdb.store_reader.associations import Cells, DenseGridReader, Status
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.dbsnp import PROVENANCE, SNV_RSID, DbsnpError, DbsnpRsids
 from opengwasdb.variants.reference import (
@@ -34,16 +39,22 @@ from opengwasdb.variants.reference import (
 )
 from opengwasdb.variants.routing import route
 from opengwasdb.variants.routing.cpra import CpraSettlement
-from tests.cli_output import normalize_cli_output
+from tests.cli_output import SCORED_TSV_TAIL, normalize_cli_output, tsv_records
+from tests.completion_releases import quality_rows
 from tests.cpra_stores import (
+    analyses_column,
+    assert_records_its_observed_floors,
     assert_subset,
     assert_values,
     dropped,
     harmonised_ssf,
     matches_cpra_pin,
+    set_analyses_cells,
     source_cpras,
     unharmonised_ssf,
     values,
+    without_observed_floors,
+    zarr_values,
 )
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome, study_dbsnp
 from tests.extraction_fixtures import extract_from_manifest
@@ -539,11 +550,21 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
 
     write_vcf(tmp_path / "overflow.vcf", [
         ("1", 100_011, "C", "T", -0.2, 0.1, 0.7),
-        ("1", 100_015, "C", "A", 0.3, 0.1, 0.45),
+        ("1", 100_015, "C", "A", 0.4, 0.1, 0.45),  # z = 4: inside the 5e-4 tier
+    ])
+    # z = 7 at the first tag, so the fill vcf holds at 100016 clears the 5e-4 tier: an imputed
+    # top hit (the other Analyses' values are the study's).
+    write_vcf(tmp_path / "panel.vcf", [
+        ("1", 100_003, "T", "C", 0.7, 0.1, 0.2),
+        ("1", 100_007, "AA", "A", 0.1, 0.05, 0.3),
+        ("1", 100_009, "A", "G", 0.4, 0.1, 0.2),
+        ("1", 100_017, "C", "T", 0.3, 0.1, 0.5),
+        ("1", 100_013, "CA", "TA", 0.4, 0.2, 0.1),
     ])
     src = _build_hybrid(tmp_path, study)
     genome = study[0]
-    original = _PANEL | _OVERFLOW | {"1:100015:C:A": ("extra", 3.0, 0.45)}
+    original = _PANEL | _OVERFLOW | {
+        "1:100003:T:C": ("vcf", 7.0, 0.2), "1:100015:C:A": ("extra", 4.0, 0.45)}
     assert_values(values(src), original)
     panel = write_panel(tmp_path / "ld-panel")
     _project_on_the_first_eigenvector(monkeypatch)
@@ -580,6 +601,7 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     assert root["cpra_normal_form"] == dense["cpra_normal_form"]
     for key in ("reference_sequence", "admission"):
         assert root["provenance"][key] == dense["provenance"][key]
+    _the_floor_skips_are_summed(dest, json.loads(completed.output.splitlines()[-1]))
     for manifest in (root, dense):
         assert manifest["provenance"]["source_release_id"] == "r"
     root_completion = root["provenance"]["completion"]
@@ -591,15 +613,26 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     mapped = np.load(dest / "dense" / "dense_to_shared.npy")
     panel_keys = [keys[row] for row in mapped]
     assert "1:100011:C:T" in panel_keys and "1:100015:C:A" not in panel_keys
-    imputed = open_release(dest / "dense").arrays()["imputed"]
-    assert int(imputed[panel_keys.index("1:100011:C:T"), 2]) == 0
-    assert all(int(imputed[panel_keys.index(key), 0]) == 1 for key in added)
+    codes = open_release(dest / "dense").arrays()["r2_pred"]
+    # The crossover is an observation (code 255, no score); an added cell holds its fill's.
+    assert int(codes[panel_keys.index("1:100011:C:T"), 2]) == 255
+    assert all(0 < int(codes[panel_keys.index(key), 0]) < 255 for key in added)
     assert not list((dest / "dense").glob("variant_*.npy"))
     assert not (dest / "dense" / "variants.tsv.gz").exists()
     check = check_observed_view(src, dest, seed=2)
     assert check.passed, check.failures()
+    _a_scored_crossover_is_named_end_to_end(src, dest, tmp_path, panel_keys.index("1:100011:C:T"))
+    _a_fold_replaces_a_fill_with_an_observation(dest, tmp_path, panel_keys.index("1:100016:A:G"))
+    _every_query_agrees_on_the_score(dest)
+    _the_reader_gives_each_fill_its_effective_n_and_se(src, dest)
     verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
     assert verdict.ok, verdict.findings
+    _the_floor_is_of_every_association_an_analysis_observes(dest)
+    _a_crossover_onto_a_skipped_cell_is_neither_a_skip_nor_a_failure(dest)
+    _a_skip_recorded_as_a_failure_s_crossover_fails(dest, genome, table)
+    # The Overflow is observed by construction: it holds no mask of either kind (ADR 0026).
+    overflow = open_release(dest).arrays()["ragged"]
+    assert not {"imputed", "r2_pred"} & set(overflow)
     assert "variant_table.rsid_dbsnp" not in verdict.skipped
     assert RSID_INTEGER_FILENAMES <= {path.name for path in dest.iterdir()}
     assert "dbsnp" not in dense["provenance"]
@@ -614,6 +647,636 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
         assert [(v["cpra"], v["rsid"]) for v in named.values()] == [("1:100016:A:G", "rs16")]
         assert [r["rsid"] for r in query.variants(["rs12"]).values()] == ["rs12"]
         assert query.variants(["rs13"]) == {}
+
+
+def test_a_hybrid_build_records_each_analysis_s_floor_over_both_components(
+    built: tuple[tuple[Path, Path, Path, Path], Path], tmp_path: Path,
+) -> None:
+    """A Hybrid's one `analyses.tsv` records each Analysis's Observed MAF Floor over every
+    association it observes (#568): `extra` observes nothing in the Dense Component, so its
+    floor is its Overflow's, 0.3 (`1:100011:C:T` at 0.7); vcf's is `1:100013:C:T` at 0.1,
+    ssf's `1:100009:G:A` at 0.8. `analyses.observed_maf_floor` judges the two components
+    together: each alone would fail `extra` or pass a floor neither holds. The release
+    passes every rule; each tampered copy is judged by that rule alone."""
+    from opengwasdb.validation.validate import validate_store
+
+    study, store = built
+    assert_records_its_observed_floors(store, {"vcf": 0.1, "ssf": 0.2, "extra": 0.3})
+    table = store.parent / "dbsnp" / "table"
+    assert validate_store(store, byte_genome=study[0], dbsnp=table).ok
+    for analysis, floor in (("extra", "0.35"), ("vcf", "0.2")):
+        tampered = Path(shutil.copytree(store, tmp_path / f"tampered-{analysis}"))
+        set_analyses_cells(tampered, "observed_maf_floor", floor, only=analysis)
+        verdict = validate_store(
+            tampered, byte_genome=study[0], dbsnp=table, rules={"analyses.observed_maf_floor"}
+        )
+        assert verdict.failed() == {"analyses.observed_maf_floor"}, verdict.findings
+        [finding] = [f.message for f in verdict.of("analyses.observed_maf_floor")]
+        assert f"analysis {analysis!r} records observed_maf_floor={floor}, but" in finding
+
+
+def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_passes(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`complete-hybrid` of a source recording its floors (#568) runs neither pre-pass, the
+    Dense Component's or the Overflow's; a copy without the column, as built before #568,
+    runs both and takes the lower. Both complete to the same records, skips, quality rows
+    and arrays, `extra`'s
+    floor its Overflow's 0.3 in each, recorded as the completion's: a completed release
+    drops `observed_maf_floor`, an Observed-Only release's record."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import (
+        _project_on_the_first_eigenvector,
+        analyses_rows,
+        counting,
+        write_panel,
+    )
+
+    src = _build_hybrid(tmp_path, study)
+    older = Path(shutil.copytree(src, tmp_path / "older.opengwasdb"))
+    without_observed_floors(older)
+    panel = write_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    grid = counting(monkeypatch, dense_complete, "grid_floors")
+    sequence = counting(monkeypatch, hybrid_complete, "sequence_floors")
+    for name, source in (("recorded", src), ("derived", older)):
+        result = CliRunner().invoke(app, [
+            "complete-hybrid", str(source), str(tmp_path / name), "--ld-panel", str(panel),
+            "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+            "--release-id", "completed",
+        ])
+        assert result.exit_code == 0, (name, result.output, result.exception)
+        assert (grid, sequence) == (([], []) if name == "recorded" else ([1], [1])), name
+
+    recorded, derived = analyses_rows(tmp_path / "recorded"), analyses_rows(tmp_path / "derived")
+    assert recorded == derived
+    # A Hybrid's completion_quality is its Dense Component's: the Overflow is not imputed.
+    assert quality_rows(tmp_path / "recorded" / "dense") == quality_rows(
+        tmp_path / "derived" / "dense"
+    )
+    with closing(sqlite3.connect(tmp_path / "recorded" / "dense" / "index.sqlite")) as db:
+        [(skips,)] = db.execute("SELECT SUM(n_below_floor) FROM completion_quality").fetchall()
+    assert skips > 0, "fixture: the floors skip targets"
+    assert float(recorded["extra"]["completion_observed_maf_floor"]) == pytest.approx(
+        0.3, abs=1e-3
+    )
+    assert {k: r["completion_observed_maf_floor"] for k, r in recorded.items()} == (
+        analyses_column(src, "observed_maf_floor")
+    )
+    assert all("observed_maf_floor" not in row for row in recorded.values())
+    for component in (Path("."), Path("dense")):
+        assert zarr_values(tmp_path / "recorded" / component) == zarr_values(
+            tmp_path / "derived" / component
+        ), component
+
+
+def test_validate_fails_a_hybrid_completion_that_trusted_a_wrong_recorded_floor(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Hybrid completion carries every observation code for code, its crossover's too
+    (#390), and no splice added an Analysis, so each applied floor is its observed minimum
+    exactly (#568 fix round 2): `vcf`'s recorded 0.10000002384185791, edited to 0.0999 and
+    trusted, completes, and validate on the completed release fails `vcf` by name, never
+    excused by the Dense plan's half step."""
+    from opengwasdb.validation.validate import validate_store
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+
+    src = _build_hybrid(tmp_path, study)
+    assert analyses_column(src, "observed_maf_floor")["vcf"] == "0.10000002384185791", "fixture"
+    set_analyses_cells(src, "observed_maf_floor", "0.0999", only="vcf")
+    _project_on_the_first_eigenvector(monkeypatch)
+    table = tmp_path / "dbsnp" / "table"
+    result = CliRunner().invoke(app, [
+        "complete-hybrid", str(src), str(tmp_path / "completed"),
+        "--ld-panel", str(write_panel(tmp_path / "ld-panel")), "--byte-genome", str(study[0]),
+        "--dbsnp", str(table), "--release-id", "completed",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    verdict = validate_store(
+        tmp_path / "completed", byte_genome=study[0], dbsnp=table,
+        rules={"analyses.observed_maf_floor"},
+    )
+    assert verdict.failed() == {"analyses.observed_maf_floor"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("analyses.observed_maf_floor")]
+    assert "analysis 'vcf' was completed with completion_observed_maf_floor=0.0999, but" in (
+        finding
+    )
+
+
+#: The validation rules on a completion's floors and its skips (#565, #568).
+_FLOOR_RULES = frozenset({
+    "analyses.observed_maf_floor", "completion.below_floor", "completion.below_floor_total",
+    "completion.quality_table",
+})
+
+
+def _two_block_panel(root: Path) -> Path:
+    """`test_cpra_completion.write_panel`'s rows over two LD blocks, so a completion can be
+    killed between them, and a ready Gram cache of each block beside it (`root / "gram"`)."""
+    from tests.gram_caches import write_gram_cache
+    from tests.test_cpra_completion import _PANEL, PANEL_N, _write_panel_block
+
+    for name, rows in (("100003-100011", _PANEL[:3]), ("100016-100022", _PANEL[3:])):
+        _write_panel_block(root, name, rows)
+        archive = root / "EUR" / "1" / f"{name}.ldeig.npz"
+        write_gram_cache(root.parent / "gram", f"1/{name}", archive, PANEL_N)
+    return root
+
+
+def _completed_straight_through(
+    src: Path, study: tuple[Path, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, Result]:
+    """The two-block panel, and ``src`` completed against it uninterrupted, at `straight`."""
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    panel = _two_block_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    straight = tmp_path / "straight"
+    done = CliRunner().invoke(app, _complete_hybrid_args(src, straight, panel, study))
+    assert done.exit_code == 0, (done.output, done.exception)
+    return panel, straight, done
+
+
+def _complete_hybrid_args(src: Path, dst: Path, panel: Path, study: tuple[Path, ...]) -> list[str]:
+    return [
+        "complete-hybrid", str(src), str(dst), "--ld-panel", str(panel),
+        "--byte-genome", str(study[0]), "--dbsnp", str(dst.parent / "dbsnp" / "table"),
+        "--release-id", "completed", "--r2-gram-cache", str(panel.parent / "gram"),
+    ]
+
+
+def _killed(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], module: Any, name: str, *, after: int = 0,
+) -> Path:
+    """Run ``args`` with ``module.name`` raising once it has run ``after`` times, as a kill
+    there would; return the checkpoint the completion left (`checkpoint_dir_for`)."""
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+
+    real, calls = getattr(module, name), []
+
+    def killed(*a: object, **k: object) -> object:
+        calls.append(1)
+        if len(calls) > after:
+            raise RuntimeError(f"killed in {name}")
+        return real(*a, **k)
+
+    with monkeypatch.context() as kill:
+        kill.setattr(module, name, killed)
+        interrupted = CliRunner().invoke(app, args)
+    assert isinstance(interrupted.exception, RuntimeError), interrupted.output
+    assert f"killed in {name}" in str(interrupted.exception)
+    assert not Path(args[2]).exists()
+    return checkpoint_dir_for(Path(args[2]))
+
+
+def _resumed(checkpoint: Path) -> dict[str, Any]:
+    """`complete-hybrid-resume` of ``checkpoint``, which it removes once it publishes."""
+    resumed = CliRunner().invoke(app, ["complete-hybrid-resume", str(checkpoint)])
+    assert resumed.exit_code == 0, (resumed.output, resumed.exception)
+    assert not checkpoint.exists()
+    return json.loads(resumed.output.splitlines()[-1])
+
+
+def _same_hybrid_release(straight: Path, resumed: Path) -> None:
+    """Every array value, `analyses.tsv`, the quality rows and the manifests but for when
+    each was written, the crossover's record among them, of the root and its Dense
+    Component (`completion_releases.assert_same_release`)."""
+    from tests.completion_releases import assert_same_release
+
+    for component, quality in ((Path("."), False), (Path("dense"), True)):
+        assert_same_release(straight / component, resumed / component, quality=quality)
+        assert zarr_values(straight / component) == zarr_values(resumed / component)
+    assert (straight / "analyses.tsv").read_bytes() == (resumed / "analyses.tsv").read_bytes()
+    overwritten = json.loads((resumed / "dense" / "manifest.json").read_text())["provenance"][
+        "completion"
+    ]["crossover_overwritten"]
+    assert overwritten["n_missing"][2] == 1, "fixture: the crossover lands on extra's skip"
+
+
+def test_an_interrupted_hybrid_completion_resumes_to_the_uninterrupted_release(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Hybrid completion killed after its first LD block's checkpoint resumes with
+    `complete-hybrid-resume` to the release an uninterrupted run writes (#569), crossover and
+    Overflow carry-through included, and its floors and skips validate. `extra` observes
+    nothing in the Dense Component, so its Observed MAF Floor is its Overflow's, 0.3 (#565):
+    the floors the checkpoint binds are the whole Analysis's, recorded by the build (#568). A
+    fresh start is refused while the checkpoint is there, naming the command that resumes it,
+    and so is `complete-dense-resume`; a second invocation never discards the first's
+    checkpoint. Before it resumes, the resume refuses by name, the checkpoint untouched, what
+    only a Hybrid's checkpoint records (its root, its dbSNP files) and a changed Gram cache;
+    the mismatches a Dense resume refuses are its tests'."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.validation.validate import validate_store
+    from tests.test_cpra_completion import counting
+
+    src = _build_hybrid(tmp_path, study)
+    assert float(analyses_column(src, "observed_maf_floor")["extra"]) == pytest.approx(
+        0.3, abs=1e-3
+    ), "fixture: extra's floor is its Overflow's"
+    panel, straight, done = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    dst = tmp_path / "completed"
+    args = _complete_hybrid_args(src, dst, panel, study)
+    _a_second_invocation_keeps_the_first_s_checkpoint(args, monkeypatch)
+    checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
+    assert len(list((checkpoint / "blocks").iterdir())) == 1, "fixture: one block of two"
+    again = CliRunner().invoke(app, args)
+    assert isinstance(again.exception, FileExistsError), again.output
+    assert f"Use complete-hybrid-resume {checkpoint} to continue it" in str(again.exception)
+    _a_dense_resume_refuses_a_hybrid_checkpoint(checkpoint, src, monkeypatch)
+    _a_hybrid_resume_refuses_what_it_must_not_mix(checkpoint, src, panel)
+    blocks = counting(monkeypatch, dense_complete, "_run_block")
+    summary = _resumed(checkpoint)
+    assert blocks == [1], "the resume runs the block the kill left, and only it"
+    _same_hybrid_release(straight, dst)
+    assert summary["n_below_floor"] == json.loads(done.output.splitlines()[-1])["n_below_floor"]
+    assert summary["n_below_floor"] > 0, "fixture: the floors skip targets"
+    # Its arrays, tables and manifests are the uninterrupted run's, which other tests validate
+    # whole (test_hybrid_cli_completes_the_shared_cpra_axis): here, the floors and skips.
+    verdict = validate_store(
+        dst, byte_genome=study[0], dbsnp=tmp_path / "dbsnp" / "table", rules=_FLOOR_RULES,
+    )
+    assert verdict.ok, verdict.findings
+    assert not set(verdict.skipped) & _FLOOR_RULES, verdict.skipped
+
+
+def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source recording no floor (built before #568): its completion derives each
+    Analysis's floor over both components, the Overflow's `sequence_floors` among them, and
+    the resume derives them again by the same owner, refusing by name an Overflow that now
+    gives `extra` another floor. Killed after a block, or after its whole Dense pass, in the
+    Hybrid's own phases (the checkpoint outlives the pass), it resumes to the uninterrupted
+    run's release."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import _checkpoint_bytes, counting
+
+    src = _build_hybrid(tmp_path, study)
+    without_observed_floors(src)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    dst = tmp_path / "completed"
+    args = _complete_hybrid_args(src, dst, panel, study)
+    checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
+    real = hybrid_complete.sequence_floors
+
+    def lowered(*a: Any, **k: Any) -> Any:
+        floors = real(*a, **k)
+        return replace(floors, floors={**floors.floors, 2: floors.floors[2] / 2})
+
+    before = _checkpoint_bytes(checkpoint)
+    with monkeypatch.context() as patched:
+        patched.setattr(hybrid_complete, "sequence_floors", lowered)
+        with pytest.raises(ValueError, match=r"observed MAF floor of Analysis extra \(.*\) chan"):
+            hybrid_complete.resume_hybrid_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
+    grid = counting(monkeypatch, dense_complete, "grid_floors")
+    sequence = counting(monkeypatch, hybrid_complete, "sequence_floors")
+    _resumed(checkpoint)
+    assert (grid, sequence) == ([1], [1]), "one derivation of each, as the start made"
+    _same_hybrid_release(straight, dst)
+
+    shutil.rmtree(dst)
+    checkpoint = _killed(monkeypatch, args, hybrid_complete, "_write_shared_tables_and_overflow")
+    assert len(list((checkpoint / "blocks").iterdir())) == 2, "fixture: both blocks"
+    blocks = counting(monkeypatch, dense_complete, "_run_block")
+    _resumed(checkpoint)
+    assert blocks == [], "the resume runs no block: the pass checkpointed each"
+    _same_hybrid_release(straight, dst)
+
+
+def _a_second_invocation_keeps_the_first_s_checkpoint(
+    args: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two invocations for one destination (ADR 0043): this one passes its check for a
+    checkpoint, then another claims the checkpoint before this one's Dense pass does. Without
+    `--overwrite` this one is refused, and the other's checkpoint is kept as it was: only the
+    caller's `--overwrite` discards a checkpoint (#569 fix round 1)."""
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    checkpoint = checkpoint_dir_for(Path(args[2]))
+    real = hybrid_complete._overflow_floors
+
+    def claimed_meanwhile(*a: Any, **k: Any) -> Any:
+        checkpoint.mkdir()
+        (checkpoint / "build_params.json").write_text('{"another": "run"}')
+        return real(*a, **k)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(hybrid_complete, "_overflow_floors", claimed_meanwhile)
+        refused = CliRunner().invoke(app, args)
+    assert isinstance(refused.exception, FileExistsError), refused.output
+    assert str(checkpoint) in str(refused.exception)
+    assert (checkpoint / "build_params.json").read_text() == '{"another": "run"}'
+    assert not Path(args[2]).exists()
+    shutil.rmtree(checkpoint)
+
+
+def _a_dense_resume_refuses_a_hybrid_checkpoint(
+    checkpoint: Path, src: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`complete-dense-resume` would complete the Dense pass alone and publish no Hybrid, with
+    neither the crossover nor the Overflow (#569): it refuses, naming the command that
+    resumes it. So it does a Hybrid's Dense pass checkpoint from before #569, left in the
+    staged release, which records no Hybrid: rerun `complete-hybrid`. Each refusal reads no
+    more than the source's manifest: a release that cannot be opened is refused alike."""
+    from opengwasdb.completion.checkpoint import HYBRID_COMPLETION_KEY
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_cpra_completion import _checkpoint_bytes
+
+    def unopenable(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("its arrays cannot be opened")
+
+    before = _checkpoint_bytes(checkpoint)
+    older = checkpoint.parent / ".completed.tmp.1.older" / ".dense.checkpoint"
+    shutil.copytree(checkpoint, older)
+    params = json.loads((older / "build_params.json").read_text())
+    params.pop(HYBRID_COMPLETION_KEY)
+    (older / "build_params.json").write_text(json.dumps(params))
+    with monkeypatch.context() as patched:
+        patched.setattr(dense_complete, "open_store", unopenable)
+        refused = CliRunner().invoke(app, ["complete-dense-resume", str(checkpoint)])
+        assert f"complete-hybrid-resume {checkpoint}" in str(refused.exception), refused
+        legacy = CliRunner().invoke(app, ["complete-dense-resume", str(older)])
+        assert f"rerun complete-hybrid on {src}" in str(legacy.exception), legacy
+    assert _checkpoint_bytes(checkpoint) == before
+    shutil.rmtree(older.parent)
+
+
+def _a_hybrid_resume_refuses_what_it_must_not_mix(
+    checkpoint: Path, src: Path, panel: Path,
+) -> None:
+    """What only a Hybrid's checkpoint binds, changed, is refused by name before any write,
+    the checkpoint untouched: the root's manifest, the dbSNP files; and, the Dense resume's
+    own check reached through it, a Gram cache one of whose entries changed. Each is restored
+    after."""
+    from opengwasdb.completion.r2_score import GramCacheRefused
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+    from tests.test_cpra_completion import _checkpoint_bytes
+
+    before = _checkpoint_bytes(checkpoint)
+    cached = panel.parent / "gram" / "1" / "100016-100022.npz"
+    with np.load(cached) as saved:
+        arrays = {name: saved[name] for name in saved.files}
+    arrays["gram_lower"][-1] += 0.25
+    edits: list[tuple[Path, bytes, type[Exception], str]] = [
+        (src / "manifest.json", b"\n", ValueError, "records source_identity="),
+        (src.parent / "dbsnp" / "table" / PROVENANCE, b"\n", DbsnpError, "dbSNP files changed"),
+        (cached, b"", GramCacheRefused, "changed since this checkpoint"),
+    ]
+    for path, appended, error, message in edits:
+        original = path.read_bytes()
+        if path == cached:
+            np.savez(cached, **arrays)
+        else:
+            path.write_bytes(original + appended)
+        try:
+            with pytest.raises(error, match=message):
+                resume_hybrid_completion(checkpoint)
+        finally:
+            path.write_bytes(original)
+        assert _checkpoint_bytes(checkpoint) == before, path
+
+
+def _the_floor_is_of_every_association_an_analysis_observes(dest: Path) -> None:
+    """Analysis `extra` observes nothing in the source's Dense Component: its observed MAF
+    floor is its Overflow's, 0.3 (`1:100011:C:T` at 0.7; `1:100015:C:A` is at 0.45), and the
+    Hybrid's one `analyses.tsv` records it (#565). The others' are their grids'."""
+    from tests.test_cpra_completion import analyses_rows
+
+    rows = analyses_rows(dest)
+    assert not (dest / "dense" / "analyses.tsv").exists()
+    floors = {k: row["completion_observed_maf_floor"] for k, row in rows.items()}
+    assert float(floors["extra"]) == pytest.approx(0.3, abs=1e-6), floors
+    assert float(floors["vcf"]) == pytest.approx(0.1, abs=1e-6), floors
+    assert all(row["completion_n_below_floor_total"].isdigit() for row in rows.values())
+
+
+def _a_crossover_onto_a_skipped_cell_is_neither_a_skip_nor_a_failure(dest: Path) -> None:
+    """Analysis `extra`'s floor, 0.3, is above every panel MAF of the block, so the Dense
+    pass skipped each of its targets, `1:100011:C:T` (panel MAF 0.2) among them; the
+    crossover then folds its Overflow observation into that cell (#565 fix round 1). The
+    fold takes it off `extra`'s skips, as it takes an overwritten fill off its imputed
+    total, and off nothing else: a skipped cell was never a failed imputation, so the
+    manifest's `n_missing_imputation_failed` is the Dense pass's, the panel-row cells left
+    missing less the skips."""
+    from tests.test_cpra_completion import analyses_rows
+
+    dense = json.loads((dest / "dense" / "manifest.json").read_text())["provenance"]
+    overwritten = dense["completion"]["crossover_overwritten"]
+    assert overwritten["n_missing"][2] == 1, "fixture: the crossover lands on extra's skip"
+    rows = analyses_rows(dest)
+    assert rows["extra"]["completion_n_below_floor_total"] == "4"
+    component = open_store(dest / "dense")
+    arrays = component.arrays(mode="r")
+    grid = DenseGridReader.open(arrays, component.manifest.encoding, source="the test")
+    on_panel = np.flatnonzero(np.asarray(arrays["on_panel"][...]))
+    cells = np.stack(np.meshgrid(on_panel, np.arange(grid.n_analyses), indexing="ij"))
+    pairs = Cells.pairs(cells[0].ravel(), cells[1].ravel())
+    status = grid.read(pairs, expect_spaces=grid.spaces).status
+    missing_on_panel = int((status == Status.MISSING).sum())
+    rows = analyses_rows(dest)
+    skipped = sum(int(r["completion_n_below_floor_total"]) for r in rows.values())
+    assert dense["completion"]["n_missing_imputation_failed"] == missing_on_panel - skipped
+
+
+def _a_skip_recorded_as_a_failure_s_crossover_fails(dest: Path, genome: Path, table: Path) -> None:
+    """The crossover overwrote one of `extra`'s skipped cells, so its one quality row's five
+    skips are four held (§20.0: equal, not at most). A record that says the overwritten cell
+    was a failure instead, its skips 5 and the Dense failures 4, leaves every total in its
+    bounds, and only the crossover's own count of the skips it overwrote can say otherwise
+    (#565 fix round 2). Last, as it edits ``dest``."""
+    from opengwasdb.validation.validate import validate_store
+    from tests.test_cpra_completion import analyses_rows
+
+    assert analyses_rows(dest)["extra"]["completion_n_below_floor_total"] == "4", "fixture"
+    lines = (dest / "analyses.tsv").read_text(encoding="utf-8").splitlines()
+    names = lines[0].split("\t")
+    at, id_at = names.index("completion_n_below_floor_total"), names.index("analysis_id")
+    for k, line in enumerate(lines[1:], start=1):
+        cells = line.split("\t")
+        if cells[id_at] == "extra":
+            cells[at] = "5"
+        lines[k] = "\t".join(cells)
+    (dest / "analyses.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    manifest = json.loads((dest / "dense" / "manifest.json").read_text())
+    completion = manifest["provenance"]["completion"]
+    assert completion["n_missing_imputation_failed"] == 5, "fixture"
+    completion["n_missing_imputation_failed"] = 4
+    (dest / "dense" / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
+    assert verdict.failed() == {"completion.below_floor_total"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("completion.below_floor_total")]
+    assert "analysis 'extra' declares completion_n_below_floor_total=5" in finding
+
+
+def _the_floor_skips_are_summed(dest: Path, summary: dict) -> None:
+    """The CLI summary's `n_below_floor` is the Analyses' recorded skips, summed (#565)."""
+    from tests.test_cpra_completion import analyses_rows
+
+    rows = analyses_rows(dest).values()
+    assert summary["n_below_floor"] == sum(int(r["completion_n_below_floor_total"]) for r in rows)
+
+
+#: The panel block's tags (`test_cpra_completion.write_panel`) by CPRA, with the panel's
+#: frequency of the allele it reports; `2pq` is the same for either allele.
+_PANEL_TAG_EAF = {"1:100003:T:C": 0.8, "1:100004:CA:C": 0.2, "1:100011:C:T": 0.8}
+
+
+def _the_reader_gives_each_fill_its_effective_n_and_se(src: Path, dest: Path) -> None:
+    """Writer -> reader, as Dense and Ragged assert it: through the pinned reader every imputed
+    cell's `effective_n` is `sample_size x code / 254` exactly, its `r2_pred` the decoded stored
+    code, and its SE `imputed_se`'s from the Analysis's observed tags in the block (a Hybrid's
+    Dense Component has no `n` plane: every tag at the reference N) within the SE codec's step.
+    `query-analysis --format json` prints both keys as the reader answers them (spec §19)."""
+    from opengwasdb.completion.precision import effective_n, imputed_se, se_scale_s
+
+    with open_release(dest).query() as query:
+        table = query.analyses_table()
+        ids = [row["analysis_id"] for row in table.values()]
+        sample = {row["analysis_id"]: float(row["sample_size"]) for row in table.values()}
+        cpras = [row["cpra"] for row in query.variants_table().values()]
+        found = query.lookup(cpras, ids)
+    codes = np.asarray(open_store(dest).dense_component().arrays(mode="r")["r2_pred"][:])
+    to_dense = {int(shared): dense for dense, shared in enumerate(
+        np.load(dest / "dense" / "dense_to_shared.npy"))}
+    with open_release(src).query() as query:
+        tags = query.lookup(list(_PANEL_TAG_EAF), ids)
+        tag_cpras = [row["cpra"] for row in query.variants_table().values()]
+    imputed = np.flatnonzero(np.asarray(found["association_status"]) == "imputed")
+    assert len(imputed) >= 2, "fixture: the Analyses' fills"
+    for k in imputed:
+        row, analysis = int(found["variant_index"][k]), int(found["analysis_index"][k])
+        code, n = int(codes[to_dense[row], analysis]), sample[ids[analysis]]
+        assert 0 < code < 255
+        assert found["effective_n"][k] == n * code / 254 == effective_n(n, code)
+        assert found["r2_pred"][k] == code / 254
+        held = [
+            i for i in range(tags.count)
+            if int(tags["analysis_index"][i]) == analysis
+            and str(tags["association_status"][i]) == "observed"
+        ]
+        assert len(held) >= 2, "fixture: the Analysis's fit had two tags"
+        scale = se_scale_s(
+            np.array([float(tags["se"][i]) for i in held]),
+            np.array([_PANEL_TAG_EAF[tag_cpras[int(tags["variant_index"][i])]] for i in held]),
+            n,
+        )
+        expected = imputed_se(scale, float(found["eaf"][k]), n, code)
+        assert abs(np.log(float(found["se"][k]) / float(expected))) <= 0.5 / 127, (
+            found["se"][k], expected)
+    observed = np.ones(found.count, dtype=bool)
+    observed[imputed] = False
+    assert np.isnan(found["effective_n"][observed]).all()
+    assert np.isnan(found["r2_pred"][observed]).all()
+
+    first = int(found["analysis_index"][imputed[0]])
+    printed = CliRunner().invoke(
+        app, ["query-analysis", str(dest), ids[first], "--format", "json"]
+    )
+    assert printed.exit_code == 0, (printed.output, printed.exception)
+    rows = json.loads(printed.stdout)
+    scored = [row for row in rows if row["association_status"] == "imputed"]
+    answered = [k for k in imputed if int(found["analysis_index"][k]) == first]
+    assert sorted((row["r2_pred"], row["effective_n"]) for row in scored) == sorted(
+        (float(found["r2_pred"][k]), float(found["effective_n"][k])) for k in answered
+    )
+    assert all(row["r2_pred"] is None for row in rows if row not in scored)
+    tsv = CliRunner().invoke(app, ["query-analysis", str(dest), ids[first]])
+    assert tsv.exit_code == 0, (tsv.output, tsv.exception)
+    header, records = tsv_records(tsv.stdout)
+    assert header[-3:] == SCORED_TSV_TAIL, header
+    assert sorted(
+        (row["r2_pred"], row["effective_n"]) for row in records
+        if row["association_status"] == "imputed"
+    ) == sorted((repr(float(found["r2_pred"][k])), repr(float(found["effective_n"][k])))
+                for k in answered)
+    assert all(row["r2_pred"] == row["effective_n"] == "." for row in records
+               if row["association_status"] != "imputed")
+
+
+def _a_fold_replaces_a_fill_with_an_observation(dest: Path, tmp_path: Path, row: int) -> None:
+    """The crossover fold writes over whatever completion held at the cell. Onto a cell that
+    held a fill (code 1-254) it leaves an observation: code 255, no score (spec §15.1)."""
+    from opengwasdb.layouts.hybrid.complete import _Crossed, _write_crossover_cells
+
+    folded = tmp_path / "folded"
+    shutil.copytree(dest / "dense", folded)
+    group = zarr.open_group(folded / "data.zarr", mode="r")
+    assert 1 <= int(group["r2_pred"][row, 0]) <= 254, "fixture: the cell holds a scored fill"
+    encoding = open_store(dest).dense_component().manifest.encoding
+    values = _Crossed(*(np.array([v], dtype=np.float32) for v in (1.5, 0.1, 0.3)))
+    _write_crossover_cells(folded, encoding, np.array([row]), np.array([0]), values)
+    assert int(zarr.open_group(folded / "data.zarr", mode="r")["r2_pred"][row, 0]) == 255
+
+
+def _a_scored_crossover_is_named_end_to_end(
+    src: Path, dest: Path, tmp_path: Path, crossover_row: int
+) -> None:
+    """A present crossover that carries a code is the crossover check's verdict, not the Dense
+    check's: `crossovers.observed_marked_imputed`, and no `dense.imputed_mask_invalid` (§20.4)."""
+    from opengwasdb.validation.observed_view import check_observed_view
+
+    marked = tmp_path / "marked"
+    shutil.copytree(dest, marked)
+    codes = open_store(marked).dense_component().arrays(mode="r+")["r2_pred"]
+    assert int(codes[crossover_row, 2]) == 255
+    codes[crossover_row, 2] = 100
+    verdict = check_observed_view(src, marked, seed=2)
+    assert not verdict.passed
+    assert "crossovers.observed_marked_imputed" in verdict.failures, verdict.failures
+    assert not [f for f in verdict.failures if f.endswith("imputed_mask_invalid")]
+    assert verdict.record["crossovers"]["totals"]["observed_marked_imputed"] == 1
+
+
+def _every_query_agrees_on_the_score(dest: Path) -> None:
+    """Through the pinned reader, the Analysis, by-variant, lookup and top-hit queries give a
+    cell one status, `r2_pred` and `effective_n`, whichever component holds it: an imputed
+    Dense cell, a crossover folded in from the Overflow, and an Overflow association."""
+    cells: dict[str, dict[tuple[str, str], tuple[Any, ...]]] = {}
+
+    def note(source: str, found: Any, cpras: dict[int, str], analyses: dict[int, str]) -> None:
+        for i in range(found.count):
+            scored = [float(found[name][i]) for name in ("r2_pred", "effective_n")]
+            cell = (cpras[int(found["variant_index"][i])],
+                    analyses[int(found["analysis_index"][i])])
+            assert cell not in cells.setdefault(source, {}), (source, cell)
+            cells[source][cell] = (
+                str(found["association_status"][i]),
+                *(None if np.isnan(x) else x for x in scored), float(found["pval"][i]),
+            )
+
+    with open_release(dest).query() as query:
+        variants = {i: row["cpra"] for i, row in query.variants_table().items()}
+        analyses = {i: row["analysis_id"] for i, row in query.analyses_table().items()}
+        for analysis in analyses.values():
+            note("analysis", query.analysis(analysis), variants, analyses)
+            note("top_hits", query.top_hits(analysis_id=analysis, threshold=5e-4), variants,
+                 analyses)
+        for cpra in variants.values():
+            note("by_variant", query.phewas(cpra), variants, analyses)
+        note("lookup", query.lookup(list(variants.values()), list(analyses.values())),
+             variants, analyses)
+    reference = cells["analysis"]
+    assert {s: len(c) for s, c in cells.items() if s in ("by_variant", "lookup")} == {
+        "by_variant": len(reference), "lookup": len(reference)}
+    for source in ("by_variant", "lookup"):
+        assert cells[source] == reference, source
+    hits = {cell for cell, held in reference.items() if held[3] <= 5e-4}
+    assert set(cells["top_hits"]) == hits and hits
+    for cell, held in cells["top_hits"].items():
+        assert held == reference[cell], cell
+    statuses = {cell: held[0] for cell, held in reference.items()}
+    for held in reference.values():
+        assert (held[1] is None) == (held[2] is None) == (held[0] != "imputed")
+    # The fixture reaches each component: an imputed hit, a folded crossover, and an Overflow
+    # association that clears the loosest tier.
+    assert any(statuses[cell] == "imputed" for cell in hits), "an imputed top hit"
+    assert ("1:100015:C:A", "extra") in hits, "an Overflow association in the tier"
+    assert statuses[("1:100011:C:T", "extra")] == "observed", "the folded crossover"
 
 
 

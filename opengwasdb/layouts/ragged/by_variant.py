@@ -18,7 +18,7 @@ This module is that index's one implementation:
   ordered so an interrupted run leaves either no index or a complete one.
 
 Nothing here decodes or re-encodes a statistic: the index copies the stored
-codes (`z`, `se`, `eaf`, `imputed`, and `n` where the component carries
+codes (`z`, `se`, `eaf`, `imputed` or `r2_pred`, and `n` where the component carries
 per-association sample sizes, ADR 0067) and re-keys only what is keyed on the flat
 CSR ordinal -- `analysis_index` (derived from the source `offsets`) and the
 three exception/overflow tables.  The per-variant `eaf_baseline`, the
@@ -87,12 +87,14 @@ _EXCEPTION_TABLES: tuple[tuple[str, str, str], ...] = (
 
 #: Destination array name -> spill-record field name.  `imputed` is stored in
 #: the record as `imp` because the record packs 1 byte a cell and the longer
-#: name would invite a dtype mismatch with the source's `uint8` mask.
+#: name would invite a dtype mismatch with the source's `uint8` mask; a 0.4.0
+#: completion's `r2_pred` codes (spec §15.1) as `r2`, for the same reason.
 _PAYLOAD_FIELDS: dict[str, str] = {
     "z": "z",
     "se": "se",
     "eaf": "eaf",
     "imputed": "imp",
+    store_arrays.R2_PRED: "r2",
     "n": "n",
 }
 
@@ -178,6 +180,8 @@ def _record_dtype(source: Any) -> np.dtype:
         fields.append(("eaf", np.dtype(source["eaf"].dtype)))
     if _has_imputed(source):
         fields.append(("imp", "u1"))
+    if store_arrays.R2_PRED in source:
+        fields.append(("r2", "u1"))
     if "n" in source:
         fields.append(("n", np.dtype(source["n"].dtype)))
     return np.dtype(fields, align=False)
@@ -307,6 +311,8 @@ def _partition_segment(
         payload["eaf"] = np.asarray(source["eaf"][start:stop])
     if _has_imputed(source):
         payload["imp"] = np.asarray(source["imputed"][start:stop])
+    if store_arrays.R2_PRED in source:
+        payload["r2"] = np.asarray(source[store_arrays.R2_PRED][start:stop])
     if "n" in source:
         payload["n"] = np.asarray(source["n"][start:stop])
     for b in np.unique(band):

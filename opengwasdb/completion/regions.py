@@ -41,13 +41,14 @@ from ogquery.cpra import ReferenceSequence
 from opengwasdb.completion.block import panel_positions
 from opengwasdb.completion.ld_panel import (
     LDBlock,
+    OpenedPanel,
     PanelIndelReference,
     list_all_blocks,
     open_panel_indel_reference,
+    panel_chromosomes,
 )
 from opengwasdb.completion.prepared_panel import cpra_blocks
 from opengwasdb.model.analyses import Analysis
-from opengwasdb.model.ld_panel_files import list_chromosomes
 from opengwasdb.model.regions import (
     REGION_KINDS,
     REGIONS_FILE,
@@ -258,7 +259,7 @@ class RegionBlocks:
 def region_blocks(
     regions: Mapping[int, Sequence[Region]], ld_dir: str | Path, ancestry: str,
     *, genome: ReferenceSequence | None = None, prepared_dir: Path | None = None,
-    indel_reference: PanelIndelReference | None = None,
+    indel_reference: PanelIndelReference | None = None, panel: OpenedPanel | None = None,
 ) -> RegionBlocks:
     """Per Analysis, the LD blocks whose extent overlaps one of its regions, in panel order.
 
@@ -266,26 +267,30 @@ def region_blocks(
     region, and only the blocks some region overlaps are kept. A region no block
     overlaps, in a gap of the panel or on a chromosome it lacks, is completed nowhere:
     legitimately, so it is returned (`uncovered`) for the caller to report, not refused.
+    A CPRA-native block loads from ``panel``, the inventory the gate verified (`load_block`).
     """
     if genome is None:
-        return _region_blocks(regions, ld_dir, ancestry, lambda chrom: list_all_blocks(
-            ld_dir, ancestry, chrom,
+        return _region_blocks(regions, panel_chromosomes(ld_dir, ancestry, panel), (
+            lambda chrom: list_all_blocks(ld_dir, ancestry, chrom, panel=panel)
         ))
     reference = (
         open_panel_indel_reference(Path(ld_dir) / ancestry)
         if indel_reference is None else nullcontext(indel_reference)
     )
     with reference as indels:
-        return _region_blocks(regions, ld_dir, ancestry, lambda chrom: cpra_blocks(
-            prepared_dir, Path(ld_dir), ancestry, chrom, genome, indel_reference=indels,
+        return _region_blocks(regions, panel_chromosomes(ld_dir, ancestry, panel), (
+            lambda chrom: cpra_blocks(
+                prepared_dir, Path(ld_dir), ancestry, chrom, genome, indel_reference=indels,
+                panel=panel,
+            )
         ))
 
 
 def _region_blocks(
-    regions: Mapping[int, Sequence[Region]], ld_dir: str | Path, ancestry: str,
+    regions: Mapping[int, Sequence[Region]], chromosomes: list[str],
     read_blocks: Callable[[str], Iterable[LDBlock]],
 ) -> RegionBlocks:
-    directory = {normalise_chromosome(c): c for c in list_chromosomes(ld_dir, ancestry)}
+    directory = {normalise_chromosome(c): c for c in chromosomes}
     found: dict[int, list[LDBlock]] = defaultdict(list)
     uncovered: list[Region] = []
     for chromosome, by_analysis in _by_chromosome(regions):

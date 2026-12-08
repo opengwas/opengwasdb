@@ -50,6 +50,7 @@ from opengwasdb.validation.rules import completion as completion_rules
 from opengwasdb.validation.rules import cpra_manifest, cpra_reference, cpra_rsid, cpra_table
 from opengwasdb.validation.rules import csr as csr_rules
 from opengwasdb.validation.rules import encoding as encoding_rules
+from opengwasdb.validation.rules import floors as floor_rules
 from opengwasdb.validation.rules import hybrid as hybrid_rules
 from opengwasdb.validation.rules import layout as layout_rules
 from opengwasdb.validation.rules import release as release_rules
@@ -261,10 +262,12 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *se_exact_rules.CHECKS,
     *sequence_rules.RULES,
     by_variant_rules.COUNTS,
+    by_variant_rules.PLANES,
     sequence_rules.OVERFLOW_ASSOCIATED,
     *association_rules.PRESENCE_RULES,
     *completion_rules.RULES,
     *association_rules.EAF_RULES,
+    *floor_rules.RULES,
     *z_plausibility_rules.RULES,
     *side_table_rules.RULES,
     *se_exact_rules.FOLDS,

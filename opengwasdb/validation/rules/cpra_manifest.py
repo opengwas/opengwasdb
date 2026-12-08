@@ -34,6 +34,7 @@ from opengwasdb.admission.membership import (
 )
 from opengwasdb.admission.record import RULE_SET_REASONS, ReasonMismatch, reason_mismatch
 from opengwasdb.model.manifest import ADMISSION_COUNTS_SHA256
+from opengwasdb.model.record_values import is_count
 from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
 from opengwasdb.store_reader import format as reader_format
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
@@ -63,11 +64,6 @@ _FIRST_RULE_SET: Final = 17
 #: The first rule set that keeps a lifted SNV whose GRCh38 REF is its source's other
 #: allele, re-signed, rather than dropping it as `lift_reference_mismatch` (#540).
 _KEEPS_CHANGED_REFERENCE: Final = 18
-
-
-def is_count(value: object) -> bool:
-    """A non-negative JSON integer. In Python, `bool` is also an `int`."""
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _declared(target: Target) -> Any:

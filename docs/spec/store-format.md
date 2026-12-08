@@ -215,10 +215,12 @@ decisions (epic #450). The ticket that moved a component to its class is in the 
 | `manifest.json` | every release | Store Reader | read | — |
 | `analyses.tsv` | every release | Store Reader; validator | read | — |
 | `data.zarr` planes: `z`, `se`, `eaf`, `eaf_baseline`, `se_coefficients`, the exception and overflow tables; group metadata | every release | Store Reader | read | — |
-| `data.zarr` `imputed`, `eaf_reference` | Reference-Completed | Store Reader (the presence mask; reference EAF on imputed cells) | read | — |
+| `data.zarr` `imputed` | Reference-Completed, 0.3 series and earlier | Store Reader (the presence mask) | read | — |
+| `data.zarr` `eaf_reference` | Reference-Completed | Store Reader (reference EAF on imputed cells) | read | — |
+| `data.zarr` `r2_pred` (in place of `imputed`, §15.1) | Reference-Completed, 0.4.0 | Store Reader (Association Status; `r2_pred` and `effective_n`, §19) | read | #556 |
 | `data.zarr` `ragged/` cell arrays | Ragged; Hybrid Overflow | Store Reader | read | — |
 | `data.zarr` `ragged/by_variant/` (By-Variant Index) | Ragged; Hybrid Overflow | Store Reader | read (accelerator, ADR 0060) | — |
-| `data.zarr` `top_hits/<tier>/` `variant_index`, `analysis_index`, `analysis_offsets`, `z`, `se`, `eaf`, `imputed` (Top-Hit Index) | every release | Store Reader | read (accelerator) | — |
+| `data.zarr` `top_hits/<tier>/` `variant_index`, `analysis_index`, `analysis_offsets`, `z`, `se`, `eaf` (Top-Hit Index); with `imputed` on a Reference-Completed release of the 0.3 series or earlier, and `r2_pred` on a Reference-Completed 0.4.0 one | every release | Store Reader | read (accelerator) | — |
 | `data.zarr` `indexed_subsets/<name>/` | Dense, optional | Store Reader | read (accelerator, optional; §10b) | — |
 | `data.zarr` `rho/` | Dense, optional; a Hybrid's Dense Component, optional (`dense/data.zarr/rho`, with `overflow_only`); no release carries one | Store Reader | read, optional: ships only once the Store Reader reads it | #496 |
 | `data.zarr` `top_hits/p_5e_08/clumps/default/` `lead`, `r` (the Clumps, §18.1) | every layout, optional, from 0.3.0; 15 published Stores carry them (OGS-00006, 00009, 00011–00017, 00024–00027, 00032 and 00033), clumped before #519 and so without `ld_stores_y` or `ld_stores_mt`, which means their Y and MT rows are absent (§18.1, ADR 0109 decision 5) | validation, through the Store Reader's `TopHitTier.clumps` (#418); no query yet: the Top-Hit Query from #419 | read (accelerator, optional, with the LD Store it needs recorded; ADR 0106 §11): ships only once a query reads it (#419) | #418, #419, #420 |
@@ -2186,7 +2188,10 @@ implement MUST reject the release (§21).
 
 `n` has no side table: its codes are its values. It is written only by
 Ragged builds, never by a Dense build or a Hybrid component, and is decoded to
-`float64` (exact for every code) with NaN for missing.
+`float64` (exact for every code) with NaN for missing. A 0.4.0 Ragged Reference
+Completion carries it (ADR 0116): each observed row keeps its source code exactly,
+and each row completion adds, imputed or missing, holds the missing code (§15.1). A
+0.3-series source with an `n` plane is refused, as its completion's writers are unchanged.
 
 Derived artifacts that hold their own copies of `z` — top-hit indexes (§18)
 and the Rho Matrix — remain decoded `float32` and are explicitly rebuildable
@@ -2284,10 +2289,13 @@ completed_against   (Reference-Completed releases only; null when unimputed)
 completion_median_pearson_r   (Reference-Completed releases only)
 completion_n_imputed_total
 completion_n_missing_total
+completion_observed_maf_floor    (0.4.0 Reference-Completed releases only, §12.2: the Analysis's observed MAF floor; blank where it has none or was not completed)
+completion_n_below_floor_total   (0.4.0 Reference-Completed releases only, §12.2: targets its LD blocks skipped below that floor)
 n_missing_se_out_of_range   (associations not stored for an SE above 65,504; required from format 0.2.3)
 eaf_orientation      (see §9.1; `passed`, `failed` or `unverified`; blank only on a store built before the check existed)
 eaf_orientation_r    (the observed correlation; blank when none was computed)
 eaf_orientation_n    (variants the correlation was computed over)
+observed_maf_floor   (0.4.0 Observed-Only releases built since #568, §12.2: the Analysis's Observed MAF Floor, the smallest MAF of its stored observed frequencies; blank where it stores no usable frequency; on every row or none; a completed release drops it)
 effect_consistency   (see §9.2; `passed` or `skipped` on every row; all five columns are present on a release built since #510, none on one built before)
 effect_consistency_reason             (when skipped, one of `no_source_p_value`, `all_se_from_p_value`, `too_few_rows`, `joint_test_p_value`; blank on a pass)
 effect_consistency_median_abs_delta   (finite float: median |log10 p implied − log10 p reported|; blank when skipped)
@@ -2474,6 +2482,28 @@ Store could not hold, and a completion may impute a cell its source's build left
 out, as it imputes any missing cell. The count is store-only: a build manifest
 never carries it.
 
+`observed_maf_floor` (#568, owner ruling of 8 December 2026) is Analytical Metadata a 0.4.0
+build derives from what it stored, as it derives `n_hits_*`: each Analysis's Observed MAF
+Floor (§12.2), the smallest `min(f, 1 − f)` over its stored observed associations with a
+usable frequency, a Hybrid's over both its components, written as the shortest decimal text
+that reads back as the same 64-bit float. Every 0.4.0 builder (`build-dense`,
+`build-dense-vcf`, `build-ragged-ssf`, `build-ragged-besd`, `build-hybrid`) derives it once
+its arrays are written, from their decoded frequencies, by the one owner
+(`opengwasdb/store/observed_maf_floor.py`), so it is after admission and after the encoding
+plan, and is to the bit the floor a completion of the release would derive. An Analysis with
+no usable frequency records it blank, never a default; every row records it or none does. A
+Reference Completion reads it rather than passing over every frequency first (§12.2). A
+0.4.0 release built before #568 has no column, and its completion derives the floors as
+before; a 0.3.x build writes none, so its `analyses.tsv` is unchanged. **A completed release
+drops the column.** Its `completion_observed_maf_floor` is the floor the completion read (or
+derived), where it completed the Analysis, and is blank where it did not. A completed
+release is no completion's source, and a splice codes an added Analysis's frequencies
+again, under SOURCE's plan (measured on the splice fixture: 0.1 stored as 0.100122 under
+`int8_residual`), so the column would no longer be what it stores. A completion itself,
+its Hybrid crossover included, carries every observation code for code (`carried`, #390). `validate` holds a recorded floor to the stored frequencies, exactly, and fails a
+completed release that carries the column (`analyses.observed_maf_floor`, §20.0). The column
+is derived and rebuildable, and moves no `format_version` (§21.1).
+
 ## 8. Sample size metadata
 
 Sample size semantics are represented by kind and scope.
@@ -2495,6 +2525,9 @@ variant_level
 ```
 
 OpenGWASDB MUST NOT present sample size inferred from effect statistics as an observed participant count.
+A 0.4.0 Reference-Completed release's `effective_n` (§12.2, §19) is the Analysis's
+recorded `sample_size` scaled by an imputed cell's score. It is returned under its own
+name, on imputed rows only, and never as `n`.
 
 A Ragged release MAY store a sample size **per association**, in the `n` plane
 (§6a, §11, ADR 0067). It is a build input -- for a BESD build, a per-pair table
@@ -2750,9 +2783,9 @@ conversion takes as parameters, are:
 
 | array role | inner chunk | shard |
 |---|---|---|
-| Dense statistic planes (`z`, `se`, `eaf`) and the imputed mask | `[1000, A_c]`, `A_c` the analysis-axis chunk (**decided 64**), clipped to the array | `[100_000, 1024]` (rows × Analyses); the inner chunk MUST tile this shard (**`100000 % V_c == 0` and `1024 % A_c == 0`**), and the shard is clipped only when the array itself is shorter than it |
+| Dense statistic planes (`z`, `se`, `eaf`) and the imputed mask (`r2_pred` from 0.4.0) | `[1000, A_c]`, `A_c` the analysis-axis chunk (**decided 64**), clipped to the array | `[100_000, 1024]` (rows × Analyses); the inner chunk MUST tile this shard (**`100000 % V_c == 0` and `1024 % A_c == 0`**), and the shard is clipped only when the array itself is shorter than it |
 | Dense per-variant side arrays (`eaf_baseline`, `eaf_reference`) | per §6: the serving plane's variant-axis chunk, capped at 200,000, clipped to the array | about 1,000,000 elements |
-| Ragged association sequences (`ragged/z`, `se`, `variant_index`, `eaf`, `imputed`) | 200,000, or an explicit `chunks=(...)` | 50,000,000 elements, clipped to a whole number of inner chunks |
+| Ragged association sequences (`ragged/z`, `se`, `variant_index`, `eaf`, `imputed` or, from 0.4.0, `r2_pred`) | 200,000, or an explicit `chunks=(...)` | 50,000,000 elements, clipped to a whole number of inner chunks |
 | Ragged per-variant side arrays (`ragged/eaf_baseline`, `ragged/eaf_reference`) | per §6 | 10,000,000 elements |
 | Ragged exception / overflow tables (`ragged/z_overflow_*`, `ragged/eaf_exception_*`, `ragged/se_exception_*`) | the role policy's 200,000, clipped to the array length | 10,000,000 elements |
 | flat Rho arrays | 1,000,000, clipped to the array | about 1,000,000 elements |
@@ -2948,7 +2981,8 @@ n_subset_variants)`, so one Analysis is one row.
 | `z` | always | `(1, 65,536)`, clipped |
 | `se` | always | `(1, 65,536)`, clipped |
 | `eaf` | when the release has an `eaf` plane | `(1, 65,536)`, clipped |
-| `imputed` | Reference-Completed release | `(1, 65,536)`, clipped |
+| `imputed` | Reference-Completed release of the 0.3 series or earlier | `(1, 65,536)`, clipped |
+| `r2_pred` | Reference-Completed 0.4.0 release, in place of `imputed` (§15.1) | `(1, 65,536)`, clipped |
 | `z_overflow_index`, `z_overflow_value` | declared fixed-point `z` | 200,000 |
 | `se_coefficients` | declared `int8_residual` `se` | `(min(n_analyses, 1024), 2)` |
 | `se_exception_index`, `se_exception_value` | declared `int8_residual` `se` | 200,000 |
@@ -2962,7 +2996,8 @@ declared `encoding` plus its Completion State: a `float16` `se` or a
 exactly as §6a requires of the primary planes; a Reference-Completed release
 always has `imputed`, a release declaring reference EAF always has
 `eaf_reference`, and an Observed-Only release has neither. `imputed` is `uint8`
-and MUST hold only 0 and 1. On a 0.2 release (§10a) each plane's shard is one
+and MUST hold only 0 and 1. A 0.4.0 Reference-Completed release has `r2_pred` in its
+place, copied cell for cell as `imputed` is, and judged by §15.1. On a 0.2 release (§10a) each plane's shard is one
 Analysis row by 1,048,576 variants (16 inner chunks), clipped to the array, so
 reading one Analysis never decompresses another's cells.
 
@@ -3100,8 +3135,10 @@ subset rather than allowed to raise a decode error. An entry that is not a
 readable Zarr group -- a plain directory, an array, or metadata a reader
 cannot parse or validate -- is refused the same way, not left to leak a zarr,
 JSON or ValueError exception through the facade. For a Reference-Completed
-index it also reads the `imputed` mask's dtype from its metadata and checks
-that the mask column of the Analysis being decoded holds only 0 and 1, before
+index it also reads the mask's dtype from its metadata and checks the column of the
+Analysis being decoded -- in the 0.3 series and earlier, that `imputed` holds only 0 and
+1; in 0.4.0, that `r2_pred` is `uint8` and holds 1 to 254 only on cells with Z and SE
+present and 255 on every other, code 0 being invalid (§15.1) -- before
 any value, Association Status or `observed_only` filter is derived from it: a
 float or out-of-domain mask would otherwise be read as imputed by the frequency
 substitution and as observed by Association Status at the same time. It does
@@ -3182,6 +3219,7 @@ one row per association of the Analysis-sorted component, ordered
 | `z`, `se` | the component's `z`/`se` dtypes | the same stored codes, re-keyed |
 | `eaf` | the component's `eaf` dtype | the same codes, re-keyed; present only when the component has an `eaf` array |
 | `imputed` | uint8 | the imputed mask, present only when the component has one |
+| `r2_pred` | uint8 | the same score codes, re-keyed; in place of `imputed` on a 0.4.0 Reference-Completed component (§15.1) |
 | `n` | uint32 | the same per-association sample-size codes, re-keyed; present only when the component has an `n` plane (ADR 0067) |
 | `z_overflow_index` / `_value` | int64 / float32 | the re-keyed `z` overflow table |
 | `eaf_exception_index` / `_value` | int64 / float32 | the re-keyed EAF exception table |
@@ -3233,14 +3271,16 @@ overwritten by an observation (a Hybrid crossover), or superseded by a missing r
 the source stored and completion carried (Ragged, ADR 0036). A Hybrid's Dense
 Component records how many attempts its crossover overwrote, per Analysis, in
 `provenance.completion.crossover_overwritten` (`n_imputed` and `n_missing`, one
-non-negative integer per Analysis; absent where there is no crossover). (Superseded 28 Nov 2026, #362: #307
+non-negative integer per Analysis; absent where there is no crossover; a 0.4.0 one adds
+`n_below_floor`, of the missing ones those skipped below the Analysis's observed MAF floor,
+#565). (Superseded 28 Nov 2026, #362: #307
 had the crossover remove the overwritten attempt from each owning block's row. That
 could not be done right where blocks overlap, since a block's row records counts and
 not which cells it attempted, and it is not done.) What the release holds is judged by
 `analyses.tsv`'s totals, below.
 
 A cell two LD blocks fill is one imputed cell: fills that agree are one, and fills
-that disagree are all dropped (ADR 0072). A cell two blocks attempt is in both
+that disagree are all dropped (ADR 0072); in a 0.4.0 completion fills agree only when their Z, SE and `r2_pred` code are all equal. A cell two blocks attempt is in both
 blocks' rows, so the rows' `n_imputed` and `n_missing` can sum to more than the
 Analysis holds (a dropped fill is counted imputed by each block that made it).
 `analyses.tsv`'s `completion_n_imputed_total` and `completion_n_missing_total` are the
@@ -3259,6 +3299,33 @@ definitions:
   missing. It excludes a missing row the source stored and completion carried (ADR
   0036), which the release cannot tell from a failed attempt, so it is held to a bound:
   a non-negative integer no greater than the missing rows the release holds.
+
+A 0.4.0 completion also records, per Analysis, its observed MAF floor and the targets its
+blocks skipped below it (§12.2): `completion_observed_maf_floor`, the floor as the
+shortest decimal text that reads back as the same 64-bit float, blank where the Analysis has
+none or was not completed; and `completion_n_below_floor_total`, the targets it skipped,
+each counted once, as `completion_n_imputed_total` counts a cell two blocks fill once. Each
+block's `completion_quality` row counts its own skips, as `n_below_floor`, which are
+attempts, as its other counts are: a target overlapping blocks all skip is in each one's
+row, however many blocks own it, so the total is no greater than their sum and no less than
+the largest row's, and equals the one row's where an Analysis has one; each less the skipped
+cells a Hybrid's crossover overwrote (`crossover_overwritten.n_below_floor`). A shared
+endpoint (ADR 0072) is attempted, so skipped, only by the block that owns it. A skipped
+target holds nothing of its own: a Dense or Hybrid Dense Component cell stays the missing
+cell it was on a panel row, unscored (`r2_pred` 255), and a Ragged release adds no row
+there, so it is in neither `completion_n_missing_total`; a missing row the source stored
+there is carried as it stands (ADR 0036), and the target is still a skip. Nor is it a failed
+imputation: a Dense release's `n_missing_imputation_failed` counts the panel-row cells left
+missing less the skipped ones (#565 fix round 1). The CLI summary states the skips apart,
+as `n_below_floor`, the totals summed; a 0.3 completion's summary has no such key, and
+is as it was. So `analyses.tsv` carries
+each Analysis's floor and its skips, and the quality rows and the summary carry skip counts
+but no floor (ruling 5, as built). A Hybrid's crossover over a skipped cell takes it off the
+Analysis's skip total, as it takes a failed one off `n_missing_imputation_failed`; the
+row keeps it among its attempts. The table's row gains `n_below_floor INTEGER NOT NULL`
+after `n_missing` in a 0.4.0 completion, and a 0.4.0 table without it is refused (§20.0
+`completion.quality_table`); a 0.3 completion's table and `analyses.tsv` have neither
+column, and are unchanged.
 
 A Hybrid's
 crossover takes each cell it overwrites off the totals and the manifest's counts once,
@@ -3292,7 +3359,7 @@ copies them up from its Dense Component, which read the panel):
 | `ld_panel_digest` | The sha256 defined below. |
 | `ld_panel_ancestry_dir` | `ld_panel_path/<ancestry>`, the directory the blocks were read from. |
 
-A completion is asked for its panel as one `PanelSource`: the root as given, the ancestry and the caller's optional name. Its other tuning (`min_cor`, `thresh`, `release_id`, `n_workers`, `overwrite`) is one `CompletionOptions`.
+A completion is asked for its panel as one `PanelSource`: the root as given, the ancestry and the caller's optional name. Its other tuning (`min_cor`, `thresh`, `release_id`, `n_workers`, `overwrite`, and a 0.4.0 completion's `r2_gram_cache`, §12.2) is one `CompletionOptions`.
 
 **The digest** is the sha256, over the text of one record per input file, in the
 order completion reads them, of `<path relative to <panel>/<ancestry>>`, a line
@@ -3302,8 +3369,17 @@ may read, and no other file under the directory. One enumerator names them
 (`opengwasdb.model.ld_panel_files.panel_input_files`), and the block loader, the
 EAF reader and the digest all take their files from the parts it is built of:
 
-1. For each chromosome directory `list_chromosomes` finds (a link to one is followed), in its sort order, and in each, in file-name order, every `*.tsv` (the EAF reader opens all of them, whether or not a block loads from it, and what it reads becomes `eaf_reference`), each followed by its `.ldeig.npz` and its `.unphased.vcor1.gz`, each if it exists. The `.unphased.vcor1.gz` is hashed whenever it exists, though the loader reads it only where the `.npz` is missing or unreadable: a file completion may read is an input.
+1. For each chromosome directory `list_chromosomes` finds (a link to one is followed), in its sort order, and in each, in file-name order, every `*.tsv` (the EAF reader opens all of them, whether or not a block loads from it, and what it reads becomes `eaf_reference`), each followed by its `.ldeig.npz` and its `.unphased.vcor1.gz`, each if it exists, and, for a 0.4.0 completion of a panel keyed on read, its `<block>.provenance.json` if it exists. The `.unphased.vcor1.gz` is hashed whenever it exists, though the loader reads it only where the `.npz` is missing or unreadable: a file completion may read is an input. A block's `.provenance.json` is read only by a 0.4.0 completion, for the block's sample count (§12.2), so it is an input of a 0.4.0 completion only: the enumerator lists the inputs of the completion's format, and its digest and the inputs its checkpoint binds (below) are of that one list. A 0.3 completion's inputs, its checkpoint's record of them and its digest are those it had before 0.4.0 read the provenance, so an edited `.provenance.json` changes nothing a 0.3 completion records. Its block checkpoints carry each fill's score code (format 4, ADR 0116), so a 0.3 checkpoint written by a version before this one (format 3) is refused by name, and the completion restarts. `ld-panel-digest` prints the 0.4.0 digest when given `--byte-genome`.
 2. Then `indel_reference.tsv.gz`, `indel_reference.tsv.gz.tbi` and `indel_reference.json` in the ancestry directory, each if it exists.
+3. Then a CPRA-native panel's `cpra_panel.json` (§13.3), if it exists.
+
+A completion against a CPRA-native panel (§13.3) also records, from its `cpra_panel.json`,
+`ld_panel_format` (`cpra_native` and its version), `ld_panel_sequence_digest` (the Byte Genome
+the panel was generated on, which is the release's own; `completion.ld_panel_genome`, §20.0) and
+`ld_panel_sources` (each source Store's `kind`, `id`, `digest` and `location`, and `n_blocks`,
+the blocks whose LD it gave), from the `cpra_panel.json` the panel's one gate verified when the
+completion started (§13.3), never read again through the caller's path. A Hybrid repeats the
+three in its release record. A completion against a panel keyed on read records none of them.
 
 One changed byte of an input therefore changes the digest; a file under the
 directory that is not an input (a log, an `.rds`) does not. The digest is of
@@ -3326,12 +3402,241 @@ because that worker may already have detected a replacement.
 
 The `build_params.json` of a Dense or Ragged checkpoint is written first, and
 the digest is added to it atomically once computed. Resume verifies the
-recorded digest against the panel. A checkpoint with no digest can recover by
+recorded digest against the panel. A 0.4.0 completion's checkpoint also records
+what its fit reads of the source's Analysis table, `analysis_sample_sizes`: each
+Analysis's `analysis_id` and recorded `sample_size`, as written, in `analysis_index`
+order, and their SHA-256. Its fills were fitted, scored and scaled at those reference N
+(§12.2), so a resume whose table records others, a blank filled in or moved included, is
+refused, naming each Analysis whose `sample_size` changed, and the completion restarts;
+so is a checkpoint that records none. A 0.3 completion's fit reads no `sample_size`, and
+its checkpoint records none. A 0.4.0 checkpoint likewise records its fills' observed MAF
+floors (§12.2), `analysis_observed_maf_floors`: each Analysis's `analysis_id` and floor
+as `analyses.tsv` writes it (blank for none), in `analysis_index` order, and their SHA-256,
+the floors read again from the source on resume (from its `observed_maf_floor` where it
+records one, #568, else derived as at the start; both give the same text). A resume whose floors differ is refused,
+naming each Analysis whose floor changed; so is a checkpoint that records none. A 0.4.0
+block checkpoint also records each (Analysis, block)'s skips, `q_nfloor`, and a resume
+refuses one without them, by name; a 0.3 block checkpoint records none, and resumes as it
+did before #565. A checkpoint with no digest can recover by
 hashing and recording the panel while it contains neither prepared CPRA
 snapshots nor completed fills. Either artifact needs the digest of the panel
-that produced it. A Hybrid keeps no checkpoint of its own.
+that produced it.
+
+**Resuming a Hybrid completion** (#569). A 0.4.0 `complete-hybrid` checkpoints its Dense
+pass beside the Hybrid's destination, at `.{name}.checkpoint`, not in the staged release
+an interrupted completion discards, and keeps it until the Hybrid is published. Its
+`build_params.json` is the Dense pass's, as above, with the dbSNP files the pass pins and
+`hybrid_completion`: the Hybrid source's path and identity (its ids and its manifest's
+SHA-256), the destination, `overwrite` and any `--increment-of`. The floors it binds are the
+whole Analysis's, its Overflow's observations included (§12.2): the source's recorded
+`observed_maf_floor` where it records one (#568), else derived over both components as at
+the start. `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
+checkpoint records, refuses by name a changed Hybrid source, dbSNP file or Increment pin,
+then resumes the Dense pass by the Dense resume's own checks (its component, its Analyses'
+sample sizes and floors, its panel, its Gram cache) and from its checkpointed blocks, and
+runs the Hybrid's own phases, the crossover fold and the Overflow carry-through, as the
+uninterrupted completion runs them, to the same release. `complete-hybrid` refuses to start
+where that checkpoint exists: resume it, or discard it with `--overwrite`. A completion
+claims its checkpoint by renaming a staged directory that already holds `build_params.json`
+into place, so a second invocation that finds the checkpoint claimed after its own check is
+refused, and the first's checkpoint is kept; only `--overwrite` discards one.
+`complete-dense-resume` refuses a Hybrid's checkpoint by name, since it would publish the
+Dense Component alone, without the crossover or the Overflow: it names
+`complete-hybrid-resume` for one that records `hybrid_completion`, and, for a Dense pass
+checkpoint left in a staged Hybrid release by a version before #569 (or by a 0.3
+completion, whose pass still checkpoints there), says to run `complete-hybrid` again. A 0.3
+Hybrid completion has no resume.
 
 `completion.ld_panel` (§20.0) judges the fields on a completed release.
+
+### 12.2 The precision of an imputed cell (0.4.0)
+
+*Introduced in 0.4.0* (epic #556, ADR 0116). A 0.4.0 Reference-Completed release gives every
+imputed cell a beta and an SE that match an effective sample size, `effective_n`, derived
+from its `r2_pred` score (§15.1). A 0.3-series completion holds `imputed` and no score
+(§15), and its imputed SE is unchanged: the scalar-N SE below, with `r = 1`.
+
+**Reference N** is the Analysis's recorded `sample_size` (§7a, §8), whatever its
+`sample_size_kind`: `total`, `case_control`, `effective` or `variant_level`. There is no
+other column. Completion refuses, naming the Analysis, to give fills to an Analysis whose
+`sample_size` is blank or not positive. It refuses when it reaches the first LD block where
+that Analysis has fills to fit (a missing row it owns, and the four observed tags the fit's
+polynomial rescale needs, `impute.min_observed_points`), so
+no release is written; an Analysis that receives no fills completes without one. The case-control scale cancels out of the SE,
+because `s` below is measured on the Analysis's own SEs.
+
+For an accepted fill at panel EAF `p`, with `h = 2p(1 − p)` and `r` its decoded code:
+
+- **The fit is on the reference-N scale.** Each observed tag enters the LD-block fit as
+  `z̃ = z × sqrt(reference_n / n)`, with `s̃e = se × sqrt(n / reference_n)`, weighted by
+  `a = min(1, n / reference_n)` in the elastic net and in the score. The polynomial rescale
+  after the elastic net is not weighted: the rest of the fit is the 0.3 fit, run on `z̃`.
+  `n` is the tag's source N
+  where a Ragged `n` plane holds one, and `reference_n` otherwise, so a Dense release, a
+  Hybrid's Dense Component and a Ragged release without an `n` plane fit as before
+  (`a = 1`, `z̃ = z`). A Ragged completion logs, per Analysis and LD block, how many
+  observed tags whose `n` holds the missing code it gave `reference_n` while preparing the
+  fit: a count of substitutions, not of fits, since the kernel may still skip the block
+  (fewer than four tags, the polynomial rescale's minimum).
+- `s`, the Analysis's SE scale in the block, is the median, over the block's observed
+  tags with a finite SE and 0 < p < 1, of `se × sqrt(h × n)`, with `n` as above. It is ADR
+  0029's SE-scale median with each tag's N inside the root.
+- `beta = z̃_imp × s / sqrt(h × reference_n)`, the imputed beta at the reference scale.
+  It is not divided by the score.
+- `SE = s / sqrt(h × reference_n × r)`.
+- `Z = beta / SE`, and `effective_n = reference_n × r`.
+
+The SE is computed from the decoded code, never the raw score, so the stored SE and the
+`effective_n` a reader derives agree up to the SE codec's step (an `int8_residual` step is
+0.5/127 in log space). A Ragged release with an `n` plane keeps `se` in `float16` (§6a,
+ADR 0067 §4), its imputed SEs included, so there they agree to `float16`'s half-ulp, a
+relative 2⁻¹¹. Without an `n` plane the SE is the 0.3 series' scalar-N SE,
+`s / sqrt(h × reference_n)` with every tag at `reference_n`, divided by `sqrt(r)`. An
+imputed SE with r2 below about 0.37 becomes an exact SE exception under an
+`int8_residual` plan (§6a): that costs bytes, not accuracy.
+
+**The score is the panel's prediction, not rescaled.** It is the r2 of the target
+predicted from the Analysis's observed tags in the panel, on the panel's Gram matrix at
+95% retained variance with shrinkage `2 / sqrt(panel n)`. Shrinkage caps it at
+`1 − 2 / sqrt(panel n)`: 0.928 on a 771-sample panel, which makes the SE of a perfectly
+tagged target about 4–5% conservative, and near 1 on a panel of Pan-UKB's size.
+
+`panel n` is the block's own sample count (it differs on X, Y and MT blocks), from the
+record the panel's kind keeps. A CPRA-native panel's manifest (§13.3) records it as
+`cpra_panel.json` → `blocks[<block id>].n`, taken from the manifest the panel's one gate
+verified, never read again. A panel keyed on read records it beside each block, as
+`n_individuals` in `<chr>/<block>.provenance.json` (771 throughout the HGDP+1kGP EUR
+panel), read once, before any block runs, as a bound input of the panel (§12.1). A 0.4.0
+completion refuses a block whose record gives no integer count of at least five, or whose
+panel holds no record of it: it never assumes one. The block's eigendecomposition must reach 95% retained variance; a block whose stored
+eigenvectors cannot is refused, never scored on fewer. With `w` the panel's eigenvectors at
+95% retained variance scaled by the square roots of their eigenvalues, each row scaled down
+to unit variance where it exceeds it and then by `sqrt(1 − 2 / sqrt(panel n))`, and `d` its
+row variance, a target `t`'s score from tags `T` is
+`d_t − w_t' (I + Σ_T a w w' / (1 − a d))⁻¹ w_t`. A completion may be given the panel's
+Gram cache (`--r2-gram-cache`: `<dir>/<chr>/<block>.npz`, ready once the directory holds
+`complete.json`), which holds `I + Σ w w' / (1 − d)` over every row; it then takes the
+non-tags out of that matrix where that touches fewer rows. A cache its builder wrote gives
+the direct path's codes, to rounding. What binds a cache to its block is its provenance and
+its diagonal, not every entry: each block's cache must name the SHA-256 of the block's
+eigendecomposition archive, its variance target (0.95), the block's sample count
+(`n_reference`) and its rank, each equal to the panel block's, and hold the basis's row
+variance and a matrix whose diagonal is the basis's; a field it does not name is refused,
+never taken to match. Its off-diagonal entries are not checked, so a cache changed there
+while those hold is accepted and gives other codes. A checkpoint records
+the cache's absolute path, so a resume opens the same cache from any directory, and the
+cache's content as `r2_gram_cache_sha256` (#569): a SHA-256 over `complete.json` and every
+block's `.npz` the cache lists (`GramCache.block_paths`, a block under a symlinked chromosome
+directory included, as the completion reads it), each by its relative path, size and SHA-256,
+framed as a panel's digest is (`files_sha256`). A resume refuses by name a cache
+whose content differs, off-diagonal entries included, or a checkpoint that names a cache and
+records no digest. Hashing the HGDP+1kGP EUR cache (34.5 GB, 1,460 files), its files in the
+page cache, took 4.1 s on 16 threads. A fill
+whose code is 0, or whose Z or SE is not finite, is dropped: every fill a 0.4.0 completion
+stores is scored.
+
+**An observed MAF floor per Analysis, and no score threshold** (owner ruling, 7 December
+2026, #565, amending ADR 0116 decision 4). An Analysis's **observed MAF floor** is the
+smallest minor allele frequency, `min(f, 1 − f)`, over its observed associations with a
+usable frequency (finite, in `[0, 1]`: the rule admission judges a frequency by), a Hybrid's
+over both its components. A target whose panel MAF, `min(p, 1 − p)` with `p` at the
+`float32` an imputed cell stores, is below the floor is skipped: it is not a fill and not a
+failed attempt, and the Analysis's view at it is what it was before completion; a target at
+the floor is kept. A Dense or Hybrid Dense Component keeps there the missing cell its source
+held (`r2_pred` 255), as at a panel row completion never attempted; a failed attempt also
+leaves a missing cell, but `n_missing` and `n_missing_imputation_failed` count it and never a
+skip. A Ragged release holds no row at a skipped target, where a failed attempt holds a
+missing row. Skips are counted per block apart from `n_missing` (§12). An Analysis
+with no usable observed frequency has no floor, and none is assumed: completion refuses it,
+naming it, at the first LD block where it has fills to fit, as it refuses a blank reference
+N, and one that receives no fills completes, its floor blank. The evidence is #563's: on
+the composite EUR panel, which carries Pan-UKB to an allele count of 50, 84.7% of
+OGS-00027's (eQTLGen's) imputed cells sat at panel MAF below 1%, where eQTLGen publishes
+nothing and held-out calibration cannot reach; the harness's nearest proxy, its 2,172
+targets at panel MAF below 1%, covered 0.843 with a beta slope of 0.516. `validate` fails a
+release holding an imputed cell below its Analysis's recorded floor, or one with imputed
+cells and a blank floor (§20.0 `completion.below_floor`); an imputed cell that stores no
+frequency, which no floor can judge (`completion.imputed_eaf`); and a Dense record counting
+a skip as a failure (`completion.failed_total`). A 0.3 completion has no floor.
+
+**The floor is recorded at build time** (owner ruling, 8 December 2026, #568). A 0.4.0
+Observed-Only release's `analyses.tsv` carries each Analysis's floor, `observed_maf_floor`
+(§7a), which its builder derived from the frequencies it stored, so a completion reads it
+and makes no pass over the observed frequencies before its first block; that pass took
+3,520 s on OGS-00009 (Dense, 2,514 Analyses × 9.8 M variants). A source built before #568
+records none, and its completion makes the pass. Both are the one owner's result and give
+the same floors, skips, records and arrays (tested per layout). A Hybrid's recorded floor
+is already over both its components, so its completion reads neither the Dense
+Component's frequencies nor the Overflow's. The completion trusts a recorded floor that
+reads as a minor allele frequency, and refuses, by name, one that does not (a value outside
+`[0, 0.5]`, or not a number), never reading it as no floor or deriving another in its
+place. Whether the recorded floor is the stored frequencies' is `validate`'s to judge
+(`analyses.observed_maf_floor`), not the completion's: checking it there would need the
+pass the record saves, and `validate` already reads every frequency, so it judges the
+record in its association scan at no extra read. **A wrong floor is caught on both sides of
+the completion** (#568 fix round 1). On the source, `validate` fails a recorded floor that
+is not its stored minimum. On the completed release, which records the floor it applied as
+`completion_observed_maf_floor`, the same rule holds that to the smallest MAF of each
+completed Analysis's observed associations in the release (imputed cells are not
+observations): exactly, for every Analysis whose observations no splice coded again,
+since every completion, a Hybrid's crossover included, carries them code for code
+(#568 fix round 2). The exception is an Analysis a splice added, which the release records
+in its `provenance.lineage` entries' `added` (§2b): its frequencies were coded once more
+under SOURCE's plan, so each component's minimum may differ from its source's by that
+component's plan's decode error, half an `int8_residual` step in logit units
+(`EafEncoding.worst_case_relative_error`, none under `float32`), plus the decoded
+frequency's own `float32` rounding, taken on the frequency, not its complement
+(`exact_eaf_allowance`). So a completion that trusted a wrong recorded floor (Dense: 0.01
+for 0.10000002384185791; Hybrid: 0.0999 for it) writes a release that fails `validate`, by
+Analysis, which the registry pipeline runs before it publishes a release.
+
+A user filters on `r2_pred` as on an
+imputation INFO score. The score was calibrated against held-out observations (ADR 0116
+has the method). Two tables follow. The first is the 6 December 2026 run that set the
+score, on the 771-sample HGDP+1kGP EUR panel, before the reference-N fit and the observed
+MAF floor. The second is the code that ships, on the production EUR panel. On eQTLGen,
+6,002 masked targets in 24 Analyses, the share of `|beta_imp − beta_true| ≤ 1.96 × SE` was:
+
+| r2_pred | share of targets | coverage at 1.96 SE |
+|---|---|---|
+| all | 100% | 0.945 |
+| ≥ 0.8 | 86% | 0.968 |
+| 0.6 to 0.8 | 13% | 0.823 |
+| < 0.6 | 2% | 0.706 |
+
+On a UKB Dense Store (16 Analyses, 8 case-control and 8 continuous, 28,499 targets) the
+slope of true on imputed beta was 1.00 and coverage 0.999, case-control as continuous;
+those blocks are mostly null. The eQTLGen table predates the reference-N fit, so its
+betas are from a fit on raw Z; its SEs are the ones above. eQTLGen's tags are nearly
+uniform in N. Where half of them were replaced by a 10% subsample of the same cohort, a
+fit on raw Z made imputed betas about a third too large (slope of true on imputed beta
+0.627, of imputed on true 1.346), and the weighted reference-N fit gave a slope of 0.998.
+
+The production table is the same 24 eQTLGen Analyses and masking (seed 67), built with
+`build-ragged-besd` and completed with `complete-ragged` at each Analysis's observed MAF
+floor, with the reference-N fit, on the composite EUR panel
+`panukb-hgdp1kgp-cpra-eur-ld-f22266a1`, every value read back from the stored release (#563's
+harness, rerun for #565). Of the 8,140 held-out targets the code before the floor filled,
+the floor skips 2,236, 2,172 of them at panel MAF below 1%; the rest are:
+
+| r2_pred | targets | share of targets | coverage at 1.96 SE | slope of true on imputed beta |
+|---|---:|---:|---:|---:|
+| all | 5,904 | 100% | 0.961 | 0.985 |
+| ≥ 0.8 | 5,131 | 87% | 0.975 | 0.973 |
+| 0.6 to 0.8 | 519 | 9% | 0.898 | 1.008 |
+| < 0.6 | 254 | 4% | 0.795 | 1.254 |
+
+With half of each block's tags replaced by a 10% subsample of the same cohort, the same
+production run filled 1,665 targets (the floor skipped 767), with coverage 0.948 and slope
+0.998. The slope is through the origin. Above 1 at low score it means imputed betas there
+are too small, not too large.
+
+**Known limitation: LD mismatch.** The SE carries the panel's uncertainty about the
+target, not the difference between the panel's LD and the cohort's. At low score the
+error grows with |Z|: below r2 0.8, coverage is 0.87 at |Z| ≤ 2 and 0.36 at |Z| of 10 to
+30. No SE derived from N can absorb it. Fills at r2 ≥ 0.8 cover 0.88–0.97 up to |Z| of
+30. Treat a strong imputed signal at a low score as a pointer to a region, not a
+measurement.
 
 ## 13. LD Reference Panel requirements
 
@@ -3376,7 +3681,8 @@ counted in `provenance.completion.panel_snvs_unplaced` as `allele_not_reference`
 is placed for ALT: its eigenvector row is negated and its frequency complemented where
 its `EA` is the CPRA's REF. Completion unions CPRAs, so a panel indel spelt otherwise
 than a source's is one variant, and is not imputed beside it (ADR 0108 §10). Which
-sources a 0.4 package completes is §21.4's, and which Byte Genome it accepts §2's. The
+sources a 0.4 package completes is §21.4's, and which Byte Genome it accepts §2's. A
+CPRA-native panel (§13.3) is read as written instead, with none of this keying. The
 rest of this section is the 0.3 series' rule.
 
 A panel names its variants by an id whose two alleles are sorted, whatever the
@@ -3407,7 +3713,7 @@ before completion uses them. A row with no `EA` (an empty cell, or a block
 with no `EA` column), or whose `EA` is neither of its alleles, names no ALID.
 A completed release records how its panel placed its rows. In
 `provenance.completion.panel_indels`: `reference_from` (`ref_column`, `table`,
-`none` or `mixed`), each table read with its path, checksum, revision and
+`none`, `mixed`, or `cpra` for a CPRA-native panel, §13.3), each table read with its path, checksum, revision and
 counts by outcome, the indels read and placed, and `unplaced`, the indels not
 placed by reason (`no_reference`, `no_effect_allele`,
 `effect_allele_not_an_allele`, `identity_invalid`), which sum to the
@@ -3445,6 +3751,111 @@ and `variant inclusion` are recorded per panel, that difference is discoverable;
 comparisons of completion quality across ancestries MUST NOT assume panels are
 equivalently powered.
 
+### 13.3 CPRA-native panels
+
+*Introduced with #535 (ADR 0114); `cpra_native` version `1.0.0`. Its names are
+`opengwasdb.ld.format.cpra_panel`'s.* A CPRA-native panel is generated once from CPRA sources
+(`opengwasdb ld panel`), keyed by CPRA and signed for ALT on their Byte Genome, and completes a
+0.4.0 release only. It keeps §12.1's layout and adds a provenance file:
+
+| File | Holds |
+|---|---|
+| `<ancestry>/cpra_panel.json` | `{"cpra_panel": {...}}`: `format` (`cpra_native`), `format_version`, `ancestry`, `sequence_digest` (a SHA-256), `sources` (each `kind`, `id`, `location` and `digest`, the SHA-256 of the source's provenance as canonical JSON, ADR 0106 §4; none empty; an LD Store that records its producer's frequency basis also `non_par_x_eaf_basis`, one `opengwasdb.ld.format.FREQUENCY_BASES` names, the basis its non-PAR X `EAF` is on), `rules` (`mac_min` 50, `mac_min_haploid` 10, `stored_variance` 0.99, `block_bounds` `inclusive`, `ld`, by each source's `kind`, how it gives a block's LD; `samples`; `regions`, each regions file the blocks were read from, its `path` and `sha256`), `blocks` (by `<chrom>/<start>-<end>`: `source`, an index into `sources`; `n_variants`; `n_dropped_mac`; `n`, the samples the chromosome is read from; `source_mac_floor`; `mac_floor`, the floor applied; `rank`; `components`; `variance`; `files`, the block's table and `.ldeig.npz` by their paths under `<ancestry>`, each its `size` and `sha256`; for a block from an LD Store, and only such a block, `quantisation`, required: its `scale`, `unstored_far_pairs`, the pairs past `near_bp` and within `far_bp` it holds no r for, and `unmeasured_beyond_far_bp`, the pairs past `far_bp`, each entered as 0, and the `negative_eigenvalues` set to 0, their `negative_mass` and its `negative_mass_share` of the trace, each count a whole number and the mass and share finite and non-negative), `empty_blocks`, `software` |
+| `<ancestry>/<chrom>/<start>-<end>.tsv` | columns `cpra`, `position`, `alt_frequency`; one row per CPRA, in a 0.4.0 Variant Table's order (position, REF, ALT), each once |
+| `<ancestry>/<chrom>/<start>-<end>.ldeig.npz` | `values`, every eigenvalue of the block's ALT-signed LD, descending; `vectors`, rows × retained components, holding at least `stored_variance` of the eigenvalue mass; `cpra_utf8`, `cpra_offsets`, `cpra_keys`, `cpra_order`, the rows' CPRA key sidecar in a 0.4.0 Store's layout (§4.0) |
+
+A panel has no `EA`, no sorted id, no `REF` column and no indel-reference table. Every block
+lies in one ploidy zone (§13), and each takes its LD from one source. `cpra_panel.json` is the
+panel's manifest: every block, and each of its files' size and SHA-256, the lines of the panel's
+digest (§12.1). A completion, Dense or Ragged, resolves the panel root once and passes it through
+one gate before it reads any block, whether or not any Analysis reaches one. The gate is the only
+place a panel's digest (§12.1) is computed, for a completion, a Hybrid Increment's preflight or
+`opengwasdb ld-panel-digest` (`--byte-genome` for a native panel) alike:
+
+- with no `cpra_panel.json`, the panel is keyed on read, and MUST be refused if any of its block
+  tables is in this format (its header `cpra`, `position`, `alt_frequency`; a table naming
+  `cpra` or `alt_frequency`, in any order, is one), before any file is hashed;
+- it MUST refuse the panel when its `ancestry` is not the one asked for, and when its
+  `sequence_digest` is not the completion's Byte Genome's, naming both, before any block file is
+  read or hashed, and MUST refuse it to a 0.3 completion. It reads `cpra_panel.json` whole on
+  every open and parses and hashes those same bytes, never a cached copy; the genome is compared
+  once per join, here, and the inventory it returns carries the result;
+- it MUST refuse the panel when its input files (§12.1) are not exactly the files
+  `cpra_panel.json` records, or one's size or SHA-256 is not the one recorded, naming the first
+  that differs; the digest it records is computed from the same hashes;
+- it MUST refuse a block that is not the block `cpra_panel.json` declares, though its bytes hash
+  as recorded: a table of `n_variants` rows; a key sidecar equal to the one those rows' keys
+  encode to; `vectors` of `n_variants` × `components`; and `values` whose first `components`
+  hold the recorded `variance` of their mass, at least `rules.stored_variance` (each block's
+  `variance` and `rules.stored_variance` are required). The gate holds a block to this declared
+  contract and no further: it does not re-derive the archive's content (an eigenpair order, say),
+  as the panel's digest, which a 0.4.0 recipe pins, changes with any rewrite of the manifest;
+- a block MUST be loaded only with the inventory the gate verified, its root resolved once and
+  its ancestry the one asked for, whatever a linked directory is named, and MUST be refused when
+  asked for as another ancestry's. The chromosomes and blocks read are those the verified
+  `cpra_panel.json` declares, under the root the gate resolved, never the directory's at the
+  time nor a root resolved again, and a
+  declared file missing when it loads MUST be refused, never skipped; a block table in this
+  format, known from its header or its panel's `cpra_panel.json` before it is parsed, MUST be
+  refused, never skipped, to a reader that holds none. Each file a load opens MUST be hashed as
+  it is read and refused unless its size and SHA-256 are the ones the verified manifest records,
+  so a file replaced after the gate is never read. A completion refuses a block whose requested
+  truncation needs more components than it stores (§13.1);
+- a block whose eigenvectors cannot be read when it is completed is refused, never skipped;
+- reads each row as written: its key is its CPRA, nothing is flipped or complemented, and every
+  unplaced count in `provenance.completion.panel_indels` and `panel_snvs_unplaced` is 0, with
+  `reference_from` `cpra`, though no block is read;
+- a resumed completion MUST refuse a checkpoint that records no lineage of a CPRA-native panel,
+  or another than the gate's;
+- joins a Store variant to a panel row by CPRA, as it does any 0.4.0 panel's; one the panel does
+  not hold is off the panel.
+
+The generator reads a one-Store Genotype Store of format 0.3.0 or later (#538), and refuses an
+older one, naming its format. It drops a row below the MAC floor of its zone, or below the
+source's own floor where that is higher: 50 on the autosomes and X (a male's non-PAR X copy
+counted once, its sex from every fileset's psam), 10 on Y and MT. A row's MAC is counted from its
+decoded calls, as the build's own filter counts it, never from a rounded frequency: a dosage count
+of 49.75 is below 50. It builds
+the panel in a staged directory of its own, opens it there through the gate, as the ancestry it
+is generated for, and publishes it whole only once the gate passes it; the digest it reports is
+the gate's.
+A block's LD is that of its standardised, PC-adjusted ALT dosages on its chromosome's samples,
+its eigensystem taken from their singular value decomposition: no r is rounded, masked or set to
+zero. It refuses a block that crosses a pseudoautosomal boundary.
+
+*Added with #539 (ADR 0115).* A block MAY instead come from a CPRA LD Store (format 0.3.0;
+`--ld-store`), its LD the eigendecomposition of the stored r among the block's rows. The
+generator MUST refuse such a block when the store does not hold its chromosome and when a pair
+within `near_bp` has no stored r. An unstored pair past `near_bp` enters as 0 (owner rulings, 2
+Dec 2026), each kind counted in the block's `quantisation`: one within `far_bp` has a code below
+`far_code_floor` (`unstored_far_pairs`, |r| < (floor − ½)/s); one past `far_bp` was never
+measured (`unmeasured_beyond_far_bp`, no measured bound). An eigenvalue below the bound that
+rounding to 1/s and that fill allow MUST be refused; a negative one within it is set to 0 and
+recorded in `quantisation`: their count, their mass and its share of the trace (owner ruling, 3
+Dec 2026: the clipping is accepted and recorded per block). The bound is necessary, not sufficient, and with unmeasured pairs
+all but vacuous: it is accepted because the store's r was computed from genotypes. A row's MAC is
+its stored ALT frequency over the copies the store's provenance records: 2n, n on Y and MT. On
+non-PAR X it is 2·females + males from a store built from genotypes; from a store recording
+Pan-UKB's frequency basis (`source.description`'s `frequency`, `dosage_mean_over_2n` over the
+store's n, a male coded 0/2), the lower bound min(f, 1 − f)·n of the true MAC; a store that
+records neither is refused there. That store's non-PAR X `EAF` is written as stored, on its
+basis, which the source's record names (`non_par_x_eaf_basis`; owner ruling, 3 Dec 2026): it is
+an allele-copy frequency wherever male and female frequencies agree (ADR 0115). A count within
+one float32 step of its stored frequency, in copies, of a whole number is that number, and no
+other count is moved. `rules.ld` MUST state an LD Store's method as done: the near refusal,
+both fills and the clipping. A source MUST record the panel's ancestry. Before any block's LD is read, the generator
+MUST check every block against every refusal its span, source and rows can meet (a ploidy
+boundary, a chromosome the source lacks, a copy count, more rows at the MAC floor than LAPACK's
+32-bit indices address) and name every block refused in one error, a composite's as a single
+source's. A panel MAY take its blocks from several sources, each block from one: the generator
+MUST refuse, before any block is read, sources that record different Byte Genomes (naming
+both) or another ancestry, a source given twice, and two blocks overlapping past the endpoint
+they share (the last for a composite only). With `--genotypes` and `--ld-store` both, the autosomes and
+non-PAR X come from the LD Store and PAR1, PAR2, Y and MT from the Genotype Store (#526's EUR
+composite). `--jobs` generates blocks in that many worker processes; the panel is the same as
+one generated in one process at the same `--threads`. The gate reads such a panel as any other:
+its manifest lists every source and each block's.
+
 ## 14. Reference completion method requirements
 
 The Reference Completion Method MUST record:
@@ -3472,7 +3883,7 @@ That prior art uses LD block TSV files alongside `.unphased.vcor1.gz` LD matrice
 
 ## 15. Association Status encoding
 
-Reference-Completed Stores encode Association Status using a per-plane **missing marker** plus an imputed mask.
+Reference-Completed Stores encode Association Status using a per-plane **missing marker** plus an imputed mask; from format 0.4.0 the `r2_pred` score takes the mask's place (§15.1).
 
 Each statistic plane's missing marker is defined by that plane's declared encoding, not by its dtype: a floating-point plane marks a missing cell with NaN, and an integer plane with the reserved sentinel its codec declares. Every release declares an encoding (§6a), so there is no plane whose marker has to be inferred. Stating it in terms of the codec rather than of NaN is what lets an integer `z` plane, which cannot hold NaN, express the same contract (ADR 0037, ADR 0038 §6).
 
@@ -3503,6 +3914,65 @@ The imputed mask is:
 - chunk-aligned with Z and SE arrays.
 
 The imputed mask is not a sparse offsets index like the top-hit significance index.
+
+### 15.1 The r2_pred score (0.4.0 Reference-Completed)
+
+*Introduced in 0.4.0* (epic #556, ADR 0116). A Reference-Completed 0.4.0 component holds
+no `imputed` mask. It holds `r2_pred` instead: a `uint8` array holding, for each imputed
+cell, the coded predicted r2 of its fill, and `255` for every other cell. A 0.3-series
+release keeps `imputed` as above, and its readers and writers are unchanged.
+
+| Item | Value |
+|---|---|
+| Array | `r2_pred`, `uint8`, fill value `255` |
+| Code | `code = clip(round(r2 × 254), 0, 254)`, rounding half to even; a score that is not finite has no code and is never encoded |
+| Decode | `code / 254`, from 0 to 1 in steps of 1/254; `255` (no score) decodes to NaN and is never divided |
+| Where | wherever a 0.3-series Reference-Completed component holds `imputed`, with the same shape, chunks, shard and alignment: the Dense grid, the `ragged/` association rows, the Ragged By-Variant Index copy (`ragged/by_variant/`), each `top_hits/<tier>/` and each Indexed Variant Subset |
+
+Every place this specification names a Reference-Completed component's `imputed` mask
+reads, for a 0.4.0 component, as `r2_pred`, judged by the rule below: the chunk table
+(§10a), the Indexed Variant Subset arrays (§10b), the By-Variant Index (§11.1), the
+Top-Hit tiers (§18) and the completion totals (§12), where "the cells the imputed mask
+marks" are the cells whose code is not `255`.
+
+**A Hybrid's Ragged Overflow is the exception: it holds no `r2_pred`**, nor `imputed`
+(ADR 0026). Reference Completion targets only the Dense Component, so every Overflow
+association is observed and has no score; a reader treats it as code `255`. A panel crossover
+folded from the Overflow into the Dense Component is an observation too: its cell holds code
+`255`, replacing any fill that was there. A Hybrid's Dense Component stores `r2_pred` as a
+Dense release does.
+
+The presence rule above is unchanged, and the score takes the mask's place in the
+state derivation:
+
+| Z | SE | `r2_pred` | Association Status |
+|---|---|---|---|
+| present | present | `255` | observed |
+| present | present | 1 to 254 | imputed |
+| missing | missing | `255` | missing |
+
+Invalid states, beside those above:
+
+- a code other than `255` where Z or SE is missing;
+- a code of `0`: a fill whose score codes to 0 carries no information, and completion
+  drops it, leaving the cell missing;
+- on a Ragged component, an imputed row whose `n` is not the `n` plane's missing
+  marker. An observed row keeps its source `n` exactly; an imputed row holds none.
+
+An observed cell carries no score. A Hybrid crossover (§12) is an observed cell, so the
+value it folds into the Dense Component carries `255`. A Store holds no score for a
+missing cell either, so a cell whose fill was dropped (code 0, an SE above 65,504, or
+two blocks' fills disagreeing) is missing with code `255`.
+
+**A 0.4.0 Reference-Completed component that carries `imputed`, or that carries no
+`r2_pred`, is refused on opening**, naming the component (ruling 6 of epic #556). No such
+release was published: when the score was introduced, every 0.4.0 Store under
+`/data/opengwasdb/stores-0.4.0` was Observed-Only (checked 6 December 2026), so no 0.4.0
+release has to be read both ways. An Observed-Only 0.4.0 component holds neither array.
+
+A reader decodes the score in one place and derives `r2_pred` and `effective_n` only
+for the rows it returns (§19). The precision an imputed cell's Z and SE carry, and what
+the score means for it, are §12.2's.
 
 ## 16. Dense Reference-Completed layout and overflow
 
@@ -3621,9 +4091,9 @@ cis window, whole; both rules are withdrawn.
 
 Each completed region contains:
 
-- the full slice of Reference Variant Set variants within the region boundary;
+- the full slice of Reference Variant Set variants within the region boundary, but for a 0.4.0 completion's targets rarer in the panel than the Analysis's observed MAF floor (§12.2), at which it holds no row;
 - observed off-panel variants inside the same boundary;
-- missing-marked statistic rows (§6a, §15) for reference-panel variants that were neither observed nor imputed.
+- missing-marked statistic rows (§6a, §15) for reference-panel variants that were neither observed nor imputed, a target skipped below the floor excepted.
 
 Observed, imputed, and missing rows belong to the same ragged association sequence. Ragged Reference-Completed stores do not create a separate imputed-ragged component.
 
@@ -3805,7 +4275,8 @@ the window it records.
   Unassigned Analyses as that is blank or that the mapping gives no LD Store. So does a release of any
   format but 0.3.0, 0.3.1 and 0.4.0, named by its `format_version`; a 0.3.1 Store or Dense
   Component whose stamp disagrees with its features (§21.3); one with no 5e-8 tier; and a
-  Reference-Completed one whose 5e-8 tier has no `imputed` array.
+  Reference-Completed one whose 5e-8 tier has no `imputed` array (0.3 series) or no `r2_pred`
+  array (0.4.0, §15.1).
 
 **`lead`.** Per tier row:
 
@@ -3972,15 +4443,42 @@ A Ragged release with an `n` plane (§6a) adds `n` to **every** query result --
 `float64`, NaN where the build was given no N for the pair, and present on an
 empty result too, so "this release holds no sample sizes" and "no rows" never
 read alike. A release without the plane never has the key. The CLI's resolved
-output prints an `n` column immediately before `association_status` (`.` where
-missing) only for such a release (ADR 0067).
+output prints an `n` column after `eaf` and before `association_status` (`.` where
+missing) only for such a release (ADR 0067); with the score columns below, it comes first.
+
+**A 0.4.0 Reference-Completed release adds `r2_pred` and `effective_n`** (epic #556,
+§15.1, §12.2) to its query results, Analysis, by-variant and top-hit alike. Both are
+`float64`:
+
+| Key | Imputed row | Any other row |
+|---|---|---|
+| `r2_pred` | the decoded score, `code / 254` | NaN |
+| `effective_n` | `sample_size × code / 254`, the Analysis's recorded `sample_size` times the code, then divided by 254, in `float64` | NaN |
+
+`effective_n` is rounded once, multiplied and then divided, so every writer and reader
+gets the same bits; `sample_size × r2_pred` rounds twice and can differ in the last bit
+(19685.03937007874 against 19685.039370078743 for 25,000 and code 200). An observed row
+keeps its `n` as before; `effective_n` never replaces it, and it is not a participant
+count (§8). The score is decoded in one place, and both keys are derived
+after the returned rows are chosen. Filtering to observed rows tests the code against
+`255` without decoding it.
 
 `query --format json` prints that record, one JSON object per association, as
 an array: `variant_index`, `analysis_index`, `z`, `se`, `beta`, `pval`,
-`log10_p`, `eaf`, `association_status`, and `n` when the release carries it in
-its integer form. `log10_p` rides beside `pval` because `pval` is 0.0 where p
+`log10_p`, `eaf`, `association_status`, `n` when the release carries it in
+its integer form, and `r2_pred` and `effective_n` on a 0.4.0 Reference-Completed release
+(above; `null` on a row that is not imputed). `log10_p` rides beside `pval` because `pval` is 0.0 where p
 underflows. The resolved TSV prints `beta` after `se`, and its `p` column is
 `pval` to three significant figures, or `<1e-300` where `log10_p` is below -300.
+On a 0.4.0 Reference-Completed release the resolved TSV adds `r2_pred` and `effective_n`
+just before `association_status`: each value in its shortest exact decimal form, and the
+reader's `.` on a row that is not imputed. A release before 0.4.0, and an Observed-Only one,
+has neither column. One rule places every optional column: after `eaf`, in the order `n`,
+`r2_pred`, `effective_n`, and before `association_status`, which is always the resolved
+TSV's last column, so a filter on the last column (`$NF`) reads the status on every release.
+A 0.4.0 Reference-Completed release's columns therefore end
+`… p  eaf  [n]  r2_pred  effective_n  association_status` (#556; until then the two
+scores followed `association_status`).
 The output is RFC 8259 JSON, so it never holds `NaN` or `Infinity` as a bare
 token. A cell that is not there is `null`, and ±inf is the string `"Infinity"`
 or `"-Infinity"`, because an infinite value is a value (§15) and a `null`
@@ -4062,8 +4560,8 @@ Hybrid release and writes `dense/data.zarr/rho`, estimated by the Dense builder 
 component's grid (through the shared Variant Axis from 0.3.0, through the component's own
 Variant Table on 0.2), from its observed associations as the Association Reader reads
 them: an imputed one is not observed, and a Reference-Completed component without its
-imputed mask is refused (§15). Given the Dense Component -- by `dense/` or by any path
-that resolves to it, a symlink included -- it refuses and names the Hybrid release to
+imputed mask (0.3 series and earlier, 0.2 included) or its `r2_pred` (0.4.0, §15.1) is
+refused (§15). Given the Dense Component -- by `dense/` or by any path that resolves to it, a symlink included -- it refuses and names the Hybrid release to
 give instead; it refuses a Ragged release. Neither `manifest.json` changes, as a Dense
 release's does not. An Analysis with no observed association in the Dense Component, an
 **Overflow-only Analysis**, has no Rho: the group records exactly these as
@@ -4174,7 +4672,7 @@ Validators MUST check at least:
 - `variant_index` is **strictly increasing within every Analysis's segment** in a standalone Ragged or a Hybrid Overflow CSR (§11): an out-of-order segment makes the variant-side binary search answer with a plausible, wrong row, and a repeated one is a second association at a variant that Analysis already holds. It is checked on every release, not only on ones this build wrote. The check MUST be bounded and MUST NOT materialise the array: it reads the sequence in windows, the association scan's (§20.0, within one 1 GiB decoded budget), carries the preceding cell across a window boundary and resets at each Analysis boundary, so peak memory is the window and the per-Analysis offsets (`O(n_analyses)`), independent of the association count. The error names the first offending Analysis and says which of the two it found — a decrease, or a repeat;
 - the variant-centric index MUST be present on every Ragged component (a Ragged Store Release or a Hybrid Overflow) in the 0.2 series, agrees with the Analysis-sorted component and is recorded in `provenance.ragged.by_variant`: its `offsets` array is `n_axis + 1` direct offsets spanning `[0, N)`, each variant holds exactly as many index rows as the component holds at that variant, `analysis_index` is non-decreasing within each variant's block and names a real Analysis, `eaf`/`imputed`/`n` are present on both sides or neither, and the cell contents match the Analysis-sorted planes (§11.1, ADR 0060);
 - the `eaf` plane, its `eaf_baseline`, its exception table and its `eaf_reference` agree with the plan the manifest declares (§6a): a residual-coded plane has a baseline the length of its component's variant axis and an exception table, a plane of any other kind has neither, every exception cell has an entry and the table describes no other cell, and a component carrying `eaf_reference` declares it, carries an imputed mask, holds one entry per variant of its axis, and holds only frequencies in `[0, 1]`;
-- the `n` plane is present exactly when the `encoding` block declares one, in the declared dtype, and only beside a `float16` `se` plane; its length equals the CSR's; every code is a count from 1 to `2³² − 2` or the missing code; the plane holds at least one N, since an all-missing plane reads exactly like a release without one; every Analysis holding an N declares `sample_size_scope=variant_level`; and the by-variant copy is present on both sides or neither and its sampled cells equal the CSR's (§6a, §11, ADR 0067). The read is windowed, never the whole plane;
+- the `n` plane is present exactly when the `encoding` block declares one, in the declared dtype, and only beside a `float16` `se` plane; its length equals the CSR's; every code is a count from 1 to `2³² − 2` or the missing code; the plane holds at least one N, since an all-missing plane reads exactly like a release without one; every Analysis holding an N declares `sample_size_scope=variant_level`; every imputed row holds the missing code (§15.1); and the by-variant copy is present on both sides or neither and its sampled cells equal the CSR's (§6a, §11, ADR 0067). The read is windowed, never the whole plane;
 - the `se` plane, its `se_coefficients` and its exception table agree with the plan the manifest declares (§6a): a residual-coded plane has finite `float32` coefficients of shape `(n_analyses, 2)`, a sorted duplicate-free exception table whose positions lie inside the plane and whose entries are exactly the cells marked `-127`, and a complete `eaf` plane beside it; a `float16` plane has none of those arrays, and carrying one is a failure rather than a harmless relic;
 - `eaf_scope` (per Analysis) and the `encoding` block's `eaf` kind (per release) agree — a release declaring no plane while an Analysis declares `eaf_scope=association`, or the reverse, is rejected (§9, issue #106);
 - each Analysis's completion metadata describes its own cells: an Analysis declaring a nonzero `completion_n_imputed_total` holds at least one imputed cell, one that holds imputed cells declares them, and a blank `completed_against` with a nonzero count is rejected. `completion.declaration` is that categorical comparison, and it is what an ancestry-match filter (ADR 0028) applied to one and not the other looks like from outside, including the `eaf_scope` derived from the count. `completion.imputed_total` is the exact one (#362): `completion_n_imputed_total` equals the cells the imputed mask marks. It is the mask's count, not the sum of the Analysis's `completion_quality` `n_imputed`, which counts each block's own fills — a cell two LD blocks fill is counted by both blocks but is one cell (and none where their fills disagree, the duplicate rule of ADR 0072), so the sum can exceed the total, never fall below it. It fails an Analysis whose declared total differs from the mask's count in either direction, including where one is zero;
@@ -4182,7 +4680,7 @@ Validators MUST check at least:
 - every recorded `effect_consistency` outcome describes the build's check of each stored z against its source's p-value (§9.2, #510): a recorded `refused` fails, a `passed` carries its measurement and a `skipped` its reason; a blank outcome, or some of the five columns without the others, fails; a release with none of them warns, since a release built before builds ran the check says nothing about whether its effects are on the scale they claim. On a genome-wide release (`association_coverage` `gwas`), an Analysis with more than 30% of its observed associations at 5e-8 fails (`associations.z_plausible`): its effects are on another scale;
 - the Zarr on-disk format matches `format_version`: a 0.1.0 release has Zarr v2 metadata (`.zarray`/`.zgroup`, `zarr_format: 2`) and no `zarr.json` anywhere; a 0.2 release (`0.2.0`, `0.2.1` or `0.2.2`) has Zarr v3 metadata (`zarr.json`, `zarr_format: 3`) and no v2 metadata anywhere, and every array uses the `sharding_indexed` codec. A half-converted release — one manifest, two formats — is invalid (§10a, ADR 0057);
 - a 0.2 release is stamped the lowest `format_version` its features use, for every release and component, a Hybrid's outer release included: 0.2.2 when its indel ALIDs are spelt reference first (which its stamp declares and `variant_table.indel_order` holds it to), whether or not it carries `regions.tsv`; otherwise 0.2.1 when its manifest declares `regions.tsv`, and 0.2.0 when it does not (§21.3, issues #430, #381);
-- an Indexed Variant Subset, when present, is self-describing and agrees with the release it indexes (§10b): the only entries under `data.zarr/indexed_subsets` are published subset groups — no staging or replacement directory, no unknown name, no non-group entry and no explicit empty group — and each group records a name, profile, encoding and source identity matching the release. It carries exactly the arrays its declared encoding and the release's Completion State define — an Observed-Only release's index has no `imputed`, a Reference-Completed release's must; a release declaring reference EAF carries `eaf_reference`, and one that does not carries none; `imputed` holds only 0 and 1; `variant_index` is stored `int32` and is non-empty, sorted ascending, unique and in `[0, n_variants)` — a zero-variant subset is not an index and is rejected even when its planes are zero-length; every array's inner chunk and shard match the format's `ArrayRole` policy (the layout is derived, never an attribute); its Analysis-major planes have shape `(n_analyses, n_subset_variants)` and the declared dtypes; `eaf_reference` holds one entry per indexed variant when declared; its side tables are sorted, unique and in range; Z and SE missingness agree within the index; no imputed cell is missing; the `imputed` mask and `eaf_reference` equal the release's own; and every **decoded** indexed Z, SE and EAF equals the authoritative primary-plane cell at that Store Variant Index. This is the **standalone** `validate` contract and it is exhaustive. The build's own staged publication gate is narrower and documented: exhaustively it checks only the enumerated structural rules -- self-describing identity and attributes, the exact array set, shapes and dtypes, the inner-chunk/shard layout, the full Variant Index (dtype, non-empty, sorted, unique, in bounds), counts and provenance, and the small side tables' structure and remapping (with the per-variant `eaf_baseline`/`eaf_reference`) -- while the `imputed` mask domain and agreement, Z/SE missingness, and decoded Z/SE/EAF values are compared over a documented deterministic, bounded, input-checksum-seeded sample (the endpoints of both axes, a spread of physical write-unit and inner-chunk boundaries, a spread of Analyses and seeded cells). The build records `validation_mode`, the sample strategy, seed and cell count, and its duration, and an isolated unsampled corruption is caught by the exhaustive standalone audit instead. A release with no `indexed_subsets` group stays valid and unchanged, and a reader MUST refuse a subset whose recorded source release, store, format, assembly or encoding does not match the release, before decoding any value (ADR 0061, issue #264, #266);
+- an Indexed Variant Subset, when present, is self-describing and agrees with the release it indexes (§10b): the only entries under `data.zarr/indexed_subsets` are published subset groups — no staging or replacement directory, no unknown name, no non-group entry and no explicit empty group — and each group records a name, profile, encoding and source identity matching the release. It carries exactly the arrays its declared encoding and the release's Completion State define — an Observed-Only release's index has no `imputed`, a Reference-Completed release's must; a release declaring reference EAF carries `eaf_reference`, and one that does not carries none; `imputed` holds only 0 and 1 (0.3 series and earlier), and a 0.4.0 release's index carries `r2_pred` in its place, holding 1 to 254 only on cells with Z and SE present and 255 on every other, never 0 (§15.1); `variant_index` is stored `int32` and is non-empty, sorted ascending, unique and in `[0, n_variants)` — a zero-variant subset is not an index and is rejected even when its planes are zero-length; every array's inner chunk and shard match the format's `ArrayRole` policy (the layout is derived, never an attribute); its Analysis-major planes have shape `(n_analyses, n_subset_variants)` and the declared dtypes; `eaf_reference` holds one entry per indexed variant when declared; its side tables are sorted, unique and in range; Z and SE missingness agree within the index; no imputed cell is missing; the `imputed` mask (0.4.0: `r2_pred`) and `eaf_reference` equal the release's own; and every **decoded** indexed Z, SE and EAF equals the authoritative primary-plane cell at that Store Variant Index. This is the **standalone** `validate` contract and it is exhaustive. The build's own staged publication gate is narrower and documented: exhaustively it checks only the enumerated structural rules -- self-describing identity and attributes, the exact array set, shapes and dtypes, the inner-chunk/shard layout, the full Variant Index (dtype, non-empty, sorted, unique, in bounds), counts and provenance, and the small side tables' structure and remapping (with the per-variant `eaf_baseline`/`eaf_reference`) -- while the `imputed` mask domain and agreement, Z/SE missingness, and decoded Z/SE/EAF values are compared over a documented deterministic, bounded, input-checksum-seeded sample (the endpoints of both axes, a spread of physical write-unit and inner-chunk boundaries, a spread of Analyses and seeded cells). The build records `validation_mode`, the sample strategy, seed and cell count, and its duration, and an isolated unsampled corruption is caught by the exhaustive standalone audit instead. A release with no `indexed_subsets` group stays valid and unchanged, and a reader MUST refuse a subset whose recorded source release, store, format, assembly or encoding does not match the release, before decoding any value (ADR 0061, issue #264, #266);
 - the recorded layout matches the arrays: the Dense planes' `chunk_shape` and `shard_shape` in `manifest.json` `provenance.dense`, in the `index.sqlite` `dense` blob (0.2 only) and in the `data.zarr` root attributes each clip to the plane's dimensions to equal the plane's actual **inner** chunk, and name its actual shard, and the three compressors agree. A manifest that describes one shape over arrays of another is a silent failure class (§10a);
 - the per-variant chunking rule applies to the **inner** chunk of a sharded array, not to the shard (§6, §10a);
 - the Store Release directory contains no top-level file or directory beyond what its `primary_layout` (and, for Hybrid, its nested Dense Component directory) legitimately produces per §1/§10/§11/§16/§17 — the envelope is closed, not merely a set of required entries (issue #80). From 0.3.0 that envelope also depends on the Completion State: an Observed-Only release, and a Hybrid's outer release, carries no `index.sqlite` (§1, ADR 0102).
@@ -4353,7 +4851,11 @@ change to this table, which the test suite holds to the registry, in its order.
 | `grid.planes` | grid | check | `z` and `se` are present, and every plane spans the grid's axes |
 | `grid.eaf_side_lengths` | grid | check | the per-variant `eaf` side arrays are the variant axis's length |
 | `completion.mask` | grid, sequence | check | a completed component carries a mask of its shape, and a grid binary panel flags |
+| `completion.one_mask` | grid, sequence | check | a component carries one imputed mask, `imputed` or `r2_pred`, never both (§15.1) |
+| `completion.r2_pred_dtype` | grid, sequence | check | an `r2_pred` plane is `uint8` (§15.1) |
+| `completion.score_required` | grid, sequence | check | a 0.4.0 completed component carries no `imputed` mask (§15.1): every layout, a Hybrid's Dense Component as a Dense release. A Hybrid's Overflow is no completed component: it holds no mask of either kind, which `csr.observed_only` holds. Through `validate`, the pinned reader refuses a Dense Component carrying `imputed`, and an Overflow carrying either mask, at opening, reported as `manifest.loads`; these rules are the backstop for a reader that opens it |
 | `completion.ld_panel` | release | check | a completion that records any of the LD panel fields added at #327 (§12.1) records all five, the digest is a sha256, a `digest`-sourced `ld_panel_id` is the digest's `sha256:` prefix, and a Hybrid's root and Dense Component record the same panel; an error |
+| `completion.ld_panel_genome` | release | check | a completion that records a CPRA-native panel (§13.3: any of `ld_panel_format`, `ld_panel_sequence_digest`, `ld_panel_sources`, or `panel_indels.reference_from` `cpra`) records its five #327 fields and all three, each source with its `kind`, `id`, `location`, `n_blocks` and a SHA-256 `digest`, and its `ld_panel_sequence_digest` is the release's own `cpra_normal_form.sequence.digest`; an error |
 | `completion.ld_panel_unrecorded` | release | check, warning | a completion records the LD panel fields added at #327; a **warning**, since an earlier completion records only `ld_panel_id` (the one name every completion carried) and its `format_version` is unchanged |
 | `se_exact.increment_only` | grid, sequence | check | `se_exact` appears only in an Increment, a release recording `provenance.increment_of` (§2c) |
 | `se_exact.shape` | grid, sequence | check | `se_exact` has `se`'s shape; a mismatch is reported, and the `se_exact` folds do not run (§2c) |
@@ -4363,6 +4865,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `csr.shared_rows` | sequence | fold | an Overflow's `variant_index` addresses rows of the shared variant table |
 | `hybrid.partition` | sequence | fold | no Overflow association is at a Dense Component variant |
 | `by_variant.counts` | sequence | fold | each variant holds as many index rows as the sequence holds cells |
+| `by_variant.planes` | sequence | fold | every index row holds the `n` and mask (`imputed` or `r2_pred`) codes its association holds in the sequence, each plane both hold: an order-independent digest of each association's (Analysis, variant, code), folded over the sequence's one read and compared with the index's, read a window at a time; names the plane that differs. Every row, where `by_variant.sample` reads a sample |
 | `hybrid.overflow_associated` | sequence | check, warning | every shared row off the Dense Component holds a Ragged Overflow association: a Hybrid release's Ragged Overflow holds only variants with a stored association (§4, #257). Read from the variant-centric index's runs, after `by_variant.counts` holds them to the sequence; names the count and the first such shared row. A **warning**, since `format_version` did not move with #257 and a two-pass release built before it may hold such variants, with their rsids and no association |
 | `associations.decodable` | grid, sequence | fold | every block's SE decodes under the declared plan |
 | `associations.se_infinite` | grid, sequence | fold, warning | names the cells of a `float16` `se` plane holding `+inf`, in a release before `format_version` 0.2.3 |
@@ -4370,15 +4873,21 @@ change to this table, which the test suite holds to the registry, in its order.
 | `associations.se_negative` | grid, sequence | fold | no finite SE is negative |
 | `associations.markers_paired` | grid, sequence | fold | Z and SE are missing in exactly the same cells |
 | `associations.markers_canonical` | grid, sequence | fold | every missing marker is the canonical one |
-| `completion.mask_binary` | grid, sequence | fold | the imputed mask holds only 0 and 1 |
+| `completion.mask_binary` | grid, sequence | fold | the imputed mask holds only 0 and 1 (0.3 series and earlier; a 0.4.0 `r2_pred` is judged by §15.1) |
+| `completion.r2_pred_code_zero` | grid, sequence | fold | no `r2_pred` code is 0: a fill whose code is 0 is dropped, never stored (§15.1) |
 | `completion.imputed_present` | grid, sequence | fold | an imputed cell carries both Z and SE |
+| `completion.r2_pred_present` | grid, sequence | fold | a cell whose `r2_pred` code is not 255 carries both Z and SE (§15.1) |
 | `completion.off_panel` | grid | fold | no off-panel row is imputed |
 | `completion.declaration` | grid, sequence | fold | each Analysis holds imputed cells exactly when it declares them |
 | `completion.imputed_total` | grid, sequence | fold | each Analysis's `completion_n_imputed_total` is exactly the cells its imputed mask marks (§12); a cell two blocks fill is one, and one they disagree on is none; every `analyses.tsv` that declares it is judged (a 0.2.3 Hybrid's root as well as its Dense Component's), and a value that is not a non-negative integer fails |
 | `completion.recorded_total` | grid, sequence | fold | an error from 0.4.0, a warning before it: when `records/complete.json` sits beside the Store, every imputed total it states is the cells the imputed mask marks (#545). The totals it states are the CLI's JSON summary `n_imputed` and the two legacy Dense lines (`Completion done: N imputed,` and `Reference completion complete: … (N imputed,`), read line by line and nothing else; a Dense pass's total counts cells an Overflow fold then replaces, so `complete-hybrid` states only the post-fold total (`CompletionOptions.report_totals`). A record with an empty stdout, no summary, or an `n_imputed` that is not a count is reported; no record beside the Store is a Skip, not a pass |
 | `completion.missing_total` | grid, sequence | fold | each Analysis's `completion_n_missing_total` against the cells the release holds no value at (§12): a Dense release's off-panel missing cells exactly, a Ragged release's missing rows as an upper bound; unreadable values fail, in every `analyses.tsv` that declares it |
-| `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's counts equal the stored cells; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held; ancestry exclusion qualifies missing-cell comparison |
+| `completion.below_floor` | grid, sequence | fold | on a 0.4.0 completed component, no imputed cell's stored frequency, the panel's, has a MAF below its Analysis's `completion_observed_maf_floor` by the kernel's own gate (`below_floor`, §12.2); an Analysis with imputed cells and a blank floor fails, as does an `analyses.tsv` without the column or with a floor that is not a frequency in `[0, 0.5]` |
+| `completion.imputed_eaf` | grid, sequence | fold | on a 0.4.0 completed component, every imputed cell stores a frequency (the panel's, §12.2): one storing none cannot be judged against a floor, and fails |
+| `completion.failed_total` | grid | fold | on a 0.4.0 completed Dense component, `provenance.completion.n_missing_imputation_failed` is the on-panel missing cells less the targets skipped below a floor (the `completion_n_below_floor_total` sum), less at most the cells left out for their SE (`se_out_of_range`): a record that counts a skip as a failure fails (§12.2) |
+| `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's `n_imputed + n_missing + n_below_floor` equal the stored imputed and on-panel missing cells, each count apart; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held less at most its `n_below_floor` (a missing row the source stored at a skipped target, carried); ancestry exclusion qualifies missing-cell comparison |
 | `associations.eaf_range` | grid, sequence | fold | no decoded frequency falls outside `[0, 1]`; skipped on a component holding none, and behind `side_tables.eaf_exceptions` where the plane cannot be decoded |
+| `analyses.observed_maf_floor` | grid, sequence | fold | where `analyses.tsv` records `observed_maf_floor` (a 0.4.0 Observed-Only release built since #568, §7a), each Analysis's is exactly the smallest MAF of its stored observed associations with a usable frequency, a Hybrid's over both its components, judged once the second component's pass ends; blank only where it stores none; a value that is no MAF fails. A completion reads the recorded floor and does not check it (§12.2), so on a completed 0.4.0 release recording `completion_observed_maf_floor` each completed Analysis's is held to the smallest MAF of its observed associations in the release: exactly, but for an Analysis a splice added (`provenance.lineage` `added`), whose each component's minimum may differ by that component's plan's decode error and the decoded frequency's `float32` rounding (§12.2). A completed release carrying `observed_maf_floor` fails (§7a) |
 | `associations.z_plausible` | grid, sequence | fold | on a genome-wide release -- one whose manifest declares `association_coverage` `gwas`; a cis, cis-and-signals or signals-only release is not judged -- no Analysis with at least 1,000 observed associations has more than 30% of them at 5e-8 (\|z\| ≥ `z_critical(5e-8)`); imputed cells are not counted, and a Hybrid's Analysis is judged on its counts summed over the Dense Component and the Overflow, reported once, by the component whose pass ends second. An error from `format_version` 0.2.2, a warning before it. The measured gap: the twelve mis-scaled Analyses have 81% or more of their sources' rows at 5e-8, sound ones at most 9.7% (GCST90245992, height, OGS-00011); over every published Store only GCST002047 (OGS-00005) is flagged (`benchmarks/measure_z_plausibility.py`, `docs/benchmark-output/opengwasdb_510_z_plausibility.json`; §9.2, #510). A share above \|z\| 3 is not judged: it flags sound sources published only below a p threshold (GCST90444395, GCST90271757). Catches an odds ratio stored as a log-odds ratio and a mis-scaled effect in a Store built before builds checked effects |
 | `side_tables.z_overflow` | grid, sequence | fold | the `z` overflow table describes exactly the overflow cells |
 | `side_tables.eaf_exceptions` | grid, sequence | fold | the `eaf` exception table describes exactly the exception cells, and a plane that cannot be decoded is reported |
@@ -4389,6 +4898,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `se_exact.finite` | grid, sequence | fold | `se_exact` holds no `±inf` (§2c) |
 | `sample_size.codes` | sequence | fold | every `n` code is a sample size or the missing code, and some cell holds a size |
 | `sample_size.scope` | sequence | fold | an Analysis holding per-association N declares `variant_level` scope |
+| `sample_size.imputed_missing` | sequence | fold | every imputed row's `n` is the missing code: an imputed row holds no N of its own (§15.1) |
 | `top_hits.arrays` | grid, sequence | check | every tier carries the arrays a tier of its format is made of (`abs_z` and `p_value` too before 0.3.0), and from 0.3.0 neither of those two |
 | `top_hits.structure` | grid, sequence | check | every tier has parallel arrays, sound offsets and ordered slices |
 | `top_hits.threshold` | grid, sequence | check | every tier row's \|z\|, recomputed from its `z`, clears the tier's threshold (`z_critical`); a NaN z does not |
@@ -4407,7 +4917,8 @@ change to this table, which the test suite holds to the registry, in its order.
 | `clumps.counts` | release | check | for each clumped Analysis, `n_loci_5e8` equals its rows whose `lead` is their own offset and `n_unclumped_5e8` its rows marked −1 or −3, both non-negative integers with `n_loci_5e8 + n_unclumped_5e8 ≤ n_hits_5e8`; a Hybrid's, in its one `analyses.tsv`, count both components' rows; each entry's `rows_absent` and `rows_ambiguous` equal the markers' counts. Catches counts that disagree with the arrays they count, imputed rows counted as unclumped, a Hybrid that counts one component, and more loci than hits |
 | `clumps.reclump` | grid, sequence | check | runs only when `validate` is given the LD Stores (`--ld-store ANCESTRY=PATH`, each recorded Y Store with `--ld-store-y ANCESTRY=PATH` and each recorded MT Store with `--ld-store-mt ANCESTRY=PATH`), and is recorded as not run otherwise, which is not a pass. An ancestry whose recorded Y or MT Store is not given is not re-clumped, and the finding says so. Each given store's recomputed `provenance_sha256` equals its entry's; and for a seeded sample of clumped Analyses (at most 25 of those whose ancestry was given, drawn with the run's fidelity seed, `validate --fidelity-seed`, 0 unless given), clumped again from that LD Store as §18.1 says, `lead` and `r` agree row for row. The finding names the seed and the sample. It re-clumps with the step's own code (`opengwasdb.clumps.compute_clumps`), so it catches arrays changed after they were written, or clumped against another LD Store, not a defect in the step itself, which would write and re-derive the same wrong arrays; `clumps.greedy` and the tests' independent re-clump are the checks of the step. Catches the wrong LD Store, an absent row made its own lead, a present row marked absent, and a sign not flipped where a translated indel's A1 swaps |
 | `by_variant.sample` | sequence | check | sampled index cells hold the codes and exact values the sequence holds |
-| `completion.quality_table` | grid, sequence | check | the `completion_quality` table is complete and names real Analyses |
+| `completion.quality_table` | grid, sequence | check | the `completion_quality` table is complete, carries the columns its format writes (`n_below_floor` from 0.4.0), and names real Analyses |
+| `completion.below_floor_total` | grid, sequence | check | on a 0.4.0 completed component, each Analysis's `completion_n_below_floor_total` is a count, no greater than its quality rows' `n_below_floor` sum and no less than the largest one row's, and, where it has one row, equal to it; each less the skipped cells a Hybrid's crossover overwrote, which a 0.4.0 `crossover_overwritten` must record as `n_below_floor` (§12) |
 | `completion.n_missing_column` | grid, sequence | check | `analyses.tsv` carries `completion_n_imputed_total` and `completion_n_missing_total`; the rules judging each total skip a table without it |
 | `rho.members` | grid | check | a Rho Matrix records its provenance and carries its arrays |
 | `rho.analyses` | grid | check | the matrix was estimated over the release's Analyses |
@@ -4428,7 +4939,11 @@ change to this table, which the test suite holds to the registry, in its order.
 `completion.quality_counts` counts cells on the existing `ASSOCIATIONS` scan,
 without another plane read. An Analysis with **one quality row** is judged against
 the final planes as a row of attempts (§12): `n_imputed` equals the imputed mask's
-count, and `n_imputed + n_missing` equals imputed plus missing panel cells, each
+count, and the row's attempts equal imputed plus missing panel cells: on a grid, which
+holds a missing cell at each skipped target, `n_imputed + n_missing + n_below_floor` (the
+third from 0.4.0, each count read apart), and on a sequence, which holds no row at one,
+`n_imputed + n_missing`, which may fall short of the rows held by as many as its
+`n_below_floor`, as a missing row the source stored at a skipped target is carried; each
 plus, on a Hybrid's Dense Component, the attempts its crossover overwrote
 (`provenance.completion.crossover_overwritten`). A Ragged row's `n_imputed` is bounded
 instead, since a fill superseded by a carried missing row is held as missing: at least
@@ -4738,6 +5253,20 @@ release `SOURCE` with the Reference-Completed Dense release `TARGET` completed f
 confirms every observed association survived completion unchanged. Reference completion
 replaces its Store under the same id, so this check gates the swap.
 
+**A 0.4.0 `TARGET` carries `r2_pred`, not `imputed`** (§15.1, epic #556). Every rule of this
+section that names the mask holds for a 0.4.0 pair in this form, on Dense, Hybrid and
+Ragged alike: an observed cell is one with Z and SE present and code 255, and an imputed
+cell one with Z and SE present and a code from 1 to 254. Where the text says
+`imputed == 0`, read `r2_pred == 255`; where it says marked imputed, read a code other
+than 255. So a cell the source observed must carry 255 in `TARGET` (else
+`observed_marked_imputed`), as must a Hybrid crossover; and `imputed_mask_invalid` counts a
+code of 0, or a code other than 255 on a cell whose Z or SE is missing. A completed 0.4.0
+`TARGET`, or its Dense Component, with no `r2_pred`, or carrying `imputed`, or whose `r2_pred`
+is not stored as `uint8` with fill value 255 (judged on the array as stored, before any code
+is read, so a wider plane is never narrowed into a code it does not hold), is refused (exit
+`2`). The 0.3 series and earlier keep the `imputed` rules as written. The Dense check, and a Hybrid's
+Dense Component through it, enforce this form (#560), and so does the Ragged check (#561). A Hybrid's Overflow holds no mask of either kind, and a crossover folded into the Dense Component carries code `255` and no score (#562).
+
 - **Exhaustive axis check.** Every `SOURCE` variant is mapped to `TARGET` by its key, and the
   map must be complete and strictly increasing (order preserved). Both releases must list the
   same Analyses in the same order (compared by `analysis_id`, not by every column, since
@@ -4768,9 +5297,10 @@ replaces its Store under the same id, so this check gates the swap.
   every `TARGET` row. Per chunk-row, over its span: each source-observed cell (Z and SE both
   present, read through each plane's missing marker, §15) has identical decoded Z, SE and EAF
   (NaN equals NaN) and is not marked imputed; no
-  source-missing cell is observed with `imputed == 0`; and no inserted panel row carries an
-  observed cell with `imputed == 0`. Before cells are classified, every sampled `imputed` value
-  must be 0 or 1 (`imputed_mask_invalid`) and every sampled cell, in `SOURCE` or `TARGET`
+  source-missing cell is observed with `imputed == 0` (0.4.0: code 255); and no inserted panel
+  row carries an observed cell with `imputed == 0` (0.4.0: code 255). Before cells are
+  classified, every sampled `imputed` value must be 0 or 1 (0.4.0: every `r2_pred` code
+  valid by §15.1; `imputed_mask_invalid`) and every sampled cell, in `SOURCE` or `TARGET`
   and on inserted rows, must have Z and SE both present or both missing
   (`z_se_missingness_mismatch`, §20). An infinite value is a value: `inf` equals `inf`, and
   `inf` against a number is a `*_mismatch`.
@@ -4824,7 +5354,8 @@ replaces its Store under the same id, so this check gates the swap.
     source-observed cell whose decoded value differs, NaN equal to NaN);
     `observed_marked_imputed`; `observed_missing_in_child`; `missing_became_observed`
     (a source-missing cell observed with `imputed == 0`); `inserted_observed_cells`;
-    `imputed_mask_invalid` (an `imputed` value outside 0 and 1);
+    `imputed_mask_invalid` (an `imputed` value outside 0 and 1; in 0.4.0, an `r2_pred` code
+    of 0, or other than 255 on a cell with Z or SE missing);
     `z_se_missingness_mismatch` (a cell, in `SOURCE` or `TARGET`, with only one of Z and SE
     missing); `non_canonical_marker` (a cell, in `SOURCE` or `TARGET` or on an inserted row,
     whose Z or SE holds a NaN other than the plane's canonical one, §15: an invalid state a
@@ -4846,12 +5377,14 @@ replaces its Store under the same id, so this check gates the swap.
   verdict is written and the reason is on `stderr`. Refused are a mixed-layout pair, a layout
   the check does not support (it checks Dense, Hybrid and Ragged pairs), a `SOURCE` that is
   not Observed-Only, a `TARGET` that is not Reference-Completed, a release that cannot be opened,
-  a `TARGET` with no `imputed` mask, a release whose `z` plane and variant axis disagree in length
+  a `TARGET` with no `imputed` mask (0.4.0: no `r2_pred`, or one carrying `imputed`), a release
+  whose `z` plane and variant axis disagree in length
   or are empty.
 - **Hybrid scope.** A Hybrid pair (issue #295) is an Observed-Only Hybrid `SOURCE` and the
   `complete-hybrid` output made from it. Completion changes both components: it completes the
   Dense Component, folds each `SOURCE` Overflow association at a variant the LD panel added to
-  the Dense axis into the Dense Component as an observed cell (`imputed == 0`), and rebuilds the
+  the Dense axis into the Dense Component as an observed cell (`imputed == 0`; 0.4.0: code
+  255), and rebuilds the
   Overflow on the completed shared axis without it (a **crossover**, issue #99). So the check
   compares the observed view across both components using the release's variant keys.
   - *Axes, exhaustively.* The Dense Components' axes and the shared axes are each mapped as
@@ -4927,7 +5460,8 @@ replaces its Store under the same id, so this check gates the swap.
   is `null`, as is `crossovers.n` and `rows` (issue #375). `dense.bands_checked` and
   `overflow.analyses_checked` are 0, because they count what was read and nothing was. Also
   refused: a Dense Component that is not Dense
-  or not in its root's completion state, a `TARGET` Dense Component with no `imputed` mask, and
+  or not in its root's completion state, a `TARGET` Dense Component with no `imputed` mask
+  (0.4.0: no `r2_pred`, or one carrying `imputed`), and
   an Overflow that cannot be opened or holds a variant index off its shared axis.
 
 The check does not compare `TARGET`'s `source_release_id` with `SOURCE`'s `release_id`: a wrong
@@ -4952,9 +5486,12 @@ completion rebuilds the union variant axis, so every comparison is by variant id
   5 with none) and `trait_less` (the first 5 without a Trait position). An Analysis is
   *not admitted* when its `TARGET` `completed_against` is empty (ADR 0028).
 - **Per Analysis.** Each source-observed association (Z and SE both present, §15) is in
-  `TARGET` with identical decoded Z, SE and EAF (NaN equal to NaN) and `imputed == 0`;
-  `TARGET` holds no association with Z and SE both present and `imputed == 0` that `SOURCE`
-  lacks (`target_observed_not_in_source`); every `imputed` value is 0 or 1; every imputed
+  `TARGET` with identical decoded Z, SE and EAF (NaN equal to NaN), the same `n` where either
+  release has an `n` plane (§15.1; the missing code equal to itself, and a `TARGET` that lost
+  or gained the plane holds none of them: `n_mismatch`), and `imputed == 0`
+  (0.4.0: code 255); `TARGET` holds no association with Z and SE both present and
+  `imputed == 0` (0.4.0: code 255) that `SOURCE` lacks (`target_observed_not_in_source`);
+  every `imputed` value is 0 or 1 (0.4.0: every `r2_pred` code valid by §15.1); every imputed
   association lies inside one of the Analysis's **retained regions**
   (`imputed_outside_retained`), and so does every missing association completion added, one no
   source association maps to (`missing_outside_retained`); a non-admitted Analysis holds no
@@ -4962,6 +5499,12 @@ completion rebuilds the union variant axis, so every comparison is by variant id
   read through each plane's missing marker: panel positions inside a region that completion
   could not fill, or a source's own missing rows) are counted as `nan_rows`; an infinite value
   is not one of them.
+- **The Analysis-sorted sequence only.** The check reads each release's Analysis-sorted
+  sequence, never its variant-centric index (`ragged/by_variant/`, §11.1), which is a copy of
+  the same associations. `validate` holds that copy to the sequence: every row's `n` and mask
+  codes (`by_variant.planes`, §20.0) and its `r2_pred` plane's dtype and fill
+  (`completion.r2_pred_dtype`). A by-variant `n`, or a by-variant score plane, that differs
+  from the sequence's is refused there, by name, and passes this check.
 - **Retained regions need the LD panel and the source's region table.** A release's arrays
   hold no region, only block ids and counts in `completion_quality`; the regions are the
   `regions.tsv` `SOURCE`'s manifest declares (section 17), and their rows the panel's.
@@ -4989,7 +5532,7 @@ completion rebuilds the union variant axis, so every comparison is by variant id
   exactly: `se_out_of_range_unaccounted` there also counts recorded ones not found, beside
   `se_out_of_range_miscounted`, both as the Dense check decides them (the verdict's
   `se_out_of_range` record). Failing: `z_mismatch`, `se_mismatch`,
-  `eaf_mismatch`, `observed_marked_imputed`, `observed_missing_in_target`,
+  `eaf_mismatch`, `n_mismatch`, `observed_marked_imputed`, `observed_missing_in_target`,
   `target_observed_not_in_source`, `imputed_outside_retained`, `missing_outside_retained`,
   `imputed_in_non_admitted`,
   `imputed_mask_invalid`, `z_se_missingness_mismatch`, `non_canonical_marker` (a cell, in
@@ -5132,6 +5675,7 @@ The distinction is defined by **what a reader that does not know about the chang
 | an indel's ALID spelt reference first, its statistic signed for that allele (0.2.2, issue #381, ADR 0079) | patch |
 | `analyses.tsv`'s `n_missing_se_out_of_range`, and no SE above 65,504 stored (0.2.3, issue #338, ADR 0068) | patch |
 | the Clumps of the 5e-8 tier, with `n_loci_5e8` and `n_unclumped_5e8` (§18.1, ADR 0106, issue #417) | none: derived and rebuildable, below |
+| `analyses.tsv`'s `observed_maf_floor` on a 0.4.0 Observed-Only release (§7a, §12.2, issue #568) | none: derived and rebuildable, below |
 | a `provenance` block that only records how a release was made: `converted_from` (issue #492, ADR 0105) and `lineage` (§2b, ADR 0112) | none: a record of how a release was made, below |
 | a required column removed or renamed (ADR 0034) | **minor** |
 | the encoding of `z`, `se` or `eaf` changes (ADR 0037) | **minor** |
@@ -5168,6 +5712,20 @@ release's top-level entries and the Top-Hit rules only the tier arrays they name
 completion writes a release without them (§18.1), which the Store Release Build
 clumps again. ADR 0106 §9 gives the evidence, and the cost of a 0.3.1 instead
 (`docs/store-format-compatibility.md`).
+
+The **Observed MAF Floor** column, `observed_maf_floor` (§7a, §12.2, #568), is of that
+class too: derived from the release's own stored frequencies, by the owner every completion
+derives it with when the column is absent, so deleting it changes no answer. A completion of
+a 0.4.0 release without it derives the same floors and writes the same release (tested per
+layout); a 0.4.0 release with it and one without are both 0.4.0. A package that knows 0.4.0
+and nothing of it does not ignore the column: it reads every column it knew and carries this
+one as one more (ADR 0034's superset rule), so the pinned ogquery's `analyses_table()`,
+which returns every `analyses.tsv` column, shows it. Nothing else it answers moves: no
+association value is read differently, its `validate` passes the column unjudged, and its
+completion derives the floors from the stored frequencies, as it always did, so for a
+correct floor it writes the same completed release, which carries no such column (§7a). A
+0.4.1 would buy no reader anything and would make every 0.4.0 reader, ogquery's included,
+meet a version it does not know.
 
 **A record of how a release was made** is a `provenance` block that no reader needs to
 decode an array or answer a query, and that only says how the release came to be: from
@@ -5405,6 +5963,7 @@ command is renamed.
 | `target_alid` | `target_cpra` | `lift_collisions.tsv` beside the Admission Record (§4.1) |
 | `dropped_alids` | `dropped_cpras` | `check-observed-view` JSON, a Hybrid's `components.overflow.axis` (§20.4) |
 | `admission/16` | `admission/17`, adding `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`, `lift_reference_mismatch`, `contig_not_primary`; then `admission/18` (#540, #542, #543), keeping a lifted SNV whose GRCh38 REF is the source's other allele and a GWAS-SSF `hm_code` 14–16 row whose raw position checks out against dbSNP, and adding `lift_rsid_disagrees` | Admission rule set (§4.0) |
+| `imputed` (a Reference-Completed component's mask) | `r2_pred` | `data.zarr` array, wherever `imputed` was (§15.1; epic #556). **Meaning changes**: a `uint8` score code, 1 to 254 on an imputed cell and 255 on every other, where `imputed` was 0 or 1. A 0.4.0 Reference-Completed component carrying `imputed` is refused; none was published. The `imputed` Association Status, `n_imputed` and the provenance names keep their names |
 
 **Column order changes too.** A 0.3 `variants_table()` or resolved row gives `alid`,
 `chromosome`, `position`, `effect_allele`, `other_allele`, `rsid` (and `source_alid`); a

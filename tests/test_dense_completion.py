@@ -21,7 +21,7 @@ from ld_blocks import compress_indel_reference, write_ld_block
 
 from benchmarks.compare_top_hits import compare_top_hits
 from opengwasdb.completion import fill_shards
-from opengwasdb.completion.checkpoint import checkpoint_dir_for
+from opengwasdb.completion.checkpoint import CHECKPOINT_FORMAT, checkpoint_dir_for
 from opengwasdb.completion.ld_panel import (
     LdPanelNotFoundError,
     PanelSource,
@@ -53,23 +53,28 @@ from opengwasdb.variants.axis import VariantAxis
 
 def assert_a_resume_refuses_an_older_checkpoint(dst: Path, resume) -> None:
     """Rewrite the one block checkpoint an interrupted completion of ``dst``
-    left without its format mark, as a package before endpoint ownership wrote
-    every one, and require ``resume`` to refuse it, naming the directory and
-    both ways out, and discarding nothing."""
+    left as an older package wrote it, and require ``resume`` to refuse it,
+    naming the directory and both ways out, and discarding nothing: first as
+    format 3, whose fills carry no r2_pred code (#557), naming that format; then
+    without its format mark, as a package before endpoint ownership wrote every one."""
     checkpoint_dir = checkpoint_dir_for(dst)
     (written,) = (checkpoint_dir / "blocks").glob("*.npz")
     with np.load(written, allow_pickle=False) as checkpoint:
         arrays = {name: checkpoint[name] for name in checkpoint.files if name != "format"}
-    with open(written, "wb") as fh:
-        np.savez(fh, **arrays)
+    assert "f_r2" in arrays and "f_alid" in arrays  # fixture first: written at format 4
+    format_3 = {name: values for name, values in arrays.items() if name != "f_r2"}
+    format_3["format"] = np.array([3], dtype=np.int32)
+    for older, reason in ((format_3, r"format 3\).*r2_pred code"), (arrays, "")):
+        with open(written, "wb") as fh:
+            np.savez(fh, **older)
+        with pytest.raises(
+            ValueError,
+            match=rf"{re.escape(str(checkpoint_dir))}.*{reason}.*delete it.*--overwrite",
+        ):
+            resume(checkpoint_dir)
+        assert written.exists() and not dst.exists()
     with np.load(written, allow_pickle=False) as rewritten:
         assert "format" not in rewritten.files and "f_alid" in rewritten.files
-
-    with pytest.raises(
-        ValueError, match=rf"{re.escape(str(checkpoint_dir))}.*delete it.*--overwrite"
-    ):
-        resume(checkpoint_dir)
-    assert written.exists() and not dst.exists()
 
 
 def _crash_on_the_second_block(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -261,6 +266,47 @@ class TestCompletionFiles:
                 observed_store, completed_store, PanelSource(ld_panel),
                 CompletionOptions(min_cor=0.0),
             )
+
+    def test_a_start_interrupted_before_its_parameters_leaves_no_checkpoint_in_the_way(
+        self, tmp_path, observed_store, ld_panel, monkeypatch
+    ):
+        """A completion claims its checkpoint with its parameters in it, or not at all (#569
+        fix round 1): one interrupted before its `build_params.json` is written, a full disk
+        here, leaves nothing a fresh start is refused by. A bare `blocks/` left there refused
+        the fresh start, and no resume could read it. A claim whose rename fails for any reason
+        but another claim's checkpoint in its place, a permission here, raises as itself, never
+        as that contention (#569 fix round 2), and leaves nothing either."""
+        import errno
+
+        from opengwasdb.completion import checkpoint
+
+        dst = tmp_path / "interrupted.opengwasdb"
+        rename = Path.rename
+
+        def full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def denied(self, target):
+            if Path(target).name == f".{dst.name}.checkpoint":
+                raise OSError(errno.EACCES, "Permission denied", str(target))
+            return rename(self, target)
+
+        for owner, name, failing, raised in (
+            (checkpoint, "write_atomically", full, OSError),
+            (Path, "rename", denied, PermissionError),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, name, failing)
+                with pytest.raises(raised) as interrupted:
+                    complete_dense_store(
+                        observed_store, dst, PanelSource(ld_panel), CompletionOptions(min_cor=0.0)
+                    )
+            assert not isinstance(interrupted.value, FileExistsError), interrupted.value
+            assert list(tmp_path.glob(f".{dst.name}.checkpoint*")) == [], name
+        complete_dense_store(
+            observed_store, dst, PanelSource(ld_panel), CompletionOptions(min_cor=0.0)
+        )
+        assert dst.exists()
 
     def test_ld_dir_already_holding_the_ancestry_directory_raises(
         self, tmp_path, observed_store, ld_panel
@@ -530,6 +576,61 @@ def _unseekable_tabix_handle(table: Path):
     return open_then_break_seek
 
 
+def _record_each_block(panel: Path) -> list[Path]:
+    """Each block's ``<block>.provenance.json``, as a real panel keyed on read holds them
+    (HGDP+1kGP's `n_individuals`): read by a 0.4.0 completion only. Returns them."""
+    records = []
+    for table in sorted(panel.glob("EUR/*/*.tsv")):
+        record = table.with_suffix(".provenance.json")
+        record.write_text(json.dumps({"n_individuals": 771}), encoding="utf-8")
+        records.append(record)
+    return records
+
+
+def _resume_through_the_cli(checkpoint: Path) -> None:
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    result = CliRunner().invoke(app, ["complete-dense-resume", str(checkpoint)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "LD panel changed" not in result.output
+
+
+class TestZeroThreeInventory:
+    """A 0.3 completion reads no block's provenance, so its bound inventory, and the version
+    its checkpoint records, are what they were before 0.4.0 read them (#558, fix round 2)."""
+
+    def test_a_resume_takes_the_in_progress_marker_the_base_code_wrote(
+        self, tmp_path, observed_store, ld_panel, monkeypatch
+    ):
+        """The marker of a run hard-stopped under the base code: its version is that of the
+        panel's inventory without the records, which the base code never listed."""
+        base = scan_panel_inputs(ld_panel.resolve(), "EUR").version  # before any record
+        assert _record_each_block(ld_panel)
+        dst = tmp_path / "resumed.opengwasdb"
+        _complete_until_the_crash(monkeypatch, observed_store, dst, ld_panel)
+        checkpoint = checkpoint_dir_for(dst)
+        (checkpoint / "panel-read-version").write_text(f"bound-inputs-v1:{base}\n")
+        monkeypatch.undo()
+        _resume_through_the_cli(checkpoint)
+        assert dst.exists() and not checkpoint.exists()
+
+    def test_an_edited_record_does_not_invalidate_a_0_3_checkpoint(
+        self, tmp_path, observed_store, ld_panel, monkeypatch
+    ):
+        records = _record_each_block(ld_panel)
+        reading = f"bound-inputs-v1:{scan_panel_inputs(ld_panel.resolve(), 'EUR').version}\n"
+        dst = tmp_path / "resumed.opengwasdb"
+        _complete_until_the_crash(monkeypatch, observed_store, dst, ld_panel)
+        checkpoint = checkpoint_dir_for(dst)
+        (checkpoint / "panel-read-version").write_text(reading)  # stopped hard, mid-read
+        records[0].write_text(json.dumps({"n_individuals": 600}), encoding="utf-8")
+        monkeypatch.undo()
+        _resume_through_the_cli(checkpoint)
+        assert dst.exists() and not checkpoint.exists()
+
+
 class TestResume:
     def test_cli_complete_dense_and_its_resume_report_the_coverage(
         self, tmp_path, observed_store, ld_panel, monkeypatch
@@ -555,6 +656,8 @@ class TestResume:
         assert completed.exit_code == 0, completed.output
         payload = json.loads(completed.output.strip().splitlines()[-1])
         assert payload["association_coverage"] == "gwas"
+        # A 0.3 completion's summary is as it was: no floor, so no key (#565 fix round 2).
+        assert "n_below_floor" not in payload
         assert json.loads((dst / "manifest.json").read_text())[
             "association_coverage"
         ] == "gwas"
@@ -575,6 +678,7 @@ class TestResume:
         assert resumed.exit_code == 0, resumed.output
         resumed_payload = json.loads(resumed.output.strip().splitlines()[-1])
         assert resumed_payload["association_coverage"] == "gwas"
+        assert "n_below_floor" not in resumed_payload
 
     def test_resume_completes_after_simulated_crash(
         self, tmp_path, observed_store, ld_panel, monkeypatch
@@ -589,7 +693,14 @@ class TestResume:
         checkpointed = list((checkpoint_dir / "blocks").glob("*.npz"))
         assert len(checkpointed) == 1  # exactly one block finished before the crash
         with np.load(checkpointed[0], allow_pickle=False) as saved:
-            assert saved["format"].item() == 3
+            assert saved["format"].item() == CHECKPOINT_FORMAT == 4
+            # A 0.3 checkpoint is written as before #565: no count of targets below an
+            # observed MAF floor, and no record of them, so one an older package wrote and
+            # one this version writes resume alike.
+            assert set(saved.files) == {
+                "format", "block_id", "q_ai", "q_pearson", "q_nimp", "q_nmiss",
+                "f_alid", "f_long_at", "f_long_alid", "f_ai", "f_z", "f_se", "f_r2",
+            }
         # The panel-read marker an older package left, still active.
         legacy = scan_panel_inputs(Path(ld_panel).resolve(), "EUR", legacy=True).legacy_version
         assert legacy is not None
@@ -790,6 +901,16 @@ class TestPanelArtifacts:
         np.testing.assert_array_equal(values, expected_values)
         np.testing.assert_array_equal(vectors, expected_vectors)
 
+
+    @pytest.mark.parametrize("table", [True, False], ids=["table", "no_table"])
+    def test_a_block_with_no_ld_file_is_no_block(self, tmp_path, table):
+        """Neither an eigendecomposition nor an LD matrix: a block keyed on read is None, as
+        before the native header probe, whether or not its table is there."""
+        tsv = self._block(tmp_path, "blk", write_matrix=False, write_npz=False)
+        assert tsv.exists() and [path.name for path in tsv.parent.iterdir()] == ["blk.tsv"]
+        if not table:
+            tsv.unlink()
+        assert load_block(tsv) is None
 
     def test_under_resolved_block_warns_and_returns_stored(self, tmp_path, caplog):
         """A stored component count too small for the requested variance must be
