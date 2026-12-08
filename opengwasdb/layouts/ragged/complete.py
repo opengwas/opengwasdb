@@ -79,13 +79,6 @@ from opengwasdb.completion.naming import (
     dbsnp_checkpoint_inputs,
     resume_completion_dbsnp,
 )
-from opengwasdb.completion.observed_maf_floor import (
-    FloorReader,
-    ObservedMafFloors,
-    below_floor_note,
-    below_floor_total,
-    with_floor_columns,
-)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.parallel import run_block_tasks
 from opengwasdb.completion.prepared_panel import (
@@ -132,6 +125,14 @@ from opengwasdb.model.analyses import (
 from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
 from opengwasdb.model.regions import REGIONS_FILE, Region, RegionTable, read_store_regions
 from opengwasdb.store.arrays import R2_PRED, completed_mask_plane
+from opengwasdb.store.observed_maf_floor import (
+    ObservedMafFloors,
+    below_floor_note,
+    below_floor_total,
+    recorded_floors,
+    sequence_floors,
+    with_floor_columns,
+)
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
@@ -306,30 +307,17 @@ def _open_source_sequence(src: Path) -> CsrReader:
     return CsrReader.open(src, source=f"complete-ragged's source {src}")
 
 
-def observed_maf_floor_of_sequence(reader: CsrReader, ids: list[str]) -> ObservedMafFloors:
-    """Each Analysis's observed MAF floor over a sequence's observed rows (#565), read a
-    window at a time: the smallest MAF of its rows with a usable frequency and a Z, none
-    for one with no such row. ``ids`` are the Analyses' ids in ``analysis_index`` order."""
-    offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
-    floors = FloorReader(ids)
-    for window in reader.windows():
-        found = reader.read(window, expect_spaces=reader.spaces)
-        if found.eaf is None:
-            break
-        assert window.pos is not None
-        analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
-        eaf = np.where(np.isnan(found.z), np.nan, found.eaf)
-        floors.add_cells(analysis, eaf)
-    return floors.floors()
-
-
 def _source_floors(src: Path, genome: CompletionGenome | None) -> ObservedMafFloors | None:
-    """A 0.4.0 completion's observed MAF floors, from its source's sequence; None for a 0.3
-    completion, which has no floor."""
+    """A 0.4.0 completion's observed MAF floors: the ones its source's `analyses.tsv`
+    records (#568), or, for a source built before #568, the ones derived over its sequence
+    (`sequence_floors`, #565); None for a 0.3 completion, which has no floor."""
     if genome is None:
         return None
-    ids = [row["analysis_id"] for row in _read_analyses_rows(src)]
-    return observed_maf_floor_of_sequence(_open_source_sequence(src), ids)
+    analyses = read_analysis_records(src / "analyses.tsv")
+    recorded = recorded_floors(analyses)
+    if recorded is not None:
+        return recorded
+    return sequence_floors(_open_source_sequence(src), [a.analysis_id for a in analyses])
 
 
 def _block_source_keys(

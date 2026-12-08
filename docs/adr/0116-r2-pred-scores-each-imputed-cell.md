@@ -17,11 +17,15 @@ shared contract the later tickets build on.
   owner ruled a per-Analysis observed MAF floor after #563's real-data evidence; decision 4
   had said there is no MAF floor. This ADR was unreleased, so it is amended rather than
   superseded. There is still no `r2_pred` threshold.
+- **Amended in place, 8 December 2026** (#568): decision 4 and the consequences. The owner
+  ruled that each Analysis's floor is recorded when its Observed-Only release is built, so a
+  completion reads it rather than deriving it in a pass over every observed frequency first
+  (3,520 s on OGS-00009). Still unreleased, so amended in place.
 
 What this ADR changes in other documents:
 
 - `docs/spec/store-format.md`: §12.1's `r2_gram_cache` option (#558) and its binding of the
-  observed MAF floors (#565), §7a's floor columns (#565), §12.2 (new), §15 and §15.1 (new), §19, §8, the component
+  observed MAF floors (#565), §7a's floor columns (#565) and `observed_maf_floor` (#568), §12.2 (new), §15 and §15.1 (new), §19, §8, §20.0's `analyses.observed_maf_floor` and §21.1 (#568), the component
   table of §1.1, the chunk table of §10a, §10b's arrays, §11.1's By-Variant Index table and
   §21.5's table. The spec states the schema before the code writes it: the epic's lanes land
   on one integration branch, and nothing is released until all of them are in.
@@ -88,6 +92,11 @@ without a version move.
    and the harness's nearest proxy, its 2,172 targets at panel MAF below 1%, covered 0.843
    with a beta slope of 0.516. The floor bounds completion to the frequencies the Analysis
    itself was measured at.
+   The floor is recorded at build time (owner, 8 December 2026, #568): every 0.4.0 builder
+   writes it to `analyses.tsv` as `observed_maf_floor`, derived by the same owner from the
+   frequencies it stored, and a completion reads it, deriving it as before only for a source
+   built before then. A completed release drops that column and records the floor it
+   applied as `completion_observed_maf_floor`.
 
 5. **The score is not rescaled** (owner). Panel shrinkage caps it at `1 − 2/sqrt(panel n)`:
    0.928 on the 771-sample HGDP+1kGP EUR panel the calibration used, which makes the SE about
@@ -289,6 +298,15 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
   or imputed cells beside a blank one, `completion.imputed_eaf` an imputed cell with no
   frequency to judge, and `completion.failed_total` a record that counts a skip as a failure.
   On OGS-00027 this removes most imputed cells (#563).
+- Each 0.4.0 Observed-Only release records its Analyses' floors (#568), and
+  `analyses.observed_maf_floor` fails one that is not its stored frequencies' minimum. The
+  completion trusts the record, so it skips the pass over every observed frequency before its
+  first block; `validate` is what checks it, in the scan it already makes, on the source and
+  again on the completed release, whose `completion_observed_maf_floor` it holds to the
+  release's observed frequencies (#568 fix round 1), so a wrong floor a completion trusted
+  is not published silently. The column moves
+  no `format_version`: it is derived and rebuildable, and a release without it completes the
+  same (spec §21.1).
 - An imputed SE with r2 below about 0.37 becomes an exact SE exception under `int8_residual`,
   which costs bytes, not accuracy.
 - A strong imputed signal at a low score can be LD mismatch rather than association; the spec

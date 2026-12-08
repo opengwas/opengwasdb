@@ -136,6 +136,15 @@ COMPLETION_FLOOR_COLUMNS: tuple[str, ...] = (
     COMPLETION_OBSERVED_MAF_FLOOR,
     COMPLETION_N_BELOW_FLOOR_TOTAL,
 )
+# Each Analysis's Observed MAF Floor (#568, spec §7a and §12.2): the smallest minor allele
+# frequency among its stored observed associations with a usable frequency, recorded when a
+# 0.4.0 build writes the release, so a Reference Completion reads it rather than passing over
+# every frequency first; blank for an Analysis with no usable frequency, never a default.
+# Present on every row of a 0.4.0 Observed-Only release built since #568; absent from one
+# built before, from every completed release (whose completion records the floor it applied
+# as `completion_observed_maf_floor` and drops this one), and from every 0.3.x release,
+# whose `analyses.tsv` is unchanged.
+OBSERVED_MAF_FLOOR = "observed_maf_floor"
 EFFECT_CONSISTENCY_COLUMNS: tuple[str, ...] = (
     EFFECT_CONSISTENCY,
     "effect_consistency_reason",
@@ -165,6 +174,7 @@ STORE_ONLY_COLUMNS: tuple[str, ...] = (
     *COMPLETION_FLOOR_COLUMNS,
     N_MISSING_SE_OUT_OF_RANGE,
     *EAF_ORIENTATION_COLUMNS,
+    OBSERVED_MAF_FLOOR,
     *EFFECT_CONSISTENCY_COLUMNS,
     *TOP_HIT_COUNT_COLUMNS,
     *CLUMP_COUNT_COLUMNS,
@@ -572,6 +582,9 @@ class Analysis:
     eaf_orientation: str = ""
     eaf_orientation_r: str = ""
     eaf_orientation_n: str = ""
+    # The Analysis's Observed MAF Floor as `observed_maf_floor.floor_text` writes it (#568);
+    # None is an Analysis read from, or built into, a release without the column.
+    observed_maf_floor: str | None = None
     # The build's effect-consistency check (ADR 0069, #510). A builder stamps it
     # (`apply_consistency_evidence`); blank is a build that did not, which
     # validation fails. None is an Analysis read from an `analyses.tsv` with no
@@ -669,21 +682,38 @@ def _written_columns(analyses: list[Analysis]) -> tuple[str, ...]:
         dropped.update(EFFECT_CONSISTENCY_COLUMNS)
     if not _floored(analyses):
         dropped.update(COMPLETION_FLOOR_COLUMNS)
+    if not _observed_floored(analyses):
+        dropped.add(OBSERVED_MAF_FLOOR)
     return tuple(c for c in ANALYSIS_COLUMNS if c not in dropped)
+
+
+def _recorded_by_all(recorded: set[bool], mixed: str) -> bool:
+    """Whether every Analysis records a column (a value, blank included), from the set of
+    whether each does; refused, with ``mixed``, where some do and others do not, as each
+    writer records its columns for every Analysis or none (#565, #568)."""
+    if len(recorded) > 1:
+        raise ValueError(mixed)
+    return recorded == {True}
+
+
+def _observed_floored(analyses: list[Analysis]) -> bool:
+    """Whether a 0.4.0 build recorded each Analysis's Observed MAF Floor (#568): for every
+    Analysis or none."""
+    return _recorded_by_all(
+        {a.observed_maf_floor is not None for a in analyses},
+        f"{OBSERVED_MAF_FLOOR} is recorded for some Analyses and not others: a build "
+        "records it for every Analysis",
+    )
 
 
 def _floored(analyses: list[Analysis]) -> bool:
     """Whether a 0.4.0 completion recorded the floor's columns: for every Analysis or none."""
-    recorded = {a.completion_observed_maf_floor is not None for a in analyses} | {
-        a.completion_n_below_floor_total is not None for a in analyses
-    }
-    if len(recorded) > 1:
-        raise ValueError(
-            f"{COMPLETION_OBSERVED_MAF_FLOOR} and {COMPLETION_N_BELOW_FLOOR_TOTAL} are "
-            "recorded for some Analyses and not others: a 0.4.0 completion records both "
-            "for every Analysis"
-        )
-    return recorded == {True}
+    return _recorded_by_all(
+        {a.completion_observed_maf_floor is not None for a in analyses}
+        | {a.completion_n_below_floor_total is not None for a in analyses},
+        f"{COMPLETION_OBSERVED_MAF_FLOOR} and {COMPLETION_N_BELOW_FLOOR_TOTAL} are recorded "
+        "for some Analyses and not others: a 0.4.0 completion records both for every Analysis",
+    )
 
 
 def _analysis_fieldnames(analyses: list[Analysis]) -> tuple[str, ...]:
@@ -738,6 +768,7 @@ def _analysis_row(index: int, a: Analysis, fieldnames: tuple[str, ...]) -> dict[
         "eaf_orientation": a.eaf_orientation,
         "eaf_orientation_r": a.eaf_orientation_r,
         "eaf_orientation_n": a.eaf_orientation_n,
+        OBSERVED_MAF_FLOOR: a.observed_maf_floor or "",
         "effect_consistency": a.effect_consistency or "",
         "effect_consistency_reason": a.effect_consistency_reason,
         "effect_consistency_median_abs_delta": a.effect_consistency_median_abs_delta,
@@ -747,11 +778,18 @@ def _analysis_row(index: int, a: Analysis, fieldnames: tuple[str, ...]) -> dict[
         "n_hits_5e6": a.n_hits_5e6,
         "n_hits_5e4": a.n_hits_5e4,
     }
+    return _fitted_row(row, a, fieldnames)
+
+
+def _fitted_row(row: dict[str, str], a: Analysis, fieldnames: tuple[str, ...]) -> dict[str, str]:
+    """`row` with `a`'s ancestry proportions added and the optional columns
+    `fieldnames` does not write taken out."""
     for column in fieldnames:
         if column.startswith(ANCESTRY_PROP_PREFIX):
             row[column] = a.ancestry_prop.get(column[len(ANCESTRY_PROP_PREFIX):], "")
-    for column in (*EFFECT_CONSISTENCY_COLUMNS, *COMPLETION_FLOOR_COLUMNS):
-        if column not in fieldnames:  # a release built before #510, or not floored (#565)
+    for column in (*EFFECT_CONSISTENCY_COLUMNS, *COMPLETION_FLOOR_COLUMNS, OBSERVED_MAF_FLOOR):
+        # a release built before #510, not floored (#565), or built before #568
+        if column not in fieldnames:
             del row[column]
     return row
 
@@ -800,6 +838,7 @@ def _analysis_from_row(row: dict[str, str], fieldnames: tuple[str, ...]) -> Anal
         eaf_orientation=row.get("eaf_orientation", ""),
         eaf_orientation_r=row.get("eaf_orientation_r", ""),
         eaf_orientation_n=row.get("eaf_orientation_n", ""),
+        observed_maf_floor=row.get(OBSERVED_MAF_FLOOR),
         effect_consistency=row.get(EFFECT_CONSISTENCY, "") if EFFECT_CONSISTENCY in fieldnames
         else None,
         effect_consistency_reason=row.get("effect_consistency_reason", ""),

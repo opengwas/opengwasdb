@@ -45,7 +45,6 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.completion.ld_panel import snp_position as _snp_position
-from opengwasdb.completion.observed_maf_floor import ObservedMafFloors, below_floor, panel_maf
 from opengwasdb.completion.precision import imputed_se, se_scale_s
 from opengwasdb.completion.r2_score import (
     GramCache,
@@ -59,6 +58,7 @@ from opengwasdb.encoding.r2_pred import R2_NONE, encode_r2
 from opengwasdb.ld.format.cpra_panel import CpraPanelError
 from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.ld_panel_files import PanelInputChanged, PanelInputUnavailable
+from opengwasdb.store.observed_maf_floor import ObservedMafFloors, below_floor, panel_maf
 
 log = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ class BlockAnalysisResult:
     block positions still unfilled after this call (the full block-missing
     count when nothing could be imputed). ``below_floor`` is the block positions
     a 0.4.0 completion skipped as rarer in the panel than the Analysis's observed
-    MAF floor (`completion.observed_maf_floor`): neither filled nor missing, and
+    MAF floor (`store.observed_maf_floor`): neither filled nor missing, and
     none in a 0.3 completion.
     """
 
@@ -140,7 +140,7 @@ class FillScoring:
     """What a 0.4.0 completion scores one Analysis's fills in one block with: the
     Analysis's reference N (its recorded ``sample_size``, ruling 2), the block's
     score basis (`opengwasdb.completion.r2_score`), and the Analysis's observed MAF
-    floor, below which a target gets no fill (`completion.observed_maf_floor`, #565)."""
+    floor, below which a target gets no fill (`store.observed_maf_floor`, #565)."""
 
     reference_n: float
     basis: ScoreBasis

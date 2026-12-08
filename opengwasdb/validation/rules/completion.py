@@ -22,7 +22,6 @@ import numpy as np
 
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
-from opengwasdb.completion.observed_maf_floor import below_floor
 from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS, N_BELOW_FLOOR
 from opengwasdb.completion.se_out_of_range import LeftOut
 from opengwasdb.encoding.r2_pred import dropped_codes, score_plane_problem
@@ -35,6 +34,7 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.record_values import is_count, is_sha256
 from opengwasdb.store.arrays import MASK_PLANES, R2_PRED, mask_plane
+from opengwasdb.store.observed_maf_floor import below_floor, floor_value
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
@@ -834,7 +834,7 @@ def _recorded_floors(target: Target) -> np.ndarray | str:
         for row in table.rows:
             text = row.get(COMPLETION_OBSERVED_MAF_FLOOR) or ""
             index = _count(row.get("analysis_index"))
-            floor = _floor_value(text)
+            floor = floor_value(text)
             if floor is None:
                 return (
                     f"analysis {row.get('analysis_id', '')!r} has "
@@ -849,17 +849,6 @@ def _recorded_floors(target: Target) -> np.ndarray | str:
 
 #: What `_recorded_floors` remembers for the association scan.
 _FLOORS = "completion.recorded_observed_maf_floors"
-
-
-def _floor_value(text: str) -> float | None:
-    """A recorded floor: NaN for a blank, None for anything but a frequency."""
-    if not text:
-        return float("nan")
-    try:
-        floor = float(text)
-    except ValueError:
-        return None
-    return floor if 0.0 <= floor <= 0.5 else None
 
 
 def _below_floor_imputed(target: Target, block: Block) -> np.ndarray:

@@ -18,15 +18,23 @@ from typer.testing import CliRunner
 from opengwasdb.cli.main import app
 from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
 from opengwasdb.completion.impute import min_observed_points
-from opengwasdb.completion.observed_maf_floor import ObservedMafFloorMissing
 from opengwasdb.completion.r2_score import ReferenceNMissing
 from opengwasdb.completion.regions import region_blocks
 from opengwasdb.layouts.ragged import complete
 from opengwasdb.model.regions import read_store_regions
+from opengwasdb.store.observed_maf_floor import ObservedMafFloorMissing
 from opengwasdb.validation.observed_view import ObservedViewRefused
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.dbsnp import PROVENANCE, DbsnpError
-from tests.cpra_stores import assert_values, source_cpras, values, zarr_values
+from tests.cpra_stores import (
+    analyses_column,
+    assert_values,
+    set_analyses_cells,
+    source_cpras,
+    values,
+    without_observed_floors,
+    zarr_values,
+)
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.test_cpra_completion import (
     _project_on_the_first_eigenvector,
@@ -366,7 +374,7 @@ def test_two_overlapping_ragged_blocks_count_a_target_both_skip_once(
 
     # Two rows count attempts, so the total may be less than their sum, but never less than
     # either row: a block that skipped a target left that target alone (#565 fix round 2).
-    _set_analysis_column(tmp_path / "overlapping", "completion_n_below_floor_total", "0")
+    set_analyses_cells(tmp_path / "overlapping", "completion_n_below_floor_total", "0")
     verdict = validate_store(
         tmp_path / "overlapping", byte_genome=inputs.genome, dbsnp=inputs.dbsnp
     )
@@ -375,17 +383,55 @@ def test_two_overlapping_ragged_blocks_count_a_target_both_skip_once(
     assert "completion_n_below_floor_total=0" in finding
 
 
-def _set_analysis_column(store: Path, column: str, value: str) -> None:
-    """Set ``column`` of the one Analysis in ``store``'s `analyses.tsv` to ``value``."""
-    table = store / "analyses.tsv"
-    header, *lines = table.read_text(encoding="utf-8").splitlines()
-    at = header.split("\t").index(column)
-    edited = [header]
-    for line in lines:
-        cells = line.split("\t")
-        cells[at] = value
-        edited.append("\t".join(cells))
-    table.write_text("\n".join(edited) + "\n", encoding="utf-8")
+def test_a_ragged_recorded_floor_completes_as_a_derived_one_without_the_pre_pass(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Ragged 0.4.0 build records Analysis a's Observed MAF Floor, 0.1 (#568): its
+    completion reads it and runs no pass over the sequence's frequencies; a copy without the
+    column, as built before #568, derives it. Both skip `1:100016:A:G` (panel MAF 0.05) and
+    write the same rows and records."""
+    from tests.test_cpra_completion import counting
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, PANEL_BLOCK, [
+        (key, bp, ea, 0.95 if key == _NAMED else eaf, ref)
+        for key, bp, ea, eaf, ref in PANEL_ROWS
+    ])
+    older = Path(shutil.copytree(inputs.source, tmp_path / "older"))
+    without_observed_floors(older)
+    passes = counting(monkeypatch, complete, "sequence_floors")
+    summaries = {}
+    for name, source in (("recorded", inputs.source), ("derived", older)):
+        args = inputs.complete_args(tmp_path / name)
+        args[1], args[args.index("--ld-panel") + 1] = str(source), str(panel)
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, (result.output, result.exception)
+        summaries[name] = json.loads(result.output.splitlines()[-1])
+        assert passes == ([] if name == "recorded" else [1]), name
+
+    assert summaries["recorded"]["n_below_floor"] == summaries["derived"]["n_below_floor"] == 1
+    assert analyses_rows(tmp_path / "recorded") == analyses_rows(tmp_path / "derived")
+    assert quality_rows(tmp_path / "recorded") == quality_rows(tmp_path / "derived")
+    assert zarr_values(tmp_path / "recorded") == zarr_values(tmp_path / "derived")
+    assert analyses_column(tmp_path / "derived", "completion_observed_maf_floor") == (
+        analyses_column(inputs.source, "observed_maf_floor")
+    )
+    verdict = validate_store(tmp_path / "recorded", byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.ok, verdict.findings
+
+
+def test_validate_fails_a_ragged_recorded_floor_unlike_its_stored_frequencies(
+    inputs: _Inputs, tmp_path: Path,
+) -> None:
+    """`analyses.observed_maf_floor` judges a sequence as it judges a grid (#568): Analysis
+    a's rarest stored row is at 0.1, so a recorded 0.3 fails by name."""
+    tampered = Path(shutil.copytree(inputs.source, tmp_path / "tampered"))
+    set_analyses_cells(tampered, "observed_maf_floor", "0.3")
+    verdict = validate_store(tampered, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert verdict.failed() == {"analyses.observed_maf_floor"}, verdict.findings
+    [finding] = [f.message for f in verdict.of("analyses.observed_maf_floor")]
+    assert "analysis 'a' records observed_maf_floor=0.3, but" in finding
 
 
 def test_a_source_row_at_a_skipped_target_is_kept_as_it_stands(
@@ -400,6 +446,10 @@ def test_a_source_row_at_a_skipped_target_is_kept_as_it_stands(
     study = make_inputs(tmp_path / "study")
     source = study.source
     _plant_a_missing_row(source, "1:100013:C:T")
+    # The planted row was the build's floor, 0.1: a source recording it no longer holds it
+    # (`analyses.observed_maf_floor`), so this one records none, and its completion derives
+    # the floor of what it holds (#568).
+    without_observed_floors(source)
     before = values(source)
     assert np.isnan(before["1:100013:C:T"][1]), "fixture: the source holds a missing row there"
     panel = tmp_path / "panel"  # its MAF 0.1 is below the floor of what remains, 0.2
@@ -540,6 +590,8 @@ def test_ragged_completion_refuses_an_analysis_without_a_usable_frequency_by_nam
     assert observed and all(np.isnan(cell[2]) for cell in observed.values()), (
         "fixture: observed rows, none with a frequency"
     )
+    # Its build records no floor for it: blank, never a default (#568).
+    assert analyses_column(blank.source, "observed_maf_floor") == {"a": ""}
     refused = CliRunner().invoke(app, blank.complete_args(tmp_path / "refused"))
     assert isinstance(refused.exception, ObservedMafFloorMissing), refused.output
     assert "Analysis a has fills to fit" in str(refused.exception)

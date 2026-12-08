@@ -514,3 +514,43 @@ def _refuses_bad_membership_inputs(source: Path, references: list[str], destinat
     assert fault.exit_code == 1
     assert "cannot establish Admission counts for the kept Analyses" in fault.output
     assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    ("eaf", "baseline"),
+    [
+        (0.8875816464, 0.8846014738),  # the reviewer's: re-coded to 0.8877779245 (#568)
+        (0.9900000095, 0.985),
+        (0.0123, 0.0121),
+    ],
+)
+def test_a_spliced_analysis_s_applied_floor_holds_through_its_re_coding(
+    eaf: float, baseline: float
+) -> None:
+    """A splice codes an added Analysis's frequency once more under SOURCE's
+    `int8_residual` plan (ADR 0112 §5), so the floor its completion applied, the MAF of the
+    Increment's `float32` frequency, is held to the spliced release's minimum within that
+    plan's half step and the decoded frequency's own `float32` rounding, which is the
+    frequency's, not its complement's (#568 fix round 2): an EAF near 1 has a coarser
+    spacing than its MAF. The codec does the re-coding here; nothing is hand-computed.
+    Twice the half step away fails, and a component no splice re-coded is held exactly."""
+    import numpy as np
+
+    from opengwasdb.encoding.codec import coded_eaf_logits, residual_quotients
+    from opengwasdb.store_reader.encoding.codec import expit
+    from opengwasdb.store_reader.encoding.plan import EafEncoding
+    from opengwasdb.validation.rules.floors import holds_applied_floor
+
+    plan = EafEncoding("int8_residual", residual_range=0.5)
+    half = plan.worst_case_relative_error
+    exact = np.array([eaf], dtype=np.float32)
+    held = np.array([baseline], dtype=np.float32)
+    code = np.rint(residual_quotients(exact, held, plan.step))
+    recoded = expit(coded_eaf_logits(code, held, plan.step)).astype(np.float32)
+    floor, lowest = (float(min(f, 1.0 - f)) for f in (exact[0], recoded[0]))
+    assert floor != lowest, "fixture: the re-coding moved the frequency"
+    assert holds_applied_floor(floor, [(lowest, half), (np.inf, half)])
+    far = float(expit(np.array([np.log(lowest / (1.0 - lowest)) - 4.0 * half]))[0])
+    assert not holds_applied_floor(far, [(lowest, half)])
+    assert not holds_applied_floor(floor, [(lowest, 0.0)])
+    assert holds_applied_floor(lowest, [(lowest, 0.0), (0.4, half)])
