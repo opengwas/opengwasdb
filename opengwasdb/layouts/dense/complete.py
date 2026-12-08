@@ -165,6 +165,7 @@ from opengwasdb.store.arrays import (
     create_array,
     mask_fill_value,
 )
+from opengwasdb.store.grid_step import step_rows
 from opengwasdb.store.observed_maf_floor import (
     ObservedMafFloors,
     below_floor_note,
@@ -1672,11 +1673,7 @@ def _create_completed_zarr(
 # shards its band owns; the parent adds the bands' counts and side-table
 # entries in band order (#321). A band holds its own cells and codes whole --
 # its fills land anywhere in it -- and every read, count and encode inside it
-# steps through `_STEP_CELLS` at a time.
-
-#: Cells one step of a band's read, count and encode holds at a time, so their
-#: decoded and `float64` intermediates are bounded whatever the band's width.
-_STEP_CELLS = 1 << 24
+# steps through `store.grid_step.STEP_CELLS` at a time (`step_rows`).
 
 #: A band worker's fixed footprint and its footprint per cell of its band, in
 #: bytes: what the write pool divides the host's budget by (`_band_bytes`). A
@@ -1705,11 +1702,6 @@ def _band_result_bytes(n_analyses: int, band_rows: int) -> int:
         _BAND_RESULT_BYTES_PER_ANALYSIS * n_analyses
         + n_analyses * band_rows // EXCEPTION_CELLS_PER_RESULT_BYTE
     )
-
-
-def _step_rows(n_analyses: int) -> int:
-    """Rows of a band one step reads, counts or encodes."""
-    return max(1, _STEP_CELLS // max(n_analyses, 1))
 
 
 def _band_source_rows(
@@ -1761,7 +1753,7 @@ class _BandPlan:
 
     def steps(self, n_rows: int) -> Iterator[tuple[int, int]]:
         """``[0, n_rows)`` a step at a time."""
-        step = _step_rows(self.n_analyses)
+        step = step_rows(self.n_analyses)
         for s0 in range(0, n_rows, step):
             yield s0, min(s0 + step, n_rows)
 
@@ -1831,7 +1823,7 @@ def _band_skips(
     with np.errstate(invalid="ignore"):
         rare = owned.lowest(r0, r1) < highest
     local = np.flatnonzero(rare)
-    step = _step_rows(n_analyses)
+    step = step_rows(n_analyses)
     for s0 in range(0, len(local), step):
         at = local[s0 : s0 + step]
         owners = owned.rare_owners(r0 + at, skips.floors)
@@ -1980,7 +1972,7 @@ def _count_band_off_panel_missing(
     the fills are applied and after would give the same answer; counting them
     here keeps the fills and the two missingness accounts in the same pass.
     """
-    step = _step_rows(band.shape[1])
+    step = step_rows(band.shape[1])
     for s0 in range(0, r1 - r0, step):
         off_local = s0 + np.flatnonzero(on_panel[r0 + s0 : min(r0 + s0 + step, r1)] == 0)
         if len(off_local):
@@ -1991,7 +1983,7 @@ def _count_band_imputation_failed(
     band: np.ndarray, on_panel: np.ndarray, r0: int, r1: int
 ) -> int:
     """On-panel cells still missing once this band's fills were applied."""
-    step = _step_rows(band.shape[1])
+    step = step_rows(band.shape[1])
     failed = 0
     for s0 in range(0, r1 - r0, step):
         on_local = s0 + np.flatnonzero(on_panel[r0 + s0 : min(r0 + s0 + step, r1)] == 1)

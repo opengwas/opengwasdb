@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from opengwasdb.variants.reference import (
 from opengwasdb.variants.routing import route
 from opengwasdb.variants.routing.cpra import CpraSettlement
 from tests.cli_output import SCORED_TSV_TAIL, normalize_cli_output, tsv_records
+from tests.completion_releases import quality_rows
 from tests.cpra_stores import (
     analyses_column,
     assert_records_its_observed_floors,
@@ -653,7 +655,8 @@ def test_a_hybrid_build_records_each_analysis_s_floor_over_both_components(
     association it observes (#568): `extra` observes nothing in the Dense Component, so its
     floor is its Overflow's, 0.3 (`1:100011:C:T` at 0.7); vcf's is `1:100013:C:T` at 0.1,
     ssf's `1:100009:G:A` at 0.8. `analyses.observed_maf_floor` judges the two components
-    together: each alone would fail `extra` or pass a floor neither holds."""
+    together: each alone would fail `extra` or pass a floor neither holds. The release
+    passes every rule; each tampered copy is judged by that rule alone."""
     from opengwasdb.validation.validate import validate_store
 
     study, store = built
@@ -663,7 +666,9 @@ def test_a_hybrid_build_records_each_analysis_s_floor_over_both_components(
     for analysis, floor in (("extra", "0.35"), ("vcf", "0.2")):
         tampered = Path(shutil.copytree(store, tmp_path / f"tampered-{analysis}"))
         set_analyses_cells(tampered, "observed_maf_floor", floor, only=analysis)
-        verdict = validate_store(tampered, byte_genome=study[0], dbsnp=table)
+        verdict = validate_store(
+            tampered, byte_genome=study[0], dbsnp=table, rules={"analyses.observed_maf_floor"}
+        )
         assert verdict.failed() == {"analyses.observed_maf_floor"}, verdict.findings
         [finding] = [f.message for f in verdict.of("analyses.observed_maf_floor")]
         assert f"analysis {analysis!r} records observed_maf_floor={floor}, but" in finding
@@ -674,7 +679,8 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
 ) -> None:
     """`complete-hybrid` of a source recording its floors (#568) runs neither pre-pass, the
     Dense Component's or the Overflow's; a copy without the column, as built before #568,
-    runs both and takes the lower. Both complete to the same records and arrays, `extra`'s
+    runs both and takes the lower. Both complete to the same records, skips, quality rows
+    and arrays, `extra`'s
     floor its Overflow's 0.3 in each, recorded as the completion's: a completed release
     drops `observed_maf_floor`, as its crossover recodes Overflow observations under the
     Dense plan."""
@@ -705,6 +711,13 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
 
     recorded, derived = analyses_rows(tmp_path / "recorded"), analyses_rows(tmp_path / "derived")
     assert recorded == derived
+    # A Hybrid's completion_quality is its Dense Component's: the Overflow is not imputed.
+    assert quality_rows(tmp_path / "recorded" / "dense") == quality_rows(
+        tmp_path / "derived" / "dense"
+    )
+    with closing(sqlite3.connect(tmp_path / "recorded" / "dense" / "index.sqlite")) as db:
+        [(skips,)] = db.execute("SELECT SUM(n_below_floor) FROM completion_quality").fetchall()
+    assert skips > 0, "fixture: the floors skip targets"
     assert float(recorded["extra"]["completion_observed_maf_floor"]) == pytest.approx(
         0.3, abs=1e-3
     )

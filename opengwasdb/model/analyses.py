@@ -27,7 +27,7 @@ from __future__ import annotations
 import csv
 import io
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -140,9 +140,10 @@ COMPLETION_FLOOR_COLUMNS: tuple[str, ...] = (
 # frequency among its stored observed associations with a usable frequency, recorded when a
 # 0.4.0 build writes the release, so a Reference Completion reads it rather than passing over
 # every frequency first; blank for an Analysis with no usable frequency, never a default.
-# Present on every row of a 0.4.0 release built since #568 (and of its completion, which
-# carries it or, for a source without it, records the floors it derived); absent from one
-# built before, and from every 0.3.x release, whose `analyses.tsv` is unchanged.
+# Present on every row of a 0.4.0 Observed-Only release built since #568; absent from one
+# built before, from every completed release (whose completion records the floor it applied
+# as `completion_observed_maf_floor` and drops this one), and from every 0.3.x release,
+# whose `analyses.tsv` is unchanged.
 OBSERVED_MAF_FLOOR = "observed_maf_floor"
 EFFECT_CONSISTENCY_COLUMNS: tuple[str, ...] = (
     EFFECT_CONSISTENCY,
@@ -681,37 +682,38 @@ def _written_columns(analyses: list[Analysis]) -> tuple[str, ...]:
         dropped.update(EFFECT_CONSISTENCY_COLUMNS)
     if not _floored(analyses):
         dropped.update(COMPLETION_FLOOR_COLUMNS)
-    if not _all_or_none(analyses, lambda a: a.observed_maf_floor, OBSERVED_MAF_FLOOR):
+    if not _observed_floored(analyses):
         dropped.add(OBSERVED_MAF_FLOOR)
     return tuple(c for c in ANALYSIS_COLUMNS if c not in dropped)
 
 
-def _all_or_none(
-    analyses: list[Analysis], field_of: Callable[[Analysis], str | None], column: str
-) -> bool:
-    """Whether every Analysis records ``column`` (a value, blank included); refused where some
-    do and others do not, as a build records it for every Analysis or none (#568)."""
-    recorded = {field_of(a) is not None for a in analyses}
+def _recorded_by_all(recorded: set[bool], mixed: str) -> bool:
+    """Whether every Analysis records a column (a value, blank included), from the set of
+    whether each does; refused, with ``mixed``, where some do and others do not, as each
+    writer records its columns for every Analysis or none (#565, #568)."""
     if len(recorded) > 1:
-        raise ValueError(
-            f"{column} is recorded for some Analyses and not others: a build records it "
-            "for every Analysis"
-        )
+        raise ValueError(mixed)
     return recorded == {True}
+
+
+def _observed_floored(analyses: list[Analysis]) -> bool:
+    """Whether a 0.4.0 build recorded each Analysis's Observed MAF Floor (#568): for every
+    Analysis or none."""
+    return _recorded_by_all(
+        {a.observed_maf_floor is not None for a in analyses},
+        f"{OBSERVED_MAF_FLOOR} is recorded for some Analyses and not others: a build "
+        "records it for every Analysis",
+    )
 
 
 def _floored(analyses: list[Analysis]) -> bool:
     """Whether a 0.4.0 completion recorded the floor's columns: for every Analysis or none."""
-    recorded = {a.completion_observed_maf_floor is not None for a in analyses} | {
-        a.completion_n_below_floor_total is not None for a in analyses
-    }
-    if len(recorded) > 1:
-        raise ValueError(
-            f"{COMPLETION_OBSERVED_MAF_FLOOR} and {COMPLETION_N_BELOW_FLOOR_TOTAL} are "
-            "recorded for some Analyses and not others: a 0.4.0 completion records both "
-            "for every Analysis"
-        )
-    return recorded == {True}
+    return _recorded_by_all(
+        {a.completion_observed_maf_floor is not None for a in analyses}
+        | {a.completion_n_below_floor_total is not None for a in analyses},
+        f"{COMPLETION_OBSERVED_MAF_FLOOR} and {COMPLETION_N_BELOW_FLOOR_TOTAL} are recorded "
+        "for some Analyses and not others: a 0.4.0 completion records both for every Analysis",
+    )
 
 
 def _analysis_fieldnames(analyses: list[Analysis]) -> tuple[str, ...]:

@@ -43,6 +43,7 @@ import numpy as np
 
 from opengwasdb.admission.rules import minor_allele_frequencies, usable_frequencies
 from opengwasdb.model.analyses import OBSERVED_MAF_FLOOR, Analysis, read_analysis_records
+from opengwasdb.store.grid_step import step_rows
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
@@ -65,14 +66,9 @@ __all__ = [
     "release_floors",
     "sequence_floors",
     "with_floor_columns",
-    "with_observed_floors",
     "with_release_floors",
     "with_sequence_floors",
 ]
-
-#: Cells one step of `grid_floors` reads at a time, so its decoded and ``float64``
-#: intermediates are bounded whatever the grid's width (the Dense completion's step).
-_STEP_CELLS = 1 << 24
 
 #: The `build_params.json` key binding a 0.4.0 checkpoint to its Analyses' floors.
 FLOORS_KEY = "analysis_observed_maf_floors"
@@ -225,7 +221,7 @@ def grid_floors(store: OpenGWASDBStore, ids: Sequence[str]) -> ObservedMafFloors
     )
     floors = FloorReader(ids)
     n = reader.n_analyses
-    step = max(1, _STEP_CELLS // max(n, 1))
+    step = step_rows(n)  # the Dense completion's step
     for r0 in range(0, reader.n_variants, step):
         rows = np.arange(r0, min(r0 + step, reader.n_variants), dtype=np.int64)
         cells = reader.inspect(Cells.variants(rows), expect_spaces=reader.spaces).associations(
@@ -300,13 +296,11 @@ def recorded_floors(analyses: Sequence[Analysis]) -> ObservedMafFloors | None:
     return ObservedMafFloors(floors, without, tuple(a.analysis_id for a in analyses))
 
 
-def with_observed_floors(
-    analyses: Sequence[Analysis], floors: ObservedMafFloors | None
+def _with_observed_floors(
+    analyses: Sequence[Analysis], floors: ObservedMafFloors
 ) -> list[Analysis]:
     """``analyses`` with each one's `observed_maf_floor` recorded (#568), blank where it has
-    none; unchanged where ``floors`` is None (a 0.3 build, which records none)."""
-    if floors is None:
-        return list(analyses)
+    none."""
     return [
         replace(analysis, observed_maf_floor=floor_text(floors.get(index)))
         for index, analysis in enumerate(analyses)
@@ -317,7 +311,7 @@ def with_release_floors(path: str | Path, analyses: Sequence[Analysis]) -> list[
     """``analyses`` with the floors a 0.4.0 Dense or Hybrid build records (#568): derived
     from the frequencies the release it is writing at ``path`` stores, once its arrays and
     manifest are written, so the record is of exactly what a completion would read."""
-    return with_observed_floors(
+    return _with_observed_floors(
         analyses, release_floors(path, [a.analysis_id for a in analyses])
     )
 
@@ -333,7 +327,7 @@ def with_sequence_floors(
         path, encoding, source=f"the observed MAF floors of {path}", requires_mask=False,
         identity=identity,
     )
-    return with_observed_floors(
+    return _with_observed_floors(
         analyses, sequence_floors(reader, [a.analysis_id for a in analyses])
     )
 
