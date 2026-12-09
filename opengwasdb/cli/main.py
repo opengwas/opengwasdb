@@ -626,7 +626,8 @@ _UNASSIGNED_ANCESTRY_OPTION = typer.Option(
 # are clumped against. Without one, Y rows are absent from the ancestry's LD Store and marked
 # so.
 _LD_STORE_Y_HELP = (
-    "ANCESTRY=PATH: the Y Store (a males-only LD Store or Genotype Store of chromosome Y) the Y "
+    "ANCESTRY=PATH: the Y Store (a males-only LD Store or Genotype Store of chromosome Y, or a "
+    "Genotype Store of format 0.3.0 holding Y under its own males-only mask) the Y "
     "rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; ANCESTRY "
     "must also have an --ld-store (ADR 0109). Without one, their Y rows are marked absent. Not "
     "needed when ANCESTRY's --ld-store is a Genotype Store of format 0.3.0 holding Y: its Y rows "
@@ -637,7 +638,8 @@ _LD_STORE_Y_OPTION = typer.Option(None, "--ld-store-y", help=_LD_STORE_Y_HELP)
 # unrelated keep less the samples with no chrM call), routed as the Y Store is.
 _LD_STORE_MT_HELP = (
     "ANCESTRY=PATH: the MT Store (an LD Store or Genotype Store of chromosome MT alone, of either "
-    "sex) the MT rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; "
+    "sex, or a Genotype Store of format 0.3.0 holding MT under its own mask) the MT rows of "
+    "the Analyses whose assigned_ancestry is ANCESTRY are clumped against; "
     "ANCESTRY must also have an --ld-store (ADR 0109). Without one, their MT rows are marked "
     "absent. Not needed when ANCESTRY's --ld-store is a Genotype Store of format 0.3.0 holding "
     "MT: its MT rows are clumped against it, and another MT Store beside it is refused "

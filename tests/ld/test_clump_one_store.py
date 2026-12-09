@@ -245,6 +245,67 @@ def test_another_y_store_beside_a_store_holding_y_is_refused(
     clump_store(copy, {ANCESTRY: one}, {ANCESTRY: one})
 
 
+# ── the one Store as the Y and MT Store beside another LD Store (stores#601) ───────────────
+# EUR's LD Store is Pan-UKB, which holds neither Y nor MT; its Y and MT rows clump against the
+# HGDP+1kGP EUR Genotype Store, which holds every chromosome (owner, 7 Dec 2026), and codes r at
+# another scale (511, Pan-UKB 2047).
+
+
+def _at_scale(store: Path, to: Path, scale: int) -> Path:
+    """`store`, a Genotype Store, coding r at `scale`: it computes r per query, so its scale is
+    a choice of how finely it codes it, as an LD Store's at build."""
+    copy, root, record = private_sidecar_copy(store, to)
+    record["encoding"] = {**record["encoding"], "r_scale": scale}
+    root.attrs["genotype_store"] = record
+    return copy
+
+
+def test_a_store_holding_y_and_mt_among_others_is_their_store_beside_another_ld_store(
+    one: Path, separate: dict[str, Path], release: Path, tmp_path: Path
+) -> None:
+    apart = _clumped(release, tmp_path / "separate", {ANCESTRY: separate["main"]},
+                     {ANCESTRY: separate["y"]}, {ANCESTRY: separate["mt"]})
+    beside = _clumped(release, tmp_path / "beside", {ANCESTRY: separate["main"]},
+                      {ANCESTRY: one}, {ANCESTRY: one})
+    _same_clumps(beside, apart)
+    copy = tmp_path / "beside"
+    result = validate_store(copy, rules=[rule.name for rule in RULES],
+                            ld_stores={ANCESTRY: separate["main"]},
+                            ld_stores_y={ANCESTRY: one}, ld_stores_mt={ANCESTRY: one})
+    assert result.ok, [f.as_dict() for f in result.findings]
+    assert "clumps.reclump" not in result.skipped
+
+
+def test_y_and_mt_rows_are_coded_at_their_ld_store_s_scale_rounded_away_from_zero(
+    one: Path, separate: dict[str, Path], release: Path, tmp_path: Path
+) -> None:
+    fine = 2047
+    main = _at_scale(separate["main"], tmp_path / "main", fine)
+    with open_ld_store(main) as ld:
+        assert ld.provenance["encoding"]["r_scale"] == fine, "the main Store codes at 2047"
+    apart = _clumped(release, tmp_path / "separate", {ANCESTRY: separate["main"]},
+                     {ANCESTRY: separate["y"]}, {ANCESTRY: separate["mt"]})
+    copy = tmp_path / "fine"
+    run_clumps = _clumped(release, copy, {ANCESTRY: main}, {ANCESTRY: one}, {ANCESTRY: one})
+    chromosome = np.concatenate(_chromosomes(release))
+    haploid = np.isin(chromosome, ["Y", "MT"])
+    lead = np.concatenate([c.lead for c in run_clumps])
+    r = np.concatenate([c.r for c in run_clumps]).astype(np.int64)
+    was = np.concatenate([c.r for c in apart]).astype(np.int64)
+    np.testing.assert_array_equal(lead[haploid], np.concatenate([c.lead for c in apart])[haploid])
+    member = haploid & (was != fx.R_SCALE)
+    assert member.any(), "some Y or MT hit is a member"
+    # A lead is +2047; a member's code is its 511 code's r rounded away from zero at 2047.
+    assert (r[haploid & (was == fx.R_SCALE)] == fine).all()
+    expected = np.sign(was[member]) * np.ceil(np.abs(was[member]) / fx.R_SCALE * fine - 1e-9)
+    np.testing.assert_array_equal(r[member], expected.astype(np.int64))
+    result = validate_store(copy, rules=[rule.name for rule in RULES],
+                            ld_stores={ANCESTRY: main},
+                            ld_stores_y={ANCESTRY: one}, ld_stores_mt={ANCESTRY: one})
+    assert result.ok, [f.as_dict() for f in result.findings]
+    assert "clumps.reclump" not in result.skipped
+
+
 # ── seam 5: Genotype Stores of 0.2.0, as the interim EUR main, Y and MT Stores are ──────────
 
 

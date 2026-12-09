@@ -4200,18 +4200,24 @@ the window it records.
   are Genotype Stores). `ld_stores_y` records its `kind`. Its Analyses' chromosome Y rows are given to the Y Store,
   at r2 equal to its `t_far`, and every other row to the ancestry's LD Store; a clump never
   crosses a chromosome, so the two never meet. The step refuses a Y Store for an ancestry it maps
-  no LD Store to, one whose `variant_filters.ploidy` does not record chromosomes `["Y"]` and no
-  female (ld-store §7), and one whose `r_scale` is not its ancestry's LD Store's, so an Analysis's
-  r codes keep one scale (*`r`*, below). Without a Y Store, Y rows are absent from the LD Store,
-  which holds no Y, and are marked −1.
+  no LD Store to, and one whose `variant_filters.ploidy` does not record chromosomes `["Y"]` and
+  no female (ld-store §7), unless it is a Genotype Store of format 0.3.0 holding Y under its own
+  sample mask: that Store, which may hold other chromosomes, is read through its Y mask, with
+  Y's n and t_far, as the next bullet but one reads an ancestry's own Store (stores#601: EUR's
+  HGDP+1kGP Store beside Pan-UKB). A Y Store coding r at another `r_scale` than its ancestry's
+  LD Store has its rows' r coded at the LD Store's, rounded away from zero, so an Analysis's r
+  codes keep one scale (*`r`*, below) and a member's coded r² never falls under the r2 it was
+  clumped at; its `ld_stores_y` entry records that `r_scale`. Without a Y Store, Y rows are
+  absent from the LD Store, which holds no Y, and are marked −1.
 
 - **MT Store.** The mapping may also give an ancestry an MT Store (`opengwasdb clump
   --ld-store-mt ANCESTRY=PATH`; ADR 0109 decision 5): an LD Store or Genotype Store holding
   chromosome MT alone, built from MT's own keep (the ancestry's unrelated keep less the samples
   with no chrM call), of either sex. `ld_stores_mt` records it. Its Analyses' MT rows are routed
-  to it as Y rows are to a Y Store, and it is refused as a Y Store is, but for sex: for an
-  ancestry with no LD Store, when its `variant_filters.ploidy` does not record chromosomes
-  `["MT"]`, and when its `r_scale` is not its ancestry's LD Store's.
+  to it as Y rows are to a Y Store, refused as a Y Store is, but for sex (for an ancestry with
+  no LD Store, and when its `variant_filters.ploidy` does not record chromosomes `["MT"]`,
+  unless it is a Genotype Store of 0.3.0 holding MT under its own mask), and its r is coded at
+  its ancestry's LD Store's `r_scale` as a Y Store's is.
 
 - **One Genotype Store holding Y and MT (#538, ADR 0113).** A Genotype Store of format 0.3.0
   reads each chromosome from its own sample mask, with its own n and t_far (genotype-store spec,

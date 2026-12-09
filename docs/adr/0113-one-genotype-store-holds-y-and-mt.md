@@ -179,6 +179,13 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    and one of its MT alone, each given with its flag. The one HGDP+1kGP EUR Genotype Store
    cannot stand in for them there: a flag refuses a Store that holds other chromosomes beside
    Y or MT (`clumps._judge_haploid`), so EUR's Y and MT Stores are still built on their own.
+   *Superseded 9 Dec 2026 (owner, stores#601):* those standalone Stores were never built, and
+   the owner's ruling of 7 Dec routes EUR's Y and MT to the one HGDP+1kGP EUR Genotype Store
+   (OGL-00001). A flag now accepts a 0.3.0 Genotype Store holding the chromosome under its own
+   mask beside others, read through that mask as `held_haploid` reads an ancestry's own Store.
+   Its r codes at 511 against Pan-UKB's 2047, so a Y or MT Store's rows are coded at their
+   ancestry's LD Store's `r_scale`, rounded away from zero (a member's coded r² never falls
+   under the r2 it was clumped at), where ADR 0109 decision 5 refused another scale.
    Where the ancestry's LD Store already holds the chromosome under
    its own mask, the flag naming another path is refused (the rows would have two stores and the
    choice would go unrecorded), and naming the same path is accepted as that Store, so a splice
