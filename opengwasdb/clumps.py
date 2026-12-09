@@ -41,7 +41,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast
@@ -291,6 +291,11 @@ class MappedLDStore:
     #: False for a haploid chromosome's view of its ancestry's own LD Store (`held_haploid`,
     #: #538): the same opened store, which its owner closes, never the view.
     owns_store: bool = True
+    #: True for a Y or MT Store coding r at another scale than its ancestry's LD Store: its r
+    #: is coded at that LD Store's scale (`encoding`), rounded away from zero, so an Analysis's
+    #: codes share one scale and a member's coded r² never falls under the threshold it
+    #: passed (`_at_ld_store_scale`, stores#601).
+    rounds_away: bool = False
 
     @property
     def r2(self) -> float:
@@ -412,9 +417,10 @@ def open_haploid_ld_stores(
 ) -> dict[str, MappedLDStore]:
     """Open each ancestry's store of `haploid` (module docstring) and judge it as
     `open_ld_stores` does, and as that chromosome's store: its ancestry also maps to an LD
-    Store, its ploidy record holds that chromosome and nothing else (and, for Y, no female),
-    and it codes r at that LD Store's `r_scale`, so an Analysis's r codes share one scale
-    (§18.1, `r`)."""
+    Store, and its ploidy record holds that chromosome and nothing else (and, for Y, no
+    female), unless it is a Genotype Store holding it under its own sample mask, read as that
+    view (`held_haploid`). Its r is coded at that LD Store's `r_scale`, so an Analysis's r
+    codes share one scale (§18.1, `r`; `_at_ld_store_scale`)."""
     opened: dict[str, MappedLDStore] = {}
     try:
         for ancestry, genome in ld_stores.items():
@@ -427,7 +433,16 @@ def open_haploid_ld_stores(
                 continue
             mapped = _open_mapped(ancestry, str(location), reference_assembly)
             opened[ancestry] = mapped
-            _judge_haploid(haploid, mapped, ld_stores.get(ancestry))
+            beside = ld_stores.get(ancestry)
+            # A Genotype Store holding the chromosome among others under its own mask, as EUR's
+            # HGDP+1kGP Store beside Pan-UKB (owner, 7 Dec 2026; stores#601), is read as the
+            # view its ancestry's own LD Store would be: the chromosome's n, mask and t_far.
+            view = held_haploid(haploid, mapped)
+            if view is not None:
+                mapped = opened[ancestry] = replace(view, owns_store=True)
+            _judge_haploid(haploid, mapped, beside, masked=view is not None)
+            assert beside is not None  # `_judge_haploid` refuses a store with no LD Store beside it
+            opened[ancestry] = mapped = _at_ld_store_scale(mapped, beside)
             if release is not None:
                 require_joinable_store(release, mapped)
     except BaseException:
@@ -542,8 +557,22 @@ def _holds_alone(haploid: HaploidChromosome, recorded: Any) -> bool:
     return not haploid.males_only or ploidy.get("females") == 0
 
 
+def _at_ld_store_scale(mapped: MappedLDStore, genome: MappedLDStore) -> MappedLDStore:
+    """`mapped`, a Y or MT Store, coding r at `genome`'s scale, its ancestry's LD Store's: the
+    Clumps hold one r scale an Analysis (§18.1), and the HGDP+1kGP Genotype Stores code at 511
+    where Pan-UKB codes at 2047 (stores#601). Its codes round away from zero (`rounds_away`):
+    a member's coded r² then never falls under the threshold its own store clumped it at."""
+    if mapped.identity["r_scale"] == genome.identity["r_scale"]:
+        return mapped
+    return replace(
+        mapped, encoding=genome.encoding,
+        identity={**mapped.identity, "r_scale": genome.identity["r_scale"]}, rounds_away=True,
+    )
+
+
 def _judge_haploid(
-    haploid: HaploidChromosome, mapped: MappedLDStore, genome: MappedLDStore | None
+    haploid: HaploidChromosome, mapped: MappedLDStore, genome: MappedLDStore | None,
+    *, masked: bool = False,
 ) -> None:
     where = f"{haploid.noun} {mapped.location} (for {mapped.ancestry})"
     named = haploid.named
@@ -553,18 +582,15 @@ def _judge_haploid(
             f"{haploid.chromosome} rows of an ancestry whose other rows its LD Store clumps "
             "(ADR 0109)"
         )
+    if masked:
+        return  # read through its own mask, judged there (`held_haploid`)
     recorded = _recorded(dict(mapped.store.provenance), where, "variant_filters", "ploidy")
     if not _holds_alone(haploid, recorded):
         sexes = ", from males only" if haploid.males_only else ""
         raise ClumpRefusal(
             f"{where} records variant_filters.ploidy {recorded!r}; {named} holds chromosome "
-            f"{haploid.chromosome} alone{sexes} (ld-store §7, ADR 0109)"
-        )
-    if mapped.identity["r_scale"] != genome.identity["r_scale"]:
-        raise ClumpRefusal(
-            f"{where} codes r at r_scale {mapped.identity['r_scale']}, and the LD Store for "
-            f"{mapped.ancestry} at {genome.identity['r_scale']}; an Analysis's r codes share one "
-            "scale (§18.1)"
+            f"{haploid.chromosome} alone{sexes}, or is a Genotype Store holding it under its "
+            "own sample mask (ld-store §7, ADR 0109, ADR 0113)"
         )
 
 
@@ -1006,9 +1032,20 @@ def _clump_rows(
     leads = np.array([offset_of[str(name)] for name in found.lead], dtype=np.int64)
     swapped = identity.swapped[part.identity]
     sign = np.where(swapped[present] != swapped[leads], -1, 1).astype(np.int64)
-    codes = mapped.encoding.quantise(found.r).astype(np.int64) * sign
+    codes = _r_codes(mapped, found.r) * sign
     lead[present] = leads
     r[present] = codes.astype(np.int16)
+
+
+def _r_codes(mapped: MappedLDStore, r: np.ndarray) -> np.ndarray:
+    """`r` coded at `mapped`'s encoding: quantised, or for a store coding at another scale than
+    its ancestry's LD Store, rounded away from zero (`MappedLDStore.rounds_away`)."""
+    if not mapped.rounds_away:
+        return np.asarray(mapped.encoding.quantise(r), dtype=np.int64)
+    scale = mapped.encoding.scale
+    magnitude = np.minimum(np.ceil(np.abs(r) * scale - 1e-9), scale)
+    codes: np.ndarray = (np.sign(r) * magnitude).astype(np.int64)
+    return codes
 
 
 def _scatter(

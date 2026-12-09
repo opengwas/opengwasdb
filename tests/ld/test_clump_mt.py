@@ -171,14 +171,22 @@ def test_an_mt_store_without_a_ploidy_record_is_refused(
 
 
 
-def test_an_mt_store_at_another_r_scale_than_its_ld_store_s_is_refused(
+def test_an_mt_store_at_another_r_scale_codes_r_at_its_ld_store_s(
     stores: dict[str, Path], mapped: dict[str, MappedLDStore], tmp_path: Path
 ) -> None:
+    """Once refused; the HGDP+1kGP stores code at 511 beside Pan-UKB's 2047 (stores#601)."""
     mt = write(tmp_path / "mt", "MT", _mt_calls(), positions=mt_positions())
     half = fx.R_SCALE // 2
     opengwasdb.ld.build(fx.inputs(mt, r_scale=half), tmp_path / "s")
-    with pytest.raises(ClumpRefusal, match=f"MT Store .* codes r at r_scale {half}"):
-        _open_mt(tmp_path / "s", mapped)
+    opened = _open_mt(tmp_path / "s", mapped)
+    try:
+        store = opened[ANCESTRY]
+        with open_ld_store(tmp_path / "s") as ld:
+            assert ld.provenance["encoding"]["r_scale"] == half, "the MT Store codes at half"
+        assert store.identity["r_scale"] == mapped[ANCESTRY].identity["r_scale"] == fx.R_SCALE
+        assert store.encoding == mapped[ANCESTRY].encoding and store.rounds_away
+    finally:
+        close_ld_stores(opened)
 
 
 
