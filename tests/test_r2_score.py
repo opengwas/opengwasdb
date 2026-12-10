@@ -14,6 +14,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
+from opengwasdb.completion import r2_score
 from opengwasdb.completion.ld_panel import (
     EigenvectorsShort,
     LDBlock,
@@ -116,6 +117,65 @@ def test_the_cached_and_direct_scores_give_equal_codes(
     basis = block_score_basis(block, _PANEL_N, GramCache.open(cache))
     poisoned = type(basis)(basis.w, basis.d, np.full_like(basis.gram, np.nan))
     assert np.isnan(predicted_r2(poisoned, tags, targets, weights)).all()
+
+
+class _CountedLinalg:
+    """`scipy.linalg` as the score uses it, counting its factorisations."""
+
+    def __init__(self) -> None:
+        import scipy.linalg
+
+        self._linalg = scipy.linalg
+        self.factored = 0
+
+    def cholesky(self, a: np.ndarray, *, lower: bool, check_finite: bool) -> np.ndarray:
+        self.factored += 1
+        return cast(np.ndarray, self._linalg.cholesky(a, lower=lower, check_finite=check_finite))
+
+    def solve_triangular(
+        self, a: np.ndarray, b: np.ndarray, *, lower: bool, check_finite: bool
+    ) -> np.ndarray:
+        return cast(np.ndarray, self._linalg.solve_triangular(
+            a, b, lower=lower, check_finite=check_finite
+        ))
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["direct", "gram-cache"])
+def test_a_tag_set_scored_again_reuses_its_factor_and_no_other_does(
+    block: LDBlock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    """A block's Analyses from one source share their tags, and the factor is the score's
+    cost (stores#601): a tag set and weights scored before reuse theirs, and each score is
+    the one a fresh basis gives. Other tags, or other weights, are factored afresh."""
+    cache = None
+    if cached:
+        _write_cache(tmp_path / "cache", block, _PANEL_N)
+        cache = GramCache.open(tmp_path / "cache")
+    targets = np.r_[3:40:10, 44:52]
+    tags = np.setdiff1d(np.arange(_N_ROWS), targets)
+    reweighted = np.ones(len(tags))
+    reweighted[::7] = 0.25
+    cases = [  # (tags, targets, weights, factored afresh)
+        (tags, targets[:6], None, True),
+        (tags, targets, None, False),  # the same tags: its first six targets already solved
+        (tags, targets[::-1], np.ones(len(tags)), False),  # weights of one are no weights
+        (tags, targets, reweighted, True),
+        (tags[1:], targets, None, True),
+        (tags, targets[2:], None, False),
+    ]
+    expected = [_scores(block, cache, t, g, w) for t, g, w, _ in cases]
+    # The fixture: the cases score differently, so a reused factor would show.
+    assert not np.allclose(expected[1], expected[3])
+    assert not np.allclose(expected[1], expected[4])
+    linalg = _CountedLinalg()
+    monkeypatch.setattr(r2_score, "_linalg", linalg)
+    basis = block_score_basis(block, _PANEL_N, cache)
+    for (t, g, w, afresh), want in zip(cases, expected, strict=True):
+        before = linalg.factored
+        got = predicted_r2(basis, t, g, w)
+        assert linalg.factored - before == int(afresh)
+        assert got == pytest.approx(want, abs=1e-12)
+        assert np.array_equal(encode_r2(got), encode_r2(want))
 
 
 def test_a_sparse_tag_set_is_scored_directly_whatever_the_cache(

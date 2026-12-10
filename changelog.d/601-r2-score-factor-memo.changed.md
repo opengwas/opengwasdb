@@ -1,0 +1,1 @@
+A 0.4.0 completion factors each block's r2_pred score once per tag set and weights, not once per Analysis: a block's Analyses from one source mostly share their observed rows, and the factor was 94–97% of a Pan-UKB EUR completion's time (stores#601). Scores are unchanged.
