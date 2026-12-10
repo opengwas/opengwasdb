@@ -506,6 +506,7 @@ def run_block(
     scoring: BlockScoring | None = None,
     panel: OpenedPanel | None = None,
     skips: SkipRecord = "positions",
+    max_components: int | None = None,
 ) -> BlockCompletionResult | None:
     """Complete one LD block for every Analysis its caller assigns to it.
 
@@ -532,13 +533,15 @@ def run_block(
     ``"positions"``, the panel MAF the gate judged at each position every Analysis owns
     (Dense, whose Analyses all own the same positions, and whose skipped cells are too
     many to list).
+
+    ``max_components`` caps the eigenvectors the fit keeps (`CompletionOptions`).
     """
     block = load_block(tsv_path, panel=panel) if prepared is None else prepared
     if block is None:
         return None
 
     try:
-        eigenvalues, eigenvectors = load_ld_eigenvectors(block, thresh)
+        eigenvalues, eigenvectors = _capped_eigensystem(block, thresh, max_components)
     except (PanelInputChanged, PanelInputUnavailable, CpraPanelError):
         raise
     except Exception as exc:  # noqa: BLE001
@@ -549,6 +552,16 @@ def run_block(
         block, eigenvalues, eigenvectors, min_cor, region_cap_bp, make_reader, ceded, outside,
         scoring, None if scoring is None else skips,
     )
+
+
+def _capped_eigensystem(
+    block: LDBlock, thresh: float, max_components: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """The block's eigensystem at ``thresh``, keeping at most ``max_components`` of it."""
+    eigenvalues, eigenvectors = load_ld_eigenvectors(block, thresh)
+    if max_components is None:
+        return eigenvalues, eigenvectors
+    return eigenvalues[:max_components], eigenvectors[:, :max_components]
 
 
 def _complete_loaded_block(

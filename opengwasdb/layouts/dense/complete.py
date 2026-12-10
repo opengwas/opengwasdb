@@ -274,6 +274,7 @@ class _BlockTask:
     #: A 0.4.0 completion's scoring (`BlockScoring`): it completes only the Analyses
     #: it holds a reference N for, which are those the release keeps fills of.
     scoring: BlockScoring | None = None
+    max_components: int | None = None
 
 
     #: The inventory the gate verified, which a block read in the worker loads with; a
@@ -377,7 +378,7 @@ def _run_block(task: _BlockTask) -> BlockCompletionResult | None:
     result = run_block(
         task.tsv_path, task.thresh, task.min_cor, REGION_CAP_BP, reader,
         ceded=lambda _analysis: task.ceded, prepared=prepared, panel=task.panel,
-        scoring=task.scoring,
+        scoring=task.scoring, max_components=task.max_components,
     )
     if result is None:
         return None
@@ -528,6 +529,7 @@ def _run_params(
         "ancestry": ancestry,
         "min_cor": options.min_cor,
         "thresh": options.thresh,
+        "max_components": options.max_components,
         "release_id": options.release_id,
         "impute_analysis_ids": sorted(impute_analysis_ids)
         if impute_analysis_ids is not None
@@ -1055,6 +1057,7 @@ def _complete_pending_blocks(
                     source_path=src,
                     min_cor=options.min_cor,
                     thresh=options.thresh,
+                    max_components=options.max_components,
                     checkpoint_path=ckpt_path,
                     placement=axis.block_placement.get(tsv_path),
                     ceded=axis.ceded.get(tsv_path, frozenset()),
@@ -1332,6 +1335,9 @@ def _write_completed_manifest(
             ancestry=ancestry,
             min_cor=options.min_cor,
             thresh=options.thresh,
+            **({} if options.max_components is None else {
+                "max_components": options.max_components,
+            }),
             n_variants_total=axis.n_variants,
             n_variants_new=axis.n_variants_new,
             n_imputed=arrays.total_imputed,

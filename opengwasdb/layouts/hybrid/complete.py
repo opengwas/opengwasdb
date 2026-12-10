@@ -473,6 +473,8 @@ def _check_increment_panel(
     dense = open_store(target.path / "dense").manifest.provenance["completion"]
     if options.min_cor != dense.get("min_cor") or options.thresh != dense.get("pca_thresh"):
         raise PinError("the Completion min-cor or thresh differs from the Increment's SOURCE")
+    if options.max_components != dense.get("max_components"):
+        raise PinError("the Completion max-components differs from the Increment's SOURCE")
     return gated
 
 
