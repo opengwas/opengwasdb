@@ -3359,7 +3359,7 @@ copies them up from its Dense Component, which read the panel):
 | `ld_panel_digest` | The sha256 defined below. |
 | `ld_panel_ancestry_dir` | `ld_panel_path/<ancestry>`, the directory the blocks were read from. |
 
-A completion is asked for its panel as one `PanelSource`: the root as given, the ancestry and the caller's optional name. Its other tuning (`min_cor`, `thresh`, `release_id`, `n_workers`, `overwrite`, and a 0.4.0 completion's `r2_gram_cache`, §12.2) is one `CompletionOptions`.
+A completion is asked for its panel as one `PanelSource`: the root as given, the ancestry and the caller's optional name. Its other tuning (`min_cor`, `thresh`, `release_id`, `n_workers`, `overwrite`, and a 0.4.0 completion's `r2_gram_cache`, §12.2) is one `CompletionOptions` `max_components`, where it is set, caps the eigenvectors each block's fit keeps below `thresh`'s count; a completed release records it as `provenance.completion.max_components`, and one without the key kept every eigenvector `thresh` asked for (stores#601).
 
 **The digest** is the sha256, over the text of one record per input file, in the
 order completion reads them, of `<path relative to <panel>/<ancestry>>`, a line

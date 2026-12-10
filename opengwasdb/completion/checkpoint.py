@@ -378,6 +378,7 @@ def checkpoint_options(params: Mapping[str, Any], n_workers: int) -> CompletionO
     is the one the run read, held to what it held then (`recorded_gram_cache`)."""
     return CompletionOptions(
         min_cor=params["min_cor"], thresh=params["thresh"],
+        max_components=params.get("max_components"),
         release_id=params["release_id"], n_workers=n_workers,
         r2_gram_cache=recorded_gram_cache(params),
     )

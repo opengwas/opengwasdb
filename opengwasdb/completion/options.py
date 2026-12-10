@@ -15,6 +15,10 @@ class CompletionOptions:
 
     min_cor: float = 0.7
     thresh: float = 0.9
+    #: The most eigenvectors a block's fit keeps, below ``thresh``'s count where a block
+    #: needs more, or None for no ceiling. A Pan-UKB EUR block keeps ~1,400 at 0.9, so its
+    #: fit costs 40-65 times one capped at 200 (stores#601, 10 Dec 2026).
+    max_components: int | None = None
     release_id: str | None = None
     n_workers: int = 1
     overwrite: bool = False

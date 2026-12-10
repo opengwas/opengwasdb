@@ -1938,10 +1938,19 @@ def _timed(complete: Any, *args: Any, **kwargs: Any) -> tuple[Any, float]:
     return complete(*args, **kwargs), time.time() - started
 
 
-def _with_thresh(options: "CompletionOptions", thresh: float) -> "CompletionOptions":
+def _with_thresh(
+    options: "CompletionOptions", thresh: float, max_components: int | None = None
+) -> "CompletionOptions":
     from dataclasses import replace
 
-    return replace(options, thresh=thresh)
+    return replace(options, thresh=thresh, max_components=max_components)
+
+
+_MAX_COMPONENTS_OPTION = typer.Option(
+    None, "--max-components", min=1,
+    help="The most LD eigenvectors a block's fit keeps, below --thresh's count where a "
+    "block needs more; recorded in the release's completion provenance.",
+)
 
 
 @app.command("complete-hybrid")
@@ -1953,6 +1962,7 @@ def complete_hybrid_command(
     ld_panel_id: LdPanelName = None,
     min_cor: float = typer.Option(0.7),
     thresh: float = typer.Option(0.9),
+    max_components: int | None = _MAX_COMPONENTS_OPTION,
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
@@ -1978,7 +1988,7 @@ def complete_hybrid_command(
             _panel_source(ld_panel, ancestry, ld_panel_id),
             _with_thresh(
                 _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache),
-                thresh,
+                thresh, max_components,
             ),
             byte_genome=byte_genome,
             dbsnp=dbsnp,
@@ -2325,6 +2335,7 @@ def complete_dense_command(
     ancestry: LdPanelAncestry = "EUR",
     min_cor: float = typer.Option(0.7),
     thresh: float = typer.Option(0.9),
+    max_components: int | None = _MAX_COMPONENTS_OPTION,
     release_id: str = typer.Option(None),
     ld_panel_id: LdPanelName = None,
     n_workers: int = typer.Option(1, help=_DENSE_WORKERS_HELP),
@@ -2343,7 +2354,8 @@ def complete_dense_command(
         complete_dense_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(
-            _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache), thresh
+            _completion_options(min_cor, release_id, n_workers, overwrite, r2_gram_cache), thresh,
+            max_components,
         ),
         byte_genome=byte_genome, dbsnp=dbsnp,
     ))

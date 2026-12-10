@@ -708,6 +708,57 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
         assert np.array_equal(values, held, equal_nan=values.dtype.kind == "f"), path
 
 
+def test_a_capped_completion_fits_on_at_most_its_cap_and_resumes_with_it(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``max_components`` caps the eigenvectors every block's fit sees (stores#601: a
+    Pan-UKB EUR block keeps ~1,400 at 0.9); its checkpoint records the cap, a resume fits
+    with it again and the release's completion provenance names it."""
+    from opengwasdb.completion import block, checkpoint
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    projected = block.impute_z_block
+    widths: list[int] = []
+
+    def fit(z, eigenvectors, eigenvalues, **kw):
+        widths.append(eigenvectors.shape[1])
+        assert len(eigenvalues) == eigenvectors.shape[1]
+        return projected(z, eigenvectors, eigenvalues, **kw)
+
+    def full_rank(blk, thresh, **kw):
+        n = blk.n_ld_snps
+        return np.arange(n, 0, -1, dtype=np.float64), np.eye(n)
+
+    monkeypatch.setattr(block, "impute_z_block", fit)
+    monkeypatch.setattr(block, "load_ld_eigenvectors", full_rank)
+    _complete(source, tmp_path / "uncapped.opengwasdb", panel, genome)
+    assert widths and min(widths) > 2, "the uncapped fit sees more than the cap"
+    assert "max_components" not in _manifest(tmp_path / "uncapped.opengwasdb")["provenance"][
+        "completion"
+    ]
+
+    dst = tmp_path / "capped.opengwasdb"
+    real = complete_module._stream_completed_arrays
+
+    def crash(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("crash after the block checkpoints")
+
+    widths.clear()
+    monkeypatch.setattr(complete_module, "_stream_completed_arrays", crash)
+    with pytest.raises(RuntimeError, match="crash after the block checkpoints"):
+        _complete(source, dst, panel, genome, options=CompletionOptions(max_components=2))
+    assert widths and set(widths) == {2}
+    ckpt = checkpoint.checkpoint_dir_for(dst)
+    assert json.loads((ckpt / "build_params.json").read_text())["max_components"] == 2
+    for path in (ckpt / "blocks").glob("*.npz"):
+        path.unlink()  # the resume fits every block again, as the run did
+    widths.clear()
+    monkeypatch.setattr(complete_module, "_stream_completed_arrays", real)
+    resume_dense_completion(ckpt)
+    assert widths and set(widths) == {2}
+    assert _manifest(dst)["provenance"]["completion"]["max_components"] == 2
+
+
 def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> None:
     """Format 4 settled indels through a stale table; format 5's fills carry no
     r2_code (#557). A resume refuses each, naming the format it found."""
