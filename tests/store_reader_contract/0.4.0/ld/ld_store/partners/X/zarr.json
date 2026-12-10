@@ -1,0 +1,14 @@
+{
+  "attributes": {
+    "rows": 52,
+    "rows_per_frame": 16,
+    "frames": 4,
+    "entries": 1520,
+    "frames_bytes": 2896,
+    "frames_sha256": "481ac34f9f8aea255bbf9394210d8a241462b1afdc9f854f85624598fb076198",
+    "frames_idx_sha256": "c0ca8b6da302ad84f95076111c9117d3912108307b5a9d282c4b62a76621fc9d",
+    "zstd_level": 3
+  },
+  "zarr_format": 3,
+  "node_type": "group"
+}

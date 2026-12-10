@@ -1,0 +1,164 @@
+{
+  "format": "ogquery-byte-genome",
+  "format_version": "1.0",
+  "assembly": "GRCh38",
+  "sequence_digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032",
+  "data_sha256": "467f9590b76831cd015d7646bb92e350566d94282e4db12fc3e83aeb2c413b6b",
+  "contigs": [
+    {
+      "label": "1",
+      "offset": 0,
+      "length": 800000,
+      "sha256": "6db315f2ff64276e03a99e01a80d9ce8835ab728fcb1bdf355c659a1a0784f57"
+    },
+    {
+      "label": "2",
+      "offset": 800000,
+      "length": 60000,
+      "sha256": "f7acbb7a29854d4bd29eb65d9ee2226bd21ee06a29b4acf5236e513595acb08f"
+    },
+    {
+      "label": "3",
+      "offset": 860000,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "4",
+      "offset": 860004,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "5",
+      "offset": 860008,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "6",
+      "offset": 860012,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "7",
+      "offset": 860016,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "8",
+      "offset": 860020,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "9",
+      "offset": 860024,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "10",
+      "offset": 860028,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "11",
+      "offset": 860032,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "12",
+      "offset": 860036,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "13",
+      "offset": 860040,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "14",
+      "offset": 860044,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "15",
+      "offset": 860048,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "16",
+      "offset": 860052,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "17",
+      "offset": 860056,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "18",
+      "offset": 860060,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "19",
+      "offset": 860064,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "20",
+      "offset": 860068,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "21",
+      "offset": 860072,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "22",
+      "offset": 860076,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "X",
+      "offset": 860080,
+      "length": 140000,
+      "sha256": "df51862b113977e2d4ec9b4d0dd3cd938f789a1f91f2f050b850825d96c37806"
+    },
+    {
+      "label": "Y",
+      "offset": 1000080,
+      "length": 4,
+      "sha256": "1dff3e84fe7877e0673b69bbddcf40124e396e3f9943dd890c91b6a09adb9af0"
+    },
+    {
+      "label": "MT",
+      "offset": 1000084,
+      "length": 16569,
+      "sha256": "cf27941fb597d6352a6e8bcba99ffd1f7d0dd21a85fc4d15e66ef0e3f63acb5e"
+    }
+  ],
+  "provenance": {
+    "source": {
+      "path": "tests/cpra_contract_world.py"
+    }
+  }
+}

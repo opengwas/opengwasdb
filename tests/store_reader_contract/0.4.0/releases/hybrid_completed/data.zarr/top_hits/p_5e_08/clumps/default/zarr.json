@@ -1,0 +1,72 @@
+{
+  "attributes": {
+    "clumps": {
+      "ld_stores_y": {},
+      "ld_stores_mt": {
+        "EUR": {
+          "name": "store-reader-contract-EUR",
+          "kind": "genotype_store",
+          "format_version": "0.3.0",
+          "samples_sha256": "84a8515359150d3fe1e243b32866a08d35076c7b5138dea503698ac949ee4b27",
+          "provenance_sha256": "fdda8f22ba524370e5a8b057bec04d1704c490c44733f7059713511f3e478c73",
+          "location": "/store-reader-contract/build/ld/genotype_store",
+          "reference_assembly": "GRCh38",
+          "n": 150,
+          "k": 0,
+          "t_far": 0.13986577181208054,
+          "t_partner": 0.01,
+          "near_bp": 3000000,
+          "far_bp": 10000000,
+          "r_scale": 511,
+          "r2": 0.13986577181208054
+        }
+      },
+      "configuration": "default",
+      "threshold": 5e-08,
+      "score": "abs(z)",
+      "ties": "store_variant_index",
+      "kb": 8000,
+      "join": "r2_gt_distance_lt",
+      "markers": {
+        "absent": -1,
+        "imputed": -2,
+        "ambiguous": -3,
+        "not_clumped": -4
+      },
+      "tier_rows": 0,
+      "ld_stores": {
+        "EUR": {
+          "name": "store-reader-contract-EUR",
+          "kind": "genotype_store",
+          "format_version": "0.3.0",
+          "samples_sha256": "550c9df8f116c04d5f57a4d158244366154351e06ffab1ba728ac309f12639ec",
+          "provenance_sha256": "fdda8f22ba524370e5a8b057bec04d1704c490c44733f7059713511f3e478c73",
+          "location": "/store-reader-contract/build/ld/genotype_store",
+          "reference_assembly": "GRCh38",
+          "n": 200,
+          "k": 0,
+          "t_far": 0.10472361809045226,
+          "t_partner": 0.01,
+          "near_bp": 3000000,
+          "far_bp": 10000000,
+          "r_scale": 511,
+          "r2": 0.10472361809045226,
+          "analyses": 3,
+          "rows_clumped": 0,
+          "rows_absent": 0,
+          "rows_ambiguous": 0,
+          "indel_rows_by_sorted_spelling": 0
+        }
+      },
+      "not_clumped": {
+        "no_assigned_ancestry": 1,
+        "no_ld_store": {}
+      },
+      "unassigned_as": null,
+      "opengwasdb": "store-reader-contract",
+      "created_at": "2026-11-24T00:00:00+00:00"
+    }
+  },
+  "zarr_format": 3,
+  "node_type": "group"
+}

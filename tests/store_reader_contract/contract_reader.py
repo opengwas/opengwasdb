@@ -8,8 +8,10 @@ opens a release with the Store Reader -- `open_release(path)` and `query_release
 opengwasdb's `query_store`, and no Variant Table reader: a 0.3.0 release's table refuses
 every read, so a read that reached `variants.tsv.gz` fails the contract -- and compares
 its answers with that file. It imports the Store Reader and the questions
-(`opengwasdb.store.query_digests`) and nothing else of opengwasdb or of its tests, so the
-directory moves to ogquery whole: there the imports below are the only lines that change.
+(`opengwasdb.store.query_digests`), and ogquery's Byte Genome and LD readers for the 0.4.0
+bundle's `genome/` and `ld/` (the Genotype Store's needs ogquery's `genotype` extra), and
+nothing else of opengwasdb or of its tests, so the directory moves to ogquery whole: there
+the imports below are the only lines that change.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+
+from ogquery.ld.format.semantics import InputError as InputError
 
 from opengwasdb.store.query_digests import (
     CROSS_MACHINE_RTOL,
@@ -50,6 +54,28 @@ def open_store_release(path: Path) -> Any:
     """The release at `path` as the Store Reader opens it: its `cpra_normal_form` and
     `release_id` are what `require_joinable` compares."""
     return open_release(path)
+
+
+def open_byte_genome(path: Path) -> Any:
+    """The Byte Genome at `path` (`ogquery.genome.ByteGenome`), memory-mapped."""
+    from ogquery.genome import ByteGenome
+
+    return ByteGenome.open(path)
+
+
+def open_ld_store(path: Path) -> Any:
+    """The LD Store at `path`, as the Store Reader's LD reader opens it."""
+    from ogquery.ld.store.reader import StoreReader
+
+    return StoreReader.open(path)
+
+
+def open_genotype_store(path: Path) -> Any:
+    """The Genotype Store at `path`; its pinned genotype inputs must carry their recorded
+    mtime (the 0.4.0 bundle's README, "Local LD")."""
+    from ogquery.ld.genotypes.reader import GenotypeReader
+
+    return GenotypeReader.open(path)
 
 
 def version(bundle: Path = BUNDLE) -> dict[str, str]:

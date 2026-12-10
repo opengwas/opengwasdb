@@ -4634,15 +4634,20 @@ Table reader: a 0.3.0 release needs none, and its table refuses every read (§1.
 
 **Format 0.4.0 (issue #576).** `tests/store_reader_contract/0.4.0/` is the same contract for
 every reader of format 0.4.0: six small 0.4.0 releases (Dense, Ragged and Hybrid, each
-Observed-Only and Reference-Completed), each spanning three chromosomes, and the answers to
-the same question set, which on a 0.4.0 release asks by CPRA and rsid. Each is what the
-builders write from one set of inputs, nothing planted after: CPRAs either side of the
-CPRA sidecar's 24-byte key and over 100 bytes, rsids absent, multi-allelic, disputed and
-merged (§4.0), `source_cpra` in each state, a Rho Matrix with interior estimates, an
-Overflow-only Analysis and an Indexed Variant Subset. A 0.4.0 release holds no state the
-validator refuses. The question set does not yet ask a merged rsid or record an answer's
-`aliases` and `misses` (§4.0), so the contract test asks them of every 0.4.0 release
-itself; a reader in another language reads them from the bundle's README.
+Observed-Only and Reference-Completed), each spanning four chromosomes (1, 2, X and MT),
+and the answers to the same question set, which on a 0.4.0 release asks by CPRA and rsid.
+Each is what the builders write from one set of inputs, nothing planted after: CPRAs
+either side of the CPRA sidecar's 24-byte key and over 100 bytes, rsids absent,
+multi-allelic, disputed and merged (§4.0), `source_cpra` in each state, the Clumps of the
+5e-8 tier (§18.1), a Rho Matrix with interior estimates, an Overflow-only Analysis and an
+Indexed Variant Subset. Beside the releases it holds the Byte Genome they were built
+against and the local LD they were completed and clumped with, built from one set of
+genotypes: an LD Store, and a Genotype Store holding MT from its own keep, so its t_far
+differs by chromosome; a reader gives the Genotype Store's pinned inputs their recorded
+mtime before opening it. A 0.4.0 release holds no state the validator refuses. The
+question set does not yet ask a merged rsid, record an answer's `aliases` and `misses`
+(§4.0) or read the Clumps, so the contract test asks them of every 0.4.0 release itself;
+a reader in another language reads them from the bundle's README.
 
 ## 20. Validation rules
 

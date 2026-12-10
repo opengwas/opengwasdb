@@ -1,13 +1,13 @@
 {
   "shape": [
-    238
+    249
   ],
   "data_type": "int64",
   "chunk_grid": {
     "name": "regular",
     "configuration": {
       "chunk_shape": [
-        238
+        249
       ]
     }
   },
@@ -23,7 +23,7 @@
       "name": "sharding_indexed",
       "configuration": {
         "chunk_shape": [
-          238
+          249
         ],
         "codecs": [
           {

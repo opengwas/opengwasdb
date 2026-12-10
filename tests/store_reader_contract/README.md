@@ -12,8 +12,8 @@ README (#576); one run of `generate.py` writes both, and one contract test reads
 | `expected/<release>.json` | what that release answers |
 | `contract_reader.py` | reads a release through the Store Reader alone and compares it with its expected answers |
 | `test_store_reader_contract.py` | the contract test: the committed bundle, no build |
-| `generate.py` | writes `releases/`, `expected/` and `VERSION`, and the 0.4.0 bundle's in `0.4.0/`; runs in opengwasdb only |
-| `0.4.0/` | the format 0.4.0 bundle: its own `releases/`, `expected/`, `VERSION` and `README.md` |
+| `generate.py` | writes `releases/`, `expected/` and `VERSION`, and the 0.4.0 bundle's in `0.4.0/`, its `genome/` and `ld/` included; runs in opengwasdb only |
+| `0.4.0/` | the format 0.4.0 bundle: its own `releases/`, `expected/`, `VERSION` and `README.md`, and the Byte Genome (`genome/`) and local LD (`ld/`) its releases were built with |
 | `.gitattributes` | every file is bytes: no line-ending conversion on checkout |
 
 The bundle is 4.9 MB: 1,362,450 bytes of releases in 1,238 files and 3,592,703 bytes of
@@ -153,9 +153,12 @@ The test opens each release with the Store Reader alone, `open_release(path)` an
 `query_release`, with no Variant Table reader: a 0.3.0 release's table refuses every
 read, so a read that reached `variants.tsv.gz` fails. It compares every digest and readable
 value with `expected/`, and loads none of pandas, scipy, pysam, sqlite3 or threadpoolctl.
-It imports only the Store Reader and `opengwasdb.store.query_digests`. The questions move
-with the reader in ogquery#1, so in ogquery those imports, in `contract_reader.py`, are the
-lines that change.
+It imports only the Store Reader and `opengwasdb.store.query_digests`, and, for the 0.4.0
+bundle's genome and local LD, ogquery's `genome` and LD readers. The Genotype Store's reader
+is ogquery's `genotype` extra (pgenlib, threadpoolctl), which has no Windows wheel, so the
+tests that read genotypes are marked `genotype`, as ogquery marks its own. The questions
+move with the reader in ogquery#1, so in ogquery those imports, in `contract_reader.py`, are
+the lines that change.
 
 ## Regenerating
 
@@ -181,8 +184,8 @@ writes a chunk's blocks in the order its threads finish.
     pixi run -e dev contract-check
 
 runs what is too slow for every test run (`CONTRIBUTING.md`, Test tiers): the generator
-into a temporary directory, then `git diff --no-index --exit-code` against `releases`,
-`expected` and `VERSION`, so a builder, planting or answer that changed without the bundle
+into a temporary directory, then `git diff --no-index --exit-code` against each bundle's
+`releases`, `expected` and `VERSION`, and the 0.4.0 bundle's `genome` and `ld`, so a builder, planting or answer that changed without the bundle
 fails; and the eleven format-parity cases of `tests/test_store_reader_contract_parity.py`,
 which a test run leaves to it: each release, built with the same
 plantings at format 0.2.3 (`tests/format_0_2_3.py`), rewritten by `ogdb rewrite-release`

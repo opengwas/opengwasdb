@@ -1,12 +1,16 @@
 {
   "association_coverage": "gwas",
+  "clumps": {
+    "configuration": "default",
+    "tier": "p_5e_08"
+  },
   "completion_state": "observed_only",
   "cpra_normal_form": {
     "alleles": "ref_alt",
     "indels": "left_aligned",
     "sequence": {
       "assembly": "GRCh38",
-      "digest": "4a888f26490a07dc4449274cf0474f76981f1aa64e0e68f75bd339722901e4e5"
+      "digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032"
     },
     "signed_for": "alt"
   },
@@ -129,19 +133,19 @@
       "min_overlap": 500,
       "min_variance": 0.005,
       "n_reference_variants": 0,
-      "n_sites": 247,
+      "n_sites": 258,
       "reference_checksum": "",
       "reference_id": "consensus:4-analyses"
     },
     "n_analyses": 4,
-    "n_variants": 241,
+    "n_variants": 252,
     "reference_sequence": {
       "assembly": "GRCh38",
-      "digest": "4a888f26490a07dc4449274cf0474f76981f1aa64e0e68f75bd339722901e4e5",
+      "digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032",
       "format": "ogquery-byte-genome",
       "format_version": "1.0",
       "path": "/store-reader-contract/build/inputs/grch38.bytes",
-      "sha256": "5371e9438c79189fc2ec2f4580b6d91fffae98d1ddc1413312a8aa5326601b9b",
+      "sha256": "467f9590b76831cd015d7646bb92e350566d94282e4db12fc3e83aeb2c413b6b",
       "source": {
         "source": {
           "path": "tests/cpra_contract_world.py"

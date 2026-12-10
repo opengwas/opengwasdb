@@ -1,7 +1,7 @@
 {
   "shape": [
     3,
-    107
+    112
   ],
   "data_type": "uint8",
   "chunk_grid": {
@@ -9,7 +9,7 @@
     "configuration": {
       "chunk_shape": [
         1,
-        107
+        112
       ]
     }
   },
@@ -26,7 +26,7 @@
       "configuration": {
         "chunk_shape": [
           1,
-          107
+          112
         ],
         "codecs": [
           {

@@ -35,6 +35,7 @@ this was written on). So the generator runs in `PINNED_ENVIRONMENT`, the test ta
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -420,20 +421,30 @@ def normalise(release: Path, build_root: Path) -> None:
 
 
 def _require_no_stamp_left(release: Path, texts: list[Path], roots: set[str]) -> None:
+    left = _stamps_left(release, texts, roots, stamp=STAMP, path_prefix=BUILD_ROOT)
+    assert not left, f"a build's time or path is left in the bundle: {left[:5]}"
+
+
+def _stamps_left(
+    tree: Path, texts: list[Path], roots: set[str], *, stamp: str, path_prefix: str | None
+) -> list[tuple[Path, str]]:
+    """Each time other than `stamp` and absolute path not under `path_prefix` (none, when
+    it is None) in `texts`, and each file of `tree`, binary included, holding a build root."""
     left = []
     for path in texts:
         text = path.read_text(encoding="utf-8")
-        left += [(path, t) for t in _TIME.findall(text) if t != STAMP]
+        left += [(path, t) for t in _TIME.findall(text) if t != stamp]
         left += [
-            (path, a) for a in _ABSOLUTE_PATH.findall(text) if not a.startswith(BUILD_ROOT)
+            (path, a) for a in _ABSOLUTE_PATH.findall(text)
+            if path_prefix is None or not a.startswith(path_prefix)
         ]
     left += [
         (path, root)
-        for path in sorted(p for p in release.rglob("*") if p.is_file())
+        for path in sorted(p for p in tree.rglob("*") if p.is_file())
         for root in roots
         if root.encode() in path.read_bytes()
     ]
-    assert not left, f"a build's time or path is left in the bundle: {left[:5]}"
+    return left
 
 
 # ── the bundle ─────────────────────────────────────────────────────────────────────
@@ -589,6 +600,44 @@ def build_cpra(root: Path) -> dict[str, Path]:
     return build_world(root)
 
 
+#: What the 0.4.0 bundle commits beside its releases, each built from the same world: the
+#: Byte Genome they were built against (raw: ogquery memory-maps it), and the local LD --
+#: an LD Store, a Genotype Store and the genotype filesets the Genotype Store pins.
+CPRA_GENOME = "genome"
+CPRA_LD = "ld"
+CPRA_LD_PARTS = ("ld_store", "genotype_store", "genotypes")
+
+
+def write_cpra_resources(build_root: Path, out: Path) -> None:
+    """Copy the world's Byte Genome and its LD resources into `out` (beside `releases/`),
+    the Genotype Store's genotypes beside it, where its relative pins name them. A store's
+    `.lock` is a derivation's runtime lock, never part of it. Refuse a text file that still
+    holds a time other than the stores' pinned one or an absolute path, or any file the build
+    root."""
+    from cpra_contract_world import LD_STAMP, input_paths, ld_path
+
+    for name in (CPRA_GENOME, CPRA_LD):
+        shutil.rmtree(out / name, ignore_errors=True)
+    genome = input_paths(build_root)[0]
+    (out / CPRA_GENOME).mkdir()
+    for path in (genome, genome.with_name(genome.name + ".json")):
+        shutil.copyfile(path, out / CPRA_GENOME / path.name)
+    for part in CPRA_LD_PARTS:
+        shutil.copytree(
+            ld_path(build_root) / part, out / CPRA_LD / part,
+            ignore=shutil.ignore_patterns(".lock"),
+        )
+    roots = {str(build_root.resolve()), str(build_root)}
+    left = []
+    for name in (CPRA_GENOME, CPRA_LD):
+        texts = [
+            p for p in sorted((out / name).rglob("*"))
+            if p.is_file() and p.suffix in (".json", ".pvar", ".psam", ".keep")
+        ]
+        left += _stamps_left(out / name, texts, roots, stamp=LD_STAMP, path_prefix=None)
+    assert not left, f"a build's time or path is left in the 0.4.0 resources: {left[:5]}"
+
+
 def build_cpra_subset(release: Path) -> int:
     """Publish `SUBSET`, every third of the Dense Component's rows, named by CPRA.
     Returns how many rows it names."""
@@ -695,6 +744,15 @@ def require_cpra_states(release: Path) -> None:
     }
     unobserved = release.name.endswith("_completed") or release.name == "hybrid_observed"
     assert states == ({0, 1, 2} if unobserved else {1, 2}), (release.name, states)
+    # The Clumps: `a`'s four loci (on 1, X and MT) and its one row no LD resource holds;
+    # `b`'s two; none of Unassigned `c`'s, which is not clumped.
+    with (release / "analyses.tsv").open(encoding="utf-8") as table:
+        counted = {
+            row["analysis_id"]: (row["n_loci_5e8"], row["n_unclumped_5e8"])
+            for row in csv.DictReader(table, delimiter="\t")
+        }
+    assert counted["a"] == ("4", "1") and counted["b"] == ("2", "0"), (release.name, counted)
+    assert counted["c"] == ("", ""), (release.name, counted)
 
 
 #: The two bundles: the 0.3.0 one, and the 0.4.0 one in `contract_reader.CPRA_DIRECTORY`.
@@ -709,7 +767,7 @@ LEGACY = Edition(
     check=_validated_by_its_test,
 )
 CPRA = Edition(
-    bundle_version="1",
+    bundle_version="2",
     format_version="0.4.0",
     plantings=CPRA_PLANTINGS,
     # No 0.4.0 release holds a state the validator refuses: no 0.4.0 build wrote an
@@ -755,6 +813,7 @@ def generate_bundle(out: Path) -> None:
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         write_edition(CPRA, build_cpra(root), root, out / CPRA_DIRECTORY)
+        write_cpra_resources(root, out / CPRA_DIRECTORY)
 
 
 def main(argv: list[str]) -> None:
