@@ -28,7 +28,6 @@ from opengwasdb.completion.ld_panel import (
     check_panel_has_chromosomes,
 )
 from opengwasdb.completion.options import CompletionOptions
-from opengwasdb.completion.r2_score import recorded_gram_cache
 from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
@@ -86,12 +85,17 @@ CHECKPOINT_FORMAT = 4
 #: Format 6 (#557, ADR 0116): every fill carries its ``uint8`` r2_pred code
 #: (``f_r2``), which a 0.4.0 Reference-Completed Store stores in place of the
 #: ``imputed`` mask. A format-5 checkpoint's fills have none, so it is refused.
-CPRA_CHECKPOINT_FORMAT = 6
+#: Format 7 (#579): each fill's r2_pred is scored on the components its block's fit kept.
+#: A format-6 checkpoint's fills were scored on the block's 95%-variance basis, which
+#: overstates a capped fit's accuracy; mixed with format-7 fills, one release would hold
+#: two scores, so it is refused.
+CPRA_CHECKPOINT_FORMAT = 7
 
 #: Why a resume refuses each earlier CPRA checkpoint format, by the format found.
 _OLDER_CPRA_FORMATS = {
     4: "it could settle indels through a stale cached table",
     5: "its fills carry no r2_pred code",
+    6: "its fills' r2_pred was scored on the 95% basis, not on the components the fit kept",
 }
 PREPARED_PANEL_DIR = "cpra-panel"
 
@@ -374,13 +378,11 @@ def read_checkpoint_params(checkpoint_dir: Path) -> dict[str, Any]:
 
 def checkpoint_options(params: Mapping[str, Any], n_workers: int) -> CompletionOptions:
     """The options a checkpoint's ``params`` record of the run that wrote it, but for
-    ``n_workers``, which a resume may change: the fills do not depend on it. The Gram cache
-    is the one the run read, held to what it held then (`recorded_gram_cache`)."""
+    ``n_workers``, which a resume may change: the fills do not depend on it."""
     return CompletionOptions(
         min_cor=params["min_cor"], thresh=params["thresh"],
         max_components=params.get("max_components"),
         release_id=params["release_id"], n_workers=n_workers,
-        r2_gram_cache=recorded_gram_cache(params),
     )
 
 

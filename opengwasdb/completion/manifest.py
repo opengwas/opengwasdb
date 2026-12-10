@@ -22,6 +22,7 @@ from typing import Any
 from opengwasdb.completion.block import COMPLETION_METHOD
 from opengwasdb.completion.ld_panel import PanelIdentity
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS
+from opengwasdb.store.arrays import R2_PRED, completed_mask_plane
 from opengwasdb.store.open import completed_manifest_version
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState
@@ -36,6 +37,13 @@ PANEL_FIELDS = (
 
 #: The panel fields #327 added: `ld_panel_id` alone was recorded before, as a constant.
 PANEL_FIELDS_SINCE_327 = PANEL_FIELDS[1:]
+
+#: `provenance.completion.r2_pred_basis`: the eigensystem a 0.4.0 completion scored its fills'
+#: r2_pred on. `fit_components`: the components each block's Z fit kept (#579). A 0.4.0
+#: release that records no key was scored on the block's 95% eigensystem, which overstates
+#: the fit's accuracy; a 0.3 completion scores nothing and records none.
+R2_PRED_BASIS_KEY = "r2_pred_basis"
+R2_PRED_BASIS = "fit_components"
 
 
 def panel_provenance(panel: PanelIdentity) -> dict[str, Any]:
@@ -110,6 +118,10 @@ def completed_release_manifest(
     forward: a rebuilt component has different row counts, so a copied block
     would describe an index the completed release does not hold.
     """
+    scored = completed_mask_plane(source_format_version) == R2_PRED
+    completion_provenance = {
+        **completion_provenance, **({R2_PRED_BASIS_KEY: R2_PRED_BASIS} if scored else {}),
+    }
     provenance = _completed_provenance(source_manifest, completion_provenance, by_variant)
     return StoreManifest(
         encoding=encoding,

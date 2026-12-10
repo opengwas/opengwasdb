@@ -773,14 +773,11 @@ _FLOOR_RULES = frozenset({
 
 def _two_block_panel(root: Path) -> Path:
     """`test_cpra_completion.write_panel`'s rows over two LD blocks, so a completion can be
-    killed between them, and a ready Gram cache of each block beside it (`root / "gram"`)."""
-    from tests.gram_caches import write_gram_cache
-    from tests.test_cpra_completion import _PANEL, PANEL_N, _write_panel_block
+    killed between them."""
+    from tests.test_cpra_completion import _PANEL, _write_panel_block
 
     for name, rows in (("100003-100011", _PANEL[:3]), ("100016-100022", _PANEL[3:])):
         _write_panel_block(root, name, rows)
-        archive = root / "EUR" / "1" / f"{name}.ldeig.npz"
-        write_gram_cache(root.parent / "gram", f"1/{name}", archive, PANEL_N)
     return root
 
 
@@ -802,7 +799,7 @@ def _complete_hybrid_args(src: Path, dst: Path, panel: Path, study: tuple[Path, 
     return [
         "complete-hybrid", str(src), str(dst), "--ld-panel", str(panel),
         "--byte-genome", str(study[0]), "--dbsnp", str(dst.parent / "dbsnp" / "table"),
-        "--release-id", "completed", "--r2-gram-cache", str(panel.parent / "gram"),
+        "--release-id", "completed",
     ]
 
 
@@ -865,7 +862,7 @@ def test_an_interrupted_hybrid_completion_resumes_to_the_uninterrupted_release(
     fresh start is refused while the checkpoint is there, naming the command that resumes it,
     and so is `complete-dense-resume`; a second invocation never discards the first's
     checkpoint. Before it resumes, the resume refuses by name, the checkpoint untouched, what
-    only a Hybrid's checkpoint records (its root, its dbSNP files) and a changed Gram cache;
+    only a Hybrid's checkpoint records (its root, its dbSNP files);
     the mismatches a Dense resume refuses are its tests'."""
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.validation.validate import validate_store
@@ -1010,29 +1007,19 @@ def _a_hybrid_resume_refuses_what_it_must_not_mix(
     checkpoint: Path, src: Path, panel: Path,
 ) -> None:
     """What only a Hybrid's checkpoint binds, changed, is refused by name before any write,
-    the checkpoint untouched: the root's manifest, the dbSNP files; and, the Dense resume's
-    own check reached through it, a Gram cache one of whose entries changed. Each is restored
+    the checkpoint untouched: the root's manifest and the dbSNP files. Each is restored
     after."""
-    from opengwasdb.completion.r2_score import GramCacheRefused
     from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
     from tests.test_cpra_completion import _checkpoint_bytes
 
     before = _checkpoint_bytes(checkpoint)
-    cached = panel.parent / "gram" / "1" / "100016-100022.npz"
-    with np.load(cached) as saved:
-        arrays = {name: saved[name] for name in saved.files}
-    arrays["gram_lower"][-1] += 0.25
     edits: list[tuple[Path, bytes, type[Exception], str]] = [
         (src / "manifest.json", b"\n", ValueError, "records source_identity="),
         (src.parent / "dbsnp" / "table" / PROVENANCE, b"\n", DbsnpError, "dbSNP files changed"),
-        (cached, b"", GramCacheRefused, "changed since this checkpoint"),
     ]
     for path, appended, error, message in edits:
         original = path.read_bytes()
-        if path == cached:
-            np.savez(cached, **arrays)
-        else:
-            path.write_bytes(original + appended)
+        path.write_bytes(original + appended)
         try:
             with pytest.raises(error, match=message):
                 resume_hybrid_completion(checkpoint)

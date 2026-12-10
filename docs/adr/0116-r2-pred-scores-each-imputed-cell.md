@@ -21,10 +21,19 @@ shared contract the later tickets build on.
   ruled that each Analysis's floor is recorded when its Observed-Only release is built, so a
   completion reads it rather than deriving it in a pass over every observed frequency first
   (3,520 s on OGS-00009). Still unreleased, so amended in place.
+- **Amended in place, 10 December 2026** (#579): decision 11's score basis. The owner ruled
+  that every Pan-UKB EUR completion fits on at most 200 components (`max_components`) and
+  that each fill's r2_pred is scored on the components the fit keeps, not on the block's
+  95% eigensystem; a better fit is deferred. With the fit capped at 200, fills the 95% basis
+  scored 0.8–0.9 achieved 0.51 on UK Biobank and 0.29 on FinnGen
+  (`docs/benchmark-output/opengwasdb_579_completion_calibration.html`). The Gram cache, which
+  existed to make the 95% score cheap, is removed with it. Amended in place, as the earlier
+  amendments were: the nine 0.4.0 releases completed before it say so by recording no
+  `r2_pred_basis` (Consequences).
 
 What this ADR changes in other documents:
 
-- `docs/spec/store-format.md`: §12.1's `r2_gram_cache` option (#558) and its binding of the
+- `docs/spec/store-format.md`: §12.1's binding of the
   observed MAF floors (#565), §7a's floor columns (#565) and `observed_maf_floor` (#568), §12.2 (new), §15 and §15.1 (new), §19, §8, §20.0's `analyses.observed_maf_floor` and §21.1 (#568), the component
   table of §1.1, the chunk table of §10a, §10b's arrays, §11.1's By-Variant Index table and
   §21.5's table. The spec states the schema before the code writes it: the epic's lanes land
@@ -171,31 +180,23 @@ without a version move.
       (¶10), so a 0.3 checkpoint left by the code before this release (format 3) is refused
       by name, and that completion restarts (corrected at the final review: an earlier
       draft said it resumes).
-    - *The score's basis is 95%, required.* A block whose stored eigenvectors cannot reach
-      0.95 retained variance is refused (`EigenvectorsShort`), as #526's cache builder
-      refuses it: the Z fit's warning and fallback do not apply.
-    - *Refusals come before work, where the input says enough.* A Gram cache that is not
-      ready is refused before the destination is claimed. An Analysis without a positive
+    - *The score's basis is the fit's components* (owner, 10 December 2026, #579; it was
+      the block's 95% eigensystem, required). The fill is predicted from the components the
+      Z fit kept, at `thresh` and capped at `max_components`, so the score is scored on
+      those, its rows signed as the fit's are. On the Pan-UKB EUR panel with the fit capped
+      at 200, the score's calibration error is 0.012 on UK Biobank and 0.037 on FinnGen on
+      the fit's components, against 0.105 and 0.240 on the 95% basis. A block's Analyses with
+      the same tags and weights share its factor (stores#601). Fills are scored this way
+      from CPRA checkpoint format 7, and a format-6 checkpoint is refused, so no release
+      holds both scores; a 0.4.0 completion records `r2_pred_basis: "fit_components"`.
+    - *Refusals come before work, where the input says enough.* An Analysis without a positive
       `sample_size` is refused, by name, at the first block where it has fills to fit (a
       missing row it owns, and the four observed tags the fit's polynomial rescale needs,
       `impute.min_observed_points`), and no release is written; one
       that receives no fills completes without it, as §12.2 says (the final review, which
       found the earlier rule, refusing every Analysis to be completed before the
       destination was claimed, refused Ragged Analyses whose regions meet no panel block); a block with no panel n once the gate has read the manifest, before any
-      block runs; a cache block that is not the panel's when the block that would use it
-      runs. A cache block must name the archive's SHA-256, `variance_target` and
-      `n_reference`, each equal to the panel's, and its rank, row variance and matrix
-      diagonal must be the basis's: a field it does not name is refused, never matched.
-      An older completion refuses a cache.
-    - *The Gram cache is an optimisation.* The cached path takes the non-tags, and the
-      part of a down-weighted tag's term its weight removes, out of the all-rows matrix; it
-      is used when absent plus down-weighted rows are fewer than the tags. A cache built by
-      the recipe gives the direct path's codes, to rounding; what binds a cache to its block
-      is its provenance (archive SHA-256, variance target, `n_reference`, rank) and its row
-      variance and diagonal, not every entry, so a cache whose off-diagonal entries were
-      changed while those held is accepted and gives other codes (the final review: 11 of
-      12 codes moved). The cache is trusted as its builder wrote it. A checkpoint records the cache's resolved absolute path
-      (`gram_cache_param`), read back by one helper (`recorded_gram_cache`).
+      block runs.
     - *One `s` for beta and SE.* `beta = z~_imp × s / sqrt(2pq × N_ref)` with
       `s = se_scale_s(se, p, n)`, the same `s` the SE is computed from. Without a per-tag
       N the elastic net is called exactly as before (no `sample_weight`), so the fit's
@@ -315,3 +316,13 @@ cohort, which no N-based SE can absorb. Fills at r2 ≥ 0.8 cover 0.88–0.97 up
   their names. Only the stored mask array, and the code that reads or writes it, change.
 - Resuming a completion begun before #557 is refused for both checkpoint series: start it
   again.
+- Nine 0.4.0 releases were completed on 9 December 2026 with r2_pred on the 95% basis
+  (OGS-00006, 00013, 00014, 00015, 00024, 00025, 00026, 00032 and 00033, each fitted at 0.9
+  uncapped; a Hybrid records both on its Dense Component). They record no `r2_pred_basis`
+  there, which is how a reader tells them apart; their
+  scores overstate poorly tagged fills (on Pan-UKB EUR with an uncapped fit, calibration
+  error below 0.8 was 0.148 on the 95% basis against 0.076 on the fit's). Completing them
+  again rescores them. A completion stopped before #579 restarts with `--overwrite`: its
+  format-6 checkpoint is refused (#579).
+- `--r2-gram-cache`, `CompletionOptions.r2_gram_cache` and the cache's checkpoint fields are
+  removed (#579). A checkpoint that names a cache is format 6, refused as above.

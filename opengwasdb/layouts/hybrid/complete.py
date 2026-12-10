@@ -294,7 +294,7 @@ def resume_hybrid_completion(
     name where it changed: the Hybrid source's manifest (`SOURCE_IDENTITY_KEY`), the dbSNP
     files, a CPRA Increment's pins, and, by the Dense resume's own checks, its component, its
     Analyses' sample sizes and floors (the whole Analysis's, its Overflow's included), its
-    panel and its Gram cache."""
+    and its panel."""
     checkpoint = Path(checkpoint_dir)
     params = read_checkpoint_params(checkpoint)
     record = params.get(HYBRID_COMPLETION_KEY)

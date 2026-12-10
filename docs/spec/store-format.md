@@ -3359,7 +3359,7 @@ copies them up from its Dense Component, which read the panel):
 | `ld_panel_digest` | The sha256 defined below. |
 | `ld_panel_ancestry_dir` | `ld_panel_path/<ancestry>`, the directory the blocks were read from. |
 
-A completion is asked for its panel as one `PanelSource`: the root as given, the ancestry and the caller's optional name. Its other tuning (`min_cor`, `thresh`, `release_id`, `n_workers`, `overwrite`, and a 0.4.0 completion's `r2_gram_cache`, §12.2) is one `CompletionOptions` `max_components`, where it is set, caps the eigenvectors each block's fit keeps below `thresh`'s count; a completed release records it as `provenance.completion.max_components`, and one without the key kept every eigenvector `thresh` asked for (stores#601).
+A completion is asked for its panel as one `PanelSource`: the root as given, the ancestry and the caller's optional name. Its other tuning (`min_cor`, `thresh`, `release_id`, `n_workers`, `overwrite`) is one `CompletionOptions` `max_components`, where it is set, caps the eigenvectors each block's fit keeps below `thresh`'s count; a completed release records it as `provenance.completion.max_components`, and one without the key kept every eigenvector `thresh` asked for (stores#601).
 
 **The digest** is the sha256, over the text of one record per input file, in the
 order completion reads them, of `<path relative to <panel>/<ancestry>>`, a line
@@ -3433,7 +3433,7 @@ whole Analysis's, its Overflow's observations included (§12.2): the source's re
 the start. `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
 checkpoint records, refuses by name a changed Hybrid source, dbSNP file or Increment pin,
 then resumes the Dense pass by the Dense resume's own checks (its component, its Analyses'
-sample sizes and floors, its panel, its Gram cache) and from its checkpointed blocks, and
+sample sizes and floors, its panel) and from its checkpointed blocks, and
 runs the Hybrid's own phases, the crossover fold and the Overflow carry-through, as the
 uninterrupted completion runs them, to the same release. `complete-hybrid` refuses to start
 where that checkpoint exists: resume it, or discard it with `--overwrite`. A completion
@@ -3496,8 +3496,13 @@ imputed SE with r2 below about 0.37 becomes an exact SE exception under an
 `int8_residual` plan (§6a): that costs bytes, not accuracy.
 
 **The score is the panel's prediction, not rescaled.** It is the r2 of the target
-predicted from the Analysis's observed tags in the panel, on the panel's Gram matrix at
-95% retained variance with shrinkage `2 / sqrt(panel n)`. Shrinkage caps it at
+predicted from the Analysis's observed tags in the panel, on the components the block's Z
+fit keeps (its eigensystem at `thresh`, capped at `max_components` where one is set; #579),
+with shrinkage `2 / sqrt(panel n)`. A score on more of the block's LD than the fit used
+overstates the fit's accuracy: with the fit capped at 200 on the Pan-UKB EUR panel, fills the
+95% basis the score had before scored 0.8–0.9 achieved 0.51 on UK Biobank and 0.29 on
+FinnGen, and on the fit's own 200 components the score's calibration error is 0.012 and
+0.037 (`docs/benchmark-output/opengwasdb_579_completion_calibration.html`). Shrinkage caps it at
 `1 − 2 / sqrt(panel n)`: 0.928 on a 771-sample panel, which makes the SE of a perfectly
 tagged target about 4–5% conservative, and near 1 on a panel of Pan-UKB's size.
 
@@ -3508,30 +3513,17 @@ verified, never read again. A panel keyed on read records it beside each block, 
 `n_individuals` in `<chr>/<block>.provenance.json` (771 throughout the HGDP+1kGP EUR
 panel), read once, before any block runs, as a bound input of the panel (§12.1). A 0.4.0
 completion refuses a block whose record gives no integer count of at least five, or whose
-panel holds no record of it: it never assumes one. The block's eigendecomposition must reach 95% retained variance; a block whose stored
-eigenvectors cannot is refused, never scored on fewer. With `w` the panel's eigenvectors at
-95% retained variance scaled by the square roots of their eigenvalues, each row scaled down
-to unit variance where it exceeds it and then by `sqrt(1 − 2 / sqrt(panel n))`, and `d` its
-row variance, a target `t`'s score from tags `T` is
-`d_t − w_t' (I + Σ_T a w w' / (1 − a d))⁻¹ w_t`. A completion may be given the panel's
-Gram cache (`--r2-gram-cache`: `<dir>/<chr>/<block>.npz`, ready once the directory holds
-`complete.json`), which holds `I + Σ w w' / (1 − d)` over every row; it then takes the
-non-tags out of that matrix where that touches fewer rows. A cache its builder wrote gives
-the direct path's codes, to rounding. What binds a cache to its block is its provenance and
-its diagonal, not every entry: each block's cache must name the SHA-256 of the block's
-eigendecomposition archive, its variance target (0.95), the block's sample count
-(`n_reference`) and its rank, each equal to the panel block's, and hold the basis's row
-variance and a matrix whose diagonal is the basis's; a field it does not name is refused,
-never taken to match. Its off-diagonal entries are not checked, so a cache changed there
-while those hold is accepted and gives other codes. A checkpoint records
-the cache's absolute path, so a resume opens the same cache from any directory, and the
-cache's content as `r2_gram_cache_sha256` (#569): a SHA-256 over `complete.json` and every
-block's `.npz` the cache lists (`GramCache.block_paths`, a block under a symlinked chromosome
-directory included, as the completion reads it), each by its relative path, size and SHA-256,
-framed as a panel's digest is (`files_sha256`). A resume refuses by name a cache
-whose content differs, off-diagonal entries included, or a checkpoint that names a cache and
-records no digest. Hashing the HGDP+1kGP EUR cache (34.5 GB, 1,460 files), its files in the
-page cache, took 4.1 s on 16 threads. A fill
+panel holds no record of it: it never assumes one. With `w` the fit's eigenvectors scaled
+by the square roots of their eigenvalues, each row scaled down to unit variance where it
+exceeds it and then by `sqrt(1 − 2 / sqrt(panel n))`, and `d` its row variance, a target
+`t`'s score from tags `T` is `d_t − w_t' (I + Σ_T a w w' / (1 − a d))⁻¹ w_t`. A block's
+Analyses with the same tags and weights share its factor. Fills are scored this way from CPRA
+checkpoint format 7; a resume refuses a format-6 checkpoint, whose fills were scored on the
+95% basis, so one release never holds both scores. A release scored this way records
+`provenance.completion.r2_pred_basis: "fit_components"` (a Hybrid, on its Dense Component); a
+0.4.0 completed release without
+the key was scored on the 95% basis (nine were, on 9 December 2026), and a 0.3 completion
+records none. A fill
 whose code is 0, or whose Z or SE is not finite, is dropped: every fill a 0.4.0 completion
 stores is scored.
 

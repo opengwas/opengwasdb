@@ -63,7 +63,7 @@ from opengwasdb.completion.ld_panel import (
     panel_input_files,
 )
 from opengwasdb.completion.options import CompletionOptions
-from opengwasdb.completion.r2_score import GramCacheRefused, ReferenceNMissing
+from opengwasdb.completion.r2_score import ReferenceNMissing
 from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.layouts.dense import complete as complete_module
 from opengwasdb.layouts.dense.complete import complete_dense_store, resume_dense_completion
@@ -713,29 +713,45 @@ def test_a_capped_completion_fits_on_at_most_its_cap_and_resumes_with_it(
 ) -> None:
     """``max_components`` caps the eigenvectors every block's fit sees (stores#601: a
     Pan-UKB EUR block keeps ~1,400 at 0.9); its checkpoint records the cap, a resume fits
-    with it again and the release's completion provenance names it."""
+    with it again and the release's completion provenance names it. Each fill's r2_pred is
+    scored on the components the fit kept (#579): a score on more of the block's LD than
+    the fit used overstated the fit's accuracy (Pan-UKB EUR fills scored 0.8-0.9 achieved
+    0.51 on UK Biobank), and the release says which basis it was scored on."""
     from opengwasdb.completion import block, checkpoint
 
     _project_on_the_first_eigenvector(monkeypatch)
     projected = block.impute_z_block
+    scored = block.predicted_r2
     widths: list[int] = []
+    fitted: list[np.ndarray] = []
+    score_widths: list[int] = []
 
     def fit(z, eigenvectors, eigenvalues, **kw):
         widths.append(eigenvectors.shape[1])
+        fitted.append(eigenvectors)
         assert len(eigenvalues) == eigenvectors.shape[1]
         return projected(z, eigenvectors, eigenvalues, **kw)
+
+    def score(basis, tags, targets, weights):
+        vectors = fitted[-1]  # the fit of this Analysis in this block runs first
+        score_widths.append(basis.w.shape[1])
+        assert np.allclose(basis.w, vectors @ (vectors.T @ basis.w)), (
+            "the score's basis lies outside the components the fit kept"
+        )
+        return scored(basis, tags, targets, weights)
 
     def full_rank(blk, thresh, **kw):
         n = blk.n_ld_snps
         return np.arange(n, 0, -1, dtype=np.float64), np.eye(n)
 
     monkeypatch.setattr(block, "impute_z_block", fit)
+    monkeypatch.setattr(block, "predicted_r2", score)
     monkeypatch.setattr(block, "load_ld_eigenvectors", full_rank)
     _complete(source, tmp_path / "uncapped.opengwasdb", panel, genome)
     assert widths and min(widths) > 2, "the uncapped fit sees more than the cap"
-    assert "max_components" not in _manifest(tmp_path / "uncapped.opengwasdb")["provenance"][
-        "completion"
-    ]
+    uncapped = _manifest(tmp_path / "uncapped.opengwasdb")["provenance"]["completion"]
+    assert "max_components" not in uncapped
+    assert uncapped["r2_pred_basis"] == "fit_components", "a reader can tell the score's basis"
 
     dst = tmp_path / "capped.opengwasdb"
     real = complete_module._stream_completed_arrays
@@ -744,10 +760,12 @@ def test_a_capped_completion_fits_on_at_most_its_cap_and_resumes_with_it(
         raise RuntimeError("crash after the block checkpoints")
 
     widths.clear()
+    score_widths.clear()
     monkeypatch.setattr(complete_module, "_stream_completed_arrays", crash)
     with pytest.raises(RuntimeError, match="crash after the block checkpoints"):
         _complete(source, dst, panel, genome, options=CompletionOptions(max_components=2))
     assert widths and set(widths) == {2}
+    assert score_widths and set(score_widths) == {2}, "every fill is scored on the cap's 2"
     ckpt = checkpoint.checkpoint_dir_for(dst)
     assert json.loads((ckpt / "build_params.json").read_text())["max_components"] == 2
     for path in (ckpt / "blocks").glob("*.npz"):
@@ -756,19 +774,21 @@ def test_a_capped_completion_fits_on_at_most_its_cap_and_resumes_with_it(
     monkeypatch.setattr(complete_module, "_stream_completed_arrays", real)
     resume_dense_completion(ckpt)
     assert widths and set(widths) == {2}
-    assert _manifest(dst)["provenance"]["completion"]["max_components"] == 2
+    capped = _manifest(dst)["provenance"]["completion"]
+    assert capped["max_components"] == 2 and capped["r2_pred_basis"] == "fit_components"
 
 
 def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> None:
     """Format 4 settled indels through a stale table; format 5's fills carry no
-    r2_code (#557). A resume refuses each, naming the format it found."""
+    r2_code (#557); format 6's were scored on the 95% basis, not the components the fit
+    kept (#579). A resume refuses each, naming the format it found."""
     path = checkpoint / "build_params.json"
     original = path.read_bytes()
-    for old in (4, 5):
+    for old, why in ((4, "stale cached table"), (5, "no r2_pred code"), (6, "95% basis")):
         path.write_text(json.dumps({**params, "checkpoint_format": old}))
         before = _checkpoint_bytes(checkpoint)
         with pytest.raises(
-            ValueError, match=f"CPRA checkpoint format {old}; this version needs 6"
+            ValueError, match=f"CPRA checkpoint format {old}; this version needs 7 .*{why}"
         ):
             resume_dense_completion(checkpoint)
         assert _checkpoint_bytes(checkpoint) == before
@@ -948,22 +968,6 @@ def test_a_block_s_provenance_is_in_a_0_4_0_panel_digest_and_never_a_0_3_one(
     assert changed[0] == recorded[0] == absent[0]
     assert len({recorded[1], changed[1], absent[1]}) == 3
     assert absent[1] == absent[0]
-
-
-def test_a_gram_cache_that_is_not_ready_or_named_for_a_0_3_completion_is_refused(
-    source: Path, panel: Path, genome: Path, tmp_path: Path
-) -> None:
-    cache = tmp_path / "gram-cache"
-    dst = tmp_path / "refused.opengwasdb"
-    with pytest.raises(GramCacheRefused, match="not ready"):
-        _complete(source, dst, panel, genome, options=CompletionOptions(r2_gram_cache=cache))
-    assert not dst.exists() and not checkpoint_dir_for(dst).exists()
-    older = build_study(tmp_path / "older", None, hg19_rows=_HG19_ROWS[1:])
-    with pytest.raises(ValueError, match="0.3.0 completion scores no fills"):
-        complete_dense_store(
-            older, tmp_path / "older.opengwasdb", PanelSource(str(panel), "EUR"),
-            options=CompletionOptions(r2_gram_cache=cache),
-        )
 
 
 def _different_genome(path: Path) -> Path:
