@@ -1,4 +1,4 @@
-"""What opengwasdb holds of the Store Reader contract bundle beyond reading it (#474).
+"""What opengwasdb holds of the Store Reader contract bundles beyond reading them (#474, #576).
 
 The bundle (`tests/store_reader_contract/`) is read by its own contract test, which
 builds nothing. Two of its claims need opengwasdb itself: its generator re-stamps what a
@@ -22,7 +22,6 @@ import pytest
 from opengwasdb.store.convert import validate_store
 
 BUNDLE = Path(__file__).resolve().parent / "store_reader_contract"
-RELEASES = BUNDLE / "releases"
 
 
 def load_generator() -> ModuleType:
@@ -78,9 +77,9 @@ def test_normalise_refuses_a_time_or_path_in_a_field_it_does_not_know(
         generator.normalise(release, tmp_path / "build")
 
 
-def _readme_refusals() -> dict[str, set[tuple[str, str]]]:
-    """`README.md`'s table of what `ogdb validate` fails: release -> (rule, target)."""
-    readme = (BUNDLE / "README.md").read_text(encoding="utf-8")
+def _readme_refusals(bundle: Path) -> dict[str, set[tuple[str, str]]]:
+    """A bundle `README.md`'s table of what `ogdb validate` fails: release -> (rule, target)."""
+    readme = (bundle / "README.md").read_text(encoding="utf-8")
     section = readme.split("<!-- validate-fails -->")[1].split("<!-- /validate-fails -->")[0]
     rows = re.findall(r"^\| `([a-z_]+)` \| `([a-z_.]+)` \| `([a-z_./]+)` \|", section, flags=re.M)
     found: dict[str, set[tuple[str, str]]] = {}
@@ -89,16 +88,73 @@ def _readme_refusals() -> dict[str, set[tuple[str, str]]]:
     return found
 
 
-def test_ogdb_validate_fails_exactly_the_releases_the_readme_names(generator: ModuleType):
+#: Each bundle by its format, and how many releases its README names as failing: the 0.3.0
+#: bundle's four `LEGACY_STATES`, and none at 0.4.0, which no build wrote a legacy state at.
+FAILING = {"0.3.0": 4, "0.4.0": 0}
+
+
+@pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
+@pytest.mark.parametrize("fmt", list(FAILING))
+def test_ogdb_validate_fails_exactly_the_releases_the_readme_names(
+    fmt: str, generator: ModuleType
+):
     """Every release, asked the rules the README names: each it names fails on exactly
-    those, and no other fails any."""
-    named = _readme_refusals()
-    assert set(named) == set(generator.LEGACY_STATES), sorted(named)
-    assert len(named) == 4
+    those, and no other fails any. A bundle that names none is asked every rule. (The rules
+    that read a 0.4.0 release's Byte Genome and dbSNP table are run by the generator,
+    `require_cpra_release`: neither is committed.)"""
+    from contract_reader import BUNDLES, release_names
+
+    bundle, edition = BUNDLES[fmt], generator.EDITIONS[fmt]
+    named = _readme_refusals(bundle)
+    assert set(named) == set(edition.legacy_states), sorted(named)
+    assert len(named) == FAILING[fmt]
     # With the Top-Hit Counts, which a tier without `analysis_offsets` is counted for.
     rules = {rule for found in named.values() for rule, _target in found}
-    rules.add("analyses.top_hit_counts")
-    for name in sorted(p.name for p in RELEASES.iterdir() if p.is_dir()):
-        result = validate_store(RELEASES / name, rules=rules)
+    asked = rules | {"analyses.top_hit_counts"} if rules else None
+    names = release_names(bundle)
+    assert sorted(edition.plantings) == names
+    for name in names:
+        result = validate_store(bundle / "releases" / name, rules=asked)
         failed = {(f.rule, f.target) for f in result.findings if f.severity == "error"}
         assert failed == named.get(name, set()), (name, result.errors)
+
+
+# ── the 0.4.0 bundle (#576) ────────────────────────────────────────────────────────
+
+
+def test_the_0_4_0_bundle_s_version_is_its_generator_s(generator: ModuleType):
+    from contract_reader import BUNDLES
+
+    version = (BUNDLES["0.4.0"] / "VERSION").read_text(encoding="utf-8")
+    assert version == f"bundle {generator.CPRA.bundle_version}\nformat_version 0.4.0\n"
+
+
+def test_the_contract_test_names_what_the_world_wrote():
+    """The contract test cannot import opengwasdb's test helpers (it moves to ogquery
+    whole), so it names the world's states as literals: they are the world's."""
+    import cpra_contract_world as world
+
+    contract = _contract_test_module()
+    assert contract.CPRA_ALIASES == world.aliases()
+    assert contract.CPRA_DISPUTE == (
+        world.DISPUTED.cpra, *(f"rs{r}" for r in world.DISPUTED_RSIDS)
+    )
+    assert contract.CPRA_MULTI_ALLELIC == f"rs{world.MULTI_ALLELIC_RSID}"
+    [deletion] = [s.cpra for s in world.SITES if len(s.ref) > len(s.alt)]
+    assert contract.CPRA_DELETION == deletion
+    assert contract.CPRA_OVERFLOW_ONLY == world.OVERFLOW_ONLY
+    held = {s.cpra for s in world.SITES}
+    assert contract.CPRA_ABSENT_INDEL not in held
+
+
+def _contract_test_module() -> ModuleType:
+    """`test_store_reader_contract.py`, imported by its path (`load_generator` puts its
+    directory on the path, so its `contract_reader` import resolves)."""
+    load_generator()
+    spec = importlib.util.spec_from_file_location(
+        "store_reader_contract_test", BUNDLE / "test_store_reader_contract.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module

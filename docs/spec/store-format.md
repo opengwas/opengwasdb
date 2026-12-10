@@ -4632,6 +4632,18 @@ The bundle is read through the Store Reader alone, `open_release(path)` with no 
 Table reader: a 0.3.0 release needs none, and its table refuses every read (§1.1, ADR 0105
 §7). It loads none of pandas, scipy, pysam or sqlite3.
 
+**Format 0.4.0 (issue #576).** `tests/store_reader_contract/0.4.0/` is the same contract for
+every reader of format 0.4.0: six small 0.4.0 releases (Dense, Ragged and Hybrid, each
+Observed-Only and Reference-Completed), each spanning three chromosomes, and the answers to
+the same question set, which on a 0.4.0 release asks by CPRA and rsid. Each is what the
+builders write from one set of inputs, nothing planted after: CPRAs either side of the
+CPRA sidecar's 24-byte key and over 100 bytes, rsids absent, multi-allelic, disputed and
+merged (§4.0), `source_cpra` in each state, a Rho Matrix with interior estimates, an
+Overflow-only Analysis and an Indexed Variant Subset. A 0.4.0 release holds no state the
+validator refuses. The question set does not yet ask a merged rsid or record an answer's
+`aliases` and `misses` (§4.0), so the contract test asks them of every 0.4.0 release
+itself; a reader in another language reads them from the bundle's README.
+
 ## 20. Validation rules
 
 Validators MUST check at least:

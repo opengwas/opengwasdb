@@ -42,6 +42,7 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +55,7 @@ for _path in (REPOSITORY / "tests", REPOSITORY, BUNDLE):
         sys.path.insert(0, str(_path))
 
 #: The bundle's own version: raised whenever a release or an expected answer changes.
-BUNDLE_VERSION = "5"
+BUNDLE_VERSION = "6"
 #: The `format_version` every release of the bundle is.
 FORMAT_VERSION = "0.3.0"
 #: What `normalise` stamps in place of each build's time, version and build root.
@@ -438,27 +439,57 @@ def _require_no_stamp_left(release: Path, texts: list[Path], roots: set[str]) ->
 # ── the bundle ─────────────────────────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class Edition:
+    """One bundle the generator writes (#576): the format its releases are, its own
+    version, and what each release is given once it is built."""
+
+    bundle_version: str
+    format_version: str
+    #: What each release is given, in order, by release: every release the bundle holds.
+    plantings: dict[str, tuple[Callable[[Path], Any], ...]]
+    #: The states given after `plantings` that the validator refuses (`LEGACY_STATES`).
+    legacy_states: dict[str, tuple[Callable[[Path], Any], ...]]
+    #: What a release is turned into before its plantings (`_contract_format`).
+    prepare: Callable[[Path], None]
+    #: The releases whose Rho Matrix holds an interior estimate, and those whose Rho
+    #: questions name an Overflow-only Analysis (`_require_meaningful_rho`).
+    interior_rho: frozenset[str]
+    overflow_only: frozenset[str]
+    #: A check of each release once normalised, given the build's root.
+    check: Callable[[Path, Path], None]
+
+
 def write_bundle(built: dict[str, Path], build_root: Path, out: Path) -> None:
-    """Copy each of `built` into `out/releases`, plant it (`PLANTINGS`), normalise it,
-    and write what it answers to `out/expected` and the bundle's `VERSION`."""
+    """The 0.3.0 bundle (`LEGACY`) to `out` (`write_edition`)."""
+    write_edition(LEGACY, built, build_root, out)
+
+
+def write_edition(
+    edition: Edition, built: dict[str, Path], build_root: Path, out: Path
+) -> None:
+    """Copy each of `built` into `out/releases`, plant it (`edition.plantings`), normalise
+    it, and write what it answers to `out/expected` and the bundle's `VERSION`."""
     from contract_reader import answers
 
-    assert set(built) == set(PLANTINGS), sorted(set(built) ^ set(PLANTINGS))
+    plantings = edition.plantings
+    assert set(built) == set(plantings), sorted(set(built) ^ set(plantings))
     for name in ("releases", "expected"):
         shutil.rmtree(out / name, ignore_errors=True)
         (out / name).mkdir(parents=True)
-    for name in sorted(PLANTINGS):
+    for name in sorted(plantings):
         release = Path(shutil.copytree(built[name], out / "releases" / name))
-        _contract_format(release)
-        plant(name, release)
-        give_legacy_states(name, release)
+        edition.prepare(release)
+        for planting in (*plantings[name], *edition.legacy_states.get(name, ())):
+            planting(release)
         normalise(release, build_root)
-        _require_contract_release(release)
+        _require_contract_release(release, edition.format_version)
+        edition.check(release, build_root)
         found = answers(release)
-        _require_meaningful(name, found)
+        _require_meaningful(name, found, edition)
         document = {
-            "bundle_version": BUNDLE_VERSION,
-            "format_version": FORMAT_VERSION,
+            "bundle_version": edition.bundle_version,
+            "format_version": edition.format_version,
             "release": name,
             **found,
         }
@@ -466,10 +497,11 @@ def write_bundle(built: dict[str, Path], build_root: Path, out: Path) -> None:
             json.dumps(document, indent=1, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",
         )
-    for listing in (out / "releases").glob("*.alid.txt"):
+    for listing in (out / "releases").glob(f"*.{SUBSET}.*.txt"):
         listing.unlink()
     (out / "VERSION").write_text(
-        f"bundle {BUNDLE_VERSION}\nformat_version {FORMAT_VERSION}\n", encoding="utf-8"
+        f"bundle {edition.bundle_version}\nformat_version {edition.format_version}\n",
+        encoding="utf-8",
     )
 
 
@@ -495,12 +527,12 @@ def _contract_format(release: Path) -> None:
             write_overview_html(release, read_analyses(release / "analyses.tsv"))
 
 
-def _require_contract_release(release: Path) -> None:
-    """Every component is stamped `FORMAT_VERSION`, and no directory is empty: git keeps
+def _require_contract_release(release: Path, format_version: str) -> None:
+    """Every component is stamped `format_version`, and no directory is empty: git keeps
     no empty directory, so the committed bundle would not be the one generated."""
     for manifest in release.rglob("manifest.json"):
         stamped = json.loads(manifest.read_text(encoding="utf-8"))["format_version"]
-        assert stamped == FORMAT_VERSION, (manifest, stamped)
+        assert stamped == format_version, (manifest, stamped)
     empty = [p for p in release.rglob("*") if p.is_dir() and not any(p.iterdir())]
     assert not empty, f"an empty directory git would drop: {empty[:3]}"
 
@@ -515,7 +547,7 @@ REFUSED = {
 }
 
 
-def _require_meaningful(name: str, found: dict[str, Any]) -> None:
+def _require_meaningful(name: str, found: dict[str, Any], edition: Edition) -> None:
     """A release whose answers are all empty would pass whatever a reader did, and one
     that answers a refusal question has lost the refusal."""
     shapes = found["readable"]["shapes"]
@@ -523,28 +555,173 @@ def _require_meaningful(name: str, found: dict[str, Any]) -> None:
     assert len(answered) > 10, (name, len(answered))
     refused = {s: a.get("error") for s, a in found["readable"]["refusals"].items()}
     assert refused == REFUSED, (name, refused)
-    _require_meaningful_rho(name, found["readable"]["rho"])
+    _require_meaningful_rho(name, found["readable"]["rho"], edition)
 
 
-def _require_meaningful_rho(name: str, rho: dict[str, Any]) -> None:
+def _require_meaningful_rho(name: str, rho: dict[str, Any], edition: Edition) -> None:
     """A release with a Rho Matrix answers a finite Rho, one with an Overflow-only
     Analysis refuses it by name, and one without a matrix (`ragged_*`, `*_ranges`) asks
     no Rho question or answers every one empty: an empty answer on a release that holds a
     matrix would pass whatever a reader did."""
-    carries = bool({build_rho, build_overflow_only_rho, build_interior_rho} & set(PLANTINGS[name]))
+    carries = bool(RHO_PLANTINGS & set(edition.plantings[name]))
     if not carries:
         answered = [n for n, a in rho.items() if "error" not in a and a["rho"]["values"]]
         assert not answered, (name, answered, "answers Rho without a matrix")
         return
     support = [v for row in rho["rho_matrix"]["n_null"]["values"] for v in row]
     assert max(support) > 0, (name, "no pair of the Rho Matrix has null support")
-    if name in (OVERFLOW_ONLY_RELEASE, INTERIOR_RHO_RELEASE):
+    if name in edition.interior_rho:
         pairs = [v for row in rho["rho_matrix"]["rho"]["values"] for v in row]
         assert any(isinstance(v, float) and abs(v) < 0.99 for v in pairs), (name, pairs)
     errors = {a["error"] for a in rho.values() if "error" in a}
     expected = {"OverflowOnlyAnalysisError", "UnknownAnalysisError"}
-    assert errors == (expected if name == OVERFLOW_ONLY_RELEASE else {"UnknownAnalysisError"}), (
-        name, errors)
+    overflow_only = name in edition.overflow_only
+    assert errors == (expected if overflow_only else {"UnknownAnalysisError"}), (name, errors)
+
+
+# ── the 0.4.0 bundle (#576) ────────────────────────────────────────────────────────
+
+def build_cpra(root: Path) -> dict[str, Path]:
+    """The six 0.4.0 releases, as the builders write them from one world's inputs, under
+    `root` (`cpra_contract_world`)."""
+    from cpra_contract_world import build as build_world
+
+    return build_world(root)
+
+
+def build_cpra_subset(release: Path) -> int:
+    """Publish `SUBSET`, every third of the Dense Component's rows, named by CPRA.
+    Returns how many rows it names."""
+    from ogquery.release import open_release
+
+    from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
+
+    with open_release(release).query() as q:
+        variants = q.variants_table()
+    cpras = [variants[k]["cpra"] for k in sorted(variants)]
+    mapped = release / "dense" / "dense_to_shared.npy"
+    rows = np.load(mapped).tolist() if mapped.exists() else list(range(len(cpras)))
+    named = [cpras[row] for row in rows[::3]]
+    listing = release.parent / f"{release.name}.{SUBSET}.cpra.txt"
+    listing.write_text("".join(f"{cpra}\n" for cpra in named), encoding="utf-8")
+    build_indexed_subset(release, SUBSET, listing, reference_assembly="GRCh38")
+    return len(named)
+
+
+def build_cpra_rho(release: Path) -> dict[str, Any]:
+    """`_build_rho` with `DIGEST_RHO` on a 0.4.0 release: on the Hybrid, its Overflow-only
+    Analysis `d` is recorded (`cpra_contract_world.ANALYSES`)."""
+    from cpra_contract_world import OVERFLOW_ONLY
+
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    ids = [row["analysis_id"] for row in read_analyses(release / "analyses.tsv").rows]
+    hybrid = (release / "dense").is_dir()
+    return _build_rho(release, DIGEST_RHO, overflow_only=[ids.index(OVERFLOW_ONLY)] if hybrid
+                      else None)
+
+
+#: What each 0.4.0 release is given once built: what a Store Release is given after its
+#: build, never a state planted. Every other state is its inputs' (`cpra_contract_world`).
+CPRA_PLANTINGS: dict[str, tuple[Callable[[Path], Any], ...]] = {
+    "dense_observed": (build_cpra_subset, build_cpra_rho),
+    "dense_completed": (build_cpra_subset, build_cpra_rho),
+    "ragged_observed": (),
+    "ragged_completed": (),
+    "hybrid_observed": (build_cpra_subset, build_cpra_rho),
+    "hybrid_completed": (build_cpra_subset, build_cpra_rho),
+}
+
+#: The plantings that write a Rho Matrix.
+RHO_PLANTINGS: frozenset[Callable[[Path], Any]] = frozenset(
+    {build_rho, build_overflow_only_rho, build_interior_rho, build_cpra_rho}
+)
+
+
+def _unchanged(release: Path) -> None:
+    """A 0.4.0 release is committed as its build wrote it."""
+
+
+def _validated_by_its_test(release: Path, build_root: Path) -> None:
+    """A 0.3.0 release is validated by `test_store_reader_contract_bundle`, which fails
+    exactly the releases its README names."""
+
+
+#: The rules `require_cpra_release` requires to have run, which only a validation given the
+#: release's Byte Genome and dbSNP table runs.
+CPRA_REFERENCE_RULES = (
+    "variant_table.ref_alt", "variant_table.indel_left_aligned", "variant_table.rsid_dbsnp",
+)
+
+
+def require_cpra_release(release: Path, build_root: Path) -> None:
+    """A 0.4.0 release holds every state its inputs were written to make, read through
+    the Store Reader (`require_cpra_states`), and `ogdb validate` passes it with its Byte
+    Genome and dbSNP table, so with every rule that reads them, which
+    `test_store_reader_contract_bundle` cannot run: neither is committed."""
+    from cpra_contract_world import input_paths
+
+    from opengwasdb.validation.validate import validate_store
+
+    require_cpra_states(release)
+    genome, dbsnp = input_paths(build_root)
+    result = validate_store(release, byte_genome=genome, dbsnp=dbsnp)
+    errors = [(f.rule, f.target, f.message) for f in result.findings if f.severity == "error"]
+    assert not errors, (release.name, errors)
+    skipped = {f.rule for f in result.findings if f.severity == "skip"}
+    assert not skipped & set(CPRA_REFERENCE_RULES), (release.name, skipped)
+
+
+def require_cpra_states(release: Path) -> None:
+    """Refuse a 0.4.0 release without a state the bundle exists to hold: a CPRA either side
+    of the sidecar's 24-byte key and one over 100 bytes; rows with no rsid and the
+    multi-allelic rsid on two; the alias index; and `source_cpra` in states 1 and 2, and 0
+    where a release has rows no source observed. A world whose inputs stopped making one
+    would otherwise write a bundle that passes whatever a reader did there."""
+    from contract_reader import open_query
+    from cpra_contract_world import MULTI_ALLELIC_RSID, aliases
+
+    with open_query(release) as q:
+        rows = list(q.variants_table().values())
+    lengths = {len(row["cpra"].encode()) for row in rows}
+    assert {23, 24, 25, 32, 33} <= lengths and max(lengths) > 100, (release.name, lengths)
+    rsids = [row["rsid"] for row in rows]
+    assert None in rsids and rsids.count(f"rs{MULTI_ALLELIC_RSID}") == 2, release.name
+    merged = np.load(release / "variant_rsid_alias_merged.npy")
+    assert sorted(f"rs{m}" for m in merged.tolist()) == sorted(aliases()), (release.name, merged)
+    states = {
+        0 if row["source_cpra"] is None else 1 if row["source_cpra"] == row["cpra"] else 2
+        for row in rows
+    }
+    unobserved = release.name.endswith("_completed") or release.name == "hybrid_observed"
+    assert states == ({0, 1, 2} if unobserved else {1, 2}), (release.name, states)
+
+
+#: The two bundles: the 0.3.0 one, and the 0.4.0 one in `contract_reader.CPRA_DIRECTORY`.
+LEGACY = Edition(
+    bundle_version=BUNDLE_VERSION,
+    format_version=FORMAT_VERSION,
+    plantings=PLANTINGS,
+    legacy_states=LEGACY_STATES,
+    prepare=_contract_format,
+    interior_rho=frozenset({OVERFLOW_ONLY_RELEASE, INTERIOR_RHO_RELEASE}),
+    overflow_only=frozenset({OVERFLOW_ONLY_RELEASE}),
+    check=_validated_by_its_test,
+)
+CPRA = Edition(
+    bundle_version="1",
+    format_version="0.4.0",
+    plantings=CPRA_PLANTINGS,
+    # No 0.4.0 release holds a state the validator refuses: no 0.4.0 build wrote an
+    # infinite SE or a tier without `analysis_offsets`.
+    legacy_states={},
+    prepare=_unchanged,
+    interior_rho=frozenset(n for n, p in CPRA_PLANTINGS.items() if build_cpra_rho in p),
+    overflow_only=frozenset({"hybrid_observed", "hybrid_completed"}),
+    check=require_cpra_release,
+)
+#: Each bundle's edition, by the format its releases are (`contract_reader.BUNDLES`).
+EDITIONS = {LEGACY.format_version: LEGACY, CPRA.format_version: CPRA}
 
 
 #: The environment the bundle is generated in (module docstring): the test task's, and
@@ -572,6 +749,12 @@ def generate_bundle(out: Path) -> None:
         # gap; like the suite's, they read the gap-free test table (#410).
         with grch38_without_gaps(Path(table)):
             write_bundle(build(root), root, out)
+    # The 0.4.0 bundle is written in its directory of the 0.3.0 bundle's.
+    from contract_reader import CPRA_DIRECTORY
+
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        write_edition(CPRA, build_cpra(root), root, out / CPRA_DIRECTORY)
 
 
 def main(argv: list[str]) -> None:
@@ -581,7 +764,8 @@ def main(argv: list[str]) -> None:
         os.execve(sys.executable, [sys.executable, __file__, *argv[1:]], environment)
     out = Path(argv[1]).resolve() if len(argv) > 1 else BUNDLE
     generate_bundle(out)
-    print(f"wrote the Store Reader contract bundle {BUNDLE_VERSION} to {out}")
+    print(f"wrote the Store Reader contract bundle {BUNDLE_VERSION}, and the 0.4.0 bundle "
+          f"{CPRA.bundle_version} in its directory, to {out}")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,8 @@
 Eleven small Store Releases at format `0.3.0`, and what the Store Reader must answer on
 each (opengwas/opengwasdb#474). It is the contract ogquery, opengwaspy, opengwasr and any
 other port of the Store Reader test against. `VERSION` names the bundle's version and the
-`format_version` its releases are.
+`format_version` its releases are. The format 0.4.0 bundle is in `0.4.0/`, with its own
+README (#576); one run of `generate.py` writes both, and one contract test reads both.
 
 | Path | What it is |
 |---|---|
@@ -11,11 +12,12 @@ other port of the Store Reader test against. `VERSION` names the bundle's versio
 | `expected/<release>.json` | what that release answers |
 | `contract_reader.py` | reads a release through the Store Reader alone and compares it with its expected answers |
 | `test_store_reader_contract.py` | the contract test: the committed bundle, no build |
-| `generate.py` | writes `releases/`, `expected/` and `VERSION`; runs in opengwasdb only |
+| `generate.py` | writes `releases/`, `expected/` and `VERSION`, and the 0.4.0 bundle's in `0.4.0/`; runs in opengwasdb only |
+| `0.4.0/` | the format 0.4.0 bundle: its own `releases/`, `expected/`, `VERSION` and `README.md` |
 | `.gitattributes` | every file is bytes: no line-ending conversion on checkout |
 
-The bundle is 4.9 MB: 1,350,294 bytes of releases in 1,238 files and 3,592,703 bytes of
-expected answers.
+The bundle is 4.9 MB: 1,362,450 bytes of releases in 1,238 files and 3,592,703 bytes of
+expected answers (each file's size, summed).
 
 ## The releases
 

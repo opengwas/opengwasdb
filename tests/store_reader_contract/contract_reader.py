@@ -1,7 +1,9 @@
 """Read the Store Reader contract bundle through the Store Reader alone (#474).
 
 The bundle (`README.md` beside this file) is a set of small format 0.3.0 Store Releases
-and, for each, what the Store Reader must answer: `expected/<release>.json`. This module
+and, for each, what the Store Reader must answer: `expected/<release>.json`. A second
+bundle, of 0.4.0 releases, has the same three in `0.4.0/` (#576); a function that reads
+a bundle takes its directory, `BUNDLE` by default. This module
 opens a release with the Store Reader -- `open_release(path)` and `query_release`, never
 opengwasdb's `query_store`, and no Variant Table reader: a 0.3.0 release's table refuses
 every read, so a read that reached `variants.tsv.gz` fails the contract -- and compares
@@ -25,11 +27,18 @@ from opengwasdb.store.query_digests import (
     release_answers,
 )
 from opengwasdb.store_reader.facade import query_release
+from opengwasdb.store_reader.format import CpraNormalFormMismatch as CpraNormalFormMismatch
+from opengwasdb.store_reader.format import require_joinable as require_joinable
 from opengwasdb.store_reader.release import open_release
 
 BUNDLE = Path(__file__).resolve().parent
 RELEASES = BUNDLE / "releases"
 EXPECTED = BUNDLE / "expected"
+#: The 0.4.0 bundle's directory in the 0.3.0 bundle's: it holds its own `releases`,
+#: `expected` and `VERSION` (#576).
+CPRA_DIRECTORY = "0.4.0"
+#: Every bundle's directory, by the format its releases are.
+BUNDLES = {"0.3.0": BUNDLE, "0.4.0": BUNDLE / CPRA_DIRECTORY}
 
 
 def open_query(path: Path) -> Any:
@@ -37,20 +46,26 @@ def open_query(path: Path) -> Any:
     return query_release(open_release(path))
 
 
-def version() -> dict[str, str]:
+def open_store_release(path: Path) -> Any:
+    """The release at `path` as the Store Reader opens it: its `cpra_normal_form` and
+    `release_id` are what `require_joinable` compares."""
+    return open_release(path)
+
+
+def version(bundle: Path = BUNDLE) -> dict[str, str]:
     """`VERSION`: the bundle's version and the `format_version` its releases are."""
-    lines = (BUNDLE / "VERSION").read_text(encoding="utf-8").splitlines()
+    lines = (bundle / "VERSION").read_text(encoding="utf-8").splitlines()
     return dict(line.split(" ", 1) for line in lines if line.strip())
 
 
-def release_names() -> list[str]:
+def release_names(bundle: Path = BUNDLE) -> list[str]:
     """Every release the bundle holds, by its directory name."""
-    return sorted(path.name for path in RELEASES.iterdir() if path.is_dir())
+    return sorted(path.name for path in (bundle / "releases").iterdir() if path.is_dir())
 
 
-def expected(name: str) -> dict[str, Any]:
-    """What release `name` must answer."""
-    return json.loads((EXPECTED / f"{name}.json").read_text(encoding="utf-8"))
+def expected(name: str, bundle: Path = BUNDLE) -> dict[str, Any]:
+    """What release `name` of the bundle must answer."""
+    return json.loads((bundle / "expected" / f"{name}.json").read_text(encoding="utf-8"))
 
 
 def answers(path: Path) -> dict[str, Any]:
