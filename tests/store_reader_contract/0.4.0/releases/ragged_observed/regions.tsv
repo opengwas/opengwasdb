@@ -1,0 +1,10 @@
+analysis_id	region_id	region_kind	chromosome	start	end	source_genome_build	target_id	target_label	lead_variant_id	pvalue_threshold	n_variants_retained	region_policy_id
+a	a__significant_trans__000	significant_trans	1	1000001	1159160	GRCh38			""""""	5e-08	1	test-policy
+a	a__significant_trans__001	significant_trans	2	1000001	1039040	GRCh38			""""""	5e-08	1	test-policy
+a	a__significant_trans__002	significant_trans	X	1000001	1039040	GRCh38			""""""	5e-08	1	test-policy
+b	b__significant_trans__003	significant_trans	1	1000001	1159160	GRCh38			""""""	5e-08	1	test-policy
+b	b__significant_trans__004	significant_trans	2	1000001	1039040	GRCh38			""""""	5e-08	1	test-policy
+b	b__significant_trans__005	significant_trans	X	1000001	1039040	GRCh38			""""""	5e-08	1	test-policy
+c	c__significant_trans__006	significant_trans	1	1000001	1159160	GRCh38			""""""	5e-08	1	test-policy
+c	c__significant_trans__007	significant_trans	2	1000001	1039040	GRCh38			""""""	5e-08	1	test-policy
+c	c__significant_trans__008	significant_trans	X	1000001	1039040	GRCh38			""""""	5e-08	1	test-policy

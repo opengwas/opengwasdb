@@ -1,5 +1,5 @@
 {
- "bundle_version": "5",
+ "bundle_version": "6",
  "digests": {
   "adapter": "HybridStoreQuery",
   "alid_probes": {

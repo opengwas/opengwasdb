@@ -1,0 +1,187 @@
+{
+  "association_coverage": "cis_and_signals",
+  "completion_state": "observed_only",
+  "cpra_normal_form": {
+    "alleles": "ref_alt",
+    "indels": "left_aligned",
+    "sequence": {
+      "assembly": "GRCh38",
+      "digest": "4a888f26490a07dc4449274cf0474f76981f1aa64e0e68f75bd339722901e4e5"
+    },
+    "signed_for": "alt"
+  },
+  "created_at": "2026-11-24T00:00:00+00:00",
+  "encoding": {
+    "eaf": {
+      "kind": "int8_residual",
+      "residual_range": 0.5
+    },
+    "se": {
+      "kind": "int8_residual",
+      "residual_range": 1.0
+    },
+    "version": 3,
+    "z": {
+      "kind": "int16_fixed",
+      "scale": 1024
+    }
+  },
+  "format_version": "0.4.0",
+  "primary_layout": "ragged",
+  "provenance": {
+    "admission": {
+      "dropped": {
+        "allele_invalid": 0,
+        "allele_not_reference": 0,
+        "chromosome_missing": 0,
+        "contig_not_primary": 0,
+        "duplicate_collapsed": 0,
+        "duplicate_conflicting": 0,
+        "duplicate_reversed_indel": 0,
+        "effect_missing": 0,
+        "hm_unplaced": 0,
+        "in_assembly_gap": 0,
+        "indel_reference_mismatch": 0,
+        "indel_reference_undeclared": 0,
+        "indel_ssf_hm_code": 0,
+        "indel_ssf_hm_columns": 0,
+        "indel_ssf_unharmonised": 0,
+        "info_below_threshold": 0,
+        "lift_ambiguous": 0,
+        "lift_collision": 0,
+        "lift_off_primary": 0,
+        "lift_reference_mismatch": 0,
+        "lift_rsid_disagrees": 0,
+        "lift_unmapped": 0,
+        "maf_below_threshold": 0,
+        "maf_missing": 0,
+        "off_axis": 0,
+        "past_contig_end": 0,
+        "ref_mismatch": 0,
+        "se_unusable": 0,
+        "z_nonfinite": 0
+      },
+      "rules": "admission/18"
+    },
+    "builder": "opengwasdb.v0.1_ragged_observed_ssf",
+    "dbsnp": {
+      "aliases": 3,
+      "build": "157",
+      "merged": {
+        "bytes": 128,
+        "md5": "97eee6950d494a8d9c556f5c79b4b195",
+        "name": "merged.json.bz2",
+        "sha256": "72241cd22a7d94dfff1d254d5102b097defd1c7866ba99cf9495ccdba8f45ca4"
+      },
+      "reference": "GRCh38.p14",
+      "table": {
+        "format": "opengwasdb-dbsnp-rsids",
+        "format_version": 2,
+        "sequence_digest": "4a888f26490a07dc4449274cf0474f76981f1aa64e0e68f75bd339722901e4e5"
+      },
+      "variants": {
+        "absent": 31,
+        "disputed": 1,
+        "named": 206
+      },
+      "vcf": {
+        "bytes": 2000,
+        "md5": "59e302447914d2291626795a83024f20",
+        "name": "dbsnp.vcf.gz",
+        "sha256": "514d9011daacdfdcac84c0546c6e4ae5136f8e5dce333e61fdc5232c31e9a834"
+      }
+    },
+    "eaf_orientation": {
+      "allow_unverified": true,
+      "analyses": [
+        {
+          "analysis_id": "a",
+          "n_overlap": 26,
+          "note": "only 26 variants overlap the reference, fewer than 500",
+          "outcome": "unverified",
+          "r": null,
+          "stores_eaf": true
+        },
+        {
+          "analysis_id": "b",
+          "n_overlap": 26,
+          "note": "only 26 variants overlap the reference, fewer than 500",
+          "outcome": "unverified",
+          "r": null,
+          "stores_eaf": true
+        },
+        {
+          "analysis_id": "c",
+          "n_overlap": 26,
+          "note": "only 26 variants overlap the reference, fewer than 500",
+          "outcome": "unverified",
+          "r": null,
+          "stores_eaf": true
+        }
+      ],
+      "method": "consensus",
+      "min_overlap": 500,
+      "min_variance": 0.005,
+      "n_reference_variants": 0,
+      "n_sites": 237,
+      "reference_checksum": "",
+      "reference_id": "consensus:3-analyses"
+    },
+    "lift": {
+      "chain_file": "/store-reader-contract/build/inputs/hg19ToHg38.over.chain.gz",
+      "n_alleles_verified": null,
+      "n_ambiguous": 0,
+      "n_lifted": 43,
+      "n_off_primary": 0,
+      "n_outside_sequence": 0,
+      "n_reference_absent": null,
+      "n_reference_other_variant": null,
+      "n_unmapped": 0,
+      "reference": null,
+      "source_build": "hg19"
+    },
+    "mhc_analyses": [],
+    "n_analyses": 3,
+    "n_associations": 461,
+    "n_variants": 237,
+    "ragged": {
+      "by_variant": {
+        "group": "by_variant",
+        "n_axis": 237,
+        "n_rows": 461
+      },
+      "se_dtype": "int8",
+      "statistic_arrays": [
+        "z",
+        "se"
+      ],
+      "variant_axis": {
+        "format": "tabix_tsv_v1",
+        "tabix_index": "variants.tsv.gz.tbi",
+        "table": "variants.tsv.gz"
+      }
+    },
+    "reference_sequence": {
+      "assembly": "GRCh38",
+      "digest": "4a888f26490a07dc4449274cf0474f76981f1aa64e0e68f75bd339722901e4e5",
+      "format": "ogquery-byte-genome",
+      "format_version": "1.0",
+      "path": "/store-reader-contract/build/inputs/grch38.bytes",
+      "sha256": "5371e9438c79189fc2ec2f4580b6d91fffae98d1ddc1413312a8aa5326601b9b",
+      "source": {
+        "source": {
+          "path": "tests/cpra_contract_world.py"
+        }
+      }
+    },
+    "source_manifest": "/store-reader-contract/build/ragged_observed.sources/analyses.tsv",
+    "stored_effect_scale": "sd"
+  },
+  "reference_assembly": "GRCh38",
+  "regions": {
+    "path": "regions.tsv",
+    "sha256": "fbfa625f88899b8cbc42f8ced0548c89d1759fd6c0673b278596c670b15b9de9"
+  },
+  "release_id": "ragged_observed",
+  "store_id": "contract"
+}

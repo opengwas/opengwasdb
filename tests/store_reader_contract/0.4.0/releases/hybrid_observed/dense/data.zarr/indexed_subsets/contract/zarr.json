@@ -1,0 +1,39 @@
+{
+  "attributes": {
+    "indexed_subset_schema": 1,
+    "indexed_subset_name": "contract",
+    "statistic_profile": "full_statistic",
+    "encoding": {
+      "version": 3,
+      "z": {
+        "kind": "int16_fixed",
+        "scale": 1024
+      },
+      "se": {
+        "kind": "int8_residual",
+        "residual_range": 1.0
+      },
+      "eaf": {
+        "kind": "int8_residual",
+        "residual_range": 0.5
+      }
+    },
+    "reference_assembly": "hg38",
+    "source_store_id": "contract-dense",
+    "source_release_id": "hybrid_observed",
+    "source_format_version": "0.4.0",
+    "n_analyses": 4,
+    "n_subset_variants": 81,
+    "input_sha256": "5a8f8ee150a9d71a2b49970bc68537ed5d97b17cadf4328b9a5f7768415864ba",
+    "requested_count": 81,
+    "resolved_count": 81,
+    "absent_count": 0,
+    "overflow_only_count": 0,
+    "overflow_only_sample": [],
+    "builder_version": "store-reader-contract",
+    "created_at": "2026-11-24T00:00:00+00:00",
+    "order": "analysis,variant"
+  },
+  "zarr_format": 3,
+  "node_type": "group"
+}
