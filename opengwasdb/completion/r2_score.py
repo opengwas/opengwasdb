@@ -22,9 +22,10 @@ from __future__ import annotations
 
 import importlib
 import json
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -90,14 +91,35 @@ class GramCacheRefused(ValueError):
     """A Gram cache that is not ready, or not of the panel block it is asked for."""
 
 
+#: How many tag sets' factors a block's basis keeps (`ScoreBasis.solved`): enough for the
+#: few a Dense source's Analyses share, each a components-square matrix (stores#601).
+_SOLVED_TAG_SETS = 4
+
+
+@dataclass
+class _Solved:
+    """One tag set's Cholesky factor, and each target's quadratic form once solved (NaN
+    until then), in block rows."""
+
+    lower: np.ndarray
+    forms: np.ndarray
+
+
 @dataclass(frozen=True)
 class ScoreBasis:
     """One block's score basis: ``w`` (rows by components), its row variance ``d``, and,
-    from a Gram cache, ``I + sum over every row of w w' / (1 - d)`` (or None)."""
+    from a Gram cache, ``I + sum over every row of w w' / (1 - d)`` (or None).
+
+    ``solved`` keeps the factors of the tag sets last scored, by tags and weights: a
+    block's Analyses from one source mostly share them, and the factor is the score's
+    whole cost (stores#601, 97% of a Pan-UKB EUR completion's time)."""
 
     w: np.ndarray
     d: np.ndarray
     gram: np.ndarray | None = None
+    solved: OrderedDict[tuple[bytes, bytes | None], _Solved] = field(
+        default_factory=OrderedDict, init=False, repr=False, compare=False
+    )
 
 
 def score_basis(values: np.ndarray, vectors: np.ndarray, panel_n: int) -> ScoreBasis:
@@ -126,8 +148,30 @@ def predicted_r2(
     basis: ScoreBasis, tags: np.ndarray, targets: np.ndarray, weights: np.ndarray | None
 ) -> np.ndarray:
     """Each target's score given the tags (block row indices), each tag weighted by
-    ``weights`` (``a``; None for one each)."""
+    ``weights`` (``a``; None for one each). A tag set and weights scored before in this
+    block reuse its factor and any target's form already solved (`ScoreBasis.solved`)."""
     a = np.ones(len(tags)) if weights is None else np.asarray(weights, dtype=np.float64)
+    tags = np.asarray(tags, dtype=np.int64)
+    targets = np.asarray(targets, dtype=np.int64)
+    key = (tags.tobytes(), None if bool((a == 1.0).all()) else a.tobytes())
+    solved = basis.solved.get(key)
+    if solved is None:
+        solved = _Solved(_factor(basis, tags, a), np.full(len(basis.d), np.nan))
+        basis.solved[key] = solved
+        while len(basis.solved) > _SOLVED_TAG_SETS:
+            basis.solved.popitem(last=False)
+    else:
+        basis.solved.move_to_end(key)
+    unsolved = np.unique(targets[np.isnan(solved.forms[targets])])
+    if len(unsolved):
+        solved.forms[unsolved] = _forms(solved.lower, basis.w[unsolved].T)
+    scores: np.ndarray = basis.d[targets] - solved.forms[targets]
+    return scores
+
+
+def _factor(basis: ScoreBasis, tags: np.ndarray, a: np.ndarray) -> np.ndarray:
+    """The Cholesky factor of ``I + sum over tags of a w w' / (1 - a d)``, directly or from
+    the Gram cache, whichever touches fewer rows."""
     w, d = basis.w, basis.d
     reweighted = np.flatnonzero(a < 1.0)
     n_absent = len(d) - len(tags)
@@ -137,8 +181,7 @@ def predicted_r2(
         rows = w[tags] * np.sqrt(a / (1.0 - a * d[tags]))[:, None]
         gram = rows.T @ rows
         gram.flat[:: len(gram) + 1] += 1.0
-    scores: np.ndarray = d[targets] - inverse_quadratic_forms(gram, w[targets].T)
-    return scores
+    return _linalg.cholesky(gram, lower=True, check_finite=False)
 
 
 def _cached_complement(
@@ -420,11 +463,9 @@ class _Linalg(Protocol):
 _linalg = cast(_Linalg, importlib.import_module("scipy.linalg"))
 
 
-def inverse_quadratic_forms(matrix: np.ndarray, vectors: np.ndarray) -> np.ndarray:
-    """``v' matrix^-1 v`` for each column ``v`` of ``vectors``, through the Cholesky
-    factor of ``matrix``, which must be symmetric positive definite: a triangular solve,
-    several times faster than a general one on a block's matrix."""
-    lower = _linalg.cholesky(matrix, lower=True, check_finite=False)
+def _forms(lower: np.ndarray, vectors: np.ndarray) -> np.ndarray:
+    """``v' (L L')^-1 v`` for each column ``v`` of ``vectors``, ``L`` the Cholesky factor
+    ``lower``: a triangular solve, several times faster than a general one."""
     x = _linalg.solve_triangular(lower, vectors, lower=True, check_finite=False)
     forms: np.ndarray = np.einsum("ij,ij->j", x, x)
     return forms
