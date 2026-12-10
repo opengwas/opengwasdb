@@ -1,0 +1,486 @@
+---
+title: "Reference Completion on the Pan-UKB EUR panel: fit size, r2_pred calibration and cost"
+subtitle: "opengwasdb#579 · held-out calibration on OGS-00009 (UK Biobank) and OGS-00017 (FinnGen)"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    embed-resources: true
+    theme: cosmo
+    fig-format: png
+    fig-dpi: 130
+jupyter: python3
+---
+
+```{python}
+#| echo: false
+import json
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+from IPython.display import Markdown
+from matplotlib.colors import LinearSegmentedColormap, LogNorm
+from matplotlib.ticker import MaxNLocator
+
+D = json.loads(Path("opengwasdb_579_completion_calibration.json").read_text())
+S = {s["label"]: s for s in D["stores"]}
+U, F = S["OGS-00009"], S["OGS-00017"]
+NAMES = {"OGS-00009": "OGS-00009 · UK Biobank (the panel's own cohort)",
+         "OGS-00017": "OGS-00017 · FinnGen (another population)"}
+
+INK, INK2, GRID, AXIS, SURFACE = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#ffffff"
+SERIES = ["#257de0", "#f47230", "#00b894"]  # categorical slots 1-3, validated all-pairs
+CMAP = LinearSegmentedColormap.from_list(
+    "seq", ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"])
+plt.rcParams.update({
+    "font.family": "DejaVu Sans", "font.size": 10, "axes.edgecolor": AXIS,
+    "axes.labelcolor": INK2, "xtick.color": INK2, "ytick.color": INK2,
+    "axes.titlecolor": INK, "figure.facecolor": SURFACE, "axes.facecolor": SURFACE,
+    "axes.spines.top": False, "axes.spines.right": False,
+})
+
+
+def cal(store, fit, score, scheme="all"):
+    return store["calibration"][scheme][f"fit{fit}"][score]
+
+
+def band(store, fit, score, lo):
+    return next(b for b in cal(store, fit, score)["bands"] if b["lo"] == lo)
+
+
+def tim(store, key):
+    return store["timings"][f"{key}_s"]
+
+
+def f2(x):
+    return f"{x:.2f}"
+
+
+def f3(x):
+    return f"{x:.3f}"
+
+
+def table(headers, rows):
+    out = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+    out += ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
+    return Markdown("\n".join(out))
+
+
+def prod(store, step, new=False):
+    """Mean production-shaped seconds per Analysis x block; ``new``: tag sets not seen before."""
+    return store["timings"][f"prod_{step}{'_new' if new else ''}_s"]["mean"]
+
+
+# Now: fit 200 and the 95% score, every Analysis paying its own factor (run-f predates PR #577).
+NOW = {s: prod(S[s], "fit200") + prod(S[s], "score95", new=True) for s in S}
+# A setting: fit k and the score on its k components, with PR #577's per-tag-set memo.
+FITS = D["fits"]
+FIT = {"200": "fit 200", "500": "fit 500", "full": "full fit"}
+AT = {"200": "at fit 200", "500": "at fit 500", "full": "for the full fit"}
+COST = {(s, k): prod(S[s], f"fit{k}") + prod(S[s], f"score{k}") for s in S for k in FITS}
+SPEED = {(s, k): NOW[s] / COST[(s, k)] for (s, k) in COST}
+K90, K95 = U["timings"]["k90"], U["timings"]["k95"]
+
+
+def achieved(store, fit):
+    return cal(store, fit, f"r{fit}")["achieved"]
+
+
+RECOVER = {s: (achieved(S[s], "500") - achieved(S[s], "200"))
+              / (achieved(S[s], "full") - achieved(S[s], "200")) for s in S}
+
+
+def overstated(store, fit, score, lo=0.5, hi=0.9):
+    gaps = [b["predicted"] - b["achieved"] for b in cal(store, fit, score)["bands"]
+            if "predicted" in b and b["lo"] >= lo and b["hi"] <= hi]
+    return f"{min(gaps):.2f}–{max(gaps):.2f}"
+
+
+fcommon = F["beta"]["cases_ge_1000"]["common"] if "cases_ge_1000" in F["beta"] else F["beta"]["all"]["common"]
+```
+
+::: {.callout-note}
+## Summary
+
+- **r2_pred as completion now computes it overstates the accuracy of what is imputed.**
+  The fit keeps 200 eigenvectors (opengwasdb#573), and the score is computed on the
+  block's 95%-variance basis (`{python} f"{K95['p10']:,.0f}–{K95['p90']:,.0f}"` components
+  in the middle 80% of blocks sampled). Targets scored 0.80–0.90 achieved
+  `{python} f2(band(U, 200, "r95", 0.8)["achieved"])` on UK Biobank and
+  `{python} f2(band(F, 200, "r95", 0.8)["achieved"])` on FinnGen. Because the imputed
+  SE is `s / sqrt(2pq · N · r2_pred)`, those SEs are too small.
+- **Scoring on the fit's own components calibrates the capped fits.** The mean gap between
+  predicted and achieved r2 is `{python} f3(cal(U, 500, "r500")["error"])` on UK Biobank
+  and `{python} f3(cal(F, 500, "r500")["error"])` on FinnGen at fit 500
+  (`{python} f3(cal(U, 500, "r500")["error_below_0_8"])` and
+  `{python} f3(cal(F, 500, "r500")["error_below_0_8"])` among targets predicted below 0.8),
+  against `{python} f3(cal(U, 200, "r95")["error"])` and
+  `{python} f3(cal(F, 200, "r95")["error"])` now. The uncapped full fit's own score
+  overstates below 0.8 (`{python} f3(cal(U, "full", "rfull")["error_below_0_8"])` and
+  `{python} f3(cal(F, "full", "rfull")["error_below_0_8"])`). Rescaling a smaller basis back
+  to the 95% one (the "corrected" score) is as wrong as the 95% score.
+- **More components, more accuracy, no bias.** Achieved r2 on held-out targets is
+  `{python} " / ".join(f3(cal(U, k, f"r{k}")["achieved"]) for k in FITS)` (fit 200 / fit
+  500 / full fit) on UK Biobank and
+  `{python} " / ".join(f3(cal(F, k, f"r{k}")["achieved"]) for k in FITS)` on FinnGen. Fit
+  500 recovers `{python} f"{RECOVER['OGS-00009']:.0%}"` and
+  `{python} f"{RECOVER['OGS-00017']:.0%}"` of the full fit's gain over fit 200. The slope
+  of true on imputed beta is
+  `{python} " / ".join(f2(U["beta"]["all"]["common"][f"slope_true_on_fit{k}"]) for k in FITS)`
+  on UK Biobank.
+- **Cost.** Scoring on the 95% basis is most of today's cost. Per Analysis × block, in
+  production's shape, fit 500 with its own score is
+  `{python} f"{SPEED[('OGS-00009', '500')]:.1f}"`× faster than now on UK Biobank and
+  `{python} f"{SPEED[('OGS-00017', '500')]:.1f}"`× on FinnGen; fit 200 is
+  `{python} f"{SPEED[('OGS-00009', '200')]:.0f}"`× and
+  `{python} f"{SPEED[('OGS-00017', '200')]:.0f}"`×; the full fit is
+  `{python} f"{1 / SPEED[('OGS-00009', 'full')]:.1f}"`× and
+  `{python} f"{1 / SPEED[('OGS-00017', 'full')]:.1f}"`× *slower* than now, its elastic net
+  on every component being the cost.
+- **Recommendation:** fit 500, with r2_pred scored on the fit's own 500 components, for
+  every EUR completion; amend ADR 0116. Its score is calibrated on both Stores and it is
+  faster than today's setting. The full fit is more accurate, at about
+  `{python} f"{COST[('OGS-00009', 'full')] / COST[('OGS-00009', '500')]:.0f}"`× fit 500's
+  cost and with a score that overstates its weaker fills.
+:::
+
+## What was asked
+
+Reference Completion fills an Analysis's unobserved panel variants block by block (ADR
+0029, ADR 0116). For each fill it stores `r2_pred`, a uint8 score of how much of the
+target's variance the block's observed variants (its *tags*) predict, and derives the SE
+from it:
+
+```text
+beta = z_imp × s / sqrt(2pq × N)          s: the tags' SE scale; p: panel EAF; N: sample_size
+SE   = s / sqrt(2pq × N × r2_pred)
+effective_n = N × r2_pred
+```
+
+So `r2_pred` is a calibrated quantity: users filter on it like an INFO score, and an
+overstated `r2_pred` gives an understated SE — imputed associations that look more
+significant than they are. ADR 0116 calibrated it on the 771-sample HGDP+1kGP EUR panel,
+before the fit was capped. On the Pan-UKB EUR panel a block keeps a median of
+`{python} f"{K90['median']:,.0f}"` components at 90% variance, the fit is capped at 200
+(opengwasdb#573), and the score still uses the 95% basis. This report measures whether the score still
+describes the fit, which fit size to use, and what each choice costs.
+
+## Design
+
+```{python}
+#| echo: false
+table(["", "value"], [
+    ["Stores", ", ".join(f"{s['label']} ({len(s['analyses'])} Analyses, {len(s['blocks'])} blocks, "
+                         f"{s['targets']:,} held-out targets)" for s in D["stores"])],
+    ["Panel", f"Pan-UKB EUR composite (OGL-00007), {D['panel']['blocks']:,} blocks; autosomal blocks sampled"],
+    ["Hold-out", f"{D['holdout']:.0%} of each Analysis's observed variants in a block; even Analyses "
+                 f"scattered, odd ones in contiguous runs of {D['run_length']} observed variants"],
+    ["Fits", "production `impute_z_block` on the block's 90%-variance eigensystem: cut to 200 "
+             "and to 500 components, and whole (the *full fit*, as before opengwasdb#573 capped it)"],
+    ["Scores", f"`predicted_r2` on the {D['score_variance']:.0%} basis (`r95`); on its leading 200, "
+               "500, or 90%-eigensystem-many components, matching each fit (`r200`, `r500`, `rfull`); "
+               "and those rescaled to the 95% row variance (`r200c`, `r500c`, `rfullc`)"],
+    ["Achieved accuracy", "squared correlation of imputed and true z over the targets in a band of predicted r2"],
+    ["Calibration error", "target-weighted mean absolute difference of achieved and predicted, over bands with ≥ 30 targets"],
+    ["Engine", f"opengwasdb {D['opengwasdb']}, `{D['git_rev'][:10]}`"],
+    ["Run", f"{D['started']} → {D['finished']} on {D['host']}, {D['nproc']} single-threaded workers, "
+            f"load average at start {D['load_average_at_start'][0]:.0f}"],
+])
+```
+
+The targets are variants the Analysis observed, so their truth is known. They are easier
+than production targets, which include panel variants the Analysis never measured; the
+contiguous runs make real gaps to narrow that difference. Most of these variants are null,
+so the comparison tests what `r2_pred` claims — the share of a target's variance its tags
+predict — rather than coverage at strong signals, which ADR 0116 measured on eQTLGen.
+
+## Calibration of r2_pred
+
+```{python}
+#| echo: false
+#| fig-cap: "Achieved against predicted r2, by band of predicted r2. A calibrated score lies on the dashed line; below it, the score overstates the imputation's accuracy and the SE is too small."
+fig, axes = plt.subplots(2, len(FITS), figsize=(4.6 * len(FITS), 9.2))
+for i, store in enumerate((U, F)):
+    for j, fit in enumerate(FITS):
+        ax = axes[i, j]
+        ax.plot([0, 1], [0, 1], ls=(0, (4, 3)), lw=1, color=INK2)
+        for colour, marker, (score, label) in zip(
+                SERIES, "os^", (("r95", "score on the 95% basis (now)"),
+                                ("r{k}", "score on the fit's own components"),
+                                ("r{k}c", "fit's components, rescaled to 95%"))):
+            bands = [b for b in cal(store, fit, score.format(k=fit))["bands"] if "predicted" in b]
+            x = [b["predicted"] for b in bands]
+            y = [b["achieved"] for b in bands]
+            ax.plot(x, y, color=colour, lw=2, marker=marker, ms=7, mec=SURFACE, mew=1.5,
+                    label=label)
+        ax.set_xlim(0, 1.02)
+        ax.set_ylim(0, 1.02)
+        ax.grid(color=GRID, lw=0.6)
+        ax.set_xlabel("Predicted r2 (mean in band)")
+        ax.set_ylabel("Achieved r2")
+        ax.set_title(f"{store['label']} · {FIT[fit]}", loc="left", fontsize=10.5)
+handles, labels = axes[0, 0].get_legend_handles_labels()
+fig.legend(handles, labels, loc="upper center", ncol=3, frameon=False, fontsize=9)
+fig.tight_layout(rect=(0, 0, 1, 0.95))
+plt.show()
+```
+
+```{python}
+#| echo: false
+rows = []
+for store in (U, F):
+    for fit in D["fits"]:
+        for score in ("r95", f"r{fit}", f"r{fit}c"):
+            c = cal(store, fit, score)
+            low = "—" if c["error_below_0_8"] is None else f3(c["error_below_0_8"])
+            rows.append([store["label"], FIT[fit], f"`{score}`", f3(c["error"]), low,
+                         f"{c['n_below_0_8']:,}", f3(c["mean_predicted"]), f3(c["achieved"])])
+table(["Store", "Fit", "Score", "Error", "Error, predicted < 0.8", "Targets < 0.8",
+       "Mean predicted", "Achieved"], rows)
+```
+
+The production score is worst out of sample: on FinnGen, whose LD differs from the Pan-UKB
+EUR panel's, targets scored 0.70–0.80 achieved
+`{python} f2(band(F, 200, "r95", 0.7)["achieved"])`. The score on the fit's own components
+tracks the dashed line on UK Biobank at fit 200 and fit 500. At the full fit both scores
+fall below it between 0.4 and 0.8: the uncapped fit achieves less there than either score
+predicts, though its overall error is small because most targets sit above 0.8. On FinnGen,
+at fit 500, the fit's own score still overstates by
+`{python} overstated(F, 500, "r500")` in the bands between 0.5 and 0.9: the panel's LD is
+not FinnGen's, and no basis removes that.
+
+Contiguous runs (real gaps) are imputed less accurately than scattered targets at every fit
+size, and the fit's own score overstates them a little more:
+
+```{python}
+#| echo: false
+rows = []
+for store in (U, F):
+    for fit in D["fits"]:
+        for score in ("r95", f"r{fit}"):
+            cells = [store["label"], FIT[fit], f"`{score}`"]
+            for scheme in ("scattered", "runs"):
+                c = cal(store, fit, score, scheme)
+                cells += [f3(c["error"]), f"{f3(c['mean_predicted'])} / {f3(c['achieved'])}"]
+            rows.append(cells)
+table(["Store", "Fit", "Score", "Error, scattered", "Predicted / achieved, scattered",
+       "Error, runs", "Predicted / achieved, runs"], rows)
+```
+
+## Accuracy: fit 200, fit 500 and the full fit
+
+Per (block, Analysis) pair, the achieved r2 of each fit on its held-out targets, grouped
+by how many components the block keeps at 90% variance and by the share of the block's
+panel variants the Analysis observed:
+
+```{python}
+#| echo: false
+def gain_cells(r):
+    full = (f3(r["fitfull"]), f"{r['gain_full_over_500']:+.3f}") if r.get("full_pairs") else ("—", "—")
+    return [r["pairs"], f3(r["fit200"]), f3(r["fit500"]), f"{r['gain']:+.3f}", *full]
+
+
+rows = []
+for store in (U, F):
+    g = store["gains"]
+    for r in g["by_k90"]:
+        hi = "+" if r["hi"] >= 100_000 else f"–{r['hi']:,}"
+        rows.append([store["label"], f"{r['lo']:,}{hi} components", *gain_cells(r)])
+    for r in g["by_tag_share"]:
+        rows.append([store["label"], f"{r['lo']:.0%}–{min(r['hi'], 1):.0%} observed", *gain_cells(r)])
+table(["Store", "Group", "Pairs", "Fit 200", "Fit 500", "Gain, 500 over 200", "Full fit",
+       "Gain, full over 500"], rows)
+```
+
+Fit 500 gains most where a block needs many components and the Analysis observes enough of
+it (correlation of the gain with components × observed share:
+`{python} f2(U["gains"]["corr_gain_k90_x_share"])` on UK Biobank,
+`{python} f2(F["gains"]["corr_gain_k90_x_share"])` on FinnGen). It gains under 0.01 in
+`{python} f"{U['gains']['share_gain_below_0_01']:.0%}"` of UK Biobank pairs and
+`{python} f"{F['gains']['share_gain_below_0_01']:.0%}"` of FinnGen pairs. A block that
+keeps fewer than 300 components at 90% variance pays nothing for 500, because the cap only
+bites above it. Using 200 in some blocks would save time only where it costs the most accuracy.
+
+The full fit's further gain over fit 500 follows the same pattern: largest in the most
+complex blocks, and none where an Analysis observes under a fifth of the block's panel
+variants (`{python} f"{U['gains']['by_tag_share'][0]['gain_full_over_500']:+.3f}"` on UK
+Biobank), where the extra components have too few tags to fit.
+
+## Imputed beta against the observed beta
+
+```{python}
+#| echo: false
+#| fig-cap: "Imputed beta (fit 200, fit 500, full fit) against the observed beta of held-out variants with panel MAF ≥ 1%. Dashed line: y = x. Imputation shrinks toward zero by design, so the clouds are flatter than y = x; the calibration slope is true on imputed."
+panels = [(U, "all", NAMES["OGS-00009"])]
+for key, label in (("cases_ge_1000", "endpoints with ≥ 1,000 cases"),
+                   ("cases_lt_1000", "endpoints with < 1,000 cases")):
+    if key in F["beta"]:
+        panels.append((F, key, f"OGS-00017 · FinnGen, {label}"))
+fig, axes = plt.subplots(len(panels), len(FITS), figsize=(4.4 * len(FITS) + 1.2, 4.5 * len(panels)),
+                         squeeze=False)
+for i, (store, key, title) in enumerate(panels):
+    b = store["beta"][key]
+    lim = b["common"]["lim"]
+    edges = np.linspace(-lim, lim, len(b["hist"]["true_vs_fit200"]) + 1)
+    for j, fit in enumerate(FITS):
+        ax = axes[i, j]
+        h = np.ma.masked_equal(np.array(b["hist"][f"true_vs_fit{fit}"]).T, 0)
+        mesh = ax.pcolormesh(edges, edges, h, cmap=CMAP, norm=LogNorm(vmin=1), rasterized=True)
+        ax.plot([-lim, lim], [-lim, lim], ls=(0, (4, 3)), lw=1, color=INK2)
+        ax.set_aspect("equal")
+        ax.xaxis.set_major_locator(MaxNLocator(5))
+        ax.yaxis.set_major_locator(MaxNLocator(5))
+        ax.set_xlabel("Observed (true) beta")
+        ax.set_ylabel(f"Imputed beta, {FIT[fit]}")
+        c = b["common"]
+        ax.text(0.03, 0.97, f"r² = {c[f'r2_fit{fit}']:.3f}\nslope, true on imputed = "
+                f"{c[f'slope_true_on_fit{fit}']:.2f}", transform=ax.transAxes, va="top",
+                fontsize=9, color=INK, bbox=dict(boxstyle="round,pad=0.3", fc=SURFACE, ec=GRID))
+        if j == 0:
+            ax.set_title(f"{title} · {c['n']:,} targets", loc="left", fontsize=10)
+    fig.colorbar(mesh, ax=axes[i, :].tolist(), shrink=0.85, pad=0.02, label="targets per cell (log)")
+plt.show()
+```
+
+By MAF (all targets, every Analysis sampled):
+
+```{python}
+#| echo: false
+rows = []
+for store in (U, F):
+    for r in store["beta"]["all"]["by_maf"]:
+        rows.append([store["label"], f"{r['lo']:.1%}–{r['hi']:.1%}", f"{r['n']:,}",
+                     *(f3(r[f"r2_fit{k}"]) for k in FITS),
+                     " / ".join(f2(r[f"slope_true_on_fit{k}"]) for k in FITS)])
+table(["Store", "MAF", "Targets", *(f"r² vs truth, {FIT[k]}" for k in FITS),
+       "Slope true on imputed (" + " / ".join(FIT[k] for k in FITS) + ")"], rows)
+```
+
+```{python}
+#| echo: false
+uc = U["beta"]["all"]["common"]
+Markdown(
+    "No fit size biases beta on UK Biobank, MAF ≥ 1%: the slope of true on imputed is "
+    + ", ".join(f"{uc[f'slope_true_on_fit{k}']:.2f} {AT[k]}" for k in FITS)
+    + ", so the fit size changes the accuracy, not the scale. On FinnGen (endpoints with ≥ 1,000 "
+    "cases) it is " + ", ".join(f"{fcommon[f'slope_true_on_fit{k}']:.2f}" for k in FITS) + ": "
+    "imputed betas are too small out of population at every fit size, so the fit size does "
+    "not cause it. Candidates are the panel frequency in the beta conversion, the panel's LD, "
+    "and SAIGE's log-odds at extreme case-control imbalance; it is an open item on "
+    "opengwasdb#579.")
+```
+
+```{python}
+#| echo: false
+SUBSET = {"all": "all endpoints", "cases_ge_1000": "≥ 1,000 cases", "cases_lt_1000": "< 1,000 cases"}
+shares = [[SUBSET[k], f"{v['saige_band_share']:.1%}"] for k, v in F["beta"].items()]
+Markdown("FinnGen's own files hold beta ≈ −1 (between −1.06 and −0.94) for many variants in "
+         "endpoints with few cases (SAIGE's output at extreme case-control imbalance). "
+         "Share of FinnGen's held-out targets in that band, MAF ≥ 1%: "
+         + "; ".join(f"{k}: {v}" for k, v in shares)
+         + ". Those observed values are noise, and the bottom row's vertical stripe is them.")
+```
+
+## Cost
+
+What a completion pays for one Analysis in one block, single-threaded: the fit on every
+observed variant imputing every unobserved one, and the score of every unobserved one
+(production's shape, not the hold-out's). Mean seconds, with the 10th and 90th
+percentiles; a score's *new tag set* row is the cost when no earlier Analysis in the block
+had the same observed variants, which before PR #577 every Analysis paid.
+
+```{python}
+#| echo: false
+rows = []
+for store in (U, F):
+    t = store["timings"]
+    for key, label in (("fit200", "fit, 200 components"), ("fit500", "fit, 500 components"),
+                       ("fitfull", "fit, every 90%-variance component"),
+                       ("score95_new", "score, 95% basis, new tag set"),
+                       ("score200_new", "score, 200 components, new tag set"),
+                       ("score500_new", "score, 500 components, new tag set"),
+                       ("scorefull_new", "score, the full fit's components, new tag set")):
+        v = t[f"prod_{key}_s"]
+        rows.append([store["label"], label, f2(v["mean"]), f"{f2(v['p10'])}–{f2(v['p90'])}"])
+table(["Store", "Step", "Mean (s)", "p10–p90 (s)"], rows)
+```
+
+```{python}
+#| echo: false
+Markdown(" ".join(
+    f"In {s['label']}'s sampled blocks a median of {s['timings']['n_targets_prod']['median']:,.0f} "
+    f"rows per block are unobserved, and {s['timings']['tagset_new_share']:.0%} of its "
+    f"{len(s['analyses'])} sampled Analyses had a tag set no earlier one in the block had."
+    for s in D["stores"]))
+```
+
+Per Analysis × block, today's setting against each fit scored on its own components (with
+PR #577's memo, at this sample's tag-set sharing; below 1× is slower than now):
+
+```{python}
+#| echo: false
+rows = []
+for s in S:
+    rows.append([s, f2(NOW[s]), *(c for k in FITS for c in (f2(COST[(s, k)]), f"{SPEED[(s, k)]:.1f}×"))])
+table(["Store", "Now: fit 200, 95% score (s)",
+       *(c for k in FITS for c in (f"{FIT[k].capitalize()}, own score (s)", "Speed-up"))], rows)
+```
+
+Sixteen sampled Analyses share tag sets less often than a Store's thousands do, so the memo
+saves more in production than here.
+
+### Projected wall time per Store
+
+Each running completion's rate comes from its checkpoint, as it stood when it was stopped on
+10 December 2026, with four completions sharing one node. "Days now" is the whole panel at
+that rate. The projection divides it by the per-Analysis speed-up above: OGS-00009's for
+OGS-00009, -11 and -12, OGS-00017's for OGS-00017. It is a projection, not a measurement,
+and it errs both ways: reading blocks and writing fills are not in the speed-up and do not
+get faster (most for fit 200, whose kernel is smallest), while a whole Store shares more tag
+sets than this sample does.
+
+```{python}
+#| echo: false
+rows = []
+for label, r in D["rates"].items():
+    if r is None:
+        continue
+    basis = "OGS-00017" if label == "OGS-00017" else "OGS-00009"
+    now_days = r["blocks_total"] / r["blocks_per_hour"] / 24
+    rows.append([label, f"{r['blocks_per_hour']:.1f}", f"{r['blocks_done']} of {r['blocks_total']:,}",
+                 f"{now_days:.1f}", *(f"{now_days / SPEED[(basis, k)]:.1f}" for k in FITS)])
+table(["Store", "Blocks per hour now", "Blocks done", "Days now",
+       *(f"Days, {FIT[k]}" for k in FITS)], rows)
+```
+
+## Caveats
+
+- Held-out targets are variants the Analysis measured. Production targets
+  include panel variants the Analysis never observed, which sit in larger gaps; the
+  contiguous-run hold-out shows the direction (r2_pred overstates more there).
+- Both Stores have constant N per Analysis, so no tag is weighted. The weighted score of
+  variable-N Analyses (opengwasdb#579's per-variant N) is not tested here.
+- The timings are from one node under the load recorded above. The ratios between settings
+  are what the projections use; they leave out reading blocks and writing fills.
+- OGS-00009's Analyses are UK Biobank, the panel's own cohort: its LD matches best.
+  OGS-00017 is the out-of-sample case.
+
+## Reproduce
+
+```bash
+pixi run -e dev python benchmarks/benchmark_completion_calibration.py \
+    --store OGS-00009=/data/opengwasdb/stores-0.4.0/OGS-00009 \
+    --store OGS-00017=/data/opengwasdb/stores-0.4.0/OGS-00017 \
+    --rates OGS-00009=/data/opengwasdb/stores-0.4.0/OGS-00009 \
+    --rates OGS-00011=/data/opengwasdb/stores-0.4.0/OGS-00011 \
+    --rates OGS-00012=/data/opengwasdb/stores-0.4.0/OGS-00012 \
+    --rates OGS-00017=/data/opengwasdb/stores-0.4.0/OGS-00017 \
+    --blocks 40 --analyses 16 --nproc 40 \
+    --out docs/benchmark-output/opengwasdb_579_completion_calibration.json
+pixi run -e report quarto render docs/benchmark-output/opengwasdb_579_completion_calibration.qmd
+```
+
+Each Store root needs its completion checkpoint (`.store.opengwasdb.partial.checkpoint`),
+whose `cpra-panel/` holds the panel blocks matched to that Store.
