@@ -4,11 +4,12 @@ imputed beta and their costs (opengwasdb#579).
 On real Dense Store Releases and real composite EUR panel blocks (OGL-00007), each sampled
 Analysis's observed variants in a block are split: 20% held out as targets, the rest kept
 as tags. The held-out targets are imputed with the production fit (`impute_z_block`) at 200
-and at 500 eigenvectors, and scored with r2_pred five ways:
+and at 500 eigenvectors, and with every component the block keeps at 90% variance (`full`:
+the fit before opengwasdb#573 capped it). Each is scored with r2_pred:
 
 - `r95`: the production score, on the block's 95%-variance basis (`SCORE_VARIANCE`);
-- `r200`, `r500`: the same basis cut to its first 200 or 500 components, raw;
-- `r200c`, `r500c`: those, with each row's variance rescaled to the 95% basis's.
+- `r200`, `r500`, `rfull`: the same basis cut to the fit's components, raw;
+- `r200c`, `r500c`, `rfullc`: those, with each row's variance rescaled to the 95% basis's.
 
 The imputed beta is the production formula, `beta = z_imp * s / sqrt(2pq * N)` with `s`
 the tags' SE scale (`se_scale_s`), `p` the panel frequency and `N` the Analysis's
@@ -39,6 +40,7 @@ os.environ.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS
 
 import argparse
 import csv
+import dataclasses
 import json
 import platform
 import subprocess
@@ -62,13 +64,21 @@ PANEL = Path(
     "/data/opengwasdb/reference/panukb-hgdp1kgp-cpra-eur-ld-f22266a1/panel/EUR/cpra_panel.json"
 )
 CHECKPOINT = ".store.opengwasdb.partial.checkpoint"
-FITS = (200, 500)
-SCORES = ("r95", "r500c", "r500", "r200c", "r200")
+FITS = ("200", "500", "full")
+SCORES = ("r95", "rfullc", "rfull", "r500c", "r500", "r200c", "r200")
 BINS = (0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 1.01)
 MAF_BINS = (0.0, 0.001, 0.01, 0.05, 0.51)
 K90_BINS = (0, 300, 600, 1000, 1500, 100_000)
 SHARE_BINS = (0.0, 0.2, 0.35, 0.5, 0.7, 1.01)
 RUN = 40
+
+
+def _components(fit: str, available: int, k90: int) -> int:
+    """How many leading components fit ``fit`` keeps of ``available``: all of the 90%
+    eigensystem's for ``full``, else at most its size."""
+    return k90 if fit == "full" else min(int(fit), available)
+
+
 HOLDOUT = 0.2
 CASES_MIN = 1000
 HIST_BINS = 100
@@ -104,7 +114,7 @@ def _block_inputs(store: Path, name: str, analyses: np.ndarray, panel_n: dict[st
     pn = panel_n[name.removesuffix(".npz")]
     bases = {"r95": score_basis(v95, e95, pn)}
     for k in FITS:
-        kk = min(k, len(v95))
+        kk = _components(k, len(v95), len(v90))
         bases[f"r{k}"] = score_basis(v95[:kk], e95[:, :kk].copy(), pn)
     release = store / "store.opengwasdb"
     local, src = dc._match_source_rows(release, block.alids)
@@ -115,11 +125,33 @@ def _block_inputs(store: Path, name: str, analyses: np.ndarray, panel_n: dict[st
     se = np.full_like(z, np.nan)
     z[local, :] = dc._by_row(cells.z, reader.n_analyses)[:, analyses]
     se[local, :] = dc._by_row(cells.se, reader.n_analyses)[:, analyses]
-    return block.eaf_for_a1(), v90, e90, bases, z, se
+    # The production-shaped timing gets its own bases: their tag-set memo then holds only
+    # the block's production tag sets, as a completion's does (PR #577).
+    production = {k: dataclasses.replace(b) for k, b in bases.items()}
+    return block.eaf_for_a1(), v90, e90, bases, z, se, production
+
+
+def _production_timing(zj: np.ndarray, v90: np.ndarray, e90: np.ndarray, bases: Any) -> Any:
+    """What a completion pays for one Analysis in a block: the fit on every observed tag
+    imputing every unobserved row, and the score of every unobserved row. ``tagset_new``
+    is False when an earlier Analysis in this block had the same tags, whose factor the
+    score then reuses; a completion without the memo (before PR #577) pays the new cost."""
+    obs = np.flatnonzero(np.isfinite(zj))
+    unobs = np.flatnonzero(~np.isfinite(zj))
+    timing: dict[str, Any] = {
+        "tagset_new": (obs.astype(np.int64).tobytes(), None) not in bases["r95"].solved,
+        "n_targets_prod": len(unobs),
+    }
+    for k in FITS:
+        kk = _components(k, len(v90), len(v90))
+        _, timing[f"prod_fit{k}_s"] = _timed(impute_z_block, zj, e90[:, :kk], v90[:kk], min_cor=0.7)
+    for key in ("r95", *(f"r{k}" for k in FITS)):
+        _, timing[f"prod_score{key[1:]}_s"] = _timed(predicted_r2, bases[key], obs, unobs, None)
+    return timing
 
 
 def _one_analysis(j: int, ai: int, args: tuple[Any, ...], nref: float, seed: int) -> Any:
-    eaf, v90, e90, bases, z, se = args
+    eaf, v90, e90, bases, z, se, production = args
     zj = z[:, j]
     obs = np.flatnonzero(np.isfinite(zj))
     if len(obs) < 50:
@@ -129,11 +161,11 @@ def _one_analysis(j: int, ai: int, args: tuple[Any, ...], nref: float, seed: int
     masked = zj.copy()
     masked[held] = np.nan
     rec: dict[str, Any] = {"z": zj[held], "beta_true": zj[held] * se[held, j], "p": eaf[held]}
-    timing: dict[str, float] = {}
+    timing: dict[str, Any] = _production_timing(zj, v90, e90, production)
     s = se_scale_s(se[tags, j], eaf[tags], nref)
     h = 2.0 * eaf[held] * (1.0 - eaf[held])
     for k in FITS:
-        kk = min(k, len(v90))
+        kk = _components(k, len(v90), len(v90))
         (pred, _), timing[f"fit{k}_s"] = _timed(
             impute_z_block, masked, e90[:, :kk], v90[:kk], min_cor=0.7
         )
@@ -146,7 +178,7 @@ def _one_analysis(j: int, ai: int, args: tuple[Any, ...], nref: float, seed: int
     for k in FITS:
         sub = bases[f"r{k}"]
         rec[f"r{k}c"] = np.clip(rec[f"r{k}"] / sub.d[held] * full.d[held], 0.0, None)
-    timing.update(n_rows=len(zj), n_tags=len(tags), k90=len(v90), k95=len(full.d))
+    timing.update(n_rows=len(zj), n_tags=len(tags), k90=len(v90), k95=full.w.shape[1])
     return rec, timing
 
 
@@ -209,7 +241,9 @@ def calibration(d: dict[str, np.ndarray], fit: int, score: str, sel: np.ndarray)
 
 
 def gains(d: dict[str, np.ndarray]) -> dict[str, Any]:
-    """Fit 500 against fit 200 per (block, Analysis) pair, by its LD complexity and coverage."""
+    """Fit 500 against fit 200, and the full fit beside them, per (block, Analysis) pair, by
+    the block's LD complexity and the Analysis's coverage. Pairs are those both capped fits
+    filled; the full fit's r2 is over its own fills there (NaN where it filled none)."""
     key = d["block"] * 1_000_000 + d["ai"]
     both = np.isfinite(d["imp200"]) & np.isfinite(d["imp500"])
     pairs = []
@@ -225,10 +259,13 @@ def gains(d: dict[str, np.ndarray]) -> dict[str, Any]:
                 _r2(d["imp200"][m], z),
                 _r2(d["imp500"][m], z),
                 int(m.sum()),
+                _r2(d["impfull"][m][full], z[full])
+                if (full := np.isfinite(d["impfull"][m])).sum() >= 100
+                else np.nan,
             )
         )
     a = np.array(pairs, dtype=float)
-    k90, share, r200, r500, n = a.T
+    k90, share, r200, r500, n, rfull = a.T
     gain = r500 - r200
 
     def by(values: np.ndarray, edges: tuple[float, ...]) -> list[dict[str, Any]]:
@@ -244,6 +281,7 @@ def gains(d: dict[str, np.ndarray]) -> dict[str, Any]:
                         "fit200": float(np.average(r200[s], weights=n[s])),
                         "fit500": float(np.average(r500[s], weights=n[s])),
                         "gain": float(np.average(gain[s], weights=n[s])),
+                        **_full_columns(rfull[s], r500[s], n[s]),
                     }
                 )
         return rows
@@ -258,9 +296,30 @@ def gains(d: dict[str, np.ndarray]) -> dict[str, Any]:
     }
 
 
+def _full_columns(rfull: np.ndarray, r500: np.ndarray, n: np.ndarray) -> dict[str, Any]:
+    ok = np.isfinite(rfull)
+    if not ok.any():
+        return {"full_pairs": 0}
+    return {
+        "full_pairs": int(ok.sum()),
+        "fitfull": float(np.average(rfull[ok], weights=n[ok])),
+        "gain_full_over_500": float(np.average(rfull[ok] - r500[ok], weights=n[ok])),
+    }
+
+
 def _hist(x: np.ndarray, y: np.ndarray, lim: float) -> list[list[int]]:
     counts, _, _ = np.histogram2d(x, y, bins=HIST_BINS, range=[[-lim, lim], [-lim, lim]])
     return counts.astype(int).tolist()
+
+
+def _against_truth(fit: str, x: np.ndarray, t: np.ndarray) -> dict[str, Any]:
+    """r2 and slope of true on imputed beta over the targets ``fit`` filled."""
+    f = np.isfinite(x)
+    return {
+        f"n_fit{fit}": int(f.sum()),
+        f"r2_fit{fit}": _r2(x[f], t[f]),
+        f"slope_true_on_fit{fit}": float(np.polyfit(x[f], t[f], 1)[0]),
+    }
 
 
 def beta_accuracy(d: dict[str, np.ndarray], sel: np.ndarray) -> dict[str, Any]:
@@ -274,9 +333,7 @@ def beta_accuracy(d: dict[str, np.ndarray], sel: np.ndarray) -> dict[str, Any]:
             continue
         row: dict[str, Any] = {"lo": lo, "hi": min(hi, 0.5), "n": int(m.sum())}
         for k in FITS:
-            x, t = d[f"beta{k}"][m], d["beta_true"][m]
-            row[f"r2_fit{k}"] = _r2(x, t)
-            row[f"slope_true_on_fit{k}"] = float(np.polyfit(x, t, 1)[0])
+            row.update(_against_truth(k, d[f"beta{k}"][m], d["beta_true"][m]))
         row["r2_fit200_fit500"] = _r2(d["beta200"][m], d["beta500"][m])
         by_maf.append(row)
     common = ok & (maf >= 0.01)
@@ -289,29 +346,37 @@ def beta_accuracy(d: dict[str, np.ndarray], sel: np.ndarray) -> dict[str, Any]:
         "common": {"n": int(common.sum()), "lim": lim},
         "saige_band_share": float(np.mean((t > SAIGE_BAND[0]) & (t < SAIGE_BAND[1]))),
         "hist": {
-            "true_vs_fit200": _hist(t, d["beta200"][common], lim),
-            "true_vs_fit500": _hist(t, d["beta500"][common], lim),
+            **{
+                f"true_vs_fit{k}": _hist(t[f], x[f], lim)
+                for k in FITS
+                if (f := np.isfinite(x := d[f"beta{k}"][common])).any()
+            },
             "fit200_vs_fit500": _hist(d["beta200"][common], d["beta500"][common], lim),
         },
     }
     for k in FITS:
-        x = d[f"beta{k}"][common]
-        out["common"][f"r2_fit{k}"] = _r2(x, t)
-        out["common"][f"slope_true_on_fit{k}"] = float(np.polyfit(x, t, 1)[0])
+        out["common"].update(_against_truth(k, d[f"beta{k}"][common], t))
     out["common"]["r2_fit200_fit500"] = _r2(d["beta200"][common], d["beta500"][common])
     return out
 
 
 def timing_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Seconds per Analysis x block. ``prod_score*_new_s`` are the scores of tag sets not
+    seen before in the block: what every Analysis paid before PR #577's memo."""
     keys = [k for k in rows[0] if k.endswith("_s")]
-    out: dict[str, Any] = {"pairs": len(rows)}
-    for k in keys:
-        v = np.array([r[k] for r in rows])
-        out[k] = {
+    new = [r for r in rows if r["tagset_new"]]
+    out: dict[str, Any] = {"pairs": len(rows), "tagset_new_share": len(new) / len(rows)}
+    columns = [(k, k, rows) for k in keys]
+    columns += [
+        (k.removesuffix("_s") + "_new_s", k, new) for k in keys if k.startswith("prod_score")
+    ]
+    for name, k, subset in columns:
+        v = np.array([r[k] for r in subset])
+        out[name] = {
             q: float(np.percentile(v, p)) for q, p in (("p10", 10), ("median", 50), ("p90", 90))
         }
-        out[k]["mean"] = float(v.mean())
-    for k in ("k90", "k95", "n_rows", "n_tags"):
+        out[name]["mean"] = float(v.mean())
+    for k in ("k90", "k95", "n_rows", "n_tags", "n_targets_prod"):
         v = np.array([r[k] for r in rows])
         out[k] = {
             "median": float(np.median(v)),
@@ -332,6 +397,7 @@ def checkpoint_rate(root: Path) -> dict[str, Any] | None:
     hours = (times[-1] - times[0]) / 3600
     params = json.loads((root / CHECKPOINT / "build_params.json").read_text())
     return {
+        "blocks_total": sum(1 for _ in (root / CHECKPOINT / "cpra-panel").glob("*/*.npz")),
         "blocks_done": len(times),
         "first": datetime.fromtimestamp(times[0], UTC).isoformat(timespec="minutes"),
         "last": datetime.fromtimestamp(times[-1], UTC).isoformat(timespec="minutes"),
@@ -349,6 +415,10 @@ def _store_jobs(
     cpra = root / CHECKPOINT / "cpra-panel"
     names = sorted(str(p.relative_to(cpra)) for p in cpra.glob("*/*.npz"))
     names = [n for n in names if n.split("/")[0] not in ("X", "Y", "MT")]
+    if len(names) < n_blocks:
+        raise SystemExit(
+            f"{root}: {len(names)} autosomal panel blocks under {cpra}, not {n_blocks}"
+        )
     rng = np.random.default_rng(seed)
     chosen = sorted(rng.choice(names, n_blocks, replace=False).tolist())
     rows = list(csv.DictReader((root / "store.opengwasdb" / "analyses.tsv").open(), delimiter="\t"))

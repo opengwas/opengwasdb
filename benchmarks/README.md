@@ -1238,6 +1238,45 @@ cannot be mistaken about which format a latency column describes.
 
 ---
 
+### `benchmark_completion_calibration.py` (#579)
+
+Calibrates Reference Completion on the Pan-UKB EUR panel against the fit size. On real
+Dense Store Releases and the composite EUR panel blocks in each Store's completion
+checkpoint, it holds out 20% of each sampled Analysis's observed variants in a block,
+imputes them with the production fit at 200 and at 500 eigenvectors, and scores them with
+`predicted_r2` on the 95% basis and on the fit-sized bases. It also converts the imputed z
+to beta as completion does, and times each fit and score in production's shape (every
+observed tag, every unobserved target, PR #577's per-tag-set memo). With `--rates` it reads
+each named completion's observed rate from its checkpoint.
+
+**Output file written to `docs/benchmark-output/`:**
+
+| File | Description |
+|---|---|
+| `opengwasdb_579_completion_calibration.json` | Aggregates only: calibration by band, fit-size gains, beta accuracy, histograms for the figures, timings, rates |
+
+The report `opengwasdb_579_completion_calibration.qmd` reads it. **Usage**, on the IEU
+compute node where the Stores and checkpoints live:
+
+```bash
+pixi run -e dev python benchmarks/benchmark_completion_calibration.py \
+    --store OGS-00009=/data/opengwasdb/stores-0.4.0/OGS-00009 \
+    --store OGS-00017=/data/opengwasdb/stores-0.4.0/OGS-00017 \
+    --rates OGS-00009=/data/opengwasdb/stores-0.4.0/OGS-00009 \
+    --rates OGS-00011=/data/opengwasdb/stores-0.4.0/OGS-00011 \
+    --rates OGS-00012=/data/opengwasdb/stores-0.4.0/OGS-00012 \
+    --rates OGS-00017=/data/opengwasdb/stores-0.4.0/OGS-00017 \
+    --blocks 40 --analyses 16 --nproc 40 \
+    --out docs/benchmark-output/opengwasdb_579_completion_calibration.json
+pixi run -e report quarto render docs/benchmark-output/opengwasdb_579_completion_calibration.qmd
+```
+
+A Store root without a checkpoint's `cpra-panel/` stops the run. The checkpoint is a
+completion's working state and is deleted when that completion publishes, so the run
+reproduces only while one exists.
+
+---
+
 ### `measure_pilot_releases.py`
 
 Records, for each Store Release named on the command line, what the #117
