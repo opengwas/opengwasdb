@@ -4,7 +4,7 @@
     "min_nulls": 2,
     "grid_n": 2000,
     "window_bp": 1,
-    "n_variants_used": 239,
+    "n_variants_used": 250,
     "observed_only": true,
     "method": "pleiodb-cml",
     "n_analyses": 4,

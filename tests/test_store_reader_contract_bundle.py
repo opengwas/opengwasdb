@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -145,6 +147,27 @@ def test_the_contract_test_names_what_the_world_wrote():
     assert contract.CPRA_OVERFLOW_ONLY == world.OVERFLOW_ONLY
     held = {s.cpra for s in world.SITES}
     assert contract.CPRA_ABSENT_INDEL not in held
+    assert contract.CPRA_INPUT_MTIME_NS == world.INPUT_MTIME_NS
+    assert contract.CPRA_LD_CHROMOSOMES == tuple(c for c in world.CONTIGS if c != "MT")
+    assert contract.CPRA_UNASSIGNED == world.UNASSIGNED
+
+
+def test_opengwasdb_ld_validate_passes_both_0_4_0_ld_resources(tmp_path: Path):
+    """`opengwasdb ld validate` passes the bundle's LD Store and its Genotype Store, the
+    latter placed beside its genotype inputs at their recorded mtime, as a reader places it."""
+    import cpra_contract_world as world
+    from contract_reader import BUNDLES
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    placed = Path(shutil.copytree(BUNDLES["0.4.0"] / "ld", tmp_path / "ld"))
+    for path in (placed / "genotypes").iterdir():
+        os.utime(path, ns=(world.INPUT_MTIME_NS, world.INPUT_MTIME_NS))
+    for store in ("ld_store", "genotype_store"):
+        result = CliRunner().invoke(app, ["ld", "validate", str(placed / store)])
+        assert result.exit_code == 0, (store, result.output)
+        assert "FAIL" not in result.output and "ok" in result.output, (store, result.output)
 
 
 def _contract_test_module() -> ModuleType:

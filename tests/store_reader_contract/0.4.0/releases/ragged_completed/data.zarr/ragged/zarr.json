@@ -3,7 +3,7 @@
     "layout": "ragged",
     "completion_state": "reference_completed",
     "n_analyses": 3,
-    "n_associations": 939
+    "n_associations": 706
   },
   "zarr_format": 3,
   "node_type": "group"

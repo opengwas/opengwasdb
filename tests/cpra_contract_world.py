@@ -34,32 +34,49 @@ written on every run and every machine.
 from __future__ import annotations
 
 import bz2
+import contextlib
 import gzip
+import hashlib
 import json
 import math
+import os
 import shutil
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-#: The contigs that hold sites, and the length each is written at.
-CONTIGS = {"1": 1_400_000, "2": 1_200_000, "X": 1_200_000}
+if TYPE_CHECKING:
+    from opengwasdb.ld.build.cpra_panel import BlockSpan
+
+#: The contigs that hold sites, and the length each is written at: as short as their sites
+#: allow, since the Byte Genome is committed raw (ogquery memory-maps it) and its size is
+#: their sum. MT is its real length, and haploid: its own keep and t_far in the Genotype
+#: Store (`write_ld`), so local LD's default r2 differs by chromosome.
+CONTIGS = {"1": 800_000, "2": 60_000, "X": 140_000, "MT": 16_569}
 #: Every other primary contig the genome holds, each as a stub.
-STUB_CONTIGS = (*(str(n) for n in range(3, 23)), "Y", "MT")
+STUB_CONTIGS = (*(str(n) for n in range(3, 23)), "Y")
 #: The background: GRCh38 position ``p`` of a site contig holds ``BACKGROUND[(p - 1) % 4]``.
 BACKGROUND = "TGCA"
 #: dbSNP's accession of each contig the table names.
-ACCESSION = {"1": "NC_000001.11", "2": "NC_000002.12", "X": "NC_000023.11"}
+ACCESSION = {
+    "1": "NC_000001.11", "2": "NC_000002.12", "X": "NC_000023.11", "MT": "NC_012920.1",
+}
 
-#: Where each contig's sites start, and the step between them: 1,001 bp, so successive
-#: sites cycle through the background's four bases.
-FIRST_POS = 1_000_001
+#: Where each contig's sites start, each 1 modulo 4 so a site's base is the background's
+#: first, and the step between them: 1,001 bp, so successive sites cycle through the
+#: background's four bases. Every site, panel-only ones included, is where GRCh38 has
+#: sequence (`opengwasdb/variants/grch38-assembly-gaps.tsv`): chromosome 1's past its gap
+#: at 535,989-585,988 and inside the hg19 chain block that puts hg19 `LIFT_OFFSET` behind
+#: GRCh38 (GRCh38 585,988 to 1,610,687); X's in PAR1, between its gaps at 44,822-94,821 and
+#: 133,872-222,346.
+FIRST_POS = {"1": 600_001, "2": 10_001, "X": 94_825, "MT": 1_001}
 STEP = 1_001
 #: How many SNV sites each contig holds.
-N_SNVS = {"1": 160, "2": 40, "X": 40}
+N_SNVS = {"1": 160, "2": 40, "X": 39, "MT": 12}
 
 #: The CPRA lengths, in bytes, of the insertions: either side of the CPRA sidecar's 24-byte
 #: key and of the 0.2 series' 32-byte slot (`ogquery.digests.PROBED_ALID_LENGTHS`), and two
@@ -72,6 +89,11 @@ LONG_CPRA_AFTER = (12, 30, 51, 77, 98, 121, 143)
 MULTI_ALLELIC_AFTER = 60
 #: The deletion, half a step after this chr1 site.
 DELETION_AFTER = 90
+
+
+def _multi_pos() -> int:
+    """The multi-allelic site's position."""
+    return FIRST_POS["1"] + MULTI_ALLELIC_AFTER * STEP + STEP // 2
 
 
 def ref_at(chrom: str, pos: int) -> str:
@@ -117,17 +139,17 @@ def _sites() -> tuple[Site, ...]:
     spelt: list[tuple[str, int, str, str]] = []
     for chrom, n in N_SNVS.items():
         for i in range(n):
-            pos = FIRST_POS + i * STEP
+            pos = FIRST_POS[chrom] + i * STEP
             ref = ref_at(chrom, pos)
             spelt.append((chrom, pos, ref, other_base(ref, i)))
     half = STEP // 2
     for after, length in zip(LONG_CPRA_AFTER, LONG_CPRA_LENGTHS, strict=True):
-        pos = FIRST_POS + after * STEP + half
+        pos = FIRST_POS["1"] + after * STEP + half
         spelt.append(("1", pos, *_insertion("1", pos, length)))
-    multi = FIRST_POS + MULTI_ALLELIC_AFTER * STEP + half
+    multi = _multi_pos()
     ref = ref_at("1", multi)
     spelt += [("1", multi, ref, other_base(ref, k)) for k in range(3)]
-    deletion = FIRST_POS + DELETION_AFTER * STEP + half
+    deletion = FIRST_POS["1"] + DELETION_AFTER * STEP + half
     # Three bases deleted after the anchor: the background's period is four, so the last
     # deleted base differs from the anchor and the deletion cannot be left-aligned.
     ref = "".join(ref_at("1", deletion + k) for k in range(4))
@@ -146,12 +168,24 @@ SITES = _sites()
 SAMPLE_SIZE = 10_000
 #: The sites with a signal, by Analysis: their Z, so each Top-Hit tier holds rows.
 SIGNALS = {
-    "a": {20: 9.0, 21: -7.5, 70: 6.2, 150: -5.0, 200: 4.2},
+    # 20 and 22 are neighbours `a` observes in one LD block: one Clump of two rows.
+    "a": {20: 9.0, 22: -7.5, 70: 6.2, 150: -5.0, 200: 4.2},
     "b": {20: 8.0, 110: -6.4, 205: 5.2, 230: 4.0},
-    "c": {40: 7.0},
+    "c": {},  # `c`'s is placed where it observes a site (`_C_SIGNAL`)
     "d": {},
     "e": {},
 }
+#: `a`'s signals at sites only this world's layout places: two neighbouring MT sites, so a
+#: Clump forms on MT at its own n and t_far; and the multi-allelic site's first ALT, which no
+#: LD resource holds, so its row is unclumped (`n_unclumped_5e8`).
+_MT_FIRST = next(s.index for s in SITES if s.chrom == "MT")
+_X_FIRST = next(s.index for s in SITES if s.chrom == "X")
+_MULTI_FIRST = next(s.index for s in SITES if s.pos == _multi_pos())
+SIGNALS["a"].update({
+    _X_FIRST + 2: 6.8, _X_FIRST + 3: 6.1,  # a Clump of two rows on X (PAR1)
+    _MT_FIRST + 4: 7.2, _MT_FIRST + 5: 6.0,  # and on MT, at MT's own n and t_far
+    _MULTI_FIRST: 6.6,  # absent from the LD resources: unclumped
+})
 #: How far hg19 sits behind GRCh38 over chromosome 1's sites, by UCSC's chain (one block
 #: spans them): an hg19 row at ``p`` lifts to ``p + LIFT_OFFSET``, so a lifted row's
 #: `source_cpra` names another position.
@@ -164,7 +198,7 @@ def _is_snv(site: Site) -> bool:
 
 def _snv_number(site: Site) -> int:
     """A SNV's place among its contig's SNVs (`N_SNVS`)."""
-    return (site.pos - FIRST_POS) // STEP
+    return (site.pos - FIRST_POS[site.chrom]) // STEP
 
 
 #: Chromosome-1 SNVs only `c` observes: their row is its lifted one alone (state 2).
@@ -198,6 +232,11 @@ def _observes(analysis: str, site: Site) -> bool:
         # Missing cells: `b` leaves every seventh site and two of the long insertions out.
         return k % 7 != 3 and not (not _is_snv(site) and k % 2)
     return True
+
+
+#: `c`'s signal: a site it observes, so its 5e-8 tier holds a row no Clump does.
+_C_SIGNAL = next(s.index for s in SITES if s.index >= 40 and _observes("c", s))
+SIGNALS["c"][_C_SIGNAL] = 7.0
 
 
 def z_of(analysis: str, site: Site) -> float:
@@ -315,10 +354,6 @@ def _first_named(chrom: str, n: int) -> Site:
     return named[n]
 
 
-def _multi_pos() -> int:
-    return FIRST_POS + MULTI_ALLELIC_AFTER * STEP + STEP // 2
-
-
 #: The SNV dbSNP gives `DISPUTED_RSIDS`, and the SNVs the merged rsids point at.
 DISPUTED = _first_named("1", 7)
 MERGE_TARGETS = (_first_named("1", 25), _first_named("2", 3))
@@ -411,8 +446,21 @@ def write_vcf(path: Path, rows: Iterable[Row]) -> Path:
 
 _VCF_MANIFEST_HEADER = (
     "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
-    "\tsource_reader_capability\tsource_assembly\n"
+    "\tsource_reader_capability\tsource_assembly\tassigned_ancestry"
+    "\tancestry_assignment_method\n"
 )
+#: The LD resources' ancestry, and how an Analysis was assigned it.
+ANCESTRY = "EUR"
+ANCESTRY_METHOD = "source_trusted_no_af"
+#: The Analysis with no Assigned Ancestry: completion does not impute it, and `clump_store`
+#: does not clump it (`not_clumped.no_assigned_ancestry`), though its signal is in the 5e-8
+#: tier. Every other is EUR, so it is imputed and clumped.
+UNASSIGNED = "c"
+
+
+def _ancestry_columns(analysis: str) -> str:
+    """An Analysis's manifest `assigned_ancestry` and `ancestry_assignment_method`."""
+    return "\t" if analysis == UNASSIGNED else f"{ANCESTRY}\t{ANCESTRY_METHOD}"
 
 
 def write_vcf_manifest(directory: Path, analyses: dict[str, str], name: str) -> Path:
@@ -424,7 +472,7 @@ def write_vcf_manifest(directory: Path, analyses: dict[str, str], name: str) -> 
             write_vcf(source, rows_of(analysis))
         lines.append(
             f"{analysis}\t{source}\t{analysis}\t{SAMPLE_SIZE}\tsd\tdeclared_standardised"
-            f"\topengwasdb.gwas-vcf\t{assembly}\n"
+            f"\topengwasdb.gwas-vcf\t{assembly}\t{_ancestry_columns(analysis)}\n"
         )
     manifest = directory / f"{name}.tsv"
     manifest.write_text("".join(lines), encoding="utf-8")
@@ -463,13 +511,14 @@ def write_ssf_manifest(directory: Path) -> Path:
     """The Ragged manifest: one harmonised GWAS-SSF per Analysis, under ``directory``."""
     lines = [
         "analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build\tstored_effect_scale"
-        "\toriginal_sd_method\tsample_size_kind\tsample_size\n"
+        "\toriginal_sd_method\tsample_size_kind\tsample_size\tassigned_ancestry"
+        "\tancestry_assignment_method\n"
     ]
     for index, (analysis, assembly) in enumerate(ANALYSES.items()):
         write_ssf(directory / f"{analysis}.tsv.gz", rows_of(analysis))
         lines.append(
             f"{index}\t{analysis}\t{analysis}.tsv.gz\t{assembly}\tsd\tdeclared_standardised"
-            f"\ttotal\t{SAMPLE_SIZE}\n"
+            f"\ttotal\t{SAMPLE_SIZE}\t{_ancestry_columns(analysis)}\n"
         )
     manifest = directory / "analyses.tsv"
     manifest.write_text("".join(lines), encoding="utf-8")
@@ -478,70 +527,271 @@ def write_ssf_manifest(directory: Path) -> Path:
 
 # ── the panel ───────────────────────────────────────────────────────────────────────
 
-#: Panel-only sites, a quarter step after every third SNV of each contig: Reference
-#: Completion imputes them, rows no source observed.
+#: Panel-only sites, a quarter step after every third SNV of each contig: genotyped, so the
+#: LD resources hold them and Reference Completion imputes them, rows no source observed.
 PANEL_ONLY_EVERY = 3
-#: The panel's correlation between neighbouring rows of a block, and its sample count.
-PANEL_AR = 0.8
-PANEL_N = 1_000
-#: How many SNVs a block spans.
-BLOCK_SNVS = 40
+#: How many genotyped rows a block spans: one LD block of the genotypes, and one block of the
+#: completion panel.
+BLOCK_ROWS = 40
 
 
 @dataclass(frozen=True)
-class PanelRow:
+class GenotypedRow:
+    """A row of the world's genotypes: a site, or a panel-only site, spelt as its CPRA."""
+
     chrom: str
     pos: int
     ref: str
     alt: str
-    eaf: float
+
+    @property
+    def cpra(self) -> str:
+        return f"{self.chrom}:{self.pos}:{self.ref}:{self.alt}"
 
 
-def panel_rows(chrom: str) -> list[PanelRow]:
-    """A contig's panel: its SNVs but `D_ONLY`'s, which stay off it so that `d` is still
-    Overflow-only once the Hybrid is completed, and the panel-only sites, in position
-    order. EAF is ALT's."""
+def genotyped(chrom: str) -> list[GenotypedRow]:
+    """A contig's genotyped rows, in position order: every site but the multi-allelic one's
+    ALTs and `D_ONLY`'s, which stay off the LD resources (so the first is absent there and
+    `d` is still Overflow-only once the Hybrid is completed), and the panel-only sites."""
     rows = []
     for site in SITES:
-        if site.chrom != chrom or not _is_snv(site) or site.pos == _multi_pos():
+        if site.chrom != chrom or site.pos == _multi_pos() or site.index in D_ONLY:
             continue
-        if site.index in D_ONLY:
-            continue
-        rows.append(PanelRow(chrom, site.pos, site.ref, site.alt, eaf_of(site)))
-        if _snv_number(site) % PANEL_ONLY_EVERY == 0:
+        rows.append(GenotypedRow(chrom, site.pos, site.ref, site.alt))
+        if _is_snv(site) and _snv_number(site) % PANEL_ONLY_EVERY == 0:
             pos = site.pos + STEP // 4
             ref = ref_at(chrom, pos)
-            rows.append(PanelRow(chrom, pos, ref, other_base(ref, 1), round(0.1 + 0.8 * (
-                (site.index * 13) % 17) / 16, 4)))
+            rows.append(GenotypedRow(chrom, pos, ref, other_base(ref, 1)))
+    rows.sort(key=lambda r: (r.pos, r.ref, r.alt))
     return rows
 
 
-def write_panel(root: Path, ancestry: str = "EUR") -> Path:
-    """A panel keyed on read (`completion.ld_panel`): each contig's rows in blocks of
-    `BLOCK_SNVS` SNVs, each block an AR(1) LD of `PANEL_AR` between neighbours, its
-    eigendecomposition, and its sample count."""
+#: The genotyped samples, half of each sex (the psam's SEX: 1 male, 2 female).
+SAMPLES = tuple(f"s{n:03d}" for n in range(1, 201))
+SEXES = tuple("1" if n % 2 else "2" for n in range(len(SAMPLES)))
+#: MT's own keep: a strict subset of the samples, so its n, and so its t_far, differ from
+#: every other chromosome's in the Genotype Store (ADR 0109; #538).
+MT_KEEP = SAMPLES[:150]
+#: The one mtime every genotype input is written at. A Genotype Store pins its inputs by
+#: mtime, which git does not keep, so a reader gives them this before opening it (README).
+INPUT_MTIME_NS = 1_765_000_000_000_000_000
+#: The panel the LD resources are, and their scale and Partner Threshold: the Test Panel's
+#: (`tests/ld/build_fixtures.py`).
+PANEL_ID = "store-reader-contract-EUR"
+R_SCALE = 511
+T_PARTNER = 0.01
+#: Multipliers coprime with every haplotype count, one per block, so each block's
+#: haplotypes are a permutation of its own and blocks are near independent.
+_COPRIME = (3, 7, 11, 13, 17, 19, 21, 23, 27, 29, 31, 33, 37, 39, 41, 43)
+
+
+def _carries(haplotype: int, haplotypes: int, block: int, row: int, number: int) -> bool:
+    """Whether haplotype ``haplotype`` carries ALT at a block's ``row``-th row (``number``
+    its place on the contig). A formula, never a draw: each block ranks the haplotypes its own
+    way, and a row's carriers are an arc of that ranking, of its own frequency (0.2 to 0.5),
+    starting a little later than the row before's, so neighbouring rows share most of their
+    carriers (high r) and rows far apart in a block few; one call in 31 is flipped, so no
+    two rows are identical."""
+    rank = (haplotype * _COPRIME[block % len(_COPRIME)] + 37 * block) % haplotypes
+    x = (rank + 0.5) / haplotypes
+    frequency = 0.2 + 0.3 * ((number * 37) % 89) / 88
+    carries = (x + 0.025 * row) % 1.0 < frequency
+    return carries != ((haplotype * 131 + number * 17) % 31 == 0)
+
+
+def genotype_calls(chrom: str) -> np.ndarray:
+    """A contig's calls, rows by `SAMPLES`: ALT dosage 0, 1 or 2; MT haploid, 0 or 2, and
+    missing (-9) outside `MT_KEEP`, as a haploid conversion leaves an uncovered sample."""
+    rows = genotyped(chrom)
+    haploid = chrom == "MT"
+    haplotypes = len(SAMPLES) * (1 if haploid else 2)
+    calls = np.zeros((len(rows), len(SAMPLES)), dtype=np.int8)
+    for number in range(len(rows)):
+        block, row = divmod(number, BLOCK_ROWS)
+        alleles = np.array(
+            [_carries(h, haplotypes, block, row, number) for h in range(haplotypes)],
+            dtype=np.int8,
+        )
+        calls[number] = alleles * 2 if haploid else alleles[0::2] + alleles[1::2]
+    if haploid:
+        calls[:, len(MT_KEEP):] = -9
+    return calls
+
+
+def _keep(path: Path, iids: Sequence[str]) -> Path:
+    path.write_text("#IID\n" + "".join(f"{iid}\n" for iid in iids), encoding="utf-8")
+    return path
+
+
+def write_genotypes(directory: Path) -> tuple[Path, dict[str, Path]]:
+    """The keep file and one pgen fileset per contig, as a panel's conversion leaves them:
+    X with its drop record (none dropped: X's sites are in PAR1), and MT with its keep and
+    its conversion record (`tests/ld/test_build_ploidy.py` writes the same). Every file is
+    written at `INPUT_MTIME_NS`."""
+    import pgenlib
+
+    from opengwasdb.ld.build.inputs import Samples
+
+    directory.mkdir(parents=True)
+    keep = _keep(directory / "panel.keep", SAMPLES)
+    every = Samples(SAMPLES).sha256()
+    filesets = {}
     for chrom in CONTIGS:
-        rows = panel_rows(chrom)
-        block_dir = root / ancestry / chrom
-        block_dir.mkdir(parents=True)
-        for start in range(0, len(rows), BLOCK_SNVS):
-            block = rows[start : start + BLOCK_SNVS]
-            name = f"{block[0].pos}-{block[-1].pos}"
-            lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP\tREF"]
-            lines += [
-                f"{r.chrom}\t{r.chrom}:{r.pos}:{r.ref}:{r.alt}\t{r.ref}\t{r.alt}\t{r.eaf}"
-                f"\t{r.pos}\t" for r in block
-            ]
-            (block_dir / f"{name}.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
-            n = len(block)
-            ld = PANEL_AR ** np.abs(np.subtract.outer(np.arange(n), np.arange(n)))
-            values, vectors = np.linalg.eigh(ld)
-            np.savez_compressed(
-                block_dir / f"{name}.ldeig", values=values[::-1], vectors=vectors[:, ::-1]
-            )
-            (block_dir / f"{name}.provenance.json").write_text(
-                json.dumps({"n_individuals": PANEL_N}), encoding="utf-8"
-            )
+        prefix = directory / f"chr{chrom}"
+        pgen = prefix.with_suffix(".pgen")
+        calls = genotype_calls(chrom)
+        writer = pgenlib.PgenWriter(str(pgen).encode(), len(SAMPLES), len(calls), False)
+        for row in calls:
+            writer.append_biallelic(np.ascontiguousarray(row))
+        writer.close()
+        prefix.with_suffix(".pvar").write_text(
+            "#CHROM\tPOS\tID\tREF\tALT\tFILTER\n" + "".join(
+                f"{r.chrom}\t{r.pos}\t{r.cpra}\t{r.ref}\t{r.alt}\t.\n" for r in genotyped(chrom)
+            ),
+            encoding="utf-8",
+        )
+        prefix.with_suffix(".psam").write_text(
+            "#IID\tSEX\n" + "".join(f"{i}\t{x}\n" for i, x in zip(SAMPLES, SEXES, strict=True)),
+            encoding="utf-8",
+        )
+        if chrom == "X":
+            _x_drop_record(pgen, every)
+        if chrom == "MT":
+            _mt_conversion(pgen, len(calls))
+        filesets[chrom] = pgen
+    for path in directory.iterdir():
+        os.utime(path, ns=(INPUT_MTIME_NS, INPUT_MTIME_NS))
+    return keep, filesets
+
+
+def _x_drop_record(pgen: Path, samples_sha256: str) -> None:
+    """X's drop record, as `conversion.convert_x` writes it: nothing dropped (PAR1)."""
+    from opengwasdb.ld.build.conversion import X_MALE_HET_RULE
+
+    record = {
+        "chromosome": "X", "rule": X_MALE_HET_RULE, "dropped": 0, "sites": [],
+        "samples_sha256": samples_sha256,
+    }
+    pgen.with_suffix(".x-male-het.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def _mt_conversion(pgen: Path, variants: int) -> None:
+    """MT's keep and the record `haploid.convert` would write of it: every site kept."""
+    from opengwasdb.ld.build.inputs import Samples
+
+    keep = _keep(pgen.with_suffix(".keep"), MT_KEEP)
+    record = {
+        "chromosome": "MT", "rule": "the world's calls: every sample of MT_KEEP covered",
+        "mac_min": 10, "site_missing_max": None, "male_missing_max": None,
+        "records": variants, "not_passing": 0, "below_mac_across_all_samples": 0,
+        "universe": variants, "site_cut": 0, "male_cut": 0, "uncovered": 0,
+        "incomplete": 0, "below_mac": 0, "variants": variants, "samples": len(MT_KEEP),
+        "keep_sha256": hashlib.sha256(keep.read_bytes()).hexdigest(),
+        "samples_sha256": Samples(MT_KEEP).sha256(),
+    }
+    pgen.with_suffix(".conversion.json").write_text(
+        json.dumps({"provenance": record}), encoding="utf-8"
+    )
+
+
+@dataclass(frozen=True)
+class LdResources:
+    """The world's local LD: an LD Store of 1, 2 and X, and a Genotype Store of every
+    contig, MT with its own keep; both of the same genotypes, on the world's Byte Genome."""
+
+    ld_store: Path
+    genotype_store: Path
+
+
+def write_ld(root: Path, genome: Path) -> LdResources:
+    """Build both LD resources under ``root``: the genotypes in `genotypes/`, beside the
+    stores, which the Genotype Store pins by a path relative to itself."""
+    import opengwasdb.ld
+    from opengwasdb.ld.build import build_genotypes
+
+    keep, filesets = write_genotypes(root / "genotypes")
+    common = dict(
+        keep=keep, pcs=None, pc_source=None, k=0, info_min=None, panel_id=PANEL_ID,
+        ancestry="EUR", genotype_source="tests/cpra_contract_world.py: genotype formulas",
+        r_scale=R_SCALE, t_partner=T_PARTNER, byte_genome=genome,
+    )
+    diploid = tuple(path for chrom, path in filesets.items() if chrom != "MT")
+    ld_store = root / "ld_store"
+    opengwasdb.ld.build(opengwasdb.ld.BuildInputs(pgen=diploid, **common), ld_store)
+    genotype_store = root / "genotype_store"
+    build_genotypes(
+        opengwasdb.ld.BuildInputs(pgen=tuple(filesets.values()), **common), genotype_store
+    )
+    for store, kind in ((ld_store, "ld_store"), (genotype_store, "genotype_store")):
+        pin_build_record(store, kind)
+    return LdResources(ld_store, genotype_store)
+
+
+#: What a pinned LD resource's root record says of its build and its software: the same
+#: every run, so its bytes are, and so is its `provenance_sha256`, which a release's Clumps
+#: record to name the store they were clumped against.
+LD_STAMP = "2026-11-24T00:00:00Z"
+LD_SOFTWARE = "store-reader-contract"
+
+
+def pin_build_record(store: Path, kind: str) -> None:
+    """Re-stamp what a build records of when it ran, how long and on what software (its
+    `build` and `software`), before any release is clumped against the store: a release
+    records the hash of the record it was clumped against. The store's CPRA companion pins
+    the root's bytes, so it is derived again from the re-stamped root (ADR 0098: a local
+    companion, derived from the canonical arrays)."""
+    from opengwasdb.ld.store.assembly import derive_variant_companion
+
+    path = store / "zarr.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    companion = document["attributes"].pop("cpra_mmap")
+    shutil.rmtree(store / "variants" / "cpra_mmap")
+    assert set(companion) == {"generation"}, companion
+    record = document["attributes"][kind]
+    record["build"] = {
+        **record["build"], "created_at": LD_STAMP, "wall_seconds": 0.0, "peak_memory_bytes": 0,
+    }
+    record["software"] = dict.fromkeys(record["software"], LD_SOFTWARE)
+    path.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
+    derive_variant_companion(store, provenance_key=kind)
+
+
+def panel_blocks() -> list[BlockSpan]:
+    """The completion panel's blocks: each contig's genotyped rows, `BLOCK_ROWS` at a time."""
+    from opengwasdb.ld.build.cpra_panel import BlockSpan
+
+    spans = []
+    for chrom in CONTIGS:
+        rows = genotyped(chrom)
+        for start in range(0, len(rows), BLOCK_ROWS):
+            block = rows[start : start + BLOCK_ROWS]
+            spans.append(BlockSpan(chrom, block[0].pos, block[-1].pos))
+    return spans
+
+
+def write_panel(root: Path, ld: LdResources) -> Path:
+    """The completion panel, generated from the LD resources as the EUR composite is
+    (#539): the autosomes' blocks from the LD Store, X's (PAR1) and MT's from the Genotype
+    Store."""
+    from opengwasdb.ld.build.cpra_panel import (
+        GenotypeStoreSource,
+        composite_parts,
+        generate_composite,
+    )
+    from opengwasdb.ld.build.ld_store_source import LdStoreSource
+
+    # The panel records where each source was opened, and a completed release records the
+    # panel's digest: opened from their directory, by name, they are the same every run.
+    assert ld.ld_store.parent == ld.genotype_store.parent, ld
+    with (
+        contextlib.chdir(ld.ld_store.parent),
+        LdStoreSource.open(ld.ld_store.name) as ld_store,
+        GenotypeStoreSource.open(ld.genotype_store.name) as genotypes,
+    ):
+        generate_composite(
+            composite_parts(panel_blocks(), ld_store=ld_store, genotypes=genotypes),
+            root.resolve(), ancestry="EUR",
+        )
     return root
 
 
@@ -557,6 +807,7 @@ class Inputs:
     dbsnp: Path
     #: A copy of the committed chain, for the builders that take a `--chain-file`.
     chain: Path
+    ld: LdResources
     panel: Path
 
 
@@ -569,13 +820,20 @@ def input_paths(build_root: Path) -> tuple[Path, Path]:
 def write_inputs(root: Path) -> Inputs:
     root.mkdir(parents=True)
     genome = write_genome(input_paths(root.parent)[0])
+    ld = write_ld(ld_path(root.parent), genome)
     return Inputs(
         root=root,
         genome=genome,
         dbsnp=write_dbsnp(input_paths(root.parent)[1].parent, genome),
         chain=Path(shutil.copy(CHAINS / "hg19ToHg38.over.chain.gz", root)),
-        panel=write_panel(root / "panel"),
+        ld=ld,
+        panel=write_panel(root / "panel", ld),
     )
+
+
+def ld_path(build_root: Path) -> Path:
+    """Where `build` writes the LD resources and their genotypes under ``build_root``."""
+    return build_root / "ld"
 
 
 def _options(release_id: str) -> object:
@@ -709,4 +967,16 @@ def build(root: Path) -> dict[str, Path]:
             observed = make(inputs, root / f"{layout}_observed")
             built[f"{layout}_observed"] = observed
             built[f"{layout}_completed"] = complete(inputs, observed, root / f"{layout}_completed")
+    for release in built.values():
+        clump(inputs, release)
     return built
+
+
+def clump(inputs: Inputs, release: Path) -> Path:
+    """The Clumps of a release's 5e-8 tier, as a Store Release is given them after its build
+    (`opengwasdb clump`): every Analysis against the Genotype Store, its EUR LD resource,
+    which also holds MT with MT's own keep, so MT's rows clump at MT's n and t_far."""
+    from opengwasdb.clumps import clump_store
+
+    clump_store(release, {"EUR": inputs.ld.genotype_store})
+    return release

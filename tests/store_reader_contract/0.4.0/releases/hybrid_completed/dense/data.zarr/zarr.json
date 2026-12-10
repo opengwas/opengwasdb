@@ -3,11 +3,11 @@
     "layout": "dense",
     "completion_state": "reference_completed",
     "chunk_shape": [
-      320,
+      334,
       4
     ],
     "shard_shape": [
-      320,
+      334,
       4
     ],
     "compressor": {

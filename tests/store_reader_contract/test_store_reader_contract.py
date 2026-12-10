@@ -8,12 +8,15 @@ macOS and Windows. It imports nothing from opengwasdb's test helpers. Two bundle
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -22,11 +25,15 @@ from contract_reader import (
     BUNDLES,
     RELEASES,
     CpraNormalFormMismatch,
+    InputError,
     answers,
     differences,
     disagreements,
     expected,
     mismatches,
+    open_byte_genome,
+    open_genotype_store,
+    open_ld_store,
     open_query,
     open_store_release,
     readable_differences,
@@ -208,13 +215,13 @@ def test_the_0_3_0_bundle_holds_every_state_it_claims():
 #: merged rsid and the current rsid it answers, the CPRA dbSNP gives two rsids and the two,
 #: the multi-allelic rsid, and the deletion.
 CPRA_ALIASES = {"rs90001": "rs10030", "rs90002": "rs10177", "rs90003": "rs10177"}
-CPRA_DISPUTE = ("1:1009010:G:A", "rs30001", "rs30002")
+CPRA_DISPUTE = ("1:609010:G:A", "rs30001", "rs30002")
 CPRA_MULTI_ALLELIC = "rs5000"
-CPRA_DELETION = "1:1090591:CATG:C"
+CPRA_DELETION = "1:690591:CATG:C"
 #: A deletion of one base fewer at the same anchor, which no release holds, and the held
 #: deletion spelt with a shared trailing base, which the normal form trims.
-CPRA_ABSENT_INDEL = "1:1090591:CAT:C"
-CPRA_UNTRIMMED = "1:1090591:CATGG:CG"
+CPRA_ABSENT_INDEL = "1:690591:CAT:C"
+CPRA_UNTRIMMED = "1:690591:CATGG:CG"
 #: The Hybrid releases' Overflow-only Analysis.
 CPRA_OVERFLOW_ONLY = "d"
 
@@ -397,6 +404,175 @@ def test_a_miss_says_why(name: str):
             CPRA_UNTRIMMED, CPRA_DELETION)
 
 
+# ── the 0.4.0 bundle's Byte Genome, local LD and Clumps (#576) ─────────────────────
+
+#: The mtime every genotype input the Genotype Store pins is given before it is opened: git
+#: keeps no mtime, and the store refuses an input whose mtime is not the one it recorded.
+CPRA_INPUT_MTIME_NS = 1_765_000_000_000_000_000
+#: The chromosomes the LD Store holds; the Genotype Store holds them and MT, at MT's
+#: Effective Keep.
+CPRA_LD_CHROMOSOMES = ("1", "2", "X")
+#: The 0.4.0 Analysis with no Assigned Ancestry, so not clumped.
+CPRA_UNASSIGNED = "c"
+#: A test that reads genotypes through ogquery's `genotype` extra (pgenlib, threadpoolctl),
+#: which ogquery's suite runs on Linux and macOS and skips on Windows, as `genotype`.
+GENOTYPE = pytest.mark.genotype
+
+
+def test_the_0_4_0_genome_is_the_one_its_releases_were_built_on():
+    """`genome/grch38.bytes` is the Byte Genome every 0.4.0 release recorded and spelt its
+    CPRAs against: its digest is each release's, and each row's REF is its bases there."""
+    with open_byte_genome(CPRA / "genome" / "grch38.bytes") as genome:
+        genome.verify()
+        digest = genome.digest()
+        for name in CPRA_NAMES:
+            form = open_store_release(CPRA / "releases" / name).cpra_normal_form
+            assert form.sequence is not None and form.sequence.digest == digest, name
+            with open_query(CPRA / "releases" / name) as q:
+                rows = list(q.variants_table().values())
+                assert len(rows) > 200, (name, len(rows))
+                for row in rows:
+                    chrom, pos, ref, _alt = row["cpra"].split(":")
+                    start = int(pos) - 1  # `fetch` is 0-based, half-open
+                    assert genome.fetch(chrom, start, start + len(ref)) == ref, row["cpra"]
+
+
+def _place_ld(directory: Path, mtime_ns: int = CPRA_INPUT_MTIME_NS) -> Path:
+    """A copy of the bundle's `ld/` in `directory`, its genotype inputs at `mtime_ns`: at the
+    recorded one, what a reader does before opening the Genotype Store."""
+    placed = Path(shutil.copytree(CPRA / "ld", directory / "ld"))
+    for path in (placed / "genotypes").iterdir():
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+    return placed
+
+
+@pytest.fixture(scope="module")
+def placed_ld(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _place_ld(tmp_path_factory.mktemp("placed"))
+
+
+@GENOTYPE
+def test_the_genotype_store_refuses_its_inputs_as_git_leaves_them(tmp_path: Path):
+    """Why a reader places it first: an input whose mtime is not the recorded one."""
+    copied = _place_ld(tmp_path, CPRA_INPUT_MTIME_NS + 1)
+    with pytest.raises(InputError, match="mtime_ns changed"):
+        open_genotype_store(copied / "genotype_store").close()
+
+
+@GENOTYPE
+@pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
+def test_the_0_4_0_ld_resources_join_every_release_and_differ_by_chromosome(placed_ld: Path):
+    """Both LD resources join every 0.4.0 release (one Byte Genome, one normal form). The
+    LD Store holds 1, 2 and X; the Genotype Store holds those and MT, from MT's own keep,
+    so MT's t_far, the default r2 of local LD there, is its own; on the others the two
+    stores agree, and on the r of every pair they hold, to within the LD Store's
+    quantisation."""
+    ld_store = open_ld_store(placed_ld / "ld_store")
+    genotypes = open_genotype_store(placed_ld / "genotype_store")
+    try:
+        for name in CPRA_NAMES:
+            release = open_store_release(CPRA / "releases" / name)
+            require_joinable(release, ld_store)
+            require_joinable(release, genotypes)
+        t_far = {chrom: genotypes.t_far_of(chrom) for chrom in (*CPRA_LD_CHROMOSOMES, "MT")}
+        assert t_far["MT"] > t_far["1"] == t_far["2"] == t_far["X"], t_far
+        half_step = 0.5 / ld_store.encoding.scale + 1e-9
+        for chrom in CPRA_LD_CHROMOSOMES:
+            assert ld_store.t_far_of(chrom) == t_far[chrom], chrom
+            start, stop = ld_store.chromosome_range(chrom)
+            rows = np.arange(start, stop)
+            cpras = ld_store.alids_of(rows)
+            assert list(genotypes.alids_of(genotypes.rows_of(list(cpras)))) == list(cpras)
+            near = ld_store.pair_r(rows[:40])
+            exact = genotypes.pair_r(genotypes.rows_of(list(cpras[:40])))
+            held = ~np.isnan(near)
+            assert held.sum() > 40, chrom
+            assert np.all(np.abs(near[held] - exact[held]) <= half_step), chrom
+        start, stop = genotypes.chromosome_range("MT")
+        mt = list(genotypes.alids_of(np.arange(start, stop)))
+        assert len(mt) > 1 and np.all(ld_store.rows_of(mt) < 0), mt
+    finally:
+        ld_store.close()
+        genotypes.close()
+
+
+def _tier_5e8(name: str) -> tuple[Any, dict[int, dict]]:
+    """The 5e-8 tier holding a release's Clumps (a Hybrid's Dense Component's), and the
+    variant rows its `variant_index` names: its holder's own axis, not a Hybrid's shared
+    one."""
+    release = open_store_release(CPRA / "releases" / name)
+    holder = release.dense_component() if name.startswith("hybrid") else release
+    with open_query(holder.path) as q:
+        table = q.variants_table()
+    return holder.top_hit_tiers().tier(5e-8), table
+
+
+def _record_sha256(record: dict) -> str:
+    """A store's root record as canonical JSON, hashed (ADR 0106 §4): how Clumps name it."""
+    text = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@GENOTYPE
+@pytest.mark.parametrize("name", CPRA_NAMES)
+def test_each_0_4_0_release_s_clumps_are_of_the_bundle_s_genotype_store(
+    name: str, placed_ld: Path
+):
+    """Every release holds the Clumps of its 5e-8 tier, clumped against the bundle's
+    Genotype Store: the record names it -- a reader matches it by the hash of its root
+    record, `provenance_sha256`; its `location` is the build's -- with its t_far as r2, and
+    MT's at MT's own; every clumped row is a row it holds, at the r it gives to within its
+    quantisation, and the one row it does not hold, the multi-allelic site's, is absent.
+    `a` has Clumps of two rows on chromosome 1, X and MT and one of one; `b` two of one;
+    Unassigned `c`'s row in the tier is not clumped."""
+    tier, table = _tier_5e8(name)
+    space = tier.index_space
+    genotypes = open_genotype_store(placed_ld / "genotype_store")
+    try:
+        record = tier.clumps(expect_space=space).attribute
+        assert record["kb"] == 8_000 and record["not_clumped"]["no_assigned_ancestry"] == 1
+        stored = _record_sha256(genotypes.provenance)
+        eur, mt = record["ld_stores"]["EUR"], record["ld_stores_mt"]["EUR"]
+        assert eur["provenance_sha256"] == mt["provenance_sha256"] == stored, name
+        assert eur["r2"] == genotypes.t_far_of("1"), name
+        assert mt["r2"] == genotypes.t_far_of("MT"), name
+        ids = _analysis_ids(CPRA / "releases" / name)
+        unassigned = ids.index(CPRA_UNASSIGNED)
+        rows = tier.read(unassigned, expect_space=space)
+        clumps = tier.clumps(unassigned, expect_space=space)
+        assert len(rows.variant_index) == 1, name
+        assert clumps.lead.tolist() == [record["markers"]["not_clumped"]], name
+        scale = genotypes.encoding.scale
+        absent = record["markers"]["absent"]
+        sizes = {}
+        for analysis in (0, 1):
+            rows = tier.read(analysis, expect_space=space)
+            clumps = tier.clumps(analysis, expect_space=space)
+            cpras = [table[int(v)]["cpra"] for v in rows.variant_index]
+            for k, (cpra, lead, code) in enumerate(
+                zip(cpras, clumps.lead.tolist(), clumps.r.tolist(), strict=True)
+            ):
+                held = int(genotypes.rows_of([cpra])[0])
+                if lead == absent:
+                    assert held < 0 and table[int(rows.variant_index[k])]["rsid"] == (
+                        CPRA_MULTI_ALLELIC
+                    ), (name, cpra)
+                    continue
+                assert lead >= 0 and held >= 0, (name, cpra, lead)
+                pair = genotypes.rows_of([cpras[lead], cpra])
+                r = float(genotypes.pair_r(pair)[0, 1])
+                assert abs(code / scale - r) <= 0.5 / scale + 1e-9, (name, cpra, code, r)
+            leads = [cpras[lead] for lead in clumps.lead.tolist() if lead >= 0]
+            sizes[analysis] = sorted(
+                (lead.split(":")[0], leads.count(lead)) for lead in set(leads)
+            )
+        assert sizes[0] == [("1", 1), ("1", 2), ("MT", 2), ("X", 2)], (name, sizes)
+        assert sizes[1] == [("1", 1), ("1", 1)], (name, sizes)
+    finally:
+        genotypes.close()
+
+
 #: A sidecar file a byte of which the contract must notice changed: an ALID's text, and
 #: from 0.4.0 a CPRA's.
 CORRUPTED = [
@@ -426,7 +602,9 @@ def test_one_corrupted_sidecar_byte_fails_the_contract(
 
 
 def test_asking_every_question_loads_no_heavy_dependency():
-    """Every adapter asked every question in a fresh interpreter: none of `HEAVY` loads."""
+    """Every question asked of every release (`answers`) in a fresh interpreter: none of
+    `HEAVY` loads. The Genotype Store's adapter is not asked: it is ogquery's `genotype`
+    extra, which loads threadpoolctl by design."""
     probe = (
         "import json, sys\n"
         f"sys.path.insert(0, {str(BUNDLE)!r})\n"
@@ -441,6 +619,13 @@ def test_asking_every_question_loads_no_heavy_dependency():
         [sys.executable, "-c", probe], cwd=BUNDLE, capture_output=True, text=True, check=True
     )
     assert json.loads(out.stdout.strip().splitlines()[-1]) == []
+
+
+def _analysis_ids(release: Path) -> list[str]:
+    """A release's Analyses, in their index order (`analyses.tsv`)."""
+    lines = (release / "analyses.tsv").read_text(encoding="utf-8").splitlines()
+    column = lines[0].split("\t").index("analysis_id")
+    return [line.split("\t")[column] for line in lines[1:]]
 
 
 def _manifest(release: Path) -> dict:

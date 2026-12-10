@@ -1,13 +1,13 @@
 {
   "shape": [
-    79
+    83
   ],
   "data_type": "float32",
   "chunk_grid": {
     "name": "regular",
     "configuration": {
       "chunk_shape": [
-        79
+        83
       ]
     }
   },
@@ -23,7 +23,7 @@
       "name": "sharding_indexed",
       "configuration": {
         "chunk_shape": [
-          79
+          83
         ],
         "codecs": [
           {

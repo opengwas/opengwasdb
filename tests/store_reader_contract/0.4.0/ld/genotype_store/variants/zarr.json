@@ -1,0 +1,28 @@
+{
+  "attributes": {
+    "chromosomes": [
+      {
+        "name": "1",
+        "row_start": 0,
+        "row_stop": 222
+      },
+      {
+        "name": "2",
+        "row_start": 222,
+        "row_stop": 263
+      },
+      {
+        "name": "X",
+        "row_start": 263,
+        "row_stop": 315
+      },
+      {
+        "name": "MT",
+        "row_start": 315,
+        "row_stop": 331
+      }
+    ]
+  },
+  "zarr_format": 3,
+  "node_type": "group"
+}

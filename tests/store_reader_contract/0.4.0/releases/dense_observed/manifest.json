@@ -1,12 +1,16 @@
 {
   "association_coverage": "gwas",
+  "clumps": {
+    "configuration": "default",
+    "tier": "p_5e_08"
+  },
   "completion_state": "observed_only",
   "cpra_normal_form": {
     "alleles": "ref_alt",
     "indels": "left_aligned",
     "sequence": {
       "assembly": "GRCh38",
-      "digest": "4a888f26490a07dc4449274cf0474f76981f1aa64e0e68f75bd339722901e4e5"
+      "digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032"
     },
     "signed_for": "alt"
   },
@@ -78,18 +82,18 @@
       "table": {
         "format": "opengwasdb-dbsnp-rsids",
         "format_version": 2,
-        "sequence_digest": "4a888f26490a07dc4449274cf0474f76981f1aa64e0e68f75bd339722901e4e5"
+        "sequence_digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032"
       },
       "variants": {
-        "absent": 31,
+        "absent": 32,
         "disputed": 1,
-        "named": 206
+        "named": 216
       },
       "vcf": {
-        "bytes": 2000,
-        "md5": "59e302447914d2291626795a83024f20",
+        "bytes": 2151,
+        "md5": "3205da59d7cd66b10d376dc8710530d1",
         "name": "dbsnp.vcf.gz",
-        "sha256": "514d9011daacdfdcac84c0546c6e4ae5136f8e5dce333e61fdc5232c31e9a834"
+        "sha256": "64971ade867f4290f96e8a33985471e1a698144c9f03034b3b8c4fdc2d3d5923"
       }
     },
     "dense": {
@@ -152,19 +156,19 @@
       "min_overlap": 500,
       "min_variance": 0.005,
       "n_reference_variants": 0,
-      "n_sites": 237,
+      "n_sites": 248,
       "reference_checksum": "",
       "reference_id": "consensus:3-analyses"
     },
     "n_analyses": 3,
-    "n_variants": 237,
+    "n_variants": 248,
     "reference_sequence": {
       "assembly": "GRCh38",
-      "digest": "4a888f26490a07dc4449274cf0474f76981f1aa64e0e68f75bd339722901e4e5",
+      "digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032",
       "format": "ogquery-byte-genome",
       "format_version": "1.0",
       "path": "/store-reader-contract/build/inputs/grch38.bytes",
-      "sha256": "5371e9438c79189fc2ec2f4580b6d91fffae98d1ddc1413312a8aa5326601b9b",
+      "sha256": "467f9590b76831cd015d7646bb92e350566d94282e4db12fc3e83aeb2c413b6b",
       "source": {
         "source": {
           "path": "tests/cpra_contract_world.py"
