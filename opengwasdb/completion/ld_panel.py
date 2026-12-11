@@ -2014,15 +2014,9 @@ def _read_ld_npz(
     return _from_npz(path, read, declared)
 
 
-class EigenvectorsShort(ValueError):
-    """A block whose stored eigenvectors cannot reach the variance its caller requires."""
-
-
 def load_ld_eigenvectors(
     block: LDBlock,
     thresh: float = 0.9,
-    *,
-    required: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Load (eigenvalues, eigenvectors) for a block, truncated to *thresh* variance.
 
@@ -2032,9 +2026,7 @@ def load_ld_eigenvectors(
     A panel stores a finite number of eigenvectors. When that number is too small
     to reach *thresh*, this returns what is stored and warns — proceeding silently
     would mean imputing against less variance than the caller asked for, with the
-    shortfall visible only as degraded results (spec §13.1). A caller for which
-    *thresh* is ``required`` (the r2_pred score's 95% basis, which a panel's Gram cache
-    is built on) has the block refused instead (`EigenvectorsShort`).
+    shortfall visible only as degraded results (spec §13.1).
     """
     if (path := block.ldeig_npz_path) is not None:
         try:
@@ -2046,9 +2038,9 @@ def load_ld_eigenvectors(
             k = min(k_wanted, vecs.shape[1])
             if k_wanted > vecs.shape[1]:
                 _under_resolved(block, vecs.shape[1], k_wanted, thresh,
-                                float(cumvar[k - 1]) if k else 0.0, required=required)
+                                float(cumvar[k - 1]) if k else 0.0)
             return vals[:k], vecs[:, :k]
-        except (PanelInputChanged, PanelInputUnavailable, CpraPanelError, EigenvectorsShort):
+        except (PanelInputChanged, PanelInputUnavailable, CpraPanelError):
             raise
         except Exception as exc:  # noqa: BLE001
             if block.indel_reference == CPRA_NATIVE:
@@ -2064,16 +2056,10 @@ def load_ld_eigenvectors(
 
 
 def _under_resolved(
-    block: LDBlock, stored: int, wanted: int, thresh: float, held: float, *, required: bool
+    block: LDBlock, stored: int, wanted: int, thresh: float, held: float
 ) -> None:
     """Warn that ``block`` stores ``stored`` of the ``wanted`` eigenvectors ``thresh`` needs,
-    so holds only ``held`` of its variance; or, where ``thresh`` is ``required``, refuse it."""
-    if required:
-        raise EigenvectorsShort(
-            f"LD block {block.block_id} stores {stored} eigenvectors, holding {held:.4f} of its "
-            f"variance, and {wanted} are needed for the {thresh} it is required to reach: "
-            "refused, never scored on less"
-        )
+    so holds only ``held`` of its variance."""
     log.warning(
         "Block %s stores %d eigenvectors but %d are needed for %.3f "
         "variance; using %.4f — panel is under-resolved for this "

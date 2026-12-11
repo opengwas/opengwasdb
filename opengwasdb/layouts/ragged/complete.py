@@ -85,7 +85,6 @@ from opengwasdb.completion.prepared_panel import (
     prepared_block_path,
     read_prepared_block,
 )
-from opengwasdb.completion.r2_score import gram_cache_param
 from opengwasdb.completion.reference_eaf import (
     available_reference_eaf,
     completed_eaf_scope,
@@ -502,7 +501,6 @@ def _start_completion(
     table, impute_analysis_ids, resolved = _check_completion_inputs(
         src, ld_dir, ancestry, cis_window_bp, impute_analysis_ids
     )
-    _check_scoring_inputs(src, options, genome)
     floors = _source_floors(src, genome)
     build_params = {
         "source_path": str(src.resolve()),
@@ -515,7 +513,6 @@ def _start_completion(
         "release_id": options.release_id,
         "impute_analysis_ids": None if impute_analysis_ids is None else sorted(impute_analysis_ids),
         "region_cap_bp": region_cap_bp,
-        **gram_cache_param(options.r2_gram_cache),
         **_region_params(table),
         **checkpoint.cpra_checkpoint_inputs(src, manifest, genome, src / "analyses.tsv", floors),
         **dbsnp_checkpoint_inputs(naming),
@@ -536,16 +533,6 @@ def _start_completion(
         )
     shutil.rmtree(checkpoint_dir)
     return result
-
-
-def _check_scoring_inputs(
-    src: Path, options: CompletionOptions, genome: CompletionGenome | None,
-) -> None:
-    """`ScoringPlan.check`: a 0.4.0 source's completion scores its fills."""
-    ScoringPlan.check(
-        options.r2_gram_cache, scores=genome is not None,
-        source_format=StoreManifest.load(src).format_version,
-    )
 
 
 def resume_ragged_completion(
@@ -2078,7 +2065,7 @@ def _scoring_plan(
     if cpra is None:
         return None
     return ScoringPlan.read(
-        _imputable_analyses(state), panel, options.r2_gram_cache, cpra.floors
+        _imputable_analyses(state), panel, cpra.floors
     )
 
 

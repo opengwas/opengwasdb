@@ -73,9 +73,9 @@
     "completion": {
       "ancestry": "EUR",
       "ld_panel_ancestry_dir": "/store-reader-contract/build/inputs/panel/EUR",
-      "ld_panel_digest": "afa3ac969fbf6040f9d8d080ae3da92c1c9dab20786998ff07621012e24e93bc",
+      "ld_panel_digest": "f72e9a8fbf33549717a855a28ecf6cb2ebe4ab91a3b81b56bf2b484426f45b68",
       "ld_panel_format": "cpra_native 1.0.0",
-      "ld_panel_id": "sha256:afa3ac969fbf6040",
+      "ld_panel_id": "sha256:f72e9a8fbf335497",
       "ld_panel_id_source": "digest",
       "ld_panel_path": "/store-reader-contract/build/inputs/panel",
       "ld_panel_sequence_digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032",
@@ -127,6 +127,7 @@
         "reference_not_an_allele": 0
       },
       "pca_thresh": 0.9,
+      "r2_pred_basis": "fit_components",
       "se_exceptions": {
         "analyses": [
           {

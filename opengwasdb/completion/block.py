@@ -47,12 +47,11 @@ from opengwasdb.completion.ld_panel import (
 from opengwasdb.completion.ld_panel import snp_position as _snp_position
 from opengwasdb.completion.precision import imputed_se, se_scale_s
 from opengwasdb.completion.r2_score import (
-    GramCache,
     ReferenceSampleSizes,
     ScoreBasis,
-    block_score_basis,
     predicted_r2,
     reference_sample_sizes,
+    score_basis,
 )
 from opengwasdb.encoding.r2_pred import R2_NONE, encode_r2
 from opengwasdb.ld.format.cpra_panel import CpraPanelError
@@ -150,13 +149,12 @@ class FillScoring:
 @dataclass(frozen=True)
 class BlockScoring:
     """What a 0.4.0 completion's block task scores its fills with: each assigned
-    Analysis's reference N by ``analysis_index`` (`ReferenceSampleSizes`), the block's
-    panel sample count (`PanelSampleCounts`), and the panel's Gram cache, if one was named."""
+    Analysis's reference N by ``analysis_index`` (`ReferenceSampleSizes`) and the block's
+    panel sample count (`PanelSampleCounts`)."""
 
     reference_n: ReferenceSampleSizes
     panel_n: int
     floors: ObservedMafFloors
-    cache: GramCache | None = None
 
     def of(self, analysis: int, basis: ScoreBasis) -> FillScoring:
         """``analysis``'s scoring in this block, which it has fills to fit in: refused, by
@@ -180,19 +178,17 @@ class ScoringPlan:
     """A 0.4.0 completion's scoring inputs, read once, before any block runs: each
     Analysis to be completed's reference N (`ReferenceSampleSizes`: refused by name once
     an Analysis without one has fills to fit) and observed MAF floor (`ObservedMafFloors`,
-    refused the same way), the panel's per-block sample counts, from the manifest its gate
-    verified (refused per block where it records none), and the Gram cache, if one is
-    named (refused unless ready)."""
+    refused the same way), and the panel's per-block sample counts, from the manifest its
+    gate verified (refused per block where it records none)."""
 
     reference_n: ReferenceSampleSizes
     counts: PanelSampleCounts
-    cache: GramCache | None
     floors: ObservedMafFloors
 
     @classmethod
     def read(
         cls, analyses: Iterable[tuple[int, Analysis]], panel: OpenedPanel | None,
-        cache: Path | None, floors: ObservedMafFloors,
+        floors: ObservedMafFloors,
     ) -> ScoringPlan:
         """``analyses`` are the ``(analysis_index, Analysis)`` that would receive fills;
         ``panel`` is the inventory the gate verified (None: a panel it holds none of);
@@ -200,26 +196,8 @@ class ScoringPlan:
         to_complete = list(analyses)
         return cls(
             reference_sample_sizes(to_complete), PanelSampleCounts.of_panel(panel),
-            None if cache is None else GramCache.open(cache),
             floors.subset(index for index, _ in to_complete),
         )
-
-    @staticmethod
-    def check(cache: Path | None, *, scores: bool, source_format: str) -> None:
-        """Refuse, before a completion claims its destination, a Gram cache that is not
-        ready; or, for a completion that scores no fills (``scores`` False, a
-        ``source_format`` source), a Gram cache named for it. Each block's panel sample
-        count is checked once the panel's gate has read its manifest (`read`), and an
-        Analysis's reference N once it has fills to fit (`BlockScoring.of`): one that
-        receives none completes without one (§12.2)."""
-        if scores:
-            if cache is not None:
-                GramCache.open(cache)
-        elif cache is not None:
-            raise ValueError(
-                f"an r2_pred Gram cache ({cache}) was named, but a {source_format} "
-                "completion scores no fills"
-            )
 
     def block(self, block_id: str, analyses: Iterable[int] | None = None) -> BlockScoring:
         """The block task's scoring: the block's panel sample count, refused where the
@@ -230,7 +208,7 @@ class ScoringPlan:
             assigned = list(analyses)
             reference_n = self.reference_n.subset(assigned)
             floors = self.floors.subset(assigned)
-        return BlockScoring(reference_n, self.counts.of(block_id), floors, self.cache)
+        return BlockScoring(reference_n, self.counts.of(block_id), floors)
 
 
 def complete_block_for_analysis(
@@ -591,7 +569,8 @@ def _complete_loaded_block(
     positions = panel_positions(block)
 
     analysis_indices, read_observed = make_reader(block, canonical_alids)
-    basis = None if scoring is None else block_score_basis(block, scoring.panel_n, scoring.cache)
+    # Scored on the components the fit keeps (#579), its rows signed as the fit's are.
+    basis = None if scoring is None else score_basis(eigenvalues, eigenvectors, scoring.panel_n)
     scored = None if scoring is None or basis is None else (scoring, basis)
 
     quality_rows: list[QualityRow] = []

@@ -111,7 +111,6 @@ from opengwasdb.completion.prepared_panel import (
     prepared_block_path,
     read_prepared_block,
 )
-from opengwasdb.completion.r2_score import gram_cache_param
 from opengwasdb.completion.reference_eaf import (
     available_reference_eaf,
     completed_eaf_scope,
@@ -467,7 +466,6 @@ def start_dense_completion(
     src = source.path
     if impute_analysis_ids is None:
         impute_analysis_ids = _ancestry_matched(source, panel, gated)
-    _check_scoring_inputs(source, options, genome)
     owned = checkpoint_dir is None
     checkpoint_dir = _pass_checkpoint(dst, checkpoint_dir, options.overwrite)
     floors = _completion_floors(source, genome, also_observed)
@@ -535,7 +533,6 @@ def _run_params(
         if impute_analysis_ids is not None
         else None,
         "byte_genome": None,
-        **gram_cache_param(options.r2_gram_cache),
     }
 
 
@@ -561,16 +558,6 @@ def observed_maf_floor_of(source: OpenGWASDBStore) -> ObservedMafFloors:
     if recorded is not None:
         return recorded
     return grid_floors(source, [a.analysis_id for a in analyses])
-
-
-def _check_scoring_inputs(
-    source: OpenGWASDBStore, options: CompletionOptions, genome: CompletionGenome | None,
-) -> None:
-    """`ScoringPlan.check`: a 0.4.0 source's completion scores its fills."""
-    ScoringPlan.check(
-        options.r2_gram_cache, scores=genome is not None,
-        source_format=source.manifest.format_version,
-    )
 
 
 def _imputed(
@@ -1019,7 +1006,7 @@ def _scoring_plan(
         return None
     assert floors is not None, "a 0.4.0 completion floors its targets"
     return ScoringPlan.read(
-        _imputed(axis.src_analyses, axis.impute_mask), axis.panel, options.r2_gram_cache,
+        _imputed(axis.src_analyses, axis.impute_mask), axis.panel,
         floors,
     )
 

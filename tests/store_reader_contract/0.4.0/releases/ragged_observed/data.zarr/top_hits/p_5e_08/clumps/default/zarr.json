@@ -63,7 +63,7 @@
         "no_ld_store": {}
       },
       "unassigned_as": null,
-      "opengwasdb": "0.38.2.dev0+g439734db9.d20261210",
+      "opengwasdb": "0.38.2.dev4+g302015931.d20261210",
       "created_at": "2026-11-24T00:00:00+00:00"
     }
   },

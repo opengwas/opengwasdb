@@ -1,5 +1,5 @@
 """A file's SHA-256: the one owner every record of a file's identity calls; and a set of
-files' digest (`files_sha256`), which an LD panel's digest and a Gram cache's share.
+files' digest (`files_sha256`), which an LD panel's digest uses.
 
 A manifest's input checksums (`resolve_manifest`), a chain's, a byte genome's source
 FASTA's (`variants.byte_genome`) and the fidelity chain's all name a file by this digest,

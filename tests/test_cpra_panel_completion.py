@@ -1,7 +1,7 @@
 """#535 / ADR 0114: completing a 0.4.0 Store against a CPRA-native panel: the record, `validate`,
 a Hybrid's record, and the one genome check, made before any block is read. And #558 / ADR 0116:
-the score each fill carries, from the block's sample count the manifest records, with or without
-a Gram cache, kept through a resume.
+the score each fill carries, from the block's sample count the manifest records, kept through a
+resume.
 
 The study and the on-read panel are `test_cpra_completion`'s, less the one row no CPRA names
 (`1:100022:A:G`). The CPRA-native panel holds the same five rows as `generate_panel` writes them
@@ -40,13 +40,11 @@ from opengwasdb.completion import ld_panel
 from opengwasdb.completion.ld_panel import PanelGenomeMismatch
 from opengwasdb.completion.manifest import PANEL_FIELDS_SINCE_327
 from opengwasdb.completion.options import CompletionOptions
-from opengwasdb.completion.r2_score import GramCacheRefused
 from opengwasdb.ld.build.cpra_panel import BlockSpan, DosageSource, SourceRows, generate_panel
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.ploidy import Zone
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
-from tests.gram_caches import write_gram_cache
 from tests.test_cpra_completion import (
     _BLOCK,
     _PANEL,
@@ -375,7 +373,6 @@ def test_a_hybrid_increment_s_panel_check_passes_the_gate_first(
     pin that differs."""
     from types import SimpleNamespace
 
-    from opengwasdb.completion.options import CompletionOptions
     from opengwasdb.layouts.hybrid.complete import _check_increment_inputs
     from opengwasdb.layouts.hybrid.increment import INCREMENT_OF
     from opengwasdb.model.digests import compute_file_sha256
@@ -476,7 +473,9 @@ _NATIVE_BLOCK = "1/100003-100022"
 #: Analysis a's fills against the native panel (n = `SAMPLES`), under the projection fit
 #: `_project_on_the_first_eigenvector`: ``(row, analysis index, r2 code)``. The score's
 #: arithmetic is worked by hand in `test_reference_n_fit`; here it is carried through a Store.
-_SCORED = [(4, 0, 35), (5, 0, 23)]
+#: Scored on the 4 components `R_ALT` keeps at the fit's 0.9 (#579), with panel rows 3 and 4
+#: the targets: 53 and 44. On the 5-component 95% basis the score had before, 35 and 23.
+_SCORED = [(4, 0, 53), (5, 0, 44)]
 
 
 def _recorded_fills(monkeypatch: pytest.MonkeyPatch) -> list[npt.NDArray[np.void]]:
@@ -502,14 +501,11 @@ def _scored(fills: npt.NDArray[np.void]) -> list[tuple[int, int, int]]:
     return [(int(row), int(ai), int(code)) for row, ai, _, _, code in fills.tolist()]
 
 
-def test_a_native_completion_resumed_elsewhere_keeps_its_relative_cache_and_its_scores(
+def test_a_native_completion_resumed_elsewhere_keeps_its_scores(
     source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Completed once without a cache; then with one named by a relative path, stopped once
-    its block is checkpointed and resumed from another directory. The resume opens the cache
-    the run named, refusing it by name while it differs from the cache the run read, a block
-    under a symlinked chromosome directory, which `GramCache.bind` reads through, included
-    (#569 fix round 2), and both runs' fills are the same, bit for bit."""
+    """Completed once straight through; then again, stopped once its block is checkpointed
+    and resumed from another directory: both runs' fills are the same, bit for bit."""
     from opengwasdb.completion.checkpoint import checkpoint_dir_for
     from opengwasdb.layouts.dense import complete as dense
 
@@ -517,14 +513,9 @@ def test_a_native_completion_resumed_elsewhere_keeps_its_relative_cache_and_its_
     fills = _recorded_fills(monkeypatch)
     panel = native_panel(tmp_path / "panel", _digest(genome))
     _complete(source, tmp_path / "direct.opengwasdb", panel, genome)
-    archive = panel / "EUR" / f"{_NATIVE_BLOCK}.ldeig.npz"
-    write_gram_cache(tmp_path / "cache", _NATIVE_BLOCK, archive, SAMPLES)
-    chromosome = tmp_path / "cache" / _NATIVE_BLOCK.split("/")[0]
-    elsewhere = chromosome.rename(tmp_path / "chromosome-elsewhere")
-    chromosome.symlink_to(elsewhere, target_is_directory=True)
 
     monkeypatch.chdir(tmp_path)
-    dst = tmp_path / "cached.opengwasdb"
+    dst = tmp_path / "resumed.opengwasdb"
     original = dense.write_block_checkpoint
 
     def stop(*args: Any, **kwargs: Any) -> None:
@@ -534,21 +525,8 @@ def test_a_native_completion_resumed_elsewhere_keeps_its_relative_cache_and_its_
     with monkeypatch.context() as patch:
         patch.setattr(dense, "write_block_checkpoint", stop)
         with pytest.raises(RuntimeError, match="stopped after the block checkpoint"):
-            _complete(source, dst, panel, genome, options=CompletionOptions(
-                r2_gram_cache=Path("cache")
-            ))
+            _complete(source, dst, panel, genome)
     monkeypatch.chdir(panel)
-    # A cache changed since the checkpoint, one matrix entry, is refused by name (#569).
-    cached = tmp_path / "cache" / f"{_NATIVE_BLOCK}.npz"
-    assert cached.parent.is_symlink() and cached.is_file(), "fixture: read through the link"
-    original = cached.read_bytes()
-    with np.load(cached) as saved:
-        arrays = {name: saved[name] for name in saved.files}
-    arrays["gram_lower"][-1] += 0.25
-    np.savez(cached, **arrays)
-    with pytest.raises(GramCacheRefused, match="changed since this checkpoint"):
-        dense.resume_dense_completion(checkpoint_dir_for(dst))
-    cached.write_bytes(original)
     with monkeypatch.context() as patch:
         patch.setattr(dense, "run_block", None)  # the resume reads the checkpointed block
         dense.resume_dense_completion(checkpoint_dir_for(dst))
@@ -592,26 +570,11 @@ def test_a_completion_keyed_on_read_scores_by_each_block_s_recorded_sample_count
     assert digests[0] != digests[1]
 
 
-def test_a_gram_cache_of_another_archive_is_refused(
-    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _project_on_the_first_eigenvector(monkeypatch)
-    panel = native_panel(tmp_path / "panel", _digest(genome))
-    archive = panel / "EUR" / f"{_NATIVE_BLOCK}.ldeig.npz"
-    write_gram_cache(
-        tmp_path / "cache", _NATIVE_BLOCK, archive, SAMPLES, eigendecomposition_sha256="0" * 64
-    )
-    with pytest.raises(GramCacheRefused, match="eigendecomposition_sha256 is '0000"):
-        _complete(source, tmp_path / "refused.opengwasdb", panel, genome, options=(
-            CompletionOptions(r2_gram_cache=tmp_path / "cache")
-        ))
-
-
 def test_a_ragged_native_completion_scores_its_fill(
     inputs: _Inputs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The Ragged study's one fill on the native panel, inside its regions: the variant the
-    Dense study's row 5 holds, scored as it is there (code 35 of `_SCORED`'s row 4: the same
+    Dense study's row 5 holds, scored as it is there (code 53 of `_SCORED`'s row 4: the same
     block, tags and sample count)."""
     from opengwasdb.completion.checkpoint import checkpoint_dir_for
     from opengwasdb.layouts.ragged import complete as ragged
@@ -628,4 +591,4 @@ def test_a_ragged_native_completion_scores_its_fill(
     [block] = (checkpoint_dir_for(inputs.destination) / "blocks").glob("*.npz")
     with np.load(block) as saved:
         assert saved["f_alid"].tolist() == [b"1:100016:A:G"]
-        assert saved["f_r2"].tolist() == [35]
+        assert saved["f_r2"].tolist() == [53]

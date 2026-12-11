@@ -7,7 +7,7 @@ as tags. The held-out targets are imputed with the production fit (`impute_z_blo
 and at 500 eigenvectors, and with every component the block keeps at 90% variance (`full`:
 the fit before opengwasdb#573 capped it). Each is scored with r2_pred:
 
-- `r95`: the production score, on the block's 95%-variance basis (`SCORE_VARIANCE`);
+- `r95`: the score before #579, on the block's 95%-variance basis (`SCORE_VARIANCE`);
 - `r200`, `r500`, `rfull`: the same basis cut to the fit's components, raw;
 - `r200c`, `r500c`, `rfullc`: those, with each row's variance rescaled to the 95% basis's.
 
@@ -58,12 +58,14 @@ from opengwasdb.completion.impute import impute_z_block
 from opengwasdb.completion.ld_panel import load_ld_eigenvectors
 from opengwasdb.completion.precision import se_scale_s
 from opengwasdb.completion.prepared_panel import read_prepared_block
-from opengwasdb.completion.r2_score import SCORE_VARIANCE, predicted_r2, score_basis
+from opengwasdb.completion.r2_score import predicted_r2, score_basis
 
 PANEL = Path(
     "/data/opengwasdb/reference/panukb-hgdp1kgp-cpra-eur-ld-f22266a1/panel/EUR/cpra_panel.json"
 )
 CHECKPOINT = ".store.opengwasdb.partial.checkpoint"
+#: The LD variance r2_pred's basis retained before #579 scored it on the fit's components.
+SCORE_VARIANCE = 0.95
 FITS = ("200", "500", "full")
 SCORES = ("r95", "rfullc", "rfull", "r500c", "r500", "r200c", "r200")
 BINS = (0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 1.01)
@@ -109,7 +111,7 @@ def _timed(fn: Any, *args: Any, **kwargs: Any) -> tuple[Any, float]:
 def _block_inputs(store: Path, name: str, analyses: np.ndarray, panel_n: dict[str, int]) -> Any:
     block = read_prepared_block(store / CHECKPOINT / "cpra-panel" / name)
     v90, e90 = load_ld_eigenvectors(block, 0.9)
-    v95, e95 = load_ld_eigenvectors(block, SCORE_VARIANCE, required=True)
+    v95, e95 = load_ld_eigenvectors(block, SCORE_VARIANCE)
     e90, e95 = block.oriented_eigenvectors(e90), block.oriented_eigenvectors(e95)
     pn = panel_n[name.removesuffix(".npz")]
     bases = {"r95": score_basis(v95, e95, pn)}
