@@ -920,12 +920,12 @@ align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
   as a malformed ALID is today (`MalformedIdentity`, `UnsupportedChromosome`).
 - **An identifier the release lacks gives no row**, as §19 states for every release: no
   placeholder row, no `None` value, no error.
-- **No miss is bare.** Each also gives a diagnostic: the Store Reader records three
-  (`swapped_alleles`, `indel_absent`, `rsid_absent`) as a `VariantMiss`, and the CLI names a
-  fourth, `cpra_absent`, itself (§19). A `VariantMiss` record has
-  six fields: `identifier` (`str`, as asked); `release_id` (`str`); `reason` (`str`, one
-  of the three the reader records, below; the CLI's `cpra_absent` is in the same shape); `cpra` (`str` or `None`); `variant_index` (`int` or `None`); and
-  `cpra_normal_form` (the release's `CpraNormalForm`, §21.2).
+- **No miss is bare.** Each also gives a diagnostic, which the Store Reader records as a
+  `VariantMiss` (#583, ogquery 0.16): `swapped_alleles`, `indel_absent`, `position_absent`,
+  `cpra_absent` or `rsid_absent`. A `VariantMiss` record has six fields: `identifier` (`str`,
+  as asked); `release_id` (`str`); `reason` (`str`, one of the five, below); `cpra` (`str` or
+  `None`); `variant_index` (`int` or `None`); and `cpra_normal_form` (the release's
+  `CpraNormalForm`, §21.2).
   - `swapped_alleles`: an absent SNV or substitution CPRA `chrom:pos:A:B` where
     `chrom:pos:B:A` names a row. `cpra` is that row's CPRA and `variant_index` its index:
     the query's REF is not the genome's, which is what an ALID written REF-second looks
@@ -934,14 +934,21 @@ align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
     `cpra_normal_form` says which normal form the release spells indels in. An indel's
     swapped spelling is not looked up: it is the other indel (an insertion for a
     deletion), which can be real at a repeat (§4.1).
+  - `position_absent`: an absent SNV or substitution CPRA whose swap names no row either,
+    where the release holds no variant at its chromosome and position (the position
+    sidecar, §4). `cpra` and `variant_index` are `None`. The position asked is not one the
+    release holds: a position written in another build, or a site the release dropped.
+  - `cpra_absent`: the same, where the release holds a variant at that chromosome and
+    position, but none with these alleles in either order. `cpra` and `variant_index` are
+    `None`: the alleles asked are not among the site's.
   - `rsid_absent`: an rsID in neither the rsid index nor the alias index. It is dbSNP's
     unknown rsid, one at a site the release does not hold (dropped, or moved by a lift), or
     one the release withheld as disputed; the release cannot say which. `cpra` and
     `variant_index` are `None`. An rsid the shared axis indexes but the Dense Component of a
     Hybrid does not hold is answered at the root, so it is no miss.
 
-  An absent SNV or substitution CPRA whose swap names no row has no `VariantMiss`: neither
-  `Associations.misses` nor `variants()` records it. The CLI reports it as `cpra_absent` (§19).
+  Until opengwasdb reads ogquery 0.16 (#584), the CLI works out the last two itself and names
+  both `cpra_absent` (§19).
 
   An `Associations` answer carries its misses' diagnostics as `misses`, a tuple in the
   order asked, empty when there are none. `variants()` keeps its `dict` answer (§19) and
@@ -4494,7 +4501,7 @@ they arose:
 | `kind` | The other keys, in this order |
 |---|---|
 | `"rsid_alias"` | `identifier` (string, as asked), `rsid` (string, `rsM`), `release_id` (string) |
-| `"variant_miss"` | `identifier` (string), `release_id` (string), `reason` (string, `"swapped_alleles"`, `"indel_absent"`, `"cpra_absent"` or `"rsid_absent"`), `cpra` (string or `null`), `variant_index` (integer or `null`), `cpra_normal_form` (the release's `cpra_normal_form` object, §2) |
+| `"variant_miss"` | `identifier` (string), `release_id` (string), `reason` (string, `"swapped_alleles"`, `"indel_absent"`, `"position_absent"`, `"cpra_absent"` or `"rsid_absent"`), `cpra` (string or `null`), `variant_index` (integer or `null`), `cpra_normal_form` (the release's `cpra_normal_form` object, §2) |
 
 Every key is present on every line; a `null` is a field §4.0 gives as `None`. A line that
 is not such an object is the log's, never a diagnostic. A query with no diagnostic
@@ -4506,10 +4513,11 @@ identifiers (`query-phewas`, `query-lookup`) on a 0.4.0 release never leaves one
 each gave rows, or an `rsid_alias` line (rows, for the current rsid), or a `variant_miss`
 line, in the order asked, aliases and misses interleaved, a repeated identifier reported each
 time. An empty answer for a variant the Store does not hold is a miss, never "no
-association". The three misses the Store Reader records come from its answer's `misses`
-(ogquery 0.11). `cpra_absent`, an absent SNV or substitution CPRA whose swap names no row, is
-the CLI's alone: it asks the query facade once for the CPRAs no record accounts for and names
-those it holds no row for. Of identifier misses, the command exits `1` only when **every**
+association". Every miss comes from the Store Reader's answer's `misses`, the five reasons
+of §4.0 (ogquery 0.16, #583). Until opengwasdb reads ogquery 0.16 (#584), the reader records
+three (ogquery 0.11), and the CLI names the rest itself: it asks the query facade once for the
+CPRAs no record accounts for and names those it holds no row for, as `cpra_absent`, whether or
+not the release holds a variant at that position. Of identifier misses, the command exits `1` only when **every**
 identifier asked is a miss, with the lines on stderr and `[]` (or the TSV header) on stdout; a
 partial miss exits `0`. Other refusals (an unknown Analysis, an unstored threshold) also exit
 `1`, with their own message. A variant the Store holds that has no association in the
