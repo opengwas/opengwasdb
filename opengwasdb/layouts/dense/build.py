@@ -47,9 +47,8 @@ from opengwasdb.layouts.dense.constants import (
 from opengwasdb.layouts.dense.sample_size import (
     SampleSizeGrid,
     SampleSizeSource,
-    sample_size_grid,
-    varying_sample_sizes,
-    with_sample_size_scopes,
+    StoredSampleSizes,
+    dense_sample_sizes,
     write_sample_size_grid,
 )
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
@@ -311,32 +310,19 @@ def _sample_sizes(
     z: np.ndarray,
     cpras: bool,
 ) -> tuple[list[Analysis], SampleSizeGrid]:
-    """The N grid of the Analyses whose stored N varies (`sample_size_grid`), from each
-    Analysis's N as `_scatter_records` placed it (``columns``), over the cells the Store
-    holds (``z`` is the grid as stored), and the Analyses with the scopes it gives them.
-
-    Only a 0.4.0 release carries it (ADR 0117). A 0.3-series build writes its Analyses
-    as they came and no grid, and is refused where an Analysis's N vary, rather than
-    dropping them: its grid is empty."""
+    """Each Analysis's N as `_scatter_records` placed it (``columns``), at the cells the
+    Store holds (``z`` is the grid as stored), judged by `dense_sample_sizes`: the
+    Analyses with the scopes it gives them, and the grid a 0.4.0 release keeps."""
     stored = ~np.isnan(z)
-    if not cpras:
-        varying = varying_sample_sizes(columns, stored)
-        if varying:
-            flagged = ", ".join(analyses[i].analysis_id for i in varying)
-            raise ValueError(
-                f"Analyses {flagged} hold a per-variant N, which only a 0.4.0 release "
-                "stores (ADR 0117); build with --byte-genome and --dbsnp"
-            )
-        return analyses, SampleSizeGrid((), np.empty((len(variants), 0)), None)
     by_id = {
         source.analysis.analysis_id: source.sample_size
         for source in sources
         if source.sample_size is not None
     }
-    grid = sample_size_grid(
-        columns, stored, analyses, by_id, [variant.alid for variant in variants]
+    return dense_sample_sizes(
+        {index: StoredSampleSizes.at(n, stored[:, index]) for index, n in columns.items()},
+        len(variants), analyses, by_id, [variant.alid for variant in variants], grid=cpras,
     )
-    return with_sample_size_scopes(analyses, grid), grid
 
 
 def _refuse_unbuildable(sources: Sequence[AnalysisSource]) -> None:

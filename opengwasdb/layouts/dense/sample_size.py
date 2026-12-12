@@ -15,7 +15,7 @@ Analysis and the row (ADR 0117).
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -59,59 +59,95 @@ class SampleSizeGrid:
         return NGridEncoding(self.analysis_index) if self.analysis_index else None
 
 
+@dataclass(frozen=True)
+class StoredSampleSizes:
+    """One Analysis's N at the cells the Store holds for it: ``rows``, their grid rows,
+    ascending, and ``n``, each one's N as its source reported it, NaN where it reported
+    none. What every Dense builder hands `dense_sample_sizes`, an Analysis at a time."""
+
+    rows: np.ndarray
+    n: np.ndarray
+
+    def __post_init__(self) -> None:
+        if len(self.rows) != len(self.n):
+            raise ValueError(f"{len(self.rows)} row(s) but {len(self.n)} N")
+        if len(self.rows) > 1 and not bool(np.all(self.rows[1:] > self.rows[:-1])):
+            raise ValueError("stored rows must be in grid row order, each once")
+
+    @classmethod
+    def at(cls, column: np.ndarray, cells: np.ndarray) -> StoredSampleSizes:
+        """``column``'s N (one a grid row) at the rows ``cells`` marks stored."""
+        rows = np.flatnonzero(cells)
+        return cls(rows, np.asarray(column, dtype=np.float64)[rows])
+
+
+def dense_sample_sizes(
+    stored: Mapping[int, StoredSampleSizes],
+    n_variants: int,
+    analyses: Sequence[Analysis],
+    sources: Mapping[str, SampleSizeSource],
+    keys: Sequence[str],
+    *,
+    grid: bool,
+) -> tuple[list[Analysis], SampleSizeGrid]:
+    """A Dense build's N: its Analyses with the scopes their stored N give them, and the
+    grid of those whose N vary (ADR 0117). The one entry point of every Dense builder.
+
+    ``stored`` holds, by `analysis_index`, the stored rows' N of each Analysis that read
+    any; ``keys`` name the grid's ``n_variants`` rows, for a refusal; ``sources`` give each
+    Analysis's N source, by id. Only a release that holds a grid (``grid``, 0.4.0) keeps
+    one: a 0.3-series build writes its Analyses as they came and no grid, and is refused
+    where an Analysis's N vary, rather than dropping them.
+    """
+    if not grid:
+        varying = varying_sample_sizes(stored)
+        if varying:
+            flagged = ", ".join(analyses[i].analysis_id for i in varying)
+            raise ValueError(
+                f"Analyses {flagged} hold a per-variant N, which only a 0.4.0 release "
+                "stores (ADR 0117); build with --byte-genome and --dbsnp"
+            )
+        return list(analyses), SampleSizeGrid((), np.empty((n_variants, 0)), None)
+    sizes = sample_size_grid(stored, n_variants, analyses, sources, keys)
+    return with_sample_size_scopes(analyses, sizes), sizes
+
+
 def sample_size_grid(
-    columns: Mapping[int, np.ndarray],
-    stored: np.ndarray,
+    stored: Mapping[int, StoredSampleSizes],
+    n_variants: int,
     analyses: Sequence[Analysis],
     sources: Mapping[str, SampleSizeSource],
     keys: Sequence[str],
 ) -> SampleSizeGrid:
-    """The grid of the Analyses whose stored N varies.
-
-    ``columns`` holds, by `analysis_index`, the N of each Analysis that read any, NaN
-    where its row had none; ``stored`` is the `[variants x analyses]` mask of the cells
-    the Store holds, and an N off it is dropped with its cell. ``keys`` name the rows, for
-    a refusal; ``sources`` give each Analysis's N source, by id.
-    """
+    """The grid of the Analyses whose stored N varies, as `dense_sample_sizes` reads its
+    arguments: each such Analysis's whole counts at its stored rows, NaN elsewhere."""
     kept: list[int] = []
     values: list[np.ndarray] = []
     entries: list[dict[str, Any]] = []
-    for index, held in _held_sample_sizes(columns, stored):
-        analysis, cells = analyses[index], stored[:, index]
-        _refuse_below_one(held, analysis.analysis_id, keys)
-        if _varies(held, cells):
-            whole = whole_sample_sizes(held)
+    for index in sorted(stored):
+        sizes, analysis = stored[index], analyses[index]
+        _refuse_below_one(sizes, analysis.analysis_id, keys)
+        if _varies(sizes.n):
+            whole = whole_sample_sizes(sizes.n)
+            column = np.full(n_variants, np.nan)
+            column[sizes.rows] = whole.values
             kept.append(index)
-            values.append(whole.values)
-            entries.append(_provenance_entry(analysis, sources[analysis.analysis_id], cells, whole))
-    grid = (
-        np.stack(values, axis=1) if values else np.empty((stored.shape[0], 0), dtype=np.float64)
-    )
+            values.append(column)
+            entries.append(_provenance_entry(analysis, sources[analysis.analysis_id], whole))
+    grid = np.stack(values, axis=1) if values else np.empty((n_variants, 0), dtype=np.float64)
     return SampleSizeGrid(tuple(kept), grid, _provenance(entries, analyses, sources))
 
 
-def varying_sample_sizes(columns: Mapping[int, np.ndarray], stored: np.ndarray) -> list[int]:
+def varying_sample_sizes(stored: Mapping[int, StoredSampleSizes]) -> list[int]:
     """The `analysis_index` of each Analysis whose stored N vary, as `sample_size_grid`
-    judges them, without rounding, refusing or storing any: what a 0.3-series build, which
-    holds no grid, refuses rather than drop (ADR 0117)."""
-    return [
-        index for index, held in _held_sample_sizes(columns, stored)
-        if _varies(held, stored[:, index])
-    ]
+    judges them, without rounding, refusing or storing any."""
+    return [index for index in sorted(stored) if _varies(stored[index].n)]
 
 
-def _held_sample_sizes(
-    columns: Mapping[int, np.ndarray], stored: np.ndarray
-) -> Iterator[tuple[int, np.ndarray]]:
-    """Each Analysis's N at the cells the Store holds, NaN elsewhere, by `analysis_index`."""
-    for index in sorted(columns):
-        yield index, np.where(stored[:, index], columns[index], np.nan)
-
-
-def _varies(held: np.ndarray, cells: np.ndarray) -> bool:
-    """Whether the source's N vary, before rounding, over the cells the Analysis stores: a
+def _varies(n: np.ndarray) -> bool:
+    """Whether the source's N vary, before rounding, over the rows the Analysis stores: a
     row it has no cell at is no row of its own missing an N."""
-    return sample_size_scope_of(held[cells]) is SampleSizeScope.VARIANT_LEVEL
+    return sample_size_scope_of(n) is SampleSizeScope.VARIANT_LEVEL
 
 
 def _provenance(
@@ -130,12 +166,12 @@ def _provenance(
 
 
 def _provenance_entry(
-    analysis: Analysis, source: SampleSizeSource, cells: np.ndarray, whole: WholeSampleSizes
+    analysis: Analysis, source: SampleSizeSource, whole: WholeSampleSizes
 ) -> dict[str, Any]:
     """One flagged Analysis's `provenance.sample_size.analyses` entry (spec §8). Its
     `declared_sample_size_scope` is the manifest's, which its rows override: null where
     the manifest declares none."""
-    n_rows = int(np.count_nonzero(cells))
+    n_rows = len(whole.values)
     return {
         "analysis_id": analysis.analysis_id,
         "declared_sample_size_scope": analysis.sample_size_scope or None,
@@ -148,14 +184,15 @@ def _provenance_entry(
     }
 
 
-def _refuse_below_one(held: np.ndarray, analysis_id: str, keys: Sequence[str]) -> None:
+def _refuse_below_one(sizes: StoredSampleSizes, analysis_id: str, keys: Sequence[str]) -> None:
     """An N below 1 is no sample size, rounded or not (ADR 0117, spec §7a): the build
     stops, naming the row, unless the manifest says the column is not one."""
-    below = np.flatnonzero(held < 1)
+    below = np.flatnonzero(sizes.n < 1)
     if len(below):
-        row = int(below[0])
+        at = int(below[0])
+        row = int(sizes.rows[at])
         raise ValueError(
-            f"Analysis {analysis_id!r}: row {keys[row]} holds N {float(held[row])!r}, below "
+            f"Analysis {analysis_id!r}: row {keys[row]} holds N {float(sizes.n[at])!r}, below "
             f"1, which is no sample size ({len(below)} such row(s)). If the column is not "
             "one, say so in the manifest's sample_size_column_exclusion_reason (ADR 0117)"
         )
