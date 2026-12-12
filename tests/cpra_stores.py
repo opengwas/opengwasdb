@@ -74,12 +74,15 @@ def dense_study_manifest(
     return manifest
 
 
-def dense_study(tmp: Path, genome: Path | None, assembly: str = "GRCh38") -> Path:
-    """`DENSE_STUDY_ROWS` built as a Dense Store: format 0.4.0 with ``genome`` (and its
-    `study_dbsnp` table), else 0.3.0."""
+def dense_study(
+    tmp: Path, genome: Path | None, assembly: str = "GRCh38",
+    rows_by_analysis: Mapping[str, Sequence[tuple[Any, ...]]] = DENSE_STUDY_ROWS,
+) -> Path:
+    """`DENSE_STUDY_ROWS` (or ``rows_by_analysis``) built as a Dense Store: format 0.4.0 with
+    ``genome`` (and its `study_dbsnp` table), else 0.3.0."""
     store = tmp / "dense.opengwasdb"
     build_dense_observed_from_manifest(
-        dense_study_manifest(tmp), store, store_id="cpra", release_id="r1",
+        dense_study_manifest(tmp, rows_by_analysis), store, store_id="cpra", release_id="r1",
         reference_assembly=assembly, byte_genome=genome,
         dbsnp=None if genome is None else study_dbsnp(genome),
     )

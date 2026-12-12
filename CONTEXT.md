@@ -169,7 +169,7 @@ A query mode that excludes Imputed Associations and returns only source-observed
 A query that returns the associations whose p clears a threshold, in genomic order (`analysis_index`, then `variant_index`), not ranked by significance. Dense and Ragged, observed and imputed results have equal priority: the answer does not depend on storage component or association status.
 
 **Top-Hit Index**:
-A layout-specific acceleration structure that supports Top-Hit Queries using the Store's shared significance thresholds and result contract. Dense and Ragged components may encode the index differently but expose the same query semantics. A Dense or Hybrid release answers only at a threshold it stores a tier for and refuses any other, where a Ragged release scans (#483).
+A layout-specific acceleration structure that supports Top-Hit Queries using the Store's shared significance thresholds and result contract. Dense and Ragged components may encode the index differently but expose the same query semantics. A Dense or Hybrid release answers a threshold from the tightest tier it stores at or above it, cut at that threshold, and refuses only one looser than every tier; a Ragged release scans (#483; ogquery 0.15, #584).
 
 **Indexed Variant Subset**:
 An optional, named, rebuildable Dense-store query index containing every Analysis's full available association statistics over a declared subset of Store variants, chunked for rapid single-Analysis extraction. It is derived from and validated against the primary statistic planes, and adding or removing it does not change the Store Release's authoritative association data.
