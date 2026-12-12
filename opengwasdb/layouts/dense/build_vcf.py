@@ -80,6 +80,7 @@ from opengwasdb.layouts.dense.constants import (
     dense_layout_records,
     dense_provenance_block,
 )
+from opengwasdb.layouts.dense.routed_read import open_analysis_reader, route_analysis
 from opengwasdb.layouts.dense.sample_size import (
     SampleSizeGrid,
     SampleSizeSource,
@@ -92,7 +93,7 @@ from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
 from opengwasdb.model.enums import EafScope, coverage_for_layout
 from opengwasdb.readers.column_map import ColumnMap
-from opengwasdb.readers.interface import SourceReader, StreamTally
+from opengwasdb.readers.interface import SourceReader
 from opengwasdb.readers.registry import SourceSpec, open_source, open_source_flagging_unplaced
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.observed_maf_floor import with_release_floors
@@ -675,18 +676,9 @@ def _route_and_spill(
     """
     col_idx, row = task
     rules = context.rules[row.trait_id].judging_positions_on(row.source_assembly)
-    reader = open_source(
-        row.source, imputation_score_declaration=rules.info.imputation_score_declaration,
-        flag_unplaced=context.flags_unplaced,
-    )
-    tally = StreamTally()
     with context.record.gate(rules) as gate:
-        routed = context.table.route_reader(
-            reader, tally, admit=gate.admit, imputation_scores=gate.reads_imputation_scores
-        )
-        gate.streamed(tally)
-        gate.reference_changed(routed.lift_reference_changed)
-        gate.unplaced_rows(routed.hm_unplaced, routed.hm_unplaced_verified)
+        reader = open_analysis_reader(row.source, gate, flags_unplaced=context.flags_unplaced)
+        routed = route_analysis(context.table, reader, gate)
         placed = routed.placed[0]
         record_duplicates(gate, placed, context.alids)
         gate.unplaced_unmatched(
