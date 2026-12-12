@@ -141,6 +141,15 @@ def _remap_column(remap: _Remap, col: int) -> int:
     return col
 
 
+def remapped_columns(checkpoint: Path) -> frozenset[int]:
+    """The columns whose Overflow spill a checkpointed remap has rewritten (or marked,
+    its move still to finish)."""
+    marker_dir = checkpoint / _MARKS
+    if not marker_dir.exists():
+        return frozenset()
+    return frozenset(int(path.stem) for path in marker_dir.glob("*.done"))
+
+
 def remap_overflow_spills(
     spills: OverflowSpills, drop: UnassociatedDrop, n_workers: int,
     checkpoint: Path | None = None,
@@ -149,9 +158,9 @@ def remap_overflow_spills(
     marker_dir = None
     marked: frozenset[int] = frozenset()
     if checkpoint is not None:
+        marked = remapped_columns(checkpoint)
         marker_dir = checkpoint / _MARKS
         marker_dir.mkdir(exist_ok=True)
-        marked = frozenset(int(path.stem) for path in marker_dir.glob("*.done"))
     remap = _Remap(spills.spill_dir, drop, marker_dir, marked)
     columns = range(spills.n_analyses)
     for _ in ordered_map(_remap_column, columns, n_workers, shared=remap):

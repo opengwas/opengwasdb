@@ -160,7 +160,10 @@ __all__ = [
 #: (ADR 0117). Its spills carry each row's N, each column's Dense rows' N in its own
 #: `{col}.sample_size.npz`, which the plate inventory records until the plan has judged
 #: them, and its plan records the Analyses that keep N (`keeps_n`) and their Overflow
-#: rows' whole N as the judge rounded them (`plan_sample_sizes.npz`). A format-12
+#: rows' whole N as the judge rounded them (`plan_sample_sizes.npz`), with the size of
+#: that file and of each file of the staged N grid, which a resume past the plan
+#: requires (`require_file_sizes`); each column's Overflow spill is required too until
+#: the fold or the drop after it rewrites it. A format-12
 #: checkpoint's spills hold no N and its plan no `keeps_n`; read through, it would
 #: publish every Analysis as keeping none, so it is refused and the build starts again.
 CHECKPOINT_FORMAT_VERSION = 13
@@ -471,6 +474,29 @@ def require_intact_plates(checkpoint_dir: Path, names: Iterable[str]) -> None:
                 f"{name} (expected {expected} bytes): the retained spills are not the "
                 f"ones this checkpoint was written against, so resuming would silently "
                 f"drop associations. Start the build again with --checkpoint."
+            )
+
+
+def file_sizes(base: Path, paths: Iterable[Path]) -> dict[str, int]:
+    """Each of ``paths``, by its path under ``base``, with its size: what a phase records
+    of the files it writes outside the spills, for `require_file_sizes`."""
+    return {str(path.relative_to(base)): path.stat().st_size for path in sorted(paths)}
+
+
+def require_file_sizes(
+    checkpoint_dir: Path, base: Path, sizes: Mapping[str, int], what: str
+) -> None:
+    """Refuse to resume when a file a completed phase recorded (`file_sizes`) is gone or
+    is no longer the size it was written at: the phase is not run again, so what it
+    wrote must be on disk in full (ADR 0053). ``what`` says what the files are."""
+    for name, expected in sorted(sizes.items()):
+        path = base / name
+        if not path.exists() or path.stat().st_size != expected:
+            raise ValueError(
+                f"The checkpoint at {checkpoint_dir} is missing or has a truncated {name} "
+                f"({what}, recorded at {expected} bytes), which its completed phase "
+                "wrote and a resume does not write again. Start the build again with "
+                "--checkpoint."
             )
 
 
