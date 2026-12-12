@@ -24,6 +24,7 @@ from opengwasdb.store_reader.encoding.plan import (
     NGridEncoding,
 )
 from opengwasdb.store_reader.format import parse_format_version
+from opengwasdb.store_reader.stored import sequence_arrays
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER
 from opengwasdb.validation.rules.release import REQUIRED
@@ -229,12 +230,29 @@ def _judge_codes(target: Target, total: Held) -> Iterator[str]:
     assert declared is not None
     held = np.zeros(len(declared.analysis_index), dtype=np.int64) + total.per_column
     empty = [declared.analysis_index[j] for j in np.flatnonzero(held == 0).tolist()]
+    empty = [index for index in empty if not _overflow_holds_n(target, index)]
     if empty:
         yield (
             f"data.zarr/n holds no sample size at all for analysis_index {empty}; a column "
             "of missing codes reads exactly like an Analysis without one, and no build "
             "writes it (ADR 0117)"
         )
+
+
+def _overflow_holds_n(target: Target, index: int) -> bool:
+    """Whether a Hybrid's Ragged Overflow holds an N for analysis_index ``index``: a
+    flagged Analysis whose N is all off its Dense Component's panel has an empty column
+    (ADR 0117). Read only for an empty column, one segment at a time."""
+    if not target.is_component:
+        return False
+    try:
+        ragged = sequence_arrays(target.outer_release().store.path)
+        offsets, plane = ragged["offsets"], ragged["n"]
+    except (KeyError, FileNotFoundError):
+        return False
+    start, stop = (int(v) for v in offsets[index:index + 2])
+    codes = np.asarray(plane[start:stop])
+    return bool(np.any(~invalid_codes(codes) & (codes != N_MISSING)))
 
 
 #: The value rule, which reads the grid in the association scan's one pass.

@@ -83,6 +83,7 @@ from opengwasdb.layouts.dense.constants import (
 from opengwasdb.layouts.dense.sample_size import (
     SampleSizeGrid,
     dense_sample_sizes,
+    holds_sample_size,
     read_spilled_sample_sizes,
     spill_sample_sizes,
     write_sample_size_grid,
@@ -683,7 +684,7 @@ def _route_and_spill(
         )
         log_se_out_of_range(kept.se_out_of_range, where=where)
         _spill_stored(context.spill_dir, col_idx, placed.index, kept)
-        if placed.n is not None:
+        if placed.n is not None and holds_sample_size(placed.n):
             spill_sample_sizes(
                 context.spill_dir, col_idx, placed.index[kept.stored], placed.n[kept.stored],
                 reader.sample_size_column,

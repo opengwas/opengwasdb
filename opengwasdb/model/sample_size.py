@@ -120,11 +120,12 @@ def whole_sample_sizes(values: np.ndarray) -> WholeSampleSizes:
 @dataclass(frozen=True)
 class SampleSizeJudgement:
     """What a build keeps of its Analyses' N: the flagged Analyses (`variant_level`), by
-    `analysis_index` ascending; each one's whole counts, per component, at that
-    component's stored rows (NaN where the source reported none); and the
-    `provenance.sample_size` block, None where there is nothing to say."""
+    `analysis_index` ascending; each one's stored rows, per component, and its whole
+    counts there (NaN where the source reported none); and the `provenance.sample_size`
+    block, None where there is nothing to say."""
 
     flagged: tuple[int, ...]
+    rows: Mapping[int, tuple[np.ndarray, ...]]
     whole: Mapping[int, tuple[np.ndarray, ...]]
     provenance: dict[str, Any] | None
 
@@ -144,6 +145,7 @@ def judge_sample_sizes(
     stores, whichever component holds it, and then its N is rounded and recorded.
     """
     flagged: list[int] = []
+    rows: dict[int, tuple[np.ndarray, ...]] = {}
     whole: dict[int, tuple[np.ndarray, ...]] = {}
     entries: list[dict[str, Any]] = []
     for index in sorted(stored):
@@ -158,9 +160,12 @@ def judge_sample_sizes(
         if varies(*(sizes.n for sizes in parts)):
             rounded = tuple(whole_sample_sizes(sizes.n) for sizes in parts)
             flagged.append(index)
+            rows[index] = tuple(sizes.rows for sizes in parts)
             whole[index] = tuple(counts.values for counts in rounded)
             entries.append(provenance_entry(analysis, sources[analysis.analysis_id], rounded))
-    return SampleSizeJudgement(tuple(flagged), whole, provenance_block(entries, analyses, sources))
+    return SampleSizeJudgement(
+        tuple(flagged), rows, whole, provenance_block(entries, analyses, sources)
+    )
 
 
 def varies(*n: np.ndarray) -> bool:

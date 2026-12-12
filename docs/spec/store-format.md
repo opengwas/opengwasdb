@@ -1852,8 +1852,9 @@ read from that declaration rather than inferred from a dtype.
 
 Every Store Release MUST declare an `encoding` object in `manifest.json`,
 stating `version` 3 and a plan for each of `z`, `se` and `eaf` -- and, for a
-Ragged release carrying per-association sample sizes, `n`; for a 0.4.0 Dense
-component keeping some Analyses' per-variant sample sizes, `n_grid`:
+Ragged release or a 0.4.0 Hybrid's Ragged Overflow carrying per-association sample
+sizes, `n`; for a 0.4.0 Dense component (a Dense release, or a Hybrid's Dense
+Component) keeping some Analyses' per-variant sample sizes, `n_grid`:
 
 ```json
 "encoding": {
@@ -2195,8 +2196,8 @@ implement MUST reject the release (§21).
 | `0` | invalid — never written; a release holding one fails validation |
 
 `n` has no side table: its codes are its values. It is written only by
-Ragged builds, never by a Dense build or a Hybrid component (whose Dense N is
-`n_grid`'s, below), and is decoded to
+Ragged builds and a 0.4.0 Hybrid's Ragged Overflow (below), never by a Dense build or
+a Hybrid's Dense Component (whose N is `n_grid`'s, below), and is decoded to
 `float64` (exact for every code) with NaN for missing. A 0.4.0 Ragged Reference
 Completion carries it (ADR 0116): each observed row keeps its source code exactly,
 and each row completion adds, imputed or missing, holds the missing code (§15.1). A
@@ -2223,6 +2224,17 @@ have one N, and every one written before the grid existed; a reader meeting an
 component declares `n_grid`: a Ragged release, or a Hybrid's Ragged Overflow, that
 declares it is refused, as its N is its `n` plane's. `n_grid` decides nothing else
 in the plan.
+
+**A Hybrid's N, one half per component** (*0.4.0*, ADR 0117, #586). A 0.4.0 Hybrid
+keeps an Analysis's N in both components: its Dense Component's `n` grid holds the N of
+its panel rows, and the root's Ragged Overflow `n` plane those of its Overflow rows.
+Each component declares its own half of the plan: the Dense Component `encoding.n_grid`
+and no `n`, the root `encoding.n` and no `n_grid`, both or neither. Everything else in
+the two plans is equal (§10a). A flagged Analysis (§8) has a column of the grid, which
+holds only missing codes where all its N are in the Overflow, and its Overflow cells in
+the plane; every other Analysis's Overflow cells hold the missing code. The Overflow's
+plane may hold no N at all, where every flagged Analysis's rows are on the panel.
+`provenance.sample_size` (§8) is the root's, and covers both components.
 
 Derived artifacts that hold their own copies of `z` — top-hit indexes (§18)
 and the Rho Matrix — remain decoded `float32` and are explicitly rebuildable
@@ -2586,14 +2598,17 @@ holding at least one per-association N declares
 per-Analysis figure its manifest supplied.
 
 A 0.4.0 **Dense** release keeps each source's own row N where it varies (ADR 0117,
-#585). A row's N is the one its source reports: a GWAS-SSF's, Column Map's or
+#585), and so does a 0.4.0 **Hybrid**, in both its components (#586, §6a). A row's N is the one its source reports: a GWAS-SSF's, Column Map's or
 association TSV's N column, or a GWAS-VCF's FORMAT `SS` where its header declares the
 tag, read as the file spells it rather than as a 32-bit float (`.` missing; any other
 cell that is not a finite number refuses the build, naming the record). It is never derived from anything else, so a source with neither
 reports none. The rules, applied by every Dense build (`build-dense`, `build-dense-vcf`)
-to the cells it stores (after normalisation, Association Admission and duplicate
-resolution, so a dropped row's N goes with it, a collapsed site keeps its first row's,
-and a lift's allele swap leaves it as it is):
+and `build-hybrid` to the cells it stores (after normalisation, Association Admission
+and duplicate resolution, so a dropped row's N goes with it, a collapsed site keeps its
+first row's, and a lift's allele swap leaves it as it is; in a Hybrid, the off-reference
+fold too, which keeps each row's own N and a collapsed key's first row's). A Hybrid's
+Analysis is judged once, over every row it stores in either component: one whose Dense N
+is one figure and whose Overflow N is another varies.
 
 - An Analysis whose stored N vary **at all** is `sample_size_scope=variant_level`,
   and its N are a column of the `n` grid (§6a). Variation is judged on the source's N,
@@ -2613,8 +2628,9 @@ and a lift's allele swap leaves it as it is):
   A build-input manifest whose source has an `n` column that is not a sample size says
   so in `sample_size_column_exclusion_reason` (§7a); that Analysis then stores no N, and
   `provenance.sample_size.excluded` records its id and the reason.
-- Only a 0.4.0 release holds the grid: a 0.3-series Dense build that would write one
-  is refused rather than dropping the N. Otherwise a 0.3-series build writes its
+- Only a 0.4.0 release holds the grid: a 0.3-series Dense or Hybrid build that would
+  write one is refused rather than dropping the N, and so, until #586's Increment
+  support, is an Increment of a Hybrid that would. Otherwise a 0.3-series build writes its
   Analyses' `sample_size_scope` as its manifest gave it, and none of these rules apply.
 
 `sample_size` keeps the manifest's per-Analysis figure whatever the scope.
@@ -4932,7 +4948,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `hybrid.dense_to_shared` | release | check | `dense_to_shared` against the shared variant axis: it names only rows of the shared variant table, in strictly ascending order, so no row twice; each fault is reported by itself (§16) |
 | `hybrid.component` | release | check | the Dense Component opens as a Dense release. In 0.4.0 its own dbSNP declaration or rsid sidecars prevent it from opening. Faults in the shared rsid files or their root declaration are judged by the root's rules |
 | `hybrid.component_format` | release | check | a 0.3.0 or 0.3.1 Hybrid root has a 0.3.0 Dense Component, and a 0.4.0 root a 0.4.0 one (§16) |
-| `hybrid.plan` | release | check | both components declare one statistic encoding |
+| `hybrid.plan` | release | check | both components declare one statistic encoding; of the N, the Dense Component declares `n_grid` and no `n`, the root `n` and no `n_grid`, both or neither (§6a) |
 | `hybrid.coverage` | release | check | `dense_to_shared` against the Dense side: it names one shared row for each Dense Component row, and each Dense row's shared row holds its variant. From format 0.3.0 the Dense side is only the panel, the rows of its grid, as the component carries no variant of its own (§16, #472); before it, the component's Variant Table, whose representative rows' ALIDs are compared |
 | `encoding.dtypes` | grid, sequence | check | each plane has the dtype its declared encoding stores |
 | `encoding.per_variant_chunks` | grid, sequence | check | no per-variant array is chunked as one block |
@@ -4998,10 +5014,10 @@ change to this table, which the test suite holds to the registry, in its order.
 | `se_exact.rounds_to_se` | grid, sequence | fold | where `se_exact` appears beside a `float16` `se`, each of its cells is `float16(se_exact)`, bit for bit, wherever `se_exact` is finite (§2c) |
 | `se_exact.missingness` | grid, sequence | fold | where `se_exact` appears beside a `float16` `se`, the two hold an SE at exactly the same cells (§2c) |
 | `se_exact.finite` | grid, sequence | fold | `se_exact` holds no `±inf` (§2c) |
-| `sample_size.codes` | sequence | fold | every `n` code is a sample size or the missing code, and some cell holds a size |
+| `sample_size.codes` | sequence | fold | every `n` code is a sample size or the missing code, and some cell of a Ragged release's plane holds a size (a Hybrid's Overflow may hold none, §6a) |
 | `sample_size.scope` | sequence | fold | an Analysis holding per-association N declares `variant_level` scope |
 | `sample_size.imputed_missing` | sequence | fold | every imputed row's `n` is the missing code: an imputed row holds no N of its own (§15.1) |
-| `dense_sample_size.codes` | grid | fold | every code of the Dense `n` grid is a sample size or the missing code, a cell where its Analysis has no association holds the missing code, and every column holds a size (§6a, ADR 0117) |
+| `dense_sample_size.codes` | grid | fold | every code of the Dense `n` grid is a sample size or the missing code, a cell where its Analysis has no association holds the missing code, and every column holds a size, or in a Hybrid's Dense Component its Analysis's Overflow cells do (§6a, ADR 0117) |
 | `top_hits.arrays` | grid, sequence | check | every tier carries the arrays a tier of its format is made of (`abs_z` and `p_value` too before 0.3.0), and from 0.3.0 neither of those two |
 | `top_hits.structure` | grid, sequence | check | every tier has parallel arrays, sound offsets and ordered slices |
 | `top_hits.threshold` | grid, sequence | check | every tier row's \|z\|, recomputed from its `z`, clears the tier's threshold (`z_critical`); a NaN z does not |

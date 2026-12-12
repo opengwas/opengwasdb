@@ -23,7 +23,7 @@ from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.encoding.plan import N_MAX, N_MISSING
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER
-from opengwasdb.validation.rules.csr import ARRAYS, is_ragged
+from opengwasdb.validation.rules.csr import ARRAYS, is_overflow, is_ragged
 from opengwasdb.validation.scans import ASSOCIATIONS, Block, sequence_offsets
 
 #: The rule the plane's values are read after: one code per association.
@@ -31,8 +31,13 @@ LENGTH = "sample_size.length"
 
 
 def holds_plane(target: Target) -> bool:
-    """Whether a Ragged release declares and carries an `n` plane."""
-    return is_ragged(target) and target.encoding.n is not None and "n" in target.group
+    """Whether a Ragged release, or a Hybrid's Ragged Overflow (ADR 0117), declares and
+    carries an `n` plane."""
+    return (
+        (is_ragged(target) or is_overflow(target))
+        and target.encoding.n is not None
+        and "n" in target.group
+    )
 
 
 def length(target: Target) -> Iterator[str]:
@@ -73,14 +78,17 @@ def _held(_target: Target, block: Block) -> Held:
 
 
 def _judge_codes(target: Target, total: Held) -> Iterator[str]:
-    """Every code is a sample size or the missing code, and some cell holds a size."""
+    """Every code is a sample size or the missing code, and some cell holds a size: of a
+    Ragged release's plane. A Hybrid's Overflow may hold none, where every flagged
+    Analysis's N is on its Dense Component's panel, which `dense_sample_size.codes`
+    judges with the Overflow's (ADR 0117)."""
     if total.n_invalid:
         yield (
             f"data.zarr/ragged/n holds {total.n_invalid} cell(s) that are neither a sample "
             f"size from 1 to {N_MAX} nor the missing code {N_MISSING} (first at flat "
             f"position {total.first_invalid})"
         )
-    if int(sequence_offsets(target)[-1]) and not total.per_analysis.any():
+    if is_ragged(target) and int(sequence_offsets(target)[-1]) and not total.per_analysis.any():
         yield (
             "data.zarr/ragged/n holds no sample size at all; a plane of missing cells "
             "reads exactly like a release without one, and no build writes it (ADR 0067)"

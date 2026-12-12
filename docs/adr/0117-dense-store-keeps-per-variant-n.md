@@ -129,7 +129,7 @@ that will.
     is, a duplicate collapse keeps the first row's, and a row Admission drops takes it.
     `build-dense-vcf` spills each column's stored rows' N beside the column and hands
     them, per Analysis in grid row order, to `dense_sample_sizes`, the entry point
-    `build-dense` calls and `build-hybrid` will (#586): one scope rule, rounding, N-below-1
+    `build-dense` calls (`build-hybrid` judges both its components at once, #586): one scope rule, rounding, N-below-1
     refusal, opt-out, provenance block and grid writer, judged before any array is
     written. Its `provenance.sample_size` names the column `SS`.
 
@@ -193,8 +193,21 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   directions, every code, and that a cell where its Analysis has no association holds
   the missing code (`dense_sample_size.*`, spec §20.0). An `n` array nothing declares
   stays `encoding.n`'s fault.
-- ADR 0067's "Dense and Hybrid carry no `n`" no longer holds for Dense; its banner says
-  so. A Hybrid still carries none until #586.
+- ADR 0067's "Dense and Hybrid carry no `n`" no longer holds for Dense, nor, from #586,
+  for a Hybrid; its banner says so.
+- A 0.4.0 Hybrid (#586) keeps an Analysis's N in both components, judged once over both
+  (`judge_sample_sizes` in `opengwasdb.model.sample_size`, which `build-dense*` call
+  too): an Analysis whose Dense N is one figure and whose Overflow N another varies. Its
+  Dense Component declares `encoding.n_grid` and no `n`; its root, the Ragged Overflow,
+  declares `encoding.n` and no `n_grid`; both or neither, which `hybrid.plan` checks.
+  `provenance.sample_size` is the root's, over both. Each row's N goes through Pass 2's
+  spills and the off-reference fold beside its z and SE, the fold keeping a collapsed
+  key's first row's. The Overflow plane is written by one public function,
+  `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which a repair of a built
+  release calls too. An Increment of a Hybrid whose Analyses would keep N is refused
+  until the splice and increment carry it.
+- An `n` plane or grid no longer decides how SE is coded (ADR 0067 §4 lifted): a Hybrid
+  keeping N keeps its `int8_residual` SE, as do OGS-00032 and -33 when rebuilt.
 - A `build-dense-vcf` Store from sources without `SS` is byte-identical to one built
   before this change, apart from `analyses.tsv`'s `sample_size_scope` (and its cells in
   `overview.html`), which reads `analysis_level` where it was blank (checked once against

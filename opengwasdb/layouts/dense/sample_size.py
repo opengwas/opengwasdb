@@ -39,10 +39,12 @@ __all__ = [
     "StoredSampleSizes",
     "dense_sample_sizes",
     "grid_of",
+    "holds_sample_size",
     "read_spilled_sample_sizes",
     "sample_size_grid",
     "spill_sample_sizes",
     "varying_sample_sizes",
+    "write_sample_size_codes",
     "write_sample_size_grid",
 ]
 
@@ -105,19 +107,17 @@ def sample_size_grid(
     judged = judge_sample_sizes(
         {index: (sizes,) for index, sizes in stored.items()}, analyses, sources, (keys,)
     )
-    return grid_of(judged, {index: sizes.rows for index, sizes in stored.items()}, n_variants)
+    return grid_of(judged, n_variants)
 
 
-def grid_of(
-    judged: SampleSizeJudgement, rows: Mapping[int, np.ndarray], n_variants: int,
-    *, component: int = 0,
-) -> SampleSizeGrid:
-    """A Dense component's grid from a judgement: each flagged Analysis's whole counts
-    of ``component`` at its ``rows`` there, NaN at every other of the ``n_variants``."""
+def grid_of(judged: SampleSizeJudgement, n_variants: int, *, component: int = 0) -> SampleSizeGrid:
+    """A Dense grid from a judgement: each flagged Analysis's whole counts in
+    ``component`` (a Hybrid's Dense Component is its first) at its rows there, NaN at
+    every other of the ``n_variants``."""
     values: list[np.ndarray] = []
     for index in judged.flagged:
         column = np.full(n_variants, np.nan)
-        column[rows[index]] = judged.whole[index][component]
+        column[judged.rows[index][component]] = judged.whole[index][component]
         values.append(column)
     grid = np.stack(values, axis=1) if values else np.empty((n_variants, 0), dtype=np.float64)
     return SampleSizeGrid(judged.flagged, grid, judged.provenance)
@@ -137,14 +137,18 @@ def spill_sample_sizes(
     spill_dir: Path, col_idx: int, rows: np.ndarray, n: np.ndarray, column: str | None
 ) -> None:
     """Spill the N of the rows a column stores, in row order, and the source column they
-    were read from (``column``), beside the column's spill: only where a row holds one,
-    so a source with no N spills nothing (ADR 0117)."""
-    if bool(np.isnan(n).all()):
-        return
+    were read from (``column``), beside the column's spill (ADR 0117). The caller spills
+    only a column some row of which holds an N (`holds_sample_size`), so a source with
+    none spills nothing."""
     order = np.argsort(rows, kind="stable")
     tmp = spill_dir / f"{col_idx}.sample_size.tmp.npz"
     np.savez(tmp, rows=rows[order], n=n[order], column=np.array(column or ""))
     tmp.replace(spill_dir / f"{col_idx}{SAMPLE_SIZE_SPILL}")
+
+
+def holds_sample_size(*n: np.ndarray | None) -> bool:
+    """Whether any row of any of ``n`` (None: a part with no N) holds an N."""
+    return any(part is not None and not bool(np.isnan(part).all()) for part in n)
 
 
 def read_spilled_sample_sizes(
@@ -165,11 +169,19 @@ def write_sample_size_grid(group: Any, grid: SampleSizeGrid) -> None:
     is flagged."""
     if not grid.analysis_index:
         return
+    write_sample_size_codes(group, encode_sample_sizes(grid.values))
+
+
+def write_sample_size_codes(group: Any, codes: np.ndarray) -> None:
+    """Write a grid's `uint32` codes, one column per flagged Analysis, as `n`
+    (`write_sample_size_grid`); nothing where it has no column."""
+    if not codes.shape[1]:
+        return
     create_array(
         group,
         N_GRID_ARRAY,
         ArrayRole.DENSE_SAMPLE_SIZE_GRID,
-        data=encode_sample_sizes(grid.values),
+        data=codes,
         fill_value=N_MISSING,
         compressor=compressor(),
     )

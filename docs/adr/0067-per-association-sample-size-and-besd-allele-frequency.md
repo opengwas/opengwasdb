@@ -11,7 +11,8 @@
 > (epic #579).** "Dense and Hybrid carry no `n`" no longer holds for Dense: a 0.4.0
 > Dense release keeps each Analysis whose stored N varies as a column of a `uint32`
 > `n` grid, declared by `encoding.n_grid`, with this ADR's codes and missing code.
-> A Hybrid still carries none (issue #586).
+> From issue #586 a 0.4.0 Hybrid keeps it too: its Dense Component's rows in such a
+> grid, and its Ragged Overflow's in this ADR's `n` plane.
 
 > **Superseded in part by [ADR 0117](0117-dense-store-keeps-per-variant-n.md)
 > (issue #586).** §4's format rule no longer holds: an `n` plane does not decide how

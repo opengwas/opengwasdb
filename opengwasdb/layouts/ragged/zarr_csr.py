@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -121,6 +121,67 @@ def analyses_spanning(
         if min(hi, stop) > max(lo, start):
             yield analysis
 
+
+
+def write_sample_size_plane(
+    root: Any,
+    offsets: np.ndarray,
+    codes: Mapping[int, np.ndarray],
+    *,
+    region_cells: int = DEFAULT_FLUSH_REGION_CELLS,
+) -> None:
+    """Write a sequence's `n` plane (ADR 0067, ADR 0117) into the Ragged group ``root``:
+    one `uint32` code per association, by CSR position.
+
+    ``offsets`` are the sequence's CSR offsets, one segment per Analysis. ``codes`` holds,
+    by `analysis_index`, a segment's codes (`encode_sample_sizes` of its whole N), in its
+    segment's order; every other Analysis's cells hold the missing code, which compresses
+    to almost nothing. The one writer of the plane: a build's flush (`RaggedCSRWriter`),
+    and a repair writing a built release's N in place, call it alike. A segment of
+    another length, or an Analysis the offsets do not hold, is refused before the plane
+    is created. The plane is written whole sequence shards at a time
+    (`sequence_region_step`), so no shard is written twice. A by-variant copy (ADR 0060)
+    is the caller's to rebuild after it, from the plane.
+    """
+    bounds = np.asarray(offsets, dtype=np.int64)
+    n_analyses = len(bounds) - 1
+    for analysis, segment in codes.items():
+        if not 0 <= analysis < n_analyses:
+            raise ValueError(
+                f"n codes for analysis_index {analysis}, which a sequence of {n_analyses} "
+                "Analyses does not hold"
+            )
+        held = int(bounds[analysis + 1] - bounds[analysis])
+        if len(segment) != held:
+            raise ValueError(
+                f"analysis_index {analysis}'s segment holds {held} association(s) but "
+                f"{len(segment)} n code(s); an N out of step would sit under another variant"
+            )
+    total = int(bounds[-1])
+    plane = store_arrays.create_array(
+        root, "n", ArrayRole.ASSOCIATION_SEQUENCE, shape=(total,), dtype=np.uint32,
+        compressor=_COMPRESSOR, overwrite=True,
+    )
+    step = sequence_region_step(total, region_cells)
+    for lo in range(0, total, step):
+        hi = min(lo + step, total)
+        plane[lo:hi] = _segment_codes(bounds, codes, lo, hi, n_analyses)
+
+
+def _segment_codes(
+    bounds: np.ndarray, codes: Mapping[int, np.ndarray], lo: int, hi: int, n_analyses: int
+) -> np.ndarray:
+    """The `n` codes of flat cells `[lo, hi)`: each segment's given codes, missing for one
+    given none."""
+    out = np.full(hi - lo, N_MISSING, dtype=np.uint32)
+    for analysis in analyses_spanning(bounds, lo, hi, n_analyses):
+        segment = codes.get(analysis)
+        if segment is None:
+            continue
+        start, stop = int(bounds[analysis]), int(bounds[analysis + 1])
+        head, tail = max(lo, start), min(hi, stop)
+        out[head - lo:tail - lo] = segment[head - start:tail - start]
+    return out
 
 @dataclass(frozen=True, eq=False)
 class ReferenceCompletion:
@@ -1157,7 +1218,8 @@ class RaggedCSRWriter:
     def _write_n_plane(
         self, store_path: str | Path, encoding: StoreEncoding, region_cells: int
     ) -> None:
-        """The per-association sample-size plane, when the plan declares one.
+        """The per-association sample-size plane, when the plan declares one
+        (`write_sample_size_plane`).
 
         A writer holding sample sizes for a plan that declares none would drop
         them silently, so that is refused; a plan declaring a plane for a writer
@@ -1172,11 +1234,20 @@ class RaggedCSRWriter:
                 )
             return
         root = store_arrays.open_group_for_write(Path(store_path) / RAGGED_ZARR_PATH, "a")
-        total = self.n_associations
-        plane = self._plane(root, "n", total, encoding.n.dtype)
-        offsets = np.asarray(self._offsets, dtype=np.int64)
-        for lo, hi in self._flat_regions(total, region_cells):
-            plane[lo:hi] = self._gather_n(offsets, lo, hi)
+        write_sample_size_plane(
+            root,
+            np.asarray(self._offsets, dtype=np.int64),
+            {index: codes for index, codes in enumerate(self._ns) if codes is not None},
+            region_cells=region_cells,
+        )
+
+    def write_n_plane(
+        self, store_path: str | Path, encoding: StoreEncoding,
+        region_cells: int = DEFAULT_FLUSH_REGION_CELLS,
+    ) -> None:
+        """The `n` plane alone, for a caller that writes the CSR's halves itself (a Hybrid
+        build, between its frequency half and its SE half): what `flush` writes there."""
+        self._write_n_plane(store_path, encoding, region_cells)
 
     def _log_completion_out_of_range(self) -> None:
         """A completion's SEs above `float16`'s range, in one line naming each
