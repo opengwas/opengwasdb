@@ -132,6 +132,7 @@ def _rows(associations: list[ReaderAssociation]) -> dict[str, list[object]]:
         ],
         "imputation_status": [a.imputation_score.status for a in associations],
         "declared": [a.declared for a in associations],
+        "n": [_bits(math.nan if a.n is None else a.n) for a in associations],
     }
 
 
@@ -155,6 +156,11 @@ def _columns(batches: list[AssociationBatch]) -> dict[str, list[object]]:
         "declared": [
             value for batch in batches
             for value in ([None] * len(batch) if batch.declared is None else batch.declared)
+        ],
+        # Each row's own N (ADR 0117); a batch that holds none reads as every row missing.
+        "n": [
+            _bits(float(value)) for batch in batches
+            for value in (np.full(len(batch), np.nan) if batch.n is None else batch.n)
         ],
     }
 

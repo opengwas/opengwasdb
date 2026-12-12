@@ -550,6 +550,9 @@ class Columns:
     #: Each such row's own rsid (`ReaderAssociation.unplaced_rsid`), held where
     #: ``unplaced`` is (#542).
     unplaced_rsid: list[str] | None = None
+    #: Each row's own sample size, NaN where it reports none; None for a source with no N
+    #: column (ADR 0117).
+    n: np.ndarray | None = None
 
     def place(self, rows: Iterable[tuple[int, ReaderAssociation | None]]) -> None:
         """Put each undecided row's association, where it has one, in its place."""
@@ -565,9 +568,15 @@ class Columns:
             self.ref[row], self.alt[row] = association.ref, association.alt
             self.z[row], self.se[row] = association.z, association.se
             self.eaf[row] = np.nan if association.eaf is None else association.eaf
+            self._place_n(row, association)
             self._place_score(row, association)
             self.kept[row] = True
 
+
+    def _place_n(self, row: int, association: ReaderAssociation) -> None:
+        """Put one undecided row's own N, where the source has an N column (ADR 0117)."""
+        if self.n is not None:
+            self.n[row] = np.nan if association.n is None else association.n
 
     def _place_unplaced(self, row: int, rsid: str) -> None:
         """Flag ``row`` one its harmoniser placed nowhere, carrying ``rsid`` (#542)."""
@@ -609,4 +618,5 @@ class Columns:
                 None if self.unplaced_rsid is None
                 else [self.unplaced_rsid[i] for i in np.flatnonzero(kept).tolist()]
             ),
+            n=None if self.n is None else self.n[kept],
         )

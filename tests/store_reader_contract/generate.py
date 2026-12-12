@@ -56,7 +56,7 @@ for _path in (REPOSITORY / "tests", REPOSITORY, BUNDLE):
         sys.path.insert(0, str(_path))
 
 #: The bundle's own version: raised whenever a release or an expected answer changes.
-BUNDLE_VERSION = "6"
+BUNDLE_VERSION = "7"
 #: The `format_version` every release of the bundle is.
 FORMAT_VERSION = "0.3.0"
 #: What `normalise` stamps in place of each build's time, version and build root.
@@ -767,7 +767,7 @@ LEGACY = Edition(
     check=_validated_by_its_test,
 )
 CPRA = Edition(
-    bundle_version="3",
+    bundle_version="4",
     format_version="0.4.0",
     plantings=CPRA_PLANTINGS,
     # No 0.4.0 release holds a state the validator refuses: no 0.4.0 build wrote an

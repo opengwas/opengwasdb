@@ -13,6 +13,7 @@ import gzip
 from dataclasses import replace
 from pathlib import Path
 from subprocess import run
+from typing import Any
 
 import numpy as np
 import pytest
@@ -29,6 +30,7 @@ from opengwasdb.readers.gwas_vcf import GWAS_VCF_CAPABILITY, GwasVcfReader
 from opengwasdb.readers.interface import (
     SourceReader,
     StreamTally,
+    batched,
 )
 from opengwasdb.readers.registry import SourceSpec, open_source, resolve_reader
 from opengwasdb.readers.rows import SourceRow, stream_batches
@@ -274,3 +276,268 @@ def test_the_association_stream_orients_through_the_rule(flipped: bool) -> None:
     assert association.eaf == pytest.approx(0.7 if flipped else 0.3)
     # The source's own labelling is kept, whichever allele is stored.
     assert (association.ref, association.alt) == (("A", "G") if flipped else ("G", "A"))
+
+
+def _with_n(tmp_path: Path, name: str, column: str) -> Path:
+    """The two-row ``name`` source with a per-row N column: 1,000 on the first row and
+    none on the second."""
+    if name == "association-tsv":
+        path = tmp_path / "n.tsv"
+        path.write_text(
+            f"chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\t{column}\n"
+            "1\t100\tG\tA\t0.5\t0.1\t1000\n"
+            "2\t300\tC\tT\t0.2\t0.1\tNA\n",
+            encoding="utf-8",
+        )
+        return path
+    path = tmp_path / "n.tsv.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(
+            "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\t"
+            f"standard_error\teffect_allele_frequency\t{column}\n"
+            "1\t100\tG\tA\t0.5\t0.1\t0.2\t1000\n"
+            "2\t300\tC\tT\t0.2\t0.1\t0.6\tNA\n"
+        )
+    return path
+
+
+def _n_readers(path: Path) -> dict[str, SourceReader]:
+    return {
+        "gwas-ssf": GwasSsfReader(path),
+        "column-map": ColumnMapReader(path, load_column_map("gwas-ssf")),
+    }
+
+
+def _held_n(batches: list[Any]) -> list[float] | None:
+    """Every row's N across ``batches``, or None where no batch holds any."""
+    held = [batch.n for batch in batches]
+    if all(n is None for n in held):
+        return None
+    return [
+        float(value) for batch, n in zip(batches, held, strict=True)
+        for value in (np.full(len(batch), np.nan) if n is None else n)
+    ]
+
+
+@pytest.mark.parametrize("name", ["gwas-ssf", "column-map", "association-tsv"])
+def test_a_source_s_per_row_n_reaches_its_batches(tmp_path: Path, name: str) -> None:
+    """Every row's N rides on its batch, NaN where the row has none (ADR 0117); a source with no
+    N column holds none. Both batch forms carry it: a Ragged or Dense build's, and Pass 2's."""
+    with_n = tmp_path / "with"
+    with_n.mkdir()
+    path = _with_n(with_n, name, "n")
+    readers = (
+        {name: AssociationTsvReader(path, StoredEffectScale.SD)}
+        if name == "association-tsv" else _n_readers(path)
+    )
+    reader = readers[name]
+    held = _held_n(list(reader.stream_batches(StreamTally())))
+    assert held is not None and held[0] == 1000.0 and np.isnan(held[1])
+    if hasattr(reader, "stream_association_batches"):
+        pass2 = _held_n(list(reader.stream_association_batches(StreamTally())))
+        assert pass2 is not None and pass2[0] == 1000.0 and np.isnan(pass2[1])
+    without: dict[str, SourceReader] = {
+        "gwas-ssf": GwasSsfReader(_ssf(tmp_path)),
+        "column-map": ColumnMapReader(_ssf(tmp_path), load_column_map("gwas-ssf")),
+        "association-tsv": AssociationTsvReader(_association_tsv(tmp_path), StoredEffectScale.SD),
+    }
+    assert _held_n(list(without[name].stream_batches(StreamTally()))) is None
+
+
+_SS_HEADER = _VCF_HEADER.replace(
+    "#CHROM", '##FORMAT=<ID=SS,Number=A,Type=Float,Description="Sample size">\n#CHROM'
+)
+
+
+def _vcf_with_ss(tmp_path: Path, cells: tuple[str, str, str] | None) -> Path:
+    """`_vcf`'s three records, each with FORMAT `SS` ``cells[i]``, its header declaring the
+    tag; ``None`` writes the records and header without it."""
+    rows = [
+        ("1\t100\trs1\tA\tG", "0.5:0.1:0.2"),
+        ("1\t200\trs2\tGGGGCC\tG", "-0.3:0.15:0.4"),
+        ("2\t300\t.\tT\tC", "0.2:0.0:0.6"),
+    ]
+    header = _VCF_HEADER if cells is None else _SS_HEADER
+    body = "".join(
+        f"{site}\t.\tPASS\t.\tES:SE:AF\t{values}\n" if cells is None
+        else f"{site}\t.\tPASS\t.\tES:SE:AF:SS\t{values}:{cells[i]}\n"
+        for i, (site, values) in enumerate(rows)
+    )
+    path = tmp_path / ("ss.vcf" if cells is not None else "no-ss.vcf")
+    path.write_text(header + body, encoding="utf-8")
+    return path
+
+
+def test_a_gwas_vcf_s_ss_is_read_as_the_source_wrote_it(tmp_path: Path) -> None:
+    """An `SS` reaches the build as its source spells it, plain or bgzipped: htslib keeps a
+    declared Float in 32 bits and prints six digits, so 1000001 and 1000002 would both read
+    1e+06, 1234567 1.23457e+06 and 0.9999999 1, and a varying N would go unflagged, be
+    stored more than 0.5 off, or slip past the N-below-1 refusal (ADR 0117, spec §8)."""
+    exact = _vcf_with_ss(tmp_path, ("1000001", "1000002", "1234567"))
+    for path in (exact, _bgzipped(exact)):
+        held = _held_n(list(GwasVcfReader(path).stream_batches(StreamTally())))
+        assert held == [1_000_001.0, 1_000_002.0, 1_234_567.0], path
+    below = tmp_path / "below"
+    below.mkdir()
+    held = _held_n(list(
+        GwasVcfReader(_vcf_with_ss(below, ("0.9999999", ".", "5"))).stream_batches(StreamTally())
+    ))
+    assert held is not None and held[0] == 0.9999999 and np.isnan(held[1]) and held[2] == 5.0
+
+
+@pytest.mark.parametrize(
+    ("cells", "row", "cell"),
+    [
+        (("12,14", ".", "5"), "1:100:A:G", "12,14"),
+        (("1000", "abc", "5"), "1:200:GGGGCC:G", "abc"),
+        (("1000", ".", "inf"), "2:300:T:C", "inf"),
+        (("1000", "nan", "5"), "1:200:GGGGCC:G", "nan"),
+    ],
+    ids=["two-values", "text", "infinite", "nan"],
+)
+def test_a_gwas_vcf_ss_that_is_no_sample_size_stops_the_read_naming_its_row(
+    tmp_path: Path, cells: tuple[str, str, str], row: str, cell: str
+) -> None:
+    """Only `.` is a missing `SS`: two values on a biallelic record, text, an infinite or a
+    NaN is no sample size, and the read stops naming the record (ADR 0117). htslib prints
+    an empty cell as `.`, as it does a dropped trailing field, so that reads as missing."""
+    reader = GwasVcfReader(_vcf_with_ss(tmp_path, cells))
+    with pytest.raises(ValueError, match="SS") as refused:
+        list(reader.stream_batches(StreamTally()))
+    assert row in str(refused.value) and repr(cell) in str(refused.value)
+
+
+def _bgzipped(vcf: Path) -> Path:
+    """The VCF bgzipped byte for byte, as a source arrives: `_indexed` writes it through
+    htslib, which would already have re-encoded each Float."""
+    out = vcf.with_suffix(".vcf.gz")
+    with out.open("wb") as compressed:
+        run(["bgzip", "-c", str(vcf)], check=True, stdout=compressed)
+    return out
+
+
+def _statistics(batches: list[Any]) -> list[tuple[float, float, float]]:
+    return [
+        (float(z), float(se), float(eaf))
+        for batch in batches
+        for z, se, eaf in zip(batch.z, batch.se, batch.eaf, strict=True)
+    ]
+
+
+def test_a_gwas_vcf_s_ss_is_each_row_s_n(tmp_path: Path) -> None:
+    """A header declaring FORMAT `SS` gives each row its own N on both batch forms, NaN where
+    the record's `SS` is `.`, and nothing else of the row changes; a header without `SS`
+    carries none, and its N is never derived from another tag (ADR 0117)."""
+    with_ss = GwasVcfReader(_vcf_with_ss(tmp_path, ("1000", ".", "2000.5")))
+    without = GwasVcfReader(_vcf_with_ss(tmp_path, None))
+    held = list(with_ss.stream_batches(StreamTally()))
+    assert np.array_equal(_held_n(held), [1000.0, np.nan, 2000.5], equal_nan=True)
+    pass2 = list(batched(with_ss.stream_associations(StreamTally()), rows=2))
+    assert np.array_equal(_held_n(pass2), [1000.0, np.nan, 2000.5], equal_nan=True)
+    bare = list(without.stream_batches(StreamTally()))
+    assert _held_n(bare) is None
+    assert _held_n(list(batched(without.stream_associations(StreamTally()), rows=2))) is None
+    assert np.array_equal(_statistics(held), _statistics(bare), equal_nan=True)
+    assert with_ss.sample_size_column == "SS" and without.sample_size_column is None
+    unread = resolve_reader(
+        GWAS_VCF_CAPABILITY, _vcf_with_ss(tmp_path, ("0.5", ".", "-3")), StoredEffectScale.SD,
+        sample_size=False,
+    )
+    assert _held_n(list(unread.stream_batches(StreamTally()))) is None
+    assert getattr(unread, "sample_size_column", "unset") is None
+
+
+def test_a_column_the_manifest_says_is_not_n_is_never_read(tmp_path: Path) -> None:
+    """`sample_size_column_exclusion_reason` opens the reader without its N (ADR 0117); a
+    z-score source, whose SE is derived from that column, is refused instead."""
+    reader = GwasSsfReader(_with_n(tmp_path, "gwas-ssf", "n"), sample_size=False)
+    assert _held_n(list(reader.stream_batches(StreamTally()))) is None
+    assert _held_n(list(reader.stream_association_batches(StreamTally()))) is None
+    z_score = tmp_path / "z.tsv"
+    z_score.write_text(
+        "chromosome\tbase_pair_location\teffect_allele\tother_allele\tz_score\t"
+        "effect_allele_frequency\tn\n1\t100\tG\tA\t-2.0\t0.2\t1000\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="derives each row's SE from its N column"):
+        list(GwasSsfReader(z_score, sample_size=False).stream_batches(StreamTally()))
+
+
+def _unreadable_n(tmp_path: Path, name: str) -> Path:
+    """``name``'s two-row source whose header names N twice and whose first N cell is no
+    number: unreadable as a sample size in two ways."""
+    if name == "association-tsv":
+        path = tmp_path / "unreadable.tsv"
+        path.write_text(
+            "chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\tn\tsample_size\n"
+            "1\t100\tG\tA\t0.5\t0.1\tunknown-label\t900\n"
+            "2\t300\tC\tT\t0.2\t0.1\t1000\t900\n",
+            encoding="utf-8",
+        )
+        return path
+    path = tmp_path / "unreadable.tsv.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(
+            "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\t"
+            "standard_error\teffect_allele_frequency\tn\tN\n"
+            "1\t100\tG\tA\t0.5\t0.1\t0.2\tunknown-label\t900\n"
+            "2\t300\tC\tT\t0.2\t0.1\t0.6\t1000\t900\n"
+        )
+    return path
+
+
+@pytest.mark.parametrize("name", ["gwas-ssf", "column-map", "association-tsv"])
+def test_an_n_column_the_manifest_excludes_is_neither_resolved_nor_parsed(
+    tmp_path: Path, name: str
+) -> None:
+    """With `sample_size_column_exclusion_reason` a reader reads nothing of the column
+    (spec §7a): neither a header naming it twice nor a cell that is no number stops any of
+    its streams."""
+    path = _unreadable_n(tmp_path, name)
+    reader: Any = (
+        AssociationTsvReader(path, StoredEffectScale.SD, sample_size=False)
+        if name == "association-tsv"
+        else ColumnMapReader(path, load_column_map("gwas-ssf"), sample_size=False)
+        if name == "column-map"
+        else GwasSsfReader(path, sample_size=False)
+    )
+    batches = list(reader.stream_batches(StreamTally()))
+    assert sum(len(batch) for batch in batches) == 2 and _held_n(batches) is None
+    assert len(list(reader.stream_associations(StreamTally()))) == 2
+    if name == "association-tsv":
+        assert reader.sample_size_column is None
+    else:
+        assert _held_n(list(reader.stream_association_batches(StreamTally()))) is None
+        assert len(reader.extract_at_sites(["1:100:A:G"])) == 1
+
+
+def test_a_header_naming_two_n_columns_is_refused_unless_its_n_is_not_read(
+    tmp_path: Path,
+) -> None:
+    """Every source's N column is resolved, so a beta/SE source naming N twice stops the
+    build, naming the manifest's `sample_size_column_exclusion_reason`, which lets it build
+    without N (ADR 0117). A padded spelling is the same column."""
+    both = tmp_path / "both.tsv"
+    both.write_text(
+        "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\t"
+        "standard_error\teffect_allele_frequency\tn\tN\n"
+        "1\t100\tG\tA\t0.2\t0.1\t0.2\t1000\t900\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError, match="Ambiguous sample-size column.*sample_size_column_exclusion_reason"
+    ):
+        list(GwasSsfReader(both).stream_batches(StreamTally()))
+    held = list(GwasSsfReader(both, sample_size=False).stream_batches(StreamTally()))
+    assert [len(batch) for batch in held] == [1] and _held_n(held) is None
+    for header in ("n\tsample_size", "n\tN", "n\tn ", "sample_size\tSample_Size"):
+        tsv = tmp_path / "both-association.tsv"
+        tsv.write_text(
+            f"chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\t{header}\n"
+            "1\t100\tG\tA\t0.2\t0.1\t1000\t900\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="sample_size_column_exclusion_reason"):
+            list(AssociationTsvReader(tsv, StoredEffectScale.SD).stream_batches(StreamTally()))
+        unread = AssociationTsvReader(tsv, StoredEffectScale.SD, sample_size=False)
+        assert _held_n(list(unread.stream_batches(StreamTally()))) is None

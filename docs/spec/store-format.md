@@ -1852,7 +1852,8 @@ read from that declaration rather than inferred from a dtype.
 
 Every Store Release MUST declare an `encoding` object in `manifest.json`,
 stating `version` 3 and a plan for each of `z`, `se` and `eaf` -- and, for a
-Ragged release carrying per-association sample sizes, `n`:
+Ragged release carrying per-association sample sizes, `n`; for a 0.4.0 Dense
+component keeping some Analyses' per-variant sample sizes, `n_grid`:
 
 ```json
 "encoding": {
@@ -2191,11 +2192,34 @@ implement MUST reject the release (§21).
 | `0` | invalid — never written; a release holding one fails validation |
 
 `n` has no side table: its codes are its values. It is written only by
-Ragged builds, never by a Dense build or a Hybrid component, and is decoded to
+Ragged builds, never by a Dense build or a Hybrid component (whose Dense N is
+`n_grid`'s, below), and is decoded to
 `float64` (exact for every code) with NaN for missing. A 0.4.0 Ragged Reference
 Completion carries it (ADR 0116): each observed row keeps its source code exactly,
 and each row completion adds, imputed or missing, holds the missing code (§15.1). A
 0.3-series source with an `n` plane is refused, as its completion's writers are unchanged.
+
+**`n_grid` — a Dense component's per-variant sample sizes** (*introduced in 0.4.0*,
+ADR 0117, #585). A 0.4.0 Dense component MAY carry `data.zarr/n`, a `uint32` grid of
+shape `[n_variants × k]` holding the N of the `k` Analyses whose `sample_size_scope` is
+`variant_level` (§8), and declares it with the column each holds:
+
+```json
+"n_grid": {"kind": "uint32", "analysis_index": [3, 17, 18]}
+```
+
+Column `j` of the grid is the Analysis whose `analysis_index` is `analysis_index[j]`;
+the list is strictly ascending, names at least one Analysis, and names exactly the
+component's `variant_level` Analyses. Its codes are the Ragged `n` plane's table above
+(missing `2³² − 1`, `0` invalid), with no side table, and its missing code is also the
+array's fill value, so a cell never written reads as missing. A cell whose Analysis
+holds no association at that variant holds the missing code. A component without the
+grid declares **no** `n_grid` key, which is every Dense component whose Analyses all
+have one N, and every one written before the grid existed; a reader meeting an
+`n_grid` kind it does not implement MUST reject the release (§21). Only a Dense
+component declares `n_grid`: a Ragged release, or a Hybrid's Ragged Overflow, that
+declares it is refused, as its N is its `n` plane's. The Ragged `n` key
+and its `float16`-`se` rule are not involved: `n_grid` decides nothing else in the plan.
 
 Derived artifacts that hold their own copies of `z` — top-hit indexes (§18)
 and the Rho Matrix — remain decoded `float32` and are explicitly rebuildable
@@ -2421,6 +2445,19 @@ cell is checked as `wald_1df`, and if its p is a joint test after all the build
 is refused naming the declaration that would skip it. Any other value refuses the
 build, naming its Analysis.
 
+A build-input manifest MAY carry `sample_size_column_exclusion_reason`, per Analysis
+(#585): non-blank, it says the source's sample-size column (GWAS-SSF's `n`/`N`, a
+Column Map's, an association TSV's `n`/`sample_size`, a GWAS-VCF's FORMAT `SS`) is not a
+sample size, and why.
+Every builder then reads no row N for that Analysis -- it neither resolves the column
+nor parses nor stores what it holds, so neither a header naming it twice nor a cell that
+is no number stops the build -- except that htslib still parses every value of a
+GWAS-VCF's declared FORMAT tags, so a Float `SS` holding text fails the read, loudly; and a Dense build records the reason in
+`provenance.sample_size.excluded` (§8). A z-score source derives each row's SE from that
+column (§6), so a z-score source with the field is refused. Blank or absent, the column
+is read as a sample size, and a header naming it twice (`n` beside `N`, `sample_size` or
+a padded `n `) refuses the build, naming this field.
+
 `analyses.tsv` MUST be sufficient on its own to interpret every Analysis's stored
 effect scale, sample-size semantics, ancestry, and licensing/citation terms —
 this supersedes the general requirement in §3 that "Analysis metadata MUST be
@@ -2545,7 +2582,41 @@ holding at least one per-association N declares
 `sample_size_scope=variant_level`; its `sample_size` column keeps whatever
 per-Analysis figure its manifest supplied.
 
-Physical sample-size encoding is an implementation detail. Builders SHOULD choose the smallest lossless representation compatible with source data, including scalar counts, total N plus constant case fraction, sparse residuals, or full per-variant counts.
+A 0.4.0 **Dense** release keeps each source's own row N where it varies (ADR 0117,
+#585). A row's N is the one its source reports: a GWAS-SSF's, Column Map's or
+association TSV's N column, or a GWAS-VCF's FORMAT `SS` where its header declares the
+tag, read as the file spells it rather than as a 32-bit float (`.` missing; any other
+cell that is not a finite number refuses the build, naming the record). It is never derived from anything else, so a source with neither
+reports none. The rules, applied by every Dense build (`build-dense`, `build-dense-vcf`)
+to the cells it stores (after normalisation, Association Admission and duplicate
+resolution, so a dropped row's N goes with it, a collapsed site keeps its first row's,
+and a lift's allele swap leaves it as it is):
+
+- An Analysis whose stored N vary **at all** is `sample_size_scope=variant_level`,
+  and its N are a column of the `n` grid (§6a). Variation is judged on the source's N,
+  before rounding: `1000.1` and `1000.4` vary, and store `1000` twice. A missing N
+  among present ones is a variation. Every other Analysis is `analysis_level` and
+  stores no N; its `sample_size` says all there is. The rows decide: a manifest's
+  `analysis_level` gives way to them, and the Analysis's provenance entry records it as
+  `declared_sample_size_scope` (null where the manifest declares none); a manifest's
+  `variant_level` for an Analysis whose stored N do not vary refuses the build.
+- A non-whole N (an effective N such as `63549.7`) is **rounded to the nearest whole
+  count, half to even** (`numpy.rint`), once, before encoding. **A stored N therefore
+  differs from its source's by at most 0.5.** `provenance.sample_size.analyses` records,
+  per flagged Analysis, its `source_file`, the `column` read, `n_rows` and `n_missing`,
+  and `n_rounded` and `max_rounding` (the rows rounded and the largest distance one
+  moved).
+- An N below 1 is no sample size: the build stops, naming the Analysis and the row.
+  A build-input manifest whose source has an `n` column that is not a sample size says
+  so in `sample_size_column_exclusion_reason` (§7a); that Analysis then stores no N, and
+  `provenance.sample_size.excluded` records its id and the reason.
+- Only a 0.4.0 release holds the grid: a 0.3-series Dense build that would write one
+  is refused rather than dropping the N. Otherwise a 0.3-series build writes its
+  Analyses' `sample_size_scope` as its manifest gave it, and none of these rules apply.
+
+`sample_size` keeps the manifest's per-Analysis figure whatever the scope.
+
+Physical sample-size encoding is an implementation detail. Builders SHOULD choose the smallest lossless representation compatible with source data, including scalar counts, total N plus constant case fraction, sparse residuals, or full per-variant counts. For the Dense grid, ADR 0117 records the measurement: plain `uint32` codes under the release's Zstandard and bitshuffle, chosen over a delta filter, a per-Analysis dictionary and `float32`.
 
 ## 9. EAF and INFO metadata
 
@@ -2753,6 +2824,12 @@ ordinary, and `float16` spacing near 1.0 (0.00049) would round a MAF of 1e-4
 to zero. The array is absent entirely when no Analysis in the release carries
 a frequency; per-cell NaN carries per-Analysis and per-cell absence alike.
 
+Optional from 0.4.0, declared by `encoding.n_grid` (§6a, §8):
+
+```text
+data.zarr/n        uint32, n_variants x k, the per-variant N of the k variant_level Analyses
+```
+
 In Observed-Only Dense stores:
 
 - every present cell represents an observed association;
@@ -2788,6 +2865,7 @@ conversion takes as parameters, are:
 | array role | inner chunk | shard |
 |---|---|---|
 | Dense statistic planes (`z`, `se`, `eaf`) and the imputed mask (`r2_pred` from 0.4.0) | `[1000, A_c]`, `A_c` the analysis-axis chunk (**decided 64**), clipped to the array | `[100_000, 1024]` (rows × Analyses); the inner chunk MUST tile this shard (**`100000 % V_c == 0` and `1024 % A_c == 0`**), and the shard is clipped only when the array itself is shorter than it |
+| Dense per-variant sample-size grid (`n`, from 0.4.0) | `[1000, 64]`, clipped to the array | `[100_000, 1024]`, clipped to the array; its width is the number of `variant_level` Analyses, so it writes no empty chunk |
 | Dense per-variant side arrays (`eaf_baseline`, `eaf_reference`) | per §6: the serving plane's variant-axis chunk, capped at 200,000, clipped to the array | about 1,000,000 elements |
 | Ragged association sequences (`ragged/z`, `se`, `variant_index`, `eaf`, `imputed` or, from 0.4.0, `r2_pred`) | 200,000, or an explicit `chunks=(...)` | 50,000,000 elements, clipped to a whole number of inner chunks |
 | Ragged per-variant side arrays (`ragged/eaf_baseline`, `ragged/eaf_reference`) | per §6 | 10,000,000 elements |
@@ -4856,10 +4934,12 @@ change to this table, which the test suite holds to the registry, in its order.
 | `encoding.dtypes` | grid, sequence | check | each plane has the dtype its declared encoding stores |
 | `encoding.per_variant_chunks` | grid, sequence | check | no per-variant array is chunked as one block |
 | `encoding.eaf` | grid, sequence | check | the `eaf` plane, baseline, exception table and reference match the plan |
-| `encoding.n` | grid, sequence | check | the `n` plane is present exactly when declared, in its dtype, beside a `float16` `se` |
+| `encoding.n` | grid, sequence | check | the Ragged `n` plane is present exactly when declared, in its dtype, beside a `float16` `se`; a grid declares none, as its `n` array is `encoding.n_grid`'s (§6a), and holds no `n` array that neither declares; a sequence declares no `encoding.n_grid` |
 | `encoding.se` | grid, sequence | check | the `se` plane's coefficients and exception table match the plan |
 | `encoding.z` | grid, sequence | check | the `z` plane's overflow table matches the plan |
 | `sample_size.length` | sequence | check | the `n` plane holds one code per association |
+| `dense_sample_size.declaration` | grid | check | a Dense `n` grid `encoding.n_grid` declares is present, in a 0.4.0 release, `uint32` with the missing code as its fill value, `n_variants` rows by one column per Analysis the declaration names, each an Analysis of the component (§6a, ADR 0117) |
+| `dense_sample_size.scope` | grid | check | in a 0.4.0 release, every Analysis `encoding.n_grid` gives a column declares `sample_size_scope=variant_level`, and every `variant_level` Analysis has a column (§8) |
 | `by_variant.present` | sequence | check | the variant-centric index is present in the 0.2 series; skipped in 0.1.0 without one |
 | `by_variant.provenance` | sequence | check | the manifest records the index, and describes the index present |
 | `by_variant.offsets` | sequence | check | the index's runs span `[0, N)` over the variant axis, and each column is `N` long |
@@ -4918,6 +4998,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `sample_size.codes` | sequence | fold | every `n` code is a sample size or the missing code, and some cell holds a size |
 | `sample_size.scope` | sequence | fold | an Analysis holding per-association N declares `variant_level` scope |
 | `sample_size.imputed_missing` | sequence | fold | every imputed row's `n` is the missing code: an imputed row holds no N of its own (§15.1) |
+| `dense_sample_size.codes` | grid | fold | every code of the Dense `n` grid is a sample size or the missing code, a cell where its Analysis has no association holds the missing code, and every column holds a size (§6a, ADR 0117) |
 | `top_hits.arrays` | grid, sequence | check | every tier carries the arrays a tier of its format is made of (`abs_z` and `p_value` too before 0.3.0), and from 0.3.0 neither of those two |
 | `top_hits.structure` | grid, sequence | check | every tier has parallel arrays, sound offsets and ordered slices |
 | `top_hits.threshold` | grid, sequence | check | every tier row's \|z\|, recomputed from its `z`, clears the tier's threshold (`z_critical`); a NaN z does not |
@@ -5595,8 +5676,10 @@ the manifest's rows in order.
   its columns as `chromosome`/`chrom`/`chr`, `position`/`pos`/`base_pair_location`,
   `effect_allele`/`ea`/`a1`, `other_allele`/`oa`/`a2`/`non_effect_allele`,
   `se`/`standard_error`, `z`/`zscore`/`z_score` or else
-  `beta`/`effect`/`effect_size`, and optionally `eaf`/`effect_allele_frequency` and
-  `rsid`/`variant_id`. A `.csv` file is comma-delimited; `.gz` is read
+  `beta`/`effect`/`effect_size`, and optionally `eaf`/`effect_allele_frequency`,
+  `rsid`/`variant_id` and `n`/`sample_size`, the row's own sample size (§8, from #585;
+  a non-finite cell is missing, and the manifest's `sample_size_column_exclusion_reason`,
+  §7a, says the column is not one). A `.csv` file is comma-delimited; `.gz` is read
   compressed. A header that names a column the manifest owns (an Analysis id,
   label, Trait Ontology, attribution, effect scale, `maf_threshold` or
   `info_score_threshold`) is refused.
