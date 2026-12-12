@@ -516,6 +516,73 @@ def test_the_validation_rule_accepts_residual_se_beside_an_n_plan() -> None:
     ]
 
 
+def _writer_with_n() -> Any:
+    """A Ragged writer holding two Analyses, the first with each row's N, the second with
+    none."""
+    from opengwasdb.encoding.sd_units import PhenotypeSd
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+
+    writer = RaggedCSRWriter(4)
+    writer.add_analysis(
+        np.arange(3), np.ones(3), np.full(3, 0.1), n=np.array([1000.0, np.nan, 2500.0]),
+        phenotype_sd=PhenotypeSd.APPLIED,
+    )
+    writer.add_analysis(
+        np.arange(2), np.ones(2), np.full(2, 0.1), phenotype_sd=PhenotypeSd.APPLIED
+    )
+    return writer
+
+
+@pytest.mark.parametrize("flush", ["flush", "flush_regions"])
+def test_every_flush_writes_the_n_plane_through_the_one_plane_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flush: str
+) -> None:
+    """A build's flush, a completion's flush by regions and a repair in place write the
+    `n` plane through `write_sample_size_plane` alone (ADR 0117)."""
+    import zarr
+
+    from opengwasdb.layouts.ragged import zarr_csr
+    from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding, ZEncoding
+
+    real = zarr_csr.write_sample_size_plane
+    calls: list[dict[int, list[int]]] = []
+
+    def spy(root: Any, offsets: np.ndarray, codes: Any, **kwargs: Any) -> None:
+        calls.append({index: segment.tolist() for index, segment in codes.items()})
+        real(root, offsets, codes, **kwargs)
+
+    monkeypatch.setattr(zarr_csr, "write_sample_size_plane", spy)
+    plan = StoreEncoding(
+        z=ZEncoding("float16"), se=SeEncoding("float16"), eaf=EafEncoding("absent"),
+        n=NEncoding(),
+    )
+    store = tmp_path / "n.opengwasdb"
+    getattr(_writer_with_n(), flush)(store, plan)
+    assert calls == [{0: [1000, N_MISSING, 2500]}]
+    stored = zarr.open_group(store / "data.zarr" / "ragged", mode="r")["n"][:]
+    assert stored.tolist() == [1000, N_MISSING, 2500, N_MISSING, N_MISSING]
+
+
+@pytest.mark.parametrize("segment, refused", [
+    (np.array([np.nan, 1.9]), "uint32"),
+    (np.array([7, 0], dtype=np.uint32), "0"),
+])
+def test_the_plane_writer_refuses_anything_but_valid_codes(
+    tmp_path: Path, segment: np.ndarray, refused: str
+) -> None:
+    """The plane holds `uint32` codes, 1 and up or the missing code: a float N would be
+    cast (NaN and 1.9 to 0 and 1), and 0 is no sample size (ADR 0067), so each is refused
+    before the plane is created."""
+    import zarr
+
+    from opengwasdb.layouts.ragged.zarr_csr import write_sample_size_plane
+
+    root = zarr.open_group(tmp_path / "ragged", mode="w", zarr_format=3)
+    with pytest.raises(ValueError, match=refused):
+        write_sample_size_plane(root, np.array([0, 2]), {0: segment})
+    assert "n" not in root
+
+
 def test_a_besd_build_with_an_n_plane_still_keeps_se_float16(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

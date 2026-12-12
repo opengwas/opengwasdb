@@ -21,3 +21,7 @@ refused. A splice or Increment of such a release is refused, naming #587.
 A `build-hybrid --checkpoint` record is now format 13: it inventories each column's spilled N, so a
 resume refuses a checkpoint that lost one, by name, and refuses a format-12 checkpoint, whose
 spills hold no N, rather than publish its Analyses as keeping none.
+
+Every `n` plane is written by one function, `write_sample_size_plane`, which a build's flush, a
+Ragged completion's flush by regions and a repair in place all call; it refuses a segment of
+float N or holding the code 0, which it would otherwise have cast and stored.

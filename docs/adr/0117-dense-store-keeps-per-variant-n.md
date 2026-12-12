@@ -202,9 +202,10 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   declares `encoding.n` and no `n_grid`; both or neither, which `hybrid.plan` checks.
   `provenance.sample_size` is the root's, over both. Each row's N goes through Pass 2's
   spills and the off-reference fold beside its z and SE, the fold keeping a collapsed
-  key's first row's. The Overflow plane is written by one public function,
-  `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which a repair of a built
-  release calls too.
+  key's first row's. Every `n` plane, a Hybrid's Overflow and a Ragged release's, built,
+  completed or repaired in place, is written by one function, `write_sample_size_plane`
+  (`layouts/ragged/zarr_csr.py`), which takes only valid `uint32` codes and refuses a
+  float N or the code 0.
 - Splice and Increment do not yet carry N, and refuse a release that keeps it, naming
   #587 (ruling, 12 Dec 2026): they take only a Reference-Completed Hybrid, and only
   #587 makes completion keep N, so carrying N through them is #587's, beside
