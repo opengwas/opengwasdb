@@ -69,14 +69,24 @@ from opengwasdb.layouts.build_manifest import (
     read_manifest,
 )
 from opengwasdb.layouts.dense.routed_read import open_analysis_reader, route_analysis
-from opengwasdb.layouts.dense.sample_size import (
-    SampleSizeSource,
-    StoredSampleSizes,
-    sample_size_grid,
+from opengwasdb.layouts.hybrid.sample_size import (
+    DENSE,
+    OVERFLOW,
+    component_encodings,
+    write_dense_grid,
 )
+from opengwasdb.layouts.ragged.by_variant import build_variant_index, component_n_axis
+from opengwasdb.layouts.ragged.zarr_csr import write_sample_size_plane
 from opengwasdb.model.analyses import write_analysis_columns
 from opengwasdb.model.enums import SampleSizeScope
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
+from opengwasdb.model.sample_size import (
+    SampleSizeJudgement,
+    SampleSizeSource,
+    StoredSampleSizes,
+    judge_sample_sizes,
+    with_sample_size_scopes,
+)
 from opengwasdb.readers.interface import (
     AssociationBatch,
     SourceReader,
@@ -85,7 +95,7 @@ from opengwasdb.readers.interface import (
     association_batches,
     reader_declaration,
 )
-from opengwasdb.store.arrays import compressor, create_array
+from opengwasdb.store.arrays import compressor, create_array, open_group_for_write
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store.rewrite import copy_release, stamp_manifests
 from opengwasdb.store.swap import (
@@ -97,6 +107,8 @@ from opengwasdb.store.swap import (
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, DenseGridReader
 from opengwasdb.store_reader.associations import present as present_cells
+from opengwasdb.store_reader.by_variant import BY_VARIANT_GROUP
+from opengwasdb.store_reader.csr import RAGGED_ZARR_PATH
 from opengwasdb.store_reader.encoding.plan import (
     N_GRID_ARRAY,
     N_MISSING,
@@ -307,13 +319,16 @@ def _raw_varies(n: np.ndarray) -> bool:
 class StoredCells:
     """One Analysis's stored cells across a release's components, ascending by shared
     variant index: each cell's component (``part``), its place there (a grid row, or a
-    CSR position), and its decoded z and SE."""
+    CSR position), and its decoded z and SE. ``row`` is the cell's row as the judge
+    numbers a component's (`StoredSampleSizes`): a Dense grid row, or an Overflow cell's
+    Variant Index."""
 
     shared: np.ndarray
     part: np.ndarray
     place: np.ndarray
     z: np.ndarray
     se: np.ndarray
+    row: np.ndarray
 
 
 class SampleSizeSink(Protocol):
@@ -329,9 +344,10 @@ class SampleSizeSink(Protocol):
         """The Analysis's stored cells in the source release."""
         ...
 
-    def spill(self, spill_dir: Path, analysis_index: int, part: np.ndarray,
-              place: np.ndarray, codes: np.ndarray) -> None:
-        """Spill one flagged Analysis's N codes at its cells' places."""
+    def spill(self, spill_dir: Path, analysis_index: int, rows: Sequence[np.ndarray],
+              whole: Sequence[np.ndarray], places: Sequence[np.ndarray]) -> None:
+        """Spill one flagged Analysis's judged whole counts, per component: its rows as
+        the judge numbered them, and the place each is stored at."""
         ...
 
     def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
@@ -363,12 +379,12 @@ class DenseSink:
         z, se = np.asarray(found.z, np.float64), np.asarray(found.se, np.float64)
         held = np.flatnonzero(present_cells(z, se))
         shared = held if self.to_shared is None else self.to_shared[held].astype(np.int64)
-        return StoredCells(shared, np.zeros(len(held), np.int8), held, z[held], se[held])
+        return StoredCells(shared, np.zeros(len(held), np.int8), held, z[held], se[held], held)
 
-    def spill(self, spill_dir: Path, analysis_index: int, part: np.ndarray,
-              place: np.ndarray, codes: np.ndarray) -> None:
+    def spill(self, spill_dir: Path, analysis_index: int, rows: Sequence[np.ndarray],
+              whole: Sequence[np.ndarray], places: Sequence[np.ndarray]) -> None:
         column = np.full(self.n_rows, N_MISSING, dtype=np.uint32)
-        column[place[part == 0]] = codes[part == 0]
+        column[places[DENSE]] = encode_sample_sizes(whole[DENSE])
         _save(spill_dir / f"{analysis_index}.dense.npy", column)
 
     def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
@@ -435,25 +451,127 @@ class HybridSink:
                 f"{self.release}: Analysis {analysis_index} has a variant stored in both "
                 "its Dense Component and its Overflow"
             )
-        return StoredCells(
-            shared[order], np.concatenate([p.part for p in parts])[order],
-            np.concatenate([p.place for p in parts])[order],
-            np.concatenate([p.z for p in parts])[order],
-            np.concatenate([p.se for p in parts])[order],
-        )
+        joined = [
+            np.concatenate([getattr(p, name) for p in parts])[order]
+            for name in ("part", "place", "z", "se", "row")
+        ]
+        return StoredCells(shared[order], *joined)
 
-    def spill(self, spill_dir: Path, analysis_index: int, part: np.ndarray,
-              place: np.ndarray, codes: np.ndarray) -> None:
-        self.dense.spill(spill_dir, analysis_index, part, place, codes)
-        rows = part == 1
-        _save(spill_dir / f"{analysis_index}.overflow.npy",
-              np.stack([place[rows].astype(np.int64), codes[rows].astype(np.int64)]))
+    def spill(self, spill_dir: Path, analysis_index: int, rows: Sequence[np.ndarray],
+              whole: Sequence[np.ndarray], places: Sequence[np.ndarray]) -> None:
+        path = spill_dir / f"{analysis_index}.hybrid.npz"
+        tmp = path.with_name(f"{analysis_index}.hybrid.tmp.npz")
+        np.savez(
+            tmp, dense_rows=rows[DENSE], dense_whole=whole[DENSE],
+            overflow_place=places[OVERFLOW], overflow_whole=whole[OVERFLOW],
+        )
+        tmp.replace(path)
 
     def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
-        raise SampleSizeRepairRefusal(
-            f"{self.release} is a Hybrid release: its Ragged Overflow's `n` plane writer is "
-            "opengwas/opengwasdb#586's, which this engine does not carry yet"
+        """#586's writers, as `build-hybrid` calls them: the Dense Component's grid, the
+        Overflow's plane and its by-variant copy rebuilt from it, and each component's
+        half of the plan (`component_encodings`)."""
+        if not flagged:
+            return
+        _refuse_whole_grid(self.dense.n_rows, len(flagged))
+        dense = staged / self.dense.component.relative_to(self.release)
+        judged = SampleSizeJudgement(
+            tuple(flagged), _SpilledHybrid(spill_dir, "rows"),
+            _SpilledHybrid(spill_dir, "whole"), None,
         )
+        write_dense_grid(_writable(dense), judged, self.dense.n_rows)
+        _write_overflow_plane(staged, flagged, spill_dir)
+        dense_plan, root_plan = component_encodings(self.root_encoding, flagged)
+        _set_encoding(dense / "manifest.json", dense_plan)
+        _set_encoding(staged / "manifest.json", root_plan)
+
+
+#: The most a Dense Component's `n` grid may take in memory: #586's `write_dense_grid`
+#: holds it whole, and OGS-00011's would be 13.7 million rows by every flagged Analysis.
+DENSE_GRID_BYTES_LIMIT = 4 << 30
+
+
+def _refuse_whole_grid(n_rows: int, n_flagged: int) -> None:
+    held = n_rows * n_flagged * 4
+    if held > DENSE_GRID_BYTES_LIMIT:
+        raise SampleSizeRepairRefusal(
+            f"the Dense Component's n grid is {n_rows:,} rows by {n_flagged} flagged "
+            f"Analyses, {held / 2**30:.1f} GiB, which `write_dense_grid` holds whole; it "
+            f"needs a writer that takes it a row band at a time (#586), beyond "
+            f"{DENSE_GRID_BYTES_LIMIT / 2**30:.0f} GiB"
+        )
+
+
+class _SpilledHybrid(Mapping[int, tuple[np.ndarray, np.ndarray]]):
+    """Each flagged Analysis's spilled ``field`` (`rows` or `whole`), per component, read
+    from its spill when asked: what `write_dense_grid` reads of a judgement."""
+
+    def __init__(self, spill_dir: Path, field: str) -> None:
+        self._dir, self._field = spill_dir, field
+
+    def __getitem__(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        with np.load(self._dir / f"{index}.hybrid.npz") as data:
+            if self._field == "rows":
+                return data["dense_rows"], data["overflow_place"]
+            return data["dense_whole"], data["overflow_whole"]
+
+    def __iter__(self) -> Iterator[int]:
+        return (int(p.name.split(".")[0]) for p in sorted(self._dir.glob("*.hybrid.npz")))
+
+    def __len__(self) -> int:
+        return len(list(self._dir.glob("*.hybrid.npz")))
+
+
+class _OverflowCodes(Mapping[int, np.ndarray]):
+    """Each flagged Analysis's Overflow segment of `n` codes, built from its spill when
+    asked: missing at every CSR row but its stored cells."""
+
+    def __init__(self, spill_dir: Path, flagged: Sequence[int], offsets: np.ndarray) -> None:
+        self._dir, self._flagged, self._offsets = spill_dir, list(flagged), offsets
+        self._held = set(self._flagged)
+        #: The last segment built: the writer asks for a segment once per region it spans.
+        self._last: tuple[int, np.ndarray] | None = None
+
+    def __getitem__(self, index: int) -> np.ndarray:
+        if index not in self._held:
+            raise KeyError(index)
+        if self._last is None or self._last[0] != index:
+            self._last = (index, self._segment(index))
+        return self._last[1]
+
+    def _segment(self, index: int) -> np.ndarray:
+        start, stop = int(self._offsets[index]), int(self._offsets[index + 1])
+        segment = np.full(stop - start, N_MISSING, dtype=np.uint32)
+        with np.load(self._dir / f"{index}.hybrid.npz") as data:
+            segment[data["overflow_place"] - start] = encode_sample_sizes(data["overflow_whole"])
+        return segment
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._flagged)
+
+    def __len__(self) -> int:
+        return len(self._flagged)
+
+
+def _write_overflow_plane(staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
+    """The Overflow's `n` plane (`write_sample_size_plane`), then its by-variant copy
+    rebuilt from it (`build_variant_index`), as `build-hybrid` writes them."""
+    root = open_group_for_write(staged / RAGGED_ZARR_PATH, "a")
+    offsets = np.asarray(root["offsets"][:], dtype=np.int64)
+    write_sample_size_plane(root, offsets, _OverflowCodes(spill_dir, flagged, offsets))
+    n_axis = component_n_axis(staged)
+    shutil.rmtree(staged / RAGGED_ZARR_PATH / BY_VARIANT_GROUP)
+    build_variant_index(staged, n_axis=n_axis, spill_dir=spill_dir / "by-variant")
+
+
+def _writable(component: Path) -> Any:
+    return OpenGWASDBStore(component, open_store(component).manifest).arrays(mode="a")
+
+
+def _set_encoding(manifest_path: Path, plan: StoreEncoding) -> None:
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["encoding"] = plan.to_manifest()
+    manifest_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _overflow_cells(release: Path, encoding: StoreEncoding, analysis_index: int) -> StoredCells:
@@ -465,9 +583,9 @@ def _overflow_cells(release: Path, encoding: StoreEncoding, analysis_index: int)
     z, se = np.asarray(found.z, np.float64), np.asarray(found.se, np.float64)
     held = np.flatnonzero(present_cells(z, se))
     start = int(reader.structure.offsets[analysis_index])
+    shared = np.asarray(found.variant_index, np.int64)[held]
     return StoredCells(
-        np.asarray(found.variant_index, np.int64)[held], np.ones(len(held), np.int8),
-        start + held, z[held], se[held],
+        shared, np.ones(len(held), np.int8), start + held, z[held], se[held], shared
     )
 
 
@@ -848,33 +966,70 @@ def _mismatch(
 
 
 def _judged(context: _Context, row: ManifestRow, index: int, matched: _Matched) -> AnalysisRepair:
-    """The matched rows' N judged as the builder judges a column's (`sample_size_grid`),
-    and, where it varies, spilled as whole-count codes at the cells."""
+    """The matched rows' N judged as the builder judges them, across every component
+    (`judge_sample_sizes`), and, where they vary, spilled as whole counts per component."""
     hit = matched.cell >= 0
     unmatched, unreached = int((~hit).sum()), len(matched.stored.shared) - int(hit.sum())
     _require_matched(row.trait_id, len(matched.cpras), unmatched, unreached)
     rows = np.flatnonzero(hit)
-    sizes = StoredSampleSizes(np.arange(len(rows)), matched.n[rows])
-    analysis = manifest_row_to_analysis(row)
-    source = SampleSizeSource(row.file_path, matched.column, "")
-    grid = sample_size_grid(
-        {0: sizes}, len(rows), [analysis], {row.trait_id: source},
-        [matched.cpras[i] for i in rows.tolist()],
-    )
+    rows = rows[np.argsort(matched.cell[rows], kind="stable")]
     found = AnalysisRepair(
         row.trait_id, index, "stored_constant", rows_routed=matched.rows_routed,
         rows_matched=len(rows), rows_unmatched=unmatched, cells_unreached=unreached,
     )
-    if not grid.analysis_index:
-        return found
-    cells = matched.cell[rows]
-    context.sink.spill(
-        context.spill_dir, index, matched.stored.part[cells], matched.stored.place[cells],
-        encode_sample_sizes(grid.values[:, 0]),
+    parts = _component_sizes(matched, rows, len(context.sink.encodings()))
+    judged = judge_sample_sizes(
+        {0: [part.sizes for part in parts]}, [manifest_row_to_analysis(row)],
+        {row.trait_id: SampleSizeSource(row.file_path, matched.column, "")},
+        [part.names for part in parts],
     )
-    assert grid.provenance is not None
-    entry = grid.provenance["analyses"][0]
-    return replace(found, outcome="flagged", entry=entry)
+    if not judged.flagged:
+        return found
+    context.sink.spill(
+        context.spill_dir, index, judged.rows[0], judged.whole[0],
+        [part.places for part in parts],
+    )
+    assert judged.provenance is not None
+    return replace(found, outcome="flagged", entry=judged.provenance["analyses"][0])
+
+
+@dataclass(frozen=True)
+class _ComponentSizes:
+    """One component's matched rows: their N as the judge reads them, their CPRAs by
+    row for its refusal, and where each is stored."""
+
+    sizes: StoredSampleSizes
+    names: Sequence[str]
+    places: np.ndarray
+
+
+def _component_sizes(matched: _Matched, rows: np.ndarray, n_parts: int) -> list[_ComponentSizes]:
+    """``rows`` (matched, in stored-cell order) split by the component that stores them."""
+    cells = matched.cell[rows]
+    stored = matched.stored
+    parts = []
+    for part in range(n_parts):
+        mine = stored.part[cells] == part
+        held = stored.row[cells][mine]
+        names = [matched.cpras[i] for i in rows[mine].tolist()]
+        parts.append(_ComponentSizes(
+            StoredSampleSizes(held, matched.n[rows][mine]), _RowNames(held, names),
+            stored.place[cells][mine],
+        ))
+    return parts
+
+
+class _RowNames(Sequence[str]):
+    """A component's rows' CPRAs, indexed by row, as a refusal names a row."""
+
+    def __init__(self, rows: np.ndarray, names: list[str]) -> None:
+        self._rows, self._names = rows, names
+
+    def __getitem__(self, row: Any) -> Any:
+        return self._names[int(np.searchsorted(self._rows, int(row)))]
+
+    def __len__(self) -> int:
+        return int(self._rows[-1]) + 1 if len(self._rows) else 0
 
 
 def _require_matched(analysis_id: str, routed: int, unmatched: int, unreached: int) -> None:
@@ -1076,7 +1231,7 @@ def _stamp(
     from opengwasdb.overview import refresh_overview_html
 
     flagged = {o.analysis_index for o in outcomes if o.flagged}
-    _write_scopes(staged / "analyses.tsv", flagged)
+    _write_scopes(staged / "analyses.tsv", flagged, context.rows)
     sample_size = _sample_size_provenance(context, outcomes)
     lineage = _lineage_entry(release, outcomes)
     record = _repair_record(outcomes, inputs)
@@ -1096,14 +1251,14 @@ def _stamp(
     return release_id
 
 
-def _write_scopes(table: Path, flagged: set[int]) -> None:
-    """`sample_size_scope`: `variant_level` for a flagged Analysis, `analysis_level` for
-    every other, as `with_sample_size_scopes` writes them (spec §8)."""
-    rows = read_analyses(table).rows
+def _write_scopes(table: Path, flagged: set[int], rows: Mapping[int, ManifestRow]) -> None:
+    """`sample_size_scope` as `with_sample_size_scopes` gives it (spec §8): `variant_level`
+    for a flagged Analysis, `analysis_level` for every other."""
+    ordered = sorted(rows)
+    scoped = with_sample_size_scopes([manifest_row_to_analysis(rows[i]) for i in ordered], flagged)
+    by_id = {analysis.analysis_id: analysis.sample_size_scope for analysis in scoped}
     write_analysis_columns(table, {"sample_size_scope": [
-        (SampleSizeScope.VARIANT_LEVEL if int(r["analysis_index"]) in flagged
-         else SampleSizeScope.ANALYSIS_LEVEL).value
-        for r in rows
+        str(by_id[r["analysis_id"]]) for r in read_analyses(table).rows
     ]})
 
 

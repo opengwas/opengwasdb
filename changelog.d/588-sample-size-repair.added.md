@@ -8,9 +8,9 @@ have written, by row bands from per-Analysis spills, into a staged (reflink) cop
 copy is stamped as a new release (`provenance.sample_size_repair`, a `lineage` entry),
 validated, and swapped in. Every run first recovers an interrupted swap. `--into` writes
 the copy elsewhere and swaps nothing; only it takes `--analyses`. `--prove-only` reads,
-routes, proves and judges, and writes nothing; it reads a Hybrid already. A Reference-Completed
+routes, proves and judges, and writes nothing. A Reference-Completed
 release, one already carrying N, one before 0.4.0, and one with another tool's stale
-artefact beside it are refused before anything is written. A Hybrid release waits on
-#586's Overflow `n` writer. The fidelity comparison `validate` uses is now public
+artefact beside it are refused before anything is written. A Hybrid release is written
+through #586's writers, its Overflow's by-variant copy rebuilt. The fidelity comparison `validate` uses is now public
 (`opengwasdb.validation.fidelity.compare_cells`), and the Dense VCF builder's read, route
 and admit step is a shared function (`opengwasdb.layouts.dense.routed_read`).

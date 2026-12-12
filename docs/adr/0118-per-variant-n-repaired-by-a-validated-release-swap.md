@@ -5,8 +5,8 @@
 Accepted. Epic [#579](https://github.com/opengwas/opengwasdb/issues/579), ticket
 [#588](https://github.com/opengwas/opengwasdb/issues/588). Decisions 1 to 9 are the
 brief's of 12 December 2026; their implementation is `opengwasdb.store.sample_size_repair`
-and `opengwasdb repair-sample-sizes`. The Hybrid sink (decision 6) waits on
-[#586](https://github.com/opengwas/opengwasdb/issues/586).
+and `opengwasdb repair-sample-sizes`. The Hybrid sink (decision 6) writes through
+[#586](https://github.com/opengwas/opengwasdb/issues/586)'s functions.
 
 ## Context
 
@@ -69,8 +69,11 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
    one seam, `SampleSizeSink`. The Dense sink spills each flagged Analysis's codes, one
    `uint32` column per Analysis, beside the staged copy, and writes the `n` grid one
    100,000-row band at a time, so memory never holds the grid. The Hybrid sink reads the
-   Dense Component through `dense_to_shared.npy` and the Overflow's CSR rows now. It will
-   write the Overflow's `n` plane through #586's writer.
+   Dense Component through `dense_to_shared.npy` and the Overflow's CSR rows, and writes
+   through #586's functions alone: the judge over both components, `write_dense_grid`,
+   `write_sample_size_plane` followed by `build_variant_index`, and `component_encodings`.
+   `write_dense_grid` holds the grid whole, so the sink refuses a grid above 4 GiB until
+   #586 offers a banded writer.
 7. **Recorded as a new release.** A fresh `release_id` and `created_at` on every
    manifest. `provenance.sample_size` as the builder writes it, and
    `provenance.sample_size_repair`: the command, engine version and inputs, the flagged
@@ -101,5 +104,7 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
   a site that only another source declared, or an unplaced row that only another
   source's sighting placed. The Admission and cell proofs catch either difference, and
   the run stops. It does not guess.
-- `build-hybrid`'s `_routed_column` repeats `layouts.dense.routed_read.route_analysis`
-  line for line. It should call it; the cut waits on #586's edits to that file.
+- `build-hybrid`'s `_routed_column` calls `layouts.dense.routed_read.route_analysis`, so a
+  Hybrid build and a repair read, route and admit one Analysis through one function.
+- A Hybrid repair rebuilds the Overflow's by-variant copy whole (OGS-00011: 2.7 billion
+  rows).

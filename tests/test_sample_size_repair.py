@@ -558,6 +558,25 @@ def test_the_hybrid_fixture_is_a_release_with_n_and_its_twin_without(
     assert validate_store(bare).ok
 
 
+def test_a_repaired_hybrid_holds_what_build_hybrid_writes_with_n(
+    hybrid: tuple[Path, Path], bare_hybrid: Path, genome: Path, inputs: RepairInputs
+) -> None:
+    with_n = hybrid[0]
+    run = repair_sample_sizes(bare_hybrid, _hybrid_inputs(hybrid, genome, inputs.manifest))
+    assert run.flagged == FLAGGED
+    for relative in HYBRID_N:
+        np.testing.assert_array_equal(_array(bare_hybrid, relative), _array(with_n, relative))
+    rows = read_analyses(bare_hybrid / "analyses.tsv").rows
+    assert rows == read_analyses(with_n / "analyses.tsv").rows
+    for component in (Path("."), Path("dense")):
+        repaired, answer = _manifest(bare_hybrid / component), _manifest(with_n / component)
+        assert repaired["encoding"] == answer["encoding"]
+        sample_size = repaired["provenance"].get("sample_size")
+        assert sample_size == answer["provenance"].get("sample_size")
+    assert validate_store(bare_hybrid).ok
+    assert _beside(bare_hybrid) == []
+
+
 def test_prove_only_matches_every_row_of_a_hybrid_across_both_components(
     hybrid: tuple[Path, Path], bare_hybrid: Path, genome: Path, inputs: RepairInputs
 ) -> None:
