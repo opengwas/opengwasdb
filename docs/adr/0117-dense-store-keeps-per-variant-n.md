@@ -192,6 +192,10 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   before this change, apart from `analyses.tsv`'s `sample_size_scope` (and its cells in
   `overview.html`), which reads `analysis_level` where it was blank (checked once against
   a8238108, `reports/585-evidence/seam5_vcf_byte_identity.out`).
+- A build holds the grid whole before writing it, 8 bytes a variant for each flagged
+  Analysis (80 MB for one over 10 million variants): fine while no published VCF Store
+  flags any, and to be banded, as the statistic planes are, before a build flags
+  thousands.
 - `complete-dense` does not yet carry the grid: it copies the source's `n_grid`
   declaration and writes no `n`, and `ogdb validate` refuses the result
   (`dense_sample_size.declaration`). Carrying it is #587's. Until then the contract
