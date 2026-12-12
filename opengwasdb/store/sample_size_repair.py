@@ -4,7 +4,7 @@ without it (#588, epic #579, spec §21.4, ADR 0118).
 A release built before #585/#586 holds every association of its sources but not their
 rows' N. A rebuild of OGS-00011 takes 39 h; this re-reads only the Analyses whose source
 N varies and adds what the N-aware builder would have written, in a copy of the release
-that is validated and then swapped in.
+whose every other file is proven unchanged, then swapped in.
 
 - **Refused before anything is written**: a Reference-Completed release (a completion
   made without N is stale, and must be redone after the repair), one that already
@@ -29,9 +29,10 @@ that is validated and then swapped in.
 - **Staged and swapped** (`store.swap.ReleaseSwap`): the release is copied (a reflink
   where the filesystem shares blocks, `rewrite.copy_release`), the copy written, stamped
   as a new release (a fresh `release_id`, `provenance.sample_size_repair` and a
-  `provenance.lineage` entry), validated, and swapped in. Every run first settles what an
-  interrupted one left. ``into`` writes the repaired copy to a new path and swaps
-  nothing; only it accepts a subset of Analyses.
+  `provenance.lineage` entry), held to what the repair writes (every other file's size
+  and modification time unchanged; owner, 12 Dec), and swapped in. Every run first
+  settles what an interrupted one left. ``into`` writes the repaired copy to a new path
+  and swaps nothing; only it accepts a subset of Analyses.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -320,6 +322,10 @@ class SampleSizeSink(Protocol):
         """The Analysis's stored cells in the source release."""
         ...
 
+    def writes(self) -> tuple[str, ...]:
+        """The files `write` adds or changes, as patterns relative to the release."""
+        ...
+
     def spill(self, spill_dir: Path, analysis_index: int, rows: Sequence[np.ndarray],
               whole: Sequence[np.ndarray], places: Sequence[np.ndarray]) -> None:
         """Spill one flagged Analysis's judged whole counts, per component: its rows as
@@ -356,6 +362,13 @@ class DenseSink:
         held = np.flatnonzero(present_cells(z, se))
         shared = held if self.to_shared is None else self.to_shared[held].astype(np.int64)
         return StoredCells(shared, np.zeros(len(held), np.int8), held, z[held], se[held], held)
+
+    def writes(self) -> tuple[str, ...]:
+        """The `n` grid's array, under the component (the release, or a Hybrid's Dense
+        Component), and the component's manifest."""
+        within = self.component.relative_to(self.release).as_posix()
+        prefix = "" if within == "." else f"{within}/"
+        return (f"{prefix}data.zarr/n/*", f"{prefix}manifest.json")
 
     def spill(self, spill_dir: Path, analysis_index: int, rows: Sequence[np.ndarray],
               whole: Sequence[np.ndarray], places: Sequence[np.ndarray]) -> None:
@@ -420,6 +433,14 @@ class HybridSink:
             for name in ("part", "place", "z", "se", "row")
         ]
         return StoredCells(shared[order], *joined)
+
+    def writes(self) -> tuple[str, ...]:
+        """The Dense Component's grid, the Overflow's `n` plane, and its by-variant copy,
+        rebuilt whole (`build_variant_index`)."""
+        return (
+            *self.dense.writes(), f"{RAGGED_ZARR_PATH}/n/*",
+            f"{RAGGED_ZARR_PATH}/{BY_VARIANT_GROUP}/*",
+        )
 
     def spill(self, spill_dir: Path, analysis_index: int, rows: Sequence[np.ndarray],
               whole: Sequence[np.ndarray], places: Sequence[np.ndarray]) -> None:
@@ -1013,7 +1034,6 @@ def repair_sample_sizes(
     into: str | Path | None = None,
     analyses: Sequence[str] | None = None,
     n_workers: int = 1,
-    validate: bool = True,
     prove_only: bool = False,
 ) -> RepairRun:
     """Repair the release at ``store_path`` (module docstring); ``into`` writes the
@@ -1023,7 +1043,7 @@ def repair_sample_sizes(
     every row meets its cell, before a copy is made."""
     started = time.perf_counter()
     source = Path(store_path).resolve()
-    mode = _Mode(into=into is not None, validate=validate, prove_only=prove_only)
+    mode = _Mode(into=into is not None, prove_only=prove_only)
     mode.refuse_subset(analyses)
     target = source if into is None else Path(into).resolve()
     swap = ReleaseSwap(target, OPERATION)
@@ -1044,7 +1064,6 @@ class _Mode:
     """How a run ends: swapped in, published at ``into``, or proven and left unwritten."""
 
     into: bool
-    validate: bool
     prove_only: bool
 
     def refuse_subset(self, analyses: Sequence[str] | None) -> None:
@@ -1137,14 +1156,15 @@ def _publish(
     release: OpenGWASDBStore, swap: ReleaseSwap, outcomes: list[AnalysisRepair],
     context: _Context, inputs: RepairInputs, mode: _Mode,
 ) -> RepairRun:
-    """Stage the copy, write it, stamp it, validate it, and swap or publish it."""
+    """Stage the copy, write it, stamp it, hold it to what the repair writes, and swap
+    or publish it."""
     flagged = [o.analysis_index for o in outcomes if o.flagged]
     copied = _staged_copy(release.path, swap.staged)
     try:
+        before = _inventory(swap.staged)
         context.sink.write(swap.staged, flagged, context.spill_dir)
         release_id = _stamp(release, swap.staged, outcomes, context, inputs)
-        if mode.validate:
-            _require_valid(swap.staged, swap.release)
+        _require_only_written(swap.staged, before, context.sink.writes())
     except Exception:
         shutil.rmtree(swap.staged, ignore_errors=True)
         raise
@@ -1159,12 +1179,39 @@ def _publish(
     )
 
 
-def _require_valid(staged: Path, destination: Path) -> None:
-    from opengwasdb.store.convert import require_valid_staged_release
+#: What a repair writes in any release, beside its sink's arrays (`SampleSizeSink.writes`):
+#: each manifest, for the plan and provenance; `analyses.tsv`, for the scopes; and the
+#: overview page that shows them.
+STAMPED = ("manifest.json", "analyses.tsv", "overview.html")
 
-    require_valid_staged_release(
-        staged, destination, error=SampleSizeRepairRefusal, what="repaired"
+
+def _inventory(store: Path) -> dict[str, tuple[int, int]]:
+    """Every file of ``store``: its path, size and modification time (ns)."""
+    found = {}
+    for path in store.rglob("*"):
+        if path.is_file():
+            stat = path.stat()
+            found[path.relative_to(store).as_posix()] = (stat.st_size, stat.st_mtime_ns)
+    return found
+
+
+def _require_only_written(
+    staged: Path, before: Mapping[str, tuple[int, int]], writes: Sequence[str]
+) -> None:
+    """Refuse a staged copy in which a file the repair does not write was added, changed
+    or removed: the repair writes N and its metadata and leaves every other byte of the
+    release as it was, so full validation is not needed (owner, 12 Dec)."""
+    after = _inventory(staged)
+    touched = sorted(
+        path for path in set(before) | set(after) if before.get(path) != after.get(path)
     )
+    allowed = (*STAMPED, *writes)
+    stray = [path for path in touched if not any(fnmatch(path, pattern) for pattern in allowed)]
+    if stray:
+        raise SampleSizeRepairRefusal(
+            f"{staged}: the repair changed {len(stray)} file(s) it does not write "
+            f"({', '.join(stray)}); nothing was swapped"
+        )
 
 
 def _peak_rss() -> int:

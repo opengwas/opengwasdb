@@ -607,6 +607,25 @@ def test_a_source_s_n_varies_if_any_row_differs_or_lacks_it(
     assert read.raw_varies is varies
 
 
+def test_a_file_the_repair_does_not_write_changed_in_the_copy_refuses(
+    bare: Path, inputs: RepairInputs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full validation is replaced by proof that only N and its metadata changed."""
+    stamp = repair_module._stamp
+
+    def stamp_and_stray(*args: Any) -> str:
+        staged = args[1]
+        (staged / "variant_cpra_offsets.npy").touch()
+        return stamp(*args)
+
+    monkeypatch.setattr(repair_module, "_stamp", stamp_and_stray)
+    before = _digests(bare)
+    with pytest.raises(SampleSizeRepairRefusal, match=r"does not write \(variant_cpra_offsets"):
+        repair_sample_sizes(bare, inputs)
+    assert _digests(bare) == before
+    assert _beside(bare) == []
+
+
 @pytest.mark.parametrize("layout", ["dense", "hybrid"])
 def test_the_grid_is_written_from_memory_mapped_columns(
     layout: str, request: pytest.FixtureRequest, genome: Path, inputs: RepairInputs,
