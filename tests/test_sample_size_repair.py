@@ -54,10 +54,18 @@ _SSF_COLUMNS = (
 #: beta, SE, N as the file spells it, or None for a source with no N column).
 STUDY: dict[str, list[tuple[int, str, str, float, float, str | None]]] = {
     **DENSE_STUDY, "vary": [*DENSE_STUDY["vary"], (100_001, "A", "G", 0.2, 0.1, "7000")],
+    # A phenotype SD of 2 (`source_provided`): its stored SEs are its source's halved.
+    "scaled": [
+        (100_001, "A", "G", 0.4, 0.2, "3000"),
+        (100_009, "A", "G", 0.4, 0.2, "3100"),
+    ],
 }
 
+#: Each Analysis's `original_sd_method` and `original_sd` other than the default.
+PHENOTYPE_SD = {"scaled": ("source_provided", "2")}
+
 #: The repaired release's flagged Analyses, which the N-aware build flags too.
-FLAGGED = ["vary", "near"]
+FLAGGED = ["vary", "near", "scaled"]
 
 
 def _gwas_ssf(rows: list[tuple[Any, ...]]) -> str:
@@ -75,14 +83,16 @@ def write_study(tmp: Path, study: dict[str, list[Any]] = STUDY) -> Path:
     """A build manifest of ``study``'s GWAS-SSF sources, as OGS-00011's names its."""
     lines = [
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
-        "\tsource_assembly\tsource_reader_capability\tsample_size_column_exclusion_reason"
+        "\toriginal_sd\tsource_assembly\tsource_reader_capability"
+        "\tsample_size_column_exclusion_reason"
     ]
     for analysis, rows in study.items():
         source = tmp / f"{analysis}.tsv"
         source.write_text(_gwas_ssf(rows), encoding="utf-8")
         reason = NOT_N if analysis == "notn" else ""
+        method, sd = PHENOTYPE_SD.get(analysis, ("declared_standardised", ""))
         lines.append(
-            f"{analysis}\t{source}\t{analysis}\t10000\tsd\tdeclared_standardised\thg38"
+            f"{analysis}\t{source}\t{analysis}\t10000\tsd\t{method}\t{sd}\thg38"
             f"\topengwasdb.gwas-ssf\t{reason}"
         )
     manifest = tmp / "manifest.tsv"
@@ -176,9 +186,9 @@ def test_the_fixture_is_a_release_with_n_and_its_twin_without(built: tuple[Path,
     with_n, bare = built
     assert analyses_column(with_n, "sample_size_scope") == {
         "const": "analysis_level", "vary": "variant_level", "none": "analysis_level",
-        "notn": "analysis_level", "near": "variant_level",
+        "notn": "analysis_level", "near": "variant_level", "scaled": "variant_level",
     }
-    assert _grid(with_n).shape[1] == 2
+    assert _grid(with_n).shape[1] == 3
     assert not (bare / "data.zarr" / "n").exists()
     assert "n_grid" not in _manifest(bare)["encoding"]
     assert set(analyses_column(bare, "sample_size_scope").values()) == {"analysis_level"}

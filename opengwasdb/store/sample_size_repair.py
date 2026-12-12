@@ -821,9 +821,11 @@ def _prove(
     cells = cell[at]
     for part, encoding in enumerate(sink.encodings()):
         mine = at[stored.part[cells] == part]
+        standardised = PhenotypeSd.dividing_by(row.se_divisor).standardised(
+            np.asarray(se[mine], dtype=np.float32), 0, 1
+        )
         compared = compare_cells(
-            encoding, stored.z[cell[mine]], stored.se[cell[mine]], z[mine], se[mine],
-            phenotype_sd=PhenotypeSd.dividing_by(row.se_divisor),
+            encoding, stored.z[cell[mine]], stored.se[cell[mine]], z[mine], standardised
         )
         if len(compared.disagreeing):
             raise _mismatch(row.trait_id, compared, stored, cell, mine, cpras, z, se)

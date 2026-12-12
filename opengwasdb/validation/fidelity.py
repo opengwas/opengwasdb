@@ -2,11 +2,12 @@
 
 The one rule both the validator's source-fidelity check and `repair-sample-sizes` prove a
 cell by: the source's z is put through the store's own codec (`StoreCodec.quantise_z`),
-and its SE through the Store's SE transform, the division by the Analysis's phenotype SD
-(ADR 0084), then the plan's rounding: under a residual `se` plan the reference is the
-`float32` the codec codes from, and an ordinary cell is within the coding's tolerance of
-it (spec §6a); under a `float16` plan it is the codec's rounding of it, since before 0.2.3
-an SE of 65,520 or more is `+inf` there (spec §15). The tolerance is loose enough for that
+and its SE, already divided by the Analysis's phenotype SD as `storable` divides it (ADR
+0084; the caller's, so no SD is ever assumed here), through the plan's rounding: under a
+residual `se` plan the reference is the `float32` the codec codes from, and an ordinary
+cell is within the coding's tolerance of it (spec §6a); under a `float16` plan it is the
+codec's rounding of it, since before 0.2.3 an SE of 65,520 or more is `+inf` there (spec
+§15). The tolerance is loose enough for that
 rounding and far tighter than any sign, scale or column fault.
 
 A cell the store holds no value at is not compared: whether that is a fault is the
@@ -21,7 +22,6 @@ from dataclasses import dataclass
 import numpy as np
 
 from opengwasdb.encoding import StoreCodec
-from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.store_reader.associations import present as present_cells
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 
@@ -60,19 +60,16 @@ def compare_cells(
     stored_se: np.ndarray,
     source_z: np.ndarray,
     source_se: np.ndarray,
-    *,
-    phenotype_sd: PhenotypeSd = PhenotypeSd.APPLIED,
 ) -> CellComparison:
     """Hold each decoded stored cell to its source row (module docstring).
 
-    ``source_z`` is signed on the stored A1. ``source_se`` is the source's, which
-    ``phenotype_sd`` (one Analysis's, `PhenotypeSd.dividing_by`) standardises as `storable`
-    did on the way in; `PhenotypeSd.APPLIED` compares it as given.
+    ``source_z`` is signed on the stored A1. ``source_se`` is the source's divided by its
+    Analysis's phenotype SD (`PhenotypeSd.standardised`), as the store was written.
     """
     stored_z = np.asarray(stored_z)
     stored_se = np.asarray(stored_se)
     codec = StoreCodec(encoding)
-    se = phenotype_sd.standardised(np.asarray(source_se, dtype=np.float32), 0, 1)
+    se = np.asarray(source_se, dtype=np.float32)
     z_ref = np.asarray(codec.quantise_z(np.asarray(source_z, dtype=np.float64)), np.float64)
     se_ref = (
         np.asarray(se, dtype=np.float32).astype(np.float64)

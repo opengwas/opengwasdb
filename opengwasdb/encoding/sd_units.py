@@ -2,10 +2,10 @@
 
 An Analysis whose `original_sd_method` carries a Phenotype Standard Deviation
 stores `se = source_se / original_sd`; `z` is scale-free and is stored as the
-source gave it. This module holds the divide (`PhenotypeSd.standardised`). Two
+source gave it. This module holds the divide (`PhenotypeSd.standardised`). Three
 callers use it: `storable`, which applies it to every cell a writer stores
-(ADR 0077), and `validate`'s source-fidelity check, which uses it to compute
-the SE a build stored and stores nothing.
+(ADR 0077), and `validate`'s source-fidelity check and `repair-sample-sizes`'
+proof (#588), which use it to compute the SE a build stored and store nothing.
 
 A writer hands `storable` its cells with the `PhenotypeSd` they are in; the
 argument has no default:
