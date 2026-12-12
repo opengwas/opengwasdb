@@ -1,0 +1,970 @@
+"""A Hybrid Store keeps its sources' per-variant N in both components (#586, ADR 0117).
+
+One 0.4.0 Hybrid study, built from GWAS-VCFs whose FORMAT `SS` is each row's N, with a
+Variant Reference that a panel narrows, so an Analysis's rows reach the Dense Component
+(on the panel) and the Ragged Overflow (on the reference, off the panel, or on neither:
+a 0.4.0 build's CPRA routing places every source site in Pass 1, so it folds nothing):
+
+- `vary`, on hg19 chr3 and lifted, Dense only: its N varies; a lift swaps one row, which
+  keeps its N; a duplicate collapses to its first row's N; an SE-0 row is dropped with its
+  N of 0.3; and 2000.5 rounds to 2000.
+- `cross`: its Dense N is one figure, 5000, and its Overflow N another, 6000. Judged over
+  both components, it varies.
+- `const`: 5000 on every row of both components. It keeps none.
+- `notn`: its `SS` is not a sample size, and its manifest row says so.
+- `offref`: two of its rows are off the reference, placed by Pass 1's routing; one of them
+  is there twice, agreeing, with two N, and keeps the first.
+
+A build routed by a Variant Reference alone places only what the reference names, and
+folds the rest in from the off-reference spill: `OFF_REFERENCE` is that Analysis.
+
+A flagged Analysis has a column of the Dense Component's `n` grid and its Overflow cells in
+the root's `n` plane; every other Analysis's Overflow cells hold the missing code. Every
+expected N is a literal of the fixture below.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import mmap
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import pytest
+import zarr
+from typer.testing import CliRunner
+
+from opengwasdb.cli.main import app
+from opengwasdb.layouts.hybrid import build as hybrid_build
+from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest, resume_hybrid_build
+from opengwasdb.layouts.hybrid.checkpoint import (
+    BUILD_PARAMS,
+    CHECKPOINT_FORMAT_VERSION,
+    SPILL_DIR,
+    checkpoint_dir_for,
+)
+from opengwasdb.layouts.hybrid.sample_size import write_dense_grid
+from opengwasdb.store.arrays import compressor, create_array
+from opengwasdb.store.open import OpenGWASDBStore
+from opengwasdb.store_reader.encoding.plan import N_MISSING
+from opengwasdb.store_reader.hybrid import dense_component_path, dense_to_shared_path
+from opengwasdb.store_reader.layout import ArrayRole
+from opengwasdb.variants.reference import CPRA_MARKER
+from tests.cpra_stores import analyses_column, axis_cpras
+from tests.dbsnp_writer_fixtures import genome as genome
+from tests.dbsnp_writer_fixtures import study_dbsnp
+from tests.liftover_fixtures import write_two_strand_chain
+from tests.pass2_fixtures import write_vcf
+from tests.sample_size_fixtures import VARY_VCF, manifest_of
+
+pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
+
+NOT_N = "the SS field holds an allele frequency, not a sample size"
+
+#: Each Analysis's GWAS-VCF rows ``(chrom, position, REF, ALT, ES, SE, AF)``, its
+#: assembly, and each row's `SS` as spelt.
+STUDY: dict[str, tuple[str, list[Any], list[str]]] = {
+    "vary": VARY_VCF,
+    "cross": ("hg38", [
+        ("1", 100_001, "G", "A", 0.2, 0.1, 0.3),
+        ("1", 100_002, "A", "C", 0.2, 0.1, 0.3),
+        # On the reference, off the panel: the Overflow.
+        ("1", 100_003, "T", "C", 0.2, 0.1, 0.3),
+    ], ["5000", "5000", "6000"]),
+    "const": ("hg38", [
+        ("1", 100_001, "G", "A", 0.3, 0.1, 0.3),
+        ("1", 100_003, "T", "C", 0.3, 0.1, 0.3),
+    ], ["5000", "5000"]),
+    "notn": ("hg38", [("1", 100_002, "A", "C", 0.2, 0.1, 0.3)], ["0.25"]),
+    "offref": ("hg38", [
+        ("1", 100_001, "G", "A", 0.4, 0.1, 0.3),
+        # Off the reference: Pass 1's routing places both in the Overflow.
+        ("1", 100_012, "A", "G", 0.4, 0.1, 0.3),
+        ("1", 100_013, "C", "T", 0.4, 0.1, 0.3),
+        ("1", 100_013, "C", "T", 0.4, 0.1, 0.3),
+    ], ["7000", "7100", "7200", "7300"]),
+}
+
+#: The Analyses the Variant Reference is extracted from: `offref`'s off-reference rows are
+#: in none of them.
+EXTRACTED = ("vary", "cross", "const", "notn")
+
+#: The Dense Component's panel: every reference variant but `1:100003:T:C`.
+PANEL = (
+    "1:100001:G:A", "1:100002:A:C",
+    "3:100002:A:C", "3:100003:T:C", "3:100009:G:A", "3:100011:C:T",
+)
+
+#: Each flagged Analysis's stored N by CPRA, by hand from `STUDY`, per component: the
+#: Dense Component's, then the Overflow's.
+DENSE_N = {
+    "vary": {
+        "3:100009:G:A": 1000, "3:100011:C:T": 2000, "3:100003:T:C": N_MISSING,
+        "3:100002:A:C": 3000,
+    },
+    "cross": {"1:100001:G:A": 5000, "1:100002:A:C": 5000},
+    "offref": {"1:100001:G:A": 7000},
+}
+OVERFLOW_N = {
+    "vary": {},
+    "cross": {"1:100003:T:C": 6000},
+    "offref": {"1:100012:A:G": 7100, "1:100013:C:T": 7200},
+}
+#: Each Analysis's Overflow cells: an unflagged Analysis's hold the missing code.
+UNFLAGGED_OVERFLOW = {"const": ["1:100003:T:C"], "notn": []}
+
+
+def write_study(
+    tmp: Path, study: dict[str, tuple[str, list[Any], list[str]]] = STUDY,
+    *, opt_out: dict[str, str] | None = None,
+) -> Path:
+    opt_out = {"notn": NOT_N} if opt_out is None else opt_out
+    lines = [
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\tsample_size_column_exclusion_reason\tsample_size_scope"
+    ]
+    extraction = list(lines[:1])
+    for analysis, (assembly, rows, sizes) in study.items():
+        source = write_vcf(tmp / f"{analysis}.vcf", rows, sample_sizes=sizes)
+        line = (
+            f"{analysis}\t{source}\t{analysis}\t10000\tsd\tdeclared_standardised"
+            f"\t{assembly}\t{opt_out.get(analysis, '')}\tanalysis_level"
+        )
+        lines.append(line)
+        if analysis in EXTRACTED:
+            extraction.append(line)
+    (tmp / "extract.tsv").write_text("\n".join(extraction) + "\n", encoding="utf-8")
+    manifest = tmp / "manifest.tsv"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return manifest
+
+
+def build_study(
+    tmp: Path, genome: Path, manifest: Path, *, extract: Path | None = None,
+    **overrides: Any,
+) -> Path:
+    chain = write_two_strand_chain(tmp / "two_strand.chain")
+    reference = tmp / "study.variant-ref.tsv.gz"
+    result = CliRunner().invoke(app, [
+        "extract-variant-reference", str(extract or tmp / "extract.tsv"),
+        "--output-path", str(reference), "--chain-file", str(chain),
+        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    reference.write_bytes(gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0))
+    panel = tmp / "panel.txt"
+    panel.write_text(CPRA_MARKER + "\n".join(PANEL) + "\n", encoding="utf-8")
+    store = tmp / "hybrid.opengwasdb"
+    build_hybrid_from_vcf_manifest(
+        manifest, store, variant_reference=reference, reference_panel=panel,
+        chain_file=chain, store_id="n", release_id="r1", byte_genome=genome,
+        dbsnp=study_dbsnp(genome), **overrides,
+    )
+    return store
+
+
+@pytest.fixture(scope="module")
+def store(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tmp = tmp_path_factory.mktemp("n-hybrid")
+    return build_study(tmp, genome, write_study(tmp))
+
+
+def dense_cpras(store: Path) -> list[str]:
+    """Each Dense Component row's CPRA, through its map onto the shared axis."""
+    shared = axis_cpras(store)
+    return [shared[int(row)] for row in np.load(dense_to_shared_path(store))]
+
+
+def dense_n(store: Path) -> dict[str, dict[str, int]]:
+    """Each column of the Dense Component's `n` grid, by its Analysis, by CPRA."""
+    ids = list(analyses_column(store, "analysis_id"))
+    columns = manifest_of(dense_component_path(store))["encoding"]["n_grid"]["analysis_index"]
+    grid = np.asarray(zarr.open_group(dense_component_path(store) / "data.zarr", mode="r")["n"])
+    cpras = dense_cpras(store)
+    return {
+        ids[index]: dict(zip(cpras, grid[:, j].tolist(), strict=True))
+        for j, index in enumerate(columns)
+    }
+
+
+def overflow_n(store: Path) -> dict[str, dict[str, int]]:
+    """Each Analysis's Overflow `n` codes, by CPRA."""
+    ids = list(analyses_column(store, "analysis_id"))
+    ragged = zarr.open_group(store / "data.zarr" / "ragged", mode="r")
+    offsets = np.asarray(ragged["offsets"])
+    variants, codes = np.asarray(ragged["variant_index"]), np.asarray(ragged["n"])
+    shared = axis_cpras(store)
+    return {
+        analysis: {
+            shared[int(v)]: int(c)
+            for v, c in zip(variants[offsets[k]:offsets[k + 1]], codes[offsets[k]:offsets[k + 1]],
+                            strict=True)
+        }
+        for k, analysis in enumerate(ids)
+    }
+
+
+def test_the_fixture_reaches_each_component(store: Path) -> None:
+    """The study's rows are where its cases say: the panel, and the Overflow, on the
+    reference and off it."""
+    assert sorted(dense_cpras(store)) == sorted(PANEL)
+    shared = set(axis_cpras(store))
+    assert {"1:100003:T:C", "1:100012:A:G", "1:100013:C:T"} <= shared - set(PANEL)
+    assert "3:100011:T:C" not in shared, "the lift swapped vary's row"
+
+
+def test_an_analysis_whose_n_differs_only_across_components_is_variant_level(
+    store: Path,
+) -> None:
+    """`cross`'s Dense N is one figure and its Overflow N another, so it varies;
+    `const`'s is one figure in both, so it keeps none, in either component."""
+    assert analyses_column(store, "sample_size_scope") == {
+        "vary": "variant_level", "cross": "variant_level", "const": "analysis_level",
+        "notn": "analysis_level", "offref": "variant_level",
+    }
+    assert set(dense_n(store)) == {"vary", "cross", "offref"}
+    overflow = overflow_n(store)
+    assert overflow["const"] == dict.fromkeys(UNFLAGGED_OVERFLOW["const"], N_MISSING)
+    assert overflow["notn"] == {}
+
+
+def test_each_component_stores_each_row_s_source_n_by_cpra(store: Path) -> None:
+    """The Dense grid and the Overflow plane hold the fixture's N, through the
+    lift's swap, the duplicate's first row, the dropped row and the rounding."""
+    dense, overflow = dense_n(store), overflow_n(store)
+    cpras = dense_cpras(store)
+    for analysis, expected in DENSE_N.items():
+        assert dense[analysis] == {cpra: expected.get(cpra, N_MISSING) for cpra in cpras}, analysis
+    for analysis, expected in OVERFLOW_N.items():
+        assert overflow[analysis] == expected, analysis
+
+
+def test_each_off_reference_row_keeps_its_n(store: Path) -> None:
+    """`offref`'s off-reference rows reach the Overflow, and their N with them, the
+    duplicate keeping its first row's: none is lost to NaN."""
+    assert overflow_n(store)["offref"] == {"1:100012:A:G": 7100, "1:100013:C:T": 7200}
+
+
+#: An Analysis for a build routed by a Variant Reference alone, with no CPRA routing:
+#: Pass 1 places only the sites the reference names, so Pass 2 spills every other row to
+#: the off-reference spill (`{col}.unk.npz`) and the fold places it in the Overflow. Its
+#: one on-reference row reports no N: every N it has is in the folded rows, one of them
+#: there twice, agreeing, with two N, and one an indel, whose key is hashed.
+OFF_REFERENCE: tuple[str, list[Any], list[str]] = ("hg38", [
+    ("1", 100_001, "G", "A", 0.4, 0.1, 0.3),
+    ("1", 100_012, "A", "G", 0.4, 0.1, 0.3),
+    ("1", 100_013, "C", "T", 0.4, 0.1, 0.3),
+    ("1", 100_013, "C", "T", 0.4, 0.1, 0.3),
+    ("1", 100_014, "C", "CT", 0.4, 0.1, 0.3),
+], [".", "7100", "7200", "7300", "7400"])
+
+
+def test_the_off_reference_fold_carries_each_row_s_n(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows the reference does not name reach the Overflow only through the off-reference
+    spill and the fold, and each keeps its own N, the duplicate its first row's. They are
+    the Analysis's only N, so the judge sees N vary only through the fold, and refuses the
+    0.3 build, which cannot keep it: lost there, the build would publish the Analysis as
+    holding none."""
+    from opengwasdb.variants.reference import write_variant_reference
+
+    folded: list[int] = []
+    real = hybrid_build._load_off_reference
+
+    def counted(*args: Any) -> Any:
+        rows, unresolved = real(*args)
+        folded.append(0 if rows is None else len(rows[0]))
+        return rows, unresolved
+
+    monkeypatch.setattr(hybrid_build, "_load_off_reference", counted)
+    manifest = write_study(tmp_path, {"fold": OFF_REFERENCE}, opt_out={})
+    reference = tmp_path / "on-reference.variant-ref.tsv.gz"
+    write_variant_reference(
+        reference, ["1:100001:G:A"], {("1", 100_001, "G", "A"): "1:100001:G:A"},
+        reoriented=(),
+    )
+    store = tmp_path / "folded.opengwasdb"
+    with pytest.raises(ValueError, match="Analyses fold hold a per-variant N"):
+        build_hybrid_from_vcf_manifest(
+            manifest, store, variant_reference=reference, store_id="n", release_id="r1",
+            checkpoint=True,
+        )
+    assert folded == [3], "the fold resolved the three distinct off-reference keys"
+    spill = checkpoint_dir_for(store) / SPILL_DIR
+    assert not list(spill.glob("*.unk.npz")), "the fold consumed the off-reference spill"
+    with np.load(spill / "0.ovf.npz") as data:
+        assert sorted(data["n"].tolist()) == [7100.0, 7200.0, 7400.0]
+
+
+def test_the_plan_splits_by_component_and_provenance_covers_both(store: Path) -> None:
+    root, dense = manifest_of(store), manifest_of(dense_component_path(store))
+    assert dense["encoding"]["n_grid"] == {"kind": "uint32", "analysis_index": [0, 1, 4]}
+    assert "n" not in dense["encoding"]
+    assert root["encoding"]["n"] == {"kind": "uint32"} and "n_grid" not in root["encoding"]
+    block = root["provenance"]["sample_size"]
+    vary, cross, offref = block["analyses"]
+    assert [vary["analysis_id"], cross["analysis_id"], offref["analysis_id"]] == [
+        "vary", "cross", "offref",
+    ]
+    assert vary["column"] == "SS" and vary["source_file"].endswith("vary.vcf")
+    assert (vary["n_rows"], vary["n_missing"], vary["n_rounded"]) == (4, 1, 1)
+    assert vary["max_rounding"] == 0.5
+    # Over both components: two Dense rows and one Overflow row; one and two for `offref`.
+    assert (cross["n_rows"], cross["n_missing"], cross["n_rounded"]) == (3, 0, 0)
+    assert (offref["n_rows"], offref["n_missing"]) == (3, 0)
+    assert block["excluded"] == [{"analysis_id": "notn", "reason": NOT_N}]
+    assert "sample_size" not in dense.get("provenance", {})
+
+
+@pytest.mark.parametrize(
+    ("analysis", "rows", "sizes", "names"),
+    [
+        # Below 1 on an Overflow row: the refusal names it on the shared axis.
+        ("cross", STUDY["cross"][1][:3], ["5000", "5000", "0.6"], ["cross", "1:100003:T:C"]),
+        # Below 1 on a Dense row.
+        ("const", STUDY["const"][1], ["0.5", "5000"], ["const", "1:100001:G:A"]),
+    ],
+    ids=["overflow-row", "dense-row"],
+)
+def test_an_n_below_one_in_either_component_stops_the_build_naming_the_row(
+    genome: Path, tmp_path: Path, analysis: str, rows: list[Any], sizes: list[str],
+    names: list[str],
+) -> None:
+    study = {name: STUDY[name] for name in EXTRACTED if name != analysis}
+    study[analysis] = ("hg38", rows, sizes)
+    with pytest.raises(ValueError, match="below 1") as refused:
+        build_study(tmp_path, genome, write_study(tmp_path, study))
+    for name in names:
+        assert name in str(refused.value)
+
+
+def _failed(store: Path) -> set[str]:
+    from opengwasdb.validation import validate_store
+
+    return set(validate_store(store).failed())
+
+
+def test_ogdb_validate_accepts_a_hybrid_that_keeps_n(store: Path) -> None:
+    """Each component declares its half of the plan, and the validator accepts the pair."""
+    assert manifest_of(store)["encoding"]["n"] == {"kind": "uint32"}
+    assert _failed(store) == set()
+
+
+def test_a_reader_reads_the_overflow_n_beside_the_release_s_se(store: Path) -> None:
+    """ogquery opens the release and reads each Overflow cell's N under the release's SE
+    plan (ADR 0117 lifted the float16 rule): missing for an Analysis that keeps none."""
+    from ogquery.csr import RaggedCSRReader
+
+    opened = OpenGWASDBStore.open(store)
+    assert opened.manifest.encoding.n is not None
+    csr = RaggedCSRReader(store)
+    offsets = np.asarray(zarr.open_group(str(store / "data.zarr" / "ragged"))["offsets"])
+    names = list(analyses_column(store, "analysis_id"))
+    for index, name in enumerate(names):
+        n = csr.n_slice(int(offsets[index]), int(offsets[index + 1]))
+        expected = sorted(float(v) for v in OVERFLOW_N.get(name, {}).values())
+        assert sorted(n[~np.isnan(n)].tolist()) == expected, name
+
+
+def _copy(store: Path, tmp_path: Path) -> Path:
+    import shutil
+
+    return Path(shutil.copytree(store, tmp_path / "copy.opengwasdb"))
+
+
+def _edit(path: Path, change: Any) -> None:
+    declared = json.loads(path.read_text(encoding="utf-8"))
+    change(declared["encoding"])
+    path.write_text(json.dumps(declared, indent=2), encoding="utf-8")
+
+
+def _overflow_declares_the_grid(copy: Path) -> None:
+    grid = manifest_of(dense_component_path(copy))["encoding"]["n_grid"]
+    _edit(copy / "manifest.json", lambda e: e.update(n_grid=grid))
+
+
+def _dense_declares_a_plane(copy: Path) -> None:
+    _edit(dense_component_path(copy) / "manifest.json", lambda e: e.update(n={"kind": "uint32"}))
+
+
+def _overflow_declares_no_plane(copy: Path) -> None:
+    _edit(copy / "manifest.json", lambda e: e.pop("n"))
+
+
+def _unflagged_overflow_holds_n(copy: Path) -> None:
+    """`const`, analysis_level, given an N in its Overflow cell."""
+    ragged = zarr.open_group(str(copy / "data.zarr" / "ragged"), mode="r+")
+    offsets = np.asarray(ragged["offsets"])
+    index = list(analyses_column(copy, "analysis_id")).index("const")
+    plane = np.asarray(ragged["n"])
+    plane[int(offsets[index])] = 5000
+    ragged["n"][:] = plane
+
+
+@pytest.mark.parametrize(
+    ("break_it", "failed"),
+    [
+        # Only a Dense grid carries `n_grid`; only the Overflow an `n` plane.
+        (_overflow_declares_the_grid, {"encoding.n", "hybrid.plan"}),
+        (_dense_declares_a_plane, {"encoding.n", "hybrid.plan"}),
+        # The plane is still there: undeclared, and the halves no longer pair.
+        (_overflow_declares_no_plane, {"encoding.n", "hybrid.plan"}),
+        # `const`, analysis_level, holding an N; the by-variant copy (ADR 0060) still
+        # holds the missing code it was built from.
+        (
+            _unflagged_overflow_holds_n,
+            {"sample_size.scope", "by_variant.planes", "by_variant.sample"},
+        ),
+    ],
+    ids=lambda case: case.__name__.strip("_") if callable(case) else None,
+)
+def test_validate_refuses_each_broken_hybrid_n_by_name(
+    store: Path, tmp_path: Path, break_it: Any, failed: set[str]
+) -> None:
+    copy = _copy(store, tmp_path)
+    break_it(copy)
+    assert _failed(copy) == failed
+
+
+def _clear_dense_column(copy: Path, analysis: str) -> None:
+    """Every Dense cell of ``analysis``'s grid column set to the missing code."""
+    grid_of = manifest_of(dense_component_path(copy))["encoding"]["n_grid"]["analysis_index"]
+    index = list(analyses_column(copy, "analysis_id")).index(analysis)
+    grid = zarr.open_group(str(dense_component_path(copy) / "data.zarr"), mode="r+")["n"]
+    codes = np.asarray(grid)
+    codes[:, grid_of.index(index)] = N_MISSING
+    grid[:] = codes
+
+
+@pytest.mark.parametrize(
+    ("analysis", "failed"),
+    [
+        # `cross` keeps its Overflow N, 6000: a column of missing codes is one whose N is
+        # all off the panel.
+        ("cross", set()),
+        # `vary` holds no Overflow cell: its column was its only N.
+        ("vary", {"dense_sample_size.codes"}),
+    ],
+)
+def test_an_empty_dense_column_is_one_whose_n_is_all_in_the_overflow(
+    store: Path, tmp_path: Path, analysis: str, failed: set[str]
+) -> None:
+    copy = _copy(store, tmp_path)
+    _clear_dense_column(copy, analysis)
+    assert _failed(copy) == failed
+
+
+def test_the_empty_column_rule_reads_the_overflow_only_in_the_shared_scan(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Overflow's N comes from the association scan that reads its plane once, never
+    from a segment the rule reads for itself (spec §20)."""
+    from opengwasdb.validation.rules import dense_sample_size
+
+    def read_alone(*_args: Any) -> Any:
+        raise AssertionError("the rule read the Overflow's n plane outside the scan")
+
+    monkeypatch.setattr(dense_sample_size, "sequence_arrays", read_alone, raising=False)
+    copy = _copy(store, tmp_path)
+    _clear_dense_column(copy, "cross")
+    assert _failed(copy) == set()
+
+
+@pytest.mark.parametrize("analysis", ["cross", "vary"])
+def test_the_empty_column_rule_judges_alike_whichever_component_is_read_first(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, analysis: str
+) -> None:
+    """A Hybrid's columns are judged when the second component's pass ends: with the Dense
+    Component's targets judged before the Overflow (the rule run alone, so no earlier
+    fold reads the Overflow first), `cross` still passes and `vary` is still refused, now
+    on the Overflow's target."""
+    from opengwasdb.validation import validate
+
+    real = validate.release_targets
+
+    def dense_first(*args: Any) -> Any:
+        release, sequence, *component = real(*args)
+        return [release, *component, sequence]
+
+    monkeypatch.setattr(validate, "release_targets", dense_first)
+    copy = _copy(store, tmp_path)
+    _clear_dense_column(copy, analysis)
+    found = [
+        (f.rule, f.target)
+        for f in validate.validate_store(copy, rules=["dense_sample_size.codes"]).findings
+        if f.severity.value == "error"
+    ]
+    assert found == (
+        [] if analysis == "cross" else [("dense_sample_size.codes", "data.zarr/ragged")]
+    )
+
+
+#: A band height below the fixture's Dense row count, so the grid is written in two bands.
+BAND = 4
+
+
+def _stored_files(array_dir: Path) -> dict[str, bytes]:
+    """Every file of an array, by its path under the array, as written."""
+    return {
+        str(path.relative_to(array_dir)): path.read_bytes()
+        for path in sorted(array_dir.rglob("*")) if path.is_file()
+    }
+
+
+def _bands_built(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """The row band of each write `write_dense_grid` makes, as it builds them."""
+    from opengwasdb.layouts.dense import sample_size as dense_sample_size
+
+    built: list[tuple[int, int]] = []
+    real = dense_sample_size._grid_band
+
+    def spy(columns: Any, start: int, stop: int) -> np.ndarray:
+        built.append((start, stop))
+        return real(columns, start, stop)
+
+    monkeypatch.setattr(dense_sample_size, "_grid_band", spy)
+    return built
+
+
+def _grid_columns(codes: np.ndarray, kind: str, spill: Path) -> list[np.ndarray]:
+    """The grid's columns as a caller passes them: in memory, or a `numpy.memmap` of
+    each, as `uint32` codes or as whole counts with NaN where missing."""
+    columns = []
+    for j in range(codes.shape[1]):
+        column = codes[:, j]
+        if kind.endswith("counts"):
+            column = np.where(column == N_MISSING, np.nan, column.astype(np.float64))
+        if kind.startswith("memmap"):
+            mapped = np.lib.format.open_memmap(
+                spill / f"{j}.npy", mode="w+", dtype=column.dtype, shape=column.shape
+            )
+            mapped[:] = column
+            mapped.flush()
+            column = np.load(spill / f"{j}.npy", mmap_mode="r")
+            assert isinstance(column, np.memmap), "fixture: the column is a memmap"
+        columns.append(column)
+    return columns
+
+
+@pytest.mark.parametrize("kind", ["codes", "counts", "memmap_codes", "memmap_counts"])
+@pytest.mark.parametrize("band_rows", [None, BAND])
+def test_the_banded_grid_writer_writes_the_bytes_a_whole_grid_write_does(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+    band_rows: int | None,
+) -> None:
+    """`write_dense_grid` writes a row band at a time from each column, in memory or a
+    memmap (#588's OGS-00011 repair), and stores byte for byte what one whole-grid
+    write of the same codes stores: in one band, and in several, the last one short."""
+    codes = np.asarray(
+        zarr.open_group(dense_component_path(store) / "data.zarr", mode="r")["n"]
+    )
+    n_rows = len(codes)
+    assert codes.shape[1] > 1 and BAND < n_rows < 2 * BAND, (
+        f"fixture: several flagged columns, in a band of {BAND} and a short one: {codes.shape}"
+    )
+    assert (codes != N_MISSING).any() and (codes == N_MISSING).any(), (
+        "fixture: the grid holds both sizes and missing codes"
+    )
+    whole = zarr.open_group(tmp_path / "whole.zarr", mode="w", zarr_format=3)
+    create_array(
+        whole, "n", ArrayRole.DENSE_SAMPLE_SIZE_GRID, data=codes, fill_value=N_MISSING,
+        compressor=compressor(),
+    )
+    spill = tmp_path / "columns"
+    spill.mkdir()
+    banded = zarr.open_group(tmp_path / "banded.zarr", mode="w", zarr_format=3)
+    columns = _grid_columns(codes, kind, spill)
+    built = _bands_built(monkeypatch)
+    write_dense_grid(banded, columns, n_rows, band_rows=band_rows)
+
+    # One band per shard row (the fixture's grid is in one), or per `band_rows`.
+    assert built == ([(0, n_rows)] if band_rows is None else [(0, BAND), (BAND, n_rows)])
+
+    wrote = _stored_files(tmp_path / "banded.zarr" / "n")
+    assert len(wrote) > 1, "fixture: the array holds metadata and a shard"
+    assert wrote == _stored_files(tmp_path / "whole.zarr" / "n")
+    assert np.array_equal(np.asarray(banded["n"]), codes)
+
+
+class _AdvisedMap(mmap.mmap):
+    """A mapping that records each `madvise` asked of it, in order, with every advice
+    asked of the page cache (`_advised`)."""
+
+    def madvise(self, option: int, *span: int) -> None:
+        _advised.append((_MADVICE[option], *span))
+        super().madvise(option, *span)
+
+
+_MADVICE = {
+    mmap.MADV_RANDOM: "random", mmap.MADV_WILLNEED: "willneed",
+    mmap.MADV_DONTNEED: "dontneed",
+}
+_advised: list[tuple[Any, ...]] = []
+
+
+def _advised_column(path: Path, mode: Literal["r", "c"], monkeypatch: pytest.MonkeyPatch) -> Any:
+    """``path`` as a `numpy.memmap` whose mapping records the advice it is given."""
+    _advised.clear()
+    with monkeypatch.context() as patched:
+        patched.setattr(mmap, "mmap", _AdvisedMap)
+        column = np.load(path, mmap_mode=mode)
+    assert isinstance(column.base, _AdvisedMap), "fixture: the column's mapping records"
+    return column
+
+
+@pytest.mark.parametrize("mode", ["r", "c", None])
+def test_the_grid_writer_drops_each_band_of_a_memmap_column_from_the_page_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Literal["r", "c"] | None
+) -> None:
+    """A memmap column is read a band at a time, each band asked for whole and nothing
+    around it (`MADV_RANDOM`, `MADV_WILLNEED`) before it is read, and once written,
+    unmapped (`MADV_DONTNEED`) and advised out of the page cache (`POSIX_FADV_DONTNEED`),
+    so #588's spill files do not evict a host's cached Stores; an in-memory column, and
+    a copy-on-write memmap, are left alone."""
+    n_rows, band = 10, 4
+    codes = np.arange(1, n_rows + 1, dtype=np.uint32)
+    path = tmp_path / "column.npy"
+    np.save(path, codes)
+    column = codes.copy() if mode is None else _advised_column(path, mode, monkeypatch)
+    assert isinstance(column, np.memmap) == (mode is not None), "fixture: the column kind"
+    advised: list[tuple[str, int, int]] = []
+
+    def spy(fd: int, offset: int, length: int, advice: int) -> None:
+        assert advice == os.POSIX_FADV_DONTNEED
+        advised.append((os.readlink(f"/proc/self/fd/{fd}"), offset, length))
+        _advised.append(("fadvise", length))
+
+    monkeypatch.setattr(os, "posix_fadvise", spy)
+    built = _bands_built(monkeypatch)
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    write_dense_grid(group, [column, codes * 2], n_rows, band_rows=band)
+
+    assert np.array_equal(np.asarray(group["n"]), np.stack([codes, codes * 2], axis=1))
+    assert built == [(0, 4), (4, 8), (8, 10)], "one write per band"
+    if mode != "r":
+        assert advised == [] and _advised == []
+        return
+    # The column is one page: each band asks for it, and gives it back once written.
+    page = (0, len(column.base))
+    assert _advised == [
+        ("random",), ("willneed", *page), ("dontneed", *page), ("fadvise", page[1]),
+    ] * len(built)
+    assert len(advised) == len(built), "one advice per band"
+    assert {name for name, _, _ in advised} == {str(path)}
+    header = path.stat().st_size - codes.nbytes
+    assert all(o <= header and o + n >= header + codes.nbytes for _, o, n in advised), (
+        "each band's pages lie in the advised span (a page covers the whole column)"
+    )
+
+
+def test_the_grid_writer_bands_a_grid_by_its_shard_rows_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no `band_rows`, a band is a shard row, 100,000 rows (ADR 0117): a memmap of
+    100,003 rows is written in two bands, the last of three rows, each read, written and
+    given back to the page cache in turn."""
+    n_rows = 100_003
+    codes = (np.arange(n_rows, dtype=np.uint32) % 50_000) + 1
+    codes[::7] = N_MISSING
+    path = tmp_path / "column.npy"
+    np.save(path, codes)
+    column = _advised_column(path, "r", monkeypatch)
+    built = _bands_built(monkeypatch)
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    write_dense_grid(group, [column], n_rows)
+
+    assert group["n"].shards[0] == 100_000, "fixture: the grid's shard is 100,000 rows"
+    assert built == [(0, 100_000), (100_000, n_rows)]
+    assert [entry[0] for entry in _advised].count("dontneed") == len(built)
+    assert np.array_equal(np.asarray(group["n"])[:, 0], codes)
+
+
+@pytest.mark.parametrize("column, refused", [
+    (np.ones(3, dtype=np.uint32), r"shape \(3,\)"),
+    (np.ones(5, dtype=np.int64), "int64"),
+])
+def test_the_grid_writer_refuses_a_column_that_is_not_one_count_per_row(
+    tmp_path: Path, column: np.ndarray, refused: str
+) -> None:
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    with pytest.raises((ValueError, TypeError), match=refused):
+        write_dense_grid(group, [np.ones(5, dtype=np.uint32), column], 5)
+    assert "n" not in group
+
+
+def test_the_grid_writer_refuses_a_uint32_code_that_is_no_sample_size(
+    tmp_path: Path,
+) -> None:
+    """A `uint32` column is written as the codes it holds, so each is checked as the plane
+    writer checks its own: 0 is no sample size (ADR 0067, ADR 0117). (Every other code
+    above `N_MAX`, 2³² − 2, is the missing code.) Refused by column and row, in the band
+    that holds it."""
+    column = np.array([7, 8, 9, 10, 0, N_MISSING], dtype=np.uint32)
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    with pytest.raises(ValueError, match=r"column 1.*row 4.*code 0"):
+        write_dense_grid(group, [np.ones(6, dtype=np.uint32), column], 6, band_rows=4)
+
+
+def test_a_0_3_hybrid_whose_n_varies_is_refused_rather_than_dropping_it(
+    tmp_path: Path,
+) -> None:
+    """A 0.3-series Hybrid (no Byte Genome, no dbSNP) holds no grid: `cross`, whose N vary
+    across its components, stops the build, naming it, rather than losing its N."""
+    manifest = write_study(tmp_path, {"cross": STUDY["cross"], "const": STUDY["const"]})
+    panel = tmp_path / "panel.txt"
+    panel.write_text("1:100001:G:A\n1:100002:A:C\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Analyses cross hold a per-variant N.*0.4.0"):
+        build_hybrid_from_vcf_manifest(
+            manifest, tmp_path / "hybrid.opengwasdb", reference_panel=panel,
+            store_id="n", release_id="r1",
+        )
+
+
+def _overflow_spill_with_n(spill_dir: Path) -> None:
+    """One column's Overflow spill, rows out of order, each with its source's N."""
+    from opengwasdb.layouts.hybrid.overflow_spills import overflow_spill
+
+    np.savez(
+        overflow_spill(spill_dir, 0), variant_index=np.array([5, 2], dtype=np.int64),
+        z=np.array([1.0, 2.0]), se=np.array([0.1, 0.1]), eaf=np.full(2, np.nan),
+        n=np.array([2000.4, 1000.6]),
+    )
+
+
+def test_the_overflow_stores_the_judgement_s_whole_n_and_rounds_nothing(
+    tmp_path: Path,
+) -> None:
+    """The judge rounds once (ADR 0117): the Overflow CSR takes each kept Analysis's
+    whole N from the judgement, by variant index, never rounding its spill again."""
+    from opengwasdb.layouts.hybrid.overflow_spills import assemble_overflow_csr
+    from opengwasdb.store_reader.encoding.plan import (
+        EafEncoding,
+        NEncoding,
+        SeEncoding,
+        StoreEncoding,
+        ZEncoding,
+    )
+
+    _overflow_spill_with_n(tmp_path)
+    judged = {0: (np.array([2, 5]), np.array([1111.0, 2222.0]))}
+    csr, _ = assemble_overflow_csr(tmp_path, 1, 6, overflow_n=judged, consume_spills=False)
+    plan = StoreEncoding(
+        z=ZEncoding("float16"), se=SeEncoding("float16"), eaf=EafEncoding("absent"),
+        n=NEncoding(),
+    )
+    csr.flush(tmp_path / "s", plan)
+    stored = zarr.open_group(tmp_path / "s" / "data.zarr" / "ragged", mode="r")
+    assert stored["variant_index"][:].tolist() == [2, 5]
+    assert stored["n"][:].tolist() == [1111, 2222], "the judgement's counts, not a rounding"
+
+    with pytest.raises(ValueError, match="judged.*2 row"):
+        assemble_overflow_csr(
+            tmp_path, 1, 6, overflow_n={0: (np.array([2, 4]), np.array([1.0, 2.0]))},
+            consume_spills=False,
+        )
+
+
+def _checkpoint_interrupted_in(
+    step: str, tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """The study built with `--checkpoint` until ``step``, a function of the build,
+    fails: the checkpoint a resume re-enters."""
+    def _explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(f"simulated crash in {step}")
+
+    monkeypatch.setattr(hybrid_build, step, _explode)
+    with pytest.raises(RuntimeError, match=f"simulated crash in {step}"):
+        build_study(tmp, genome, write_study(tmp), checkpoint=True)
+    monkeypatch.undo()
+    checkpoint = checkpoint_dir_for(tmp / "hybrid.opengwasdb")
+    assert checkpoint.is_dir() and any(checkpoint.iterdir()), (
+        "fixture: the failed build left a checkpoint"
+    )
+    return checkpoint
+
+
+def _checkpoint_interrupted_at_the_plan(
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Interrupted in the plan, after Pass 2, the fold and orientation have recorded
+    their phases: the judge still to read each column's N from its spills."""
+    return _checkpoint_interrupted_in("_plan_joint_encoding", tmp, genome, monkeypatch)
+
+
+def _phases(checkpoint: Path) -> set[str]:
+    return {path.stem for path in checkpoint.glob("*.done")}
+
+
+def test_a_resume_refuses_a_checkpoint_that_lost_an_overflow_spill_before_the_fold(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interrupted before the fold is marked, an Overflow spill Pass 2 wrote is what the
+    fold reads: lost, the resume would publish `cross` without its Overflow association
+    and its N of 6000. It is refused by name (ADR 0053)."""
+    checkpoint = _checkpoint_interrupted_in(
+        "_drop_unassociated", tmp_path, genome, monkeypatch
+    )
+    assert "pass2" in _phases(checkpoint) and "fold" not in _phases(checkpoint), (
+        f"fixture: interrupted between Pass 2 and the fold: {_phases(checkpoint)}"
+    )
+    spill = checkpoint / SPILL_DIR / f"{list(STUDY).index('cross')}.ovf.npz"
+    assert spill.exists(), "fixture: `cross` spilled its Overflow row"
+    spill.unlink()
+    with pytest.raises(ValueError, match=rf"{spill.name}.*Start the build again"):
+        resume_hybrid_build(checkpoint)
+    assert not (tmp_path / "hybrid.opengwasdb").exists()
+
+
+def _staged_grid_file(checkpoint: Path) -> Path:
+    """A file of the staged Dense Component's N grid: its shard."""
+    (grid,) = checkpoint.glob("staged/dense/data.zarr/n")
+    files = [p for p in grid.rglob("*") if p.is_file()]
+    shard = [p for p in files if p.name != "zarr.json"]
+    assert shard, f"fixture: the plan staged the N grid: {files}"
+    return shard[0]
+
+
+@pytest.mark.parametrize("lose", ["grid", "metadata", "plan_sample_sizes"])
+def test_a_resume_past_the_plan_refuses_a_lost_or_torn_n_record(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lose: str
+) -> None:
+    """Once the plan is marked, its N grid is staged and its Overflow N recorded beside
+    it: a resume reads both and writes neither again, so a lost or torn one is refused
+    by name rather than published as missing (ADR 0053, ADR 0117)."""
+    checkpoint = _checkpoint_interrupted_in(
+        "_write_dense_component_bands", tmp_path, genome, monkeypatch
+    )
+    assert "plan" in _phases(checkpoint), f"fixture: the plan is marked: {_phases(checkpoint)}"
+    shard = _staged_grid_file(checkpoint)
+    target = {
+        "grid": shard, "metadata": next(checkpoint.glob("staged/dense/data.zarr/n/zarr.json")),
+        "plan_sample_sizes": checkpoint / "plan_sample_sizes.npz",
+    }[lose]
+    assert target.exists(), f"fixture: {target} is recorded"
+    if lose == "grid":
+        target.write_bytes(target.read_bytes()[:-1])  # torn, not gone
+    else:
+        target.unlink()
+    with pytest.raises(ValueError, match=rf"{target.name}.*Start the build again"):
+        resume_hybrid_build(checkpoint)
+
+
+def test_a_resume_refuses_a_plan_record_without_a_kept_analysis_s_overflow_n(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plan that keeps `cross`'s N must record its Overflow N: one recorded without it,
+    though whole on disk, would store `cross`'s 6000 as missing. It is refused by name."""
+    checkpoint = _checkpoint_interrupted_in(
+        "_write_dense_component_bands", tmp_path, genome, monkeypatch
+    )
+    record = checkpoint / "plan_sample_sizes.npz"
+    cross = list(STUDY).index("cross")
+    with np.load(record) as data:
+        kept = {name: data[name] for name in data.files if not name.endswith(f"_{cross}")}
+    assert len(kept) < len(np.load(record).files), "fixture: `cross` was recorded"
+    np.savez(record, **kept)
+    plan = json.loads((checkpoint / "plan.json").read_text(encoding="utf-8"))
+    sizes = plan.get("files", {}).get("checkpoint", {})
+    if record.name in sizes:  # the record agrees with the file: only its entry is gone
+        sizes[record.name] = record.stat().st_size
+        (checkpoint / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"{record.name}.*analysis_index {cross}"):
+        resume_hybrid_build(checkpoint)
+
+
+def test_a_resumed_build_keeps_the_n_an_uninterrupted_one_does(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint = _checkpoint_interrupted_at_the_plan(tmp_path, genome, monkeypatch)
+    resume_hybrid_build(checkpoint)
+    resumed = tmp_path / "hybrid.opengwasdb"
+    assert analyses_column(resumed, "sample_size_scope") == analyses_column(
+        store, "sample_size_scope"
+    )
+    assert dense_n(resumed) == dense_n(store)
+    assert overflow_n(resumed) == overflow_n(store)
+
+
+def test_a_resume_refuses_a_checkpoint_that_lost_an_n_spill_naming_it(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spill holding a column's Dense N, lost after the fold, is refused by name: read
+    through, it would leave that Analysis judged on its Overflow alone, and publish a
+    varying N as `analysis_level`, which `validate` cannot tell (ADR 0053, ADR 0117)."""
+    checkpoint = _checkpoint_interrupted_at_the_plan(tmp_path, genome, monkeypatch)
+    spill = checkpoint / SPILL_DIR / f"{list(STUDY).index('vary')}.sample_size.npz"
+    assert spill.exists(), "fixture: the varying Analysis spilled its Dense rows' N"
+    spill.unlink()
+    with pytest.raises(ValueError, match=rf"{spill.name}.*Start the build again"):
+        resume_hybrid_build(checkpoint)
+    assert not (tmp_path / "hybrid.opengwasdb").exists()
+
+
+def test_a_resume_refuses_a_checkpoint_from_before_builds_kept_n(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkpoint of the format before a Hybrid build kept N records no plan's
+    `keeps_n` and inventories no N spill, so a build that reads N refuses it, rather
+    than read its plan as keeping none."""
+    checkpoint = _checkpoint_interrupted_at_the_plan(tmp_path, genome, monkeypatch)
+    params = json.loads((checkpoint / BUILD_PARAMS).read_text(encoding="utf-8"))
+    assert params["format_version"] == CHECKPOINT_FORMAT_VERSION, "fixture: a current record"
+    params["format_version"] = 12
+    (checkpoint / BUILD_PARAMS).write_text(json.dumps(params), encoding="utf-8")
+    with pytest.raises(ValueError, match="format version 12"):
+        resume_hybrid_build(checkpoint)
+
+
+def test_a_splice_or_increment_of_a_hybrid_that_keeps_n_is_refused(store: Path) -> None:
+    """Splice and Increment do not yet carry N: every one of them checks its release here
+    first, and refuses one that keeps N rather than dropping it."""
+    from opengwasdb.layouts.hybrid.increment import PinError, require_splice_formats
+    from opengwasdb.store.open import open_store
+
+    with pytest.raises(PinError, match=r"keeps per-variant N.*#587"):
+        require_splice_formats(open_store(store), cpra_drop_plan=True)
+
+
+def test_complete_hybrid_refuses_a_hybrid_that_keeps_n_before_writing(
+    store: Path, genome: Path, tmp_path: Path
+) -> None:
+    """Completion does not yet carry N (#587): `complete-hybrid` refuses a Hybrid that
+    keeps it, by name, before it writes anything, rather than writing a release that
+    declares N it does not hold."""
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+    assert manifest_of(store)["encoding"]["n"], "fixture: the Hybrid keeps N"
+    out = tmp_path / "completed"
+    with pytest.raises(ValueError, match=rf"{store}.*keeps per-variant N.*#587.*ADR 0117"):
+        complete_hybrid_store(
+            store, out, PanelSource(str(tmp_path / "panel"), "EUR"),
+            byte_genome=genome, dbsnp=study_dbsnp(genome),
+        )
+    assert not out.exists()
+
+
+#: The contract bundle's Hybrid, whose SE the joint fit codes `int8_residual`.
+CONTRACT_HYBRID = (
+    Path(__file__).parent / "store_reader_contract" / "0.4.0" / "releases" / "hybrid_observed"
+)
+
+
+def test_a_hybrid_keeping_n_keeps_its_residual_se_and_validates(tmp_path: Path) -> None:
+    """The contract world's `b` keeps its N (all on the panel): its Hybrid declares the two
+    halves beside `int8_residual` SE, ogquery opens it, and `ogdb validate` accepts it."""
+    from ogquery.csr import RaggedCSRReader
+
+    root, dense = manifest_of(CONTRACT_HYBRID), manifest_of(dense_component_path(CONTRACT_HYBRID))
+    assert root["encoding"]["se"]["kind"] == "int8_residual"
+    assert dense["encoding"]["se"] == root["encoding"]["se"]
+    index = list(analyses_column(CONTRACT_HYBRID, "analysis_id")).index("b")
+    assert dense["encoding"]["n_grid"] == {"kind": "uint32", "analysis_index": [index]}
+    assert root["encoding"]["n"] == {"kind": "uint32"} and "n" not in dense["encoding"]
+    n = RaggedCSRReader(CONTRACT_HYBRID).n_slice(0, 10**9)
+    assert len(n) and np.isnan(n).all()  # `b` has no Overflow row, and only `b` keeps N
+    assert _failed(_copy(CONTRACT_HYBRID, tmp_path)) == set()

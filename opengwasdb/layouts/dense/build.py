@@ -46,8 +46,6 @@ from opengwasdb.layouts.dense.constants import (
 )
 from opengwasdb.layouts.dense.sample_size import (
     SampleSizeGrid,
-    SampleSizeSource,
-    StoredSampleSizes,
     dense_sample_sizes,
     write_sample_size_grid,
 )
@@ -60,6 +58,7 @@ from opengwasdb.model.analyses import (
     write_analyses,
 )
 from opengwasdb.model.enums import EafOrientationOutcome, EafScope, coverage_for_layout
+from opengwasdb.model.sample_size import SampleSizeSource, StoredSampleSizes
 from opengwasdb.readers.interface import StreamTally, undeclared_rows
 from opengwasdb.readers.orientation import swap_one
 from opengwasdb.readers.rows import ReaderBatch

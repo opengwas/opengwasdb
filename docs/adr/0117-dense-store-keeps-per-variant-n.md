@@ -73,6 +73,13 @@ that will.
    key carries ADR 0067's rule that an `n` plane needs `float16` SE, which must not
    apply to a Dense component. A component with no flagged Analysis declares no
    `n_grid` and writes no array. Its array role is `DENSE_SAMPLE_SIZE_GRID`.
+
+   > **Amended 12 Dec 2026 (#586).** ADR 0067's rule that an `n` plane needs `float16`
+   > SE no longer holds: #586 lifted it (Consequences, and ADR 0067's banner), so an `n`
+   > plane decides nothing about how SE is coded. The grid keeps its own key all the
+   > same: `encoding.n` declares a Ragged plane, one code per association, while a Dense
+   > component's N is a grid of the flagged Analyses' columns, whose column map `n`
+   > does not carry. A Hybrid declares both, one per component.
 3. **The codes are `uint32`, the Ragged plane's**: `2³² − 1` missing, `1 … 2³² − 2` that
    many participants, `0` invalid, written through `encode_sample_sizes`. The grid's
    fill value is the missing code. Measured below, a per-Analysis dictionary saved 10.8%
@@ -83,7 +90,9 @@ that will.
    chunk. The spec's §10a table lists the role.
 5. **A non-whole N is rounded to the nearest whole count, half to even** (`numpy.rint`),
    once, in `whole_sample_sizes`, before `encode_sample_sizes`, which still refuses
-   anything not whole. A stored N therefore differs from its source's by at most 0.5.
+   anything not whole. In a Hybrid build the judge rounds both components' N, and the
+   Dense grid and the Overflow CSR store the judgement's whole counts; neither rounds its
+   spill again. A stored N therefore differs from its source's by at most 0.5.
    `provenance.sample_size.analyses` records, per flagged Analysis, the rows rounded and
    the largest distance one moved, beside the source file, the column read, and the
    rows held and missing.
@@ -129,7 +138,7 @@ that will.
     is, a duplicate collapse keeps the first row's, and a row Admission drops takes it.
     `build-dense-vcf` spills each column's stored rows' N beside the column and hands
     them, per Analysis in grid row order, to `dense_sample_sizes`, the entry point
-    `build-dense` calls and `build-hybrid` will (#586): one scope rule, rounding, N-below-1
+    `build-dense` calls (`build-hybrid` judges both its components at once, #586): one scope rule, rounding, N-below-1
     refusal, opt-out, provenance block and grid writer, judged before any array is
     written. Its `provenance.sample_size` names the column `SS`.
 
@@ -174,7 +183,8 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   varies: each constant Analysis's column one value repeated, and each Analysis without
   an N a column of missing codes.
 - **Reusing `encoding.n`.** Its `float16`-SE rule is the Ragged plane's and would forbid a
-  Dense component a residual SE plan.
+  Dense component a residual SE plan. (Amended 12 Dec 2026: #586 lifted that rule; `n`
+  still declares a plane, not a grid's column map, decision 2.)
 - **Dictionary codes.** 10.8% smaller, below the 25% bar, and a second code path for
   every reader.
 - **Storing a non-whole N as `float32`.** 11% more bytes than `uint32`, and a query
@@ -193,17 +203,49 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   directions, every code, and that a cell where its Analysis has no association holds
   the missing code (`dense_sample_size.*`, spec §20.0). An `n` array nothing declares
   stays `encoding.n`'s fault.
-- ADR 0067's "Dense and Hybrid carry no `n`" no longer holds for Dense; its banner says
-  so. A Hybrid still carries none until #586.
+- ADR 0067's "Dense and Hybrid carry no `n`" no longer holds for Dense, nor, from #586,
+  for a Hybrid; its banner says so.
+- A 0.4.0 Hybrid (#586) keeps an Analysis's N in both components, judged once over both
+  (`judge_sample_sizes` in `opengwasdb.model.sample_size`, which `build-dense*` call
+  too): an Analysis whose Dense N is one figure and whose Overflow N another varies. Its
+  Dense Component declares `encoding.n_grid` and no `n`; its root, the Ragged Overflow,
+  declares `encoding.n` and no `n_grid`; both or neither, which `hybrid.plan` checks.
+  `provenance.sample_size` is the root's, over both. Each row's N goes through Pass 2's
+  spills and the off-reference fold beside its z and SE, the fold keeping a collapsed
+  key's first row's. A 0.4.0 build's CPRA routing places every source site in Pass 1
+  and folds nothing; a build routed by a Variant Reference alone folds, and its judge
+  sees the folded rows' N, so it refuses an Analysis whose N varies only there (decision
+  9) rather than publish it as holding none. Every `n` plane, a Hybrid's Overflow's and
+  a Ragged release's, built, completed or repaired in place, is written by one function,
+  `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which takes only valid
+  `uint32` codes and refuses a float N or the code 0.
+- Splice and Increment do not yet carry N, and refuse a release that keeps it, naming
+  #587: they take only a Reference-Completed Hybrid, and only
+  #587 makes completion keep N, so carrying N through them is #587's, beside
+  completion's. An Increment of a Hybrid whose Analyses would keep N is refused for the
+  same reason.
+- A 0.4.0 `build-ragged-ssf` release (#586) keeps the same N in its `n` plane, by the
+  same judge, on each Analysis's stored rows after Admission, the lift and duplicate
+  collapse (a collapsed site keeps its first row's N); its plan declares `encoding.n`
+  only where an Analysis is flagged, and adds it to the plan the SEs decided. Its
+  `sample_size_column_exclusion_reason` stops the reader reading an N column, as the
+  Dense and Hybrid builders' does.
+- An `n` plane or grid no longer decides how SE is coded (ADR 0067 §4 lifted): a Hybrid
+  keeping N keeps its `int8_residual` SE, as do OGS-00032 and -33 when rebuilt.
 - A `build-dense-vcf` Store from sources without `SS` is byte-identical to one built
   before this change, apart from `analyses.tsv`'s `sample_size_scope` (and its cells in
   `overview.html`), which reads `analysis_level` where it was blank (checked once against
   a8238108, `reports/585-evidence/seam5_vcf_byte_identity.out`).
-- A build holds the grid whole before writing it, 8 bytes a variant for each flagged
-  Analysis (80 MB for one over 10 million variants): fine while no published VCF Store
-  flags any, and to be banded, as the statistic planes are, before a build flags
-  thousands.
-- `complete-dense` does not yet carry the grid: it copies the source's `n_grid`
-  declaration and writes no `n`, and `ogdb validate` refuses the result
-  (`dense_sample_size.declaration`). Carrying it is #587's. Until then the contract
-  bundle's `dense_completed` is completed from `dense_observed` built without `SS`.
+- Every Dense grid is written by one function, `write_dense_grid`
+  (`layouts/dense/sample_size.py`), a shard row (100,000 rows) at a time, from one column
+  per flagged Analysis held in memory or a `numpy.memmap`. Of the columns it holds one
+  band of codes at a time, 4 bytes a cell (400 kB a column), and reads a memmap column a
+  band at a time, nothing around it, dropping each band from the page cache once written,
+  so a repair on a host serving Stores holds a band, not the grid, and does not evict
+  their cache (#586, for #588's OGS-00011 repair: about 45 GB of grid). A build still
+  holds its columns in memory, 4 bytes a cell (8 for `build-dense-vcf`'s floats).
+- `complete-dense` and `complete-hybrid` do not yet carry N (#587), and refuse a source
+  that keeps it, by name, before they write anything, at a start and a resume alike;
+  before that refusal they wrote a release declaring N it did not
+  hold, which only `ogdb validate` then refused. Until #587 the contract bundle's
+  completed releases are completed from sources built without N.

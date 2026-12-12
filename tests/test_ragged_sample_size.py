@@ -461,7 +461,7 @@ def test_the_flag_on_an_esi_without_frequencies_fails(tmp_path: Path) -> None:
     assert not (tmp_path / "out.opengwasdb").exists()
 
 
-# ── SE stays float16 beside an `n` plane ────────────────────────────────────
+# ── An `n` plane leaves `se`'s coding to its measurements (ADR 0117, #586) ──
 
 
 def _se_measurements_that_choose_a_residual() -> SeMeasurements:
@@ -474,23 +474,25 @@ def _se_measurements_that_choose_a_residual() -> SeMeasurements:
     )
 
 
-def test_an_n_plan_keeps_se_float16_whatever_the_measurements_say() -> None:
+def test_an_n_plan_codes_se_as_the_measurements_say() -> None:
+    """ADR 0067 §4 kept `se` in `float16` beside an `n` plane; ADR 0117 lifts it."""
     measured = _se_measurements_that_choose_a_residual()
     without = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, se=measured))
     assert without.se.is_residual, "the measurements must choose a residual to mean anything"
     with_n = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, se=measured, n_plane=True))
-    assert with_n.se.kind == "float16"
+    assert with_n.se == without.se
 
 
-def test_the_loader_refuses_residual_se_beside_an_n_plan() -> None:
+def test_the_loader_reads_residual_se_beside_an_n_plan() -> None:
     block = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, n_plane=True)).to_manifest()
     block["se"] = {"kind": "int8_residual", "residual_range": 0.5}
-    with pytest.raises(UnsupportedEncoding, match="n plane requires float16 se"):
-        StoreEncoding.from_manifest(block)
+    plan = StoreEncoding.from_manifest(block)
+    assert plan.n == NEncoding() and plan.se.is_residual
 
 
-def test_the_validation_rule_names_residual_se_beside_an_n_plan() -> None:
-    """The rule itself, for a plan that reached validation without the loader."""
+def test_the_validation_rule_accepts_residual_se_beside_an_n_plan() -> None:
+    """The rule itself: an `n` plane beside a residual `se` is no fault of `encoding.n`,
+    while a plane its plan does not declare still is, so the rule can still fail."""
     from dataclasses import replace
 
     from opengwasdb.store_reader.encoding.plan import SeEncoding
@@ -502,14 +504,109 @@ def test_the_validation_rule_names_residual_se_beside_an_n_plan() -> None:
         StoreEncoding.decide(EncodingMeasurements(n_analyses=1, n_plane=True)),
         se=SeEncoding("int8_residual", 0.5),
     )
-    sequence = Target(
-        Kind.CSR, "data.zarr/ragged", group={"n": np.ones(1, dtype=np.uint32)}, encoding=plan
+    group = {"n": np.ones(1, dtype=np.uint32)}
+    sequence = Target(Kind.CSR, "data.zarr/ragged", group=group, encoding=plan)
+    assert [f.message for f in evaluate(encoding.RULES, [sequence]).of("encoding.n")] == []
+    undeclared = Target(
+        Kind.CSR, "data.zarr/ragged", group=group, encoding=replace(plan, n=None)
     )
-    result = evaluate(encoding.RULES, [sequence])
-    assert [f.message for f in result.of("encoding.n")] == [
-        "data.zarr/ragged declares an n plane beside se int8_residual, but an n plane "
-        "requires float16 se (ADR 0067 §4)"
+    assert [f.message for f in evaluate(encoding.RULES, [undeclared]).of("encoding.n")] == [
+        "data.zarr/ragged carries an n plane but the manifest declares none; a reader "
+        "following the plan would never read those sample sizes (ADR 0067)"
     ]
+
+
+def _writer_with_n() -> Any:
+    """A Ragged writer holding two Analyses, the first with each row's N, the second with
+    none."""
+    from opengwasdb.encoding.sd_units import PhenotypeSd
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+
+    writer = RaggedCSRWriter(4)
+    writer.add_analysis(
+        np.arange(3), np.ones(3), np.full(3, 0.1), n=np.array([1000.0, np.nan, 2500.0]),
+        phenotype_sd=PhenotypeSd.APPLIED,
+    )
+    writer.add_analysis(
+        np.arange(2), np.ones(2), np.full(2, 0.1), phenotype_sd=PhenotypeSd.APPLIED
+    )
+    return writer
+
+
+@pytest.mark.parametrize("flush", ["flush", "flush_regions"])
+def test_every_flush_writes_the_n_plane_through_the_one_plane_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flush: str
+) -> None:
+    """A build's flush, a completion's flush by regions and a repair in place write the
+    `n` plane through `write_sample_size_plane` alone (ADR 0117)."""
+    import zarr
+
+    from opengwasdb.layouts.ragged import zarr_csr
+    from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding, ZEncoding
+
+    real = zarr_csr.write_sample_size_plane
+    calls: list[dict[int, list[int]]] = []
+
+    def spy(root: Any, offsets: np.ndarray, codes: Any, **kwargs: Any) -> None:
+        calls.append({index: segment.tolist() for index, segment in codes.items()})
+        real(root, offsets, codes, **kwargs)
+
+    monkeypatch.setattr(zarr_csr, "write_sample_size_plane", spy)
+    plan = StoreEncoding(
+        z=ZEncoding("float16"), se=SeEncoding("float16"), eaf=EafEncoding("absent"),
+        n=NEncoding(),
+    )
+    store = tmp_path / "n.opengwasdb"
+    getattr(_writer_with_n(), flush)(store, plan)
+    assert calls == [{0: [1000, N_MISSING, 2500]}]
+    stored = zarr.open_group(store / "data.zarr" / "ragged", mode="r")["n"][:]
+    assert stored.tolist() == [1000, N_MISSING, 2500, N_MISSING, N_MISSING]
+
+
+@pytest.mark.parametrize("segment, refused", [
+    (np.array([np.nan, 1.9]), "uint32"),
+    (np.array([7, 0], dtype=np.uint32), "0"),
+])
+def test_the_plane_writer_refuses_anything_but_valid_codes(
+    tmp_path: Path, segment: np.ndarray, refused: str
+) -> None:
+    """The plane holds `uint32` codes, 1 and up or the missing code: a float N would be
+    cast (NaN and 1.9 to 0 and 1), and 0 is no sample size (ADR 0067), so each is refused
+    before the plane is created."""
+    import zarr
+
+    from opengwasdb.layouts.ragged.zarr_csr import write_sample_size_plane
+
+    root = zarr.open_group(tmp_path / "ragged", mode="w", zarr_format=3)
+    with pytest.raises(ValueError, match=refused):
+        write_sample_size_plane(root, np.array([0, 2]), {0: segment})
+    assert "n" not in root
+
+
+def test_a_besd_build_with_an_n_plane_still_keeps_se_float16(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The BESD builder's own choice now that the format allows a residual beside `n`
+    (ADR 0067 §4, ADR 0117): it measures no SE residual for a release with a plane."""
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+
+    measured: list[bool] = []
+    real = RaggedCSRWriter.se_measurements
+
+    def spy(self: RaggedCSRWriter, encoding: StoreEncoding) -> SeMeasurements:
+        measured.append(True)
+        return real(self, encoding)
+
+    monkeypatch.setattr(RaggedCSRWriter, "se_measurements", spy)
+    reference = _reference(tmp_path)
+    _build_frequencies(tmp_path, eaf_reference=reference, name="without.opengwasdb")
+    assert measured, "a build without a plane measures the residual"
+    measured.clear()
+    table = _table(tmp_path, [("ENSG00000000100", "rs9000", "1000")])
+    out = _build_frequencies(tmp_path, eaf_reference=reference, sample_size_table=table)
+    assert measured == []
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["encoding"]["se"] == {"kind": "float16"} and "n" in manifest["encoding"]
 
 
 # ── N is exact at the precision boundaries ──────────────────────────────────

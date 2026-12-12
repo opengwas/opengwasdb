@@ -12,7 +12,7 @@ from opengwasdb.layouts.dense import (
     DenseBuildResult,
     build_dense_observed_store,
 )
-from opengwasdb.layouts.dense.sample_size import SampleSizeSource
+from opengwasdb.model.sample_size import SampleSizeSource
 from opengwasdb.readers.association_tsv import ASSOCIATION_TSV_CAPABILITY
 from opengwasdb.readers.interface import StreamTally, reader_declaration
 from opengwasdb.readers.registry import open_source

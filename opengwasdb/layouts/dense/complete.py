@@ -158,6 +158,7 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
 )
 from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
+from opengwasdb.model.sample_size import refuse_completing_kept_sample_sizes
 from opengwasdb.store.arrays import (
     R2_PRED,
     SE_EXACT,
@@ -428,6 +429,7 @@ def complete_dense_store(
     src = Path(source_path)
     source = open_store(src)
     where = f"source release {src}"
+    _refuse_kept_sample_sizes(source, where)
     check_writable_format_version(source.manifest.format_version, source=where)
     with completion_genome(source.manifest, byte_genome, source=where) as genome:
         naming = completion_dbsnp(source.manifest, genome, dbsnp, layout="Dense")
@@ -435,6 +437,12 @@ def complete_dense_store(
             source, Path(dest_path), panel, options, impute_analysis_ids, genome,
             naming=naming, checkpoint_params=dbsnp_checkpoint_inputs(naming),
         )
+
+
+def _refuse_kept_sample_sizes(source: OpenGWASDBStore, where: str) -> None:
+    """Refuse, at a start and a resume alike, a source that keeps per-variant N: Dense
+    completion does not yet carry it (#587, ADR 0117)."""
+    refuse_completing_kept_sample_sizes(where, keeps=source.manifest.encoding.n_grid is not None)
 
 
 def start_dense_completion(
@@ -605,6 +613,7 @@ def resume_dense_completion(
     source_store = open_store(src)
     manifest = source_store.manifest
     where = f"source release {src}"
+    _refuse_kept_sample_sizes(source_store, where)
     with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
         result = resume_dense_pass(

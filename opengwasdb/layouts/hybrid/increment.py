@@ -453,6 +453,19 @@ def require_splice_formats(root: StoreRelease, *, cpra_drop_plan: bool = False) 
             check_release_format_stamp(component, source=str(component.manifest_path))
     except UnsupportedFormatVersion as exc:
         raise PinError(str(exc)) from exc
+    _refuse_kept_sample_sizes(root, dense)
+
+
+def _refuse_kept_sample_sizes(root: StoreRelease, dense: StoreRelease) -> None:
+    """Refuse a release that keeps per-variant N (ADR 0117): a splice, its proof and an
+    Increment do not yet carry it, and would drop it. They take only a Reference-Completed
+    release, which keeps N only once completion carries it (#587), so they carry it then."""
+    if root.manifest.encoding.n is not None or dense.manifest.encoding.n_grid is not None:
+        raise PinError(
+            f"{root.manifest_path}: the release keeps per-variant N (encoding.n, "
+            "encoding.n_grid), which splice and Increment do not yet carry "
+            "(opengwas/opengwasdb#587); they refuse it rather than drop it"
+        )
 
 
 @dataclass(frozen=True)

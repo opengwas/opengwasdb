@@ -11,8 +11,10 @@ the stored-cell allowlist may name `APPLIED`
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -31,14 +33,16 @@ __all__ = [
     "overflow_spill",
     "overflow_spill_name",
     "replace_overflow_spill",
+    "spill_arrays",
     "staged_overflow_spill",
 ]
 
 #: What names a column's Overflow spill beside its Dense one, `{col}.npz`.
 OVERFLOW_SUFFIX = ".ovf"
 
-#: One column's Overflow: `variant_index`, `z`, `se`, `eaf`, parallel.
-Overflow = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+#: One column's Overflow: `variant_index`, `z`, `se`, `eaf`, parallel, and each row's own
+#: N (NaN where it reports none), or None where no row of the column reports one (ADR 0117).
+Overflow = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
 
 
 def overflow_spill_name(col: int) -> str:
@@ -78,6 +82,7 @@ def load_overflow_spill(
     with np.load(path) as data:
         index = data["variant_index"].astype(np.int64)
         z, se, eaf = data["z"], data["se"], data["eaf"]
+        n = data["n"] if "n" in data.files else None
     if old_to_new is not None:
         index = old_to_new[index]
         if (index < 0).any():
@@ -85,7 +90,14 @@ def load_overflow_spill(
                 f"{path} holds {int((index < 0).sum())} row(s) on a variant the new "
                 "axis does not hold: the axis left out a variant that holds an association"
             )
-    return index, z, se, eaf
+    return index, z, se, eaf, n
+
+
+def spill_arrays(overflow: Overflow) -> dict[str, Any]:
+    """One column's Overflow as its spill names its arrays: `n` only where a row has one."""
+    index, z, se, eaf, n = overflow
+    arrays = {"variant_index": index, "z": z, "se": se, "eaf": eaf}
+    return arrays if n is None else {**arrays, "n": n}
 
 
 def mark_column(marker_dir: Path | None, col: int) -> None:
@@ -108,9 +120,8 @@ def replace_overflow_spill(
     """
     staged = staged_overflow_spill(spill_dir, col)
     tmp = staged.with_name(f"{staged.stem}.tmp.npz")
-    index, z, se, eaf = overflow
     try:
-        np.savez(tmp, variant_index=index, z=z, se=se, eaf=eaf)
+        np.savez(tmp, **spill_arrays(overflow))
         tmp.replace(staged)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -170,6 +181,21 @@ def _assemble_overflow_column(task: tuple[int, str]) -> _OverflowColumn | None:
     )
 
 
+def _judged_sizes(
+    col: int, judged: tuple[np.ndarray, np.ndarray], variant_index: np.ndarray
+) -> np.ndarray:
+    """A kept column's whole N as the judgement rounded them, once (ADR 0117), refused
+    unless the judgement's rows are the ones its spill holds, in Variant Index order."""
+    rows, whole = judged
+    if not np.array_equal(np.asarray(rows, dtype=np.int64), variant_index.astype(np.int64)):
+        raise ValueError(
+            f"column {col}: the judged Overflow N covers {len(rows)} row(s), not the "
+            f"{len(variant_index)} its spill holds; an N out of step would sit under "
+            "another variant"
+        )
+    return np.asarray(whole, dtype=np.float64)
+
+
 def assemble_overflow_csr(
     spill_dir: Path,
     n_analyses: int,
@@ -177,6 +203,7 @@ def assemble_overflow_csr(
     n_workers: int = 1,
     *,
     consume_spills: bool = True,
+    overflow_n: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[RaggedCSRWriter, np.ndarray]:
     """Assemble the overflow CSR from per-column ``.ovf.npz`` spills, in analysis
     order (so CSR offsets align with analysis_index).
@@ -196,12 +223,20 @@ def assemble_overflow_csr(
     CSR, and the assembled writer lives only in memory, so the plates are its
     only durable input. The plates are read and combined identically either
     way -- the two differ in what is left on disk, not in what is written.
+
+    ``overflow_n`` holds, by `analysis_index`, each Analysis that keeps its per-variant N
+    (ADR 0117), its Overflow rows and their whole N as the judgement rounded them
+    (`overflow_whole`): the CSR takes those, never rounding the spill's again, and every
+    other Analysis gives none, whose cells the `n` plane holds as missing.
     """
     csr = RaggedCSRWriter(n_variants)
     column_has_eaf = np.zeros(n_analyses, dtype=bool)
+    kept = overflow_n or {}
     tasks = ((col, str(spill_dir)) for col in range(n_analyses))
     for col, result in enumerate(ordered_map(_assemble_overflow_column, tasks, n_workers)):
         if result is None:
+            if col in kept:
+                _judged_sizes(col, kept[col], np.empty(0, dtype=np.int64))
             csr.add_analysis(
                 np.empty(0, dtype=np.int32),
                 np.empty(0, dtype=np.float32),
@@ -210,8 +245,9 @@ def assemble_overflow_csr(
             )
             continue
         column_has_eaf[col] = result.eaf is not None
+        n = _judged_sizes(col, kept[col], result.variant_index) if col in kept else None
         csr.add_analysis(
-            result.variant_index, result.z, result.se, eaf=result.eaf,
+            result.variant_index, result.z, result.se, eaf=result.eaf, n=n,
             phenotype_sd=PhenotypeSd.APPLIED,
         )
         if consume_spills:

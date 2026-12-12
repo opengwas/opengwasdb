@@ -18,6 +18,8 @@ from typing import Any, ClassVar, TypeVar, cast
 
 import numpy as np
 
+from opengwasdb.model.sample_size import WholeSampleSizes as WholeSampleSizes
+from opengwasdb.model.sample_size import whole_sample_sizes as whole_sample_sizes
 from opengwasdb.store.arrays import create_array
 from opengwasdb.store_reader.encoding.codec import (
     EafExceptionTable,
@@ -565,36 +567,6 @@ def _fill_median_logits(baseline: np.ndarray, vi: np.ndarray, lv: np.ndarray) ->
     lower = lv[starts + (counts - 1) // 2]
     upper = lv[starts + counts // 2]
     baseline[vi[starts]] = (lower + upper) / 2.0
-
-
-@dataclass(frozen=True)
-class WholeSampleSizes:
-    """Sample sizes as whole counts (`whole_sample_sizes`), and what rounding them did."""
-
-    values: np.ndarray
-    #: How many present sizes were not whole, and the largest distance one moved.
-    n_rounded: int
-    max_rounding: float
-
-
-def whole_sample_sizes(values: np.ndarray) -> WholeSampleSizes:
-    """``values`` (NaN missing) rounded to the nearest whole count, half to even (`np.rint`).
-
-    The one place a source's N is rounded (ADR 0117, spec §8): an effective N such
-    as 63549.7 is stored as 63550, within 0.5 of the source's. `encode_sample_sizes` still
-    refuses anything not whole, so nothing reaches a plane unrounded or rounded twice. A
-    size below 1 is not a count to round; the caller refuses it, naming its row.
-    """
-    v = np.asarray(values, dtype=np.float64)
-    rounded = np.rint(v)
-    moved = np.abs(rounded - v)
-    present = ~np.isnan(v)
-    shifted = present & (moved > 0)
-    return WholeSampleSizes(
-        values=rounded,
-        n_rounded=int(np.count_nonzero(shifted)),
-        max_rounding=float(moved[shifted].max()) if shifted.any() else 0.0,
-    )
 
 
 def encode_sample_sizes(values: np.ndarray) -> np.ndarray:
