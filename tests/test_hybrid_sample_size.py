@@ -674,6 +674,19 @@ def test_the_grid_writer_refuses_a_column_that_is_not_one_count_per_row(
     assert "n" not in group
 
 
+def test_the_grid_writer_refuses_a_uint32_code_that_is_no_sample_size(
+    tmp_path: Path,
+) -> None:
+    """A `uint32` column is written as the codes it holds, so each is checked as the plane
+    writer checks its own: 0 is no sample size (ADR 0067, ADR 0117). (Every other code
+    above `N_MAX`, 2³² − 2, is the missing code.) Refused by column and row, in the band
+    that holds it."""
+    column = np.array([7, 8, 9, 10, 0, N_MISSING], dtype=np.uint32)
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    with pytest.raises(ValueError, match=r"column 1.*row 4.*code 0"):
+        write_dense_grid(group, [np.ones(6, dtype=np.uint32), column], 6, band_rows=4)
+
+
 def test_a_0_3_hybrid_whose_n_varies_is_refused_rather_than_dropping_it(
     tmp_path: Path,
 ) -> None:
