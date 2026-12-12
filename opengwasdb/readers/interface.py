@@ -160,6 +160,8 @@ class ReaderAssociation:
     #: Such a row's own rsid (`SourceRow.rsid`), by which Pass 2 judges it; ``""`` where it
     #: carries none, and for every row that is not one (#542).
     unplaced_rsid: str = ""
+    #: The row's own sample size (`SourceRow.n`), None where it reports none (ADR 0117).
+    n: float | None = None
 
     def __post_init__(self) -> None:
         # An unusable `se` (NaN, not positive, not finite) is the source's, as
@@ -330,6 +332,9 @@ class AssociationBatch:
     #: Each row's `ReaderAssociation.unplaced_rsid`, held exactly where ``unplaced`` is:
     #: Pass 2 judges each such row on its own rsid (#542).
     unplaced_rsid: Sequence[str] | None = None
+    #: Each row's own sample size (`ReaderAssociation.n`), NaN where it reports none; None
+    #: where no row of the batch reports one, which reads as every row missing (ADR 0117).
+    n: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         # One row filtered against another batch's mask either raises or, worse,
@@ -457,8 +462,10 @@ def batched(
     said: list[bool | None] = []
     unplaced: list[bool] = []
     rsids: list[str] = []
+    sizes: list[float | None] = []
     for assoc in associations:
         said.append(assoc.declared)
+        sizes.append(assoc.n)
         unplaced.append(assoc.unplaced)
         rsids.append(assoc.unplaced_rsid)
         chroms.append(assoc.chromosome)
@@ -473,12 +480,18 @@ def batched(
             statuses.append(assoc.imputation_score.status)
         if len(zs) >= rows:
             batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
-            yield replace(batch, declared=row_declarations(said), **unplaced_rows(unplaced, rsids))
+            yield replace(
+                batch, declared=row_declarations(said), n=row_sample_sizes(sizes),
+                **unplaced_rows(unplaced, rsids),
+            )
             chroms, poss, refs, alts, zs, ses, eafs = [], [], [], [], [], [], []
-            values, statuses, said, unplaced, rsids = [], [], [], [], []
+            values, statuses, said, unplaced, rsids, sizes = [], [], [], [], [], []
     if zs:
         batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
-        yield replace(batch, declared=row_declarations(said), **unplaced_rows(unplaced, rsids))
+        yield replace(
+            batch, declared=row_declarations(said), n=row_sample_sizes(sizes),
+            **unplaced_rows(unplaced, rsids),
+        )
 
 
 def unplaced_rows(flags: Sequence[bool], rsids: Sequence[str]) -> dict[str, Any]:
@@ -487,6 +500,14 @@ def unplaced_rows(flags: Sequence[bool], rsids: Sequence[str]) -> dict[str, Any]
     if not any(flags):
         return {"unplaced": None, "unplaced_rsid": None}
     return {"unplaced": np.asarray(flags, dtype=bool), "unplaced_rsid": list(rsids)}
+
+
+def row_sample_sizes(sizes: Sequence[float | None]) -> np.ndarray | None:
+    """A batch's sample sizes from its rows' own: None where no row reports one, else one
+    `float64` a row, NaN where the row reports none (ADR 0117). None and all-NaN read alike."""
+    if all(size is None for size in sizes):
+        return None
+    return np.array([math.nan if size is None else size for size in sizes], dtype=np.float64)
 
 
 def row_declarations(said: Sequence[bool | None]) -> np.ndarray | None:

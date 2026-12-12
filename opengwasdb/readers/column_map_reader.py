@@ -459,6 +459,8 @@ class ColumnMapReader:
     stored_effect_scale: StoredEffectScale = StoredEffectScale.SD
     chunk_rows: int = DEFAULT_CHUNK_ROWS
     imputation_score_declaration: ImputationScoreDeclaration | None = None
+    #: Whether each row's N is read (`GwasSsfReader.sample_size`, ADR 0117).
+    sample_size: bool = True
 
     def _source(self) -> MappedSource:
         declaration = self.imputation_score_declaration
@@ -473,6 +475,7 @@ class ColumnMapReader:
             self.stored_effect_scale,
             self.chunk_rows,
             self.imputation_score_declaration,
+            sample_size=self.sample_size,
         )
 
     @property

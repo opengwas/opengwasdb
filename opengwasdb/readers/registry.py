@@ -72,6 +72,10 @@ _LIFTING: dict[str, Callable[[str | Path, StoredEffectScale, object], SourceRead
 }
 
 
+#: The readers that read a source's N column, and so can be told not to (ADR 0117).
+_READS_SAMPLE_SIZE = (GwasSsfReader, ColumnMapReader, AssociationTsvReader)
+
+
 #: The capabilities that read a declared imputation score column (#175): the
 #: GWAS-SSF reader, and the Column Map reader that reads by its rules.
 _SCORED = frozenset({GWAS_SSF_CAPABILITY, COLUMN_MAP_CAPABILITY})
@@ -99,6 +103,7 @@ def resolve_reader(
     liftover: object | None = None,
     probe_id: str | None = None,
     flag_unplaced: bool = False,
+    sample_size: bool = True,
 ) -> SourceReader:
     """Return a SourceReader for `path`, given its Source Collection's
     `source_reader_capability` string.
@@ -123,6 +128,10 @@ def resolve_reader(
     checks each against dbSNP at settlement reads. Every other format holds no such row,
     so it has nothing to flag and is opened as it always is.
 
+    `sample_size` False opens a reader that reads an N column (GWAS-SSF, a Column Map's,
+    an association TSV) without reading it, for an Analysis whose manifest says that
+    column is not a sample size (ADR 0117); every other reader reads none anyway.
+
     Raises ValueError for an unknown capability, naming the ones this
     package knows about.
     """
@@ -133,6 +142,28 @@ def resolve_reader(
         liftover=liftover,
         probe_id=probe_id,
     )
+    reader = _opened_reader(
+        capability, path, stored_effect_scale,
+        imputation_score_declaration=imputation_score_declaration, column_map=column_map,
+        liftover=liftover, probe_id=probe_id, flag_unplaced=flag_unplaced,
+    )
+    if not sample_size and isinstance(reader, _READS_SAMPLE_SIZE):
+        return replace(reader, sample_size=False)
+    return reader
+
+
+def _opened_reader(
+    capability: str,
+    path: str | Path,
+    stored_effect_scale: StoredEffectScale | None,
+    *,
+    imputation_score_declaration: ImputationScoreDeclaration | None,
+    column_map: ColumnMap | None,
+    liftover: object | None,
+    probe_id: str | None,
+    flag_unplaced: bool,
+) -> SourceReader:
+    """`resolve_reader`'s reader, before its sample-size choice is applied."""
     if requires_probe_id(capability):
         return _probe_reader(path, stored_effect_scale, probe_id, liftover)
     if stored_effect_scale is None:
@@ -241,6 +272,9 @@ class SourceSpec:
     column_map: ColumnMap | None = None
     #: The `.epi` probe a BESD Analysis is; ``None`` for every other format.
     probe_id: str | None = None
+    #: Whether the source's N column is read as each row's sample size (ADR 0117); False where
+    #: the manifest says it is not one (`sample_size_column_exclusion_reason`).
+    sample_size: bool = True
 
     def __post_init__(self) -> None:
         if self.stored_effect_scale is None and not requires_probe_id(self.capability):
@@ -285,6 +319,7 @@ def open_source(
         liftover=liftover,
         probe_id=spec.probe_id,
         flag_unplaced=flag_unplaced and spec.assembly == "hg38",
+        sample_size=spec.sample_size,
     )
 
 

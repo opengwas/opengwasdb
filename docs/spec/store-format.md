@@ -5599,8 +5599,9 @@ the manifest's rows in order.
   its columns as `chromosome`/`chrom`/`chr`, `position`/`pos`/`base_pair_location`,
   `effect_allele`/`ea`/`a1`, `other_allele`/`oa`/`a2`/`non_effect_allele`,
   `se`/`standard_error`, `z`/`zscore`/`z_score` or else
-  `beta`/`effect`/`effect_size`, and optionally `eaf`/`effect_allele_frequency` and
-  `rsid`/`variant_id`. A `.csv` file is comma-delimited; `.gz` is read
+  `beta`/`effect`/`effect_size`, and optionally `eaf`/`effect_allele_frequency`,
+  `rsid`/`variant_id` and `n`/`sample_size`, the row's own sample size (§8, from #585;
+  a non-finite cell is missing). A `.csv` file is comma-delimited; `.gz` is read
   compressed. A header that names a column the manifest owns (an Analysis id,
   label, Trait Ontology, attribution, effect scale, `maf_threshold` or
   `info_score_threshold`) is refused.
