@@ -486,7 +486,7 @@ def _unreadable_n(tmp_path: Path, name: str) -> Path:
     return path
 
 
-@pytest.mark.parametrize("name", ["gwas-ssf", "association-tsv"])
+@pytest.mark.parametrize("name", ["gwas-ssf", "column-map", "association-tsv"])
 def test_an_n_column_the_manifest_excludes_is_neither_resolved_nor_parsed(
     tmp_path: Path, name: str
 ) -> None:
@@ -496,7 +496,10 @@ def test_an_n_column_the_manifest_excludes_is_neither_resolved_nor_parsed(
     path = _unreadable_n(tmp_path, name)
     reader: Any = (
         AssociationTsvReader(path, StoredEffectScale.SD, sample_size=False)
-        if name == "association-tsv" else GwasSsfReader(path, sample_size=False)
+        if name == "association-tsv"
+        else ColumnMapReader(path, load_column_map("gwas-ssf"), sample_size=False)
+        if name == "column-map"
+        else GwasSsfReader(path, sample_size=False)
     )
     batches = list(reader.stream_batches(StreamTally()))
     assert sum(len(batch) for batch in batches) == 2 and _held_n(batches) is None
