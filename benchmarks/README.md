@@ -1954,3 +1954,29 @@ is [`opengwasdb_517_ref_alt.json`](../docs/benchmark-output/opengwasdb_517_ref_a
 and ADR 0108's "What REF:ALT changes" reads it. Re-run at `3e9c5c06`, trimming by
 `trim_alleles` and judging strand flips by `span_lift.reverse_complement` (6 min 17 s):
 every count identical; only the timings, taken under host load, differ.
+
+## The Dense `n` grid's encoding: bytes per cell (#585)
+
+`measure_dense_n_encoding.py` measures what ADR 0117 chose the Dense per-variant N grid's
+codes from. Each source's `n` column, in genomic order, is cut into the grid's
+1,000-row inner chunks and compressed with the Store's own codec (`compressor()`), each
+shard index entry counted, as `uint32`, `uint32` through a delta filter, a per-Analysis
+dictionary (`uint8` or `uint16` codes plus the dictionary) and `float32`. `--pick 10`
+lists the first ten GWAS-SSF Analyses of OGS-00011 whose N varies in their first 300,000
+rows, in a shuffle seeded with 585: the eight measured, and the two that replace the
+eight's non-whole GCST005811 and GCST90012007 in the whole-count comparison. Read-only on
+the sources.
+
+    pixi run -e dev python benchmarks/measure_dense_n_encoding.py \
+        --analyses-tsv /data/opengwasdb/stores-0.4.0/OGS-00011/work/analyses.tsv --pick 10
+    pixi run -e dev python benchmarks/measure_dense_n_encoding.py \
+        --analyses-tsv /data/opengwasdb/stores-0.4.0/OGS-00011/work/analyses.tsv \
+        --out docs/benchmark-output/opengwasdb_585_dense_n_encoding.json \
+        GCST003373 GCST005811 GCST90012007 GCST90274782 GCST90310293 GCST90451722 \
+        GCST90451754 GCST90624175 GCST90628013 GCST90809414
+
+The run of 12 Dec 2026 (10 sources, 4 min 16 s; the pick 9 s) is
+[`opengwasdb_585_dense_n_encoding.json`](../docs/benchmark-output/opengwasdb_585_dense_n_encoding.json),
+and ADR 0117's "Evidence" reads it: over the eight whole-count sources' 92,565,377 cells,
+`uint32` takes 1.801 bytes a cell, the dictionary 1.607, the delta filter 1.933 and
+`float32` 1.998.

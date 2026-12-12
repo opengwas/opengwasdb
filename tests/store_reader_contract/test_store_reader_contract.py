@@ -379,8 +379,9 @@ def test_a_merged_rsid_answers_as_its_current_rsid(name: str):
 def test_a_miss_says_why(name: str):
     """No miss is bare (spec §4.0): an SNV asked with its alleles swapped names the row it
     meant, an absent indel and an rsid no release names (or the dispute's dropped one) say
-    which they are, an absent SNV whose swap is absent too is no row and no diagnostic, and
-    a CPRA the normal form would trim is refused, naming both spellings."""
+    which they are, an absent SNV whose swap is absent too is a `position_absent` miss where the
+    release holds no variant there (ogquery#65), and a CPRA the normal form would trim is
+    refused, naming both spellings."""
     release_id = _manifest(CPRA / "releases" / name)["release_id"]
     with open_query(CPRA / "releases" / name) as q:
         current = CPRA_ALIASES["rs90001"]
@@ -395,6 +396,7 @@ def test_a_miss_says_why(name: str):
             (CPRA_ABSENT_INDEL, "indel_absent", None, None),
             ("rs999999999", "rsid_absent", None, None),
             (CPRA_DISPUTE[2], "rsid_absent", None, None),
+            ("1:1:A:C", "position_absent", None, None),
         ], name
         assert {m.release_id for m in found.misses} == {release_id}
         with pytest.raises(Exception) as refused:

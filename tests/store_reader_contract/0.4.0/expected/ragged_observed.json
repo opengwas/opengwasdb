@@ -1,5 +1,5 @@
 {
- "bundle_version": "3",
+ "bundle_version": "4",
  "digests": {
   "adapter": "RaggedStoreQuery",
   "alid_probes": {

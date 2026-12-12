@@ -1,7 +1,7 @@
 {
  "dense_declared_and_not": {
   "store": {
-   "analyses.tsv": "71cab2639f99cb995303aab0dba9e4927bede15e5ca3cbac6e9068df08c17b1a",
+   "analyses.tsv": "21271ce78ea48ff2ee784c28e2524493f38ab6f1adbff47d935bebcfcb41026a",
    "attrs": {
     "data.zarr": {
      "chunk_shape": [
@@ -230,7 +230,7 @@
     "release_id": "r1",
     "store_id": "cpra"
    },
-   "overview.html": "e4ee371adf35ca2f4de79d047e2e40bcae6e813910b506c6e57bef4fd1413653",
+   "overview.html": "dac3dc09bc01e24bc6ffb10eee3ca84ac9063f103e1d5235444520730299570a",
    "variant_cpra_keys.npy": "652b3e3ed188e5d7366a681012b7cc98d80d6988fe81a3a6e710ed6d478c852d",
    "variant_cpra_offsets.npy": "fd246a3fc96aa59e406f41da3ff2804661424f7f274343d61ae67b48af030265",
    "variant_cpra_order.npy": "28d4b63fdadd72ed19f8fad1638746569959d59ee50d3e10d67810fced9dc78f",
@@ -841,11 +841,11 @@
     }
    }
   },
-  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference"
  },
  "dense_lift_rsid": {
   "store": {
-   "analyses.tsv": "41f6128a34248bb0ad6e2d4d2c0924b5ab9d556c7ce5dcb1d5669be94a309fd8",
+   "analyses.tsv": "ae73f64fc05b2a5f451556e4ed35abe0b7493744690db6394df53121cc273ef3",
    "attrs": {
     "data.zarr": {
      "chunk_shape": [
@@ -1074,7 +1074,7 @@
     "release_id": "r1",
     "store_id": "cpra"
    },
-   "overview.html": "a1f3883bbc39015ce48878812ffc19095cfb0dc978bb72ec03dcb2e5eaf027ea",
+   "overview.html": "42eb62980dabcd61841366766bed3ee481262c384e79dfc0b80c3fb1ddf8d490",
    "variant_cpra_keys.npy": "2c3351860627b38a7bbac4b326f9e35ba270a341b3f685b8d7d47b9978c55349",
    "variant_cpra_offsets.npy": "0a936488ff03df334e135c69f585475f8ffc52d5049bd06a73eff9226b912dc0",
    "variant_cpra_order.npy": "ee5a0000237abb3ebffc65b6b5125ec806a02f3f889bd2fb48141107ebfce4c8",
@@ -1681,11 +1681,11 @@
     "native": {}
    }
   },
-  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference"
  },
  "dense_study": {
   "store": {
-   "analyses.tsv": "422c3ad7ccf450b45398a39d699cdd2b9122e09f49d8b453332c41311addbbca",
+   "analyses.tsv": "5ca6682b8ebfc4e41020dd1b7a76ce0d13a632bd2624733e3cdece1ee8801e45",
    "attrs": {
     "data.zarr": {
      "chunk_shape": [
@@ -1914,7 +1914,7 @@
     "release_id": "r1",
     "store_id": "cpra"
    },
-   "overview.html": "033733028ec1ef70a936ab7f45a3011285ea2d2066b6f0c0ab6f2f24942083a7",
+   "overview.html": "af56a5e060250bc76852cfbfd4234e545c0fdc57d0457ba809a2f7f962e4997d",
    "variant_cpra_keys.npy": "d06a1139704ec271251b2017d05a90dd23ae0441aa75cdd2f629a12a654b73b6",
    "variant_cpra_offsets.npy": "0467612d8c2a520d2bb011bcadd96dfd4c819c85393c1fed8dd8a7d0a7940e0c",
    "variant_cpra_order.npy": "7631a0b68229b1971c0c928f2b8ad40cc1a96172f614d902e23d96a1238cc255",
@@ -2521,11 +2521,11 @@
     "b": {}
    }
   },
-  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference"
  },
  "dense_unplaced": {
   "store": {
-   "analyses.tsv": "f64c8f00c722ebb4f563a85e89d7d73ee59dedd7683ea268df0cf09925f5ab83",
+   "analyses.tsv": "4e14f9fad276d4647893ddfbe15a9da0a3b91d77dca7ff4b03204cbc07b202e2",
    "attrs": {
     "data.zarr": {
      "chunk_shape": [
@@ -2745,7 +2745,7 @@
     "release_id": "r",
     "store_id": "s"
    },
-   "overview.html": "ec20edbf5e3ccd864add15d04088be8462127229f9761697b0864a79d2422fdb",
+   "overview.html": "af70ab0b35cd4fcd3a8d90ba2a2c30383204f6d3ee1cd4536602989ca9a6d214",
    "variant_cpra_keys.npy": "edc44d8b630ee55085f5db98fa2503f708dce6a0c6c934a225d4623c78988232",
    "variant_cpra_offsets.npy": "0e37a01909321e1eae416f3c95d2c8a537423337b0e1414c69f5ae83f738b300",
    "variant_cpra_order.npy": "bdad22b13216ce0addbaa0baf0ba8b8451f87b11f2cba01509cd75d9d1d235aa",
@@ -3288,7 +3288,7 @@
     }
    }
   },
-  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference"
  },
  "hybrid_lift_rsid": {
   "store": {

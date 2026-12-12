@@ -69,6 +69,22 @@ on opening, and no reader reads 0.4.0 both ways. 0.3-series releases keep `imput
 read and written as before. An Observed-Only 0.4.0 release holds neither array and is
 unchanged.
 
+**#585 adds an optional per-variant sample-size grid to a 0.4.0 Dense component, and
+`format_version` stays 0.4.0** (owner ruling, 11 December 2026; ADR 0117; spec §6a, §8).
+`data.zarr/n` is `uint32`, one column per Analysis whose stored N vary, declared by
+`encoding.n_grid`; a component whose Analyses each have one N declares no `n_grid` and is
+unchanged, apart from `analyses.tsv`'s `sample_size_scope`, which a 0.4.0 `build-dense`
+or `build-dense-vcf` now writes (`analysis_level`) where it left it blank; a 0.3-series build writes it as
+before. A reader that does not know `n_grid`, such as ogquery at 0f60794 and v0.16.0
+(checked), opens such a release and reads every
+association as before, without the N. OGS-00009, OGS-00012 and OGS-00017 were published
+at 0.4.0 on 12 December 2026, before the grid: they carry no `n_grid` and no `n` array,
+and their `sample_size_scope` is the build manifest's `analysis_level` for every Analysis.
+They remain valid, since `dense_sample_size.scope` refuses only a `variant_level`
+Analysis without a column of a grid, and the other grid rules judge a grid that is there
+(OGS-00012 at head: `dense_sample_size.*` and `encoding.n` pass). Readers read them as
+before.
+
 **#568 adds `observed_maf_floor` to a 0.4.0 Observed-Only release's `analyses.tsv`, and
 `format_version` stays 0.4.0** (spec §7a, §21.1). The column records each Analysis's
 Observed MAF Floor, derived at build time from the frequencies the release stores, so a

@@ -20,6 +20,12 @@
       "kind": "int8_residual",
       "residual_range": 0.5
     },
+    "n_grid": {
+      "analysis_index": [
+        1
+      ],
+      "kind": "uint32"
+    },
     "se": {
       "kind": "int8_residual",
       "residual_range": 1.0
@@ -174,6 +180,21 @@
           "path": "tests/cpra_contract_world.py"
         }
       }
+    },
+    "sample_size": {
+      "analyses": [
+        {
+          "analysis_id": "b",
+          "column": "SS",
+          "declared_sample_size_scope": null,
+          "max_rounding": 0.0,
+          "n_missing": 15,
+          "n_rounded": 0,
+          "n_rows": 201,
+          "source_file": "/store-reader-contract/build/dense_observed.sources/b.vcf"
+        }
+      ],
+      "excluded": []
     }
   },
   "reference_assembly": "GRCh38",

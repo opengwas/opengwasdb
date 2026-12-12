@@ -1,5 +1,5 @@
 {
- "bundle_version": "3",
+ "bundle_version": "4",
  "digests": {
   "adapter": "StoreQuery",
   "alid_probes": {
@@ -117,7 +117,7 @@
    "publication_pmid": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
    "sample_size": "28c9d2aa6080cb90675d4ed763027f73f265daf79b02bc0941ccfd05e88bb749",
    "sample_size_kind": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
-   "sample_size_scope": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
+   "sample_size_scope": "4754c9378764934e6eedd8d4abdceac756b9dedeaa303981d115dcd76442902a",
    "stored_effect_scale": "2a08bfb2e752ccdfd369bf85c340ad8436d5560358a0ae5b3304bc99bc8768fc",
    "tissue": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
    "trait_bp": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
@@ -2992,52 +2992,52 @@
     "z": "fd5b6f16a6848e62753b951ba58ac1d41db8afb9d04651c594f3503e708b53de"
    },
    "top_hits/0.01/a/all": {
-    "error": "309246deac6735605e40ebb3f456a553f0115c247754cf0b1f3527289eadf788"
+    "error": "3c8151eeacda6a2e539cac52ac629c7cad146e8242d65622c8533c8d801daf20"
    },
    "top_hits/0.01/a/observed_only": {
-    "error": "309246deac6735605e40ebb3f456a553f0115c247754cf0b1f3527289eadf788"
+    "error": "3c8151eeacda6a2e539cac52ac629c7cad146e8242d65622c8533c8d801daf20"
    },
    "top_hits/0.01/all": {
-    "error": "309246deac6735605e40ebb3f456a553f0115c247754cf0b1f3527289eadf788"
+    "error": "3c8151eeacda6a2e539cac52ac629c7cad146e8242d65622c8533c8d801daf20"
    },
    "top_hits/0.01/b/all": {
-    "error": "309246deac6735605e40ebb3f456a553f0115c247754cf0b1f3527289eadf788"
+    "error": "3c8151eeacda6a2e539cac52ac629c7cad146e8242d65622c8533c8d801daf20"
    },
    "top_hits/0.01/b/observed_only": {
-    "error": "309246deac6735605e40ebb3f456a553f0115c247754cf0b1f3527289eadf788"
+    "error": "3c8151eeacda6a2e539cac52ac629c7cad146e8242d65622c8533c8d801daf20"
    },
    "top_hits/0.01/c/all": {
-    "error": "309246deac6735605e40ebb3f456a553f0115c247754cf0b1f3527289eadf788"
+    "error": "3c8151eeacda6a2e539cac52ac629c7cad146e8242d65622c8533c8d801daf20"
    },
    "top_hits/0.01/c/observed_only": {
-    "error": "309246deac6735605e40ebb3f456a553f0115c247754cf0b1f3527289eadf788"
+    "error": "3c8151eeacda6a2e539cac52ac629c7cad146e8242d65622c8533c8d801daf20"
    },
    "top_hits/0.01/observed_only": {
-    "error": "309246deac6735605e40ebb3f456a553f0115c247754cf0b1f3527289eadf788"
+    "error": "3c8151eeacda6a2e539cac52ac629c7cad146e8242d65622c8533c8d801daf20"
    },
    "top_hits/0.2/a/all": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/0.2/a/observed_only": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/0.2/all": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/0.2/b/all": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/0.2/b/observed_only": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/0.2/c/all": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/0.2/c/observed_only": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/0.2/observed_only": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/5e-06/a/all": {
     "analysis_index": "30edf465a431eac1ed8c20ac2186769ea46499875cc125d0123c848634eb63b1",
@@ -3184,10 +3184,10 @@
     "z": "4446ce24b30674b4b162ed05774af05efed9d07618c4de261211447427717f55"
    },
    "top_hits/limit/all": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    },
    "top_hits/limit/observed_only": {
-    "error": "c012f3dfd9e5d80abfad036c3eb82325900abd548cd5d44696ec23436b9044f5"
+    "error": "39a093a47c3379c75c846908966ce63ea4ae4a6943ed3804901e6c60fad456e0"
    }
   },
   "unposed_range_questions": [],
@@ -3633,7 +3633,7 @@
      "publication_pmid": "",
      "sample_size": "10000",
      "sample_size_kind": "",
-     "sample_size_scope": "",
+     "sample_size_scope": "analysis_level",
      "stored_effect_scale": "sd",
      "tissue": "",
      "trait_bp": "",
@@ -3681,7 +3681,7 @@
      "publication_pmid": "",
      "sample_size": "10000",
      "sample_size_kind": "",
-     "sample_size_scope": "",
+     "sample_size_scope": "variant_level",
      "stored_effect_scale": "sd",
      "tissue": "",
      "trait_bp": "",
@@ -3729,7 +3729,7 @@
      "publication_pmid": "",
      "sample_size": "10000",
      "sample_size_kind": "",
-     "sample_size_scope": "",
+     "sample_size_scope": "analysis_level",
      "stored_effect_scale": "sd",
      "tissue": "",
      "trait_bp": "",
@@ -6739,7 +6739,7 @@
      ],
      "threshold": 0.01
     },
-    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.01/a/observed_only": {
     "error": "UnstoredThresholdError",
@@ -6751,7 +6751,7 @@
      ],
      "threshold": 0.01
     },
-    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.01/all": {
     "error": "UnstoredThresholdError",
@@ -6763,7 +6763,7 @@
      ],
      "threshold": 0.01
     },
-    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.01/b/all": {
     "error": "UnstoredThresholdError",
@@ -6775,7 +6775,7 @@
      ],
      "threshold": 0.01
     },
-    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.01/b/observed_only": {
     "error": "UnstoredThresholdError",
@@ -6787,7 +6787,7 @@
      ],
      "threshold": 0.01
     },
-    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.01/c/all": {
     "error": "UnstoredThresholdError",
@@ -6799,7 +6799,7 @@
      ],
      "threshold": 0.01
     },
-    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.01/c/observed_only": {
     "error": "UnstoredThresholdError",
@@ -6811,7 +6811,7 @@
      ],
      "threshold": 0.01
     },
-    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.01/observed_only": {
     "error": "UnstoredThresholdError",
@@ -6823,7 +6823,7 @@
      ],
      "threshold": 0.01
     },
-    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.01 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.2/a/all": {
     "error": "UnstoredThresholdError",
@@ -6835,7 +6835,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.2/a/observed_only": {
     "error": "UnstoredThresholdError",
@@ -6847,7 +6847,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.2/all": {
     "error": "UnstoredThresholdError",
@@ -6859,7 +6859,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.2/b/all": {
     "error": "UnstoredThresholdError",
@@ -6871,7 +6871,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.2/b/observed_only": {
     "error": "UnstoredThresholdError",
@@ -6883,7 +6883,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.2/c/all": {
     "error": "UnstoredThresholdError",
@@ -6895,7 +6895,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.2/c/observed_only": {
     "error": "UnstoredThresholdError",
@@ -6907,7 +6907,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/0.2/observed_only": {
     "error": "UnstoredThresholdError",
@@ -6919,7 +6919,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/5e-06/a/all": {
     "by_status": {
@@ -7499,7 +7499,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    },
    "top_hits/limit/observed_only": {
     "error": "UnstoredThresholdError",
@@ -7511,7 +7511,7 @@
      ],
      "threshold": 0.2
     },
-    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at a stored tier only"
+    "message": "threshold 0.2 is not a stored top-hit tier of this release (stored: 5e-08, 5e-06, 0.0005); a Dense or Hybrid release answers top_hits at any threshold at or below its loosest stored tier"
    }
   },
   "variant_reads": {

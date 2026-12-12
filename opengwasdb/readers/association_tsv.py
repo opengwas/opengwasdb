@@ -16,7 +16,8 @@ The columns, by name (case-insensitive; the first alias present wins):
 - other allele: `other_allele`, `oa`, `a2`, `non_effect_allele`;
 - standard error: `se`, `standard_error`;
 - effect: `z`, `zscore`, `z_score`, else `beta`, `effect`, `effect_size`;
-- optional: `eaf` or `effect_allele_frequency`; `rsid` or `variant_id`.
+- optional: `eaf` or `effect_allele_frequency`; `rsid` or `variant_id`; `n` or
+  `sample_size`, the row's own sample size (ADR 0117), a finite number or missing.
 
 A `.csv` (or `.csv.gz`) file is comma-delimited, any other tab-delimited. The
 format names no reference allele: its effect and other alleles need not be the
@@ -37,13 +38,14 @@ from __future__ import annotations
 import csv
 import gzip
 import math
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, ClassVar
 
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers import interface
+from opengwasdb.readers.effect_source import resolve_sample_size_column
 from opengwasdb.readers.rows import MetricsChunk, ReaderBatch, SourceRow, stream_batches
 from opengwasdb.readers.tabular import (
     extract_at_sites,
@@ -70,6 +72,7 @@ _CHROMOSOME = ("chromosome", "chrom", "chr")
 _POSITION = ("position", "pos", "base_pair_location")
 _EFFECT_ALLELE = ("effect_allele", "ea", "a1")
 _OTHER_ALLELE = ("other_allele", "oa", "a2", "non_effect_allele")
+_SAMPLE_SIZE = ("n", "sample_size")
 
 #: Columns that declare something of an Analysis. They belong to the manifest.
 _ANALYSIS_COLUMNS = frozenset(
@@ -111,8 +114,30 @@ def _refuse_analysis_columns(path: Path, fieldnames: Iterable[str | None]) -> No
         )
 
 
-def _iter_rows(path: str | Path, tally: interface.StreamTally | None) -> Iterator[SourceRow]:
-    """Every readable row, in file order; see the module docstring for the refusals."""
+def _sample_size_header(path: Path, fieldnames: Sequence[str | None]) -> str | None:
+    """The header's sample-size column as it spells it, or None, by
+    `resolve_sample_size_column`'s rules on the lower-cased header: a header naming one
+    twice (`n` beside `sample_size`, `N` or a padded `n `) is refused, since reading the
+    first holding a value would mix two columns row by row (ADR 0117)."""
+    names = [name or "" for name in fieldnames]
+    try:
+        column = resolve_sample_size_column([name.lower() for name in names], _SAMPLE_SIZE)
+    except ValueError as exc:
+        raise SourceRowError(f"{path}: {exc}") from exc
+    return None if column is None else names[[n.lower() for n in names].index(column)]
+
+
+def _header(path: Path) -> list[str]:
+    delimiter = "," if _logical_suffix(path) == ".csv" else "\t"
+    with _open(path) as handle:
+        return next(csv.reader(handle, delimiter=delimiter), [])
+
+
+def _iter_rows(
+    path: str | Path, tally: interface.StreamTally | None, *, sample_size: bool = True
+) -> Iterator[SourceRow]:
+    """Every readable row, in file order; see the module docstring for the refusals.
+    Without ``sample_size`` the N column is neither resolved nor read (spec §7a)."""
     source = Path(path)
     delimiter = "," if _logical_suffix(source) == ".csv" else "\t"
     with _open(source) as handle:
@@ -120,8 +145,10 @@ def _iter_rows(path: str | Path, tally: interface.StreamTally | None) -> Iterato
         if reader.fieldnames is None:
             raise SourceRowError(f"{source} has no header")
         _refuse_analysis_columns(source, reader.fieldnames)
+        column = _sample_size_header(source, reader.fieldnames) if sample_size else None
+        n_key = None if column is None else column.lower()
         for i, row in enumerate(reader):
-            parsed = _read_row(_Cells(row, i + 2), tally)
+            parsed = _read_row(_Cells(row, i + 2), tally, n_key)
             if parsed is not None:
                 yield parsed
 
@@ -160,7 +187,11 @@ class _Cells:
         return next((str(cell).strip() for cell in cells if cell is not None), "")
 
 
-def _read_row(cells: _Cells, tally: interface.StreamTally | None) -> SourceRow | None:
+def _read_row(
+    cells: _Cells, tally: interface.StreamTally | None, n_key: str | None = None
+) -> SourceRow | None:
+    """One row, or None for one a tally records; ``n_key`` is its N column's cell key,
+    None where no N is read."""
     fault = _identity_fault(cells)
     if fault is not None:
         key, malformed = fault
@@ -192,7 +223,18 @@ def _read_row(cells: _Cells, tally: interface.StreamTally | None) -> SourceRow |
         se=se,
         rsid=cells.get("rsid", "variant_id", required=False) or "",
         z=z,
+        n=None if n_key is None else _sample_size(cells, n_key),
     )
+
+
+def _sample_size(cells: _Cells, key: str) -> float | None:
+    """The row's own N as the file reports it, None where it reports none: a non-finite
+    one is none, as GWAS-SSF's `parse_finite_float` reads it (ADR 0117)."""
+    text = cells.get(key, required=False)
+    if text is None:
+        return None
+    value = cells.number_of(text, "n")
+    return value if math.isfinite(value) else None
 
 
 def _orientation(cells: _Cells) -> tuple[Orientation, str, str]:
@@ -258,9 +300,20 @@ class AssociationTsvReader:
     reference_declared: ClassVar[bool] = False
     path: str | Path
     stored_effect_scale: StoredEffectScale
+    #: Whether each row's N is read from its `n` column (ADR 0117); False where the Analysis's
+    #: manifest says that column is not a sample size.
+    sample_size: bool = True
 
     def _rows(self, tally: interface.StreamTally | None = None) -> Iterator[SourceRow]:
-        return _iter_rows(self.path, tally)
+        return _iter_rows(self.path, tally, sample_size=self.sample_size)
+
+    @property
+    def sample_size_column(self) -> str | None:
+        """The header's N column as it spells it; None where it has none, or its N is
+        not read (ADR 0117)."""
+        if not self.sample_size:
+            return None
+        return _sample_size_header(Path(self.path), _header(Path(self.path)))
 
     def stream_associations(
         self, tally: interface.StreamTally | None = None

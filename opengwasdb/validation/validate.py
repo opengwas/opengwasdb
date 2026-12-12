@@ -49,6 +49,7 @@ from opengwasdb.validation.rules import clumps as clump_rules
 from opengwasdb.validation.rules import completion as completion_rules
 from opengwasdb.validation.rules import cpra_manifest, cpra_reference, cpra_rsid, cpra_table
 from opengwasdb.validation.rules import csr as csr_rules
+from opengwasdb.validation.rules import dense_sample_size as dense_sample_size_rules
 from opengwasdb.validation.rules import encoding as encoding_rules
 from opengwasdb.validation.rules import floors as floor_rules
 from opengwasdb.validation.rules import hybrid as hybrid_rules
@@ -256,6 +257,7 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *hybrid_rules.COMPONENT_RULES,
     *encoding_rules.RULES,
     *sample_size_rules.CHECKS,
+    *dense_sample_size_rules.CHECKS,
     *by_variant_rules.CHECKS,
     *association_rules.CHECKS,
     *completion_rules.CHECKS,
@@ -272,6 +274,7 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *side_table_rules.RULES,
     *se_exact_rules.FOLDS,
     *sample_size_rules.RULES,
+    *dense_sample_size_rules.RULES,
     *top_hit_rules.STRUCTURE_RULES,
     *top_hit_rules.VALUE_RULES,
     *clump_rules.RULES,

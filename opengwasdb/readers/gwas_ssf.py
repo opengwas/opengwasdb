@@ -387,6 +387,7 @@ def _tabular_row(
         _score(row, score_column),
         _row_rsid(row, unplaced=unplaced),
         p_value, declaration.said_by_row(row), unplaced,
+        parse_finite_float(row.get(sample_size_column)) if sample_size_column else None,
     )
 
 
@@ -409,6 +410,7 @@ def _built_row(
     p_value: float | None,
     declared: bool | None,
     unplaced: bool = False,
+    n: float | None = None,
 ) -> SourceRow:
     """One parsed row's `SourceRow`, built without its frozen ``__init__``.
 
@@ -444,6 +446,7 @@ def _built_row(
             "source_id": "",
             "declared": declared,
             "unplaced": unplaced,
+            "n": n,
         },
     )
     return built
@@ -504,16 +507,31 @@ def _first_infinite(effects: Iterable[float | None]) -> float | None:
 
 
 def _sample_size_column(
-    fieldnames: Sequence[str] | None, source: EffectSource | None
+    fieldnames: Sequence[str] | None,
+    source: EffectSource | None,
+    *,
+    keep: bool = True,
+    path: SourcePath = "",
 ) -> str | None:
-    """The per-row sample-size column, resolved only for a z-score source.
+    """The per-row sample-size column, resolved for every source that holds associations.
 
-    Only a z-score derivation needs a sample size, so only it pays for the
-    lookup and its duplicate/ambiguity rule (issue #215).
+    A z-score derivation reads it (#215), and every source's rows keep it (ADR 0117), so a
+    header naming it ambiguously is refused whatever the effect column: silently reading
+    one of two N columns is the wrong answer the duplicate rule exists to prevent. Unless
+    ``keep`` is False: the Analysis's manifest says its N column is not a sample size
+    (`sample_size_column_exclusion_reason`), so none is read -- and a z-score source,
+    whose SE is derived from that column, is refused rather than derived from it.
     """
-    if source is not None and source.kind is EffectSourceKind.Z_SCORE:
-        return resolve_sample_size_column(fieldnames or ())
-    return None
+    if source is None:
+        return None
+    if not keep:
+        if source.kind is EffectSourceKind.Z_SCORE:
+            raise ValueError(
+                f"{path}: a z-score source derives each row's SE from its N column, which "
+                "its manifest says is not a sample size (sample_size_column_exclusion_reason)"
+            )
+        return None
+    return resolve_sample_size_column(fieldnames or ())
 
 
 def _validated_score_column(fieldnames: Sequence[str] | None, name: str | None) -> str | None:
@@ -550,6 +568,7 @@ def _iter_rows(
     tally: StreamTally | None = None,
     infinite_effects: bool = False,
     flag_unplaced: bool = False,
+    sample_size: bool = True,
 ) -> Iterator[SourceRow]:
     """Parse each row of a filtered/harmonised GWAS-SSF file once.
 
@@ -564,7 +583,9 @@ def _iter_rows(
     with _open_text(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         source = effect_source or resolve_effect_source(reader.fieldnames or ())
-        sample_size_column = _sample_size_column(reader.fieldnames, source)
+        sample_size_column = _sample_size_column(
+            reader.fieldnames, source, keep=sample_size, path=path
+        )
         score_column = _validated_score_column(reader.fieldnames, score_column)
         yield from _parsed_rows(
             reader, source, sample_size_column, score_column, tally or StreamTally(),
@@ -820,10 +841,11 @@ def _association_batches(
     tally: StreamTally,
     scale: StoredEffectScale,
     flag_unplaced: bool = False,
+    sample_size: bool = True,
 ) -> Iterator[AssociationBatch]:
     """``path``'s associations as batches, with the rules `_iter_rows` applies."""
     names = _header(path)
-    sample_size_column = _sample_size_column(names, source)
+    sample_size_column = _sample_size_column(names, source, keep=sample_size, path=path)
     score_column = _validated_score_column(names, score_column)
     declaration = _declaration(path, names, flag_unplaced=flag_unplaced)
 
@@ -940,6 +962,10 @@ class _Block:
             where=decided & ~np.isnan(beta) & ~np.isnan(se),
         )
         columns = self.identity.columns(reported, se, af, decided)
+        if fmt.sample_size_column:
+            # Every row's own N (ADR 0117), as `parse_finite_float` reads its cell; an
+            # undecided row's is placed from its association.
+            columns.n = _finite(self.sample_size, len(decided))
         if fmt.declaration.by_row:
             # Each row's own declaration, by its `hm_code` (spec §4.0, #517).
             columns.declared = self.declared.copy()
@@ -1178,6 +1204,9 @@ class GwasSsfReader:
     #: `hm_unplaced` (#542). Only a build that checks each such row against dbSNP at
     #: settlement asks for it; every other projection still drops the row.
     flag_unplaced: bool = False
+    #: Whether each row's N is read from the file's N column (ADR 0117); False where the
+    #: Analysis's manifest says that column is not a sample size.
+    sample_size: bool = True
 
     @property
     def _metrics_columns(self) -> MetricsProjectionColumns:
@@ -1193,6 +1222,15 @@ class GwasSsfReader:
             [name.encode("utf-8") for name in _header(self.path)], declaration.column_name
         )
         return declaration.column_name
+
+    @property
+    def sample_size_column(self) -> str | None:
+        """The header's N column as it spells it (`SourceReader.sample_size_column`): the
+        one its rows are read with, so None where the file has none, holds no effect
+        column, or its N is not read (ADR 0117)."""
+        if not self.sample_size:
+            return None
+        return _sample_size_column(_header(self.path), self.effect_source, path=self.path)
 
     @property
     def effect_source(self) -> EffectSource | None:
@@ -1224,6 +1262,7 @@ class GwasSsfReader:
             tally=tally,
             infinite_effects=True,
             flag_unplaced=self.flag_unplaced,
+            sample_size=self.sample_size,
         )
 
     def stream_associations(self, tally: StreamTally | None = None) -> Iterator[ReaderAssociation]:
@@ -1241,7 +1280,7 @@ class GwasSsfReader:
             return
         yield from _association_batches(
             self.path, source, self.imputation_score_column, tally or StreamTally(),
-            self.stored_effect_scale, self.flag_unplaced,
+            self.stored_effect_scale, self.flag_unplaced, self.sample_size,
         )
 
     def stream_batches(self, tally: StreamTally | None = None) -> Iterator[ReaderBatch]:
@@ -1302,4 +1341,6 @@ class GwasSsfReader:
     def extract_at_sites(
         self, alids: Iterable[str], *, region: str | None = None, regions_file: RegionsFile = None
     ) -> dict[str, SiteMetrics]:
-        return extract_at_sites(_iter_rows(self.path), alids, region=region)
+        return extract_at_sites(
+            _iter_rows(self.path, sample_size=self.sample_size), alids, region=region
+        )
