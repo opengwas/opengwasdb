@@ -608,19 +608,28 @@ def _scatter_records(
     for record in records:
         row = variant_index[record.variant.alid]
         col = analysis_index[record.analysis_id]
-        if (row, col) in seen_cells:
-            raise ValueError(
-                f"duplicate association for variant {record.variant.alid} "
-                f"and analysis {record.analysis_id}"
-            )
-        seen_cells.add((row, col))
+        _claim_cell(seen_cells, row, col, record)
         z[row, col] = record.z
         se[row, col] = record.se
         if record.eaf is not None:
             eaf[row, col] = record.eaf
         if record.n is not None:
-            n.setdefault(col, np.full(shape[0], np.nan))[row] = record.n
+            if col not in n:  # once per Analysis: `setdefault` would allocate every row
+                n[col] = np.full(shape[0], np.nan)
+            n[col][row] = record.n
     return z, se, eaf, n
+
+
+def _claim_cell(
+    seen_cells: set[tuple[int, int]], row: int, col: int, record: NormalisedAssociation
+) -> None:
+    """Refuse a second association for one cell; else mark the cell taken."""
+    if (row, col) in seen_cells:
+        raise ValueError(
+            f"duplicate association for variant {record.variant.alid} "
+            f"and analysis {record.analysis_id}"
+        )
+    seen_cells.add((row, col))
 
 
 def _decide_encoding(
