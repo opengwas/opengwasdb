@@ -2877,13 +2877,6 @@ _REPAIR_VARIANT_REFERENCE = Annotated[
     Path | None,
     typer.Option("--variant-reference", help="The build's Variant Reference, where it took one."),
 ]
-_REPAIR_ADMISSION_RECORD = Annotated[
-    Path | None,
-    typer.Option(
-        "--admission-record",
-        help="A Dense release's Admission Record, where it is not beside the release.",
-    ),
-]
 _REPAIR_INTO = Annotated[
     Path | None,
     typer.Option("--into", help="Write the repaired copy to this new path, and swap nothing."),
@@ -2912,7 +2905,6 @@ def repair_sample_sizes_command(
     dbsnp: _REPAIR_DBSNP,
     variant_reference: _REPAIR_VARIANT_REFERENCE = None,
     chain_file: _CHAIN_FILE_OPTION = None,
-    admission_record: _REPAIR_ADMISSION_RECORD = None,
     source_reader_capability: _SOURCE_READER_CAPABILITY_OPTION = None,
     source_assembly: _SOURCE_ASSEMBLY_OPTION = None,
     into: _REPAIR_INTO = None,
@@ -2931,8 +2923,8 @@ def repair_sample_sizes_command(
     )
 
     inputs = RepairInputs(
-        manifest, byte_genome, dbsnp, variant_reference, chain_file, admission_record,
-        source_reader_capability, source_assembly,
+        manifest, byte_genome, dbsnp, variant_reference, chain_file,
+        source_reader_capability=source_reader_capability, source_assembly=source_assembly,
     )
     subset = None if analyses is None else [a for a in analyses.split(",") if a]
     try:

@@ -13,18 +13,15 @@ that is validated and then swapped in.
   Variant Reference, each held to the digest the release recorded.
 - **One read per source.** An Analysis whose reader names no N column, or whose manifest
   says the column is not a sample size, is not read. Every other source is read once,
-  into memory; a source whose N is the same on every row it yields stores the same N at
-  every cell, so it stops there. The rest are routed, admitted and matched from that one
-  read.
-- **Routed as the build did** (`layouts.dense.routed_read`): the source's sites are
-  routed under the release's own Variant Reference, Byte Genome and dbSNP table, and its
-  rows admitted under its manifest's rules. The Analysis's Admission counts must equal
-  those the release recorded, or the run stops: that is the proof the routing reproduced
-  the build's.
-- **Every matched row is proven** (`validation.fidelity.compare_cells`): its z and SE
-  against its stored cell. One disagreement stops the run, naming the Analysis, the
-  variant and both values. A routed row with no stored cell, and a stored cell no row
-  reached, are counted per Analysis; more than 0.1% of an Analysis's rows so stops it.
+  its batches spilled to disk; a source whose N is the same on every row it yields
+  stores the same N at every cell, so it stops there.
+- **Each cell's row, by key and z** (plan 588-join): every row is keyed as a build keys
+  it (`variants.cpra.settle_sites`, against the release's Byte Genome), looked up among
+  the release's CPRAs, and held to the cell it meets (`validation.fidelity.compare_cells`).
+  A cell's row is the first that agrees, in source order (ADR 0072); a row that meets a
+  cell but disagrees is another spelling, or one the build dropped, and is counted. A
+  stored cell no row agrees with refuses the Analysis, naming it: no N is guessed. A
+  GRCh38 source only: a lifted one's rows are not at their stored positions.
 - **Judged and written as the builder judges and writes** (`layouts.dense.sample_size`):
   scope over the stored rows' source N, rounding, the N-below-1 refusal, provenance. Each
   flagged Analysis's whole counts are spilled to disk, `uint32`, beside the staged copy,
@@ -50,18 +47,16 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 import numpy as np
+from ogquery.cpra import DECLARED_REF_CODES
 
 from opengwasdb.admission import Gate
 from opengwasdb.admission.declared import declared_rules
-from opengwasdb.admission.duplicates import record_duplicates
-from opengwasdb.admission.record import ADMISSION_RULES
-from opengwasdb.admission.rules import AdmissionCounts, AnalysisRules
+from opengwasdb.admission.rules import AnalysisRules
 from opengwasdb.build.cpra_build import CpraBuild, named_build
 from opengwasdb.build.ordered_pool import ordered_map
-from opengwasdb.encoding.association_codec import CellValues, storable
 from opengwasdb.encoding.codec import encode_sample_sizes
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.build_manifest import (
@@ -69,7 +64,7 @@ from opengwasdb.layouts.build_manifest import (
     manifest_row_to_analysis,
     read_manifest,
 )
-from opengwasdb.layouts.dense.routed_read import open_analysis_reader, route_analysis
+from opengwasdb.layouts.dense.routed_read import open_analysis_reader
 from opengwasdb.layouts.hybrid.sample_size import (
     DENSE,
     OVERFLOW,
@@ -80,7 +75,6 @@ from opengwasdb.layouts.ragged.by_variant import build_variant_index, component_
 from opengwasdb.layouts.ragged.zarr_csr import write_sample_size_plane
 from opengwasdb.model.analyses import write_analysis_columns
 from opengwasdb.model.enums import SampleSizeScope
-from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.model.sample_size import (
     SampleSizeSource,
     StoredSampleSizes,
@@ -90,7 +84,6 @@ from opengwasdb.model.sample_size import (
 from opengwasdb.readers.interface import (
     AssociationBatch,
     SourceReader,
-    SourceVariant,
     StreamTally,
     association_batches,
     reader_declaration,
@@ -116,12 +109,15 @@ from opengwasdb.store_reader.encoding.plan import (
 )
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import carries_cpra
-from opengwasdb.validation.fidelity import CellComparison, compare_cells
-from opengwasdb.variants.axis import sorted_alids
+from opengwasdb.validation.fidelity import compare_cells
+from opengwasdb.variants.cpra import (
+    CpraGenome,
+    SnvSites,
+    SourceSite,
+    settle_sites,
+    settle_snvs,
+)
 from opengwasdb.variants.dbsnp_build import BuildDbsnp, cpra_dbsnp_identity
-from opengwasdb.variants.routing import FromReference, LiftedUnion, RoutedColumn, route_variants
-from opengwasdb.variants.routing.cpra import CpraSettlement
-from opengwasdb.variants.routing.route import routing_authority
 from opengwasdb.version import __version__
 
 log = logging.getLogger(__name__)
@@ -129,19 +125,9 @@ log = logging.getLogger(__name__)
 #: The command, as it names its staged copy, its backup and its spill beside a release.
 OPERATION = "repair-sample-sizes"
 
-#: An Analysis whose rows fail to meet a stored cell, or whose cells no row reaches, more
-#: often than this stops the run (the owner's bar, #588): routing did not reproduce it.
-UNMATCHED_LIMIT = 0.001
-
-#: The rows of one Dense grid band the writer holds at once: one shard's height (ADR 0117).
-
 
 class SampleSizeRepairRefusal(Exception):
     """A release or an input the repair will not act on; nothing was written."""
-
-
-class CellMismatch(SampleSizeRepairRefusal):
-    """A source row whose z or SE disagrees with its stored cell: nothing was swapped."""
 
 
 @dataclass(frozen=True)
@@ -154,9 +140,6 @@ class RepairInputs:
     dbsnp: Path
     variant_reference: Path | None = None
     chain_file: Path | None = None
-    #: The build's Admission Record, for a release that carries no `admission-counts.json`
-    #: (a Dense one); None looks beside the release (`admission_record_for`).
-    admission_record: Path | None = None
     source_reader_capability: str | None = None
     source_assembly: str | None = None
 
@@ -230,11 +213,9 @@ class RepairRun:
 
 
 class ReadOnce:
-    """One source read once, its batches spilled to ``spill`` as read, then served to
-    both of a routing's passes a batch at a time: Pass 1 reads its sites
-    (`stream_variants`) and Pass 2 its association batches, each as the reader yielded
-    them, its tally replayed into each pass's own. Held in memory: one batch, and
-    whether its N vary (`raw_varies`). ``close`` removes the spill."""
+    """One source read once, its batches spilled to ``spill`` as read, then replayed a
+    batch at a time to the key join. Held in memory: one batch, and whether its N vary
+    (`raw_varies`). ``close`` removes the spill."""
 
     def __init__(self, reader: SourceReader, spill: Path) -> None:
         self._reader = reader
@@ -254,17 +235,10 @@ class ReadOnce:
         self.n_rows = sizes.rows
         self.raw_varies = sizes.varies
         self.reference_declared = reader_declaration(reader)
-        self.path = getattr(reader, "path", None)
 
     @property
     def sample_size_column(self) -> str | None:
         return self._reader.sample_size_column
-
-    def opened(self, _spec: object) -> SourceReader:
-        """The reader factory a routing's Pass 1 is handed: this read, whatever it asks.
-        It serves the projections a routing reads (`stream_variants` and the batches),
-        not the whole protocol."""
-        return cast(SourceReader, self)
 
     def stream_association_batches(
         self, tally: StreamTally | None = None
@@ -280,12 +254,6 @@ class ReadOnce:
                 except EOFError:
                     return
                 yield batch
-
-    def stream_variants(self) -> Iterator[SourceVariant]:
-        """Each row's site, its declaration, and an unplaced row's own rsid, as Pass 1
-        reads them (`union._buffer_pass1_variant`)."""
-        for batch in self.stream_association_batches():
-            yield from _batch_variants(batch)
 
     def close(self) -> None:
         self._spill.unlink(missing_ok=True)
@@ -318,21 +286,6 @@ class _RawSizes:
     @property
     def varies(self) -> bool:
         return self._present > 0 and (self._present != self.rows or self._differs)
-
-
-def _batch_variants(batch: AssociationBatch) -> Iterator[SourceVariant]:
-    declared = batch.declared
-    unplaced = batch.unplaced
-    rsids = batch.unplaced_rsid
-    for i in range(len(batch)):
-        flagged = bool(unplaced[i]) if unplaced is not None else False
-        yield SourceVariant(
-            str(batch.chromosome[i]), int(batch.position[i]), str(batch.ref[i]),
-            str(batch.alt[i]),
-            rsid=str(rsids[i]) if flagged and rsids is not None else "",
-            declared=None if declared is None else bool(declared[i]),
-            unplaced=flagged,
-        )
 
 
 # ── Where an Analysis's cells are, and how its N is written: a layout's sink ──────
@@ -747,34 +700,8 @@ def _manifest_rows(
     return {held[row.trait_id]: row for row in rows}, rules
 
 
-def recorded_admission(release: OpenGWASDBStore, inputs: RepairInputs) -> dict[str, dict[str, int]]:
-    """Each Analysis's Admission drops as the build recorded them: the release's own
-    `admission-counts.json` (a Hybrid's), else the build's Admission Record beside it."""
-    from opengwasdb.admission import admission_record_for
 
-    own = release.path / ADMISSION_COUNTS_FILE
-    if own.is_file():
-        data = json.loads(own.read_text(encoding="utf-8"))
-        rules, counts = data["rules"], data["analyses"]
-    else:
-        record = admission_record_for(release.path, inputs.admission_record) / "admission.json"
-        if not record.is_file():
-            raise SampleSizeRepairRefusal(
-                f"{release.path} carries no {ADMISSION_COUNTS_FILE} and no Admission Record "
-                f"lies at {record.parent}: nothing shows the routing reproduces the build"
-            )
-        data = json.loads(record.read_text(encoding="utf-8"))
-        rules = data["rules"]
-        counts = {entry["analysis_id"]: entry["dropped"] for entry in data["analyses"]}
-    if rules != ADMISSION_RULES:
-        raise SampleSizeRepairRefusal(
-            f"{release.path} was admitted under {rules}, and this engine admits under "
-            f"{ADMISSION_RULES}: the two would drop other rows"
-        )
-    return {aid: {k: int(v) for k, v in drops.items() if v} for aid, drops in counts.items()}
-
-
-# ── One Analysis: read, route, admit, match, prove, judge, spill ────────────────
+# ── One Analysis: read, key, match, prove, judge, spill ─────────────────────────
 
 
 @dataclass(frozen=True)
@@ -783,10 +710,7 @@ class _Context:
 
     rows: Mapping[int, ManifestRow]
     rules: Mapping[str, AnalysisRules]
-    authority: LiftedUnion | FromReference
     cpra: CpraBuild
-    naming: BuildDbsnp
-    admission: Mapping[str, Mapping[str, int]]
     sink: SampleSizeSink
     axis_path: Path
     spill_dir: Path
@@ -806,7 +730,7 @@ def _repair_analysis(context: _Context, index: int) -> AnalysisRepair:
     try:
         if not read.raw_varies:
             return AnalysisRepair(row.trait_id, index, "raw_constant", rows_read=read.n_rows)
-        matched = _matched(context, row, index, read, gate)
+        matched = _matched(context, row, index, read)
     finally:
         read.close()
     outcome = _judged(context, row, index, matched)
@@ -815,78 +739,195 @@ def _repair_analysis(context: _Context, index: int) -> AnalysisRepair:
 
 @dataclass(frozen=True)
 class _Matched:
-    """An Analysis's stored routed rows, each at its cell: ``cell`` indexes the stored
-    cells (-1 where the row meets none), and ``n`` each row's source N."""
+    """An Analysis's stored cells, each with the source row that is its: ``cell``
+    indexes the stored cells, and ``n`` and ``cpras`` are each chosen row's N and CPRA.
+    ``rows_keyed`` rows met a stored cell by key, of which ``rows_disagreeing`` did not
+    agree with its z and SE (another spelling, or a row the build dropped)."""
 
     cpras: list[str]
     n: np.ndarray
     cell: np.ndarray
     stored: StoredCells
-    rows_routed: int
+    rows_keyed: int
+    rows_disagreeing: int
     column: str | None
 
 
-def _matched(
-    context: _Context, row: ManifestRow, index: int, read: ReadOnce, gate: Gate
-) -> _Matched:
-    routed, axis = _routed(context, row, read, gate)
-    _require_reproduced(row.trait_id, gate.counts, context.admission.get(row.trait_id, {}))
-    placed = routed.placed[0]
-    kept = storable(
-        CellValues(placed.z, placed.se, placed.eaf), 0, 1, where=f"repair {row.trait_id}",
-        phenotype_sd=PhenotypeSd.dividing_by(row.se_divisor),
-    ).stored
-    cpras = [axis[i] for i in placed.index[kept].tolist()]
-    n = np.full(len(cpras), np.nan) if placed.n is None else np.asarray(placed.n[kept], float)
-    stored = context.sink.stored(index)
-    cell = _cells_of(_shared_rows(context.axis_path, cpras), stored.shared)
-    _prove(context.sink, row, stored, cell, cpras, placed.z[kept], placed.se[kept])
-    return _Matched(cpras, n, cell, stored, len(placed.index), read.sample_size_column)
-
-
-def _routed(
-    context: _Context, row: ManifestRow, read: ReadOnce, gate: Gate
-) -> tuple[RoutedColumn, list[str]]:
-    """Route one source as the build routed it: its sites under the release's own
-    authority and settlement, onto the CPRAs they reach, and its rows admitted by
-    ``gate``, which counts what the table dropped as the build counted it."""
-    routing = route_variants(
-        [row.source], context.authority, n_workers=1, readers=read.opened,
-        label="Sample-size repair",
-        cpra=CpraSettlement.noted(context.cpra.genome, context.naming.table),
-    )
-    axis = sorted_alids(routing.reached_cpras)
-    table = routing.table([axis], keep_unmatched=True)
-    routed = route_analysis(table, read.opened(row.source), gate)
-    record_duplicates(gate, routed.placed[0], axis)
-    gate.unplaced_unmatched(
-        routed.unmatched, routing.lifted_away, routing.lift_drops.keys,
-        lifted=row.source_assembly == "hg19", cpra_drops=routing.drops_by_declaration,
-    )
-    return routed, axis
-
-
-def _require_reproduced(
-    analysis_id: str, counts: AdmissionCounts, recorded: Mapping[str, int]
-) -> None:
-    """The routing reproduced the build's only if it admitted and dropped the same rows."""
-    found = {reason.value: n for reason, n in counts.dropped.items() if n}
-    if found != dict(recorded):
-        differ = sorted(k for k in set(found) | set(recorded) if found.get(k) != recorded.get(k))
-        shown = ", ".join(f"{k} {found.get(k, 0)} (built {recorded.get(k, 0)})" for k in differ)
+def _matched(context: _Context, row: ManifestRow, index: int, read: ReadOnce) -> _Matched:
+    """Each stored cell's source row, found by key and proved by its statistics (plan
+    588-join): every row keyed as the build keys it (`settle_sites`), looked up among the
+    release's CPRAs, and held to the cell it meets (`compare_cells`). A cell's row is
+    the first that agrees, in source order (ADR 0072). A cell no row agrees with refuses
+    the Analysis: nothing is guessed."""
+    if row.source_assembly != "hg38":
         raise SampleSizeRepairRefusal(
-            f"Analysis {analysis_id!r}: routing its source again does not reproduce the "
-            f"build's Admission: {shown}. Its cells cannot be matched to its rows"
+            f"Analysis {row.trait_id!r} is {row.source_assembly}: the repair keys a source's "
+            "rows at their own positions, so it reads GRCh38 sources only"
         )
+    stored = context.sink.stored(index)
+    sidecar = _sidecar(context.axis_path)
+    found = _Found()
+    offset = 0
+    for batch in read.stream_association_batches():
+        _join_batch(context, row, read, batch, offset, stored, sidecar, found)
+        offset += len(batch)
+    cell, rows, n, cpras = found.first_per_cell()
+    _require_every_cell(row.trait_id, stored, cell, sidecar)
+    return _Matched(
+        cpras, n, cell, stored, found.keyed, found.disagreeing, read.sample_size_column
+    )
 
 
-def _shared_rows(axis_path: Path, cpras: Sequence[str]) -> np.ndarray:
+class _Found:
+    """The rows that agree with the cell they meet, gathered batch by batch."""
+
+    def __init__(self) -> None:
+        self.keyed = 0
+        self.disagreeing = 0
+        self._parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+
+    def add(self, rows: np.ndarray, cells: np.ndarray, n: np.ndarray, cpras: np.ndarray,
+            keyed: int) -> None:
+        self.keyed += keyed
+        self.disagreeing += keyed - len(rows)
+        self._parts.append((rows, cells, n, cpras))
+
+    def first_per_cell(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+        """Each cell met, once, by the first agreeing row in source order (ADR 0072):
+        ascending by cell, each cell's index, its row, its N and its CPRA."""
+        columns = [
+            np.concatenate([part[k] for part in self._parts]) if self._parts
+            else np.empty(0, dtype=dtype)
+            for k, dtype in enumerate((np.int64, np.int64, np.float64, object))
+        ]
+        rows, cells, n, cpras = columns
+        order = np.lexsort((rows, cells))
+        rows, cells, n, cpras = rows[order], cells[order], n[order], cpras[order]
+        first = np.r_[True, cells[1:] != cells[:-1]] if len(cells) else np.zeros(0, bool)
+        return cells[first], rows[first], n[first], [str(c) for c in cpras[first]]
+
+
+def _join_batch(
+    context: _Context, row: ManifestRow, read: ReadOnce, batch: AssociationBatch,
+    offset: int, stored: StoredCells, sidecar: Any, found: _Found,
+) -> None:
+    """Key one batch's rows, meet them with the stored cells, and keep each that agrees
+    with the cell it meets, its z signed for ALT and its SE over the phenotype SD."""
+    cpras, to_alt = _keys(batch, read.reference_declared, context.cpra.genome)
+    formed = np.flatnonzero([cpra is not None for cpra in cpras.tolist()])
+    shared = np.full(len(batch), -1, dtype=np.int64)
+    if len(formed):
+        shared[formed] = sidecar.rows_of(cpras[formed].tolist())
+    cell = _cells_of(shared, stored.shared)
+    met = np.flatnonzero(cell >= 0)
+    z = np.asarray(batch.z, np.float64)[met] * to_alt[met]
+    se = PhenotypeSd.dividing_by(row.se_divisor).standardised(
+        np.asarray(batch.se, dtype=np.float32)[met], 0, 1
+    )
+    agrees = np.zeros(len(met), dtype=bool)
+    cells = cell[met]
+    for part, encoding in enumerate(context.sink.encodings()):
+        mine = np.flatnonzero(stored.part[cells] == part)
+        at = cells[mine]
+        agrees[mine] = compare_cells(
+            encoding, stored.z[at], stored.se[at], z[mine], se[mine]
+        ).agrees
+    kept = met[agrees]
+    n = np.full(len(batch), np.nan) if batch.n is None else np.asarray(batch.n, np.float64)
+    found.add(offset + kept, cell[kept], n[kept], cpras[kept], keyed=len(met))
+
+
+def _keys(
+    batch: AssociationBatch, declared_by_reader: bool | None, genome: CpraGenome
+) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's CPRA (None where its site forms none), as a build keys it, and the sign
+    that turns the row's z into its CPRA's ALT's. Its `alt` is its effect allele and its
+    `ref` the other, declared the reference where the reader or the row says so; SNVs
+    are settled in bulk (`settle_snvs`), every other site once (`settle_sites`). A
+    reader signs z for the row's A1 (`alid_alleles`): its `ref` where the two differ in
+    length or `ref` sorts first, else its `alt`."""
+    size = len(batch)
+    chrom = np.asarray(batch.chromosome, dtype=object)
+    position = np.asarray(batch.position, dtype=np.int64)
+    effect = np.asarray(batch.alt, dtype=object).astype(str)
+    other = np.asarray(batch.ref, dtype=object).astype(str)
+    declared = _declarations(batch, declared_by_reader)
+    cpras = np.full(size, None, dtype=object)
+    effect_is_alt = np.zeros(size, dtype=bool)
+    snv = _snvs(effect, other)
+    if snv.any():
+        verdicts = settle_snvs(SnvSites(
+            chrom[snv], position[snv],
+            np.frombuffer("".join(effect[snv]).encode("ascii"), dtype=np.uint8),
+            np.frombuffer("".join(other[snv]).encode("ascii"), dtype=np.uint8),
+            np.where(declared[snv], DECLARED_REF_CODES["a2"], DECLARED_REF_CODES[None]
+                     ).astype(np.uint8),
+            np.zeros(int(snv.sum()), dtype=bool),
+        ), genome=genome)
+        cpras[snv], effect_is_alt[snv] = verdicts.cpra, verdicts.effect_is_alt
+    rest = np.flatnonzero(~snv)
+    sites = [
+        SourceSite(str(chrom[i]), int(position[i]), str(effect[i]), str(other[i]),
+                   declared="other" if declared[i] else None, lifted=False)
+        for i in rest.tolist()
+    ]
+    settled = settle_sites(sites, genome=genome)
+    for i, site in zip(rest.tolist(), sites, strict=True):
+        verdict = settled[site]
+        cpras[i], effect_is_alt[i] = verdict.cpra, bool(verdict.effect_is_alt)
+    ref, alt = np.char.upper(other.astype(str)), np.char.upper(effect.astype(str))
+    ref_is_a1 = (np.char.str_len(ref) != np.char.str_len(alt)) | (ref < alt)
+    toward_effect = np.where(ref_is_a1, -1.0, 1.0)
+    return cpras, toward_effect * np.where(effect_is_alt, 1.0, -1.0)
+
+
+def _declarations(batch: AssociationBatch, declared_by_reader: bool | None) -> np.ndarray:
+    """Whether each row declares its `ref` the genome's reference: its own declaration
+    (`AssociationBatch.declared`), else its reader's for every row."""
+    if batch.declared is not None:
+        return np.asarray(batch.declared, dtype=bool)
+    if declared_by_reader is None:
+        raise SampleSizeRepairRefusal(
+            "a batch whose rows declare nothing, from a reader that declares nothing: a "
+            "0.4.0 build refuses such a row (#517), so no release holds it"
+        )
+    return np.full(len(batch), declared_by_reader, dtype=bool)
+
+
+def _snvs(effect: np.ndarray, other: np.ndarray) -> np.ndarray:
+    """Which rows are SNVs as `settle_sites` judges them: one base of A, C, G or T each."""
+    bases = frozenset("ACGTacgt")
+    return np.fromiter(
+        (e in bases and o in bases for e, o in zip(effect.tolist(), other.tolist(), strict=True)),
+        dtype=bool, count=len(effect),
+    )
+
+
+def _sidecar(axis_path: Path) -> Any:
     from ogquery.cpra_sidecar import CpraSidecar
 
     sidecar = CpraSidecar.open(axis_path)
     if sidecar is None:
         raise SampleSizeRepairRefusal(f"{axis_path} carries no CPRA sidecar")
-    return np.asarray(sidecar.rows_of(list(cpras)), dtype=np.int64)
+    return sidecar
+
+
+def _require_every_cell(
+    analysis_id: str, stored: StoredCells, cell: np.ndarray, sidecar: Any
+) -> None:
+    """Refuse an Analysis any of whose stored cells no source row agrees with, naming the
+    first: its N would have to be guessed."""
+    missing = np.setdiff1d(np.arange(len(stored.shared)), cell)
+    if not len(missing):
+        return
+    first = int(missing[0])
+    (cpra,) = sidecar.alids(np.asarray([stored.shared[first]]))
+    raise SampleSizeRepairRefusal(
+        f"Analysis {analysis_id!r}: {len(missing)} of its {len(stored.shared)} stored cells "
+        f"meet no source row whose key, z and SE agree (first: variant {cpra}, stored "
+        f"z={stored.z[first]:.6g} se={stored.se[first]:.6g}); its N is not guessed, and "
+        "nothing was swapped"
+    )
 
 
 def _cells_of(shared: np.ndarray, stored_shared: np.ndarray) -> np.ndarray:
@@ -899,52 +940,13 @@ def _cells_of(shared: np.ndarray, stored_shared: np.ndarray) -> np.ndarray:
     return np.where(hit, at, -1)
 
 
-def _prove(
-    sink: SampleSizeSink, row: ManifestRow, stored: StoredCells, cell: np.ndarray,
-    cpras: Sequence[str], z: np.ndarray, se: np.ndarray,
-) -> None:
-    """Hold every matched row to its cell; stop at the first that disagrees."""
-    at = np.flatnonzero(cell >= 0)
-    cells = cell[at]
-    for part, encoding in enumerate(sink.encodings()):
-        mine = at[stored.part[cells] == part]
-        standardised = PhenotypeSd.dividing_by(row.se_divisor).standardised(
-            np.asarray(se[mine], dtype=np.float32), 0, 1
-        )
-        compared = compare_cells(
-            encoding, stored.z[cell[mine]], stored.se[cell[mine]], z[mine], standardised
-        )
-        if len(compared.disagreeing):
-            raise _mismatch(row.trait_id, compared, stored, cell, mine, cpras, z, se)
-
-
-def _mismatch(
-    analysis_id: str, compared: CellComparison, stored: StoredCells, cell: np.ndarray,
-    mine: np.ndarray, cpras: Sequence[str], z: np.ndarray, se: np.ndarray,
-) -> CellMismatch:
-    first = int(compared.disagreeing[0])
-    row = int(mine[first])
-    held = int(cell[row])
-    return CellMismatch(
-        f"Analysis {analysis_id!r}, variant {cpras[row]}: the store holds z="
-        f"{stored.z[held]:.6g} se={stored.se[held]:.6g}, and the source row gives z="
-        f"{z[row]:.6g} se={se[row]:.6g} (expected stored z={compared.z_ref[first]:.6g} "
-        f"se={compared.se_ref[first]:.6g}); {len(compared.disagreeing)} cell(s) disagree. "
-        "Nothing was swapped"
-    )
-
-
 def _judged(context: _Context, row: ManifestRow, index: int, matched: _Matched) -> AnalysisRepair:
     """The matched rows' N judged as the builder judges them, across every component
     (`judge_sample_sizes`), and, where they vary, spilled as whole counts per component."""
-    hit = matched.cell >= 0
-    unmatched, unreached = int((~hit).sum()), len(matched.stored.shared) - int(hit.sum())
-    _require_matched(row.trait_id, len(matched.cpras), unmatched, unreached)
-    rows = np.flatnonzero(hit)
-    rows = rows[np.argsort(matched.cell[rows], kind="stable")]
+    rows = np.arange(len(matched.cell))
     found = AnalysisRepair(
-        row.trait_id, index, "stored_constant", rows_routed=matched.rows_routed,
-        rows_matched=len(rows), rows_unmatched=unmatched, cells_unreached=unreached,
+        row.trait_id, index, "stored_constant", rows_routed=matched.rows_keyed,
+        rows_matched=len(rows), rows_unmatched=matched.rows_disagreeing, cells_unreached=0,
     )
     parts = _component_sizes(matched, rows, len(context.sink.encodings()))
     judged = judge_sample_sizes(
@@ -999,17 +1001,6 @@ class _RowNames(Sequence[str]):
 
     def __len__(self) -> int:
         return int(self._rows[-1]) + 1 if len(self._rows) else 0
-
-
-def _require_matched(analysis_id: str, routed: int, unmatched: int, unreached: int) -> None:
-    """Stop where more than `UNMATCHED_LIMIT` of an Analysis's rows meet no cell, or of
-    its cells meet no row: its routing did not reproduce the build's."""
-    if unmatched + unreached > UNMATCHED_LIMIT * max(routed, 1):
-        raise SampleSizeRepairRefusal(
-            f"Analysis {analysis_id!r}: {unmatched} of its {routed} stored rows meet no "
-            f"stored cell and {unreached} of its cells meet no row, more than "
-            f"{UNMATCHED_LIMIT:.1%}; its routing does not reproduce the build's"
-        )
 
 
 # ── The run ──────────────────────────────────────────────────────────────────────
@@ -1095,7 +1086,7 @@ def _run(
         ):
             assert cpra is not None and naming is not None
             _require_recorded_inputs(release, inputs, cpra, naming)
-            context = _context(release, inputs, cpra, naming, spill_dir)
+            context = _context(release, inputs, cpra, spill_dir)
             outcomes = list(ordered_map(
                 _repair_analysis, _selected(context, analyses), n_workers, shared=context,
             ))
@@ -1108,18 +1099,10 @@ def _run(
 
 
 def _context(
-    release: OpenGWASDBStore, inputs: RepairInputs, cpra: CpraBuild, naming: BuildDbsnp,
-    spill_dir: Path,
+    release: OpenGWASDBStore, inputs: RepairInputs, cpra: CpraBuild, spill_dir: Path,
 ) -> _Context:
     rows, rules = _manifest_rows(release, inputs)
-    authority = routing_authority(
-        inputs.variant_reference, inputs.chain_file, 0.01, cpras=True,
-        dbsnp=cpra_dbsnp_identity(naming.identity),
-    )
-    return _Context(
-        rows, rules, authority, cpra, naming, recorded_admission(release, inputs),
-        sink_for(release), release.path, spill_dir,
-    )
+    return _Context(rows, rules, cpra, sink_for(release), release.path, spill_dir)
 
 
 def _selected(context: _Context, analyses: Sequence[str] | None) -> list[int]:
@@ -1281,9 +1264,7 @@ def _repair_record(outcomes: list[AnalysisRepair], inputs: RepairInputs) -> dict
 
 __all__ = [
     "OPERATION",
-    "UNMATCHED_LIMIT",
     "AnalysisRepair",
-    "CellMismatch",
     "DenseSink",
     "ReadOnce",
     "RepairInputs",
@@ -1291,7 +1272,6 @@ __all__ = [
     "SampleSizeRepairRefusal",
     "SampleSizeSink",
     "StoredCells",
-    "recorded_admission",
     "refuse_stale_beside",
     "refuse_unrepairable",
     "repair_sample_sizes",

@@ -36,7 +36,6 @@ from opengwasdb.readers.interface import AssociationBatch, SourceReader, StreamT
 from opengwasdb.store import sample_size_repair as repair_module
 from opengwasdb.store.sample_size_repair import (
     OPERATION,
-    CellMismatch,
     ReadOnce,
     RepairInputs,
     SampleSizeRepairRefusal,
@@ -44,11 +43,13 @@ from opengwasdb.store.sample_size_repair import (
 )
 from opengwasdb.store.swap import ReleaseSwap
 from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.encoding.plan import N_MISSING
 from opengwasdb.validation.validate import validate_store
 from tests.cpra_stores import analyses_column
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 from tests.test_dense_sample_size import NOT_N
 from tests.test_dense_sample_size import STUDY as DENSE_STUDY
+from tests.test_hm_unplaced import HEADER as HM_HEADER
 
 _SSF_COLUMNS = (
     "chromosome", "base_pair_location", "effect_allele", "other_allele", "beta",
@@ -323,9 +324,10 @@ def test_a_release_lock_naming_a_dead_process_is_ignored_and_said(
     assert "ignoring the stale release lock" in caplog.text
 
 
-def test_a_source_row_that_disagrees_with_its_cell_stops_the_repair_naming_it(
-    built: tuple[Path, Path], bare: Path, genome: Path, tmp_path: Path
+def test_a_cell_whose_row_no_longer_agrees_refuses_naming_it(
+    bare: Path, genome: Path, tmp_path: Path
 ) -> None:
+    """A source row whose z is not its cell's is not its row: the cell meets none."""
     sources = tmp_path / "sources"
     sources.mkdir()
     edited = {**STUDY, "vary": [
@@ -334,38 +336,10 @@ def test_a_source_row_that_disagrees_with_its_cell_stops_the_repair_naming_it(
     ]}
     inputs = RepairInputs(write_study(sources, edited), genome, study_dbsnp(genome))
     before = _digests(bare)
-    with pytest.raises(CellMismatch) as refused:
+    with pytest.raises(SampleSizeRepairRefusal, match=r"'vary'.*1:100002:A:C.*z=2"):
         repair_sample_sizes(bare, inputs)
-    message = str(refused.value)
-    assert "'vary'" in message and "1:100002:A:C" in message
-    assert "z=2" in message and "z=9" in message
     assert _digests(bare) == before
     assert _beside(bare) == []
-
-
-def test_a_source_whose_rows_miss_their_cells_stops_the_repair(
-    bare: Path, genome: Path, tmp_path: Path
-) -> None:
-    """A stored cell no routed row reaches: the routing did not reproduce the build."""
-    sources = tmp_path / "sources"
-    sources.mkdir()
-    edited = {**STUDY, "vary": [r for r in STUDY["vary"] if r[0] != 100_004]}
-    inputs = RepairInputs(write_study(sources, edited), genome, study_dbsnp(genome))
-    with pytest.raises(SampleSizeRepairRefusal, match="meet no row"):
-        repair_sample_sizes(bare, inputs)
-
-
-def test_an_admission_that_differs_from_the_build_s_stops_the_repair(
-    bare: Path, inputs: RepairInputs
-) -> None:
-    record = _record(bare) / "admission.json"
-    data = json.loads(record.read_text(encoding="utf-8"))
-    for entry in data["analyses"]:
-        if entry["analysis_id"] == "vary":
-            entry["dropped"] = {}
-    record.write_text(json.dumps(data), encoding="utf-8")
-    with pytest.raises(SampleSizeRepairRefusal, match="does not reproduce the build's Admission"):
-        repair_sample_sizes(bare, inputs)
 
 
 def _died_before_swapping(store: Path, staged: Path, backup: Path) -> None:
@@ -448,6 +422,128 @@ def test_a_failure_while_writing_leaves_nothing_beside_the_release(
         repair_sample_sizes(bare, inputs)
     assert _digests(bare) == before
     assert _beside(bare) == []
+
+
+# ── The key join (plan 588-join): each stored cell's row, by key and z ────────────
+
+#: The main-column layout: `hm_code` beside harmonised main columns, where codes 10 and
+#: 11 declare `other_allele` the reference. Each row: position, effect, other, beta, SE,
+#: EAF, hm_code, N; the cell each forms and its N are in `JOIN_N`.
+JOIN_MAIN = [
+    # Keys to 1:100001:G:A before the row that cell holds, but its EAF is below the
+    # Analysis's MAF floor, so the build dropped it: its z (-9) is not the cell's.
+    (100_001, "A", "G", -0.9, 0.1, 0.001, "10", 9999),
+    (100_001, "A", "G", 0.2, 0.1, 0.3, "10", 1000),   # SNV, effect ALT
+    (100_003, "T", "C", 0.3, 0.1, 0.3, "12", 1100),   # SNV, effect REF, undeclared
+    (100_013, "C", "CA", 0.4, 0.1, 0.3, "10", 1200),  # code-10 deletion
+    (100_010, "TA", "T", 0.5, 0.1, 0.3, "11", 1300),  # code-11 insertion
+    (100_007, "A", "AA", 0.6, 0.1, 0.3, "10", 1400),  # deletion in AAAA, shifted left
+    (100_009, "A", "G", 0.7, 0.1, 0.3, "10", 1500),   # agreeing duplicates: the first's N
+    (100_009, "A", "G", 0.7, 0.1, 0.3, "10", 1600),
+]
+#: The `hm_*` layout's columns (`test_hm_unplaced.HEADER`), with N.
+JOIN_HM_HEADER = [*HM_HEADER, "n"]
+JOIN_HM = [
+    # Placed by the harmoniser (code 10): 1:100015:C:A, z 0.1 / 0.05.
+    ["1_100015_C_A", "rs1", "1", "100015", "C", "A", "0.1", "NA", "NA", "NA", "0.3", "10",
+     "rs1", "0.01", "1", "100015", "A", "C", "0.3", "0.1", "0.05", "NA", "NA", "NA", "2000"],
+    # Code 15, placed nowhere: read at its raw position, which dbSNP names rs14.
+    [*["NA"] * 11, "15", "rs14", "0.5", "1", "100013", "T", "C", "0.2", "0.1", "0.05",
+     "NA", "NA", "NA", "2100"],
+]
+#: Each stored cell's N, by Analysis and CPRA, worked by hand.
+JOIN_N = {
+    "main": {
+        "1:100001:G:A": 1000, "1:100003:T:C": 1100, "1:100013:CA:C": 1200,
+        "1:100010:T:TA": 1300, "1:100004:CA:C": 1400, "1:100009:G:A": 1500,
+    },
+    "hm": {"1:100015:C:A": 2000, "1:100013:C:T": 2100},
+}
+
+
+def _join_study(tmp: Path, main: list[tuple[Any, ...]] = JOIN_MAIN) -> Path:
+    """`JOIN_MAIN` and `JOIN_HM` as GWAS-SSF sources, and their manifest: `main` keeps
+    rows of MAF 0.01 or more."""
+    header = [*_SSF_COLUMNS, "hm_code", "n"]
+    lines = [[1, *row[:5], row[5], *row[6:]] for row in main]
+    (tmp / "main.tsv").write_text("".join(
+        "\t".join(map(str, line)) + "\n" for line in [header, *lines]
+    ), encoding="utf-8")
+    (tmp / "hm.tsv").write_text("".join(
+        "\t".join(line) + "\n" for line in [JOIN_HM_HEADER, *JOIN_HM]
+    ), encoding="utf-8")
+    manifest = tmp / "manifest.tsv"
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\toriginal_sd\tsource_assembly\tsource_reader_capability\tmaf_threshold\n"
+        + "".join(
+            f"{a}\t{tmp / f'{a}.tsv'}\t{a}\t10000\tsd\tdeclared_standardised\t\thg38"
+            f"\topengwasdb.gwas-ssf\t{maf}\n" for a, maf in (("main", "0.01"), ("hm", "NaN"))
+        ),
+        encoding="utf-8",
+    )
+    return manifest
+
+
+@pytest.fixture(scope="module")
+def joined(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """(the join study as the N-aware build writes it, the same release without N)."""
+    tmp = tmp_path_factory.mktemp("join-study")
+    manifest = _join_study(tmp)
+    with_n = build(manifest, tmp / "with-n" / "dense.opengwasdb", genome)
+    bare = tmp / "bare" / "dense.opengwasdb"
+    shutil.copytree(with_n, bare)
+    strip_n(bare)
+    return with_n, bare
+
+
+def _n_by_cpra(store: Path) -> dict[str, dict[str, int]]:
+    """Each flagged Analysis's stored N, by the CPRA of each row that holds one."""
+    from ogquery.cpra_sidecar import CpraSidecar
+
+    grid = _grid(store)
+    sidecar = CpraSidecar.open(store)
+    assert sidecar is not None
+    cpras = [str(c) for c in sidecar.alids(np.arange(grid.shape[0]))]
+    ids = {int(r["analysis_index"]): r["analysis_id"]
+           for r in read_analyses(store / "analyses.tsv").rows}
+    flagged = _manifest(store)["encoding"]["n_grid"]["analysis_index"]
+    return {
+        ids[index]: {cpras[i]: int(grid[i, j]) for i in np.flatnonzero(grid[:, j] != N_MISSING)}
+        for j, index in enumerate(flagged)
+    }
+
+
+def test_the_join_study_is_built_with_every_case_s_cell(joined: tuple[Path, Path]) -> None:
+    assert _n_by_cpra(joined[0]) == JOIN_N
+
+
+def test_the_join_finds_each_cell_s_row_by_key_and_z(
+    joined: tuple[Path, Path], genome: Path, tmp_path: Path
+) -> None:
+    store = tmp_path / "release" / "dense.opengwasdb"
+    shutil.copytree(joined[1], store)
+    manifest = joined[0].parent.parent / "manifest.tsv"
+    run = repair_sample_sizes(store, RepairInputs(manifest, genome, study_dbsnp(genome)))
+    assert run.flagged == ["main", "hm"]
+    assert _n_by_cpra(store) == JOIN_N
+    main = next(a for a in run.analyses if a.analysis_id == "main")
+    assert (main.rows_matched, main.rows_unmatched) == (6, 1)
+
+
+def test_a_cell_no_row_reaches_refuses_its_analysis_by_name(
+    joined: tuple[Path, Path], genome: Path, tmp_path: Path
+) -> None:
+    store = tmp_path / "release" / "dense.opengwasdb"
+    shutil.copytree(joined[1], store)
+    source = tmp_path / "source"
+    source.mkdir()
+    without = [row for row in JOIN_MAIN if row[0] != 100_010]
+    manifest = _join_study(source, without)
+    before = _digests(store)
+    with pytest.raises(SampleSizeRepairRefusal, match=r"'main'.*1:100010:T:TA.*z=5"):
+        repair_sample_sizes(store, RepairInputs(manifest, genome, study_dbsnp(genome)))
+    assert _digests(store) == before
 
 
 class _Batches:
