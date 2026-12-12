@@ -33,6 +33,8 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
    and the backup goes; the backup alone or with the copy, the original is put back and
    the repair runs afresh. Any other combination is refused untouched. `--into PATH`
    publishes the copy at a new path and swaps nothing; only it takes `--analyses`.
+   `--prove-only` stops before the copy: it reads, routes, proves and judges, and writes
+   nothing but its spill.
 2. **Refused before anything is written**: a Reference-Completed release (its imputed
    SEs were made without N; repair the Observed-Only release, then complete it again), a
    release already carrying N (a declared grid or plane, `provenance.sample_size`, or a
@@ -66,8 +68,9 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
    `layouts.dense.sample_size`'s. A layout reads its cells and writes its N through
    one seam, `SampleSizeSink`. The Dense sink spills each flagged Analysis's codes, one
    `uint32` column per Analysis, beside the staged copy, and writes the `n` grid one
-   100,000-row band at a time, so memory never holds the grid. The Hybrid sink adds the
-   Ragged Overflow's `n` plane through #586's writer.
+   100,000-row band at a time, so memory never holds the grid. The Hybrid sink reads the
+   Dense Component through `dense_to_shared.npy` and the Overflow's CSR rows now. It will
+   write the Overflow's `n` plane through #586's writer.
 7. **Recorded as a new release.** A fresh `release_id` and `created_at` on every
    manifest. `provenance.sample_size` as the builder writes it, and
    `provenance.sample_size_repair`: the command, engine version and inputs, the flagged

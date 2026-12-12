@@ -460,3 +460,52 @@ def test_the_command_refuses_with_exit_1(bare: Path, inputs: RepairInputs) -> No
     ])
     assert result.exit_code == 1
     assert "--into" in result.output
+
+
+@pytest.fixture(scope="module")
+def hybrid(
+    built: tuple[Path, Path], genome: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """The study as a Hybrid on `none`'s sites, as `build-hybrid` writes it before #586:
+    with no N. `vary` spans both components, one row on the panel and four overflow, and
+    the panel's rows are not the shared axis's first, so `dense_to_shared` moves them."""
+    tmp = tmp_path_factory.mktemp("repair-hybrid")
+    manifest = built[0].parent.parent / "manifest.tsv"
+    panel = tmp / "panel.tsv"
+    lines = manifest.read_text(encoding="utf-8").splitlines(True)
+    panel.write_text(lines[0] + next(line for line in lines if line.startswith("none\t")))
+    reference = tmp / "panel.variant-ref.tsv.gz"
+    dbsnp = str(study_dbsnp(genome))
+    extracted = CliRunner().invoke(app, [
+        "extract-variant-reference", str(panel), "--output-path", str(reference),
+        "--byte-genome", str(genome), "--dbsnp", dbsnp,
+    ])
+    assert extracted.exit_code == 0, extracted.output
+    store = tmp / "hybrid.opengwasdb"
+    result = CliRunner().invoke(app, [
+        "build-hybrid", str(manifest), str(store), "--variant-reference", str(reference),
+        "--byte-genome", str(genome), "--dbsnp", dbsnp, "--store-id", "h", "--release-id", "r",
+        "--admission-record", str(_record(store)),
+    ])
+    assert result.exit_code == 0, result.output
+    return store
+
+
+def test_prove_only_matches_every_row_of_a_hybrid_across_both_components(
+    hybrid: Path, genome: Path, built: tuple[Path, Path]
+) -> None:
+    reference = hybrid.parent / "panel.variant-ref.tsv.gz"
+    inputs = RepairInputs(
+        built[0].parent.parent / "manifest.tsv", genome, study_dbsnp(genome), reference,
+    )
+    dense_rows = len(np.load(hybrid / "dense" / "dense_to_shared.npy"))
+    assert dense_rows == 2
+    before = _digests(hybrid)
+    run = repair_sample_sizes(hybrid, inputs, prove_only=True)
+    assert run.flagged == FLAGGED
+    vary = next(a for a in run.analyses if a.analysis_id == "vary")
+    assert (vary.rows_matched, vary.rows_unmatched, vary.cells_unreached) == (5, 0, 0)
+    assert _digests(hybrid) == before
+    assert _beside(hybrid) == []
+    with pytest.raises(SampleSizeRepairRefusal, match="#586"):
+        repair_sample_sizes(hybrid, inputs)

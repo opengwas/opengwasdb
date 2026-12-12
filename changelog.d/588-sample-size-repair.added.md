@@ -7,7 +7,8 @@ z and SE against its stored cell. It then writes the `n` grid the N-aware builde
 have written, by row bands from per-Analysis spills, into a staged (reflink) copy. The
 copy is stamped as a new release (`provenance.sample_size_repair`, a `lineage` entry),
 validated, and swapped in. Every run first recovers an interrupted swap. `--into` writes
-the copy elsewhere and swaps nothing; only it takes `--analyses`. A Reference-Completed
+the copy elsewhere and swaps nothing; only it takes `--analyses`. `--prove-only` reads,
+routes, proves and judges, and writes nothing; it reads a Hybrid already. A Reference-Completed
 release, one already carrying N, one before 0.4.0, and one with another tool's stale
 artefact beside it are refused before anything is written. A Hybrid release waits on
 #586's Overflow `n` writer. The fidelity comparison `validate` uses is now public

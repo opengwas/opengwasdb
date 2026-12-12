@@ -411,6 +411,66 @@ def _save(path: Path, values: np.ndarray) -> None:
     tmp.replace(path)
 
 
+@dataclass(frozen=True)
+class HybridSink:
+    """A Hybrid release's cells: its Dense Component's grid, whose rows map to the
+    shared axis through `dense_to_shared.npy`, and its root's Ragged Overflow, one CSR
+    row per association. Writing the Overflow's `n` plane is #586's writer's."""
+
+    release: Path
+    dense: DenseSink
+    root_encoding: StoreEncoding
+
+    def encodings(self) -> tuple[StoreEncoding, ...]:
+        return (self.dense.encoding, self.root_encoding)
+
+    def stored(self, analysis_index: int) -> StoredCells:
+        dense = self.dense.stored(analysis_index)
+        overflow = _overflow_cells(self.release, self.root_encoding, analysis_index)
+        parts = [dense, overflow]
+        shared = np.concatenate([p.shared for p in parts])
+        order = np.argsort(shared, kind="stable")
+        if len(shared) and np.any(np.diff(shared[order]) == 0):
+            raise SampleSizeRepairRefusal(
+                f"{self.release}: Analysis {analysis_index} has a variant stored in both "
+                "its Dense Component and its Overflow"
+            )
+        return StoredCells(
+            shared[order], np.concatenate([p.part for p in parts])[order],
+            np.concatenate([p.place for p in parts])[order],
+            np.concatenate([p.z for p in parts])[order],
+            np.concatenate([p.se for p in parts])[order],
+        )
+
+    def spill(self, spill_dir: Path, analysis_index: int, part: np.ndarray,
+              place: np.ndarray, codes: np.ndarray) -> None:
+        self.dense.spill(spill_dir, analysis_index, part, place, codes)
+        rows = part == 1
+        _save(spill_dir / f"{analysis_index}.overflow.npy",
+              np.stack([place[rows].astype(np.int64), codes[rows].astype(np.int64)]))
+
+    def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
+        raise SampleSizeRepairRefusal(
+            f"{self.release} is a Hybrid release: its Ragged Overflow's `n` plane writer is "
+            "opengwas/opengwasdb#586's, which this engine does not carry yet"
+        )
+
+
+def _overflow_cells(release: Path, encoding: StoreEncoding, analysis_index: int) -> StoredCells:
+    """One Analysis's present Overflow rows: each one's CSR position is its place."""
+    from ogquery.associations.csr import CsrReader
+
+    reader = CsrReader.open(release, encoding, source=f"Overflow of {release}")
+    found = reader.inspect(Cells.analysis(analysis_index), expect_spaces=reader.spaces)
+    z, se = np.asarray(found.z, np.float64), np.asarray(found.se, np.float64)
+    held = np.flatnonzero(present_cells(z, se))
+    start = int(reader.structure.offsets[analysis_index])
+    return StoredCells(
+        np.asarray(found.variant_index, np.int64)[held], np.ones(len(held), np.int8),
+        start + held, z[held], se[held],
+    )
+
+
 def sink_for(release: OpenGWASDBStore) -> SampleSizeSink:
     """The release's layout's sink; a layout the repair cannot write is refused."""
     layout = release.manifest.primary_layout
@@ -419,10 +479,12 @@ def sink_for(release: OpenGWASDBStore) -> SampleSizeSink:
             release.path, release.path, release.manifest.encoding, _grid_rows(release)
         )
     if layout is PrimaryStorageLayout.HYBRID:
-        raise SampleSizeRepairRefusal(
-            f"{release.path} is a Hybrid release: its Ragged Overflow's `n` plane writer is "
-            "opengwas/opengwasdb#586's, which this engine does not carry yet"
+        component = release.dense_component()
+        dense = DenseSink(
+            release.path, component.path, component.manifest.encoding, _grid_rows(component),
+            np.load(component.path / "dense_to_shared.npy").astype(np.int64),
         )
+        return HybridSink(release.path, dense, release.manifest.encoding)
     raise SampleSizeRepairRefusal(
         f"{release.path} is a {layout.value} release; the repair writes Dense and Hybrid ones"
     )
@@ -835,27 +897,46 @@ def repair_sample_sizes(
     analyses: Sequence[str] | None = None,
     n_workers: int = 1,
     validate: bool = True,
+    prove_only: bool = False,
 ) -> RepairRun:
     """Repair the release at ``store_path`` (module docstring); ``into`` writes the
-    repaired copy there instead and swaps nothing, and only it takes ``analyses``."""
+    repaired copy there instead and swaps nothing, and only it takes ``analyses``.
+    ``prove_only`` reads, routes, proves and judges every Analysis, spilling beside the
+    release, and stages, writes and swaps nothing: what a run would flag, and whether
+    every row meets its cell, before a copy is made."""
     started = time.perf_counter()
     source = Path(store_path).resolve()
-    if analyses is not None and into is None:
-        raise SampleSizeRepairRefusal(
-            "--analyses repairs a subset, which is never swapped into a release: give --into"
-        )
+    mode = _Mode(into=into is not None, validate=validate, prove_only=prove_only)
+    mode.refuse_subset(analyses)
     target = source if into is None else Path(into).resolve()
     swap = ReleaseSwap(target, OPERATION)
     landed, recovered = _settle_last_run(swap)
-    if landed and into is None:
+    if landed and not mode.into:
         # The last run died after its swap, before removing the original: it is done.
         return RepairRun(str(source), str(target), time.perf_counter() - started, recovered, [])
-    if into is not None and target.exists():
+    if mode.into and target.exists():
         raise SampleSizeRepairRefusal(f"--into {target} exists; nothing was written")
     release = refuse_unrepairable(source)
     refuse_stale_beside(target, swap)
-    run = _run(release, inputs, swap, analyses, n_workers, into is not None, validate)
+    run = _run(release, inputs, swap, analyses, n_workers, mode)
     return replace(run, seconds=time.perf_counter() - started, recovered=recovered)
+
+
+@dataclass(frozen=True)
+class _Mode:
+    """How a run ends: swapped in, published at ``into``, or proven and left unwritten."""
+
+    into: bool
+    validate: bool
+    prove_only: bool
+
+    def refuse_subset(self, analyses: Sequence[str] | None) -> None:
+        """A subset is never swapped into a release: it is published elsewhere or proven."""
+        if analyses is not None and not (self.into or self.prove_only):
+            raise SampleSizeRepairRefusal(
+                "--analyses repairs a subset, which is never swapped into a release: give "
+                "--into"
+            )
 
 
 def _settle_last_run(swap: ReleaseSwap) -> tuple[bool, str | None]:
@@ -878,7 +959,7 @@ def _discard_spill(target: Path) -> None:
 
 def _run(
     release: OpenGWASDBStore, inputs: RepairInputs, swap: ReleaseSwap,
-    analyses: Sequence[str] | None, n_workers: int, into: bool, validate: bool,
+    analyses: Sequence[str] | None, n_workers: int, mode: _Mode,
 ) -> RepairRun:
     spill_dir = _spill_dir(swap.release)
     spill_dir.mkdir()
@@ -892,7 +973,10 @@ def _run(
             outcomes = list(ordered_map(
                 _repair_analysis, _selected(context, analyses), n_workers, shared=context,
             ))
-        return _publish(release, swap, outcomes, context, inputs, into=into, validate=validate)
+        if mode.prove_only:
+            return RepairRun(str(release.path), str(swap.release), 0.0, None, outcomes,
+                             peak_rss_bytes=_peak_rss())
+        return _publish(release, swap, outcomes, context, inputs, mode)
     finally:
         shutil.rmtree(spill_dir, ignore_errors=True)
 
@@ -942,7 +1026,7 @@ def _staged_copy(release: Path, staged: Path) -> _Copied:
 
 def _publish(
     release: OpenGWASDBStore, swap: ReleaseSwap, outcomes: list[AnalysisRepair],
-    context: _Context, inputs: RepairInputs, *, into: bool, validate: bool,
+    context: _Context, inputs: RepairInputs, mode: _Mode,
 ) -> RepairRun:
     """Stage the copy, write it, stamp it, validate it, and swap or publish it."""
     flagged = [o.analysis_index for o in outcomes if o.flagged]
@@ -950,12 +1034,12 @@ def _publish(
     try:
         context.sink.write(swap.staged, flagged, context.spill_dir)
         release_id = _stamp(release, swap.staged, outcomes, context, inputs)
-        if validate:
+        if mode.validate:
             _require_valid(swap.staged, swap.release)
     except Exception:
         shutil.rmtree(swap.staged, ignore_errors=True)
         raise
-    if into:
+    if mode.into:
         publish_staged(swap)
     else:
         swap_release(swap)

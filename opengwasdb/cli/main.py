@@ -2892,6 +2892,13 @@ _REPAIR_ANALYSES = Annotated[
     str | None,
     typer.Option("--analyses", help="With --into only: a comma-separated subset of analysis_id."),
 ]
+_REPAIR_PROVE_ONLY = Annotated[
+    bool,
+    typer.Option(
+        "--prove-only",
+        help="Read, route, prove and judge every Analysis; stage, write and swap nothing.",
+    ),
+]
 _REPAIR_WORKERS = Annotated[
     int, typer.Option("--n-workers", min=1, help="How many Analyses are read at once.")
 ]
@@ -2911,6 +2918,7 @@ def repair_sample_sizes_command(
     into: _REPAIR_INTO = None,
     analyses: _REPAIR_ANALYSES = None,
     n_workers: _REPAIR_WORKERS = 1,
+    prove_only: _REPAIR_PROVE_ONLY = False,
 ) -> None:
     """Write per-variant N into a 0.4.0 release built without it, as the N-aware builder
     would have (issue #588, spec §21.4): re-read the Analyses whose source N varies,
@@ -2929,7 +2937,8 @@ def repair_sample_sizes_command(
     subset = None if analyses is None else [a for a in analyses.split(",") if a]
     try:
         run = repair_sample_sizes(
-            store_path, inputs, into=into, analyses=subset, n_workers=n_workers
+            store_path, inputs, into=into, analyses=subset, n_workers=n_workers,
+            prove_only=prove_only,
         )
     except SampleSizeRepairRefusal as exc:
         typer.echo(f"error: {exc}", err=True)
