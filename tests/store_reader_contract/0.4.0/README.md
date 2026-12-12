@@ -90,6 +90,7 @@ makes it:
   `encoding.n` beside its `int8_residual` SE, its Overflow `n` plane holding the missing
   code in every cell. `hybrid_completed` is completed from the Hybrid built without `SS`,
   as `dense_completed` is, since `complete-hybrid` does not yet carry N (#587).
+  `ragged_observed`'s GWAS-SSFs report no N, so every Analysis is `analysis_level`.
 - **Clumps** (spec §18.1). Each release's 5e-8 tier is clumped against the Genotype Store
   (`opengwasdb clump` with it as EUR's LD resource, at the default 8,000 kb), so its MT
   rows clump at MT's own n and t_far. `a` has Clumps of two rows on chromosome 1, on X
