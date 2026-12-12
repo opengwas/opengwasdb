@@ -34,7 +34,14 @@ import zarr
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
+from opengwasdb.layouts.hybrid import build as hybrid_build
+from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest, resume_hybrid_build
+from opengwasdb.layouts.hybrid.checkpoint import (
+    BUILD_PARAMS,
+    CHECKPOINT_FORMAT_VERSION,
+    SPILL_DIR,
+    checkpoint_dir_for,
+)
 from opengwasdb.layouts.hybrid.sample_size import write_dense_grid
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore
@@ -131,7 +138,10 @@ def write_study(
     return manifest
 
 
-def build_study(tmp: Path, genome: Path, manifest: Path, *, extract: Path | None = None) -> Path:
+def build_study(
+    tmp: Path, genome: Path, manifest: Path, *, extract: Path | None = None,
+    **overrides: Any,
+) -> Path:
     chain = write_two_strand_chain(tmp / "two_strand.chain")
     reference = tmp / "study.variant-ref.tsv.gz"
     result = CliRunner().invoke(app, [
@@ -147,7 +157,7 @@ def build_study(tmp: Path, genome: Path, manifest: Path, *, extract: Path | None
     build_hybrid_from_vcf_manifest(
         manifest, store, variant_reference=reference, reference_panel=panel,
         chain_file=chain, store_id="n", release_id="r1", byte_genome=genome,
-        dbsnp=study_dbsnp(genome),
+        dbsnp=study_dbsnp(genome), **overrides,
     )
     return store
 
@@ -519,6 +529,69 @@ def test_a_0_3_hybrid_whose_n_varies_is_refused_rather_than_dropping_it(
             manifest, tmp_path / "hybrid.opengwasdb", reference_panel=panel,
             store_id="n", release_id="r1",
         )
+
+
+def _checkpoint_interrupted_at_the_plan(
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """The study built with `--checkpoint` until its plan fails, after Pass 2, the fold
+    and orientation have recorded their phases: the checkpoint a resume re-enters, the
+    judge still to read each column's N from its spills."""
+    def _explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated crash in the plan")
+
+    monkeypatch.setattr(hybrid_build, "_plan_joint_encoding", _explode)
+    with pytest.raises(RuntimeError, match="simulated crash in the plan"):
+        build_study(tmp, genome, write_study(tmp), checkpoint=True)
+    monkeypatch.undo()
+    checkpoint = checkpoint_dir_for(tmp / "hybrid.opengwasdb")
+    assert (checkpoint / "phases").exists() or any(checkpoint.iterdir()), (
+        "fixture: the failed build left a checkpoint"
+    )
+    return checkpoint
+
+
+def test_a_resumed_build_keeps_the_n_an_uninterrupted_one_does(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint = _checkpoint_interrupted_at_the_plan(tmp_path, genome, monkeypatch)
+    resume_hybrid_build(checkpoint)
+    resumed = tmp_path / "hybrid.opengwasdb"
+    assert analyses_column(resumed, "sample_size_scope") == analyses_column(
+        store, "sample_size_scope"
+    )
+    assert dense_n(resumed) == dense_n(store)
+    assert overflow_n(resumed) == overflow_n(store)
+
+
+def test_a_resume_refuses_a_checkpoint_that_lost_an_n_spill_naming_it(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spill holding a column's Dense N, lost after the fold, is refused by name: read
+    through, it would leave that Analysis judged on its Overflow alone, and publish a
+    varying N as `analysis_level`, which `validate` cannot tell (ADR 0053, ADR 0117)."""
+    checkpoint = _checkpoint_interrupted_at_the_plan(tmp_path, genome, monkeypatch)
+    spill = checkpoint / SPILL_DIR / f"{list(STUDY).index('vary')}.sample_size.npz"
+    assert spill.exists(), "fixture: the varying Analysis spilled its Dense rows' N"
+    spill.unlink()
+    with pytest.raises(ValueError, match=rf"{spill.name}.*Start the build again"):
+        resume_hybrid_build(checkpoint)
+    assert not (tmp_path / "hybrid.opengwasdb").exists()
+
+
+def test_a_resume_refuses_a_checkpoint_from_before_builds_kept_n(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkpoint of the format before a Hybrid build kept N records no plan's
+    `keeps_n` and inventories no N spill, so a build that reads N refuses it, rather
+    than read its plan as keeping none."""
+    checkpoint = _checkpoint_interrupted_at_the_plan(tmp_path, genome, monkeypatch)
+    params = json.loads((checkpoint / BUILD_PARAMS).read_text(encoding="utf-8"))
+    assert params["format_version"] == CHECKPOINT_FORMAT_VERSION, "fixture: a current record"
+    params["format_version"] = 12
+    (checkpoint / BUILD_PARAMS).write_text(json.dumps(params), encoding="utf-8")
+    with pytest.raises(ValueError, match="format version 12"):
+        resume_hybrid_build(checkpoint)
 
 
 def test_a_splice_or_increment_of_a_hybrid_that_keeps_n_is_refused(store: Path) -> None:

@@ -101,6 +101,7 @@ from opengwasdb.layouts.dense.constants import (
     dense_layout_records,
     dense_provenance_block,
 )
+from opengwasdb.layouts.dense.sample_size import SAMPLE_SIZE_SPILL
 from opengwasdb.layouts.dense.top_hits import write_top_hit_indexes_for_store
 from opengwasdb.layouts.hybrid.checkpoint import (
     AXIS,
@@ -3139,6 +3140,7 @@ def _fold_phase(
         [
             *(f"{col}.npz" for col in range(prepared.n_analyses)),
             *(overflow_spill_name(col) for col in range(prepared.n_analyses)),
+            *_sample_size_plates(prepared.n_analyses),
         ],
     )
     mark_phase(state.path, "fold")
@@ -3238,7 +3240,7 @@ def _recorded_plan(state: CheckpointState) -> _EncodingPlan:
     return _EncodingPlan(
         encoding=StoreEncoding.from_manifest(recorded["encoding"]),
         effective_chunks=tuple(recorded["effective_chunks"]),
-        keeps_n=tuple(recorded.get("keeps_n", ())),
+        keeps_n=tuple(recorded["keeps_n"]),
         sample_size=recorded.get("sample_size"),
     )
 
@@ -4117,15 +4119,24 @@ def _require_intact_plates(state: CheckpointState, n_analyses: int) -> None:
 
 
 def _plate_names(state: CheckpointState, n_analyses: int) -> list[str]:
-    """The plates the phases after the recorded one will read."""
+    """The plates the phases after the recorded one will read: each column's Dense N
+    (`_sample_size_plates`) until the plan has judged it and written the grid."""
     dense = [f"{col}.npz" for col in range(n_analyses)]
+    sizes = [] if state.has("plan") else _sample_size_plates(n_analyses)
     if state.has("fold"):
         overflow = [overflow_spill_name(col) for col in range(n_analyses)]
-        return overflow if state.has("dense_bands") else [*dense, *overflow]
+        return overflow if state.has("dense_bands") else [*dense, *overflow, *sizes]
     unknown: list[str] = []
     for col in _pending_columns(state, n_analyses):
         unknown.extend((f"{col}.unk.npz", f"{col}.unk.raw"))
-    return [*dense, *unknown]
+    return [*dense, *unknown, *sizes]
+
+
+def _sample_size_plates(n_analyses: int) -> list[str]:
+    """Each column's Dense rows' N spill (`spill_column_sizes`), which the plan's judge
+    reads with the Overflow's N its `.ovf` plate holds (ADR 0117): a column without one
+    holds no N, so only a recorded one is required."""
+    return [f"{col}{SAMPLE_SIZE_SPILL}" for col in range(n_analyses)]
 
 
 def _pending_columns(state: CheckpointState, n_analyses: int) -> list[int]:

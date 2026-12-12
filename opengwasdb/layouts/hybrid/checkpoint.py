@@ -155,7 +155,14 @@ __all__ = [
 #: chromosome, as ``lift_rsid_disagrees``. A format-11 checkpoint's axis and spills hold
 #: those rows, and its Admission parts never counted the reason; it is refused and the
 #: build starts again.
-CHECKPOINT_FORMAT_VERSION = 12
+#:
+#: **13** (opengwasdb#586): a 0.4.0 build keeps each varying Analysis's per-variant N
+#: (ADR 0117). Its spills carry each row's N, each column's Dense rows' N in its own
+#: `{col}.sample_size.npz`, which the plate inventory records until the plan has judged
+#: them, and its plan records the Analyses that keep N (`keeps_n`). A format-12
+#: checkpoint's spills hold no N and its plan no `keeps_n`; read through, it would
+#: publish every Analysis as keeping none, so it is refused and the build starts again.
+CHECKPOINT_FORMAT_VERSION = 13
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"

@@ -17,3 +17,7 @@ blank, and its manifest honours `sample_size_column_exclusion_reason`.
 `complete-dense` and `complete-hybrid` refuse a source that keeps per-variant N, naming it and
 opengwas/opengwasdb#587, before they write anything, where they wrote a release `validate` then
 refused. A splice or Increment of such a release is refused, naming #587.
+
+A `build-hybrid --checkpoint` record is now format 13: it inventories each column's spilled N, so a
+resume refuses a checkpoint that lost one, by name, and refuses a format-12 checkpoint, whose
+spills hold no N, rather than publish its Analyses as keeping none.
