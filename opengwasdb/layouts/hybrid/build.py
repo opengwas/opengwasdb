@@ -186,7 +186,6 @@ from opengwasdb.layouts.hybrid.overflow_spills import (
 from opengwasdb.layouts.hybrid.sample_size import (
     component_encodings,
     judge_hybrid_sample_sizes,
-    refuse_unkept,
     spill_column_sizes,
     write_dense_grid,
 )
@@ -220,7 +219,11 @@ from opengwasdb.model.info_score_policy import (
 )
 from opengwasdb.model.maf_policy import MafPolicy, MafState
 from opengwasdb.model.p_value_test import PValueTest
-from opengwasdb.model.sample_size import SampleSizeJudgement, with_sample_size_scopes
+from opengwasdb.model.sample_size import (
+    SampleSizeJudgement,
+    refuse_unkept,
+    with_sample_size_scopes,
+)
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
 from opengwasdb.readers.interface import StreamTally
 from opengwasdb.readers.registry import open_source, open_source_flagging_unplaced
@@ -3210,7 +3213,7 @@ def _judge_sample_sizes(prepared: _PreparedBuild, options: _BuildOptions) -> Sam
     )
     if options.increment_of is not None:
         refuse_unkept(
-            judged.flagged, prepared.analyses,
+            judged.flagged, [analysis.analysis_id for analysis in prepared.analyses],
             "an Increment cannot yet keep (opengwas/opengwasdb#586)",
         )
     return judged

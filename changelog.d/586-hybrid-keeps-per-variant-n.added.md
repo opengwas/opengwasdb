@@ -7,3 +7,9 @@ off-reference fold. The Dense Component declares `encoding.n_grid`, the root
 `encoding.n`, and `ogdb validate` checks the pair. `analyses.tsv` now reads
 `analysis_level` where `sample_size_scope` was blank. A 0.3-series Hybrid, or an
 Increment, whose Analyses would keep N is refused rather than dropping them.
+
+A 0.4.0 `build-ragged-ssf` release keeps the same N by the same rules: each `variant_level`
+Analysis's rows' N in the `n` plane (`encoding.n`), its first row's where a site's rows
+collapse; every other Analysis's cells hold the missing code, and a release with no varying N
+declares no plane. Its `analyses.tsv` reads `analysis_level` where `sample_size_scope` was
+blank, and its manifest honours `sample_size_column_exclusion_reason`.

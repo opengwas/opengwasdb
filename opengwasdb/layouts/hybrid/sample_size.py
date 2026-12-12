@@ -41,6 +41,7 @@ from opengwasdb.model.sample_size import (
     SampleSizeSource,
     StoredSampleSizes,
     judge_sample_sizes,
+    refuse_unkept,
     varies,
 )
 from opengwasdb.store_reader.encoding.plan import (
@@ -55,7 +56,6 @@ __all__ = [
     "OVERFLOW",
     "component_encodings",
     "judge_hybrid_sample_sizes",
-    "refuse_unkept",
     "spill_column_sizes",
     "write_dense_grid",
 ]
@@ -141,7 +141,7 @@ def judge_hybrid_sample_sizes(
     if not grid:
         refuse_unkept(
             [index for index in stored if varies(*(part.n for part in stored[index]))],
-            analyses,
+            [analysis.analysis_id for analysis in analyses],
             "only a 0.4.0 release stores (ADR 0117); build with --byte-genome and --dbsnp",
         )
         return SampleSizeJudgement((), {}, {}, None)
@@ -190,11 +190,3 @@ def component_encodings(
     dense = replace(encoding, n=None, n_grid=NGridEncoding(tuple(flagged)) if keeps else None)
     root = replace(encoding, n=NEncoding() if keeps else None, n_grid=None)
     return dense, root
-
-
-def refuse_unkept(flagged: Sequence[int], analyses: Sequence[Analysis], why: str) -> None:
-    """Refuse a build that would drop the per-variant N of ``flagged`` (by
-    `analysis_index`) rather than drop them: ``why`` says what cannot keep it."""
-    if flagged:
-        ids = ", ".join(analyses[index].analysis_id for index in flagged)
-        raise ValueError(f"Analyses {ids} hold a per-variant N, which {why}")

@@ -95,6 +95,9 @@ neither and is unchanged, apart from `analyses.tsv`'s `sample_size_scope`, which
 the lift (ogquery before opengwas/opengwasdb#586's 7658f09) refuses an `encoding` block
 that declares `n` beside `int8_residual` SE, so it refuses such a Hybrid rather than
 misreading it; one that knows the lift reads every association, and the Overflow's N.
+A 0.4.0 `build-ragged-ssf` release keeps the same N in its `n` plane, which every Ragged
+reader already knows; its `analyses.tsv` likewise reads `analysis_level` where it was
+blank.
 
 **#568 adds `observed_maf_floor` to a 0.4.0 Observed-Only release's `analyses.tsv`, and
 `format_version` stays 0.4.0** (spec §7a, §21.1). The column records each Analysis's

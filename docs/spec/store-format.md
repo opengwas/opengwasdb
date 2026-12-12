@@ -2598,12 +2598,13 @@ holding at least one per-association N declares
 per-Analysis figure its manifest supplied.
 
 A 0.4.0 **Dense** release keeps each source's own row N where it varies (ADR 0117,
-#585), and so does a 0.4.0 **Hybrid**, in both its components (#586, §6a). A row's N is the one its source reports: a GWAS-SSF's, Column Map's or
+#585), and so do a 0.4.0 **Hybrid**, in both its components, and a 0.4.0 **Ragged**
+release `build-ragged-ssf` writes, in its `n` plane (#586, §6a). A row's N is the one its source reports: a GWAS-SSF's, Column Map's or
 association TSV's N column, or a GWAS-VCF's FORMAT `SS` where its header declares the
 tag, read as the file spells it rather than as a 32-bit float (`.` missing; any other
 cell that is not a finite number refuses the build, naming the record). It is never derived from anything else, so a source with neither
 reports none. The rules, applied by every Dense build (`build-dense`, `build-dense-vcf`)
-and `build-hybrid` to the cells it stores (after normalisation, Association Admission
+`build-hybrid` and `build-ragged-ssf` to the cells it stores (after normalisation, Association Admission
 and duplicate resolution, so a dropped row's N goes with it, a collapsed site keeps its
 first row's, and a lift's allele swap leaves it as it is; in a Hybrid, the off-reference
 fold too, which keeps each row's own N and a collapsed key's first row's). A Hybrid's
@@ -2628,8 +2629,9 @@ is one figure and whose Overflow N is another varies.
   A build-input manifest whose source has an `n` column that is not a sample size says
   so in `sample_size_column_exclusion_reason` (§7a); that Analysis then stores no N, and
   `provenance.sample_size.excluded` records its id and the reason.
-- Only a 0.4.0 release holds the grid: a 0.3-series Dense or Hybrid build that would
-  write one is refused rather than dropping the N, and so, until #586's Increment
+- Only a 0.4.0 release holds the grid or, from `build-ragged-ssf`, the plane: a
+  0.3-series Dense, Hybrid or GWAS-SSF Ragged build that would write one is refused
+  rather than dropping the N, and so, until #586's Increment
   support, is an Increment of a Hybrid that would. Otherwise a 0.3-series build writes its
   Analyses' `sample_size_scope` as its manifest gave it, and none of these rules apply.
 
