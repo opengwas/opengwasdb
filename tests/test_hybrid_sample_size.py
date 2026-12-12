@@ -2,8 +2,8 @@
 
 One 0.4.0 Hybrid study, built from GWAS-VCFs whose FORMAT `SS` is each row's N, with a
 Variant Reference that a panel narrows, so an Analysis's rows reach the Dense Component
-(on the panel), the Ragged Overflow by routing (on the reference, off the panel) and the
-Ragged Overflow through the off-reference fold (on neither):
+(on the panel) and the Ragged Overflow (on the reference, off the panel, or on neither:
+a 0.4.0 build's CPRA routing places every source site in Pass 1, so it folds nothing):
 
 - `vary`, on hg19 chr3 and lifted, Dense only: its N varies; a lift swaps one row, which
   keeps its N; a duplicate collapses to its first row's N; an SE-0 row is dropped with its
@@ -12,8 +12,11 @@ Ragged Overflow through the off-reference fold (on neither):
   both components, it varies.
 - `const`: 5000 on every row of both components. It keeps none.
 - `notn`: its `SS` is not a sample size, and its manifest row says so.
-- `fold`: two of its rows are off the reference, so its Overflow N reaches the store only
-  through the fold; one of them is there twice, agreeing, with two N, and keeps the first.
+- `offref`: two of its rows are off the reference, placed by Pass 1's routing; one of them
+  is there twice, agreeing, with two N, and keeps the first.
+
+A build routed by a Variant Reference alone places only what the reference names, and
+folds the rest in from the off-reference spill: `OFF_REFERENCE` is that Analysis.
 
 A flagged Analysis has a column of the Dense Component's `n` grid and its Overflow cells in
 the root's `n` plane; every other Analysis's Overflow cells hold the missing code. Every
@@ -75,16 +78,16 @@ STUDY: dict[str, tuple[str, list[Any], list[str]]] = {
         ("1", 100_003, "T", "C", 0.3, 0.1, 0.3),
     ], ["5000", "5000"]),
     "notn": ("hg38", [("1", 100_002, "A", "C", 0.2, 0.1, 0.3)], ["0.25"]),
-    "fold": ("hg38", [
+    "offref": ("hg38", [
         ("1", 100_001, "G", "A", 0.4, 0.1, 0.3),
-        # Off the reference: the fold places both in the Overflow.
+        # Off the reference: Pass 1's routing places both in the Overflow.
         ("1", 100_012, "A", "G", 0.4, 0.1, 0.3),
         ("1", 100_013, "C", "T", 0.4, 0.1, 0.3),
         ("1", 100_013, "C", "T", 0.4, 0.1, 0.3),
     ], ["7000", "7100", "7200", "7300"]),
 }
 
-#: The Analyses the Variant Reference is extracted from: `fold`'s off-reference rows are
+#: The Analyses the Variant Reference is extracted from: `offref`'s off-reference rows are
 #: in none of them.
 EXTRACTED = ("vary", "cross", "const", "notn")
 
@@ -102,12 +105,12 @@ DENSE_N = {
         "3:100002:A:C": 3000,
     },
     "cross": {"1:100001:G:A": 5000, "1:100002:A:C": 5000},
-    "fold": {"1:100001:G:A": 7000},
+    "offref": {"1:100001:G:A": 7000},
 }
 OVERFLOW_N = {
     "vary": {},
     "cross": {"1:100003:T:C": 6000},
-    "fold": {"1:100012:A:G": 7100, "1:100013:C:T": 7200},
+    "offref": {"1:100012:A:G": 7100, "1:100013:C:T": 7200},
 }
 #: Each Analysis's Overflow cells: an unflagged Analysis's hold the missing code.
 UNFLAGGED_OVERFLOW = {"const": ["1:100003:T:C"], "notn": []}
@@ -203,9 +206,9 @@ def overflow_n(store: Path) -> dict[str, dict[str, int]]:
     }
 
 
-def test_the_fixture_reaches_each_component_and_the_fold(store: Path) -> None:
-    """The study's rows are where its cases say: the panel, the routed Overflow and the
-    folded Overflow."""
+def test_the_fixture_reaches_each_component(store: Path) -> None:
+    """The study's rows are where its cases say: the panel, and the Overflow, on the
+    reference and off it."""
     assert sorted(dense_cpras(store)) == sorted(PANEL)
     shared = set(axis_cpras(store))
     assert {"1:100003:T:C", "1:100012:A:G", "1:100013:C:T"} <= shared - set(PANEL)
@@ -219,9 +222,9 @@ def test_an_analysis_whose_n_differs_only_across_components_is_variant_level(
     `const`'s is one figure in both, so it keeps none, in either component."""
     assert analyses_column(store, "sample_size_scope") == {
         "vary": "variant_level", "cross": "variant_level", "const": "analysis_level",
-        "notn": "analysis_level", "fold": "variant_level",
+        "notn": "analysis_level", "offref": "variant_level",
     }
-    assert set(dense_n(store)) == {"vary", "cross", "fold"}
+    assert set(dense_n(store)) == {"vary", "cross", "offref"}
     overflow = overflow_n(store)
     assert overflow["const"] == dict.fromkeys(UNFLAGGED_OVERFLOW["const"], N_MISSING)
     assert overflow["notn"] == {}
@@ -238,10 +241,62 @@ def test_each_component_stores_each_row_s_source_n_by_cpra(store: Path) -> None:
         assert overflow[analysis] == expected, analysis
 
 
-def test_the_fold_keeps_each_off_reference_row_s_n(store: Path) -> None:
-    """Seam 3: `fold`'s off-reference rows reach the Overflow through the fold, and their
-    N with them, the duplicate keeping its first row's: none is lost to NaN."""
-    assert overflow_n(store)["fold"] == {"1:100012:A:G": 7100, "1:100013:C:T": 7200}
+def test_each_off_reference_row_keeps_its_n(store: Path) -> None:
+    """`offref`'s off-reference rows reach the Overflow, and their N with them, the
+    duplicate keeping its first row's: none is lost to NaN."""
+    assert overflow_n(store)["offref"] == {"1:100012:A:G": 7100, "1:100013:C:T": 7200}
+
+
+#: An Analysis for a build routed by a Variant Reference alone, with no CPRA routing:
+#: Pass 1 places only the sites the reference names, so Pass 2 spills every other row to
+#: the off-reference spill (`{col}.unk.npz`) and the fold places it in the Overflow. Its
+#: one on-reference row reports no N: every N it has is in the folded rows, one of them
+#: there twice, agreeing, with two N, and one an indel, whose key is hashed.
+OFF_REFERENCE: tuple[str, list[Any], list[str]] = ("hg38", [
+    ("1", 100_001, "G", "A", 0.4, 0.1, 0.3),
+    ("1", 100_012, "A", "G", 0.4, 0.1, 0.3),
+    ("1", 100_013, "C", "T", 0.4, 0.1, 0.3),
+    ("1", 100_013, "C", "T", 0.4, 0.1, 0.3),
+    ("1", 100_014, "C", "CT", 0.4, 0.1, 0.3),
+], [".", "7100", "7200", "7300", "7400"])
+
+
+def test_the_off_reference_fold_carries_each_row_s_n(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows the reference does not name reach the Overflow only through the off-reference
+    spill and the fold, and each keeps its own N, the duplicate its first row's. They are
+    the Analysis's only N, so the judge sees N vary only through the fold, and refuses the
+    0.3 build, which cannot keep it: lost there, the build would publish the Analysis as
+    holding none."""
+    from opengwasdb.variants.reference import write_variant_reference
+
+    folded: list[int] = []
+    real = hybrid_build._load_off_reference
+
+    def counted(*args: Any) -> Any:
+        rows, unresolved = real(*args)
+        folded.append(0 if rows is None else len(rows[0]))
+        return rows, unresolved
+
+    monkeypatch.setattr(hybrid_build, "_load_off_reference", counted)
+    manifest = write_study(tmp_path, {"fold": OFF_REFERENCE}, opt_out={})
+    reference = tmp_path / "on-reference.variant-ref.tsv.gz"
+    write_variant_reference(
+        reference, ["1:100001:G:A"], {("1", 100_001, "G", "A"): "1:100001:G:A"},
+        reoriented=(),
+    )
+    store = tmp_path / "folded.opengwasdb"
+    with pytest.raises(ValueError, match="Analyses fold hold a per-variant N"):
+        build_hybrid_from_vcf_manifest(
+            manifest, store, variant_reference=reference, store_id="n", release_id="r1",
+            checkpoint=True,
+        )
+    assert folded == [3], "the fold resolved the three distinct off-reference keys"
+    spill = checkpoint_dir_for(store) / SPILL_DIR
+    assert not list(spill.glob("*.unk.npz")), "the fold consumed the off-reference spill"
+    with np.load(spill / "0.ovf.npz") as data:
+        assert sorted(data["n"].tolist()) == [7100.0, 7200.0, 7400.0]
 
 
 def test_the_plan_splits_by_component_and_provenance_covers_both(store: Path) -> None:
@@ -250,16 +305,16 @@ def test_the_plan_splits_by_component_and_provenance_covers_both(store: Path) ->
     assert "n" not in dense["encoding"]
     assert root["encoding"]["n"] == {"kind": "uint32"} and "n_grid" not in root["encoding"]
     block = root["provenance"]["sample_size"]
-    vary, cross, fold = block["analyses"]
-    assert [vary["analysis_id"], cross["analysis_id"], fold["analysis_id"]] == [
-        "vary", "cross", "fold",
+    vary, cross, offref = block["analyses"]
+    assert [vary["analysis_id"], cross["analysis_id"], offref["analysis_id"]] == [
+        "vary", "cross", "offref",
     ]
     assert vary["column"] == "SS" and vary["source_file"].endswith("vary.vcf")
     assert (vary["n_rows"], vary["n_missing"], vary["n_rounded"]) == (4, 1, 1)
     assert vary["max_rounding"] == 0.5
-    # Over both components: two Dense rows and one Overflow row; two and two for `fold`.
+    # Over both components: two Dense rows and one Overflow row; one and two for `offref`.
     assert (cross["n_rows"], cross["n_missing"], cross["n_rounded"]) == (3, 0, 0)
-    assert (fold["n_rows"], fold["n_missing"]) == (3, 0)
+    assert (offref["n_rows"], offref["n_missing"]) == (3, 0)
     assert block["excluded"] == [{"analysis_id": "notn", "reason": NOT_N}]
     assert "sample_size" not in dense.get("provenance", {})
 

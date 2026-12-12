@@ -204,7 +204,10 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   declares `encoding.n` and no `n_grid`; both or neither, which `hybrid.plan` checks.
   `provenance.sample_size` is the root's, over both. Each row's N goes through Pass 2's
   spills and the off-reference fold beside its z and SE, the fold keeping a collapsed
-  key's first row's. Every `n` plane, a Hybrid's Overflow and a Ragged release's, built,
+  key's first row's. A 0.4.0 build's CPRA routing places every source site in Pass 1
+  and folds nothing; a build routed by a Variant Reference alone folds, and its judge
+  sees the folded rows' N, so it refuses an Analysis whose N varies only there (decision
+  9) rather than publish it as holding none. Every `n` plane, a Hybrid's Overflow and a Ragged release's, built,
   completed or repaired in place, is written by one function, `write_sample_size_plane`
   (`layouts/ragged/zarr_csr.py`), which takes only valid `uint32` codes and refuses a
   float N or the code 0.
