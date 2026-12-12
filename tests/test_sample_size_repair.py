@@ -1,0 +1,462 @@
+"""`repair-sample-sizes` writes into a release built without per-variant N what the
+N-aware builder writes (#588, ADR 0117, spec §21.4).
+
+One 0.4.0 GWAS-SSF study, built by `build-dense-vcf`, as OGS-00011 was built: `const`
+(N the same on every row), `vary` (N varies, is missing on one row, fractional on two,
+on a duplicate row, and on a row Admission drops for its SE), `none` (no N column),
+`notn` (an `n` column the manifest says is no sample size) and `near` (N varies below
+the rounding). The release the builder writes with N is the answer. The same release
+with its N taken out, as a build before #585 left it, is what the repair is given.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import zarr
+from typer.testing import CliRunner
+
+from opengwasdb.cli.main import app
+from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+from opengwasdb.model.analyses import write_analysis_columns
+from opengwasdb.overview import refresh_overview_html
+from opengwasdb.store import sample_size_repair as repair_module
+from opengwasdb.store.sample_size_repair import (
+    OPERATION,
+    CellMismatch,
+    RepairInputs,
+    SampleSizeRepairRefusal,
+    repair_sample_sizes,
+)
+from opengwasdb.store.swap import ReleaseSwap
+from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.validation.validate import validate_store
+from tests.cpra_stores import analyses_column
+from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.test_dense_sample_size import NOT_N
+from tests.test_dense_sample_size import STUDY as DENSE_STUDY
+
+_SSF_COLUMNS = (
+    "chromosome", "base_pair_location", "effect_allele", "other_allele", "beta",
+    "standard_error", "effect_allele_frequency",
+)
+
+#: #585's study, with one more `vary` row: the same association again, collapsed, its
+#: first row's N kept. Each row: (position, effect allele = ALT, other allele = REF,
+#: beta, SE, N as the file spells it, or None for a source with no N column).
+STUDY: dict[str, list[tuple[int, str, str, float, float, str | None]]] = {
+    **DENSE_STUDY, "vary": [*DENSE_STUDY["vary"], (100_001, "A", "G", 0.2, 0.1, "7000")],
+}
+
+#: The repaired release's flagged Analyses, which the N-aware build flags too.
+FLAGGED = ["vary", "near"]
+
+
+def _gwas_ssf(rows: list[tuple[Any, ...]]) -> str:
+    """``rows`` as a GWAS-SSF file, with an `n` column where they carry N."""
+    carries_n = rows[0][5] is not None
+    header = [*_SSF_COLUMNS, *(["n"] if carries_n else [])]
+    body = [
+        [1, pos, ea, oa, beta, se, 0.3, *([n] if carries_n else [])]
+        for pos, ea, oa, beta, se, n in rows
+    ]
+    return "".join("\t".join(map(str, line)) + "\n" for line in [header, *body])
+
+
+def write_study(tmp: Path, study: dict[str, list[Any]] = STUDY) -> Path:
+    """A build manifest of ``study``'s GWAS-SSF sources, as OGS-00011's names its."""
+    lines = [
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\tsource_reader_capability\tsample_size_column_exclusion_reason"
+    ]
+    for analysis, rows in study.items():
+        source = tmp / f"{analysis}.tsv"
+        source.write_text(_gwas_ssf(rows), encoding="utf-8")
+        reason = NOT_N if analysis == "notn" else ""
+        lines.append(
+            f"{analysis}\t{source}\t{analysis}\t10000\tsd\tdeclared_standardised\thg38"
+            f"\topengwasdb.gwas-ssf\t{reason}"
+        )
+    manifest = tmp / "manifest.tsv"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return manifest
+
+
+def build(manifest: Path, store: Path, genome: Path) -> Path:
+    build_dense_from_vcf_manifest(
+        manifest, store, store_id="n", release_id="r1", byte_genome=genome,
+        dbsnp=study_dbsnp(genome),
+    )
+    return store
+
+
+def strip_n(store: Path) -> None:
+    """The release as a build before #585 left it: no grid, no declaration, no
+    `provenance.sample_size`, every Analysis `analysis_level`."""
+    shutil.rmtree(store / "data.zarr" / "n")
+    path = store / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["encoding"]["n_grid"]
+    del data["provenance"]["sample_size"]
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    n_rows = len(read_analyses(store / "analyses.tsv").rows)
+    scopes = {"sample_size_scope": ["analysis_level"] * n_rows}
+    write_analysis_columns(store / "analyses.tsv", scopes)
+    refresh_overview_html(store, read_analyses(store / "analyses.tsv"))
+
+
+@pytest.fixture(scope="module")
+def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
+
+
+@pytest.fixture(scope="module")
+def built(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """(the N-aware build, the same release built without N), with the manifest."""
+    tmp = tmp_path_factory.mktemp("repair-study")
+    manifest = write_study(tmp)
+    with_n = build(manifest, tmp / "with-n" / "dense.opengwasdb", genome)
+    bare = tmp / "bare" / "dense.opengwasdb"
+    shutil.copytree(with_n, bare)
+    shutil.copytree(_record(with_n), _record(bare))
+    strip_n(bare)
+    return with_n, bare
+
+
+def _record(store: Path) -> Path:
+    return store.with_name(f"{store.name}.admission")
+
+
+@pytest.fixture
+def bare(built: tuple[Path, Path], tmp_path: Path) -> Path:
+    """A fresh copy of the release built without N, with its Admission Record."""
+    store = tmp_path / "release" / "dense.opengwasdb"
+    shutil.copytree(built[1], store)
+    shutil.copytree(_record(built[1]), _record(store))
+    return store
+
+
+@pytest.fixture
+def inputs(built: tuple[Path, Path], genome: Path) -> RepairInputs:
+    return RepairInputs(
+        manifest=built[0].parent.parent / "manifest.tsv", byte_genome=genome,
+        dbsnp=study_dbsnp(genome),
+    )
+
+
+def _manifest(store: Path) -> dict[str, Any]:
+    return json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _grid(store: Path) -> np.ndarray:
+    return np.asarray(zarr.open_group(str(store / "data.zarr"), mode="r")["n"][:])
+
+
+def _digests(store: Path) -> dict[str, str]:
+    """Every file of a release by its relative path, hashed."""
+    return {
+        str(path.relative_to(store)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(store.rglob("*")) if path.is_file()
+    }
+
+
+def _beside(store: Path) -> list[str]:
+    return sorted(p.name for p in store.parent.iterdir() if p.name.startswith(f".{store.name}."))
+
+
+def test_the_fixture_is_a_release_with_n_and_its_twin_without(built: tuple[Path, Path]) -> None:
+    with_n, bare = built
+    assert analyses_column(with_n, "sample_size_scope") == {
+        "const": "analysis_level", "vary": "variant_level", "none": "analysis_level",
+        "notn": "analysis_level", "near": "variant_level",
+    }
+    assert _grid(with_n).shape[1] == 2
+    assert not (bare / "data.zarr" / "n").exists()
+    assert "n_grid" not in _manifest(bare)["encoding"]
+    assert set(analyses_column(bare, "sample_size_scope").values()) == {"analysis_level"}
+    assert validate_store(bare).ok
+
+
+def test_the_repaired_release_holds_what_the_n_aware_builder_writes(
+    built: tuple[Path, Path], bare: Path, inputs: RepairInputs
+) -> None:
+    with_n = built[0]
+    run = repair_sample_sizes(bare, inputs)
+    assert run.flagged == FLAGGED
+    np.testing.assert_array_equal(_grid(bare), _grid(with_n))
+    assert read_analyses(bare / "analyses.tsv").rows == read_analyses(with_n / "analyses.tsv").rows
+    repaired, answer = _manifest(bare), _manifest(with_n)
+    assert repaired["encoding"] == answer["encoding"]
+    assert repaired["provenance"]["sample_size"] == answer["provenance"]["sample_size"]
+    assert validate_store(bare).ok
+    assert _beside(bare) == []
+
+
+def test_the_repair_records_itself_as_a_new_release(bare: Path, inputs: RepairInputs) -> None:
+    before = _manifest(bare)
+    run = repair_sample_sizes(bare, inputs)
+    after = _manifest(bare)
+    assert after["release_id"] == run.release_id != before["release_id"]
+    (entry,) = after["provenance"]["lineage"]
+    assert (entry["source_release_id"], entry["added"], entry["dropped"]) == ("r1", [], [])
+    record = after["provenance"]["sample_size_repair"]
+    assert record["flagged"] == FLAGGED
+    by_id = {a["analysis_id"]: a for a in record["analyses"]}
+    assert by_id["vary"]["rows_matched"] == 5
+    assert by_id["vary"]["rows_unmatched"] == 0
+    assert by_id["none"]["outcome"] == "no_n_column"
+    assert by_id["const"]["outcome"] == "raw_constant"
+
+
+def test_into_writes_a_repaired_copy_and_leaves_the_source_as_it_was(
+    built: tuple[Path, Path], bare: Path, inputs: RepairInputs, tmp_path: Path
+) -> None:
+    before = _digests(bare)
+    into = tmp_path / "repaired" / "dense.opengwasdb"
+    into.parent.mkdir()
+    run = repair_sample_sizes(bare, inputs, into=into)
+    assert run.flagged == FLAGGED
+    assert _digests(bare) == before
+    np.testing.assert_array_equal(_grid(into), _grid(built[0]))
+    assert _beside(into) == []
+
+
+def test_into_takes_a_subset_of_analyses(
+    bare: Path, inputs: RepairInputs, tmp_path: Path
+) -> None:
+    into = tmp_path / "subset.opengwasdb"
+    run = repair_sample_sizes(bare, inputs, into=into, analyses=["vary", "const"])
+    assert [a.analysis_id for a in run.analyses] == ["const", "vary"]
+    assert analyses_column(into, "sample_size_scope")["near"] == "analysis_level"
+    assert _manifest(into)["encoding"]["n_grid"]["analysis_index"] == [1]
+
+
+def _set_manifest(store: Path, **values: Any) -> None:
+    data = _manifest(store)
+    data.update(values)
+    (store / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _completed(store: Path) -> None:
+    _set_manifest(store, completion_state="reference_completed")
+
+
+def _format_0_3(store: Path) -> None:
+    _set_manifest(store, format_version="0.3.1")
+
+
+def _carrying_n(store: Path) -> None:
+    data = _manifest(store)
+    data["encoding"]["n_grid"] = {"kind": "uint32", "analysis_index": [1]}
+    _set_manifest(store, encoding=data["encoding"])
+
+
+def _stale_beside(store: Path) -> None:
+    (store.parent / f".{store.name}.partial.tmp.124844").mkdir()
+
+
+def _live_release_lock(store: Path) -> None:
+    locks = store.parent / ".release-locks"
+    locks.mkdir()
+    (locks / "n.lock").write_text(f"pid {os.getpid()}, started 20261211T071830Z\n")
+
+
+@pytest.mark.parametrize(
+    ("damage", "named"),
+    [
+        (_completed, "Reference-Completed"),
+        (_format_0_3, "format 0.3.1"),
+        (_carrying_n, "already carries per-variant N"),
+        (_stale_beside, ".partial.tmp.124844"),
+        (_live_release_lock, "held by the live process"),
+    ],
+)
+def test_a_release_the_repair_cannot_act_on_is_refused_with_nothing_written(
+    bare: Path, inputs: RepairInputs, damage: Any, named: str
+) -> None:
+    damage(bare)
+    before = _digests(bare)
+    with pytest.raises(SampleSizeRepairRefusal, match=named):
+        repair_sample_sizes(bare, inputs)
+    assert _digests(bare) == before
+    assert [p for p in _beside(bare) if OPERATION in p] == []
+
+
+def test_analyses_without_into_is_refused(bare: Path, inputs: RepairInputs) -> None:
+    with pytest.raises(SampleSizeRepairRefusal, match="--into"):
+        repair_sample_sizes(bare, inputs, analyses=["vary"])
+
+
+def test_a_release_lock_naming_a_dead_process_is_ignored_and_said(
+    bare: Path, inputs: RepairInputs, caplog: pytest.LogCaptureFixture
+) -> None:
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    locks = bare.parent / ".release-locks"
+    locks.mkdir()
+    (locks / "n.lock").write_text(f"pid {dead.pid}, started 20261211T071830Z\n")
+    assert repair_sample_sizes(bare, inputs).flagged == FLAGGED
+    assert "ignoring the stale release lock" in caplog.text
+
+
+def test_a_source_row_that_disagrees_with_its_cell_stops_the_repair_naming_it(
+    built: tuple[Path, Path], bare: Path, genome: Path, tmp_path: Path
+) -> None:
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    edited = {**STUDY, "vary": [
+        (pos, ea, oa, 0.9 if pos == 100_002 else beta, se, n)
+        for pos, ea, oa, beta, se, n in STUDY["vary"]
+    ]}
+    inputs = RepairInputs(write_study(sources, edited), genome, study_dbsnp(genome))
+    before = _digests(bare)
+    with pytest.raises(CellMismatch) as refused:
+        repair_sample_sizes(bare, inputs)
+    message = str(refused.value)
+    assert "'vary'" in message and "1:100002:A:C" in message
+    assert "z=2" in message and "z=9" in message
+    assert _digests(bare) == before
+    assert _beside(bare) == []
+
+
+def test_a_source_whose_rows_miss_their_cells_stops_the_repair(
+    bare: Path, genome: Path, tmp_path: Path
+) -> None:
+    """A stored cell no routed row reaches: the routing did not reproduce the build."""
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    edited = {**STUDY, "vary": [r for r in STUDY["vary"] if r[0] != 100_004]}
+    inputs = RepairInputs(write_study(sources, edited), genome, study_dbsnp(genome))
+    with pytest.raises(SampleSizeRepairRefusal, match="meet no row"):
+        repair_sample_sizes(bare, inputs)
+
+
+def test_an_admission_that_differs_from_the_build_s_stops_the_repair(
+    bare: Path, inputs: RepairInputs
+) -> None:
+    record = _record(bare) / "admission.json"
+    data = json.loads(record.read_text(encoding="utf-8"))
+    for entry in data["analyses"]:
+        if entry["analysis_id"] == "vary":
+            entry["dropped"] = {}
+    record.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(SampleSizeRepairRefusal, match="does not reproduce the build's Admission"):
+        repair_sample_sizes(bare, inputs)
+
+
+def _died_before_swapping(store: Path, staged: Path, backup: Path) -> None:
+    shutil.copytree(store, staged)
+    (staged / "half-written").write_text("a file the dead run left in its copy")
+
+
+def _died_between_renames(store: Path, staged: Path, backup: Path) -> None:
+    shutil.copytree(store, staged)
+    store.rename(backup)
+
+
+def _died_after_the_first_rename_with_no_copy(store: Path, staged: Path, backup: Path) -> None:
+    store.rename(backup)
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [_died_before_swapping, _died_between_renames, _died_after_the_first_rename_with_no_copy],
+)
+def test_the_next_run_recovers_an_interrupted_swap_and_completes(
+    built: tuple[Path, Path], bare: Path, inputs: RepairInputs, interrupt: Any
+) -> None:
+    before = _digests(bare)
+    swap = ReleaseSwap(bare, OPERATION)
+    interrupt(bare, swap.staged, swap.backup)
+    if not bare.exists():
+        assert _digests(swap.backup) == before
+    run = repair_sample_sizes(bare, inputs)
+    assert run.recovered
+    assert not (bare / "half-written").exists()
+    np.testing.assert_array_equal(_grid(bare), _grid(built[0]))
+    assert _beside(bare) == []
+
+
+def test_a_run_that_died_after_its_swap_is_complete(
+    built: tuple[Path, Path], bare: Path, inputs: RepairInputs
+) -> None:
+    swap = ReleaseSwap(bare, OPERATION)
+    original = shutil.copytree(bare, bare.with_name("original"))
+    repair_sample_sizes(bare, inputs)
+    original.rename(swap.backup)
+    run = repair_sample_sizes(bare, inputs)
+    assert run.recovered and run.analyses == []
+    np.testing.assert_array_equal(_grid(bare), _grid(built[0]))
+    assert _beside(bare) == []
+
+
+def test_a_death_in_the_swap_puts_the_original_back(
+    bare: Path, inputs: RepairInputs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = _digests(bare)
+    renames: list[Path] = []
+    real = Path.rename
+
+    def rename(self: Path, target: Any) -> Any:
+        renames.append(self)
+        if self.name.endswith(".staged"):
+            raise OSError("killed between the renames")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    with pytest.raises(OSError, match="killed"):
+        repair_sample_sizes(bare, inputs)
+    monkeypatch.undo()
+    assert _digests(bare) == before
+    assert _beside(bare) == [f".{bare.name}.{OPERATION}.staged"]
+
+
+def test_a_failure_while_writing_leaves_nothing_beside_the_release(
+    bare: Path, inputs: RepairInputs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = _digests(bare)
+
+    def fail(*_args: Any) -> None:
+        raise RuntimeError("the disk filled")
+
+    monkeypatch.setattr(repair_module, "write_banded_grid", fail)
+    with pytest.raises(RuntimeError, match="disk filled"):
+        repair_sample_sizes(bare, inputs)
+    assert _digests(bare) == before
+    assert _beside(bare) == []
+
+
+def test_the_band_writer_writes_the_grid_a_band_at_a_time(
+    built: tuple[Path, Path], bare: Path, inputs: RepairInputs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(repair_module, "BAND_ROWS", 3)
+    repair_sample_sizes(bare, inputs)
+    np.testing.assert_array_equal(_grid(bare), _grid(built[0]))
+
+
+def test_the_command_prints_its_run(bare: Path, inputs: RepairInputs) -> None:
+    result = CliRunner().invoke(app, [
+        "repair-sample-sizes", str(bare), str(inputs.manifest),
+        "--byte-genome", str(inputs.byte_genome), "--dbsnp", str(inputs.dbsnp),
+    ])
+    assert result.exit_code == 0, result.output
+    printed = json.loads(result.stdout.strip().splitlines()[-1])
+    assert printed["flagged"] == FLAGGED
+
+
+def test_the_command_refuses_with_exit_1(bare: Path, inputs: RepairInputs) -> None:
+    result = CliRunner().invoke(app, [
+        "repair-sample-sizes", str(bare), str(inputs.manifest),
+        "--byte-genome", str(inputs.byte_genome), "--dbsnp", str(inputs.dbsnp),
+        "--analyses", "vary",
+    ])
+    assert result.exit_code == 1
+    assert "--into" in result.output
