@@ -25,7 +25,8 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
 
 1. **A staged copy, swapped in whole.** The release is copied beside itself
    (`.{name}.repair-sample-sizes.staged`, a reflink where the filesystem shares blocks,
-   `rewrite.copy_release`), written, stamped, validated with no errors, and swapped in by
+   `rewrite.copy_release`), written, stamped, held to what the repair writes (decision
+   8), and swapped in by
    two renames under the parent's lock (`store.swap.ReleaseSwap`): the release to
    `.{name}.repair-sample-sizes.old`, the copy to the release, the backup removed. Every
    run first settles what a dead one left (`recover_interrupted_release_swap`): the
@@ -33,7 +34,7 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
    and the backup goes; the backup alone or with the copy, the original is put back and
    the repair runs afresh. Any other combination is refused untouched. `--into PATH`
    publishes the copy at a new path and swaps nothing; only it takes `--analyses`.
-   `--prove-only` stops before the copy: it reads, routes, proves and judges, and writes
+   `--prove-only` stops before the copy: it reads, matches, proves and judges, and writes
    nothing but its spill.
 2. **Refused before anything is written**: a Reference-Completed release (its imputed
    SEs were made without N; repair the Observed-Only release, then complete it again), a
@@ -47,22 +48,25 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
    `provenance.dbsnp` records, and the Variant Reference the sha256
    `provenance.build_inputs` records. Any difference is refused.
 4. **One read per source.** An Analysis whose manifest opts its N column out, or whose
-   reader reads none, is not read. Every other source is read once into memory. If its
+   reader reads none, is not read. Every other source is read once, its batches spilled
+   to disk as read. If its
    N is the same on every row it yields, every stored cell has that N, so it is
-   `analysis_level` and the repair stops there. The rest are routed, admitted, matched
-   and judged from that one read, Analyses in parallel (`--n-workers`).
-5. **Routed as the build routed, and proven.** One source's sites are routed under the
-   release's own authority and settlement (`route_variants`), and its rows admitted
-   through the step the Dense builder uses (`layouts.dense.routed_read`). The build
-   routed the union of all sources, which needs a Pass 1 over all of them, so the repair
-   routes one source at a time and proves the result instead. The proof has three
-   parts. The Analysis's Admission drops, by reason, must equal what the release
-   recorded (`admission-counts.json`, or a Dense build's Admission Record), under the
-   same rule set. Every matched row's z and SE must agree with its stored cell
-   (`validation.fidelity.compare_cells`: codec quantisation, SE over the phenotype SD,
-   ADR 0084), and one disagreement stops the run, naming the Analysis, the variant and
-   both values. Rows that meet no stored cell, plus stored cells that no row reaches,
-   must not exceed 0.1% of the Analysis's rows.
+   `analysis_level` and the repair stops there. The rest are matched and judged from
+   that one read, Analyses in parallel (`--n-workers`).
+5. **Each cell's row, by key and z** (amended 12 December 2026, plan 588-join; this
+   replaced routing each source again, which cost about 45 µs a row). Every row of the
+   one read is keyed as a build keys it (`variants.cpra.settle_sites`: SNVs in bulk, each
+   other site once, against the release's Byte Genome, a row's `ref` declared where its
+   reader or the row says so), and looked up among the release's CPRAs. A row that meets
+   a stored cell is that cell's row only if its z, signed for the CPRA's ALT, and its SE,
+   over the phenotype SD, agree with the cell (`validation.fidelity.compare_cells`). Of
+   the rows that agree, the first in source order is the cell's (ADR 0072). A row that
+   meets a cell and disagrees is another spelling, or a row the build dropped, and is
+   counted (`rows_unmatched`), not refused. Every stored cell must get a row: a cell
+   that none agrees with refuses its Analysis, naming the cell's CPRA and stored z and
+   SE. No N is guessed. A source not on GRCh38 is refused, since its rows are not at
+   their stored positions. The release's Admission counts are no longer replayed: the
+   per-cell proof is stronger.
 6. **Judged and written as the builder judges and writes.** Scope, rounding, the
    N-below-1 refusal and the `provenance.sample_size` entry are
    `model.sample_size`'s. A layout reads its cells and writes its N through one seam,
@@ -81,6 +85,14 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
    Analyses, and per Analysis examined its outcome and rows read, routed, matched and
    unmatched, and cells unreached. A `provenance.lineage` entry (spec §2b) adds and drops
    nothing.
+
+8. **Only N proven changed, not the whole copy validated** (owner, 12 December 2026).
+   Full validation of OGS-00011's repaired copy took 1 h 44 m, re-checking data the
+   repair never touched. Before the sink writes, every file of the staged copy is
+   recorded (path, size, modification time). After writing and stamping, a file
+   added, changed or removed that the repair does not write refuses the run, naming each.
+   The repair writes each manifest, `analyses.tsv` and `overview.html`, and its sink's
+   arrays: the `n` grid, and on a Hybrid the Overflow's `n` plane and its by-variant copy.
 
 ## Considered options
 
@@ -101,10 +113,9 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
   `created_at`, `provenance.lineage` and `provenance.sample_size_repair`.
 - On a filesystem without reflinks the copy is a full copy: 124 GiB for OGS-00011. The
   run prints the free space the copy consumed.
-- Routing one source at a time can differ from the union only through another source:
-  a site that only another source declared, or an unplaced row that only another
-  source's sighting placed. The Admission and cell proofs catch either difference, and
-  the run stops. It does not guess.
+- A cell's row is found without Variant Routing, so a keying the build would have
+  routed otherwise, such as a site only another source declared, leaves a cell with no
+  agreeing row. The run then stops, naming it; it does not guess.
 - `build-hybrid`'s `_routed_column` calls `layouts.dense.routed_read.route_analysis`, so a
   Hybrid build and a repair read, route and admit one Analysis through one function.
 - A Hybrid repair rebuilds the Overflow's by-variant copy whole (OGS-00011: 2.7 billion
