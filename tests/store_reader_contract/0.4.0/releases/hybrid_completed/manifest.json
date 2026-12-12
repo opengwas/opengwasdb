@@ -259,7 +259,7 @@
       }
     },
     "source_release_id": "hybrid_observed",
-    "variant_reference": "/store-reader-contract/build/hybrid_observed.sources/panel.variant-ref.tsv.gz"
+    "variant_reference": "/store-reader-contract/build/hybrid_observed_without_n.sources/panel.variant-ref.tsv.gz"
   },
   "reference_assembly": "GRCh38",
   "release_id": "hybrid_completed",

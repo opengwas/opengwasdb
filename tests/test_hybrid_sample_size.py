@@ -429,3 +429,25 @@ def test_a_splice_or_increment_of_a_hybrid_that_keeps_n_is_refused(store: Path) 
 
     with pytest.raises(PinError, match=r"keeps per-variant N.*#586"):
         require_splice_formats(open_store(store), cpra_drop_plan=True)
+
+
+#: The contract bundle's Hybrid, whose SE the joint fit codes `int8_residual`.
+CONTRACT_HYBRID = (
+    Path(__file__).parent / "store_reader_contract" / "0.4.0" / "releases" / "hybrid_observed"
+)
+
+
+def test_a_hybrid_keeping_n_keeps_its_residual_se_and_validates(tmp_path: Path) -> None:
+    """The contract world's `b` keeps its N (all on the panel): its Hybrid declares the two
+    halves beside `int8_residual` SE, ogquery opens it, and `ogdb validate` accepts it."""
+    from ogquery.csr import RaggedCSRReader
+
+    root, dense = _manifest(CONTRACT_HYBRID), _manifest(dense_component_path(CONTRACT_HYBRID))
+    assert root["encoding"]["se"]["kind"] == "int8_residual"
+    assert dense["encoding"]["se"] == root["encoding"]["se"]
+    index = list(analyses_column(CONTRACT_HYBRID, "analysis_id")).index("b")
+    assert dense["encoding"]["n_grid"] == {"kind": "uint32", "analysis_index": [index]}
+    assert root["encoding"]["n"] == {"kind": "uint32"} and "n" not in dense["encoding"]
+    n = RaggedCSRReader(CONTRACT_HYBRID).n_slice(0, 10**9)
+    assert len(n) and np.isnan(n).all()  # `b` has no Overflow row, and only `b` keeps N
+    assert _failed(_copy(CONTRACT_HYBRID, tmp_path)) == set()
