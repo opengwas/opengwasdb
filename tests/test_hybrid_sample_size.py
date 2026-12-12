@@ -219,7 +219,7 @@ def test_the_fixture_reaches_each_component(store: Path) -> None:
 def test_an_analysis_whose_n_differs_only_across_components_is_variant_level(
     store: Path,
 ) -> None:
-    """Seam 1: `cross`'s Dense N is one figure and its Overflow N another, so it varies;
+    """`cross`'s Dense N is one figure and its Overflow N another, so it varies;
     `const`'s is one figure in both, so it keeps none, in either component."""
     assert analyses_column(store, "sample_size_scope") == {
         "vary": "variant_level", "cross": "variant_level", "const": "analysis_level",
@@ -232,7 +232,7 @@ def test_an_analysis_whose_n_differs_only_across_components_is_variant_level(
 
 
 def test_each_component_stores_each_row_s_source_n_by_cpra(store: Path) -> None:
-    """Seam 2: the Dense grid and the Overflow plane hold the fixture's N, through the
+    """The Dense grid and the Overflow plane hold the fixture's N, through the
     lift's swap, the duplicate's first row, the dropped row and the rounding."""
     dense, overflow = dense_n(store), overflow_n(store)
     cpras = dense_cpras(store)

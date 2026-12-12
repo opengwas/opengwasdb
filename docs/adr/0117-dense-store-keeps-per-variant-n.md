@@ -207,12 +207,12 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   key's first row's. A 0.4.0 build's CPRA routing places every source site in Pass 1
   and folds nothing; a build routed by a Variant Reference alone folds, and its judge
   sees the folded rows' N, so it refuses an Analysis whose N varies only there (decision
-  9) rather than publish it as holding none. Every `n` plane, a Hybrid's Overflow and a Ragged release's, built,
-  completed or repaired in place, is written by one function, `write_sample_size_plane`
-  (`layouts/ragged/zarr_csr.py`), which takes only valid `uint32` codes and refuses a
-  float N or the code 0.
+  9) rather than publish it as holding none. Every `n` plane, a Hybrid's Overflow's and
+  a Ragged release's, built, completed or repaired in place, is written by one function,
+  `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which takes only valid
+  `uint32` codes and refuses a float N or the code 0.
 - Splice and Increment do not yet carry N, and refuse a release that keeps it, naming
-  #587 (ruling, 12 Dec 2026): they take only a Reference-Completed Hybrid, and only
+  #587: they take only a Reference-Completed Hybrid, and only
   #587 makes completion keep N, so carrying N through them is #587's, beside
   completion's. An Increment of a Hybrid whose Analyses would keep N is refused for the
   same reason.
@@ -230,12 +230,14 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   a8238108, `reports/585-evidence/seam5_vcf_byte_identity.out`).
 - Every Dense grid is written by one function, `write_dense_grid`
   (`layouts/dense/sample_size.py`), a shard row (100,000 rows) at a time, from one column
-  per flagged Analysis held in memory or a `numpy.memmap`; it drops each band of a memmap
-  from the page cache once written, so a repair on a host serving Stores does not evict
+  per flagged Analysis held in memory or a `numpy.memmap`. Of the columns it holds one
+  band of codes at a time, 4 bytes a cell (400 kB a column), and reads a memmap column a
+  band at a time, nothing around it, dropping each band from the page cache once written,
+  so a repair on a host serving Stores holds a band, not the grid, and does not evict
   their cache (#586, for #588's OGS-00011 repair: about 45 GB of grid). A build still
   holds its columns in memory, 4 bytes a cell (8 for `build-dense-vcf`'s floats).
 - `complete-dense` and `complete-hybrid` do not yet carry N (#587), and refuse a source
-  that keeps it, by name, before they write anything, at a start and a resume alike
-  (ruling, 12 Dec 2026); before that refusal they wrote a release declaring N it did not
+  that keeps it, by name, before they write anything, at a start and a resume alike;
+  before that refusal they wrote a release declaring N it did not
   hold, which only `ogdb validate` then refused. Until #587 the contract bundle's
   completed releases are completed from sources built without N.

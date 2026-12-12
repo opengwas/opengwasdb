@@ -2612,9 +2612,11 @@ Analysis is judged once, over every row it stores in either component: one whose
 is one figure and whose Overflow N is another varies.
 
 - An Analysis whose stored N vary **at all** is `sample_size_scope=variant_level`,
-  and its N are a column of the `n` grid (§6a). Variation is judged on the source's N,
-  before rounding: `1000.1` and `1000.4` vary, and store `1000` twice. A missing N
-  among present ones is a variation. Every other Analysis is `analysis_level` and
+  and its N are stored (§6a): a Dense release's in a column of the `n` grid, a Ragged
+  release's in its cells of the `n` plane, and a Hybrid's in both, its panel rows' in its
+  Dense Component's grid and its Overflow rows' in the root's plane. Variation is
+  judged on the source's N, before rounding: `1000.1` and `1000.4` vary, and store
+  `1000` twice. A missing N among present ones is a variation. Every other Analysis is `analysis_level` and
   stores no N; its `sample_size` says all there is. The rows decide: a manifest's
   `analysis_level` gives way to them, and the Analysis's provenance entry records it as
   `declared_sample_size_scope` (null where the manifest declares none); a manifest's
