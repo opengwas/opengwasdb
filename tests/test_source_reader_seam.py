@@ -368,6 +368,54 @@ def _vcf_with_ss(tmp_path: Path, cells: tuple[str, str, str] | None) -> Path:
     return path
 
 
+def test_a_gwas_vcf_s_ss_is_read_as_the_source_wrote_it(tmp_path: Path) -> None:
+    """An `SS` reaches the build as its source spells it, plain or bgzipped: htslib keeps a
+    declared Float in 32 bits and prints six digits, so 1000001 and 1000002 would both read
+    1e+06, 1234567 1.23457e+06 and 0.9999999 1, and a varying N would go unflagged, be
+    stored more than 0.5 off, or slip past the N-below-1 refusal (ADR 0117, spec §8)."""
+    exact = _vcf_with_ss(tmp_path, ("1000001", "1000002", "1234567"))
+    for path in (exact, _bgzipped(exact)):
+        held = _held_n(list(GwasVcfReader(path).stream_batches(StreamTally())))
+        assert held == [1_000_001.0, 1_000_002.0, 1_234_567.0], path
+    below = tmp_path / "below"
+    below.mkdir()
+    held = _held_n(list(
+        GwasVcfReader(_vcf_with_ss(below, ("0.9999999", ".", "5"))).stream_batches(StreamTally())
+    ))
+    assert held is not None and held[0] == 0.9999999 and np.isnan(held[1]) and held[2] == 5.0
+
+
+@pytest.mark.parametrize(
+    ("cells", "row", "cell"),
+    [
+        (("12,14", ".", "5"), "1:100:A:G", "12,14"),
+        (("1000", "abc", "5"), "1:200:GGGGCC:G", "abc"),
+        (("1000", ".", "inf"), "2:300:T:C", "inf"),
+        (("1000", "nan", "5"), "1:200:GGGGCC:G", "nan"),
+    ],
+    ids=["two-values", "text", "infinite", "nan"],
+)
+def test_a_gwas_vcf_ss_that_is_no_sample_size_stops_the_read_naming_its_row(
+    tmp_path: Path, cells: tuple[str, str, str], row: str, cell: str
+) -> None:
+    """Only `.` is a missing `SS`: two values on a biallelic record, text, an infinite or a
+    NaN is no sample size, and the read stops naming the record (ADR 0117). htslib prints
+    an empty cell as `.`, as it does a dropped trailing field, so that reads as missing."""
+    reader = GwasVcfReader(_vcf_with_ss(tmp_path, cells))
+    with pytest.raises(ValueError, match="SS") as refused:
+        list(reader.stream_batches(StreamTally()))
+    assert row in str(refused.value) and repr(cell) in str(refused.value)
+
+
+def _bgzipped(vcf: Path) -> Path:
+    """The VCF bgzipped byte for byte, as a source arrives: `_indexed` writes it through
+    htslib, which would already have re-encoded each Float."""
+    out = vcf.with_suffix(".vcf.gz")
+    with out.open("wb") as compressed:
+        run(["bgzip", "-c", str(vcf)], check=True, stdout=compressed)
+    return out
+
+
 def _statistics(batches: list[Any]) -> list[tuple[float, float, float]]:
     return [
         (float(z), float(se), float(eaf))

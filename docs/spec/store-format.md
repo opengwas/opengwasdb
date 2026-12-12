@@ -2449,7 +2449,8 @@ Column Map's, an association TSV's `n`/`sample_size`, a GWAS-VCF's FORMAT `SS`) 
 sample size, and why.
 Every builder then reads no row N for that Analysis -- it neither resolves the column
 nor parses nor stores what it holds, so neither a header naming it twice nor a cell that
-is no number stops the build -- and a Dense build records the reason in
+is no number stops the build -- except that htslib still parses every value of a
+GWAS-VCF's declared FORMAT tags, so a Float `SS` holding text fails the read, loudly; and a Dense build records the reason in
 `provenance.sample_size.excluded` (§8). A z-score source derives each row's SE from that
 column (§6), so a z-score source with the field is refused. Blank or absent, the column
 is read as a sample size, and a header naming it twice (`n` beside `N`, `sample_size` or
@@ -2582,7 +2583,8 @@ per-Analysis figure its manifest supplied.
 A 0.4.0 **Dense** release keeps each source's own row N where it varies (ADR 0117,
 #585). A row's N is the one its source reports: a GWAS-SSF's, Column Map's or
 association TSV's N column, or a GWAS-VCF's FORMAT `SS` where its header declares the
-tag (`.` missing). It is never derived from anything else, so a source with neither
+tag, read as the file spells it rather than as a 32-bit float (`.` missing; any other
+cell that is not a finite number refuses the build, naming the record). It is never derived from anything else, so a source with neither
 reports none. The rules, applied by every Dense build (`build-dense`, `build-dense-vcf`)
 to the cells it stores (after normalisation, Association Admission and duplicate
 resolution, so a dropped row's N goes with it, a collapsed site keeps its first row's,

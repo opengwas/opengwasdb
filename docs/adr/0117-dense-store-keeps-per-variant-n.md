@@ -115,7 +115,14 @@ that will.
 10. **`sample_size` keeps the manifest's figure**, whatever the scope.
 11. **A GWAS-VCF's N is its FORMAT `SS`, judged by the same module.** The reader queries
     `SS` as one more optional record tag beside `EZ ES SE AF LP` where the header
-    declares it, and puts each row's on the batch's `n`, NaN where it is `.`; a header
+    declares it, and puts each row's on the batch's `n`, NaN where it is `.`. It reads
+    `SS` as the source wrote it: htslib holds a declared Float in 32 bits and prints six
+    digits (`1000001` and `1000002` both as `1e+06`, `0.9999999` as `1`), so the query
+    reads the source through `bcftools reheader` with `SS` declared a String, in the same
+    single pass and at no measured cost (32.3 and 35.0 s against 32.7 and 34.4 s for
+    `ukb-b-10001`'s 5,352,901 records). Only `.` is missing: any other cell that is not a
+    finite number (`12,14` on a biallelic record, text, `inf`) stops the read, naming the
+    record. A header
     without `SS` carries no N, and none is derived from another tag (`NC`, a header's
     case and control counts). `sample_size_column_exclusion_reason` stops it being read.
     A row's N follows it through Variant Routing: a lift's allele swap leaves it as it
