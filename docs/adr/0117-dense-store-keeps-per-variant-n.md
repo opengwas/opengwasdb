@@ -204,8 +204,12 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   spills and the off-reference fold beside its z and SE, the fold keeping a collapsed
   key's first row's. The Overflow plane is written by one public function,
   `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which a repair of a built
-  release calls too. An Increment of a Hybrid whose Analyses would keep N is refused
-  until the splice and increment carry it.
+  release calls too.
+- Splice and Increment do not yet carry N, and refuse a release that keeps it, naming
+  #587 (ruling, 12 Dec 2026): they take only a Reference-Completed Hybrid, and only
+  #587 makes completion keep N, so carrying N through them is #587's, beside
+  completion's. An Increment of a Hybrid whose Analyses would keep N is refused for the
+  same reason.
 - A 0.4.0 `build-ragged-ssf` release (#586) keeps the same N in its `n` plane, by the
   same judge, on each Analysis's stored rows after Admission, the lift and duplicate
   collapse (a collapsed site keeps its first row's N); its plan declares `encoding.n`
@@ -218,11 +222,14 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   before this change, apart from `analyses.tsv`'s `sample_size_scope` (and its cells in
   `overview.html`), which reads `analysis_level` where it was blank (checked once against
   a8238108, `reports/585-evidence/seam5_vcf_byte_identity.out`).
-- A build holds the grid whole before writing it, 8 bytes a variant for each flagged
-  Analysis (80 MB for one over 10 million variants): fine while no published VCF Store
-  flags any, and to be banded, as the statistic planes are, before a build flags
-  thousands.
-- `complete-dense` does not yet carry the grid: it copies the source's `n_grid`
-  declaration and writes no `n`, and `ogdb validate` refuses the result
-  (`dense_sample_size.declaration`). Carrying it is #587's. Until then the contract
-  bundle's `dense_completed` is completed from `dense_observed` built without `SS`.
+- Every Dense grid is written by one function, `write_dense_grid`
+  (`layouts/dense/sample_size.py`), a shard row (100,000 rows) at a time, from one column
+  per flagged Analysis held in memory or a `numpy.memmap`; it drops each band of a memmap
+  from the page cache once written, so a repair on a host serving Stores does not evict
+  their cache (#586, for #588's OGS-00011 repair: about 45 GB of grid). A build still
+  holds its columns in memory, 4 bytes a cell (8 for `build-dense-vcf`'s floats).
+- `complete-dense` and `complete-hybrid` do not yet carry N (#587), and refuse a source
+  that keeps it, by name, before they write anything, at a start and a resume alike
+  (ruling, 12 Dec 2026); before that refusal they wrote a release declaring N it did not
+  hold, which only `ogdb validate` then refused. Until #587 the contract bundle's
+  completed releases are completed from sources built without N.

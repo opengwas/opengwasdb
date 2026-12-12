@@ -13,3 +13,7 @@ Analysis's rows' N in the `n` plane (`encoding.n`), its first row's where a site
 collapse; every other Analysis's cells hold the missing code, and a release with no varying N
 declares no plane. Its `analyses.tsv` reads `analysis_level` where `sample_size_scope` was
 blank, and its manifest honours `sample_size_column_exclusion_reason`.
+
+`complete-dense` and `complete-hybrid` refuse a source that keeps per-variant N, naming it and
+opengwas/opengwasdb#587, before they write anything, where they wrote a release `validate` then
+refused. A splice or Increment of such a release is refused, naming #587.

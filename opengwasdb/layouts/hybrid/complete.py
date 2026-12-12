@@ -111,6 +111,7 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
+from opengwasdb.model.sample_size import refuse_completing_kept_sample_sizes
 from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
 from opengwasdb.store.collisions import CollisionRecord, recorded
 from opengwasdb.store.observed_maf_floor import (
@@ -231,8 +232,9 @@ class _SharedAxis:
 
 def _open_observed_hybrid_source(source_path: Path) -> OpenGWASDBStore:
     """Open the source release and refuse anything but an Observed-Only
-    Hybrid in a writable format, stamped as its features give -- before any
-    work begins (ADR 0038 §4, spec §21.3)."""
+    Hybrid in a writable format, stamped as its features give, and one that keeps
+    per-variant N, which completion does not yet carry (#587) -- before any work
+    begins, for a start and a resume alike (ADR 0038 §4, spec §21.3, ADR 0117)."""
     source = open_store(source_path)
     src_manifest = source.manifest
     check_writable_format_version(src_manifest.format_version, source=str(source_path))
@@ -249,6 +251,10 @@ def _open_observed_hybrid_source(source_path: Path) -> OpenGWASDBStore:
     dense = source.dense_component()
     check_hybrid_component_format(source, dense, source=str(dense.manifest_path))
     check_release_format_stamp(dense, source=str(dense.path))
+    refuse_completing_kept_sample_sizes(
+        f"source release {source_path}",
+        keeps=src_manifest.encoding.n is not None or dense.manifest.encoding.n_grid is not None,
+    )
     return source
 
 

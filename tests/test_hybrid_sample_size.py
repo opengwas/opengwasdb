@@ -527,8 +527,27 @@ def test_a_splice_or_increment_of_a_hybrid_that_keeps_n_is_refused(store: Path) 
     from opengwasdb.layouts.hybrid.increment import PinError, require_splice_formats
     from opengwasdb.store.open import open_store
 
-    with pytest.raises(PinError, match=r"keeps per-variant N.*#586"):
+    with pytest.raises(PinError, match=r"keeps per-variant N.*#587"):
         require_splice_formats(open_store(store), cpra_drop_plan=True)
+
+
+def test_complete_hybrid_refuses_a_hybrid_that_keeps_n_before_writing(
+    store: Path, genome: Path, tmp_path: Path
+) -> None:
+    """Completion does not yet carry N (#587): `complete-hybrid` refuses a Hybrid that
+    keeps it, by name, before it writes anything, rather than writing a release that
+    declares N it does not hold."""
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+    assert manifest_of(store)["encoding"]["n"], "fixture: the Hybrid keeps N"
+    out = tmp_path / "completed"
+    with pytest.raises(ValueError, match=rf"{store}.*keeps per-variant N.*#587.*ADR 0117"):
+        complete_hybrid_store(
+            store, out, PanelSource(str(tmp_path / "panel"), "EUR"),
+            byte_genome=genome, dbsnp=study_dbsnp(genome),
+        )
+    assert not out.exists()
 
 
 #: The contract bundle's Hybrid, whose SE the joint fit codes `int8_residual`.

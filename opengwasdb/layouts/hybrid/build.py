@@ -3227,7 +3227,7 @@ def _judge_sample_sizes(prepared: _PreparedBuild, options: _BuildOptions) -> Sam
     if options.increment_of is not None:
         refuse_unkept(
             judged.flagged, [analysis.analysis_id for analysis in prepared.analyses],
-            "an Increment cannot yet keep (opengwas/opengwasdb#586)",
+            "an Increment cannot yet keep (opengwas/opengwasdb#587)",
         )
     return judged
 

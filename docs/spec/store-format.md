@@ -2631,8 +2631,9 @@ is one figure and whose Overflow N is another varies.
   `provenance.sample_size.excluded` records its id and the reason.
 - Only a 0.4.0 release holds the grid or, from `build-ragged-ssf`, the plane: a
   0.3-series Dense, Hybrid or GWAS-SSF Ragged build that would write one is refused
-  rather than dropping the N, and so, until #586's Increment
-  support, is an Increment of a Hybrid that would. Otherwise a 0.3-series build writes its
+  rather than dropping the N, and so, until #587 carries N through completion, splice
+  and Increment, is an Increment of a Hybrid that would; until then `complete-dense` and
+  `complete-hybrid`, and a splice, refuse a source that keeps N. Otherwise a 0.3-series build writes its
   Analyses' `sample_size_scope` as its manifest gave it, and none of these rules apply.
 
 `sample_size` keeps the manifest's per-Analysis figure whatever the scope.
