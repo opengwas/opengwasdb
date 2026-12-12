@@ -34,9 +34,12 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
+from opengwasdb.layouts.hybrid.sample_size import write_dense_grid
+from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.encoding.plan import N_MISSING
 from opengwasdb.store_reader.hybrid import dense_component_path, dense_to_shared_path
+from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.variants.reference import CPRA_MARKER
 from tests.cpra_stores import analyses_column, axis_cpras
 from tests.dbsnp_writer_fixtures import genome as genome
@@ -386,6 +389,85 @@ def test_an_empty_dense_column_is_one_whose_n_is_all_in_the_overflow(
     copy = _copy(store, tmp_path)
     _clear_dense_column(copy, analysis)
     assert _failed(copy) == failed
+
+
+#: A band height below the fixture's Dense row count, so the grid is written in two bands.
+BAND = 4
+
+
+def _stored_files(array_dir: Path) -> dict[str, bytes]:
+    """Every file of an array, by its path under the array, as written."""
+    return {
+        str(path.relative_to(array_dir)): path.read_bytes()
+        for path in sorted(array_dir.rglob("*")) if path.is_file()
+    }
+
+
+def _grid_columns(codes: np.ndarray, kind: str, spill: Path) -> list[np.ndarray]:
+    """The grid's columns as a caller passes them: in memory, or a `numpy.memmap` of
+    each, as `uint32` codes or as whole counts with NaN where missing."""
+    columns = []
+    for j in range(codes.shape[1]):
+        column = codes[:, j]
+        if kind.endswith("counts"):
+            column = np.where(column == N_MISSING, np.nan, column.astype(np.float64))
+        if kind.startswith("memmap"):
+            mapped = np.lib.format.open_memmap(
+                spill / f"{j}.npy", mode="w+", dtype=column.dtype, shape=column.shape
+            )
+            mapped[:] = column
+            mapped.flush()
+            column = np.load(spill / f"{j}.npy", mmap_mode="r")
+            assert isinstance(column, np.memmap), "fixture: the column is a memmap"
+        columns.append(column)
+    return columns
+
+
+@pytest.mark.parametrize("kind", ["codes", "counts", "memmap_codes", "memmap_counts"])
+@pytest.mark.parametrize("band_rows", [None, BAND])
+def test_the_banded_grid_writer_writes_the_bytes_a_whole_grid_write_does(
+    store: Path, tmp_path: Path, kind: str, band_rows: int | None
+) -> None:
+    """`write_dense_grid` writes a row band at a time from each column, in memory or a
+    memmap (#588's OGS-00011 repair), and stores byte for byte what one whole-grid
+    write of the same codes stores: in one band, and in several, the last one short."""
+    codes = np.asarray(
+        zarr.open_group(dense_component_path(store) / "data.zarr", mode="r")["n"]
+    )
+    n_rows = len(codes)
+    assert codes.shape[1] > 1 and BAND < n_rows < 2 * BAND, (
+        f"fixture: several flagged columns, in a band of {BAND} and a short one: {codes.shape}"
+    )
+    assert (codes != N_MISSING).any() and (codes == N_MISSING).any(), (
+        "fixture: the grid holds both sizes and missing codes"
+    )
+    whole = zarr.open_group(tmp_path / "whole.zarr", mode="w", zarr_format=3)
+    create_array(
+        whole, "n", ArrayRole.DENSE_SAMPLE_SIZE_GRID, data=codes, fill_value=N_MISSING,
+        compressor=compressor(),
+    )
+    spill = tmp_path / "columns"
+    spill.mkdir()
+    banded = zarr.open_group(tmp_path / "banded.zarr", mode="w", zarr_format=3)
+    write_dense_grid(banded, _grid_columns(codes, kind, spill), n_rows, band_rows=band_rows)
+
+    wrote = _stored_files(tmp_path / "banded.zarr" / "n")
+    assert len(wrote) > 1, "fixture: the array holds metadata and a shard"
+    assert wrote == _stored_files(tmp_path / "whole.zarr" / "n")
+    assert np.array_equal(np.asarray(banded["n"]), codes)
+
+
+@pytest.mark.parametrize("column, refused", [
+    (np.ones(3, dtype=np.uint32), r"shape \(3,\)"),
+    (np.ones(5, dtype=np.int64), "int64"),
+])
+def test_the_grid_writer_refuses_a_column_that_is_not_one_count_per_row(
+    tmp_path: Path, column: np.ndarray, refused: str
+) -> None:
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    with pytest.raises((ValueError, TypeError), match=refused):
+        write_dense_grid(group, [np.ones(5, dtype=np.uint32), column], 5)
+    assert "n" not in group
 
 
 def test_a_0_3_hybrid_whose_n_varies_is_refused_rather_than_dropping_it(

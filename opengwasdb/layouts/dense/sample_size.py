@@ -44,7 +44,7 @@ __all__ = [
     "sample_size_grid",
     "spill_sample_sizes",
     "varying_sample_sizes",
-    "write_sample_size_codes",
+    "write_dense_grid",
     "write_sample_size_grid",
 ]
 
@@ -169,19 +169,60 @@ def write_sample_size_grid(group: Any, grid: SampleSizeGrid) -> None:
     is flagged."""
     if not grid.analysis_index:
         return
-    write_sample_size_codes(group, encode_sample_sizes(grid.values))
+    write_dense_grid(group, list(grid.values.T), len(grid.values))
 
 
-def write_sample_size_codes(group: Any, codes: np.ndarray) -> None:
-    """Write a grid's `uint32` codes, one column per flagged Analysis, as `n`
-    (`write_sample_size_grid`); nothing where it has no column."""
-    if not codes.shape[1]:
+def write_dense_grid(
+    group: Any, columns: Sequence[np.ndarray], n_rows: int, *, band_rows: int | None = None
+) -> None:
+    """Write a Dense grid as `n`, one column per flagged Analysis in `n_grid` order, a
+    row band at a time: the one writer of every Dense grid, a Dense release's and a
+    Hybrid's Dense Component's (ADR 0117). Nothing where there is no column.
+
+    Each of ``columns`` is one Analysis's whole-count N at every one of the ``n_rows``
+    grid rows, read only a band at a time, so a `numpy.memmap` serves as well as an
+    in-memory array: `uint32` codes as stored (`N_MISSING` where missing), or whole
+    counts in a floating array (NaN where missing), coded as each band is written
+    (`encode_sample_sizes`). Any other column is refused. A band is a whole shard row
+    (``band_rows`` sets another height), so the writer holds one band of every column,
+    never the grid."""
+    if not columns:
         return
-    create_array(
+    for j, column in enumerate(columns):
+        _require_grid_column(column, n_rows, j)
+    array = create_array(
         group,
         N_GRID_ARRAY,
         ArrayRole.DENSE_SAMPLE_SIZE_GRID,
-        data=codes,
+        shape=(n_rows, len(columns)),
+        dtype=np.uint32,
         fill_value=N_MISSING,
         compressor=compressor(),
     )
+    height = band_rows or (array.shards or array.chunks)[0]
+    for start in range(0, n_rows, height):
+        stop = min(start + height, n_rows)
+        array[start:stop, :] = _grid_band(columns, start, stop)
+
+
+def _require_grid_column(column: np.ndarray, n_rows: int, j: int) -> None:
+    """Refuse a grid column that is not ``n_rows`` long, or neither codes nor counts."""
+    if column.shape != (n_rows,):
+        raise ValueError(
+            f"n grid column {j} has shape {column.shape}, not one value per grid row "
+            f"({n_rows},)"
+        )
+    if column.dtype != np.uint32 and not np.issubdtype(column.dtype, np.floating):
+        raise TypeError(
+            f"n grid column {j} is {column.dtype}: a grid column holds uint32 codes, or "
+            "whole counts as floats with NaN where missing"
+        )
+
+
+def _grid_band(columns: Sequence[np.ndarray], start: int, stop: int) -> np.ndarray:
+    """Rows ``start:stop`` of every column, as the `uint32` codes the grid stores."""
+    band = np.empty((stop - start, len(columns)), dtype=np.uint32)
+    for j, column in enumerate(columns):
+        part = np.asarray(column[start:stop])
+        band[:, j] = part if part.dtype == np.uint32 else encode_sample_sizes(part)
+    return band

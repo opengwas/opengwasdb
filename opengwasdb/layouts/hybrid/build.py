@@ -185,6 +185,7 @@ from opengwasdb.layouts.hybrid.overflow_spills import (
 )
 from opengwasdb.layouts.hybrid.sample_size import (
     component_encodings,
+    dense_columns,
     judge_hybrid_sample_sizes,
     spill_column_sizes,
     write_dense_grid,
@@ -3195,7 +3196,10 @@ def _plan_phase(
         return _recorded_plan(state)
     judged = _judge_sample_sizes(prepared, options)
     plan = _plan_joint_encoding(prepared, evidence, options)
-    write_dense_grid(prepared.dense_staged.arrays(mode="a"), judged, prepared.partition.n_panel)
+    n_panel = prepared.partition.n_panel
+    write_dense_grid(
+        prepared.dense_staged.arrays(mode="a"), dense_columns(judged, n_panel), n_panel
+    )
     plan = replace(plan, keeps_n=judged.flagged, sample_size=judged.provenance)
     if state is not None:
         write_json(
