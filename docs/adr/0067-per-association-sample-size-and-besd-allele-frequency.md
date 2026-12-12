@@ -7,6 +7,12 @@
 > tag's source N. Everything else below holds, §4 included: an imputed SE in such a
 > release is in the same `float16` plane as every other SE.
 
+> **Superseded in part by [ADR 0117](0117-dense-store-keeps-per-variant-n.md)
+> (epic #579).** "Dense and Hybrid carry no `n`" no longer holds for Dense: a 0.4.0
+> Dense release keeps each Analysis whose stored N varies as a column of a `uint32`
+> `n` grid, declared by `encoding.n_grid`, with this ADR's codes and missing code.
+> A Hybrid still carries none (issue #586).
+
 Issue [#302](https://github.com/opengwas/opengwasdb/issues/302), stage 3 of
 opengwasdb-stores #282; its consumer is the full eQTLGen cis Store (OGS-00027).
 Additive to [ADR 0036](0036-store-effect-allele-frequency-per-association.md)

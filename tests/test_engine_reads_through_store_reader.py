@@ -167,6 +167,10 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
 #: stored value it judges through the Store Reader's decoders and readers.
 RAW_GROUP_READERS = {
     "opengwasdb/validation/rules/associations.py": "the planes' shapes and lengths as stored",
+    "opengwasdb/validation/rules/dense_sample_size.py": (
+        "the Dense n grid's presence, dtype and shape against encoding.n_grid; its codes "
+        "come from the association scan's blocks"
+    ),
     "opengwasdb/validation/rules/encoding.py": (
         "the planes' and side tables' dtypes and shapes against the declared plan"
     ),

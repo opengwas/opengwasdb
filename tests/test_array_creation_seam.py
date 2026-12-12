@@ -588,6 +588,7 @@ _ROLE_CASES: dict[ArrayRole, tuple[tuple[int, ...], int | None]] = {
     ArrayRole.DENSE_STATISTIC_PLANE: ((10_000, 100), None),
     ArrayRole.DENSE_IMPUTED_MASK: ((10_000, 100), None),
     ArrayRole.DENSE_ON_PANEL: ((10_000,), None),
+    ArrayRole.DENSE_SAMPLE_SIZE_GRID: ((10_000, 3), None),
     ArrayRole.ASSOCIATION_SEQUENCE: ((51_000,), None),
     ArrayRole.ASSOCIATION_OFFSETS: ((51,), None),
     ArrayRole.PER_VARIANT: ((51_000,), 1000),

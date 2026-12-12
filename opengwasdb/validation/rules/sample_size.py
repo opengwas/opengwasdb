@@ -56,11 +56,17 @@ class Held:
         return Held(self.per_analysis + other.per_analysis, self.n_invalid + other.n_invalid, first)
 
 
+def invalid_codes(codes: np.ndarray) -> np.ndarray:
+    """The cells of ``codes`` that are neither a sample size (1 to `N_MAX`) nor the missing
+    code: the Ragged plane's and the Dense grid's one rule (ADR 0067, ADR 0117)."""
+    return np.asarray((codes < 1) | ((codes > N_MAX) & (codes != N_MISSING)), dtype=bool)
+
+
 def _held(_target: Target, block: Block) -> Held:
     codes = block.n_codes
     if codes is None:
         return Held()
-    invalid = (codes < 1) | ((codes > N_MAX) & (codes != N_MISSING))
+    invalid = invalid_codes(codes)
     n_invalid = int(np.count_nonzero(invalid))
     first = block.offset + int(np.argmax(invalid)) if n_invalid else None
     return Held(block.per_analysis(~invalid & (codes != N_MISSING)), n_invalid, first)

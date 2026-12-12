@@ -44,6 +44,14 @@ from opengwasdb.layouts.dense.constants import (
     dense_layout_records,
     dense_provenance_block,
 )
+from opengwasdb.layouts.dense.sample_size import (
+    SampleSizeGrid,
+    SampleSizeSource,
+    sample_size_grid,
+    varying_sample_sizes,
+    with_sample_size_scopes,
+    write_sample_size_grid,
+)
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model.analyses import (
@@ -59,7 +67,11 @@ from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.arrays import compressor
 from opengwasdb.store.observed_maf_floor import with_release_floors
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
-from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
+from opengwasdb.store_reader.encoding.plan import (
+    EncodingMeasurements,
+    NGridEncoding,
+    StoreEncoding,
+)
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
@@ -126,6 +138,9 @@ class NormalisedAssociation:
     se: float
     rsid: str | None = None
     eaf: float | None = None
+    #: The row's own sample size as its source reports it, None where it reports none
+    #: (ADR 0117).
+    n: float | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +163,9 @@ class AnalysisSource:
     #: (`interface.reader_declaration`), which a 0.4.0 build settles its sites under
     #: (#517); None where the reader does not say, which a 0.4.0 build refuses.
     declared: bool | None = None
+    #: Where its N comes from, which the release's provenance records (ADR 0117); None for a
+    #: source the build reads no N from.
+    sample_size: SampleSizeSource | None = None
 
 
 def build_dense_observed_store(
@@ -187,12 +205,13 @@ def build_dense_observed_store(
         records = admitted.records
         variants = _collect_variants(records)
         analyses = _collect_analyses(records, sources)
-        z, se, eaf, left_out = _stored_grid(records, variants, analyses, sources)
+        z, se, eaf, left_out, n = _stored_grid(records, variants, analyses, sources)
+        analyses, sizes = _sample_sizes(n, variants, analyses, sources, z, cpra is not None)
         analyses, orientation = _orient_analyses(variants, analyses, eaf, cpras=cpra is not None)
 
         # The encoding plan is decided once, here, and read back from the
         # manifest by everything downstream (ADR 0037, issue #119).
-        encoding, coefficients = _decide_encoding(z, se, eaf, chunk_shape)
+        encoding, coefficients = _decide_encoding(z, se, eaf, chunk_shape, sizes.encoding)
         dbsnp_provenance = _write_unlifted_axis(
             staged.path, variants, admitted.rsid_by_alid, cpras=cpra is not None, dbsnp=dbsnp,
         )
@@ -202,8 +221,10 @@ def build_dense_observed_store(
             None if cpra is None else cpra.declared(admitted.counts),
             eaf_orientation=_eaf_provenance(records, orientation),
             dbsnp=dbsnp_provenance,
+            sample_size=sizes.provenance,
         )
         _write_zarr(staged, (z, se, eaf), coefficients, chunk_shape, encoding)
+        write_sample_size_grid(staged.arrays(mode="a"), sizes)
         build_top_hit_indexes(staged.path, encoding=encoding)
         _write_analyses(staged.path, analyses, left_out, floors=cpra is not None)
         return DenseBuildResult(output_path=out, n_variants=len(variants), n_analyses=len(analyses))
@@ -254,16 +275,17 @@ def _stored_grid(
     variants: list[CanonicalVariant],
     analyses: list[Analysis],
     sources: Sequence[AnalysisSource],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """The records' grid as the Store will hold it (`storable`), and per Analysis
-    how many associations it leaves out for an SE above `float16`'s range (#338).
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, np.ndarray]]:
+    """The records' grid as the Store will hold it (`storable`), per Analysis how
+    many associations it leaves out for an SE above `float16`'s range (#338), and
+    the records' N as `_scatter_records` placed them.
 
     The records hold their sources' SEs; `storable` standardises each column by
     its Analysis's phenotype SD (#18, ADR 0084). Judged before the plan is
     measured, so the plan is fitted to the cells the Store holds and not to one
     it leaves out (ADR 0068).
     """
-    z, se, eaf = _scatter_records(records, variants, analyses)
+    z, se, eaf, n = _scatter_records(records, variants, analyses)
     n_analyses = len(analyses)
     divisor = {source.analysis.analysis_id: source.se_divisor for source in sources}
     kept = association_codec.storable(
@@ -276,8 +298,45 @@ def _stored_grid(
     cells = kept.cells
     assert cells.eaf is not None  # the grid always carries an EAF plane, NaN where absent
     return (
-        np.asarray(cells.z), np.asarray(cells.se), np.asarray(cells.eaf), kept.se_out_of_range
+        np.asarray(cells.z), np.asarray(cells.se), np.asarray(cells.eaf), kept.se_out_of_range,
+        n,
     )
+
+
+def _sample_sizes(
+    columns: dict[int, np.ndarray],
+    variants: list[CanonicalVariant],
+    analyses: list[Analysis],
+    sources: Sequence[AnalysisSource],
+    z: np.ndarray,
+    cpras: bool,
+) -> tuple[list[Analysis], SampleSizeGrid]:
+    """The N grid of the Analyses whose stored N varies (`sample_size_grid`), from each
+    Analysis's N as `_scatter_records` placed it (``columns``), over the cells the Store
+    holds (``z`` is the grid as stored), and the Analyses with the scopes it gives them.
+
+    Only a 0.4.0 release carries it (ADR 0117). A 0.3-series build writes its Analyses
+    as they came and no grid, and is refused where an Analysis's N vary, rather than
+    dropping them: its grid is empty."""
+    stored = ~np.isnan(z)
+    if not cpras:
+        varying = varying_sample_sizes(columns, stored)
+        if varying:
+            flagged = ", ".join(analyses[i].analysis_id for i in varying)
+            raise ValueError(
+                f"Analyses {flagged} hold a per-variant N, which only a 0.4.0 release "
+                "stores (ADR 0117); build with --byte-genome and --dbsnp"
+            )
+        return analyses, SampleSizeGrid((), np.empty((len(variants), 0)), None)
+    by_id = {
+        source.analysis.analysis_id: source.sample_size
+        for source in sources
+        if source.sample_size is not None
+    }
+    grid = sample_size_grid(
+        columns, stored, analyses, by_id, [variant.alid for variant in variants]
+    )
+    return with_sample_size_scopes(analyses, grid), grid
 
 
 def _refuse_unbuildable(sources: Sequence[AnalysisSource]) -> None:
@@ -295,9 +354,10 @@ def _records_of(source: AnalysisSource) -> list[NormalisedAssociation]:
     analysis_id = source.analysis.analysis_id
     records = []
     for batch in source.batches:
-        for alid, z, se, eaf, rsid in zip(
+        sizes = [None] * len(batch) if batch.n is None else batch.n.tolist()
+        for alid, z, se, eaf, rsid, n in zip(
             batch.alid.tolist(), batch.z.tolist(), batch.se.tolist(),
-            batch.eaf.tolist(), batch.rsid.tolist(), strict=True,
+            batch.eaf.tolist(), batch.rsid.tolist(), sizes, strict=True,
         ):
             chromosome, position, a1, a2 = alid.split(":")
             records.append(
@@ -308,6 +368,7 @@ def _records_of(source: AnalysisSource) -> list[NormalisedAssociation]:
                     se=se,
                     rsid=rsid or None,
                     eaf=None if np.isnan(eaf) else eaf,
+                    n=None if n is None or np.isnan(n) else n,
                 )
             )
     return records
@@ -543,17 +604,20 @@ def _scatter_records(
     records: list[NormalisedAssociation],
     variants: list[CanonicalVariant],
     analyses: list[Analysis],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Lay the records out as three parallel `float32` grids.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[int, np.ndarray]]:
+    """Lay the records out as three parallel `float32` grids, and their N.
 
     `z`, `se` and `eaf` are all accumulated at full precision and quantised
     once, by the codec, on the way to disk — never pre-rounded into a stored
-    dtype here, which would make an "exact" exception a rounded one.
+    dtype here, which would make an "exact" exception a rounded one. The N are
+    `float64` columns by `analysis_index`, NaN where a row has none, one only for
+    each Analysis whose records carry any (ADR 0117): most carry none.
     """
     variant_index = {variant.alid: i for i, variant in enumerate(variants)}
     analysis_index = {analysis.analysis_id: i for i, analysis in enumerate(analyses)}
     shape = (len(variants), len(analyses))
     z, se, eaf = (np.full(shape, np.nan, dtype=np.float32) for _ in range(3))
+    n: dict[int, np.ndarray] = {}
     seen_cells: set[tuple[int, int]] = set()
     for record in records:
         row = variant_index[record.variant.alid]
@@ -568,13 +632,18 @@ def _scatter_records(
         se[row, col] = record.se
         if record.eaf is not None:
             eaf[row, col] = record.eaf
-    return z, se, eaf
+        if record.n is not None:
+            n.setdefault(col, np.full(shape[0], np.nan))[row] = record.n
+    return z, se, eaf, n
 
 
 def _decide_encoding(
-    z: np.ndarray, se: np.ndarray, eaf: np.ndarray, chunk_shape: tuple[int, int]
+    z: np.ndarray, se: np.ndarray, eaf: np.ndarray, chunk_shape: tuple[int, int],
+    n_grid: NGridEncoding | None = None,
 ) -> tuple[StoreEncoding, np.ndarray]:
-    """Measure both planes and settle the store's plan, in the required order.
+    """Measure both planes and settle the store's plan, in the required order. The N
+    grid's declaration, ``n_grid``, is carried beside it and decides nothing in it
+    (ADR 0117).
 
     `se` is fitted against *decoded* EAF, not the source's: the residual coding
     has to predict from the frequencies a reader will actually get back, so the
@@ -597,12 +666,10 @@ def _decide_encoding(
         compressor=compressor(),
         chunks=(min(chunk_shape[0], se.shape[0]), min(chunk_shape[1], se.shape[1])),
     )
-    return (
-        StoreEncoding.decide(
-            EncodingMeasurements(n_analyses=n_analyses, eaf=eaf_measured, se=se_measured)
-        ),
-        coefficients,
+    decided = StoreEncoding.decide(
+        EncodingMeasurements(n_analyses=n_analyses, eaf=eaf_measured, se=se_measured)
     )
+    return replace(decided, n_grid=n_grid), coefficients
 
 
 def _collect_variants(records: list[NormalisedAssociation]) -> list[CanonicalVariant]:
@@ -665,6 +732,7 @@ def _write_manifest(
     *,
     eaf_orientation: dict[str, Any],
     dbsnp: dict[str, Any] | None,
+    sample_size: dict[str, Any] | None = None,
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -678,6 +746,9 @@ def _write_manifest(
             "source_record_count": len(records),
             "eaf_orientation": eaf_orientation,
             **({"dbsnp": dbsnp} if dbsnp is not None else {}),
+            # Where each flagged Analysis's N came from, and which N columns the manifest
+            # said are not sample sizes (ADR 0117); absent where no Analysis read any.
+            **({"sample_size": sample_size} if sample_size is not None else {}),
             "dense": {
                 **dense_provenance_block(shape, hint=chunk_shape, se_dtype=encoding.se.dtype),
                 "top_hit_thresholds": list(TOP_HIT_THRESHOLDS),

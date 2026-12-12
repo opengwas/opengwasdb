@@ -802,6 +802,8 @@ _DENSE_ROLES_BY_NAME: Mapping[str, ArrayRole] = MappingProxyType(
         "imputed": ArrayRole.DENSE_IMPUTED_MASK,
         R2_PRED: ArrayRole.DENSE_IMPUTED_MASK,
         "on_panel": ArrayRole.DENSE_ON_PANEL,
+        # The per-variant N of the Analyses `encoding.n_grid` names (ADR 0117).
+        "n": ArrayRole.DENSE_SAMPLE_SIZE_GRID,
         "eaf_baseline": ArrayRole.PER_VARIANT,
         "eaf_reference": ArrayRole.PER_VARIANT,
         SE_COEFFICIENTS: ArrayRole.SE_COEFFICIENTS,

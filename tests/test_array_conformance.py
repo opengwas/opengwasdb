@@ -52,7 +52,7 @@ from opengwasdb.store.arrays import (
     role_for_array_path,
     sharded_compressor,
 )
-from opengwasdb.store_reader.encoding.plan import SE_MISSING
+from opengwasdb.store_reader.encoding.plan import N_MISSING, SE_MISSING
 from opengwasdb.store_reader.layout import ArrayRole, chunk_layout, shard_layout
 from opengwasdb.store_reader.manifest import StoreManifest
 
@@ -82,6 +82,9 @@ _DENSE_GRID_NAMES = frozenset({"z", "se", "eaf"})
 _STORE_ZARR_FORMAT = 3
 _STORE_FORMAT_VERSION = "0.3.0"
 _HYBRID_FORMAT_VERSION = "0.3.1"
+#: A CPRA-keyed build's stamp (#517): the one store here keeping a per-variant N
+#: (ADR 0117).
+_CPRA_FORMAT_VERSION = "0.4.0"
 
 
 @dataclass(frozen=True)
@@ -311,6 +314,17 @@ def _build_stores(root: Path) -> list[_BuiltStore]:
     build_dense_rho(store, window_bp=50, z_thresh=1.0, min_nulls=5, n_workers=1)
     stores.append(_BuiltStore("dense-rho", store, dense_planes_whole=True))
 
+    # A 0.4.0 Dense store keeping its Analyses' per-variant N (ADR 0117).
+    import test_dense_sample_size as tns
+    from dbsnp_writer_fixtures import primary_genome
+
+    d = root / "dense-n-grid"
+    d.mkdir()
+    genome = primary_genome(d / "grch38.bytes")
+    store = tns.build_study(d, genome, tns.write_study(d))
+    assert (store / "data.zarr" / "n").is_dir(), "the study keeps an N grid"
+    stores.append(_BuiltStore("dense-n-grid", store, dense_planes_whole=True))
+
     return stores
 
 
@@ -392,6 +406,9 @@ def _role_for(path: str, group: Any) -> ArrayRole:
         return ArrayRole.DENSE_IMPUTED_MASK
     if name == "on_panel":
         return ArrayRole.DENSE_ON_PANEL
+    if role_for_array_path(path) is ArrayRole.DENSE_SAMPLE_SIZE_GRID:
+        # The seam's own path table names the Dense N grid (ADR 0117).
+        return ArrayRole.DENSE_SAMPLE_SIZE_GRID
     raise AssertionError(f"no ArrayRole is known for array {path!r}")
 
 
@@ -486,6 +503,9 @@ def test_every_built_array_matches_the_seam_policy(conformance_stores: list[_Bui
                     if built.dense_planes_whole
                     else _dense_missing_marker(path.rsplit("/", 1)[-1], encoding)
                 )
+            elif role is ArrayRole.DENSE_SAMPLE_SIZE_GRID:
+                # An N cell never written reads as missing, never as the invalid 0.
+                expected_fill = N_MISSING
             else:
                 expected_fill = 0
             assert _fills_equal(array.fill_value, expected_fill), (
@@ -498,10 +518,10 @@ def test_every_built_array_matches_the_seam_policy(conformance_stores: list[_Bui
     assert np is not None
 
 
-def test_every_built_root_is_zarr_v3_sharded_under_a_0_3_manifest(
+def test_every_built_root_is_zarr_v3_sharded_under_its_format_s_manifest(
     conformance_stores: list[_BuiltStore],
 ) -> None:
-    """Both 0.3 formats carry v3 metadata throughout.
+    """Both 0.3 formats, and 0.4.0, carry v3 metadata throughout.
 
     zarr-python 3 still creates a *v2* group when an open pins format 2, and
     nothing else in a build would notice. This reads the files the builders
@@ -515,6 +535,8 @@ def test_every_built_root_is_zarr_v3_sharded_under_a_0_3_manifest(
         manifest = json.loads((data_zarr.parent / "manifest.json").read_text())
         hybrid_root = built.label.startswith("hybrid-") and data_zarr.parent == built.path
         stamp = _HYBRID_FORMAT_VERSION if hybrid_root else _STORE_FORMAT_VERSION
+        if built.label == "dense-n-grid":
+            stamp = _CPRA_FORMAT_VERSION
         assert manifest["format_version"] == stamp, (
             f"{where}: manifest declares {manifest['format_version']!r}"
         )

@@ -25,7 +25,7 @@ from opengwasdb.store_reader.encoding.codec import (
     EafExceptionTable,
     ZOverflowTable,
 )
-from opengwasdb.store_reader.encoding.plan import StoreEncoding
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, StoreEncoding
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.validation.rule import Check, Kind, Ride, Rule, Target
 from opengwasdb.validation.rules.csr import ARRAYS
@@ -506,9 +506,30 @@ def per_variant_chunks(target: Target) -> list[str]:
 
 
 def n_plan(target: Target) -> list[str]:
+    """The Ragged `n` plane against `encoding.n`. A Dense grid carries no such plane: its
+    `n` array is the per-variant N grid `encoding.n_grid` declares (ADR 0117), whose
+    declared grid `dense_sample_size.declaration` judges. So on a grid this says only
+    that a declared `encoding.n`, or an `n` array nothing declares, is wrong."""
+    if target.kind is Kind.GRID:
+        return list(_grid_n_plan(target))
     errors: list[str] = []
     _validate_n_plan(target.group, target.encoding, errors, label=plan_label(target))
     return errors
+
+
+def _grid_n_plan(target: Target) -> Iterator[str]:
+    label, encoding = plan_label(target), target.encoding
+    if encoding.n is not None:
+        yield (
+            f"{label} declares an n plane, which only an association sequence carries; a "
+            "Dense grid's per-variant N is encoding.n_grid's (ADR 0117)"
+        )
+    if encoding.n_grid is None and N_GRID_ARRAY in target.group:
+        yield (
+            f"{label} carries an n array but the manifest declares neither an n plane nor "
+            "encoding.n_grid; a reader following the plan would never read those sample "
+            "sizes (ADR 0067, ADR 0117)"
+        )
 
 
 def se_plan(target: Target) -> list[str]:
