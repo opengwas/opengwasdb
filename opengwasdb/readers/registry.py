@@ -73,7 +73,7 @@ _LIFTING: dict[str, Callable[[str | Path, StoredEffectScale, object], SourceRead
 
 
 #: The readers that read a source's N column, and so can be told not to (ADR 0117).
-_READS_SAMPLE_SIZE = (GwasSsfReader, ColumnMapReader, AssociationTsvReader)
+_READS_SAMPLE_SIZE = (GwasSsfReader, ColumnMapReader, AssociationTsvReader, GwasVcfReader)
 
 
 #: The capabilities that read a declared imputation score column (#175): the
@@ -129,8 +129,9 @@ def resolve_reader(
     so it has nothing to flag and is opened as it always is.
 
     `sample_size` False opens a reader that reads an N column (GWAS-SSF, a Column Map's,
-    an association TSV) without reading it, for an Analysis whose manifest says that
-    column is not a sample size (ADR 0117); every other reader reads none anyway.
+    an association TSV, a GWAS-VCF's `SS`) without reading it, for an Analysis whose
+    manifest says that column is not a sample size (ADR 0117); every other reader reads
+    none anyway.
 
     Raises ValueError for an unknown capability, naming the ones this
     package knows about.

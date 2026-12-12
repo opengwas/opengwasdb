@@ -30,6 +30,7 @@ from opengwasdb.readers.gwas_vcf import GWAS_VCF_CAPABILITY, GwasVcfReader
 from opengwasdb.readers.interface import (
     SourceReader,
     StreamTally,
+    batched,
 )
 from opengwasdb.readers.registry import SourceSpec, open_source, resolve_reader
 from opengwasdb.readers.rows import SourceRow, stream_batches
@@ -341,6 +342,61 @@ def test_a_source_s_per_row_n_reaches_its_batches(tmp_path: Path, name: str) -> 
         "association-tsv": AssociationTsvReader(_association_tsv(tmp_path), StoredEffectScale.SD),
     }
     assert _held_n(list(without[name].stream_batches(StreamTally()))) is None
+
+
+_SS_HEADER = _VCF_HEADER.replace(
+    "#CHROM", '##FORMAT=<ID=SS,Number=A,Type=Float,Description="Sample size">\n#CHROM'
+)
+
+
+def _vcf_with_ss(tmp_path: Path, cells: tuple[str, str, str] | None) -> Path:
+    """`_vcf`'s three records, each with FORMAT `SS` ``cells[i]``, its header declaring the
+    tag; ``None`` writes the records and header without it."""
+    rows = [
+        ("1\t100\trs1\tA\tG", "0.5:0.1:0.2"),
+        ("1\t200\trs2\tGGGGCC\tG", "-0.3:0.15:0.4"),
+        ("2\t300\t.\tT\tC", "0.2:0.0:0.6"),
+    ]
+    header = _VCF_HEADER if cells is None else _SS_HEADER
+    body = "".join(
+        f"{site}\t.\tPASS\t.\tES:SE:AF\t{values}\n" if cells is None
+        else f"{site}\t.\tPASS\t.\tES:SE:AF:SS\t{values}:{cells[i]}\n"
+        for i, (site, values) in enumerate(rows)
+    )
+    path = tmp_path / ("ss.vcf" if cells is not None else "no-ss.vcf")
+    path.write_text(header + body, encoding="utf-8")
+    return path
+
+
+def _statistics(batches: list[Any]) -> list[tuple[float, float, float]]:
+    return [
+        (float(z), float(se), float(eaf))
+        for batch in batches
+        for z, se, eaf in zip(batch.z, batch.se, batch.eaf, strict=True)
+    ]
+
+
+def test_a_gwas_vcf_s_ss_is_each_row_s_n(tmp_path: Path) -> None:
+    """A header declaring FORMAT `SS` gives each row its own N on both batch forms, NaN where
+    the record's `SS` is `.`, and nothing else of the row changes; a header without `SS`
+    carries none, and its N is never derived from another tag (ADR 0117)."""
+    with_ss = GwasVcfReader(_vcf_with_ss(tmp_path, ("1000", ".", "2000.5")))
+    without = GwasVcfReader(_vcf_with_ss(tmp_path, None))
+    held = list(with_ss.stream_batches(StreamTally()))
+    assert np.array_equal(_held_n(held), [1000.0, np.nan, 2000.5], equal_nan=True)
+    pass2 = list(batched(with_ss.stream_associations(StreamTally()), rows=2))
+    assert np.array_equal(_held_n(pass2), [1000.0, np.nan, 2000.5], equal_nan=True)
+    bare = list(without.stream_batches(StreamTally()))
+    assert _held_n(bare) is None
+    assert _held_n(list(batched(without.stream_associations(StreamTally()), rows=2))) is None
+    assert np.array_equal(_statistics(held), _statistics(bare), equal_nan=True)
+    assert with_ss.sample_size_column == "SS" and without.sample_size_column is None
+    unread = resolve_reader(
+        GWAS_VCF_CAPABILITY, _vcf_with_ss(tmp_path, ("0.5", ".", "-3")), StoredEffectScale.SD,
+        sample_size=False,
+    )
+    assert _held_n(list(unread.stream_batches(StreamTally()))) is None
+    assert getattr(unread, "sample_size_column", "unset") is None
 
 
 def test_a_column_the_manifest_says_is_not_n_is_never_read(tmp_path: Path) -> None:

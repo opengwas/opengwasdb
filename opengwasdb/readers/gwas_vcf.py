@@ -225,6 +225,16 @@ def _parse_positive_float(value: str) -> float | None:
 
 
 
+def _sample_size(value: str) -> float | None:
+    """A record's `SS` as it reports it, any finite number, None where it reports none: as
+    the tabular readers read an N cell (`parse_finite_float`, ADR 0117). Never estimated."""
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 def _require_bcftools() -> str:
     path = shutil.which("bcftools")
     if path is None:
@@ -283,17 +293,25 @@ def _require_effect_tags(path: str | Path, tags: set[str]) -> None:
 #: The FORMAT tags a record row reads, in query order. A tag the header does
 #: not declare is queried as `.`, a missing value, because bcftools fails the
 #: whole query when asked for an undeclared tag (ADR 0036: AF is optional; so
-#: is LP, the -log10 p-value the effect-consistency check compares, #510).
-_RECORD_TAGS = ("EZ", "ES", "SE", "AF", "LP")
-_RECORD_FIELDS = 10
+#: is LP, the -log10 p-value the effect-consistency check compares, #510; and SS, each
+#: row's own sample size, ADR 0117).
+_RECORD_TAGS = ("EZ", "ES", "SE", "AF", "LP", "SS")
+_RECORD_FIELDS = 11
 #: The FORMAT tag a GWAS-VCF reports its p-value in, as -log10 p.
 P_VALUE_TAG = "LP"
+#: The FORMAT tag a GWAS-VCF reports each row's sample size in (ADR 0117).
+SAMPLE_SIZE_TAG = "SS"
 
 
-def _record_query_format(tags: set[str], *, p_value: bool = False) -> str:
-    """The record query. `LP` is queried only when the read wants the p-value:
-    elsewhere it prints `.`, so the per-record path parses nothing it drops."""
-    wanted = tags if p_value else tags - {P_VALUE_TAG}
+def _record_query_format(
+    tags: set[str], *, p_value: bool = False, sample_size: bool = False
+) -> str:
+    """The record query. `LP` is queried only when the read wants the p-value, and `SS`
+    only when it wants each row's N: elsewhere each prints `.`, so the per-record path
+    parses nothing it drops."""
+    wanted = tags - ({P_VALUE_TAG} if not p_value else set()) - (
+        {SAMPLE_SIZE_TAG} if not sample_size else set()
+    )
     fields = ["%CHROM", "%POS", "%ID", "%REF", "%ALT"]
     fields.extend(f"[%{tag}]" if tag in wanted else "." for tag in _RECORD_TAGS)
     return "\t".join(fields) + "\n"
@@ -475,6 +493,7 @@ def _derive_z(ez_str: str, es_str: str, se: float | None) -> float | None:
 def _row(
     chromosome: str, position: int, ref: str, alt: str, alid: str, flipped: bool,
     af: float | None, se: float | None, z: float | None, id_field: str, lp_cell: str,
+    ss_cell: str,
 ) -> SourceRow:
     """A record's `SourceRow`, built without its frozen ``__init__``.
 
@@ -502,6 +521,7 @@ def _row(
             "rsid": id_field if id_field.startswith("rs") else "",
             "source_id": "" if id_field == "." else id_field,
             "p_value": _p_value(lp_cell),
+            "n": None if ss_cell == "." else _sample_size(ss_cell),
         },
     )
     return row
@@ -515,6 +535,7 @@ def _record_rows(
     restriction: Sequence[str] = (),
     sites: bool = False,
     p_value: bool = False,
+    sample_size: bool = False,
 ) -> Generator[SourceRow, None, None]:
     """Every biallelic record of one GWAS-VCF as a `SourceRow`, in file order.
 
@@ -527,7 +548,8 @@ def _record_rows(
     (`oriented_variant`), which refuses an indel or an ambiguous mapping.
     ``sites`` is a site extraction's order: a record with no usable AF or SE,
     or a palindromic pair, is passed over before it is lifted. ``p_value`` reads
-    each record's `LP` into its `p_value`, which only the metric blocks read (#510).
+    each record's `LP` into its `p_value`, which only the metric blocks read (#510), and
+    ``sample_size`` its `SS` into its `n`, where the header declares the tag (ADR 0117).
     """
     tally = tally or StreamTally()
     tags = _format_tags(path)
@@ -535,7 +557,7 @@ def _record_rows(
         # A site extraction reads AF and SE alone (issue #21), so only a read
         # that forms an association or a metric block needs the effect fields.
         _require_effect_tags(path, tags)
-    query_format = _record_query_format(tags, p_value=p_value)
+    query_format = _record_query_format(tags, p_value=p_value, sample_size=sample_size)
     with contextlib.closing(_query(path, query_format, _RECORD_FIELDS, restriction)) as records:
         # A site extraction's frequencies are not the stream's to count (D7).
         frequencies = None if sites else tally.frequencies
@@ -551,7 +573,7 @@ def _rows_of(
 ) -> Iterator[SourceRow]:
     """Each record's row in its own coordinates: Pass 2's per-record path."""
     chromosomes: dict[str, str] = {}
-    for chrom_raw, pos, id_field, ref, alt, ez, es, se_cell, af_cell, lp_cell in records:
+    for chrom_raw, pos, id_field, ref, alt, ez, es, se_cell, af_cell, lp_cell, ss in records:
         if "," in alt:
             continue
         # A one-base pair on a chromosome already seen is the common record.
@@ -568,7 +590,7 @@ def _rows_of(
         se = _parse_positive_float(se_cell)
         yield _row(
             chrom, oriented[0], ref, alt, oriented[1], oriented[2],
-            parse_af(af_cell, frequencies), se, _derive_z(ez, es, se), id_field, lp_cell,
+            parse_af(af_cell, frequencies), se, _derive_z(ez, es, se), id_field, lp_cell, ss,
         )
 
 
@@ -580,7 +602,7 @@ def _lifted_rows_of(
 ) -> Iterator[SourceRow]:
     """Each record's row lifted onto the reference build (`oriented_variant`)."""
     chromosomes: dict[str, str] = {}
-    for chrom_raw, pos, id_field, ref, alt, ez, es, se_cell, af_cell, lp_cell in records:
+    for chrom_raw, pos, id_field, ref, alt, ez, es, se_cell, af_cell, lp_cell, ss in records:
         if "," in alt:
             continue
         identity = _identity(chromosomes, chrom_raw, ref, alt)
@@ -599,14 +621,14 @@ def _lifted_rows_of(
         se = _parse_positive_float(se_cell)
         yield _row(
             variant.chromosome, variant.position, ref, alt, variant.alid, orientation.flipped,
-            parse_af(af_cell, frequencies), se, _derive_z(ez, es, se), id_field, lp_cell,
+            parse_af(af_cell, frequencies), se, _derive_z(ez, es, se), id_field, lp_cell, ss,
         )
 
 
 def _usable_site(cells: list[str]) -> bool:
     """Whether a record can give a site its A1 frequency and SE: both usable, and
     its pair not palindromic. Judged before a record is lifted."""
-    _chrom, _pos, _id, ref, alt, _ez, _es, se_cell, af_cell, _lp = cells
+    _chrom, _pos, _id, ref, alt, _ez, _es, se_cell, af_cell, _lp, _ss = cells
     return (
         _parse_positive_float(se_cell) is not None
         and parse_af(af_cell) is not None
@@ -684,17 +706,32 @@ class GwasVcfReader:
     regions_file: str | Path | None = None
     region: str | None = None
     chunk_rows: int = 50_000
+    #: Whether each row's N is read from its FORMAT `SS` (ADR 0117); False where the
+    #: Analysis's manifest says that tag is not a sample size.
+    sample_size: bool = True
 
     def __post_init__(self) -> None:
         if self.chunk_rows <= 0:
             raise ValueError(f"chunk_rows must be positive, got {self.chunk_rows!r}")
 
+    @property
+    def sample_size_column(self) -> str | None:
+        """`SS` where the header declares it and it is read; None otherwise. A header
+        without it reports no N, which is never derived from another tag (ADR 0117)."""
+        if not self.sample_size or SAMPLE_SIZE_TAG not in _format_tags(self.path):
+            return None
+        return SAMPLE_SIZE_TAG
+
     def stream_associations(self, tally: StreamTally | None = None) -> Iterator[ReaderAssociation]:
-        with contextlib.closing(_record_rows(self.path, tally=tally)) as rows:
+        with contextlib.closing(
+            _record_rows(self.path, tally=tally, sample_size=self.sample_size)
+        ) as rows:
             yield from stream_associations(rows, self.stored_effect_scale)
 
     def stream_batches(self, tally: StreamTally | None = None) -> Iterator[ReaderBatch]:
-        with contextlib.closing(_record_rows(self.path, tally=tally)) as rows:
+        with contextlib.closing(
+            _record_rows(self.path, tally=tally, sample_size=self.sample_size)
+        ) as rows:
             yield from stream_batches(rows, chunk_rows=self.chunk_rows)
 
     def stream_variants(self) -> Iterator[SourceVariant]:
