@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -455,6 +456,41 @@ def test_the_banded_grid_writer_writes_the_bytes_a_whole_grid_write_does(
     assert len(wrote) > 1, "fixture: the array holds metadata and a shard"
     assert wrote == _stored_files(tmp_path / "whole.zarr" / "n")
     assert np.array_equal(np.asarray(banded["n"]), codes)
+
+
+@pytest.mark.parametrize("mode", ["r", "c", None])
+def test_the_grid_writer_drops_each_band_of_a_memmap_column_from_the_page_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Literal["r", "c"] | None
+) -> None:
+    """Each band written from a memmap column is advised out of the page cache
+    (`POSIX_FADV_DONTNEED`), so #588's spill files do not evict a host's cached Stores;
+    an in-memory column, and a copy-on-write memmap, are left alone."""
+    n_rows, band = 10, 4
+    codes = np.arange(1, n_rows + 1, dtype=np.uint32)
+    path = tmp_path / "column.npy"
+    np.save(path, codes)
+    column = codes.copy() if mode is None else np.load(path, mmap_mode=mode)
+    assert isinstance(column, np.memmap) == (mode is not None), "fixture: the column kind"
+    advised: list[tuple[str, int, int]] = []
+
+    def spy(fd: int, offset: int, length: int, advice: int) -> None:
+        assert advice == os.POSIX_FADV_DONTNEED
+        advised.append((os.readlink(f"/proc/self/fd/{fd}"), offset, length))
+
+    monkeypatch.setattr(os, "posix_fadvise", spy)
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    write_dense_grid(group, [column, codes * 2], n_rows, band_rows=band)
+
+    assert np.array_equal(np.asarray(group["n"]), np.stack([codes, codes * 2], axis=1))
+    if mode != "r":
+        assert advised == []
+        return
+    assert len(advised) == -(-n_rows // band), "one advice per band"
+    assert {name for name, _, _ in advised} == {str(path)}
+    header = path.stat().st_size - codes.nbytes
+    assert all(o <= header and o + n >= header + codes.nbytes for _, o, n in advised), (
+        "each band's pages lie in the advised span (a page covers the whole column)"
+    )
 
 
 @pytest.mark.parametrize("column, refused", [
