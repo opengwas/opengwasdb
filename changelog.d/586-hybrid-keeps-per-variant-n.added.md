@@ -28,3 +28,7 @@ float N or holding the code 0, which it would otherwise have cast and stored.
 
 `validate` takes a Hybrid's Overflow N, for an empty Dense `n` grid column, from the association
 scan's own pass over the Overflow's plane, rather than reading a segment for each empty column.
+
+A `build-hybrid --checkpoint` resume also refuses, by name, an Overflow spill lost before the fold,
+and past the plan a lost or torn staged N grid or `plan_sample_sizes.npz`, or a plan record
+missing a kept Analysis's Overflow N.

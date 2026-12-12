@@ -661,6 +661,28 @@ def test_the_grid_writer_drops_each_band_of_a_memmap_column_from_the_page_cache(
     )
 
 
+def test_the_grid_writer_bands_a_grid_by_its_shard_rows_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no `band_rows`, a band is a shard row, 100,000 rows (ADR 0117): a memmap of
+    100,003 rows is written in two bands, the last of three rows, each read, written and
+    given back to the page cache in turn."""
+    n_rows = 100_003
+    codes = (np.arange(n_rows, dtype=np.uint32) % 50_000) + 1
+    codes[::7] = N_MISSING
+    path = tmp_path / "column.npy"
+    np.save(path, codes)
+    column = _advised_column(path, "r", monkeypatch)
+    built = _bands_built(monkeypatch)
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    write_dense_grid(group, [column], n_rows)
+
+    assert group["n"].shards[0] == 100_000, "fixture: the grid's shard is 100,000 rows"
+    assert built == [(0, 100_000), (100_000, n_rows)]
+    assert [entry[0] for entry in _advised].count("dontneed") == len(built)
+    assert np.array_equal(np.asarray(group["n"])[:, 0], codes)
+
+
 @pytest.mark.parametrize("column, refused", [
     (np.ones(3, dtype=np.uint32), r"shape \(3,\)"),
     (np.ones(5, dtype=np.int64), "int64"),
@@ -672,6 +694,19 @@ def test_the_grid_writer_refuses_a_column_that_is_not_one_count_per_row(
     with pytest.raises((ValueError, TypeError), match=refused):
         write_dense_grid(group, [np.ones(5, dtype=np.uint32), column], 5)
     assert "n" not in group
+
+
+def test_the_grid_writer_refuses_a_uint32_code_that_is_no_sample_size(
+    tmp_path: Path,
+) -> None:
+    """A `uint32` column is written as the codes it holds, so each is checked as the plane
+    writer checks its own: 0 is no sample size (ADR 0067, ADR 0117). (Every other code
+    above `N_MAX`, 2³² − 2, is the missing code.) Refused by column and row, in the band
+    that holds it."""
+    column = np.array([7, 8, 9, 10, 0, N_MISSING], dtype=np.uint32)
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    with pytest.raises(ValueError, match=r"column 1.*row 4.*code 0"):
+        write_dense_grid(group, [np.ones(6, dtype=np.uint32), column], 6, band_rows=4)
 
 
 def test_a_0_3_hybrid_whose_n_varies_is_refused_rather_than_dropping_it(
@@ -733,24 +768,112 @@ def test_the_overflow_stores_the_judgement_s_whole_n_and_rounds_nothing(
         )
 
 
-def _checkpoint_interrupted_at_the_plan(
-    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
+def _checkpoint_interrupted_in(
+    step: str, tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Path:
-    """The study built with `--checkpoint` until its plan fails, after Pass 2, the fold
-    and orientation have recorded their phases: the checkpoint a resume re-enters, the
-    judge still to read each column's N from its spills."""
+    """The study built with `--checkpoint` until ``step``, a function of the build,
+    fails: the checkpoint a resume re-enters."""
     def _explode(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("simulated crash in the plan")
+        raise RuntimeError(f"simulated crash in {step}")
 
-    monkeypatch.setattr(hybrid_build, "_plan_joint_encoding", _explode)
-    with pytest.raises(RuntimeError, match="simulated crash in the plan"):
+    monkeypatch.setattr(hybrid_build, step, _explode)
+    with pytest.raises(RuntimeError, match=f"simulated crash in {step}"):
         build_study(tmp, genome, write_study(tmp), checkpoint=True)
     monkeypatch.undo()
     checkpoint = checkpoint_dir_for(tmp / "hybrid.opengwasdb")
-    assert (checkpoint / "phases").exists() or any(checkpoint.iterdir()), (
+    assert checkpoint.is_dir() and any(checkpoint.iterdir()), (
         "fixture: the failed build left a checkpoint"
     )
     return checkpoint
+
+
+def _checkpoint_interrupted_at_the_plan(
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Interrupted in the plan, after Pass 2, the fold and orientation have recorded
+    their phases: the judge still to read each column's N from its spills."""
+    return _checkpoint_interrupted_in("_plan_joint_encoding", tmp, genome, monkeypatch)
+
+
+def _phases(checkpoint: Path) -> set[str]:
+    return {path.stem for path in checkpoint.glob("*.done")}
+
+
+def test_a_resume_refuses_a_checkpoint_that_lost_an_overflow_spill_before_the_fold(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interrupted before the fold is marked, an Overflow spill Pass 2 wrote is what the
+    fold reads: lost, the resume would publish `cross` without its Overflow association
+    and its N of 6000. It is refused by name (ADR 0053)."""
+    checkpoint = _checkpoint_interrupted_in(
+        "_drop_unassociated", tmp_path, genome, monkeypatch
+    )
+    assert "pass2" in _phases(checkpoint) and "fold" not in _phases(checkpoint), (
+        f"fixture: interrupted between Pass 2 and the fold: {_phases(checkpoint)}"
+    )
+    spill = checkpoint / SPILL_DIR / f"{list(STUDY).index('cross')}.ovf.npz"
+    assert spill.exists(), "fixture: `cross` spilled its Overflow row"
+    spill.unlink()
+    with pytest.raises(ValueError, match=rf"{spill.name}.*Start the build again"):
+        resume_hybrid_build(checkpoint)
+    assert not (tmp_path / "hybrid.opengwasdb").exists()
+
+
+def _staged_grid_file(checkpoint: Path) -> Path:
+    """A file of the staged Dense Component's N grid: its shard."""
+    (grid,) = checkpoint.glob("staged/dense/data.zarr/n")
+    files = [p for p in grid.rglob("*") if p.is_file()]
+    shard = [p for p in files if p.name != "zarr.json"]
+    assert shard, f"fixture: the plan staged the N grid: {files}"
+    return shard[0]
+
+
+@pytest.mark.parametrize("lose", ["grid", "metadata", "plan_sample_sizes"])
+def test_a_resume_past_the_plan_refuses_a_lost_or_torn_n_record(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lose: str
+) -> None:
+    """Once the plan is marked, its N grid is staged and its Overflow N recorded beside
+    it: a resume reads both and writes neither again, so a lost or torn one is refused
+    by name rather than published as missing (ADR 0053, ADR 0117)."""
+    checkpoint = _checkpoint_interrupted_in(
+        "_write_dense_component_bands", tmp_path, genome, monkeypatch
+    )
+    assert "plan" in _phases(checkpoint), f"fixture: the plan is marked: {_phases(checkpoint)}"
+    shard = _staged_grid_file(checkpoint)
+    target = {
+        "grid": shard, "metadata": next(checkpoint.glob("staged/dense/data.zarr/n/zarr.json")),
+        "plan_sample_sizes": checkpoint / "plan_sample_sizes.npz",
+    }[lose]
+    assert target.exists(), f"fixture: {target} is recorded"
+    if lose == "grid":
+        target.write_bytes(target.read_bytes()[:-1])  # torn, not gone
+    else:
+        target.unlink()
+    with pytest.raises(ValueError, match=rf"{target.name}.*Start the build again"):
+        resume_hybrid_build(checkpoint)
+
+
+def test_a_resume_refuses_a_plan_record_without_a_kept_analysis_s_overflow_n(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plan that keeps `cross`'s N must record its Overflow N: one recorded without it,
+    though whole on disk, would store `cross`'s 6000 as missing. It is refused by name."""
+    checkpoint = _checkpoint_interrupted_in(
+        "_write_dense_component_bands", tmp_path, genome, monkeypatch
+    )
+    record = checkpoint / "plan_sample_sizes.npz"
+    cross = list(STUDY).index("cross")
+    with np.load(record) as data:
+        kept = {name: data[name] for name in data.files if not name.endswith(f"_{cross}")}
+    assert len(kept) < len(np.load(record).files), "fixture: `cross` was recorded"
+    np.savez(record, **kept)
+    plan = json.loads((checkpoint / "plan.json").read_text(encoding="utf-8"))
+    sizes = plan.get("files", {}).get("checkpoint", {})
+    if record.name in sizes:  # the record agrees with the file: only its entry is gone
+        sizes[record.name] = record.stat().st_size
+        (checkpoint / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"{record.name}.*analysis_index {cross}"):
+        resume_hybrid_build(checkpoint)
 
 
 def test_a_resumed_build_keeps_the_n_an_uninterrupted_one_does(

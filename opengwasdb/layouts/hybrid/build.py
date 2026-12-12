@@ -126,6 +126,7 @@ from opengwasdb.layouts.hybrid.checkpoint import (
     CheckpointState,
     checkpoint_dir_for,
     completed_phases,
+    file_sizes,
     input_identities,
     input_identity,
     load_npz,
@@ -135,6 +136,7 @@ from opengwasdb.layouts.hybrid.checkpoint import (
     read_lines,
     read_str_map,
     record_plates,
+    require_file_sizes,
     require_fresh_destination,
     require_intact_plates,
     require_matching_params,
@@ -203,6 +205,7 @@ from opengwasdb.layouts.hybrid.unassociated import (
     read_drop,
     record_drop,
     remap_overflow_spills,
+    remapped_columns,
 )
 from opengwasdb.layouts.hybrid.unknown_keys import (
     UnknownKeyEncodingError,
@@ -242,6 +245,7 @@ from opengwasdb.store.open import (
 )
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.encoding.plan import (
+    N_GRID_ARRAY,
     EafMeasurements,
     EncodingMeasurements,
     StoreEncoding,
@@ -3190,7 +3194,7 @@ def _plan_phase(
     that, so a plan that has to be measured again has no bands to contradict.
     """
     if state is not None and state.has("plan"):
-        return _recorded_plan(state)
+        return _recorded_plan(state, prepared.dense_staged.data_path)
     judged = _judge_sample_sizes(prepared, options)
     plan = _plan_joint_encoding(prepared, evidence, options)
     n_panel = prepared.partition.n_panel
@@ -3202,18 +3206,35 @@ def _plan_phase(
         overflow_n=overflow_whole(judged),
     )
     if state is not None:
-        save_overflow_whole(state.path / PLAN_SAMPLE_SIZES, plan.overflow_n)
-        write_json(
-            state.path / PLAN,
-            {
-                "encoding": plan.encoding.to_manifest(),
-                "effective_chunks": list(plan.effective_chunks),
-                "keeps_n": list(plan.keeps_n),
-                "sample_size": plan.sample_size,
-            },
-        )
-        mark_phase(state.path, "plan")
+        _record_plan(state, plan, prepared.dense_staged.data_path)
     return plan
+
+
+def _record_plan(state: CheckpointState, plan: _EncodingPlan, dense_data: Path) -> None:
+    """Record the plan, and its N: the Overflow N it judged, and the size of that record
+    and of each file of the N grid it staged, which no later phase writes again."""
+    save_overflow_whole(state.path / PLAN_SAMPLE_SIZES, plan.overflow_n)
+    write_json(
+        state.path / PLAN,
+        {
+            "encoding": plan.encoding.to_manifest(),
+            "effective_chunks": list(plan.effective_chunks),
+            "keeps_n": list(plan.keeps_n),
+            "sample_size": plan.sample_size,
+            "files": {
+                "checkpoint": file_sizes(state.path, [state.path / PLAN_SAMPLE_SIZES]),
+                "dense": file_sizes(dense_data, _staged_grid_files(dense_data)),
+            },
+        },
+    )
+    mark_phase(state.path, "plan")
+
+
+def _staged_grid_files(dense_data: Path) -> list[Path]:
+    """Every file of the Dense Component's staged N grid, under its `data.zarr`; none
+    where no Analysis is flagged."""
+    grid = dense_data / N_GRID_ARRAY
+    return [path for path in grid.rglob("*") if path.is_file()] if grid.exists() else []
 
 
 def _judge_sample_sizes(prepared: _PreparedBuild, options: _BuildOptions) -> SampleSizeJudgement:
@@ -3233,16 +3254,43 @@ def _judge_sample_sizes(prepared: _PreparedBuild, options: _BuildOptions) -> Sam
     return judged
 
 
-def _recorded_plan(state: CheckpointState) -> _EncodingPlan:
-    """The plan a resumed run must write its remaining bands under."""
+def _recorded_plan(state: CheckpointState, dense_data: Path) -> _EncodingPlan:
+    """The plan a resumed run must write its remaining bands under, refused unless the
+    N it staged and recorded are on disk as written and hold every kept Analysis."""
     recorded = read_json(state.path / PLAN)
+    _require_recorded_n(state, dense_data, recorded)
+    keeps_n = tuple(recorded["keeps_n"])
+    record = state.path / PLAN_SAMPLE_SIZES
+    overflow_n = load_overflow_whole(record)
+    missing = sorted(set(keeps_n) - set(overflow_n))
+    if missing:
+        raise ValueError(
+            f"The checkpoint's {record.name} at {record} holds no Overflow N for "
+            f"analysis_index {missing[0]}, which its plan keeps: resumed, its Overflow "
+            "cells would read as missing. Start the build again with --checkpoint."
+        )
     return _EncodingPlan(
         encoding=StoreEncoding.from_manifest(recorded["encoding"]),
         effective_chunks=tuple(recorded["effective_chunks"]),
-        keeps_n=tuple(recorded["keeps_n"]),
+        keeps_n=keeps_n,
         sample_size=recorded.get("sample_size"),
-        overflow_n=load_overflow_whole(state.path / PLAN_SAMPLE_SIZES),
+        overflow_n=overflow_n,
     )
+
+
+def _require_recorded_n(
+    state: CheckpointState, dense_data: Path, recorded: Mapping[str, Any]
+) -> None:
+    """The plan's N record and staged N grid, each the size it was written at."""
+    files = recorded.get("files")
+    if not isinstance(files, dict):
+        raise ValueError(
+            f"The checkpoint at {state.path} records no sizes for its plan's N, so its "
+            f"{PLAN_SAMPLE_SIZES} and staged N grid cannot be checked. Start the build "
+            "again with --checkpoint."
+        )
+    require_file_sizes(state.path, state.path, files["checkpoint"], "the plan's Overflow N")
+    require_file_sizes(state.path, dense_data, files["dense"], "the staged N grid")
 
 
 def _dense_bands_phase(
@@ -4126,10 +4174,20 @@ def _plate_names(state: CheckpointState, n_analyses: int) -> list[str]:
     if state.has("fold"):
         overflow = [overflow_spill_name(col) for col in range(n_analyses)]
         return overflow if state.has("dense_bands") else [*dense, *overflow, *sizes]
-    unknown: list[str] = []
+    return [*dense, *_unfolded_plates(state, n_analyses), *sizes]
+
+
+def _unfolded_plates(state: CheckpointState, n_analyses: int) -> list[str]:
+    """Before the fold is marked, what Pass 2 wrote and the fold has still to read: each
+    unfolded column's `.unk` plates, and its Overflow spill until the fold or the drop
+    after it rewrites it, which changes its size."""
+    remapped = remapped_columns(state.path)
+    plates: list[str] = []
     for col in _pending_columns(state, n_analyses):
-        unknown.extend((f"{col}.unk.npz", f"{col}.unk.raw"))
-    return [*dense, *unknown, *sizes]
+        plates.extend((f"{col}.unk.npz", f"{col}.unk.raw"))
+        if col not in remapped:
+            plates.append(overflow_spill_name(col))
+    return plates
 
 
 def _sample_size_plates(n_analyses: int) -> list[str]:

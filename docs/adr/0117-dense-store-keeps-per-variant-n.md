@@ -73,6 +73,13 @@ that will.
    key carries ADR 0067's rule that an `n` plane needs `float16` SE, which must not
    apply to a Dense component. A component with no flagged Analysis declares no
    `n_grid` and writes no array. Its array role is `DENSE_SAMPLE_SIZE_GRID`.
+
+   > **Amended 12 Dec 2026 (#586).** ADR 0067's rule that an `n` plane needs `float16`
+   > SE no longer holds: #586 lifted it (Consequences, and ADR 0067's banner), so an `n`
+   > plane decides nothing about how SE is coded. The grid keeps its own key all the
+   > same: `encoding.n` declares a Ragged plane, one code per association, while a Dense
+   > component's N is a grid of the flagged Analyses' columns, whose column map `n`
+   > does not carry. A Hybrid declares both, one per component.
 3. **The codes are `uint32`, the Ragged plane's**: `2³² − 1` missing, `1 … 2³² − 2` that
    many participants, `0` invalid, written through `encode_sample_sizes`. The grid's
    fill value is the missing code. Measured below, a per-Analysis dictionary saved 10.8%
@@ -176,7 +183,8 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   varies: each constant Analysis's column one value repeated, and each Analysis without
   an N a column of missing codes.
 - **Reusing `encoding.n`.** Its `float16`-SE rule is the Ragged plane's and would forbid a
-  Dense component a residual SE plan.
+  Dense component a residual SE plan. (Amended 12 Dec 2026: #586 lifted that rule; `n`
+  still declares a plane, not a grid's column map, decision 2.)
 - **Dictionary codes.** 10.8% smaller, below the 25% bar, and a second code path for
   every reader.
 - **Storing a non-whole N as `float32`.** 11% more bytes than `uint32`, and a query

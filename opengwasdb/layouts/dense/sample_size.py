@@ -32,7 +32,7 @@ from opengwasdb.model.sample_size import (
     with_sample_size_scopes,
 )
 from opengwasdb.store.arrays import compressor, create_array
-from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MISSING, NGridEncoding
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MAX, N_MISSING, NGridEncoding
 from opengwasdb.store_reader.layout import ArrayRole
 
 __all__ = [
@@ -287,10 +287,28 @@ def _file_mapping(column: np.ndarray) -> tuple[str, int, mmap.mmap] | None:
 
 
 def _grid_band(columns: Sequence[np.ndarray], start: int, stop: int) -> np.ndarray:
-    """Rows ``start:stop`` of every column, as the `uint32` codes the grid stores."""
+    """Rows ``start:stop`` of every column, as the `uint32` codes the grid stores: a
+    column of codes as it holds them, once each is checked (`_require_codes`)."""
     band = np.empty((stop - start, len(columns)), dtype=np.uint32)
     for j, column in enumerate(columns):
         _read_band_pages(column, start, stop)
         part = np.asarray(column[start:stop])
-        band[:, j] = part if part.dtype == np.uint32 else encode_sample_sizes(part)
+        if part.dtype == np.uint32:
+            _require_codes(part, j, start)
+            band[:, j] = part
+        else:
+            band[:, j] = encode_sample_sizes(part)
     return band
+
+
+def _require_codes(part: np.ndarray, j: int, start: int) -> None:
+    """Refuse a band of a `uint32` column holding a code that is no sample size: 0, or
+    above `N_MAX` and not the missing code (ADR 0067, ADR 0117), as the `n` plane's
+    writer refuses one."""
+    bad = (part == 0) | ((part > N_MAX) & (part != N_MISSING))
+    if bad.any():
+        row = int(np.argmax(bad))
+        raise ValueError(
+            f"n grid column {j} holds {int(np.count_nonzero(bad))} code(s) that are no "
+            f"sample size, first at row {start + row}: code {int(part[row])}"
+        )
