@@ -266,6 +266,25 @@ def classify_column(name: str) -> ColumnClass:
     return ColumnClass.REGISTRY_ONLY
 
 
+def sample_size_scope_of(stored: np.ndarray | None) -> SampleSizeScope:
+    """The `sample_size_scope` an Analysis's stored per-row N (NaN missing) says it has.
+
+    `variant_level` when its N varies at all (ADR 0117, spec §8): two different
+    sizes, or a missing N among present ones, since then one N does not describe every
+    row. `analysis_level` when every row holds the same N, or none holds any: the
+    Analysis's `sample_size` then says all there is. ``stored`` is the rows a build
+    stores, after normalisation and admission, never the raw file's.
+    """
+    if stored is None:
+        return SampleSizeScope.ANALYSIS_LEVEL
+    values = np.asarray(stored, dtype=np.float64)
+    present = values[~np.isnan(values)]
+    if not len(present):
+        return SampleSizeScope.ANALYSIS_LEVEL
+    varies = len(present) < len(values) or bool(np.any(present != present[0]))
+    return SampleSizeScope.VARIANT_LEVEL if varies else SampleSizeScope.ANALYSIS_LEVEL
+
+
 def write_analyses(path: str | Path, table: AnalysesTable) -> Path:
     """Write `table` back to a TSV file, in its own column order."""
     out_path = Path(path)
