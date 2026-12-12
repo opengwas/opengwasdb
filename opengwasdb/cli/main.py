@@ -3157,12 +3157,16 @@ def _add_optional_json_keys(
     if names is not None:
         for row, (cpra, rsid) in zip(rows, names, strict=True):
             row["cpra"], row["rsid"] = cpra, rsid
-    # `n` only from a release with a per-association sample-size plane (ADR 0067), null
-    # where the build was given no N for the pair. `r2_pred` and `effective_n` only from a
-    # 0.4.0 Reference-Completed release (§15.1): the decoded score and the effective sample
-    # size the reader derives, `null` on a row that is not imputed.
+    # `n` only from a release that keeps per-association sample sizes: a Ragged `n` plane
+    # (ADR 0067), null where the build was given no N for the pair, or a Dense or Hybrid
+    # release's per-variant N (ADR 0117), whose rows add `n_basis` -- `stored`,
+    # `analysis_level` or `fallback` -- saying where each `n` came from (ogquery ADR 0006).
+    # `r2_pred` and `effective_n` only from a 0.4.0 Reference-Completed release (§15.1):
+    # the decoded score and the effective sample size the reader derives, `null` on a row
+    # that is not imputed.
     cells: tuple[tuple[str, Callable[[Any], object]], ...] = (
-        ("n", _json_n), ("r2_pred", _json_float), ("effective_n", _json_float),
+        ("n", _json_n), ("n_basis", str), ("r2_pred", _json_float),
+        ("effective_n", _json_float),
     )
     for key, cell in cells:
         if key in result:
@@ -3170,9 +3174,14 @@ def _add_optional_json_keys(
                 row[key] = cell(value)
 
 
-def _json_n(n: Any) -> int | None:
-    """One stored N as JSON: an integer, or `null` where the pair has none."""
-    return int(n) if math.isfinite(float(n)) else None
+def _json_n(n: Any) -> int | float | None:
+    """One N as JSON: an integer where it is a whole count, `null` where the pair has none,
+    and otherwise the float it is -- an Analysis's `sample_size`, which a `fallback` or
+    `analysis_level` row carries, need not be whole, and is never rounded."""
+    value = float(n)
+    if not math.isfinite(value):
+        return None
+    return int(value) if value.is_integer() else value
 
 
 def _json_float(value: Any) -> object:
@@ -3248,23 +3257,34 @@ _TSV_SCORE_COLUMNS = ("r2_pred", "effective_n")
 
 
 def _tsv_header(
-    include_variant_info: bool, cpra_keyed: bool, *, with_n: bool, scored: bool
+    include_variant_info: bool,
+    cpra_keyed: bool,
+    *,
+    with_n: bool,
+    scored: bool,
+    with_n_basis: bool = False,
 ) -> tuple[list[str], tuple[str, ...]]:
     """The TSV's header and the identity columns its rows print.
 
     A 0.4.0 release names each variant by its CPRA, REF and ALT, and the rsid is always a
     column: every statistic is for ALT, so there is no effect allele to name (spec §19).
-    One rule places every optional column: after eaf, in the order `n`, `r2_pred`,
-    `effective_n`, and before association_status, which is always the last column (#556).
-    `n` is a column only for a release carrying per-association sample sizes (ADR 0067);
-    `r2_pred` and `effective_n` only for a release whose answer carries them (a 0.4.0
-    Reference-Completed one, spec §19); every other release's output is unchanged."""
+    One rule places every optional column: after eaf, in the order `n`, `n_basis`,
+    `r2_pred`, `effective_n`, and before association_status, which is always the last
+    column (#556). `n` is a column only for a release carrying per-association sample
+    sizes: a Ragged `n` plane (ADR 0067) or a Dense or Hybrid release's per-variant N (ADR
+    0117), whose answer adds `n_basis` (ogquery ADR 0006); `r2_pred` and `effective_n`
+    only for a release whose answer carries them (a 0.4.0 Reference-Completed one, spec
+    §19); every other release's output is unchanged."""
     if cpra_keyed:
         header, identity = list(_TSV_COLUMNS_CPRA), _TSV_IDENTITY_CPRA
     else:
         header = list(_TSV_COLUMNS_WITH_VARIANT_INFO if include_variant_info else _TSV_COLUMNS)
         identity = _TSV_IDENTITY_ALID
-    optional = [*(["n"] if with_n else []), *(_TSV_SCORE_COLUMNS if scored else ())]
+    optional = [
+        *(["n"] if with_n else []),
+        *(["n_basis"] if with_n_basis else []),
+        *(_TSV_SCORE_COLUMNS if scored else ()),
+    ]
     header[-1:-1] = optional
     return header, identity
 
@@ -3294,16 +3314,17 @@ def _emit_tsv(
     # column now (issue #136) and never costs a new read.
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     scored = all(name in result for name in _TSV_SCORE_COLUMNS)
+    with_n, with_n_basis = "n" in result, "n_basis" in result
     header, identity = _tsv_header(
-        include_variant_info, cpra_keyed, with_n="n" in result, scored=scored
+        include_variant_info, cpra_keyed, with_n=with_n, scored=scored,
+        with_n_basis=with_n_basis,
     )
     include_variant_info = include_variant_info or cpra_keyed
-    with_n = "n" in result
     writer.writerow(header)
     for row in query.resolve(result, include_variant_info=include_variant_info):
         writer.writerow(_tsv_fields(
             row, identity, include_variant_info=include_variant_info, with_n=with_n,
-            scored=scored,
+            scored=scored, with_n_basis=with_n_basis,
         ))
 
 
@@ -3314,6 +3335,7 @@ def _tsv_fields(
     include_variant_info: bool,
     with_n: bool,
     scored: bool,
+    with_n_basis: bool = False,
 ) -> list[object]:
     """One resolved row's TSV fields, in `_tsv_header`'s order."""
     fields: list[object] = [
@@ -3331,6 +3353,8 @@ def _tsv_fields(
     fields.append(_format_eaf(row.get("eaf")))
     if with_n:
         fields.append(row["n"])
+    if with_n_basis:
+        fields.append(row["n_basis"])
     if scored:
         fields.extend(_format_score(row[name]) for name in _TSV_SCORE_COLUMNS)
     fields.append(row["association_status"])
