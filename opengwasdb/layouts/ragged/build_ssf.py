@@ -177,10 +177,6 @@ def _analyte_from_row(
 ) -> AnalyteInput:
     """Parse one AnalyteInput from a manifest row."""
     bp = _opt(r.get("trait_bp"))
-    n_raw = _opt(r.get(cols.sample_size)) if cols.sample_size else None
-    n = int(n_raw) if n_raw else None
-    raw_path = Path(r[cols.source_file])
-    filtered_path = raw_path if raw_path.is_absolute() else Path(filtered_dir) / raw_path
     label = _opt(r.get(cols.analysis_label)) if cols.analysis_label else None
     analysis_id = r[cols.analysis_id]
     scale = _declared_scale(r, analysis_id, manifest_path)
@@ -194,11 +190,11 @@ def _analyte_from_row(
         trait_ontology_label=_opt(r.get("trait_ontology_label")),
         trait_chr=_opt(r.get("trait_chr")),
         trait_bp=int(bp) if bp else None,
-        n=n,
+        n=_manifest_n(r, cols),
         tissue=_opt(r.get("tissue")),
         context=_opt(r.get("context")),
         mhc=str(r.get("mhc", "")).strip().upper() in {"TRUE", "1", "YES"},
-        filtered_path=filtered_path,
+        filtered_path=_filtered_path(r, cols, filtered_dir),
         source_build=_declared_source(r, analysis_id),
         assigned_ancestry=_opt(r.get("assigned_ancestry")) or "",
         se_divisor=se_divisor,
@@ -207,6 +203,18 @@ def _analyte_from_row(
         metadata=PassthroughMetadata.from_manifest_row(r),
         sample_size_exclusion_reason=(r.get(SAMPLE_SIZE_EXCLUSION) or "").strip(),
     )
+
+
+def _manifest_n(r: dict[str, str], cols: ManifestColumns) -> int | None:
+    """The row's one N for its Analysis (`sample_size`), None where it gives none."""
+    n_raw = _opt(r.get(cols.sample_size)) if cols.sample_size else None
+    return int(n_raw) if n_raw else None
+
+
+def _filtered_path(r: dict[str, str], cols: ManifestColumns, filtered_dir: str | Path) -> Path:
+    """The row's source: an absolute path as given, a relative one under ``filtered_dir``."""
+    raw_path = Path(r[cols.source_file])
+    return raw_path if raw_path.is_absolute() else Path(filtered_dir) / raw_path
 
 
 def _declared_scale(
@@ -530,10 +538,7 @@ def _build_ssf_release(
         identity=ReleaseIdentity(request.store_id, request.release_id),
         flagged=sizes.flagged if request.cpra is not None else None,
     )
-    regions = None
-    if request.regions is not None:
-        print("Writing regions.tsv...")
-        regions = store_regions(staged.path, request.regions)
+    regions = _stored_regions(staged, request)
     _write_manifest(
         staged, request.store_id, request.release_id,
         n_variants=n_variants, n_analyses=len(analytes), n_associations=csr.n_associations,
@@ -554,6 +559,14 @@ def _build_ssf_release(
     return _finalise_result(
         out, n_variants, len(analytes), csr.n_associations, request.coverage
     )
+
+
+def _stored_regions(staged: StagedRelease, request: _SsfBuildRequest) -> RegionsEntry | None:
+    """Write the Release Bundle's region table into the Store, where it has one."""
+    if request.regions is None:
+        return None
+    print("Writing regions.tsv...")
+    return store_regions(staged.path, request.regions)
 
 
 def _read_build_manifest(
@@ -1171,18 +1184,11 @@ def _judge_sample_sizes(
     and the provenance block. An N below 1 stops the build, naming the row's variant.
     Only a 0.4.0 release (``grid``) keeps N: a 0.3-series build is refused where an
     Analysis's N varies, rather than dropping it, and otherwise keeps none."""
-    stored = {
-        index: (StoredSampleSizes.sorted(
-            np.fromiter((alid_to_idx[r.alid] for r in recs), np.int64, len(recs)),
-            np.fromiter((r.n for r in recs), np.float64, len(recs)),
-        ),)
-        for index, recs in enumerate(ingested.per_analysis)
-        if any(not math.isnan(r.n) for r in recs)
-    }
-    ids = [a.analysis_id for a in analytes]
+    stored = _stored_sample_sizes(ingested.per_analysis, alid_to_idx)
     if not grid:
         refuse_unkept(
-            [index for index, (sizes,) in stored.items() if varies(sizes.n)], ids,
+            [index for index, (sizes,) in stored.items() if varies(sizes.n)],
+            [a.analysis_id for a in analytes],
             "only a 0.4.0 release stores (ADR 0117); build with --byte-genome and --dbsnp",
         )
         return SampleSizeJudgement((), {}, {}, None)
@@ -1196,6 +1202,20 @@ def _judge_sample_sizes(
         for a, column in zip(analytes, ingested.sample_size_columns, strict=True)
     }
     return judge_sample_sizes(stored, analytes, sources, (names,))
+
+
+def _stored_sample_sizes(
+    per_analysis: list[list[_Assoc]], alid_to_idx: Mapping[str, int]
+) -> dict[int, tuple[StoredSampleSizes]]:
+    """Each Analysis's stored rows' N by variant index, for one whose rows report any."""
+    stored: dict[int, tuple[StoredSampleSizes]] = {}
+    for index, recs in enumerate(per_analysis):
+        n = np.fromiter((r.n for r in recs), np.float64, len(recs))
+        if bool(np.isnan(n).all()):
+            continue
+        rows = np.fromiter((alid_to_idx[r.alid] for r in recs), np.int64, len(recs))
+        stored[index] = (StoredSampleSizes.sorted(rows, n),)
+    return stored
 
 
 def _encode_ssf_csr(

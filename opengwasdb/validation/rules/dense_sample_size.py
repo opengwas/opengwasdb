@@ -226,17 +226,23 @@ def _judge_codes(target: Target, total: Held) -> Iterator[str]:
             f"no association, which hold the missing code (first at variant row {row}, "
             f"column {column}; spec §6a)"
         )
-    declared = target.encoding.n_grid
-    assert declared is not None
-    held = np.zeros(len(declared.analysis_index), dtype=np.int64) + total.per_column
-    empty = [declared.analysis_index[j] for j in np.flatnonzero(held == 0).tolist()]
-    empty = [index for index in empty if not _overflow_holds_n(target, index)]
+    empty = _empty_columns(target, total)
     if empty:
         yield (
             f"data.zarr/n holds no sample size at all for analysis_index {empty}; a column "
             "of missing codes reads exactly like an Analysis without one, and no build "
             "writes it (ADR 0117)"
         )
+
+
+def _empty_columns(target: Target, total: Held) -> list[int]:
+    """The analysis_index of each grid column that holds no sample size, where the
+    Analysis has none in a Hybrid's Overflow either."""
+    declared = target.encoding.n_grid
+    assert declared is not None
+    held = np.zeros(len(declared.analysis_index), dtype=np.int64) + total.per_column
+    empty = [declared.analysis_index[j] for j in np.flatnonzero(held == 0).tolist()]
+    return [index for index in empty if not _overflow_holds_n(target, index)]
 
 
 def _overflow_holds_n(target: Target, index: int) -> bool:

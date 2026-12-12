@@ -39,9 +39,11 @@ from opengwasdb.store_reader.encoding.plan import N_MISSING
 from opengwasdb.store_reader.hybrid import dense_component_path, dense_to_shared_path
 from opengwasdb.variants.reference import CPRA_MARKER
 from tests.cpra_stores import analyses_column, axis_cpras
-from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.dbsnp_writer_fixtures import genome as genome
+from tests.dbsnp_writer_fixtures import study_dbsnp
 from tests.liftover_fixtures import write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
+from tests.sample_size_fixtures import VARY_VCF, manifest_of
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -50,17 +52,7 @@ NOT_N = "the SS field holds an allele frequency, not a sample size"
 #: Each Analysis's GWAS-VCF rows ``(chrom, position, REF, ALT, ES, SE, AF)``, its
 #: assembly, and each row's `SS` as spelt.
 STUDY: dict[str, tuple[str, list[Any], list[str]]] = {
-    "vary": ("hg19", [
-        ("3", 100_009, "G", "A", 0.2, 0.1, 0.5),
-        # GRCh38 carries C, the ALT, so the lift swaps it to 3:100011:C:T, its N kept.
-        ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
-        ("3", 100_003, "T", "C", 0.2, 0.1, 0.5),
-        # SE 0: Admission drops the row, and its N 0.3, which would stop the build, with it.
-        ("3", 100_010, "T", "C", 0.2, 0.0, 0.5),
-        # Twice, agreeing: the rows collapse, and the first one's N is kept.
-        ("3", 100_002, "A", "C", 0.2, 0.1, 0.5),
-        ("3", 100_002, "A", "C", 0.2, 0.1, 0.5),
-    ], ["1000", "2000.5", ".", "0.3", "3000", "4000"]),
+    "vary": VARY_VCF,
     "cross": ("hg38", [
         ("1", 100_001, "G", "A", 0.2, 0.1, 0.3),
         ("1", 100_002, "A", "C", 0.2, 0.1, 0.3),
@@ -157,19 +149,9 @@ def build_study(tmp: Path, genome: Path, manifest: Path, *, extract: Path | None
 
 
 @pytest.fixture(scope="module")
-def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
-
-
-@pytest.fixture(scope="module")
 def store(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     tmp = tmp_path_factory.mktemp("n-hybrid")
     return build_study(tmp, genome, write_study(tmp))
-
-
-def _manifest(path: Path) -> dict[str, Any]:
-    loaded: dict[str, Any] = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
-    return loaded
 
 
 def dense_cpras(store: Path) -> list[str]:
@@ -181,7 +163,7 @@ def dense_cpras(store: Path) -> list[str]:
 def dense_n(store: Path) -> dict[str, dict[str, int]]:
     """Each column of the Dense Component's `n` grid, by its Analysis, by CPRA."""
     ids = list(analyses_column(store, "analysis_id"))
-    columns = _manifest(dense_component_path(store))["encoding"]["n_grid"]["analysis_index"]
+    columns = manifest_of(dense_component_path(store))["encoding"]["n_grid"]["analysis_index"]
     grid = np.asarray(zarr.open_group(dense_component_path(store) / "data.zarr", mode="r")["n"])
     cpras = dense_cpras(store)
     return {
@@ -249,7 +231,7 @@ def test_the_fold_keeps_each_off_reference_row_s_n(store: Path) -> None:
 
 
 def test_the_plan_splits_by_component_and_provenance_covers_both(store: Path) -> None:
-    root, dense = _manifest(store), _manifest(dense_component_path(store))
+    root, dense = manifest_of(store), manifest_of(dense_component_path(store))
     assert dense["encoding"]["n_grid"] == {"kind": "uint32", "analysis_index": [0, 1, 4]}
     assert "n" not in dense["encoding"]
     assert root["encoding"]["n"] == {"kind": "uint32"} and "n_grid" not in root["encoding"]
@@ -298,7 +280,7 @@ def _failed(store: Path) -> set[str]:
 
 def test_ogdb_validate_accepts_a_hybrid_that_keeps_n(store: Path) -> None:
     """Each component declares its half of the plan, and the validator accepts the pair."""
-    assert _manifest(store)["encoding"]["n"] == {"kind": "uint32"}
+    assert manifest_of(store)["encoding"]["n"] == {"kind": "uint32"}
     assert _failed(store) == set()
 
 
@@ -331,7 +313,7 @@ def _edit(path: Path, change: Any) -> None:
 
 
 def _overflow_declares_the_grid(copy: Path) -> None:
-    grid = _manifest(dense_component_path(copy))["encoding"]["n_grid"]
+    grid = manifest_of(dense_component_path(copy))["encoding"]["n_grid"]
     _edit(copy / "manifest.json", lambda e: e.update(n_grid=grid))
 
 
@@ -380,7 +362,7 @@ def test_validate_refuses_each_broken_hybrid_n_by_name(
 
 def _clear_dense_column(copy: Path, analysis: str) -> None:
     """Every Dense cell of ``analysis``'s grid column set to the missing code."""
-    grid_of = _manifest(dense_component_path(copy))["encoding"]["n_grid"]["analysis_index"]
+    grid_of = manifest_of(dense_component_path(copy))["encoding"]["n_grid"]["analysis_index"]
     index = list(analyses_column(copy, "analysis_id")).index(analysis)
     grid = zarr.open_group(str(dense_component_path(copy) / "data.zarr"), mode="r+")["n"]
     codes = np.asarray(grid)
@@ -442,7 +424,7 @@ def test_a_hybrid_keeping_n_keeps_its_residual_se_and_validates(tmp_path: Path) 
     halves beside `int8_residual` SE, ogquery opens it, and `ogdb validate` accepts it."""
     from ogquery.csr import RaggedCSRReader
 
-    root, dense = _manifest(CONTRACT_HYBRID), _manifest(dense_component_path(CONTRACT_HYBRID))
+    root, dense = manifest_of(CONTRACT_HYBRID), manifest_of(dense_component_path(CONTRACT_HYBRID))
     assert root["encoding"]["se"]["kind"] == "int8_residual"
     assert dense["encoding"]["se"] == root["encoding"]["se"]
     index = list(analyses_column(CONTRACT_HYBRID, "analysis_id")).index("b")

@@ -1643,17 +1643,26 @@ def _combine_overflow(
     parts = [part for part in (ex, off) if part is not None]
     if not parts or (off is None and not needs_remap):
         return _FoldedOverflow(None, [], 0)
+    joined = _joined_overflow(parts)
+    index = joined[0]
+    found = collapse_duplicates(index, joined[1], joined[2])
+    return _FoldedOverflow(
+        _overflow_rows(joined, found.keep), index[found.dropped].tolist(), found.collapsed
+    )
+
+
+def _joined_overflow(parts: Sequence[Overflow]) -> Overflow:
+    """``parts``' rows, one after another."""
     index, z, se, eaf = (
         np.concatenate(arrays) for arrays in zip(*(part[:4] for part in parts), strict=True)
     )
-    n = _joined_sizes(parts)
-    found = collapse_duplicates(index, z, se)
-    keep = found.keep
-    return _FoldedOverflow(
-        (index[keep], z[keep], se[keep], eaf[keep], None if n is None else n[keep]),
-        index[found.dropped].tolist(),
-        found.collapsed,
-    )
+    return index, z, se, eaf, _joined_sizes(parts)
+
+
+def _overflow_rows(overflow: Overflow, keep: np.ndarray) -> Overflow:
+    """The rows of ``overflow`` that ``keep`` selects, each with its own N."""
+    index, z, se, eaf, n = overflow
+    return index[keep], z[keep], se[keep], eaf[keep], None if n is None else n[keep]
 
 
 def _joined_sizes(parts: Sequence[Overflow]) -> np.ndarray | None:

@@ -163,13 +163,7 @@ def judge_sample_sizes(
     entries: list[dict[str, Any]] = []
     for index in sorted(stored):
         parts, analysis = tuple(stored[index]), analyses[index]
-        if len(parts) != len(keys):
-            raise ValueError(
-                f"Analysis {analysis.analysis_id!r} holds N for {len(parts)} component(s) "
-                f"of {len(keys)}"
-            )
-        for sizes, named in zip(parts, keys, strict=True):
-            refuse_below_one(sizes, analysis.analysis_id, named)
+        _refuse_unjudgeable(parts, analysis.analysis_id, keys)
         if varies(*(sizes.n for sizes in parts)):
             rounded = tuple(whole_sample_sizes(sizes.n) for sizes in parts)
             flagged.append(index)
@@ -179,6 +173,19 @@ def judge_sample_sizes(
     return SampleSizeJudgement(
         tuple(flagged), rows, whole, provenance_block(entries, analyses, sources)
     )
+
+
+def _refuse_unjudgeable(
+    parts: Sequence[StoredSampleSizes], analysis_id: str, keys: Sequence[Sequence[str]]
+) -> None:
+    """Refuse an Analysis whose N covers other than one part per component, or holds an
+    N below 1 in any component, named by ``keys``."""
+    if len(parts) != len(keys):
+        raise ValueError(
+            f"Analysis {analysis_id!r} holds N for {len(parts)} component(s) of {len(keys)}"
+        )
+    for sizes, named in zip(parts, keys, strict=True):
+        refuse_below_one(sizes, analysis_id, named)
 
 
 def varies(*n: np.ndarray) -> bool:
