@@ -25,3 +25,6 @@ spills hold no N, rather than publish its Analyses as keeping none.
 Every `n` plane is written by one function, `write_sample_size_plane`, which a build's flush, a
 Ragged completion's flush by regions and a repair in place all call; it refuses a segment of
 float N or holding the code 0, which it would otherwise have cast and stored.
+
+`validate` takes a Hybrid's Overflow N, for an empty Dense `n` grid column, from the association
+scan's own pass over the Overflow's plane, rather than reading a segment for each empty column.

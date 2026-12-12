@@ -24,11 +24,11 @@ from opengwasdb.store_reader.encoding.plan import (
     NGridEncoding,
 )
 from opengwasdb.store_reader.format import parse_format_version
-from opengwasdb.store_reader.stored import sequence_arrays
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER
+from opengwasdb.validation.rules.csr import is_overflow
 from opengwasdb.validation.rules.release import REQUIRED
-from opengwasdb.validation.rules.sample_size import invalid_codes
+from opengwasdb.validation.rules.sample_size import LENGTH, holds_plane, invalid_codes
 from opengwasdb.validation.scans import ASSOCIATIONS, Block
 
 DECLARATION = "dense_sample_size.declaration"
@@ -145,6 +145,14 @@ def holds_grid(target: Target) -> bool:
     return target.encoding.n_grid is not None and N_GRID_ARRAY in target.group
 
 
+def _holds_n(target: Target) -> bool:
+    """Whether the codes fold reads this target: a grid that carries the N grid, or a
+    Hybrid's Overflow that carries an `n` plane, whose N an empty column may be in."""
+    if target.kind is Kind.CSR:
+        return is_overflow(target) and holds_plane(target)
+    return holds_grid(target)
+
+
 #: The declaration rules, which the code fold reads after.
 CHECKS: tuple[Rule, ...] = (
     Check(
@@ -159,9 +167,10 @@ CHECKS: tuple[Rule, ...] = (
 
 @dataclass(frozen=True)
 class Held:
-    """Each column's cells holding an N; the cells holding nonsense, and those holding an
-    N where the Analysis has no association: how many, and the first one's variant row and
-    column."""
+    """Each column's cells holding an N (a grid's, or for a Hybrid's Overflow each
+    Analysis's); the cells holding nonsense, and those holding an N where the Analysis has
+    no association: how many, and the first one's variant row and column. The Overflow's
+    nonsense is `sample_size.codes`'s to report."""
 
     per_column: np.ndarray = field(default_factory=lambda: np.zeros((), dtype=np.int64))
     n_invalid: int = 0
@@ -192,6 +201,11 @@ def _first_cell(block: Block, invalid: np.ndarray) -> tuple[int, int] | None:
 
 
 def _held(target: Target, block: Block) -> Held:
+    if target.kind is Kind.CSR:
+        codes = block.n_codes
+        if codes is None:
+            return Held()
+        return Held(block.per_analysis(~invalid_codes(codes) & (codes != N_MISSING)))
     grid = block.n_codes
     declared = target.encoding.n_grid
     if grid is None or declared is None:
@@ -210,8 +224,41 @@ def _held(target: Target, block: Block) -> Held:
     )
 
 
+#: Where a Hybrid's first-judged component leaves what it held for the second.
+_WAITING = "dense_sample_size.codes/first_component"
+
+
 def _judge_codes(target: Target, total: Held) -> Iterator[str]:
-    """Every code is a sample size or the missing code, and every column holds a size."""
+    """Every code is a sample size or the missing code, and every column holds a size,
+    in the grid or, for a Hybrid's, in its Overflow. A Hybrid's columns are judged when
+    the second component's pass ends, on what both passes held (ADR 0117): the Overflow's
+    plane is read only by its own pass, never a segment at a time here (spec §20)."""
+    if target.kind is Kind.GRID:
+        yield from _judge_cells(total)
+        if not _overflow_read(target):
+            yield from _judge_empty(target, total, None)
+            return
+    root = target.outer_release()
+    waiting = root.forget(_WAITING)
+    if waiting is None:
+        root.remember(_WAITING, lambda: (target, total))
+        return
+    parts = {target.kind: (target, total), waiting[0].kind: waiting}
+    grid, held = parts[Kind.GRID]
+    yield from _judge_empty(grid, held, parts[Kind.CSR][1].per_column)
+
+
+def _overflow_read(target: Target) -> bool:
+    """Whether this grid is a Hybrid's Dense Component whose Overflow this fold reads."""
+    if not target.is_component:
+        return False
+    root = target.outer_release()
+    return any(child.kind is Kind.CSR and _holds_n(child) for child in root.children)
+
+
+def _judge_cells(total: Held) -> Iterator[str]:
+    """Every code of the grid is a sample size or the missing code, and none sits beside
+    no association."""
     if total.n_invalid and total.first_invalid is not None:
         row, column = total.first_invalid
         yield (
@@ -226,7 +273,12 @@ def _judge_codes(target: Target, total: Held) -> Iterator[str]:
             f"no association, which hold the missing code (first at variant row {row}, "
             f"column {column}; spec §6a)"
         )
-    empty = _empty_columns(target, total)
+
+
+def _judge_empty(target: Target, total: Held, overflow: np.ndarray | None) -> Iterator[str]:
+    """Every grid column holds a size, or its Analysis holds one in ``overflow``, the
+    Hybrid's Overflow's count of N per Analysis (None for a Dense release)."""
+    empty = _empty_columns(target, total, overflow)
     if empty:
         yield (
             f"data.zarr/n holds no sample size at all for analysis_index {empty}; a column "
@@ -235,39 +287,27 @@ def _judge_codes(target: Target, total: Held) -> Iterator[str]:
         )
 
 
-def _empty_columns(target: Target, total: Held) -> list[int]:
+def _empty_columns(target: Target, total: Held, overflow: np.ndarray | None) -> list[int]:
     """The analysis_index of each grid column that holds no sample size, where the
-    Analysis has none in a Hybrid's Overflow either."""
+    Analysis has none in a Hybrid's Overflow either: a flagged Analysis whose N is all off
+    its Dense Component's panel has an empty column (ADR 0117)."""
     declared = target.encoding.n_grid
     assert declared is not None
     held = np.zeros(len(declared.analysis_index), dtype=np.int64) + total.per_column
     empty = [declared.analysis_index[j] for j in np.flatnonzero(held == 0).tolist()]
-    return [index for index in empty if not _overflow_holds_n(target, index)]
+    if overflow is None or not overflow.ndim:
+        return empty
+    return [index for index in empty if index >= len(overflow) or not overflow[index]]
 
 
-def _overflow_holds_n(target: Target, index: int) -> bool:
-    """Whether a Hybrid's Ragged Overflow holds an N for analysis_index ``index``: a
-    flagged Analysis whose N is all off its Dense Component's panel has an empty column
-    (ADR 0117). Read only for an empty column, one segment at a time."""
-    if not target.is_component:
-        return False
-    try:
-        ragged = sequence_arrays(target.outer_release().store.path)
-        offsets, plane = ragged["offsets"], ragged["n"]
-    except (KeyError, FileNotFoundError):
-        return False
-    start, stop = (int(v) for v in offsets[index:index + 2])
-    codes = np.asarray(plane[start:stop])
-    return bool(np.any(~invalid_codes(codes) & (codes != N_MISSING)))
-
-
-#: The value rule, which reads the grid in the association scan's one pass.
+#: The value rule, which reads the grid, and a Hybrid's Overflow plane, in the
+#: association scan's one pass over each.
 RULES: tuple[Rule, ...] = (
     Fold(
         name="dense_sample_size.codes",
-        kinds=Kind.GRID,
-        when=holds_grid,
-        after=(*VALUES_AFTER, DECLARATION),
+        kinds=Kind.GRID | Kind.CSR,
+        when=_holds_n,
+        after=(*VALUES_AFTER, DECLARATION, LENGTH),
         scan=ASSOCIATIONS,
         zero=Held(),
         measure=_held,

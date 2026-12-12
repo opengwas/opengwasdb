@@ -402,6 +402,51 @@ def test_an_empty_dense_column_is_one_whose_n_is_all_in_the_overflow(
     assert _failed(copy) == failed
 
 
+def test_the_empty_column_rule_reads_the_overflow_only_in_the_shared_scan(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Overflow's N comes from the association scan that reads its plane once, never
+    from a segment the rule reads for itself (spec §20)."""
+    from opengwasdb.validation.rules import dense_sample_size
+
+    def read_alone(*_args: Any) -> Any:
+        raise AssertionError("the rule read the Overflow's n plane outside the scan")
+
+    monkeypatch.setattr(dense_sample_size, "sequence_arrays", read_alone, raising=False)
+    copy = _copy(store, tmp_path)
+    _clear_dense_column(copy, "cross")
+    assert _failed(copy) == set()
+
+
+@pytest.mark.parametrize("analysis", ["cross", "vary"])
+def test_the_empty_column_rule_judges_alike_whichever_component_is_read_first(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, analysis: str
+) -> None:
+    """A Hybrid's columns are judged when the second component's pass ends: with the Dense
+    Component's targets judged before the Overflow (the rule run alone, so no earlier
+    fold reads the Overflow first), `cross` still passes and `vary` is still refused, now
+    on the Overflow's target."""
+    from opengwasdb.validation import validate
+
+    real = validate.release_targets
+
+    def dense_first(*args: Any) -> Any:
+        release, sequence, *component = real(*args)
+        return [release, *component, sequence]
+
+    monkeypatch.setattr(validate, "release_targets", dense_first)
+    copy = _copy(store, tmp_path)
+    _clear_dense_column(copy, analysis)
+    found = [
+        (f.rule, f.target)
+        for f in validate.validate_store(copy, rules=["dense_sample_size.codes"]).findings
+        if f.severity.value == "error"
+    ]
+    assert found == (
+        [] if analysis == "cross" else [("dense_sample_size.codes", "data.zarr/ragged")]
+    )
+
+
 #: A band height below the fixture's Dense row count, so the grid is written in two bands.
 BAND = 4
 
