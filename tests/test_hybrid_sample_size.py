@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import mmap
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -514,6 +515,21 @@ def _stored_files(array_dir: Path) -> dict[str, bytes]:
     }
 
 
+def _bands_built(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """The row band of each write `write_dense_grid` makes, as it builds them."""
+    from opengwasdb.layouts.dense import sample_size as dense_sample_size
+
+    built: list[tuple[int, int]] = []
+    real = dense_sample_size._grid_band
+
+    def spy(columns: Any, start: int, stop: int) -> np.ndarray:
+        built.append((start, stop))
+        return real(columns, start, stop)
+
+    monkeypatch.setattr(dense_sample_size, "_grid_band", spy)
+    return built
+
+
 def _grid_columns(codes: np.ndarray, kind: str, spill: Path) -> list[np.ndarray]:
     """The grid's columns as a caller passes them: in memory, or a `numpy.memmap` of
     each, as `uint32` codes or as whole counts with NaN where missing."""
@@ -537,7 +553,8 @@ def _grid_columns(codes: np.ndarray, kind: str, spill: Path) -> list[np.ndarray]
 @pytest.mark.parametrize("kind", ["codes", "counts", "memmap_codes", "memmap_counts"])
 @pytest.mark.parametrize("band_rows", [None, BAND])
 def test_the_banded_grid_writer_writes_the_bytes_a_whole_grid_write_does(
-    store: Path, tmp_path: Path, kind: str, band_rows: int | None
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+    band_rows: int | None,
 ) -> None:
     """`write_dense_grid` writes a row band at a time from each column, in memory or a
     memmap (#588's OGS-00011 repair), and stores byte for byte what one whole-grid
@@ -560,7 +577,12 @@ def test_the_banded_grid_writer_writes_the_bytes_a_whole_grid_write_does(
     spill = tmp_path / "columns"
     spill.mkdir()
     banded = zarr.open_group(tmp_path / "banded.zarr", mode="w", zarr_format=3)
-    write_dense_grid(banded, _grid_columns(codes, kind, spill), n_rows, band_rows=band_rows)
+    columns = _grid_columns(codes, kind, spill)
+    built = _bands_built(monkeypatch)
+    write_dense_grid(banded, columns, n_rows, band_rows=band_rows)
+
+    # One band per shard row (the fixture's grid is in one), or per `band_rows`.
+    assert built == ([(0, n_rows)] if band_rows is None else [(0, BAND), (BAND, n_rows)])
 
     wrote = _stored_files(tmp_path / "banded.zarr" / "n")
     assert len(wrote) > 1, "fixture: the array holds metadata and a shard"
@@ -568,34 +590,70 @@ def test_the_banded_grid_writer_writes_the_bytes_a_whole_grid_write_does(
     assert np.array_equal(np.asarray(banded["n"]), codes)
 
 
+class _AdvisedMap(mmap.mmap):
+    """A mapping that records each `madvise` asked of it, in order, with every advice
+    asked of the page cache (`_advised`)."""
+
+    def madvise(self, option: int, *span: int) -> None:
+        _advised.append((_MADVICE[option], *span))
+        super().madvise(option, *span)
+
+
+_MADVICE = {
+    mmap.MADV_RANDOM: "random", mmap.MADV_WILLNEED: "willneed",
+    mmap.MADV_DONTNEED: "dontneed",
+}
+_advised: list[tuple[Any, ...]] = []
+
+
+def _advised_column(path: Path, mode: Literal["r", "c"], monkeypatch: pytest.MonkeyPatch) -> Any:
+    """``path`` as a `numpy.memmap` whose mapping records the advice it is given."""
+    _advised.clear()
+    with monkeypatch.context() as patched:
+        patched.setattr(mmap, "mmap", _AdvisedMap)
+        column = np.load(path, mmap_mode=mode)
+    assert isinstance(column.base, _AdvisedMap), "fixture: the column's mapping records"
+    return column
+
+
 @pytest.mark.parametrize("mode", ["r", "c", None])
 def test_the_grid_writer_drops_each_band_of_a_memmap_column_from_the_page_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Literal["r", "c"] | None
 ) -> None:
-    """Each band written from a memmap column is advised out of the page cache
-    (`POSIX_FADV_DONTNEED`), so #588's spill files do not evict a host's cached Stores;
-    an in-memory column, and a copy-on-write memmap, are left alone."""
+    """A memmap column is read a band at a time, each band asked for whole and nothing
+    around it (`MADV_RANDOM`, `MADV_WILLNEED`) before it is read, and once written,
+    unmapped (`MADV_DONTNEED`) and advised out of the page cache (`POSIX_FADV_DONTNEED`),
+    so #588's spill files do not evict a host's cached Stores; an in-memory column, and
+    a copy-on-write memmap, are left alone."""
     n_rows, band = 10, 4
     codes = np.arange(1, n_rows + 1, dtype=np.uint32)
     path = tmp_path / "column.npy"
     np.save(path, codes)
-    column = codes.copy() if mode is None else np.load(path, mmap_mode=mode)
+    column = codes.copy() if mode is None else _advised_column(path, mode, monkeypatch)
     assert isinstance(column, np.memmap) == (mode is not None), "fixture: the column kind"
     advised: list[tuple[str, int, int]] = []
 
     def spy(fd: int, offset: int, length: int, advice: int) -> None:
         assert advice == os.POSIX_FADV_DONTNEED
         advised.append((os.readlink(f"/proc/self/fd/{fd}"), offset, length))
+        _advised.append(("fadvise", length))
 
     monkeypatch.setattr(os, "posix_fadvise", spy)
+    built = _bands_built(monkeypatch)
     group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
     write_dense_grid(group, [column, codes * 2], n_rows, band_rows=band)
 
     assert np.array_equal(np.asarray(group["n"]), np.stack([codes, codes * 2], axis=1))
+    assert built == [(0, 4), (4, 8), (8, 10)], "one write per band"
     if mode != "r":
-        assert advised == []
+        assert advised == [] and _advised == []
         return
-    assert len(advised) == -(-n_rows // band), "one advice per band"
+    # The column is one page: each band asks for it, and gives it back once written.
+    page = (0, len(column.base))
+    assert _advised == [
+        ("random",), ("willneed", *page), ("dontneed", *page), ("fadvise", page[1]),
+    ] * len(built)
+    assert len(advised) == len(built), "one advice per band"
     assert {name for name, _, _ in advised} == {str(path)}
     header = path.stat().st_size - codes.nbytes
     assert all(o <= header and o + n >= header + codes.nbytes for _, o, n in advised), (
