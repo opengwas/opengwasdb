@@ -12,6 +12,10 @@
   size, and that Analysis's reader then neither resolves nor parses that column. Every
   other source's N column is now resolved, so a header naming it twice is refused.
   `build-dense-vcf` does the same with a GWAS-VCF's FORMAT `SS`, where its header
-  declares it, through the same rules; a header without `SS` gives no N.
+  declares it, through the same rules; a header without `SS` gives no N. `SS` is read as
+  the file spells it, not as htslib's 32-bit float, and a cell that is neither `.` nor a
+  finite number stops the build, naming the record. Every Source Reader now names the
+  column it reads N from (`SourceReader.sample_size_column`).
   `format_version` stays 0.4.0: a reader that does not know `n_grid` reads such a
-  release as before. `ogdb validate` checks the grid (`dense_sample_size.*`).
+  release as before. `ogdb validate` checks the grid (`dense_sample_size.*`), and refuses
+  `encoding.n_grid` on a Ragged release or a Hybrid's Ragged Overflow.
