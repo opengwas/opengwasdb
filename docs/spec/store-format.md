@@ -947,9 +947,6 @@ align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
     `variant_index` are `None`. An rsid the shared axis indexes but the Dense Component of a
     Hybrid does not hold is answered at the root, so it is no miss.
 
-  Until opengwasdb reads ogquery 0.16 (#584), the CLI works out the last two itself and names
-  both `cpra_absent` (§19).
-
   An `Associations` answer carries its misses' diagnostics as `misses`, a tuple in the
   order asked, empty when there are none. `variants()` keeps its `dict` answer (§19) and
   issues each as a `VariantMissWarning`, a `UserWarning` subclass holding the record as
@@ -4176,6 +4173,8 @@ Observed off-panel variants inside a Ragged Reference-Completed region have ordi
 
 Top-Hit Queries return the associations whose two-sided p clears a threshold (|z| at least `z_critical(threshold)`), in `(analysis_index, variant_index)` order: the order a tier is stored in, not an order of significance. `limit` keeps the first rows of that order, after `observed_only`.
 
+**What a threshold selects** (ogquery 0.15, opengwas/ogquery#59; opengwasdb#584). A `threshold` need not be a stored tier. A Dense or Hybrid release answers it from the tightest stored tier at or above it (a tier's threshold is its p-value ceiling, so `1e-7` reads the `5e-6` tier) and cuts that tier's rows at `z_critical(threshold)`, so the answer is every association that clears the threshold asked, never the tier's whole. Only a threshold looser than every tier the release stores is refused (`UnstoredThresholdError`). Under ogquery 0.13, which opengwasdb pinned until #584, a threshold within rounding of a stored tier (`4.6e-8` or `5.4e-8` against `5e-8`) read that tier whole, uncut, and any other threshold that was not a stored tier was refused.
+
 Dense, Ragged, Ragged Overflow, observed, and imputed associations have equal priority: the answer does not depend on storage component or Association Status.
 
 Both Dense and Ragged components SHOULD provide Top-Hit Indexes using the same thresholds and result contract. The physical index encoding MAY differ by layout.
@@ -4206,9 +4205,9 @@ Top-hit results from Reference-Completed releases include imputed associations b
 
 **What each layout answers, and when** (#483, the owner, 24 Nov 2026). A Top-Hit Index is an accelerator; the answer at a stored tier is the same on every layout, and the layouts differ only in what they do for a threshold with no stored tier.
 
-- **Dense** answers at a stored tier only and MUST NOT scan the grid: a scan reads every cell of an Analysis and takes hours on a release of OGS-00016's size. A `threshold` that is not a stored tier MUST raise an error naming the threshold and the stored tiers (`UnstoredThresholdError`); it MUST NOT return an empty answer.
-- **Hybrid** answers at a stored tier only, because its Dense Component cannot scan; an unstored threshold raises the same error, so the Overflow never gives part of an answer. At a stored tier its Overflow reads its tier, or scans when the Overflow has no such tier, and `limit` applies to each component and then to the merge.
-- **Ragged** answers an unstored threshold by scanning the CSR a window at a time, never a whole Analysis at once, against the same `z_critical` the index is built with, so a scan and a stored tier agree at the boundary.
+- **Dense** answers from its stored tiers only and MUST NOT scan the grid: a scan reads every cell of an Analysis and takes hours on a release of OGS-00016's size. A `threshold` is read from the tightest stored tier at or above it and cut at `z_critical(threshold)` (above). A `threshold` looser than every stored tier MUST raise an error naming the threshold and the stored tiers (`UnstoredThresholdError`); it MUST NOT return an empty answer.
+- **Hybrid** answers from its Dense Component's stored tiers only, because that component cannot scan; a threshold looser than every one raises the same error, so the Overflow never gives part of an answer. Its Dense Component and its Overflow each pick their own tightest stored tier at or above the threshold (at `1e-7`, the `5e-6` tier of one and perhaps the `5e-4` tier of the other, each cut at `z_critical(1e-7)`), and the Overflow scans only when none of its tiers is that loose, and `limit` applies to each component and then to the merge.
+- **Ragged** answers from its tightest stored tier at or above the threshold, cut at it, and scans only when no tier is that loose: it scans the CSR a window at a time, never a whole Analysis at once, against the same `z_critical` the index is built with, so a scan and a stored tier agree at the boundary.
 - A stored tier **without `analysis_offsets`** answers one Analysis on every layout from that tier: a reader filters the tier's rows by `analysis_index`, and a Dense reader never scans the grid.
 - An `analysis_id` the release does not hold MUST raise an error naming it (`UnknownAnalysisError`) on every layout; an empty answer is indistinguishable from "no association". Every other query that names an Analysis raises it too (§19).
 
@@ -4588,10 +4587,7 @@ each gave rows, or an `rsid_alias` line (rows, for the current rsid), or a `vari
 line, in the order asked, aliases and misses interleaved, a repeated identifier reported each
 time. An empty answer for a variant the Store does not hold is a miss, never "no
 association". Every miss comes from the Store Reader's answer's `misses`, the five reasons
-of §4.0 (ogquery 0.16, #583). Until opengwasdb reads ogquery 0.16 (#584), the reader records
-three (ogquery 0.11), and the CLI names the rest itself: it asks the query facade once for the
-CPRAs no record accounts for and names those it holds no row for, as `cpra_absent`, whether or
-not the release holds a variant at that position. Of identifier misses, the command exits `1` only when **every**
+of §4.0 (ogquery 0.16, #583); the CLI names none itself. Of identifier misses, the command exits `1` only when **every**
 identifier asked is a miss, with the lines on stderr and `[]` (or the TSV header) on stdout; a
 partial miss exits `0`. Other refusals (an unknown Analysis, an unstored threshold) also exit
 `1`, with their own message. A variant the Store holds that has no association in the
@@ -4623,7 +4619,7 @@ the form derived from its stamp. The CLI's resolved output prints the same colum
 none of, and `rsid` always present (`--variant-info` adds nothing); JSON rows add `cpra` and
 `rsid` (`null` for none) to the keys above. A release of the 0.3 series prints `alid`,
 `effect_allele` and `other_allele` as before. A miss is §4.0's: no row, and a
-`VariantMiss` diagnostic for the three the Store Reader records.
+`VariantMiss` diagnostic for the five the Store Reader records.
 
 Reference-Completed queries include imputed associations by default. Query APIs MUST provide an Observed-Only mode that excludes imputed associations.
 
@@ -4690,7 +4686,7 @@ Reference-Completed) and, for each, what it answers -- every question
 (`release_answers`). The refusals asked are `top_hits`, `analysis()` and `lookup()` of an
 Analysis the release does not hold (`UnknownAnalysisError`, above), a range on a
 chromosome no ALID can spell (`UnsupportedChromosome`) and, on Dense and Hybrid,
-`top_hits` at a threshold with no stored tier (`UnstoredThresholdError`, §18). A refusal is
+`top_hits` at a threshold looser than every stored tier (`UnstoredThresholdError`, §18). A refusal is
 its type and the values it names (`fields`: the `analysis_id`; the `chromosome`; the
 `threshold` and the `stored` thresholds); its message is informative. A reader in another
 language compares the readable rows; the digests are the Python readers'. Every value is
