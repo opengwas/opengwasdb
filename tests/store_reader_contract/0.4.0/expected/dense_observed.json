@@ -1,5 +1,5 @@
 {
- "bundle_version": "3",
+ "bundle_version": "4",
  "digests": {
   "adapter": "StoreQuery",
   "alid_probes": {
@@ -117,7 +117,7 @@
    "publication_pmid": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
    "sample_size": "28c9d2aa6080cb90675d4ed763027f73f265daf79b02bc0941ccfd05e88bb749",
    "sample_size_kind": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
-   "sample_size_scope": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
+   "sample_size_scope": "4754c9378764934e6eedd8d4abdceac756b9dedeaa303981d115dcd76442902a",
    "stored_effect_scale": "2a08bfb2e752ccdfd369bf85c340ad8436d5560358a0ae5b3304bc99bc8768fc",
    "tissue": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
    "trait_bp": "1403d580657faf5f0c49f03c91e8bb84f391796ae2a0c1bd1acf5b3a41f76434",
@@ -3633,7 +3633,7 @@
      "publication_pmid": "",
      "sample_size": "10000",
      "sample_size_kind": "",
-     "sample_size_scope": "",
+     "sample_size_scope": "analysis_level",
      "stored_effect_scale": "sd",
      "tissue": "",
      "trait_bp": "",
@@ -3681,7 +3681,7 @@
      "publication_pmid": "",
      "sample_size": "10000",
      "sample_size_kind": "",
-     "sample_size_scope": "",
+     "sample_size_scope": "variant_level",
      "stored_effect_scale": "sd",
      "tissue": "",
      "trait_bp": "",
@@ -3729,7 +3729,7 @@
      "publication_pmid": "",
      "sample_size": "10000",
      "sample_size_kind": "",
-     "sample_size_scope": "",
+     "sample_size_scope": "analysis_level",
      "stored_effect_scale": "sd",
      "tissue": "",
      "trait_bp": "",

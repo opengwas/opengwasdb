@@ -17,8 +17,8 @@ contract test, `../test_store_reader_contract.py`.
 | `ld/genotype_store/` | a Genotype Store of 1, 2, X and MT, MT at its own Effective Keep |
 | `ld/genotypes/` | the pgen filesets the Genotype Store pins and reads, and their keep files |
 
-The bundle is 3.7 MB, each file's size summed: 856,344 bytes of releases in 868 files,
-1,627,238 bytes of expected answers, 1,021,029 bytes of genome, and 188,637 bytes of local
+The bundle is 3.7 MB, each file's size summed: 858,763 bytes of releases in 870 files,
+1,627,253 bytes of expected answers, 1,021,029 bytes of genome, and 188,637 bytes of local
 LD in 111 files (the LD Store 100,727, the Genotype Store 52,704, its genotypes 35,206).
 
 ## The releases
@@ -35,7 +35,7 @@ Overflow-only Analysis -- have no counterpart here: the six hold all of it.
 
 | Release | Layout, completion | What it exercises |
 |---|---|---|
-| `dense_observed` | Dense, Observed-Only | 248 variants by 3 Analyses with missing cells; long CPRAs; rsids absent, multi-allelic, disputed and aliased; `source_cpra` states 1 and 2; Clumps; Indexed Variant Subset `contract`; a Rho Matrix |
+| `dense_observed` | Dense, Observed-Only | 248 variants by 3 Analyses with missing cells; long CPRAs; rsids absent, multi-allelic, disputed and aliased; `source_cpra` states 1 and 2; `b`'s per-variant N in the `n` grid; Clumps; Indexed Variant Subset `contract`; a Rho Matrix |
 | `dense_completed` | Dense, Reference-Completed | 334 variants, 86 of them panel rows the completion added; imputed cells; `source_cpra` states 0, 1 and 2; Clumps; Indexed Variant Subset `contract`; a Rho Matrix |
 | `ragged_observed` | Ragged, Observed-Only | 248 variants by 3 Analyses, `cis_and_signals` coverage, every site inside its regions; long CPRAs; rsids; `source_cpra` states 1 and 2; Clumps; `top_hits` at an unstored threshold, answered by scanning |
 | `ragged_completed` | Ragged, Reference-Completed | 332 variants, imputed and missing rows; `source_cpra` states 0, 1 and 2; Clumps |
@@ -78,6 +78,13 @@ makes it:
   0.60 and 0.23); `b` misses every seventh site; each Analysis has signals for every
   stored Top-Hit tier. The Hybrid's `d` is observed only off its Dense Component's panel,
   so its Rho questions are refused (`OverflowOnlyAnalysisError`), never NaN.
+- **A per-variant N** (spec §6a, §8; ADR 0117, #585). `b`'s GWAS-VCF reports each row's
+  N in FORMAT `SS`: 9,000 to 9,800 by its site's index, and `.` at every thirteenth site
+  (`cpra_contract_world.n_of`). Its N vary, so `dense_observed` flags it `variant_level`
+  and keeps them in `data.zarr/n`, declared by `encoding.n_grid`: 201 stored rows, 15 of
+  them missing. `a` and `c` report none and are `analysis_level`. `dense_completed` is
+  completed from the same release built without `SS`, since `complete-dense` does not yet
+  carry the grid (#587); the Hybrid stores no N until #586.
 - **Clumps** (spec §18.1). Each release's 5e-8 tier is clumped against the Genotype Store
   (`opengwasdb clump` with it as EUR's LD resource, at the default 8,000 kb), so its MT
   rows clump at MT's own n and t_far. `a` has Clumps of two rows on chromosome 1, on X
