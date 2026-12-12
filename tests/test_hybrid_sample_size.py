@@ -661,6 +661,28 @@ def test_the_grid_writer_drops_each_band_of_a_memmap_column_from_the_page_cache(
     )
 
 
+def test_the_grid_writer_bands_a_grid_by_its_shard_rows_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no `band_rows`, a band is a shard row, 100,000 rows (ADR 0117): a memmap of
+    100,003 rows is written in two bands, the last of three rows, each read, written and
+    given back to the page cache in turn."""
+    n_rows = 100_003
+    codes = (np.arange(n_rows, dtype=np.uint32) % 50_000) + 1
+    codes[::7] = N_MISSING
+    path = tmp_path / "column.npy"
+    np.save(path, codes)
+    column = _advised_column(path, "r", monkeypatch)
+    built = _bands_built(monkeypatch)
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    write_dense_grid(group, [column], n_rows)
+
+    assert group["n"].shards[0] == 100_000, "fixture: the grid's shard is 100,000 rows"
+    assert built == [(0, 100_000), (100_000, n_rows)]
+    assert [entry[0] for entry in _advised].count("dontneed") == len(built)
+    assert np.array_equal(np.asarray(group["n"])[:, 0], codes)
+
+
 @pytest.mark.parametrize("column, refused", [
     (np.ones(3, dtype=np.uint32), r"shape \(3,\)"),
     (np.ones(5, dtype=np.int64), "int64"),
