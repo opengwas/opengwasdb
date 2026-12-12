@@ -264,13 +264,26 @@ def _grid(store: Path) -> np.ndarray:
     return np.asarray(zarr.open_group(store / "data.zarr", mode="r")["n"][...])
 
 
-def test_validate_accepts_the_study(store: Path) -> None:
+def test_validate_accepts_the_study(store: Path, tmp_path: Path) -> None:
     from opengwasdb.validation import validate_store
 
-    result = validate_store(store)
-    assert result.errors == []
-    judged = {"dense_sample_size.declaration", "dense_sample_size.scope", "dense_sample_size.codes"}
-    assert not judged & set(result.skipped), "the rules judged the grid"
+    assert validate_store(store).errors == []
+    _assert_the_grid_rules_judge(store, tmp_path)
+
+
+def _assert_the_grid_rules_judge(store: Path, tmp_path: Path) -> None:
+    """Each `dense_sample_size` rule applies to ``store``: a run records no finding for a
+    rule that does not apply, so a clean result alone would not show it. A copy whose
+    grid has the wrong dtype and gives `vary` a column it does not declare fails the
+    declaration and scope rules; one holding an invalid code fails the code fold."""
+    assert "n" in zarr.open_group(store / "data.zarr", mode="r"), "fixture: a grid"
+    assert _manifest(store)["encoding"].get("n_grid"), "fixture: a declared grid"
+    declared = _copy(store, tmp_path / "declared")
+    _wrong_dtype_and_a_column_for_an_unflagged_analysis(declared)
+    assert _failed(declared) == {"dense_sample_size.declaration", "dense_sample_size.scope"}
+    codes = _copy(store, tmp_path / "codes")
+    _invalid_code(codes)
+    assert _failed(codes) == {"dense_sample_size.codes"}
 
 
 def _column_for_an_unflagged_analysis(store: Path) -> None:
@@ -332,6 +345,33 @@ def _wrong_dtype_and_a_column_for_an_unflagged_analysis(store: Path) -> None:
     _column_for_an_unflagged_analysis(store)
 
 
+def _on_a_0_3_release(store: Path) -> None:
+    """The copy replaced by a 0.3 Dense release (`VCF_STUDY`'s Analyses whose N does not
+    vary, which a 0.3 build keeps), given a well-formed one-column grid and its
+    declaration: a grid only 0.4.0 carries."""
+    shutil.rmtree(store)
+    work = store.parent / "release-0.3"
+    work.mkdir()
+    lines = [
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly"
+    ]
+    for analysis in ("const", "none"):
+        assembly, rows, sizes = VCF_STUDY[analysis]
+        source = write_vcf(work / f"{analysis}.vcf", rows, sample_sizes=sizes)
+        lines.append(
+            f"{analysis}\t{source}\t{analysis}\t10000\tsd\tdeclared_standardised\t{assembly}"
+        )
+    manifest = work / "manifest.tsv"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    build_dense_from_vcf_manifest(manifest, store, store_id="n", release_id="r1")
+    assert _manifest(store)["format_version"].startswith("0.3"), "fixture: a 0.3 release"
+    assert _failed(store) == set(), "fixture: the 0.3 release is clean before the grid"
+    n_variants = int(zarr.open_group(store / "data.zarr", mode="r")["z"].shape[0])
+    _rewrite_grid(store, np.full((n_variants, 1), N_MISSING))
+    _set_n_grid(store, {"kind": "uint32", "analysis_index": [0]})
+
+
 #: The committed 0.4.0 contract releases: a Ragged one, and a Hybrid whose outer release
 #: is its Ragged Overflow.
 _CONTRACT_RELEASES = Path(__file__).parent / "store_reader_contract" / "0.4.0" / "releases"
@@ -383,6 +423,7 @@ def _malformed_declaration(store: Path) -> None:
             _wrong_dtype_and_a_column_for_an_unflagged_analysis,
             {"dense_sample_size.declaration", "dense_sample_size.scope"},
         ),
+        (_on_a_0_3_release, {"dense_sample_size.declaration"}),
         # Only a Dense grid carries the n grid: not a Ragged release, nor a Hybrid's
         # Ragged Overflow.
         (_declared_by("ragged_observed", "manifest.json"), {"encoding.n"}),
@@ -492,8 +533,9 @@ def test_build_dense_vcf_keeps_the_varying_analysis_s_ss_alone_row_by_row(
     assert block["excluded"] == [{"analysis_id": "notn", "reason": NOT_N}]
 
 
-def test_build_dense_vcf_validates_clean(vcf_store: Path) -> None:
+def test_build_dense_vcf_validates_clean(vcf_store: Path, tmp_path: Path) -> None:
     assert _failed(vcf_store) == set()
+    _assert_the_grid_rules_judge(vcf_store, tmp_path)
 
 
 def test_a_0_3_build_dense_vcf_refuses_a_per_variant_n(
