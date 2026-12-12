@@ -92,7 +92,7 @@ from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
 from opengwasdb.model.enums import EafScope, coverage_for_layout
 from opengwasdb.readers.column_map import ColumnMap
-from opengwasdb.readers.interface import StreamTally
+from opengwasdb.readers.interface import SourceReader, StreamTally
 from opengwasdb.readers.registry import SourceSpec, open_source, open_source_flagging_unplaced
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.observed_maf_floor import with_release_floors
@@ -184,14 +184,14 @@ _SAMPLE_SIZE_SPILL = ".sample_size.npz"
 
 
 def _spill_sample_sizes(
-    spill_dir: Path, col_idx: int, rows: np.ndarray, n: np.ndarray, reader: object
+    spill_dir: Path, col_idx: int, rows: np.ndarray, n: np.ndarray, reader: SourceReader
 ) -> None:
     """Spill the N of the rows the column stores, in grid row order, and the column
     ``reader`` read them from, beside its spill: only where a row holds one, so a source
     with no N spills nothing, and its header is not read again (ADR 0117)."""
     if bool(np.isnan(n).all()):
         return
-    column = getattr(reader, "sample_size_column", None)
+    column = reader.sample_size_column
     order = np.argsort(rows, kind="stable")
     tmp = spill_dir / f"{col_idx}.sample_size.tmp.npz"
     np.savez(tmp, rows=rows[order], n=n[order], column=np.array(column or ""))

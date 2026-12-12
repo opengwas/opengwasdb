@@ -163,6 +163,15 @@ class MappedSource:
         body = _translated_rows(raw, plan) if plan.needed else _chunks(raw)
         return io.BufferedReader(_ChunkStream(_prepend(header, body), raw.close), 1 << 20)
 
+    def column_of(self, field: str) -> str | None:
+        """The provider column the map reads ``field`` from, as the file spells it; None
+        where the file has none or this read does not resolve it (`unread`)."""
+        with open_binary(self.path) as raw:
+            header = raw.readline().rstrip(b"\r\n")
+        names = [cell.strip().decode("utf-8") for cell in _cells(header)]
+        index = _match_fields(names, self.column_map, str(self), self.unread).get(field)
+        return None if index is None else names[index]
+
     def _translate_header(self, header_line: bytes) -> tuple[bytes, _RowPlan]:
         cells = [cell.strip() for cell in _cells(header_line.rstrip(b"\r\n"))]
         names = [cell.decode("utf-8") for cell in cells]
@@ -504,6 +513,15 @@ class ColumnMapReader:
             self.imputation_score_declaration,
             sample_size=self.sample_size,
         )
+
+    @property
+    def sample_size_column(self) -> str | None:
+        """The provider column the map reads each row's N from, as the file spells it
+        (`SourceReader.sample_size_column`); None where the translated file is read with
+        none (`GwasSsfReader.sample_size_column`)."""
+        if self._delegate.sample_size_column is None:
+            return None
+        return self._source().column_of("sample_size")
 
     @property
     def effect_source(self) -> EffectSource | None:

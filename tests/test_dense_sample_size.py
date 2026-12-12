@@ -451,3 +451,39 @@ def test_a_0_3_build_dense_vcf_refuses_a_per_variant_n(
 ) -> None:
     with pytest.raises(ValueError, match="only a 0.4.0 release"):
         build_vcf_study(tmp_path, None)
+
+
+@pytest.mark.parametrize(
+    ("capability", "column"),
+    [("opengwasdb.gwas-ssf", "n"), ("opengwasdb.column-map", "N")],
+    ids=["gwas-ssf", "column-map"],
+)
+def test_build_dense_vcf_names_a_tabular_source_s_n_column(
+    genome: Path, tmp_path: Path, capability: str, column: str
+) -> None:
+    """`build-dense-vcf` reads a GWAS-SSF or Column Map source too, and its provenance
+    names the column the reader read N from, as the source spells it (ADR 0117)."""
+    source = tmp_path / "vary.tsv"
+    source.write_text(
+        "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\t"
+        f"standard_error\teffect_allele_frequency\t{column}\n"
+        "1\t100001\tA\tG\t0.2\t0.1\t0.3\t1000\n"
+        "1\t100002\tC\tA\t0.2\t0.1\t0.3\t2000\n",
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\tsource_reader_capability\n"
+        f"vary\t{source}\tvary\t10000\tsd\tdeclared_standardised\thg38\t{capability}\n",
+        encoding="utf-8",
+    )
+    store = tmp_path / "tabular.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, store, store_id="n", release_id="r1", byte_genome=genome,
+        dbsnp=study_dbsnp(genome),
+        column_map="gwas-ssf" if capability == "opengwasdb.column-map" else None,
+    )
+    assert analyses_column(store, "sample_size_scope") == {"vary": "variant_level"}
+    (vary,) = _manifest(store)["provenance"]["sample_size"]["analyses"]
+    assert (vary["analysis_id"], vary["column"]) == ("vary", column)

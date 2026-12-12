@@ -117,7 +117,7 @@ def _read_analysis(row: ManifestRow, rules: AnalysisRules) -> AnalysisSource:
         manifest_row_to_analysis(row), rules, row.se_divisor, batches, tally,
         reader_declaration(reader),
         SampleSizeSource(
-            row.file_path, getattr(reader, "sample_size_column", None),
+            row.file_path, reader.sample_size_column,
             row.sample_size_exclusion_reason,
         ),
     )

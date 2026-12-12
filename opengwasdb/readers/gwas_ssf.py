@@ -1224,6 +1224,15 @@ class GwasSsfReader:
         return declaration.column_name
 
     @property
+    def sample_size_column(self) -> str | None:
+        """The header's N column as it spells it (`SourceReader.sample_size_column`): the
+        one its rows are read with, so None where the file has none, holds no effect
+        column, or its N is not read (ADR 0117)."""
+        if not self.sample_size:
+            return None
+        return _sample_size_column(_header(self.path), self.effect_source, path=self.path)
+
+    @property
     def effect_source(self) -> EffectSource | None:
         """Which effect column this file's Analysis resolves to (issue #213).
 

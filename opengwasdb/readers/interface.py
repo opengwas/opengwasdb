@@ -247,6 +247,15 @@ class SourceReader(Protocol):
         """
         ...
 
+    @property
+    def sample_size_column(self) -> str | None:
+        """The source column each row's N is read from, as the source spells it (a
+        GWAS-SSF's `n`, a Column Map's provider column, a GWAS-VCF's `SS`): what a Dense
+        build's `provenance.sample_size` names. None where the reader reads no N: a format
+        with no N column, a source without one, or an Analysis whose manifest says it is
+        not a sample size (`sample_size_column_exclusion_reason`, ADR 0117)."""
+        ...
+
     def stream_variants(self) -> Iterator[SourceVariant]:
         """Yield a `SourceVariant` for every biallelic variant in the source,
         independent of whether it carries a usable association.
