@@ -80,6 +80,13 @@ from opengwasdb.layouts.dense.constants import (
     dense_layout_records,
     dense_provenance_block,
 )
+from opengwasdb.layouts.dense.sample_size import (
+    SampleSizeGrid,
+    SampleSizeSource,
+    StoredSampleSizes,
+    dense_sample_sizes,
+    write_sample_size_grid,
+)
 from opengwasdb.layouts.dense.top_hits import write_top_hit_indexes_for_store
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
@@ -170,6 +177,45 @@ def _spill_column(
     tmp = spill_dir / f"{col_idx}.tmp.npz"
     np.savez(tmp, rows=rows, z=z, se=se, eaf=eaf)
     tmp.replace(final)
+
+
+#: The name, after its column's index, of the file a column's stored N is spilled to.
+_SAMPLE_SIZE_SPILL = ".sample_size.npz"
+
+
+def _spill_sample_sizes(
+    spill_dir: Path, col_idx: int, rows: np.ndarray, n: np.ndarray, reader: object
+) -> None:
+    """Spill the N of the rows the column stores, in grid row order, and the column
+    ``reader`` read them from, beside its spill: only where a row holds one, so a source
+    with no N spills nothing, and its header is not read again (ADR 0117)."""
+    if bool(np.isnan(n).all()):
+        return
+    column = getattr(reader, "sample_size_column", None)
+    order = np.argsort(rows, kind="stable")
+    tmp = spill_dir / f"{col_idx}.sample_size.tmp.npz"
+    np.savez(tmp, rows=rows[order], n=n[order], column=np.array(column or ""))
+    tmp.replace(spill_dir / f"{col_idx}{_SAMPLE_SIZE_SPILL}")
+
+
+def _spilled_sample_sizes(
+    spill_dir: Path, manifest_rows: Sequence[ManifestRow], analysis_index: Mapping[str, int]
+) -> tuple[dict[int, StoredSampleSizes], dict[str, SampleSizeSource]]:
+    """Each Analysis's stored rows' N as Pass 2 spilled them (`_spill_sample_sizes`), by
+    `analysis_index`, and where each Analysis's N came from, by id."""
+    stored: dict[int, StoredSampleSizes] = {}
+    sources: dict[str, SampleSizeSource] = {}
+    for row in manifest_rows:
+        col, column = analysis_index[row.trait_id], None
+        path = spill_dir / f"{col}{_SAMPLE_SIZE_SPILL}"
+        if path.exists():
+            with np.load(path) as data:
+                stored[col] = StoredSampleSizes(data["rows"], data["n"])
+                column = str(data["column"]) or None
+        sources[row.trait_id] = SampleSizeSource(
+            row.file_path, column, row.sample_size_exclusion_reason
+        )
+    return stored, sources
 
 
 
@@ -316,6 +362,10 @@ class _EncodedBands:
     se_out_of_range: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
     #: The Admission Record's counts by Analysis, which a 0.4.0 manifest restates (#517).
     admission: Mapping[str, AdmissionCounts] = field(default_factory=dict)
+    #: The Analyses with the `sample_size_scope` their stored N give them, and the
+    #: manifest's `provenance.sample_size` (`dense_sample_sizes`, ADR 0117).
+    analyses: tuple[Analysis, ...] = ()
+    sample_size: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -654,6 +704,11 @@ def _route_and_spill(
         )
         log_se_out_of_range(kept.se_out_of_range, where=where)
         _spill_stored(context.spill_dir, col_idx, placed.index, kept)
+        if placed.n is not None:
+            _spill_sample_sizes(
+                context.spill_dir, col_idx, placed.index[kept.stored], placed.n[kept.stored],
+                reader,
+            )
     return col_idx, int(kept.se_out_of_range.sum()), collided
 
 
@@ -876,6 +931,8 @@ def _spill_verify_and_encode(
             n_workers,
             pass2_start,
         )
+        # Judged before any array is written, so a refusal costs no band write.
+        sized = _judged_sample_sizes(spill_dir, manifest_rows, prepared)
         with log_phase(log, "EAF survey and orientation verification"):
             eaf_survey, eaf_report = _survey_and_verify_eaf(
                 spill_dir,
@@ -887,19 +944,46 @@ def _spill_verify_and_encode(
                 n_workers=n_workers,
                 keys_are_cpras=prepared.cpra is not None,
             )
-        encoded = _write_encoded_bands(
+        encoded = _with_sample_sizes(
             staged,
-            spill_dir,
-            eaf_survey,
-            prepared.axis,
-            chunk_shape,
-            dtype,
-            pass2_start,
-            n_workers,
+            _write_encoded_bands(
+                staged, spill_dir, eaf_survey, prepared.axis, chunk_shape, dtype,
+                pass2_start, n_workers,
+            ),
+            sized,
         )
     finally:
         shutil.rmtree(spill_dir, ignore_errors=True)
     return eaf_report, replace(encoded, se_out_of_range=left_out, admission=admission)
+
+
+def _judged_sample_sizes(
+    spill_dir: Path, manifest_rows: Sequence[ManifestRow], prepared: _PreparedBuild
+) -> tuple[list[Analysis], SampleSizeGrid]:
+    """The spilled N judged as every Dense builder judges its own (`dense_sample_sizes`):
+    a 0.4.0 release keeps the grid of the Analyses whose N vary, and a 0.3-series build is
+    refused where one does (ADR 0117)."""
+    stored, sources = _spilled_sample_sizes(
+        spill_dir, manifest_rows, prepared.axis.analysis_index
+    )
+    axis = prepared.axis
+    return dense_sample_sizes(
+        stored, len(axis.alids), axis.analyses, sources, axis.alids,
+        grid=prepared.cpra is not None,
+    )
+
+
+def _with_sample_sizes(
+    staged: StagedRelease, encoded: _EncodedBands, sized: tuple[list[Analysis], SampleSizeGrid]
+) -> _EncodedBands:
+    """Write the judged grid and declare it in the plan; carry the Analyses' scopes and the
+    provenance block to the metadata phase."""
+    analyses, grid = sized
+    write_sample_size_grid(staged.arrays(mode="a"), grid)
+    return replace(
+        encoded, encoding=replace(encoded.encoding, n_grid=grid.encoding),
+        analyses=tuple(analyses), sample_size=grid.provenance,
+    )
 
 
 def _finalize_store(
@@ -942,13 +1026,14 @@ def _finalize_store(
         association_coverage=association_coverage,
         cpra=None if prepared.cpra is None else prepared.cpra.declared(encoded.admission),
         dbsnp=axis.dbsnp,
+        sample_size=encoded.sample_size,
     )
     write_top_hit_indexes_for_store(
         staged.path, encoded.hits.rows, encoded.hits.cols, encoded.hits.z, encoded.hits.se,
         encoded.encoding, n_workers=n_workers,
     )
     analyses = apply_build_evidence(
-        apply_eaf_scope(axis.analyses, encoded.column_has_eaf), eaf_report, consistency
+        apply_eaf_scope(list(encoded.analyses), encoded.column_has_eaf), eaf_report, consistency
     )
     if prepared.cpra is not None:  # a 0.4.0 build records each Observed MAF Floor (#568)
         analyses = with_release_floors(staged.path, analyses)
@@ -1939,6 +2024,7 @@ def _write_manifest(
     column_map: dict[str, str] | None = None,
     cpra: CpraDeclarations | None = None,
     dbsnp: dict[str, Any] | None = None,
+    sample_size: dict[str, Any] | None = None,
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -1965,6 +2051,7 @@ def _write_manifest(
             ),
             **({"column_map": column_map} if column_map is not None else {}),
             **({"dbsnp": dbsnp} if dbsnp is not None else {}),
+            **({"sample_size": sample_size} if sample_size is not None else {}),
         },
         store_id=store_id,
         release_id=release_id,

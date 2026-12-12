@@ -11,5 +11,7 @@
   new `sample_size_column_exclusion_reason` says a source's N column is not a sample
   size, and that Analysis's reader then neither resolves nor parses that column. Every
   other source's N column is now resolved, so a header naming it twice is refused.
+  `build-dense-vcf` does the same with a GWAS-VCF's FORMAT `SS`, where its header
+  declares it, through the same rules; a header without `SS` gives no N.
   `format_version` stays 0.4.0: a reader that does not know `n_grid` reads such a
   release as before. `ogdb validate` checks the grid (`dense_sample_size.*`).

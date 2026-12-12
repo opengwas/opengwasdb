@@ -2448,7 +2448,8 @@ build, naming its Analysis.
 
 A build-input manifest MAY carry `sample_size_column_exclusion_reason`, per Analysis
 (#585): non-blank, it says the source's sample-size column (GWAS-SSF's `n`/`N`, a
-Column Map's, an association TSV's `n`/`sample_size`) is not a sample size, and why.
+Column Map's, an association TSV's `n`/`sample_size`, a GWAS-VCF's FORMAT `SS`) is not a
+sample size, and why.
 Every builder then reads no row N for that Analysis -- it neither resolves the column
 nor parses nor stores what it holds, so neither a header naming it twice nor a cell that
 is no number stops the build -- and a Dense build records the reason in
@@ -2582,8 +2583,13 @@ holding at least one per-association N declares
 per-Analysis figure its manifest supplied.
 
 A 0.4.0 **Dense** release keeps each source's own row N where it varies (ADR 0117,
-#585). The rules, applied by every Dense build to the cells it stores (after
-normalisation and Association Admission, so a dropped row's N goes with it):
+#585). A row's N is the one its source reports: a GWAS-SSF's, Column Map's or
+association TSV's N column, or a GWAS-VCF's FORMAT `SS` where its header declares the
+tag (`.` missing). It is never derived from anything else, so a source with neither
+reports none. The rules, applied by every Dense build (`build-dense`, `build-dense-vcf`)
+to the cells it stores (after normalisation, Association Admission and duplicate
+resolution, so a dropped row's N goes with it, a collapsed site keeps its first row's,
+and a lift's allele swap leaves it as it is):
 
 - An Analysis whose stored N vary **at all** is `sample_size_scope=variant_level`,
   and its N are a column of the `n` grid (§6a). Variation is judged on the source's N,

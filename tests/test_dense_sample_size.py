@@ -21,9 +21,12 @@ import pytest
 import zarr
 
 from opengwasdb.build.observed import build_dense_observed_from_manifest
+from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.store_reader.encoding.plan import N_MISSING
 from tests.cpra_stores import analyses_column, axis_cpras, set_analyses_cells
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.liftover_fixtures import write_two_strand_chain
+from tests.pass2_fixtures import write_vcf
 
 _HEADER = "chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\teaf"
 
@@ -345,3 +348,106 @@ def test_validate_refuses_each_broken_grid_by_name(
     copy = _copy(store, tmp_path)
     break_it(copy)
     assert _failed(copy) == failed
+
+
+# build-dense-vcf hands its N to the same module (`dense_sample_sizes`). Its study: `vary`,
+# on hg19 chr3, lifted by the identity chain; `const`, whose `SS` is one N; `none`, whose
+# header declares no `SS`; and `notn`, whose `SS` its manifest says is not a sample size.
+
+#: Each Analysis's GWAS-VCF rows ``(chrom, position, REF, ALT, ES, SE, AF)``, its
+#: assembly, and each row's `SS` as spelt (None: the header declares no `SS`).
+VCF_STUDY: dict[str, tuple[str, list[Any], list[str] | None]] = {
+    "vary": ("hg19", [
+        ("3", 100_009, "G", "A", 0.2, 0.1, 0.5),
+        # GRCh38 carries C, the ALT, so the lift swaps it to 3:100011:C:T: z -6, N kept.
+        ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
+        ("3", 100_003, "T", "C", 0.2, 0.1, 0.5),
+        # SE 0: Admission drops the row, and its N 0.3, which would stop the build, with it.
+        ("3", 100_010, "T", "C", 0.2, 0.0, 0.5),
+        # Twice, agreeing: the rows collapse, and the first one's N is kept.
+        ("3", 100_002, "A", "C", 0.2, 0.1, 0.5),
+        ("3", 100_002, "A", "C", 0.2, 0.1, 0.5),
+    ], ["1000", "2000.5", ".", "0.3", "3000", "4000"]),
+    "const": ("hg38", [
+        ("1", 100_001, "G", "A", 0.2, 0.1, 0.3),
+        ("1", 100_002, "A", "C", 0.2, 0.1, 0.3),
+    ], ["5000", "5000"]),
+    "none": ("hg38", [("1", 100_001, "G", "A", 0.2, 0.1, 0.3)], None),
+    "notn": ("hg38", [("1", 100_002, "A", "C", 0.2, 0.1, 0.3)], ["0.25"]),
+}
+
+#: `vary`'s stored N by CPRA, by hand: 2000.5 rounds to 2000 (half to even), the lifted
+#: swap keeps its row's N, the duplicate keeps its first row's, `.` is missing; every
+#: other row of the axis is missing.
+VCF_VARY_N = {
+    "3:100009:G:A": 1000, "3:100011:C:T": 2000, "3:100003:T:C": N_MISSING,
+    "3:100002:A:C": 3000,
+}
+
+
+def build_vcf_study(tmp: Path, genome: Path | None) -> Path:
+    """`VCF_STUDY` as a Dense VCF build: 0.4.0 with ``genome``, else 0.3."""
+    lines = [
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\tsample_size_column_exclusion_reason"
+    ]
+    for analysis, (assembly, rows, sizes) in VCF_STUDY.items():
+        source = write_vcf(tmp / f"{analysis}.vcf", rows, sample_sizes=sizes)
+        reason = NOT_N if analysis == "notn" else ""
+        lines.append(
+            f"{analysis}\t{source}\t{analysis}\t10000\tsd\tdeclared_standardised"
+            f"\t{assembly}\t{reason}"
+        )
+    manifest = tmp / "manifest.tsv"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    store = tmp / "dense-vcf.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, store, store_id="n", release_id="r1",
+        chain_file=write_two_strand_chain(tmp / "two_strand.chain"), byte_genome=genome,
+        dbsnp=None if genome is None else study_dbsnp(genome),
+    )
+    return store
+
+
+@pytest.fixture(scope="module")
+def vcf_store(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return build_vcf_study(tmp_path_factory.mktemp("n-vcf-study"), genome)
+
+
+def test_build_dense_vcf_keeps_the_varying_analysis_s_ss_alone_row_by_row(
+    vcf_store: Path,
+) -> None:
+    cpras = axis_cpras(vcf_store)
+    assert set(VCF_VARY_N) <= set(cpras), "the fixture's rows are the Store's"
+    assert "3:100011:C:T" in cpras and "3:100011:T:C" not in cpras, "the lift swapped it"
+    order = list(analyses_column(vcf_store, "analysis_id"))
+    assert order == list(VCF_STUDY)
+    assert _manifest(vcf_store)["encoding"]["n_grid"] == {
+        "kind": "uint32", "analysis_index": [0],
+    }
+    grid = zarr.open_group(vcf_store / "data.zarr", mode="r")["n"]
+    assert grid.dtype == np.uint32 and grid.shape == (len(cpras), 1)
+    want = {cpra: VCF_VARY_N.get(cpra, N_MISSING) for cpra in cpras}
+    assert dict(zip(cpras, grid[:, 0].tolist(), strict=True)) == want
+    assert analyses_column(vcf_store, "sample_size_scope") == {
+        "vary": "variant_level", "const": "analysis_level",
+        "none": "analysis_level", "notn": "analysis_level",
+    }
+    block = _manifest(vcf_store)["provenance"]["sample_size"]
+    (vary,) = block["analyses"]
+    assert vary["analysis_id"] == "vary" and vary["column"] == "SS"
+    assert vary["source_file"].endswith("vary.vcf")
+    assert (vary["n_rows"], vary["n_missing"]) == (4, 1)
+    assert (vary["n_rounded"], vary["max_rounding"]) == (1, 0.5)
+    assert block["excluded"] == [{"analysis_id": "notn", "reason": NOT_N}]
+
+
+def test_build_dense_vcf_validates_clean(vcf_store: Path) -> None:
+    assert _failed(vcf_store) == set()
+
+
+def test_a_0_3_build_dense_vcf_refuses_a_per_variant_n(
+    genome: Path, tmp_path: Path
+) -> None:
+    with pytest.raises(ValueError, match="only a 0.4.0 release"):
+        build_vcf_study(tmp_path, None)

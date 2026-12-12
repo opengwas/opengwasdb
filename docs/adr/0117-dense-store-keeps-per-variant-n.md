@@ -13,6 +13,8 @@ layout ([#586](https://github.com/opengwas/opengwasdb/issues/586)) and the query
   6 (an N below 1, and the opt-out), 7 (every source's N column resolved), and the
   declaration's home and the chunk shape in decisions 2 and 4.
 - **Taken in implementation, 12 December 2026** (#585): decisions 8 to 10.
+- **Added by the owner, 12 December 2026** (#585): decision 11, a GWAS-VCF's per-row N,
+  read by its reader and handed to the same module `build-dense` uses.
 
 ## Context
 
@@ -35,6 +37,25 @@ Prevalence, over the first 300,000 rows of every GWAS-SSF source in OGS-00011 (H
 variable plus 248 near-constant in OGS-00011. The two Analyses with an N below 1 are
 GCST004772 (2.2e-9 to 0.999999) and GCST006979 (0 to 1), whose `n` column is not a sample
 size. No source in the three Stores names its N column ambiguously (0 of 3,879 Analyses).
+
+A GWAS-VCF reports a row's N in FORMAT `SS`. Over the first 300,000 records of every
+source of the nine 0.4.0 Stores `build-dense-vcf` built:
+
+| Store | Analyses | declare `SS` | varying | constant | every `SS` missing | non-whole | below 1 |
+|---|---|---|---|---|---|---|---|
+| OGS-00003 | 10 | 0 | | | | | |
+| OGS-00008 | 10 | 10 | 0 | 0 | 10 | 0 | 0 |
+| OGS-00009 | 2,514 | 2,514 | 0 | 0 | 2,514 | 0 | 0 |
+| OGS-00012 | 1,669 | 0 | | | | | |
+| OGS-00013 | 1,368 | 0 | | | | | |
+| OGS-00014 | 1,053 | 0 | | | | | |
+| OGS-00015 | 241 | 0 | | | | | |
+| OGS-00016 | 1,691 | 0 | | | | | |
+| OGS-00017 | 2,754 | 0 | | | | | |
+
+The 2,524 that declare it are IEU `ukb-b` VCFs whose every `SS` read is `.`. So no
+published GWAS-VCF Store holds a per-variant N today; decision 11 is for the sources
+that will.
 
 ## Decision
 
@@ -92,6 +113,18 @@ size. No source in the three Stores names its N column ambiguously (0 of 3,879 A
    knows. Otherwise a 0.3-series build is as it was: it writes each Analysis's
    `sample_size_scope` as its manifest gave it, and decisions 5 to 8 do not apply.
 10. **`sample_size` keeps the manifest's figure**, whatever the scope.
+11. **A GWAS-VCF's N is its FORMAT `SS`, judged by the same module.** The reader queries
+    `SS` as one more optional record tag beside `EZ ES SE AF LP` where the header
+    declares it, and puts each row's on the batch's `n`, NaN where it is `.`; a header
+    without `SS` carries no N, and none is derived from another tag (`NC`, a header's
+    case and control counts). `sample_size_column_exclusion_reason` stops it being read.
+    A row's N follows it through Variant Routing: a lift's allele swap leaves it as it
+    is, a duplicate collapse keeps the first row's, and a row Admission drops takes it.
+    `build-dense-vcf` spills each column's stored rows' N beside the column and hands
+    them, per Analysis in grid row order, to `dense_sample_sizes`, the entry point
+    `build-dense` calls and `build-hybrid` will (#586): one scope rule, rounding, N-below-1
+    refusal, opt-out, provenance block and grid writer, judged before any array is
+    written. Its `provenance.sample_size` names the column `SS`.
 
 ## Evidence
 
@@ -122,7 +155,8 @@ dictionary and 1.047 as `float32`, and GCST90012007 1.792 and 2.504.
 eight; its output is `docs/benchmark-output/opengwasdb_585_dense_n_encoding.json`, and
 `benchmarks/README.md` gives the commands. The prevalence table was counted once, over
 every source, by scripts kept with #585's report (`reports/585-evidence/`:
-`prevalence.py`, `prevalence_other.py`, `ambiguous.py`).
+`prevalence.py`, `prevalence_other.py`, `ambiguous.py`, and for GWAS-VCF
+`vcf_ss_prevalence.py`).
 
 ## Considered options
 
@@ -154,3 +188,11 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   stays `encoding.n`'s fault.
 - ADR 0067's "Dense and Hybrid carry no `n`" no longer holds for Dense; its banner says
   so. A Hybrid still carries none until #586.
+- A `build-dense-vcf` Store from sources without `SS` is byte-identical to one built
+  before this change, apart from `analyses.tsv`'s `sample_size_scope` (and its cells in
+  `overview.html`), which reads `analysis_level` where it was blank (checked once against
+  a8238108, `reports/585-evidence/seam5_vcf_byte_identity.out`).
+- `complete-dense` does not yet carry the grid: it copies the source's `n_grid`
+  declaration and writes no `n`, and `ogdb validate` refuses the result
+  (`dense_sample_size.declaration`). Carrying it is #587's. Until then the contract
+  bundle's `dense_completed` is completed from `dense_observed` built without `SS`.

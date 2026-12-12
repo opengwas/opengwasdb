@@ -74,7 +74,7 @@ unchanged.
 `data.zarr/n` is `uint32`, one column per Analysis whose stored N vary, declared by
 `encoding.n_grid`; a component whose Analyses each have one N declares no `n_grid` and is
 unchanged, apart from `analyses.tsv`'s `sample_size_scope`, which a 0.4.0 `build-dense`
-now writes (`analysis_level`) where it left it blank; a 0.3-series build writes it as
+or `build-dense-vcf` now writes (`analysis_level`) where it left it blank; a 0.3-series build writes it as
 before. A reader that does not know `n_grid`, such as ogquery at 0f60794 and v0.16.0
 (checked), opens such a release and reads every
 association as before, without the N. No 0.4.0 Store Release was published when the
