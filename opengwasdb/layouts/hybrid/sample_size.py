@@ -29,6 +29,7 @@ import numpy as np
 from opengwasdb.encoding.codec import encode_sample_sizes
 from opengwasdb.layouts.build_manifest import ManifestRow
 from opengwasdb.layouts.dense.sample_size import (
+    SAMPLE_SIZE_SPILL,
     holds_sample_size,
     read_spilled_sample_sizes,
     spill_sample_sizes,
@@ -96,7 +97,7 @@ class _SpilledSizes(Mapping[int, tuple[StoredSampleSizes, StoredSampleSizes]]):
         self._spill_dir = spill_dir
         self._columns = [
             col for col in range(n_analyses)
-            if (spill_dir / f"{col}.sample_size.npz").exists()
+            if (spill_dir / f"{col}{SAMPLE_SIZE_SPILL}").exists()
         ]
         self.column_names: dict[int, str | None] = {}
 
