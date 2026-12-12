@@ -83,7 +83,9 @@ that will.
    chunk. The spec's §10a table lists the role.
 5. **A non-whole N is rounded to the nearest whole count, half to even** (`numpy.rint`),
    once, in `whole_sample_sizes`, before `encode_sample_sizes`, which still refuses
-   anything not whole. A stored N therefore differs from its source's by at most 0.5.
+   anything not whole. In a Hybrid build the judge rounds both components' N, and the
+   Dense grid and the Overflow CSR store the judgement's whole counts; neither rounds its
+   spill again. A stored N therefore differs from its source's by at most 0.5.
    `provenance.sample_size.analyses` records, per flagged Analysis, the rows rounded and
    the largest distance one moved, beside the source file, the column read, and the
    rows held and missing.

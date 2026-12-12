@@ -531,6 +531,50 @@ def test_a_0_3_hybrid_whose_n_varies_is_refused_rather_than_dropping_it(
         )
 
 
+def _overflow_spill_with_n(spill_dir: Path) -> None:
+    """One column's Overflow spill, rows out of order, each with its source's N."""
+    from opengwasdb.layouts.hybrid.overflow_spills import overflow_spill
+
+    np.savez(
+        overflow_spill(spill_dir, 0), variant_index=np.array([5, 2], dtype=np.int64),
+        z=np.array([1.0, 2.0]), se=np.array([0.1, 0.1]), eaf=np.full(2, np.nan),
+        n=np.array([2000.4, 1000.6]),
+    )
+
+
+def test_the_overflow_stores_the_judgement_s_whole_n_and_rounds_nothing(
+    tmp_path: Path,
+) -> None:
+    """The judge rounds once (ADR 0117): the Overflow CSR takes each kept Analysis's
+    whole N from the judgement, by variant index, never rounding its spill again."""
+    from opengwasdb.layouts.hybrid.overflow_spills import assemble_overflow_csr
+    from opengwasdb.store_reader.encoding.plan import (
+        EafEncoding,
+        NEncoding,
+        SeEncoding,
+        StoreEncoding,
+        ZEncoding,
+    )
+
+    _overflow_spill_with_n(tmp_path)
+    judged = {0: (np.array([2, 5]), np.array([1111.0, 2222.0]))}
+    csr, _ = assemble_overflow_csr(tmp_path, 1, 6, overflow_n=judged, consume_spills=False)
+    plan = StoreEncoding(
+        z=ZEncoding("float16"), se=SeEncoding("float16"), eaf=EafEncoding("absent"),
+        n=NEncoding(),
+    )
+    csr.flush(tmp_path / "s", plan)
+    stored = zarr.open_group(tmp_path / "s" / "data.zarr" / "ragged", mode="r")
+    assert stored["variant_index"][:].tolist() == [2, 5]
+    assert stored["n"][:].tolist() == [1111, 2222], "the judgement's counts, not a rounding"
+
+    with pytest.raises(ValueError, match="judged.*2 row"):
+        assemble_overflow_csr(
+            tmp_path, 1, 6, overflow_n={0: (np.array([2, 4]), np.array([1.0, 2.0]))},
+            consume_spills=False,
+        )
+
+
 def _checkpoint_interrupted_at_the_plan(
     tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Path:

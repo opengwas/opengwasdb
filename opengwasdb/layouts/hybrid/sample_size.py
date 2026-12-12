@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -56,6 +57,9 @@ __all__ = [
     "component_encodings",
     "dense_columns",
     "judge_hybrid_sample_sizes",
+    "load_overflow_whole",
+    "overflow_whole",
+    "save_overflow_whole",
     "spill_column_sizes",
     "write_dense_grid",
 ]
@@ -180,6 +184,31 @@ def dense_columns(judged: SampleSizeJudgement, n_panel: int) -> list[np.ndarray]
         column[judged.rows[index][DENSE]] = encode_sample_sizes(judged.whole[index][DENSE])
         columns.append(column)
     return columns
+
+
+def overflow_whole(judged: SampleSizeJudgement) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """Each kept Analysis's Overflow rows and their whole N, as the judgement rounded
+    them, by `analysis_index`: what the Overflow CSR stores (`assemble_overflow_csr`)."""
+    return {
+        index: (judged.rows[index][OVERFLOW], judged.whole[index][OVERFLOW])
+        for index in judged.flagged
+    }
+
+
+def save_overflow_whole(path: Path, kept: Mapping[int, tuple[np.ndarray, np.ndarray]]) -> None:
+    """Record ``kept`` (`overflow_whole`) at ``path``, for a resume past the plan."""
+    arrays: dict[str, Any] = {}
+    for index, (rows, whole) in kept.items():
+        arrays[f"rows_{index}"], arrays[f"whole_{index}"] = rows, whole
+    np.savez(path, **arrays)
+
+
+def load_overflow_whole(path: Path) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """What `save_overflow_whole` recorded at ``path``."""
+    with np.load(path) as data:
+        indices = sorted(int(name.split("_", 1)[1]) for name in data.files
+                         if name.startswith("rows_"))
+        return {i: (data[f"rows_{i}"], data[f"whole_{i}"]) for i in indices}
 
 
 def component_encodings(

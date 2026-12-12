@@ -11,7 +11,7 @@ the stored-cell allowlist may name `APPLIED`
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,7 +21,6 @@ import numpy as np
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
-from opengwasdb.model.sample_size import whole_sample_sizes
 
 __all__ = [
     "OVERFLOW_SUFFIX",
@@ -151,12 +150,9 @@ class _OverflowColumn:
     z: np.ndarray
     se: np.ndarray
     eaf: np.ndarray | None
-    #: Each row's whole N, for an Analysis that keeps its N (ADR 0117); None for every
-    #: other, whose cells hold the missing code.
-    n: np.ndarray | None = None
 
 
-def _assemble_overflow_column(task: tuple[int, str, bool]) -> _OverflowColumn | None:
+def _assemble_overflow_column(task: tuple[int, str]) -> _OverflowColumn | None:
     """Load and sort one ``.ovf.npz`` column. Runs in a forked worker.
 
     Returns `None` for a column with no spill file. The spill is *not* deleted
@@ -164,7 +160,7 @@ def _assemble_overflow_column(task: tuple[int, str, bool]) -> _OverflowColumn | 
     failure partway through combination cannot lose a spill that was never
     used.
     """
-    col, spill_dir, keeps_n = task
+    col, spill_dir = task
     path = overflow_spill(spill_dir, col)
     if not path.exists():
         return None
@@ -173,7 +169,6 @@ def _assemble_overflow_column(task: tuple[int, str, bool]) -> _OverflowColumn | 
         z = data["z"].astype(np.float32)
         se = data["se"].astype(np.float32)
         eaf = data["eaf"].astype(np.float32)
-        n = _kept_sizes(data, len(vi)) if keeps_n else None
     # Sort by variant_index for consistent within-analysis ordering (matches
     # the ragged BESD builder and lets top-hit CSR cross-validation searchsort).
     order = np.argsort(vi, kind="stable")
@@ -183,16 +178,22 @@ def _assemble_overflow_column(task: tuple[int, str, bool]) -> _OverflowColumn | 
         z=z[order],
         se=se[order],
         eaf=eaf[order] if has_eaf else None,
-        n=None if n is None else n[order],
     )
 
 
-def _kept_sizes(data: Any, n_rows: int) -> np.ndarray:
-    """A kept column's whole N (`whole_sample_sizes`, the one rounding), NaN where its
-    spill holds none: a flagged Analysis's Overflow rows may report no N at all."""
-    if "n" not in data.files:
-        return np.full(n_rows, np.nan)
-    return whole_sample_sizes(data["n"]).values
+def _judged_sizes(
+    col: int, judged: tuple[np.ndarray, np.ndarray], variant_index: np.ndarray
+) -> np.ndarray:
+    """A kept column's whole N as the judgement rounded them, once (ADR 0117), refused
+    unless the judgement's rows are the ones its spill holds, in Variant Index order."""
+    rows, whole = judged
+    if not np.array_equal(np.asarray(rows, dtype=np.int64), variant_index.astype(np.int64)):
+        raise ValueError(
+            f"column {col}: the judged Overflow N covers {len(rows)} row(s), not the "
+            f"{len(variant_index)} its spill holds; an N out of step would sit under "
+            "another variant"
+        )
+    return np.asarray(whole, dtype=np.float64)
 
 
 def assemble_overflow_csr(
@@ -202,7 +203,7 @@ def assemble_overflow_csr(
     n_workers: int = 1,
     *,
     consume_spills: bool = True,
-    keeps_n: Collection[int] = (),
+    overflow_n: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[RaggedCSRWriter, np.ndarray]:
     """Assemble the overflow CSR from per-column ``.ovf.npz`` spills, in analysis
     order (so CSR offsets align with analysis_index).
@@ -223,16 +224,19 @@ def assemble_overflow_csr(
     only durable input. The plates are read and combined identically either
     way -- the two differ in what is left on disk, not in what is written.
 
-    ``keeps_n`` names, by `analysis_index`, the Analyses that keep their per-variant N
-    (ADR 0117, the plan's `n_grid`): each gives the CSR its rows' whole N, and every
-    other Analysis none, whose cells the `n` plane holds as missing.
+    ``overflow_n`` holds, by `analysis_index`, each Analysis that keeps its per-variant N
+    (ADR 0117), its Overflow rows and their whole N as the judgement rounded them
+    (`overflow_whole`): the CSR takes those, never rounding the spill's again, and every
+    other Analysis gives none, whose cells the `n` plane holds as missing.
     """
     csr = RaggedCSRWriter(n_variants)
     column_has_eaf = np.zeros(n_analyses, dtype=bool)
-    kept = frozenset(keeps_n)
-    tasks = ((col, str(spill_dir), col in kept) for col in range(n_analyses))
+    kept = overflow_n or {}
+    tasks = ((col, str(spill_dir)) for col in range(n_analyses))
     for col, result in enumerate(ordered_map(_assemble_overflow_column, tasks, n_workers)):
         if result is None:
+            if col in kept:
+                _judged_sizes(col, kept[col], np.empty(0, dtype=np.int64))
             csr.add_analysis(
                 np.empty(0, dtype=np.int32),
                 np.empty(0, dtype=np.float32),
@@ -241,8 +245,9 @@ def assemble_overflow_csr(
             )
             continue
         column_has_eaf[col] = result.eaf is not None
+        n = _judged_sizes(col, kept[col], result.variant_index) if col in kept else None
         csr.add_analysis(
-            result.variant_index, result.z, result.se, eaf=result.eaf, n=result.n,
+            result.variant_index, result.z, result.se, eaf=result.eaf, n=n,
             phenotype_sd=PhenotypeSd.APPLIED,
         )
         if consume_spills:

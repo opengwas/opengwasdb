@@ -115,6 +115,7 @@ from opengwasdb.layouts.hybrid.checkpoint import (
     HITS,
     ORIENTATION,
     PLAN,
+    PLAN_SAMPLE_SIZES,
     PROVENANCE_RSID,
     PROVENANCE_SOURCE,
     RESUME_FUNCTION,
@@ -188,6 +189,9 @@ from opengwasdb.layouts.hybrid.sample_size import (
     component_encodings,
     dense_columns,
     judge_hybrid_sample_sizes,
+    load_overflow_whole,
+    overflow_whole,
+    save_overflow_whole,
     spill_column_sizes,
     write_dense_grid,
 )
@@ -874,6 +878,9 @@ class _EncodingPlan:
     #: because the Dense grid is written under it before the plan is marked.
     keeps_n: tuple[int, ...] = ()
     sample_size: dict[str, Any] | None = None
+    #: Each of those Analyses' Overflow rows and their whole N, as the judge rounded them
+    #: once (`overflow_whole`), which the Overflow CSR stores.
+    overflow_n: Mapping[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
     def components(self, encoding: StoreEncoding) -> tuple[StoreEncoding, StoreEncoding]:
         """``encoding`` as the Dense Component and the root declare it (`component_encodings`)."""
@@ -2623,11 +2630,11 @@ def _assemble_overflow(
     options: _BuildOptions,
     *,
     consume_spills: bool = True,
-    keeps_n: Sequence[int] = (),
+    overflow_n: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> _OverflowAssembled:
     """Phase - assemble the Ragged Overflow CSR from the per-column overflow
     spills, in analysis order so CSR offsets align with analysis_index; the Analyses
-    ``keeps_n`` names carry their rows' N (ADR 0117)."""
+    ``overflow_n`` holds carry their rows' whole N as judged (ADR 0117)."""
     log.info("Assembling Ragged Overflow CSR from %d columns", prepared.n_analyses)
     csr, overflow_has_eaf = assemble_overflow_csr(
         prepared.spill_dir,
@@ -2635,7 +2642,7 @@ def _assemble_overflow(
         prepared.partition.n_shared,
         n_workers=options.n_workers,
         consume_spills=consume_spills,
-        keeps_n=keeps_n,
+        overflow_n=overflow_n,
     )
     return _OverflowAssembled(csr=csr, overflow_has_eaf=overflow_has_eaf)
 
@@ -3202,8 +3209,12 @@ def _plan_phase(
     write_dense_grid(
         prepared.dense_staged.arrays(mode="a"), dense_columns(judged, n_panel), n_panel
     )
-    plan = replace(plan, keeps_n=judged.flagged, sample_size=judged.provenance)
+    plan = replace(
+        plan, keeps_n=judged.flagged, sample_size=judged.provenance,
+        overflow_n=overflow_whole(judged),
+    )
     if state is not None:
+        save_overflow_whole(state.path / PLAN_SAMPLE_SIZES, plan.overflow_n)
         write_json(
             state.path / PLAN,
             {
@@ -3242,6 +3253,7 @@ def _recorded_plan(state: CheckpointState) -> _EncodingPlan:
         effective_chunks=tuple(recorded["effective_chunks"]),
         keeps_n=tuple(recorded["keeps_n"]),
         sample_size=recorded.get("sample_size"),
+        overflow_n=load_overflow_whole(state.path / PLAN_SAMPLE_SIZES),
     )
 
 
@@ -3310,7 +3322,7 @@ def _tail_phase(
     checkpointed run precisely so the CSR can be re-assembled here.
     """
     overflow = _assemble_overflow(
-        prepared, options, consume_spills=state is None, keeps_n=plan.keeps_n
+        prepared, options, consume_spills=state is None, overflow_n=plan.overflow_n
     )
     analyses = _stamp_analyses(prepared, dense, overflow, evidence)
     if options.cpra is not None:  # a 0.4.0 build says what its N are (ADR 0117)
