@@ -1631,9 +1631,10 @@ def _decide_encoding(csr: RaggedCSRWriter, n_analyses: int, *, n_plane: bool) ->
     be inferred from a missing array -- otherwise. Every probe at a variant
     holds the same frequency, so the residual coding's baseline is that
     frequency and its residuals are zero. Where every association has one, `se`
-    may take the EAF-complete residual coding (ADR 0037 §3) -- but never beside
+    may take the EAF-complete residual coding (ADR 0037 §3) -- but not beside
     an `n` plane, so the SE fit and its byte measurement, a pass over every
-    cell, are not run for one (ADR 0067).
+    cell, are not run for one. That is this builder's choice for eQTLGen's
+    per-pair N (ADR 0067 §4); the format no longer asks it (ADR 0117, #586).
     """
     eaf_measurements = csr.eaf_measurements()
     se_measurements = None
