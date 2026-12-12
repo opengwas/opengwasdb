@@ -2216,7 +2216,9 @@ array's fill value, so a cell never written reads as missing. A cell whose Analy
 holds no association at that variant holds the missing code. A component without the
 grid declares **no** `n_grid` key, which is every Dense component whose Analyses all
 have one N, and every one written before the grid existed; a reader meeting an
-`n_grid` kind it does not implement MUST reject the release (§21). The Ragged `n` key
+`n_grid` kind it does not implement MUST reject the release (§21). Only a Dense
+component declares `n_grid`: a Ragged release, or a Hybrid's Ragged Overflow, that
+declares it is refused, as its N is its `n` plane's. The Ragged `n` key
 and its `float16`-`se` rule are not involved: `n_grid` decides nothing else in the plan.
 
 Derived artifacts that hold their own copies of `z` — top-hit indexes (§18)
@@ -4932,11 +4934,11 @@ change to this table, which the test suite holds to the registry, in its order.
 | `encoding.dtypes` | grid, sequence | check | each plane has the dtype its declared encoding stores |
 | `encoding.per_variant_chunks` | grid, sequence | check | no per-variant array is chunked as one block |
 | `encoding.eaf` | grid, sequence | check | the `eaf` plane, baseline, exception table and reference match the plan |
-| `encoding.n` | grid, sequence | check | the Ragged `n` plane is present exactly when declared, in its dtype, beside a `float16` `se`; a grid declares none, as its `n` array is `encoding.n_grid`'s (§6a), and holds no `n` array that neither declares |
+| `encoding.n` | grid, sequence | check | the Ragged `n` plane is present exactly when declared, in its dtype, beside a `float16` `se`; a grid declares none, as its `n` array is `encoding.n_grid`'s (§6a), and holds no `n` array that neither declares; a sequence declares no `encoding.n_grid` |
 | `encoding.se` | grid, sequence | check | the `se` plane's coefficients and exception table match the plan |
 | `encoding.z` | grid, sequence | check | the `z` plane's overflow table matches the plan |
 | `sample_size.length` | sequence | check | the `n` plane holds one code per association |
-| `dense_sample_size.declaration` | grid | check | a Dense `n` grid `encoding.n_grid` declares is present, in a 0.4.0 release, `uint32`, `n_variants` rows by one column per Analysis the declaration names, each an Analysis of the component (§6a, ADR 0117) |
+| `dense_sample_size.declaration` | grid | check | a Dense `n` grid `encoding.n_grid` declares is present, in a 0.4.0 release, `uint32` with the missing code as its fill value, `n_variants` rows by one column per Analysis the declaration names, each an Analysis of the component (§6a, ADR 0117) |
 | `dense_sample_size.scope` | grid | check | in a 0.4.0 release, every Analysis `encoding.n_grid` gives a column declares `sample_size_scope=variant_level`, and every `variant_level` Analysis has a column (§8) |
 | `by_variant.present` | sequence | check | the variant-centric index is present in the 0.2 series; skipped in 0.1.0 without one |
 | `by_variant.provenance` | sequence | check | the manifest records the index, and describes the index present |

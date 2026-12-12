@@ -506,13 +506,20 @@ def per_variant_chunks(target: Target) -> list[str]:
 
 
 def n_plan(target: Target) -> list[str]:
-    """The Ragged `n` plane against `encoding.n`. A Dense grid carries no such plane: its
+    """The Ragged `n` plane against `encoding.n`, and no `encoding.n_grid` beside it. A
+    Dense grid carries no such plane: its
     `n` array is the per-variant N grid `encoding.n_grid` declares (ADR 0117), whose
     declared grid `dense_sample_size.declaration` judges. So on a grid this says only
     that a declared `encoding.n`, or an `n` array nothing declares, is wrong."""
     if target.kind is Kind.GRID:
         return list(_grid_n_plan(target))
     errors: list[str] = []
+    if target.encoding.n_grid is not None:
+        errors.append(
+            f"{plan_label(target)} declares encoding.n_grid, the per-variant N grid only a "
+            "Dense grid carries; an association sequence's N is its n plane (ADR 0117, "
+            "spec §6a)"
+        )
     _validate_n_plan(target.group, target.encoding, errors, label=plan_label(target))
     return errors
 

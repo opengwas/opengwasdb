@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -245,14 +246,16 @@ def _set_n_grid(store: Path, n_grid: dict[str, Any] | None) -> None:
     (store / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-def _rewrite_grid(store: Path, values: np.ndarray, dtype: Any = np.uint32) -> None:
+def _rewrite_grid(
+    store: Path, values: np.ndarray, dtype: Any = np.uint32, fill_value: int | None = None
+) -> None:
     from opengwasdb.store import arrays as store_arrays
     from opengwasdb.store_reader.layout import ArrayRole
 
     root = store_arrays.open_group_for_write(store / "data.zarr", "a")
     store_arrays.create_array(
         root, "n", ArrayRole.DENSE_SAMPLE_SIZE_GRID, data=values.astype(dtype),
-        fill_value=np.iinfo(dtype).max,
+        fill_value=np.iinfo(dtype).max if fill_value is None else fill_value,
         compressor=store_arrays.compressor(), overwrite=True,
     )
 
@@ -317,6 +320,39 @@ def _index_beyond_the_analyses(store: Path) -> None:
     _set_n_grid(store, {"kind": "uint32", "analysis_index": [1, 9]})
 
 
+def _fill_value_not_missing(store: Path) -> None:
+    """An unwritten chunk would read as N 0 rather than missing."""
+    _rewrite_grid(store, _grid(store), fill_value=0)
+
+
+def _wrong_dtype_and_a_column_for_an_unflagged_analysis(store: Path) -> None:
+    """The scope rule reads only the declared column map, so it judges it even where the
+    array's dtype is refused."""
+    _wrong_dtype(store)
+    _column_for_an_unflagged_analysis(store)
+
+
+#: The committed 0.4.0 contract releases: a Ragged one, and a Hybrid whose outer release
+#: is its Ragged Overflow.
+_CONTRACT_RELEASES = Path(__file__).parent / "store_reader_contract" / "0.4.0" / "releases"
+
+
+def _declared_by(release: str, manifest: str) -> Callable[[Path], None]:
+    """Replace the copy with ``release``, whose ``manifest`` then declares an n grid that
+    only a Dense grid may carry."""
+
+    def break_it(store: Path) -> None:
+        shutil.rmtree(store)
+        shutil.copytree(_CONTRACT_RELEASES / release, store)
+        path = store / manifest
+        declared = json.loads(path.read_text(encoding="utf-8"))
+        declared["encoding"]["n_grid"] = {"kind": "uint32", "analysis_index": [0]}
+        path.write_text(json.dumps(declared, indent=2), encoding="utf-8")
+
+    break_it.__name__ = f"_n_grid_on_{release}"
+    return break_it
+
+
 def _malformed_declaration(store: Path) -> None:
     _set_n_grid(store, {"kind": "uint32", "analysis_index": [4, 1]})
 
@@ -332,11 +368,25 @@ def _malformed_declaration(store: Path) -> None:
         # An n array nothing declares is the plan's fault; and `vary`, variant_level, has
         # no column either.
         (_undeclared_grid, {"encoding.n", "dense_sample_size.scope"}),
-        # The scope rule and the code fold read the declaration, so they wait on it.
+        # The code fold reads the declared grid, so it waits on the declaration.
         (_missing_grid, {"dense_sample_size.declaration"}),
         (_wrong_dtype, {"dense_sample_size.declaration"}),
-        (_declared_wider, {"dense_sample_size.declaration"}),
-        (_index_beyond_the_analyses, {"dense_sample_size.declaration"}),
+        # A column for `const`, analysis_level, and one for no Analysis: the scope rule
+        # judges the column map too.
+        (_declared_wider, {"dense_sample_size.declaration", "dense_sample_size.scope"}),
+        (
+            _index_beyond_the_analyses,
+            {"dense_sample_size.declaration", "dense_sample_size.scope"},
+        ),
+        (_fill_value_not_missing, {"dense_sample_size.declaration"}),
+        (
+            _wrong_dtype_and_a_column_for_an_unflagged_analysis,
+            {"dense_sample_size.declaration", "dense_sample_size.scope"},
+        ),
+        # Only a Dense grid carries the n grid: not a Ragged release, nor a Hybrid's
+        # Ragged Overflow.
+        (_declared_by("ragged_observed", "manifest.json"), {"encoding.n"}),
+        (_declared_by("hybrid_observed", "manifest.json"), {"encoding.n", "hybrid.plan"}),
         # A malformed declaration is no plan at all: the manifest does not load.
         (_malformed_declaration, {"manifest.loads"}),
     ],

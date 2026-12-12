@@ -17,7 +17,12 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from opengwasdb.model.enums import SampleSizeScope
-from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MAX, N_MISSING
+from opengwasdb.store_reader.encoding.plan import (
+    N_GRID_ARRAY,
+    N_MAX,
+    N_MISSING,
+    NGridEncoding,
+)
 from opengwasdb.store_reader.format import parse_format_version
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER
@@ -57,23 +62,34 @@ def _declared_grid(target: Target) -> Iterator[str]:
             f"a release of format_version {target.store.manifest.format_version} declares "
             "encoding.n_grid, which only 0.4.0 carries (ADR 0117)"
         )
+    yield from _grid_array(target, declared)
+    z = target.group["z"]
+    beyond = [index for index in declared.analysis_index if index >= int(z.shape[1])]
+    if beyond:
+        yield (
+            f"encoding.n_grid names analysis_index {beyond}, beyond the component's "
+            f"{int(z.shape[1])} Analyses"
+        )
+
+
+def _grid_array(target: Target, declared: NGridEncoding) -> Iterator[str]:
+    """The declared grid's dtype, fill value and shape."""
     grid, z = target.group[N_GRID_ARRAY], target.group["z"]
     if str(grid.dtype) != declared.dtype:
         yield (
             f"data.zarr/n has dtype {grid.dtype} but the manifest declares "
             f"{declared.kind} ({declared.dtype})"
         )
+    if grid.fill_value != N_MISSING:
+        yield (
+            f"data.zarr/n has fill_value {grid.fill_value}, not the missing code {N_MISSING}: "
+            "a chunk never written would read as that N rather than as none (spec §6a)"
+        )
     expected = (int(z.shape[0]), len(declared.analysis_index))
     if tuple(int(size) for size in grid.shape) != expected:
         yield (
             f"data.zarr/n has shape {tuple(grid.shape)} but the component's {expected[0]} "
             f"variants and the {expected[1]} Analyses encoding.n_grid names make {expected}"
-        )
-    beyond = [index for index in declared.analysis_index if index >= int(z.shape[1])]
-    if beyond:
-        yield (
-            f"encoding.n_grid names analysis_index {beyond}, beyond the component's "
-            f"{int(z.shape[1])} Analyses"
         )
 
 
@@ -134,7 +150,9 @@ CHECKS: tuple[Rule, ...] = (
         name=DECLARATION, kinds=Kind.GRID, when=_declares_grid, after=(REQUIRED,),
         run=declaration,
     ),
-    Check(name=SCOPE, kinds=Kind.GRID, when=_grid_format, after=(DECLARATION,), run=scope),
+    # The scope rule reads only the declared column map, never the array, so it judges
+    # it even where the declaration rule refuses the array.
+    Check(name=SCOPE, kinds=Kind.GRID, when=_grid_format, after=(REQUIRED,), run=scope),
 )
 
 
