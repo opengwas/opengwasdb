@@ -13,3 +13,18 @@ Analysis's rows' N in the `n` plane (`encoding.n`), its first row's where a site
 collapse; every other Analysis's cells hold the missing code, and a release with no varying N
 declares no plane. Its `analyses.tsv` reads `analysis_level` where `sample_size_scope` was
 blank, and its manifest honours `sample_size_column_exclusion_reason`.
+
+`complete-dense` and `complete-hybrid` refuse a source that keeps per-variant N, naming it and
+opengwas/opengwasdb#587, before they write anything, where they wrote a release `validate` then
+refused. A splice or Increment of such a release is refused, naming #587.
+
+A `build-hybrid --checkpoint` record is now format 13: it inventories each column's spilled N, so a
+resume refuses a checkpoint that lost one, by name, and refuses a format-12 checkpoint, whose
+spills hold no N, rather than publish its Analyses as keeping none.
+
+Every `n` plane is written by one function, `write_sample_size_plane`, which a build's flush, a
+Ragged completion's flush by regions and a repair in place all call; it refuses a segment of
+float N or holding the code 0, which it would otherwise have cast and stored.
+
+`validate` takes a Hybrid's Overflow N, for an empty Dense `n` grid column, from the association
+scan's own pass over the Overflow's plane, rather than reading a segment for each empty column.

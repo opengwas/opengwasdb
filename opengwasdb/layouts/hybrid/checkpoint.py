@@ -155,7 +155,15 @@ __all__ = [
 #: chromosome, as ``lift_rsid_disagrees``. A format-11 checkpoint's axis and spills hold
 #: those rows, and its Admission parts never counted the reason; it is refused and the
 #: build starts again.
-CHECKPOINT_FORMAT_VERSION = 12
+#:
+#: **13** (opengwasdb#586): a 0.4.0 build keeps each varying Analysis's per-variant N
+#: (ADR 0117). Its spills carry each row's N, each column's Dense rows' N in its own
+#: `{col}.sample_size.npz`, which the plate inventory records until the plan has judged
+#: them, and its plan records the Analyses that keep N (`keeps_n`) and their Overflow
+#: rows' whole N as the judge rounded them (`plan_sample_sizes.npz`). A format-12
+#: checkpoint's spills hold no N and its plan no `keeps_n`; read through, it would
+#: publish every Analysis as keeping none, so it is refused and the build starts again.
+CHECKPOINT_FORMAT_VERSION = 13
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"
@@ -172,6 +180,9 @@ PLATES = "plates.json"
 ORIENTATION = "orientation.json"
 SE_OUT_OF_RANGE = "se_out_of_range.json"
 PLAN = "plan.json"
+#: Each kept Analysis's Overflow rows and their whole N, as the plan's judge rounded them
+#: (ADR 0117), recorded with the plan for the tail a resume re-runs.
+PLAN_SAMPLE_SIZES = "plan_sample_sizes.npz"
 HITS = "dense_hits.npz"
 AXIS = "axis.npz"
 AXIS_CANONICAL_RAW = "axis_canonical_raw.txt"

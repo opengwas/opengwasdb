@@ -102,6 +102,7 @@ from opengwasdb.layouts.dense.constants import (
     dense_provenance_block,
 )
 from opengwasdb.layouts.dense.routed_read import open_analysis_reader, route_analysis
+from opengwasdb.layouts.dense.sample_size import SAMPLE_SIZE_SPILL
 from opengwasdb.layouts.dense.top_hits import write_top_hit_indexes_for_store
 from opengwasdb.layouts.hybrid.checkpoint import (
     AXIS,
@@ -115,6 +116,7 @@ from opengwasdb.layouts.hybrid.checkpoint import (
     HITS,
     ORIENTATION,
     PLAN,
+    PLAN_SAMPLE_SIZES,
     PROVENANCE_RSID,
     PROVENANCE_SOURCE,
     RESUME_FUNCTION,
@@ -188,6 +190,9 @@ from opengwasdb.layouts.hybrid.sample_size import (
     component_encodings,
     dense_columns,
     judge_hybrid_sample_sizes,
+    load_overflow_whole,
+    overflow_whole,
+    save_overflow_whole,
     spill_column_sizes,
     write_dense_grid,
 )
@@ -861,6 +866,9 @@ class _EncodingPlan:
     #: because the Dense grid is written under it before the plan is marked.
     keeps_n: tuple[int, ...] = ()
     sample_size: dict[str, Any] | None = None
+    #: Each of those Analyses' Overflow rows and their whole N, as the judge rounded them
+    #: once (`overflow_whole`), which the Overflow CSR stores.
+    overflow_n: Mapping[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
     def components(self, encoding: StoreEncoding) -> tuple[StoreEncoding, StoreEncoding]:
         """``encoding`` as the Dense Component and the root declare it (`component_encodings`)."""
@@ -2610,11 +2618,11 @@ def _assemble_overflow(
     options: _BuildOptions,
     *,
     consume_spills: bool = True,
-    keeps_n: Sequence[int] = (),
+    overflow_n: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> _OverflowAssembled:
     """Phase - assemble the Ragged Overflow CSR from the per-column overflow
     spills, in analysis order so CSR offsets align with analysis_index; the Analyses
-    ``keeps_n`` names carry their rows' N (ADR 0117)."""
+    ``overflow_n`` holds carry their rows' whole N as judged (ADR 0117)."""
     log.info("Assembling Ragged Overflow CSR from %d columns", prepared.n_analyses)
     csr, overflow_has_eaf = assemble_overflow_csr(
         prepared.spill_dir,
@@ -2622,7 +2630,7 @@ def _assemble_overflow(
         prepared.partition.n_shared,
         n_workers=options.n_workers,
         consume_spills=consume_spills,
-        keeps_n=keeps_n,
+        overflow_n=overflow_n,
     )
     return _OverflowAssembled(csr=csr, overflow_has_eaf=overflow_has_eaf)
 
@@ -3127,6 +3135,7 @@ def _fold_phase(
         [
             *(f"{col}.npz" for col in range(prepared.n_analyses)),
             *(overflow_spill_name(col) for col in range(prepared.n_analyses)),
+            *_sample_size_plates(prepared.n_analyses),
         ],
     )
     mark_phase(state.path, "fold")
@@ -3188,8 +3197,12 @@ def _plan_phase(
     write_dense_grid(
         prepared.dense_staged.arrays(mode="a"), dense_columns(judged, n_panel), n_panel
     )
-    plan = replace(plan, keeps_n=judged.flagged, sample_size=judged.provenance)
+    plan = replace(
+        plan, keeps_n=judged.flagged, sample_size=judged.provenance,
+        overflow_n=overflow_whole(judged),
+    )
     if state is not None:
+        save_overflow_whole(state.path / PLAN_SAMPLE_SIZES, plan.overflow_n)
         write_json(
             state.path / PLAN,
             {
@@ -3215,7 +3228,7 @@ def _judge_sample_sizes(prepared: _PreparedBuild, options: _BuildOptions) -> Sam
     if options.increment_of is not None:
         refuse_unkept(
             judged.flagged, [analysis.analysis_id for analysis in prepared.analyses],
-            "an Increment cannot yet keep (opengwas/opengwasdb#586)",
+            "an Increment cannot yet keep (opengwas/opengwasdb#587)",
         )
     return judged
 
@@ -3226,8 +3239,9 @@ def _recorded_plan(state: CheckpointState) -> _EncodingPlan:
     return _EncodingPlan(
         encoding=StoreEncoding.from_manifest(recorded["encoding"]),
         effective_chunks=tuple(recorded["effective_chunks"]),
-        keeps_n=tuple(recorded.get("keeps_n", ())),
+        keeps_n=tuple(recorded["keeps_n"]),
         sample_size=recorded.get("sample_size"),
+        overflow_n=load_overflow_whole(state.path / PLAN_SAMPLE_SIZES),
     )
 
 
@@ -3296,7 +3310,7 @@ def _tail_phase(
     checkpointed run precisely so the CSR can be re-assembled here.
     """
     overflow = _assemble_overflow(
-        prepared, options, consume_spills=state is None, keeps_n=plan.keeps_n
+        prepared, options, consume_spills=state is None, overflow_n=plan.overflow_n
     )
     analyses = _stamp_analyses(prepared, dense, overflow, evidence)
     if options.cpra is not None:  # a 0.4.0 build says what its N are (ADR 0117)
@@ -4105,15 +4119,24 @@ def _require_intact_plates(state: CheckpointState, n_analyses: int) -> None:
 
 
 def _plate_names(state: CheckpointState, n_analyses: int) -> list[str]:
-    """The plates the phases after the recorded one will read."""
+    """The plates the phases after the recorded one will read: each column's Dense N
+    (`_sample_size_plates`) until the plan has judged it and written the grid."""
     dense = [f"{col}.npz" for col in range(n_analyses)]
+    sizes = [] if state.has("plan") else _sample_size_plates(n_analyses)
     if state.has("fold"):
         overflow = [overflow_spill_name(col) for col in range(n_analyses)]
-        return overflow if state.has("dense_bands") else [*dense, *overflow]
+        return overflow if state.has("dense_bands") else [*dense, *overflow, *sizes]
     unknown: list[str] = []
     for col in _pending_columns(state, n_analyses):
         unknown.extend((f"{col}.unk.npz", f"{col}.unk.raw"))
-    return [*dense, *unknown]
+    return [*dense, *unknown, *sizes]
+
+
+def _sample_size_plates(n_analyses: int) -> list[str]:
+    """Each column's Dense rows' N spill (`spill_column_sizes`), which the plan's judge
+    reads with the Overflow's N its `.ovf` plate holds (ADR 0117): a column without one
+    holds no N, so only a recorded one is required."""
+    return [f"{col}{SAMPLE_SIZE_SPILL}" for col in range(n_analyses)]
 
 
 def _pending_columns(state: CheckpointState, n_analyses: int) -> list[int]:

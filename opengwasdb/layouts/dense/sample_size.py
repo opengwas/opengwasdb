@@ -12,6 +12,8 @@ lays a Dense component's judged N out as its grid and writes it.
 
 from __future__ import annotations
 
+import mmap
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -185,7 +187,9 @@ def write_dense_grid(
     counts in a floating array (NaN where missing), coded as each band is written
     (`encode_sample_sizes`). Any other column is refused. A band is a whole shard row
     (``band_rows`` sets another height), so the writer holds one band of every column,
-    never the grid."""
+    never the grid; and once a band is written, it drops a memmap column's pages of it
+    from the page cache (`_drop_band_pages`), so a grid read from spill files does not
+    evict what else the host caches."""
     if not columns:
         return
     for j, column in enumerate(columns):
@@ -203,6 +207,8 @@ def write_dense_grid(
     for start in range(0, n_rows, height):
         stop = min(start + height, n_rows)
         array[start:stop, :] = _grid_band(columns, start, stop)
+        for column in columns:
+            _drop_band_pages(column, start, stop)
 
 
 def _require_grid_column(column: np.ndarray, n_rows: int, j: int) -> None:
@@ -219,10 +225,72 @@ def _require_grid_column(column: np.ndarray, n_rows: int, j: int) -> None:
         )
 
 
+def _drop_band_pages(column: np.ndarray, start: int, stop: int) -> None:
+    """Drop the pages of rows ``start:stop`` of a file-backed ``column`` from this
+    process and from the page cache: unmapped (`MADV_DONTNEED`), since the kernel keeps
+    a mapped page, then advised away (`POSIX_FADV_DONTNEED`). Nothing for an in-memory
+    column, or a copy-on-write memmap, whose own changes unmapping would discard."""
+    span = _band_span(column, start, stop)
+    if span is None:
+        return
+    filename, at, mapping, first, length = span
+    mapping.madvise(mmap.MADV_DONTNEED, first, length)
+    fd = os.open(filename, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, at + first, length, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
+def _read_band_pages(column: np.ndarray, start: int, stop: int) -> None:
+    """Have the kernel read rows ``start:stop`` of a file-backed ``column`` and no
+    more: its mapping read at random (`MADV_RANDOM`), so a fault reads no pages around
+    it, which `_drop_band_pages` would leave behind, and the band asked for whole
+    (`MADV_WILLNEED`). Nothing for a column `_drop_band_pages` leaves alone."""
+    span = _band_span(column, start, stop)
+    if span is not None:
+        _, _, mapping, first, length = span
+        mapping.madvise(mmap.MADV_RANDOM)
+        mapping.madvise(mmap.MADV_WILLNEED, first, length)
+
+
+def _band_span(
+    column: np.ndarray, start: int, stop: int
+) -> tuple[str, int, mmap.mmap, int, int] | None:
+    """Where rows ``start:stop`` of a file-backed ``column`` lie: its file, the file
+    offset its mapping starts at, the mapping, and the band's start and length in it,
+    widened to whole pages (which costs a neighbouring band only a re-read). None for a
+    column held in memory, or mapped copy-on-write."""
+    mapped = _file_mapping(column)
+    if mapped is None:
+        return None
+    filename, offset, mapping = mapped
+    low, high = np.lib.array_utils.byte_bounds(column[start:stop])
+    base = np.frombuffer(mapping, dtype=np.uint8).ctypes.data
+    first = (low - base) // mmap.PAGESIZE * mmap.PAGESIZE
+    last = min(-(-(high - base) // mmap.PAGESIZE) * mmap.PAGESIZE, len(mapping))
+    at = offset - offset % mmap.ALLOCATIONGRANULARITY
+    return filename, at, mapping, first, last - first
+
+
+def _file_mapping(column: np.ndarray) -> tuple[str, int, mmap.mmap] | None:
+    """The file ``column`` is mapped from, the offset its memmap asked for, and the
+    mapping; None for a column held in memory, or mapped copy-on-write."""
+    held: Any = column
+    while held is not None:
+        if isinstance(held, np.memmap) and isinstance(held.base, mmap.mmap):
+            if held.mode == "c" or not held.filename:
+                return None
+            return held.filename, held.offset, held.base
+        held = held.base
+    return None
+
+
 def _grid_band(columns: Sequence[np.ndarray], start: int, stop: int) -> np.ndarray:
     """Rows ``start:stop`` of every column, as the `uint32` codes the grid stores."""
     band = np.empty((stop - start, len(columns)), dtype=np.uint32)
     for j, column in enumerate(columns):
+        _read_band_pages(column, start, stop)
         part = np.asarray(column[start:stop])
         band[:, j] = part if part.dtype == np.uint32 else encode_sample_sizes(part)
     return band

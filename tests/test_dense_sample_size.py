@@ -256,6 +256,25 @@ def _grid(store: Path) -> np.ndarray:
     return np.asarray(zarr.open_group(store / "data.zarr", mode="r")["n"][...])
 
 
+def test_complete_dense_refuses_a_release_that_keeps_n_before_writing(
+    store: Path, genome: Path, tmp_path: Path
+) -> None:
+    """Completion does not yet carry N (#587): `complete-dense` refuses a release that
+    keeps it, by name, before it writes anything, rather than writing a release that
+    declares a grid it does not hold."""
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.dense.complete import complete_dense_store
+
+    assert manifest_of(store)["encoding"]["n_grid"], "fixture: the release keeps N"
+    out = tmp_path / "completed"
+    with pytest.raises(ValueError, match=rf"{store}.*keeps per-variant N.*#587.*ADR 0117"):
+        complete_dense_store(
+            store, out, PanelSource(str(tmp_path / "panel"), "EUR"),
+            byte_genome=genome, dbsnp=study_dbsnp(genome),
+        )
+    assert not out.exists()
+
+
 def test_validate_accepts_the_study(store: Path, tmp_path: Path) -> None:
     from opengwasdb.validation import validate_store
 

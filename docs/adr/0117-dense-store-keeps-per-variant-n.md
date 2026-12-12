@@ -83,7 +83,9 @@ that will.
    chunk. The spec's §10a table lists the role.
 5. **A non-whole N is rounded to the nearest whole count, half to even** (`numpy.rint`),
    once, in `whole_sample_sizes`, before `encode_sample_sizes`, which still refuses
-   anything not whole. A stored N therefore differs from its source's by at most 0.5.
+   anything not whole. In a Hybrid build the judge rounds both components' N, and the
+   Dense grid and the Overflow CSR store the judgement's whole counts; neither rounds its
+   spill again. A stored N therefore differs from its source's by at most 0.5.
    `provenance.sample_size.analyses` records, per flagged Analysis, the rows rounded and
    the largest distance one moved, beside the source file, the column read, and the
    rows held and missing.
@@ -202,10 +204,18 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   declares `encoding.n` and no `n_grid`; both or neither, which `hybrid.plan` checks.
   `provenance.sample_size` is the root's, over both. Each row's N goes through Pass 2's
   spills and the off-reference fold beside its z and SE, the fold keeping a collapsed
-  key's first row's. The Overflow plane is written by one public function,
-  `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which a repair of a built
-  release calls too. An Increment of a Hybrid whose Analyses would keep N is refused
-  until the splice and increment carry it.
+  key's first row's. A 0.4.0 build's CPRA routing places every source site in Pass 1
+  and folds nothing; a build routed by a Variant Reference alone folds, and its judge
+  sees the folded rows' N, so it refuses an Analysis whose N varies only there (decision
+  9) rather than publish it as holding none. Every `n` plane, a Hybrid's Overflow's and
+  a Ragged release's, built, completed or repaired in place, is written by one function,
+  `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which takes only valid
+  `uint32` codes and refuses a float N or the code 0.
+- Splice and Increment do not yet carry N, and refuse a release that keeps it, naming
+  #587: they take only a Reference-Completed Hybrid, and only
+  #587 makes completion keep N, so carrying N through them is #587's, beside
+  completion's. An Increment of a Hybrid whose Analyses would keep N is refused for the
+  same reason.
 - A 0.4.0 `build-ragged-ssf` release (#586) keeps the same N in its `n` plane, by the
   same judge, on each Analysis's stored rows after Admission, the lift and duplicate
   collapse (a collapsed site keeps its first row's N); its plan declares `encoding.n`
@@ -218,14 +228,19 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   before this change, apart from `analyses.tsv`'s `sample_size_scope` (and its cells in
   `overview.html`), which reads `analysis_level` where it was blank (checked once against
   a8238108, `reports/585-evidence/seam5_vcf_byte_identity.out`).
-- A build holds the grid whole before writing it, 8 bytes a variant for each flagged
-  Analysis (80 MB for one over 10 million variants): fine while no published VCF Store
-  flags any, and to be banded, as the statistic planes are, before a build flags
-  thousands.
+- Every Dense grid is written by one function, `write_dense_grid`
+  (`layouts/dense/sample_size.py`), a shard row (100,000 rows) at a time, from one column
+  per flagged Analysis held in memory or a `numpy.memmap`. Of the columns it holds one
+  band of codes at a time, 4 bytes a cell (400 kB a column), and reads a memmap column a
+  band at a time, nothing around it, dropping each band from the page cache once written,
+  so a repair on a host serving Stores holds a band, not the grid, and does not evict
+  their cache (#586, for #588's OGS-00011 repair: about 45 GB of grid). A build still
+  holds its columns in memory, 4 bytes a cell (8 for `build-dense-vcf`'s floats).
 - A 0.4.0 release built before this ADR gets its N without a rebuild:
   `opengwasdb repair-sample-sizes` reads only the sources whose N vary, proves each row
   against its stored cell, and swaps in a new release (#588, ADR 0118).
-- `complete-dense` does not yet carry the grid: it copies the source's `n_grid`
-  declaration and writes no `n`, and `ogdb validate` refuses the result
-  (`dense_sample_size.declaration`). Carrying it is #587's. Until then the contract
-  bundle's `dense_completed` is completed from `dense_observed` built without `SS`.
+- `complete-dense` and `complete-hybrid` do not yet carry N (#587), and refuse a source
+  that keeps it, by name, before they write anything, at a start and a resume alike;
+  before that refusal they wrote a release declaring N it did not
+  hold, which only `ogdb validate` then refused. Until #587 the contract bundle's
+  completed releases are completed from sources built without N.
