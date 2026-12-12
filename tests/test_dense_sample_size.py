@@ -25,9 +25,11 @@ from opengwasdb.build.observed import build_dense_observed_from_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.store_reader.encoding.plan import N_MISSING
 from tests.cpra_stores import analyses_column, axis_cpras, set_analyses_cells
-from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.dbsnp_writer_fixtures import genome as genome
+from tests.dbsnp_writer_fixtures import study_dbsnp
 from tests.liftover_fixtures import write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
+from tests.sample_size_fixtures import VARY_VCF, manifest_of
 
 _HEADER = "chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\teaf"
 
@@ -127,19 +129,9 @@ def build_study(tmp: Path, genome: Path, manifest: Path) -> Path:
 
 
 @pytest.fixture(scope="module")
-def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
-
-
-@pytest.fixture(scope="module")
 def store(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     tmp = tmp_path_factory.mktemp("n-study")
     return build_study(tmp, genome, write_study(tmp))
-
-
-def _manifest(store: Path) -> dict[str, Any]:
-    loaded: dict[str, Any] = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
-    return loaded
 
 
 def test_the_grid_holds_the_varying_analyses_alone_row_by_row(store: Path) -> None:
@@ -147,7 +139,7 @@ def test_the_grid_holds_the_varying_analyses_alone_row_by_row(store: Path) -> No
     assert sorted(cpras) == sorted(VARY_N), "the fixture's variants are the Store's"
     order = list(analyses_column(store, "analysis_id"))
     assert order == ["const", "vary", "none", "notn", "near"]
-    declared = _manifest(store)["encoding"]["n_grid"]
+    declared = manifest_of(store)["encoding"]["n_grid"]
     assert declared == {"kind": "uint32", "analysis_index": [1, 4]}
     grid = zarr.open_group(store / "data.zarr", mode="r")["n"]
     assert grid.dtype == np.uint32 and grid.shape == (len(cpras), 2)
@@ -167,7 +159,7 @@ def test_only_the_analyses_whose_source_n_varies_are_flagged(store: Path) -> Non
 def test_provenance_records_each_analysis_s_n_source_rounding_and_exclusion(
     store: Path,
 ) -> None:
-    block = _manifest(store)["provenance"]["sample_size"]
+    block = manifest_of(store)["provenance"]["sample_size"]
     vary, near = block["analyses"]
     assert vary["analysis_id"] == "vary"
     assert vary["source_file"].endswith("vary.tsv") and vary["column"] == "n"
@@ -238,7 +230,7 @@ def _failed(store: Path) -> set[str]:
 
 
 def _set_n_grid(store: Path, n_grid: dict[str, Any] | None) -> None:
-    manifest = _manifest(store)
+    manifest = manifest_of(store)
     if n_grid is None:
         del manifest["encoding"]["n_grid"]
     else:
@@ -277,7 +269,7 @@ def _assert_the_grid_rules_judge(store: Path, tmp_path: Path) -> None:
     grid has the wrong dtype and gives `vary` a column it does not declare fails the
     declaration and scope rules; one holding an invalid code fails the code fold."""
     assert "n" in zarr.open_group(store / "data.zarr", mode="r"), "fixture: a grid"
-    assert _manifest(store)["encoding"].get("n_grid"), "fixture: a declared grid"
+    assert manifest_of(store)["encoding"].get("n_grid"), "fixture: a declared grid"
     declared = _copy(store, tmp_path / "declared")
     _wrong_dtype_and_a_column_for_an_unflagged_analysis(declared)
     assert _failed(declared) == {"dense_sample_size.declaration", "dense_sample_size.scope"}
@@ -365,7 +357,7 @@ def _on_a_0_3_release(store: Path) -> None:
     manifest = work / "manifest.tsv"
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     build_dense_from_vcf_manifest(manifest, store, store_id="n", release_id="r1")
-    assert _manifest(store)["format_version"].startswith("0.3"), "fixture: a 0.3 release"
+    assert manifest_of(store)["format_version"].startswith("0.3"), "fixture: a 0.3 release"
     assert _failed(store) == set(), "fixture: the 0.3 release is clean before the grid"
     n_variants = int(zarr.open_group(store / "data.zarr", mode="r")["z"].shape[0])
     _rewrite_grid(store, np.full((n_variants, 1), N_MISSING))
@@ -448,17 +440,7 @@ def test_validate_refuses_each_broken_grid_by_name(
 #: Each Analysis's GWAS-VCF rows ``(chrom, position, REF, ALT, ES, SE, AF)``, its
 #: assembly, and each row's `SS` as spelt (None: the header declares no `SS`).
 VCF_STUDY: dict[str, tuple[str, list[Any], list[str] | None]] = {
-    "vary": ("hg19", [
-        ("3", 100_009, "G", "A", 0.2, 0.1, 0.5),
-        # GRCh38 carries C, the ALT, so the lift swaps it to 3:100011:C:T: z -6, N kept.
-        ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
-        ("3", 100_003, "T", "C", 0.2, 0.1, 0.5),
-        # SE 0: Admission drops the row, and its N 0.3, which would stop the build, with it.
-        ("3", 100_010, "T", "C", 0.2, 0.0, 0.5),
-        # Twice, agreeing: the rows collapse, and the first one's N is kept.
-        ("3", 100_002, "A", "C", 0.2, 0.1, 0.5),
-        ("3", 100_002, "A", "C", 0.2, 0.1, 0.5),
-    ], ["1000", "2000.5", ".", "0.3", "3000", "4000"]),
+    "vary": VARY_VCF,
     "const": ("hg38", [
         ("1", 100_001, "G", "A", 0.2, 0.1, 0.3),
         ("1", 100_002, "A", "C", 0.2, 0.1, 0.3),
@@ -513,7 +495,7 @@ def test_build_dense_vcf_keeps_the_varying_analysis_s_ss_alone_row_by_row(
     assert "3:100011:C:T" in cpras and "3:100011:T:C" not in cpras, "the lift swapped it"
     order = list(analyses_column(vcf_store, "analysis_id"))
     assert order == list(VCF_STUDY)
-    assert _manifest(vcf_store)["encoding"]["n_grid"] == {
+    assert manifest_of(vcf_store)["encoding"]["n_grid"] == {
         "kind": "uint32", "analysis_index": [0],
     }
     grid = zarr.open_group(vcf_store / "data.zarr", mode="r")["n"]
@@ -524,7 +506,7 @@ def test_build_dense_vcf_keeps_the_varying_analysis_s_ss_alone_row_by_row(
         "vary": "variant_level", "const": "analysis_level",
         "none": "analysis_level", "notn": "analysis_level",
     }
-    block = _manifest(vcf_store)["provenance"]["sample_size"]
+    block = manifest_of(vcf_store)["provenance"]["sample_size"]
     (vary,) = block["analyses"]
     assert vary["analysis_id"] == "vary" and vary["column"] == "SS"
     assert vary["source_file"].endswith("vary.vcf")
@@ -577,5 +559,5 @@ def test_build_dense_vcf_names_a_tabular_source_s_n_column(
         column_map="gwas-ssf" if capability == "opengwasdb.column-map" else None,
     )
     assert analyses_column(store, "sample_size_scope") == {"vary": "variant_level"}
-    (vary,) = _manifest(store)["provenance"]["sample_size"]["analyses"]
+    (vary,) = manifest_of(store)["provenance"]["sample_size"]["analyses"]
     assert (vary["analysis_id"], vary["column"]) == ("vary", column)

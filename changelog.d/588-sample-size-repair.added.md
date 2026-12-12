@@ -4,7 +4,7 @@ table and Variant Reference (each held to the digest the release recorded), it r
 only the sources whose N vary, once each. It routes and admits their rows as the build
 did, holds the result to the release's Admission counts, and proves every matched row's
 z and SE against its stored cell. It then writes the `n` grid the N-aware builder would
-have written, by row bands from per-Analysis spills, into a staged (reflink) copy. The
+have written, by #586's banded writer from memory-mapped per-Analysis spills, into a staged (reflink) copy. The
 copy is stamped as a new release (`provenance.sample_size_repair`, a `lineage` entry),
 validated, and swapped in. Every run first recovers an interrupted swap. `--into` writes
 the copy elsewhere and swaps nothing; only it takes `--analyses`. `--prove-only` reads,

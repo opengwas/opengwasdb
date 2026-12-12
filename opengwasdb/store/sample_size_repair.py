@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import pickle
 import resource
 import shutil
 import time
@@ -81,7 +82,6 @@ from opengwasdb.model.analyses import write_analysis_columns
 from opengwasdb.model.enums import SampleSizeScope
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.model.sample_size import (
-    SampleSizeJudgement,
     SampleSizeSource,
     StoredSampleSizes,
     judge_sample_sizes,
@@ -95,7 +95,7 @@ from opengwasdb.readers.interface import (
     association_batches,
     reader_declaration,
 )
-from opengwasdb.store.arrays import compressor, create_array, open_group_for_write
+from opengwasdb.store.arrays import open_group_for_write
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store.rewrite import copy_release, stamp_manifests
 from opengwasdb.store.swap import (
@@ -110,14 +110,12 @@ from opengwasdb.store_reader.associations import present as present_cells
 from opengwasdb.store_reader.by_variant import BY_VARIANT_GROUP
 from opengwasdb.store_reader.csr import RAGGED_ZARR_PATH
 from opengwasdb.store_reader.encoding.plan import (
-    N_GRID_ARRAY,
     N_MISSING,
     NGridEncoding,
     StoreEncoding,
 )
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import carries_cpra
-from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.validation.fidelity import CellComparison, compare_cells
 from opengwasdb.variants.axis import sorted_alids
 from opengwasdb.variants.dbsnp_build import BuildDbsnp, cpra_dbsnp_identity
@@ -136,7 +134,6 @@ OPERATION = "repair-sample-sizes"
 UNMATCHED_LIMIT = 0.001
 
 #: The rows of one Dense grid band the writer holds at once: one shard's height (ADR 0117).
-BAND_ROWS = 100_000
 
 
 class SampleSizeRepairRefusal(Exception):
@@ -233,12 +230,15 @@ class RepairRun:
 
 
 class ReadOnce:
-    """One source read once into memory, then served to both of a routing's passes:
-    Pass 1 reads its sites (`stream_variants`) and Pass 2 its association batches, each
-    as the reader yielded them, its tally replayed into each pass's own."""
+    """One source read once, its batches spilled to ``spill`` as read, then served to
+    both of a routing's passes a batch at a time: Pass 1 reads its sites
+    (`stream_variants`) and Pass 2 its association batches, each as the reader yielded
+    them, its tally replayed into each pass's own. Held in memory: one batch, and
+    whether its N vary (`raw_varies`). ``close`` removes the spill."""
 
-    def __init__(self, reader: SourceReader) -> None:
+    def __init__(self, reader: SourceReader, spill: Path) -> None:
         self._reader = reader
+        self._spill = spill
         self.tally = StreamTally()
         batches = association_batches(reader, self.tally)
         if batches is None:
@@ -246,17 +246,19 @@ class ReadOnce:
                 f"{type(reader).__name__} reads no association batches; the repair reads "
                 "each source once, as batches (#318)"
             )
-        self.batches: list[AssociationBatch] = list(batches)
+        sizes = _RawSizes()
+        with spill.open("wb") as out:
+            for batch in batches:
+                pickle.dump(batch, out, protocol=pickle.HIGHEST_PROTOCOL)
+                sizes.add(batch)
+        self.n_rows = sizes.rows
+        self.raw_varies = sizes.varies
         self.reference_declared = reader_declaration(reader)
         self.path = getattr(reader, "path", None)
 
     @property
     def sample_size_column(self) -> str | None:
         return self._reader.sample_size_column
-
-    @property
-    def n_rows(self) -> int:
-        return sum(len(batch) for batch in self.batches)
 
     def opened(self, _spec: object) -> SourceReader:
         """The reader factory a routing's Pass 1 is handed: this read, whatever it asks.
@@ -271,21 +273,51 @@ class ReadOnce:
             tally.faults = self.tally.faults
             tally.frequencies = self.tally.frequencies
             tally.indel_rows_kept_by_hm_code = self.tally.indel_rows_kept_by_hm_code
-        yield from self.batches
+        with self._spill.open("rb") as spilled:
+            while True:
+                try:
+                    batch = pickle.load(spilled)
+                except EOFError:
+                    return
+                yield batch
 
     def stream_variants(self) -> Iterator[SourceVariant]:
         """Each row's site, its declaration, and an unplaced row's own rsid, as Pass 1
         reads them (`union._buffer_pass1_variant`)."""
-        for batch in self.batches:
+        for batch in self.stream_association_batches():
             yield from _batch_variants(batch)
 
-    def raw_sample_sizes(self) -> np.ndarray:
-        """Every row's N as the reader yielded it, NaN where it reported none."""
-        parts = [
-            np.full(len(b), np.nan) if b.n is None else np.asarray(b.n, np.float64)
-            for b in self.batches
-        ]
-        return np.concatenate(parts) if parts else np.empty(0)
+    def close(self) -> None:
+        self._spill.unlink(missing_ok=True)
+
+
+class _RawSizes:
+    """Whether a source's N, over every row its reader yields, vary at all, judged a
+    batch at a time: if not, the rows it stores hold the same N, so it is
+    `analysis_level` unread further."""
+
+    def __init__(self) -> None:
+        self.rows = 0
+        self._present = 0
+        self._first: float | None = None
+        self._differs = False
+
+    def add(self, batch: AssociationBatch) -> None:
+        self.rows += len(batch)
+        if batch.n is None:
+            return
+        n = np.asarray(batch.n, np.float64)
+        present = n[~np.isnan(n)]
+        if not len(present):
+            return
+        if self._first is None:
+            self._first = float(present[0])
+        self._present += len(present)
+        self._differs = self._differs or bool(np.any(present != self._first))
+
+    @property
+    def varies(self) -> bool:
+        return self._present > 0 and (self._present != self.rows or self._differs)
 
 
 def _batch_variants(batch: AssociationBatch) -> Iterator[SourceVariant]:
@@ -301,15 +333,6 @@ def _batch_variants(batch: AssociationBatch) -> Iterator[SourceVariant]:
             declared=None if declared is None else bool(declared[i]),
             unplaced=flagged,
         )
-
-
-def _raw_varies(n: np.ndarray) -> bool:
-    """Whether a source's N, over every row its reader yields, vary at all: if not, the
-    rows it stores hold the same N, so it is `analysis_level` unread further."""
-    present = n[~np.isnan(n)]
-    if not len(present):
-        return False
-    return len(present) != len(n) or bool(np.any(present != present[0]))
 
 
 # ── Where an Analysis's cells are, and how its N is written: a layout's sink ──────
@@ -389,27 +412,15 @@ class DenseSink:
 
     def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
         component = staged / self.component.relative_to(self.release)
-        write_banded_grid(component, flagged, spill_dir)
+        self.write_grid(component, flagged, spill_dir)
         _declare_n_grid(component / "manifest.json", flagged)
 
-
-def write_banded_grid(component: Path, flagged: Sequence[int], spill_dir: Path) -> None:
-    """Write the flagged Analyses' spilled columns as the component's `n` grid, a band of
-    `BAND_ROWS` rows at a time, laid out as `write_sample_size_grid` lays it out (the
-    role's chunks and shards, `N_MISSING` fill): no more than one band is held."""
-    if not flagged:
-        return
-    columns = [np.load(spill_dir / f"{index}.dense.npy", mmap_mode="r") for index in flagged]
-    n_rows = len(columns[0])
-    group = OpenGWASDBStore(component, open_store(component).manifest).arrays(mode="a")
-    array = create_array(
-        group, N_GRID_ARRAY, ArrayRole.DENSE_SAMPLE_SIZE_GRID,
-        shape=(n_rows, len(flagged)), dtype=np.uint32, fill_value=N_MISSING,
-        compressor=compressor(),
-    )
-    for start in range(0, n_rows, BAND_ROWS):
-        stop = min(start + BAND_ROWS, n_rows)
-        array[start:stop, :] = np.stack([column[start:stop] for column in columns], axis=1)
+    def write_grid(self, component: Path, flagged: Sequence[int], spill_dir: Path) -> None:
+        """The flagged Analyses' spilled columns, memory-mapped, as the component's `n`
+        grid (#586's `write_dense_grid`, which reads them a row band at a time)."""
+        columns = [np.load(spill_dir / f"{index}.dense.npy", mmap_mode="r") for index in flagged]
+        group = OpenGWASDBStore(component, open_store(component).manifest).arrays(mode="a")
+        write_dense_grid(group, columns, self.n_rows)
 
 
 def _declare_n_grid(manifest_path: Path, flagged: Sequence[int]) -> None:
@@ -459,12 +470,12 @@ class HybridSink:
 
     def spill(self, spill_dir: Path, analysis_index: int, rows: Sequence[np.ndarray],
               whole: Sequence[np.ndarray], places: Sequence[np.ndarray]) -> None:
-        path = spill_dir / f"{analysis_index}.hybrid.npz"
-        tmp = path.with_name(f"{analysis_index}.hybrid.tmp.npz")
-        np.savez(
-            tmp, dense_rows=rows[DENSE], dense_whole=whole[DENSE],
-            overflow_place=places[OVERFLOW], overflow_whole=whole[OVERFLOW],
-        )
+        """The Dense Component's column as a Dense release's (`DenseSink.spill`), and the
+        Overflow's cells by CSR position."""
+        self.dense.spill(spill_dir, analysis_index, rows, whole, places)
+        path = spill_dir / f"{analysis_index}.overflow.npz"
+        tmp = path.with_name(f"{analysis_index}.overflow.tmp.npz")
+        np.savez(tmp, place=places[OVERFLOW], whole=whole[OVERFLOW])
         tmp.replace(path)
 
     def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
@@ -473,53 +484,12 @@ class HybridSink:
         half of the plan (`component_encodings`)."""
         if not flagged:
             return
-        _refuse_whole_grid(self.dense.n_rows, len(flagged))
         dense = staged / self.dense.component.relative_to(self.release)
-        judged = SampleSizeJudgement(
-            tuple(flagged), _SpilledHybrid(spill_dir, "rows"),
-            _SpilledHybrid(spill_dir, "whole"), None,
-        )
-        write_dense_grid(_writable(dense), judged, self.dense.n_rows)
+        self.dense.write_grid(dense, flagged, spill_dir)
         _write_overflow_plane(staged, flagged, spill_dir)
         dense_plan, root_plan = component_encodings(self.root_encoding, flagged)
         _set_encoding(dense / "manifest.json", dense_plan)
         _set_encoding(staged / "manifest.json", root_plan)
-
-
-#: The most a Dense Component's `n` grid may take in memory: #586's `write_dense_grid`
-#: holds it whole, and OGS-00011's would be 13.7 million rows by every flagged Analysis.
-DENSE_GRID_BYTES_LIMIT = 4 << 30
-
-
-def _refuse_whole_grid(n_rows: int, n_flagged: int) -> None:
-    held = n_rows * n_flagged * 4
-    if held > DENSE_GRID_BYTES_LIMIT:
-        raise SampleSizeRepairRefusal(
-            f"the Dense Component's n grid is {n_rows:,} rows by {n_flagged} flagged "
-            f"Analyses, {held / 2**30:.1f} GiB, which `write_dense_grid` holds whole; it "
-            f"needs a writer that takes it a row band at a time (#586), beyond "
-            f"{DENSE_GRID_BYTES_LIMIT / 2**30:.0f} GiB"
-        )
-
-
-class _SpilledHybrid(Mapping[int, tuple[np.ndarray, np.ndarray]]):
-    """Each flagged Analysis's spilled ``field`` (`rows` or `whole`), per component, read
-    from its spill when asked: what `write_dense_grid` reads of a judgement."""
-
-    def __init__(self, spill_dir: Path, field: str) -> None:
-        self._dir, self._field = spill_dir, field
-
-    def __getitem__(self, index: int) -> tuple[np.ndarray, np.ndarray]:
-        with np.load(self._dir / f"{index}.hybrid.npz") as data:
-            if self._field == "rows":
-                return data["dense_rows"], data["overflow_place"]
-            return data["dense_whole"], data["overflow_whole"]
-
-    def __iter__(self) -> Iterator[int]:
-        return (int(p.name.split(".")[0]) for p in sorted(self._dir.glob("*.hybrid.npz")))
-
-    def __len__(self) -> int:
-        return len(list(self._dir.glob("*.hybrid.npz")))
 
 
 class _OverflowCodes(Mapping[int, np.ndarray]):
@@ -542,8 +512,8 @@ class _OverflowCodes(Mapping[int, np.ndarray]):
     def _segment(self, index: int) -> np.ndarray:
         start, stop = int(self._offsets[index]), int(self._offsets[index + 1])
         segment = np.full(stop - start, N_MISSING, dtype=np.uint32)
-        with np.load(self._dir / f"{index}.hybrid.npz") as data:
-            segment[data["overflow_place"] - start] = encode_sample_sizes(data["overflow_whole"])
+        with np.load(self._dir / f"{index}.overflow.npz") as data:
+            segment[data["place"] - start] = encode_sample_sizes(data["whole"])
         return segment
 
     def __iter__(self) -> Iterator[int]:
@@ -562,10 +532,6 @@ def _write_overflow_plane(staged: Path, flagged: Sequence[int], spill_dir: Path)
     n_axis = component_n_axis(staged)
     shutil.rmtree(staged / RAGGED_ZARR_PATH / BY_VARIANT_GROUP)
     build_variant_index(staged, n_axis=n_axis, spill_dir=spill_dir / "by-variant")
-
-
-def _writable(component: Path) -> Any:
-    return OpenGWASDBStore(component, open_store(component).manifest).arrays(mode="a")
 
 
 def _set_encoding(manifest_path: Path, plan: StoreEncoding) -> None:
@@ -836,10 +802,13 @@ def _repair_analysis(context: _Context, index: int) -> AnalysisRepair:
     reader = open_analysis_reader(row.source, gate, flags_unplaced=True)
     if reader.sample_size_column is None:
         return AnalysisRepair(row.trait_id, index, "no_n_column")
-    read = ReadOnce(reader)
-    if not _raw_varies(read.raw_sample_sizes()):
-        return AnalysisRepair(row.trait_id, index, "raw_constant", rows_read=read.n_rows)
-    matched = _matched(context, row, index, read, gate)
+    read = ReadOnce(reader, context.spill_dir / f"{index}.batches")
+    try:
+        if not read.raw_varies:
+            return AnalysisRepair(row.trait_id, index, "raw_constant", rows_read=read.n_rows)
+        matched = _matched(context, row, index, read, gate)
+    finally:
+        read.close()
     outcome = _judged(context, row, index, matched)
     return replace(outcome, rows_read=read.n_rows, seconds=time.perf_counter() - started)
 
@@ -1327,5 +1296,4 @@ __all__ = [
     "refuse_unrepairable",
     "repair_sample_sizes",
     "sink_for",
-    "write_banded_grid",
 ]

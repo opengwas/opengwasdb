@@ -22,7 +22,6 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -32,7 +31,7 @@ from opengwasdb.layouts.dense.sample_size import (
     holds_sample_size,
     read_spilled_sample_sizes,
     spill_sample_sizes,
-    write_sample_size_codes,
+    write_dense_grid,
 )
 from opengwasdb.layouts.hybrid.overflow_spills import overflow_spill
 from opengwasdb.model.analyses import Analysis
@@ -41,6 +40,7 @@ from opengwasdb.model.sample_size import (
     SampleSizeSource,
     StoredSampleSizes,
     judge_sample_sizes,
+    refuse_unkept,
     varies,
 )
 from opengwasdb.store_reader.encoding.plan import (
@@ -54,8 +54,8 @@ __all__ = [
     "DENSE",
     "OVERFLOW",
     "component_encodings",
+    "dense_columns",
     "judge_hybrid_sample_sizes",
-    "refuse_unkept",
     "spill_column_sizes",
     "write_dense_grid",
 ]
@@ -141,7 +141,7 @@ def judge_hybrid_sample_sizes(
     if not grid:
         refuse_unkept(
             [index for index in stored if varies(*(part.n for part in stored[index]))],
-            analyses,
+            [analysis.analysis_id for analysis in analyses],
             "only a 0.4.0 release stores (ADR 0117); build with --byte-genome and --dbsnp",
         )
         return SampleSizeJudgement((), {}, {}, None)
@@ -169,15 +169,17 @@ class _Sources(Mapping[str, SampleSizeSource]):
         return len(self._rows)
 
 
-def write_dense_grid(group: Any, judged: SampleSizeJudgement, n_panel: int) -> None:
-    """Write the Dense Component's `n` grid, one column per flagged Analysis, its Dense
-    rows' whole counts, coded as they are stored, so the build holds the grid once, at
-    4 bytes a cell; nothing where none is flagged. A flagged Analysis whose N is all in
-    the Overflow has a column of missing codes."""
-    codes = np.full((n_panel, len(judged.flagged)), N_MISSING, dtype=np.uint32)
-    for j, index in enumerate(judged.flagged):
-        codes[judged.rows[index][DENSE], j] = encode_sample_sizes(judged.whole[index][DENSE])
-    write_sample_size_codes(group, codes)
+def dense_columns(judged: SampleSizeJudgement, n_panel: int) -> list[np.ndarray]:
+    """Each flagged Analysis's Dense Component column, for `write_dense_grid`: its Dense
+    rows' whole counts coded as they are stored, 4 bytes a cell, the missing code at
+    every other of the ``n_panel`` rows. A flagged Analysis whose N is all in the
+    Overflow has a column of missing codes."""
+    columns = []
+    for index in judged.flagged:
+        column = np.full(n_panel, N_MISSING, dtype=np.uint32)
+        column[judged.rows[index][DENSE]] = encode_sample_sizes(judged.whole[index][DENSE])
+        columns.append(column)
+    return columns
 
 
 def component_encodings(
@@ -190,11 +192,3 @@ def component_encodings(
     dense = replace(encoding, n=None, n_grid=NGridEncoding(tuple(flagged)) if keeps else None)
     root = replace(encoding, n=NEncoding() if keeps else None, n_grid=None)
     return dense, root
-
-
-def refuse_unkept(flagged: Sequence[int], analyses: Sequence[Analysis], why: str) -> None:
-    """Refuse a build that would drop the per-variant N of ``flagged`` (by
-    `analysis_index`) rather than drop them: ``why`` says what cannot keep it."""
-    if flagged:
-        ids = ", ".join(analyses[index].analysis_id for index in flagged)
-        raise ValueError(f"Analyses {ids} hold a per-variant N, which {why}")

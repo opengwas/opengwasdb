@@ -65,15 +65,16 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
    must not exceed 0.1% of the Analysis's rows.
 6. **Judged and written as the builder judges and writes.** Scope, rounding, the
    N-below-1 refusal and the `provenance.sample_size` entry are
-   `layouts.dense.sample_size`'s. A layout reads its cells and writes its N through
-   one seam, `SampleSizeSink`. The Dense sink spills each flagged Analysis's codes, one
-   `uint32` column per Analysis, beside the staged copy, and writes the `n` grid one
-   100,000-row band at a time, so memory never holds the grid. The Hybrid sink reads the
-   Dense Component through `dense_to_shared.npy` and the Overflow's CSR rows, and writes
-   through #586's functions alone: the judge over both components, `write_dense_grid`,
+   `model.sample_size`'s. A layout reads its cells and writes its N through one seam,
+   `SampleSizeSink`. Both sinks spill each flagged Analysis's Dense codes, one `uint32`
+   column per Analysis, beside the staged copy, and hand them memory-mapped to #586's
+   `write_dense_grid`, which writes the `n` grid a shard's rows at a time, so memory
+   never holds the grid. The Hybrid sink reads the Dense Component through
+   `dense_to_shared.npy` and the Overflow's CSR rows, and writes through #586's functions
+   alone: the judge over both components, `write_dense_grid`,
    `write_sample_size_plane` followed by `build_variant_index`, and `component_encodings`.
-   `write_dense_grid` holds the grid whole, so the sink refuses a grid above 4 GiB until
-   #586 offers a banded writer.
+   A source is read once; its batches are spilled as read and replayed to both routing
+   passes, so a worker holds one batch of it, not the file.
 7. **Recorded as a new release.** A fresh `release_id` and `created_at` on every
    manifest. `provenance.sample_size` as the builder writes it, and
    `provenance.sample_size_repair`: the command, engine version and inputs, the flagged

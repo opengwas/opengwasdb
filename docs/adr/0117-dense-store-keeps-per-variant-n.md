@@ -206,6 +206,12 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which a repair of a built
   release calls too. An Increment of a Hybrid whose Analyses would keep N is refused
   until the splice and increment carry it.
+- A 0.4.0 `build-ragged-ssf` release (#586) keeps the same N in its `n` plane, by the
+  same judge, on each Analysis's stored rows after Admission, the lift and duplicate
+  collapse (a collapsed site keeps its first row's N); its plan declares `encoding.n`
+  only where an Analysis is flagged, and adds it to the plan the SEs decided. Its
+  `sample_size_column_exclusion_reason` stops the reader reading an N column, as the
+  Dense and Hybrid builders' does.
 - An `n` plane or grid no longer decides how SE is coded (ADR 0067 §4 lifted): a Hybrid
   keeping N keeps its `int8_residual` SE, as do OGS-00032 and -33 when rebuilt.
 - A `build-dense-vcf` Store from sources without `SS` is byte-identical to one built

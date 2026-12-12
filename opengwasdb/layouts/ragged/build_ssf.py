@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import csv
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -44,7 +44,11 @@ from opengwasdb.build.effect_consistency import (
     verify_effect_consistency,
 )
 from opengwasdb.encoding.sd_units import PhenotypeSd
-from opengwasdb.layouts.build_manifest import check_ragged_sd_scale, original_sd_divisor
+from opengwasdb.layouts.build_manifest import (
+    SAMPLE_SIZE_EXCLUSION,
+    check_ragged_sd_scale,
+    original_sd_divisor,
+)
 from opengwasdb.layouts.ragged import RAGGED_REFERENCE_ASSEMBLY, RaggedBuildResult, trait_positions
 from opengwasdb.layouts.ragged.analyses import molecular_analysis
 from opengwasdb.layouts.ragged.by_variant import build_variant_index
@@ -83,6 +87,15 @@ from opengwasdb.model.regions import (
     read_region_table,
     store_regions,
 )
+from opengwasdb.model.sample_size import (
+    SampleSizeJudgement,
+    SampleSizeSource,
+    StoredSampleSizes,
+    judge_sample_sizes,
+    refuse_unkept,
+    varies,
+    with_sample_size_scopes,
+)
 from opengwasdb.readers.assembly import declared_build
 from opengwasdb.readers.gwas_ssf import GWAS_SSF_CAPABILITY
 from opengwasdb.readers.interface import StreamTally, reader_declaration
@@ -90,7 +103,7 @@ from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.observed_maf_floor import with_sequence_floors
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
-from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
+from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, NEncoding, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.manifest import RegionsEntry
@@ -140,6 +153,14 @@ class AnalyteInput:
     # Shared-core analyses.tsv columns the manifest supplies and this builder only
     # copies (issue #83). Blank when the manifest omits them; see PassthroughMetadata.
     metadata: PassthroughMetadata = field(default_factory=PassthroughMetadata)
+    #: Why the source's N column is not a sample size (`sample_size_column_exclusion_reason`,
+    #: ADR 0117); "" where it is one, or there is none.
+    sample_size_exclusion_reason: str = ""
+
+    @property
+    def sample_size_scope(self) -> str:
+        """The `sample_size_scope` the manifest declares, "" where none."""
+        return self.metadata.sample_size_scope
 
 
 def _opt(value: str | None) -> str | None:
@@ -156,10 +177,6 @@ def _analyte_from_row(
 ) -> AnalyteInput:
     """Parse one AnalyteInput from a manifest row."""
     bp = _opt(r.get("trait_bp"))
-    n_raw = _opt(r.get(cols.sample_size)) if cols.sample_size else None
-    n = int(n_raw) if n_raw else None
-    raw_path = Path(r[cols.source_file])
-    filtered_path = raw_path if raw_path.is_absolute() else Path(filtered_dir) / raw_path
     label = _opt(r.get(cols.analysis_label)) if cols.analysis_label else None
     analysis_id = r[cols.analysis_id]
     scale = _declared_scale(r, analysis_id, manifest_path)
@@ -173,18 +190,31 @@ def _analyte_from_row(
         trait_ontology_label=_opt(r.get("trait_ontology_label")),
         trait_chr=_opt(r.get("trait_chr")),
         trait_bp=int(bp) if bp else None,
-        n=n,
+        n=_manifest_n(r, cols),
         tissue=_opt(r.get("tissue")),
         context=_opt(r.get("context")),
         mhc=str(r.get("mhc", "")).strip().upper() in {"TRUE", "1", "YES"},
-        filtered_path=filtered_path,
+        filtered_path=_filtered_path(r, cols, filtered_dir),
         source_build=_declared_source(r, analysis_id),
         assigned_ancestry=_opt(r.get("assigned_ancestry")) or "",
         se_divisor=se_divisor,
         original_sd=_opt(r.get("original_sd")) or "",
         stored_effect_scale=scale,
         metadata=PassthroughMetadata.from_manifest_row(r),
+        sample_size_exclusion_reason=(r.get(SAMPLE_SIZE_EXCLUSION) or "").strip(),
     )
+
+
+def _manifest_n(r: dict[str, str], cols: ManifestColumns) -> int | None:
+    """The row's one N for its Analysis (`sample_size`), None where it gives none."""
+    n_raw = _opt(r.get(cols.sample_size)) if cols.sample_size else None
+    return int(n_raw) if n_raw else None
+
+
+def _filtered_path(r: dict[str, str], cols: ManifestColumns, filtered_dir: str | Path) -> Path:
+    """The row's source: an absolute path as given, a relative one under ``filtered_dir``."""
+    raw_path = Path(r[cols.source_file])
+    return raw_path if raw_path.is_absolute() else Path(filtered_dir) / raw_path
 
 
 def _declared_scale(
@@ -272,24 +302,27 @@ class _Assoc(NamedTuple):
     z: float
     se: float
     eaf: float | None
+    #: The row's own N, NaN where it reports none (ADR 0117).
+    n: float = math.nan
 
 
 def _admitted_batches(
     a: AnalyteInput, gate: admission.Gate
-) -> tuple[list[ReaderBatch], bool | None]:
+) -> tuple[list[ReaderBatch], bool | None, str | None]:
     """One filtered file's rows that its Analysis's Admission gate keeps, in file order.
 
     Read by the GWAS-SSF Source Reader, oriented to A1. The gate judges them
     by the Analysis's declared INFO and MAF filters too (D2), from the
     declared score column and the file's own frequency, after the rows the
     reader dropped for a malformed identity are named (#365). With them, the reader's
-    declaration of every row (`reader_declaration`; None where each row says its own).
+    declaration of every row (`reader_declaration`; None where each row says its own), and
+    the column it read each row's N from (None: none, or one the manifest excludes).
     """
     declaration = gate.rules.info.imputation_score_declaration
     reader = open_source(
         SourceSpec(
             a.analysis_id, str(a.filtered_path), GWAS_SSF_CAPABILITY, a.source_build,
-            a.stored_effect_scale,
+            a.stored_effect_scale, sample_size=not a.sample_size_exclusion_reason,
         ),
         imputation_score_declaration=declaration,
     )
@@ -297,7 +330,7 @@ def _admitted_batches(
     batches = list(reader.stream_batches(tally))
     gate.streamed(tally)
     kept = [_kept(batch, gate, declared=declaration is not None) for batch in batches]
-    return kept, reader_declaration(reader)
+    return kept, reader_declaration(reader), reader.sample_size_column
 
 
 def _kept(batch: ReaderBatch, gate: admission.Gate, *, declared: bool) -> ReaderBatch:
@@ -337,13 +370,13 @@ def _dedupe_per_analysis(
     duplicate pair that agrees on the statistics but not on `eaf` is still one
     association -- the frequency is annotation, not the finding -- so the
     first row's `eaf` is kept rather than the cell being dropped over it (ADR
-    0036). The gate counts the
+    0036), and its N (ADR 0117). The gate counts the
     collapsed rows and counts and logs the dropped ones.
 
     Returns ``(deduped_recs, n_consistent_collapsed, n_conflicting_dropped)``,
     the last two counting variants.
     """
-    alid, z, se, eaf = _columns(batches)
+    alid, z, se, eaf, n = _columns(batches)
     number: dict[str, int] = {}
     codes = np.fromiter(
         (number.setdefault(key, len(number)) for key in alid.tolist()),
@@ -355,10 +388,10 @@ def _dedupe_per_analysis(
     n_conflicting = len(found.conflicting)
     kept = found.keep
     recs = [
-        _Assoc(key, value, error, None if math.isnan(frequency) else frequency)
-        for key, value, error, frequency in zip(
+        _Assoc(key, value, error, None if math.isnan(frequency) else frequency, size)
+        for key, value, error, frequency, size in zip(
             alid[kept].tolist(), z[kept].tolist(), se[kept].tolist(), eaf[kept].tolist(),
-            strict=True,
+            n[kept].tolist(), strict=True,
         )
     ]
     return recs, repeated - n_conflicting, n_conflicting
@@ -366,8 +399,9 @@ def _dedupe_per_analysis(
 
 def _columns(
     batches: list[ReaderBatch],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """One Analysis's batches as ``(alid, z, se, eaf)`` columns."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """One Analysis's batches as ``(alid, z, se, eaf, n)`` columns, ``n`` NaN where a row
+    reports none."""
 
     def joined(parts: list[np.ndarray], dtype: DTypeLike) -> np.ndarray:
         return np.concatenate(parts) if parts else np.empty(0, dtype=dtype)
@@ -377,6 +411,10 @@ def _columns(
         joined([b.z for b in batches], np.float64),
         joined([b.se for b in batches], np.float64),
         joined([b.eaf for b in batches], np.float64),
+        joined([
+            np.full(len(b.z), np.nan) if b.n is None else np.asarray(b.n, np.float64)
+            for b in batches
+        ], np.float64),
     )
 
 
@@ -489,19 +527,18 @@ def _build_ssf_release(
         dbsnp=request.dbsnp,
     )
     n_variants = len(alid_to_idx)
+    sizes = _judge_sample_sizes(analytes, ingested, alid_to_idx, grid=request.cpra is not None)
     csr, encoding, eaf_scopes = _encode_ssf_csr(
         ingested.per_analysis, alid_to_idx, len(analytes), n_variants, staged.path,
-        [a.se_divisor for a in analytes],
+        [a.se_divisor for a in analytes], sizes,
     )
     _write_indexes_and_metadata(
         staged, analytes, eaf_scopes, encoding=encoding, eaf_report=eaf_report,
         consistency=consistency, csr=csr, floors=request.cpra is not None,
         identity=ReleaseIdentity(request.store_id, request.release_id),
+        flagged=sizes.flagged if request.cpra is not None else None,
     )
-    regions = None
-    if request.regions is not None:
-        print("Writing regions.tsv...")
-        regions = store_regions(staged.path, request.regions)
+    regions = _stored_regions(staged, request)
     _write_manifest(
         staged, request.store_id, request.release_id,
         n_variants=n_variants, n_analyses=len(analytes), n_associations=csr.n_associations,
@@ -517,10 +554,19 @@ def _build_ssf_release(
         regions=regions,
         cpra=None if request.cpra is None else request.cpra.declared(ingested.admission),
         dbsnp=dbsnp_provenance,
+        sample_size=sizes.provenance,
     )
     return _finalise_result(
         out, n_variants, len(analytes), csr.n_associations, request.coverage
     )
+
+
+def _stored_regions(staged: StagedRelease, request: _SsfBuildRequest) -> RegionsEntry | None:
+    """Write the Release Bundle's region table into the Store, where it has one."""
+    if request.regions is None:
+        return None
+    print("Writing regions.tsv...")
+    return store_regions(staged.path, request.regions)
 
 
 def _read_build_manifest(
@@ -627,6 +673,8 @@ class _Ingested:
     source_alid_by_alid: dict[str, str | None] = field(default_factory=dict)
     #: The Admission Record's counts by Analysis, which a 0.4.0 manifest restates (#517).
     admission: Mapping[str, admission.AdmissionCounts] = field(default_factory=dict)
+    #: The column each Analysis's reader read N from, in Manifest Row order (ADR 0117).
+    sample_size_columns: list[str | None] = field(default_factory=list)
 
 
 def _ingest_ssf_sources(
@@ -656,10 +704,12 @@ def _ingest_ssf_sources(
     if any(a.source_build != STORE_BUILD for a in analytes):
         return _ingest_lifted(analytes, record, rules, request.lift, settled)
     per_analysis: list[list[_Assoc]] = []
+    columns: list[str | None] = []
     harvest = _Harvest()
     for rank, a in enumerate(analytes):
         with record.gate(rules[a.analysis_id].judging_positions_on(a.source_build)) as gate:
-            batches, every_row = _admitted_batches(a, gate)
+            batches, every_row, column = _admitted_batches(a, gate)
+            columns.append(column)
             if settled is not None:
                 batches = settled.placed(batches, every_row, HeldRows([]), gate, rank)
             else:
@@ -672,7 +722,7 @@ def _ingest_ssf_sources(
     found = harvest if settled is None else settled.harvest
     return _Ingested(
         per_analysis, found.alid_variant, found.names(), source_alid_by_alid=found.origin,
-        admission=counts,
+        admission=counts, sample_size_columns=columns,
     )
 
 
@@ -737,7 +787,7 @@ def _ingest_lifted(
             stack.enter_context(record.gate(rules[a.analysis_id].judging_positions_on(a.source_build)))
             for a in analytes
         ]
-        held, every_row = _read_held(analytes, gates)
+        held, every_row, columns = _read_held(analytes, gates)
         lifted = [a.source_build != STORE_BUILD for a in analytes]
         placement = place_held_sources(
             list(zip(lifted, held, strict=True)), options,
@@ -760,16 +810,17 @@ def _ingest_lifted(
         raise ValueError(_nothing_placed(summary))
     return _Ingested(
         per_analysis, found.alid_variant, found.names(),
-        placement.provenance(options.chain_file), found.origin, summary.counts,
+        placement.provenance(options.chain_file), found.origin, summary.counts, columns,
     )
 
 
 def _read_held(
     analytes: list[AnalyteInput], gates: list[admission.Gate]
-) -> tuple[list[list[ReaderBatch]], list[bool | None]]:
-    """Each Analysis's admitted batches, and its reader's declaration of every row."""
+) -> tuple[list[list[ReaderBatch]], list[bool | None], list[str | None]]:
+    """Each Analysis's admitted batches, its reader's declaration of every row, and the
+    column it read N from."""
     read = [_admitted_batches(a, g) for a, g in zip(analytes, gates, strict=True)]
-    return [batches for batches, _ in read], [said for _, said in read]
+    return [one[0] for one in read], [one[1] for one in read], [one[2] for one in read]
 
 
 def _targets(
@@ -1120,6 +1171,53 @@ def _build_variant_axis(
     return alid_to_idx, dbsnp_provenance
 
 
+def _judge_sample_sizes(
+    analytes: list[AnalyteInput],
+    ingested: _Ingested,
+    alid_to_idx: Mapping[str, int],
+    *,
+    grid: bool,
+) -> SampleSizeJudgement:
+    """Which Analyses keep their per-variant N, by the rules every builder applies (the
+    model's `judge_sample_sizes`, ADR 0117), judged on each Analysis's stored rows by
+    variant index: their whole counts, sorted by variant index as the CSR stores them,
+    and the provenance block. An N below 1 stops the build, naming the row's variant.
+    Only a 0.4.0 release (``grid``) keeps N: a 0.3-series build is refused where an
+    Analysis's N varies, rather than dropping it, and otherwise keeps none."""
+    stored = _stored_sample_sizes(ingested.per_analysis, alid_to_idx)
+    if not grid:
+        refuse_unkept(
+            [index for index, (sizes,) in stored.items() if varies(sizes.n)],
+            [a.analysis_id for a in analytes],
+            "only a 0.4.0 release stores (ADR 0117); build with --byte-genome and --dbsnp",
+        )
+        return SampleSizeJudgement((), {}, {}, None)
+    names = [""] * len(alid_to_idx)
+    for key, at in alid_to_idx.items():
+        names[at] = key
+    sources = {
+        a.analysis_id: SampleSizeSource(
+            str(a.filtered_path), column, a.sample_size_exclusion_reason
+        )
+        for a, column in zip(analytes, ingested.sample_size_columns, strict=True)
+    }
+    return judge_sample_sizes(stored, analytes, sources, (names,))
+
+
+def _stored_sample_sizes(
+    per_analysis: list[list[_Assoc]], alid_to_idx: Mapping[str, int]
+) -> dict[int, tuple[StoredSampleSizes]]:
+    """Each Analysis's stored rows' N by variant index, for one whose rows report any."""
+    stored: dict[int, tuple[StoredSampleSizes]] = {}
+    for index, recs in enumerate(per_analysis):
+        n = np.fromiter((r.n for r in recs), np.float64, len(recs))
+        if bool(np.isnan(n).all()):
+            continue
+        rows = np.fromiter((alid_to_idx[r.alid] for r in recs), np.int64, len(recs))
+        stored[index] = (StoredSampleSizes.sorted(rows, n),)
+    return stored
+
+
 def _encode_ssf_csr(
     per_analysis: list[list[_Assoc]],
     alid_to_idx: dict[str, int],
@@ -1127,8 +1225,14 @@ def _encode_ssf_csr(
     n_variants: int,
     output: Path,
     se_divisors: list[float],
+    sizes: SampleSizeJudgement,
 ) -> tuple[RaggedCSRWriter, StoreEncoding, list[str]]:
     """Stream every analysis's associations into the CSR and flush.
+
+    ``sizes`` holds the whole N of each Analysis that keeps them (`_judge_sample_sizes`),
+    in variant index order: the plan then declares the `n` plane, and every other
+    Analysis's cells hold the missing code. Keeping N does not change how SE is coded
+    (ADR 0117 lifted ADR 0067 §4), so the plane is added to the plan the SEs decided.
 
     ``se_divisors`` is each Analysis's phenotype SD, in Manifest Row order
     (issue #18, #366): its SEs are divided by it as they reach the writer, where
@@ -1150,7 +1254,10 @@ def _encode_ssf_csr(
             _add_empty_analysis(csr, se_divisor)
             eaf_scopes.append(EafScope.ABSENT.value)
             continue
-        eaf_scopes.append(_add_ssf_associations(csr, recs, alid_to_idx, index, se_divisor))
+        n = sizes.whole[index][0] if index in sizes.whole else None
+        eaf_scopes.append(
+            _add_ssf_associations(csr, recs, alid_to_idx, index, se_divisor, n)
+        )
     eaf_measurements = csr.eaf_measurements()
     preliminary = StoreEncoding.decide(
         EncodingMeasurements(n_analyses=n_analyses, eaf=eaf_measurements)
@@ -1162,6 +1269,8 @@ def _encode_ssf_csr(
             se=csr.se_measurements(preliminary),
         )
     )
+    if sizes.flagged:
+        encoding = replace(encoding, n=NEncoding())
     csr.flush(output, encoding)
     build_variant_index(output, n_axis=n_variants)
     return csr, encoding, eaf_scopes
@@ -1182,8 +1291,10 @@ def _add_ssf_associations(
     alid_to_idx: dict[str, int],
     index: int,
     se_divisor: float,
+    n: np.ndarray | None = None,
 ) -> str:
-    """Append one non-empty analysis, sorted by variant_index.
+    """Append one non-empty analysis, sorted by variant_index, with ``n``, its whole N
+    already in that order, for an Analysis that keeps them.
 
     ``se_divisor`` is the Analysis's phenotype SD. The writer's `storable`
     divides every SE by it, as it does every builder's (issue #18, #366, ADR
@@ -1204,7 +1315,7 @@ def _add_ssf_associations(
     has_eaf = bool(np.isfinite(eaf_arr).any())
     csr.add_analysis(
         vi[order], z_arr[order], se_arr[order], eaf=eaf_arr[order] if has_eaf else None,
-        where=where, phenotype_sd=PhenotypeSd.dividing_by(se_divisor),
+        n=n, where=where, phenotype_sd=PhenotypeSd.dividing_by(se_divisor),
     )
     return EafScope.ASSOCIATION.value if has_eaf else EafScope.ABSENT.value
 
@@ -1220,6 +1331,7 @@ def _write_indexes_and_metadata(
     csr: RaggedCSRWriter,
     identity: ReleaseIdentity,
     floors: bool = False,
+    flagged: Sequence[int] | None = None,
 ) -> None:
     """Build the top-hit index and write analyses.tsv from the manifest.
 
@@ -1229,7 +1341,8 @@ def _write_indexes_and_metadata(
     effect-consistency evidence (#510), the hit counts
     are added from the just-built index, and `csr` counts what it left out of
     each (issue #338). A 0.4.0 build (``floors``) records each Analysis's Observed MAF
-    Floor from the sequence it wrote (#568).
+    Floor from the sequence it wrote (#568), and each Analysis's `sample_size_scope` from
+    the Analyses ``flagged`` as keeping a per-variant N (ADR 0117).
     """
     build_ragged_top_hit_indexes(staged.path, encoding=encoding, identity=identity)
 
@@ -1255,6 +1368,8 @@ def _write_indexes_and_metadata(
     ]
     if floors:
         analyses = with_sequence_floors(staged.path, analyses, encoding, identity)
+    if flagged is not None:
+        analyses = with_sample_size_scopes(analyses, flagged)
     write_analysis_records(
         staged.path / "analyses.tsv",
         csr.counted(
@@ -1285,6 +1400,7 @@ def _write_manifest(
     regions: RegionsEntry | None = None,
     cpra: CpraDeclarations | None = None,
     dbsnp: dict[str, Any] | None = None,
+    sample_size: dict[str, Any] | None = None,
 ) -> None:
     staged.write_manifest(
         observed_only_release_manifest(
@@ -1307,6 +1423,7 @@ def _write_manifest(
                 **({"lift": lift} if lift is not None else {}),
                 "ragged": ragged_provenance(staged.path, encoding),
                 **({"dbsnp": dbsnp} if dbsnp is not None else {}),
+                **({"sample_size": sample_size} if sample_size is not None else {}),
             },
             cpra=cpra,
         )

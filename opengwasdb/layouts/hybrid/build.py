@@ -186,8 +186,8 @@ from opengwasdb.layouts.hybrid.overflow_spills import (
 )
 from opengwasdb.layouts.hybrid.sample_size import (
     component_encodings,
+    dense_columns,
     judge_hybrid_sample_sizes,
-    refuse_unkept,
     spill_column_sizes,
     write_dense_grid,
 )
@@ -221,7 +221,11 @@ from opengwasdb.model.info_score_policy import (
 )
 from opengwasdb.model.maf_policy import MafPolicy, MafState
 from opengwasdb.model.p_value_test import PValueTest
-from opengwasdb.model.sample_size import SampleSizeJudgement, with_sample_size_scopes
+from opengwasdb.model.sample_size import (
+    SampleSizeJudgement,
+    refuse_unkept,
+    with_sample_size_scopes,
+)
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
 from opengwasdb.readers.registry import open_source, open_source_flagging_unplaced
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
@@ -1628,17 +1632,26 @@ def _combine_overflow(
     parts = [part for part in (ex, off) if part is not None]
     if not parts or (off is None and not needs_remap):
         return _FoldedOverflow(None, [], 0)
+    joined = _joined_overflow(parts)
+    index = joined[0]
+    found = collapse_duplicates(index, joined[1], joined[2])
+    return _FoldedOverflow(
+        _overflow_rows(joined, found.keep), index[found.dropped].tolist(), found.collapsed
+    )
+
+
+def _joined_overflow(parts: Sequence[Overflow]) -> Overflow:
+    """``parts``' rows, one after another."""
     index, z, se, eaf = (
         np.concatenate(arrays) for arrays in zip(*(part[:4] for part in parts), strict=True)
     )
-    n = _joined_sizes(parts)
-    found = collapse_duplicates(index, z, se)
-    keep = found.keep
-    return _FoldedOverflow(
-        (index[keep], z[keep], se[keep], eaf[keep], None if n is None else n[keep]),
-        index[found.dropped].tolist(),
-        found.collapsed,
-    )
+    return index, z, se, eaf, _joined_sizes(parts)
+
+
+def _overflow_rows(overflow: Overflow, keep: np.ndarray) -> Overflow:
+    """The rows of ``overflow`` that ``keep`` selects, each with its own N."""
+    index, z, se, eaf, n = overflow
+    return index[keep], z[keep], se[keep], eaf[keep], None if n is None else n[keep]
 
 
 def _joined_sizes(parts: Sequence[Overflow]) -> np.ndarray | None:
@@ -3171,7 +3184,10 @@ def _plan_phase(
         return _recorded_plan(state)
     judged = _judge_sample_sizes(prepared, options)
     plan = _plan_joint_encoding(prepared, evidence, options)
-    write_dense_grid(prepared.dense_staged.arrays(mode="a"), judged, prepared.partition.n_panel)
+    n_panel = prepared.partition.n_panel
+    write_dense_grid(
+        prepared.dense_staged.arrays(mode="a"), dense_columns(judged, n_panel), n_panel
+    )
     plan = replace(plan, keeps_n=judged.flagged, sample_size=judged.provenance)
     if state is not None:
         write_json(
@@ -3198,7 +3214,7 @@ def _judge_sample_sizes(prepared: _PreparedBuild, options: _BuildOptions) -> Sam
     )
     if options.increment_of is not None:
         refuse_unkept(
-            judged.flagged, prepared.analyses,
+            judged.flagged, [analysis.analysis_id for analysis in prepared.analyses],
             "an Increment cannot yet keep (opengwas/opengwasdb#586)",
         )
     return judged

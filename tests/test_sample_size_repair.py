@@ -16,8 +16,10 @@ import json
 import os
 import shutil
 import subprocess
+import weakref
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -26,13 +28,16 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+from opengwasdb.layouts.dense.sample_size import write_dense_grid
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, component_n_axis
 from opengwasdb.model.analyses import write_analysis_columns
 from opengwasdb.overview import refresh_overview_html
+from opengwasdb.readers.interface import AssociationBatch, SourceReader, StreamTally
 from opengwasdb.store import sample_size_repair as repair_module
 from opengwasdb.store.sample_size_repair import (
     OPERATION,
     CellMismatch,
+    ReadOnce,
     RepairInputs,
     SampleSizeRepairRefusal,
     repair_sample_sizes,
@@ -438,19 +443,96 @@ def test_a_failure_while_writing_leaves_nothing_beside_the_release(
     def fail(*_args: Any) -> None:
         raise RuntimeError("the disk filled")
 
-    monkeypatch.setattr(repair_module, "write_banded_grid", fail)
+    monkeypatch.setattr(repair_module, "write_dense_grid", fail)
     with pytest.raises(RuntimeError, match="disk filled"):
         repair_sample_sizes(bare, inputs)
     assert _digests(bare) == before
     assert _beside(bare) == []
 
 
-def test_the_band_writer_writes_the_grid_a_band_at_a_time(
-    built: tuple[Path, Path], bare: Path, inputs: RepairInputs, monkeypatch: pytest.MonkeyPatch
+class _Batches:
+    """A batched reader of three small batches of two rows, each with ``sizes``' N
+    (None: no N column in that batch), kept by weak reference so a test sees whether
+    anything still holds them."""
+
+    sample_size_column = "n"
+
+    def __init__(self, sizes: tuple[list[float] | None, ...]) -> None:
+        self.sizes = sizes
+        self.yielded: list[weakref.ref[AssociationBatch]] = []
+
+    def stream_association_batches(
+        self, tally: StreamTally | None = None
+    ) -> Iterator[AssociationBatch]:
+        for start, n in zip((100, 200, 300), self.sizes, strict=True):
+            batch = _batch(start, n)
+            self.yielded.append(weakref.ref(batch))
+            yield batch
+
+
+def _batch(start: int, n: list[float] | None) -> AssociationBatch:
+    rows = 2
+    values = np.arange(rows, dtype=np.float64) + start
+    return AssociationBatch(
+        ["1"] * rows, list(range(start, start + rows)), ["A"] * rows, ["G"] * rows,
+        values, values / 10, np.full(rows, 0.5), np.full(rows, np.nan),
+        np.zeros(rows, np.int8), n=None if n is None else np.asarray(n),
+    )
+
+
+def test_a_source_read_once_is_spilled_not_held(tmp_path: Path) -> None:
+    """The repair reads a source once for both routing passes (OGS-00011's largest is
+    75 million rows): its batches go to disk as read and come back one at a time."""
+    reader = _Batches(([10.0, 12.0], [11.0, 11.0], None))
+    spill = tmp_path / "0.batches"
+    read = ReadOnce(cast(SourceReader, reader), spill)
+    assert len(reader.yielded) == 3
+    assert [ref() for ref in reader.yielded] == [None, None, None]
+    assert (read.n_rows, read.raw_varies) == (6, True)
+    for _pass in range(2):
+        replayed = list(read.stream_association_batches())
+        assert [list(b.position) for b in replayed] == [[100, 101], [200, 201], [300, 301]]
+        assert replayed[1].n is not None and replayed[2].n is None
+    read.close()
+    assert not spill.exists()
+
+
+@pytest.mark.parametrize(("sizes", "varies"), [
+    (([11.0, 11.0], [11.0, 11.0], [11.0, 11.0]), False),
+    (([11.0, 11.0], [11.0, 12.0], [11.0, 11.0]), True),
+    (([11.0, 11.0], [11.0, 11.0], None), True),
+    (([11.0, np.nan], [11.0, 11.0], [11.0, 11.0]), True),
+    ((None, None, None), False),
+], ids=["constant", "differs", "a_batch_without_n", "a_row_without_n", "no_n"])
+def test_a_source_s_n_varies_if_any_row_differs_or_lacks_it(
+    sizes: tuple[list[float] | None, ...], varies: bool, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(repair_module, "BAND_ROWS", 3)
-    repair_sample_sizes(bare, inputs)
-    np.testing.assert_array_equal(_grid(bare), _grid(built[0]))
+    read = ReadOnce(cast(SourceReader, _Batches(sizes)), tmp_path / "0.batches")
+    assert read.raw_varies is varies
+
+
+@pytest.mark.parametrize("layout", ["dense", "hybrid"])
+def test_the_grid_is_written_from_memory_mapped_columns(
+    layout: str, request: pytest.FixtureRequest, genome: Path, inputs: RepairInputs,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#586's writer reads a band at a time; the repair hands it spilled columns, never a
+    grid held in memory (OGS-00011's would be 13.7 million rows by ~818 Analyses)."""
+    handed: list[type] = []
+    writer = write_dense_grid
+
+    def recording(group: Any, columns: Any, n_rows: int, **kwargs: Any) -> None:
+        handed.extend(type(column) for column in columns)
+        writer(group, columns, n_rows, **kwargs)
+
+    monkeypatch.setattr(repair_module, "write_dense_grid", recording)
+    if layout == "dense":
+        repair_sample_sizes(request.getfixturevalue("bare"), inputs)
+    else:
+        hybrid = request.getfixturevalue("hybrid")
+        store = request.getfixturevalue("bare_hybrid")
+        repair_sample_sizes(store, _hybrid_inputs(hybrid, genome, inputs.manifest))
+    assert handed == [np.memmap] * len(FLAGGED)
 
 
 def test_the_command_prints_its_run(bare: Path, inputs: RepairInputs) -> None:

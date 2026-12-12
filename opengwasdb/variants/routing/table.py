@@ -345,6 +345,18 @@ def _joined_sizes(parts: list[tuple[np.ndarray, ...]], sizes: list[np.ndarray | 
     ])
 
 
+def _declared_rows(rows: list[AssociationBatch]) -> np.ndarray | None:
+    """``rows``' declarations, None unless every batch declares its rows."""
+    said = [batch.declared for batch in rows if batch.declared is not None]
+    return np.concatenate(said).astype(bool) if said and len(said) == len(rows) else None
+
+
+def _batch_sizes(rows: list[AssociationBatch]) -> np.ndarray | None:
+    """``rows``' N, NaN for a batch that reports none; None where none does."""
+    sizes = [None if batch.n is None else np.asarray(batch.n, np.float64) for batch in rows]
+    return _joined_sizes([(np.asarray(batch.z),) for batch in rows], sizes)
+
+
 class _Collected:
     """One column's matched parts per axis, and its unmatched rows."""
 
@@ -376,26 +388,26 @@ class _Collected:
             self.unmatched_rows.append(rows)
             self.unmatched_parts.append(part)
 
-    def column(self) -> RoutedColumn:
-        statistics = (_empty_stat(), _empty_stat(), _empty_stat())
-        placed = tuple(
-            _placed(*_joined(parts, (_empty_index(), *statistics)), n=_joined_sizes(parts, sizes))
-            for parts, sizes in zip(self.parts, self.sizes, strict=True)
-        )
+    def _unmatched(self, statistics: tuple[np.ndarray, ...]) -> Unmatched:
+        """The rows no axis holds, with their coordinates, declarations and N."""
         z, se, eaf = _joined(self.unmatched_parts, statistics)
         rows = self.unmatched_rows
         chromosome, position, ref, alt = (
             _chained([getattr(batch, name) for batch in rows])
             for name in ("chromosome", "position", "ref", "alt")
         )
-        said = [batch.declared for batch in rows if batch.declared is not None]
-        declared = np.concatenate(said).astype(bool) if said and len(said) == len(rows) else None
-        sizes = [None if batch.n is None else np.asarray(batch.n, np.float64) for batch in rows]
-        n = _joined_sizes([(np.asarray(batch.z),) for batch in rows], sizes)
-        unmatched = Unmatched(
+        return Unmatched(
             z, se, eaf, chromosome=chromosome, position=position, ref=ref, alt=alt,
-            declared=declared, n=n,
+            declared=_declared_rows(rows), n=_batch_sizes(rows),
         )
+
+    def column(self) -> RoutedColumn:
+        statistics = (_empty_stat(), _empty_stat(), _empty_stat())
+        placed = tuple(
+            _placed(*_joined(parts, (_empty_index(), *statistics)), n=_joined_sizes(parts, sizes))
+            for parts, sizes in zip(self.parts, self.sizes, strict=True)
+        )
+        unmatched = self._unmatched(statistics)
         return RoutedColumn(
             placed=placed, unmatched=unmatched, n_unmatched=self.n_unmatched,
             lift_reference_changed=self.n_reference_changed,

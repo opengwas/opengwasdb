@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -28,6 +28,7 @@ from opengwasdb.model.analyses import Analysis, sample_size_scope_of
 from opengwasdb.model.enums import SampleSizeScope
 
 __all__ = [
+    "NamedAnalysis",
     "SampleSizeJudgement",
     "SampleSizeSource",
     "StoredSampleSizes",
@@ -36,10 +37,22 @@ __all__ = [
     "provenance_block",
     "provenance_entry",
     "refuse_below_one",
+    "refuse_unkept",
     "varies",
     "whole_sample_sizes",
     "with_sample_size_scopes",
 ]
+
+
+class NamedAnalysis(Protocol):
+    """What the judge reads of an Analysis: its id, and the `sample_size_scope` its
+    manifest declares ("" where none), which its provenance entry records."""
+
+    @property
+    def analysis_id(self) -> str: ...
+
+    @property
+    def sample_size_scope(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -132,7 +145,7 @@ class SampleSizeJudgement:
 
 def judge_sample_sizes(
     stored: Mapping[int, Sequence[StoredSampleSizes]],
-    analyses: Sequence[Analysis],
+    analyses: Sequence[NamedAnalysis],
     sources: Mapping[str, SampleSizeSource],
     keys: Sequence[Sequence[str]],
 ) -> SampleSizeJudgement:
@@ -150,13 +163,7 @@ def judge_sample_sizes(
     entries: list[dict[str, Any]] = []
     for index in sorted(stored):
         parts, analysis = tuple(stored[index]), analyses[index]
-        if len(parts) != len(keys):
-            raise ValueError(
-                f"Analysis {analysis.analysis_id!r} holds N for {len(parts)} component(s) "
-                f"of {len(keys)}"
-            )
-        for sizes, named in zip(parts, keys, strict=True):
-            refuse_below_one(sizes, analysis.analysis_id, named)
+        _refuse_unjudgeable(parts, analysis.analysis_id, keys)
         if varies(*(sizes.n for sizes in parts)):
             rounded = tuple(whole_sample_sizes(sizes.n) for sizes in parts)
             flagged.append(index)
@@ -166,6 +173,19 @@ def judge_sample_sizes(
     return SampleSizeJudgement(
         tuple(flagged), rows, whole, provenance_block(entries, analyses, sources)
     )
+
+
+def _refuse_unjudgeable(
+    parts: Sequence[StoredSampleSizes], analysis_id: str, keys: Sequence[Sequence[str]]
+) -> None:
+    """Refuse an Analysis whose N covers other than one part per component, or holds an
+    N below 1 in any component, named by ``keys``."""
+    if len(parts) != len(keys):
+        raise ValueError(
+            f"Analysis {analysis_id!r} holds N for {len(parts)} component(s) of {len(keys)}"
+        )
+    for sizes, named in zip(parts, keys, strict=True):
+        refuse_below_one(sizes, analysis_id, named)
 
 
 def varies(*n: np.ndarray) -> bool:
@@ -191,7 +211,7 @@ def refuse_below_one(sizes: StoredSampleSizes, analysis_id: str, keys: Sequence[
 
 def provenance_block(
     entries: list[dict[str, Any]],
-    analyses: Sequence[Analysis],
+    analyses: Sequence[NamedAnalysis],
     sources: Mapping[str, SampleSizeSource],
 ) -> dict[str, Any] | None:
     """`provenance.sample_size`: the flagged Analyses' entries, and each Analysis whose
@@ -205,7 +225,7 @@ def provenance_block(
 
 
 def provenance_entry(
-    analysis: Analysis, source: SampleSizeSource, whole: Sequence[WholeSampleSizes]
+    analysis: NamedAnalysis, source: SampleSizeSource, whole: Sequence[WholeSampleSizes]
 ) -> dict[str, Any]:
     """One flagged Analysis's `provenance.sample_size.analyses` entry (spec §8), over
     every component's rows. Its `declared_sample_size_scope` is the manifest's, which its
@@ -257,3 +277,12 @@ def with_sample_size_scopes(
         )
         for index, analysis in enumerate(analyses)
     ]
+
+
+def refuse_unkept(flagged: Sequence[int], analysis_ids: Sequence[str], why: str) -> None:
+    """Refuse a build whose Analyses ``flagged`` (by `analysis_index`, into
+    ``analysis_ids``) hold a per-variant N it cannot keep, rather than drop the N: ``why``
+    says what cannot keep it."""
+    if flagged:
+        ids = ", ".join(analysis_ids[index] for index in flagged)
+        raise ValueError(f"Analyses {ids} hold a per-variant N, which {why}")

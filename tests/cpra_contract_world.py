@@ -945,12 +945,16 @@ def complete_ragged(inputs: Inputs, source: Path, out: Path) -> Path:
     return out
 
 
-def build_hybrid(inputs: Inputs, out: Path) -> Path:
+def build_hybrid(inputs: Inputs, out: Path, *, sample_sizes: bool = True) -> Path:
     """The Hybrid release: its Dense Component's panel the Variant Reference extracted from
     `a`, `b`, `c` and `e` (whose sites no built Analysis observes), and `d`, off that panel,
-    in its Ragged Overflow alone."""
+    in its Ragged Overflow alone. `b` keeps its varying N, its rows all on the panel: a
+    column of the Dense Component's `n` grid, and an Overflow `n` plane of missing codes
+    (#586); with ``sample_sizes`` False, the same release from sources that report no N."""
     sources = _fresh(out.parent / f"{out.name}.sources")
-    extraction = write_vcf_manifest(sources, {**ANALYSES, "e": "hg38"}, "extraction")
+    extraction = write_vcf_manifest(
+        sources, {**ANALYSES, "e": "hg38"}, "extraction", sample_sizes=sample_sizes
+    )
     reference = sources / "panel.variant-ref.tsv.gz"
     _cli([
         "extract-variant-reference", str(extraction), "--output-path", str(reference),
@@ -960,7 +964,9 @@ def build_hybrid(inputs: Inputs, out: Path) -> Path:
     # digest, so it is rewritten without it.
     reference.write_bytes(gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0))
     _cli([
-        "build-hybrid", str(write_vcf_manifest(sources, HYBRID_ANALYSES, "manifest")), str(out),
+        "build-hybrid",
+        str(write_vcf_manifest(sources, HYBRID_ANALYSES, "manifest", sample_sizes=sample_sizes)),
+        str(out),
         "--variant-reference", str(reference), "--store-id", "contract",
         "--release-id", "hybrid_observed", "--chunk-variants", "100",
         "--admission-record", str(out.parent / f"{out.name}.admission"), *_naming(inputs),
@@ -969,8 +975,12 @@ def build_hybrid(inputs: Inputs, out: Path) -> Path:
 
 
 def complete_hybrid(inputs: Inputs, source: Path, out: Path) -> Path:
+    """The Hybrid release completed. Its source is ``source`` built again from sources that
+    report no N (`build_hybrid`): `complete-hybrid` does not yet carry N (#587)."""
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+    source = build_hybrid(inputs, out.parent / f"{source.name}_without_n", sample_sizes=False)
 
     complete_hybrid_store(
         source, out, PanelSource(str(inputs.panel), "EUR"), _options("hybrid_completed"),

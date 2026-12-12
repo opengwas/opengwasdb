@@ -34,14 +34,19 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
+from opengwasdb.layouts.hybrid.sample_size import write_dense_grid
+from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.encoding.plan import N_MISSING
 from opengwasdb.store_reader.hybrid import dense_component_path, dense_to_shared_path
+from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.variants.reference import CPRA_MARKER
 from tests.cpra_stores import analyses_column, axis_cpras
-from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.dbsnp_writer_fixtures import genome as genome
+from tests.dbsnp_writer_fixtures import study_dbsnp
 from tests.liftover_fixtures import write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
+from tests.sample_size_fixtures import VARY_VCF, manifest_of
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -50,17 +55,7 @@ NOT_N = "the SS field holds an allele frequency, not a sample size"
 #: Each Analysis's GWAS-VCF rows ``(chrom, position, REF, ALT, ES, SE, AF)``, its
 #: assembly, and each row's `SS` as spelt.
 STUDY: dict[str, tuple[str, list[Any], list[str]]] = {
-    "vary": ("hg19", [
-        ("3", 100_009, "G", "A", 0.2, 0.1, 0.5),
-        # GRCh38 carries C, the ALT, so the lift swaps it to 3:100011:C:T, its N kept.
-        ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
-        ("3", 100_003, "T", "C", 0.2, 0.1, 0.5),
-        # SE 0: Admission drops the row, and its N 0.3, which would stop the build, with it.
-        ("3", 100_010, "T", "C", 0.2, 0.0, 0.5),
-        # Twice, agreeing: the rows collapse, and the first one's N is kept.
-        ("3", 100_002, "A", "C", 0.2, 0.1, 0.5),
-        ("3", 100_002, "A", "C", 0.2, 0.1, 0.5),
-    ], ["1000", "2000.5", ".", "0.3", "3000", "4000"]),
+    "vary": VARY_VCF,
     "cross": ("hg38", [
         ("1", 100_001, "G", "A", 0.2, 0.1, 0.3),
         ("1", 100_002, "A", "C", 0.2, 0.1, 0.3),
@@ -157,19 +152,9 @@ def build_study(tmp: Path, genome: Path, manifest: Path, *, extract: Path | None
 
 
 @pytest.fixture(scope="module")
-def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
-
-
-@pytest.fixture(scope="module")
 def store(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     tmp = tmp_path_factory.mktemp("n-hybrid")
     return build_study(tmp, genome, write_study(tmp))
-
-
-def _manifest(path: Path) -> dict[str, Any]:
-    loaded: dict[str, Any] = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
-    return loaded
 
 
 def dense_cpras(store: Path) -> list[str]:
@@ -181,7 +166,7 @@ def dense_cpras(store: Path) -> list[str]:
 def dense_n(store: Path) -> dict[str, dict[str, int]]:
     """Each column of the Dense Component's `n` grid, by its Analysis, by CPRA."""
     ids = list(analyses_column(store, "analysis_id"))
-    columns = _manifest(dense_component_path(store))["encoding"]["n_grid"]["analysis_index"]
+    columns = manifest_of(dense_component_path(store))["encoding"]["n_grid"]["analysis_index"]
     grid = np.asarray(zarr.open_group(dense_component_path(store) / "data.zarr", mode="r")["n"])
     cpras = dense_cpras(store)
     return {
@@ -249,7 +234,7 @@ def test_the_fold_keeps_each_off_reference_row_s_n(store: Path) -> None:
 
 
 def test_the_plan_splits_by_component_and_provenance_covers_both(store: Path) -> None:
-    root, dense = _manifest(store), _manifest(dense_component_path(store))
+    root, dense = manifest_of(store), manifest_of(dense_component_path(store))
     assert dense["encoding"]["n_grid"] == {"kind": "uint32", "analysis_index": [0, 1, 4]}
     assert "n" not in dense["encoding"]
     assert root["encoding"]["n"] == {"kind": "uint32"} and "n_grid" not in root["encoding"]
@@ -298,7 +283,7 @@ def _failed(store: Path) -> set[str]:
 
 def test_ogdb_validate_accepts_a_hybrid_that_keeps_n(store: Path) -> None:
     """Each component declares its half of the plan, and the validator accepts the pair."""
-    assert _manifest(store)["encoding"]["n"] == {"kind": "uint32"}
+    assert manifest_of(store)["encoding"]["n"] == {"kind": "uint32"}
     assert _failed(store) == set()
 
 
@@ -331,7 +316,7 @@ def _edit(path: Path, change: Any) -> None:
 
 
 def _overflow_declares_the_grid(copy: Path) -> None:
-    grid = _manifest(dense_component_path(copy))["encoding"]["n_grid"]
+    grid = manifest_of(dense_component_path(copy))["encoding"]["n_grid"]
     _edit(copy / "manifest.json", lambda e: e.update(n_grid=grid))
 
 
@@ -380,7 +365,7 @@ def test_validate_refuses_each_broken_hybrid_n_by_name(
 
 def _clear_dense_column(copy: Path, analysis: str) -> None:
     """Every Dense cell of ``analysis``'s grid column set to the missing code."""
-    grid_of = _manifest(dense_component_path(copy))["encoding"]["n_grid"]["analysis_index"]
+    grid_of = manifest_of(dense_component_path(copy))["encoding"]["n_grid"]["analysis_index"]
     index = list(analyses_column(copy, "analysis_id")).index(analysis)
     grid = zarr.open_group(str(dense_component_path(copy) / "data.zarr"), mode="r+")["n"]
     codes = np.asarray(grid)
@@ -406,6 +391,85 @@ def test_an_empty_dense_column_is_one_whose_n_is_all_in_the_overflow(
     assert _failed(copy) == failed
 
 
+#: A band height below the fixture's Dense row count, so the grid is written in two bands.
+BAND = 4
+
+
+def _stored_files(array_dir: Path) -> dict[str, bytes]:
+    """Every file of an array, by its path under the array, as written."""
+    return {
+        str(path.relative_to(array_dir)): path.read_bytes()
+        for path in sorted(array_dir.rglob("*")) if path.is_file()
+    }
+
+
+def _grid_columns(codes: np.ndarray, kind: str, spill: Path) -> list[np.ndarray]:
+    """The grid's columns as a caller passes them: in memory, or a `numpy.memmap` of
+    each, as `uint32` codes or as whole counts with NaN where missing."""
+    columns = []
+    for j in range(codes.shape[1]):
+        column = codes[:, j]
+        if kind.endswith("counts"):
+            column = np.where(column == N_MISSING, np.nan, column.astype(np.float64))
+        if kind.startswith("memmap"):
+            mapped = np.lib.format.open_memmap(
+                spill / f"{j}.npy", mode="w+", dtype=column.dtype, shape=column.shape
+            )
+            mapped[:] = column
+            mapped.flush()
+            column = np.load(spill / f"{j}.npy", mmap_mode="r")
+            assert isinstance(column, np.memmap), "fixture: the column is a memmap"
+        columns.append(column)
+    return columns
+
+
+@pytest.mark.parametrize("kind", ["codes", "counts", "memmap_codes", "memmap_counts"])
+@pytest.mark.parametrize("band_rows", [None, BAND])
+def test_the_banded_grid_writer_writes_the_bytes_a_whole_grid_write_does(
+    store: Path, tmp_path: Path, kind: str, band_rows: int | None
+) -> None:
+    """`write_dense_grid` writes a row band at a time from each column, in memory or a
+    memmap (#588's OGS-00011 repair), and stores byte for byte what one whole-grid
+    write of the same codes stores: in one band, and in several, the last one short."""
+    codes = np.asarray(
+        zarr.open_group(dense_component_path(store) / "data.zarr", mode="r")["n"]
+    )
+    n_rows = len(codes)
+    assert codes.shape[1] > 1 and BAND < n_rows < 2 * BAND, (
+        f"fixture: several flagged columns, in a band of {BAND} and a short one: {codes.shape}"
+    )
+    assert (codes != N_MISSING).any() and (codes == N_MISSING).any(), (
+        "fixture: the grid holds both sizes and missing codes"
+    )
+    whole = zarr.open_group(tmp_path / "whole.zarr", mode="w", zarr_format=3)
+    create_array(
+        whole, "n", ArrayRole.DENSE_SAMPLE_SIZE_GRID, data=codes, fill_value=N_MISSING,
+        compressor=compressor(),
+    )
+    spill = tmp_path / "columns"
+    spill.mkdir()
+    banded = zarr.open_group(tmp_path / "banded.zarr", mode="w", zarr_format=3)
+    write_dense_grid(banded, _grid_columns(codes, kind, spill), n_rows, band_rows=band_rows)
+
+    wrote = _stored_files(tmp_path / "banded.zarr" / "n")
+    assert len(wrote) > 1, "fixture: the array holds metadata and a shard"
+    assert wrote == _stored_files(tmp_path / "whole.zarr" / "n")
+    assert np.array_equal(np.asarray(banded["n"]), codes)
+
+
+@pytest.mark.parametrize("column, refused", [
+    (np.ones(3, dtype=np.uint32), r"shape \(3,\)"),
+    (np.ones(5, dtype=np.int64), "int64"),
+])
+def test_the_grid_writer_refuses_a_column_that_is_not_one_count_per_row(
+    tmp_path: Path, column: np.ndarray, refused: str
+) -> None:
+    group = zarr.open_group(tmp_path / "n.zarr", mode="w", zarr_format=3)
+    with pytest.raises((ValueError, TypeError), match=refused):
+        write_dense_grid(group, [np.ones(5, dtype=np.uint32), column], 5)
+    assert "n" not in group
+
+
 def test_a_0_3_hybrid_whose_n_varies_is_refused_rather_than_dropping_it(
     tmp_path: Path,
 ) -> None:
@@ -429,3 +493,25 @@ def test_a_splice_or_increment_of_a_hybrid_that_keeps_n_is_refused(store: Path) 
 
     with pytest.raises(PinError, match=r"keeps per-variant N.*#586"):
         require_splice_formats(open_store(store), cpra_drop_plan=True)
+
+
+#: The contract bundle's Hybrid, whose SE the joint fit codes `int8_residual`.
+CONTRACT_HYBRID = (
+    Path(__file__).parent / "store_reader_contract" / "0.4.0" / "releases" / "hybrid_observed"
+)
+
+
+def test_a_hybrid_keeping_n_keeps_its_residual_se_and_validates(tmp_path: Path) -> None:
+    """The contract world's `b` keeps its N (all on the panel): its Hybrid declares the two
+    halves beside `int8_residual` SE, ogquery opens it, and `ogdb validate` accepts it."""
+    from ogquery.csr import RaggedCSRReader
+
+    root, dense = manifest_of(CONTRACT_HYBRID), manifest_of(dense_component_path(CONTRACT_HYBRID))
+    assert root["encoding"]["se"]["kind"] == "int8_residual"
+    assert dense["encoding"]["se"] == root["encoding"]["se"]
+    index = list(analyses_column(CONTRACT_HYBRID, "analysis_id")).index("b")
+    assert dense["encoding"]["n_grid"] == {"kind": "uint32", "analysis_index": [index]}
+    assert root["encoding"]["n"] == {"kind": "uint32"} and "n" not in dense["encoding"]
+    n = RaggedCSRReader(CONTRACT_HYBRID).n_slice(0, 10**9)
+    assert len(n) and np.isnan(n).all()  # `b` has no Overflow row, and only `b` keeps N
+    assert _failed(_copy(CONTRACT_HYBRID, tmp_path)) == set()
