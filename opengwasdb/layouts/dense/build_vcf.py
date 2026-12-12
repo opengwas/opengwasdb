@@ -83,17 +83,18 @@ from opengwasdb.layouts.dense.constants import (
 from opengwasdb.layouts.dense.routed_read import open_analysis_reader, route_analysis
 from opengwasdb.layouts.dense.sample_size import (
     SampleSizeGrid,
-    SampleSizeSource,
-    StoredSampleSizes,
     dense_sample_sizes,
+    holds_sample_size,
+    read_spilled_sample_sizes,
+    spill_sample_sizes,
     write_sample_size_grid,
 )
 from opengwasdb.layouts.dense.top_hits import write_top_hit_indexes_for_store
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
 from opengwasdb.model.enums import EafScope, coverage_for_layout
+from opengwasdb.model.sample_size import SampleSizeSource, StoredSampleSizes
 from opengwasdb.readers.column_map import ColumnMap
-from opengwasdb.readers.interface import SourceReader
 from opengwasdb.readers.registry import SourceSpec, open_source, open_source_flagging_unplaced
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.observed_maf_floor import with_release_floors
@@ -180,44 +181,22 @@ def _spill_column(
     tmp.replace(final)
 
 
-#: The name, after its column's index, of the file a column's stored N is spilled to.
-_SAMPLE_SIZE_SPILL = ".sample_size.npz"
-
-
-def _spill_sample_sizes(
-    spill_dir: Path, col_idx: int, rows: np.ndarray, n: np.ndarray, reader: SourceReader
-) -> None:
-    """Spill the N of the rows the column stores, in grid row order, and the column
-    ``reader`` read them from, beside its spill: only where a row holds one, so a source
-    with no N spills nothing, and its header is not read again (ADR 0117)."""
-    if bool(np.isnan(n).all()):
-        return
-    column = reader.sample_size_column
-    order = np.argsort(rows, kind="stable")
-    tmp = spill_dir / f"{col_idx}.sample_size.tmp.npz"
-    np.savez(tmp, rows=rows[order], n=n[order], column=np.array(column or ""))
-    tmp.replace(spill_dir / f"{col_idx}{_SAMPLE_SIZE_SPILL}")
-
-
 def _spilled_sample_sizes(
     spill_dir: Path, manifest_rows: Sequence[ManifestRow], analysis_index: Mapping[str, int]
 ) -> tuple[dict[int, StoredSampleSizes], dict[str, SampleSizeSource]]:
-    """Each Analysis's stored rows' N as Pass 2 spilled them (`_spill_sample_sizes`), by
+    """Each Analysis's stored rows' N as Pass 2 spilled them (`spill_sample_sizes`), by
     `analysis_index`, and where each Analysis's N came from, by id."""
     stored: dict[int, StoredSampleSizes] = {}
     sources: dict[str, SampleSizeSource] = {}
     for row in manifest_rows:
         col, column = analysis_index[row.trait_id], None
-        path = spill_dir / f"{col}{_SAMPLE_SIZE_SPILL}"
-        if path.exists():
-            with np.load(path) as data:
-                stored[col] = StoredSampleSizes(data["rows"], data["n"])
-                column = str(data["column"]) or None
+        spilled = read_spilled_sample_sizes(spill_dir, col)
+        if spilled is not None:
+            stored[col], column = spilled
         sources[row.trait_id] = SampleSizeSource(
             row.file_path, column, row.sample_size_exclusion_reason
         )
     return stored, sources
-
 
 
 def log_progress(
@@ -696,10 +675,10 @@ def _route_and_spill(
         )
         log_se_out_of_range(kept.se_out_of_range, where=where)
         _spill_stored(context.spill_dir, col_idx, placed.index, kept)
-        if placed.n is not None:
-            _spill_sample_sizes(
+        if placed.n is not None and holds_sample_size(placed.n):
+            spill_sample_sizes(
                 context.spill_dir, col_idx, placed.index[kept.stored], placed.n[kept.stored],
-                reader,
+                reader.sample_size_column,
             )
     return col_idx, int(kept.se_out_of_range.sum()), collided
 

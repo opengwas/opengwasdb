@@ -101,6 +101,7 @@ from opengwasdb.layouts.dense.constants import (
     dense_layout_records,
     dense_provenance_block,
 )
+from opengwasdb.layouts.dense.routed_read import open_analysis_reader, route_analysis
 from opengwasdb.layouts.dense.top_hits import write_top_hit_indexes_for_store
 from opengwasdb.layouts.hybrid.checkpoint import (
     AXIS,
@@ -181,6 +182,14 @@ from opengwasdb.layouts.hybrid.overflow_spills import (
     mark_column,
     overflow_spill_name,
     replace_overflow_spill,
+    spill_arrays,
+)
+from opengwasdb.layouts.hybrid.sample_size import (
+    component_encodings,
+    judge_hybrid_sample_sizes,
+    refuse_unkept,
+    spill_column_sizes,
+    write_dense_grid,
 )
 from opengwasdb.layouts.hybrid.unassociated import (
     UNASSOCIATED,
@@ -212,8 +221,8 @@ from opengwasdb.model.info_score_policy import (
 )
 from opengwasdb.model.maf_policy import MafPolicy, MafState
 from opengwasdb.model.p_value_test import PValueTest
+from opengwasdb.model.sample_size import SampleSizeJudgement, with_sample_size_scopes
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
-from opengwasdb.readers.interface import StreamTally
 from opengwasdb.readers.registry import open_source, open_source_flagging_unplaced
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
 from opengwasdb.store.observed_maf_floor import with_release_floors
@@ -278,10 +287,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# One column's off-reference spill: encoded uint64 keys, z, se, eaf, and the
-# side-file half of the hashed keys (row positions plus their raw strings).
-_OffReferenceSpill = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]
-# One column's Overflow rows: Variant Index, z, se and eaf.
+# One column's off-reference spill: encoded uint64 keys, z, se, eaf, the side-file half
+# of the hashed keys (row positions plus their raw strings), and each row's own N, NaN
+# where it reports none, or None where no row of the column reports one (ADR 0117).
+_OffReferenceSpill = tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str], np.ndarray | None
+]
 
 __all__ = [
     "build_hybrid_from_vcf_manifest",
@@ -321,14 +332,16 @@ def read_reference_panel_alids(panel_path: str | Path, *, cpras: bool = False) -
     """
     return set(iter_reference_alids(panel_path, cpras=cpras))
 
-_Component = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+#: One column's Dense rows: grid row, z, se, eaf, and each row's own N, as `Overflow`'s.
+_Component = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
 
 
 def _off_reference_spill(unmatched: Unmatched, gate: Gate) -> _OffReferenceSpill:
     """The associations the route table does not hold, one uint64 key per raw
     coordinate, their duplicates on that key resolved as an axis's are
     (`collapse_duplicates`): a conflicting key's rows are dropped and logged
-    by raw coordinate.
+    by raw coordinate. Each kept row's N goes with it (ADR 0117), the first row's where a
+    key's rows collapse.
 
     The reference never named them, so their shared index is assigned only by
     the fold. Only the hashed survivors need a raw string in the side file;
@@ -342,6 +355,7 @@ def _off_reference_spill(unmatched: Unmatched, gate: Gate) -> _OffReferenceSpill
             np.empty(0, dtype=np.float32),
             np.empty(0, dtype=np.int64),
             [],
+            None,
         )
     encoded = encode_fields(unmatched.chromosome, unmatched.position, unmatched.ref, unmatched.alt)
     found = collapse_duplicates(encoded.values, unmatched.z, unmatched.se)
@@ -355,12 +369,14 @@ def _off_reference_spill(unmatched: Unmatched, gate: Gate) -> _OffReferenceSpill
     lookup = encoded.hashed_lookup()
     hashed_index = np.flatnonzero(is_hashed(keys)).astype(np.int64)
     hashed_raw = [lookup[int(keys[position])] for position in hashed_index.tolist()]
-    return keys, z, se, eaf, hashed_index, hashed_raw
+    # A key whose rows collapse keeps its first row's N, as a placed index does.
+    n = None if unmatched.n is None else unmatched.n[keep]
+    return keys, z, se, eaf, hashed_index, hashed_raw, n
 
 
 def _routed_column(
     table: RouteTable, row: ManifestRow, gate: Gate, *, flags_unplaced: bool
-) -> RoutedColumn:
+) -> tuple[RoutedColumn, str | None]:
     """Read one study once through ``table``, ``gate`` judging each batch before it is
     matched and counting what the reader and the table left out.
 
@@ -368,20 +384,8 @@ def _routed_column(
     its raw position, as Pass 1 did, so the table keeps it where settlement found that
     position checks out against dbSNP and drops it as `hm_unplaced` where not (#542,
     spec §4.1)."""
-    reader = open_source(
-        row.source,
-        imputation_score_declaration=gate.rules.info.imputation_score_declaration,
-        flag_unplaced=flags_unplaced,
-    )
-    tally = StreamTally()
-    # The reader's own association batches where it offers them (#318).
-    routed = table.route_reader(
-        reader, tally, admit=gate.admit, imputation_scores=gate.reads_imputation_scores
-    )
-    gate.streamed(tally)
-    gate.reference_changed(routed.lift_reference_changed)
-    gate.unplaced_rows(routed.hm_unplaced, routed.hm_unplaced_verified)
-    return routed
+    reader = open_analysis_reader(row.source, gate, flags_unplaced=flags_unplaced)
+    return route_analysis(table, reader, gate), reader.sample_size_column
 
 
 def _resolve_column_hybrid(
@@ -395,13 +399,15 @@ def _resolve_column_hybrid(
     *,
     cpra_drops: Mapping[tuple[str, bool], str] | None = None,
     flags_unplaced: bool = False,
-) -> tuple[_Component, Overflow, _OffReferenceSpill]:
+) -> tuple[_Component, Overflow, _OffReferenceSpill, str | None]:
     """Stream one study once, routing each association to the dense fill
     (on-panel), the ragged overflow (off-panel), or -- when the route table does
     not hold its source coordinate at all -- an off-reference bucket keyed by
-    the raw coordinate. Returns ``(dense, overflow, off_reference)``,
-    each ``(index/key, z f32, se f32, eaf f32)`` with its duplicates resolved
-    (`collapse_duplicates`); ``eaf`` is NaN where the source reports no frequency (ADR 0036).
+    the raw coordinate. Returns ``(dense, overflow, off_reference, column)``,
+    each part ``(index/key, z f32, se f32, eaf f32, ..., n)`` with its duplicates
+    resolved (`collapse_duplicates`); ``eaf`` is NaN where the source reports no frequency
+    (ADR 0036), and ``n`` each row's own N, None where no row reports one (ADR 0117);
+    ``column`` names the source column the reader read N from.
 
     Every ``se`` is the source's: `_stored_parts` standardises all three parts
     by the row's phenotype SD, through `storable` (issue #18, ADR 0084). The
@@ -410,7 +416,7 @@ def _resolve_column_hybrid(
     association batches where it offers them, else one association at a time
     (`RouteTable.route_reader`).
     """
-    routed = _routed_column(table, row, gate, flags_unplaced=flags_unplaced)
+    routed, column = _routed_column(table, row, gate, flags_unplaced=flags_unplaced)
     dense, overflow = routed.placed
     for placed, alids in zip(routed.placed, axes, strict=True):
         record_duplicates(gate, placed, alids)
@@ -429,24 +435,29 @@ def _resolve_column_hybrid(
         collided, unmatched = unmatched.split(lift_collided)
         gate.unplaced_unmatched(collided, NO_LIFTED_AWAY, lift_collided, lifted=lifted)
     return (
-        (dense.index, dense.z, dense.se, dense.eaf),
-        (overflow.index, overflow.z, overflow.se, overflow.eaf),
+        (dense.index, dense.z, dense.se, dense.eaf, dense.n),
+        (overflow.index, overflow.z, overflow.se, overflow.eaf, overflow.n),
         _off_reference_spill(unmatched, gate),
+        column,
     )
 
 
 def _spill_hybrid_column(
     spill_dir: Path,
     col_idx: int,
-    dense: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    dense: _Component,
     overflow: Overflow,
     off_reference: _OffReferenceSpill,
+    column: str | None = None,
 ) -> None:
     """Spill one resolved study column: dense rows to ``{col}.npz`` (the layout the
     dense band-writer consumes), overflow to ``{col}.ovf.npz``, and off-reference
     associations -- keyed by one uint64 per raw source coordinate -- to
     ``{col}.unk.npz`` with a ``{col}.unk.raw`` side file for any key the packed
-    encoding could not represent.
+    encoding could not represent. Each part's rows' N goes with them: the Overflow's and
+    the off-reference rows' inside their spills, the Dense rows' to
+    ``{col}.sample_size.npz`` with the source column ``column`` it was read from, where
+    any row of the column holds one (`spill_column_sizes`, ADR 0117).
 
     Each spill is one cell per entry, and a column whose arrays disagree is
     refused before a file exists: the band-write phase reads each spill back as
@@ -454,22 +465,22 @@ def _spill_hybrid_column(
     variant (issue #392). The hashed arrays are the hashed subset's axis, not
     the column's."""
     _refuse_unpaired_spills(col_idx, dense, overflow, off_reference)
-    d_rows, d_z, d_se, d_eaf = dense
-    o_idx, o_z, o_se, o_eaf = overflow
+    d_rows, d_z, d_se, d_eaf, d_n = dense
     for suffix, arrs in (
         ("", {"rows": d_rows, "z": d_z, "se": d_se, "eaf": d_eaf}),
-        (OVERFLOW_SUFFIX, {"variant_index": o_idx, "z": o_z, "se": o_se, "eaf": o_eaf}),
+        (OVERFLOW_SUFFIX, spill_arrays(overflow)),
     ):
         final = spill_dir / f"{col_idx}{suffix}.npz"
         tmp = spill_dir / f"{col_idx}{suffix}.tmp.npz"
         np.savez(tmp, **arrs)
         tmp.replace(final)
     _spill_off_reference(spill_dir, col_idx, off_reference)
+    spill_column_sizes(spill_dir, col_idx, (d_rows, d_n), (overflow[4], off_reference[6]), column)
 
 
 def _refuse_unpaired_spills(
     col_idx: int,
-    dense: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    dense: _Component,
     overflow: Overflow,
     off_reference: _OffReferenceSpill,
 ) -> None:
@@ -479,38 +490,32 @@ def _refuse_unpaired_spills(
     would put a cell's statistic under another's variant. The hashed arrays are
     the hashed subset's axis, not the column's, and are not judged here.
     """
-    d_rows, d_z, d_se, d_eaf = dense
-    o_idx, o_z, o_se, o_eaf = overflow
-    u_keys, u_z, u_se, u_eaf = off_reference[:4]
-    require_parallel(
-        (("rows", d_rows), ("z", d_z), ("se", d_se), ("eaf", d_eaf)),
-        where=f"hybrid spill, analysis_index {col_idx}",
-    )
-    require_parallel(
-        (
-            ("variant_index", o_idx),
-            ("z", o_z),
-            ("se", o_se),
-            ("eaf", o_eaf),
-        ),
-        where=f"hybrid overflow spill, analysis_index {col_idx}",
-    )
-    require_parallel(
-        (("keys", u_keys), ("z", u_z), ("se", u_se), ("eaf", u_eaf)),
-        where=f"hybrid off-reference spill, analysis_index {col_idx}",
-    )
+    named = ("z", "se", "eaf", "n")
+    for first, part, where in (
+        ("rows", dense, "hybrid spill"),
+        ("variant_index", overflow, "hybrid overflow spill"),
+        ("keys", (*off_reference[:4], off_reference[6]), "hybrid off-reference spill"),
+    ):
+        require_parallel(
+            tuple(zip((first, *named), part, strict=True)),
+            where=f"{where}, analysis_index {col_idx}",
+        )
 
 
 def _spill_off_reference(
     spill_dir: Path, col_idx: int, off_reference: _OffReferenceSpill
 ) -> None:
-    """Spill the off-reference keys, if the column has any."""
-    u_keys, u_z, u_se, u_eaf, u_hashed_index, u_hashed_raw = off_reference
+    """Spill the off-reference keys, if the column has any, with their rows' N where a
+    row has one."""
+    u_keys, u_z, u_se, u_eaf, u_hashed_index, u_hashed_raw, u_n = off_reference
     if not len(u_keys):
         return
     final = spill_dir / f"{col_idx}.unk.npz"
     tmp = spill_dir / f"{col_idx}.unk.tmp.npz"
-    np.savez(tmp, keys=u_keys, z=u_z, se=u_se, eaf=u_eaf, hashed_index=u_hashed_index)
+    sizes: dict[str, Any] = {} if u_n is None else {"n": u_n}
+    np.savez(
+        tmp, keys=u_keys, z=u_z, se=u_se, eaf=u_eaf, hashed_index=u_hashed_index, **sizes
+    )
     tmp.replace(final)
     if len(u_hashed_index):
         _write_unknown_side_file(spill_dir, col_idx, u_hashed_raw)
@@ -563,7 +568,7 @@ def _route_and_spill_column(
         maf=context.maf_policies[row.trait_id],
     ).judging_positions_on(row.source_assembly)
     with context.record.gate(rules) as gate:
-        dense, overflow, off_reference = _resolve_column_hybrid(
+        dense, overflow, off_reference, column = _resolve_column_hybrid(
             context.table, row, gate, context.axes, context.folds, context.lifted_away,
             context.lift_collided, cpra_drops=context.cpra_drops,
             flags_unplaced=context.flags_unplaced,
@@ -571,7 +576,7 @@ def _route_and_spill_column(
         parts, left_out = _stored_parts(
             row.trait_id, PhenotypeSd.dividing_by(row.se_divisor), dense, overflow, off_reference
         )
-        _spill_hybrid_column(context.spill_dir, col_idx, *parts)
+        _spill_hybrid_column(context.spill_dir, col_idx, *parts, column)
         collided = gate.lift_collided_rows
     return col_idx, left_out[0], left_out[1], collided
 
@@ -585,7 +590,7 @@ def _stored_parts(
 ) -> tuple[tuple[_Component, Overflow, _OffReferenceSpill], tuple[int, int]]:
     """Each part of one column as `storable` returns it: the rows it stores,
     with their values. A spill holds rows, so a row not stored is left out, and
-    its frequency with it.
+    its frequency and its N with it (ADR 0117).
 
     The parts hold the source's SEs, and `storable` divides all three by the
     Analysis's ``phenotype_sd``, whichever component an association routes to
@@ -608,15 +613,15 @@ def _stored_parts(
         cells, rows = kept.cells, kept.stored
         return np.asarray(cells.z)[rows], np.asarray(cells.se)[rows], np.asarray(cells.eaf)[rows]
 
-    kept = judged("Dense", *dense[1:])
+    kept = judged("Dense", *dense[1:4])
     dense_left_out = int(kept.se_out_of_range.sum())
-    stored_dense = (dense[0][kept.stored], *values(kept))
-    kept = judged("Overflow", *overflow[1:])
+    stored_dense = (dense[0][kept.stored], *values(kept), _kept_sizes(dense[4], kept))
+    kept = judged("Overflow", *overflow[1:4])
     overflow_left_out = int(kept.se_out_of_range.sum())
-    stored_overflow = (overflow[0][kept.stored], *values(kept))
+    stored_overflow = (overflow[0][kept.stored], *values(kept), _kept_sizes(overflow[4], kept))
     kept = judged("off-reference", *off_reference[1:4])
     overflow_left_out += int(kept.se_out_of_range.sum())
-    keys, _, _, _, hashed_index, hashed_raw = off_reference
+    keys, _, _, _, hashed_index, hashed_raw, sizes = off_reference
     stored, position = kept.stored, np.cumsum(kept.stored) - 1
     hashed_kept = stored[hashed_index]
     stored_off_reference = (
@@ -624,10 +629,16 @@ def _stored_parts(
         *values(kept),
         position[hashed_index[hashed_kept]].astype(np.int64),
         [raw for raw, keep in zip(hashed_raw, hashed_kept.tolist(), strict=True) if keep],
+        _kept_sizes(sizes, kept),
     )
     return (stored_dense, stored_overflow, stored_off_reference), (
         dense_left_out, overflow_left_out
     )
+
+
+def _kept_sizes(n: np.ndarray | None, kept: Storable) -> np.ndarray | None:
+    """The N of the rows `storable` stores, None for a part whose rows report none."""
+    return None if n is None else np.asarray(n)[kept.stored]
 
 
 # ── Deep-phase helpers for the build entry point (issue #130) ────────────────
@@ -841,6 +852,15 @@ class _EncodingPlan:
 
     encoding: StoreEncoding
     effective_chunks: tuple[int, int]
+    #: The Analyses that keep their per-variant N, by `analysis_index` (ADR 0117), and
+    #: the `provenance.sample_size` block over both components: frozen with the plan,
+    #: because the Dense grid is written under it before the plan is marked.
+    keeps_n: tuple[int, ...] = ()
+    sample_size: dict[str, Any] | None = None
+
+    def components(self, encoding: StoreEncoding) -> tuple[StoreEncoding, StoreEncoding]:
+        """``encoding`` as the Dense Component and the root declare it (`component_encodings`)."""
+        return component_encodings(encoding, self.keeps_n)
 
 
 @dataclass(frozen=True)
@@ -873,6 +893,8 @@ class _ComponentResult:
     analyses: list[Analysis]
     info_counts: Mapping[str, AdmissionCounts] = field(default_factory=dict)
     cpra: CpraDeclarations | None = None
+    #: The root's `provenance.sample_size`, over both components (ADR 0117).
+    sample_size: dict[str, Any] | None = None
 
 
 def _open_dense_component(staged: StagedRelease) -> tuple[Path, StagedRelease]:
@@ -1600,19 +1622,34 @@ def _combine_overflow(
     Two raw keys the fold resolves to one ALID -- `A:G` and `G:A` -- or an
     off-reference entry reaching an index the column already holds, are rows
     of one (variant, Analysis). Rows that agree collapse
-    to the first, existing ones first; rows that disagree are dropped.
+    to the first, existing ones first; rows that disagree are dropped. Each kept row
+    keeps its own N (ADR 0117): the first row's, where rows collapse.
     """
     parts = [part for part in (ex, off) if part is not None]
     if not parts or (off is None and not needs_remap):
         return _FoldedOverflow(None, [], 0)
-    index, z, se, eaf = (np.concatenate(arrays) for arrays in zip(*parts, strict=True))
+    index, z, se, eaf = (
+        np.concatenate(arrays) for arrays in zip(*(part[:4] for part in parts), strict=True)
+    )
+    n = _joined_sizes(parts)
     found = collapse_duplicates(index, z, se)
     keep = found.keep
     return _FoldedOverflow(
-        (index[keep], z[keep], se[keep], eaf[keep]),
+        (index[keep], z[keep], se[keep], eaf[keep], None if n is None else n[keep]),
         index[found.dropped].tolist(),
         found.collapsed,
     )
+
+
+def _joined_sizes(parts: Sequence[Overflow]) -> np.ndarray | None:
+    """The N of ``parts``' rows concatenated, NaN for a part whose rows report none;
+    None where no part's do."""
+    if all(part[4] is None for part in parts):
+        return None
+    return np.concatenate([
+        np.full(len(part[0]), np.nan) if part[4] is None else np.asarray(part[4], np.float64)
+        for part in parts
+    ])
 
 
 def _load_fold_existing(ctx: _FoldContext, spill_dir: Path, col: int) -> Overflow | None:
@@ -1638,13 +1675,15 @@ def _load_off_reference(
         keys = data["keys"]
         u_z, u_se, u_eaf = data["z"], data["se"], data["eaf"]
         hashed_index = data["hashed_index"]
+        u_n = data["n"] if "n" in data.files else None
     canonical = CanonicalRawKeys(ctx.canonical_values, ctx.canonical_raw)
     raws = _verify_hashed_rows(spill_dir, col, keys, hashed_index, canonical)
     keep, shared = lookup_matched(ctx.table_keys, ctx.table_shared_index, keys)
     unresolved = _unresolved_keys(keys, hashed_index, raws, keep)
     if not len(keep):
         return None, unresolved
-    return (shared, u_z[keep], u_se[keep], u_eaf[keep]), unresolved
+    sizes = None if u_n is None else u_n[keep]
+    return (shared, u_z[keep], u_se[keep], u_eaf[keep], sizes), unresolved
 
 
 def _unresolved_keys(
@@ -2558,9 +2597,11 @@ def _assemble_overflow(
     options: _BuildOptions,
     *,
     consume_spills: bool = True,
+    keeps_n: Sequence[int] = (),
 ) -> _OverflowAssembled:
     """Phase - assemble the Ragged Overflow CSR from the per-column overflow
-    spills, in analysis order so CSR offsets align with analysis_index."""
+    spills, in analysis order so CSR offsets align with analysis_index; the Analyses
+    ``keeps_n`` names carry their rows' N (ADR 0117)."""
     log.info("Assembling Ragged Overflow CSR from %d columns", prepared.n_analyses)
     csr, overflow_has_eaf = assemble_overflow_csr(
         prepared.spill_dir,
@@ -2568,6 +2609,7 @@ def _assemble_overflow(
         prepared.partition.n_shared,
         n_workers=options.n_workers,
         consume_spills=consume_spills,
+        keeps_n=keeps_n,
     )
     return _OverflowAssembled(csr=csr, overflow_has_eaf=overflow_has_eaf)
 
@@ -2691,7 +2733,8 @@ def _flush_overflow_component(
     *,
     exact_se: bool = False,
 ) -> int:
-    """Flush the assembled overflow CSR's SE half into the zarr group the eaf
+    """Flush the assembled overflow CSR's `n` plane, where the root's plan declares one
+    (ADR 0117), and its SE half into the zarr group the eaf
     write created (with ``exact_se``, an Increment's `se_exact` too), build its
     top-hit index, and (ADR 0060) its by-variant index.
     The group already holds the frequency half; this adds to it rather than
@@ -2700,6 +2743,7 @@ def _flush_overflow_component(
     time (issue #221)."""
     log.info("Ragged Overflow CSR flush: start (%d associations)", csr.n_associations)
     started = time.monotonic()
+    csr.write_n_plane(staged.path, encoding)
     csr.flush_se(staged.path, encoding, se_coefficients=se_coefficients, exact_se=exact_se)
     log.info("Ragged Overflow CSR flush: done in %s", format_duration(time.monotonic() - started))
     n_overflow = csr.n_associations
@@ -2838,6 +2882,7 @@ def _write_shared_metadata(
         cpra=components.cpra,
         dbsnp_provenance=dbsnp_provenance,
         records=_build_records(prepared, options, collisions),
+        sample_size=components.sample_size,
     )
     analyses = components.analyses
     if components.cpra is not None:  # a 0.4.0 build records each Observed MAF Floor (#568)
@@ -3124,17 +3169,39 @@ def _plan_phase(
     """
     if state is not None and state.has("plan"):
         return _recorded_plan(state)
+    judged = _judge_sample_sizes(prepared, options)
     plan = _plan_joint_encoding(prepared, evidence, options)
+    write_dense_grid(prepared.dense_staged.arrays(mode="a"), judged, prepared.partition.n_panel)
+    plan = replace(plan, keeps_n=judged.flagged, sample_size=judged.provenance)
     if state is not None:
         write_json(
             state.path / PLAN,
             {
                 "encoding": plan.encoding.to_manifest(),
                 "effective_chunks": list(plan.effective_chunks),
+                "keeps_n": list(plan.keeps_n),
+                "sample_size": plan.sample_size,
             },
         )
         mark_phase(state.path, "plan")
     return plan
+
+
+def _judge_sample_sizes(prepared: _PreparedBuild, options: _BuildOptions) -> SampleSizeJudgement:
+    """Which Analyses keep their per-variant N, judged over both components' spills
+    after the fold (ADR 0117), before anything is written under the plan: an N below 1
+    stops the build here. An Increment keeps none yet, and is refused where one would."""
+    partition = prepared.partition
+    judged = judge_hybrid_sample_sizes(
+        prepared.spill_dir, prepared.analyses, prepared.manifest_rows,
+        (partition.panel_sorted, partition.shared_sorted), grid=options.cpra is not None,
+    )
+    if options.increment_of is not None:
+        refuse_unkept(
+            judged.flagged, prepared.analyses,
+            "an Increment cannot yet keep (opengwas/opengwasdb#586)",
+        )
+    return judged
 
 
 def _recorded_plan(state: CheckpointState) -> _EncodingPlan:
@@ -3143,6 +3210,8 @@ def _recorded_plan(state: CheckpointState) -> _EncodingPlan:
     return _EncodingPlan(
         encoding=StoreEncoding.from_manifest(recorded["encoding"]),
         effective_chunks=tuple(recorded["effective_chunks"]),
+        keeps_n=tuple(recorded.get("keeps_n", ())),
+        sample_size=recorded.get("sample_size"),
     )
 
 
@@ -3210,22 +3279,28 @@ def _tail_phase(
     manifest and analyses are rewritten. The `.ovf` plates survive a
     checkpointed run precisely so the CSR can be re-assembled here.
     """
-    overflow = _assemble_overflow(prepared, options, consume_spills=state is None)
+    overflow = _assemble_overflow(
+        prepared, options, consume_spills=state is None, keeps_n=plan.keeps_n
+    )
     analyses = _stamp_analyses(prepared, dense, overflow, evidence)
+    if options.cpra is not None:  # a 0.4.0 build says what its N are (ADR 0117)
+        analyses = with_sample_size_scopes(analyses, plan.keeps_n)
     _write_overflow_eaf_plane(prepared, plan, overflow)
     encoding, se_coefficients = _fit_joint_se(prepared, plan, overflow, options)
     left_out = routed.left_out
     # The Dense Component counts its own cells; the root both components, which
     # partition an Analysis's associations (issue #338, as ADR 0032's counts do).
     cpra = _hybrid_cpra_declarations(options.cpra, prepared.staged.path, routed.info_counts)
+    dense_encoding, root_encoding = plan.components(encoding)
     eaf_provenance = _finish_dense_component(
-        prepared, dense, with_se_out_of_range(analyses, left_out.dense), encoding, evidence,
-        options, cpra,
+        prepared, dense, with_se_out_of_range(analyses, left_out.dense), dense_encoding,
+        evidence, options, cpra,
     )
     overflow_left_out = left_out.overflow + overflow.csr.se_out_of_range
     return prepared, _ComponentResult(
         csr=overflow.csr,
-        encoding=encoding,
+        encoding=root_encoding,
+        sample_size=plan.sample_size,
         se_coefficients=se_coefficients,
         eaf_provenance=eaf_provenance,
         analyses=with_se_out_of_range(analyses, left_out.dense + overflow_left_out),
@@ -4387,6 +4462,7 @@ def _write_hybrid_manifest(
     cpra: CpraDeclarations | None = None,
     dbsnp_provenance: dict[str, Any] | None = None,
     records: Mapping[str, Any] | None = None,
+    sample_size: dict[str, Any] | None = None,
 ) -> None:
     provenance: dict[str, Any] = {
         "builder": (
@@ -4409,7 +4485,7 @@ def _write_hybrid_manifest(
     optional_blocks = {
         "eaf_orientation": eaf_provenance, "info_score": info_score, "maf": maf,
         "variant_reference": variant_reference, "column_map": column_map,
-        "dbsnp": dbsnp_provenance,
+        "dbsnp": dbsnp_provenance, "sample_size": sample_size,
         **(records or {}),
     }
     provenance.update({key: value for key, value in optional_blocks.items() if value is not None})

@@ -11,14 +11,17 @@ the stored-cell allowlist may name `APPLIED`
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+from opengwasdb.model.sample_size import whole_sample_sizes
 
 __all__ = [
     "OVERFLOW_SUFFIX",
@@ -31,14 +34,16 @@ __all__ = [
     "overflow_spill",
     "overflow_spill_name",
     "replace_overflow_spill",
+    "spill_arrays",
     "staged_overflow_spill",
 ]
 
 #: What names a column's Overflow spill beside its Dense one, `{col}.npz`.
 OVERFLOW_SUFFIX = ".ovf"
 
-#: One column's Overflow: `variant_index`, `z`, `se`, `eaf`, parallel.
-Overflow = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+#: One column's Overflow: `variant_index`, `z`, `se`, `eaf`, parallel, and each row's own
+#: N (NaN where it reports none), or None where no row of the column reports one (ADR 0117).
+Overflow = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
 
 
 def overflow_spill_name(col: int) -> str:
@@ -78,6 +83,7 @@ def load_overflow_spill(
     with np.load(path) as data:
         index = data["variant_index"].astype(np.int64)
         z, se, eaf = data["z"], data["se"], data["eaf"]
+        n = data["n"] if "n" in data.files else None
     if old_to_new is not None:
         index = old_to_new[index]
         if (index < 0).any():
@@ -85,7 +91,14 @@ def load_overflow_spill(
                 f"{path} holds {int((index < 0).sum())} row(s) on a variant the new "
                 "axis does not hold: the axis left out a variant that holds an association"
             )
-    return index, z, se, eaf
+    return index, z, se, eaf, n
+
+
+def spill_arrays(overflow: Overflow) -> dict[str, Any]:
+    """One column's Overflow as its spill names its arrays: `n` only where a row has one."""
+    index, z, se, eaf, n = overflow
+    arrays = {"variant_index": index, "z": z, "se": se, "eaf": eaf}
+    return arrays if n is None else {**arrays, "n": n}
 
 
 def mark_column(marker_dir: Path | None, col: int) -> None:
@@ -108,9 +121,8 @@ def replace_overflow_spill(
     """
     staged = staged_overflow_spill(spill_dir, col)
     tmp = staged.with_name(f"{staged.stem}.tmp.npz")
-    index, z, se, eaf = overflow
     try:
-        np.savez(tmp, variant_index=index, z=z, se=se, eaf=eaf)
+        np.savez(tmp, **spill_arrays(overflow))
         tmp.replace(staged)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -139,9 +151,12 @@ class _OverflowColumn:
     z: np.ndarray
     se: np.ndarray
     eaf: np.ndarray | None
+    #: Each row's whole N, for an Analysis that keeps its N (ADR 0117); None for every
+    #: other, whose cells hold the missing code.
+    n: np.ndarray | None = None
 
 
-def _assemble_overflow_column(task: tuple[int, str]) -> _OverflowColumn | None:
+def _assemble_overflow_column(task: tuple[int, str, bool]) -> _OverflowColumn | None:
     """Load and sort one ``.ovf.npz`` column. Runs in a forked worker.
 
     Returns `None` for a column with no spill file. The spill is *not* deleted
@@ -149,7 +164,7 @@ def _assemble_overflow_column(task: tuple[int, str]) -> _OverflowColumn | None:
     failure partway through combination cannot lose a spill that was never
     used.
     """
-    col, spill_dir = task
+    col, spill_dir, keeps_n = task
     path = overflow_spill(spill_dir, col)
     if not path.exists():
         return None
@@ -158,6 +173,7 @@ def _assemble_overflow_column(task: tuple[int, str]) -> _OverflowColumn | None:
         z = data["z"].astype(np.float32)
         se = data["se"].astype(np.float32)
         eaf = data["eaf"].astype(np.float32)
+        n = _kept_sizes(data, len(vi)) if keeps_n else None
     # Sort by variant_index for consistent within-analysis ordering (matches
     # the ragged BESD builder and lets top-hit CSR cross-validation searchsort).
     order = np.argsort(vi, kind="stable")
@@ -167,7 +183,16 @@ def _assemble_overflow_column(task: tuple[int, str]) -> _OverflowColumn | None:
         z=z[order],
         se=se[order],
         eaf=eaf[order] if has_eaf else None,
+        n=None if n is None else n[order],
     )
+
+
+def _kept_sizes(data: Any, n_rows: int) -> np.ndarray:
+    """A kept column's whole N (`whole_sample_sizes`, the one rounding), NaN where its
+    spill holds none: a flagged Analysis's Overflow rows may report no N at all."""
+    if "n" not in data.files:
+        return np.full(n_rows, np.nan)
+    return whole_sample_sizes(data["n"]).values
 
 
 def assemble_overflow_csr(
@@ -177,6 +202,7 @@ def assemble_overflow_csr(
     n_workers: int = 1,
     *,
     consume_spills: bool = True,
+    keeps_n: Collection[int] = (),
 ) -> tuple[RaggedCSRWriter, np.ndarray]:
     """Assemble the overflow CSR from per-column ``.ovf.npz`` spills, in analysis
     order (so CSR offsets align with analysis_index).
@@ -196,10 +222,15 @@ def assemble_overflow_csr(
     CSR, and the assembled writer lives only in memory, so the plates are its
     only durable input. The plates are read and combined identically either
     way -- the two differ in what is left on disk, not in what is written.
+
+    ``keeps_n`` names, by `analysis_index`, the Analyses that keep their per-variant N
+    (ADR 0117, the plan's `n_grid`): each gives the CSR its rows' whole N, and every
+    other Analysis none, whose cells the `n` plane holds as missing.
     """
     csr = RaggedCSRWriter(n_variants)
     column_has_eaf = np.zeros(n_analyses, dtype=bool)
-    tasks = ((col, str(spill_dir)) for col in range(n_analyses))
+    kept = frozenset(keeps_n)
+    tasks = ((col, str(spill_dir), col in kept) for col in range(n_analyses))
     for col, result in enumerate(ordered_map(_assemble_overflow_column, tasks, n_workers)):
         if result is None:
             csr.add_analysis(
@@ -211,7 +242,7 @@ def assemble_overflow_csr(
             continue
         column_has_eaf[col] = result.eaf is not None
         csr.add_analysis(
-            result.variant_index, result.z, result.se, eaf=result.eaf,
+            result.variant_index, result.z, result.se, eaf=result.eaf, n=result.n,
             phenotype_sd=PhenotypeSd.APPLIED,
         )
         if consume_spills:

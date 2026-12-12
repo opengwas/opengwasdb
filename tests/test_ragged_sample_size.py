@@ -461,7 +461,7 @@ def test_the_flag_on_an_esi_without_frequencies_fails(tmp_path: Path) -> None:
     assert not (tmp_path / "out.opengwasdb").exists()
 
 
-# ── SE stays float16 beside an `n` plane ────────────────────────────────────
+# ── An `n` plane leaves `se`'s coding to its measurements (ADR 0117, #586) ──
 
 
 def _se_measurements_that_choose_a_residual() -> SeMeasurements:
@@ -474,23 +474,25 @@ def _se_measurements_that_choose_a_residual() -> SeMeasurements:
     )
 
 
-def test_an_n_plan_keeps_se_float16_whatever_the_measurements_say() -> None:
+def test_an_n_plan_codes_se_as_the_measurements_say() -> None:
+    """ADR 0067 §4 kept `se` in `float16` beside an `n` plane; ADR 0117 lifts it."""
     measured = _se_measurements_that_choose_a_residual()
     without = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, se=measured))
     assert without.se.is_residual, "the measurements must choose a residual to mean anything"
     with_n = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, se=measured, n_plane=True))
-    assert with_n.se.kind == "float16"
+    assert with_n.se == without.se
 
 
-def test_the_loader_refuses_residual_se_beside_an_n_plan() -> None:
+def test_the_loader_reads_residual_se_beside_an_n_plan() -> None:
     block = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, n_plane=True)).to_manifest()
     block["se"] = {"kind": "int8_residual", "residual_range": 0.5}
-    with pytest.raises(UnsupportedEncoding, match="n plane requires float16 se"):
-        StoreEncoding.from_manifest(block)
+    plan = StoreEncoding.from_manifest(block)
+    assert plan.n == NEncoding() and plan.se.is_residual
 
 
-def test_the_validation_rule_names_residual_se_beside_an_n_plan() -> None:
-    """The rule itself, for a plan that reached validation without the loader."""
+def test_the_validation_rule_accepts_residual_se_beside_an_n_plan() -> None:
+    """The rule itself: an `n` plane beside a residual `se` is no fault of `encoding.n`,
+    while a plane its plan does not declare still is, so the rule can still fail."""
     from dataclasses import replace
 
     from opengwasdb.store_reader.encoding.plan import SeEncoding
@@ -502,14 +504,42 @@ def test_the_validation_rule_names_residual_se_beside_an_n_plan() -> None:
         StoreEncoding.decide(EncodingMeasurements(n_analyses=1, n_plane=True)),
         se=SeEncoding("int8_residual", 0.5),
     )
-    sequence = Target(
-        Kind.CSR, "data.zarr/ragged", group={"n": np.ones(1, dtype=np.uint32)}, encoding=plan
+    group = {"n": np.ones(1, dtype=np.uint32)}
+    sequence = Target(Kind.CSR, "data.zarr/ragged", group=group, encoding=plan)
+    assert [f.message for f in evaluate(encoding.RULES, [sequence]).of("encoding.n")] == []
+    undeclared = Target(
+        Kind.CSR, "data.zarr/ragged", group=group, encoding=replace(plan, n=None)
     )
-    result = evaluate(encoding.RULES, [sequence])
-    assert [f.message for f in result.of("encoding.n")] == [
-        "data.zarr/ragged declares an n plane beside se int8_residual, but an n plane "
-        "requires float16 se (ADR 0067 §4)"
+    assert [f.message for f in evaluate(encoding.RULES, [undeclared]).of("encoding.n")] == [
+        "data.zarr/ragged carries an n plane but the manifest declares none; a reader "
+        "following the plan would never read those sample sizes (ADR 0067)"
     ]
+
+
+def test_a_besd_build_with_an_n_plane_still_keeps_se_float16(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The BESD builder's own choice now that the format allows a residual beside `n`
+    (ADR 0067 §4, ADR 0117): it measures no SE residual for a release with a plane."""
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+
+    measured: list[bool] = []
+    real = RaggedCSRWriter.se_measurements
+
+    def spy(self: RaggedCSRWriter, encoding: StoreEncoding) -> SeMeasurements:
+        measured.append(True)
+        return real(self, encoding)
+
+    monkeypatch.setattr(RaggedCSRWriter, "se_measurements", spy)
+    reference = _reference(tmp_path)
+    _build_frequencies(tmp_path, eaf_reference=reference, name="without.opengwasdb")
+    assert measured, "a build without a plane measures the residual"
+    measured.clear()
+    table = _table(tmp_path, [("ENSG00000000100", "rs9000", "1000")])
+    out = _build_frequencies(tmp_path, eaf_reference=reference, sample_size_table=table)
+    assert measured == []
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["encoding"]["se"] == {"kind": "float16"} and "n" in manifest["encoding"]
 
 
 # ── N is exact at the precision boundaries ──────────────────────────────────

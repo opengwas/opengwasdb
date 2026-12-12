@@ -56,18 +56,22 @@ def captured_spills(monkeypatch: pytest.MonkeyPatch) -> Iterator[Spills]:
     spill = hybrid_build._spill_hybrid_column
     fold = hybrid_build._fold_unknown_spills
 
-    def capture(spill_dir, col_idx, dense, overflow, off_reference):
+    def capture(spill_dir, col_idx, dense, overflow, off_reference, column=None):
         spills["dense"][col_idx] = dict(
-            zip(("rows", "z", "se", "eaf"), (np.array(a, copy=True) for a in dense), strict=True)
+            zip(
+                ("rows", "z", "se", "eaf"),
+                (np.array(a, copy=True) for a in dense[:4]),
+                strict=True,
+            )
         )
         spills["overflow"][col_idx] = dict(
             zip(
                 ("variant_index", "z", "se", "eaf"),
-                (np.array(a, copy=True) for a in overflow),
+                (np.array(a, copy=True) for a in overflow[:4]),
                 strict=True,
             )
         )
-        keys, z, se, eaf, hashed_index, hashed_raw = off_reference
+        keys, z, se, eaf, hashed_index, hashed_raw, _ = off_reference
         spills["off_reference"][col_idx] = {
             "keys": np.array(keys, copy=True),
             "z": np.array(z, copy=True),
@@ -76,7 +80,7 @@ def captured_spills(monkeypatch: pytest.MonkeyPatch) -> Iterator[Spills]:
             "hashed_index": np.array(hashed_index, copy=True),
             "hashed_raw": np.array(hashed_raw, dtype=str),
         }
-        spill(spill_dir, col_idx, dense, overflow, off_reference)
+        spill(spill_dir, col_idx, dense, overflow, off_reference, column)
 
     def capture_fold(spill_dir, n_analyses, *args, **kwargs):
         fold(spill_dir, n_analyses, *args, **kwargs)

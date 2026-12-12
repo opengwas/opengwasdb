@@ -263,14 +263,9 @@ def _validate_z_overflow_table(
 def _validate_n_plan(
     group: Any, encoding: StoreEncoding, errors: list[str], *, label: str
 ) -> None:
-    """The `n` plane is present exactly when the plan declares it, in its dtype,
-    and only beside a `float16` `se` plane (ADR 0067 §4)."""
+    """The `n` plane is present exactly when the plan declares it, in its dtype. Beside
+    any `se` plan: ADR 0117 lifted ADR 0067 §4's rule that it needs `float16` SE."""
     present = "n" in group
-    if encoding.n is not None and encoding.se.is_residual:
-        errors.append(
-            f"{label} declares an n plane beside se {encoding.se.kind}, but an n plane "
-            "requires float16 se (ADR 0067 §4)"
-        )
     if encoding.n is None:
         if present:
             errors.append(

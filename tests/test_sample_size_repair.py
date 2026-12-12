@@ -26,6 +26,7 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+from opengwasdb.layouts.ragged.by_variant import build_variant_index, component_n_axis
 from opengwasdb.model.analyses import write_analysis_columns
 from opengwasdb.overview import refresh_overview_html
 from opengwasdb.store import sample_size_repair as repair_module
@@ -475,10 +476,11 @@ def test_the_command_refuses_with_exit_1(bare: Path, inputs: RepairInputs) -> No
 @pytest.fixture(scope="module")
 def hybrid(
     built: tuple[Path, Path], genome: Path, tmp_path_factory: pytest.TempPathFactory
-) -> Path:
-    """The study as a Hybrid on `none`'s sites, as `build-hybrid` writes it before #586:
-    with no N. `vary` spans both components, one row on the panel and four overflow, and
-    the panel's rows are not the shared axis's first, so `dense_to_shared` moves them."""
+) -> tuple[Path, Path]:
+    """(the study as `build-hybrid` writes it with N, the same release built without N)
+    on `none`'s sites: `vary` spans both components, one row on the panel and four
+    overflow, and the panel's rows are not the shared axis's first, so `dense_to_shared`
+    moves them."""
     tmp = tmp_path_factory.mktemp("repair-hybrid")
     manifest = built[0].parent.parent / "manifest.tsv"
     panel = tmp / "panel.tsv"
@@ -491,31 +493,79 @@ def hybrid(
         "--byte-genome", str(genome), "--dbsnp", dbsnp,
     ])
     assert extracted.exit_code == 0, extracted.output
-    store = tmp / "hybrid.opengwasdb"
+    with_n = tmp / "with-n" / "hybrid.opengwasdb"
     result = CliRunner().invoke(app, [
-        "build-hybrid", str(manifest), str(store), "--variant-reference", str(reference),
+        "build-hybrid", str(manifest), str(with_n), "--variant-reference", str(reference),
         "--byte-genome", str(genome), "--dbsnp", dbsnp, "--store-id", "h", "--release-id", "r",
-        "--admission-record", str(_record(store)),
+        "--admission-record", str(_record(with_n)),
     ])
     assert result.exit_code == 0, result.output
+    bare = tmp / "bare" / "hybrid.opengwasdb"
+    shutil.copytree(with_n, bare)
+    strip_hybrid_n(bare)
+    return with_n, bare
+
+
+def strip_hybrid_n(store: Path) -> None:
+    """A Hybrid as `build-hybrid` left it before #586: no `n` in either component, no
+    declaration, no `provenance.sample_size`, every Analysis `analysis_level`, and a
+    by-variant copy built from an Overflow with no `n` plane."""
+    shutil.rmtree(store / "dense" / "data.zarr" / "n")
+    shutil.rmtree(store / "data.zarr" / "ragged" / "n")
+    shutil.rmtree(store / "data.zarr" / "ragged" / "by_variant")
+    build_variant_index(store, n_axis=component_n_axis(store))
+    manifests = ((store / "manifest.json", "n"), (store / "dense" / "manifest.json", "n_grid"))
+    for path, key in manifests:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["encoding"][key]
+        data["provenance"].pop("sample_size", None)
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    n_rows = len(read_analyses(store / "analyses.tsv").rows)
+    scopes = {"sample_size_scope": ["analysis_level"] * n_rows}
+    write_analysis_columns(store / "analyses.tsv", scopes)
+    refresh_overview_html(store, read_analyses(store / "analyses.tsv"))
+
+
+#: Every array a Hybrid keeps N in.
+HYBRID_N = ("dense/data.zarr/n", "data.zarr/ragged/n", "data.zarr/ragged/by_variant/n")
+
+
+def _array(store: Path, relative: str) -> np.ndarray:
+    return np.asarray(zarr.open_array(str(store / relative), mode="r")[:])
+
+
+@pytest.fixture
+def bare_hybrid(hybrid: tuple[Path, Path], tmp_path: Path) -> Path:
+    store = tmp_path / "release" / "hybrid.opengwasdb"
+    shutil.copytree(hybrid[1], store)
     return store
 
 
-def test_prove_only_matches_every_row_of_a_hybrid_across_both_components(
-    hybrid: Path, genome: Path, built: tuple[Path, Path]
+def _hybrid_inputs(hybrid: tuple[Path, Path], genome: Path, manifest: Path) -> RepairInputs:
+    reference = hybrid[0].parent.parent / "panel.variant-ref.tsv.gz"
+    return RepairInputs(manifest, genome, study_dbsnp(genome), reference)
+
+
+def test_the_hybrid_fixture_is_a_release_with_n_and_its_twin_without(
+    hybrid: tuple[Path, Path],
 ) -> None:
-    reference = hybrid.parent / "panel.variant-ref.tsv.gz"
-    inputs = RepairInputs(
-        built[0].parent.parent / "manifest.tsv", genome, study_dbsnp(genome), reference,
-    )
-    dense_rows = len(np.load(hybrid / "dense" / "dense_to_shared.npy"))
-    assert dense_rows == 2
-    before = _digests(hybrid)
-    run = repair_sample_sizes(hybrid, inputs, prove_only=True)
+    with_n, bare = hybrid
+    assert len(np.load(with_n / "dense" / "dense_to_shared.npy")) == 2
+    assert _manifest(with_n / "dense")["encoding"]["n_grid"]["analysis_index"] == [1, 4, 5]
+    assert all((with_n / relative).is_dir() for relative in HYBRID_N)
+    assert not any((bare / relative).exists() for relative in HYBRID_N)
+    assert "n" not in _manifest(bare)["encoding"]
+    assert validate_store(bare).ok
+
+
+def test_prove_only_matches_every_row_of_a_hybrid_across_both_components(
+    hybrid: tuple[Path, Path], bare_hybrid: Path, genome: Path, inputs: RepairInputs
+) -> None:
+    before = _digests(bare_hybrid)
+    hybrid_inputs = _hybrid_inputs(hybrid, genome, inputs.manifest)
+    run = repair_sample_sizes(bare_hybrid, hybrid_inputs, prove_only=True)
     assert run.flagged == FLAGGED
     vary = next(a for a in run.analyses if a.analysis_id == "vary")
     assert (vary.rows_matched, vary.rows_unmatched, vary.cells_unreached) == (5, 0, 0)
-    assert _digests(hybrid) == before
-    assert _beside(hybrid) == []
-    with pytest.raises(SampleSizeRepairRefusal, match="#586"):
-        repair_sample_sizes(hybrid, inputs)
+    assert _digests(bare_hybrid) == before
+    assert _beside(bare_hybrid) == []
