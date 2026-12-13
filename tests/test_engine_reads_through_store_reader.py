@@ -153,6 +153,8 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/store/legacy_expected.py", "_ExpectedStoreQuery.__init__"),
         ("opengwasdb/store/legacy_quality.py", "_on_panel"),
         ("opengwasdb/store/observed_maf_floor.py", "grid_floors"),
+        ("opengwasdb/store/sample_size_repair.py", "DenseSink.stored"),
+        ("opengwasdb/store/sample_size_repair.py", "_grid_rows"),
         ("opengwasdb/validation/observed_view.py", "_Planes.__init__"),
         ("opengwasdb/validation/observed_view_hybrid.py", "_open_overflow"),
         ("opengwasdb/validation/observed_view_hybrid.py", "_DenseCodec.of"),

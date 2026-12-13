@@ -244,6 +244,9 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   so a repair on a host serving Stores holds a band, not the grid, and does not evict
   their cache (#586, for #588's OGS-00011 repair: about 45 GB of grid). A build still
   holds its columns in memory, 4 bytes a cell (8 for `build-dense-vcf`'s floats).
+- A 0.4.0 release built before this ADR gets its N without a rebuild:
+  `opengwasdb repair-sample-sizes` reads only the sources whose N vary, proves each row
+  against its stored cell, and swaps in a new release (#588, ADR 0118).
 - `complete-dense` and `complete-hybrid` do not yet carry N (#587), and refuse a source
   that keeps it, by name, before they write anything, at a start and a resume alike;
   before that refusal they wrote a release declaring N it did not

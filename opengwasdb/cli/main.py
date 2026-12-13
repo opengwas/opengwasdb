@@ -2863,6 +2863,81 @@ def recount_top_hits_command(store_path: Path) -> None:
     typer.echo(json.dumps(run.as_dict(), sort_keys=True))
 
 
+_REPAIR_PATH = Annotated[Path, typer.Argument(help="The 0.4.0 Store Release to repair.")]
+_REPAIR_MANIFEST = Annotated[
+    Path, typer.Argument(help="The build manifest the release was built from.")
+]
+_REPAIR_BYTE_GENOME = Annotated[
+    Path, typer.Option("--byte-genome", help="The Byte Genome the release was built against.")
+]
+_REPAIR_DBSNP = Annotated[
+    Path, typer.Option("--dbsnp", help="The derived dbSNP table the release was named from.")
+]
+_REPAIR_VARIANT_REFERENCE = Annotated[
+    Path | None,
+    typer.Option("--variant-reference", help="The build's Variant Reference, where it took one."),
+]
+_REPAIR_INTO = Annotated[
+    Path | None,
+    typer.Option("--into", help="Write the repaired copy to this new path, and swap nothing."),
+]
+_REPAIR_ANALYSES = Annotated[
+    str | None,
+    typer.Option("--analyses", help="With --into only: a comma-separated subset of analysis_id."),
+]
+_REPAIR_PROVE_ONLY = Annotated[
+    bool,
+    typer.Option(
+        "--prove-only",
+        help="Read, route, prove and judge every Analysis; stage, write and swap nothing.",
+    ),
+]
+_REPAIR_WORKERS = Annotated[
+    int, typer.Option("--n-workers", min=1, help="How many Analyses are read at once.")
+]
+
+
+@app.command("repair-sample-sizes")
+def repair_sample_sizes_command(
+    store_path: _REPAIR_PATH,
+    manifest: _REPAIR_MANIFEST,
+    byte_genome: _REPAIR_BYTE_GENOME,
+    dbsnp: _REPAIR_DBSNP,
+    variant_reference: _REPAIR_VARIANT_REFERENCE = None,
+    chain_file: _CHAIN_FILE_OPTION = None,
+    source_reader_capability: _SOURCE_READER_CAPABILITY_OPTION = None,
+    source_assembly: _SOURCE_ASSEMBLY_OPTION = None,
+    into: _REPAIR_INTO = None,
+    analyses: _REPAIR_ANALYSES = None,
+    n_workers: _REPAIR_WORKERS = 1,
+    prove_only: _REPAIR_PROVE_ONLY = False,
+) -> None:
+    """Write per-variant N into a 0.4.0 release built without it, as the N-aware builder
+    would have (issue #588, spec §21.4): re-read the Analyses whose source N varies,
+    prove every matched row against its stored cell, write the grid into a staged copy,
+    validate it and swap it in. Prints, as JSON, what it found per Analysis."""
+    from opengwasdb.store.sample_size_repair import (
+        RepairInputs,
+        SampleSizeRepairRefusal,
+        repair_sample_sizes,
+    )
+
+    inputs = RepairInputs(
+        manifest, byte_genome, dbsnp, variant_reference, chain_file,
+        source_reader_capability=source_reader_capability, source_assembly=source_assembly,
+    )
+    subset = None if analyses is None else [a for a in analyses.split(",") if a]
+    try:
+        run = repair_sample_sizes(
+            store_path, inputs, into=into, analyses=subset, n_workers=n_workers,
+            prove_only=prove_only,
+        )
+    except SampleSizeRepairRefusal as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(run.as_dict(), sort_keys=True))
+
+
 _CONVERT_LEGACY_OPTION = typer.Option(
     False,
     "--convert-legacy",

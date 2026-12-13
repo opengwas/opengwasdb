@@ -101,6 +101,7 @@ from opengwasdb.layouts.dense.constants import (
     dense_layout_records,
     dense_provenance_block,
 )
+from opengwasdb.layouts.dense.routed_read import open_analysis_reader, route_analysis
 from opengwasdb.layouts.dense.sample_size import SAMPLE_SIZE_SPILL
 from opengwasdb.layouts.dense.top_hits import write_top_hit_indexes_for_store
 from opengwasdb.layouts.hybrid.checkpoint import (
@@ -234,7 +235,6 @@ from opengwasdb.model.sample_size import (
     with_sample_size_scopes,
 )
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
-from opengwasdb.readers.interface import StreamTally
 from opengwasdb.readers.registry import open_source, open_source_flagging_unplaced
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
 from opengwasdb.store.observed_maf_floor import with_release_floors
@@ -397,20 +397,8 @@ def _routed_column(
     its raw position, as Pass 1 did, so the table keeps it where settlement found that
     position checks out against dbSNP and drops it as `hm_unplaced` where not (#542,
     spec §4.1)."""
-    reader = open_source(
-        row.source,
-        imputation_score_declaration=gate.rules.info.imputation_score_declaration,
-        flag_unplaced=flags_unplaced,
-    )
-    tally = StreamTally()
-    # The reader's own association batches where it offers them (#318).
-    routed = table.route_reader(
-        reader, tally, admit=gate.admit, imputation_scores=gate.reads_imputation_scores
-    )
-    gate.streamed(tally)
-    gate.reference_changed(routed.lift_reference_changed)
-    gate.unplaced_rows(routed.hm_unplaced, routed.hm_unplaced_verified)
-    return routed, reader.sample_size_column
+    reader = open_analysis_reader(row.source, gate, flags_unplaced=flags_unplaced)
+    return route_analysis(table, reader, gate), reader.sample_size_column
 
 
 def _resolve_column_hybrid(
