@@ -32,7 +32,11 @@ def _cli(*args: str) -> str:
     return result.stdout
 
 
-def _source_record(source: Path, reference: Path, dbsnp: Path, output: Path) -> Path:
+def _source_record(
+    source: Path, reference: Path, dbsnp: Path, output: Path, *, panel: Path | None = None,
+) -> Path:
+    """The attestation an Increment of `source` is built with (ADR 0112 §11); `panel` the
+    reference panel `source` was built with, if one."""
     manifest = open_release(source).manifest
     provenance = manifest.provenance
     output.write_text(json.dumps({
@@ -46,7 +50,7 @@ def _source_record(source: Path, reference: Path, dbsnp: Path, output: Path) -> 
                         for key, path in dbsnp_input_paths(dbsnp).items()},
         "source_assembly": "GRCh38",
         "variant_reference_sha256": compute_file_sha256(reference),
-        "reference_panel_sha256": None,
+        "reference_panel_sha256": None if panel is None else compute_file_sha256(panel),
         "ld_panel_digest": provenance["completion"]["ld_panel_digest"],
         "attested_by": "fixture",
         "evidence": {"fixture": "native CPRA add"},

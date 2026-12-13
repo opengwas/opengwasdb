@@ -14,3 +14,9 @@ the LD block (all given to its fit), and `r2_pred_scoring`, how its fills were s
 counts. Releases completed earlier have neither column and still validate. The CPRA
 checkpoint format is now 8; a format-7 checkpoint is refused by name, since its fills were
 fitted without each tag's N.
+
+`splice-release` and `build-hybrid --increment-of` carry per-variant N, where they refused a
+release that keeps it: an Increment keeps its own Analyses' N, and a splice carries each kept
+and added `variant_level` Analysis's Dense grid column and Overflow `n` segment, re-indexed, and
+proves them against SOURCE and the Increment. A splice that drops every Analysis keeping N
+publishes a release declaring none.

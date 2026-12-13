@@ -219,11 +219,10 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   a Ragged release's, built, completed or repaired in place, is written by one function,
   `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which takes only valid
   `uint32` codes and refuses a float N or the code 0.
-- Splice and Increment do not yet carry N, and refuse a release that keeps it, naming
-  #587: they take only a Reference-Completed Hybrid, and only
-  #587 makes completion keep N, so carrying N through them is #587's, beside
-  completion's. An Increment of a Hybrid whose Analyses would keep N is refused for the
-  same reason.
+- Splice and Increment carry N (#587, amending this consequence, which had them refuse
+  a release keeping it): an Increment keeps its own Analyses' N, built and completed as
+  any Hybrid, and a splice carries each kept and added `variant_level` Analysis's grid
+  column and Overflow segment, proving them against their sources (ADR 0112 §4).
 - A 0.4.0 `build-ragged-ssf` release (#586) keeps the same N in its `n` plane, by the
   same judge, on each Analysis's stored rows after Admission, the lift and duplicate
   collapse (a collapsed site keeps its first row's N); its plan declares `encoding.n`

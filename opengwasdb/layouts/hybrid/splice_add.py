@@ -791,6 +791,13 @@ KEYED_RECORDS: Mapping[tuple[str, ...], tuple[str, str] | None] = {
 #: Each Analysis's effective assembly, which an attestation may give for SOURCE (§3).
 _ASSEMBLY = (BUILD_INPUTS, "source_assembly")
 
+#: The per-Analysis lists keyed by `analysis_id` that hold a record only for some
+#: Analyses: those keeping per-variant N, and those excluded from it (ADR 0117). A side
+#: without the list holds no such Analysis, so each side's are appended as they are (#587).
+SPARSE_RECORDS: tuple[tuple[str, ...], ...] = (
+    ("sample_size", "analyses"), ("sample_size", "excluded"),
+)
+
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
 INDEXED_RECORDS = (("completion", "se_out_of_range"), ("completion", "crossover_overwritten"))
 
@@ -829,9 +836,36 @@ def appended_provenance(
         if path[0] == "eaf_orientation" and orientation:
             mine = [{**record, **orientation} for record in mine]
         _put(out, path, [*theirs, *mine])
+    for path in SPARSE_RECORDS:
+        _join_sparse(out, increment, path, ids)
     for path in INDEXED_RECORDS:
         _join_indexed(out, increment, path)
     return out
+
+
+def _join_sparse(
+    out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
+    ids: Membership,
+) -> None:
+    """A `SPARSE_RECORDS` list: SOURCE's kept records, then the Increment's, each naming an
+    Analysis of its own side, or refused; left out where neither side holds one."""
+    theirs, mine = _at(out, path), _at(increment, path)
+    if theirs is None and mine is None:
+        return
+    _require_own(theirs or [], "SOURCE", ids.kept, path)
+    _require_own(mine or [], "the Increment", ids.added, path)
+    _put(out, path, [*(theirs or []), *(mine or [])])
+
+
+def _require_own(
+    records: list[Any], side: str, own: Sequence[str], path: tuple[str, ...]
+) -> None:
+    named = {record["analysis_id"] for record in records} - set(own)
+    if named:
+        raise AddRefused(
+            f"provenance {'.'.join(path)}: {side}'s records name {sorted(named)}, none of "
+            "its Analyses"
+        )
 
 
 def _joined_records(
@@ -898,7 +932,7 @@ def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple
 
 
 #: `KEYED_RECORDS`' paths, as tuples of keys.
-_KNOWN = frozenset(KEYED_RECORDS)
+_KNOWN = frozenset(KEYED_RECORDS) | frozenset(SPARSE_RECORDS)
 
 
 def follows_membership(value: Any) -> bool:
