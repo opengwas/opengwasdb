@@ -21,8 +21,14 @@ from typing import Any
 import numpy as np
 
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
+from opengwasdb.completion.checkpoint import SCORING_METHODS
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
-from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS, N_BELOW_FLOOR
+from opengwasdb.completion.schema import (
+    COMPLETION_QUALITY_COLUMNS,
+    N_BELOW_FLOOR,
+    N_OBSERVED,
+    R2_PRED_SCORING,
+)
 from opengwasdb.completion.se_out_of_range import LeftOut
 from opengwasdb.encoding.r2_pred import dropped_codes, score_plane_problem
 from opengwasdb.index.release_index import QUALITY_COUNTS, QUALITY_FLOORED_COUNTS, ReleaseIndex
@@ -1194,6 +1200,28 @@ def _validate_completion_quality_table(
             f"completion_quality has {out_of_range} row(s) with analysis_index "
             f"outside analyses.tsv's range [0, {n_analyses})"
         )
+    _validate_audit_columns(index, cols, errors)
+
+
+def _validate_audit_columns(index: ReleaseIndex, cols: set[str], errors: list[str]) -> None:
+    """A table with #587's audit columns holds both, and each row's agree with its counts:
+    a release completed before #587 has neither, and is not judged by them."""
+    audit = {N_OBSERVED, R2_PRED_SCORING}
+    if not audit & cols:
+        return
+    if not audit <= cols:
+        errors.append(
+            f"completion_quality has {', '.join(sorted(audit & cols))} without "
+            f"{', '.join(sorted(audit - cols))}: a 0.4.0 completion writes both (#587)"
+        )
+        return
+    methods = tuple(SCORING_METHODS.values())
+    for fault, count in index.completion_quality_audit_faults(methods).items():
+        if count:
+            errors.append(
+                f"completion_quality has {count} row(s) with {fault} (spec §12.2; "
+                f"a scoring method is one of {', '.join(methods)}, NULL where none scored)"
+            )
 
 
 #: The rules about the metadata completion writes beside the mask.

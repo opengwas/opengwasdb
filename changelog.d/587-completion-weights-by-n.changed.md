@@ -7,3 +7,10 @@ completes exactly as before. The completed release keeps the N: a Dense release'
 Hybrid Dense Component's, `n` grid on the completed axis, with the missing code at every
 imputed cell, and a Hybrid's rebuilt Overflow `n` plane; a crossover takes its N into the
 Dense grid. `complete-dense` no longer copies the source's `encoding.n_grid` without the grid.
+
+Each 0.4.0 `completion_quality` row now records `n_observed`, the Analysis's observed tags in
+the LD block (all given to its fit), and `r2_pred_scoring`, how its fills were scored
+(`exact`, or NULL where none were); `validate` refuses a row whose audit disagrees with its
+counts. Releases completed earlier have neither column and still validate. The CPRA
+checkpoint format is now 8; a format-7 checkpoint is refused by name, since its fills were
+fitted without each tag's N.

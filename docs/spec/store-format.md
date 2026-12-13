@@ -3435,6 +3435,17 @@ after `n_missing` in a 0.4.0 completion, and a 0.4.0 table without it is refused
 `completion.quality_table`); a 0.3 completion's table and `analyses.tsv` have neither
 column, and are unchanged.
 
+So that each (Analysis, LD block) can be audited (#587), a 0.4.0 completion's row also
+records, after `n_below_floor`, `n_observed INTEGER NOT NULL`, the Analysis's observed
+tags in the block, every one of which its fit was given, and `r2_pred_scoring TEXT`, how
+its fills' `r2_pred` was scored: `exact` (the score above, on the fit's own components;
+the only method there is) wherever the block's fills were scored, and NULL where none
+was (fewer than four tags, a fit that failed its gate, or nothing to fill). A row with
+imputed cells and no method, a method no completion writes, a scored row with no
+observed tag, a negative `n_observed`, or one audit column without the other is refused
+(§20.0 `completion.quality_table`). A table written before #587 has neither column and
+is read as it is: those releases record no audit.
+
 A Hybrid's
 crossover takes each cell it overwrites off the totals and the manifest's counts once,
 from one read of the cells' status before it writes, and derives `eaf_scope` again from
@@ -5053,7 +5064,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `clumps.counts` | release | check | for each clumped Analysis, `n_loci_5e8` equals its rows whose `lead` is their own offset and `n_unclumped_5e8` its rows marked −1 or −3, both non-negative integers with `n_loci_5e8 + n_unclumped_5e8 ≤ n_hits_5e8`; a Hybrid's, in its one `analyses.tsv`, count both components' rows; each entry's `rows_absent` and `rows_ambiguous` equal the markers' counts. Catches counts that disagree with the arrays they count, imputed rows counted as unclumped, a Hybrid that counts one component, and more loci than hits |
 | `clumps.reclump` | grid, sequence | check | runs only when `validate` is given the LD Stores (`--ld-store ANCESTRY=PATH`, each recorded Y Store with `--ld-store-y ANCESTRY=PATH` and each recorded MT Store with `--ld-store-mt ANCESTRY=PATH`), and is recorded as not run otherwise, which is not a pass. An ancestry whose recorded Y or MT Store is not given is not re-clumped, and the finding says so. Each given store's recomputed `provenance_sha256` equals its entry's; and for a seeded sample of clumped Analyses (at most 25 of those whose ancestry was given, drawn with the run's fidelity seed, `validate --fidelity-seed`, 0 unless given), clumped again from that LD Store as §18.1 says, `lead` and `r` agree row for row. The finding names the seed and the sample. It re-clumps with the step's own code (`opengwasdb.clumps.compute_clumps`), so it catches arrays changed after they were written, or clumped against another LD Store, not a defect in the step itself, which would write and re-derive the same wrong arrays; `clumps.greedy` and the tests' independent re-clump are the checks of the step. Catches the wrong LD Store, an absent row made its own lead, a present row marked absent, and a sign not flipped where a translated indel's A1 swaps |
 | `by_variant.sample` | sequence | check | sampled index cells hold the codes and exact values the sequence holds |
-| `completion.quality_table` | grid, sequence | check | the `completion_quality` table is complete, carries the columns its format writes (`n_below_floor` from 0.4.0), and names real Analyses |
+| `completion.quality_table` | grid, sequence | check | the `completion_quality` table is complete, carries the columns its format writes (`n_below_floor` from 0.4.0), and names real Analyses; where it has #587's `n_observed` and `r2_pred_scoring`, it has both, each `n_observed` is at least 0, each method is `exact` or NULL, a row with imputed cells names one, and a scored row has an observed tag (§12.2) |
 | `completion.below_floor_total` | grid, sequence | check | on a 0.4.0 completed component, each Analysis's `completion_n_below_floor_total` is a count, no greater than its quality rows' `n_below_floor` sum and no less than the largest one row's, and, where it has one row, equal to it; each less the skipped cells a Hybrid's crossover overwrote, which a 0.4.0 `crossover_overwritten` must record as `n_below_floor` (§12) |
 | `completion.n_missing_column` | grid, sequence | check | `analyses.tsv` carries `completion_n_imputed_total` and `completion_n_missing_total`; the rules judging each total skip a table without it |
 | `rho.members` | grid | check | a Rho Matrix records its provenance and carries its arrays |

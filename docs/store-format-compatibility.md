@@ -43,7 +43,7 @@ on the resulting CPRA axis, and records the Increment's content fingerprint in i
 lineage. When the splice keeps every SOURCE Analysis, both manifests carry the sum of
 the two builds' Admission totals.
 
-Dense 0.4.0 completion reuses format 7 block checkpoints after verifying the
+Dense 0.4.0 completion reuses format 8 block checkpoints after verifying the
 source identity, Byte Genome sequence digest and LD Reference Panel digest.
 Older CPRA checkpoints require a fresh completion, and the refusal names the
 format found. The 0.3 series uses format 4 block checkpoints. Both formats moved
@@ -54,8 +54,11 @@ fills were scored on the block's 95% eigensystem, not on the components the fit 
 and a release mixing the two would hold scores that mean different things. A 0.4.0
 completed release scored on the fit's components records
 `provenance.completion.r2_pred_basis: "fit_components"`; one without the key was
-scored on the 95% basis. Neither moves `format_version`: the array and its codes are
-read the same way.
+scored on the 95% basis. It moved to 8 with #587: a format-7 checkpoint's fills were
+fitted at `reference_n` for every tag, where a `variant_level` Analysis of a Dense release
+or Hybrid Dense Component is now fitted at each tag's N, and its rows record no
+`n_observed` or `r2_pred_scoring`. None of these moves `format_version`: the array and
+its codes are read the same way, and a table without the two audit columns is still read.
 
 **Epic #556 replaces a 0.4.0 Reference-Completed component's `imputed` mask with
 `r2_pred`, and `format_version` stays 0.4.0** (owner ruling 6, 6 December 2026;

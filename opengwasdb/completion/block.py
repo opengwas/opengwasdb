@@ -31,6 +31,7 @@ from opengwasdb.build.phenotype_sd import usable_sample_sizes
 from opengwasdb.completion.checkpoint import (
     BLOCK_FILL_DTYPE,
     BLOCK_SKIP_DTYPE,
+    SCORING_METHODS,
     BlockCompletionResult,
     OwnedFrequencies,
     QualityRow,
@@ -106,6 +107,8 @@ class BlockAnalysisResult:
     fills: np.ndarray
     n_missing: int
     below_floor: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
+    #: Whether its fills were scored (`_scored_fills`), which `completion_quality` records.
+    scored: bool = False
 
 
 def _region_capped_array(
@@ -423,7 +426,7 @@ def _scored_fills(
     fills["r2_code"] = codes[keep]
     return BlockAnalysisResult(
         pearson_r=float(corr), fills=fills, n_missing=len(candidates) - len(fills),
-        below_floor=observed.below_floor,
+        below_floor=observed.below_floor, scored=True,
     )
 
 
@@ -830,4 +833,9 @@ def _owned_rows(
     fills["z"] = prepared["z"]
     fills["se"] = prepared["se"]
     fills["r2_code"] = prepared["r2_code"]
-    return fills, QualityRow(ai, result.pearson_r, len(fills), n_missing, len(below)), below
+    quality = QualityRow(
+        ai, result.pearson_r, len(fills), n_missing, len(below),
+        n_observed=int(np.count_nonzero(~missing)),
+        r2_pred_scoring=SCORING_METHODS[1] if result.scored else None,
+    )
+    return fills, quality, below

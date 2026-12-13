@@ -396,9 +396,27 @@ def test_complete_dense_weights_a_flagged_analysis_s_fit_and_score_by_its_tags_n
         cpra: int(tags[cpra]["n"]) if cpra in tags else N_MISSING for cpra in stored
     }
     assert targets <= stored.keys()
+    # #587's fourth criterion: each (Analysis, block) row says how many tags its fit was
+    # given and how its fills were scored.
+    assert _audit(completed) == {"lown": (7, "exact"), "flat": (7, "exact")}
     from opengwasdb.validation import validate_store
 
     assert validate_store(completed).errors == []
+
+
+def _audit(store: Path) -> dict[str, tuple[int, str | None]]:
+    """Each Analysis's `completion_quality` row of the one block, as (n_observed,
+    r2_pred_scoring)."""
+    import sqlite3
+    from contextlib import closing
+
+    ids = list(analyses_column(store, "analysis_id"))
+    with closing(sqlite3.connect(store / "index.sqlite")) as db:
+        return {
+            ids[int(a)]: (int(n), scoring) for a, n, scoring in db.execute(
+                "SELECT analysis_index, n_observed, r2_pred_scoring FROM completion_quality"
+            )
+        }
 
 
 def test_complete_dense_completes_an_unflagged_analysis_as_without_n(

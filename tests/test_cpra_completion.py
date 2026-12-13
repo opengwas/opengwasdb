@@ -615,6 +615,36 @@ def test_validate_requires_a_0_4_0_quality_table_to_count_its_skips(
     assert "missing columns: n_below_floor" in finding
 
 
+@pytest.mark.parametrize(("edit", "fault"), [
+    ("UPDATE completion_quality SET r2_pred_scoring = 'approximate'",
+     "unknown r2_pred_scoring"),
+    ("UPDATE completion_quality SET r2_pred_scoring = NULL WHERE n_imputed > 0",
+     "imputed cells with no r2_pred_scoring"),
+    ("UPDATE completion_quality SET n_observed = -1", "negative n_observed"),
+    ("UPDATE completion_quality SET n_observed = 0 WHERE r2_pred_scoring IS NOT NULL",
+     "scored with no observed tag"),
+    ("ALTER TABLE completion_quality DROP COLUMN n_observed", "without n_observed"),
+])
+def test_validate_holds_each_quality_row_s_audit_to_its_counts(
+    completed: Path, genome: Path, edit: str, fault: str
+) -> None:
+    """A 0.4.0 completion's `completion_quality` records, per (Analysis, block), the tags
+    its fit was given and how its fills were scored (#587): `validate` fails a row whose
+    audit cannot be what the completion wrote, by name."""
+    import sqlite3
+
+    with closing(sqlite3.connect(completed / "index.sqlite")) as db:
+        rows = db.execute(
+            "SELECT n_imputed, n_observed, r2_pred_scoring FROM completion_quality"
+        ).fetchall()
+        assert any(i > 0 and n == 3 and m == "exact" for i, n, m in rows), rows
+        db.execute(edit)
+        db.commit()
+    verdict = validate_store(completed, byte_genome=genome)
+    assert "completion.quality_table" in verdict.failed(), verdict.findings
+    assert any(fault in finding for finding in messages(verdict, "completion.quality_table"))
+
+
 def test_validate_fails_a_skip_total_its_quality_rows_cannot_hold(
     completed: Path, genome: Path
 ) -> None:
@@ -781,14 +811,18 @@ def test_a_capped_completion_fits_on_at_most_its_cap_and_resumes_with_it(
 def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> None:
     """Format 4 settled indels through a stale table; format 5's fills carry no
     r2_code (#557); format 6's were scored on the 95% basis, not the components the fit
-    kept (#579). A resume refuses each, naming the format it found."""
+    kept (#579); format 7's were fitted without each tag's per-variant N and its rows
+    count no `n_observed` (#587). A resume refuses each, naming the format it found."""
     path = checkpoint / "build_params.json"
     original = path.read_bytes()
-    for old, why in ((4, "stale cached table"), (5, "no r2_pred code"), (6, "95% basis")):
+    for old, why in (
+        (4, "stale cached table"), (5, "no r2_pred code"), (6, "95% basis"),
+        (7, "fitted without each tag's per-variant N"),
+    ):
         path.write_text(json.dumps({**params, "checkpoint_format": old}))
         before = _checkpoint_bytes(checkpoint)
         with pytest.raises(
-            ValueError, match=f"CPRA checkpoint format {old}; this version needs 7 .*{why}"
+            ValueError, match=f"CPRA checkpoint format {old}; this version needs 8 .*{why}"
         ):
             resume_dense_completion(checkpoint)
         assert _checkpoint_bytes(checkpoint) == before
@@ -809,17 +843,19 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
 
 def _assert_uncounted_block_refused(checkpoint: Path) -> None:
     """A 0.4.0 block checkpoint whose rows do not count their targets below the floor is
-    refused by name at the merge, never read as counting none (#565)."""
+    refused by name at the merge, never read as counting none (#565); nor one whose rows
+    record no observed tags or scoring method, never read as no tags and no score (#587)."""
     block = sorted((checkpoint / "blocks").glob("*.npz"))[0]
     saved = block.read_bytes()
-    with np.load(block, allow_pickle=False) as arrays:
-        kept = {name: arrays[name] for name in arrays.files if name != "q_nfloor"}
-    assert len(kept) < len(arrays.files), "fixture: a 0.4.0 checkpoint counts its skips"
-    with open(block, "wb") as handle:
-        np.savez(handle, **kept)
-    with pytest.raises(ValueError, match=r"LD block .* holds no q_nfloor"):
-        resume_dense_completion(checkpoint)
-    block.write_bytes(saved)
+    for dropped in ("q_nfloor", "q_nobs", "q_scoring"):
+        with np.load(block, allow_pickle=False) as arrays:
+            kept = {name: arrays[name] for name in arrays.files if name != dropped}
+        assert len(kept) < len(arrays.files), f"fixture: a 0.4.0 checkpoint holds {dropped}"
+        with open(block, "wb") as handle:
+            np.savez(handle, **kept)
+        with pytest.raises(ValueError, match=rf"LD block .* holds no {dropped}"):
+            resume_dense_completion(checkpoint)
+        block.write_bytes(saved)
 
 
 def assert_resume_refuses_changed_floors(

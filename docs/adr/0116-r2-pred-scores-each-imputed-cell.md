@@ -35,8 +35,12 @@ shared contract the later tickets build on.
   per-variant N a Dense release or a Hybrid's Dense Component keeps (ADR 0117), by the
   same code path Ragged completion uses: the fit and the score weight each tag by
   `a = min(1, n / reference_n)`, and an Analysis that keeps no N completes bit for bit as
-  before. The completed release keeps the N (spec §12.2). Still unreleased, so amended in
-  place.
+  before. The completed release keeps the N (spec §12.2). Each `completion_quality`
+  row records `n_observed`, the tags the fit was given, and `r2_pred_scoring`, the score's
+  method (`exact`, the only one; NULL where none was scored), so a block scored any other
+  way could be told apart. The CPRA checkpoint format moves from 7 to 8, and a format-7
+  checkpoint, fitted at `reference_n` and counting neither, is refused by name. Still
+  unreleased, so amended in place.
 
 What this ADR changes in other documents:
 
