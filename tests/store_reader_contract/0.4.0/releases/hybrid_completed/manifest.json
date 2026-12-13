@@ -20,6 +20,9 @@
       "kind": "int8_residual",
       "residual_range": 0.5
     },
+    "n": {
+      "kind": "uint32"
+    },
     "se": {
       "kind": "int8_residual",
       "residual_range": 1.0
@@ -78,9 +81,9 @@
       "ancestry": "EUR",
       "component_completed": "dense",
       "ld_panel_ancestry_dir": "/store-reader-contract/build/inputs/panel/EUR",
-      "ld_panel_digest": "9f6a495980750108934620d432ccdb214eadc7ba44cb1e6fbf4f81988b912a06",
+      "ld_panel_digest": "3409378932d0c67116ce51975703d1b356c91e3cd54ba02d80aa3c8c7801c8ec",
       "ld_panel_format": "cpra_native 1.0.0",
-      "ld_panel_id": "sha256:9f6a495980750108",
+      "ld_panel_id": "sha256:3409378932d0c671",
       "ld_panel_id_source": "digest",
       "ld_panel_path": "/store-reader-contract/build/inputs/panel",
       "ld_panel_sequence_digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032",
@@ -258,8 +261,23 @@
         }
       }
     },
+    "sample_size": {
+      "analyses": [
+        {
+          "analysis_id": "b",
+          "column": "SS",
+          "declared_sample_size_scope": null,
+          "max_rounding": 0.0,
+          "n_missing": 15,
+          "n_rounded": 0,
+          "n_rows": 201,
+          "source_file": "/store-reader-contract/build/hybrid_observed.sources/b.vcf"
+        }
+      ],
+      "excluded": []
+    },
     "source_release_id": "hybrid_observed",
-    "variant_reference": "/store-reader-contract/build/hybrid_observed_without_n.sources/panel.variant-ref.tsv.gz"
+    "variant_reference": "/store-reader-contract/build/hybrid_observed.sources/panel.variant-ref.tsv.gz"
   },
   "reference_assembly": "GRCh38",
   "release_id": "hybrid_completed",
