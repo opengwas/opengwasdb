@@ -29,14 +29,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
+from ogquery.associations.dense_n import DenseNGrid
 
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
     REGION_CAP_BP,
     BlockScoring,
+    ObservedRead,
     ScoringPlan,
     read_as_planned,
+    read_with_sample_sizes,
     run_block,
 )
 from opengwasdb.completion.checkpoint import (
@@ -150,6 +153,7 @@ from opengwasdb.layouts.dense.constants import (
     DEFAULT_DTYPE,
     dense_layout_records,
 )
+from opengwasdb.layouts.dense.sample_size import create_dense_grid
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
 from opengwasdb.model.analyses import (
     Analysis,
@@ -158,7 +162,6 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
 )
 from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
-from opengwasdb.model.sample_size import refuse_completing_kept_sample_sizes
 from opengwasdb.store.arrays import (
     R2_PRED,
     SE_EXACT,
@@ -192,7 +195,7 @@ from opengwasdb.store_reader.encoding.codec import (
     SeExceptionTable,
     ZOverflowTable,
 )
-from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MISSING, SE_MISSING, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.hybrid import DENSE_SUBDIR
 from opengwasdb.store_reader.layout import ArrayRole
@@ -337,13 +340,17 @@ def _make_reader(task: _BlockTask):
 
     The cells are read through the Association Reader unjudged (`inspect`): the
     band pass judges every source cell before any completed cell is stored.
+
+    A 0.4.0 source that keeps per-variant N (`encoding.n_grid`, ADR 0117) also gives
+    each `variant_level` Analysis's tags their stored N, which the kernel fits and
+    scores on the reference-N scale by (#587, `read_with_sample_sizes`), as Ragged
+    completion does; every other Analysis is read as before, a Z and SE pair.
     """
 
     def make_reader(block, canonical_alids: list[str | None]):
         src_store = open_store(task.source_path)
-        source = DenseGridReader.open(
-            src_store.arrays(mode="r"), src_store.manifest.encoding, source=_SOURCE
-        )
+        group = src_store.arrays(mode="r")
+        source = DenseGridReader.open(group, src_store.manifest.encoding, source=_SOURCE)
         n_analyses = source.n_analyses
 
         matched_local, matched_src = _match_source_rows(task.source_path, canonical_alids)
@@ -354,15 +361,45 @@ def _make_reader(task: _BlockTask):
             cells = source.inspect(Cells.variants(matched_src), expect_spaces=source.spaces)
             z_obs[matched_local, :] = _by_row(cells.z, n_analyses)
             se_obs[matched_local, :] = _by_row(cells.se, n_analyses)
+        n_obs = None if task.scoring is None else _block_sample_sizes(
+            group, src_store.manifest.encoding, source.n_variants,
+            (matched_local, matched_src), len(canonical_alids),
+        )
 
-        def read(ai: int) -> tuple[np.ndarray, np.ndarray]:
-            return z_obs[:, ai], se_obs[:, ai]
+        def read(ai: int) -> ObservedRead:
+            if n_obs is None or ai not in n_obs:
+                return z_obs[:, ai], se_obs[:, ai]
+            assert task.scoring is not None
+            return read_with_sample_sizes(
+                ai, block.block_id, (z_obs[:, ai], se_obs[:, ai], n_obs[ai]),
+                task.scoring.reference_n, log,
+            )
 
         if task.scoring is not None:
             return sorted(task.scoring.reference_n), read
         return range(n_analyses), read
 
     return make_reader
+
+
+def _block_sample_sizes(
+    group: Any, encoding: StoreEncoding, n_variants: int,
+    matched: tuple[list[int], list[int]], n_block_rows: int,
+) -> dict[int, np.ndarray] | None:
+    """Each `variant_level` Analysis's stored N at a block's rows (NaN where it holds none,
+    and at every row the source does not hold), by ``analysis_index``: read from the
+    source's `n` grid (`DenseNGrid`, which refuses a grid unlike its declaration), only
+    its columns at the block's rows. None for a source that keeps no N."""
+    if encoding.n_grid is None:
+        return None
+    grid = DenseNGrid(group, encoding.n_grid, n_variants, source=_SOURCE)
+    columns = grid.analysis_index
+    local, rows = matched
+    sizes = np.full((n_block_rows, len(columns)), np.nan, dtype=np.float64)
+    if local:
+        read = grid.read(np.repeat(rows, len(columns)), np.tile(columns, len(rows)))
+        sizes[local, :] = read.reshape(len(rows), len(columns))
+    return {int(ai): sizes[:, j] for j, ai in enumerate(columns.tolist())}
 
 
 def _run_block(task: _BlockTask) -> BlockCompletionResult | None:
@@ -429,7 +466,6 @@ def complete_dense_store(
     src = Path(source_path)
     source = open_store(src)
     where = f"source release {src}"
-    _refuse_kept_sample_sizes(source, where)
     check_writable_format_version(source.manifest.format_version, source=where)
     with completion_genome(source.manifest, byte_genome, source=where) as genome:
         naming = completion_dbsnp(source.manifest, genome, dbsnp, layout="Dense")
@@ -437,12 +473,6 @@ def complete_dense_store(
             source, Path(dest_path), panel, options, impute_analysis_ids, genome,
             naming=naming, checkpoint_params=dbsnp_checkpoint_inputs(naming),
         )
-
-
-def _refuse_kept_sample_sizes(source: OpenGWASDBStore, where: str) -> None:
-    """Refuse, at a start and a resume alike, a source that keeps per-variant N: Dense
-    completion does not yet carry it (#587, ADR 0117)."""
-    refuse_completing_kept_sample_sizes(where, keeps=source.manifest.encoding.n_grid is not None)
 
 
 def start_dense_completion(
@@ -613,7 +643,6 @@ def resume_dense_completion(
     source_store = open_store(src)
     manifest = source_store.manifest
     where = f"source release {src}"
-    _refuse_kept_sample_sizes(source_store, where)
     with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
         result = resume_dense_pass(
@@ -1684,6 +1713,9 @@ def _create_completed_zarr(
     )
     if eaf_reference is not None:
         write_eaf_reference(root, eaf_reference, compressor=_COMPRESSOR)
+    if encoding.n_grid is not None:
+        # The source's per-variant N, on the completed axis, written with the bands (#587).
+        create_dense_grid(root, n_variants, len(encoding.n_grid.analysis_index))
     root.attrs["layout"] = "dense"
     root.attrs["completion_state"] = "reference_completed"
     root.attrs.update(dense_layout_records((n_variants, n_analyses), hint=chunk_shape))
@@ -1769,6 +1801,9 @@ class _BandPlan:
     mask: str = "imputed"
     #: A 0.4.0 completion's skips below the floor, judged again per cell (#565).
     skips: FloorSkips | None = None
+    #: The source's `n` grid (`encoding.n_grid`, ADR 0117), whose codes each band carries
+    #: onto the completed axis at the cells it keeps observed (#587); None where it keeps none.
+    sample_sizes: zarr.Array | None = None
 
     @property
     def scored(self) -> bool:
@@ -1911,8 +1946,9 @@ def _complete_band(plan: _BandPlan, band: int) -> _BandOutcome:
     )
     if skips is not None:  # a skipped target is no failed imputation (#565)
         n_failed -= int(skips.cells.sum())
+    sizes = _seed_sample_sizes(plan, r0, r1)
     codes, tables, left_out, left_out_off_panel, se_counts = _encode_band(
-        plan, cells, r0, r2_band
+        plan, cells, r0, r2_band, sizes
     )
     # An off-panel cell the encode leaves out is a cell the release holds no value at.
     n_missing_off_panel += left_out_off_panel
@@ -1941,6 +1977,21 @@ def _seed_band(plan: _BandPlan, r0: int, r1: int) -> CellValues:
         if plan.exact is not None and s1 > s0:
             se[valid[s0:s1], :] = _exact_rows(plan.exact, rows[s0:s1], se[valid[s0:s1], :])
     return CellValues(z, se, eaf, imputed=np.zeros(shape, dtype=np.uint8))
+
+
+def _seed_sample_sizes(plan: _BandPlan, r0: int, r1: int) -> np.ndarray | None:
+    """The band's rows of the completed `n` grid: the source's codes at every row a source
+    row maps to, the missing code elsewhere (an imputed cell holds no N, §15.1); None where
+    the source keeps no N. `_encode_band` clears a cell the band does not keep observed."""
+    if plan.sample_sizes is None:
+        return None
+    sizes = np.full((r1 - r0, int(plan.sample_sizes.shape[1])), N_MISSING, dtype=np.uint32)
+    valid, rows = _band_source_rows(plan.out_to_src, r0, r1)
+    if len(valid):
+        sizes[valid, :] = np.asarray(
+            plan.sample_sizes.get_orthogonal_selection((rows, slice(None))), dtype=np.uint32
+        )
+    return sizes
 
 
 def _exact_rows(exact: zarr.Array, rows: np.ndarray, decoded: np.ndarray) -> np.ndarray:
@@ -2116,7 +2167,8 @@ def _band_planes(plan: _BandPlan) -> tuple[str, ...]:
 
 
 def _encode_band(
-    plan: _BandPlan, cells: CellValues, r0: int, r2_band: np.ndarray | None = None
+    plan: _BandPlan, cells: CellValues, r0: int, r2_band: np.ndarray | None = None,
+    sizes: np.ndarray | None = None,
 ) -> tuple[
     dict[str, np.ndarray],
     SideTables,
@@ -2131,11 +2183,14 @@ def _encode_band(
     SEs held as exact exceptions per Analysis.
 
     Each step is placed at its own rows, so a cell's code and its side-table
-    entry are the ones a whole-band encode gives it.
+    entry are the ones a whole-band encode gives it. ``sizes``, the band's `n` grid
+    seeded from the source (`_seed_sample_sizes`), keeps its N only at the cells the
+    band stores as observed, and is the `n` plane's codes.
     """
     n_rows = len(cells.z)
     dtypes = {name: plan.root[name].dtype for name in _band_planes(plan)}
     codes = {name: np.empty((n_rows, plan.n_analyses), dtype=dt) for name, dt in dtypes.items()}
+    columns = None if sizes is None else _grid_columns(plan)
     z_overflow, eaf_exceptions, se_exceptions = (
         ZOverflowBuilder(), EafExceptionBuilder(), SeExceptionBuilder()
     )
@@ -2179,6 +2234,10 @@ def _encode_band(
             ).astype(np.uint8)
         if plan.exact is not None:
             held[SE_EXACT] = np.where(encoded.storable.stored, step.se, np.nan)
+        if sizes is not None and columns is not None:
+            assert encoded.imputed is not None
+            observed = encoded.storable.stored & (np.asarray(encoded.imputed) == 0)
+            sizes[s0:s1][~observed[:, columns]] = N_MISSING
         for name in codes:
             codes[name][s0:s1] = held[name]
         for builder, table in (
@@ -2188,7 +2247,16 @@ def _encode_band(
         ):
             builder.add(table.index, table.value)
     tables = SideTables(z_overflow.table(), eaf_exceptions.table(), se_exceptions.table())
+    if sizes is not None:
+        codes[N_GRID_ARRAY] = sizes
     return codes, tables, (se_out_of_range, imputed_out_of_range), off_panel_left_out, se_counts
+
+
+def _grid_columns(plan: _BandPlan) -> np.ndarray:
+    """The `analysis_index` of each column of the completed `n` grid, as the plan declares."""
+    n_grid = plan.codec.plan.n_grid
+    assert n_grid is not None, "a band carrying N writes a release that declares its grid"
+    return np.asarray(n_grid.analysis_index, dtype=np.int64)
 
 
 def _write_band(plan: _BandPlan, codes: dict[str, np.ndarray], r0: int, r1: int) -> None:
@@ -2357,10 +2425,23 @@ def _write_completed_bands(
         band_rows=completion_band_rows(_dense_shard_rows(staged, effective_chunks)),
         n_variants=n_variants, n_analyses=n_analyses, carries_eaf=carries_eaf,
         exact=exact, mask=mask, skips=skips,
+        sample_sizes=_carried_sample_sizes(root, src_root, source_encoding),
     )
     tallies, tables = _run_bands(plan, n_workers, name_row)
     _write_side_arrays(root, tables, baseline, coefficients)
     return tallies
+
+
+def _carried_sample_sizes(
+    root: Any, src_root: Any, source_encoding: StoreEncoding
+) -> zarr.Array | None:
+    """The source's `n` grid, which the bands carry into the completed one, or None where
+    the source keeps no N. Opened through `DenseNGrid`, which refuses a grid unlike its
+    declaration; a band writes whole shards of the completed grid, as of every plane."""
+    if source_encoding.n_grid is None:
+        return None
+    DenseNGrid(src_root, source_encoding.n_grid, int(src_root["z"].shape[0]), source=_SOURCE)
+    return src_root[N_GRID_ARRAY]
 
 
 def _run_bands(

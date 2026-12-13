@@ -17,7 +17,8 @@ from opengwasdb.query import query_store
 from tests.cli_output import tsv_records
 
 RELEASES = Path(__file__).resolve().parent / "store_reader_contract" / "0.4.0" / "releases"
-KEEPS_N = ("dense_observed", "hybrid_observed")
+#: The releases that keep `b`'s N: observed, and completed from them (#587).
+KEEPS_N = ("dense_observed", "hybrid_observed", "dense_completed", "hybrid_completed")
 #: `a` is `analysis_level`; `b` is `variant_level`: the grid's literal N (9,000-9,800)
 #: where a cell holds one, its `sample_size` where none is stored.
 BASES = {"a": {"analysis_level"}, "b": {"stored", "fallback"}}
@@ -58,7 +59,7 @@ def test_the_json_writes_n_basis_beside_n(name: str, analysis: str) -> None:
     assert all(isinstance(row["n"], int) for row in rows)
 
 
-@pytest.mark.parametrize("name", ["dense_completed", "hybrid_completed"])
+@pytest.mark.parametrize("name", ["ragged_observed", "ragged_completed"])
 def test_a_release_without_n_writes_neither(name: str) -> None:
     release = RELEASES / name
     header, _ = tsv_records(_invoke("query-analysis", str(release), "a"))

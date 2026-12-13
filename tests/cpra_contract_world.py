@@ -483,18 +483,13 @@ def _ancestry_columns(analysis: str) -> str:
     return "\t" if analysis == UNASSIGNED else f"{ANCESTRY}\t{ANCESTRY_METHOD}"
 
 
-def write_vcf_manifest(
-    directory: Path, analyses: dict[str, str], name: str, *, sample_sizes: bool = True
-) -> Path:
-    """A manifest of one GWAS-VCF per Analysis of ``analyses`` (id -> assembly); with
-    ``sample_sizes`` False, no source declares `SS`."""
+def write_vcf_manifest(directory: Path, analyses: dict[str, str], name: str) -> Path:
+    """A manifest of one GWAS-VCF per Analysis of ``analyses`` (id -> assembly)."""
     lines = [_VCF_MANIFEST_HEADER]
     for analysis, assembly in analyses.items():
         source = directory / f"{analysis}.vcf"
         if not source.exists():
-            write_vcf(
-                source, rows_of(analysis), sample_sizes_of(analysis) if sample_sizes else None
-            )
+            write_vcf(source, rows_of(analysis), sample_sizes_of(analysis))
         lines.append(
             f"{analysis}\t{source}\t{analysis}\t{SAMPLE_SIZE}\tsd\tdeclared_standardised"
             f"\topengwasdb.gwas-vcf\t{assembly}\t{_ancestry_columns(analysis)}\n"
@@ -882,15 +877,14 @@ def _naming(inputs: Inputs) -> list[str]:
     return ["--byte-genome", str(inputs.genome), "--dbsnp", str(inputs.dbsnp)]
 
 
-def build_dense(inputs: Inputs, out: Path, *, sample_sizes: bool = True) -> Path:
+def build_dense(inputs: Inputs, out: Path) -> Path:
     """The Dense release: `a`, `b` and the lifted `c`, from GWAS-VCFs, `b` keeping its
-    varying N in the `n` grid; with ``sample_sizes`` False, the same release from sources
-    that report no N."""
+    varying N in the `n` grid."""
     from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 
     sources = _fresh(out.parent / f"{out.name}.sources")
     build_dense_from_vcf_manifest(
-        write_vcf_manifest(sources, ANALYSES, "manifest", sample_sizes=sample_sizes), out,
+        write_vcf_manifest(sources, ANALYSES, "manifest"), out,
         store_id="contract", release_id="dense_observed", chain_file=inputs.chain,
         byte_genome=inputs.genome, dbsnp=inputs.dbsnp, chunk_shape=(100, 2),
         admission_record=out.parent / f"{out.name}.admission",
@@ -899,13 +893,10 @@ def build_dense(inputs: Inputs, out: Path, *, sample_sizes: bool = True) -> Path
 
 
 def complete_dense(inputs: Inputs, source: Path, out: Path) -> Path:
-    """The Dense release completed. Its source is ``source`` built again from sources that
-    report no N (`build_dense`): `complete-dense` does not yet carry an `n` grid (#587), and
-    copies its declaration, which `ogdb validate` then refuses."""
+    """The Dense release completed, `b` fitted and scored at its N and keeping it (#587)."""
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.dense.complete import complete_dense_store
 
-    source = build_dense(inputs, out.parent / f"{source.name}_without_n", sample_sizes=False)
     complete_dense_store(
         source, out, PanelSource(str(inputs.panel), "EUR"), _options("dense_completed"),
         byte_genome=inputs.genome, dbsnp=inputs.dbsnp,
@@ -945,16 +936,14 @@ def complete_ragged(inputs: Inputs, source: Path, out: Path) -> Path:
     return out
 
 
-def build_hybrid(inputs: Inputs, out: Path, *, sample_sizes: bool = True) -> Path:
+def build_hybrid(inputs: Inputs, out: Path) -> Path:
     """The Hybrid release: its Dense Component's panel the Variant Reference extracted from
     `a`, `b`, `c` and `e` (whose sites no built Analysis observes), and `d`, off that panel,
     in its Ragged Overflow alone. `b` keeps its varying N, its rows all on the panel: a
     column of the Dense Component's `n` grid, and an Overflow `n` plane of missing codes
-    (#586); with ``sample_sizes`` False, the same release from sources that report no N."""
+    (#586)."""
     sources = _fresh(out.parent / f"{out.name}.sources")
-    extraction = write_vcf_manifest(
-        sources, {**ANALYSES, "e": "hg38"}, "extraction", sample_sizes=sample_sizes
-    )
+    extraction = write_vcf_manifest(sources, {**ANALYSES, "e": "hg38"}, "extraction")
     reference = sources / "panel.variant-ref.tsv.gz"
     _cli([
         "extract-variant-reference", str(extraction), "--output-path", str(reference),
@@ -965,7 +954,7 @@ def build_hybrid(inputs: Inputs, out: Path, *, sample_sizes: bool = True) -> Pat
     reference.write_bytes(gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0))
     _cli([
         "build-hybrid",
-        str(write_vcf_manifest(sources, HYBRID_ANALYSES, "manifest", sample_sizes=sample_sizes)),
+        str(write_vcf_manifest(sources, HYBRID_ANALYSES, "manifest")),
         str(out),
         "--variant-reference", str(reference), "--store-id", "contract",
         "--release-id", "hybrid_observed", "--chunk-variants", "100",
@@ -975,12 +964,9 @@ def build_hybrid(inputs: Inputs, out: Path, *, sample_sizes: bool = True) -> Pat
 
 
 def complete_hybrid(inputs: Inputs, source: Path, out: Path) -> Path:
-    """The Hybrid release completed. Its source is ``source`` built again from sources that
-    report no N (`build_hybrid`): `complete-hybrid` does not yet carry N (#587)."""
+    """The Hybrid release completed, `b` fitted and scored at its N and keeping it (#587)."""
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-
-    source = build_hybrid(inputs, out.parent / f"{source.name}_without_n", sample_sizes=False)
 
     complete_hybrid_store(
         source, out, PanelSource(str(inputs.panel), "EUR"), _options("hybrid_completed"),

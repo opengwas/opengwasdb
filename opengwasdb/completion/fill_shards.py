@@ -29,8 +29,20 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
-from opengwasdb.completion.checkpoint import ALID_DTYPE, QUALITY_BELOW_FLOOR, is_long
-from opengwasdb.completion.schema import N_BELOW_FLOOR, has_floor_column
+from opengwasdb.completion.checkpoint import (
+    ALID_DTYPE,
+    QUALITY_BELOW_FLOOR,
+    QUALITY_N_OBSERVED,
+    QUALITY_SCORING,
+    is_long,
+    scoring_method,
+)
+from opengwasdb.completion.schema import (
+    N_BELOW_FLOOR,
+    N_OBSERVED,
+    R2_PRED_SCORING,
+    has_floor_column,
+)
 from opengwasdb.encoding import association_codec
 from opengwasdb.encoding.association_codec import CellValues
 from opengwasdb.encoding.memory import pool_workers
@@ -57,8 +69,9 @@ _QUALITY_BATCH_SIZE = 100_000
 #: The shard each fill record goes to, from its axis rows and Analysis indices.
 ShardKey = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
-#: ``(analysis_index, block_id, pearson_r, n_imputed, n_missing, n_below_floor)``.
-_QualityRow = tuple[int, str, float | None, int, int, int]
+#: ``(analysis_index, block_id, pearson_r, n_imputed, n_missing, n_below_floor,
+#: n_observed, r2_pred_scoring)``; the last two a 0.4.0 table's alone (#587).
+_QualityRow = tuple[int, str, float | None, int, int, int, int, str | None]
 
 #: One checkpoint's resolved fills: ``(rows, ai, z, se, r2_code)``.
 _Fills = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -165,8 +178,8 @@ def insert_completion_quality_batch(db: Any, batch: list[_QualityRow]) -> None:
     if has_floor_column(db):
         db.executemany(
             "INSERT INTO completion_quality "
-            f"(analysis_index, block_id, pearson_r, n_imputed, n_missing, {N_BELOW_FLOOR}) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            f"(analysis_index, block_id, pearson_r, n_imputed, n_missing, {N_BELOW_FLOOR}, "
+            f"{N_OBSERVED}, {R2_PRED_SCORING}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             batch,
         )
     else:
@@ -297,7 +310,7 @@ def _without_se_out_of_range(
     for row in quality:
         k = left_out.get(row[0], 0)
         adjusted.append(
-            row if not k else (row[0], row[1], row[2], row[3] - k, row[4] + k, row[5])
+            row if not k else (*row[:3], row[3] - k, row[4] + k, *row[5:])
         )
     unaccounted = set(left_out) - {row[0] for row in quality}
     if unaccounted or any(row[3] < 0 for row in adjusted):
@@ -421,14 +434,32 @@ def _checkpoint_quality_rows(
             "completion writes and a 0.3 one cannot resume. Restart the completion with "
             "--overwrite"
         )
-    below = d[QUALITY_BELOW_FLOOR] if floored else np.zeros(len(d["q_ai"]), dtype=np.int32)
+    zeros = np.zeros(len(d["q_ai"]), dtype=np.int32)
+    below, observed, scoring = (
+        (d[QUALITY_BELOW_FLOOR], *_audit_arrays(d, bid)) if floored else (zeros, zeros, zeros)
+    )
     return [
-        (int(ai), bid, None if not np.isfinite(p) else float(p), int(ni), int(nm), int(nf))
-        for ai, p, ni, nm, nf in zip(
-            d["q_ai"], d["q_pearson"], d["q_nimp"], d["q_nmiss"], below, strict=True
+        (int(ai), bid, None if not np.isfinite(p) else float(p), int(ni), int(nm), int(nf),
+         int(no), scoring_method(int(sc)))
+        for ai, p, ni, nm, nf, no, sc in zip(
+            d["q_ai"], d["q_pearson"], d["q_nimp"], d["q_nmiss"], below, observed, scoring,
+            strict=True,
         )
         if impute_mask is None or impute_mask[int(ai)]
     ]
+
+
+def _audit_arrays(d: Any, bid: str) -> tuple[np.ndarray, np.ndarray]:
+    """A 0.4.0 checkpoint's ``q_nobs`` and ``q_scoring`` (#587); refused by name where it
+    holds neither, never read as no tags and no score."""
+    missing = [name for name in (QUALITY_N_OBSERVED, QUALITY_SCORING) if name not in d.files]
+    if missing:
+        raise ValueError(
+            f"the checkpoint of LD block {bid} holds no {', '.join(missing)}: it was written "
+            "before completion recorded each row's observed tags and scoring method (#587). "
+            "Restart the completion with --overwrite"
+        )
+    return d[QUALITY_N_OBSERVED], d[QUALITY_SCORING]
 
 
 def _resolved_fills(

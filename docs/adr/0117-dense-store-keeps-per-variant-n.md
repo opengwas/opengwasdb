@@ -219,11 +219,10 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
   a Ragged release's, built, completed or repaired in place, is written by one function,
   `write_sample_size_plane` (`layouts/ragged/zarr_csr.py`), which takes only valid
   `uint32` codes and refuses a float N or the code 0.
-- Splice and Increment do not yet carry N, and refuse a release that keeps it, naming
-  #587: they take only a Reference-Completed Hybrid, and only
-  #587 makes completion keep N, so carrying N through them is #587's, beside
-  completion's. An Increment of a Hybrid whose Analyses would keep N is refused for the
-  same reason.
+- Splice and Increment carry N (#587, amending this consequence, which had them refuse
+  a release keeping it): an Increment keeps its own Analyses' N, built and completed as
+  any Hybrid, and a splice carries each kept and added `variant_level` Analysis's grid
+  column and Overflow segment, proving them against their sources (ADR 0112 §4).
 - A 0.4.0 `build-ragged-ssf` release (#586) keeps the same N in its `n` plane, by the
   same judge, on each Analysis's stored rows after Admission, the lift and duplicate
   collapse (a collapsed site keeps its first row's N); its plan declares `encoding.n`
@@ -247,8 +246,8 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
 - A 0.4.0 release built before this ADR gets its N without a rebuild:
   `opengwasdb repair-sample-sizes` reads only the sources whose N vary, proves each row
   against its stored cell, and swaps in a new release (#588, ADR 0118).
-- `complete-dense` and `complete-hybrid` do not yet carry N (#587), and refuse a source
-  that keeps it, by name, before they write anything, at a start and a resume alike;
-  before that refusal they wrote a release declaring N it did not
-  hold, which only `ogdb validate` then refused. Until #587 the contract bundle's
-  completed releases are completed from sources built without N.
+- `complete-dense` and `complete-hybrid` carry N (#587, amending this ADR's first
+  consequence, which had them refuse a source keeping it): each `variant_level`
+  Analysis's tags are fitted and scored at their stored N (ADR 0116 decision 3), and the
+  completed release keeps the grid and the Overflow's plane, the missing code at every
+  imputed cell (spec §12.2).

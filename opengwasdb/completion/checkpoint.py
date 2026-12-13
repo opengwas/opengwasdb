@@ -89,13 +89,20 @@ CHECKPOINT_FORMAT = 4
 #: A format-6 checkpoint's fills were scored on the block's 95%-variance basis, which
 #: overstates a capped fit's accuracy; mixed with format-7 fills, one release would hold
 #: two scores, so it is refused.
-CPRA_CHECKPOINT_FORMAT = 7
+#: Format 8 (#587): a `variant_level` Analysis of a Dense release or Hybrid Dense Component
+#: is fitted and scored at each tag's per-variant N, and each quality row records the tags
+#: its fit was given (`q_nobs`) and how its fills were scored (`q_scoring`). A format-7
+#: checkpoint's fills were fitted at the reference N throughout and its rows count neither,
+#: so it is refused.
+CPRA_CHECKPOINT_FORMAT = 8
 
 #: Why a resume refuses each earlier CPRA checkpoint format, by the format found.
 _OLDER_CPRA_FORMATS = {
     4: "it could settle indels through a stale cached table",
     5: "its fills carry no r2_pred code",
     6: "its fills' r2_pred was scored on the 95% basis, not on the components the fit kept",
+    7: "its fills were fitted without each tag's per-variant N, and its rows record no "
+    "n_observed or scoring method",
 }
 PREPARED_PANEL_DIR = "cpra-panel"
 
@@ -653,6 +660,10 @@ class QualityRow(NamedTuple):
     n_imputed: int
     n_missing: int
     n_below_floor: int = 0
+    #: The Analysis's observed tags in the block, every one of which its fit is given (#587).
+    n_observed: int = 0
+    #: How its fills were scored (`SCORING_METHODS`), None where none was (#587).
+    r2_pred_scoring: str | None = None
 
 
 # One-dimensional owned fills, in Analysis order then ascending local index.
@@ -735,7 +746,15 @@ def _quality_arrays(rows: list[QualityRow], *, floored: bool) -> dict[str, np.nd
         "q_nimp": _row_column(rows, "n_imputed", np.int32),
         "q_nmiss": _row_column(rows, "n_missing", np.int32),
     }
-    return arrays | ({QUALITY_BELOW_FLOOR: below} if floored else {})
+    if not floored:
+        return arrays
+    return arrays | {
+        QUALITY_BELOW_FLOOR: below,
+        QUALITY_N_OBSERVED: _row_column(rows, "n_observed", np.int32),
+        QUALITY_SCORING: np.array(
+            [scoring_code(r.r2_pred_scoring) for r in rows], dtype=np.uint8
+        ),
+    }
 
 
 def _row_column(rows: list[QualityRow], name: str, dtype: type) -> np.ndarray:
@@ -745,6 +764,35 @@ def _row_column(rows: list[QualityRow], name: str, dtype: type) -> np.ndarray:
 
 #: A 0.4.0 checkpoint's count of each row's targets below the floor (#565).
 QUALITY_BELOW_FLOOR = "q_nfloor"
+#: A 0.4.0 checkpoint's count of each row's observed tags, and its scoring method's code
+#: (#587, `SCORING_METHODS`).
+QUALITY_N_OBSERVED = "q_nobs"
+QUALITY_SCORING = "q_scoring"
+
+#: Each r2_pred scoring method a quality row may record, by its checkpoint code; code 0 is
+#: none (no fill was scored). Every 0.4.0 completion scores exactly, on the fit's own
+#: components (`r2_score.predicted_r2`, ADR 0116); an approximate score would record its
+#: own name, so every block it scored can be audited (epic #579).
+SCORING_METHODS = {1: "exact"}
+
+
+def scoring_code(method: str | None) -> int:
+    """``method``'s checkpoint code; 0 for none. One not in `SCORING_METHODS` is refused."""
+    if method is None:
+        return 0
+    codes = {name: code for code, name in SCORING_METHODS.items()}
+    if method not in codes:
+        raise ValueError(f"r2_pred scoring method {method!r} is none of {sorted(codes)}")
+    return codes[method]
+
+
+def scoring_method(code: int) -> str | None:
+    """The method a checkpoint ``code`` names; None for 0, refused for an unknown code."""
+    if code == 0:
+        return None
+    if code not in SCORING_METHODS:
+        raise ValueError(f"r2_pred scoring code {code} names no method")
+    return SCORING_METHODS[code]
 
 
 def split_alids(alids: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

@@ -231,7 +231,6 @@ from opengwasdb.model.maf_policy import MafPolicy, MafState
 from opengwasdb.model.p_value_test import PValueTest
 from opengwasdb.model.sample_size import (
     SampleSizeJudgement,
-    refuse_unkept,
     with_sample_size_scopes,
 )
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
@@ -3240,18 +3239,12 @@ def _staged_grid_files(dense_data: Path) -> list[Path]:
 def _judge_sample_sizes(prepared: _PreparedBuild, options: _BuildOptions) -> SampleSizeJudgement:
     """Which Analyses keep their per-variant N, judged over both components' spills
     after the fold (ADR 0117), before anything is written under the plan: an N below 1
-    stops the build here. An Increment keeps none yet, and is refused where one would."""
+    stops the build here. An Increment keeps its own, which a splice carries (#587)."""
     partition = prepared.partition
-    judged = judge_hybrid_sample_sizes(
+    return judge_hybrid_sample_sizes(
         prepared.spill_dir, prepared.analyses, prepared.manifest_rows,
         (partition.panel_sorted, partition.shared_sorted), grid=options.cpra is not None,
     )
-    if options.increment_of is not None:
-        refuse_unkept(
-            judged.flagged, [analysis.analysis_id for analysis in prepared.analyses],
-            "an Increment cannot yet keep (opengwas/opengwasdb#587)",
-        )
-    return judged
 
 
 def _recorded_plan(state: CheckpointState, dense_data: Path) -> _EncodingPlan:

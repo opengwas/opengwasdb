@@ -39,6 +39,7 @@ __all__ = [
     "SampleSizeGrid",
     "SampleSizeSource",
     "StoredSampleSizes",
+    "create_dense_grid",
     "dense_sample_sizes",
     "grid_of",
     "holds_sample_size",
@@ -194,21 +195,28 @@ def write_dense_grid(
         return
     for j, column in enumerate(columns):
         _require_grid_column(column, n_rows, j)
-    array = create_array(
-        group,
-        N_GRID_ARRAY,
-        ArrayRole.DENSE_SAMPLE_SIZE_GRID,
-        shape=(n_rows, len(columns)),
-        dtype=np.uint32,
-        fill_value=N_MISSING,
-        compressor=compressor(),
-    )
+    array = create_dense_grid(group, n_rows, len(columns))
     height = band_rows or (array.shards or array.chunks)[0]
     for start in range(0, n_rows, height):
         stop = min(start + height, n_rows)
         array[start:stop, :] = _grid_band(columns, start, stop)
         for column in columns:
             _drop_band_pages(column, start, stop)
+
+
+def create_dense_grid(group: Any, n_rows: int, n_columns: int) -> Any:
+    """The empty `n` grid of a Dense component, ``n_rows`` by ``n_columns`` `uint32`,
+    filled with `N_MISSING` so a chunk never written reads as no N: what `write_dense_grid`
+    fills, and what Dense completion writes a row band at a time (#587)."""
+    return create_array(
+        group,
+        N_GRID_ARRAY,
+        ArrayRole.DENSE_SAMPLE_SIZE_GRID,
+        shape=(n_rows, n_columns),
+        dtype=np.uint32,
+        fill_value=N_MISSING,
+        compressor=compressor(),
+    )
 
 
 def _require_grid_column(column: np.ndarray, n_rows: int, j: int) -> None:

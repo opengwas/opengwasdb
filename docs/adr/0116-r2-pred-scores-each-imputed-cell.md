@@ -31,6 +31,17 @@ shared contract the later tickets build on.
   amendments were: the nine 0.4.0 releases completed before it say so by recording no
   `r2_pred_basis` (Consequences).
 
+- **Amended in place, 13 December 2026** (#587, epic #579): decision 3's `n` covers the
+  per-variant N a Dense release or a Hybrid's Dense Component keeps (ADR 0117), by the
+  same code path Ragged completion uses: the fit and the score weight each tag by
+  `a = min(1, n / reference_n)`, and an Analysis that keeps no N completes bit for bit as
+  before. The completed release keeps the N (spec §12.2). Each `completion_quality`
+  row records `n_observed`, the tags the fit was given, and `r2_pred_scoring`, the score's
+  method (`exact`, the only one; NULL where none was scored), so a block scored any other
+  way could be told apart. The CPRA checkpoint format moves from 7 to 8, and a format-7
+  checkpoint, fitted at `reference_n` and counting neither, is refused by name. Still
+  unreleased, so amended in place.
+
 What this ADR changes in other documents:
 
 - `docs/spec/store-format.md`: §12.1's binding of the
@@ -75,7 +86,9 @@ without a version move.
    - the kernel fits on the reference-N scale: each tag enters as
      `z̃ = z × sqrt(reference_n / n)`, `s̃e = se × sqrt(n / reference_n)`, and the elastic net
      weights it by `a = min(1, n / reference_n)`. `n` is the tag's source N where a Ragged N
-     plane exists and `reference_n` otherwise, so without one the fit is today's. The rest of
+     plane exists, or a Dense or Hybrid Dense Component keeps the Analysis's column of its
+     `n` grid (#587, amended below), and `reference_n` otherwise, so without one the fit is
+     today's. The rest of
      the kernel (`poly_rescale`, the gate, the clamp and the region cap) is unchanged and
      runs on `z̃`;
    - `beta = z̃_imp × s / sqrt(h × reference_n)`, not divided by the score (dividing by r2

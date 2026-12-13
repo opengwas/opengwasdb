@@ -42,10 +42,18 @@ CREATE_COMPLETION_QUALITY_SQL = """
     )
 """
 
-#: A 0.4.0 completion's table: the same, and `N_BELOW_FLOOR` after the counts.
+#: The columns a 0.4.0 completion's table adds from #587, so every (Analysis, block) can be
+#: audited: the observed tags its fit was given, and how its fills' r2_pred was scored
+#: (`checkpoint.SCORING_METHODS`; NULL where none was). A table written before has neither.
+N_OBSERVED = "n_observed"
+R2_PRED_SCORING = "r2_pred_scoring"
+
+#: A 0.4.0 completion's table: the same, and `N_BELOW_FLOOR`, `N_OBSERVED` and
+#: `R2_PRED_SCORING` after the counts.
 CREATE_FLOORED_COMPLETION_QUALITY_SQL = CREATE_COMPLETION_QUALITY_SQL.replace(
     "n_missing      INTEGER NOT NULL,",
-    f"n_missing      INTEGER NOT NULL,\n        {N_BELOW_FLOOR}  INTEGER NOT NULL,",
+    f"n_missing      INTEGER NOT NULL,\n        {N_BELOW_FLOOR}  INTEGER NOT NULL,"
+    f"\n        {N_OBSERVED}     INTEGER NOT NULL,\n        {R2_PRED_SCORING} TEXT,",
 )
 
 

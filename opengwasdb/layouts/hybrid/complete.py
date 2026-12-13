@@ -81,6 +81,7 @@ from opengwasdb.encoding.association_codec import (
     log_se_out_of_range,
     storable,
 )
+from opengwasdb.encoding.codec import encode_sample_sizes
 from opengwasdb.encoding.planes import write_dense_cells
 from opengwasdb.encoding.r2_pred import R2_NONE
 from opengwasdb.encoding.sd_units import PhenotypeSd
@@ -111,7 +112,6 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
-from opengwasdb.model.sample_size import refuse_completing_kept_sample_sizes
 from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
 from opengwasdb.store.collisions import CollisionRecord, recorded
 from opengwasdb.store.observed_maf_floor import (
@@ -133,7 +133,7 @@ from opengwasdb.store.open import (
     open_store,
 )
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
-from opengwasdb.store_reader.encoding.plan import StoreEncoding
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.hybrid import DENSE_SUBDIR, dense_component_path, dense_to_shared_path
@@ -194,8 +194,9 @@ class _SourceOverflow:
     once and shared by the crossover fold and the overflow rebuild.
 
     ``offsets`` partitions the flat association arrays (``variant_index``,
-    ``z``, ``se``, ``eaf``) by Analysis; ``vi_to_key`` maps each overflow
-    association's source shared-axis index to its key.
+    ``z``, ``se``, ``eaf``, and ``n`` where the Overflow keeps per-variant N) by
+    Analysis; ``vi_to_key`` maps each overflow association's source shared-axis
+    index to its key.
     """
 
     offsets: np.ndarray
@@ -207,6 +208,9 @@ class _SourceOverflow:
     vi_to_key: dict[int, str]
     source_key_by_key: dict[str, str | None]
     rsid_by_alid: dict[str, str]
+    #: Each association's stored N (NaN where it holds none), or None where the source's
+    #: Overflow keeps no `n` plane (ADR 0117): carried through the rebuild and the fold.
+    n: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -232,9 +236,8 @@ class _SharedAxis:
 
 def _open_observed_hybrid_source(source_path: Path) -> OpenGWASDBStore:
     """Open the source release and refuse anything but an Observed-Only
-    Hybrid in a writable format, stamped as its features give, and one that keeps
-    per-variant N, which completion does not yet carry (#587) -- before any work
-    begins, for a start and a resume alike (ADR 0038 §4, spec §21.3, ADR 0117)."""
+    Hybrid in a writable format, stamped as its features give -- before any work
+    begins, for a start and a resume alike (ADR 0038 §4, spec §21.3)."""
     source = open_store(source_path)
     src_manifest = source.manifest
     check_writable_format_version(src_manifest.format_version, source=str(source_path))
@@ -251,10 +254,6 @@ def _open_observed_hybrid_source(source_path: Path) -> OpenGWASDBStore:
     dense = source.dense_component()
     check_hybrid_component_format(source, dense, source=str(dense.manifest_path))
     check_release_format_stamp(dense, source=str(dense.path))
-    refuse_completing_kept_sample_sizes(
-        f"source release {source_path}",
-        keeps=src_manifest.encoding.n is not None or dense.manifest.encoding.n_grid is not None,
-    )
     return source
 
 
@@ -627,10 +626,10 @@ def _overflow_floors(src: Path) -> ObservedMafFloors | None:
 
 def _read_overflow_columns(
     src: Path,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """The source's Ragged Overflow as `offsets` and whole flat `variant_index`,
-    `z`, `se` and `eaf` columns, read through the Association Reader a window
-    at a time.
+    `z`, `se` and `eaf` columns, and `n` where it keeps an `n` plane (ADR 0117; None
+    otherwise), read through the Association Reader a window at a time.
 
     D1: the Overflow is carried across, so the reader refuses a cell the
     presence rule calls invalid, as the Dense Component's completion refuses
@@ -643,6 +642,7 @@ def _read_overflow_columns(
     total = reader.structure.sequence_length
     variant_index = np.empty(total, dtype=np.int32)
     z, se, eaf = (np.empty(total, dtype=np.float32) for _ in range(3))
+    n = np.empty(total, dtype=np.float64) if reader.carries_n else None
     for window in reader.windows():
         assert window.pos is not None
         rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
@@ -650,8 +650,12 @@ def _read_overflow_columns(
         variant_index[rows], z[rows], se[rows], eaf[rows] = (
             found.variant_index, found.z, found.se, found.eaf
         )
+        if n is not None:
+            assert found.n is not None, "a reader that carries n reads it with every window"
+            n[rows] = found.n
     exact = _exact_overflow_se(src, se)
-    return reader.structure.offsets, variant_index, z, se if exact is None else exact, eaf
+    offsets = reader.structure.offsets
+    return offsets, variant_index, z, se if exact is None else exact, eaf, n
 
 
 def _exact_overflow_se(src: Path, se: np.ndarray) -> np.ndarray | None:
@@ -672,7 +676,7 @@ def _exact_overflow_se(src: Path, se: np.ndarray) -> np.ndarray | None:
 def _read_source_overflow(src: Path, *, cpras: bool) -> _SourceOverflow:
     """Read the observed source's Ragged Overflow Component and shared axis
     once: the crossover fold and the overflow rebuild share these arrays."""
-    offsets, variant_index, z, se, eaf = _read_overflow_columns(src)
+    offsets, variant_index, z, se, eaf, n = _read_overflow_columns(src)
     used = set(np.unique(variant_index).tolist())
     vi_to_key: dict[int, str] = {}
     source_keys: dict[str, str | None] = {}
@@ -694,6 +698,7 @@ def _read_source_overflow(src: Path, *, cpras: bool) -> _SourceOverflow:
         vi_to_key=vi_to_key,
         source_key_by_key=source_keys,
         rsid_by_alid=rsids,
+        n=n,
     )
 
 
@@ -729,6 +734,7 @@ def _remap_shared_axis(
         overflow_alids,
         folded,
         dense_encoding=dense.encoding,
+        src_n=overflow.n,
     )
     n_reclaimed_imputed = _publish_crossover_records(dense, src, overwritten, folded_se, left_out)
     n_imputed = dense.n_imputed - n_reclaimed_imputed
@@ -1067,9 +1073,9 @@ def _write_shared_tables_and_overflow(
         src, overflow.vi_to_key, axis.index, axis.n_shared
     )
     for ai in range(overflow.n_analyses):
-        new_vi, z, se, eaf = _remapped_analysis_arrays(ai, overflow, axis)
+        new_vi, z, se, eaf, n = _remapped_analysis_arrays(ai, overflow, axis)
         csr.add_analysis(
-            new_vi, z, se, eaf=eaf, where=f"complete-hybrid, the Overflow {ai}",
+            new_vi, z, se, eaf=eaf, n=n, where=f"complete-hybrid, the Overflow {ai}",
             phenotype_sd=PhenotypeSd.APPLIED,
         )
     csr.flush(
@@ -1087,21 +1093,23 @@ def _remapped_analysis_arrays(
     analysis_index: int,
     overflow: _SourceOverflow,
     axis: _SharedAxis,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """The rebuilt overflow arrays for one Analysis: its source associations
     remapped onto the completed shared axis with folded crossovers dropped,
-    sorted ascending by shared index.
+    sorted ascending by shared index, each with its stored N where the Overflow
+    keeps them (``n``, NaN where it holds none; None where it keeps no plane).
 
     ``eaf`` is None when the Analysis's slice carries no usable frequency, so
     the flat EAF array stays aligned with z/se whatever mix an Analysis has
     (ADR 0036); observed EAF itself survives the remap untouched.
     """
     s, e = int(overflow.offsets[analysis_index]), int(overflow.offsets[analysis_index + 1])
-    empty: tuple[np.ndarray, np.ndarray, np.ndarray, None] = (
+    empty: tuple[np.ndarray, np.ndarray, np.ndarray, None, np.ndarray | None] = (
         np.empty(0, dtype=np.int32),
         np.empty(0, dtype=np.float32),
         np.empty(0, dtype=np.float32),
         None,
+        None if overflow.n is None else np.empty(0, dtype=np.float64),
     )
     if e == s:
         return empty
@@ -1121,6 +1129,7 @@ def _remapped_analysis_arrays(
         z,
         se,
         eaf[order] if np.isfinite(eaf).any() else None,
+        None if overflow.n is None else overflow.n[s:e][keep][order],
     )
 
 
@@ -1233,6 +1242,7 @@ def _fold_panel_crossovers(
     overflow_alids: np.ndarray,
     is_crossover: np.ndarray,
     dense_encoding: StoreEncoding,
+    src_n: np.ndarray | None = None,
 ) -> SeExceptionCounts | None:
     """Write every crossover association's real observed value into the
     completed Dense Component at ``(dense_row, analysis)``, marked
@@ -1243,7 +1253,9 @@ def _fold_panel_crossovers(
     ``src_se``/``src_eaf``); ``offsets`` partitions that flat array by analysis, exactly
     as the sequence's own ``offsets`` array does. What it overwrites is
     `_Overwritten`, read before this writes -- see the module docstring
-    (issue #99). Returns the SEs it wrote, per Analysis, for a residual SE (#390).
+    (issue #99). A crossover of an Analysis with a column of the Dense Component's `n`
+    grid takes its stored N there with it (``src_n``, ADR 0117, #587). Returns the SEs it
+    wrote, per Analysis, for a residual SE (#390).
     """
     if not is_crossover.any():
         return None
@@ -1259,7 +1271,38 @@ def _fold_panel_crossovers(
     col_idx = assoc_ai[crossover_idx].astype(np.int64)
     values = _Crossed(*(src[crossover_idx].astype(np.float32) for src in (src_z, src_se, src_eaf)))
     encoded_se = _write_crossover_cells(dense_dir, dense_encoding, row_idx, col_idx, values)
+    if src_n is not None:
+        _fold_sample_sizes(dense_dir, dense_encoding, row_idx, col_idx, src_n[crossover_idx])
     return _fold_se_counts(encoded_se, col_idx, n_analyses, dense_encoding)
+
+
+def _fold_sample_sizes(
+    dense_dir: Path, dense_encoding: StoreEncoding, rows: np.ndarray, cols: np.ndarray,
+    n: np.ndarray,
+) -> None:
+    """Each crossover's stored N, written into the completed Dense Component's `n` grid at
+    its cell where its Analysis has a column there; the cell held the missing code, as a
+    fill or a cell completion never reached does. An Analysis without a column keeps no N,
+    so its Overflow rows hold none either, and one that does is refused: dropping it would
+    lose the N the source kept."""
+    grid = dense_encoding.n_grid
+    columns = np.array([] if grid is None else grid.analysis_index, dtype=np.int64)
+    at = np.searchsorted(columns, cols)
+    flagged = (at < len(columns)) & (columns[np.minimum(at, len(columns) - 1)] == cols)
+    held = np.isfinite(n)
+    if (held & ~flagged).any():
+        k = int(np.flatnonzero(held & ~flagged)[0])
+        raise HybridCompletionError(
+            f"a crossover of analysis_index {int(cols[k])} holds an N, but the Dense "
+            "Component's n grid has no column for it (ADR 0117)"
+        )
+    if not (held & flagged).any():
+        return
+    root = open_group_for_write(dense_dir / "data.zarr", "a")
+    keep = held & flagged
+    root[N_GRID_ARRAY].set_coordinate_selection(
+        (rows[keep], at[keep]), encode_sample_sizes(n[keep])
+    )
 
 
 class _Crossed(NamedTuple):

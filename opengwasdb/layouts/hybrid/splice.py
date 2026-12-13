@@ -122,6 +122,11 @@ from opengwasdb.layouts.hybrid.splice_cpra import (
     open_splice_references,
     write_cpra_axis,
 )
+from opengwasdb.layouts.hybrid.splice_n import (
+    splice_grid,
+    splice_plane,
+    stamp_sample_size_encodings,
+)
 from opengwasdb.layouts.hybrid.splice_se import (
     AddedSe,
     completion_se_exceptions,
@@ -149,6 +154,7 @@ from opengwasdb.store_reader.encoding.codec import (
     SparseExactTable,
     ZOverflowTable,
 )
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import ALID_SIDECAR_FORMAT_VERSION, CPRA_FORMAT_VERSION
 from opengwasdb.store_reader.guard import (
@@ -1502,7 +1508,7 @@ def _splice_dense(
         plan.n_analyses_after, share or ExceptionShare.none(len(plan.added_ids)),
         plan.added_se_coefficients,
     )
-    for name in sorted(src.array_keys()):
+    for name in _dense_arrays(src):
         array = src[name]
         role = store_arrays.role_for_array_path(name)
         if role in (ArrayRole.DENSE_STATISTIC_PLANE,
@@ -1518,6 +1524,13 @@ def _splice_dense(
             _splice_dense_table(plan, name, src, dst, role, added)
         else:
             _carry_other(name, array, role, dst, plan.analysis_map, plan.added_se_coefficients)
+    splice_grid(plan, staged)
+
+
+def _dense_arrays(src: Any) -> list[str]:
+    """The Dense arrays the loop above writes: all but the `n` grid, which `splice_grid`
+    writes from SOURCE's and an add's grids."""
+    return sorted(set(src.array_keys()) - {N_GRID_ARRAY})
 
 
 def _splice_dense_table(
@@ -1598,7 +1611,9 @@ def _splice_overflow(
                         new_offsets if added is None else added.offsets_after(new_offsets),
                         int(new_offsets[-1]), added)
     for name in sorted(src.array_keys(), key=_overflow_order):
-        _splice_overflow_array(surgery, name)
+        if name != "n":  # `splice_plane`, below, from the segments that hold N
+            _splice_overflow_array(surgery, name)
+    splice_plane(plan, staged, surgery.new_offsets)
     total = int(surgery.new_offsets[-1])
     dst.attrs.update({"n_analyses": plan.n_analyses_after, "n_associations": total})
     return total
@@ -1974,6 +1989,7 @@ def _stamp_manifests(
         else:
             _dense_counts(provenance, counts)
         data["provenance"] = provenance
+        stamp_sample_size_encodings(plan, data, root=path == staged / "manifest.json")
 
     stamp_manifests(staged, release_id, entry["at"], edit)
 
