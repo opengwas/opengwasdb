@@ -751,7 +751,7 @@ def _repair_analysis(context: _Context, index: int) -> AnalysisRepair:
     try:
         if not read.raw_varies:
             return AnalysisRepair(row.trait_id, index, "raw_constant", rows_read=read.n_rows)
-        matched = _matched(context, row, index, read)
+        matched = _matched(context, row, index, read, gate)
     finally:
         read.close()
     outcome = _judged(context, row, index, matched)
@@ -774,11 +774,15 @@ class _Matched:
     column: str | None
 
 
-def _matched(context: _Context, row: ManifestRow, index: int, read: ReadOnce) -> _Matched:
+def _matched(
+    context: _Context, row: ManifestRow, index: int, read: ReadOnce, gate: Gate
+) -> _Matched:
     """Each stored cell's source row, found by key and proved by its statistics (plan
     588-join): every row keyed as the build keys it (`settle_sites`), looked up among the
-    release's CPRAs, and held to the cell it meets (`compare_cells`). A cell's row is
-    the first that agrees, in source order (ADR 0072). A cell no row agrees with refuses
+    release's CPRAs, and held to the cell it meets (`compare_cells`). Only rows the
+    Analysis's Admission keeps are candidates (``gate``, as Pass 2 judges each batch):
+    a row it dropped can agree with a cell another row holds. A cell's row is the first
+    that agrees, in source order (ADR 0072). A cell no row agrees with refuses
     the Analysis: nothing is guessed."""
     if row.source_assembly != "hg38":
         raise SampleSizeRepairRefusal(
@@ -790,7 +794,8 @@ def _matched(context: _Context, row: ManifestRow, index: int, read: ReadOnce) ->
     found = _Found()
     offset = 0
     for batch in read.stream_association_batches():
-        _join_batch(context, row, read, batch, offset, stored, sidecar, found)
+        admitted = np.asarray(gate.admit(batch), dtype=bool)
+        _join_batch(context, row, read, batch, offset, stored, sidecar, found, admitted)
         offset += len(batch)
     cell, rows, n, cpras = found.first_per_cell()
     _require_every_cell(row.trait_id, stored, cell, sidecar)
@@ -830,7 +835,7 @@ class _Found:
 
 def _join_batch(
     context: _Context, row: ManifestRow, read: ReadOnce, batch: AssociationBatch,
-    offset: int, stored: StoredCells, sidecar: Any, found: _Found,
+    offset: int, stored: StoredCells, sidecar: Any, found: _Found, admitted: np.ndarray,
 ) -> None:
     """Key one batch's rows, meet them with the stored cells, and keep each that agrees
     with the cell it meets, its z signed for ALT and its SE over the phenotype SD."""
@@ -840,7 +845,7 @@ def _join_batch(
     if len(formed):
         shared[formed] = sidecar.rows_of(cpras[formed].tolist())
     cell = _cells_of(shared, stored.shared)
-    met = np.flatnonzero(cell >= 0)
+    met = np.flatnonzero((cell >= 0) & admitted)
     z = np.asarray(batch.z, np.float64)[met] * to_alt[met]
     se = PhenotypeSd.dividing_by(row.se_divisor).standardised(
         np.asarray(batch.se, dtype=np.float32)[met], 0, 1

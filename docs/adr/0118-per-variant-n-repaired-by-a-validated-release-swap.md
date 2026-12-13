@@ -57,7 +57,10 @@ No in-place exception of spec §21.4 covers it: it changes Analytical Metadata
    replaced routing each source again, which cost about 45 µs a row). Every row of the
    one read is keyed as a build keys it (`variants.cpra.settle_sites`: SNVs in bulk, each
    other site once, against the release's Byte Genome, a row's `ref` declared where its
-   reader or the row says so), and looked up among the release's CPRAs. A row that meets
+   reader or the row says so), and looked up among the release's CPRAs. Only rows the
+   Analysis's Admission keeps are candidates, judged per batch as Pass 2 judges them
+   (`Gate.admit`): on OGS-00011, ten cells of GCST90503108 had a row of the same key and
+   agreeing z ahead of theirs that the MAF floor drops. A row that meets
    a stored cell is that cell's row only if its z, signed for the CPRA's ALT, and its SE,
    over the phenotype SD, agree with the cell (`validation.fidelity.compare_cells`). Of
    the rows that agree, the first in source order is the cell's (ADR 0072). A row that

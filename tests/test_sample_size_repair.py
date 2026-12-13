@@ -430,9 +430,10 @@ def test_a_failure_while_writing_leaves_nothing_beside_the_release(
 #: 11 declare `other_allele` the reference. Each row: position, effect, other, beta, SE,
 #: EAF, hm_code, N; the cell each forms and its N are in `JOIN_N`.
 JOIN_MAIN = [
-    # Keys to 1:100001:G:A before the row that cell holds, but its EAF is below the
-    # Analysis's MAF floor, so the build dropped it: its z (-9) is not the cell's.
-    (100_001, "A", "G", -0.9, 0.1, 0.001, "10", 9999),
+    # Keys to 1:100001:G:A ahead of the row that cell holds, and its z agrees, but its
+    # EAF is below the Analysis's MAF floor: Admission dropped it, as GCST90503108's
+    # 1:143891791:C:T row of EAF 0.000265 (owner's acceptance A, 13 Dec).
+    (100_001, "A", "G", 0.2, 0.1, 0.001, "10", 9999),
     (100_001, "A", "G", 0.2, 0.1, 0.3, "10", 1000),   # SNV, effect ALT
     (100_003, "T", "C", 0.3, 0.1, 0.3, "12", 1100),   # SNV, effect REF, undeclared
     (100_013, "C", "CA", 0.4, 0.1, 0.3, "10", 1200),  # code-10 deletion
@@ -444,6 +445,11 @@ JOIN_MAIN = [
 #: The `hm_*` layout's columns (`test_hm_unplaced.HEADER`), with N.
 JOIN_HM_HEADER = [*HM_HEADER, "n"]
 JOIN_HM = [
+    # Code 15 at 1:100015:C:A, ahead of the placed row there, with another z: dbSNP names
+    # no 1:100015:C:A, so the build dropped it (`hm_unplaced`); the join keys it to the
+    # cell and the z proof turns it away.
+    [*["NA"] * 11, "15", "NA", "0.5", "1", "100015", "A", "C", "0.3", "-0.3", "0.05",
+     "NA", "NA", "NA", "7777"],
     # Placed by the harmoniser (code 10): 1:100015:C:A, z 0.1 / 0.05.
     ["1_100015_C_A", "rs1", "1", "100015", "C", "A", "0.1", "NA", "NA", "NA", "0.3", "10",
      "rs1", "0.01", "1", "100015", "A", "C", "0.3", "0.1", "0.05", "NA", "NA", "NA", "2000"],
@@ -527,8 +533,8 @@ def test_the_join_finds_each_cell_s_row_by_key_and_z(
     run = repair_sample_sizes(store, RepairInputs(manifest, genome, study_dbsnp(genome)))
     assert run.flagged == ["main", "hm"]
     assert _n_by_cpra(store) == JOIN_N
-    main = next(a for a in run.analyses if a.analysis_id == "main")
-    assert (main.rows_matched, main.rows_unmatched) == (6, 1)
+    found = {a.analysis_id: (a.rows_matched, a.rows_unmatched) for a in run.analyses}
+    assert found == {"main": (6, 0), "hm": (2, 1)}
 
 
 def test_a_cell_no_row_reaches_refuses_its_analysis_by_name(
