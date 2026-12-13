@@ -256,23 +256,165 @@ def _grid(store: Path) -> np.ndarray:
     return np.asarray(zarr.open_group(store / "data.zarr", mode="r")["n"][...])
 
 
-def test_complete_dense_refuses_a_release_that_keeps_n_before_writing(
-    store: Path, genome: Path, tmp_path: Path
-) -> None:
-    """Completion does not yet carry N (#587): `complete-dense` refuses a release that
-    keeps it, by name, before it writes anything, rather than writing a release that
-    declares a grid it does not hold."""
+#: A study Dense completion weights by N (#587), on two LD clusters of the test genome's
+#: SNVs. `lown` is flagged: its tags in cluster A carry N near its `sample_size` of 10,000,
+#: its two in cluster B a tenth of it, and every tag's SE is `0.01 sqrt(10000 / n)`, as a
+#: row of N n reports it. `flat` observes the same rows at one N throughout, so it is
+#: unflagged. Each row is (position, ALT, REF, N).
+_CLUSTER_A = [(100_001, "A", "G", 9000), (100_002, "C", "A", 9500),
+              (100_003, "C", "T", 10000), (100_004, "G", "C", 9800), (100_009, "A", "G", 9900)]
+_CLUSTER_B_TAGS = [(100_011, "T", "C", 1000), (100_012, "G", "A", 1500)]
+#: Cluster B's rows neither Analysis observes: the targets.
+_CLUSTER_B_TARGETS = [(100_013, "T", "C"), (100_016, "G", "A"), (100_021, "G", "A")]
+_REFERENCE_N = 10_000
+_PANEL_EAF = 0.4
+
+
+def _weighted_study(tmp: Path, *, with_n: bool = True) -> Path:
+    """`lown` and `flat`'s build manifest; without ``with_n`` neither source reports N."""
+    rows = [*_CLUSTER_A, *_CLUSTER_B_TAGS]
+    study = {
+        "lown": [(pos, alt, ref, 0.02, 0.01 * np.sqrt(_REFERENCE_N / n),
+                  str(n) if with_n else None) for pos, alt, ref, n in rows],
+        "flat": [(pos, alt, ref, 0.02, 0.01, "10000" if with_n else None)
+                 for pos, alt, ref, _ in rows],
+    }
+    return write_study(tmp, study, opt_out={})
+
+
+def _two_cluster_panel(root: Path) -> Path:
+    """One block of every row above, its LD two all-ones clusters (A, then B), its
+    eigensystem written as the two clusters' indicator vectors at eigenvalue 5 each."""
+    from tests.test_cpra_completion import _write_panel_block
+
+    rows = [(pos, alt, ref) for pos, alt, ref, _ in [*_CLUSTER_A, *_CLUSTER_B_TAGS]]
+    rows += _CLUSTER_B_TARGETS
+    name = "100001-100021"
+    _write_panel_block(root, name, [
+        (f"1:{pos}:{ref}:{alt}", pos, alt, _PANEL_EAF, "") for pos, alt, ref in rows
+    ])
+    vectors = np.zeros((len(rows), 2))
+    vectors[:5, 0] = vectors[5:, 1] = 1 / np.sqrt(5)
+    np.savez_compressed(
+        root / "EUR" / "1" / f"{name}.ldeig", values=np.array([5.0, 5.0]), vectors=vectors
+    )
+    return root
+
+
+def _predicted_se(tag_n: list[float], tag_se: list[float], cluster_b_n: list[float]) -> float:
+    """A cluster-B target's imputed SE by spec §12.2, worked here, not by the code: `s` the
+    median of `se sqrt(h n)` over every tag, and the score of a cluster-B target, which
+    only cluster B's tags predict, `d - d / (1 + sum a d / (1 - a d))` with
+    `d = 1 - 2 / sqrt(panel n)` and `a = min(1, n / reference_n)`; the SE is
+    `s / sqrt(h reference_n code / 254)`."""
+    from tests.test_cpra_completion import PANEL_N
+
+    h = 2 * _PANEL_EAF * (1 - _PANEL_EAF)
+    s = float(np.median(np.asarray(tag_se) * np.sqrt(h * np.asarray(tag_n))))
+    d = 1 - 2 / np.sqrt(PANEL_N)
+    a = np.minimum(1.0, np.asarray(cluster_b_n) / _REFERENCE_N)
+    r = d - d / (1 + float(np.sum(a * d / (1 - a * d))))
+    code = int(np.clip(np.round(r * 254), 0, 254))
+    return s / float(np.sqrt(h * _REFERENCE_N * code / 254))
+
+
+def _complete_weighted(
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch, *, with_n: bool
+) -> tuple[Path, Path]:
+    """The study built (with or without its N) and completed against the two clusters,
+    the fit replaced by a constant one: a fill's SE does not depend on its z."""
+    from opengwasdb.completion import block
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.dense.complete import complete_dense_store
 
-    assert manifest_of(store)["encoding"]["n_grid"], "fixture: the release keeps N"
-    out = tmp_path / "completed"
-    with pytest.raises(ValueError, match=rf"{store}.*keeps per-variant N.*#587.*ADR 0117"):
-        complete_dense_store(
-            store, out, PanelSource(str(tmp_path / "panel"), "EUR"),
-            byte_genome=genome, dbsnp=study_dbsnp(genome),
-        )
-    assert not out.exists()
+    monkeypatch.setattr(
+        block, "impute_z_block",
+        lambda z, vectors, values, *, min_cor, sample_weight=None: (np.full(len(z), 0.5), 0.9),
+    )
+    monkeypatch.setattr(block, "min_observed_points", lambda: 1)
+    tmp.mkdir(parents=True)
+    source = build_study(tmp, genome, _weighted_study(tmp, with_n=with_n))
+    out = tmp / "completed.opengwasdb"
+    complete_dense_store(
+        source, out, PanelSource(str(_two_cluster_panel(tmp / "panel")), "EUR"),
+        byte_genome=genome, dbsnp=study_dbsnp(genome),
+    )
+    return source, out
+
+
+def _rows(store: Path, analysis: str) -> dict[str, dict[str, Any]]:
+    """``analysis``'s rows by CPRA, read through ogquery."""
+    from ogquery.release import open_release
+
+    release = open_release(store)
+    with release.query() as q:
+        found = q.analysis(analysis)
+        axis = release.variant_axis(aliases=False)
+        cpras = axis.identity_by_indices(
+            np.asarray(found["variant_index"], dtype=np.int64), expect_space=axis.index_space
+        )["cpra"]
+        columns = [c for c in ("z", "se", "r2_pred", "n") if c in found]
+        return {
+            str(cpra): {c: found[c][k] for c in columns} for k, cpra in enumerate(cpras)
+        }
+
+
+def test_complete_dense_weights_a_flagged_analysis_s_fit_and_score_by_its_tags_n(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#587's first criterion. `lown`'s cluster-B targets are predicted only by its two tags
+    at a tenth of its `sample_size`: weighted by `a = n / reference_n`, their score falls
+    from code 230 to 50, so the imputed SE is larger with N than without, by the ratio spec
+    §12.2 predicts (`_predicted_se`, worked from the source's decoded SEs). The source's N
+    is carried into the completed release's grid at the observed cells, and an imputed cell
+    holds none."""
+    with_n, completed = _complete_weighted(tmp_path / "n", genome, monkeypatch, with_n=True)
+    _, without = _complete_weighted(tmp_path / "none", genome, monkeypatch, with_n=False)
+    tags = _rows(with_n, "lown")
+    tag_n = [float(row["n"]) for row in tags.values()]
+    tag_se = [float(row["se"]) for row in tags.values()]
+    assert sorted(tag_n) == sorted(float(n) for *_, n in [*_CLUSTER_A, *_CLUSTER_B_TAGS])
+    cluster_b = [float(n) for *_, n in _CLUSTER_B_TAGS]
+    weighted = _predicted_se(tag_n, tag_se, cluster_b)
+    unweighted = _predicted_se([_REFERENCE_N] * len(tag_n), tag_se, [_REFERENCE_N] * 2)
+    assert weighted / unweighted == pytest.approx(
+        np.sqrt(9500 / _REFERENCE_N) * np.sqrt(230 / 50), rel=1e-3
+    ), "the worked example: s falls by sqrt(9500 / 10000), the score from code 230 to 50 "\
+        "(within the decoded SEs' step)"
+    targets = {f"1:{pos}:{ref}:{alt}" for pos, alt, ref in _CLUSTER_B_TARGETS}
+    for name, store, want in (("with N", completed, weighted), ("without", without, unweighted)):
+        rows = _rows(store, "lown")
+        imputed = {c: r for c, r in rows.items() if np.isfinite(r["r2_pred"])}
+        assert targets <= imputed.keys(), name
+        for cpra in targets:
+            assert float(imputed[cpra]["se"]) == pytest.approx(want, rel=5e-3), (name, cpra)
+    # The grid itself: the source's code at each tag, the missing code at each fill.
+    lown = list(analyses_column(completed, "analysis_id")).index("lown")
+    assert manifest_of(completed)["encoding"]["n_grid"]["analysis_index"] == [lown]
+    stored = dict(zip(axis_cpras(completed), _grid(completed)[:, 0].tolist(), strict=True))
+    assert stored == {
+        cpra: int(tags[cpra]["n"]) if cpra in tags else N_MISSING for cpra in stored
+    }
+    assert targets <= stored.keys()
+    from opengwasdb.validation import validate_store
+
+    assert validate_store(completed).errors == []
+
+
+def test_complete_dense_completes_an_unflagged_analysis_as_without_n(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#587's second criterion: `flat`, whose N does not vary, completes to the same codes
+    in every plane whether its sources report N or not."""
+    _, with_n = _complete_weighted(tmp_path / "n", genome, monkeypatch, with_n=True)
+    _, without = _complete_weighted(tmp_path / "none", genome, monkeypatch, with_n=False)
+    flat = list(analyses_column(with_n, "analysis_id")).index("flat")
+    assert list(analyses_column(without, "analysis_id")).index("flat") == flat
+    a = zarr.open_group(with_n / "data.zarr", mode="r")
+    b = zarr.open_group(without / "data.zarr", mode="r")
+    assert np.isfinite(np.asarray(b["z"][:, flat], dtype=np.float32)).any()
+    for plane in ("z", "se", "r2_pred", "eaf"):
+        assert np.array_equal(a[plane][:, flat], b[plane][:, flat]), plane
 
 
 def test_validate_accepts_the_study(store: Path, tmp_path: Path) -> None:

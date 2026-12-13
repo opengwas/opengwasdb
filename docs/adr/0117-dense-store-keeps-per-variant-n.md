@@ -247,8 +247,8 @@ every source, by scripts kept with #585's report (`reports/585-evidence/`:
 - A 0.4.0 release built before this ADR gets its N without a rebuild:
   `opengwasdb repair-sample-sizes` reads only the sources whose N vary, proves each row
   against its stored cell, and swaps in a new release (#588, ADR 0118).
-- `complete-dense` and `complete-hybrid` do not yet carry N (#587), and refuse a source
-  that keeps it, by name, before they write anything, at a start and a resume alike;
-  before that refusal they wrote a release declaring N it did not
-  hold, which only `ogdb validate` then refused. Until #587 the contract bundle's
-  completed releases are completed from sources built without N.
+- `complete-dense` and `complete-hybrid` carry N (#587, amending this ADR's first
+  consequence, which had them refuse a source keeping it): each `variant_level`
+  Analysis's tags are fitted and scored at their stored N (ADR 0116 decision 3), and the
+  completed release keeps the grid and the Overflow's plane, the missing code at every
+  imputed cell (spec §12.2).

@@ -37,7 +37,6 @@ __all__ = [
     "provenance_block",
     "provenance_entry",
     "refuse_below_one",
-    "refuse_completing_kept_sample_sizes",
     "refuse_unkept",
     "varies",
     "whole_sample_sizes",
@@ -278,19 +277,6 @@ def with_sample_size_scopes(
         )
         for index, analysis in enumerate(analyses)
     ]
-
-
-def refuse_completing_kept_sample_sizes(release: str, *, keeps: bool) -> None:
-    """Refuse to complete a ``release`` that ``keeps`` per-variant N, before anything is
-    written: Dense and Hybrid completion do not yet carry it (opengwas/opengwasdb#587),
-    and would write a release that declares N it does not hold (ADR 0117)."""
-    if keeps:
-        raise ValueError(
-            f"{release} keeps per-variant N (encoding.n, encoding.n_grid); completing a "
-            "release that keeps per-variant N needs opengwas/opengwasdb#587, which carries "
-            "it through completion, so this completion refuses it rather than drop it "
-            "(ADR 0117)"
-        )
 
 
 def refuse_unkept(flagged: Sequence[int], analysis_ids: Sequence[str], why: str) -> None:

@@ -1,0 +1,9 @@
+`complete-dense` and `complete-hybrid` complete a 0.4.0 release that keeps per-variant N
+(ADR 0117), where they refused it (#587). Each `variant_level` Analysis's tags are fitted and
+scored at their stored N, as `complete-ragged` already fits a Ragged `n` plane's: the tags
+enter on the reference-N scale and the elastic net and the r2_pred score weight each by
+`a = min(1, n / reference_n)` (ADR 0116 decision 3, spec §12.2). An Analysis that keeps no N
+completes exactly as before. The completed release keeps the N: a Dense release's, or a
+Hybrid Dense Component's, `n` grid on the completed axis, with the missing code at every
+imputed cell, and a Hybrid's rebuilt Overflow `n` plane; a crossover takes its N into the
+Dense grid. `complete-dense` no longer copies the source's `encoding.n_grid` without the grid.

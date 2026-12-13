@@ -2633,9 +2633,8 @@ is one figure and whose Overflow N is another varies.
   `provenance.sample_size.excluded` records its id and the reason.
 - Only a 0.4.0 release holds the grid or, from `build-ragged-ssf`, the plane: a
   0.3-series Dense, Hybrid or GWAS-SSF Ragged build that would write one is refused
-  rather than dropping the N, and so, until #587 carries N through completion, splice
-  and Increment, is an Increment of a Hybrid that would; until then `complete-dense` and
-  `complete-hybrid`, and a splice, refuse a source that keeps N. Otherwise a 0.3-series build writes its
+  rather than dropping the N. `complete-dense` and `complete-hybrid` carry the N they are
+  given into the completed release (§12.2, #587). Otherwise a 0.3-series build writes its
   Analyses' `sample_size_scope` as its manifest gave it, and none of these rules apply.
 
 `sample_size` keeps the manifest's per-Analysis figure whatever the scope.
@@ -3580,13 +3579,23 @@ For an accepted fill at panel EAF `p`, with `h = 2p(1 − p)` and `r` its decode
   `z̃ = z × sqrt(reference_n / n)`, with `s̃e = se × sqrt(n / reference_n)`, weighted by
   `a = min(1, n / reference_n)` in the elastic net and in the score. The polynomial rescale
   after the elastic net is not weighted: the rest of the fit is the 0.3 fit, run on `z̃`.
-  `n` is the tag's source N
-  where a Ragged `n` plane holds one, and `reference_n` otherwise, so a Dense release, a
-  Hybrid's Dense Component and a Ragged release without an `n` plane fit as before
-  (`a = 1`, `z̃ = z`). A Ragged completion logs, per Analysis and LD block, how many
-  observed tags whose `n` holds the missing code it gave `reference_n` while preparing the
-  fit: a count of substitutions, not of fits, since the kernel may still skip the block
-  (fewer than four tags, the polynomial rescale's minimum).
+  `n` is the tag's stored N where the release keeps one for the Analysis (§8): a Ragged
+  `n` plane, or, for a `variant_level` Analysis of a Dense release or a Hybrid's Dense
+  Component, its column of the `n` grid (§6a; #587). It is `reference_n` otherwise, so
+  every other Analysis fits as it did before per-variant N was kept (`a = 1`, `z̃ = z`),
+  and its fills are the same bit for bit. A completion logs, per Analysis and LD block,
+  how many observed tags whose `n` holds the missing code it gave `reference_n` while
+  preparing the fit: a count of substitutions, not of fits, since the kernel may still
+  skip the block (fewer than four tags, the polynomial rescale's minimum). A Hybrid's
+  Dense Component is fitted on its own tags only, as before: the Overflow's rows are off
+  its panel.
+- **The completed release keeps the N.** A completed Dense release, or Hybrid Dense
+  Component, holds its source's `n` grid on the completed axis: each observed cell its
+  source N, the missing code at every imputed cell and every row completion added (an
+  imputed cell has no source N; its `effective_n` is its score's, §15.1), and at a source
+  cell the completion did not carry (an SE above `float16`'s range). A Hybrid's rebuilt
+  Overflow keeps each kept row's N in its `n` plane, and an Overflow row that crosses onto
+  an extended panel takes its N into the Dense grid with its value.
 - `s`, the Analysis's SE scale in the block, is the median, over the block's observed
   tags with a finite SE and 0 < p < 1, of `se × sqrt(h × n)`, with `n` as above. It is ADR
   0029's SE-scale median with each tag's N inside the root.

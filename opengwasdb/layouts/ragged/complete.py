@@ -51,6 +51,7 @@ from opengwasdb.completion.block import (
     ObservedRead,
     ScoringPlan,
     read_as_planned,
+    read_with_sample_sizes,
     run_block,
 )
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
@@ -362,33 +363,14 @@ def _make_reader(task: _BlockTask):
             z_dense, se_dense = dense(observed.z_by_alid), dense(observed.se_by_alid)
             if task.scoring is None or observed.n_by_alid is None:
                 return z_dense, se_dense
-            if not task.scoring.reference_n.known(ai):
-                # Fitted only where it has fills to fit, and refused there (§12.2).
-                return z_dense, se_dense, dense(observed.n_by_alid)
-            reference_n = task.scoring.reference_n.of(ai)
-            sizes, substituted = _tag_sample_sizes(dense(observed.n_by_alid), z_dense, reference_n)
-            if substituted:
-                log.warning(
-                    "Analysis %d, LD block %s: %d observed tag(s) whose n holds the missing "
-                    "code given the Analysis's sample_size, %g, as their N while preparing the "
-                    "fit (the reference N; epic #556, ruling 3)",
-                    ai, block.block_id, substituted, reference_n,
-                )
-            return z_dense, se_dense, sizes
+            return read_with_sample_sizes(
+                ai, block.block_id, (z_dense, se_dense, dense(observed.n_by_alid)),
+                task.scoring.reference_n, log,
+            )
 
         return task.analysis_indices, read
 
     return make_reader
-
-
-def _tag_sample_sizes(
-    n_dense: np.ndarray, z_dense: np.ndarray, reference_n: float
-) -> tuple[np.ndarray, int]:
-    """Each block row's N for the reference-N fit: the source N at an observed tag, the
-    Analysis's ``reference_n`` at one whose N the `n` plane holds missing, NaN elsewhere;
-    and how many tags took the reference N."""
-    unknown = np.isfinite(z_dense) & np.isnan(n_dense)
-    return np.where(unknown, reference_n, n_dense), int(np.count_nonzero(unknown))
 
 
 def _outside(task: _BlockTask, analysis: int, positions: np.ndarray) -> np.ndarray:

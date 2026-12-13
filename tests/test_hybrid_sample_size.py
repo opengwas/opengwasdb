@@ -929,23 +929,99 @@ def test_a_splice_or_increment_of_a_hybrid_that_keeps_n_is_refused(store: Path) 
         require_splice_formats(open_store(store), cpra_drop_plan=True)
 
 
-def test_complete_hybrid_refuses_a_hybrid_that_keeps_n_before_writing(
-    store: Path, genome: Path, tmp_path: Path
+#: The completion panel: the build's, and `1:100003:T:C`, which it extends the Dense
+#: Component by, so `cross`'s and `const`'s Overflow rows there cross onto it, and two
+#: rows no Analysis observes, which `cross` is completed at.
+COMPLETION_PANEL = {
+    "1": ["1:100001:G:A", "1:100002:A:C", "1:100003:T:C", "1:100009:G:A", "1:100011:C:T"],
+    "3": ["3:100002:A:C", "3:100003:T:C", "3:100009:G:A", "3:100011:C:T"],
+}
+
+
+def _completion_panel(root: Path) -> Path:
+    """One all-ones block per chromosome of `COMPLETION_PANEL`, each row's EA its ALT."""
+    for chrom, cpras in COMPLETION_PANEL.items():
+        block = root / "EUR" / chrom
+        block.mkdir(parents=True)
+        name = f"{cpras[0].split(':')[1]}-{cpras[-1].split(':')[1]}"
+        lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP\tREF"]
+        for cpra in cpras:
+            _, pos, ref, alt = cpra.split(":")
+            lines.append(f"{chrom}\t{cpra}\t{ref}\t{alt}\t0.4\t{pos}\t")
+        (block / f"{name}.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        values, vectors = np.linalg.eigh(np.ones((len(cpras), len(cpras))))
+        np.savez_compressed(block / f"{name}.ldeig", values=values[::-1], vectors=vectors[:, ::-1])
+        (block / f"{name}.provenance.json").write_text(
+            json.dumps({"n_individuals": 1000}), encoding="utf-8"
+        )
+    return root
+
+
+def test_complete_hybrid_completes_both_components_with_n(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Completion does not yet carry N (#587): `complete-hybrid` refuses a Hybrid that
-    keeps it, by name, before it writes anything, rather than writing a release that
-    declares N it does not hold."""
+    """#587's third criterion. `complete-hybrid` fits each flagged Analysis's Dense
+    Component tags at their stored N; the completed Dense Component's grid holds each
+    observed cell's source N, a crossover's Overflow N included, and the missing code at
+    every fill; and the rebuilt Overflow's `n` plane holds the N of every row it keeps."""
+    from opengwasdb.completion import block
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+    from opengwasdb.validation import validate_store
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
 
-    assert manifest_of(store)["encoding"]["n"], "fixture: the Hybrid keeps N"
-    out = tmp_path / "completed"
-    with pytest.raises(ValueError, match=rf"{store}.*keeps per-variant N.*#587.*ADR 0117"):
-        complete_hybrid_store(
-            store, out, PanelSource(str(tmp_path / "panel"), "EUR"),
-            byte_genome=genome, dbsnp=study_dbsnp(genome),
-        )
-    assert not out.exists()
+    _project_on_the_first_eigenvector(monkeypatch)
+    fitted: dict[tuple[int, int], float] = {}
+    kernel = block.complete_block_for_analysis
+
+    def spy(z, se, eaf, positions, *args, n_dense=None, **kwargs):
+        if n_dense is not None:
+            fitted.update({
+                (int(p), round(float(abs(z_)), 3)): float(n)
+                for p, n, z_ in zip(positions, n_dense, z, strict=True) if np.isfinite(z_)
+            })
+        return kernel(z, se, eaf, positions, *args, n_dense=n_dense, **kwargs)
+
+    monkeypatch.setattr(block, "complete_block_for_analysis", spy)
+    out = tmp_path / "completed.opengwasdb"
+    complete_hybrid_store(
+        store, out, PanelSource(str(_completion_panel(tmp_path / "panel")), "EUR"),
+        byte_genome=genome, dbsnp=study_dbsnp(genome),
+    )
+    # The fit was given `vary`'s Dense N at its tags (its 3000 and 1000 among them).
+    assert {1000.0, 2000.0, 3000.0} <= set(fitted.values())
+    assert "1:100003:T:C" in dense_cpras(out), "fixture: the panel extended the component"
+    grid = dense_n(out)
+    want_dense = {
+        analysis: {**cells, **({"1:100003:T:C": 6000} if analysis == "cross" else {})}
+        for analysis, cells in DENSE_N.items()
+    }
+    for analysis, cells in want_dense.items():
+        held = {c: n for c, n in grid[analysis].items() if n != N_MISSING}
+        assert held == {c: n for c, n in cells.items() if n != N_MISSING}, analysis
+    imputed = _imputed_dense_cells(out)
+    for analysis, cells in grid.items():
+        assert all(cells[c] == N_MISSING for c in imputed[analysis]), analysis
+    assert set(imputed["cross"]) == {"1:100009:G:A", "1:100011:C:T"}, "fixture: cross is filled"
+    overflow = overflow_n(out)
+    want_overflow = {**OVERFLOW_N, "cross": {}}  # its one Overflow row crossed over
+    for analysis, cells in want_overflow.items():
+        assert overflow[analysis] == cells, analysis
+    assert overflow["const"] == {}, "const's Overflow row crossed over too"
+    assert validate_store(out).errors == []
+
+
+def _imputed_dense_cells(store: Path) -> dict[str, list[str]]:
+    """Each Analysis's imputed Dense Component cells, by CPRA."""
+    ids = list(analyses_column(store, "analysis_id"))
+    codes = np.asarray(
+        zarr.open_group(dense_component_path(store) / "data.zarr", mode="r")["r2_pred"]
+    )
+    cpras = dense_cpras(store)
+    return {
+        analysis: [cpras[r] for r in np.flatnonzero(codes[:, j] != 255).tolist()]
+        for j, analysis in enumerate(ids)
+    }
 
 
 #: The contract bundle's Hybrid, whose SE the joint fit codes `int8_residual`.
