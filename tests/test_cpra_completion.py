@@ -822,7 +822,11 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
         path.write_text(json.dumps({**params, "checkpoint_format": old}))
         before = _checkpoint_bytes(checkpoint)
         with pytest.raises(
-            ValueError, match=f"CPRA checkpoint format {old}; this version needs 8 .*{why}"
+            ValueError,
+            match=(
+                f"CPRA checkpoint format {old}; this version needs {CPRA_CHECKPOINT_FORMAT} "
+                f".*{why}"
+            ),
         ):
             resume_dense_completion(checkpoint)
         assert _checkpoint_bytes(checkpoint) == before

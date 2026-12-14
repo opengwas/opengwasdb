@@ -91,6 +91,11 @@ makes it:
   `encoding.n` beside its `int8_residual` SE, its Overflow `n` plane holding the missing
   code in every cell. `hybrid_completed` is completed from `hybrid_observed`, as
   `dense_completed` is from `dense_observed`, and keeps `b`'s N the same way (#587).
+  Both scale `b` to its largest stored N, not its `sample_size` (bundle 8, owner ruling of
+  14 December 2026), and record it as `completion_reference_n`, which a reader states an
+  imputed row's `effective_n` from (9,800 against a `sample_size` of 10,000); `a` records
+  its `sample_size` there, as `ragged_completed`'s `a` and `b` do, and Unassigned `c`, which
+  is not completed, a blank.
   `ragged_observed`'s GWAS-SSFs report no N, so every Analysis is `analysis_level`.
 - **Clumps** (spec §18.1). Each release's 5e-8 tier is clumped against the Genotype Store
   (`opengwasdb clump` with it as EUR's LD resource, at the default 8,000 kb), so its MT

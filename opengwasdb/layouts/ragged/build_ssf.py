@@ -162,6 +162,11 @@ class AnalyteInput:
         """The `sample_size_scope` the manifest declares, "" where none."""
         return self.metadata.sample_size_scope
 
+    @property
+    def sample_size(self) -> str:
+        """The `sample_size` the manifest gives (``n``), "" where none."""
+        return "" if self.n is None else str(self.n)
+
 
 def _opt(value: str | None) -> str | None:
     if value is None or value.strip() in _MISSING:

@@ -53,7 +53,7 @@ from opengwasdb.store_reader.encoding.plan import N_MISSING
 from opengwasdb.store_reader.hybrid import dense_component_path, dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.variants.reference import CPRA_MARKER
-from tests.cpra_stores import analyses_column, axis_cpras
+from tests.cpra_stores import analyses_column, axis_cpras, set_analyses_cells
 from tests.dbsnp_writer_fixtures import genome as genome
 from tests.dbsnp_writer_fixtures import study_dbsnp
 from tests.liftover_fixtures import write_two_strand_chain
@@ -427,6 +427,27 @@ def test_validate_refuses_each_broken_hybrid_n_by_name(
 ) -> None:
     copy = _copy(store, tmp_path)
     break_it(copy)
+    assert _failed(copy) == failed
+
+
+@pytest.mark.parametrize(
+    ("analysis", "sample_size", "failed"),
+    [
+        # `cross`'s largest N is its Overflow's 6,000, its Dense Component's 5,000: at
+        # 550,000 only the Dense column is under 1%, and an Analysis's largest N is over
+        # both components.
+        ("cross", "550000", set()),
+        ("cross", "700000", {"sample_size.largest_n"}),
+        # `vary` keeps N in its Dense column alone, 3,000 at most.
+        ("vary", "400000", {"sample_size.largest_n"}),
+    ],
+)
+def test_validate_refuses_an_analysis_whose_largest_n_is_under_1pc_of_its_sample_size(
+    store: Path, tmp_path: Path, analysis: str, sample_size: str, failed: set[str]
+) -> None:
+    """#587, 14 December: a stored release written with a column of study counts fails."""
+    copy = _copy(store, tmp_path)
+    set_analyses_cells(copy, "sample_size", sample_size, only=analysis)
     assert _failed(copy) == failed
 
 

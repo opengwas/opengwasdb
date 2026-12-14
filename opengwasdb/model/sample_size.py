@@ -12,8 +12,11 @@ varies (#586); a Ragged build one, its sequence.
 Whether N varies is judged on the source's N, before rounding: 1000.1 and 1000.4 vary,
 and store 1000 twice. A fractional N is then rounded to the nearest whole count, half to
 even, and counted; an N below 1 is not a sample size, and stops the build, naming the
-Analysis and the row. The rounding, the refusal and the provenance block are this
-module's, so no layout holds a second classifier, rounder or refusal.
+Analysis and the row. Nor is a column whose largest N is under 1% of the Analysis's
+`sample_size` (`refuse_under_share`, #587): a count of studies (10 to 52 against
+`sample_size`s of 14,000 to 1.9 million, GCST011071-011086) is whole and above 1. The
+rounding, the refusals and the provenance block are this module's, so no layout holds a
+second classifier, rounder or refusal.
 """
 
 from __future__ import annotations
@@ -37,7 +40,9 @@ __all__ = [
     "provenance_block",
     "provenance_entry",
     "refuse_below_one",
+    "refuse_under_share",
     "refuse_unkept",
+    "under_share",
     "varies",
     "whole_sample_sizes",
     "with_sample_size_scopes",
@@ -45,14 +50,18 @@ __all__ = [
 
 
 class NamedAnalysis(Protocol):
-    """What the judge reads of an Analysis: its id, and the `sample_size_scope` its
-    manifest declares ("" where none), which its provenance entry records."""
+    """What the judge reads of an Analysis: its id, the `sample_size_scope` its manifest
+    declares ("" where none), which its provenance entry records, and its `sample_size`
+    ("" where none), which its largest N is held to (`refuse_under_share`)."""
 
     @property
     def analysis_id(self) -> str: ...
 
     @property
     def sample_size_scope(self) -> str: ...
+
+    @property
+    def sample_size(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -164,6 +173,7 @@ def judge_sample_sizes(
     for index in sorted(stored):
         parts, analysis = tuple(stored[index]), analyses[index]
         _refuse_unjudgeable(parts, analysis.analysis_id, keys)
+        refuse_under_share(parts, analysis)
         if varies(*(sizes.n for sizes in parts)):
             rounded = tuple(whole_sample_sizes(sizes.n) for sizes in parts)
             flagged.append(index)
@@ -206,6 +216,38 @@ def refuse_below_one(sizes: StoredSampleSizes, analysis_id: str, keys: Sequence[
             f"Analysis {analysis_id!r}: row {keys[row]} holds N {float(sizes.n[at])!r}, below "
             f"1, which is no sample size ({len(below)} such row(s)). If the column is not "
             "one, say so in the manifest's sample_size_column_exclusion_reason (ADR 0117)"
+        )
+
+
+#: The share of an Analysis's `sample_size` its largest stored N must reach to be a sample
+#: size (#587, owner ruling of 14 December 2026).
+MIN_SAMPLE_SIZE_SHARE = 0.01
+
+
+def under_share(largest: float, sample_size: str) -> bool:
+    """Whether ``largest``, an Analysis's largest stored N, is under 1% of its recorded
+    ``sample_size``; never where that is blank, not a number, or not finite and positive."""
+    try:
+        recorded = float(sample_size)
+    except ValueError:
+        return False
+    usable = bool(np.isfinite(recorded)) and recorded > 0
+    return usable and largest < MIN_SAMPLE_SIZE_SHARE * recorded
+
+
+def refuse_under_share(parts: Sequence[StoredSampleSizes], analysis: NamedAnalysis) -> None:
+    """An N column whose largest N, over every component, is under 1% of the Analysis's
+    `sample_size` is no sample size (#587): the build stops, naming the Analysis, its
+    largest N and its `sample_size`, unless the manifest says the column is not one. An
+    Analysis without a usable `sample_size`, or whose rows hold no N, is not judged."""
+    present = [part.n[~np.isnan(part.n)] for part in parts]
+    largest = max((float(n.max()) for n in present if n.size), default=None)
+    if largest is not None and under_share(largest, analysis.sample_size):
+        raise ValueError(
+            f"Analysis {analysis.analysis_id!r}: its N column's largest N {largest:g} is "
+            f"under 1% of its sample_size {analysis.sample_size}, so the column is no "
+            "sample size (a count of studies, say). If the column is not one, say so in the "
+            "manifest's sample_size_column_exclusion_reason (ADR 0117)"
         )
 
 

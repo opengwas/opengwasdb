@@ -15,6 +15,13 @@ layout ([#586](https://github.com/opengwas/opengwasdb/issues/586)) and the query
 - **Taken in implementation, 12 December 2026** (#585): decisions 8 to 10.
 - **Added by the owner, 12 December 2026** (#585): decision 11, a GWAS-VCF's per-row N,
   read by its reader and handed to the same module `build-dense` uses.
+- **Amended by the owner, 14 December 2026** (#587, epic #579): decision 6 also refuses an
+  N column whose largest N is under 1% of the Analysis's `sample_size`. Fifteen Analyses
+  of OGS-00011 (GCST011071 to GCST011086) hold a count of studies, 10 to 52, in `n`
+  against `sample_size`s of 14,000 to 1.9 million: every value is whole and above 1, so
+  the N-below-1 refusal let them through, and they were excluded by manifest. The same
+  judge refuses them now, in every builder and the repair, and `validate`'s
+  `sample_size.largest_n` fails a release already written with one.
 
 ## Context
 
@@ -97,7 +104,9 @@ that will.
    the largest distance one moved, beside the source file, the column read, and the
    rows held and missing.
 6. **An N below 1 stops the build, naming the Analysis and the row.** It is no sample
-   size, rounded or not. A build-input manifest says a source's N column is not a sample
+   size, rounded or not. Nor does a column whose largest N, over every component, is under
+   1% of the Analysis's positive `sample_size` (amended 14 December 2026): the build stops,
+   naming the Analysis, that N and the `sample_size`. A build-input manifest says a source's N column is not a sample
    size, and why, in `sample_size_column_exclusion_reason`: that Analysis's reader then
    neither resolves nor parses the column, so neither a header naming it twice nor a
    cell that is no number stops the build; it stores no N, and

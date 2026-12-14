@@ -94,7 +94,11 @@ CHECKPOINT_FORMAT = 4
 #: its fit was given (`q_nobs`) and how its fills were scored (`q_scoring`). A format-7
 #: checkpoint's fills were fitted at the reference N throughout and its rows count neither,
 #: so it is refused.
-CPRA_CHECKPOINT_FORMAT = 8
+#: Format 9 (#587, owner ruling of 14 December 2026): an Analysis that keeps per-variant N is
+#: fitted, scored and scaled at the largest N it stores, not at its `sample_size`. A format-8
+#: checkpoint's fills of such an Analysis are at its `sample_size`, which its table still
+#: records, so nothing in the checkpoint tells them apart: it is refused.
+CPRA_CHECKPOINT_FORMAT = 9
 
 #: Why a resume refuses each earlier CPRA checkpoint format, by the format found.
 _OLDER_CPRA_FORMATS = {

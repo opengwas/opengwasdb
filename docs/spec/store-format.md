@@ -2334,6 +2334,7 @@ completion_n_imputed_total
 completion_n_missing_total
 completion_observed_maf_floor    (0.4.0 Reference-Completed releases only, §12.2: the Analysis's observed MAF floor; blank where it has none or was not completed)
 completion_n_below_floor_total   (0.4.0 Reference-Completed releases only, §12.2: targets its LD blocks skipped below that floor)
+completion_reference_n   (0.4.0 Reference-Completed releases since #587 only, §12.2: the reference N the Analysis's fills were scaled to, a positive number, from which a reader states an imputed row's `effective_n`; blank where it was not completed; on every row or none)
 n_missing_se_out_of_range   (associations not stored for an SE above 65,504; required from format 0.2.3)
 eaf_orientation      (see §9.1; `passed`, `failed` or `unverified`; blank only on a store built before the check existed)
 eaf_orientation_r    (the observed correlation; blank when none was computed)
@@ -2582,7 +2583,8 @@ variant_level
 
 OpenGWASDB MUST NOT present sample size inferred from effect statistics as an observed participant count.
 A 0.4.0 Reference-Completed release's `effective_n` (§12.2, §19) is the Analysis's
-recorded `sample_size` scaled by an imputed cell's score. It is returned under its own
+reference N scaled by an imputed cell's score: its `completion_reference_n` where the
+release records one that is positive (#587), and its recorded `sample_size` otherwise. It is returned under its own
 name, on imputed rows only, and never as `n`.
 
 A Ragged release MAY store a sample size **per association**, in the `n` plane
@@ -2628,6 +2630,9 @@ is one figure and whose Overflow N is another varies.
   and `n_rounded` and `max_rounding` (the rows rounded and the largest distance one
   moved).
 - An N below 1 is no sample size: the build stops, naming the Analysis and the row.
+  Nor is a column whose largest N, over every component, is under 1% of the Analysis's
+  positive `sample_size` (a count of studies, #587): the build stops, naming the
+  Analysis, its largest N and its `sample_size`.
   A build-input manifest whose source has an `n` column that is not a sample size says
   so in `sample_size_column_exclusion_reason` (§7a); that Analysis then stores no N, and
   `provenance.sample_size.excluded` records its id and the reason.
@@ -3576,8 +3581,13 @@ from its `r2_pred` score (§15.1). A 0.3-series completion holds `imputed` and n
 (§15), and its imputed SE is unchanged: the scalar-N SE below, with `r = 1`.
 
 **Reference N** is the Analysis's recorded `sample_size` (§7a, §8), whatever its
-`sample_size_kind`: `total`, `case_control`, `effective` or `variant_level`. There is no
-other column. Completion refuses, naming the Analysis, to give fills to an Analysis whose
+`sample_size_kind`: `total`, `case_control`, `effective` or `variant_level`, except for an
+Analysis that keeps per-variant N (§8: a Ragged `n` plane, or a column of a Dense or
+Hybrid Dense Component's `n` grid), whose reference N is the largest N it stores, over
+every component of the release (#587). A completion reads it from the stored codes before
+any block runs, refusing a code that is no sample size, and records each completed
+Analysis's reference N as `completion_reference_n` (§7a), a whole count spelt without a
+decimal point: the largest stored N, or the `sample_size` read as a number. Completion refuses, naming the Analysis, to give fills to an Analysis whose
 `sample_size` is blank or not positive. It refuses when it reaches the first LD block where
 that Analysis has fills to fit (a missing row it owns, and the four observed tags the fit's
 polynomial rescale needs, `impute.min_observed_points`), so
@@ -4582,7 +4592,7 @@ missing) only for such a release (ADR 0067); with the score columns below, it co
 | Key | Imputed row | Any other row |
 |---|---|---|
 | `r2_pred` | the decoded score, `code / 254` | NaN |
-| `effective_n` | `sample_size × code / 254`, the Analysis's recorded `sample_size` times the code, then divided by 254, in `float64` | NaN |
+| `effective_n` | `reference_n × code / 254`, the Analysis's reference N (its `completion_reference_n` where positive, #587, else its recorded `sample_size`) times the code, then divided by 254, in `float64` | NaN |
 
 `effective_n` is rounded once, multiplied and then divided, so every writer and reader
 gets the same bits; `sample_size × r2_pred` rounds twice and can differ in the last bit
@@ -5046,6 +5056,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `sample_size.scope` | sequence | fold | an Analysis holding per-association N declares `variant_level` scope |
 | `sample_size.imputed_missing` | sequence | fold | every imputed row's `n` is the missing code: an imputed row holds no N of its own (§15.1) |
 | `dense_sample_size.codes` | grid, sequence | fold | every code of the Dense `n` grid is a sample size or the missing code, a cell where its Analysis has no association holds the missing code, and every column holds a size, or in a Hybrid's Dense Component its Analysis's Overflow cells do (§6a, ADR 0117): the Overflow's counts come from the association scan's own pass over its plane, and a Hybrid's columns are judged when the second component's pass ends |
+| `sample_size.largest_n` | grid, sequence | fold | each Analysis's largest stored N, over every component that keeps N (a Dense grid's column, a Ragged release's or a Hybrid's Overflow's `n` plane; a Hybrid's judged when the second component's pass ends), is at least 1% of its `sample_size`, where that is a positive number: a column under it is no sample size, which a build refuses (§8, #587) |
 | `top_hits.arrays` | grid, sequence | check | every tier carries the arrays a tier of its format is made of (`abs_z` and `p_value` too before 0.3.0), and from 0.3.0 neither of those two |
 | `top_hits.structure` | grid, sequence | check | every tier has parallel arrays, sound offsets and ordered slices |
 | `top_hits.threshold` | grid, sequence | check | every tier row's \|z\|, recomputed from its `z`, clears the tier's threshold (`z_critical`); a NaN z does not |

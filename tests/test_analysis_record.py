@@ -62,6 +62,7 @@ _FULL_ANALYSIS = Analysis(
     completion_n_missing_total="3",
     completion_observed_maf_floor="0.0123",
     completion_n_below_floor_total="7",
+    completion_reference_n="48211",
     n_missing_se_out_of_range="2",
     eaf_orientation="passed",
     eaf_orientation_r="0.999200",
@@ -89,7 +90,8 @@ def test_analysis_columns_match_the_adr_0035_order():
     # `n_missing_se_out_of_range` for issue #338, beside the completion counts,
     # and `effect_consistency*` for issue #510, beside the orientation evidence;
     # `completion_observed_maf_floor` and `completion_n_below_floor_total` for #565,
-    # after the completion counts; `observed_maf_floor` for #568, beside the orientation
+    # after the completion counts, then `completion_reference_n` for #587;
+    # `observed_maf_floor` for #568, beside the orientation
     # evidence, the other build-time fact about the frequencies a release stores.
     assert ANALYSIS_COLUMNS == (
         "analysis_index",
@@ -125,6 +127,7 @@ def test_analysis_columns_match_the_adr_0035_order():
         "completion_n_missing_total",
         "completion_observed_maf_floor",
         "completion_n_below_floor_total",
+        "completion_reference_n",
         "n_missing_se_out_of_range",
         "eaf_orientation",
         "eaf_orientation_r",

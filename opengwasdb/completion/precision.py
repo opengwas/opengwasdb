@@ -9,7 +9,8 @@ Ruling 3 of the epic's handoff: an accepted fill at panel EAF ``p``, with
   otherwise (`se_scale_s`);
 - ``effective_n = reference_n × r``.
 
-``reference_n`` is the Analysis's recorded ``sample_size`` (ruling 2). The SE
+``reference_n`` is the largest N an Analysis that keeps per-variant N stores, and every
+other Analysis's recorded ``sample_size`` (ruling 2, amended for #587). The SE
 is computed from the decoded code, never the raw score, so the stored SE and
 the reader's ``effective_n`` agree up to the SE codec's step. Without an N
 plane ``imputed_se`` is ``scalar_n_se / sqrt(r)``.

@@ -846,8 +846,8 @@ def test_ragged_completion_carries_source_n_and_scores_each_fill(
     # The stand-in is never silent: the one (Analysis, block) that used it says how often.
     assert [w for w in completed_n.warnings if "reference N" in w] == [
         "Analysis 0, LD block 1/100005-100022: 1 observed tag(s) whose n holds the missing "
-        "code given the Analysis's sample_size, 4000, as their N while preparing the fit (the "
-        "reference N; epic #556, ruling 3)"
+        "code given the Analysis's reference N, 4000, as their N while preparing the fit (its "
+        "largest stored N, or its sample_size where it stores none; epic #556, #587)"
     ]
 
     observed = _by_cpra(completed_n.source, lambda q: q.analysis("p1"))
@@ -895,8 +895,14 @@ _TRUE_BETA = 0.05
 #: Every panel row's ALT frequency, so the tags and the targets share one 2pq.
 _PQ_EAF = 0.3
 _MOTIVATION_N = 10_000.0
-#: Each Analysis's two tags' N: both small, both large, and one of each.
-_TAG_N = {"low": (1_000, 1_000), "high": (10_000, 10_000), "mixed": (1_000, 10_000)}
+#: Each Analysis's two tags' N: both small, both large, and one of each; and `low` again,
+#: recorded at its largest N rather than at `_MOTIVATION_N`.
+_TAG_N = {
+    "low": (1_000, 1_000), "high": (10_000, 10_000), "mixed": (1_000, 10_000),
+    "low_at_its_n": (1_000, 1_000),
+}
+#: Each Analysis's recorded `sample_size`.
+_RECORDED_N = {name: 1_000.0 if name == "low_at_its_n" else _MOTIVATION_N for name in _TAG_N}
 
 
 def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
@@ -909,7 +915,12 @@ def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
     `float16` SE's step. Fitted on the raw Z (0.3), the n = 1,000 Analysis's beta would be
     sqrt(10) times smaller. The fit is the hand-worked projection, so this tests the
     reference-N scale, `s`, the score and the SE around it; the elastic net's weights are
-    `test_reference_n_fit`'s."""
+    `test_reference_n_fit`'s.
+
+    The reference N is each Analysis's largest stored N, not its `sample_size` (#587, owner
+    ruling of 14 December): `low`, recorded at 10,000, completes exactly as `low_at_its_n`,
+    recorded at its tags' 1,000, so its tags are not down-weighted against a sample it
+    never had, and its SE and `effective_n` are at 1,000."""
     from typer.testing import CliRunner
 
     from opengwasdb.cli.main import app
@@ -943,7 +954,7 @@ def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
     analyses = tmp_path / "analyses.tsv"
     analyses.write_text(
         "analysis_id\tsample_size\n"
-        + "".join(f"{name}\t{int(_MOTIVATION_N)}\n" for name in _TAG_N),
+        + "".join(f"{name}\t{int(_RECORDED_N[name])}\n" for name in _TAG_N),
         encoding="utf-8",
     )
     source, completed = tmp_path / "observed", tmp_path / "completed"
@@ -987,20 +998,32 @@ def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
         rows = _by_cpra(completed, lambda q, a=name: q.analysis(a))
         imputed = {c: row for c, row in rows.items() if not np.isnan(row["r2_pred"])}
         assert imputed.keys() == targets, name
+        reference_n = float(max(ns))
         for cpra, row in imputed.items():
             code = round(row["r2_pred"] * 254)
-            assert row["effective_n"] == effective_n(_MOTIVATION_N, code)
+            assert row["effective_n"] == effective_n(reference_n, code)
             # The SE is from the decoded code, and the beta the tags' shared one, times s.
-            want = imputed_se(scale, _PQ_EAF, _MOTIVATION_N, code)
+            want = imputed_se(scale, _PQ_EAF, reference_n, code)
             assert row["se"] == pytest.approx(float(want), rel=2.0**-11), (name, cpra)
             beta[f"{name} {cpra}"] = row["z"] * row["se"]
             assert beta[f"{name} {cpra}"] == pytest.approx(_TRUE_BETA * scale, rel=2.0**-10)
             codes[f"{name} {cpra}"] = code
     # One beta, whichever N the tags carry: on the raw Z, `low`'s would be sqrt(10) smaller.
     np.testing.assert_allclose(list(beta.values()), _TRUE_BETA, rtol=2.0**-9)
-    # Weighted by min(1, n / N_ref), tags at n = 1,000 predict less: a smaller score, a larger
-    # SE, the same beta.
-    assert codes["low 1:100016:A:G"] < codes["mixed 1:100016:A:G"] < codes["high 1:100016:A:G"]
+    # Weighted by min(1, n / N_ref), a tag at a tenth of its Analysis's largest N predicts
+    # less: a smaller score, a larger SE, the same beta. `low`'s tags are at its largest N.
+    assert codes["mixed 1:100016:A:G"] < codes["low 1:100016:A:G"] == codes["high 1:100016:A:G"]
+    # Each completed Analysis records the reference N it was scaled to (#587).
+    from tests.cpra_stores import analyses_column
+
+    assert analyses_column(completed, "completion_reference_n") == {
+        name: str(max(ns)) for name, ns in _TAG_N.items()
+    }
+    assert analyses_column(source, "sample_size")["low"] == "10000"
+    # `sample_size` no longer matters once N is kept: `low` is `low_at_its_n`, cell for cell.
+    low = _by_cpra(completed, lambda q: q.analysis("low"))
+    assert low.keys() >= targets
+    np.testing.assert_equal(low, _by_cpra(completed, lambda q: q.analysis("low_at_its_n")))
 
 
 def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(
