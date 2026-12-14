@@ -6,7 +6,10 @@ following the plan reads none or the wrong rows; a column given to an Analysis t
 says its N is one figure, or none given to one that says its N varies, so a reader
 presents the wrong one; a code that is neither a count nor the missing code; a column
 holding no N at all, which reads exactly like an Analysis without one; and an N where the
-Analysis has no association, which a reader would present beside nothing.
+Analysis has no association, which a reader would present beside nothing. One rule,
+`sample_size.largest_n`, reads every N a release keeps, its grid's and its sequence's
+plane's alike: an Analysis whose largest N is under 1% of its `sample_size` holds a column
+that is no sample size (#587), as a build now refuses (`refuse_under_share`).
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from opengwasdb.model.enums import SampleSizeScope
+from opengwasdb.model.sample_size import under_share
 from opengwasdb.store_reader.encoding.plan import (
     N_GRID_ARRAY,
     N_MAX,
@@ -26,7 +30,7 @@ from opengwasdb.store_reader.encoding.plan import (
 from opengwasdb.store_reader.format import parse_format_version
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER
-from opengwasdb.validation.rules.csr import is_overflow
+from opengwasdb.validation.rules.csr import is_overflow, is_ragged
 from opengwasdb.validation.rules.release import REQUIRED
 from opengwasdb.validation.rules.sample_size import LENGTH, holds_plane, invalid_codes
 from opengwasdb.validation.scans import ASSOCIATIONS, Block
@@ -300,8 +304,90 @@ def _empty_columns(target: Target, total: Held, overflow: np.ndarray | None) -> 
     return [index for index in empty if index >= len(overflow) or not overflow[index]]
 
 
-#: The value rule, which reads the grid, and a Hybrid's Overflow plane, in the
-#: association scan's one pass over each.
+@dataclass(frozen=True)
+class Largest:
+    """Each Analysis's largest stored N so far, by `analysis_index`; 0 where it holds none."""
+
+    per_analysis: np.ndarray = field(default_factory=lambda: np.zeros((), dtype=np.int64))
+
+    def __add__(self, other: Largest) -> Largest:
+        return Largest(np.maximum(self.per_analysis, other.per_analysis))
+
+
+def _keeps_n(target: Target) -> bool:
+    """Whether the largest-N fold reads this target: a grid that carries the N grid, or a
+    Ragged release's or a Hybrid's Overflow's `n` plane."""
+    if target.kind is Kind.CSR:
+        return (is_ragged(target) or is_overflow(target)) and holds_plane(target)
+    return holds_grid(target)
+
+
+def _largest(target: Target, block: Block) -> Largest:
+    """The largest N each Analysis holds in a band: of its grid column, or its cells of a
+    sequence window. A code that is no sample size is `codes`' to report, and is skipped."""
+    codes = block.n_codes
+    if codes is None:
+        return Largest()
+    sizes = np.where(invalid_codes(codes) | (codes == N_MISSING), 0, codes).astype(np.int64)
+    out = np.zeros(block.n_analyses, dtype=np.int64)
+    if target.kind is Kind.CSR:
+        assert block.analysis is not None, "a sequence window names each cell's Analysis"
+        np.maximum.at(out, block.analysis, sizes)
+        return Largest(out)
+    declared = target.encoding.n_grid
+    if declared is None or not sizes.size:
+        return Largest(out)
+    out[list(declared.analysis_index)] = sizes.max(axis=0)
+    return Largest(out)
+
+
+#: Where the first of a Hybrid's two components holding N leaves its largest N.
+_LARGEST_WAITING = "sample_size.largest_n/first_component"
+
+
+def _judge_largest(target: Target, total: Largest) -> Iterator[str]:
+    """Each Analysis's largest N, over every component of its release that keeps N, is at
+    least 1% of its `sample_size` (#587). A Hybrid whose two components both keep N is
+    judged when the second's pass ends, on both."""
+    root = target.outer_release()
+    if _both_components_keep_n(root):
+        waiting = root.forget(_LARGEST_WAITING)
+        if waiting is None:
+            root.remember(_LARGEST_WAITING, lambda: total)
+            return
+        total = total + waiting
+    yield from _under_share(target, total.per_analysis)
+
+
+def _both_components_keep_n(root: Target) -> bool:
+    """Whether two of the release's targets keep N this fold reads: a Hybrid's Dense grid
+    and its Overflow's plane."""
+    readers = [t for t in _descendants(root) if t.kind in (Kind.GRID, Kind.CSR) and _keeps_n(t)]
+    return len(readers) == 2
+
+
+def _descendants(target: Target) -> Iterator[Target]:
+    for child in target.children:
+        yield child
+        yield from _descendants(child)
+
+
+def _under_share(target: Target, largest: np.ndarray) -> Iterator[str]:
+    """One finding per Analysis whose largest N is under 1% of its usable `sample_size`."""
+    for row in target.analyses.rows:
+        index = int(row["analysis_index"])
+        held = int(largest[index]) if largest.ndim and index < len(largest) else 0
+        if held and under_share(held, row.get("sample_size", "")):
+            yield (
+                f"analysis {row.get('analysis_id', '')!r} keeps a per-variant N whose largest "
+                f"is {held}, under 1% of its sample_size {row.get('sample_size')}: the column "
+                "it was read from is no sample size, which a build refuses unless the "
+                "manifest's sample_size_column_exclusion_reason says so (#587, ADR 0117)"
+            )
+
+
+#: The value rules, which read the grid, and a Ragged release's or a Hybrid's Overflow
+#: plane, in the association scan's one pass over each.
 RULES: tuple[Rule, ...] = (
     Fold(
         name="dense_sample_size.codes",
@@ -312,5 +398,15 @@ RULES: tuple[Rule, ...] = (
         zero=Held(),
         measure=_held,
         judge=_judge_codes,
+    ),
+    Fold(
+        name="sample_size.largest_n",
+        kinds=Kind.GRID | Kind.CSR,
+        when=_keeps_n,
+        after=(*VALUES_AFTER, DECLARATION, LENGTH),
+        scan=ASSOCIATIONS,
+        zero=Largest(),
+        measure=_largest,
+        judge=_judge_largest,
     ),
 )

@@ -2628,6 +2628,9 @@ is one figure and whose Overflow N is another varies.
   and `n_rounded` and `max_rounding` (the rows rounded and the largest distance one
   moved).
 - An N below 1 is no sample size: the build stops, naming the Analysis and the row.
+  Nor is a column whose largest N, over every component, is under 1% of the Analysis's
+  positive `sample_size` (a count of studies, #587): the build stops, naming the
+  Analysis, its largest N and its `sample_size`.
   A build-input manifest whose source has an `n` column that is not a sample size says
   so in `sample_size_column_exclusion_reason` (§7a); that Analysis then stores no N, and
   `provenance.sample_size.excluded` records its id and the reason.
@@ -5046,6 +5049,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `sample_size.scope` | sequence | fold | an Analysis holding per-association N declares `variant_level` scope |
 | `sample_size.imputed_missing` | sequence | fold | every imputed row's `n` is the missing code: an imputed row holds no N of its own (§15.1) |
 | `dense_sample_size.codes` | grid, sequence | fold | every code of the Dense `n` grid is a sample size or the missing code, a cell where its Analysis has no association holds the missing code, and every column holds a size, or in a Hybrid's Dense Component its Analysis's Overflow cells do (§6a, ADR 0117): the Overflow's counts come from the association scan's own pass over its plane, and a Hybrid's columns are judged when the second component's pass ends |
+| `sample_size.largest_n` | grid, sequence | fold | each Analysis's largest stored N, over every component that keeps N (a Dense grid's column, a Ragged release's or a Hybrid's Overflow's `n` plane; a Hybrid's judged when the second component's pass ends), is at least 1% of its `sample_size`, where that is a positive number: a column under it is no sample size, which a build refuses (§8, #587) |
 | `top_hits.arrays` | grid, sequence | check | every tier carries the arrays a tier of its format is made of (`abs_z` and `p_value` too before 0.3.0), and from 0.3.0 neither of those two |
 | `top_hits.structure` | grid, sequence | check | every tier has parallel arrays, sound offsets and ordered slices |
 | `top_hits.threshold` | grid, sequence | check | every tier row's \|z\|, recomputed from its `z`, clears the tier's threshold (`z_critical`); a NaN z does not |

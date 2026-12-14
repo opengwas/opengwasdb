@@ -175,22 +175,50 @@ def test_provenance_records_each_analysis_s_n_source_rounding_and_exclusion(
     assert block["excluded"] == [{"analysis_id": "notn", "reason": NOT_N}]
 
 
+#: A column of study counts, as GCST011071-011086's `n` holds (10 to 52) against a
+#: `sample_size` of 14,000 to 1.9 million: every N is a whole number above 1, and the
+#: largest is under 1% of the Analysis's `sample_size`, 10,000 here (#587, 14 December).
+_STUDY_COUNTS = [(100_001, "A", "G", 0.2, 0.1, "10"), (100_002, "C", "A", 0.2, 0.1, "52")]
+
+
 @pytest.mark.parametrize(
-    ("analysis", "rows", "names"),
+    ("analysis", "rows", "names", "refusal"),
     [
         ("vary", [(100_001, "A", "G", 0.2, 0.1, "1000"), (100_002, "C", "A", 0.2, 0.1, "0.6")],
-         ["vary", "1:100002:A:C"]),
-        ("notn", [(100_001, "A", "G", 0.2, 0.1, "0.25")], ["notn", "1:100001:G:A"]),
+         ["vary", "1:100002:A:C"], "below 1"),
+        ("notn", [(100_001, "A", "G", 0.2, 0.1, "0.25")], ["notn", "1:100001:G:A"], "below 1"),
+        ("counts", _STUDY_COUNTS,
+         ["counts", "largest N 52", "sample_size 10000", "sample_size_column_exclusion_reason"],
+         "under 1% of its sample_size"),
     ],
-    ids=["below-one", "not-opted-out"],
+    ids=["below-one", "not-opted-out", "under-1pc-of-sample-size"],
 )
 def test_an_n_below_one_stops_the_build_naming_the_analysis_and_the_row(
-    genome: Path, tmp_path: Path, analysis: str, rows: list[Any], names: list[str]
+    genome: Path, tmp_path: Path, analysis: str, rows: list[Any], names: list[str],
+    refusal: str,
 ) -> None:
-    with pytest.raises(ValueError, match="below 1") as refused:
+    with pytest.raises(ValueError, match=refusal) as refused:
         build_study(tmp_path, genome, write_study(tmp_path, {analysis: rows}, opt_out={}))
     for name in names:
         assert name in str(refused.value)
+
+
+def test_a_column_of_study_counts_opted_out_is_not_read(genome: Path, tmp_path: Path) -> None:
+    """The 1% refusal's opt-out is the N-below-1 refusal's: a manifest that says the column
+    is not a sample size builds, and the Analysis keeps no N (ADR 0117 decision 6)."""
+    reason = "the n column holds the number of studies, not a sample size"
+    store = build_study(
+        tmp_path, genome,
+        write_study(tmp_path, {"counts": _STUDY_COUNTS, "vary": STUDY["vary"]},
+                    opt_out={"counts": reason}),
+    )
+    assert analyses_column(store, "sample_size_scope") == {
+        "counts": "analysis_level", "vary": "variant_level",
+    }
+    assert manifest_of(store)["encoding"]["n_grid"]["analysis_index"] == [1]
+    assert manifest_of(store)["provenance"]["sample_size"]["excluded"] == [
+        {"analysis_id": "counts", "reason": reason}
+    ]
 
 
 def test_a_0_3_build_refuses_a_per_variant_n_rather_than_drop_it(tmp_path: Path) -> None:
@@ -455,6 +483,11 @@ def _assert_the_grid_rules_judge(store: Path, tmp_path: Path) -> None:
     codes = _copy(store, tmp_path / "codes")
     _invalid_code(codes)
     assert _failed(codes) == {"dense_sample_size.codes"}
+    # `vary`'s largest N, 2,500, under 1% of a sample_size of 1,000,000: a column of study
+    # counts written before the build refused one (#587, 14 December).
+    share = _copy(store, tmp_path / "share")
+    set_analyses_cells(share, "sample_size", "1000000", only="vary")
+    assert _failed(share) == {"sample_size.largest_n"}
 
 
 def _column_for_an_unflagged_analysis(store: Path) -> None:

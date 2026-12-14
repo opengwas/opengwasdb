@@ -70,18 +70,23 @@ VARY_N = {
 
 def write_study(
     tmp: Path, study: dict[str, tuple[str, list[tuple[Any, ...]]]] = STUDY,
+    *, sample_size: str | None = None,
 ) -> tuple[Path, Path]:
+    """The study's manifest and sources; with ``sample_size``, every Analysis records it."""
     source_dir = tmp / "source"
     source_dir.mkdir()
     lines = [
         "analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build"
-        "\tsample_size_column_exclusion_reason"
+        "\tsample_size_column_exclusion_reason" + ("" if sample_size is None else "\tsample_size")
     ]
     for index, (analysis, (build, rows)) in enumerate(study.items()):
         with gzip.open(source_dir / f"{analysis}.tsv.gz", "wt", encoding="utf-8") as fh:
             fh.write(_HEADER + "\n" + "".join("\t".join(map(str, r)) + "\n" for r in rows))
         reason = NOT_N if analysis == "notn" else ""
-        lines.append(f"{index}\t{analysis}\t{analysis}.tsv.gz\t{build}\t{reason}")
+        lines.append(
+            f"{index}\t{analysis}\t{analysis}.tsv.gz\t{build}\t{reason}"
+            + ("" if sample_size is None else f"\t{sample_size}")
+        )
     manifest = tmp / "manifest.tsv"
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     declare_scale(manifest)
@@ -146,6 +151,20 @@ def test_ogdb_validate_accepts_it(store: Path) -> None:
     assert set(validate_store(store).failed()) == set()
 
 
+def test_ogdb_validate_refuses_an_n_plane_under_1pc_of_sample_size(
+    store: Path, tmp_path: Path
+) -> None:
+    """`vary`'s largest N, 3,000, under 1% of a sample_size of 1,000,000 (#587)."""
+    import shutil
+
+    from opengwasdb.validation import validate_store
+    from tests.cpra_stores import set_analyses_cells
+
+    copy = Path(shutil.copytree(store, tmp_path / "copy.opengwasdb"))
+    set_analyses_cells(copy, "sample_size", "1000000", only="vary")
+    assert set(validate_store(copy).failed()) == {"sample_size.largest_n"}
+
+
 def test_a_release_whose_n_is_one_figure_declares_no_plane(
     genome: Path, tmp_path: Path
 ) -> None:
@@ -159,6 +178,20 @@ def test_an_n_below_one_stops_the_build_naming_the_row(genome: Path, tmp_path: P
     rows = [*STUDY["const"][1][:1], ("1", 100_011, "C", "T", -0.2, 0.1, 0.7, "10", "0.6")]
     with pytest.raises(AssertionError, match=r"const.*1:100011:C:T.*below 1"):
         build_study(tmp_path, genome, *write_study(tmp_path, {"const": ("hg38", rows)}))
+
+
+def test_an_n_column_under_1pc_of_sample_size_stops_the_build_naming_it(
+    genome: Path, tmp_path: Path
+) -> None:
+    """A column of study counts (10 to 52) against a `sample_size` of 10,000 is no sample
+    size, though every N is a whole number above 1 (#587, 14 December)."""
+    rows = [("1", 100_003, "T", "C", 0.5, 0.1, 0.2, "10", "10"),
+            ("1", 100_011, "C", "T", -0.2, 0.1, 0.7, "10", "52")]
+    manifest = write_study(tmp_path, {"counts": ("hg38", rows)}, sample_size="10000")
+    with pytest.raises(
+        AssertionError, match=r"counts.*largest N 52.*under 1% of its sample_size 10000"
+    ):
+        build_study(tmp_path, genome, *manifest)
 
 
 def test_a_0_3_build_whose_n_varies_is_refused(tmp_path: Path) -> None:
