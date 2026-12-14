@@ -812,6 +812,11 @@ SPARSE_RECORDS: tuple[tuple[str, ...], ...] = (
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
 INDEXED_RECORDS = (("completion", "se_out_of_range"), ("completion", "crossover_overwritten"))
 
+#: The indexed records a completion writes only where it has something to count, so that a
+#: side without one counted zero for each of its Analyses: `crossover_overwritten` is
+#: written only where the Overflow fold overwrote a cell (`hybrid.complete._Overwritten`).
+ABSENT_MEANS_ZEROS = (("completion", "crossover_overwritten"),)
+
 
 @dataclass(frozen=True)
 class Membership:
@@ -850,7 +855,7 @@ def appended_provenance(
     for path in SPARSE_RECORDS:
         _join_sparse(out, increment, path, ids)
     for path in INDEXED_RECORDS:
-        _join_indexed(out, increment, path)
+        _join_indexed(out, increment, path, ids)
     return out
 
 
@@ -930,16 +935,29 @@ def _reconstructed(
     return [{**{key: None for key in template}, "analysis_id": aid, state: value} for aid in ids]
 
 
-def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...]) -> None:
+def _join_indexed(
+    out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...], ids: Membership,
+) -> None:
     theirs, mine = _at(out, path), _at(increment, path)
     if theirs is None and mine is None:
         return
+    if path in ABSENT_MEANS_ZEROS:
+        theirs = _zeros_beside(theirs, mine, len(ids.kept))
+        mine = _zeros_beside(mine, theirs, len(ids.added))
     if not isinstance(theirs, Mapping) or not isinstance(mine, Mapping) or set(theirs) != set(mine):
         raise AddRefused(
             f"provenance {'.'.join(path)}: SOURCE and the Increment do not hold the same "
             "per-Analysis lists, so the added Analyses' entries cannot be appended (§4)"
         )
     _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
+
+
+def _zeros_beside(record: Any, other: Any, n: int) -> Any:
+    """``record``, or where a side holds none, zeros for its ``n`` Analyses under the other
+    side's keys (`ABSENT_MEANS_ZEROS`); a malformed other side is left to the refusal."""
+    if record is not None or not isinstance(other, Mapping):
+        return record
+    return {key: [0] * n for key in other}
 
 
 #: `KEYED_RECORDS`' paths, as tuples of keys.
