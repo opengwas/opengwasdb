@@ -413,6 +413,10 @@ class SplicePlan:
         }
 
 
+#: What a splice run with `defer_proof` reports for its proof and `validate`, and records
+#: as its lineage entry's `proof` (#579): `splice-release --prove-only` runs both later.
+DEFERRED = "deferred"
+
 #: Every phase a splice can run, in order (`SplicePlan.phases`).
 _PHASES = (
     "copy", "dense", "overflow", "shared_axis", "by_variant", "tables", "rho", "tiers",
@@ -2335,10 +2339,14 @@ def splice_release(
     n_workers: int = 1,
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
+    defer_proof: bool = False,
 ) -> SpliceRun:
-    """Write the release `source` less `drop` to `destination` (module docstring)."""
-    from opengwasdb.layouts.hybrid.splice_proof import prove_splice
+    """Write the release `source` less `drop` to `destination` (module docstring).
 
+    ``defer_proof`` writes it without the splice proof and `validate` (the owner's ruling of
+    12 Dec 2026: no full validation after a targeted repair, #579): the report gives each
+    as "deferred", the lineage entry records `proof: deferred`, and `prove_staged`
+    (`--prove-only`) proves the release afterwards, unchanged."""
     started = time.perf_counter()
     destination_path = Path(destination).resolve()
     plan, inputs = preflight(source, destination_path, SpliceRequest(
@@ -2352,20 +2360,16 @@ def splice_release(
         entry = lineage_entry(plan, reason=reason, at=datetime.now(UTC).isoformat())
         if inputs.cpra is not None:
             entry.update(_cpra_lineage(plan, inputs.cpra))
+        if defer_proof:
+            entry["proof"] = DEFERRED
         added = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra)
         post = _post_steps(staged.path, inputs, n_workers, phases)
-        with phases.phase("proof"):
-            _last_lineage(staged.path)
-            _require_destination_post_steps(staged.path, inputs)
-            proof = prove_splice(plan, staged.path, ReleaseIdentity(plan.store_id, release_id))
-        with phases.phase("validate"):
-            verdict = require_valid_staged_release(
-                staged.path, destination_path, error=SpliceError, what="spliced",
-                n_workers=n_workers, ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
-                ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
-                byte_genome=None if inputs.cpra is None else inputs.cpra.byte_genome,
-                dbsnp=None if inputs.cpra is None else inputs.cpra.naming.table.path,
-            )
+        _last_lineage(staged.path)
+        _require_destination_post_steps(staged.path, inputs)
+        proof, verdict = (DEFERRED, DEFERRED) if defer_proof else _proved(
+            plan, staged.path, destination_path, ReleaseIdentity(plan.store_id, release_id),
+            inputs, n_workers, phases,
+        )
         _require_unchanged_cpra_inputs(plan, inputs.cpra)
     report = {
         **plan.as_dict(), "release_id": release_id, "destination": str(destination_path),
@@ -2373,6 +2377,26 @@ def splice_release(
         "elapsed_s": round(time.perf_counter() - started, 3), "phases": phases.run,
     }
     return SpliceRun(destination_path, report)
+
+
+def _proved(
+    plan: SplicePlan, staged: Path, destination: Path, identity: ReleaseIdentity,
+    inputs: PostInputs, n_workers: int, phases: _Phases,
+) -> tuple[Any, Any]:
+    """The staged splice's proof and `validate` verdict (§8), each in its own phase."""
+    from opengwasdb.layouts.hybrid.splice_proof import prove_splice
+
+    with phases.phase("proof"):
+        proof = prove_splice(plan, staged, identity)
+    with phases.phase("validate"):
+        verdict = require_valid_staged_release(
+            staged, destination, error=SpliceError, what="spliced", n_workers=n_workers,
+            ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
+            ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
+            byte_genome=None if inputs.cpra is None else inputs.cpra.byte_genome,
+            dbsnp=None if inputs.cpra is None else inputs.cpra.naming.table.path,
+        )
+    return proof, verdict
 
 
 def prove_staged(
