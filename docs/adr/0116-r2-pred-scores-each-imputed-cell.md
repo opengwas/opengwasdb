@@ -60,6 +60,19 @@ shared contract the later tickets build on.
   positive (it read `sample_size` before, and a release without the column still reads
   so). The CPRA checkpoint format moves from 8 to 9.
 
+- **Amended in place, 14 December 2026** (#579, owner rulings): two consequences of the
+  amendment above, for the targeted repair of OGS-00011, which replaces its affected
+  Analyses by a splice instead of completing every Analysis again.
+  - A release completed before the ruling records no `completion_reference_n`, and its
+    reference N was each Analysis's `sample_size`. A splice adding an Increment completed
+    under the ruling writes the column for SOURCE's kept rows from exactly that: a kept
+    completed row's `sample_size`, blank otherwise. It computes nothing from the cells, and
+    its lineage entry names the rows. The reverse case is refused (ADR 0112, amended).
+  - An Analysis whose `n` column counts studies has no `sample_size` that describes it, so
+    it is not completed at all (owner, 14 Dec): `complete-hybrid --not-imputed` leaves
+    named Analyses Observed-Only, each with its reason in `provenance.completion.not_imputed`,
+    blank `completed_against` and `completion_reference_n` (spec §12).
+
 What this ADR changes in other documents:
 
 - `docs/spec/store-format.md`: §12.1's binding of the

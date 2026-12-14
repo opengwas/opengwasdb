@@ -57,6 +57,30 @@ Where each decision comes from:
     - D1's gates (§3);
     - the rsID asymmetry (§7).
 - **This ADR**, marked *(this ADR)*.
+- **Amended 14 December 2026** (#579, epic per-variant N; the owner's rulings of 12 and 14
+  Dec 2026), for the targeted repair that replaces OGS-00011's 435 affected Analyses by one
+  Increment instead of completing all 3,317 again. Four changes, each with its fixture:
+  1. *(§4, `analyses.tsv`)* An Increment completed under ADR 0116's amended decision 2
+     records `completion_reference_n`; a 0.4.0 SOURCE completed before it does not. The
+     splice no longer refuses that Increment: it writes the column for SOURCE's kept rows
+     from what SOURCE's completion applied, each kept completed row's `sample_size` and
+     blank otherwise (`splice_reference_n`), and the lineage entry records it
+     (`completion_reference_n`: `filled_from`, `analyses`, `why`). The answer proof holds
+     each filled value to the one SOURCE's row implies and permits nothing else. The
+     reverse, a SOURCE recording the column and an Increment that does not, which would
+     have left the added rows blank, is refused by name.
+  2. *(§4, provenance)* `completion.not_imputed`, the Analyses a completion left
+     Observed-Only by name (spec §12), is a sparse per-Analysis record like
+     `sample_size.analyses`: each side's entries are carried.
+  3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
+     fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
+     other side's keys, where before the add was refused. Any other indexed record one side
+     lacks is still refused.
+  4. *(§1, §8)* `--defer-proof` writes the release without the proof and `validate`, which
+     dominate a splice's time (§10: 248 of the rehearsal's 445 minutes, and 36 more): the
+     report gives both as `deferred`, the lineage entry records `proof: deferred`, and
+     `--prove-only`, unchanged, proves the release later. This applies the owner's ruling of
+     12 Dec that a targeted repair gets no full validation. The default is unchanged.
 
 **The rule for every equivalence gap.** Wherever a splice could differ from a union build,
 this ADR does one of three things, and says which:
