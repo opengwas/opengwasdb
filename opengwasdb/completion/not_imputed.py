@@ -35,7 +35,7 @@ def read_not_imputed(path: str | Path) -> dict[str, str]:
     """The `{analysis_id: reason}` object at ``path``, refused unless every id and reason
     is non-blank text: a name without a reason records nothing a reader can check."""
     try:
-        named = json.loads(Path(path).read_text(encoding="utf-8"))
+        named = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_once)
     except (OSError, ValueError) as exc:
         raise NotImputedError(f"--not-imputed {path}: {exc}") from exc
     if not isinstance(named, dict) or not named:
@@ -43,6 +43,26 @@ def read_not_imputed(path: str | Path) -> dict[str, str]:
             f"--not-imputed {path}: not a JSON object of analysis_id to reason, or empty"
         )
     return require_reasons(named, where=f"--not-imputed {path}")
+
+
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object, refused where it names a key twice: the second would replace the
+    first unseen, a blank reason among them."""
+    _refuse_duplicates([key for key, _value in pairs], where="--not-imputed")
+    return dict(pairs)
+
+
+def _refuse_duplicates(ids: Sequence[Any], *, where: str) -> None:
+    seen: set[str] = set()
+    twice: set[str] = set()
+    for aid in ids:
+        key = aid if isinstance(aid, str) else repr(aid)
+        (twice if key in seen else seen).add(key)
+    if twice:
+        raise NotImputedError(
+            f"{where} names {', '.join(map(repr, sorted(twice)))} more than once: each "
+            "Analysis is left uncompleted once, for one reason"
+        )
 
 
 def require_reasons(named: Mapping[Any, Any], *, where: str) -> dict[str, str]:
@@ -116,7 +136,8 @@ def recorded_not_imputed(completion: Mapping[str, Any]) -> dict[str, str]:
             f"provenance.completion.{NOT_IMPUTED_KEY} is not a list of "
             "{analysis_id, reason}"
         )
+    where = f"provenance.completion.{NOT_IMPUTED_KEY}"
+    _refuse_duplicates([entry["analysis_id"] for entry in record], where=where)
     return require_reasons(
-        {entry["analysis_id"]: entry["reason"] for entry in record},
-        where=f"provenance.completion.{NOT_IMPUTED_KEY}",
+        {entry["analysis_id"]: entry["reason"] for entry in record}, where=where,
     )

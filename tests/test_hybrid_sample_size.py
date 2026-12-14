@@ -1121,6 +1121,29 @@ def test_a_splice_states_the_reference_n_an_older_completion_applied(
     assert entry["completion_reference_n"]["analyses"] == ["const", "notn"]
 
 
+@pytest.mark.parametrize("sample_size", ["10000", "12.5", "1e5", "0", "-3", "", "nan", "inf",
+                                         "abc"])
+def test_a_splice_reads_a_sample_size_as_completion_reads_it(sample_size: str) -> None:
+    """The reference N a splice restates for an older SOURCE's kept row is the one that
+    completion applied (#579): its `sample_size` read by completion's own reader
+    (`sample_size_reference_n`), not a copy of it (review, fix round 1), so a value one
+    reads as no N the other never fills."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion import r2_score
+    from opengwasdb.layouts.hybrid import splice_reference_n
+
+    assert splice_reference_n.sample_size_reference_n is r2_score.sample_size_reference_n
+    analysis: Any = SimpleNamespace(analysis_id="kept", sample_size=sample_size)
+    completion = r2_score.reference_n_text(
+        r2_score.reference_sample_sizes([(0, analysis)]), 0, completed=True)
+    filled = splice_reference_n.filled_value(
+        {"completed_against": "EUR", "sample_size": sample_size})
+    assert filled == completion
+    assert splice_reference_n.filled_value(
+        {"completed_against": "", "sample_size": sample_size}) == ""
+
+
 def test_a_splice_refuses_an_increment_that_records_no_reference_n_where_source_does(
     store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1226,12 +1249,14 @@ STUDY_COUNTS = "n column holds study counts, not a sample size (owner, 14 Dec)"
 
 
 def _complete_not_imputing(
-    store: Path, genome: Path, tmp_path: Path, named: dict[str, str], out: str = "completed",
+    store: Path, genome: Path, tmp_path: Path, named: dict[str, str] | str,
+    out: str = "completed",
 ) -> tuple[Path, Any]:
     """`complete-hybrid --not-imputed` of ``store``, the named Analyses and reasons in a
-    JSON file: the destination and the CLI's result."""
+    JSON file (``named`` as text is written as it is): the destination and the CLI's
+    result."""
     notes = tmp_path / f"{out}.not-imputed.json"
-    notes.write_text(json.dumps(named), encoding="utf-8")
+    notes.write_text(named if isinstance(named, str) else json.dumps(named), encoding="utf-8")
     panel = tmp_path / "panel"
     if not panel.exists():
         _completion_panel(panel)
@@ -1283,45 +1308,93 @@ def _forget_not_imputed(copy: Path) -> None:
     _edit_completion(copy, lambda completion: completion.pop("not_imputed"))
 
 
+def _forget_the_root_record(copy: Path) -> None:
+    path = copy / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["provenance"]["completion"].pop("not_imputed")
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
 def _name_a_completed_analysis(copy: Path) -> None:
     _edit_completion(copy, lambda completion: completion["not_imputed"].append(
         {"analysis_id": "vary", "reason": STUDY_COUNTS}))
 
 
-@pytest.mark.parametrize(("break_it", "finding"), [
-    (_forget_not_imputed, "completion_quality analysis 1:"),
-    (_name_a_completed_analysis, "'vary'"),
-])
+def _name_an_unknown_analysis(copy: Path) -> None:
+    _edit_completion(copy, lambda completion: completion["not_imputed"].append(
+        {"analysis_id": "ghost", "reason": STUDY_COUNTS}))
+
+
+def _name_one_twice(copy: Path) -> None:
+    """A blank reason hidden behind a valid one for the same id (review, fix round 1)."""
+    _edit_completion(copy, lambda completion: completion["not_imputed"].insert(
+        0, {"analysis_id": "cross", "reason": " "}))
+
+
+def _leave_a_fully_observed_analysis_unrecorded(copy: Path) -> None:
+    """`vary` holds no imputed and no missing cell (the fixture says so): blanked, it is an
+    eligible Analysis left uncompleted with nothing for the attempt counts to miss, which
+    only the routing rule can see (review, fix round 1)."""
+    assert analyses_column(copy, "completion_n_missing_total")["vary"] == "0", "fixture"
+    assert analyses_column(copy, "completion_n_imputed_total")["vary"] == "0", "fixture"
+    set_analyses_cells(copy, "completed_against", "", only="vary")
+    set_analyses_cells(copy, "completion_reference_n", "", only="vary")
+
+
+ROUTING = "completion.not_imputed"
+
+
+@pytest.mark.parametrize(("break_it", "expected"), [
+    (_forget_not_imputed, {ROUTING: "'cross'", "completion.quality_counts": "analysis 1:"}),
+    (_forget_the_root_record, {ROUTING: "Dense Component"}),
+    (_name_a_completed_analysis, {ROUTING: "'vary'"}),
+    (_name_an_unknown_analysis, {ROUTING: "'ghost'"}),
+    (_name_one_twice, {ROUTING: "more than once"}),
+    (_leave_a_fully_observed_analysis_unrecorded, {ROUTING: "'vary'"}),
+], ids=["no-record", "no-root-record", "names-a-completed", "names-unknown", "names-twice",
+        "fully-observed-unrecorded"])
 def test_validate_holds_an_uncompleted_analysis_to_its_record(
     store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    break_it: Any, finding: str,
+    break_it: Any, expected: dict[str, str],
 ) -> None:
-    """Only the recorded `not_imputed` makes an ancestry-eligible Analysis's missing cells
-    not completion's attempts: without it the release fails as a broken filter would; and a
-    named Analysis that was completed after all is refused by name."""
+    """Routing has a rule of its own, `completion.not_imputed` (#579, fix round 1): an
+    Analysis the ancestry filter admits and the release leaves uncompleted is named in both
+    manifests' `not_imputed`, identically; without it the release fails as a broken filter
+    would, cells to miss or none. A record naming an Analysis twice, one the release does
+    not hold, or one that was completed after all fails it too. The intact release passes."""
     from opengwasdb.validation import validate_store
+    from opengwasdb.validation.rule import Severity
     from tests.test_cpra_completion import _project_on_the_first_eigenvector
 
     _project_on_the_first_eigenvector(monkeypatch)
     out, result = _complete_not_imputing(store, genome, tmp_path, {"cross": STUDY_COUNTS})
     assert result.exit_code == 0, (result.output, result.exception)
+    assert validate_store(out).errors == [], "fixture: the intact release validates"
     break_it(out)
-    errors = validate_store(out).errors
-    assert any(finding in str(error) for error in errors), errors
+    failed = [(f.rule, f.message) for f in validate_store(out).findings
+              if f.severity is Severity.ERROR]
+    for rule, text in expected.items():
+        assert any(name == rule and text in message for name, message in failed), failed
+    assert {name for name, _message in failed} <= {*expected, "completion.quality_counts"}, failed
 
 
 @pytest.mark.parametrize(("named", "refusal"), [
     ({"nobody": STUDY_COUNTS}, "'nobody'"),
     ({"cross": " "}, "reason"),
+    ('{"cross": " ", "cross": "' + STUDY_COUNTS + '"}', "more than once"),
 ])
 def test_complete_hybrid_refuses_a_not_imputed_list_it_cannot_honour(
-    store: Path, genome: Path, tmp_path: Path, named: dict[str, str], refusal: str,
+    store: Path, genome: Path, tmp_path: Path, named: dict[str, str] | str, refusal: str,
 ) -> None:
-    """An id the source does not hold, or one named with no reason, is refused before
-    anything is written."""
+    """An id the source does not hold, one named with no reason, or one named twice (a
+    blank reason hidden behind a valid one, which a JSON object would keep only the last
+    of) is refused before anything is written."""
+    from tests.cli_output import normalize_cli_output
+
     out, result = _complete_not_imputing(store, genome, tmp_path, named)
     assert result.exit_code != 0
-    assert refusal in str(result.exception) + result.output, (result.output, result.exception)
+    said = normalize_cli_output(str(result.exception) + result.output)
+    assert refusal in said, (result.output, result.exception)
     assert not out.exists()
 
 

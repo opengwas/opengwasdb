@@ -832,6 +832,36 @@ def test_an_absent_crossover_record_is_one_of_zeros(absent_on: str) -> None:
         appended_provenance({}, left_out, ids)
 
 
+@pytest.mark.parametrize("held", [
+    None,
+    {"n_imputed": [1], "n_missing": None, "n_below_floor": [1]},
+    {"n_imputed": [1], "n_missing": [2, 3], "n_below_floor": [1]},
+    {"n_imputed": [1], "n_missing": ["2"], "n_below_floor": [1]},
+    {"n_imputed": [1], "n_missing": [-2], "n_below_floor": [1]},
+    [1, 2, 1],
+], ids=["null", "null-list", "too-long", "text", "negative", "not-a-mapping"])
+@pytest.mark.parametrize("on", ["SOURCE", "the Increment"])
+def test_a_crossover_record_held_but_malformed_is_refused(held: Any, on: str) -> None:
+    """Only an absent `crossover_overwritten` key means zeros (#579, fix round 1): a record
+    held as null, or one whose counts are not a non-negative integer per Analysis, is a lost
+    or damaged record, not "nothing overwritten", and the add is refused by name."""
+    from opengwasdb.layouts.hybrid.splice_add import (
+        AddRefused,
+        Membership,
+        appended_provenance,
+    )
+
+    good = {"n_imputed": [1], "n_missing": [2], "n_below_floor": [1]}
+    ids = Membership(("a",), ("f",))
+    damaged = {"completion": {"crossover_overwritten": held}}
+    intact = {"completion": {"crossover_overwritten": good}}
+    absent: dict[str, Any] = {"completion": {}}
+    for other in (intact, absent):
+        kept, increment = (damaged, other) if on == "SOURCE" else (other, damaged)
+        with pytest.raises(AddRefused, match="crossover_overwritten"):
+            appended_provenance(json.loads(json.dumps(kept)), increment, ids)
+
+
 def test_an_unknown_per_analysis_record_is_refused_by_name(
     splice_seed: Path, splice_increment: Path, tmp_path: Path
 ) -> None:

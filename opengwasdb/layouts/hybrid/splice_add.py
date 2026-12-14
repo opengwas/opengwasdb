@@ -938,12 +938,10 @@ def _reconstructed(
 def _join_indexed(
     out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...], ids: Membership,
 ) -> None:
-    theirs, mine = _at(out, path), _at(increment, path)
+    theirs, mine = (_zero_filled(out, increment, path, ids) if path in ABSENT_MEANS_ZEROS
+                    else (_at(out, path), _at(increment, path)))
     if theirs is None and mine is None:
         return
-    if path in ABSENT_MEANS_ZEROS:
-        theirs = _zeros_beside(theirs, mine, len(ids.kept))
-        mine = _zeros_beside(mine, theirs, len(ids.added))
     if not isinstance(theirs, Mapping) or not isinstance(mine, Mapping) or set(theirs) != set(mine):
         raise AddRefused(
             f"provenance {'.'.join(path)}: SOURCE and the Increment do not hold the same "
@@ -952,10 +950,56 @@ def _join_indexed(
     _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
 
 
+#: A side whose provenance has no `ABSENT_MEANS_ZEROS` key at all: only that means zeros.
+_ABSENT = object()
+
+
+def _zero_filled(
+    out: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
+    ids: Membership,
+) -> tuple[Any, Any]:
+    """Each side's record at an `ABSENT_MEANS_ZEROS` path, a side without the key given
+    zeros under the other's keys; (None, None) where neither holds it."""
+    theirs = _counts_held(out, path, len(ids.kept), "SOURCE")
+    mine = _counts_held(increment, path, len(ids.added), "the Increment")
+    if theirs is _ABSENT and mine is _ABSENT:
+        return None, None
+    return (_zeros_beside(theirs, mine, len(ids.kept)),
+            _zeros_beside(mine, theirs, len(ids.added)))
+
+
+def _counts_held(tree: Mapping[str, Any], path: tuple[str, ...], n: int, side: str) -> Any:
+    """`_ABSENT` where ``side``'s provenance has no key at ``path``; else its record, which
+    must be a non-negative integer count per Analysis under each key (#579, fix round 1).
+    A record held as null or damaged is a lost record, not "nothing overwritten", so it is
+    refused rather than read as zeros."""
+    parent = _at(tree, path[:-1]) if len(path) > 1 else tree
+    if not isinstance(parent, Mapping) or path[-1] not in parent:
+        return _ABSENT
+    record = parent[path[-1]]
+    if not _counts_per_analysis(record, n):
+        raise AddRefused(
+            f"provenance {'.'.join(path)}: {side} holds {record!r}, not a non-negative "
+            f"integer count for each of its {n} Analyses; only an absent record means none "
+            "was overwritten (§4)"
+        )
+    return record
+
+
+def _counts_per_analysis(record: Any, n: int) -> bool:
+    """Whether ``record`` holds, under each of its keys, a non-negative integer for each of
+    ``n`` Analyses."""
+    return isinstance(record, Mapping) and bool(record) and all(
+        isinstance(counts, list) and len(counts) == n
+        and all(type(count) is int and count >= 0 for count in counts)
+        for counts in record.values()
+    )
+
+
 def _zeros_beside(record: Any, other: Any, n: int) -> Any:
-    """``record``, or where a side holds none, zeros for its ``n`` Analyses under the other
-    side's keys (`ABSENT_MEANS_ZEROS`); a malformed other side is left to the refusal."""
-    if record is not None or not isinstance(other, Mapping):
+    """``record``, or where a side holds none (`_ABSENT`), zeros for its ``n`` Analyses
+    under the other side's keys (`ABSENT_MEANS_ZEROS`)."""
+    if record is not _ABSENT:
         return record
     return {key: [0] * n for key in other}
 

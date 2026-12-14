@@ -21,10 +21,10 @@ would leave the added rows blank, which reads as "not completed": refused by nam
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from opengwasdb.completion.r2_score import sample_size_reference_n
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N, spell_reference_n
 
 #: Where the filled value comes from, as the lineage entry records it.
@@ -66,11 +66,8 @@ def filled_value(row: Mapping[str, str]) -> str:
     docstring): its `sample_size` where it was completed, else blank."""
     if not row.get("completed_against"):
         return ""
-    try:
-        n = float(row.get("sample_size") or "")
-    except ValueError:
-        return ""
-    return spell_reference_n(n) if math.isfinite(n) and n > 0 else ""
+    n = sample_size_reference_n(row.get("sample_size"))
+    return "" if n is None else spell_reference_n(n)
 
 
 def spliced_fieldnames(

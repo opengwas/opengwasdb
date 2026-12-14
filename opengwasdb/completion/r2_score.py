@@ -41,6 +41,7 @@ __all__ = [
     "predicted_r2",
     "reference_n_text",
     "reference_sample_sizes",
+    "sample_size_reference_n",
     "score_basis",
 ]
 
@@ -186,15 +187,27 @@ def reference_sample_sizes(
     missing: dict[int, str] = {}
     stored = largest or {}
     for index, analysis in analyses:
-        try:
-            n = stored[index] if index in stored else float(analysis.sample_size)
-        except ValueError:
-            n = float("nan")
-        if usable_sample_sizes(n):
+        n = (sample_size_reference_n(stored[index]) if index in stored
+             else sample_size_reference_n(analysis.sample_size))
+        if n is not None:
             sizes[index] = n
         else:
             missing[index] = f"{analysis.analysis_id} ({analysis.sample_size!r})"
     return ReferenceSampleSizes(sizes, missing)
+
+
+def sample_size_reference_n(sample_size: str | float | None) -> float | None:
+    """A recorded `sample_size` as a reference N: the number, where it reads as a finite
+    positive one; None where it is blank, unreadable or not positive. The one reading of
+    the rule a completion before #587 applied to every Analysis, which a splice restates
+    for an older SOURCE (`splice_reference_n`)."""
+    if sample_size is None:
+        return None
+    try:
+        n = float(sample_size)
+    except ValueError:
+        return None
+    return n if usable_sample_sizes(n) else None
 
 
 def reference_n_text(

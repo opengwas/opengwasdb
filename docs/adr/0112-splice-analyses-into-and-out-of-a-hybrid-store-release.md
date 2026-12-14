@@ -74,8 +74,10 @@ Where each decision comes from:
      `sample_size.analyses`: each side's entries are carried.
   3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
      fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
-     other side's keys, where before the add was refused. Any other indexed record one side
-     lacks is still refused.
+     other side's keys, where before the add was refused. Only an absent key means that: a
+     record held as null, or one that is not a non-negative integer count per Analysis, is
+     a lost or damaged record and is refused (fix round 1). Any other indexed record one
+     side lacks is still refused.
   4. *(§1, §8)* `--defer-proof` writes the release without the proof and `validate`, which
      dominate a splice's time (§10: 248 of the rehearsal's 445 minutes, and 36 more): the
      report gives both as `deferred`, the lineage entry records `proof: deferred`, and
