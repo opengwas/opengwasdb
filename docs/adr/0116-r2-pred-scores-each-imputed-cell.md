@@ -42,6 +42,24 @@ shared contract the later tickets build on.
   checkpoint, fitted at `reference_n` and counting neither, is refused by name. Still
   unreleased, so amended in place.
 
+- **Amended in place, 14 December 2026** (#587, epic #579, owner ruling): decision 2's
+  reference N, for an Analysis that keeps per-variant N (a Ragged `n` plane, a Dense or
+  Hybrid Dense Component `n` grid column), is **the largest N it stores**, over every
+  component, not its `sample_size`; for every other Analysis nothing changes. The fit's
+  `z̃ = z × sqrt(reference_n / n)` puts the imputed Z on the `reference_n` scale, which
+  assumed `sample_size` was about the Analysis's largest tag N. On real data it often is not:
+  OGS-00033's GCST90239668 records 99,432 and stores N of 1,286 to 29,612 (median 28,753), so
+  its imputed Z were inflated about 1.86-fold, its imputed hits at 5e-8 rose from 78 to 926,
+  and 491 of them lay more than 1 Mb from any observed hit. Of OGS-00011's 955 flagged
+  Analyses, 128 have their largest N under 0.9 × `sample_size` and 45 under 0.5; 11 have it
+  above 1.1 ×, where `a` was capped at 1 below the top tags. The largest N is read from the
+  stored codes at the completion's start (`store.largest_sample_size`; about 5 minutes on
+  OGS-00011), since no release records it. `effective_n = reference_n × r` follows, so the
+  completed release records each completed Analysis's reference N in a new `analyses.tsv`
+  column, `completion_reference_n`, which ogquery states `effective_n` from where it is
+  positive (it read `sample_size` before, and a release without the column still reads
+  so). The CPRA checkpoint format moves from 8 to 9.
+
 What this ADR changes in other documents:
 
 - `docs/spec/store-format.md`: §12.1's binding of the
@@ -75,8 +93,9 @@ without a version move.
    0.4.0 Hybrid splice.
 
 2. **Reference N is the Analysis's recorded `sample_size`** (owner), whatever its
-   `sample_size_kind` (total, case_control, effective or variant_level). There is no new
-   column, and the case-control scale cancels out of the SE. Completion refuses, by name, an
+   `sample_size_kind` (total, case_control, effective or variant_level), **or, for an
+   Analysis that keeps per-variant N, the largest N it stores** (amended 14 December 2026,
+   above). There is no new column, and the case-control scale cancels out of the SE. Completion refuses, by name, an
    Analysis that would receive fills while its `sample_size` is blank or not positive. All
    30,545 Analyses in the 14 0.4.0 Stores have one. For eQTLGen it equals the largest
    observed tag N in all 24 Analyses sampled.

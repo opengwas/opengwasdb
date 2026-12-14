@@ -136,6 +136,13 @@ COMPLETION_FLOOR_COLUMNS: tuple[str, ...] = (
     COMPLETION_OBSERVED_MAF_FLOOR,
     COMPLETION_N_BELOW_FLOOR_TOTAL,
 )
+# A 0.4.0 Reference Completion's reference N (#587, spec §7a and §12.2): the N each
+# completed Analysis's fills were scaled to, from which a reader states an imputed cell's
+# `effective_n` (reference N x r2_pred). The largest N an Analysis that keeps per-variant N
+# stores, else its `sample_size`; blank where it was not completed. Present exactly on a
+# release a 0.4.0 completion wrote since #587; absent from an Observed-Only release and from
+# one completed before, whose reference N was its `sample_size`.
+COMPLETION_REFERENCE_N = "completion_reference_n"
 # Each Analysis's Observed MAF Floor (#568, spec §7a and §12.2): the smallest minor allele
 # frequency among its stored observed associations with a usable frequency, recorded when a
 # 0.4.0 build writes the release, so a Reference Completion reads it rather than passing over
@@ -172,6 +179,7 @@ STORE_ONLY_COLUMNS: tuple[str, ...] = (
     "completion_n_imputed_total",
     "completion_n_missing_total",
     *COMPLETION_FLOOR_COLUMNS,
+    COMPLETION_REFERENCE_N,
     N_MISSING_SE_OUT_OF_RANGE,
     *EAF_ORIENTATION_COLUMNS,
     OBSERVED_MAF_FLOOR,
@@ -590,6 +598,9 @@ class Analysis:
     # None is an Analysis read from, or completed into, a release without the columns.
     completion_observed_maf_floor: str | None = None
     completion_n_below_floor_total: str | None = None
+    # A 0.4.0 completion's reference N (#587); None is an Analysis read from, or completed
+    # into, a release without the column.
+    completion_reference_n: str | None = None
     # Associations not stored for an SE above 65,504 (issue #338, spec §7a).
     # Blank means unknown -- a release written before format 0.2.3 -- and is
     # never read as 0. After Reference Completion a counted cell may hold an
@@ -695,15 +706,27 @@ class PassthroughMetadata:
 def _written_columns(analyses: list[Analysis]) -> tuple[str, ...]:
     """`ANALYSIS_COLUMNS`, without the effect-consistency columns for a table read from
     a release built before #510 (`Analysis.effect_consistency`), which keeps none, and
-    without the observed MAF floor's unless a 0.4.0 completion recorded them (#565)."""
-    dropped: set[str] = set()
-    if analyses and all(a.effect_consistency is None for a in analyses):
-        dropped.update(EFFECT_CONSISTENCY_COLUMNS)
-    if not _floored(analyses):
-        dropped.update(COMPLETION_FLOOR_COLUMNS)
-    if not _observed_floored(analyses):
-        dropped.add(OBSERVED_MAF_FLOOR)
+    without the observed MAF floor's, or the reference N (#587), unless a 0.4.0 build or
+    completion recorded them (#565, #568)."""
+    consistency = not analyses or any(a.effect_consistency is not None for a in analyses)
+    optional = (
+        (consistency, EFFECT_CONSISTENCY_COLUMNS),
+        (_floored(analyses), COMPLETION_FLOOR_COLUMNS),
+        (_observed_floored(analyses), (OBSERVED_MAF_FLOOR,)),
+        (_reference_n_recorded(analyses), (COMPLETION_REFERENCE_N,)),
+    )
+    dropped = {column for kept, columns in optional if not kept for column in columns}
     return tuple(c for c in ANALYSIS_COLUMNS if c not in dropped)
+
+
+def _reference_n_recorded(analyses: list[Analysis]) -> bool:
+    """Whether a 0.4.0 completion recorded each Analysis's reference N (#587): for every
+    Analysis or none."""
+    return _recorded_by_all(
+        {a.completion_reference_n is not None for a in analyses},
+        f"{COMPLETION_REFERENCE_N} is recorded for some Analyses and not others: a 0.4.0 "
+        "completion records it for every Analysis",
+    )
 
 
 def _recorded_by_all(recorded: set[bool], mixed: str) -> bool:
@@ -783,6 +806,7 @@ def _analysis_row(index: int, a: Analysis, fieldnames: tuple[str, ...]) -> dict[
         "completion_n_missing_total": a.completion_n_missing_total,
         COMPLETION_OBSERVED_MAF_FLOOR: a.completion_observed_maf_floor or "",
         COMPLETION_N_BELOW_FLOOR_TOTAL: a.completion_n_below_floor_total or "",
+        COMPLETION_REFERENCE_N: a.completion_reference_n or "",
         N_MISSING_SE_OUT_OF_RANGE: a.n_missing_se_out_of_range,
         "eaf_orientation": a.eaf_orientation,
         "eaf_orientation_r": a.eaf_orientation_r,
@@ -806,8 +830,13 @@ def _fitted_row(row: dict[str, str], a: Analysis, fieldnames: tuple[str, ...]) -
     for column in fieldnames:
         if column.startswith(ANCESTRY_PROP_PREFIX):
             row[column] = a.ancestry_prop.get(column[len(ANCESTRY_PROP_PREFIX):], "")
-    for column in (*EFFECT_CONSISTENCY_COLUMNS, *COMPLETION_FLOOR_COLUMNS, OBSERVED_MAF_FLOOR):
-        # a release built before #510, not floored (#565), or built before #568
+    optional = (
+        *EFFECT_CONSISTENCY_COLUMNS, *COMPLETION_FLOOR_COLUMNS, COMPLETION_REFERENCE_N,
+        OBSERVED_MAF_FLOOR,
+    )
+    for column in optional:
+        # a release built before #510, not floored (#565), without a recorded reference N
+        # (#587), or built before #568
         if column not in fieldnames:
             del row[column]
     return row
@@ -853,6 +882,7 @@ def _analysis_from_row(row: dict[str, str], fieldnames: tuple[str, ...]) -> Anal
         completion_n_missing_total=row.get("completion_n_missing_total", ""),
         completion_observed_maf_floor=row.get(COMPLETION_OBSERVED_MAF_FLOOR),
         completion_n_below_floor_total=row.get(COMPLETION_N_BELOW_FLOOR_TOTAL),
+        completion_reference_n=row.get(COMPLETION_REFERENCE_N),
         n_missing_se_out_of_range=row.get(N_MISSING_SE_OUT_OF_RANGE, ""),
         eaf_orientation=row.get("eaf_orientation", ""),
         eaf_orientation_r=row.get("eaf_orientation_r", ""),

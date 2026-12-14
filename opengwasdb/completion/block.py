@@ -18,7 +18,7 @@ storage-shape difference this module has no need to know about.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -140,7 +140,8 @@ def _region_capped_array(
 @dataclass(frozen=True)
 class FillScoring:
     """What a 0.4.0 completion scores one Analysis's fills in one block with: the
-    Analysis's reference N (its recorded ``sample_size``, ruling 2), the block's
+    Analysis's reference N (its largest stored N, or its recorded ``sample_size`` where it
+    keeps none; ruling 2, #587), the block's
     score basis (`opengwasdb.completion.r2_score`), and the Analysis's observed MAF
     floor, below which a target gets no fill (`store.observed_maf_floor`, #565)."""
 
@@ -191,14 +192,16 @@ class ScoringPlan:
     @classmethod
     def read(
         cls, analyses: Iterable[tuple[int, Analysis]], panel: OpenedPanel | None,
-        floors: ObservedMafFloors,
+        floors: ObservedMafFloors, largest: Mapping[int, float],
     ) -> ScoringPlan:
         """``analyses`` are the ``(analysis_index, Analysis)`` that would receive fills;
         ``panel`` is the inventory the gate verified (None: a panel it holds none of);
-        ``floors`` every Analysis's, from its layout's observed frequencies."""
+        ``floors`` every Analysis's, from its layout's observed frequencies; ``largest``
+        the largest N each Analysis that keeps per-variant N stores, its reference N (#587),
+        over every component of the release."""
         to_complete = list(analyses)
         return cls(
-            reference_sample_sizes(to_complete), PanelSampleCounts.of_panel(panel),
+            reference_sample_sizes(to_complete, largest), PanelSampleCounts.of_panel(panel),
             floors.subset(index for index, _ in to_complete),
         )
 
@@ -727,8 +730,8 @@ def read_with_sample_sizes(
     if substituted:
         logger.warning(
             "Analysis %d, LD block %s: %d observed tag(s) whose n holds the missing code "
-            "given the Analysis's sample_size, %g, as their N while preparing the fit (the "
-            "reference N; epic #556, ruling 3)",
+            "given the Analysis's reference N, %g, as their N while preparing the fit (its "
+            "largest stored N, or its sample_size where it stores none; epic #556, #587)",
             ai, block_id, substituted, n_ref,
         )
     return z_dense, se_dense, sizes

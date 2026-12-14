@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import shutil
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -114,6 +114,7 @@ from opengwasdb.completion.prepared_panel import (
     prepared_block_path,
     read_prepared_block,
 )
+from opengwasdb.completion.r2_score import ReferenceSampleSizes, reference_n_text
 from opengwasdb.completion.reference_eaf import (
     available_reference_eaf,
     completed_eaf_scope,
@@ -171,6 +172,10 @@ from opengwasdb.store.arrays import (
     mask_fill_value,
 )
 from opengwasdb.store.grid_step import step_rows
+from opengwasdb.store.largest_sample_size import (
+    grid_largest_sample_sizes,
+    larger_sample_sizes,
+)
 from opengwasdb.store.observed_maf_floor import (
     ObservedMafFloors,
     below_floor_note,
@@ -484,6 +489,7 @@ def start_dense_completion(
     gated: BoundPanel | None = None,
     also_observed: ObservedMafFloors | None = None,
     checkpoint_dir: Path | None = None,
+    also_stored: Mapping[int, float] | None = None,
 ) -> CompletionResult:
     """Run the Dense writer with verified references shared by its Hybrid caller.
 
@@ -498,6 +504,8 @@ def start_dense_completion(
 
     ``also_observed`` is the observed MAF floors of the Analyses' associations outside this
     grid, a Hybrid's Overflow: an Analysis's floor is of everything it observes (#565).
+    ``also_stored`` is, likewise, the largest N each Analysis stores there: its reference N
+    is the largest it stores anywhere (#587).
 
     Standalone runs pin the named table for resume, and so does a Hybrid's.
     """
@@ -526,7 +534,7 @@ def start_dense_completion(
             src, dst, ld_dir, ancestry=ancestry, panel_version=panel_version,
             opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
-            floors=floors,
+            floors=floors, also_stored=also_stored,
         )
     if owned:
         shutil.rmtree(checkpoint_dir)
@@ -657,6 +665,7 @@ def resume_dense_pass(
     checkpoint_dir: Path, params: dict[str, Any], source: OpenGWASDBStore,
     genome: CompletionGenome | None, naming: BuildDbsnp | None, options: CompletionOptions,
     *, dst: Path, also_observed: ObservedMafFloors | None = None,
+    also_stored: Mapping[int, float] | None = None,
 ) -> CompletionResult:
     """Check the checkpoint at ``checkpoint_dir`` against what its fills depend on (its
     source, sample sizes and floors, its panel), then complete the pass from it to ``dst``:
@@ -681,7 +690,7 @@ def resume_dense_pass(
                 src, dst, ld_dir, ancestry=params["ancestry"], panel_version=panel_version,
                 opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
                 impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
-                genome=genome, naming=naming, floors=floors,
+                genome=genome, naming=naming, floors=floors, also_stored=also_stored,
             )
 
 
@@ -1037,15 +1046,18 @@ def _build_union_axis(
 
 
 def _scoring_plan(
-    axis: _UnionAxis, options: CompletionOptions, floors: ObservedMafFloors | None
+    axis: _UnionAxis, source: OpenGWASDBStore, floors: ObservedMafFloors | None,
+    also_stored: Mapping[int, float] | None,
 ) -> ScoringPlan | None:
-    """A 0.4.0 completion's `ScoringPlan` for the Analyses the release keeps fills of."""
+    """A 0.4.0 completion's `ScoringPlan` for the Analyses the release keeps fills of: each
+    one's reference N the largest N it stores, in the grid or ``also_stored`` (a Hybrid's
+    Overflow's), where it keeps per-variant N (#587)."""
     if axis.prepared_dir is None:
         return None
     assert floors is not None, "a 0.4.0 completion floors its targets"
+    largest = larger_sample_sizes(grid_largest_sample_sizes(source), also_stored)
     return ScoringPlan.read(
-        _imputed(axis.src_analyses, axis.impute_mask), axis.panel,
-        floors,
+        _imputed(axis.src_analyses, axis.impute_mask), axis.panel, floors, largest,
     )
 
 
@@ -1432,6 +1444,7 @@ def _completed_analysis_rows(
     source: str,
     source_format_version: str,
     floors: ObservedMafFloors | None = None,
+    reference_n: ReferenceSampleSizes | None = None,
 ) -> list[Analysis]:
     """Phase 4b — the completed ``analyses.tsv`` rows: the source's rows with
     the completion rollup columns refreshed, ``n_missing_se_out_of_range`` the
@@ -1439,7 +1452,8 @@ def _completed_analysis_rows(
     and the pre-completion Top-Hit Counts zeroed so ``add_hit_counts`` sets
     fresh post-completion counts rather than adding onto stale ones. A 0.4.0
     completion (``floors``) records each completed Analysis's observed MAF floor and
-    the targets its blocks skipped below it (#565, `floor_columns`)."""
+    the targets its blocks skipped below it (#565, `floor_columns`), and the reference N
+    its fills were scaled to (#587, `reference_n_text`)."""
     carried = carried_counts(axis.src_analyses, source_format_version, source=source)
     print("Writing analyses.tsv...")
     with staged.index_connection() as dst_db:
@@ -1463,11 +1477,17 @@ def _completed_analysis_rows(
                 completion_median_pearson_r=quality_rollup[i].median_pearson_r,
                 completion_n_imputed_total=quality_rollup[i].n_imputed_total,
                 completion_n_missing_total=quality_rollup[i].n_missing_total,
-            ), floors, i, _below(arrays, i), axis.impute_mask is None or axis.impute_mask[i])
+                completion_reference_n=reference_n_text(reference_n, i, _completes(axis, i)),
+            ), floors, i, _below(arrays, i), _completes(axis, i))
             for i, a in enumerate(axis.src_analyses)
         ],
         carried,
     ))
+
+
+def _completes(axis: _UnionAxis, analysis: int) -> bool:
+    """Whether the completion imputes ``analysis`` (ADR 0028's ancestry match)."""
+    return axis.impute_mask is None or bool(axis.impute_mask[analysis])
 
 
 def _below(arrays: _CompletedArrays, analysis: int) -> int | None:
@@ -1536,6 +1556,7 @@ def _run_completion(
     naming: BuildDbsnp | None = None,
     opened: OpenedPanel | None = None,
     floors: ObservedMafFloors | None = None,
+    also_stored: Mapping[int, float] | None = None,
 ) -> CompletionResult:
     """The Dense Reference Completion pipeline (ADR 0022, ADR 0023): a thin
     orchestrator over the five phases above, all inside one staged release so
@@ -1557,10 +1578,9 @@ def _run_completion(
                 src, staged, ld_dir, ancestry, impute_analysis_ids, prepared, naming, opened,
             )
         src_root = source.arrays(mode="r")
+        scoring = _scoring_plan(axis, source, floors, also_stored)
         with _completion_phase(timer, BLOCK_PHASE):
-            blocks_dir = _complete_pending_blocks(
-                axis, src, checkpoint_dir, options, _scoring_plan(axis, options, floors)
-            )
+            blocks_dir = _complete_pending_blocks(axis, src, checkpoint_dir, options, scoring)
         arrays = _stream_completed_arrays(
             staged, src_root, axis, blocks_dir, ld_dir, ancestry, manifest.encoding, timer,
             options.n_workers, options.report_totals,
@@ -1573,6 +1593,7 @@ def _run_completion(
         dst_analyses = _completed_analysis_rows(
             staged, axis, arrays, ancestry=ancestry, source=f"source release {src}",
             source_format_version=source_format_version, floors=floors,
+            reference_n=None if scoring is None else scoring.reference_n,
         )
         with _completion_phase(timer, TOP_HIT_PHASE):
             result = _finalise_release(staged, dst, axis, arrays, dst_analyses, options)

@@ -114,6 +114,7 @@ from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
 from opengwasdb.store.collisions import CollisionRecord, recorded
+from opengwasdb.store.largest_sample_size import sequence_largest_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
     ObservedMafFloors,
     below_floor_note,
@@ -327,6 +328,16 @@ def resume_hybrid_completion(
 
 
 @dataclass(frozen=True)
+class _OverflowRecord:
+    """What the Dense pass reads of the Overflow's observations, since an Analysis's are of
+    both components: their observed MAF floors (#565; None where `analyses.tsv` records
+    them) and the largest N each Analysis stores there (#587; None for a 0.3 completion)."""
+
+    floors: ObservedMafFloors | None
+    largest: Mapping[int, float] | None
+
+
+@dataclass(frozen=True)
 class _StartedPass:
     """A Hybrid completion's Dense pass from its start. A 0.4.0 one checkpoints beside the
     Hybrid's destination (`checkpoint_dir_for`), not in the staged release an interrupted
@@ -367,13 +378,13 @@ class _StartedPass:
     def run(
         self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
-        also_observed: ObservedMafFloors | None,
+        overflow: _OverflowRecord,
     ) -> CompletionResult:
         """Complete ``source``, the Dense Component, to ``dst`` from the start."""
         return start_dense_completion(
             source, dst, panel, options, None, genome, naming=naming,
-            checkpoint_params=self.params, gated=gated, also_observed=also_observed,
-            checkpoint_dir=self.checkpoint,
+            checkpoint_params=self.params, gated=gated, also_observed=overflow.floors,
+            checkpoint_dir=self.checkpoint, also_stored=overflow.largest,
         )
 
     def published(self) -> None:
@@ -393,14 +404,14 @@ class _ResumedPass:
     def run(
         self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
-        also_observed: ObservedMafFloors | None,
+        overflow: _OverflowRecord,
     ) -> CompletionResult:
         """Complete ``source``, the Dense Component, to ``dst`` from the checkpoint. The
         resumed pass verifies the panel against the checkpoint itself, so ``panel`` and
         ``gated`` are not read."""
         return resume_dense_pass(
             self.checkpoint, self.params, source, genome, naming, options, dst=dst,
-            also_observed=also_observed,
+            also_observed=overflow.floors, also_stored=overflow.largest,
         )
 
     def published(self) -> None:
@@ -575,7 +586,11 @@ def _complete_dense_component(
     """
     log.info("Completing Dense Component via the dense reference-completion pipeline")
     dense_dir = dense_component_path(staged_path)
-    overflow_floors = None if genome is None else _overflow_floors(src)
+    # Each Analysis's reference N is the largest N it stores in either component (#587).
+    overflow = _OverflowRecord(
+        None if genome is None else _overflow_floors(src),
+        None if genome is None else sequence_largest_sample_sizes(src),
+    )
     dense_result = dense_pass.run(
         open_store(dense_component_path(src)),
         dense_dir,
@@ -587,7 +602,7 @@ def _complete_dense_component(
         genome,
         naming,
         gated,
-        overflow_floors,
+        overflow,
     )
     dense = open_store(dense_dir)
     with closing(dense.variant_axis(aliases=False)) as dense_axis:

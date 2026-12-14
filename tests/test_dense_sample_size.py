@@ -347,10 +347,12 @@ def _predicted_se(tag_n: list[float], tag_se: list[float], cluster_b_n: list[flo
 
 
 def _complete_weighted(
-    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch, *, with_n: bool
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch, *, with_n: bool,
+    lown_sample_size: str | None = None,
 ) -> tuple[Path, Path]:
     """The study built (with or without its N) and completed against the two clusters,
-    the fit replaced by a constant one: a fill's SE does not depend on its z."""
+    the fit replaced by a constant one: a fill's SE does not depend on its z. With
+    ``lown_sample_size``, `lown`'s recorded `sample_size` is that before it completes."""
     from opengwasdb.completion import block
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.dense.complete import complete_dense_store
@@ -362,6 +364,8 @@ def _complete_weighted(
     monkeypatch.setattr(block, "min_observed_points", lambda: 1)
     tmp.mkdir(parents=True)
     source = build_study(tmp, genome, _weighted_study(tmp, with_n=with_n))
+    if lown_sample_size is not None:
+        set_analyses_cells(source, "sample_size", lown_sample_size, only="lown")
     out = tmp / "completed.opengwasdb"
     complete_dense_store(
         source, out, PanelSource(str(_two_cluster_panel(tmp / "panel")), "EUR"),
@@ -461,6 +465,41 @@ def test_complete_dense_completes_an_unflagged_analysis_as_without_n(
     assert np.isfinite(np.asarray(b["z"][:, flat], dtype=np.float32)).any()
     for plane in ("z", "se", "r2_pred", "eaf"):
         assert np.array_equal(a[plane][:, flat], b[plane][:, flat]), plane
+
+
+@pytest.mark.parametrize(
+    "sample_size", ["40000", "5000"], ids=["above-the-largest-n", "below-the-largest-n"]
+)
+def test_complete_dense_scales_a_flagged_analysis_by_its_largest_stored_n(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_size: str
+) -> None:
+    """#587, owner ruling of 14 December: an Analysis that keeps per-variant N is completed
+    at its largest stored N, whatever its `sample_size` says. `lown`'s largest is 10,000:
+    recorded at 40,000 (every N far below it, as OGS-00033's GCST90239668 is) or at 5,000
+    (its top tag above it, so `a` would be capped at 1 below that tag), it completes to the
+    same codes in every plane as at 10,000. `flat`, which keeps no N, is unchanged."""
+    _, at_largest = _complete_weighted(tmp_path / "at", genome, monkeypatch, with_n=True)
+    _, moved = _complete_weighted(
+        tmp_path / "moved", genome, monkeypatch, with_n=True, lown_sample_size=sample_size
+    )
+    assert analyses_column(at_largest, "sample_size")["lown"] == str(_REFERENCE_N)
+    assert analyses_column(moved, "sample_size")["lown"] == sample_size
+    # The release records the reference N each completed Analysis was scaled to, from which
+    # a reader states `effective_n`: `lown`'s largest N, and `flat`'s sample_size.
+    for completed in (at_largest, moved):
+        assert analyses_column(completed, "completion_reference_n") == {
+            "lown": "10000", "flat": "10000",
+        }
+    assert max(n for *_, n in [*_CLUSTER_A, *_CLUSTER_B_TAGS]) == _REFERENCE_N
+    ids = list(analyses_column(at_largest, "analysis_id"))
+    assert list(analyses_column(moved, "analysis_id")) == ids
+    a = zarr.open_group(at_largest / "data.zarr", mode="r")
+    b = zarr.open_group(moved / "data.zarr", mode="r")
+    for name in ("lown", "flat"):
+        column = ids.index(name)
+        assert (np.asarray(a["r2_pred"][:, column]) != 255).sum() >= 3, "fixture: fills"
+        for plane in ("z", "se", "r2_pred", "eaf"):
+            assert np.array_equal(a[plane][:, column], b[plane][:, column]), (name, plane)
 
 
 def test_validate_accepts_the_study(store: Path, tmp_path: Path) -> None:
