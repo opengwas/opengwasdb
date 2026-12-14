@@ -1956,6 +1956,14 @@ def complete_hybrid_command(
         typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
     ] = None,
     increment_of: Path | None = _INCREMENT_OF_OPTION,
+    not_imputed: Annotated[
+        Path | None,
+        typer.Option(
+            "--not-imputed",
+            help="A JSON object of analysis_id to reason: Analyses the ancestry filter would "
+            "complete that are left Observed-Only, recorded in completion.not_imputed (#579).",
+        ),
+    ] = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component.
 
@@ -1963,8 +1971,13 @@ def complete_hybrid_command(
     .DEST_PATH.checkpoint beside DEST_PATH, which it keeps until the Hybrid is
     published: an interrupted run is resumed with complete-hybrid-resume, or
     discarded by running again with --overwrite."""
+    from opengwasdb.completion.not_imputed import NotImputedError, read_not_imputed
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 
+    try:
+        named = None if not_imputed is None else read_not_imputed(not_imputed)
+    except NotImputedError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--not-imputed") from exc
     with _hybrid_completion_errors("--increment-of", "--dbsnp"):
         result, elapsed = _timed(
             complete_hybrid_store, source_path, dest_path,
@@ -1976,6 +1989,7 @@ def complete_hybrid_command(
             byte_genome=byte_genome,
             dbsnp=dbsnp,
             increment_of=increment_of,
+            not_imputed=named,
         )
     _echo_hybrid_completion_result(result, elapsed)
 
@@ -2003,6 +2017,7 @@ def complete_hybrid_resume_command(
 @contextmanager
 def _hybrid_completion_errors(increment_hint: str, dbsnp_hint: str) -> Iterator[None]:
     """Present a Hybrid completion's Increment pin and dbSNP refusals as option errors."""
+    from opengwasdb.completion.not_imputed import NotImputedError
     from opengwasdb.layouts.hybrid.increment import PinError
     from opengwasdb.variants.dbsnp import DbsnpError
 
@@ -2012,6 +2027,8 @@ def _hybrid_completion_errors(increment_hint: str, dbsnp_hint: str) -> Iterator[
         raise typer.BadParameter(str(exc), param_hint=increment_hint) from exc
     except DbsnpError as exc:
         raise typer.BadParameter(str(exc), param_hint=dbsnp_hint) from exc
+    except NotImputedError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--not-imputed") from exc
 
 
 def _echo_hybrid_completion_result(result: Any, elapsed: float) -> None:

@@ -1133,6 +1133,110 @@ def test_complete_hybrid_completes_both_components_with_n(
     assert validate_store(out).errors == []
 
 
+#: Why the owner left an Analysis uncompleted (14 Dec): its `n` column counts studies.
+STUDY_COUNTS = "n column holds study counts, not a sample size (owner, 14 Dec)"
+
+
+def _complete_not_imputing(
+    store: Path, genome: Path, tmp_path: Path, named: dict[str, str], out: str = "completed",
+) -> tuple[Path, Any]:
+    """`complete-hybrid --not-imputed` of ``store``, the named Analyses and reasons in a
+    JSON file: the destination and the CLI's result."""
+    notes = tmp_path / f"{out}.not-imputed.json"
+    notes.write_text(json.dumps(named), encoding="utf-8")
+    panel = tmp_path / "panel"
+    if not panel.exists():
+        _completion_panel(panel)
+    dst = tmp_path / f"{out}.opengwasdb"
+    result = CliRunner().invoke(app, [
+        "complete-hybrid", str(store), str(dst), "--ld-panel", str(panel),
+        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
+        "--not-imputed", str(notes),
+    ])
+    return dst, result
+
+
+def test_complete_hybrid_leaves_each_named_analysis_uncompleted(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner's ruling of 14 Dec (#579): an Analysis whose `n` counts studies is not
+    completed. `--not-imputed` leaves it Observed-Only inside the completed release: no
+    imputed cell, `completed_against` and `completion_reference_n` blank, while every
+    other Analysis is completed; both manifests record it, with its reason, in
+    `provenance.completion.not_imputed`, which is the evidence `validate` reads."""
+    from opengwasdb.validation import validate_store
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    out, result = _complete_not_imputing(store, genome, tmp_path, {"cross": STUDY_COUNTS})
+    assert result.exit_code == 0, (result.output, result.exception)
+    against = analyses_column(out, "completed_against")
+    assert against["cross"] == "" and against["vary"] == "EUR", against
+    assert analyses_column(out, "completion_n_imputed_total")["cross"] == "0"
+    assert analyses_column(out, "completion_reference_n")["cross"] == ""
+    # Completed, cross holds two fills (test_complete_hybrid_completes_both_components_with_n).
+    assert _imputed_dense_cells(out)["cross"] == [], "cross is left Observed-Only"
+    record = [{"analysis_id": "cross", "reason": STUDY_COUNTS}]
+    for component in (out, dense_component_path(out)):
+        assert manifest_of(component)["provenance"]["completion"]["not_imputed"] == record
+    assert validate_store(out).errors == []
+
+
+def _edit_completion(copy: Path, change: Any) -> None:
+    """``change`` both manifests' `provenance.completion`."""
+    for component in (copy, dense_component_path(copy)):
+        path = component / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        change(manifest["provenance"]["completion"])
+        path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _forget_not_imputed(copy: Path) -> None:
+    _edit_completion(copy, lambda completion: completion.pop("not_imputed"))
+
+
+def _name_a_completed_analysis(copy: Path) -> None:
+    _edit_completion(copy, lambda completion: completion["not_imputed"].append(
+        {"analysis_id": "vary", "reason": STUDY_COUNTS}))
+
+
+@pytest.mark.parametrize(("break_it", "finding"), [
+    (_forget_not_imputed, "completion_quality analysis 1:"),
+    (_name_a_completed_analysis, "'vary'"),
+])
+def test_validate_holds_an_uncompleted_analysis_to_its_record(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    break_it: Any, finding: str,
+) -> None:
+    """Only the recorded `not_imputed` makes an ancestry-eligible Analysis's missing cells
+    not completion's attempts: without it the release fails as a broken filter would; and a
+    named Analysis that was completed after all is refused by name."""
+    from opengwasdb.validation import validate_store
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    out, result = _complete_not_imputing(store, genome, tmp_path, {"cross": STUDY_COUNTS})
+    assert result.exit_code == 0, (result.output, result.exception)
+    break_it(out)
+    errors = validate_store(out).errors
+    assert any(finding in str(error) for error in errors), errors
+
+
+@pytest.mark.parametrize(("named", "refusal"), [
+    ({"nobody": STUDY_COUNTS}, "'nobody'"),
+    ({"cross": " "}, "reason"),
+])
+def test_complete_hybrid_refuses_a_not_imputed_list_it_cannot_honour(
+    store: Path, genome: Path, tmp_path: Path, named: dict[str, str], refusal: str,
+) -> None:
+    """An id the source does not hold, or one named with no reason, is refused before
+    anything is written."""
+    out, result = _complete_not_imputing(store, genome, tmp_path, named)
+    assert result.exit_code != 0
+    assert refusal in str(result.exception) + result.output, (result.output, result.exception)
+    assert not out.exists()
+
+
 def _imputed_dense_cells(store: Path) -> dict[str, list[str]]:
     """Each Analysis's imputed Dense Component cells, by CPRA."""
     ids = list(analyses_column(store, "analysis_id"))

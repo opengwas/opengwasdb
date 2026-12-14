@@ -944,6 +944,42 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     _same_hybrid_release(straight, dst)
 
 
+def test_a_resumed_hybrid_completion_keeps_what_it_left_uncompleted_by_name(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--not-imputed` (#579) survives an interruption: the checkpoint records the names and
+    reasons, and `complete-hybrid-resume`, which takes no option but the checkpoint, writes
+    the release the uninterrupted run with the same names writes, `extra` left Observed-Only
+    and its record in both manifests."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    src = _build_hybrid(tmp_path, study)
+    notes = tmp_path / "not-imputed.json"
+    reason = "n column holds study counts (owner, 14 Dec)"
+    notes.write_text(json.dumps({"extra": reason}), encoding="utf-8")
+    panel = _two_block_panel(tmp_path / "ld-panel")
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    straight = tmp_path / "straight"
+    done = CliRunner().invoke(
+        app, [*_complete_hybrid_args(src, straight, panel, study), "--not-imputed", str(notes)]
+    )
+    assert done.exit_code == 0, (done.output, done.exception)
+    dst = tmp_path / "completed"
+    args = [*_complete_hybrid_args(src, dst, panel, study), "--not-imputed", str(notes)]
+    checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
+    _resumed(checkpoint)
+    assert analyses_column(dst, "completed_against")["extra"] == ""
+    assert analyses_column(dst, "completed_against")["vcf"] != "", "fixture: the others are"
+    record = [{"analysis_id": "extra", "reason": reason}]
+    for component in (dst, dst / "dense"):
+        completion = json.loads((component / "manifest.json").read_text())["provenance"][
+            "completion"]
+        assert completion["not_imputed"] == record
+    _same_hybrid_release(straight, dst)
+
+
 def _a_second_invocation_keeps_the_first_s_checkpoint(
     args: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

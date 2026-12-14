@@ -23,6 +23,7 @@ import numpy as np
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.checkpoint import SCORING_METHODS
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
+from opengwasdb.completion.not_imputed import NotImputedError, recorded_not_imputed
 from opengwasdb.completion.schema import (
     COMPLETION_QUALITY_COLUMNS,
     N_BELOW_FLOOR,
@@ -569,7 +570,22 @@ def _row_counts(row: tuple[Any, ...]) -> tuple[int, int, int, int]:
 
 
 def _ancestry_exclusions(target: Target) -> set[int]:
-    """Only stored routing evidence, not absent quality rows, establishes exclusion."""
+    """Only stored routing evidence, not absent quality rows, establishes exclusion: the
+    ancestry filter's (ADR 0028), or a completion's record of the Analyses it left
+    Observed-Only by name (`completion.not_imputed`, #579)."""
+    rows = target.analyses.rows
+    named = set(_named_not_imputed(target))
+    left_out = _filtered_by_ancestry(target)
+    return {
+        int(row["analysis_index"]) for row in rows
+        if (row["analysis_id"] in named or row["analysis_id"] in left_out)
+        and not row.get("completed_against")
+    }
+
+
+def _filtered_by_ancestry(target: Target) -> set[str]:
+    """The ids the ancestry filter left out (ADR 0028): none where the completion records
+    no ancestry or no row carries one."""
     rows = target.analyses.rows
     ancestry = target.store.manifest.provenance.get("completion", {}).get("ancestry")
     if not isinstance(ancestry, str) or not ancestry or not any(
@@ -578,10 +594,40 @@ def _ancestry_exclusions(target: Target) -> set[int]:
         return set()
     eligible = derive_impute_analysis_ids(rows, ancestry)
     assert eligible is not None, "assigned ancestries must select an explicit set"
-    return {
-        int(row["analysis_index"]) for row in rows
-        if row["analysis_id"] not in eligible and not row.get("completed_against")
-    }
+    return {row["analysis_id"] for row in rows if row["analysis_id"] not in eligible}
+
+
+def _named_not_imputed(target: Target) -> dict[str, str]:
+    """The Analyses the completion record names as left Observed-Only; none where it names
+    none, or where the record is malformed, which `_not_imputed_problems` reports."""
+    try:
+        return recorded_not_imputed(target.store.manifest.provenance.get("completion", {}))
+    except NotImputedError:
+        return {}
+
+
+def _not_imputed_problems(target: Target) -> Iterator[str]:
+    """A `completion.not_imputed` record that is malformed, names an Analysis the release
+    does not hold, or names one that was completed after all (#579)."""
+    try:
+        named = recorded_not_imputed(target.store.manifest.provenance.get("completion", {}))
+    except NotImputedError as exc:
+        yield str(exc)
+        return
+    rows = {row["analysis_id"]: row for row in target.analyses.rows}
+    for analysis_id, reason in named.items():
+        row = rows.get(analysis_id)
+        if row is None:
+            yield (
+                f"provenance.completion.not_imputed names {analysis_id!r}, which the "
+                "release does not hold"
+            )
+        elif row.get("completed_against"):
+            yield (
+                f"analysis {analysis_id!r} is named in provenance.completion.not_imputed "
+                f"({reason!r}) but completed_against is {row['completed_against']!r}: a "
+                "completion that left it Observed-Only completes it against no ancestry"
+            )
 
 
 def _judge_quality_counts(target: Target, total: np.ndarray) -> Iterator[str]:
@@ -597,6 +643,7 @@ def _judge_quality_counts(target: Target, total: np.ndarray) -> Iterator[str]:
     `analyses.tsv` judge the release: `completion.imputed_total` and
     `completion.missing_total`.
     """
+    yield from _not_imputed_problems(target)
     expected, row_counts, _largest = _quality_totals(target)
     excluded = _ancestry_exclusions(target)
     held = np.zeros((2, expected.shape[1]), dtype=np.int64) + total
