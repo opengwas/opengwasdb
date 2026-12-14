@@ -127,6 +127,13 @@ from opengwasdb.layouts.hybrid.splice_n import (
     splice_plane,
     stamp_sample_size_encodings,
 )
+from opengwasdb.layouts.hybrid.splice_reference_n import (
+    filled_rows,
+    filled_value,
+    fills_reference_n,
+    spliced_fieldnames,
+)
+from opengwasdb.layouts.hybrid.splice_reference_n import lineage_record as reference_n_lineage
 from opengwasdb.layouts.hybrid.splice_se import (
     AddedSe,
     completion_se_exceptions,
@@ -134,7 +141,11 @@ from opengwasdb.layouts.hybrid.splice_se import (
     se_exception_entries,
 )
 from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
-from opengwasdb.model.analyses import COMPLETION_N_BELOW_FLOOR_TOTAL, write_analyses
+from opengwasdb.model.analyses import (
+    COMPLETION_N_BELOW_FLOOR_TOTAL,
+    COMPLETION_REFERENCE_N,
+    write_analyses,
+)
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
@@ -324,6 +335,10 @@ class SplicePlan:
     #: an `int8_residual` release (`splice_se`, ruling 10); None otherwise.
     added_se: AddedSe | None = None
     admission: MembershipAdmission | None = None
+    #: The kept Analyses whose `completion_reference_n` the splice states from their
+    #: `sample_size`, for a SOURCE completed before #587's ruling (`splice_reference_n`);
+    #: None where the splice fills none.
+    reference_n_fill: tuple[str, ...] | None = None
 
     @property
     def added_se_coefficients(self) -> np.ndarray | None:
@@ -495,9 +510,22 @@ def plan_splice(
         n_variants_after=union.pop("n_variants_after", shared_map.n_after),
         add=side,
         admission=admission,
+        reference_n_fill=_reference_n_fill(root, table, keep, side),
         **union,
     )
     return plan if side is None else replace(plan, added_se=_added_se(plan))
+
+
+def _reference_n_fill(
+    root: OpenGWASDBStore, table: AnalysesTable, keep: np.ndarray, side: AddSide | None,
+) -> tuple[str, ...] | None:
+    """The kept Analyses an add fills `completion_reference_n` for (`splice_reference_n`),
+    or None where it fills none."""
+    cpra = root.manifest.format_version == CPRA_FORMAT_VERSION
+    if side is None or not fills_reference_n(table.fieldnames, side.table.fieldnames,
+                                             cpra=cpra):
+        return None
+    return tuple(filled_rows([row for row, k in zip(table.rows, keep, strict=True) if k]))
 
 
 def _plan_admission(
@@ -1902,14 +1930,19 @@ def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
     its own EAF-orientation evidence (§3); counts are recounted later (§4). A column
     SOURCE carries and the Increment does not is left blank for its post step to fill."""
     table = _analyses_in_order(open_store(plan.source))
+    kept_rows = [table.rows[int(old)] for old in plan.analysis_map.kept]
+    fieldnames = list(table.fieldnames)
+    if plan.reference_n_fill is not None:
+        assert plan.add is not None, "only an add fills the reference N"
+        fieldnames = spliced_fieldnames(fieldnames, plan.add.table.fieldnames)
+        kept_rows = [{**row, COMPLETION_REFERENCE_N: filled_value(row)} for row in kept_rows]
     added = () if plan.add is None else plan.add.table.rows
-    held = [table.rows[int(old)] for old in plan.analysis_map.kept] + list(added)
     rows = []
-    for new, source_row in enumerate(held):
-        row = {name: source_row.get(name, "") for name in table.fieldnames}
+    for new, source_row in enumerate([*kept_rows, *added]):
+        row = {name: source_row.get(name, "") for name in fieldnames}
         row["analysis_index"] = str(new)
         rows.append(row)
-    kept = AnalysesTable(fieldnames=table.fieldnames, rows=tuple(rows))
+    kept = AnalysesTable(fieldnames=tuple(fieldnames), rows=tuple(rows))
     write_analyses(staged / "analyses.tsv", kept)
     return kept
 
@@ -1930,6 +1963,8 @@ def lineage_entry(plan: SplicePlan, *, reason: str | None, at: str) -> dict[str,
         "n_analyses_after": plan.n_analyses_after,
         "source_record": None if plan.add is None else plan.add.pins.lineage_record(),
         "se_fit": None if plan.added_se is None else plan.added_se.record(),
+        **({} if plan.reference_n_fill is None else {
+            COMPLETION_REFERENCE_N: reference_n_lineage(plan.reference_n_fill)}),
         "reason": reason,
         "at": at,
         "tool": TOOL,

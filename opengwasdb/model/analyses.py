@@ -143,6 +143,13 @@ COMPLETION_FLOOR_COLUMNS: tuple[str, ...] = (
 # release a 0.4.0 completion wrote since #587; absent from an Observed-Only release and from
 # one completed before, whose reference N was its `sample_size`.
 COMPLETION_REFERENCE_N = "completion_reference_n"
+
+
+def spell_reference_n(n: float) -> str:
+    """A reference N as `completion_reference_n` spells it: a whole count without a decimal
+    point, any other number as its shortest round-tripping decimal."""
+    return str(int(n)) if float(n).is_integer() else repr(float(n))
+
 # Each Analysis's Observed MAF Floor (#568, spec §7a and §12.2): the smallest minor allele
 # frequency among its stored observed associations with a usable frequency, recorded when a
 # 0.4.0 build writes the release, so a Reference Completion reads it rather than passing over

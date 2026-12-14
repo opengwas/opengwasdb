@@ -49,6 +49,8 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
+from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_reference_n
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
 from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane, observed_cells
 from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
@@ -112,7 +114,7 @@ def plan_add(
     if not found:
         found.extend(_pins(source, increment, pins, is_cpra=is_cpra))
         found.extend(_planes(source, increment))
-    found.extend(_columns(source_rows, increment_table))
+    found.extend(_columns(source_rows, increment_table, cpra=is_cpra))
     if found:
         raise AddRefused(
             f"{increment.path} is not an Increment of {source.path} (ADR 0112 §3): "
@@ -356,13 +358,20 @@ def _dense_alids(path: Path) -> np.ndarray:
         )
 
 
-def _columns(source_rows: Sequence[Mapping[str, str]], table: AnalysesTable) -> list[str]:
+def _columns(
+    source_rows: Sequence[Mapping[str, str]], table: AnalysesTable, *, cpra: bool,
+) -> list[str]:
     """An `analyses.tsv` column the Increment carries and SOURCE does not: a splice would
-    drop it, or carry a column no kept row fills."""
-    held = set(source_rows[0]) if source_rows else set()
-    extra = [name for name in table.fieldnames if name not in held]
-    return [f"analyses.tsv: the Increment carries {', '.join(extra)}, which SOURCE does not"] \
+    drop it, or carry a column no kept row fills; but for the reference N, which a splice
+    fills for SOURCE's kept rows from what SOURCE's completion applied
+    (`splice_reference_n`), and which an Increment must carry where SOURCE does (#579)."""
+    held = list(source_rows[0]) if source_rows else []
+    fills = fills_reference_n(held, table.fieldnames, cpra=cpra)
+    extra = [name for name in table.fieldnames
+             if name not in held and not (fills and name == COMPLETION_REFERENCE_N)]
+    found = [f"analyses.tsv: the Increment carries {', '.join(extra)}, which SOURCE does not"] \
         if extra else []
+    return [*found, *column_faults(held, table.fieldnames)]
 
 
 def refuse_fallback(
@@ -796,6 +805,8 @@ _ASSEMBLY = (BUILD_INPUTS, "source_assembly")
 #: without the list holds no such Analysis, so each side's are appended as they are (#587).
 SPARSE_RECORDS: tuple[tuple[str, ...], ...] = (
     ("sample_size", "analyses"), ("sample_size", "excluded"),
+    # The Analyses a completion left Observed-Only by name, with their reasons (#579).
+    ("completion", "not_imputed"),
 )
 
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.

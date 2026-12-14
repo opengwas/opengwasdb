@@ -32,7 +32,7 @@ from typing import Protocol, cast
 import numpy as np
 
 from opengwasdb.build.phenotype_sd import usable_sample_sizes
-from opengwasdb.model.analyses import Analysis
+from opengwasdb.model.analyses import Analysis, spell_reference_n
 
 __all__ = [
     "ReferenceNMissing",
@@ -207,8 +207,7 @@ def reference_n_text(
         return None
     if not completed or not reference_n.known(analysis):
         return ""
-    n = reference_n.of(analysis)
-    return str(int(n)) if float(n).is_integer() else repr(float(n))
+    return spell_reference_n(reference_n.of(analysis))
 
 
 class _Linalg(Protocol):

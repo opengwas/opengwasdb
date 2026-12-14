@@ -992,23 +992,21 @@ ADDED = ("hg38", [
 ], ["4000", "4500", "4700", "4800"])
 
 
-def test_a_splice_adds_an_increment_that_keeps_n(
-    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """#587's sixth criterion, for an add. An Increment of a Hybrid that keeps N keeps its
-    own Analyses' N, built and completed, and a splice adding it carries both sides' N:
-    SOURCE's columns and segments as they were, and the added Analysis's after them."""
+def _increment(
+    source: Path, store: Path, tmp_path: Path, genome: Path, monkeypatch: pytest.MonkeyPatch,
+    study: dict[str, tuple[str, list[Any], list[str]]],
+    not_imputed: dict[str, str] | None = None,
+) -> tuple[Path, Path]:
+    """An Increment of ``source`` holding ``study``, built and completed (``not_imputed``
+    left Observed-Only), and the source record it was built with."""
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-    from tests.test_cpra_completion import _project_on_the_first_eigenvector
     from tests.test_splice_cpra_add import _source_record
 
-    _project_on_the_first_eigenvector(monkeypatch)
     # Three rows cannot reach the 500 an orientation is verified on against SOURCE's EAF
-    # Baselines, to which an Increment is pinned (ADR 0112 §3); orientation is not this
-    # test's, so its verdict is not enforced here.
+    # Baselines, to which an Increment is pinned (ADR 0112 §3); orientation is not these
+    # tests', so its verdict is not enforced here.
     monkeypatch.setattr(hybrid_build, "enforce_eaf_orientation", lambda *a, **k: None)
-    source = _completed(store, tmp_path, genome)
     tmp = tmp_path / "increment-inputs"
     tmp.mkdir()
     built = store.parent
@@ -1016,7 +1014,7 @@ def test_a_splice_adds_an_increment_that_keeps_n(
                             tmp / "source.json", panel=built / "panel.txt")
     observed = tmp_path / "increment.observed"
     build_hybrid_from_vcf_manifest(
-        write_study(tmp, {"added": ADDED}, opt_out={}), observed,
+        write_study(tmp, study, opt_out={}), observed,
         variant_reference=built / "study.variant-ref.tsv.gz",
         reference_panel=built / "panel.txt", chain_file=built / "two_strand.chain",
         store_id="n", release_id="inc", byte_genome=genome, dbsnp=study_dbsnp(genome),
@@ -1026,23 +1024,113 @@ def test_a_splice_adds_an_increment_that_keeps_n(
     complete_hybrid_store(
         observed, increment, PanelSource(str(tmp_path / "panel"), "EUR"),
         byte_genome=genome, dbsnp=study_dbsnp(genome), increment_of=source,
+        not_imputed=not_imputed,
     )
+    return increment, record
+
+
+def _spliced(
+    source: Path, increment: Path, record: Path, genome: Path, tmp_path: Path, *args: str,
+) -> Any:
+    return CliRunner().invoke(app, [
+        "splice-release", str(source), str(tmp_path / "spliced"), "--add", str(increment),
+        "--source-record", str(record),
+        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)), *args,
+    ])
+
+
+def test_a_splice_adds_an_increment_that_keeps_n(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#587's sixth criterion, for an add. An Increment of a Hybrid that keeps N keeps its
+    own Analyses' N, built and completed, and a splice adding it carries both sides' N:
+    SOURCE's columns and segments as they were, and the added Analysis's after them."""
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    source = _completed(store, tmp_path, genome)
+    increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
+                                   {"added": ADDED})
     added_grid, added_overflow = dense_n(increment)["added"], overflow_n(increment)["added"]
     assert [added_grid[c] for c in ("1:100001:G:A", "1:100002:A:C", "1:100003:T:C")] == [
         4000, 4500, 4700], "fixture: the Increment keeps N, its crossover's in the grid"
     assert added_overflow == {"1:100012:A:G": 4800}, "fixture: and in its Overflow"
-    spliced = tmp_path / "spliced"
-    result = CliRunner().invoke(app, [
-        "splice-release", str(source), str(spliced), "--add", str(increment),
-        "--source-record", str(record),
-        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
-    ])
+    result = _spliced(source, increment, record, genome, tmp_path)
     assert result.exit_code == 0, (result.output, result.exception)
     assert json.loads(result.stdout)["validate"]["ok"]
+    spliced = tmp_path / "spliced"
     assert dense_n(spliced) == {**dense_n(source), "added": added_grid}
     assert overflow_n(spliced) == {**overflow_n(source), "added": added_overflow}
     recorded = manifest_of(spliced)["provenance"]["sample_size"]["analyses"]
     assert [entry["analysis_id"] for entry in recorded] == [*FLAGGED, "added"]
+
+
+#: The Analyses #579's targeted repair replaces (`cross`, completed with the fix) or leaves
+#: Observed-Only (`vary`, whose N counts studies), and the one it drops (`offref`), so that
+#: every kept Analysis's reference N was its `sample_size` under either rule.
+REPLACED, LEFT_UNCOMPLETED, DROPPED_ONLY = "cross", "vary", "offref"
+
+
+def _replace_into_an_older_completion(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    *, strip: str,
+) -> tuple[Path, Any]:
+    """#579's targeted repair at fixture scale: SOURCE completed, the Increment re-completes
+    `cross` and leaves `vary` uncompleted, and the splice replaces both and drops `offref`.
+    ``strip`` names the side whose `completion_reference_n` is taken away, as a completion
+    from before #587's ruling leaves it: `source` or `increment`."""
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    source = _completed(store, tmp_path, genome)
+    if strip == "source":
+        set_analyses_cells(source, "completion_reference_n", None)
+    increment, record = _increment(
+        source, store, tmp_path, genome, monkeypatch,
+        {REPLACED: ADDED, LEFT_UNCOMPLETED: ADDED}, not_imputed={LEFT_UNCOMPLETED: STUDY_COUNTS},
+    )
+    if strip == "increment":
+        set_analyses_cells(increment, "completion_reference_n", None)
+    drop = ",".join((REPLACED, LEFT_UNCOMPLETED, DROPPED_ONLY))
+    return tmp_path / "spliced", _spliced(source, increment, record, genome, tmp_path,
+                                          "--drop", drop)
+
+
+def test_a_splice_states_the_reference_n_an_older_completion_applied(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#579's targeted repair. SOURCE was completed before #587's ruling, so its
+    `analyses.tsv` records no `completion_reference_n`: its reference N was each Analysis's
+    `sample_size`. A splice adding an Increment that records the column writes it for every
+    row: the Increment's values, and for each kept completed row its `sample_size`, blank
+    for one not completed; the lineage entry says so. The Increment's `not_imputed` record
+    is carried, and the release validates."""
+    spliced, result = _replace_into_an_older_completion(
+        store, genome, tmp_path, monkeypatch, strip="source")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    assert analyses_column(spliced, "completed_against") == {
+        "const": "EUR", "notn": "EUR", REPLACED: "EUR", LEFT_UNCOMPLETED: ""}
+    assert analyses_column(spliced, "completion_reference_n") == {
+        "const": "10000", "notn": "10000", REPLACED: "4800", LEFT_UNCOMPLETED: ""}
+    record = [{"analysis_id": LEFT_UNCOMPLETED, "reason": STUDY_COUNTS}]
+    for component in (spliced, dense_component_path(spliced)):
+        assert manifest_of(component)["provenance"]["completion"]["not_imputed"] == record
+    entry = manifest_of(spliced)["provenance"]["lineage"][-1]
+    assert entry["completion_reference_n"]["filled_from"] == "sample_size"
+    assert entry["completion_reference_n"]["analyses"] == ["const", "notn"]
+
+
+def test_a_splice_refuses_an_increment_that_records_no_reference_n_where_source_does(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other way round, the added rows would be stated at no reference N where the
+    kept ones are: refused by name before anything is written."""
+    spliced, result = _replace_into_an_older_completion(
+        store, genome, tmp_path, monkeypatch, strip="increment")
+    assert result.exit_code != 0
+    assert "completion_reference_n" in str(result.exception) + result.output, result.output
+    assert not spliced.exists()
 
 
 def _completed(store: Path, tmp_path: Path, genome: Path) -> Path:
