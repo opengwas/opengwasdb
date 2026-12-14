@@ -39,6 +39,8 @@ from opengwasdb.layouts.hybrid.splice import (
 )
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_union_rows
 from opengwasdb.layouts.hybrid.splice_n import prove_grid
+from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
 from opengwasdb.store.arrays import SE_EXACT, mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
@@ -212,6 +214,7 @@ def _answer_proof(
     want = projected_arrays(plan.source, reference, query=query_store)
     got = projected_arrays(staged, reference, query=query_store)
     dropped_n = _set_aside_dropped_n(plan, staged, want, got)
+    dropped_n += _set_aside_filled_reference_n(plan, want, got)
     differences = [d for d in array_differences(want, got) if not d.startswith("names/")]
     differences += dropped_n + _name_differences(want, got, plan)
     asked = sum(len(answers) for section, answers in want.items() if section != "names")
@@ -258,6 +261,38 @@ def _set_aside_n(
         return []
     return [f"{section}/{question}/n: SOURCE answers a stored N the spliced release, "
             "keeping none, does not"]
+
+
+def _set_aside_filled_reference_n(
+    plan: SplicePlan, want: Mapping[str, Mapping[str, Any]],
+    got: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Where the splice filled `completion_reference_n` for a SOURCE that records none
+    (`splice_reference_n`, #579), SOURCE's kept rows answer no such column and the spliced
+    release's do: each is proved to be the value SOURCE's own row implies (`filled_value`:
+    its `sample_size` where it was completed, else blank) and set aside. Any other value is
+    a difference."""
+    if plan.reference_n_fill is None:
+        return []
+    theirs = want["tables"]["analyses_table"]
+    mine = got["tables"]["analyses_table"]
+    held = mine.pop(COMPLETION_REFERENCE_N, None)
+    if held is None:
+        return [f"tables/analyses_table/{COMPLETION_REFERENCE_N}: the splice filled none"]
+    return [
+        f"tables/analyses_table/{COMPLETION_REFERENCE_N}: analysis_index {int(i)} holds "
+        f"{value!r}, and SOURCE's row implies {filled_value(row)!r}"
+        for i, value, row in zip(theirs["analysis_index"], held, _fill_rows(theirs), strict=True)
+        if (value or "") != filled_value(row)
+    ]
+
+
+def _fill_rows(table: Mapping[str, Any]) -> list[dict[str, str]]:
+    """SOURCE's answered `analyses_table` as the rows `filled_value` reads."""
+    return [
+        {"completed_against": completed or "", "sample_size": "" if size is None else str(size)}
+        for completed, size in zip(table["completed_against"], table["sample_size"], strict=True)
+    ]
 
 
 def _dropped_every_n(plan: SplicePlan, staged: Path) -> bool:

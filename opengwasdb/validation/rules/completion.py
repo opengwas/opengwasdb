@@ -23,6 +23,11 @@ import numpy as np
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.checkpoint import SCORING_METHODS
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
+from opengwasdb.completion.not_imputed import (
+    NOT_IMPUTED_KEY,
+    NotImputedError,
+    recorded_not_imputed,
+)
 from opengwasdb.completion.schema import (
     COMPLETION_QUALITY_COLUMNS,
     N_BELOW_FLOOR,
@@ -569,7 +574,22 @@ def _row_counts(row: tuple[Any, ...]) -> tuple[int, int, int, int]:
 
 
 def _ancestry_exclusions(target: Target) -> set[int]:
-    """Only stored routing evidence, not absent quality rows, establishes exclusion."""
+    """Only stored routing evidence, not absent quality rows, establishes exclusion: the
+    ancestry filter's (ADR 0028), or a completion's record of the Analyses it left
+    Observed-Only by name (`completion.not_imputed`, #579)."""
+    rows = target.analyses.rows
+    named = set(_named_not_imputed(target))
+    left_out = _filtered_by_ancestry(target)
+    return {
+        int(row["analysis_index"]) for row in rows
+        if (row["analysis_id"] in named or row["analysis_id"] in left_out)
+        and not row.get("completed_against")
+    }
+
+
+def _filtered_by_ancestry(target: Target) -> set[str]:
+    """The ids the ancestry filter left out (ADR 0028): none where the completion records
+    no ancestry or no row carries one."""
     rows = target.analyses.rows
     ancestry = target.store.manifest.provenance.get("completion", {}).get("ancestry")
     if not isinstance(ancestry, str) or not ancestry or not any(
@@ -578,10 +598,75 @@ def _ancestry_exclusions(target: Target) -> set[int]:
         return set()
     eligible = derive_impute_analysis_ids(rows, ancestry)
     assert eligible is not None, "assigned ancestries must select an explicit set"
-    return {
-        int(row["analysis_index"]) for row in rows
-        if row["analysis_id"] not in eligible and not row.get("completed_against")
-    }
+    return {row["analysis_id"] for row in rows if row["analysis_id"] not in eligible}
+
+
+def _named_not_imputed(target: Target) -> dict[str, str]:
+    """The Analyses the completion record names as left Observed-Only; none where it names
+    none, or where the record is malformed, which `completion.not_imputed` reports."""
+    try:
+        return recorded_not_imputed(target.store.manifest.provenance.get("completion", {}))
+    except NotImputedError:
+        return {}
+
+
+def not_imputed(target: Target) -> Iterator[str]:
+    """Routing (#579, fix round 1): every Analysis the ancestry filter admits (ADR 0028) and
+    the release leaves uncompleted (`completed_against` blank) is named in
+    `provenance.completion.not_imputed`, and the record says so the same way in the root
+    manifest and the Dense Component's. A record that is malformed (a duplicate id or a
+    blank reason among it), names an Analysis the release does not hold, or names one that
+    was completed after all is a finding. An eligible Analysis left uncompleted without the
+    record is what a broken filter looks like, whether or not it has cells to miss."""
+    provenance = target.store.manifest.provenance.get("completion", {})
+    try:
+        named = recorded_not_imputed(provenance)
+    except NotImputedError as exc:
+        yield str(exc)
+        return
+    yield from _component_not_imputed(target, provenance.get(NOT_IMPUTED_KEY))
+    rows = target.analyses.rows
+    held = {row["analysis_id"]: row for row in rows}
+    for analysis_id, reason in named.items():
+        yield from _named_problems(analysis_id, reason, held.get(analysis_id))
+    left_out = _filtered_by_ancestry(target)
+    for row in rows:
+        if (not row.get("completed_against") and row["analysis_id"] not in left_out
+                and row["analysis_id"] not in named):
+            yield (
+                f"analysis {row['analysis_id']!r} is admitted by the ancestry filter and left "
+                "uncompleted (completed_against blank), but provenance.completion.not_imputed "
+                "does not name it: nothing records why it was not completed"
+            )
+
+
+def _component_not_imputed(target: Target, record: Any) -> Iterator[str]:
+    """The Dense Component's `not_imputed` is the root's, list for list."""
+    for component in target.children:
+        if component.kind is not Kind.RELEASE:
+            continue
+        inner = component.store.manifest.provenance.get("completion", {}).get(NOT_IMPUTED_KEY)
+        if inner != record:
+            yield (
+                f"provenance.completion.not_imputed is {record!r} in the root manifest and "
+                f"{inner!r} in the Dense Component's: both record the same Analyses"
+            )
+
+
+def _named_problems(
+    analysis_id: str, reason: str, row: Mapping[str, str] | None
+) -> Iterator[str]:
+    if row is None:
+        yield (
+            f"provenance.completion.not_imputed names {analysis_id!r}, which the release "
+            "does not hold"
+        )
+    elif row.get("completed_against"):
+        yield (
+            f"analysis {analysis_id!r} is named in provenance.completion.not_imputed "
+            f"({reason!r}) but completed_against is {row['completed_against']!r}: a "
+            "completion that left it Observed-Only completes it against no ancestry"
+        )
 
 
 def _judge_quality_counts(target: Target, total: np.ndarray) -> Iterator[str]:
@@ -1030,6 +1115,10 @@ CHECKS: tuple[Rule, ...] = (
     Check(
         name="completion.ld_panel_genome", kinds=Kind.RELEASE, when=release_completed,
         after=(REQUIRED,), run=panel_genome,
+    ),
+    Check(
+        name="completion.not_imputed", kinds=Kind.RELEASE, when=release_completed,
+        after=(REQUIRED,), run=not_imputed,
     ),
     Check(
         name="completion.ld_panel_unrecorded", kinds=Kind.RELEASE, when=release_completed,

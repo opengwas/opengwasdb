@@ -49,6 +49,8 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
+from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_reference_n
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
 from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane, observed_cells
 from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
@@ -112,7 +114,7 @@ def plan_add(
     if not found:
         found.extend(_pins(source, increment, pins, is_cpra=is_cpra))
         found.extend(_planes(source, increment))
-    found.extend(_columns(source_rows, increment_table))
+    found.extend(_columns(source_rows, increment_table, cpra=is_cpra))
     if found:
         raise AddRefused(
             f"{increment.path} is not an Increment of {source.path} (ADR 0112 §3): "
@@ -356,13 +358,20 @@ def _dense_alids(path: Path) -> np.ndarray:
         )
 
 
-def _columns(source_rows: Sequence[Mapping[str, str]], table: AnalysesTable) -> list[str]:
+def _columns(
+    source_rows: Sequence[Mapping[str, str]], table: AnalysesTable, *, cpra: bool,
+) -> list[str]:
     """An `analyses.tsv` column the Increment carries and SOURCE does not: a splice would
-    drop it, or carry a column no kept row fills."""
-    held = set(source_rows[0]) if source_rows else set()
-    extra = [name for name in table.fieldnames if name not in held]
-    return [f"analyses.tsv: the Increment carries {', '.join(extra)}, which SOURCE does not"] \
+    drop it, or carry a column no kept row fills; but for the reference N, which a splice
+    fills for SOURCE's kept rows from what SOURCE's completion applied
+    (`splice_reference_n`), and which an Increment must carry where SOURCE does (#579)."""
+    held = list(source_rows[0]) if source_rows else []
+    fills = fills_reference_n(held, table.fieldnames, cpra=cpra)
+    extra = [name for name in table.fieldnames
+             if name not in held and not (fills and name == COMPLETION_REFERENCE_N)]
+    found = [f"analyses.tsv: the Increment carries {', '.join(extra)}, which SOURCE does not"] \
         if extra else []
+    return [*found, *column_faults(held, table.fieldnames)]
 
 
 def refuse_fallback(
@@ -796,10 +805,17 @@ _ASSEMBLY = (BUILD_INPUTS, "source_assembly")
 #: without the list holds no such Analysis, so each side's are appended as they are (#587).
 SPARSE_RECORDS: tuple[tuple[str, ...], ...] = (
     ("sample_size", "analyses"), ("sample_size", "excluded"),
+    # The Analyses a completion left Observed-Only by name, with their reasons (#579).
+    ("completion", "not_imputed"),
 )
 
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
 INDEXED_RECORDS = (("completion", "se_out_of_range"), ("completion", "crossover_overwritten"))
+
+#: The indexed records a completion writes only where it has something to count, so that a
+#: side without one counted zero for each of its Analyses: `crossover_overwritten` is
+#: written only where the Overflow fold overwrote a cell (`hybrid.complete._Overwritten`).
+ABSENT_MEANS_ZEROS = (("completion", "crossover_overwritten"),)
 
 
 @dataclass(frozen=True)
@@ -839,7 +855,7 @@ def appended_provenance(
     for path in SPARSE_RECORDS:
         _join_sparse(out, increment, path, ids)
     for path in INDEXED_RECORDS:
-        _join_indexed(out, increment, path)
+        _join_indexed(out, increment, path, ids)
     return out
 
 
@@ -919,8 +935,11 @@ def _reconstructed(
     return [{**{key: None for key in template}, "analysis_id": aid, state: value} for aid in ids]
 
 
-def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...]) -> None:
-    theirs, mine = _at(out, path), _at(increment, path)
+def _join_indexed(
+    out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...], ids: Membership,
+) -> None:
+    theirs, mine = (_zero_filled(out, increment, path, ids) if path in ABSENT_MEANS_ZEROS
+                    else (_at(out, path), _at(increment, path)))
     if theirs is None and mine is None:
         return
     if not isinstance(theirs, Mapping) or not isinstance(mine, Mapping) or set(theirs) != set(mine):
@@ -929,6 +948,60 @@ def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple
             "per-Analysis lists, so the added Analyses' entries cannot be appended (§4)"
         )
     _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
+
+
+#: A side whose provenance has no `ABSENT_MEANS_ZEROS` key at all: only that means zeros.
+_ABSENT = object()
+
+
+def _zero_filled(
+    out: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
+    ids: Membership,
+) -> tuple[Any, Any]:
+    """Each side's record at an `ABSENT_MEANS_ZEROS` path, a side without the key given
+    zeros under the other's keys; (None, None) where neither holds it."""
+    theirs = _counts_held(out, path, len(ids.kept), "SOURCE")
+    mine = _counts_held(increment, path, len(ids.added), "the Increment")
+    if theirs is _ABSENT and mine is _ABSENT:
+        return None, None
+    return (_zeros_beside(theirs, mine, len(ids.kept)),
+            _zeros_beside(mine, theirs, len(ids.added)))
+
+
+def _counts_held(tree: Mapping[str, Any], path: tuple[str, ...], n: int, side: str) -> Any:
+    """`_ABSENT` where ``side``'s provenance has no key at ``path``; else its record, which
+    must be a non-negative integer count per Analysis under each key (#579, fix round 1).
+    A record held as null or damaged is a lost record, not "nothing overwritten", so it is
+    refused rather than read as zeros."""
+    parent = _at(tree, path[:-1]) if len(path) > 1 else tree
+    if not isinstance(parent, Mapping) or path[-1] not in parent:
+        return _ABSENT
+    record = parent[path[-1]]
+    if not _counts_per_analysis(record, n):
+        raise AddRefused(
+            f"provenance {'.'.join(path)}: {side} holds {record!r}, not a non-negative "
+            f"integer count for each of its {n} Analyses; only an absent record means none "
+            "was overwritten (§4)"
+        )
+    return record
+
+
+def _counts_per_analysis(record: Any, n: int) -> bool:
+    """Whether ``record`` holds, under each of its keys, a non-negative integer for each of
+    ``n`` Analyses."""
+    return isinstance(record, Mapping) and bool(record) and all(
+        isinstance(counts, list) and len(counts) == n
+        and all(type(count) is int and count >= 0 for count in counts)
+        for counts in record.values()
+    )
+
+
+def _zeros_beside(record: Any, other: Any, n: int) -> Any:
+    """``record``, or where a side holds none (`_ABSENT`), zeros for its ``n`` Analyses
+    under the other side's keys (`ABSENT_MEANS_ZEROS`)."""
+    if record is not _ABSENT:
+        return record
+    return {key: [0] * n for key in other}
 
 
 #: `KEYED_RECORDS`' paths, as tuples of keys.

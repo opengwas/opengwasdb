@@ -992,23 +992,21 @@ ADDED = ("hg38", [
 ], ["4000", "4500", "4700", "4800"])
 
 
-def test_a_splice_adds_an_increment_that_keeps_n(
-    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """#587's sixth criterion, for an add. An Increment of a Hybrid that keeps N keeps its
-    own Analyses' N, built and completed, and a splice adding it carries both sides' N:
-    SOURCE's columns and segments as they were, and the added Analysis's after them."""
+def _increment(
+    source: Path, store: Path, tmp_path: Path, genome: Path, monkeypatch: pytest.MonkeyPatch,
+    study: dict[str, tuple[str, list[Any], list[str]]],
+    not_imputed: dict[str, str] | None = None,
+) -> tuple[Path, Path]:
+    """An Increment of ``source`` holding ``study``, built and completed (``not_imputed``
+    left Observed-Only), and the source record it was built with."""
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-    from tests.test_cpra_completion import _project_on_the_first_eigenvector
     from tests.test_splice_cpra_add import _source_record
 
-    _project_on_the_first_eigenvector(monkeypatch)
     # Three rows cannot reach the 500 an orientation is verified on against SOURCE's EAF
-    # Baselines, to which an Increment is pinned (ADR 0112 §3); orientation is not this
-    # test's, so its verdict is not enforced here.
+    # Baselines, to which an Increment is pinned (ADR 0112 §3); orientation is not these
+    # tests', so its verdict is not enforced here.
     monkeypatch.setattr(hybrid_build, "enforce_eaf_orientation", lambda *a, **k: None)
-    source = _completed(store, tmp_path, genome)
     tmp = tmp_path / "increment-inputs"
     tmp.mkdir()
     built = store.parent
@@ -1016,7 +1014,7 @@ def test_a_splice_adds_an_increment_that_keeps_n(
                             tmp / "source.json", panel=built / "panel.txt")
     observed = tmp_path / "increment.observed"
     build_hybrid_from_vcf_manifest(
-        write_study(tmp, {"added": ADDED}, opt_out={}), observed,
+        write_study(tmp, study, opt_out={}), observed,
         variant_reference=built / "study.variant-ref.tsv.gz",
         reference_panel=built / "panel.txt", chain_file=built / "two_strand.chain",
         store_id="n", release_id="inc", byte_genome=genome, dbsnp=study_dbsnp(genome),
@@ -1026,23 +1024,136 @@ def test_a_splice_adds_an_increment_that_keeps_n(
     complete_hybrid_store(
         observed, increment, PanelSource(str(tmp_path / "panel"), "EUR"),
         byte_genome=genome, dbsnp=study_dbsnp(genome), increment_of=source,
+        not_imputed=not_imputed,
     )
+    return increment, record
+
+
+def _spliced(
+    source: Path, increment: Path, record: Path, genome: Path, tmp_path: Path, *args: str,
+) -> Any:
+    return CliRunner().invoke(app, [
+        "splice-release", str(source), str(tmp_path / "spliced"), "--add", str(increment),
+        "--source-record", str(record),
+        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)), *args,
+    ])
+
+
+def test_a_splice_adds_an_increment_that_keeps_n(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#587's sixth criterion, for an add. An Increment of a Hybrid that keeps N keeps its
+    own Analyses' N, built and completed, and a splice adding it carries both sides' N:
+    SOURCE's columns and segments as they were, and the added Analysis's after them."""
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    source = _completed(store, tmp_path, genome)
+    increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
+                                   {"added": ADDED})
     added_grid, added_overflow = dense_n(increment)["added"], overflow_n(increment)["added"]
     assert [added_grid[c] for c in ("1:100001:G:A", "1:100002:A:C", "1:100003:T:C")] == [
         4000, 4500, 4700], "fixture: the Increment keeps N, its crossover's in the grid"
     assert added_overflow == {"1:100012:A:G": 4800}, "fixture: and in its Overflow"
-    spliced = tmp_path / "spliced"
-    result = CliRunner().invoke(app, [
-        "splice-release", str(source), str(spliced), "--add", str(increment),
-        "--source-record", str(record),
-        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
-    ])
+    result = _spliced(source, increment, record, genome, tmp_path)
     assert result.exit_code == 0, (result.output, result.exception)
     assert json.loads(result.stdout)["validate"]["ok"]
+    spliced = tmp_path / "spliced"
     assert dense_n(spliced) == {**dense_n(source), "added": added_grid}
     assert overflow_n(spliced) == {**overflow_n(source), "added": added_overflow}
     recorded = manifest_of(spliced)["provenance"]["sample_size"]["analyses"]
     assert [entry["analysis_id"] for entry in recorded] == [*FLAGGED, "added"]
+
+
+#: The Analyses #579's targeted repair replaces (`cross`, completed with the fix) or leaves
+#: Observed-Only (`vary`, whose N counts studies), and the one it drops (`offref`), so that
+#: every kept Analysis's reference N was its `sample_size` under either rule.
+REPLACED, LEFT_UNCOMPLETED, DROPPED_ONLY = "cross", "vary", "offref"
+
+
+def _replace_into_an_older_completion(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    *, strip: str,
+) -> tuple[Path, Any]:
+    """#579's targeted repair at fixture scale: SOURCE completed, the Increment re-completes
+    `cross` and leaves `vary` uncompleted, and the splice replaces both and drops `offref`.
+    ``strip`` names the side whose `completion_reference_n` is taken away, as a completion
+    from before #587's ruling leaves it: `source` or `increment`."""
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    source = _completed(store, tmp_path, genome)
+    if strip == "source":
+        set_analyses_cells(source, "completion_reference_n", None)
+    increment, record = _increment(
+        source, store, tmp_path, genome, monkeypatch,
+        {REPLACED: ADDED, LEFT_UNCOMPLETED: ADDED}, not_imputed={LEFT_UNCOMPLETED: STUDY_COUNTS},
+    )
+    if strip == "increment":
+        set_analyses_cells(increment, "completion_reference_n", None)
+    drop = ",".join((REPLACED, LEFT_UNCOMPLETED, DROPPED_ONLY))
+    return tmp_path / "spliced", _spliced(source, increment, record, genome, tmp_path,
+                                          "--drop", drop)
+
+
+def test_a_splice_states_the_reference_n_an_older_completion_applied(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#579's targeted repair. SOURCE was completed before #587's ruling, so its
+    `analyses.tsv` records no `completion_reference_n`: its reference N was each Analysis's
+    `sample_size`. A splice adding an Increment that records the column writes it for every
+    row: the Increment's values, and for each kept completed row its `sample_size`, blank
+    for one not completed; the lineage entry says so. The Increment's `not_imputed` record
+    is carried, and the release validates."""
+    spliced, result = _replace_into_an_older_completion(
+        store, genome, tmp_path, monkeypatch, strip="source")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    assert analyses_column(spliced, "completed_against") == {
+        "const": "EUR", "notn": "EUR", REPLACED: "EUR", LEFT_UNCOMPLETED: ""}
+    assert analyses_column(spliced, "completion_reference_n") == {
+        "const": "10000", "notn": "10000", REPLACED: "4800", LEFT_UNCOMPLETED: ""}
+    record = [{"analysis_id": LEFT_UNCOMPLETED, "reason": STUDY_COUNTS}]
+    for component in (spliced, dense_component_path(spliced)):
+        assert manifest_of(component)["provenance"]["completion"]["not_imputed"] == record
+    entry = manifest_of(spliced)["provenance"]["lineage"][-1]
+    assert entry["completion_reference_n"]["filled_from"] == "sample_size"
+    assert entry["completion_reference_n"]["analyses"] == ["const", "notn"]
+
+
+@pytest.mark.parametrize("sample_size", ["10000", "12.5", "1e5", "0", "-3", "", "nan", "inf",
+                                         "abc"])
+def test_a_splice_reads_a_sample_size_as_completion_reads_it(sample_size: str) -> None:
+    """The reference N a splice restates for an older SOURCE's kept row is the one that
+    completion applied (#579): its `sample_size` read by completion's own reader
+    (`sample_size_reference_n`), not a copy of it (review, fix round 1), so a value one
+    reads as no N the other never fills."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion import r2_score
+    from opengwasdb.layouts.hybrid import splice_reference_n
+
+    assert splice_reference_n.sample_size_reference_n is r2_score.sample_size_reference_n
+    analysis: Any = SimpleNamespace(analysis_id="kept", sample_size=sample_size)
+    completion = r2_score.reference_n_text(
+        r2_score.reference_sample_sizes([(0, analysis)]), 0, completed=True)
+    filled = splice_reference_n.filled_value(
+        {"completed_against": "EUR", "sample_size": sample_size})
+    assert filled == completion
+    assert splice_reference_n.filled_value(
+        {"completed_against": "", "sample_size": sample_size}) == ""
+
+
+def test_a_splice_refuses_an_increment_that_records_no_reference_n_where_source_does(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other way round, the added rows would be stated at no reference N where the
+    kept ones are: refused by name before anything is written."""
+    spliced, result = _replace_into_an_older_completion(
+        store, genome, tmp_path, monkeypatch, strip="increment")
+    assert result.exit_code != 0
+    assert "completion_reference_n" in str(result.exception) + result.output, result.output
+    assert not spliced.exists()
 
 
 def _completed(store: Path, tmp_path: Path, genome: Path) -> Path:
@@ -1131,6 +1242,160 @@ def test_complete_hybrid_completes_both_components_with_n(
         assert overflow[analysis] == cells, analysis
     assert overflow["const"] == {}, "const's Overflow row crossed over too"
     assert validate_store(out).errors == []
+
+
+#: Why the owner left an Analysis uncompleted (14 Dec): its `n` column counts studies.
+STUDY_COUNTS = "n column holds study counts, not a sample size (owner, 14 Dec)"
+
+
+def _complete_not_imputing(
+    store: Path, genome: Path, tmp_path: Path, named: dict[str, str] | str,
+    out: str = "completed",
+) -> tuple[Path, Any]:
+    """`complete-hybrid --not-imputed` of ``store``, the named Analyses and reasons in a
+    JSON file (``named`` as text is written as it is): the destination and the CLI's
+    result."""
+    notes = tmp_path / f"{out}.not-imputed.json"
+    notes.write_text(named if isinstance(named, str) else json.dumps(named), encoding="utf-8")
+    panel = tmp_path / "panel"
+    if not panel.exists():
+        _completion_panel(panel)
+    dst = tmp_path / f"{out}.opengwasdb"
+    result = CliRunner().invoke(app, [
+        "complete-hybrid", str(store), str(dst), "--ld-panel", str(panel),
+        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
+        "--not-imputed", str(notes),
+    ])
+    return dst, result
+
+
+def test_complete_hybrid_leaves_each_named_analysis_uncompleted(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner's ruling of 14 Dec (#579): an Analysis whose `n` counts studies is not
+    completed. `--not-imputed` leaves it Observed-Only inside the completed release: no
+    imputed cell, `completed_against` and `completion_reference_n` blank, while every
+    other Analysis is completed; both manifests record it, with its reason, in
+    `provenance.completion.not_imputed`, which is the evidence `validate` reads."""
+    from opengwasdb.validation import validate_store
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    out, result = _complete_not_imputing(store, genome, tmp_path, {"cross": STUDY_COUNTS})
+    assert result.exit_code == 0, (result.output, result.exception)
+    against = analyses_column(out, "completed_against")
+    assert against["cross"] == "" and against["vary"] == "EUR", against
+    assert analyses_column(out, "completion_n_imputed_total")["cross"] == "0"
+    assert analyses_column(out, "completion_reference_n")["cross"] == ""
+    # Completed, cross holds two fills (test_complete_hybrid_completes_both_components_with_n).
+    assert _imputed_dense_cells(out)["cross"] == [], "cross is left Observed-Only"
+    record = [{"analysis_id": "cross", "reason": STUDY_COUNTS}]
+    for component in (out, dense_component_path(out)):
+        assert manifest_of(component)["provenance"]["completion"]["not_imputed"] == record
+    assert validate_store(out).errors == []
+
+
+def _edit_completion(copy: Path, change: Any) -> None:
+    """``change`` both manifests' `provenance.completion`."""
+    for component in (copy, dense_component_path(copy)):
+        path = component / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        change(manifest["provenance"]["completion"])
+        path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _forget_not_imputed(copy: Path) -> None:
+    _edit_completion(copy, lambda completion: completion.pop("not_imputed"))
+
+
+def _forget_the_root_record(copy: Path) -> None:
+    path = copy / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["provenance"]["completion"].pop("not_imputed")
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _name_a_completed_analysis(copy: Path) -> None:
+    _edit_completion(copy, lambda completion: completion["not_imputed"].append(
+        {"analysis_id": "vary", "reason": STUDY_COUNTS}))
+
+
+def _name_an_unknown_analysis(copy: Path) -> None:
+    _edit_completion(copy, lambda completion: completion["not_imputed"].append(
+        {"analysis_id": "ghost", "reason": STUDY_COUNTS}))
+
+
+def _name_one_twice(copy: Path) -> None:
+    """A blank reason hidden behind a valid one for the same id (review, fix round 1)."""
+    _edit_completion(copy, lambda completion: completion["not_imputed"].insert(
+        0, {"analysis_id": "cross", "reason": " "}))
+
+
+def _leave_a_fully_observed_analysis_unrecorded(copy: Path) -> None:
+    """`vary` holds no imputed and no missing cell (the fixture says so): blanked, it is an
+    eligible Analysis left uncompleted with nothing for the attempt counts to miss, which
+    only the routing rule can see (review, fix round 1)."""
+    assert analyses_column(copy, "completion_n_missing_total")["vary"] == "0", "fixture"
+    assert analyses_column(copy, "completion_n_imputed_total")["vary"] == "0", "fixture"
+    set_analyses_cells(copy, "completed_against", "", only="vary")
+    set_analyses_cells(copy, "completion_reference_n", "", only="vary")
+
+
+ROUTING = "completion.not_imputed"
+
+
+@pytest.mark.parametrize(("break_it", "expected"), [
+    (_forget_not_imputed, {ROUTING: "'cross'", "completion.quality_counts": "analysis 1:"}),
+    (_forget_the_root_record, {ROUTING: "Dense Component"}),
+    (_name_a_completed_analysis, {ROUTING: "'vary'"}),
+    (_name_an_unknown_analysis, {ROUTING: "'ghost'"}),
+    (_name_one_twice, {ROUTING: "more than once"}),
+    (_leave_a_fully_observed_analysis_unrecorded, {ROUTING: "'vary'"}),
+], ids=["no-record", "no-root-record", "names-a-completed", "names-unknown", "names-twice",
+        "fully-observed-unrecorded"])
+def test_validate_holds_an_uncompleted_analysis_to_its_record(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    break_it: Any, expected: dict[str, str],
+) -> None:
+    """Routing has a rule of its own, `completion.not_imputed` (#579, fix round 1): an
+    Analysis the ancestry filter admits and the release leaves uncompleted is named in both
+    manifests' `not_imputed`, identically; without it the release fails as a broken filter
+    would, cells to miss or none. A record naming an Analysis twice, one the release does
+    not hold, or one that was completed after all fails it too. The intact release passes."""
+    from opengwasdb.validation import validate_store
+    from opengwasdb.validation.rule import Severity
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    out, result = _complete_not_imputing(store, genome, tmp_path, {"cross": STUDY_COUNTS})
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert validate_store(out).errors == [], "fixture: the intact release validates"
+    break_it(out)
+    failed = [(f.rule, f.message) for f in validate_store(out).findings
+              if f.severity is Severity.ERROR]
+    for rule, text in expected.items():
+        assert any(name == rule and text in message for name, message in failed), failed
+    assert {name for name, _message in failed} <= {*expected, "completion.quality_counts"}, failed
+
+
+@pytest.mark.parametrize(("named", "refusal"), [
+    ({"nobody": STUDY_COUNTS}, "'nobody'"),
+    ({"cross": " "}, "reason"),
+    ('{"cross": " ", "cross": "' + STUDY_COUNTS + '"}', "more than once"),
+])
+def test_complete_hybrid_refuses_a_not_imputed_list_it_cannot_honour(
+    store: Path, genome: Path, tmp_path: Path, named: dict[str, str] | str, refusal: str,
+) -> None:
+    """An id the source does not hold, one named with no reason, or one named twice (a
+    blank reason hidden behind a valid one, which a JSON object would keep only the last
+    of) is refused before anything is written."""
+    from tests.cli_output import normalize_cli_output
+
+    out, result = _complete_not_imputing(store, genome, tmp_path, named)
+    assert result.exit_code != 0
+    said = normalize_cli_output(str(result.exception) + result.output)
+    assert refusal in said, (result.output, result.exception)
+    assert not out.exists()
 
 
 def _imputed_dense_cells(store: Path) -> dict[str, list[str]]:

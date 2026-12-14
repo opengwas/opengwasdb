@@ -1956,6 +1956,14 @@ def complete_hybrid_command(
         typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
     ] = None,
     increment_of: Path | None = _INCREMENT_OF_OPTION,
+    not_imputed: Annotated[
+        Path | None,
+        typer.Option(
+            "--not-imputed",
+            help="A JSON object of analysis_id to reason: Analyses the ancestry filter would "
+            "complete that are left Observed-Only, recorded in completion.not_imputed (#579).",
+        ),
+    ] = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component.
 
@@ -1963,8 +1971,13 @@ def complete_hybrid_command(
     .DEST_PATH.checkpoint beside DEST_PATH, which it keeps until the Hybrid is
     published: an interrupted run is resumed with complete-hybrid-resume, or
     discarded by running again with --overwrite."""
+    from opengwasdb.completion.not_imputed import NotImputedError, read_not_imputed
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 
+    try:
+        named = None if not_imputed is None else read_not_imputed(not_imputed)
+    except NotImputedError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--not-imputed") from exc
     with _hybrid_completion_errors("--increment-of", "--dbsnp"):
         result, elapsed = _timed(
             complete_hybrid_store, source_path, dest_path,
@@ -1976,6 +1989,7 @@ def complete_hybrid_command(
             byte_genome=byte_genome,
             dbsnp=dbsnp,
             increment_of=increment_of,
+            not_imputed=named,
         )
     _echo_hybrid_completion_result(result, elapsed)
 
@@ -2003,6 +2017,7 @@ def complete_hybrid_resume_command(
 @contextmanager
 def _hybrid_completion_errors(increment_hint: str, dbsnp_hint: str) -> Iterator[None]:
     """Present a Hybrid completion's Increment pin and dbSNP refusals as option errors."""
+    from opengwasdb.completion.not_imputed import NotImputedError
     from opengwasdb.layouts.hybrid.increment import PinError
     from opengwasdb.variants.dbsnp import DbsnpError
 
@@ -2012,6 +2027,8 @@ def _hybrid_completion_errors(increment_hint: str, dbsnp_hint: str) -> Iterator[
         raise typer.BadParameter(str(exc), param_hint=increment_hint) from exc
     except DbsnpError as exc:
         raise typer.BadParameter(str(exc), param_hint=dbsnp_hint) from exc
+    except NotImputedError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--not-imputed") from exc
 
 
 def _echo_hybrid_completion_result(result: Any, elapsed: float) -> None:
@@ -2706,6 +2723,15 @@ _SPLICE_PROVE_ONLY_OPTION = typer.Option(
 )
 
 
+_SPLICE_DEFER_PROOF_OPTION = typer.Option(
+    False,
+    "--defer-proof",
+    help=(
+        "Write the release without the splice proof and validate, each reported as "
+        "deferred and recorded in the lineage entry; prove it later with --prove-only "
+        "(#579: no full validation after a targeted repair)."
+    ),
+)
 _SPLICE_BYTE_GENOME_OPTION = typer.Option(
     None, "--byte-genome", help="SOURCE's verified Byte Genome, required to splice or prove 0.4.0.",
 )
@@ -2756,6 +2782,7 @@ def splice_release_command(
     n_workers: int = _VALIDATE_WORKERS_OPTION,
     byte_genome: Path | None = _SPLICE_BYTE_GENOME_OPTION,
     dbsnp: Path | None = _SPLICE_DBSNP_OPTION,
+    defer_proof: bool = _SPLICE_DEFER_PROOF_OPTION,
 ) -> None:
     """Write a new Store Release of SOURCE's Store at DESTINATION less the --drop Analyses
     and with the --add Increment's, renumbered and proven (ADR 0112). SOURCE is never
@@ -2778,8 +2805,16 @@ def splice_release_command(
         "byte_genome": byte_genome, "dbsnp": dbsnp,
     }
     _refuse_splice_modes(plan, prove_only, reason, source_record, adding=add is not None)
+    if defer_proof and (plan or prove_only):
+        raise typer.BadParameter(
+            "--defer-proof defers a splice's own proof; --plan writes nothing and "
+            "--prove-only is the proof, so neither takes it"
+        )
     try:
-        report = _splice_report(source, destination, inputs, reason, plan, prove_only, n_workers)
+        report = _splice_report(
+            source, destination, inputs, reason, plan, prove_only, n_workers,
+            defer_proof=defer_proof,
+        )
     except SpliceError as exc:
         for difference in exc.differences if isinstance(exc, SpliceProofError) else []:
             typer.echo(f"  differs: {difference}", err=True)
@@ -2812,7 +2847,7 @@ def _refuse_splice_modes(
 
 def _splice_report(
     source: Path, destination: Path, inputs: dict[str, Any], reason: str | None,
-    plan: bool, prove_only: bool, n_workers: int,
+    plan: bool, prove_only: bool, n_workers: int, *, defer_proof: bool = False,
 ) -> dict[str, Any]:
     """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
     or a splice's."""
@@ -2831,7 +2866,8 @@ def _splice_report(
             source, destination, SpliceRequest(**inputs), n_workers=n_workers
         ).report
     return splice_release(
-        source, destination, **inputs, reason=reason, n_workers=n_workers
+        source, destination, **inputs, reason=reason, n_workers=n_workers,
+        defer_proof=defer_proof,
     ).report
 
 

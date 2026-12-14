@@ -280,6 +280,45 @@ def test_native_cpra_remove_and_prove_through_cli(
     assert "cpra_reference_inputs differ" in refused.output
 
 
+def test_a_deferred_proof_splices_without_proving_and_prove_only_proves_it_later(
+    completed_hybrid: Path, study: tuple[Path, ...], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--defer-proof` (#579; the owner's ruling of 12 Dec: no full validation after a
+    targeted repair) writes the spliced release without the splice proof or `validate`: the
+    report says each is deferred, and so does the lineage entry. `--prove-only` is
+    unchanged and proves it afterwards. It is refused beside --plan or --prove-only."""
+    from opengwasdb.layouts.hybrid import splice, splice_proof
+
+    destination = tmp_path / "spliced"
+    args = [
+        "splice-release", str(completed_hybrid), str(destination), "--drop", "extra",
+        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+    ]
+    calls: list[str] = []
+    with monkeypatch.context() as spy:
+        for owner, name in ((splice_proof, "prove_splice"),
+                            (splice, "require_valid_staged_release")):
+            real = getattr(owner, name)
+            spy.setattr(owner, name, lambda *a, _n=name, _r=real, **k: (calls.append(_n),
+                                                                          _r(*a, **k))[1])
+        result = CliRunner().invoke(app, [*args, "--defer-proof"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    receipt = json.loads(result.stdout)
+    assert (receipt["proof"], receipt["validate"]) == ("deferred", "deferred")
+    assert calls == [], "neither the proof nor validate ran"
+    assert "proof" not in {phase["name"] for phase in receipt["phases"]}
+    for path in (destination / "manifest.json", destination / "dense/manifest.json"):
+        assert json.loads(path.read_text())["provenance"]["lineage"][-1]["proof"] == "deferred"
+    proved = CliRunner().invoke(app, [*args, "--prove-only"])
+    assert proved.exit_code == 0, (proved.output, proved.exception)
+    assert json.loads(proved.stdout)["proof"]["answer_proof"]["differences"] == 0
+    assert json.loads(proved.stdout)["validate"]["ok"]
+    for mode in ("--plan", "--prove-only"):
+        refused = CliRunner().invoke(app, [*args, "--defer-proof", mode])
+        assert refused.exit_code != 0 and "--defer-proof" in refused.output, refused.output
+
+
 def test_dropping_an_analysis_with_a_fill_left_out_for_its_se_keeps_the_failures_right(
     study: tuple[Path, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

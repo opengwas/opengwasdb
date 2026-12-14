@@ -68,6 +68,12 @@ from opengwasdb.completion.naming import (
     dbsnp_checkpoint_inputs,
     resume_completion_dbsnp,
 )
+from opengwasdb.completion.not_imputed import (
+    NOT_IMPUTED_KEY,
+    impute_set,
+    not_imputed_record,
+    require_reasons,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
 from opengwasdb.completion.schema import N_BELOW_FLOOR
@@ -133,6 +139,7 @@ from opengwasdb.store.open import (
     envelope_at,
     open_store,
 )
+from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
 from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
@@ -267,19 +274,27 @@ def complete_hybrid_store(
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
     increment_of: str | Path | None = None,
+    not_imputed: Mapping[str, str] | None = None,
 ) -> HybridCompletionResult:
     """Produce a Reference-Completed Hybrid store from an Observed-Only
     Hybrid source (ADR 0026, issue #058). Format 0.4.0 requires its source's
     verified Byte Genome to key the completed axis by CPRA and sign for ALT
     (spec §2, §21.4). Its shared axis is named from the source's derived dbSNP
-    table. Both options are refused for an older source."""
+    table. Both options are refused for an older source.
+
+    ``not_imputed`` names Analyses the ancestry filter would complete that are left
+    Observed-Only instead, each with its reason, which both manifests record
+    (`completion.not_imputed`, #579)."""
     src = Path(source_path)
     dst = Path(dest_path)
     source = _open_observed_hybrid_source(src)
     src_manifest = source.manifest
     with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
         naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
-        dense_pass = _StartedPass.of(src, src_manifest, dst, options, genome, naming, increment_of)
+        dense_pass = _StartedPass.of(
+            src, src_manifest, dst, options, genome, naming, increment_of,
+            _NotImputed.of(src, panel, not_imputed),
+        )
         gated = _check_increment_completion(
             src_manifest, dst, panel, options, genome, naming, increment_of
         )
@@ -349,18 +364,20 @@ class _StartedPass:
     checkpoint: Path | None = None
     #: What the pass adds to its checkpoint's `build_params.json`.
     params: dict[str, Any] = field(default_factory=dict)
+    #: The Analyses it leaves Observed-Only by name (#579).
+    not_imputed: _NotImputed = field(default_factory=lambda: _NotImputed())
 
     @classmethod
     def of(
         cls, src: Path, src_manifest: StoreManifest, dst: Path, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None,
-        increment_of: str | Path | None,
+        increment_of: str | Path | None, not_imputed: _NotImputed,
     ) -> _StartedPass:
         """A new pass, refused where its checkpoint is there already, naming the command that
         resumes it, unless ``--overwrite`` discards it, as `complete-dense` refuses its own.
         The pass then claims the checkpoint (`start_checkpoint`), and never discards one."""
         if genome is None:
-            return cls()
+            return cls(not_imputed=not_imputed)
         checkpoint = checkpoint_dir_for(dst)
         require_fresh_destination(
             dst, checkpoint, options.overwrite, f"complete-hybrid-resume {checkpoint}"
@@ -372,8 +389,12 @@ class _StartedPass:
             "overwrite": options.overwrite,
             "increment_of": None if increment_of is None else str(Path(increment_of).resolve()),
             SOURCE_IDENTITY_KEY: source_identity(src, src_manifest),
+            NOT_IMPUTED_KEY: not_imputed.record,
         }
-        return cls(checkpoint, {**dbsnp_checkpoint_inputs(naming), HYBRID_COMPLETION_KEY: record})
+        return cls(
+            checkpoint, {**dbsnp_checkpoint_inputs(naming), HYBRID_COMPLETION_KEY: record},
+            not_imputed,
+        )
 
     def run(
         self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
@@ -382,7 +403,7 @@ class _StartedPass:
     ) -> CompletionResult:
         """Complete ``source``, the Dense Component, to ``dst`` from the start."""
         return start_dense_completion(
-            source, dst, panel, options, None, genome, naming=naming,
+            source, dst, panel, options, self.not_imputed.impute, genome, naming=naming,
             checkpoint_params=self.params, gated=gated, also_observed=overflow.floors,
             checkpoint_dir=self.checkpoint, also_stored=overflow.largest,
         )
@@ -400,6 +421,12 @@ class _ResumedPass:
 
     checkpoint: Path
     params: dict[str, Any]
+
+    @property
+    def not_imputed(self) -> _NotImputed:
+        """What the interrupted run left Observed-Only by name: the record its checkpoint
+        holds, and the impute set its Dense pass recorded and resumes with."""
+        return _NotImputed.resumed(self.params)
 
     def run(
         self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
@@ -604,6 +631,7 @@ def _complete_dense_component(
         gated,
         overflow,
     )
+    _record_not_imputed(dense_dir, dense_pass.not_imputed)
     dense = open_store(dense_dir)
     with closing(dense.variant_axis(aliases=False)) as dense_axis:
         dense_alids = [row.key for row in source_records(dense_axis, cpra=genome is not None)]
@@ -619,6 +647,45 @@ def _complete_dense_component(
         n_below_floor=dense_result.n_below_floor,
         skips=dense_result.skips,
     )
+
+
+@dataclass(frozen=True)
+class _NotImputed:
+    """The Analyses a Hybrid completion leaves Observed-Only by name (#579): the impute set
+    its Dense pass is given (None: the ancestry filter's own, ADR 0028) and the record both
+    manifests carry, `completion.not_imputed` (empty: none named)."""
+
+    impute: set[str] | None = None
+    record: list[dict[str, str]] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, src: Path, panel: PanelSource, named: Mapping[str, str] | None) -> _NotImputed:
+        """``named``, checked against the source's Analyses and the panel's ancestry
+        filter before anything is written (`not_imputed.impute_set`)."""
+        if not named:
+            return cls()
+        named = require_reasons(named, where="--not-imputed")
+        rows = read_analyses(src / "analyses.tsv").rows
+        return cls(impute_set(rows, panel.ancestry, named), not_imputed_record(rows, named))
+
+    @classmethod
+    def resumed(cls, params: Mapping[str, Any]) -> _NotImputed:
+        """What a checkpoint records: the Dense pass resumes with its own recorded impute
+        set; the record is the Hybrid's (none in a checkpoint from before #579)."""
+        record = params[HYBRID_COMPLETION_KEY].get(NOT_IMPUTED_KEY) or []
+        impute = params.get("impute_analysis_ids")
+        return cls(None if impute is None else set(impute), [dict(entry) for entry in record])
+
+
+def _record_not_imputed(dense_dir: Path, not_imputed: _NotImputed) -> None:
+    """Record the Analyses left Observed-Only by name in the completed Dense Component's
+    `provenance.completion`, which the root copies up (`_dense_completion_provenance`)."""
+    if not not_imputed.record:
+        return
+    store = open_store(dense_dir)
+    completion = {**store.manifest.provenance["completion"], NOT_IMPUTED_KEY: not_imputed.record}
+    provenance = {**store.manifest.provenance, "completion": completion}
+    StagedRelease(dense_dir).write_manifest(replace(store.manifest, provenance=provenance))
 
 
 def _overflow_floors(src: Path) -> ObservedMafFloors | None:
@@ -1539,25 +1606,38 @@ def _completed_hybrid_provenance(
                 if key != "by_variant"
             },
         ),
-        "completion": {
-            **src_manifest.provenance.get("completion", {}),
-            # The panel this release was completed against, at the top
-            # level and not only inside the Dense Component: "one panel per
-            # completed store" is load-bearing once `eaf_reference` holds
-            # that panel's frequencies, so it is recorded where a reader of
-            # the Hybrid store looks (issue #116).
-            "method": dense_completion["method"],
-            **panel_fields(dense_completion),
-            "ancestry": dense_completion["ancestry"],
-            **(
-                {key: dense_completion[key] for key in ("panel_indels", "panel_snvs_unplaced")}
-                if carries_cpra(src_manifest.format_version) else {}
-            ),
-            "component_completed": "dense",
-            "overflow_completion_state": "observed_only",
-            "n_imputed_dense": imputed,
-            SE_OUT_OF_RANGE_KEY: left_out.provenance(),
-        },
+        "completion": _completed_hybrid_completion(
+            src_manifest, dense_completion, imputed=imputed, left_out=left_out
+        ),
+    }
+
+
+def _completed_hybrid_completion(
+    src_manifest: StoreManifest, dense_completion: Mapping[str, Any], *, imputed: int,
+    left_out: LeftOut,
+) -> dict[str, Any]:
+    """The completed Hybrid root's `provenance.completion`: the source's, with the Dense
+    Component's panel, method and ancestry, and the Analyses it left uncompleted by name."""
+    return {
+        **src_manifest.provenance.get("completion", {}),
+        # The panel this release was completed against, at the top
+        # level and not only inside the Dense Component: "one panel per
+        # completed store" is load-bearing once `eaf_reference` holds
+        # that panel's frequencies, so it is recorded where a reader of
+        # the Hybrid store looks (issue #116).
+        "method": dense_completion["method"],
+        **panel_fields(dense_completion),
+        "ancestry": dense_completion["ancestry"],
+        **(
+            {key: dense_completion[key] for key in ("panel_indels", "panel_snvs_unplaced")}
+            if carries_cpra(src_manifest.format_version) else {}
+        ),
+        "component_completed": "dense",
+        "overflow_completion_state": "observed_only",
+        "n_imputed_dense": imputed,
+        SE_OUT_OF_RANGE_KEY: left_out.provenance(),
+        **({NOT_IMPUTED_KEY: dense_completion[NOT_IMPUTED_KEY]}
+           if NOT_IMPUTED_KEY in dense_completion else {}),
     }
 
 

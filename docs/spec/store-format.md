@@ -417,6 +417,8 @@ release that was never spliced has no `lineage` key.
 | `n_analyses_before`, `n_analyses_after` | Analysis counts of the source and of this release |
 | `source_record` | `null`, or an object of key → value pairs: the facts the source did not record that the splice used, attested by the registry and accepted by the owner (ADR 0112 §3); `null` for a drop, which uses none (ADR 0112 §12). Keys: `rsid_conflict_policy`, `source_assembly`, `variant_reference_sha256`, `reference_panel_sha256` (`null` when the build took none), `ld_panel_digest`, `indexed_subsets` (name → `variant_list_path`, `overflow_only`), `attested_by`, `evidence` (the records each value was read from) |
 | `se_fit` | *(optional: an entry written before ADR 0112's ruling 10 has none, and `manifest.lineage` does not require it)* `null`, or, for an add into a release whose `se` is `int8_residual` (ADR 0112 §5, ruling 10): `residual_range` (the release's, frozen), `exception_budget` and `relative_error_budget` (the gates it was held to), and `analyses`, one record per added Analysis: `analysis_id`, its `se_coefficients` row as fitted, `se_cells` (its SEs), `se_exceptions`, `se_exception_fraction` and `se_worst_relative_error` (each decoded SE against the Increment's exact one) |
+| `completion_reference_n` | *(optional, #579)* present only where an add filled `completion_reference_n` (§7a) for a SOURCE completed before #587's ruling, which records none: `filled_from` (`sample_size`), `analyses` (the kept `analysis_id`s given a value) and `why` |
+| `proof` | *(optional, #579)* `deferred` where the splice was written with `--defer-proof`, without its proof and `validate`; `splice-release --prove-only` runs both later |
 | `reason` | the operator's free text, e.g. a Release Erratum's reference, or `null` |
 | `at`, `tool`, `opengwasdb_version`, `opengwasdb_git_hash` | when and by what the splice ran |
 
@@ -2334,7 +2336,7 @@ completion_n_imputed_total
 completion_n_missing_total
 completion_observed_maf_floor    (0.4.0 Reference-Completed releases only, §12.2: the Analysis's observed MAF floor; blank where it has none or was not completed)
 completion_n_below_floor_total   (0.4.0 Reference-Completed releases only, §12.2: targets its LD blocks skipped below that floor)
-completion_reference_n   (0.4.0 Reference-Completed releases since #587 only, §12.2: the reference N the Analysis's fills were scaled to, a positive number, from which a reader states an imputed row's `effective_n`; blank where it was not completed; on every row or none)
+completion_reference_n   (0.4.0 Reference-Completed releases since #587 only, §12.2: the reference N the Analysis's fills were scaled to, a positive number, from which a reader states an imputed row's `effective_n`; blank where it was not completed; on every row or none. A splice adding an Increment that records it to a 0.4.0 SOURCE that does not, completed before #587's ruling, writes it for every row: each kept completed row's `sample_size`, the reference N that completion applied, and blank for a kept row not completed or with no positive `sample_size`; the lineage entry records it (§2b, #579). An Increment that does not record it is refused by a SOURCE that does)
 n_missing_se_out_of_range   (associations not stored for an SE above 65,504; required from format 0.2.3)
 eaf_orientation      (see §9.1; `passed`, `failed` or `unverified`; blank only on a store built before the check existed)
 eaf_orientation_r    (the observed correlation; blank when none was computed)
@@ -3384,7 +3386,10 @@ overwritten by an observation (a Hybrid crossover), or superseded by a missing r
 the source stored and completion carried (Ragged, ADR 0036). A Hybrid's Dense
 Component records how many attempts its crossover overwrote, per Analysis, in
 `provenance.completion.crossover_overwritten` (`n_imputed` and `n_missing`, one
-non-negative integer per Analysis; absent where there is no crossover; a 0.4.0 one adds
+non-negative integer per Analysis; absent where there is no crossover, which a splice
+therefore reads as zeros for each of that side's Analyses; a record held as null or
+holding anything but a non-negative integer per Analysis is refused, not read as zeros
+(#579); a 0.4.0 one adds
 `n_below_floor`, of the missing ones those skipped below the Analysis's observed MAF floor,
 #565). (Superseded 28 Nov 2026, #362: #307
 had the crossover remove the overwritten attempt from each owning block's row. That
@@ -3587,7 +3592,10 @@ Hybrid Dense Component's `n` grid), whose reference N is the largest N it stores
 every component of the release (#587). A completion reads it from the stored codes before
 any block runs, refusing a code that is no sample size, and records each completed
 Analysis's reference N as `completion_reference_n` (§7a), a whole count spelt without a
-decimal point: the largest stored N, or the `sample_size` read as a number. Completion refuses, naming the Analysis, to give fills to an Analysis whose
+decimal point: the largest stored N, or the `sample_size` read as a number. A completion
+from before this ruling recorded no `completion_reference_n`, and its reference N was each
+Analysis's `sample_size`; a reader falls back to that (§19), and a splice that adds rows
+recording the column states it for the kept ones (§7a, #579). Completion refuses, naming the Analysis, to give fills to an Analysis whose
 `sample_size` is blank or not positive. It refuses when it reaches the first LD block where
 that Analysis has fills to fit (a missing row it owns, and the four observed tags the fit's
 polynomial rescale needs, `impute.min_observed_points`), so
@@ -4936,7 +4944,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `manifest.cpra_admission_membership` | release | check | A CPRA Hybrid's shared Admission counts file and both manifest digests agree. The file has each current Analysis once and its rule set and count sums agree with the manifests (§2), judged against the rule set the manifests record, so a consistent `admission/17` Hybrid passes here and is `manifest.lift_reference_changed`'s finding (#540). Earlier Hybrids may omit the file and both declarations. |
 | `manifest.dbsnp` | release | check | `provenance.dbsnp` (§4.0) passes the Store Reader's declaration check. It holds exactly its seven keys with their required JSON types, non-negative file sizes and counts, and checksums of 32 (`md5`) and 64 (`sha256`) lower-case hex characters. The table declares `opengwasdb-dbsnp-rsids` format version `1` or `2` as a JSON integer, and `table.sequence_digest` equals `cpra_normal_form.sequence.digest`. Under version `1` the counts of named, absent and disputed variants sum to the release's variant count; under version `2` named and absent do, and disputed (named by the lowest of several rsids) is at most named. Where the sidecar lengths are readable, `named` equals `variant_rsid_index.npy`'s length and `aliases` equals `variant_rsid_alias_merged.npy`'s. On a Hybrid's Dense Component the entry's absence passes, and carrying it fails the rule. After `manifest.reference_sequence`, which judges the sequence its `table.sequence_digest` is compared with |
 | `manifest.converted_from` | release | check | a release converted by `--convert-legacy` (§21.4) lists in `provenance.converted_from.deviations` only rules a conversion records, each for the reason its record gives: `variant_table.indel_order` from a `source_format_version` before `0.2.2`, `variant_table.source_alid` where `lifted` is true, `side_tables.se_exceptions_rounded` with its counts `se_exceptions_rounded` and `se_exceptions`, `variant_table.lifted_contig` where `lifted` is true, `variant_table.source_alid` is listed and `lifted_contig_unjudged` is a positive count; any other entry fails, and is not lowered |
-| `manifest.lineage` | release | check | a spliced release's last `provenance.lineage` entry (§2b) records every key §2b names but the optional `se_fit`, its counts as integers and its `added` and `dropped` as lists of `analysis_id` strings (a malformed one is a finding that names it); its `n_analyses_after` equals the row count of `analyses.tsv`, and `n_analyses_before` less the number of `dropped` ids plus the number of `added` ones; every `added` id is a row, and no `dropped` id that is not also `added` is (ADR 0112 §9, #521) |
+| `manifest.lineage` | release | check | a spliced release's last `provenance.lineage` entry (§2b) records every key §2b names but the optional `se_fit`, `completion_reference_n` and `proof`, its counts as integers and its `added` and `dropped` as lists of `analysis_id` strings (a malformed one is a finding that names it); its `n_analyses_after` equals the row count of `analyses.tsv`, and `n_analyses_before` less the number of `dropped` ids plus the number of `added` ones; every `added` id is a row, and no `dropped` id that is not also `added` is (ADR 0112 §9, #521) |
 | `sqlite.analyses_table` | release | check | `index.sqlite` holds no `analyses` table; not judged on a release that carries no `index.sqlite` |
 | `sqlite.provenance_only` | release | check | from format 0.3.0, `index.sqlite` holds no table but `completion_quality`: no `metadata`, no `variant_aliases` (ADR 0102) |
 | `variant_table.rows` | release | fold | the Store Variant Table has as many rows as the release counts variants: the rows of the ALID sidecar from format 0.3.0, the entries of `variant_offsets.npy` on an earlier release (#469) |
@@ -5012,6 +5020,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.score_required` | grid, sequence | check | a 0.4.0 completed component carries no `imputed` mask (§15.1): every layout, a Hybrid's Dense Component as a Dense release. A Hybrid's Overflow is no completed component: it holds no mask of either kind, which `csr.observed_only` holds. Through `validate`, the pinned reader refuses a Dense Component carrying `imputed`, and an Overflow carrying either mask, at opening, reported as `manifest.loads`; these rules are the backstop for a reader that opens it |
 | `completion.ld_panel` | release | check | a completion that records any of the LD panel fields added at #327 (§12.1) records all five, the digest is a sha256, a `digest`-sourced `ld_panel_id` is the digest's `sha256:` prefix, and a Hybrid's root and Dense Component record the same panel; an error |
 | `completion.ld_panel_genome` | release | check | a completion that records a CPRA-native panel (§13.3: any of `ld_panel_format`, `ld_panel_sequence_digest`, `ld_panel_sources`, or `panel_indels.reference_from` `cpra`) records its five #327 fields and all three, each source with its `kind`, `id`, `location`, `n_blocks` and a SHA-256 `digest`, and its `ld_panel_sequence_digest` is the release's own `cpra_normal_form.sequence.digest`; an error |
+| `completion.not_imputed` | release | check | routing (§12, #579): every Analysis the ancestry filter admits (ADR 0028) and the release leaves uncompleted, `completed_against` blank, is named in `provenance.completion.not_imputed`, whether or not it has cells to miss; the Dense Component's record is the root's, list for list; a record that is malformed (not a list of `{analysis_id, reason}`, an id named twice, a blank reason), names an Analysis the release does not hold, or names one whose `completed_against` is not blank fails |
 | `completion.ld_panel_unrecorded` | release | check, warning | a completion records the LD panel fields added at #327; a **warning**, since an earlier completion records only `ld_panel_id` (the one name every completion carried) and its `format_version` is unchanged |
 | `se_exact.increment_only` | grid, sequence | check | `se_exact` appears only in an Increment, a release recording `provenance.increment_of` (§2c) |
 | `se_exact.shape` | grid, sequence | check | `se_exact` has `se`'s shape; a mismatch is reported, and the `se_exact` folds do not run (§2c) |
@@ -5041,7 +5050,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.below_floor` | grid, sequence | fold | on a 0.4.0 completed component, no imputed cell's stored frequency, the panel's, has a MAF below its Analysis's `completion_observed_maf_floor` by the kernel's own gate (`below_floor`, §12.2); an Analysis with imputed cells and a blank floor fails, as does an `analyses.tsv` without the column or with a floor that is not a frequency in `[0, 0.5]` |
 | `completion.imputed_eaf` | grid, sequence | fold | on a 0.4.0 completed component, every imputed cell stores a frequency (the panel's, §12.2): one storing none cannot be judged against a floor, and fails |
 | `completion.failed_total` | grid | fold | on a 0.4.0 completed Dense component, `provenance.completion.n_missing_imputation_failed` is the on-panel missing cells less the targets skipped below a floor (the `completion_n_below_floor_total` sum), less at most the cells left out for their SE (`se_out_of_range`): a record that counts a skip as a failure fails (§12.2) |
-| `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's `n_imputed + n_missing + n_below_floor` equal the stored imputed and on-panel missing cells, each count apart; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held less at most its `n_below_floor` (a missing row the source stored at a skipped target, carried); ancestry exclusion qualifies missing-cell comparison |
+| `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's `n_imputed + n_missing + n_below_floor` equal the stored imputed and on-panel missing cells, each count apart; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held less at most its `n_below_floor` (a missing row the source stored at a skipped target, carried); ancestry exclusion qualifies missing-cell comparison, as does a recorded `completion.not_imputed` naming an Analysis with blank `completed_against` (the record itself is `completion.not_imputed`'s, #579) |
 | `associations.eaf_range` | grid, sequence | fold | no decoded frequency falls outside `[0, 1]`; skipped on a component holding none, and behind `side_tables.eaf_exceptions` where the plane cannot be decoded |
 | `analyses.observed_maf_floor` | grid, sequence | fold | where `analyses.tsv` records `observed_maf_floor` (a 0.4.0 Observed-Only release built since #568, §7a), each Analysis's is exactly the smallest MAF of its stored observed associations with a usable frequency, a Hybrid's over both its components, judged once the second component's pass ends; blank only where it stores none; a value that is no MAF fails. A completion reads the recorded floor and does not check it (§12.2), so on a completed 0.4.0 release recording `completion_observed_maf_floor` each completed Analysis's is held to the smallest MAF of its observed associations in the release: exactly, but for an Analysis a splice added (`provenance.lineage` `added`), whose each component's minimum may differ by that component's plan's decode error and the decoded frequency's `float32` rounding (§12.2). A completed release carrying `observed_maf_floor` fails (§7a) |
 | `associations.z_plausible` | grid, sequence | fold | on a genome-wide release -- one whose manifest declares `association_coverage` `gwas`; a cis, cis-and-signals or signals-only release is not judged -- no Analysis with at least 1,000 observed associations has more than 30% of them at 5e-8 (\|z\| ≥ `z_critical(5e-8)`); imputed cells are not counted, and a Hybrid's Analysis is judged on its counts summed over the Dense Component and the Overflow, reported once, by the component whose pass ends second. An error from `format_version` 0.2.2, a warning before it. The measured gap: the twelve mis-scaled Analyses have 81% or more of their sources' rows at 5e-8, sound ones at most 9.7% (GCST90245992, height, OGS-00011); over every published Store only GCST002047 (OGS-00005) is flagged (`benchmarks/measure_z_plausibility.py`, `docs/benchmark-output/opengwasdb_510_z_plausibility.json`; §9.2, #510). A share above \|z\| 3 is not judged: it flags sound sources published only below a p threshold (GCST90444395, GCST90271757). Catches an odds ratio stored as a log-odds ratio and a mis-scaled effect in a Store built before builds checked effects |
@@ -5109,8 +5118,25 @@ the imputed rows held, at most those plus the missing rows held. Dense off-panel
 missing cells are excluded. With **zero quality rows**, both expected counts are
 zero and the same comparisons apply, except that missing completion attempts are
 not judged when recorded panel ancestry, Assigned Ancestry and blank
-`completed_against` establish ancestry exclusion. Even then the imputed count must
-be zero. Missing quality rows alone do not establish ancestry exclusion.
+`completed_against` establish ancestry exclusion, or when the completion's
+`provenance.completion.not_imputed` names the Analysis and its `completed_against` is
+blank (below). Even then the imputed count must be zero. Missing quality rows alone do
+not establish ancestry exclusion.
+
+**Analyses left uncompleted by name** (*introduced in 0.4.0*, #579; the owner's ruling of
+14 Dec 2026). `complete-hybrid --not-imputed FILE`, a JSON object of `analysis_id` to
+reason, leaves the named Analyses Observed-Only although the ancestry filter matches them:
+an Analysis whose `n` column counts studies has no `sample_size` that describes it. Each
+keeps its observed cells, holds no imputed cell, and has `completed_against` and
+`completion_reference_n` blank. Both manifests record them in
+`provenance.completion.not_imputed`, a list of `{analysis_id, reason}` in `analysis_index`
+order; a resumed completion keeps the list its checkpoint's `hybrid_completion` records. The
+command refuses before writing an id the source does not hold, one the ancestry filter
+leaves out already, an id named twice, a blank reason, and a list that would leave nothing
+to complete. The rule `completion.not_imputed` (§20.0) holds the routing: an
+ancestry-eligible Analysis with `completed_against` blank must be named, in both manifests
+alike, and the record must be well formed, name only held Analyses, and name none that was
+completed. A splice carries the record of its kept and added Analyses.
 
 An Analysis with **more than one quality row** is not judged by either count
 equality (owner ruling, 16 Nov 2026,
@@ -5309,6 +5335,10 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   proof's counts, `elapsed_s`, and `phases`, each with its `seconds`. Progress goes to
   stderr. `--add INCREMENT` adds or replaces Analyses under the same post-step input
   rules with the additional pins and proofs specified in ADR 0112 §3, §8 and §11.
+  `--defer-proof` (#579) writes the release without the proof and `validate`: the report's
+  `proof` and `validate` are `deferred`, the lineage entry records `proof: deferred` (§2b),
+  and `--prove-only` proves it later, unchanged. It is refused with `--plan` or
+  `--prove-only`.
 
 ### 20.2 Phenotype-SD estimation CLI interface
 

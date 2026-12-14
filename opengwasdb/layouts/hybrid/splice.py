@@ -127,6 +127,13 @@ from opengwasdb.layouts.hybrid.splice_n import (
     splice_plane,
     stamp_sample_size_encodings,
 )
+from opengwasdb.layouts.hybrid.splice_reference_n import (
+    filled_rows,
+    filled_value,
+    fills_reference_n,
+    spliced_fieldnames,
+)
+from opengwasdb.layouts.hybrid.splice_reference_n import lineage_record as reference_n_lineage
 from opengwasdb.layouts.hybrid.splice_se import (
     AddedSe,
     completion_se_exceptions,
@@ -134,7 +141,11 @@ from opengwasdb.layouts.hybrid.splice_se import (
     se_exception_entries,
 )
 from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
-from opengwasdb.model.analyses import COMPLETION_N_BELOW_FLOOR_TOTAL, write_analyses
+from opengwasdb.model.analyses import (
+    COMPLETION_N_BELOW_FLOOR_TOTAL,
+    COMPLETION_REFERENCE_N,
+    write_analyses,
+)
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
@@ -324,6 +335,10 @@ class SplicePlan:
     #: an `int8_residual` release (`splice_se`, ruling 10); None otherwise.
     added_se: AddedSe | None = None
     admission: MembershipAdmission | None = None
+    #: The kept Analyses whose `completion_reference_n` the splice states from their
+    #: `sample_size`, for a SOURCE completed before #587's ruling (`splice_reference_n`);
+    #: None where the splice fills none.
+    reference_n_fill: tuple[str, ...] | None = None
 
     @property
     def added_se_coefficients(self) -> np.ndarray | None:
@@ -397,6 +412,10 @@ class SplicePlan:
             "phases": self.phases(),
         }
 
+
+#: What a splice run with `defer_proof` reports for its proof and `validate`, and records
+#: as its lineage entry's `proof` (#579): `splice-release --prove-only` runs both later.
+DEFERRED = "deferred"
 
 #: Every phase a splice can run, in order (`SplicePlan.phases`).
 _PHASES = (
@@ -495,9 +514,22 @@ def plan_splice(
         n_variants_after=union.pop("n_variants_after", shared_map.n_after),
         add=side,
         admission=admission,
+        reference_n_fill=_reference_n_fill(root, table, keep, side),
         **union,
     )
     return plan if side is None else replace(plan, added_se=_added_se(plan))
+
+
+def _reference_n_fill(
+    root: OpenGWASDBStore, table: AnalysesTable, keep: np.ndarray, side: AddSide | None,
+) -> tuple[str, ...] | None:
+    """The kept Analyses an add fills `completion_reference_n` for (`splice_reference_n`),
+    or None where it fills none."""
+    cpra = root.manifest.format_version == CPRA_FORMAT_VERSION
+    if side is None or not fills_reference_n(table.fieldnames, side.table.fieldnames,
+                                             cpra=cpra):
+        return None
+    return tuple(filled_rows([row for row, k in zip(table.rows, keep, strict=True) if k]))
 
 
 def _plan_admission(
@@ -1902,14 +1934,19 @@ def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
     its own EAF-orientation evidence (§3); counts are recounted later (§4). A column
     SOURCE carries and the Increment does not is left blank for its post step to fill."""
     table = _analyses_in_order(open_store(plan.source))
+    kept_rows = [table.rows[int(old)] for old in plan.analysis_map.kept]
+    fieldnames = list(table.fieldnames)
+    if plan.reference_n_fill is not None:
+        assert plan.add is not None, "only an add fills the reference N"
+        fieldnames = spliced_fieldnames(fieldnames, plan.add.table.fieldnames)
+        kept_rows = [{**row, COMPLETION_REFERENCE_N: filled_value(row)} for row in kept_rows]
     added = () if plan.add is None else plan.add.table.rows
-    held = [table.rows[int(old)] for old in plan.analysis_map.kept] + list(added)
     rows = []
-    for new, source_row in enumerate(held):
-        row = {name: source_row.get(name, "") for name in table.fieldnames}
+    for new, source_row in enumerate([*kept_rows, *added]):
+        row = {name: source_row.get(name, "") for name in fieldnames}
         row["analysis_index"] = str(new)
         rows.append(row)
-    kept = AnalysesTable(fieldnames=table.fieldnames, rows=tuple(rows))
+    kept = AnalysesTable(fieldnames=tuple(fieldnames), rows=tuple(rows))
     write_analyses(staged / "analyses.tsv", kept)
     return kept
 
@@ -1930,6 +1967,8 @@ def lineage_entry(plan: SplicePlan, *, reason: str | None, at: str) -> dict[str,
         "n_analyses_after": plan.n_analyses_after,
         "source_record": None if plan.add is None else plan.add.pins.lineage_record(),
         "se_fit": None if plan.added_se is None else plan.added_se.record(),
+        **({} if plan.reference_n_fill is None else {
+            COMPLETION_REFERENCE_N: reference_n_lineage(plan.reference_n_fill)}),
         "reason": reason,
         "at": at,
         "tool": TOOL,
@@ -2300,10 +2339,14 @@ def splice_release(
     n_workers: int = 1,
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
+    defer_proof: bool = False,
 ) -> SpliceRun:
-    """Write the release `source` less `drop` to `destination` (module docstring)."""
-    from opengwasdb.layouts.hybrid.splice_proof import prove_splice
+    """Write the release `source` less `drop` to `destination` (module docstring).
 
+    ``defer_proof`` writes it without the splice proof and `validate` (the owner's ruling of
+    12 Dec 2026: no full validation after a targeted repair, #579): the report gives each
+    as "deferred", the lineage entry records `proof: deferred`, and `prove_staged`
+    (`--prove-only`) proves the release afterwards, unchanged."""
     started = time.perf_counter()
     destination_path = Path(destination).resolve()
     plan, inputs = preflight(source, destination_path, SpliceRequest(
@@ -2317,20 +2360,16 @@ def splice_release(
         entry = lineage_entry(plan, reason=reason, at=datetime.now(UTC).isoformat())
         if inputs.cpra is not None:
             entry.update(_cpra_lineage(plan, inputs.cpra))
+        if defer_proof:
+            entry["proof"] = DEFERRED
         added = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra)
         post = _post_steps(staged.path, inputs, n_workers, phases)
-        with phases.phase("proof"):
-            _last_lineage(staged.path)
-            _require_destination_post_steps(staged.path, inputs)
-            proof = prove_splice(plan, staged.path, ReleaseIdentity(plan.store_id, release_id))
-        with phases.phase("validate"):
-            verdict = require_valid_staged_release(
-                staged.path, destination_path, error=SpliceError, what="spliced",
-                n_workers=n_workers, ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
-                ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
-                byte_genome=None if inputs.cpra is None else inputs.cpra.byte_genome,
-                dbsnp=None if inputs.cpra is None else inputs.cpra.naming.table.path,
-            )
+        _last_lineage(staged.path)
+        _require_destination_post_steps(staged.path, inputs)
+        proof, verdict = (DEFERRED, DEFERRED) if defer_proof else _proved(
+            plan, staged.path, destination_path, ReleaseIdentity(plan.store_id, release_id),
+            inputs, n_workers, phases,
+        )
         _require_unchanged_cpra_inputs(plan, inputs.cpra)
     report = {
         **plan.as_dict(), "release_id": release_id, "destination": str(destination_path),
@@ -2338,6 +2377,26 @@ def splice_release(
         "elapsed_s": round(time.perf_counter() - started, 3), "phases": phases.run,
     }
     return SpliceRun(destination_path, report)
+
+
+def _proved(
+    plan: SplicePlan, staged: Path, destination: Path, identity: ReleaseIdentity,
+    inputs: PostInputs, n_workers: int, phases: _Phases,
+) -> tuple[Any, Any]:
+    """The staged splice's proof and `validate` verdict (§8), each in its own phase."""
+    from opengwasdb.layouts.hybrid.splice_proof import prove_splice
+
+    with phases.phase("proof"):
+        proof = prove_splice(plan, staged, identity)
+    with phases.phase("validate"):
+        verdict = require_valid_staged_release(
+            staged, destination, error=SpliceError, what="spliced", n_workers=n_workers,
+            ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
+            ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
+            byte_genome=None if inputs.cpra is None else inputs.cpra.byte_genome,
+            dbsnp=None if inputs.cpra is None else inputs.cpra.naming.table.path,
+        )
+    return proof, verdict
 
 
 def prove_staged(
