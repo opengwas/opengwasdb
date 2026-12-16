@@ -16,3 +16,8 @@ It carries `completion.not_imputed`, and reads a side's absent `crossover_overwr
 zeros, where it refused the add; a record held as null or malformed is still refused. `--defer-proof` writes the release without the proof and
 `validate` (both reported `deferred`, and recorded in the lineage entry); `--prove-only`
 proves it later.
+
+`splice-release` carries `provenance.sample_size_repair.analyses`, the line per Analysis
+`repair-sample-sizes` writes, for the kept Analyses (an added one was built with its N and
+holds none). `--plan` now refuses a per-Analysis provenance list splice cannot carry, before
+anything is staged; it was refused only at the tables phase, hours into the splice.

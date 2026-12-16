@@ -1073,18 +1073,21 @@ REPLACED, LEFT_UNCOMPLETED, DROPPED_ONLY = "cross", "vary", "offref"
 
 def _replace_into_an_older_completion(
     store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    *, strip: str,
+    *, strip: str, repaired: bool = False,
 ) -> tuple[Path, Any]:
     """#579's targeted repair at fixture scale: SOURCE completed, the Increment re-completes
     `cross` and leaves `vary` uncompleted, and the splice replaces both and drops `offref`.
     ``strip`` names the side whose `completion_reference_n` is taken away, as a completion
-    from before #587's ruling leaves it: `source` or `increment`."""
+    from before #587's ruling leaves it: `source` or `increment`. ``repaired`` gives SOURCE
+    the record `repair-sample-sizes` leaves, as OGS-00011's was repaired in place."""
     from tests.test_cpra_completion import _project_on_the_first_eigenvector
 
     _project_on_the_first_eigenvector(monkeypatch)
     source = _completed(store, tmp_path, genome)
     if strip == "source":
         set_analyses_cells(source, "completion_reference_n", None)
+    if repaired:
+        _record_an_in_place_repair(source)
     increment, record = _increment(
         source, store, tmp_path, genome, monkeypatch,
         {REPLACED: ADDED, LEFT_UNCOMPLETED: ADDED}, not_imputed={LEFT_UNCOMPLETED: STUDY_COUNTS},
@@ -1119,6 +1122,57 @@ def test_a_splice_states_the_reference_n_an_older_completion_applied(
     entry = manifest_of(spliced)["provenance"]["lineage"][-1]
     assert entry["completion_reference_n"]["filled_from"] == "sample_size"
     assert entry["completion_reference_n"]["analyses"] == ["const", "notn"]
+
+
+def _record_an_in_place_repair(source: Path) -> None:
+    """SOURCE's root manifest given `provenance.sample_size_repair` as `repair-sample-sizes`
+    writes it: a line per Analysis, and the ids it was told were flagged."""
+    path = source / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["provenance"]["sample_size_repair"] = {
+        "command": "opengwasdb repair-sample-sizes",
+        "flagged": list(FLAGGED),
+        "analyses": [{"analysis_id": aid, "outcome": "no_n_column", "rows_read": 0}
+                     for aid in analyses_column(source, "analysis_id")],
+    }
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def test_a_splice_carries_an_in_place_repair_s_record_for_the_kept(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#579's targeted repair met OGS-00011's in-place N repair (13 Dec): SOURCE's
+    `sample_size_repair.analyses` holds a line per Analysis. The splice keeps the kept
+    Analyses' lines and no others: a replaced Analysis was rebuilt from its sources, so
+    the repair no longer describes it, and the Increment holds no such record."""
+    spliced, result = _replace_into_an_older_completion(
+        store, genome, tmp_path, monkeypatch, strip="source", repaired=True)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    repair = manifest_of(spliced)["provenance"]["sample_size_repair"]
+    assert [line["analysis_id"] for line in repair["analyses"]] == ["const", "notn"]
+    assert repair["command"] == "opengwasdb repair-sample-sizes"
+
+
+def test_a_splice_plan_refuses_a_per_analysis_record_it_cannot_carry(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A per-Analysis provenance list splice does not know is refused by `--plan`, before
+    anything is staged, not hours into the splice at its tables phase (#579, 16 Dec)."""
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    source = _completed(store, tmp_path, genome)
+    path = source / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["provenance"]["made_up"] = {"analyses": [{"analysis_id": "const"}]}
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
+                                   {REPLACED: ADDED})
+    result = _spliced(source, increment, record, genome, tmp_path, "--drop", REPLACED, "--plan")
+    assert result.exit_code != 0
+    assert "made_up/analyses" in result.output
+    assert not (tmp_path / "spliced").exists()
 
 
 @pytest.mark.parametrize("sample_size", ["10000", "12.5", "1e5", "0", "-3", "", "nan", "inf",

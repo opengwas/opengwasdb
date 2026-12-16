@@ -109,6 +109,7 @@ def plan_add(
     ids = tuple(row["analysis_id"] for row in increment_table.rows)
     held = {row["analysis_id"] for row in source_rows}
     _refuse_unnamed_replace(ids, held, drop)
+    _refuse_uncarried_records(source, increment)
     is_cpra = source.manifest.format_version == CPRA_FORMAT_VERSION
     pins, found = _input_pins(source, increment, record, source_rows, ids, is_cpra=is_cpra)
     if not found:
@@ -125,6 +126,14 @@ def plan_add(
         replaced=tuple(aid for aid in ids if aid in held), pins=pins, table=increment_table,
         fingerprint=release_fingerprint(increment.path) if is_cpra else None,
     )
+
+
+def _refuse_uncarried_records(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> None:
+    """The per-Analysis provenance lists the tables phase carries, refused here, before
+    anything is staged, rather than hours into the splice (#579)."""
+    for side in (source, increment):
+        _refuse_unknown_records(side.manifest.provenance, ())
+        _refuse_unknown_records(side.dense_component().manifest.provenance, ())
 
 
 def _input_pins(
@@ -807,6 +816,9 @@ SPARSE_RECORDS: tuple[tuple[str, ...], ...] = (
     ("sample_size", "analyses"), ("sample_size", "excluded"),
     # The Analyses a completion left Observed-Only by name, with their reasons (#579).
     ("completion", "not_imputed"),
+    # `repair-sample-sizes`' line per Analysis it repaired in place (#585): true of a kept
+    # Analysis still; an added one was built with its N, so it holds none (#579).
+    ("sample_size_repair", "analyses"),
 )
 
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
