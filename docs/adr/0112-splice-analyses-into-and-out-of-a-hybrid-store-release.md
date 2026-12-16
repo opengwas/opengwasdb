@@ -71,7 +71,12 @@ Where each decision comes from:
      have left the added rows blank, is refused by name.
   2. *(§4, provenance)* `completion.not_imputed`, the Analyses a completion left
      Observed-Only by name (spec §12), is a sparse per-Analysis record like
-     `sample_size.analyses`: each side's entries are carried.
+     `sample_size.analyses`: each side's entries are carried. So is
+     `sample_size_repair.analyses` (16 Dec), the line per Analysis `repair-sample-sizes`
+     writes into a release it repaired in place (OGS-00011's of 13 Dec): the kept
+     Analyses' lines are carried, and an added Analysis, built with its N, holds none.
+     `--plan` now refuses any per-Analysis provenance list splice does not know, before
+     anything is staged; OGS-00011's first splice met it only at the tables phase.
   3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
      fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
      other side's keys, where before the add was refused. Only an absent key means that: a
