@@ -13,10 +13,18 @@ arrays and the tiny Dense Store of `tests/test_dense_sample_size.py`, never on s
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from benchmarks._variable_n_holdout import holdout, holdout_rng
+from benchmarks._variable_n_holdout import HeldOut, holdout, holdout_rng, masking_reader
+from opengwasdb.completion.block import BlockScoring, run_block
+from opengwasdb.completion.checkpoint import BlockCompletionResult
+from opengwasdb.completion.ld_panel import LDBlock, load_block, load_ld_eigenvectors
+from opengwasdb.completion.r2_score import ReferenceSampleSizes
+from opengwasdb.store.observed_maf_floor import ObservedMafFloors
+from tests.ld_blocks import write_ld_block
 
 # ── Seam 1: observed holdout membership ──────────────────────────────────────────────────
 
@@ -59,3 +67,93 @@ def test_a_holdout_refuses_an_unknown_scheme_and_too_few_rows() -> None:
         holdout(np.arange(100), "blocky", holdout_rng("x"))
     with pytest.raises(ValueError, match="eligible"):
         holdout(np.arange(1), "scattered", holdout_rng("x"))
+
+
+# ── Seam 2: disjoint training ────────────────────────────────────────────────────────────
+
+#: A synthetic block's Analysis: N varies over its tags, its largest 20,000 (reference N).
+_N_REF = 20_000.0
+
+
+def _synthetic_block(tmp: Path) -> tuple[LDBlock, np.ndarray, np.ndarray, np.ndarray]:
+    """A 60-variant block from the completion tests' LD writer and one Analysis on it: z
+    tagging variant 20 with noise, SE for its N, N from 5,000 to 20,000, every fifth row
+    unobserved."""
+    rng = np.random.default_rng(595)
+    snps = [
+        (f"1:{1000 + 10 * i}:A:G", float(rng.uniform(0.1, 0.9)), 1000 + 10 * i)
+        for i in range(60)
+    ]
+    write_ld_block(tmp / "EUR" / "1", "1000-1590", snps, write_matrix=False, write_npz=True)
+    block = load_block(tmp / "EUR" / "1" / "1000-1590.tsv")
+    assert block is not None
+    values, vectors = load_ld_eigenvectors(block, 0.9)
+    ld = vectors @ np.diag(values) @ vectors.T
+    corr = ld / np.sqrt(np.outer(np.diag(ld), np.diag(ld)))
+    n = rng.choice([5_000.0, 10_000.0, 20_000.0], 60)
+    z = 8.0 * corr[:, 20] * np.sqrt(n / _N_REF) + rng.standard_normal(60)
+    se = 1 / np.sqrt(2 * 0.3 * 0.7 * n)
+    z[::5] = se[::5] = n[::5] = np.nan
+    return block, z, se, n
+
+
+def _reader(z: np.ndarray, se: np.ndarray, n: np.ndarray):
+    """A block reader factory of the one Analysis (index 0), as production's gives a
+    `variant_level` Analysis's reads: Z, SE and N."""
+
+    def make_reader(block, alids):
+        return [0], lambda ai: (z.copy(), se.copy(), n.copy())
+
+    return make_reader
+
+
+def _scoring() -> BlockScoring:
+    return BlockScoring(
+        ReferenceSampleSizes({0: _N_REF}, {}), 1_000, ObservedMafFloors({0: 0.0}, {})
+    )
+
+
+def _complete(block: LDBlock, make_reader) -> BlockCompletionResult:
+    result = run_block(
+        block.tsv_path, 0.9, 0.7, None, make_reader, prepared=block, scoring=_scoring(),
+    )
+    assert result is not None
+    return result
+
+
+def test_hidden_rows_reach_the_fit_by_no_route(tmp_path: Path) -> None:
+    """Every third observed row is hidden. The masked read is NaN there in Z, SE and N, and
+    the truths are kept as read. Replacing the hidden truths by absurd values (Z 1,000, SE
+    1e-9, N 1) changes nothing the completion returns, bit for bit: no fill, score, r or
+    count reads a hidden row. Without the mask the same change does reach the fills."""
+    block, z, se, n = _synthetic_block(tmp_path)
+    observed = np.flatnonzero(np.isfinite(z))
+    targets = observed[::3]
+
+    def choose(blk, ai, read):
+        return targets
+
+    held: list[HeldOut] = []
+    reader = masking_reader(_reader(z, se, n), choose, held)
+    indices, read = reader(block, block.alids)
+    masked = read(0)
+    assert list(indices) == [0]
+    for array in masked:
+        assert np.isnan(array[targets]).all()
+    tags = np.flatnonzero(np.isfinite(masked[0]))
+    assert len(np.intersect1d(tags, targets)) == 0
+    assert np.array_equal(np.sort(np.concatenate([tags, targets])), observed)
+    (record,) = held
+    assert record.block_id == block.block_id and record.analysis_index == 0
+    assert np.array_equal(record.rows, targets)
+    assert np.array_equal(record.z, z[targets]) and np.array_equal(record.n, n[targets])
+
+    absurd_z, absurd_se, absurd_n = z.copy(), se.copy(), n.copy()
+    absurd_z[targets], absurd_se[targets], absurd_n[targets] = 1_000.0, 1e-9, 1.0
+    honest = _complete(block, masking_reader(_reader(z, se, n), choose, []))
+    absurd = _complete(block, masking_reader(_reader(absurd_z, absurd_se, absurd_n), choose, []))
+    assert len(honest.fills) > 0, "fixture: the masked fit fills"
+    assert honest.fills.tobytes() == absurd.fills.tobytes()
+    assert honest.quality_rows == absurd.quality_rows
+    unmasked = _complete(block, _reader(absurd_z, absurd_se, absurd_n))
+    assert unmasked.fills.tobytes() != _complete(block, _reader(z, se, n)).fills.tobytes()

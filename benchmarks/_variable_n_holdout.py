@@ -11,8 +11,13 @@ offered for the owner to agree, never asserted.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 
 import numpy as np
+
+from opengwasdb.completion.block import BlockReaderFactory, ObservedRead
+from opengwasdb.completion.ld_panel import LDBlock
 
 #: The share of a pair's eligible observed rows hidden (protocol §3; the #579 precedent).
 HOLDOUT_FRACTION = 0.2
@@ -58,3 +63,53 @@ def holdout(eligible: np.ndarray, scheme: str, rng: np.random.Generator) -> np.n
         if count == want:
             break
     return np.sort(np.concatenate(held))
+
+
+@dataclass(frozen=True)
+class HeldOut:
+    """One Analysis's hidden rows in one block, and their observed Z, SE and N (None for an
+    Analysis read without N) as read before they were hidden: the truths."""
+
+    block_id: str
+    analysis_index: int
+    rows: np.ndarray
+    z: np.ndarray
+    se: np.ndarray
+    n: np.ndarray | None
+
+
+#: Which rows of an Analysis's read of a block to hide: (block, analysis_index, read).
+ChooseTargets = Callable[[LDBlock, int, ObservedRead], np.ndarray]
+
+
+def masking_reader(
+    make_reader: BlockReaderFactory, choose: ChooseTargets, held: list[HeldOut]
+) -> BlockReaderFactory:
+    """``make_reader`` with the rows ``choose`` names hidden: NaN in Z, SE and N, so the
+    completion sees them as unobserved and imputes them. Each hiding is appended to
+    ``held`` with its truths. Nothing else of the read changes."""
+
+    def factory(block: LDBlock, alids: list[str | None]) -> tuple[Iterable[int], object]:
+        indices, read = make_reader(block, alids)
+
+        def masked(ai: int) -> ObservedRead:
+            arrays = read(ai)
+            rows = np.asarray(choose(block, ai, arrays), dtype=np.int64)
+            z, se = arrays[0], arrays[1]
+            n = arrays[2] if len(arrays) == 3 else None
+            if not np.isfinite(z[rows]).all():
+                raise ValueError(
+                    f"LD block {block.block_id}, Analysis {ai}: a hidden row was not observed"
+                )
+            held.append(HeldOut(
+                block.block_id, ai, rows, z[rows].copy(), se[rows].copy(),
+                None if n is None else n[rows].copy(),
+            ))
+            out = tuple(np.array(a, dtype=np.float64, copy=True) for a in arrays)
+            for a in out:
+                a[rows] = np.nan
+            return out  # type: ignore[return-value]
+
+        return indices, masked
+
+    return factory  # type: ignore[return-value]
