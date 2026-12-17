@@ -1252,19 +1252,32 @@ The fills are compared with the hidden truths:
 - achieved against predicted r2 by band;
 - SE on the reference-N scale;
 - beta slope;
-- interval coverage and, apart from it, fill coverage (filled, below floor, gated,
-  undefined r, unscored), each with its denominator;
-- false and missed hits.
+- beta by MAF bin, and the effective N (N_ref × r2) against the observed N, by band;
+- interval coverage and, apart from it, fill coverage, each with its denominator. Fill
+  coverage counts each hidden target as filled, below its Observed MAF Floor, gated
+  (r < `min_cor`), without r (`no_r`) or dropped (scored, but code 0 or not admissible,
+  which production removes before its fill rows);
+- false and missed hits, in every cell, with their denominators.
+
+Each T measure of the verdict's cell carries a 95% cluster-bootstrap interval (clusters
+are Analysis × block, drawn with replacement, a repeated cluster counted each time). The
+old and corrected rules are paired: every measure's difference, with intervals for the
+T measures.
 
 The measures are split by N stratum and class:
 - A: reference N changed;
 - B: reference N unchanged;
 - C: no N, the controls.
 
-A control whose answer differs between the rules stops the run. The z-scale sensitivity
-(`zscale`) is reported apart from accuracy. Helpers: `_variable_n_holdout.py` (holdout,
-masking, comparisons, tolerances, offered verdict) and `_variable_n_plan.py` (selection,
-the evaluation gate).
+A control whose answer differs between the rules stops the run; the controls count as
+identical only once classes B and C were both compared. A block that did not load, an
+empty result (its eigensystem did not load) or a selected Analysis without a completion
+row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
+are counted with their reason. The z-scale sensitivity (`zscale`) is reported by class,
+apart from accuracy. Helpers: `_calibration_shared.py` (bands, MAF bins and measures
+shared with #579), `_variable_n_holdout.py` (holdout, masking, comparisons, tolerances,
+offered verdict) and `_variable_n_plan.py` (the protocol, selection and the evaluation
+gate).
 
 **Tolerances: owner ruling of 17 Dec 2026**
 ([#595](https://github.com/opengwas/opengwasdb/issues/595#issuecomment-7814335688)). The
@@ -1280,8 +1293,14 @@ owner approved the proposed tolerances, and they are the defaults of `Tolerances
 | T6 false significant hits | ≤ 5% of at least 20 imputed hits; fewer is inconclusive |
 
 The ruling also fixes how the gates are applied:
-- The gates judge targets observed at N ≥ 90% of the reference N. The lower-N strata are
-  reported separately and never gate.
+- The gates judge targets observed at N ≥ 90% of the reference N (protocol D2). The
+  lower-N strata are reported separately and never gate.
+- T6 is judged under the corrected rule on classes A and B, full N, MAF ≥ 1%, random and
+  signal blocks together, and each scheme on its own hits: one scheme cannot rescue the
+  other. Every other cell is reported only.
+- A band with no achieved r2 (no correlation) is undefined: inconclusive, never a fail.
+  A material sparse or undefined band calls for the extension whatever any other band
+  shows.
 - A band is judged only with ≥ 200 targets, ≥ 5 Analysis × block clusters and ≥ 3
   Analyses. A sparser band is reported but not judged.
 - If a sparse band from 0.5 holds ≥ 5% of production's fills, the random blocks are
@@ -1295,21 +1314,34 @@ Each result records its tolerances and whether they are the approved ones. Any o
 `--tolerances` file is recorded as not approved, and its verdict is never PASS.
 
 The verdict is PASS only on complete passing evidence, identical controls, approved inputs
-and approved tolerances. Any fail is FAIL, and anything else is INCONCLUSIVE. The verdict
+and approved tolerances. Any fail is FAIL, and anything else is INCONCLUSIVE. A FAIL names
+its uncertain measures (intervals reaching the pass region), and those the controls fail
+too (not N-specific). Results are strict JSON: an absent measure is null, never NaN. The verdict
 is offered for the owner's agreement. The ruling approves no real input and no evaluation:
 **any bounded input rebuild and the real evaluation need separate approval**, and no
 publication is authorised.
 
-`evaluate` and `zscale` stop unless all of these hold:
-- the plan's sha256 is given and matches;
-- every Store in it is marked approved;
-- each Store holds the manifest the plan names.
+The selection, seed, model (the EUR cap of 200, `min_cor` and `thresh`), exclusions and
+forced Analyses are `PROTOCOL_595`'s, bound to the protocol document's sha256; the command
+line offers no other. `plan` draws an unapproved plan at a committed engine revision and
+records the selection, each input file's sha256 (manifest and analyses.tsv, a Hybrid's
+Dense Component's too, and the byte genome), the bound panel's version and each selected
+Analysis's frozen metadata (scope, sample_size, reference N under each rule, Observed MAF
+Floor).
 
-`plan` writes an unapproved draft. **Usage**, once the owner has approved the inputs:
+`evaluate` and `zscale` read the plan once and stop unless all of these hold:
+- its sha256 is given and matches the bytes read;
+- it is complete and agrees with the protocol, with classes B and C both selected;
+- every Store in it is marked approved;
+- the engine revision is the plan's, with no uncommitted change;
+- each input file, the panel version and the frozen metadata are the plan's.
+
+**Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
+`label`, `root`, `ld_dir` and `byte_genome`):
 
 ```bash
 H=benchmarks/benchmark_completion_calibration_variable_n.py
-pixi run -e dev python $H plan --spec spec.json --out plan.json      # unapproved draft
+pixi run -e dev python $H plan --stores stores.json --out plan.json  # unapproved draft
 pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
 pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
 ```

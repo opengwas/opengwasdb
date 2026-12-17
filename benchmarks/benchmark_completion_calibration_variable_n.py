@@ -13,19 +13,17 @@ Nothing here changes the approved model: the fit, gate, score basis, floor, cap 
 production's. The default tolerances are the owner-approved ones (17 Dec 2026). The verdict is
 offered for the owner to agree.
 
-Evaluation of real Stores is gated (`evaluate`):
-- the plan must name every input as approved;
-- its sha256 must be given and match;
-- every input's manifest sha256 must match.
-
-Nothing runs without all three. Until the owner approves the inputs (protocol §11), the
-harness is exercised only on synthetic fixtures (`tests/test_completion_calibration.py`).
+Evaluation of real Stores is gated (`evaluate`, `_variable_n_plan.load_plan` and
+`verify_frozen`). The plan, drawn under `PROTOCOL_595`, is read once under its sha256 and
+must be complete, approved and the protocol's, at the running committed engine revision,
+on the input files, panel and frozen Analysis metadata it recorded. Until the owner
+approves the inputs (protocol §11), the harness is exercised only on synthetic fixtures
+(`tests/test_completion_calibration.py`), under a synthetic protocol passed to `main`.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
@@ -38,7 +36,7 @@ from typing import Any
 
 import numpy as np
 
-from benchmarks._calibration_shared import BINS, squared_correlation
+from benchmarks._calibration_shared import BINS, git_rev, squared_correlation
 from benchmarks._variable_n_holdout import (
     OUTCOMES,
     SCHEMES,
@@ -68,7 +66,12 @@ from benchmarks._variable_n_holdout import (
     worst,
 )
 from benchmarks._variable_n_plan import (
+    PROTOCOL_595,
+    PlanRefused,
+    Protocol,
+    StoreProtocol,
     analysis_classes,
+    input_digests,
     load_plan,
     select_class,
     signal_blocks,
@@ -132,8 +135,9 @@ from opengwasdb.store_reader.stats import association_statistics
 #: ``sample_size``; ``corrected``, an Analysis that keeps per-variant N at its largest
 #: stored N over both components (#587).
 RULES = ("old", "corrected")
-#: A pair (Analysis, block) with fewer eligible observed rows is not held out, and counted.
-MIN_ELIGIBLE = 50
+#: A pair (Analysis, block) with fewer eligible observed rows is not held out, and counted;
+#: evaluation sets the protocol's (`Protocol.min_eligible`).
+MIN_ELIGIBLE = PROTOCOL_595.min_eligible
 
 
 @dataclass(frozen=True)
@@ -177,6 +181,7 @@ class Harness:
         analyses: list[Analysis], plans: dict[str, ScoringPlan], floors: ObservedMafFloors,
     ) -> None:
         self.store, self.dense, self.genome, self.bound = store, dense, genome, bound
+        self.hybrid = dense != Path(store.root)
         self.analyses, self.plans, self.floors = analyses, plans, floors
         self._index = {a.analysis_id: i for i, a in enumerate(analyses)}
         #: Pairs with fewer eligible rows are not held out (protocol §5); a plan may set it.
@@ -916,11 +921,13 @@ def gate_sensitivity(
             for q in run.result.quality_rows
         }
 
-    def defined(v: float | None) -> bool:
-        return v is not None and bool(np.isfinite(v))
+    def value(v: float | None) -> float | None:
+        """A gate r that exists: None for none or NaN."""
+        return v if v is not None and np.isfinite(v) else None
 
     def accepted(v: float | None) -> bool:
-        return defined(v) and v >= harness.store.min_cor  # type: ignore[operator]
+        r_value = value(v)
+        return r_value is not None and r_value >= harness.store.min_cor
 
     base = r[1.0]
     by_class: dict[str, Any] = {}
@@ -928,12 +935,15 @@ def gate_sensitivity(
         pairs = [k for k in base if klass_of[k[1]] == klass]
         by_scale = {}
         for c in scales:
-            deltas = [r[c][k] - base[k] for k in pairs  # type: ignore[operator]
-                      if defined(r[c][k]) and defined(base[k])]
+            deltas = []
+            for k in pairs:
+                now, then = value(r[c][k]), value(base[k])
+                if now is not None and then is not None:
+                    deltas.append(now - then)
             by_scale[str(c)] = {
                 "pairs": len(pairs),
                 "accepted": sum(accepted(r[c][k]) for k in pairs),
-                "undefined_r": sum(not defined(r[c][k]) for k in pairs),
+                "undefined_r": sum(value(r[c][k]) is None for k in pairs),
                 "flips_from_1": sum(accepted(r[c][k]) != accepted(base[k]) for k in pairs),
                 "median_change_in_r": float(np.median(deltas)) if deltas else None,
                 "change_undefined": len(pairs) - len(deltas),
@@ -969,16 +979,61 @@ def refit_probe(
 # ── Plan (protocol §5) ───────────────────────────────────────────────────────────────────
 
 
+def frozen_metadata(harness: Harness, analyses: Mapping[str, Sequence[str]]
+                    ) -> dict[str, dict[str, Any]]:
+    """The predeclared Analysis-level facts of each selected Analysis, as the release
+    records them and before anything is hidden: its class, scope and ``sample_size``, its
+    reference N under each rule (`ScoringPlan`) and its Observed MAF Floor. A plan freezes
+    them; evaluation refuses a release whose facts differ (`verify_frozen`)."""
+    out: dict[str, dict[str, Any]] = {}
+    for klass, ids in analyses.items():
+        for analysis_id in ids:
+            ai = harness.analysis_index(analysis_id)
+            a = harness.analyses[ai]
+            out[analysis_id] = {
+                "class": klass, "scope": a.sample_size_scope,
+                "sample_size": float(a.sample_size),
+                "reference_n": {r: float(harness.plans[r].reference_n.of(ai)) for r in RULES},
+                "observed_maf_floor": harness.floors.get(ai),
+            }
+    return out
+
+
+def verify_frozen(harness: Harness, entry: Mapping[str, Any]) -> None:
+    """Refuse (`PlanRefused`) a release opened for evaluation unless it is the one the plan
+    was drawn on: the same input files, the same bound panel and, for every selected
+    Analysis, the same frozen metadata."""
+    label = entry["label"]
+    found = input_digests(harness.store.root, harness.store.byte_genome, hybrid=harness.hybrid)
+    if found != entry["inputs"]:
+        raise PlanRefused(f"{label}: the release's input files are not the plan's")
+    if harness.bound.inputs.version != entry["panel_version"]:
+        raise PlanRefused(
+            f"{label}: the LD panel is {harness.bound.inputs.version}, not the plan's "
+            f"{entry['panel_version']}"
+        )
+    now = frozen_metadata(harness, entry["analyses"])
+    changed = sorted(a for a in now if now[a] != entry["frozen"].get(a))
+    if changed:
+        raise PlanRefused(
+            f"{label}: the frozen Analysis metadata of {changed} has changed since the plan "
+            "was drawn"
+        )
+
+
 def make_plan_store(
-    harness: Harness, *, allocation: Mapping[str, Any], forced: Mapping[str, Collection[str]],
-    exclude: Collection[str], n_random: int, k_signal: int, seed: int, store_no: int,
-    n_extension: int = 40,
+    harness: Harness, rule: StoreProtocol, protocol: Protocol, store_no: int
 ) -> dict[str, Any]:
-    """One Store's entry of a plan, **unapproved**: its classes drawn by `select_class`,
-    ``n_random`` autosomal random blocks and up to ``k_signal`` signal blocks per class-A
-    Analysis. It also draws ``n_extension`` predefined extension blocks E, from the seed
-    stream ``[seed, 1, store_no, 1]`` and outside R, for a material sparse band (protocol
-    §8). Signal blocks lie outside R and E. Only Analyses production completes are drawn."""
+    """One Store's entry of a plan, **unapproved**, drawn under ``protocol``.
+    - Its classes, by `select_class` under ``rule``'s allocation, forced Analyses and
+      exclusions; "all" takes the whole class.
+    - The protocol's random blocks R, from the autosomes.
+    - Its extension blocks E, outside R, from the seed stream ``[seed, 1, store_no, 1]``
+      (protocol §8).
+    - Up to the protocol's signal blocks per class-A Analysis, outside R and E.
+    - The model (``rule``), the input files' digests, the bound panel's version, and the
+      frozen metadata of every selected Analysis.
+    Only Analyses production completes are drawn."""
     reference = harness.plans["corrected"].reference_n
     rows = []
     for ai, a in enumerate(harness.analyses):
@@ -986,34 +1041,43 @@ def make_plan_store(
             continue
         largest = reference.of(ai) if reference.known(ai) else None
         rows.append((a.analysis_id, a.sample_size_scope, float(a.sample_size), largest))
-    classes = analysis_classes(rows, exclude)
+    classes = analysis_classes(rows, rule.exclude)
     analyses: dict[str, list[str]] = {}
     shortfall: dict[str, int] = {}
     for k, klass in enumerate(("A", "B", "C")):
-        drawn = select_class(classes[klass], allocation[klass], set(forced.get(klass, ())),
-                             (seed, 0, store_no, k))
+        allocation = rule.allocation[klass]
+        if allocation == "all":
+            analyses[klass], shortfall[klass] = sorted(a for a, _ in classes[klass]), 0
+            continue
+        drawn = select_class(classes[klass], allocation, set(rule.forced.get(klass, ())),
+                             (protocol.seed, 0, store_no, k))
         analyses[klass], shortfall[klass] = sorted(drawn["selected"]), drawn["shortfall"]
     autosomal = [b for b in harness.block_ids() if b.split("/", 1)[0] not in ("X", "Y", "MT")]
-    rng = np.random.default_rng([seed, 1, store_no])
-    take = min(n_random, len(autosomal))
+    rng = np.random.default_rng([protocol.seed, 1, store_no])
+    take = min(protocol.random_blocks, len(autosomal))
     random_blocks = sorted(rng.choice(autosomal, take, replace=False).tolist()) if take else []
     rest = [b for b in autosomal if b not in set(random_blocks)]
-    rng = np.random.default_rng([seed, 1, store_no, 1])
-    take = min(n_extension, len(rest))
+    rng = np.random.default_rng([protocol.seed, 1, store_no, 1])
+    take = min(protocol.extension_blocks, len(rest))
     extension = sorted(rng.choice(rest, take, replace=False).tolist()) if take else []
-    drawn = set(random_blocks) | set(extension)
+    drawn_blocks = set(random_blocks) | set(extension)
     signal = {
-        a: signal_blocks(harness.observed_peaks(a, autosomal), drawn, k_signal)
+        a: signal_blocks(harness.observed_peaks(a, autosomal), drawn_blocks,
+                         protocol.signal_blocks)
         for a in analyses["A"]
     }
-    root = Path(harness.store.root)
+    store = harness.store
     return {
-        "label": harness.store.label, "root": str(root), "ld_dir": str(harness.store.ld_dir),
-        "ancestry": harness.store.ancestry, "byte_genome": str(harness.store.byte_genome),
-        "max_components": harness.store.max_components,
-        "manifest_sha256": hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest(),
-        "approved": False, "analyses": analyses, "shortfall": shortfall,
-        "population": {k: len(v) for k, v in classes.items()},
+        "label": store.label, "root": str(store.root), "ld_dir": str(store.ld_dir),
+        "ancestry": store.ancestry, "byte_genome": str(store.byte_genome),
+        "max_components": store.max_components, "min_cor": store.min_cor,
+        "thresh": store.thresh, "approved": False,
+        "inputs": input_digests(store.root, store.byte_genome, hybrid=harness.hybrid),
+        "panel_version": harness.bound.inputs.version,
+        "exclude": sorted(rule.exclude),
+        "forced": {k: list(v) for k, v in rule.forced.items()},
+        "analyses": analyses, "frozen": frozen_metadata(harness, analyses),
+        "shortfall": shortfall, "population": {k: len(v) for k, v in classes.items()},
         "blocks": {"R": random_blocks, "E": extension, "S": signal},
     }
 
@@ -1021,62 +1085,86 @@ def make_plan_store(
 # ── Command line ─────────────────────────────────────────────────────────────────────────
 
 
-def _git_rev() -> str:
-    out = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
-                         check=False, cwd=Path(__file__).resolve().parent)
-    return out.stdout.strip()
+def engine_revision() -> str:
+    """The commit this code runs at, marked ``-dirty`` when the package or the benchmarks
+    differ from it: a plan is drawn, and evaluated, only at a committed revision."""
+    rev = git_rev()
+    if not rev:
+        return ""
+    changed = subprocess.run(
+        ["git", "status", "--porcelain", "--", "opengwasdb", "benchmarks"],
+        capture_output=True, text=True, check=False, cwd=Path(__file__).resolve().parent.parent,
+    ).stdout.strip()
+    return f"{rev}-dirty" if changed else rev
 
 
-def _store_input(entry: Mapping[str, Any]) -> StoreInput:
-    return StoreInput(entry["label"], Path(entry["root"]), Path(entry["ld_dir"]),
-                      entry["ancestry"], Path(entry["byte_genome"]), entry["max_components"])
+def _store_input(label: str, paths: Mapping[str, Any], rule: StoreProtocol) -> StoreInput:
+    """A Store's input: its paths as given, its model as the protocol fixes it."""
+    return StoreInput(label, Path(paths["root"]), Path(paths["ld_dir"]), rule.ancestry,
+                      Path(paths["byte_genome"]), rule.max_components, rule.min_cor,
+                      rule.thresh)
 
 
-def _evaluate(args: argparse.Namespace) -> dict[str, Any]:
-    plan = load_plan(args.plan, args.plan_sha256)
+def _evaluate(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
     tol = Tolerances.from_json(args.tolerances) if args.tolerances else Tolerances()
     stores = {}
     for entry in plan["stores"]:
-        with open_harness(_store_input(entry)) as harness:
-            harness.min_eligible = int(plan.get("min_eligible", MIN_ELIGIBLE))
+        rule = protocol.stores[entry["label"]]
+        with open_harness(_store_input(entry["label"], entry, rule)) as harness:
+            verify_frozen(harness, entry)
+            harness.min_eligible = protocol.min_eligible
             stores[entry["label"]] = evaluate_store(
-                harness, entry, tol, draws=args.bootstrap, seed=int(plan["seed"]),
+                harness, entry, tol, draws=args.bootstrap, seed=protocol.seed,
                 inputs_approved=True,
             )
     return {"stores": stores, "tolerances": tol.to_dict()}
 
 
-def _zscale(args: argparse.Namespace) -> dict[str, Any]:
-    plan = load_plan(args.plan, args.plan_sha256)
+def _zscale(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
     scales = [float(c) for c in args.scales.split(",")]
     out: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result"}
     for entry in plan["stores"]:
-        with open_harness(_store_input(entry)) as harness:
+        rule = protocol.stores[entry["label"]]
+        with open_harness(_store_input(entry["label"], entry, rule)) as harness:
+            verify_frozen(harness, entry)
             out[entry["label"]] = gate_sensitivity(harness, entry["analyses"],
                                                    entry["blocks"]["R"], scales)
     return out
 
 
-def _plan(args: argparse.Namespace) -> dict[str, Any]:
-    spec = json.loads(Path(args.spec).read_text())
+def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    """An unapproved plan of the Stores given (label, root, ld_dir, byte_genome each),
+    drawn under ``protocol`` at a committed engine revision."""
+    rev = engine_revision()
+    if not rev or rev.endswith("-dirty"):
+        raise PlanRefused(f"engine revision {rev or 'unknown'}: draw a plan at a commit")
+    given = json.loads(Path(args.stores).read_text())
     stores = []
-    for k, entry in enumerate(spec["stores"], start=1):
-        with open_harness(_store_input(entry)) as harness:
-            stores.append(make_plan_store(
-                harness, allocation=entry["allocation"], forced=entry.get("forced", {}),
-                exclude=set(entry.get("exclude", ())), n_random=int(spec["random_blocks"]),
-                k_signal=int(spec["signal_blocks"]), seed=int(spec["seed"]), store_no=k,
-                n_extension=int(spec.get("extension_blocks", 40)),
-            ))
-    return {"protocol": spec.get("protocol"), "seed": int(spec["seed"]),
-            "min_eligible": int(spec.get("min_eligible", MIN_ELIGIBLE)), "stores": stores}
+    for paths in given["stores"]:
+        label = paths["label"]
+        if label not in protocol.stores:
+            raise PlanRefused(f"{label}: the protocol has no Store {label}")
+        rule = protocol.stores[label]
+        store_no = list(protocol.stores).index(label) + 1
+        with open_harness(_store_input(label, paths, rule)) as harness:
+            stores.append(make_plan_store(harness, rule, protocol, store_no))
+    return {
+        "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
+        "seed": protocol.seed, "min_eligible": protocol.min_eligible, "engine_rev": rev,
+        "stores": stores,
+    }
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -> None:
+    """The command line. ``protocol`` is `PROTOCOL_595`; only a test passes another, and
+    none is offered on the command line."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
-    plan = sub.add_parser("plan", help="draw an unapproved plan from a spec")
-    plan.add_argument("--spec", type=Path, required=True)
+    plan = sub.add_parser("plan", help="draw an unapproved plan under the protocol")
+    plan.add_argument("--stores", type=Path, required=True,
+                      help="JSON: {stores: [{label, root, ld_dir, byte_genome}]}")
     for name in ("evaluate", "zscale"):
         p = sub.add_parser(name)
         p.add_argument("--plan", type=Path, required=True)
@@ -1088,12 +1176,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         p.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     started = datetime.now(UTC)
-    body = {"plan": _plan, "evaluate": _evaluate, "zscale": _zscale}[args.command](args)
+    run = {"plan": _plan, "evaluate": _evaluate, "zscale": _zscale}[args.command]
+    body = run(args, protocol)
     record = {
         "issue": "opengwas/opengwasdb#595", "command": args.command,
+        "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
         "started": started.isoformat(timespec="seconds"),
-        "finished": datetime.now(UTC).isoformat(timespec="seconds"), "git_rev": _git_rev(),
-        "plan_sha256": getattr(args, "plan_sha256", None), **body,
+        "finished": datetime.now(UTC).isoformat(timespec="seconds"),
+        "engine_rev": engine_revision(), "plan_sha256": getattr(args, "plan_sha256", None),
+        **body,
     }
     args.out.write_text(strict_json(record) + "\n")
     print("wrote", args.out, file=sys.stderr)
