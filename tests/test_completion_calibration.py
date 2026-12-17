@@ -254,8 +254,8 @@ def _orthogonal(n: int, achieved: float) -> tuple[np.ndarray, np.ndarray]:
 def test_achieved_against_predicted_by_band_with_sparse_bands_set_apart() -> None:
     """Three bands of predicted r2: 200 targets at code 254 (1.0) achieving 0.98, 200 at
     code 216 (0.8504) achieving 0.5, and 100 at code 152 (0.5984), too few to judge. Over
-    5 pairs of 3 Analyses: the first band passes (overstatement 0.02, under the proposed
-    0.05), the second fails (0.3504 over the proposed 0.05), the third is sparse and outside
+    5 pairs of 3 Analyses: the first band passes (overstatement 0.02, under the approved
+    0.05), the second fails (0.3504 over the approved 0.05), the third is sparse and outside
     the mean error, which is (200 x 0.02 + 200 x 0.3504) / 400 = 0.1852."""
     from benchmarks._variable_n_holdout import Tolerances, band_calibration
 
