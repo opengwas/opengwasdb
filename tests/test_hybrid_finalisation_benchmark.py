@@ -979,3 +979,100 @@ def test_regressions_and_load_are_reported_apart_from_refusals(frozen_text: str)
     assert report["inconclusive"] == [
         r for r in report["inconclusive"] if r.startswith("sparse at 1 worker(s): median "
                                                          "loadavg_start")] != []
+
+
+# ── the frozen worlds' variant reference, byte for byte (#592) ──────────────────────
+
+
+def _member(text: bytes, mtime: int, name: str = "world.variant-ref.tsv") -> bytes:
+    """One gzip member as `extract-variant-reference` writes each, named ``name`` and
+    stamped ``mtime``; written here by the standard library, not by the code under test."""
+    import gzip
+    import io
+
+    member = io.BytesIO()
+    with gzip.GzipFile(filename=name, mode="wb", fileobj=member, mtime=mtime) as handle:
+        handle.write(text)
+    return member.getvalue()
+
+
+def _two_members(rows: bytes, mtimes: tuple[int, int]) -> bytes:
+    """A variant reference as the archived worlds hold one: the header member, named for
+    the output, then its one window's member, ``member.000000.tsv``."""
+    return _member(b"alid\n", mtimes[0]) + _member(rows, mtimes[1], "member.000000.tsv")
+
+
+@pytest.fixture
+def frozen_reference(monkeypatch: pytest.MonkeyPatch) -> tuple[bytes, bytes]:
+    """A fresh reference (mtimes of now) and the frozen bytes it must become, the frozen
+    table pointed at the latter for a world named ``sparse``."""
+    import hashlib
+
+    from benchmarks import _hybrid_world as world
+
+    rows = b"".join(b"1:%d:A:G\n" % (2_800_001 + 16 * i) for i in range(500))
+    frozen, fresh = _two_members(rows, (1797536984, 1797536982)), _two_members(rows, (5, 4))
+    assert frozen != fresh and len(frozen) == len(fresh), "fixture: only the mtimes differ"
+    monkeypatch.setitem(world.FROZEN_VARIANT_REFERENCE, "sparse", (
+        (1797536984, 1797536982), hashlib.sha256(frozen).hexdigest()))
+    return fresh, frozen
+
+
+def test_a_fresh_world_s_variant_reference_is_stamped_with_the_frozen_mtimes(
+    tmp_path: Path, frozen_reference: tuple[bytes, bytes],
+) -> None:
+    """The two members' wall-clock mtimes are the only bytes a fresh extraction changes:
+    stamped with the frozen world's, its file is the frozen file, byte for byte (#592)."""
+    from benchmarks._hybrid_world import stamp_frozen_variant_reference
+
+    fresh, frozen = frozen_reference
+    path = tmp_path / "world.variant-ref.tsv.gz"
+    path.write_bytes(fresh)
+    stamp_frozen_variant_reference(path, "sparse")
+    assert path.read_bytes() == frozen
+    # A world the baseline does not hold is left as extraction wrote it.
+    path.write_bytes(fresh)
+    stamp_frozen_variant_reference(path, "tiny")
+    assert path.read_bytes() == fresh
+
+
+def _renamed(data: bytes) -> bytes:
+    return data.replace(b"member.000000.tsv\x00", b"member.000001.tsv\x00", 1)
+
+
+@pytest.mark.parametrize(("spoil", "refused"), [
+    # Another row: the content changed, not just the mtimes.
+    (lambda fresh: _two_members(b"1:9:A:G\n" * 500, (5, 4)), "SHA-256"),
+    # One member, or three.
+    (lambda fresh: _member(b"alid\n", 5), "2 gzip members"),
+    (lambda fresh: fresh + _member(b"x\n", 5, "member.000000.tsv"), "2 gzip members"),
+    # A member named otherwise, or a header flag beyond its name.
+    (_renamed, "header"),
+    (lambda fresh: fresh[:3] + bytes([fresh[3] | 0x10]) + fresh[4:], "header"),
+    # A truncated member: its deflate stream or trailer cut short.
+    (lambda fresh: fresh[:-3], "member"),
+])
+def test_any_other_change_to_a_frozen_world_s_variant_reference_is_refused(
+    tmp_path: Path, frozen_reference: tuple[bytes, bytes], spoil: Any, refused: str,
+) -> None:
+    from benchmarks._hybrid_world import stamp_frozen_variant_reference
+
+    fresh, _ = frozen_reference
+    path = tmp_path / "world.variant-ref.tsv.gz"
+    spoiled = spoil(fresh)
+    path.write_bytes(spoiled)
+    with pytest.raises(SystemExit, match=refused):
+        stamp_frozen_variant_reference(path, "sparse")
+    assert path.read_bytes() == spoiled, "a refused file is left as it was"
+
+
+def test_the_frozen_variant_reference_table_is_the_frozen_baseline_s(frozen_text: str) -> None:
+    """Each frozen world's pinned digest is the one its frozen manifests record."""
+    from benchmarks._hybrid_world import FROZEN_VARIANT_REFERENCE
+
+    worlds = _frozen(frozen_text)["workloads"]
+    assert sorted(FROZEN_VARIANT_REFERENCE) == sorted(worlds)
+    for name, (mtimes, sha) in FROZEN_VARIANT_REFERENCE.items():
+        manifest = worlds[name]["reference"]["manifests"]["root"]
+        assert manifest["provenance"]["build_inputs"]["variant_reference_sha256"] == sha, name
+        assert len(mtimes) == 2 and all(isinstance(m, int) for m in mtimes)

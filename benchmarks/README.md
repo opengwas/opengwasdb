@@ -1293,7 +1293,12 @@ and which blocks the fit fills; `no-crossover` leaves the crossover sites off th
 which changes every block's LD problem. Each world is its own workload: the control shows
 the path with no crossovers, and a crossover cost is never a difference between worlds.
 A world's inputs are byte-identical wherever it is built (`inputs_sha256`); a world is
-reused only after every file is read again and found as recorded. The GWAS-VCFs are
+reused only after every file is read again and found as recorded. The variant reference
+the world extracts is not an input, but its digest is in the built Store's manifest:
+`extract-variant-reference` stamps each of its two gzip members with the wall clock, so
+for each frozen world the generator writes the frozen members' mtimes into it after
+extraction, and stops unless the file is then the frozen one byte for byte, its digest
+the frozen manifest's (#592; any other change is refused, and the extractor is unchanged). The GWAS-VCFs are
 written by the world's own writer, not `tests/pass2_fixtures.write_vcf`: that writer sits
 in the test tree (beside pytest and `extraction_fixtures`), which a benchmark does not
 import, and takes ES where the world writes ES from z.
