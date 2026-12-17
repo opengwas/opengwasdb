@@ -423,3 +423,115 @@ def test_evaluation_stops_without_the_plan_hash_its_approval_or_its_inputs(
     (tmp_path / "store.opengwasdb" / "manifest.json").unlink()
     with pytest.raises(PlanRefused, match="missing"):
         load_plan(path, digest)
+
+
+# ── End to end, on the synthetic weighted study ──────────────────────────────────────────
+
+
+def _study(tmp: Path, genome: Path) -> tuple[Path, Path]:
+    """The weighted study of `tests/test_dense_sample_size.py`, Observed-Only, with `lown`'s
+    sample_size recorded at 40,000 against its largest stored N of 10,000 (class A, as
+    GCST90239668 is) and `flat` keeping no N (class C), and its two-cluster panel."""
+    from tests.cpra_stores import set_analyses_cells
+    from tests.test_dense_sample_size import _two_cluster_panel, _weighted_study, build_study
+
+    tmp.mkdir(parents=True)
+    source = build_study(tmp, genome, _weighted_study(tmp))
+    set_analyses_cells(source, "sample_size", "40000", only="lown")
+    return source, _two_cluster_panel(tmp / "panel")
+
+
+def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
+    genome: Path, tmp_path: Path
+) -> None:
+    """plan, then evaluate, through the command line on a 10-variant study.
+    - The plan is drawn unapproved and evaluation refuses it until it is approved.
+    - Every hidden target is counted under one outcome, beside its denominator.
+    - The control is identical under both rules.
+    - Thin evidence gives INCONCLUSIVE under the proposed tolerances, never PASS.
+    - The same plan evaluates to the same numbers twice.
+    - The z-scale run counts both pairs."""
+    import hashlib
+    import json
+
+    from benchmarks._variable_n_plan import PlanRefused
+    from benchmarks.benchmark_completion_calibration_variable_n import main
+
+    source, panel = _study(tmp_path / "study", genome)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({
+        "protocol": "synthetic", "seed": 595, "random_blocks": 1, "signal_blocks": 1,
+        "min_eligible": 4, "stores": [{
+            "label": "EUR", "root": str(source), "ld_dir": str(panel), "ancestry": "EUR",
+            "byte_genome": str(genome), "max_components": None,
+            "allocation": {"A": [1, 0, 0, 0], "B": 0, "C": 1},
+        }],
+    }))
+    plan_path = tmp_path / "plan.json"
+    main(["plan", "--spec", str(spec), "--out", str(plan_path)])
+    plan = json.loads(plan_path.read_text())
+    (entry,) = plan["stores"]
+    assert entry["approved"] is False
+    assert entry["analyses"] == {"A": ["lown"], "B": [], "C": ["flat"]}
+    assert entry["blocks"] == {"R": ["1/100001-100021"], "S": {"lown": []}}
+
+    out = tmp_path / "result.json"
+
+    def evaluate() -> dict:
+        digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+        main(["evaluate", "--plan", str(plan_path), "--plan-sha256", digest,
+              "--bootstrap", "20", "--out", str(out)])
+        return json.loads(out.read_text())
+
+    with pytest.raises(PlanRefused, match="approved"):
+        evaluate()
+    entry["approved"] = True
+    plan_path.write_text(json.dumps({**plan, "stores": [entry]}))
+    first, second = evaluate(), evaluate()
+    result = first["stores"]["EUR"]
+    assert result == second["stores"]["EUR"]
+    assert first["tolerances"]["status"].startswith("proposed")
+    # Seven observed rows each: ceil(0.2 x 7) = 2 hidden per Analysis, scheme and rule.
+    assert result["targets"] == 2 * 2 * 2 * 2
+    assert len(result["fill_coverage"]) == 2 * 2 * 2, "rule x scheme x class"
+    for row in result["fill_coverage"]:
+        assert row["targets"] == 2 and sum(row[o] for o in
+            ("filled", "below_floor", "gate", "undefined_r", "not_scored")) == 2
+    for stratum in ("full", "mid", "low"):
+        assert f"corrected/scattered/variable_n/{stratum}" in result["measures"]
+    assert result["ineligible_pairs"] == 0 and result["zero_scores"] == 0
+    offered = result["verdict"]
+    assert offered["controls_identical"] is True and offered["inputs_approved"] is True
+    assert offered["verdict"] == "INCONCLUSIVE"
+    assert offered["evidence"]["T6"] == "inconclusive"
+
+    zout = tmp_path / "zscale.json"
+    digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    main(["zscale", "--plan", str(plan_path), "--plan-sha256", digest, "--scales", "1,3",
+          "--out", str(zout)])
+    z = json.loads(zout.read_text())["EUR"]
+    assert z["pairs"] == 2 and set(z["by_scale"]) == {"1.0", "3.0"}
+    assert z["by_scale"]["1.0"]["flips_from_1"] == 0
+
+
+def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -> None:
+    """Z1's refit of a dumped fit input, the synthetic block's Analysis at one N of 29,612.
+    At reference N 29,612, z~ is z and every weight 1: the same fit as z at scale 1 with the
+    weights fixed at 29,612, bit for bit. At 99,432, z~ is z x sqrt(99,432 / 29,612) with
+    every weight 0.298: the elastic net renormalises equal weights (the #587 finding), so
+    its r is the scale-sqrt(3.36) refit's, to rounding."""
+    from benchmarks.benchmark_completion_calibration_variable_n import refit_probe
+
+    block, z, _, _ = _synthetic_block(tmp_path)
+    values, vectors = load_ld_eigenvectors(block, 0.9)
+    n = np.where(np.isfinite(z), 29_612.0, np.nan)
+    path = tmp_path / "probe.npz"
+    np.savez(path, z=z, n=n, vectors=block.oriented_eigenvectors(vectors), values=values)
+    c = float(np.sqrt(99_432 / 29_612))
+    at_new, at_base, at_one, at_c, unweighted = refit_probe(
+        path, [29_612.0, 99_432.0], [1.0, c], 29_612.0
+    )
+    assert np.isfinite(at_new), "fixture: the fit gives an r"
+    assert at_new == at_one
+    assert at_base == pytest.approx(at_c, abs=1e-6)
+    assert unweighted == pytest.approx(at_one, abs=1e-6)
