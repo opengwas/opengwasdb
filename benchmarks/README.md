@@ -1279,7 +1279,11 @@ identical only once classes B and C were both compared on held-out targets in ea
 (a pair with nothing held out compares nothing). A block that did not load, an
 empty result (its eigensystem did not load) or a selected Analysis without a completion
 row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
-are counted with their reason. The z-scale sensitivity (`zscale`) is reported by class,
+are counted with their reason. Isolation is tested from the release files on: a copy of a
+synthetic Hybrid whose stored Z, SE and N are rewritten at the hidden targets, opened
+afresh, gives the same frozen metadata and the same fills under both rules; only N above
+the largest, which is fixed metadata read over every row as production reads it, moves the
+reference N, and a plan drawn before is then refused. The z-scale sensitivity (`zscale`) is reported by class,
 apart from accuracy. Helpers: `_calibration_shared.py` (bands, MAF bins and measures
 shared with #579), `_variable_n_holdout.py` (holdout, masking, comparisons, tolerances,
 offered verdict) and `_variable_n_plan.py` (the protocol, selection and the evaluation

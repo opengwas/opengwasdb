@@ -407,6 +407,76 @@ def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
     assert leaky.result.fills.tobytes() != plain.result.fills.tobytes()
 
 
+def test_from_the_release_files_on_hidden_values_reach_no_fill_but_fixed_metadata_reads_all(
+    genome: Path, hybrid_case: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Isolation from the point the inputs are frozen: a copy of `hybrid_case`'s release
+    whose stored Z, SE and N are rewritten at the targets the harness hides (Z codes +500,
+    SE x3, N 500, under the largest), opened afresh. Its frozen metadata (reference N under
+    each rule, floors, sample_size) is the original's, and under both rules every fill,
+    quality row, reference N and floor is too, while the truths read are the rewritten
+    ones. N is also fixed metadata, read over every row as production reads it: a target's
+    N rewritten above the largest moves the corrected reference N, and a plan drawn before
+    would be refused (`verify_store`)."""
+    import shutil
+
+    import zarr
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.hybrid import dense_component_path
+
+    source, panel, _ = hybrid_case
+    _z_dependent_fit(monkeypatch)
+    selected = {"A": ["lown"], "B": ["even"], "C": ["flat"]}
+
+    def opened(root: Path) -> tuple[dict, dict]:
+        store = driver.StoreInput("EUR", root, panel, "EUR", genome, None)
+        with driver.open_harness(store) as harness:
+            harness.min_eligible = 4
+            runs = {r: list(harness.complete(_HYBRID_IDS, harness.block_ids(), r, "scattered"))
+                    for r in driver.RULES}
+            return driver.frozen_metadata(harness, selected), runs
+
+    frozen, honest = opened(source)
+    (run,) = honest["corrected"]
+    hidden = {h.analysis_index: h.rows for h in run.held}
+    assert len(hidden) == 3, "fixture: every Analysis has targets"
+    local, src = driver._match_source_rows(dense_component_path(source), run.block.alids)
+    to_source = dict(zip(local, src, strict=True))
+
+    def rewritten(name: str, n_value: int) -> Path:
+        root = tmp_path / name
+        shutil.copytree(source, root, symlinks=True)
+        dense = dense_component_path(root)
+        grid = zarr.open_group(dense / "data.zarr", mode="r+")
+        n_grid = open_store(dense).manifest.encoding.n_grid
+        assert n_grid is not None, "fixture: the Dense Component keeps per-variant N"
+        columns = [int(ai) for ai in n_grid.analysis_index]
+        for ai, rows in hidden.items():
+            for row in (to_source[int(r)] for r in rows):
+                grid["z"][row, ai] = int(grid["z"][row, ai]) + 500
+                grid["se"][row, ai] = float(grid["se"][row, ai]) * 3
+                if ai in columns:
+                    grid["n"][row, columns.index(ai)] = n_value
+        return root
+
+    frozen_after, tampered = opened(rewritten("lower", 500))
+    assert frozen_after == frozen
+    for rule in driver.RULES:
+        (a,), (b,) = honest[rule], tampered[rule]
+        assert len(a.result.fills) > 0, "fixture: the masked fit fills"
+        assert a.result.fills.tobytes() == b.result.fills.tobytes(), rule
+        assert a.result.quality_rows == b.result.quality_rows, rule
+        assert (a.reference_n, a.floors) == (b.reference_n, b.floors), rule
+        truths = {h.analysis_index: h.z for h in a.held}
+        for h in b.held:
+            assert not np.array_equal(h.z, truths[h.analysis_index]), "fixture: rewritten"
+    frozen_above, _ = opened(rewritten("above", 50_000))
+    assert frozen_above["lown"]["reference_n"]["corrected"] == 50_000
+    assert frozen_above["lown"]["reference_n"] != frozen["lown"]["reference_n"]
+
+
 # ── Seam 4: independent comparisons ──────────────────────────────────────────────────────
 
 
