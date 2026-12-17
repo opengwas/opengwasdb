@@ -1270,7 +1270,8 @@ The measures are split by N stratum and class:
 - C: no N, the controls.
 
 A control whose answer differs between the rules stops the run; the controls count as
-identical only once classes B and C were both compared. A block that did not load, an
+identical only once classes B and C were both compared on held-out targets in each scheme
+(a pair with nothing held out compares nothing). A block that did not load, an
 empty result (its eigensystem did not load) or a selected Analysis without a completion
 row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
 are counted with their reason. The z-scale sensitivity (`zscale`) is reported by class,
@@ -1302,7 +1303,13 @@ The ruling also fixes how the gates are applied:
   A material sparse or undefined band calls for the extension whatever any other band
   shows.
 - A band is judged only with ≥ 200 targets, ≥ 5 Analysis × block clusters and ≥ 3
-  Analyses. A sparser band is reported but not judged.
+  Analyses. A sparser band is reported but not judged. The harness holds every gate to the
+  same minima on its own targets: T3 (scores from 0.5), T4 (from 0.8) and each part of T5
+  (from 0.8; 0.6 to 0.8), reported apart. A gate short of them is inconclusive, so a
+  single perfect target cannot pass it. The protocol exempts an immaterial sparse band of
+  T1 only; T3–T5 have no such exemption here (a conservative reading, for the owner).
+- In the verdict's cell a gate passing at its point estimate is inconclusive without its
+  interval, and so is T6.
 - If a sparse band from 0.5 holds ≥ 5% of production's fills, the random blocks are
   extended once, with the plan's 40 predefined blocks `E`. If the band is still sparse, it
   stays inconclusive. An unknown share counts as material.

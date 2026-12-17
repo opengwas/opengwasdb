@@ -36,7 +36,7 @@ from typing import Any
 
 import numpy as np
 
-from benchmarks._calibration_shared import BINS, git_rev, squared_correlation
+from benchmarks._calibration_shared import BINS, band_r2, git_rev
 from benchmarks._variable_n_holdout import (
     OUTCOMES,
     SCHEMES,
@@ -50,6 +50,7 @@ from benchmarks._variable_n_holdout import (
     cluster_interval,
     cluster_intervals,
     effective_n_ratio,
+    gate_evidence,
     holdout,
     holdout_rng,
     imputed_z_tilde,
@@ -438,6 +439,9 @@ TARGET_DTYPE = np.dtype([
     ("n_ref", np.float64), ("z_tilde_obs", np.float64), ("maf", np.float64),
     ("outcome", "U11"), ("fill_z", np.float64), ("fill_se", np.float64),
     ("code", np.uint8), ("pearson_r", np.float64),
+    # Set once per target by `summarize` (`_derived`), never in a bootstrap draw.
+    ("r2", np.float64), ("z_tilde_imp", np.float64), ("beta_imp", np.float64),
+    ("beta_obs", np.float64),
 ])
 #: The classes the verdict reads (variable N) and the controls, reported beside it.
 GROUPS = {"variable_n": ("A", "B"), "controls": ("C",)}
@@ -494,12 +498,15 @@ def control_mismatches(
 ) -> tuple[list[str], dict[str, int]]:
     """The controls (classes B and C, ``controls`` by Analysis index) whose fills or r differ
     between the rules on the same block and holdout, each a harness fault since neither rule
-    changes their N; and how many control pairs were compared, by class. Every control has
-    a completion row under both rules (`Harness._run`), so none is compared as absent."""
+    changes their N; and, by class, how many control pairs were compared on held-out
+    targets. A pair with nothing held out compares nothing and is not counted. The two
+    rules' holdouts must be the same pairs, or the runs are refused as unpaired."""
     out: list[str] = []
     compared = dict.fromkeys(sorted(set(controls.values())), 0)
     for a, b in zip(old, corrected, strict=True):
-        if (a.block.block_id, a.scheme) != (b.block.block_id, b.scheme):
+        held = {h.analysis_index: h.rows.tobytes() for h in a.held}
+        if ((a.block.block_id, a.scheme) != (b.block.block_id, b.scheme)
+                or held != {h.analysis_index: h.rows.tobytes() for h in b.held}):
             raise ValueError(f"unpaired runs {a.block.block_id} {a.scheme}, {b.block.block_id}")
         qa = {q.analysis_index: q for q in a.result.quality_rows}
         qb = {q.analysis_index: q for q in b.result.quality_rows}
@@ -508,14 +515,16 @@ def control_mismatches(
             fb = b.result.fills[b.result.fills["analysis_index"] == ai]
             if fa.tobytes() != fb.tobytes() or qa[ai] != qb[ai]:
                 out.append(f"{a.block.block_id} {a.scheme} Analysis {ai}")
-            compared[klass] += 1
+            compared[klass] += ai in held
     return out, compared
 
 
-def control_evidence(compared: Mapping[str, int]) -> bool | None:
-    """Whether the controls showed the rules identical: True only once pairs of both class B
-    and class C were compared (a mismatch stops the run before here); else absent (None)."""
-    return True if compared.get("B", 0) > 0 and compared.get("C", 0) > 0 else None
+def control_evidence(compared: Mapping[str, Mapping[str, int]]) -> bool | None:
+    """Whether the controls showed the rules identical: True only once, in every scheme,
+    pairs of both class B and class C were compared on held-out targets (a mismatch stops
+    the run before here); else absent (None)."""
+    shown = all(compared.get(s, {}).get(k, 0) > 0 for s in SCHEMES for k in ("B", "C"))
+    return True if shown else None
 
 
 def _clusters(t: np.ndarray) -> np.ndarray:
@@ -530,20 +539,39 @@ def _strata(t: np.ndarray, tol: Tolerances) -> dict[str, np.ndarray]:
             "low": share < 0.5}
 
 
-def _values(c: np.ndarray, tol: Tolerances, scheme: str, judged: Sequence[float]
-            ) -> dict[str, float | None]:
-    """The T measures of the filled, common targets ``c``: each judged band's overstatement
-    (``over_<lo>``), their weighted mean error, median rho, beta slope and both interval
-    coverages; None for each that does not exist."""
-    r2 = decode_r2(c["code"])
-    imp = imputed_z_tilde(c["fill_z"], c["code"])
+#: The predicted-r2 range each gate past T1 and T2 judges (protocol §8), [lo, hi).
+GATE_RANGES = {"T3": (0.5, 2.0), "T4": (0.8, 2.0), "T5_high": (0.8, 2.0),
+               "T5_mid": (0.6, 0.8)}
+
+
+def _derived(t: np.ndarray) -> np.ndarray:
+    """``t`` with each target's derived columns set once: its predicted r2 (`decode_r2`)
+    and imputed z~ (`imputed_z_tilde`) where filled, and its observed and imputed beta by
+    the Store Reader's `association_statistics`."""
+    t = t.copy()
+    filled = t["outcome"] == "filled"
+    t["r2"] = t["z_tilde_imp"] = t["beta_imp"] = np.nan
+    t["r2"][filled] = decode_r2(t["code"][filled])
+    t["z_tilde_imp"][filled] = imputed_z_tilde(t["fill_z"][filled], t["code"][filled])
+    t["beta_imp"][filled] = association_statistics(t["fill_z"][filled],
+                                                   t["fill_se"][filled]).beta
+    t["beta_obs"] = association_statistics(t["z_obs"], t["se_obs"]).beta
+    return t
+
+
+def _values(c: np.ndarray, judged: Sequence[float]) -> dict[str, float | None]:
+    """The T measures of the filled, common targets ``c`` (`_derived`): each judged band's
+    overstatement (``over_<lo>``), their weighted mean error, median rho, beta slope and both
+    interval coverages; None for each that does not exist."""
+    r2, imp = c["r2"], c["z_tilde_imp"]
     out: dict[str, float | None] = {}
     total, weight = 0.0, 0
     for lo in judged:
         hi = BINS[BINS.index(lo) + 1]
         m = (r2 >= lo) & (r2 < hi)
-        achieved = squared_correlation(imp[m], c["z_tilde_obs"][m])
-        over = float(r2[m].mean()) - achieved if m.any() and np.isfinite(achieved) else None
+        predicted, achieved = band_r2(r2[m], imp[m], c["z_tilde_obs"][m]) if m.any() else (
+            None, float("nan"))
+        over = predicted - achieved if predicted is not None and np.isfinite(achieved) else None
         out[f"over_{lo}"] = over
         if over is None:
             total = float("nan")
@@ -552,62 +580,79 @@ def _values(c: np.ndarray, tol: Tolerances, scheme: str, judged: Sequence[float]
             weight += int(m.sum())
     out["error"] = total / weight if weight and np.isfinite(total) else None
     rho = se_ratio(c["fill_se"], r2, c["se_obs"], c["n_obs"], c["n_ref"])
-    beta_imp = association_statistics(c["fill_z"], c["fill_se"]).beta
-    beta_obs = association_statistics(c["z_obs"], c["se_obs"]).beta
-    mid, high, band6 = r2 >= 0.5, r2 >= 0.8, (r2 >= 0.6) & (r2 < 0.8)
-    out["median_rho"] = float(np.median(rho[mid])) if mid.any() else None
-    out["slope"] = beta_summary(beta_imp[high], beta_obs[high])["slope"]
-    out["coverage_high"] = interval_coverage(beta_imp[high], beta_obs[high],
-                                             c["fill_se"][high])["share"]
-    out["coverage_mid"] = interval_coverage(beta_imp[band6], beta_obs[band6],
-                                            c["fill_se"][band6])["share"]
+    beta_imp, beta_obs = c["beta_imp"], c["beta_obs"]
+    within = {g: (r2 >= lo) & (r2 < hi) for g, (lo, hi) in GATE_RANGES.items()}
+    out["median_rho"] = float(np.median(rho[within["T3"]])) if within["T3"].any() else None
+    out["slope"] = beta_summary(beta_imp[within["T4"]], beta_obs[within["T4"]])["slope"]
+    for part, key in (("T5_high", "coverage_high"), ("T5_mid", "coverage_mid")):
+        m = within[part]
+        out[key] = interval_coverage(beta_imp[m], beta_obs[m], c["fill_se"][m])["share"]
     return out
 
 
 def scheme_measures(
     t: np.ndarray, tol: Tolerances, scheme: str, production_share: Mapping[float, float] | None,
-    draws: int, rng: np.random.Generator,
+    rng: np.random.Generator | None,
 ) -> dict[str, Any]:
     """T1-T5 for one scheme's targets ``t`` (one rule, group and stratum, random blocks):
     the measures on its filled targets at panel MAF from `Tolerances.maf_min`, beta by MAF
-    bin over every filled target, and, with ``draws``, a cluster-bootstrap interval of each
-    T measure and whether each failure is uncertain."""
+    bin over every filled target, and, for the verdict's cell (``rng`` given), an interval
+    of each T measure over `Tolerances.bootstrap_draws` cluster-bootstrap draws and whether
+    each failure is uncertain.
+
+    Every gate is judged on its own targets only when they are enough (`gate_evidence`):
+    each band of T1, and T3, T4 and each part of T5 on its predicted-r2 range
+    (`GATE_RANGES`); fewer is inconclusive, never a pass or a fail. In the verdict's cell a
+    gate passing at its point estimate is inconclusive unless its interval exists."""
     filled = t[t["outcome"] == "filled"]
     c = filled[filled["maf"] >= tol.maf_min]
-    r2 = decode_r2(c["code"])
-    imp = imputed_z_tilde(c["fill_z"], c["code"])
+    r2 = c["r2"]
     clusters = _clusters(c)
-    bands = band_calibration(r2, imp, c["z_tilde_obs"], clusters, c["ai"], tol, scheme,
-                             production_share, effective_n_ratio(r2, c["n_ref"], c["n_obs"]))
+    bands = band_calibration(r2, c["z_tilde_imp"], c["z_tilde_obs"], clusters, c["ai"], tol,
+                             scheme, production_share,
+                             effective_n_ratio(c["code"], c["n_ref"], c["n_obs"]))
     judged = [b["lo"] for b in bands["bands"] if b["status"] in ("pass", "fail")]
-    point = _values(c, tol, scheme, judged)
-    beta_imp = association_statistics(c["fill_z"], c["fill_se"]).beta
-    beta_obs = association_statistics(c["z_obs"], c["se_obs"]).beta
-    high, band6 = r2 >= 0.8, (r2 >= 0.6) & (r2 < 0.8)
-    t5 = worst(
-        "absent" if v is None else ("pass" if v >= floor else "fail")
-        for v, floor in ((point["coverage_high"], tol.coverage_high),
-                         (point["coverage_mid"], tol.coverage_mid))
-    )
+    point = _values(c, judged)
+    beta_imp, beta_obs = c["beta_imp"], c["beta_obs"]
+    within = {g: (r2 >= lo) & (r2 < hi) for g, (lo, hi) in GATE_RANGES.items()}
+    gates = {g: gate_evidence(clusters[m], c["ai"][m], tol) for g, m in within.items()}
     index = ClusterIndex(clusters)
     keys = [*(f"over_{lo}" for lo in judged), "error", "median_rho", "slope",
             "coverage_high", "coverage_mid"]
-    intervals = cluster_intervals(lambda p: _values(c[index.rows(p)], tol, scheme, judged), keys,
-                           index.size, draws, rng)
-    all_beta = (association_statistics(filled["fill_z"], filled["fill_se"]).beta,
-                association_statistics(filled["z_obs"], filled["se_obs"]).beta)
+    draws = 0 if rng is None else tol.bootstrap_draws
+    intervals = cluster_intervals(lambda p: _values(c[index.rows(p)], judged), keys,
+                                  index.size, draws, rng or np.random.default_rng(0))
+    status = {
+        "T1": bands["T1"], "T2": bands["T2"],
+        "T3": _within(point["median_rho"], tol.se_ratio),
+        "T4": _within(point["slope"], tol.beta_slope),
+        "T5_high": _within(point["coverage_high"], (tol.coverage_high, 1.0)),
+        "T5_mid": _within(point["coverage_mid"], (tol.coverage_mid, 1.0)),
+    }
+    for g, evidence in gates.items():
+        if not evidence["enough"]:
+            status[g] = "inconclusive"
+    if rng is not None:
+        needs = {"T1": [f"over_{lo}" for lo in judged], "T2": ["error"], "T3": ["median_rho"],
+                 "T4": ["slope"], "T5_high": ["coverage_high"], "T5_mid": ["coverage_mid"]}
+        for g, names in needs.items():
+            if status[g] == "pass" and any(intervals[k] is None or intervals[k]["lo"] is None
+                                           for k in names):
+                status[g] = "inconclusive"
+    status["T5"] = worst([status["T5_high"], status["T5_mid"]])
     out = {
         "targets": int(len(t)), "filled": int(len(filled)), "common": int(len(c)),
         "clusters": index.size, "bands": bands["bands"], "extend": bands["extend"],
-        "T1": bands["T1"], "T2": bands["T2"], "error": bands["error"],
-        "median_rho": point["median_rho"], "T3": _within(point["median_rho"], tol.se_ratio),
-        "beta": beta_summary(beta_imp[high], beta_obs[high]),
-        "T4": _within(point["slope"], tol.beta_slope),
-        "beta_by_maf": beta_by_maf(*all_beta, filled["maf"]),
-        "coverage_high": interval_coverage(beta_imp[high], beta_obs[high], c["fill_se"][high]),
-        "coverage_mid": interval_coverage(beta_imp[band6], beta_obs[band6],
-                                          c["fill_se"][band6]),
-        "T5": t5, "intervals": intervals,
+        "error": bands["error"], "median_rho": point["median_rho"],
+        "beta": beta_summary(beta_imp[within["T4"]], beta_obs[within["T4"]]),
+        "beta_by_maf": beta_by_maf(filled["beta_imp"], filled["beta_obs"], filled["maf"]),
+        "coverage_high": interval_coverage(beta_imp[within["T5_high"]],
+                                           beta_obs[within["T5_high"]],
+                                           c["fill_se"][within["T5_high"]]),
+        "coverage_mid": interval_coverage(beta_imp[within["T5_mid"]],
+                                          beta_obs[within["T5_mid"]],
+                                          c["fill_se"][within["T5_mid"]]),
+        "gates": gates, **status, "intervals": intervals,
     }
     out["uncertain"] = _uncertainty(out, intervals, tol, scheme, judged)
     return out
@@ -641,14 +686,12 @@ def _uncertainty(
     if m["T4"] == "fail":
         out["T4"] = uncertain(intervals["slope"], *tol.beta_slope)
     if m["T5"] == "fail":
-        parts = []
-        if m["coverage_high"]["share"] is not None and (
-                m["coverage_high"]["share"] < tol.coverage_high):
-            parts.append(uncertain(intervals["coverage_high"], tol.coverage_high, None))
-        if m["coverage_mid"]["share"] is not None and (
-                m["coverage_mid"]["share"] < tol.coverage_mid):
-            parts.append(uncertain(intervals["coverage_mid"], tol.coverage_mid, None))
-        out["T5"] = label(parts)
+        out["T5"] = label([
+            uncertain(intervals[key], floor, None)
+            for part, key, floor in (("T5_high", "coverage_high", tol.coverage_high),
+                                     ("T5_mid", "coverage_mid", tol.coverage_mid))
+            if m[part] == "fail"
+        ])
     return out
 
 
@@ -708,6 +751,10 @@ def signal_summary(
 
         intervals[scheme] = cluster_interval(share, index.size, draws, rng)
     t6 = t6_evidence(verdict_rows, tol)
+    for scheme, status in t6["by_scheme"].items():
+        if status == "pass" and (intervals[scheme] is None or intervals[scheme]["lo"] is None):
+            t6["by_scheme"][scheme] = "inconclusive"
+    t6["T6"] = worst(t6["by_scheme"].values())
     t6_uncertain = [uncertain(intervals[s], None, tol.false_hit_share)
                     for s, status in t6["by_scheme"].items() if status == "fail"]
     return {
@@ -745,9 +792,8 @@ def _paired(
                 if b["status"] in ("pass", "fail")]
 
     def stat(p: np.ndarray) -> dict[str, float | None]:
-        a = _values(cells["old"][index["old"].rows(p)], tol, scheme, judged("old"))
-        b = _values(cells["corrected"][index["corrected"].rows(p)], tol, scheme,
-                    judged("corrected"))
+        a = _values(cells["old"][index["old"].rows(p)], judged("old"))
+        b = _values(cells["corrected"][index["corrected"].rows(p)], judged("corrected"))
         return {k: None if a[k] is None or b[k] is None else b[k] - a[k] for k in keys}
 
     out["intervals"] = cluster_intervals(stat, keys, len(universe), draws, rng)
@@ -757,7 +803,7 @@ def _paired(
 def summarize(
     t: np.ndarray, tol: Tolerances, *, production: Mapping[str, Any],
     controls_identical: bool | None, inputs_approved: bool | None,
-    ineligible: Sequence[tuple[str, str, str, int, str]], draws: int, seed: int,
+    ineligible: Sequence[tuple[str, str, str, int, str]], seed: int,
 ) -> dict[str, Any]:
     """One ancestry's results.
     - Fill coverage of every target, by outcome with its denominator, and every pair not
@@ -769,6 +815,8 @@ def summarize(
     - The offered verdict, naming its uncertain failures, and which failures the controls
       share (not N-specific)."""
     rng = np.random.default_rng([seed, 9])
+    draws = tol.bootstrap_draws
+    t = _derived(t)
     strata = _strata(t, tol)
     measures: dict[str, Any] = {}
     for rule in RULES:
@@ -779,8 +827,7 @@ def summarize(
                          & (t["block_set"] == "R") & np.isin(t["klass"], classes) & in_stratum)
                     verdict_cell = (rule, group, stratum) == ("corrected", "variable_n", "full")
                     measures[f"{rule}/{scheme}/{group}/{stratum}"] = scheme_measures(
-                        t[m], tol, scheme, production["share"], draws if verdict_cell else 0,
-                        rng)
+                        t[m], tol, scheme, production["share"], rng if verdict_cell else None)
     paired = {
         f"{scheme}/{group}/{stratum}": _paired(t, tol, measures, scheme, group, stratum,
                                                draws, rng)
@@ -788,6 +835,7 @@ def summarize(
     }
     signal = signal_summary(t, tol, draws, rng)
     tests = ("T1", "T2", "T3", "T4", "T5")
+    parts = ("T5_high", "T5_mid")
     cells = [measures[f"corrected/{s}/variable_n/full"] for s in SCHEMES]
     evidence = {test: worst(c[test] for c in cells) for test in tests}
     evidence["T6"] = signal["T6"]["T6"]
@@ -801,6 +849,7 @@ def summarize(
     controls_fail = {test for test in tests
                      if worst(measures[f"corrected/{s}/controls/full"][test]
                               for s in SCHEMES) == "fail"}
+    offered["parts"] = {p: worst(c[p] for c in cells) for p in parts}
     offered["not_n_specific"] = sorted(controls_fail & {
         test for test, status in evidence.items() if status == "fail"})
     return {
@@ -848,7 +897,7 @@ def extension_needed(summary: Mapping[str, Any]) -> bool:
 
 
 def evaluate_store(
-    harness: Harness, store: Mapping[str, Any], tol: Tolerances, *, draws: int, seed: int,
+    harness: Harness, store: Mapping[str, Any], tol: Tolerances, *, seed: int,
     inputs_approved: bool,
 ) -> dict[str, Any]:
     """One Store's holdouts on its random blocks R, under both rules and both schemes, and
@@ -858,20 +907,20 @@ def evaluate_store(
     blocks = store["blocks"]
     if "E" not in blocks:
         raise ValueError(f"{harness.store.label}: the plan names no extension blocks (E)")
-    first = _evaluate_blocks(harness, store, list(blocks["R"]), tol, draws=draws, seed=seed,
+    first = _evaluate_blocks(harness, store, list(blocks["R"]), tol, seed=seed,
                              inputs_approved=inputs_approved)
     needed = extension_needed(first)
     if not (needed and blocks["E"]):
         return {**first, "extension": {"needed": needed, "used": False, "blocks": 0}}
     extended = _evaluate_blocks(harness, store, [*blocks["R"], *blocks["E"]], tol,
-                                draws=draws, seed=seed, inputs_approved=inputs_approved)
+                                seed=seed, inputs_approved=inputs_approved)
     return {**extended, "extension": {"needed": True, "used": True,
                                       "blocks": len(blocks["E"])}}
 
 
 def _evaluate_blocks(
     harness: Harness, store: Mapping[str, Any], random_blocks: list[str], tol: Tolerances, *,
-    draws: int, seed: int, inputs_approved: bool,
+    seed: int, inputs_approved: bool,
 ) -> dict[str, Any]:
     classes = _classes_of(harness, store["analyses"])
     ids = [a for klass in ("A", "B", "C") for a in store["analyses"][klass]]
@@ -881,17 +930,15 @@ def _evaluate_blocks(
         for rule in RULES for scheme in SCHEMES
     }
     controls = {ai: klass for ai, klass in classes.items() if klass in ("B", "C")}
-    compared: dict[str, int] = {}
+    compared: dict[str, dict[str, int]] = {}
     for scheme in SCHEMES:
-        bad, counted = control_mismatches(runs["old", scheme], runs["corrected", scheme],
-                                          controls)
+        bad, compared[scheme] = control_mismatches(runs["old", scheme],
+                                                   runs["corrected", scheme], controls)
         if bad:
             raise ValueError(
                 f"{harness.store.label}: controls differ between the reference-N rules: "
                 f"{bad[:5]}; neither rule changes their N, so the harness is at fault"
             )
-        for klass, n in counted.items():
-            compared[klass] = compared.get(klass, 0) + n
     names = {ai: harness.analyses[ai].analysis_id for ai in classes}
     tables = [target_rows(r, classes, "R", min_cor) for rs in runs.values() for r in rs]
     ineligible = {(r.block.block_id, str(r.scheme), names[ai], n, why)
@@ -910,8 +957,7 @@ def _evaluate_blocks(
     out = summarize(
         np.concatenate(tables) if tables else np.zeros(0, dtype=TARGET_DTYPE), tol,
         production=production, controls_identical=control_evidence(compared),
-        inputs_approved=inputs_approved, ineligible=sorted(ineligible), draws=draws,
-        seed=seed,
+        inputs_approved=inputs_approved, ineligible=sorted(ineligible), seed=seed,
     )
     return {**out, "controls_compared": compared, "signal_blocks_in_random": duplicates}
 
@@ -1119,7 +1165,7 @@ def _evaluate(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     for entry in plan["stores"]:
         with _verified(entry, protocol) as harness:
             stores[entry["label"]] = evaluate_store(
-                harness, entry, tol, draws=tol.bootstrap_draws, seed=protocol.seed,
+                harness, entry, tol, seed=protocol.seed,
                 inputs_approved=True,
             )
     return {"stores": stores, "tolerances": tol.to_dict()}

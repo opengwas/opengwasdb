@@ -53,7 +53,14 @@ import numpy as np
 
 import opengwasdb
 import opengwasdb.layouts.dense.complete as dc
-from benchmarks._calibration_shared import BINS, MAF_BINS, git_rev, ols_slope, squared_correlation
+from benchmarks._calibration_shared import (
+    BINS,
+    MAF_BINS,
+    band_r2,
+    git_rev,
+    ols_slope,
+    squared_correlation,
+)
 from opengwasdb.completion.impute import impute_z_block
 from opengwasdb.completion.ld_panel import load_ld_eigenvectors
 from opengwasdb.completion.precision import se_scale_s
@@ -222,7 +229,8 @@ def calibration(d: dict[str, np.ndarray], fit: int, score: str, sel: np.ndarray)
         n = int(m.sum())
         band: dict[str, Any] = {"lo": lo, "hi": min(hi, 1.0), "n": n}
         if n >= 30:
-            band.update(predicted=float(r[m].mean()), achieved=_r2(imp[m], z[m]))
+            predicted, achieved = band_r2(r[m], imp[m], z[m])
+            band.update(predicted=predicted, achieved=achieved)
             gap = abs(band["achieved"] - band["predicted"])
             err, n_err = err + n * gap, n_err + n
             if hi <= 0.8:

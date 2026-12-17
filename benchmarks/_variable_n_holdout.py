@@ -22,6 +22,7 @@ import numpy as np
 from benchmarks._calibration_shared import (
     BINS,
     MAF_BINS,
+    band_r2,
     ols_slope,
     squared_correlation,
 )
@@ -33,6 +34,7 @@ from opengwasdb.completion.block import (
     _ReferenceScale,
 )
 from opengwasdb.completion.ld_panel import LDBlock
+from opengwasdb.completion.precision import effective_n
 from opengwasdb.encoding.r2_pred import R2_DROPPED, R2_NONE, decode_r2
 from opengwasdb.store_reader.stats import z_critical
 
@@ -264,10 +266,25 @@ def true_z_tilde(z: np.ndarray, n: np.ndarray | None, reference_n: float) -> np.
     return scaled
 
 
-def effective_n_ratio(r2: np.ndarray, n_ref: np.ndarray, n_obs: np.ndarray) -> np.ndarray:
-    """A fill's effective N, N_ref r2 (its SE is s / sqrt(2pq N_ref r2)), over the N its
-    truth was observed at (protocol §7)."""
-    return np.asarray(n_ref) * np.asarray(r2) / np.asarray(n_obs)
+def effective_n_ratio(code: np.ndarray, n_ref: np.ndarray, n_obs: np.ndarray) -> np.ndarray:
+    """A fill's effective N, production's (`precision.effective_n` of its reference N and
+    code), over the N its truth was observed at (protocol §7)."""
+    ratio: np.ndarray = effective_n(n_ref, code) / np.asarray(n_obs, dtype=np.float64)
+    return ratio
+
+
+def gate_evidence(clusters: np.ndarray, analyses: np.ndarray, tol: Tolerances
+                  ) -> dict[str, Any]:
+    """Whether a gate's targets (one per entry of ``clusters``, with their ``analyses``) are
+    enough to judge it: at least `Tolerances.min_band_targets` targets over
+    `min_band_clusters` Analysis x block pairs and `min_band_analyses` Analyses (protocol
+    §8). Every gate is held to it, a band of T1 and each part of T5 alike."""
+    out = {"targets": int(len(clusters)), "clusters": int(len(np.unique(clusters))),
+           "analyses": int(len(np.unique(analyses)))}
+    out["enough"] = (out["targets"] >= tol.min_band_targets
+                     and out["clusters"] >= tol.min_band_clusters
+                     and out["analyses"] >= tol.min_band_analyses)
+    return out
 
 
 def _finite_or_none(value: float) -> float | None:
@@ -294,20 +311,21 @@ def band_calibration(
     total, weight, failed, extend, judged = 0.0, 0, False, False, False
     for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
         m = (r2 >= lo) & (r2 < hi)
+        evidence = gate_evidence(clusters[m], analyses[m], tol)
         band: dict[str, Any] = {
-            "lo": lo, "hi": min(hi, 1.0), "n": int(m.sum()),
-            "clusters": int(len(np.unique(clusters[m]))),
-            "analyses": int(len(np.unique(analyses[m]))),
-            "predicted": float(r2[m].mean()) if m.any() else None,
-            "achieved": None,
+            "lo": lo, "hi": min(hi, 1.0), "n": evidence["targets"],
+            "clusters": evidence["clusters"], "analyses": evidence["analyses"],
+            "predicted": None, "achieved": None,
         }
         if n_ratio is not None:
             band["median_effective_n_ratio"] = (
                 float(np.median(n_ratio[m])) if m.any() else None
             )
-        sparse = (band["n"] < tol.min_band_targets or band["clusters"] < tol.min_band_clusters
-                  or band["analyses"] < tol.min_band_analyses)
-        achieved = None if sparse else _finite_or_none(squared_correlation(imp[m], obs[m]))
+        sparse = not evidence["enough"]
+        achieved = None
+        if m.any():
+            band["predicted"], found = band_r2(r2[m], imp[m], obs[m])
+            achieved = None if sparse else _finite_or_none(found)
         if sparse or achieved is None:
             band["status"] = "sparse" if sparse else "undefined"
             share = None if production_share is None else production_share.get(lo)

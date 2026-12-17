@@ -1,7 +1,8 @@
 """The measures the Reference Completion calibration benchmarks share (#579, #595).
 
-One owner of the predicted-r2 bands, the MAF bins, the squared correlation, the slope of
-true on imputed values and the producing revision. `benchmark_completion_calibration.py`
+One owner of the predicted-r2 bands, the MAF bins, the squared correlation, a band's
+predicted against achieved r2, the slope of true on imputed values and the producing
+revision. `benchmark_completion_calibration.py`
 (#579) and the variable-N harness (`_variable_n_holdout.py`, #595) both import them, so a
 band edge or a correlation cannot differ between their results.
 """
@@ -26,6 +27,13 @@ def squared_correlation(x: np.ndarray, y: np.ndarray) -> float:
     if len(x) < 2 or np.std(x) == 0 or np.std(y) == 0:
         return float("nan")
     return float(np.corrcoef(x, y)[0, 1] ** 2)
+
+
+def band_r2(predicted: np.ndarray, imputed: np.ndarray, truth: np.ndarray
+            ) -> tuple[float, float]:
+    """A band's mean predicted r2 and its achieved r2, the `squared_correlation` of its
+    imputed and true values: calibration's two sides, whose difference each gate reads."""
+    return float(np.mean(predicted)), squared_correlation(imputed, truth)
 
 
 def ols_slope(x: np.ndarray, y: np.ndarray) -> float:

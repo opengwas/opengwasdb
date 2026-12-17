@@ -411,7 +411,8 @@ def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
 
 
 def test_the_bands_and_measures_are_the_579_calibration_s_own() -> None:
-    """One owner of the bands, the squared correlation and the beta slope: the #579
+    """One owner of the bands, a band's predicted and achieved r2, the squared correlation
+    and the beta slope: the #579
     calibration benchmark and this harness import them from `benchmarks._calibration_shared`.
     On ordinary data they are numpy's corrcoef squared and polyfit slope, and the #579
     numbers are unchanged. A series without variance has no correlation: NaN, not a number."""
@@ -422,6 +423,9 @@ def test_the_bands_and_measures_are_the_579_calibration_s_own() -> None:
     assert calibration_579.BINS is shared.BINS is holdout_mod.BINS
     assert calibration_579.MAF_BINS is shared.MAF_BINS
     assert calibration_579._r2 is shared.squared_correlation
+    assert calibration_579.band_r2 is shared.band_r2 is holdout_mod.band_r2
+    pred, imp, truth = np.array([0.9, 0.7]), np.array([1.0, 2.0]), np.array([1.0, 3.0])
+    assert shared.band_r2(pred, imp, truth) == pytest.approx((0.8, 1.0))
     rng = np.random.default_rng(595)
     x, y = rng.standard_normal(50), rng.standard_normal(50)
     assert shared.squared_correlation(x, y) == float(np.corrcoef(x, y)[0, 1] ** 2)
@@ -556,7 +560,8 @@ def test_se_beta_effective_n_and_interval_coverage_worked_by_hand() -> None:
     10,000 (0.005 on its scale) is rho = 4. Effective N: a score of 0.5 at reference N 10,000
     is an N of 5,000, so a ratio of 1 to an observed 5,000. Beta: observed twice imputed,
     slope 2, in its MAF bin. Interval: |beta_imp - beta_obs| = beta_imp of 1..4 within
-    1.96 x SE 1 covers one of four."""
+    1.96 x SE 1 covers one of four. Effective N is production's (`precision.effective_n`),
+    from the code."""
     from benchmarks._variable_n_holdout import (
         beta_by_maf,
         beta_summary,
@@ -568,7 +573,7 @@ def test_se_beta_effective_n_and_interval_coverage_worked_by_hand() -> None:
     rho = se_ratio(np.array([0.02]), np.array([1.0]), np.array([0.01]),
                    np.array([2_500.0]), np.array([10_000.0]))
     assert rho.tolist() == pytest.approx([4.0])
-    assert effective_n_ratio(np.array([0.5]), np.array([10_000.0]),
+    assert effective_n_ratio(np.array([127], dtype=np.uint8), np.array([10_000.0]),
                              np.array([5_000.0])).tolist() == [1.0]
     imputed = np.array([1.0, 2.0, 3.0, 4.0])
     assert beta_summary(imputed, 2 * imputed)["slope"] == pytest.approx(2.0)
@@ -778,12 +783,11 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
     monkeypatch.setattr(driver, "_evaluate_blocks", fake)
     store = {"blocks": {"R": ["1/a", "1/b"], "E": ["2/c"], "S": {}}}
     harness = type("H", (), {"store": type("S", (), {"label": "EUR"})})()
-    out = driver.evaluate_store(harness, store, Tolerances(), draws=0, seed=595,
-                                inputs_approved=True)
+    out = driver.evaluate_store(harness, store, Tolerances(), seed=595, inputs_approved=True)
     assert seen == [["1/a", "1/b"], ["1/a", "1/b", "2/c"]]
     assert out["pass"] == 2 and out["extension"] == {"needed": True, "used": True, "blocks": 1}
     with pytest.raises(ValueError, match="extension"):
-        driver.evaluate_store(harness, {"blocks": {"R": [], "S": {}}}, Tolerances(), draws=0,
+        driver.evaluate_store(harness, {"blocks": {"R": [], "S": {}}}, Tolerances(),
                               seed=595, inputs_approved=True)
 
 
@@ -824,12 +828,14 @@ def _hits(count: int, scheme: str, **extra: object) -> list[dict]:
 
 
 def _summarize(table: np.ndarray, draws: int = 0) -> dict:
+    """`summarize` under the approved tolerances, but for ``draws`` bootstrap draws (only
+    1,000 is approved), every band's production share small."""
     from benchmarks._variable_n_holdout import Tolerances
     from benchmarks.benchmark_completion_calibration_variable_n import summarize
 
-    return summarize(table, Tolerances(), production={"fills": 0, "share": None},
-                     controls_identical=True, inputs_approved=True, ineligible=[],
-                     draws=draws, seed=595)
+    return summarize(table, Tolerances(bootstrap_draws=draws),
+                     production={"fills": 1, "share": _SMALL}, controls_identical=True,
+                     inputs_approved=True, ineligible=[], seed=595)
 
 
 def test_t6_counts_each_scheme_s_own_hits_at_full_n_and_never_pools() -> None:
@@ -843,7 +849,7 @@ def test_t6_counts_each_scheme_s_own_hits_at_full_n_and_never_pools() -> None:
         *_hits(30, "contiguous", klass="C"),
         *_hits(30, "contiguous", rule="old"),
     ])
-    out = _summarize(table)
+    out = _summarize(table, draws=20)
     t6 = out["signal"]["T6"]
     assert t6["by_scheme"] == {"scattered": "pass", "contiguous": "inconclusive"}
     assert out["verdict"]["evidence"]["T6"] == "inconclusive"
@@ -907,14 +913,106 @@ def test_a_failure_is_uncertain_only_while_its_interval_reaches_the_threshold() 
     assert "T4" not in out["verdict"]["uncertain"]
 
 
-def test_controls_are_evidence_only_when_both_classes_were_compared() -> None:
-    """Identity under both rules is shown only by compared controls of class B and C: a
-    class with none compared is absent evidence (None), never True."""
+def test_controls_are_evidence_only_when_both_classes_were_compared_in_each_scheme() -> None:
+    """Identity under both rules is shown only by controls of class B and C compared on
+    held-out targets in each scheme: a class or scheme with none is absent evidence
+    (None), never True."""
     from benchmarks.benchmark_completion_calibration_variable_n import control_evidence
 
-    assert control_evidence({"B": 2, "C": 1}) is True
-    assert control_evidence({"B": 0, "C": 3}) is None
-    assert control_evidence({"C": 3}) is None
+    both = {"B": 2, "C": 1}
+    assert control_evidence({"scattered": both, "contiguous": both}) is True
+    assert control_evidence({"scattered": both, "contiguous": {"B": 1, "C": 0}}) is None
+    assert control_evidence({"scattered": both}) is None
+    assert control_evidence({"scattered": {"C": 3}, "contiguous": both}) is None
+
+
+def _passing(scheme: str, rule: str, n_high: int = 400, n_mid: int = 200) -> list[dict]:
+    """Targets that meet every gate, over 5 blocks and 3 Analyses: ``n_high`` scored 1
+    (code 254) whose truth is the fill plus noise of SD 0.3 (achieved about 0.99), and
+    ``n_mid`` scored 0.7008 (code 178) achieving about 0.78. SE is the fill's on the
+    reference scale (rho 1), so beta's slope is about 1 and coverage high."""
+    rng = np.random.default_rng([595, len(scheme), len(rule)])
+    rows = []
+    for k in range(n_high + n_mid):
+        x = rng.normal(0, 3)
+        mid = k >= n_high
+        code, r2 = (178, 178 / 254) if mid else (254, 1.0)
+        noise = rng.normal(0, 3 * np.sqrt(1 / 0.78 - 1)) if mid else rng.normal(0, 0.3)
+        rows.append({"scheme": scheme, "rule": rule, "ai": k % 3, "block_id": f"1/b{k % 5}",
+                     "row": k, "code": code, "fill_z": x * np.sqrt(r2), "z_obs": x + noise,
+                     "z_tilde_obs": x + noise, "fill_se": 0.01 / np.sqrt(r2)})
+    return rows
+
+
+def test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws() -> None:
+    """Targets meeting every gate in both schemes, with 1,000 draws: PASS. The same with one
+    T5 mid-band target, covered, in place of the 200: T5's mid band holds one target (the
+    review's 1/1), short of 200 targets, 5 pairs and 3 Analyses, so it is inconclusive and
+    so is the verdict, though the target is perfect; T3, T4 and T5's high band are judged on
+    their own populations. With 50 draws, not the approved 1,000, the same gates pass but
+    the verdict is never PASS."""
+    rows = [r for s in SCHEMES_ for rule in ("corrected", "old") for r in _passing(s, rule)]
+    out = _summarize(_targets(rows), draws=1000)
+    m = out["measures"]["corrected/scattered/variable_n/full"]
+    assert m["coverage_mid"]["n"] == 200 and m["gates"]["T5_mid"]["enough"] is True, "fixture"
+    assert {t: m[t] for t in ("T1", "T2", "T3", "T4", "T5_high", "T5_mid", "T5")} == dict.fromkeys(
+        ("T1", "T2", "T3", "T4", "T5_high", "T5_mid", "T5"), "pass")
+    assert out["verdict"]["verdict"] == "PASS", out["verdict"]
+
+    fewer = _summarize(_targets(rows), draws=50)
+    assert fewer["measures"]["corrected/scattered/variable_n/full"]["T5"] == "pass"
+    assert fewer["verdict"]["verdict"] == "INCONCLUSIVE"
+
+    lone = [r for s in SCHEMES_ for rule in ("corrected", "old")
+            for r in _passing(s, rule, n_mid=1)]
+    out = _summarize(_targets(lone), draws=50)
+    m = out["measures"]["corrected/scattered/variable_n/full"]
+    assert (m["coverage_mid"]["covered"], m["coverage_mid"]["n"]) == (1, 1)
+    gate = m["gates"]["T5_mid"]
+    assert (gate["targets"], gate["clusters"], gate["analyses"], gate["enough"]) == (
+        1, 1, 1, False)
+    assert (m["T5_high"], m["T5_mid"], m["T5"]) == ("pass", "inconclusive", "inconclusive")
+    assert out["verdict"]["evidence"]["T5"] == "inconclusive"
+
+
+def test_a_gate_without_its_interval_does_not_pass() -> None:
+    """A gate whose point estimate passes on enough targets still needs its interval: with
+    no bootstrap draw it is inconclusive in the verdict's cell, and so is T6."""
+    rows = [r for s in SCHEMES_ for r in _passing(s, "corrected")]
+    m = _summarize(_targets(rows), draws=0)
+    cell = m["measures"]["corrected/scattered/variable_n/full"]
+    assert cell["gates"]["T3"]["enough"] is True and cell["median_rho"] is not None
+    assert cell["T3"] == "inconclusive" and cell["T5_high"] == "inconclusive"
+    assert m["signal"]["T6"]["by_scheme"]["scattered"] == "inconclusive"
+
+
+SCHEMES_ = ("scattered", "contiguous")
+
+
+def test_controls_with_no_held_out_target_are_not_evidence(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When every pair is left unmasked (too few tags once masked), B and C have no target
+    to compare under either rule: none of them is counted as compared, so the controls are
+    no evidence (the review's repro counted both as identical)."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    source, panel = _study(tmp_path / "study", genome, control_b=True)
+    store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    with driver.open_harness(store) as harness:
+        harness.min_eligible = 4
+        classes = {harness.analysis_index(a): k for a, k in (("even", "B"), ("flat", "C"))}
+        ids = ["lown", "even", "flat"]
+        runs = {r: list(harness.complete(ids, harness.block_ids(), r, "scattered"))
+                for r in driver.RULES}
+        assert driver.control_mismatches(runs["old"], runs["corrected"], classes) == (
+            [], {"B": 1, "C": 1}), "fixture: held out, both are compared"
+        monkeypatch.setattr(driver, "min_observed_points", lambda: 100)
+        runs = {r: list(harness.complete(ids, harness.block_ids(), r, "scattered"))
+                for r in driver.RULES}
+    assert all(run.held == [] for rs in runs.values() for run in rs)
+    assert driver.control_mismatches(runs["old"], runs["corrected"], classes) == (
+        [], {"B": 0, "C": 0})
 
 
 # ── The plan: selection and the evaluation gate (protocol §5, §10) ───────────────────────
@@ -1352,7 +1450,8 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     assert result["production"] == {"fills": 0, "share": None}
     assert result["extension"] == {"needed": True, "used": False, "blocks": 0}
     offered = result["verdict"]
-    assert result["controls_compared"] == {"B": 2, "C": 2}
+    assert result["controls_compared"] == dict.fromkeys(("scattered", "contiguous"),
+                                                         {"B": 1, "C": 1})
     assert offered["controls_identical"] is True and offered["inputs_approved"] is True
     assert offered["verdict"] == "INCONCLUSIVE"
     assert offered["evidence"]["T6"] == "inconclusive"
