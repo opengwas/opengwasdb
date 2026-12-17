@@ -205,3 +205,133 @@ def test_with_nothing_hidden_the_harness_completes_as_production_does(
     done = StoreInput("EUR", completed, tmp_path / "prod" / "panel", "EUR", genome, None)
     with pytest.raises(ValueError, match="Observed-Only"), open_harness(done):
         pass
+
+
+# ── Seam 4: independent comparisons ──────────────────────────────────────────────────────
+
+
+def test_each_target_is_filled_skipped_gated_undefined_or_unscored() -> None:
+    """Five targets of one pair: row 3 filled, row 5 below the floor, the rest unfilled. What
+    the unfilled are depends on the pair's r alone: below 0.7 the gate, None or NaN an
+    undefined r, at or above 0.7 a fill production did not keep (no score)."""
+    from benchmarks._variable_n_holdout import classify
+
+    rows, filled, below = np.array([3, 5, 7, 9]), np.array([3]), np.array([5])
+    assert classify(rows, filled, below, 0.9, 0.7).tolist() == [
+        "filled", "below_floor", "not_scored", "not_scored"]
+    assert classify(rows, filled, below, 0.5, 0.7).tolist() == [
+        "filled", "below_floor", "gate", "gate"]
+    for r in (None, float("nan")):
+        assert classify(rows, filled, below, r, 0.7).tolist() == [
+            "filled", "below_floor", "undefined_r", "undefined_r"]
+
+
+def test_truths_and_fills_meet_on_the_reference_n_scale() -> None:
+    """A fill of Z 2 scored 1 (code 254) imputes z~ = 2; one scored 0.25 (code 64 decodes
+    to 0.2520) imputes 2 / sqrt(0.2520). Its truth z 3 at N 2,500 against a reference N
+    of 10,000 is z~ = 3 x 2 = 6. A zero score is counted and given no z~, never divided by."""
+    from benchmarks._variable_n_holdout import reference_scale
+
+    out = reference_scale(
+        fill_z=np.array([2.0, 2.0, 2.0]), code=np.array([254, 64, 0]),
+        z_obs=np.array([3.0, 3.0, 3.0]), n_obs=np.array([2_500.0, 10_000.0, 2_500.0]),
+        n_ref=np.array([10_000.0, 10_000.0, 10_000.0]),
+    )
+    assert out["imp"][0] == pytest.approx(2.0)
+    assert out["imp"][1] == pytest.approx(2.0 / np.sqrt(64 / 254))
+    assert np.isnan(out["imp"][2]) and out["zero_score"].tolist() == [False, False, True]
+    assert out["obs"].tolist() == pytest.approx([6.0, 3.0, 6.0])
+
+
+def _orthogonal(n: int, achieved: float) -> tuple[np.ndarray, np.ndarray]:
+    """Two zero-mean series whose squared correlation is ``achieved`` exactly: x of +-1
+    and y = x + a e, e orthogonal to x, so r^2 = 1 / (1 + a^2)."""
+    x = np.tile([1.0, -1.0, 1.0, -1.0], n // 4)
+    e = np.tile([1.0, 1.0, -1.0, -1.0], n // 4)
+    return x, x + np.sqrt(1 / achieved - 1) * e
+
+
+def test_achieved_against_predicted_by_band_with_sparse_bands_set_apart() -> None:
+    """Three bands of predicted r2: 200 targets at code 254 (1.0) achieving 0.98, 200 at
+    code 216 (0.8504) achieving 0.5, and 100 at code 152 (0.5984), too few to judge. Over
+    5 pairs of 3 Analyses: the first band passes (overstatement 0.02, under the proposed
+    0.05), the second fails (0.3504 over the proposed 0.05), the third is sparse and outside
+    the mean error, which is (200 x 0.02 + 200 x 0.3504) / 400 = 0.1852."""
+    from benchmarks._variable_n_holdout import Tolerances, band_calibration
+
+    x1, y1 = _orthogonal(200, 0.98)
+    x2, y2 = _orthogonal(200, 0.5)
+    x3, y3 = _orthogonal(100, 0.9)
+    r2 = np.concatenate([np.full(200, 1.0), np.full(200, 216 / 254), np.full(100, 152 / 254)])
+    clusters = np.tile(np.arange(5), 100)
+    analyses = clusters % 3
+    out = band_calibration(r2, np.concatenate([x1, x2, x3]), np.concatenate([y1, y2, y3]),
+                           clusters, analyses, Tolerances(), "scattered")
+    bands = {b["lo"]: b for b in out["bands"]}
+    assert bands[0.95]["achieved"] == pytest.approx(0.98) and bands[0.95]["status"] == "pass"
+    assert bands[0.8]["achieved"] == pytest.approx(0.5) and bands[0.8]["status"] == "fail"
+    assert bands[0.5]["n"] == 100 and bands[0.5]["status"] == "sparse"
+    assert out["error"] == pytest.approx((200 * 0.02 + 200 * (216 / 254 - 0.5)) / 400)
+    assert out["T1"] == "fail" and out["T2"] == "fail"
+
+
+def test_se_beta_and_interval_coverage_worked_by_hand() -> None:
+    """SE: an imputed 0.02 scored 1 against an observed 0.01 at N 2,500 of a reference
+    10,000 (0.005 on its scale) is rho = 4. Beta: observed twice imputed, slope 2. Interval:
+    |beta_imp - beta_obs| = beta_imp of 1..4 within 1.96 x SE 1 covers one of four."""
+    from benchmarks._variable_n_holdout import beta_summary, interval_coverage, se_ratio
+
+    rho = se_ratio(np.array([0.02]), np.array([1.0]), np.array([0.01]),
+                   np.array([2_500.0]), np.array([10_000.0]))
+    assert rho.tolist() == pytest.approx([4.0])
+    imputed = np.array([1.0, 2.0, 3.0, 4.0])
+    assert beta_summary(imputed, 2 * imputed)["slope"] == pytest.approx(2.0)
+    coverage = interval_coverage(imputed, 2 * imputed, np.ones(4))
+    assert (coverage["covered"], coverage["n"]) == (1, 4)
+    assert coverage["share"] == pytest.approx(0.25)
+
+
+def test_signal_errors_count_false_and_missed_hits_with_their_denominators() -> None:
+    """Four targets: imputed Z 6 / observed 6 (a true hit), 6 / 1 (false: observed p above
+    1e-5), 1 / 6 (missed) and an unfilled one observed at 7 (missed). Two imputed hits are
+    under the 20 T6 needs, so T6 is inconclusive, never a pass."""
+    from benchmarks._variable_n_holdout import Tolerances, signal_errors
+
+    out = signal_errors(np.array([True, True, True, False]),
+                        np.array([6.0, 6.0, 1.0, np.nan]), np.array([6.0, 1.0, 6.0, 7.0]),
+                        Tolerances())
+    assert (out["imputed_hits"], out["false_hits"]) == (2, 1)
+    assert (out["observed_hits"], out["missed_hits"]) == (3, 2)
+    assert out["T6"] == "inconclusive"
+
+
+@pytest.mark.parametrize(
+    ("evidence", "controls", "inputs", "want"),
+    [
+        ({"T1": "pass", "T2": "pass", "T3": "pass", "T4": "pass", "T5": "pass", "T6": "pass"},
+         True, True, "PASS"),
+        ({"T1": "pass", "T2": "pass", "T3": "pass", "T4": "pass", "T5": "pass"},
+         True, True, "INCONCLUSIVE"),
+        ({"T1": "pass", "T2": "pass", "T3": "pass", "T4": "pass", "T5": "pass",
+          "T6": "inconclusive"}, True, True, "INCONCLUSIVE"),
+        ({"T1": "pass", "T2": "pass", "T3": "pass", "T4": "pass", "T5": "pass", "T6": "pass"},
+         None, True, "INCONCLUSIVE"),
+        ({"T1": "pass", "T2": "pass", "T3": "pass", "T4": "pass", "T5": "pass", "T6": "pass"},
+         True, False, "INCONCLUSIVE"),
+        ({"T1": "fail", "T2": "pass", "T3": "sparse", "T4": "pass", "T5": "pass",
+          "T6": "pass"}, True, True, "FAIL"),
+    ],
+    ids=["all-pass", "t6-absent", "t6-inconclusive", "controls-unknown", "inputs-unapproved",
+         "one-fail"],
+)
+def test_a_verdict_passes_only_on_complete_evidence(
+    evidence: dict[str, str], controls: bool | None, inputs: bool, want: str
+) -> None:
+    """The offered verdict: PASS only when every T is a pass, the controls were identical
+    under both rules and the inputs approved; any fail is FAIL; anything else, absent,
+    sparse or inconclusive, is INCONCLUSIVE. It is offered for the owner, not asserted."""
+    from benchmarks._variable_n_holdout import verdict
+
+    out = verdict(evidence, controls_identical=controls, inputs_approved=inputs)
+    assert out["verdict"] == want
+    assert "owner" in out["status"]

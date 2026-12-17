@@ -11,10 +11,14 @@ offered for the owner to agree, never asserted.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+import json
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
 
 import numpy as np
+from scipy.stats import norm
 
 from opengwasdb.completion.block import BlockReaderFactory, ObservedRead
 from opengwasdb.completion.ld_panel import LDBlock
@@ -116,3 +120,241 @@ def masking_reader(
         return indices, masked
 
     return factory  # type: ignore[return-value]
+
+
+# ── Comparisons (protocol §7-§8): fills and truths only ─────────────────────────────────
+
+#: Predicted-r2 bands, the #579 calibration's (`benchmark_completion_calibration.BINS`).
+BINS = (0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 1.01)
+#: What became of each hidden target.
+OUTCOMES = ("filled", "below_floor", "gate", "undefined_r", "not_scored")
+#: The step of an r2_pred code (spec: an r2 of 1 is code 254); computed here, not decoded
+#: by the code under test.
+_R2_STEP = 254.0
+
+
+@dataclass(frozen=True)
+class Tolerances:
+    """The **proposed** tolerances of protocol §8 (decision D1): configurable, recorded with
+    every result, and not approved until the owner agrees them."""
+
+    status: str = "proposed, not approved (protocol §8, decision D1)"
+    #: T1: overstatement (predicted - achieved) for bands from 0.8, and from 0.5 to 0.8;
+    #: understatement in either.
+    over_high: float = 0.05
+    over_mid: float = 0.10
+    under: float = 0.10
+    #: T2: the target-weighted mean |achieved - predicted| over evaluated bands from 0.5.
+    error: Mapping[str, float] = field(
+        default_factory=lambda: {"scattered": 0.05, "contiguous": 0.08}
+    )
+    #: T3: median rho for predicted from 0.5.
+    se_ratio: tuple[float, float] = (0.90, 1.20)
+    #: T4: slope of observed on imputed beta, predicted from 0.8.
+    beta_slope: tuple[float, float] = (0.90, 1.10)
+    #: T5: interval coverage, predicted from 0.8, and from 0.6 to 0.8.
+    coverage_high: float = 0.92
+    coverage_mid: float = 0.80
+    #: T6: false imputed hits as a share of imputed hits, judged on at least this many.
+    false_hit_share: float = 0.05
+    min_imputed_hits: int = 20
+    hit_p: float = 5e-8
+    null_p: float = 1e-5
+    #: A band is judged only with this many targets, pairs and Analyses; else sparse.
+    min_band_targets: int = 200
+    min_band_clusters: int = 5
+    min_band_analyses: int = 3
+    #: A sparse band holding this share of production-shaped fills makes T1 inconclusive.
+    sparse_production_share: float = 0.05
+    #: Verdict targets: n_obs / N_ref at least this (decision D2), panel MAF at least this.
+    full_n: float = 0.9
+    maf_min: float = 0.01
+
+    @classmethod
+    def from_json(cls, path: Path) -> Tolerances:
+        data = json.loads(Path(path).read_text())
+        for key in ("se_ratio", "beta_slope"):
+            if key in data:
+                data[key] = tuple(data[key])
+        return cls(**data)
+
+    def to_dict(self) -> dict[str, Any]:
+        out = asdict(self)
+        out["error"] = dict(self.error)
+        return out
+
+
+def classify(
+    rows: np.ndarray, filled: np.ndarray, below: np.ndarray, pearson_r: float | None,
+    min_cor: float,
+) -> np.ndarray:
+    """Each hidden target's `OUTCOMES`: filled; skipped below the Analysis's floor; or,
+    unfilled, by the pair's r: below ``min_cor`` the gate, None or NaN undefined, else a fill
+    production did not keep (its code 0, or not a storable Z and SE)."""
+    out = np.full(len(rows), "not_scored", dtype="<U11")
+    if pearson_r is None or not np.isfinite(pearson_r):
+        out[:] = "undefined_r"
+    elif pearson_r < min_cor:
+        out[:] = "gate"
+    out[np.isin(rows, below)] = "below_floor"
+    out[np.isin(rows, filled)] = "filled"
+    return out
+
+
+def reference_scale(
+    fill_z: np.ndarray, code: np.ndarray, z_obs: np.ndarray, n_obs: np.ndarray,
+    n_ref: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Fills and truths on the reference-N scale (protocol §7). The fit's imputed z~ is a
+    fill's Z over sqrt(r2), since Z = z~ sqrt(r2) (ADR 0116 d3); the truth's
+    z~ = z sqrt(N_ref / n). A fill scored 0 has no z~ and is flagged, never divided by."""
+    r2 = np.asarray(code, dtype=np.float64) / _R2_STEP
+    zero = r2 <= 0
+    imp = np.full(len(r2), np.nan)
+    imp[~zero] = np.asarray(fill_z, dtype=np.float64)[~zero] / np.sqrt(r2[~zero])
+    obs = np.asarray(z_obs, dtype=np.float64) * np.sqrt(np.asarray(n_ref) / np.asarray(n_obs))
+    return {"r2": r2, "imp": imp, "obs": obs, "zero_score": zero}
+
+
+def _r2(x: np.ndarray, y: np.ndarray) -> float:
+    if len(x) < 2 or np.std(x) == 0 or np.std(y) == 0:
+        return float("nan")
+    return float(np.corrcoef(x, y)[0, 1] ** 2)
+
+
+def band_calibration(
+    r2: np.ndarray, imp: np.ndarray, obs: np.ndarray, clusters: np.ndarray,
+    analyses: np.ndarray, tol: Tolerances, scheme: str,
+    production_share: Mapping[float, float] | None = None,
+) -> dict[str, Any]:
+    """Achieved r2, the squared correlation of imputed and true z~, by band of predicted r2
+    (T1), and their target-weighted mean error over the bands from 0.5 (T2). A band with
+    too few targets, pairs or Analyses is ``sparse`` and outside T2. A sparse band from 0.5
+    that holds a large share of production's fills (``production_share`` by band ``lo``)
+    makes T1 inconclusive. Bands below 0.5 are reported only."""
+    bands: list[dict[str, Any]] = []
+    total, weight, t1 = 0.0, 0, "pass"
+    for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
+        m = (r2 >= lo) & (r2 < hi)
+        band: dict[str, Any] = {
+            "lo": lo, "hi": min(hi, 1.0), "n": int(m.sum()),
+            "clusters": int(len(np.unique(clusters[m]))),
+            "analyses": int(len(np.unique(analyses[m]))),
+        }
+        if (band["n"] < tol.min_band_targets or band["clusters"] < tol.min_band_clusters
+                or band["analyses"] < tol.min_band_analyses):
+            band["status"] = "sparse"
+            share = (production_share or {}).get(lo, 0.0)
+            if lo >= 0.5 and share >= tol.sparse_production_share and t1 != "fail":
+                t1 = "inconclusive"
+            bands.append(band)
+            continue
+        band["predicted"] = float(r2[m].mean())
+        band["achieved"] = _r2(imp[m], obs[m])
+        over = band["predicted"] - band["achieved"]
+        band["overstatement"] = over
+        if lo < 0.5:
+            band["status"] = "reported"
+        else:
+            limit = tol.over_high if lo >= 0.8 else tol.over_mid
+            band["status"] = "pass" if (over <= limit and -over <= tol.under) else "fail"
+            if band["status"] == "fail":
+                t1 = "fail"
+            total += band["n"] * abs(over)
+            weight += band["n"]
+        bands.append(band)
+    error = total / weight if weight else None
+    if error is None:
+        t2 = "absent"
+        t1 = "absent" if t1 == "pass" else t1
+    else:
+        t2 = "pass" if error <= tol.error[scheme] else "fail"
+    return {"bands": bands, "error": error, "T1": t1, "T2": t2}
+
+
+def se_ratio(
+    se_imp: np.ndarray, r2: np.ndarray, se_obs: np.ndarray, n_obs: np.ndarray,
+    n_ref: np.ndarray,
+) -> np.ndarray:
+    """rho = SE_imp sqrt(r2) / (SE_obs sqrt(n_obs / N_ref)): 1 where the imputed and observed
+    SE agree once both are put on the reference-N scale (protocol §7)."""
+    return (np.asarray(se_imp) * np.sqrt(r2)) / (
+        np.asarray(se_obs) * np.sqrt(np.asarray(n_obs) / np.asarray(n_ref))
+    )
+
+
+def beta_summary(beta_imp: np.ndarray, beta_obs: np.ndarray) -> dict[str, Any]:
+    """The OLS slope of observed on imputed beta, their r2, and the relative RMSE."""
+    n = int(len(beta_imp))
+    if n < 3 or np.std(beta_imp) == 0:
+        return {"n": n, "slope": None, "r2": None, "relative_rmse": None}
+    return {
+        "n": n,
+        "slope": float(np.polyfit(beta_imp, beta_obs, 1)[0]),
+        "r2": _r2(beta_imp, beta_obs),
+        "relative_rmse": float(
+            np.sqrt(np.mean((beta_imp - beta_obs) ** 2)) / np.sqrt(np.mean(beta_obs**2))
+        ),
+    }
+
+
+def interval_coverage(
+    beta_imp: np.ndarray, beta_obs: np.ndarray, se_imp: np.ndarray
+) -> dict[str, Any]:
+    """The share of targets with |beta_imp - beta_obs| <= 1.96 SE_imp (ADR 0116's
+    coverage): interval coverage, apart from fill coverage."""
+    covered = int(np.sum(np.abs(beta_imp - beta_obs) <= 1.96 * se_imp))
+    n = int(len(beta_imp))
+    return {"covered": covered, "n": n, "share": covered / n if n else None}
+
+
+def signal_errors(
+    filled: np.ndarray, z_fill: np.ndarray, z_obs: np.ndarray, tol: Tolerances
+) -> dict[str, Any]:
+    """False imputed hits (imputed p < `hit_p`, observed p > `null_p`) over imputed hits,
+    and missed hits (observed p < `hit_p`, imputed p > `null_p` or not filled) over observed
+    hits. T6 judges the false share, and is inconclusive on too few imputed hits."""
+    hit, null = norm.isf(tol.hit_p / 2), norm.isf(tol.null_p / 2)
+    z_fill = np.where(filled, z_fill, 0.0)
+    imputed_hit = filled & (np.abs(z_fill) > hit)
+    observed_hit = np.abs(z_obs) > hit
+    false = imputed_hit & (np.abs(z_obs) < null)
+    missed = observed_hit & (~filled | (np.abs(z_fill) < null))
+    out: dict[str, Any] = {
+        "targets": int(len(z_obs)), "imputed_hits": int(imputed_hit.sum()),
+        "false_hits": int(false.sum()), "observed_hits": int(observed_hit.sum()),
+        "missed_hits": int(missed.sum()),
+    }
+    if out["imputed_hits"] < tol.min_imputed_hits:
+        out["T6"] = "inconclusive"
+    else:
+        share = out["false_hits"] / out["imputed_hits"]
+        out["false_hit_share"] = share
+        out["T6"] = "pass" if share <= tol.false_hit_share else "fail"
+    return out
+
+
+#: The measures a PASS needs, every one of them.
+REQUIRED = ("T1", "T2", "T3", "T4", "T5", "T6")
+
+
+def verdict(
+    evidence: Mapping[str, str], *, controls_identical: bool | None,
+    inputs_approved: bool | None,
+) -> dict[str, Any]:
+    """The verdict offered for one ancestry: FAIL where any measure fails; PASS only where
+    every `REQUIRED` measure passes, the controls were identical under both rules and the
+    inputs were approved; INCONCLUSIVE otherwise (absent, sparse or inconclusive)."""
+    missing = [t for t in REQUIRED if t not in evidence]
+    if any(v == "fail" for v in evidence.values()):
+        out = "FAIL"
+    elif (missing or any(evidence[t] != "pass" for t in REQUIRED)
+          or controls_identical is not True or inputs_approved is not True):
+        out = "INCONCLUSIVE"
+    else:
+        out = "PASS"
+    return {
+        "verdict": out, "evidence": dict(evidence), "absent": missing,
+        "controls_identical": controls_identical, "inputs_approved": inputs_approved,
+        "status": "offered for the owner's agreement; tolerances proposed (D1)",
+    }
