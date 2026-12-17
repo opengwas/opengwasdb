@@ -44,6 +44,10 @@ class PeakSampler:
     of readings taken, so a record can say how finely its peak was resolved. A value
     held for less than ``interval`` between two readings is missed: a peak is a lower
     bound. ``observe``, when given, sees each reading as it is taken.
+
+    A reading that raises stops the thread and is kept as ``error``: a supervisor polls
+    ``failed`` while the block runs, and leaving the block raises it, so a lost monitor
+    never passes as a quiet one.
     """
 
     def __init__(
@@ -56,6 +60,7 @@ class PeakSampler:
         self._stop = threading.Event()
         self.peak = 0.0
         self.samples = 0
+        self.error: BaseException | None = None
 
     def _take(self) -> None:
         value = self._probe()
@@ -71,12 +76,26 @@ class PeakSampler:
         return self
 
     def _run(self) -> None:
-        while not self._stop.wait(self._interval):
-            self._take()
+        try:
+            while not self._stop.wait(self._interval):
+                self._take()
+        except BaseException as error:  # kept, then raised on exit: never swallowed
+            self.error = error
+
+    @property
+    def failed(self) -> BaseException | None:
+        """The reading's error, or a thread that stopped without being asked to."""
+        if self.error is not None:
+            return self.error
+        if not self._thread.is_alive() and not self._stop.is_set():
+            return RuntimeError("the sampler thread stopped")
+        return None
 
     def __exit__(self, *exc: object) -> None:
         self._stop.set()
         self._thread.join(timeout=2.0)
+        if self.error is not None:
+            raise RuntimeError(f"a sampler reading failed: {self.error}") from self.error
         self._take()
 
 
@@ -95,20 +114,45 @@ class RssSampler(PeakSampler):
         return self.peak
 
 
+def children(pid: int) -> list[int]:
+    """``pid``'s children, read from every one of its tasks' `children` file: a child is
+    listed under the thread that forked it, so the leader's file alone misses a pool's
+    or another thread's. A task that exits between reads is skipped."""
+    found: list[int] = []
+    try:
+        tasks = list(Path(f"/proc/{pid}/task").iterdir())
+    except (FileNotFoundError, ProcessLookupError):
+        return found
+    for task in tasks:
+        try:
+            found += [int(child) for child in (task / "children").read_text().split()]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return found
+
+
+def descendants(pid: int) -> list[int]:
+    """Every live descendant of ``pid`` (`children`, recursively)."""
+    out: list[int] = []
+    stack = children(pid)
+    while stack:
+        current = stack.pop()
+        out.append(current)
+        stack.extend(children(current))
+    return out
+
+
 def tree_rss_bytes(pid: int) -> int:
     """RSS of ``pid`` and every live descendant, from `/proc` (Linux only): a completion
     forks its workers, so its memory is the tree's. Shared pages a fork has not yet
     copied count once in each process, so the sum can exceed the memory in use; it never
     falls short of it, which is the side a budget must err on. A process that exits
     between reads is skipped."""
-    total, stack = 0, [pid]
-    while stack:
-        current = stack.pop()
+    total = 0
+    for current in [pid, *descendants(pid)]:
         try:
             with open(f"/proc/{current}/statm") as fh:
                 total += int(fh.read().split()[1]) * _PAGE_BYTES
-            with open(f"/proc/{current}/task/{current}/children") as fh:
-                stack.extend(int(child) for child in fh.read().split())
         except (FileNotFoundError, ProcessLookupError):
             continue
     return total

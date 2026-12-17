@@ -221,20 +221,40 @@ def _literal(value: float | None) -> float:
 
 _Z, _SE, _X_SE = _literal(_TAG.z), _literal(_TAG.se), _literal(_EXCEPTION.se)
 #: The fill's score code, and what ADR 0116 makes of it at the fill's literals.
-_CODE = 201
-_EFFECTIVE_N = 20000.0 * _CODE / 254
-_FILL_SE = _literal(_FILL.se_scale) / math.sqrt(2 * 0.1 * 0.9 * _EFFECTIVE_N)
+#: The sparse fill's score code and z, as the verified frozen baseline holds them (the fit's
+#: output, which no formula of the world gives).
+_CODE, _FILL_Z = 201, -0.974609375
+
+
+def _fill_se(code: int) -> float:
+    """ADR 0116's SE of the sparse fill at score ``code``: s / sqrt(2pq N r)."""
+    return _literal(_FILL.se_scale) / math.sqrt(2 * 0.1 * 0.9 * 20000.0 * code / 254)
 
 
 def _found(probe: bench.Probe, **changes: Any) -> dict[str, Any]:
     """The answer the Store Reader gives where the release is right, then ``changes``."""
-    right = {"variant_index": 1, "analysis_index": 1, "association_status": probe.kind,
-             "z": probe.z, "se": probe.se, "beta": 0.0, "pval": 0.5, "eaf": probe.eaf,
-             "n": probe.n, "n_basis": probe.n_basis, "r2_pred": None, "effective_n": None}
+    z, se = probe.z, probe.se
     if probe.kind == "imputed":
-        right |= {"z": 1.0, "se": _FILL_SE, "r2_pred": _CODE / 254,
-                  "effective_n": _EFFECTIVE_N}
-    return right | changes
+        z, se = _FILL_Z, _fill_se(_CODE)
+    right = {"variant_index": 1, "analysis_index": int(probe.analysis_id[1:]),
+             "association_status": probe.kind, "z": z, "se": se, "pval": 0.5,
+             "eaf": probe.eaf, "n": probe.n, "n_basis": probe.n_basis, "r2_pred": None,
+             "effective_n": None}
+    if probe.kind == "imputed":
+        right |= {"r2_pred": _CODE / 254, "effective_n": 20000.0 * _CODE / 254}
+    found = right | changes
+    if "beta" not in changes:
+        # The reader's beta follows its z and SE: a changed z or SE is not also a bad beta.
+        z, se = found["z"], found["se"]
+        numbers = all(isinstance(v, float) for v in (z, se))
+        found["beta"] = z * se if numbers else 0.0
+    return found
+
+
+def _scored(code: int, **changes: Any) -> dict[str, Any]:
+    """The fill re-scored at ``code`` with its SE, effective N and beta made to agree."""
+    return _found(_FILL, r2_pred=code / 254, effective_n=20000.0 * code / 254,
+                  se=_fill_se(code), **changes)
 
 
 def test_a_probe_holding_its_literal_answer_passes() -> None:
@@ -246,7 +266,7 @@ def test_a_probe_holding_its_literal_answer_passes() -> None:
     assert bench.judge_probe(_TAG, near, "dense", _RESIDUAL) == []
     assert bench.judge_probe(_EXCEPTION, _found(_EXCEPTION), "dense", _RESIDUAL) == []
     assert bench.judge_probe(_FILL, _found(_FILL), "dense", _RESIDUAL) == []
-    near = _found(_FILL, se=_FILL_SE * 1.0035)
+    near = _found(_FILL, se=_fill_se(_CODE) * 1.0035)
     assert bench.judge_probe(_FILL, near, "dense", _RESIDUAL) == []
     assert bench.judge_probe(_ABSENT, None, None, _RESIDUAL) == []
 
@@ -269,22 +289,35 @@ def _without(probe: bench.Probe, field: str) -> dict[str, Any]:
     (_TAG, _found(_TAG, z=_Z + 2 / 1024), "dense", "z"),
     (_TAG, _found(_TAG, se=_SE * 1.01), "dense", "SE"),
     (_TAG, _found(_TAG, eaf=0.16), "dense", "EAF"),
-    (_TAG, _found(_TAG, eaf=None), "dense", "missing"),
+    (_TAG, _found(_TAG, eaf=None), "dense", "eaf None"),
     # N dropped from a crossover: the stored N gives way to the Analysis's fallback.
     (_TAG, _found(_TAG, n=None, n_basis=None), "dense", "N"),
     (_TAG, _found(_TAG, n_basis="fallback"), "dense", "N"),
     (_TAG, _found(_TAG), "overflow", "in overflow"),
     (_EXCEPTION, _found(_EXCEPTION, se=_X_SE * 1.001), "dense", "exactly"),
     (_EXCEPTION, _found(_EXCEPTION, z=149.999), "dense", "exactly"),
+    # Every reader field must be a valid value, not merely present (review, 17 Dec).
+    (_TAG, _found(_TAG, beta=None), "dense", "beta"),
+    (_TAG, _found(_TAG, beta="x"), "dense", "beta"),
+    (_TAG, _found(_TAG, beta=1.0), "dense", "beta"),
+    (_TAG, _found(_TAG, pval=-1.0), "dense", "p"),
+    (_TAG, _found(_TAG, pval=float("nan")), "dense", "p"),
+    (_TAG, _found(_TAG, analysis_index=-1), "dense", "Analysis index"),
+    (_TAG, _found(_TAG, analysis_index=None), "dense", "Analysis index"),
+    (_TAG, _found(_TAG, variant_index=-1), "dense", "variant index"),
     (_FILL, _found(_FILL, r2_pred=None), "dense", "score"),
+    # A fill re-scored with SE, effective N and beta made to agree: the score is pinned.
+    (_FILL, _scored(202), "dense", "score"),
+    (_FILL, _scored(254), "dense", "score"),
+    (_FILL, _found(_FILL, z=1.5), "dense", "z"),
     (_FILL, _found(_FILL, r2_pred=1.5), "dense", "score"),
     (_FILL, _found(_FILL, r2_pred=0.5 + 1e-9), "dense", "no code"),
     # A score moved without its effective N and SE, and each of those moved alone.
     (_FILL, _found(_FILL, r2_pred=150 / 254), "dense", "effective N"),
     (_FILL, _found(_FILL, effective_n=1.0), "dense", "effective N"),
     (_FILL, _found(_FILL, effective_n=None), "dense", "effective N"),
-    (_FILL, _found(_FILL, se=None), "dense", "SE"),
-    (_FILL, _found(_FILL, se=_FILL_SE * 1.006), "dense", "SE"),
+    (_FILL, _found(_FILL, se=None), "dense", "se None"),
+    (_FILL, _found(_FILL, se=_fill_se(_CODE) * 1.006), "dense", "SE"),
     (_FILL, _found(_FILL, eaf=0.12), "dense", "EAF"),
     (_FILL, _found(_FILL, z=None), "dense", "z"),
     (_FILL, _found(_FILL, association_status="observed"), "dense", "status"),
@@ -324,11 +357,50 @@ def _frozen(text: str) -> dict[str, Any]:
     return record
 
 
+def _fresh(text: str) -> dict[str, Any]:
+    """Fresh evidence: the 18 runs as `run` would write them today, without the frozen
+    record's annotation."""
+    record = _frozen(text)
+    record.pop("annotation")
+    return record
+
+
+def _redigest(record: dict[str, Any]) -> None:
+    """Each world's internal digests made to agree with its reference again, as a fresh
+    run's own would: they authenticate nothing."""
+    for world in record.get("workloads", {}).values():
+        world["reference_sha256"] = bench.digest(world["reference"])
+        for run in world["runs"]:
+            run["reference_sha256"] = world["reference_sha256"]
+
+
 def test_the_frozen_baseline_is_a_complete_baseline(frozen_text: str) -> None:
-    """The committed file itself: every world, worker count and repetition, every budget,
-    every reference re-judged from its recorded cells, every derived figure worked again,
-    and its annotation moved no measured value."""
-    assert bench.baseline_problems(_frozen(frozen_text)) == []
+    """The committed file itself, by the digest pinned in the harness: every world, worker
+    count and repetition, every budget, every reference re-judged from its recorded cells,
+    every derived figure worked again; and its runs, as fresh evidence, are the trusted
+    answers."""
+    assert bench.FROZEN_RAW_SHA256 == (
+        "e1f19e57653fb7e88a97d70f77bce9abf5eb3a269f5a554df98c2270cf70c15d")
+    assert bench.frozen_problems(_frozen(frozen_text)) == []
+    assert bench.fresh_problems(_fresh(frozen_text), _frozen(frozen_text)) == []
+
+
+def test_the_frozen_check_needs_the_pinned_digest_annotation_and_scope(
+    frozen_text: str,
+) -> None:
+    """Deleting the annotation does not skip the raw digest, nor does a scope without its
+    criteria pass; a measured value moved fails the pinned digest."""
+    for spoil, refused in (
+        (lambda r: r.pop("annotation"), "annotation"),
+        (lambda r: r["annotation"].update(raw_sha256="0" * 64), "annotation"),
+        (lambda r: r["scope"].pop("criteria"), "scope"),
+        (lambda r: r["scope"]["criteria"].update(regression_s=0.5), "scope"),
+        (lambda r: _run_of(r)["complete"]["result"].update(n_imputed=0), "raw"),
+    ):
+        record = _frozen(frozen_text)
+        spoil(record)
+        problems = bench.frozen_problems(record)
+        assert any(refused in p for p in problems), (refused, problems)
 
 
 _SPARSE = ("workloads", "sparse")
@@ -360,7 +432,7 @@ def _probe_of(record: dict[str, Any], case: str) -> dict[str, Any]:
     (lambda r: _probe_of(r, "target_filled").update(found={}), "no association"),
     (lambda r: _probe_of(r, "target_filled")["found"].pop("se"), "lacks ['se']"),
     (lambda r: _probe_of(r, "target_filled")["found"].update(effective_n=1.0), "effective N"),
-    (lambda r: _probe_of(r, "target_filled")["found"].update(se=None), "SE None"),
+    (lambda r: _probe_of(r, "target_filled")["found"].update(se=None), "se None"),
     # A wrong cell whose record still says it passed: the record's verdict is not trusted.
     (lambda r: _probe_of(r, "observed_tag")["found"].update(z=0.0), "recorded []"),
     (lambda r: _probe_of(r, "observed_tag").update(cpra="1:1:A:G"), "the probe is"),
@@ -368,6 +440,9 @@ def _probe_of(record: dict[str, Any], case: str) -> dict[str, Any]:
     (lambda r: _reference_of(r).pop("top_hit_counts"), "no top_hit_counts"),
     (lambda r: _reference_of(r)["quality"].update(rows=[]), "no completion_quality rows"),
     (lambda r: _reference_of(r)["manifests"]["dense"].pop("encoding"), "no encoding"),
+    # Validation evidence is explicit, and quality and counts cover the world.
+    (lambda r: _reference_of(r)["validate"].pop("failed"), "validate"),
+    (lambda r: _reference_of(r)["observed_view"].pop("failures"), "check-observed-view"),
 ])
 def test_a_reference_is_judged_alone(frozen_text: str, change: Any, refused: str) -> None:
     """Each reference must pass by itself: agreeing runs that all fail a check, or all
@@ -388,7 +463,14 @@ def _run_of(record: dict[str, Any], index: int = 0) -> dict[str, Any]:
 _OVER = 4 * 1024**3 + 1
 
 
-@pytest.mark.parametrize(("change", "refused"), [
+def _setup_of(record: dict[str, Any]) -> dict[str, Any]:
+    setup: dict[str, Any] = _at(record, *_SPARSE, "setup", "invocation")
+    return setup
+
+
+#: Each spoil, and what both checks name: the frozen record's (`frozen_problems`) and a
+#: fresh one's, whose internal digests are made to agree again (`fresh_problems`).
+_SPOILS = [
     (lambda r: r["workloads"].pop("dense"), "worlds"),
     (lambda r: _at(r, *_SPARSE, "runs").pop(), "runs (workers, repetition)"),
     (lambda r: _run_of(r, 1).update(rep=0, n_workers=1), "runs (workers, repetition)"),
@@ -396,29 +478,118 @@ _OVER = 4 * 1024**3 + 1
     (lambda r: r.update(reps=2), "reps 2"),
     (lambda r: r["thread_env"].update(OPENBLAS_NUM_THREADS="4"), "thread_env"),
     (lambda r: r["machine_after"].update(cpus=8), "not one machine"),
-    (lambda r: r.pop("scope"), "no scope"),
-    (lambda r: r["scope"]["counters"].pop("write_bytes"), "no scope"),
+    (lambda r: r.pop("replay"), "replay"),
+    (lambda r: r.update(argv=["run", 3]), "argv"),
+    (lambda r: r.pop("scope"), "scope"),
+    (lambda r: r["scope"]["counters"].pop("write_bytes"), "scope"),
     # Each limit, on each kind of invocation, judged at its last sampled peak.
     (lambda r: _run_of(r)["complete"]["invocation"].update(peak_tree_rss_bytes=_OVER),
      "completion: tree RSS"),
     (lambda r: _run_of(r)["reference"]["invocation"].update(wall_s=300.5),
      "reference: ran past 300 s"),
-    (lambda r: _at(r, *_SPARSE, "setup", "invocation").update(peak_scratch_bytes=_OVER),
-     "setup: scratch"),
-    (lambda r: _run_of(r)["complete"]["invocation"].update(rss_samples=0), "no RSS"),
-    (lambda r: _run_of(r).update(reference_sha256="other"), "another answer"),
+    (lambda r: _setup_of(r).update(peak_scratch_bytes=_OVER), "setup: scratch"),
+    (lambda r: _run_of(r)["complete"]["invocation"].update(rss_samples=0), "samples"),
+    (lambda r: _setup_of(r).update(scratch_samples=0), "samples"),
+    # Resource evidence that is not a reading: NaN, Infinity, negative, missing.
+    (lambda r: _setup_of(r).update(wall_s=float("nan")), "not a finite"),
+    (lambda r: _setup_of(r).update(peak_scratch_bytes=-1), "not a finite"),
+    (lambda r: _run_of(r)["complete"]["invocation"].update(peak_tree_rss_bytes=-5),
+     "not a finite"),
+    (lambda r: _run_of(r)["reference"]["invocation"].update(wall_s=float("inf")),
+     "not a finite"),
+    (lambda r: _run_of(r)["reference"]["invocation"].pop("loadavg_start"), "invocation"),
+    (lambda r: _run_of(r)["complete"]["phases"]["complete_hybrid"].update(
+        wall_s=float("nan")), "NaN or Infinity"),
     (lambda r: _run_of(r)["reference"].update(problems=["validate failed"]), "failed"),
     (lambda r: _run_of(r)["complete"].pop("shard_writes"), "lacks ['shard_writes']"),
-    (lambda r: _at(r, *_SPARSE, "reference", "quality", "rows").pop(),
-     "reference_sha256 is not"),
     (lambda r: _at(r, *_SPARSE, "setup").update(inputs_sha256=""), "inputs digest"),
-])
-def test_check_refuses_a_record_that_is_not_the_complete_baseline(
+    (lambda r: _at(r, *_SPARSE, "setup").update(inputs_sha256="g" * 64), "inputs digest"),
+    (lambda r: _run_of(r)["complete"]["result"].update(n_imputed=0), "result"),
+    (lambda r: _run_of(r)["complete"]["result"].pop("n_overflow"), "result"),
+    (lambda r: _reference_of(r)["validate"].pop("failed"), "validate"),
+    (lambda r: _probe_of(r, "target_filled")["found"].update(
+        beta=None, pval=-1.0, variant_index=-1, analysis_index=-1), "p"),
+]
+
+
+@pytest.mark.parametrize(("change", "refused"), _SPOILS)
+def test_the_frozen_check_refuses_a_spoiled_record(
     frozen_text: str, change: Any, refused: str,
 ) -> None:
     record = _frozen(frozen_text)
     change(record)
-    problems = bench.baseline_problems(record)
+    problems = bench.frozen_problems(record)
+    assert any(refused in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize(("change", "refused"), _SPOILS)
+def test_the_fresh_check_refuses_spoiled_evidence_whose_digests_agree(
+    frozen_text: str, change: Any, refused: str,
+) -> None:
+    record = _fresh(frozen_text)
+    change(record)
+    _redigest(record)
+    problems = bench.fresh_problems(record, _frozen(frozen_text))
+    assert any(refused in problem for problem in problems), problems
+
+
+def _rescore(record: dict[str, Any]) -> None:
+    """The sparse fill re-scored 201 -> 202 with its SE, effective N and beta made to
+    agree, and its record's verdict too."""
+    found = _probe_of(record, "target_filled")["found"]
+    se = _fill_se(202)
+    found.update(r2_pred=202 / 254, effective_n=20000.0 * 202 / 254, se=se,
+                 beta=found["z"] * se)
+
+
+def _counts_emptied(record: dict[str, Any]) -> None:
+    _reference_of(record)["top_hit_counts"].update(dense={}, overflow={})
+
+
+#: The reviewers' answer probes: a frozen record so changed fails its pinned digest, and
+#: fresh evidence, digests made to agree, the trusted answers object for object.
+_ANSWERS: list[Any] = [
+    lambda r: _reference_of(r)["quality"].update(rows=[[0]]),
+    lambda r: _reference_of(r)["quality"]["rows"].pop(),
+    _counts_emptied,
+    lambda r: _reference_of(r)["top_hit_counts"]["dense"].update(n_hits_5e4=[0] * 32),
+    _rescore,
+]
+
+
+@pytest.mark.parametrize("change", _ANSWERS)
+def test_a_changed_answer_fails_the_pinned_digest_and_the_trusted_answers(
+    frozen_text: str, change: Any,
+) -> None:
+    record = _frozen(frozen_text)
+    change(record)
+    assert any("pinned raw" in p for p in bench.frozen_problems(record))
+    record = _fresh(frozen_text)
+    change(record)
+    _redigest(record)
+    problems = bench.fresh_problems(record, _frozen(frozen_text))
+    assert any("answers differ" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(("change", "refused"), [
+    # Answers that are consistent with themselves, but not the trusted ones.
+    (_rescore, "answers differ"),
+    (lambda r: [run["complete"]["result"].update(n_imputed=0)
+                for run in _at(r, *_SPARSE, "runs")], "result"),
+    (lambda r: _at(r, *_SPARSE, "setup").update(inputs_sha256="a" * 64), "other inputs"),
+    (lambda r: _reference_of(r)["quality"]["rows"].reverse(), "answers differ"),
+    (lambda r: _probe_of(r, "observed_tag")["found"].update(variant_index=7), "answers differ"),
+    (lambda r: r.update(annotation={"raw_sha256": bench.FROZEN_RAW_SHA256}), "annotat"),
+])
+def test_fresh_evidence_must_give_the_trusted_answers(
+    frozen_text: str, change: Any, refused: str,
+) -> None:
+    """A fresh record is held to the verified frozen one, object for object: its own
+    digests, recomputed, authenticate nothing."""
+    record = _fresh(frozen_text)
+    change(record)
+    _redigest(record)
+    problems = bench.fresh_problems(record, _frozen(frozen_text))
     assert any(refused in problem for problem in problems), problems
 
 
@@ -435,9 +606,9 @@ def test_a_moved_measurement_is_refused_by_its_phases_and_the_raw_digest(
     the record no longer hashes to the raw bytes `run` wrote."""
     record = _frozen(frozen_text)
     change(record)
-    problems = bench.baseline_problems(record)
+    problems = bench.frozen_problems(record)
     assert any("not its" in p for p in problems), problems
-    assert any("not the raw" in p for p in problems), problems
+    assert any("raw" in p for p in problems), problems
 
 
 def test_the_record_says_which_counters_overlap_and_which_are_partial(
@@ -491,7 +662,7 @@ def test_an_invocation_over_its_budget_is_killed_while_it_runs(
     held.mkdir()
     (held / "bytes").write_bytes(b"x" * 4096)
     result = tmp_path / "result.json"
-    with pytest.raises(SystemExit, match=f"killed, {breach}"):
+    with pytest.raises(SystemExit, match=f"stopped, {breach}"):
         bench.invoke(["child", "setup", "--workload", "tiny", "--world", str(tmp_path / "w")],
                      tmp_path / "scratch", tmp_path / "log", result, also=(held,))
     assert not result.exists()
@@ -510,3 +681,91 @@ def test_a_limit_passed_after_the_last_check_is_refused_at_exit(
     monkeypatch.setattr(bench, "_dir_bytes", lambda root: next(readings))
     with pytest.raises(SystemExit, match="over budget at exit, scratch 2.00 GiB"):
         bench.invoke(["--help"], tmp_path / "scratch", tmp_path / "log", tmp_path / "r.json")
+
+
+def test_a_failed_sampler_reading_stops_the_invocation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A scratch reading that fails while the child runs invalidates the run: the child is
+    killed and the error named, even though the exit reading would succeed."""
+    calls = iter([0, *[OSError("disk vanished")] * 1, *[0] * 10000])
+
+    def reading(root: Path) -> int:
+        value = next(calls)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setitem(bench.SAMPLING, "scratch_s", 0.01)
+    monkeypatch.setattr(bench, "_dir_bytes", reading)
+    result = tmp_path / "result.json"
+    with pytest.raises(SystemExit, match="sampler failed.*disk vanished"):
+        bench.invoke(["child", "setup", "--workload", "tiny", "--world", str(tmp_path / "w")],
+                     tmp_path / "scratch", tmp_path / "log", result)
+    assert not result.exists()
+
+
+def test_a_peak_sampler_raises_what_its_probe_raised() -> None:
+    """A reading that raises on the sampler's thread is raised when the block is left,
+    not lost with the thread."""
+    import threading
+
+    from benchmarks._rss import PeakSampler
+
+    raised = threading.Event()
+    readings = iter([1.0])
+
+    def probe() -> float:
+        for value in readings:
+            return value
+        raised.set()
+        raise ValueError("no statm")
+
+    with pytest.raises(RuntimeError, match="no statm"):
+        with PeakSampler(probe, 0.001):
+            assert raised.wait(5), "the thread's second reading was taken"
+
+
+def test_a_child_spawned_by_another_thread_is_a_descendant() -> None:
+    """Descendants are read from every task's `children`, not the leader's alone: a pool
+    or a thread that forks is in the tree whose RSS is held to the budget."""
+    import os
+    import subprocess
+    import threading
+
+    from benchmarks._rss import descendants
+
+    spawned: list[subprocess.Popen[bytes]] = []
+    ready, done = threading.Event(), threading.Event()
+
+    def spawn() -> None:
+        # The thread stays alive: a child is listed under the task that forked it only
+        # while that task lives (an exiting thread's children go to the leader).
+        spawned.append(subprocess.Popen(["sleep", "30"]))
+        ready.set()
+        done.wait(10)
+
+    thread = threading.Thread(target=spawn)
+    thread.start()
+    try:
+        assert ready.wait(10)
+        assert spawned[0].pid in descendants(os.getpid())
+    finally:
+        done.set()
+        thread.join()
+        spawned[0].kill()
+        spawned[0].wait()
+
+
+def test_a_known_world_s_fresh_reference_is_pinned_to_the_trusted_one(
+    frozen_text: str,
+) -> None:
+    """`run` holds a known world's reference to the verified frozen one before it reports
+    a run without problems; an unknown world (the tiny smoke) has no pin."""
+    trusted = _frozen(frozen_text)
+    ref = copy.deepcopy(_reference_of(trusted))
+    assert bench.pinned_problems("sparse", ref, trusted) == []
+    assert bench.pinned_problems("tiny", ref, trusted) == []
+    _probe_of({"workloads": {"sparse": {"reference": ref}}}, "target_filled")["found"].update(
+        pval=0.25)
+    assert any("pval" in p for p in bench.pinned_problems("sparse", ref, trusted))

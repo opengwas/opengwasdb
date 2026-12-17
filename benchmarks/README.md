@@ -1357,13 +1357,29 @@ new `WORK/runs/<stamp>`; each release is deleted after its reference
 (`--keep-releases` keeps them). Each invocation's log and result stay under `--logs`.
 The record holds the run's argv and a `replay` command with its paths as placeholders.
 
-**Checking a baseline.** `check RECORD` exits non-zero unless the record is a complete
-baseline: the ruling's protocol (`sparse`, `dense` and `no-crossover`, 1 and 2 workers,
-3 repetitions, each once), BLAS at one thread, one machine throughout, every setup,
-completion and reference invocation inside the budget at its last sampled peaks, every
-reference complete and passing alone with its probes judged again, every run giving its
-world's answer, each summary, shard write table, headline and variation worked again from
-the phases, and a `scope` saying what each counter counts. It approves no performance.
+**Checking a baseline.** `check` (the default) holds the committed record to the SHA-256
+of the 18 runs' record as `run` wrote it, pinned in the harness (`FROZEN_RAW_SHA256`,
+`e1f19e57…0c15d`, verified against the archived per-run records by both reviews of
+17 Dec): it refuses the record unless, without `scope` and `annotation`, it hashes to that
+digest, its annotation names it, and its `scope` is the harness's, criteria included.
+`check --fresh` holds a new run's record to that verified one: the ruling's protocol
+(`sparse`, `dense` and `no-crossover`, 1 and 2 workers, 3 repetitions, each once), the
+same world inputs, each world's reference equal object for object (every probe's every
+field, the ordered quality rows, Top-Hit Counts, both validators' full verdicts, arrays,
+tables and manifests), each run giving that answer and the same completion result. Both
+also refuse what a record's own evidence cannot carry: NaN or Infinity, a resource
+reading that is negative or missing, no samples, a peak past the budget, a digest that is
+not hex, an `argv` or `replay` that is not a `run` command, a probe whose reader fields are
+not valid values, a derived figure that is not its phases'. A record's own digests
+authenticate nothing. `run` holds each known world's reference to the frozen one before
+it reports a run without problems. The `tiny` world is a smoke of `run` only: `check`
+refuses its record, which is not the protocol. Neither command approves performance.
+
+**What the probes can and cannot tell.** A fill's score code and z are the fit's output,
+pinned from the verified baseline; its SE and effective N follow from them by ADR 0116.
+Every Analysis of these worlds has a reference N equal to its declared 20,000, so the
+probes cannot tell the largest-stored-N rule from the declared N; #596 holds distinct
+values.
 
 **What belongs downstream** (ruling of 17 Dec). No code here compares a candidate with
 the baseline. #592 checks matched host, configuration, cache protocol, repetitions,

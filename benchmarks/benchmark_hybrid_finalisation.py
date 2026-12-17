@@ -54,14 +54,19 @@ Linux only: `/proc/<pid>/statm`, `/proc/<pid>/task/<pid>/children`, `/proc/self/
 
     pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py run \\
         --work WORK --workers 1 2 --reps 3 --out OUT.json
-    pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check OUT.json
+    pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check \\
+        docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
+    pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check --fresh OUT.json
 
 `run` refuses an `--out` or `--logs` that exists; each run's directory is new under
 `WORK/runs/<stamp>` and its release is deleted once its reference is taken
 (`--keep-releases` keeps them); worlds under `WORK/worlds` are reused only after
-`_hybrid_world.verify_world` reads every file again. `check` refuses a record that is not
-a complete baseline (`baseline_problems`): it approves no performance. Comparing a
-candidate with the baseline belongs to #592-#594 (``SCOPE``).
+`_hybrid_world.verify_world` reads every file again. A known world's reference must be
+the frozen baseline's, object for object, before a run reports no problems. `check`
+refuses a record that is not the frozen baseline, by the raw digest pinned here
+(`frozen_problems`); `check --fresh` holds a fresh run to it, answers and results object
+for object (`fresh_problems`). Neither approves performance: comparing a candidate's
+costs with the baseline's belongs to #592-#594 (``SCOPE``).
 """
 
 from __future__ import annotations
@@ -93,6 +98,7 @@ import numpy as np
 from benchmarks._artifact import commit, tree_fingerprint, write_artifact
 from benchmarks._hybrid_world import WORKLOADS, World, build_world, not_imputed, verify_world
 from benchmarks._rss import PeakSampler, tree_rss_bytes
+from opengwasdb.model.record_values import is_sha256
 
 #: BLAS pools pinned so a worker count is the only parallelism (the `test` task's setting).
 THREAD_ENV = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
@@ -222,23 +228,24 @@ class Ledger:
     def writes_by_path(self) -> dict[str, dict[str, dict[str, int]]]:
         """``path -> array -> {writes, shards, bytes}``: each recorded write charged to the
         path that was running when the Store made it; metadata writes left out."""
-        from opengwasdb.store.arrays import array_key_of_store_key
+        from opengwasdb.store.arrays import ShardWriteRecorder
 
-        out: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+        slices: dict[str, list[tuple[str, int]]] = defaultdict(list)
         bounds = [*self.marks, (len(self.writes), "(outside)")]
         for (start, path), (stop, _) in zip(bounds, bounds[1:], strict=False):
-            for key, size in self.writes[start:stop]:
-                array = array_key_of_store_key(key)
-                if array is None:
-                    continue
-                entry = out[path].setdefault(array, {"writes": 0, "shards": set(), "bytes": 0})
-                entry["writes"] += 1
-                entry["shards"].add(key)
-                entry["bytes"] += size
-        return {
-            path: {a: {**e, "shards": len(e["shards"])} for a, e in sorted(arrays.items())}
-            for path, arrays in sorted(out.items())
-        }
+            slices[path] += self.writes[start:stop]
+        out: dict[str, dict[str, dict[str, int]]] = {}
+        for path, writes in sorted(slices.items()):
+            recorder = ShardWriteRecorder()
+            recorder.writes = writes
+            shards, sizes = recorder.chunk_writes(), recorder.bytes_written_by_array()
+            if shards:
+                out[path] = {
+                    array: {"writes": sum(keys.values()), "shards": len(keys),
+                            "bytes": sizes[array]}
+                    for array, keys in sorted(shards.items())
+                }
+        return out
 
     def report(self) -> dict[str, Any]:
         phases = {
@@ -534,6 +541,10 @@ class Probe:
     exact: bool = False
     reference_n: float | None = None
     se_scale: float | None = None
+    #: A fill's score code (of 254) and z: the fit's output, pinned from the verified
+    #: frozen baseline (``tiny``'s from its smoke run), since no formula of the world
+    #: gives them.
+    code: int | None = None
 
 
 def _observed(case: str, a: str, cpra: str, component: str, z: float, se: float, eaf: float,
@@ -541,11 +552,14 @@ def _observed(case: str, a: str, cpra: str, component: str, z: float, se: float,
     return Probe(case, a, cpra, "observed", component, z, se, eaf, n, basis, exact)
 
 
-def _fill(case: str, a: str, cpra: str, n_basis: str, eaf: float, s: float) -> Probe:
+def _fill(case: str, a: str, cpra: str, n_basis: str, eaf: float, s: float,
+          pinned: tuple[int, float]) -> Probe:
     """A fill of an Analysis whose reference N, and N, is the declared 20,000: no Analysis
-    of a world stores an N above it, and a varying N reaches it (``_hybrid_world``)."""
-    return Probe(case, a, cpra, "imputed", eaf=eaf, n=20000.0, n_basis=n_basis,
-                 reference_n=20000.0, se_scale=s)
+    of a world stores an N above it, and a varying N reaches it (``_hybrid_world``), so
+    these probes cannot tell ADR 0116's largest-stored-N rule from the declared N; #596
+    holds distinct values. ``pinned`` is its score code and z."""
+    return Probe(case, a, cpra, "imputed", z=pinned[1], eaf=eaf, n=20000.0,
+                 n_basis=n_basis, reference_n=20000.0, se_scale=s, code=pinned[0])
 
 
 def _probes(
@@ -554,16 +568,19 @@ def _probes(
     excluded: tuple[str, float, float, float], control: tuple[str, float, float, float],
     tag: tuple[str, float, float, float], values: dict[str, tuple[float, float, float]],
     target_eaf: float, scales: tuple[float, float],
+    pinned: tuple[tuple[int, float], tuple[int, float]],
 ) -> tuple[Probe, ...]:
     """A world's probes. Its block 0 holds them all: target ``j`` = 10, crossover sites
     ``j`` = 11 and the floor site ``j`` = 7, its first crossover ``j`` = 3 and its control.
     ``folded`` is where a crossover site lives once completed; ``scales`` are the two
-    fills' ``s`` (`Probe`), the filled Analysis's then the stored-N one's."""
+    fills' ``s`` (`Probe`), the filled Analysis's then the stored-N one's; ``pinned`` their
+    score codes and z."""
     a_fill, target, crossover = fill
     a_failed, failed_target = failed
     a_stored, n_stored, z_s, se_s, eaf_s = stored
     return (
-        _fill("target_filled", a_fill, target, "analysis_level", target_eaf, scales[0]),
+        _fill("target_filled", a_fill, target, "analysis_level", target_eaf, scales[0],
+              pinned[0]),
         _observed("crossover_in_filled_block", a_fill, crossover, folded,
                   *values["crossover_in_filled_block"], 20000.0, "analysis_level"),
         _observed("floor_crossover_in_filled_block", a_fill, floor, folded,
@@ -574,7 +591,7 @@ def _probes(
         _observed("crossover_with_stored_n", a_stored, crossover, folded, z_s, se_s, eaf_s,
                   n_stored, "stored"),
         _fill("target_filled_beside_stored_n", a_stored, target, "fallback", target_eaf,
-              scales[1]),
+              scales[1], pinned[1]),
         _observed("crossover_exception", exception[0], exception[1], folded, 150.0,
                   exception[2], exception[3], 20000.0, "analysis_level", exact=True),
         _observed("crossover_of_excluded_analysis", excluded[0], crossover, folded,
@@ -610,6 +627,7 @@ PROBES: dict[str, tuple[Probe, ...]] = {
                 "floor_crossover_in_filled_block": (4.7629, 0.011547, 0.25),
                 "crossover_in_failed_block": (4.7629, 0.016667, 0.1)},
         target_eaf=0.1, scales=(0.967187, 0.959753),
+        pinned=((201, -0.974609375), (194, -0.4111328125)),
     ),
     "dense": _probes(
         folded="dense",
@@ -624,6 +642,7 @@ PROBES: dict[str, tuple[Probe, ...]] = {
                 "floor_crossover_in_filled_block": (-2.6598, 0.014003, 0.15),
                 "crossover_in_failed_block": (4.8866, 0.010911, 0.3)},
         target_eaf=0.2, scales=(0.959746, 0.960733),
+        pinned=((201, 2.8115234375), (197, -1.7197265625)),
     ),
     "no-crossover": _probes(
         folded="overflow",
@@ -638,6 +657,7 @@ PROBES: dict[str, tuple[Probe, ...]] = {
                 "floor_crossover_in_filled_block": (-2.7835, 0.010206, 0.4),
                 "crossover_in_failed_block": (4.7629, 0.016667, 0.1)},
         target_eaf=0.1, scales=(0.97359, 0.959738),
+        pinned=((203, 2.654296875), (198, -3.1640625)),
     ),
     "tiny": _probes(
         folded="dense",
@@ -653,6 +673,7 @@ PROBES: dict[str, tuple[Probe, ...]] = {
                 "floor_crossover_in_filled_block": (0.9278, 0.014003, 0.15),
                 "crossover_in_failed_block": (-3.5258, 0.010911, 0.3)},
         target_eaf=0.1, scales=(0.937612, 0.95734),
+        pinned=((204, -2.8203125), (199, -4.5810546875)),
     ),
 }
 
@@ -702,7 +723,9 @@ def judge_probe(
     lacking = [field for field in READER_FIELDS if field not in found]
     if lacking:
         return [f"{where}: the record lacks {lacking}"]
-    problems = []
+    problems = [f"{where}: {problem}" for problem in _reader_value_problems(probe, found)]
+    if problems:
+        return problems
 
     def require(ok: bool, what: str) -> None:
         if not ok:
@@ -739,6 +762,43 @@ def judge_probe(
     return problems
 
 
+def _number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(
+        value)
+
+
+def _index(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _reader_value_problems(probe: Probe, found: dict[str, Any]) -> list[str]:
+    """Each reader field a value it can hold: indices whole and the Analysis's own, z,
+    SE, beta, p, EAF and N finite numbers in range, beta the reader's ``z SE`` (to
+    float rounding), and the basis and status text."""
+    problems = []
+    if not _index(found["variant_index"]):
+        problems.append(f"variant index {found['variant_index']!r}")
+    if found["analysis_index"] != int(probe.analysis_id[1:]) or not _index(
+            found["analysis_index"]):
+        problems.append(f"Analysis index {found['analysis_index']!r}, expected "
+                        f"{int(probe.analysis_id[1:])}")
+    for field in ("z", "se", "beta", "pval", "eaf", "n"):
+        if not _number(found[field]):
+            problems.append(f"{field} {found[field]!r} is not a finite number")
+    if problems:
+        return problems
+    if not 0 <= found["pval"] <= 1:
+        problems.append(f"p {found['pval']!r} outside [0, 1]")
+    if found["se"] <= 0 or found["n"] <= 0:
+        problems.append(f"SE {found['se']!r} or N {found['n']!r} not positive")
+    elif abs(found["beta"] / found["se"] - found["z"]) > 1e-6 * max(1.0, abs(found["z"])):
+        problems.append(f"beta {found['beta']!r} is not z {found['z']!r} times SE")
+    if not isinstance(found["n_basis"], str) or not isinstance(
+            found["association_status"], str):
+        problems.append("N basis or status is not text")
+    return problems
+
+
 def _judge_fill(probe: Probe, found: dict[str, Any], encoding: dict[str, Any],
                 require: Callable[[bool, str], None]) -> None:
     """A fill against ADR 0116's precision model: its score a code ``k / 254`` in (0, 1],
@@ -748,19 +808,20 @@ def _judge_fill(probe: Probe, found: dict[str, Any], encoding: dict[str, Any],
     from opengwasdb.encoding.r2_pred import R2_SCALE
 
     assert probe.eaf is not None and probe.reference_n is not None
-    assert probe.se_scale is not None
+    assert probe.se_scale is not None and probe.code is not None and probe.z is not None
     r2 = found["r2_pred"]
-    if r2 is None or not 0 < r2 <= 1:
+    if not _number(r2) or not 0 < r2 <= 1:
         require(False, f"score {r2!r}, expected one in (0, 1]")
         return
     code = round(r2 * R2_SCALE)
     require(r2 == code / R2_SCALE, f"score {r2!r} is no code of {R2_SCALE}")
+    require(code == probe.code, f"score code {code}, expected the pinned {probe.code}")
     expected_n = probe.reference_n * code / R2_SCALE
     effective = found["effective_n"]
     require(effective is not None and math.isclose(effective, expected_n, rel_tol=1e-12),
             f"effective N {effective!r}, expected {expected_n} (reference N x score)")
     z, se, eaf = found["z"], found["se"], found["eaf"]
-    require(z is not None and math.isfinite(z), f"z {z!r}, expected a number")
+    require(abs(z - probe.z) <= 1e-9, f"z {z!r}, expected the pinned {probe.z}")
     p = probe.eaf
     expected_se = probe.se_scale / math.sqrt(2 * p * (1 - p) * expected_n)
     bound = 2 * _se_half_step(encoding) + _SLACK
@@ -928,10 +989,11 @@ def reference_problems(ref: dict[str, Any], workload: str) -> list[str]:
     problems = [f"no {key}" for key in REFERENCE_KEYS if not ref.get(key)]
     if problems:
         return problems
-    if ref["validate"].get("ok") is not True or ref["validate"].get("failed"):
-        problems.append(f"validate failed: {ref['validate'].get('failed')}")
-    if ref["observed_view"].get("passed") is not True or ref["observed_view"].get("failures"):
-        problems.append(f"check-observed-view failed: {ref['observed_view'].get('failures')}")
+    # Both verdicts explicit and whole: a missing findings list is no passing check.
+    if ref["validate"] != {"ok": True, "failed": []}:
+        problems.append(f"validate failed or incomplete: {ref['validate']!r}")
+    if ref["observed_view"] != {"passed": True, "failures": []}:
+        problems.append(f"check-observed-view failed or incomplete: {ref['observed_view']!r}")
     if not ref["quality"].get("rows"):
         problems.append("no completion_quality rows")
     encodings = {component: ref["manifests"].get(name, {}).get("encoding")
@@ -1037,17 +1099,24 @@ def invoke(
         rss = PeakSampler(lambda: tree_rss_bytes(child.pid), SAMPLING["rss_s"])
         disk = PeakSampler(lambda: sum(_dir_bytes(p) for p in (scratch, *also)),
                            SAMPLING["scratch_s"])
-        with rss, disk:
-            while child.poll() is None:
-                breach = over_budget(time.perf_counter() - started, rss.peak, disk.peak)
-                if breach:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
-                    break
-                time.sleep(0.05)
+        try:
+            with rss, disk:
+                while child.poll() is None:
+                    failed = rss.failed or disk.failed
+                    breach = (f"a sampler failed: {failed}" if failed else
+                              over_budget(time.perf_counter() - started, rss.peak, disk.peak))
+                    if breach:
+                        break
+                    time.sleep(0.05)
+        except RuntimeError as error:  # a reading failed, seen as the samplers stopped
+            breach = breach or f"a sampler failed: {error}"
+        finally:
+            if child.poll() is None:  # whatever stopped the watch, the child goes with it
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
     wall = time.perf_counter() - started
     if breach:
-        raise SystemExit(f"{' '.join(argv[:2])}: killed, {breach}; see {log}")
+        raise SystemExit(f"{' '.join(argv[:2])}: stopped, {breach}; see {log}")
     breach = over_budget(wall, rss.peak, disk.peak)
     if breach:
         raise SystemExit(f"{' '.join(argv[:2])}: over budget at exit, {breach}; see {log}")
@@ -1172,6 +1241,11 @@ def run(args: argparse.Namespace, argv: list[str]) -> None:
     logs = args.logs or args.work / "logs" / stamp
     runs_root.mkdir(parents=True)
     logs.mkdir(parents=True)
+    trusted = None
+    if set(args.workloads) & set(PROTOCOL["workloads"]):
+        trusted = json.loads(FROZEN.read_text())
+        if frozen_problems(trusted):
+            raise SystemExit(f"{FROZEN} is not the frozen baseline: {frozen_problems(trusted)}")
     record: dict[str, Any] = {
         "issue": 591, "commit": commit(),
         "tree_fingerprint": tree_fingerprint(Path(__file__).resolve().parents[1]),
@@ -1198,6 +1272,8 @@ def run(args: argparse.Namespace, argv: list[str]) -> None:
                                   scratch, logs / f"{tag}-complete.log", logs / f"{tag}.json")
                 ref = invoke(["child", "reference", *common], scratch / "reference",
                              logs / f"{tag}-reference.log", logs / f"{tag}-reference.json")
+                if trusted is not None:  # a known world's answer is the verified one
+                    ref["problems"] += pinned_problems(name, ref["reference"], trusted)
                 if not args.keep_releases:
                     shutil.rmtree(release)
                 runs.append({"n_workers": workers, "rep": rep, "complete": measured,
@@ -1262,25 +1338,53 @@ SCOPE: dict[str, Any] = {
 }
 
 
+#: Where the frozen baseline lives, and the SHA-256 of its 18 runs' record as `run` wrote
+#: it (`591-logs/fix1/baseline.json`), verified against the archived per-run records by both
+#: reviews of 17 Dec. Pinned here, outside the file it authenticates.
+FROZEN = Path(__file__).resolve().parents[1] / (
+    "docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json")
+FROZEN_RAW_SHA256 = "e1f19e57653fb7e88a97d70f77bce9abf5eb3a269f5a554df98c2270cf70c15d"
+#: What every measured completion records (`complete_once`), and its result's counts.
+COMPLETE_KEYS = ("phases", "peak_rss_bytes", "rss_samples", "counters",
+                 "shard_writes_by_path", "result", "summary", "shard_writes", "headline",
+                 "invocation")
+RESULT_KEYS = ("n_variants", "n_analyses", "n_panel", "n_off_panel", "n_overflow",
+               "n_imputed", "n_below_floor")
+_READINGS = ("wall_s", "peak_tree_rss_bytes", "peak_scratch_bytes")
+_SAMPLE_COUNTS = ("rss_samples", "scratch_samples")
+
+
+def _nonfinite(value: Any, where: str = "") -> list[str]:
+    """Every path holding NaN or Infinity."""
+    if isinstance(value, dict):
+        return [p for k, v in value.items() for p in _nonfinite(v, f"{where}/{k}")]
+    if isinstance(value, list):
+        return [p for i, v in enumerate(value) for p in _nonfinite(v, f"{where}[{i}]")]
+    return [where] if isinstance(value, float) and not math.isfinite(value) else []
+
+
 def _invocation_problems(invocation: Any, where: str) -> list[str]:
-    fields = ("wall_s", "peak_tree_rss_bytes", "rss_samples", "peak_scratch_bytes",
-              "scratch_samples", "loadavg_start")
+    """An invocation's resource evidence: every reading a finite, non-negative number,
+    at least one sample of each kind, a start load, and the budget held."""
+    fields = (*_READINGS, *_SAMPLE_COUNTS, "loadavg_start")
     if not isinstance(invocation, dict) or any(f not in invocation for f in fields):
         return [f"{where}: no complete invocation record"]
-    problems = []
-    if invocation["rss_samples"] < 1 or invocation["scratch_samples"] < 1:
-        problems.append(f"{where}: no RSS or scratch sample")
+    bad = [f for f in _READINGS if not _number(invocation[f]) or invocation[f] < 0]
+    if bad:
+        return [f"{where}: {f} {invocation[f]!r} is not a finite, non-negative reading"
+                for f in bad]
+    problems = [f"{where}: {f} {invocation[f]!r}, expected whole samples >= 1"
+                for f in _SAMPLE_COUNTS
+                if not _index(invocation[f]) or invocation[f] < 1]
+    load = invocation["loadavg_start"]
+    if not isinstance(load, list) or len(load) != 3 or not all(
+            _number(v) and v >= 0 for v in load):
+        problems.append(f"{where}: loadavg_start {load!r} is not a load reading")
     breach = over_budget(invocation["wall_s"], invocation["peak_tree_rss_bytes"],
                          invocation["peak_scratch_bytes"])
     if breach:
         problems.append(f"{where}: {breach}")
     return problems
-
-
-#: What every measured completion records (`complete_once`).
-COMPLETE_KEYS = ("phases", "peak_rss_bytes", "rss_samples", "counters",
-                 "shard_writes_by_path", "result", "summary", "shard_writes", "headline",
-                 "invocation")
 
 
 def _run_problems(run_: dict[str, Any], w: World, answer: str) -> list[str]:
@@ -1293,10 +1397,14 @@ def _run_problems(run_: dict[str, Any], w: World, answer: str) -> list[str]:
     if lacking or "problems" not in ref:
         return [f"{where}: lacks {lacking or ['the reference problems']}"]
     problems = []
-    if run_.get("reference_sha256") != answer:
+    if not is_sha256(run_.get("reference_sha256")) or run_["reference_sha256"] != answer:
         problems.append(f"{where}: another answer than the world's")
     if ref["problems"]:
         problems.append(f"{where}: its reference failed: {ref['problems']}")
+    result = complete["result"]
+    if not isinstance(result, dict) or sorted(result) != sorted(RESULT_KEYS) or not all(
+            _index(v) for v in result.values()):
+        problems.append(f"{where}: result {result!r} is not the completion's counts")
     problems += _invocation_problems(complete["invocation"], f"{where}, completion")
     problems += _invocation_problems(ref.get("invocation"), f"{where}, reference")
     worked = {
@@ -1314,12 +1422,13 @@ def _workload_problems(record: dict[str, Any], name: str) -> list[str]:
     if record.get("dimensions") != w.record():
         return [f"dimensions {record.get('dimensions')}, not the workload's {w.record()}"]
     setup = record.get("setup") or {}
-    inputs = str(setup.get("inputs_sha256", ""))
-    problems = [] if len(inputs) == 64 else [f"setup records no inputs digest: {inputs!r}"]
+    problems = [] if is_sha256(setup.get("inputs_sha256")) else [
+        f"setup records no inputs digest: {setup.get('inputs_sha256')!r}"]
     problems += _invocation_problems(setup.get("invocation"), "setup")
     ref = record.get("reference") or {}
     problems += [f"reference: {problem}" for problem in reference_problems(ref, name)]
-    if digest(ref) != record.get("reference_sha256"):
+    if not is_sha256(record.get("reference_sha256")) or digest(ref) != record[
+            "reference_sha256"]:
         problems.append("reference_sha256 is not the recorded reference's digest")
     runs = record.get("runs") or []
     covered = sorted((r.get("n_workers"), r.get("rep")) for r in runs)
@@ -1329,49 +1438,115 @@ def _workload_problems(record: dict[str, Any], name: str) -> list[str]:
     world = World(Path(), w, Path(), Path(), Path(), Path())
     for run_ in runs:
         problems += _run_problems(run_, world, str(record.get("reference_sha256")))
+    results = {json.dumps((r.get("complete") or {}).get("result"), sort_keys=True)
+               for r in runs}
+    if len(results) > 1:
+        problems.append(f"the runs' result differs between runs: {sorted(results)}")
     if covered == wanted and not problems and record.get("variation") != variation(runs):
         problems.append("variation is not its runs'")
     return problems
 
 
-def _annotation_problems(record: dict[str, Any]) -> list[str]:
-    """A record annotated after it was measured must reproduce the bytes `run` wrote once
-    its ``scope`` and ``annotation`` are taken away: no measured value moved."""
-    if "annotation" not in record:
-        return []
-    raw = {k: v for k, v in record.items() if k not in ("scope", "annotation")}
-    found = hashlib.sha256((json.dumps(raw, indent=2) + "\n").encode()).hexdigest()
-    wanted = record["annotation"].get("raw_sha256")
-    return [] if found == wanted else [
-        f"without its annotation the record hashes to {found}, not the raw {wanted}"]
-
-
 def baseline_problems(record: dict[str, Any]) -> list[str]:
-    """Why ``record`` is not a complete baseline: another protocol, thread setting,
-    budget or machine mid-run; a world, worker count or repetition missing or repeated;
-    a run or setup past its budget, a reference failed, incomplete or differing; a derived
-    figure that is not its phases'; no scope; an annotation that moved a measured value.
-    Empty for a baseline. It judges no performance."""
-    problems = []
+    """Why ``record`` is not a complete baseline by its own evidence: another protocol,
+    thread setting, budget, machine mid-run or command; NaN or Infinity anywhere; a world,
+    worker count or repetition missing or repeated; a run or setup past its budget or
+    with malformed resource evidence; a reference failed, incomplete or differing; a
+    derived figure that is not its phases'; no scope. It trusts no digest of its own and
+    judges no performance: `frozen_problems` pins the frozen record, `fresh_problems`
+    holds a fresh one to it."""
+    problems = [f"NaN or Infinity at {path}" for path in _nonfinite(record)[:5]]
     for key, wanted in (("issue", 591), ("thread_env", THREAD_ENV), ("budget", BUDGET),
                         ("sampling", SAMPLING), ("reps", PROTOCOL["reps"]),
                         ("workers", list(PROTOCOL["workers"]))):
         if record.get(key) != wanted:
             problems.append(f"{key} {record.get(key)!r}, expected {wanted!r}")
+    argv = record.get("argv")
+    if not isinstance(argv, list) or not argv or argv[0] != "run" or not all(
+            isinstance(a, str) for a in argv):
+        problems.append(f"argv {argv!r} is not a recorded `run` command")
+    elif record.get("replay") != _replay(argv):
+        problems.append(f"replay {record.get('replay')!r} is not its argv's")
     machines = [record.get(m) or {} for m in ("machine_before", "machine_after")]
     if any(not m.get("host") for m in machines) or len(
             {(m.get("host"), m.get("cpus"), m.get("mem_total")) for m in machines}) != 1:
         problems.append(f"the machine is not one machine throughout: {machines}")
     scope = record.get("scope") or {}
     if sorted(scope.get("counters") or {}) != sorted(_FIELDS) or not all(
-            scope.get(k) for k in ("overlapping_counters", "partial_counters", "downstream")):
+            scope.get(k) for k in ("overlapping_counters", "partial_counters", "downstream",
+                                   "criteria")):
         problems.append("no scope saying what each counter counts and what is partial")
-    problems += _annotation_problems(record)
     worlds = record.get("workloads") or {}
     if sorted(worlds) != sorted(PROTOCOL["workloads"]):
         problems.append(f"worlds {sorted(worlds)}, expected {sorted(PROTOCOL['workloads'])}")
     for name in sorted(set(worlds) & set(PROTOCOL["workloads"])):
         problems += [f"{name}: {problem}" for problem in _workload_problems(worlds[name], name)]
+    return problems
+
+
+def _raw_sha256(record: dict[str, Any]) -> str:
+    """The digest of ``record`` as `run` writes it, without ``scope`` and ``annotation``."""
+    raw = {k: v for k, v in record.items() if k not in ("scope", "annotation")}
+    return hashlib.sha256((json.dumps(raw, indent=2) + "\n").encode()).hexdigest()
+
+
+def frozen_problems(record: dict[str, Any]) -> list[str]:
+    """Why ``record`` is not the frozen baseline: its measured bytes not the pinned raw
+    digest (`FROZEN_RAW_SHA256`), whatever its annotation says or lacks; an annotation
+    missing or naming another digest; a scope other than this harness's, criteria
+    included; and every check of `baseline_problems`."""
+    problems = []
+    found = _raw_sha256(record)
+    if found != FROZEN_RAW_SHA256:
+        problems.append(f"without scope and annotation the record hashes to {found}, not "
+                        f"the pinned raw {FROZEN_RAW_SHA256}")
+    annotation = record.get("annotation")
+    if not isinstance(annotation, dict) or annotation.get("raw_sha256") != FROZEN_RAW_SHA256:
+        problems.append(f"annotation {annotation!r} does not name the pinned raw digest")
+    if record.get("scope") != SCOPE:
+        problems.append("scope is not this harness's, criteria included")
+    return problems + baseline_problems(record)
+
+
+def pinned_problems(name: str, reference: dict[str, Any], trusted: dict[str, Any],
+                    ) -> list[str]:
+    """How ``reference`` differs from the verified frozen reference of world ``name``,
+    object for object; nothing for a world the frozen baseline does not hold."""
+    held = trusted["workloads"].get(name)
+    if held is None:
+        return []
+    return [f"{name}: answers differ from the verified baseline at {d}"
+            for d in differences(held["reference"], reference)]
+
+
+def fresh_problems(record: dict[str, Any], trusted: dict[str, Any]) -> list[str]:
+    """Why a fresh ``record`` is not a replay of the verified frozen baseline: ``trusted``
+    not the frozen record; an annotation; the checks of `baseline_problems`; and, world by
+    world, other inputs, a reference not the trusted one object for object (every probe's
+    every field, the ordered quality rows, counts, validation, arrays, tables and
+    manifests), a run's answer not the trusted digest, or a completion's result not the
+    trusted runs'."""
+    if frozen_problems(trusted):
+        return ["the trusted record is not the frozen baseline"]
+    problems = ["a fresh record carries an annotation"] if "annotation" in record else []
+    if record.get("scope") != SCOPE:
+        problems.append("scope is not this harness's, criteria included")
+    problems += baseline_problems(record)
+    worlds = record.get("workloads") or {}
+    for name, held in trusted["workloads"].items():
+        mine = worlds.get(name)
+        if not isinstance(mine, dict):
+            continue  # `baseline_problems` names it
+        if (mine.get("setup") or {}).get("inputs_sha256") != held["setup"]["inputs_sha256"]:
+            problems.append(f"{name}: other inputs than the trusted baseline's")
+        problems += pinned_problems(name, mine.get("reference") or {}, trusted)
+        answer, result = digest(held["reference"]), held["runs"][0]["complete"]["result"]
+        for run_ in mine.get("runs") or []:
+            where = f"{name} at {run_.get('n_workers')} worker(s), rep {run_.get('rep')}"
+            if run_.get("reference_sha256") != answer:
+                problems.append(f"{where}: another answer than the trusted one")
+            if (run_.get("complete") or {}).get("result") != result:
+                problems.append(f"{where}: result differs from the trusted {result}")
     return problems
 
 
@@ -1390,8 +1565,11 @@ def _parser() -> argparse.ArgumentParser:
     go.add_argument("--workers", nargs="+", type=int, default=list(PROTOCOL["workers"]))
     go.add_argument("--reps", type=int, default=PROTOCOL["reps"])
     go.add_argument("--keep-releases", action="store_true")
-    held = steps.add_parser("check", help="refuse a record that is not a complete baseline")
+    held = steps.add_parser("check", help="refuse a record that is not the frozen baseline, "
+                            "or with --fresh not a replay of it")
     held.add_argument("record", type=Path)
+    held.add_argument("--fresh", action="store_true",
+                      help="hold a fresh run's record to the verified frozen baseline")
     one = steps.add_parser("child", help="one bounded invocation (run's own)")
     one.add_argument("step", choices=("setup", "complete", "reference"))
     one.add_argument("--workload", required=True)
@@ -1410,11 +1588,14 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "run":
         run(args, given)
     else:
-        problems = baseline_problems(json.loads(args.record.read_text()))
+        record = json.loads(args.record.read_text())
+        problems = (fresh_problems(record, json.loads(FROZEN.read_text())) if args.fresh
+                    else frozen_problems(record))
         if problems:
             raise SystemExit(f"{args.record}: not a baseline ({len(problems)} problems):\n"
                              + "\n".join(problems))
-        print(f"{args.record}: a complete baseline; it approves no performance")
+        kind = "a replay of the frozen baseline" if args.fresh else "the frozen baseline"
+        print(f"{args.record}: {kind}; it approves no performance")
 
 if __name__ == "__main__":
     main()
