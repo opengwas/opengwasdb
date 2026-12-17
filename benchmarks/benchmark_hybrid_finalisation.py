@@ -57,6 +57,8 @@ Linux only: `/proc/<pid>/statm`, `/proc/<pid>/task/<pid>/children`, `/proc/self/
     pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check \\
         docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
     pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check --fresh OUT.json
+    pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py compare OUT.json \\
+        --out REPORT.json
 
 `run` refuses an `--out` or `--logs` that exists; each run's directory is new under
 `WORK/runs/<stamp>` and its release is deleted once its reference is taken
@@ -65,8 +67,9 @@ Linux only: `/proc/<pid>/statm`, `/proc/<pid>/task/<pid>/children`, `/proc/self/
 the frozen baseline's, object for object, before a run reports no problems. `check`
 refuses a record that is not the frozen baseline, by the raw digest pinned here
 (`frozen_problems`); `check --fresh` holds a fresh run to it, answers and results object
-for object (`fresh_problems`). Neither approves performance: comparing a candidate's
-costs with the baseline's belongs to #592-#594 (``SCOPE``).
+for object (`fresh_problems`). Neither approves performance. `compare` holds a candidate
+to it for #592 (`compare`): matched runs, the fold's writes per array and repetition, its
+partitions, regressions and costs; it approves no speedup either (``SCOPE``).
 """
 
 from __future__ import annotations
@@ -1649,6 +1652,196 @@ def fresh_problems(record: dict[str, Any], trusted: dict[str, Any]) -> list[str]
     return problems
 
 
+# ── #592: holding a candidate to the baseline ────────────────────────────────────────
+
+#: The categories the fold's whole-shard writes are charged to: its planes and the `n` grid.
+FOLD_WRITES = ("plane_writes", "n_grid")
+#: How far a median load may sit from the baseline's, as a ratio either way, before a
+#: comparison is inconclusive and needs a paired rerun: the ratio #591's first comparison
+#: gate applied (9b4a1129), kept so a load judged comparable then is judged so now.
+LOAD_RATIO = 2.0
+#: What a comparison concludes, whatever it finds (#592 owns no speed target; #593 does).
+COMPARISON_SCOPE = (
+    "approves nothing: it says whether a candidate is comparable with the frozen baseline, "
+    "its answers the baseline's, the fold's whole-shard writes held per array on every "
+    "repetition, its partition once per placement; it lists regressions, and costs before "
+    "and after; no speedup is accepted by it")
+
+
+def _fold_writes(run_: dict[str, Any]) -> dict[str, int]:
+    """A run's whole-shard writes per fold array (`FOLD_WRITES`), the `n` grid included."""
+    out: dict[str, int] = {}
+    for category in FOLD_WRITES:
+        for array, entry in run_["complete"]["shard_writes"].get(category, {}).items():
+            out[array] = out.get(array, 0) + entry["writes"]
+    return out
+
+
+def _matched_problems(baseline: dict[str, Any], candidate: dict[str, Any]) -> list[str]:
+    """What makes the two records incomparable: another host, CPU count or memory, other
+    thread settings, budget or sampling, or another cache protocol (a world built afresh
+    in one and reused in the other)."""
+    problems = []
+    for key in ("host", "cpus", "mem_total"):
+        held = {(record.get(m) or {}).get(key) for record in (baseline, candidate)
+                for m in ("machine_before", "machine_after")}
+        if len(held) != 1:
+            problems.append(f"machine {key}: {sorted(map(str, held))}, not one throughout")
+    for key in ("thread_env", "budget", "sampling", "workers", "reps"):
+        if baseline.get(key) != candidate.get(key):
+            problems.append(f"{key} {candidate.get(key)!r}, the baseline's {baseline.get(key)!r}")
+    for name, held in baseline["workloads"].items():
+        mine = (candidate.get("workloads") or {}).get(name) or {}
+        reused = (mine.get("setup") or {}).get("reused")
+        if not isinstance(reused, bool) or reused != held["setup"]["reused"]:
+            problems.append(f"{name}: setup reused {reused!r}, the baseline's "
+                            f"{held['setup']['reused']!r}: another cache protocol")
+    return problems
+
+
+def _write_problems(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
+                    where: str) -> tuple[list[str], dict[str, Any]]:
+    """#592's write criterion, array by array and repetition by repetition: no candidate
+    repetition writes a fold array more often than the baseline's most, and each fold
+    array's writes are the touched shards its cells were partitioned into, once each."""
+    allowed: dict[str, int] = {}
+    for run_ in b_runs:
+        for array, count in _fold_writes(run_).items():
+            allowed[array] = max(allowed.get(array, 0), count)
+    problems, table = [], {"baseline_max": allowed, "candidate": {}}
+    for run_ in c_runs:
+        found = _fold_writes(run_)
+        table["candidate"][str(run_["rep"])] = found
+        rep = f"{where}, repetition {run_['rep']}"
+        problems += [f"{rep}: {array} written {count} times, the baseline at most "
+                     f"{allowed.get(array, 0)}"
+                     for array, count in sorted(found.items()) if count > allowed.get(array, 0)]
+        problems += _partition_problems(run_, found, rep)
+    return problems, table
+
+
+def _partition_problems(run_: dict[str, Any], found: dict[str, int], rep: str) -> list[str]:
+    """The run's partition evidence: each placement partitioned once, and each fold
+    array's writes, and the shards they wrote, the shards its partition touched."""
+    counters = run_["complete"]["counters"]
+    partitions = {k: v for k, v in counters.items() if k.startswith("partitions[")}
+    if found and not partitions:
+        return [f"{rep}: the fold wrote {sorted(found)} but records no partition"]
+    problems = [f"{rep}: {key} is {count}, not one partition for the placement"
+                for key, count in sorted(partitions.items()) if count != 1]
+    shards = {array: entry["shards"] for category in FOLD_WRITES
+              for array, entry in run_["complete"]["shard_writes"].get(category, {}).items()}
+    for array, count in sorted(found.items()):
+        touched = counters.get(f"shard_groups[{array}]")
+        if not _index(touched) or count != touched or shards[array] != touched:
+            problems.append(f"{rep}: {array} wrote {count} times to {shards[array]} shards, "
+                            f"its partition touched {touched!r}")
+    return problems
+
+
+def _median_of(values: list[float]) -> float:
+    return float(np.median(values))
+
+
+def _time_figures(run_: dict[str, Any]) -> dict[str, float]:
+    """A run's figures a regression is judged on: each category's wall time, the total
+    and the combined finalisation."""
+    figures = {c: f["wall_s"] for c, f in run_["complete"]["summary"].items()}
+    head = run_["complete"]["headline"]
+    figures |= {"(total)": head["total_s"], "(combined finalisation)":
+                head["combined_finalisation_s"]}
+    return figures
+
+
+def _regressions(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
+                 where: str) -> list[str]:
+    """Each figure whose candidate median is slower than the baseline's by more than the
+    greater of `CRITERIA`'s fraction and seconds (#591 ruling)."""
+    names = sorted({n for r in [*b_runs, *c_runs] for n in _time_figures(r)})
+    out = []
+    for name in names:
+        before = _median_of([_time_figures(r).get(name, 0.0) for r in b_runs])
+        after = _median_of([_time_figures(r).get(name, 0.0) for r in c_runs])
+        allowed = max(CRITERIA["regression_fraction"] * before, CRITERIA["regression_s"])
+        if after - before > allowed:
+            out.append(f"{where}: {name} median {before:.3f} -> {after:.3f} s, slower by more "
+                       f"than {allowed:.3f} s")
+    return out
+
+
+def _load_problems(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
+                   where: str) -> list[str]:
+    out = []
+    for key in _LOADS:
+        before = _median_of([r["complete"]["invocation"][key][0] for r in b_runs])
+        after = _median_of([r["complete"]["invocation"][key][0] for r in c_runs])
+        if not before / LOAD_RATIO <= after <= before * LOAD_RATIO:
+            out.append(f"{where}: median {key} {after:.2f} against the baseline's "
+                       f"{before:.2f}, beyond {LOAD_RATIO}x; rerun paired")
+    return out
+
+
+def _costs(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Medians with ranges of what a run costs: time by category and in total, the
+    fold's and the whole run's I/O, and each invocation's peak RSS and scratch."""
+    def total(r: dict[str, Any], field: str, categories: tuple[str, ...] | None = None
+              ) -> float:
+        summary = r["complete"]["summary"]
+        return sum(f[field] for c, f in summary.items() if categories is None or c in categories)
+
+    fold = ("mapping", "prior_reads", "encoding", *FOLD_WRITES, "side_tables", "records")
+    return {
+        "time_s": {n: _spread([_time_figures(r).get(n, 0.0) for r in runs])
+                   for n in sorted({n for r in runs for n in _time_figures(r)})},
+        "io_bytes": {f"{scope}.{field}": _spread([total(r, field, cats) for r in runs])
+                     for scope, cats in (("run", None), ("fold", fold))
+                     for field in ("rchar", "wchar", "read_bytes", "write_bytes",
+                                   "shard_write_bytes")},
+        "peak_tree_rss_bytes": {step: _spread([r[step]["invocation"]["peak_tree_rss_bytes"]
+                                               for r in runs])
+                                for step in ("complete", "reference")},
+        "peak_scratch_bytes": {step: _spread([r[step]["invocation"]["peak_scratch_bytes"]
+                                              for r in runs])
+                               for step in ("complete", "reference")},
+    }
+
+
+def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """``candidate`` held to the frozen ``baseline`` for #592. ``refused``: the baseline is
+    not the frozen one, the candidate is no replay of it (`fresh_problems`: protocol,
+    answers, validation, budgets, evidence), the two are not matched (`_matched_problems`),
+    or a repetition breaks the write criterion or lacks its partition evidence
+    (`_write_problems`). ``inconclusive``: loads apart (`LOAD_RATIO`). ``regressions``:
+    every figure slower beyond the ruling's threshold, listed whatever else is found.
+    Costs before and after are reported per world and worker count."""
+    refused = [f"baseline: {p}" for p in frozen_problems(baseline)]
+    if refused:
+        return {"scope": COMPARISON_SCOPE, "refused": refused}
+    refused += [f"candidate: {p}" for p in fresh_problems(candidate, baseline)]
+    refused += _matched_problems(baseline, candidate)
+    report: dict[str, Any] = {"scope": COMPARISON_SCOPE, "refused": refused,
+                              "inconclusive": [], "regressions": [], "worlds": {}}
+    if refused:
+        return report
+    for name, held in baseline["workloads"].items():
+        for workers in baseline["workers"]:
+            where = f"{name} at {workers} worker(s)"
+            b_runs = [r for r in held["runs"] if r["n_workers"] == workers]
+            c_runs = [r for r in candidate["workloads"][name]["runs"]
+                      if r["n_workers"] == workers]
+            problems, writes = _write_problems(b_runs, c_runs, where)
+            refused += problems
+            report["inconclusive"] += _load_problems(b_runs, c_runs, where)
+            report["regressions"] += _regressions(b_runs, c_runs, where)
+            report["worlds"][where] = {
+                "writes": writes, "before": _costs(b_runs), "after": _costs(c_runs),
+                "partitions": {str(r["rep"]): {k: v for k, v in r["complete"]["counters"].items()
+                                               if k.startswith(("partition", "shard_groups["))}
+                               for r in c_runs},
+            }
+    return report
+
+
 # ── the command line ───────────────────────────────────────────────────────────────
 
 
@@ -1669,6 +1862,10 @@ def _parser() -> argparse.ArgumentParser:
     held.add_argument("record", type=Path)
     held.add_argument("--fresh", action="store_true",
                       help="hold a fresh run's record to the verified frozen baseline")
+    versus = steps.add_parser("compare", help="hold a candidate record to the frozen "
+                              "baseline for #592; approves no speedup")
+    versus.add_argument("candidate", type=Path)
+    versus.add_argument("--out", type=Path, required=True, help="the report; must not exist")
     one = steps.add_parser("child", help="one bounded invocation (run's own)")
     one.add_argument("step", choices=("setup", "complete", "reference"))
     one.add_argument("--workload", required=True)
@@ -1686,6 +1883,16 @@ def main(argv: list[str] | None = None) -> None:
         child(args)
     elif args.command == "run":
         run(args, given)
+    elif args.command == "compare":
+        if args.out.exists():
+            raise SystemExit(f"{args.out} exists: a comparison writes a fresh report")
+        report = compare(json.loads(FROZEN.read_text()), json.loads(args.candidate.read_text()))
+        write_artifact(args.out, report)
+        print(f"{args.out}: {len(report['refused'])} refused, "
+              f"{len(report.get('inconclusive', []))} inconclusive, "
+              f"{len(report.get('regressions', []))} regression(s); it approves no speedup")
+        if report["refused"]:
+            raise SystemExit("\n".join(report["refused"][:40]))
     else:
         record = json.loads(args.record.read_text())
         problems = (fresh_problems(record, json.loads(FROZEN.read_text())) if args.fresh

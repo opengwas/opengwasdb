@@ -1312,11 +1312,16 @@ time and throughput (imputing Analysis-block pairs a second), its combined final
 (everything after the LD blocks, the Dense pass's band write and index included), its
 Dense index builds and its `analyses.tsv` writes.
 
-**#592's seam** is `store.arrays.write_shard_cells`: it groups a plane's cells by shard,
-reads each touched shard's band, patches it and writes it whole. The harness times it per
-plane, grouping included, and counts its whole-shard writes and bytes per array from the
-Store's recorder. The coordinates it compares cannot be observed without editing it, and
-are not reported.
+**#592's seam** was `store.arrays.write_shard_cells`, which grouped a plane's cells by
+shard with one comparison of every coordinate per touched shard, plane by plane. Since
+#592 the fold partitions its cells once per placement (`store.shard_groups.ShardGroups.of`)
+and `store.arrays.write_shard_groups` reads each touched shard's band, patches it and writes
+it whole, for every plane of that placement. The harness times both, charged to the fold
+phase that calls them (a plane write, `se_exact` or the `n` grid), so no time moves between
+categories; it counts `partitions[<shape>/<shards>]` and `partition_groups[...]` per
+placement, `shard_groups[<plane>]` per plane, and the whole-shard writes and bytes per array
+from the Store's recorder. The baseline's `write_shard_cells[<plane>]` paths keep their
+category.
 
 **Partial and overlapping counters.** The recorder sees this process's writes only. At
 two workers the Dense pass runs in forked workers, so its shard writes and their bytes
@@ -1388,10 +1393,25 @@ Every Analysis of these worlds has a reference N equal to its declared 20,000, s
 probes cannot tell the largest-stored-N rule from the declared N; #596 holds distinct
 values.
 
-**What belongs downstream** (ruling of 17 Dec). No code here compares a candidate with
-the baseline. #592 checks matched host, configuration, cache protocol, repetitions,
-resource use, answers and validation before comparing, the actual partition count, and
-each fold plane's write count, N included, on every repetition. #593 adds worker
+**Comparing a candidate (#592).** `compare CANDIDATE --out REPORT` holds a fresh record to
+the frozen baseline and writes what it finds; it approves no speedup. It **refuses** when
+the baseline is not the frozen record, when the candidate is no replay of it (every check
+of `check --fresh`), when the two are not matched (host, CPU count and memory throughout,
+thread settings, budget, sampling, worker counts, repetitions, and each world built afresh
+or reused alike), when any repetition writes any fold array (each plane, and the `n` grid)
+more often than the baseline's most for that array, judged array by array and never as a
+sum, and when a crossover run lacks its partition evidence: no partition recorded, a
+placement partitioned more than once, or a fold array whose writes or written shards are
+not the shards its partition touched. It calls a comparison **inconclusive** when a
+median start or end load is more than twice or less than half the baseline's (the ratio
+#591's first comparison applied), and lists every **regression**, a category, the total or
+the combined finalisation whose median is slower by more than the greater of 10% and 0.3 s,
+whatever else it finds. It reports medians and ranges of time, I/O (the run's and the
+fold's) and each invocation's peak RSS and scratch, before and after, per world and worker
+count.
+
+**What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
+#593 adds worker
 instrumentation: exactly one Dense index build per run, rewrites including the workers',
 the Increment check and the combined finalisation criterion. #594 interrupts at each
 declared boundary. Splice is #597's. The criteria they apply are the ruling's, recorded

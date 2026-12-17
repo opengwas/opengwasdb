@@ -857,3 +857,125 @@ def test_a_known_world_s_fresh_reference_is_pinned_to_the_trusted_one(
     _probe_of({"workloads": {"sparse": {"reference": ref}}}, "target_filled")["found"].update(
         pval=0.25)
     assert any("pval" in p for p in bench.pinned_problems("sparse", ref, trusted))
+
+
+# ── #592: a candidate held to the baseline ───────────────────────────────────────────
+
+
+def _rederived(record: dict[str, Any]) -> dict[str, Any]:
+    """Every derived figure worked again from its run's phases and writes, as `run` would
+    have written it: an edit to a phase or a write is then the run's own evidence."""
+    for name, world in record["workloads"].items():
+        w = World(Path(), WORKLOADS[name], Path(), Path(), Path(), Path())
+        for run in world["runs"]:
+            complete = run["complete"]
+            complete["summary"] = bench.summarise(complete["phases"])
+            complete["shard_writes"] = bench.shard_writes_by_category(
+                complete["shard_writes_by_path"])
+            complete["headline"] = bench.headline(complete, w)
+        world["variation"] = bench.variation(world["runs"])
+    return record
+
+
+def _candidate(text: str) -> dict[str, Any]:
+    """The frozen runs as a #592 candidate: fresh, each crossover run recording one
+    partition of the planes' placement and one of the `n` grid's, and each fold array's
+    touched shards its writes; the same answers and costs as the baseline."""
+    record = _fresh(text)
+    for world in record["workloads"].values():
+        for run in world["runs"]:
+            writes = bench._fold_writes(run)
+            counters = run["complete"]["counters"]
+            if writes:
+                counters["partitions[540056x32/100000x1024]"] = 1
+                counters["partitions[540056x11/100000x11]"] = 1
+            counters.update({f"shard_groups[{array}]": n for array, n in writes.items()})
+    return record
+
+
+def _fold_write(record: dict[str, Any], rep: int, array: str, writes: int) -> None:
+    """Sparse, one worker, repetition ``rep``: the fold's writes of ``array`` set to
+    ``writes`` in the Store recorder's evidence, its partition counting as many."""
+    run = next(r for r in _at(record, *_SPARSE, "runs") if (r["n_workers"], r["rep"]) == (1, rep))
+    for arrays in run["complete"]["shard_writes_by_path"].values():
+        if array in arrays and arrays[array]["writes"] == 6:
+            arrays[array].update(writes=writes, shards=writes)
+    run["complete"]["counters"][f"shard_groups[{array}]"] = writes
+
+
+def test_a_matched_candidate_with_the_baseline_s_answers_is_comparable(frozen_text: str) -> None:
+    """The baseline's own runs, with partition evidence, are comparable with it: nothing
+    refused, inconclusive or regressed, and the write table names each fold array's most
+    per repetition, the `n` grid's included."""
+    report = bench.compare(_frozen(frozen_text), _rederived(_candidate(frozen_text)))
+    assert (report["refused"], report["inconclusive"], report["regressions"]) == ([], [], [])
+    sparse = report["worlds"]["sparse at 1 worker(s)"]
+    assert sparse["writes"]["baseline_max"] == {
+        "eaf": 6, "n": 6, "r2_pred": 6, "se": 6, "z": 6}
+    assert report["worlds"]["dense at 2 worker(s)"]["writes"]["candidate"]["2"]["n"] == 1
+    assert report["worlds"]["no-crossover at 1 worker(s)"]["writes"]["baseline_max"] == {}
+    assert report["scope"].startswith("approves nothing")
+
+
+def test_a_candidate_without_partition_evidence_is_refused(frozen_text: str) -> None:
+    """The baseline's own runs as a candidate, with no partition recorded: an evidence
+    gap, never a pass."""
+    report = bench.compare(_frozen(frozen_text), _fresh(frozen_text))
+    assert any("records no partition" in p for p in report["refused"]), report["refused"]
+
+
+@pytest.mark.parametrize(("change", "refused"), [
+    # Not matched: another host or CPU count throughout, other BLAS threads, a world
+    # reused where the baseline built it afresh.
+    (lambda r: [r[m].update(host="elsewhere") for m in ("machine_before", "machine_after")],
+     "machine host"),
+    (lambda r: [r[m].update(cpus=8) for m in ("machine_before", "machine_after")],
+     "machine cpus"),
+    (lambda r: r["thread_env"].update(OPENBLAS_NUM_THREADS="4"), "thread_env"),
+    (lambda r: _at(r, *_SPARSE, "setup").update(reused=True), "cache protocol"),
+    # A recorded 999 s or 99 GiB invocation (591 spec review).
+    (lambda r: _run_of(r)["complete"]["invocation"].update(wall_s=999.0), "ran past 300 s"),
+    (lambda r: _run_of(r)["complete"]["invocation"].update(peak_tree_rss_bytes=99 * 1024**3),
+     "tree RSS"),
+    # SE up 6 -> 7 in one repetition while z falls 6 -> 4: no sum across planes hides it.
+    (lambda r: (_fold_write(r, 1, "se", 7), _fold_write(r, 1, "z", 4)),
+     "se written 7 times, the baseline at most 6"),
+    # The `n` grid, outside the planes' category, held too.
+    (lambda r: _fold_write(r, 2, "n", 60), "n written 60 times"),
+    # Partition evidence: twice for one placement, or a plane's writes not its shards.
+    (lambda r: _run_of(r)["complete"]["counters"].update(
+        {"partitions[540056x32/100000x1024]": 2}), "not one partition"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({"shard_groups[eaf]": 5}),
+     "its partition touched 5"),
+])
+def test_an_unmatched_or_rewriting_candidate_is_refused(
+    frozen_text: str, change: Any, refused: str,
+) -> None:
+    candidate = _candidate(frozen_text)
+    change(candidate)
+    _redigest(_rederived(candidate))
+    report = bench.compare(_frozen(frozen_text), candidate)
+    assert any(refused in p for p in report["refused"]), report["refused"]
+
+
+def test_regressions_and_load_are_reported_apart_from_refusals(frozen_text: str) -> None:
+    """A candidate 5 s slower in mapping at one worker on the sparse world is comparable,
+    and its regression listed, not hidden: the category (2.57 -> 7.57 s, past 0.3 s) and
+    the combined finalisation (41.96 -> 46.96 s, past its 10%), but not the 138.5 s total,
+    whose 10% is 13.9 s. One whose start load is four times the baseline's is
+    inconclusive."""
+    candidate = _candidate(frozen_text)
+    for run in _at(candidate, *_SPARSE, "runs"):
+        if run["n_workers"] == 1:
+            run["complete"]["phases"]["complete_hybrid/crossover"]["wall_s"] += 5.0
+            run["complete"]["invocation"]["loadavg_start"][0] *= 4
+    report = bench.compare(_frozen(frozen_text), _rederived(candidate))
+    assert report["refused"] == []
+    flagged = [r for r in report["regressions"] if r.startswith("sparse at 1 worker(s)")]
+    assert any(": mapping median" in r for r in flagged), flagged
+    assert any(": (combined finalisation) median" in r for r in flagged), flagged
+    assert not any(": (total) median" in r for r in flagged), flagged
+    assert not [r for r in report["regressions"] if "2 worker" in r]
+    assert report["inconclusive"] == [
+        r for r in report["inconclusive"] if r.startswith("sparse at 1 worker(s): median "
+                                                         "loadavg_start")] != []

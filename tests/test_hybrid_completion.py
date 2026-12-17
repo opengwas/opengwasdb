@@ -940,6 +940,41 @@ def test_the_fold_writes_each_touched_shard_once_per_plane_from_one_partition_a_
     assert np.array_equal(root["n"][...], grid)
 
 
+def test_a_partition_of_other_cells_is_refused_before_a_plane_is_written(
+    tmp_path: Path,
+) -> None:
+    """`write_dense_cells` handed a partition of other cells, the same cells in another
+    order here, would put each value in another cell: it is refused, and no shard of any
+    plane is written (#592)."""
+    import dataclasses
+
+    from opengwasdb.encoding.association_codec import AssociationCodec, CellValues, Placement
+    from opengwasdb.encoding.planes import write_dense_cells
+    from opengwasdb.store.arrays import count_shard_writes, open_group_for_write
+    from opengwasdb.store.shard_groups import CellPartitions
+    from opengwasdb.store_reader.encoding.plan import (
+        EafEncoding,
+        EncodingMeasurements,
+        StoreEncoding,
+    )
+
+    encoding = dataclasses.replace(
+        StoreEncoding.decide(EncodingMeasurements(n_analyses=_FOLD_SHAPE[1])),
+        eaf=EafEncoding("float32"))
+    _sharded_fold_component(tmp_path / "dense", _FOLD_SHARD)
+    root = open_group_for_write(tmp_path / "dense" / "data.zarr", "a")
+    rows, cols = np.array([2, 21], dtype=np.int64), np.array([0, 4], dtype=np.int64)
+    encoded = AssociationCodec.of_component(root, encoding).encode(
+        CellValues(np.array([1.0, 2.0], np.float32), np.array([0.1, 0.2], np.float32),
+                   np.array([0.3, 0.4], np.float32)),
+        Placement.pairs(rows, cols, _FOLD_SHAPE[1]), where="test",
+        carried=np.ones(2, dtype=bool))
+    with count_shard_writes() as recorder, pytest.raises(ValueError, match="other coordinates"):
+        write_dense_cells(root, encoding, rows, cols, encoded,
+                          cells=CellPartitions(rows[::-1], cols[::-1]))
+    assert recorder.chunk_writes() == {}
+
+
 def test_a_residual_dense_component_without_se_coefficients_is_refused_by_name(tmp_path):
     """A residual SE plane's Overflow is coded against the Dense Component's
     `se_coefficients`; a component holding none is a HybridCompletionError naming it,
