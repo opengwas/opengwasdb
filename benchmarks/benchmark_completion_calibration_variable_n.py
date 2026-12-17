@@ -27,7 +27,7 @@ import argparse
 import json
 import subprocess
 import sys
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -49,6 +49,7 @@ from benchmarks._variable_n_holdout import (
     classify,
     cluster_interval,
     cluster_intervals,
+    complete,
     effective_n_ratio,
     gate_evidence,
     holdout,
@@ -63,6 +64,7 @@ from benchmarks._variable_n_holdout import (
     true_z_tilde,
     uncertain,
     verdict,
+    weighted_error,
     worst,
 )
 from benchmarks._variable_n_plan import (
@@ -78,6 +80,7 @@ from benchmarks._variable_n_plan import (
     require_coverage,
     require_redrawn,
 )
+from opengwasdb.completion import impute
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
     REGION_CAP_BP,
@@ -174,6 +177,29 @@ class BlockRun:
     #: Each completed Analysis's reference N and observed MAF floor under this rule.
     reference_n: dict[int, float] = field(default_factory=dict)
     floors: dict[int, float] = field(default_factory=dict)
+    #: The Analyses whose fit returned none (`fits_returning_none`): no r, as production
+    #: records a fit with an undefined r, but its own outcome (protocol §7).
+    fit_none: set[int] = field(default_factory=set)
+
+
+@contextmanager
+def fits_returning_none(seen: Callable[[], None]) -> Iterator[None]:
+    """Production's elastic net (`impute.elastic_net_impute`, which `impute_z_block` calls)
+    watched while a block completes: ``seen`` is called each time it returns none. Its
+    results pass through untouched; production records none and an undefined r alike."""
+    real = impute.elastic_net_impute
+
+    def watched(*args: Any, **kwargs: Any) -> np.ndarray | None:
+        out = real(*args, **kwargs)
+        if out is None:
+            seen()
+        return out
+
+    impute.elastic_net_impute = watched
+    try:
+        yield
+    finally:
+        impute.elastic_net_impute = real
 
 
 class Harness:
@@ -302,7 +328,11 @@ class Harness:
         eaf = block.eaf_for_a1()
         named = np.array([a is not None and a not in ceded for a in block.alids], dtype=bool)
 
+        reading: list[int] = []
+
         def choose(blk: LDBlock, ai: int, read: ObservedRead) -> np.ndarray:
+            # Production reads an Analysis, then fits it, before reading the next.
+            reading[:] = [ai]
             if scheme is None:
                 return np.empty(0, dtype=np.int64)
             ok = np.isfinite(read[0]) & np.isfinite(read[1]) & named & (eaf > 0) & (eaf < 1)
@@ -322,12 +352,13 @@ class Harness:
         reader = _make_reader(task)
         if z_scale != 1.0:
             reader = _scaled(reader, z_scale)
-        result = run_block(
-            block.tsv_path, self.store.thresh, self.store.min_cor, REGION_CAP_BP,
-            masking_reader(reader, choose, run.held),
-            ceded=lambda _analysis: ceded, prepared=block, panel=self.bound.opened,
-            scoring=scoring, max_components=self.store.max_components,
-        )
+        with fits_returning_none(lambda: run.fit_none.update(reading)):
+            result = run_block(
+                block.tsv_path, self.store.thresh, self.store.min_cor, REGION_CAP_BP,
+                masking_reader(reader, choose, run.held),
+                ceded=lambda _analysis: ceded, prepared=block, panel=self.bound.opened,
+                scoring=scoring, max_components=self.store.max_components,
+            )
         if result is None:
             raise ValueError(f"LD block {block.block_id} did not load (run_block gave None)")
         rows = {q.analysis_index for q in result.quality_rows}
@@ -474,7 +505,7 @@ def target_rows(
         floor = run.floors[ai]
         below = rows[below_floor(eaf[rows], floor)] if floor is not None else rows[:0]
         outcome = classify(rows, mine["local_index"], below, q.pearson_r,
-                           q.r2_pred_scoring is not None, min_cor)
+                           q.r2_pred_scoring is not None, min_cor, fit_none=ai in run.fit_none)
         part = np.zeros(len(rows), dtype=TARGET_DTYPE)
         part["rule"], part["scheme"], part["block_set"] = run.rule, run.scheme, block_set
         part["klass"], part["ai"], part["block_id"] = classes[ai], ai, run.block.block_id
@@ -500,15 +531,17 @@ def control_mismatches(
 ) -> tuple[list[str], dict[str, int]]:
     """The controls (classes B and C, ``controls`` by Analysis index) whose fills or r differ
     between the rules on the same block and holdout, each a harness fault since neither rule
-    changes their N; and, by class, how many control pairs were compared on held-out
-    targets. A pair with nothing held out compares nothing and is not counted. The two
-    rules' holdouts must be the same pairs, or the runs are refused as unpaired."""
+    changes their N; and, by class, how many control pairs were compared informatively: a
+    defined r and a fill at a hidden target, the same under both rules. A pair with nothing
+    held out, no r or no prediction at a hidden target compares nothing and is not counted.
+    The two rules' holdouts must be the same pairs, or the runs are refused as unpaired."""
     out: list[str] = []
     compared = dict.fromkeys(sorted(set(controls.values())), 0)
     for a, b in zip(old, corrected, strict=True):
-        held = {h.analysis_index: h.rows.tobytes() for h in a.held}
+        held = {h.analysis_index: h.rows for h in a.held}
         if ((a.block.block_id, a.scheme) != (b.block.block_id, b.scheme)
-                or held != {h.analysis_index: h.rows.tobytes() for h in b.held}):
+                or {k: v.tobytes() for k, v in held.items()}
+                != {h.analysis_index: h.rows.tobytes() for h in b.held}):
             raise ValueError(f"unpaired runs {a.block.block_id} {a.scheme}, {b.block.block_id}")
         qa = {q.analysis_index: q for q in a.result.quality_rows}
         qb = {q.analysis_index: q for q in b.result.quality_rows}
@@ -517,14 +550,16 @@ def control_mismatches(
             fb = b.result.fills[b.result.fills["analysis_index"] == ai]
             if fa.tobytes() != fb.tobytes() or qa[ai] != qb[ai]:
                 out.append(f"{a.block.block_id} {a.scheme} Analysis {ai}")
-            compared[klass] += ai in held
+            r = qa[ai].pearson_r
+            compared[klass] += bool(ai in held and r is not None and np.isfinite(r)
+                                    and np.isin(fa["local_index"], held.get(ai, [])).any())
     return out, compared
 
 
 def control_evidence(compared: Mapping[str, Mapping[str, int]]) -> bool | None:
     """Whether the controls showed the rules identical: True only once, in every scheme,
-    pairs of both class B and class C were compared on held-out targets (a mismatch stops
-    the run before here); else absent (None)."""
+    pairs of both class B and class C were compared informatively (`control_mismatches`;
+    a mismatch stops the run before here); else absent (None)."""
     shown = all(compared.get(s, {}).get(k, 0) > 0 for s in SCHEMES for k in ("B", "C"))
     return True if shown else None
 
@@ -567,7 +602,7 @@ def _values(c: np.ndarray, judged: Sequence[float]) -> dict[str, float | None]:
     interval coverages; None for each that does not exist."""
     r2, imp = c["r2"], c["z_tilde_imp"]
     out: dict[str, float | None] = {}
-    total, weight = 0.0, 0
+    sizes = []
     for lo in judged:
         hi = BINS[BINS.index(lo) + 1]
         m = (r2 >= lo) & (r2 < hi)
@@ -575,12 +610,8 @@ def _values(c: np.ndarray, judged: Sequence[float]) -> dict[str, float | None]:
             None, float("nan"))
         over = predicted - achieved if predicted is not None and np.isfinite(achieved) else None
         out[f"over_{lo}"] = over
-        if over is None:
-            total = float("nan")
-        else:
-            total += int(m.sum()) * abs(over)
-            weight += int(m.sum())
-    out["error"] = total / weight if weight and np.isfinite(total) else None
+        sizes.append((int(m.sum()), over))
+    out["error"] = weighted_error(sizes)
     rho = se_ratio(c["fill_se"], r2, c["se_obs"], c["n_obs"], c["n_ref"])
     beta_imp, beta_obs = c["beta_imp"], c["beta_obs"]
     within = {g: (r2 >= lo) & (r2 < hi) for g, (lo, hi) in GATE_RANGES.items()}
@@ -594,7 +625,7 @@ def _values(c: np.ndarray, judged: Sequence[float]) -> dict[str, float | None]:
 
 def scheme_measures(
     t: np.ndarray, tol: Tolerances, scheme: str, production_share: Mapping[float, float] | None,
-    rng: np.random.Generator | None,
+    rng: np.random.Generator | None, required: Collection[float] = (),
 ) -> dict[str, Any]:
     """T1-T5 for one scheme's targets ``t`` (one rule, group and stratum, random blocks):
     the measures on its filled targets at panel MAF from `Tolerances.maf_min`, beta by MAF
@@ -605,14 +636,15 @@ def scheme_measures(
     Every gate is judged on its own targets only when they are enough (`gate_evidence`):
     each band of T1, and T3, T4 and each part of T5 on its predicted-r2 range
     (`GATE_RANGES`); fewer is inconclusive, never a pass or a fail. In the verdict's cell a
-    gate passing at its point estimate is inconclusive unless its interval exists."""
+    gate passing at its point estimate is inconclusive unless its interval is `complete`.
+    ``required`` names the bands that called for the extension (`band_calibration`)."""
     filled = t[t["outcome"] == "filled"]
     c = filled[filled["maf"] >= tol.maf_min]
     r2 = c["r2"]
     clusters = _clusters(c)
     bands = band_calibration(r2, c["z_tilde_imp"], c["z_tilde_obs"], clusters, c["ai"], tol,
                              scheme, production_share,
-                             effective_n_ratio(c["code"], c["n_ref"], c["n_obs"]))
+                             effective_n_ratio(c["code"], c["n_ref"], c["n_obs"]), required)
     judged = [b["lo"] for b in bands["bands"] if b["status"] in ("pass", "fail")]
     point = _values(c, judged)
     beta_imp, beta_obs = c["beta_imp"], c["beta_obs"]
@@ -638,7 +670,7 @@ def scheme_measures(
         needs = {"T1": [f"over_{lo}" for lo in judged], "T2": ["error"], "T3": ["median_rho"],
                  "T4": ["slope"], "T5_high": ["coverage_high"], "T5_mid": ["coverage_mid"]}
         for g, names in needs.items():
-            if status[g] == "pass" and not all(_exists(intervals[k]) for k in names):
+            if status[g] == "pass" and not all(complete(intervals[k]) for k in names):
                 status[g] = "inconclusive"
     status["T5"] = worst([status["T5_high"], status["T5_mid"]])
     out = {
@@ -657,11 +689,6 @@ def scheme_measures(
     }
     out["uncertain"] = _uncertainty(out, intervals, tol, scheme, judged)
     return out
-
-
-def _exists(interval: Mapping[str, Any] | None) -> bool:
-    """Whether a bootstrap interval exists: drawn, with a bound."""
-    return interval is not None and interval["lo"] is not None
 
 
 def _minus(a: float | None, b: float | None) -> float | None:
@@ -763,7 +790,7 @@ def signal_summary(
         intervals[scheme] = cluster_interval(share, index.size, draws, rng)
     t6 = t6_evidence(verdict_rows, tol)
     for scheme, status in t6["by_scheme"].items():
-        if status == "pass" and not _exists(intervals[scheme]):
+        if status == "pass" and not complete(intervals[scheme]):
             t6["by_scheme"][scheme] = "inconclusive"
     t6["T6"] = worst(t6["by_scheme"].values())
     t6_uncertain = [uncertain(intervals[s], None, tol.false_hit_share)
@@ -886,6 +913,7 @@ def summarize(
     t: np.ndarray, tol: Tolerances, *, production: Mapping[str, Any],
     controls_identical: bool | None, inputs_approved: bool | None,
     ineligible: Sequence[tuple[str, str, str, int, str]], seed: int,
+    required_bands: Mapping[str, Collection[float]] | None = None,
 ) -> dict[str, Any]:
     """One ancestry's results.
     - Fill coverage of every target, by outcome with its denominator, and every pair not
@@ -894,8 +922,11 @@ def summarize(
       verdict's cell is the corrected rule's variable-N classes at full N, per scheme.
     - Old against corrected on the same targets (`paired_summary`), every cell.
     - Signal errors in every cell, and T6 (`SIGNAL_POPULATION`).
-    - The offered verdict, naming its uncertain failures, and which failures the controls
-      share (not N-specific)."""
+    - Each scheme's predictions by class in the verdict's population (``contribution``):
+      class A, whose reference N changed, must have some in every scheme.
+    - The offered verdict, naming its uncertain failures and unmet requirements, and which
+      failures the controls share (not N-specific). ``required_bands`` (by scheme) are the
+      verdict's bands that called for the extension, required since."""
     rng = np.random.default_rng([seed, 9])
     draws = tol.bootstrap_draws
     t = _derived(t)
@@ -909,7 +940,8 @@ def summarize(
                          & (t["block_set"] == "R") & np.isin(t["klass"], classes) & in_stratum)
                     verdict_cell = (rule, group, stratum) == ("corrected", "variable_n", "full")
                     measures[f"{rule}/{scheme}/{group}/{stratum}"] = scheme_measures(
-                        t[m], tol, scheme, production["share"], rng if verdict_cell else None)
+                        t[m], tol, scheme, production["share"], rng if verdict_cell else None,
+                        (required_bands or {}).get(scheme, ()) if verdict_cell else ())
     paired = paired_summary(t, tol, draws, rng)
     signal = signal_summary(t, tol, draws, rng)
     tests = ("T1", "T2", "T3", "T4", "T5")
@@ -920,9 +952,15 @@ def summarize(
               for test in tests}
     labels["T6"] = [signal["T6"]["uncertain"]] if evidence["T6"] == "fail" else []
     unsure = [test for test, parts in labels.items() if parts and all(p is True for p in parts)]
+    judged = ((t["rule"] == "corrected") & (t["block_set"] == "R") & strata["full"]
+              & (t["maf"] >= tol.maf_min) & (t["outcome"] == "filled"))
+    contribution = {s: {k: int(np.sum(judged & (t["scheme"] == s) & (t["klass"] == k)))
+                        for k in GROUPS["variable_n"]} for s in SCHEMES}
     offered = verdict(evidence, controls_identical=controls_identical,
                       inputs_approved=inputs_approved,
-                      tolerances_approved=tol.approval["approved"], uncertain=unsure)
+                      tolerances_approved=tol.approval["approved"], uncertain=unsure,
+                      requirements={"class_a_predicted": all(
+                          c["A"] > 0 for c in contribution.values())})
     controls_fail = {test for test in tests
                      if worst(measures[f"corrected/{s}/controls/full"][test]
                               for s in SCHEMES) == "fail"}
@@ -935,7 +973,8 @@ def summarize(
             {"block_id": b, "scheme": s, "analysis": a, "eligible": n, "reason": why}
             for b, s, a, n, why in sorted(ineligible)
         ],
-        "measures": measures, "paired": paired, "signal": signal,
+        "measures": measures, "contribution": contribution, "paired": paired,
+        "signal": signal,
         "production": {
             "fills": production["fills"],
             "share": None if production["share"] is None
@@ -949,14 +988,18 @@ def _classes_of(harness: Harness, analyses: Mapping[str, Sequence[str]]) -> dict
     return {harness.analysis_index(a): klass for klass, ids in analyses.items() for a in ids}
 
 
-def _production_share(runs: Iterable[BlockRun], selected: Collection[int]) -> dict[str, Any]:
-    """Each band's share of the fills production makes with every tag (nothing hidden): how
-    much a sparse band matters (protocol §8). With no fills the shares are undefined (None),
-    never 0."""
-    codes = np.concatenate([
+def _production_codes(runs: Iterable[BlockRun], selected: Collection[int]) -> np.ndarray:
+    """The codes of the fills production makes for ``selected`` with every tag."""
+    return np.concatenate([
         r.result.fills["r2_code"][np.isin(r.result.fills["analysis_index"], list(selected))]
         for r in runs
     ] or [np.empty(0, dtype=np.uint8)])
+
+
+def _production_share(codes: np.ndarray) -> dict[str, Any]:
+    """Each band's share of the fills production makes with every tag (nothing hidden,
+    `_production_codes`): how much a sparse band matters (protocol §8). With no fills the
+    shares are undefined (None), never 0."""
     if not len(codes):
         return {"fills": 0, "share": None}
     r2 = decode_r2(codes)
@@ -973,32 +1016,71 @@ def extension_needed(summary: Mapping[str, Any]) -> bool:
                for s in SCHEMES)
 
 
+def triggering_bands(summary: Mapping[str, Any]) -> dict[str, list[float]]:
+    """By scheme, the verdict's bands from 0.5 that called for the extension: material and
+    sparse or undefined (`band_calibration`). They stay required after it."""
+    return {s: [b["lo"] for b in summary["measures"][f"corrected/{s}/variable_n/full"]["bands"]
+                if b["lo"] >= 0.5 and b["status"] in ("sparse", "undefined") and b["material"]]
+            for s in SCHEMES}
+
+
 def evaluate_store(
     harness: Harness, store: Mapping[str, Any], tol: Tolerances, *, seed: int,
     inputs_approved: bool,
 ) -> dict[str, Any]:
     """One Store's holdouts on its random blocks R, under both rules and both schemes, and
     on its signal blocks, summarised. A material sparse band extends R once with the plan's
-    predefined blocks E (protocol §8). If the band is still sparse it stays inconclusive. A
-    control whose answer differs between the rules stops the run (protocol §6)."""
+    predefined blocks E (protocol §8): E alone is run, and summarised with R's evidence,
+    the bands that called for it still required. If one is still sparse it stays
+    inconclusive. A control whose answer differs between the rules stops the run
+    (protocol §6)."""
     blocks = store["blocks"]
     if "E" not in blocks:
         raise ValueError(f"{harness.store.label}: the plan names no extension blocks (E)")
-    first = _evaluate_blocks(harness, store, list(blocks["R"]), tol, seed=seed,
-                             inputs_approved=inputs_approved)
-    needed = extension_needed(first)
+    first = collect_evidence(harness, store, list(blocks["R"]), signal=True)
+    out = summarize_evidence(first, tol, seed=seed, inputs_approved=inputs_approved,
+                             required={})
+    needed = extension_needed(out)
     if not (needed and blocks["E"]):
-        return {**first, "extension": {"needed": needed, "used": False, "blocks": 0}}
-    extended = _evaluate_blocks(harness, store, [*blocks["R"], *blocks["E"]], tol,
-                                seed=seed, inputs_approved=inputs_approved)
-    return {**extended, "extension": {"needed": True, "used": True,
-                                      "blocks": len(blocks["E"])}}
+        return {**out, "extension": {"needed": needed, "used": False, "blocks": 0}}
+    required = triggering_bands(out)
+    more = collect_evidence(harness, store, list(blocks["E"]), signal=False)
+    out = summarize_evidence(joined(first, more), tol, seed=seed,
+                             inputs_approved=inputs_approved, required=required)
+    return {**out, "extension": {"needed": True, "used": True, "blocks": len(blocks["E"]),
+                                 "required_bands": required}}
 
 
-def _evaluate_blocks(
-    harness: Harness, store: Mapping[str, Any], random_blocks: list[str], tol: Tolerances, *,
-    seed: int, inputs_approved: bool,
-) -> dict[str, Any]:
+@dataclass
+class Evidence:
+    """What blocks gave an evaluation: their hidden targets (`TARGET_DTYPE`), the pairs not
+    held out, the controls compared by scheme (`control_mismatches`), production's fill
+    codes with nothing hidden, and the signal pairs an extension left to S."""
+
+    table: np.ndarray
+    ineligible: set[tuple[str, str, str, int, str]]
+    compared: dict[str, dict[str, int]]
+    production: np.ndarray
+    signal_in_extension: int = 0
+
+
+def joined(a: Evidence, b: Evidence) -> Evidence:
+    """``a`` and ``b`` together: their targets, pairs, comparisons and fills."""
+    return Evidence(
+        np.concatenate([a.table, b.table]), a.ineligible | b.ineligible,
+        {s: {k: a.compared[s][k] + b.compared[s][k] for k in a.compared[s]} for s in SCHEMES},
+        np.concatenate([a.production, b.production]),
+        a.signal_in_extension + b.signal_in_extension,
+    )
+
+
+def collect_evidence(
+    harness: Harness, store: Mapping[str, Any], random_blocks: list[str], *, signal: bool
+) -> Evidence:
+    """``random_blocks`` held out for every selected Analysis under both rules and schemes;
+    with ``signal``, each class-A Analysis's signal blocks S too. Without it (the
+    extension), an Analysis's targets in one of its own signal blocks are left to S, which
+    holds them already (`without_signal`)."""
     classes = _classes_of(harness, store["analyses"])
     ids = [a for klass in ("A", "B", "C") for a in store["analyses"][klass]]
     min_cor = harness.store.min_cor
@@ -1020,34 +1102,51 @@ def _evaluate_blocks(
     tables = [target_rows(r, classes, "R", min_cor) for rs in runs.values() for r in rs]
     ineligible = {(r.block.block_id, str(r.scheme), names[ai], n, why)
                   for rs in runs.values() for r in rs for ai, n, why in r.ineligible}
-    signal, duplicates = signal_pairs(store["blocks"]["S"], random_blocks)
-    for analysis_id, blocks in signal.items():
-        for rule in RULES:
-            for scheme in SCHEMES:
-                for r in harness.complete([analysis_id], blocks, rule, scheme):
-                    tables.append(target_rows(r, classes, "S", min_cor))
-                    ineligible |= {(r.block.block_id, str(r.scheme), names[ai], n, why)
-                                   for ai, n, why in r.ineligible}
-    production = _production_share(
-        harness.complete(ids, random_blocks, "corrected", None), set(classes)
-    )
+    table = np.concatenate(tables) if tables else np.zeros(0, dtype=TARGET_DTYPE)
+    dropped = 0
+    if signal:
+        parts = [table]
+        for analysis_id, blocks in store["blocks"]["S"].items():
+            for rule in RULES:
+                for scheme in SCHEMES:
+                    for r in harness.complete([analysis_id], blocks, rule, scheme):
+                        parts.append(target_rows(r, classes, "S", min_cor))
+                        ineligible |= {(r.block.block_id, str(r.scheme), names[ai], n, why)
+                                       for ai, n, why in r.ineligible}
+        table = np.concatenate(parts)
+    else:
+        table, dropped = without_signal(table, {
+            harness.analysis_index(a): b for a, b in store["blocks"]["S"].items()})
+    production = _production_codes(
+        harness.complete(ids, random_blocks, "corrected", None), set(classes))
+    return Evidence(table, ineligible, compared, production, dropped)
+
+
+def summarize_evidence(
+    evidence: Evidence, tol: Tolerances, *, seed: int, inputs_approved: bool,
+    required: Mapping[str, Collection[float]],
+) -> dict[str, Any]:
+    """`summarize` of ``evidence``, with its control comparisons."""
     out = summarize(
-        np.concatenate(tables) if tables else np.zeros(0, dtype=TARGET_DTYPE), tol,
-        production=production, controls_identical=control_evidence(compared),
-        inputs_approved=inputs_approved, ineligible=sorted(ineligible), seed=seed,
+        evidence.table, tol, production=_production_share(evidence.production),
+        controls_identical=control_evidence(evidence.compared),
+        inputs_approved=inputs_approved, ineligible=sorted(evidence.ineligible), seed=seed,
+        required_bands=required,
     )
-    return {**out, "controls_compared": compared, "signal_blocks_in_random": duplicates}
+    return {**out, "controls_compared": evidence.compared,
+            "signal_in_extension": evidence.signal_in_extension}
 
 
-def signal_pairs(
-    signal: Mapping[str, Sequence[str]], random_blocks: Sequence[str]
-) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """Each class-A Analysis's signal blocks without those the evaluated random set holds
-    (an extension block can be one), so no target is evidence twice; and those left out."""
-    held = set(random_blocks)
-    kept = {a: [b for b in blocks if b not in held] for a, blocks in signal.items()}
-    dropped = {a: sorted(set(blocks) & held) for a, blocks in signal.items()}
-    return kept, {a: b for a, b in dropped.items() if b}
+def without_signal(
+    table: np.ndarray, signal: Mapping[int, Sequence[str]]
+) -> tuple[np.ndarray, int]:
+    """``table`` without each Analysis's targets in its own signal blocks (``signal``, by
+    Analysis index): signal-selected, they are S's alone and never random-block evidence;
+    and how many were left out."""
+    mine = np.zeros(len(table), dtype=bool)
+    for ai, blocks in signal.items():
+        mine |= (table["ai"] == ai) & np.isin(table["block_id"], list(blocks))
+    return table[~mine], int(mine.sum())
 
 
 def gate_sensitivity(

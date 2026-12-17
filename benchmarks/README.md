@@ -1255,8 +1255,10 @@ The fills are compared with the hidden truths:
 - beta by MAF bin, and the effective N (N_ref × r2) against the observed N, by band;
 - interval coverage and, apart from it, fill coverage, each with its denominator. Fill
   coverage counts each hidden target as filled, below its Observed MAF Floor, gated
-  (r < `min_cor`), without r (`no_r`) or dropped (scored, but code 0 or not admissible,
-  which production removes before its fill rows);
+  (r < `min_cor`), without r from a fit (`no_r`), unfitted as the fit returned none
+  (`fit_none`; production records no r for both, so the harness watches the fit) or
+  dropped (scored, but code 0 or not admissible, which production removes before its fill
+  rows);
 - false and missed hits, in every cell, with their denominators.
 
 Each T measure of the verdict's cell carries a 95% cluster-bootstrap interval (clusters
@@ -1275,8 +1277,11 @@ The measures are split by N stratum and class:
 - C: no N, the controls.
 
 A control whose answer differs between the rules stops the run; the controls count as
-identical only once classes B and C were both compared on held-out targets in each scheme
-(a pair with nothing held out compares nothing). A block that did not load, an
+identical only once classes B and C were each compared informatively in each scheme: a
+pair with a defined r and a fill at a hidden target. A pair with nothing held out, no r or
+no prediction at a hidden target compares nothing. Class A, whose reference N changed, must
+have predictions in the verdict's population in each scheme (`contribution`); the pooled
+A and B measures are unchanged. A block that did not load, an
 empty result (its eigensystem did not load) or a selected Analysis without a completion
 row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
 are counted with their reason. Isolation is tested from the release files on: a copy of a
@@ -1317,11 +1322,17 @@ The ruling also fixes how the gates are applied:
   (from 0.8; 0.6 to 0.8), reported apart. A gate short of them is inconclusive, so a
   single perfect target cannot pass it. The protocol exempts an immaterial sparse band of
   T1 only; T3–T5 have no such exemption here (a conservative reading, for the owner).
-- In the verdict's cell a gate passing at its point estimate is inconclusive without its
-  interval, and so is T6.
+- In the verdict's cell a gate passing at its point estimate is inconclusive without a
+  complete interval: all 1,000 planned draws must give its statistic. Draws where it is
+  undefined or not finite are counted apart, never redrawn or replaced. So is T6, which
+  cannot pass on one pair's hits. A failure stays a failure; without a complete interval
+  it is not labelled uncertain.
 - If a sparse band from 0.5 holds ≥ 5% of production's fills, the random blocks are
-  extended once, with the plan's 40 predefined blocks `E`. If the band is still sparse, it
-  stays inconclusive. An unknown share counts as material.
+  extended once, with the plan's 40 predefined blocks `E`. Only E is run, and summarised
+  with R's evidence. The bands that called for the extension stay required, whatever the
+  new production shares: if one is still sparse, it stays inconclusive. An unknown share
+  counts as material. An Analysis's targets in an extension block that is one of its own
+  signal blocks stay in S, and never enter accuracy.
 - Fill coverage and interval coverage are reported separately.
 - Each ancestry and each scheme is evaluated separately, with 95% cluster-bootstrap
   intervals.
@@ -1330,8 +1341,9 @@ Each result records its tolerances, its bootstrap draws (1,000) and whether they
 approved ones. Only a protocol sets them; the command line offers neither, and a test
 protocol's other values are recorded as not approved, so its verdict is never PASS.
 
-The verdict is PASS only on complete passing evidence, identical controls, approved inputs
-and approved tolerances. Any fail is FAIL, and anything else is INCONCLUSIVE. A FAIL names
+The verdict is PASS only on complete passing evidence, identical controls, class A's
+predictions, approved inputs and approved tolerances. Any fail is FAIL, and anything else
+is INCONCLUSIVE, naming each requirement unmet (`unmet`). A FAIL names
 its uncertain measures (intervals reaching the pass region), and those the controls fail
 too (not N-specific). Results are strict JSON: an absent measure is null, never NaN. The verdict
 is offered for the owner's agreement. The ruling approves no real input and no evaluation:
@@ -1347,7 +1359,8 @@ the protocol, at a committed engine revision. It records:
   production), each class's population and the Analyses drawn from it;
 - R, 40 autosomal blocks; E, the 40 extension blocks, from the rest; and S, up to 5 blocks
   per class-A Analysis outside R, by descending peak |z| with ties in genome order. A
-  signal block that the extension also drew is evaluated once, as R, and named;
+  signal block that the extension also drew stays that Analysis's signal block: its
+  targets are counted once, in S, and the number left out of E is named;
 - the content of every file of the release (planes, maps and indexes included), the byte
   genome and the panel's own gate digest;
 - each selected Analysis's frozen metadata: scope, sample_size, reference N under each

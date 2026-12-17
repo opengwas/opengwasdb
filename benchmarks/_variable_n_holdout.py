@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
@@ -148,9 +148,11 @@ def _hidden(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
 
 #: What became of each hidden target (protocol §7, fill coverage), every one counted:
 #: filled; skipped below the Analysis's observed MAF floor; unfilled as its pair's r is
-#: under the gate; unfilled as the fit returned none (too few tags, or no r); or dropped,
-#: scored but code 0 or not a storable Z and SE, which production removes before its rows.
-OUTCOMES = ("filled", "below_floor", "gate", "no_r", "dropped")
+#: under the gate; unfilled with no r from a fit (``no_r``); unfilled as the fit itself
+#: returned none (``fit_none``), which production records as no r too, so the harness
+#: watches the fit; or dropped, scored but code 0 or not a storable Z and SE, which
+#: production removes before its rows.
+OUTCOMES = ("filled", "below_floor", "gate", "no_r", "fit_none", "dropped")
 
 
 #: The owner's approval of the proposed tolerances (decision D1), 17 Dec 2026.
@@ -219,14 +221,14 @@ _APPROVED = Tolerances()
 
 def classify(
     rows: np.ndarray, filled: np.ndarray, below: np.ndarray, pearson_r: float | None,
-    scored: bool, min_cor: float,
+    scored: bool, min_cor: float, *, fit_none: bool,
 ) -> np.ndarray:
     """Each hidden target's `OUTCOMES`, from production's result for its pair: its fill
-    rows (``filled``), the rows its floor skipped (``below``), its r and whether its fills
-    were scored. A pair at or above the gate that production did not score is no outcome
-    production has, and is refused."""
+    rows (``filled``), the rows its floor skipped (``below``), its r, whether its fills
+    were scored and whether its fit returned none (``fit_none``). A pair at or above the
+    gate that production did not score is no outcome production has, and is refused."""
     if pearson_r is None or not np.isfinite(pearson_r):
-        rest = "no_r"
+        rest = "fit_none" if fit_none else "no_r"
     elif pearson_r < min_cor:
         rest = "gate"
     elif scored:
@@ -291,10 +293,23 @@ def _finite_or_none(value: float) -> float | None:
     return float(value) if np.isfinite(value) else None
 
 
+def weighted_error(bands: Iterable[tuple[int, float | None]]) -> float | None:
+    """T2: the target-weighted mean |overstatement| of the judged bands, each ``(targets,
+    overstatement)``; None without a band, or where a band's overstatement is none."""
+    total, weight = 0.0, 0
+    for n, over in bands:
+        if over is None:
+            return None
+        total += n * abs(over)
+        weight += n
+    return total / weight if weight else None
+
+
 def band_calibration(
     r2: np.ndarray, imp: np.ndarray, obs: np.ndarray, clusters: np.ndarray,
     analyses: np.ndarray, tol: Tolerances, scheme: str,
     production_share: Mapping[float, float] | None, n_ratio: np.ndarray | None = None,
+    required: Collection[float] = (),
 ) -> dict[str, Any]:
     """Achieved r2, the squared correlation of imputed and true z~, by band of predicted r2
     (T1), and their target-weighted mean error over the bands judged from 0.5 (T2).
@@ -306,9 +321,10 @@ def band_calibration(
     not recorded is unknown, so material. A material band makes T1 inconclusive unless
     another band fails, and calls for the extension (``extend``) whatever the others show.
     Bands below 0.5 are reported only. ``n_ratio`` adds each band's median
-    `effective_n_ratio`."""
+    `effective_n_ratio`. A band in ``required`` (one that called for the extension) is
+    material whatever its share: a redraw never makes its evidence optional."""
     bands: list[dict[str, Any]] = []
-    total, weight, failed, extend, judged = 0.0, 0, False, False, False
+    failed, extend = False, False
     for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
         m = (r2 >= lo) & (r2 < hi)
         evidence = gate_evidence(clusters[m], analyses[m], tol)
@@ -329,7 +345,8 @@ def band_calibration(
         if sparse or achieved is None:
             band["status"] = "sparse" if sparse else "undefined"
             share = None if production_share is None else production_share.get(lo)
-            band["material"] = share is None or share >= tol.sparse_production_share
+            band["material"] = (lo in required or share is None
+                                or share >= tol.sparse_production_share)
             extend |= lo >= 0.5 and band["material"]
             bands.append(band)
             continue
@@ -346,12 +363,11 @@ def band_calibration(
             band["limit"] = limit
             band["status"] = "pass" if (over <= limit and -over <= tol.under) else "fail"
             failed |= band["status"] == "fail"
-            judged = True
-            total += band["n"] * abs(over)
-            weight += band["n"]
         bands.append(band)
-    error = total / weight if weight else None
-    t1 = ("fail" if failed else "inconclusive" if extend else "pass" if judged else "absent")
+    error = weighted_error((b["n"], b["overstatement"]) for b in bands
+                           if b["status"] in ("pass", "fail"))
+    t1 = ("fail" if failed else "inconclusive" if extend
+          else "pass" if error is not None else "absent")
     if error is None:
         t2 = "absent"
     else:
@@ -504,25 +520,37 @@ def cluster_intervals(
 ) -> dict[str, dict[str, Any] | None]:
     """The 95% percentile interval of each of ``keys`` of ``stat`` over the same ``draws``
     cluster bootstrap draws, each ``n_clusters`` cluster positions drawn with replacement
-    and given to ``stat``. A draw where a key's statistic does not exist is counted for it
-    (``undefined``) and left out; None for every key with fewer than two clusters or no
-    draws. One draw at a time, so memory is one draw's."""
+    and given to ``stat``. A draw where a key's statistic does not exist (``undefined``) or
+    is not finite (``nonfinite``) is counted for it; the bounds are of the rest, and the
+    interval is ``complete`` only when every planned draw gave the statistic. No draw is
+    made again or replaced. None for every key with fewer than two clusters or no draws.
+    One draw at a time, so memory is one draw's."""
     if n_clusters < 2 or draws < 1:
         return dict.fromkeys(keys)
     values: dict[str, list[float]] = {k: [] for k in keys}
+    undefined = dict.fromkeys(keys, 0)
     for _ in range(draws):
         got = stat(rng.integers(0, n_clusters, n_clusters))
         for k in keys:
             v = got[k]
-            if v is not None and np.isfinite(v):
+            if v is None:
+                undefined[k] += 1
+            elif np.isfinite(v):
                 values[k].append(float(v))
     out: dict[str, dict[str, Any] | None] = {}
     for k in keys:
         kept = values[k]
-        out[k] = {"draws": draws, "undefined": draws - len(kept),
+        out[k] = {"draws": draws, "undefined": undefined[k],
+                  "nonfinite": draws - undefined[k] - len(kept),
+                  "complete": len(kept) == draws,
                   "lo": float(np.percentile(kept, 2.5)) if kept else None,
                   "hi": float(np.percentile(kept, 97.5)) if kept else None}
     return out
+
+
+def complete(interval: Mapping[str, Any] | None) -> bool:
+    """Whether an interval stands: drawn, every planned draw giving its statistic."""
+    return interval is not None and interval["complete"] is True
 
 
 def cluster_interval(
@@ -538,9 +566,10 @@ def uncertain(
 ) -> bool | None:
     """Whether a failing measure's interval reaches its pass region [``low``, ``high``]
     (None: unbounded on that side), so the failure is uncertain (protocol §8); None
-    without an interval."""
-    if interval is None or interval["lo"] is None:
+    without a `complete` interval. The failure itself stands either way."""
+    if not complete(interval):
         return None
+    assert interval is not None
     lo = -np.inf if low is None else low
     hi = np.inf if high is None else high
     return bool(interval["hi"] >= lo and interval["lo"] <= hi)
@@ -572,24 +601,26 @@ REQUIRED = ("T1", "T2", "T3", "T4", "T5", "T6")
 def verdict(
     evidence: Mapping[str, str], *, controls_identical: bool | None,
     inputs_approved: bool | None, tolerances_approved: bool | None,
-    uncertain: Sequence[str],
+    uncertain: Sequence[str], requirements: Mapping[str, bool | None] | None = None,
 ) -> dict[str, Any]:
     """The verdict offered for one ancestry: FAIL where any measure fails, naming the
     failures whose interval reaches their pass region (``uncertain``); PASS only where every
     `REQUIRED` measure passes, the controls were shown identical under both rules, the
-    inputs were approved and the tolerances are the approved ones; INCONCLUSIVE otherwise
-    (absent, sparse, undefined or inconclusive)."""
+    inputs were approved, the tolerances are the approved ones and every other of the
+    evidence's ``requirements`` holds; INCONCLUSIVE otherwise (absent, sparse, undefined or
+    inconclusive), naming each requirement unmet (``unmet``)."""
+    needs = {"controls_identical": controls_identical, "inputs_approved": inputs_approved,
+             "tolerances_approved": tolerances_approved, **(requirements or {})}
+    unmet = sorted(k for k, v in needs.items() if v is not True)
     missing = [t for t in REQUIRED if t not in evidence]
     if any(v == "fail" for v in evidence.values()):
         out = "FAIL"
-    elif (missing or any(evidence[t] != "pass" for t in REQUIRED)
-          or controls_identical is not True or inputs_approved is not True
-          or tolerances_approved is not True):
+    elif missing or any(evidence[t] != "pass" for t in REQUIRED) or unmet:
         out = "INCONCLUSIVE"
     else:
         out = "PASS"
     return {
-        "verdict": out, "evidence": dict(evidence), "absent": missing,
+        "verdict": out, "evidence": dict(evidence), "absent": missing, "unmet": unmet,
         "uncertain": sorted(uncertain) if out == "FAIL" else [],
         "controls_identical": controls_identical, "inputs_approved": inputs_approved,
         "tolerances_approved": tolerances_approved,
