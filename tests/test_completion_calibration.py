@@ -13,14 +13,19 @@ arrays and the tiny Dense Store of `tests/test_dense_sample_size.py`, never on s
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from benchmarks._variable_n_holdout import HeldOut, holdout, holdout_rng, masking_reader
-from opengwasdb.completion.block import BlockScoring, run_block
+from opengwasdb.completion.block import (
+    BlockReaderFactory,
+    BlockScoring,
+    ObservedReader,
+    run_block,
+)
 from opengwasdb.completion.checkpoint import BlockCompletionResult
 from opengwasdb.completion.ld_panel import LDBlock, load_block, load_ld_eigenvectors
 from opengwasdb.completion.r2_score import ReferenceSampleSizes
@@ -206,6 +211,200 @@ def test_with_nothing_hidden_the_harness_completes_as_production_does(
     done = StoreInput("EUR", completed, tmp_path / "prod" / "panel", "EUR", genome, None)
     with pytest.raises(ValueError, match="Observed-Only"), open_harness(done):
         pass
+
+
+def _hybrid_study(
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    """An Observed-Only Hybrid of the two-cluster study, its Dense Component the panel's
+    rows (`tests/test_hybrid_sample_size.build_study`):
+    - `lown` (class A) and `even` (class B) observe the seven tags at N 1,000 to 10,000,
+      and 3:100002:A:C, off the panel and so in the Overflow, at N 20,000: their largest N
+      is in the Overflow alone. `lown`'s sample_size is 40,000, `even`'s 20,000.
+    - `flat` (class C) observes the tags at a constant 10,000.
+    - `wide` observes every panel row, so the cluster-B targets are on the axis.
+    Every row's panel frequency is 0.4, so each Analysis's Observed MAF Floor is too."""
+    import tests.test_hybrid_sample_size as hybrid
+    from tests.cpra_stores import set_analyses_cells
+    from tests.test_dense_sample_size import (
+        _CLUSTER_A,
+        _CLUSTER_B_TAGS,
+        _CLUSTER_B_TARGETS,
+        _REFERENCE_N,
+        _two_cluster_panel,
+    )
+
+    tags = [*_CLUSTER_A, *_CLUSTER_B_TAGS]
+    panel_rows = [(pos, alt, ref) for pos, alt, ref, _ in tags] + list(_CLUSTER_B_TARGETS)
+
+    def row(chrom: str, pos: int, ref: str, alt: str, n: float) -> tuple:
+        return (chrom, pos, ref, alt, 0.02, 0.01 * np.sqrt(_REFERENCE_N / n), 0.4)
+
+    varying = [row("1", pos, ref, alt, n) for pos, alt, ref, n in tags]
+    varying.append(row("3", 100_002, "A", "C", 20_000))
+    sizes = [str(n) for *_, n in tags] + ["20000"]
+    study = {
+        "lown": ("hg38", varying, sizes),
+        "even": ("hg38", varying, sizes),
+        "flat": ("hg38", [row("1", pos, ref, alt, _REFERENCE_N) for pos, alt, ref, _ in tags],
+                 ["10000"] * len(tags)),
+        "wide": ("hg38", [row("1", pos, ref, alt, _REFERENCE_N) for pos, alt, ref in panel_rows],
+                 ["10000"] * len(panel_rows)),
+    }
+    tmp.mkdir(parents=True)
+    manifest = hybrid.write_study(tmp, study, opt_out={})
+    (tmp / "extract.tsv").write_text(manifest.read_text())
+    monkeypatch.setattr(hybrid, "PANEL", tuple(f"1:{p}:{r}:{a}" for p, a, r in panel_rows))
+    source = hybrid.build_study(tmp, genome, manifest)
+    set_analyses_cells(source, "sample_size", "40000", only="lown")
+    set_analyses_cells(source, "sample_size", "20000", only="even")
+    return source, _two_cluster_panel(tmp / "panel")
+
+
+def _z_dependent_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fit replaced by one that passes the gate and predicts, everywhere, the weighted
+    mean of the observed z it is given: a fill moves with any tag's z, SE (through the
+    score) or N (through the weights)."""
+    from opengwasdb.completion import block
+
+    def fit(
+        z: np.ndarray, vectors: np.ndarray, values: np.ndarray, *, min_cor: float,
+        sample_weight: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, float]:
+        seen = np.isfinite(z)
+        w = np.ones(len(z)) if sample_weight is None else np.asarray(sample_weight)
+        mean = float(np.sum(z[seen] * w[seen]) / np.sum(w[seen]))
+        return np.full(len(z), mean), 0.9
+
+    monkeypatch.setattr(block, "impute_z_block", fit)
+
+
+_HYBRID_IDS = ["lown", "even", "flat"]
+
+
+@pytest.fixture(scope="module")
+def hybrid_case(
+    genome: Path, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Path, Path, dict[str, dict[str, tuple[float, float, float]]]]:
+    """`_hybrid_study`, and production's fills of it (`complete_hybrid_store`, under
+    `_z_dependent_fit`): each selected Analysis's imputed cells by CPRA, (r2_pred, z, se)."""
+    from ogquery.release import open_release
+
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+    from tests.dbsnp_writer_fixtures import study_dbsnp
+
+    tmp = tmp_path_factory.mktemp("hybrid-calibration")
+    with pytest.MonkeyPatch.context() as patch:
+        _z_dependent_fit(patch)
+        source, panel = _hybrid_study(tmp / "study", genome, patch)
+        completed = tmp / "completed.opengwasdb"
+        complete_hybrid_store(source, completed, PanelSource(str(panel), "EUR"),
+                              byte_genome=genome, dbsnp=study_dbsnp(genome))
+    release = open_release(completed)
+    axis = release.variant_axis(aliases=False)
+    production = {}
+    with release.query() as q:
+        for name in _HYBRID_IDS:
+            found = q.analysis(name)
+            cpras = axis.identity_by_indices(
+                np.asarray(found["variant_index"], dtype=np.int64),
+                expect_space=axis.index_space)["cpra"]
+            production[name] = {
+                str(c): (float(found["r2_pred"][k]), float(found["z"][k]), float(found["se"][k]))
+                for k, c in enumerate(cpras) if np.isfinite(found["r2_pred"][k])
+            }
+    return source, panel, production
+
+
+def test_on_a_hybrid_the_harness_reads_production_s_n_and_completes_as_it_does(
+    genome: Path, hybrid_case: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a Hybrid whose largest N lies in the Overflow alone, the harness reads each rule's
+    reference N as production does: the corrected one is the Overflow's 20,000 (the Dense
+    Component holds at most 10,000), the old one each sample_size. With nothing hidden its
+    fills are `complete_hybrid_store`'s, variant for variant and code for code, Z and SE
+    within the codec step."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    source, panel, production = hybrid_case
+    _z_dependent_fit(monkeypatch)
+    store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    with driver.open_harness(store) as harness:
+        assert harness.hybrid
+        index = {a: harness.analysis_index(a) for a in _HYBRID_IDS}
+        reference = {r: {a: harness.plans[r].reference_n.of(i) for a, i in index.items()}
+                     for r in driver.RULES}
+        (plain,) = harness.complete(_HYBRID_IDS, harness.block_ids(), "corrected", None)
+    assert reference == {"old": {"lown": 40000, "even": 20000, "flat": 10000},
+                         "corrected": {"lown": 20000, "even": 20000, "flat": 10000}}
+    for name in _HYBRID_IDS:
+        fills = plain.result.fills[plain.result.fills["analysis_index"] == index[name]]
+        ours = {plain.block.alids[int(f["local_index"])]: (float(decode_r2(f["r2_code"])),
+                                                           f["z"], f["se"]) for f in fills}
+        theirs = production[name]
+        assert len(theirs) == 3, ("fixture: production fills each target", name)
+        assert ours.keys() == theirs.keys(), name
+        for cpra, (r2, z, se) in ours.items():
+            assert r2 == pytest.approx(theirs[cpra][0], abs=1e-6), (name, cpra)
+            assert z == pytest.approx(theirs[cpra][1], rel=5e-3), (name, cpra)
+            assert se == pytest.approx(theirs[cpra][2], rel=5e-3), (name, cpra)
+
+
+def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
+    genome: Path, hybrid_case: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a fifth of each pair hidden, replacing the hidden values by absurd ones (Z 1,000,
+    SE 1e-9, N 1) changes no fill, quality row, reference N or floor, under either rule,
+    on the Hybrid of `hybrid_case` (its largest N in the Overflow). The same replacement
+    with nothing masked does change the fills."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    source, panel, _ = hybrid_case
+    _z_dependent_fit(monkeypatch)
+    store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    real_reader = driver._make_reader
+    with driver.open_harness(store) as harness:
+        harness.min_eligible = 4
+        blocks = harness.block_ids()
+        lown = harness.analysis_index("lown")
+        honest = {r: list(harness.complete(_HYBRID_IDS, blocks, r, "scattered"))
+                  for r in driver.RULES}
+        (plain,) = harness.complete(_HYBRID_IDS, blocks, "corrected", None)
+        hidden = {h.analysis_index: h.rows for h in honest["corrected"][0].held}
+        assert len(hidden) == 3 and all(len(rows) == 2 for rows in hidden.values()), (
+            "fixture: two of seven hidden each")
+
+        def absurd(task: object) -> BlockReaderFactory:
+            inner = real_reader(task)
+
+            def factory(
+                blk: LDBlock, alids: list[str | None]
+            ) -> tuple[Iterable[int], ObservedReader]:
+                indices, read = inner(blk, alids)
+
+                def tampered(ai: int) -> tuple:
+                    out = [np.array(a, dtype=np.float64, copy=True) for a in read(ai)]
+                    rows = hidden.get(ai, np.empty(0, dtype=np.int64))
+                    for array, value in zip(out, (1_000.0, 1e-9, 1.0), strict=False):
+                        array[rows] = value
+                    return tuple(out)
+
+                return indices, tampered
+
+            return factory
+
+        monkeypatch.setattr(driver, "_make_reader", absurd)
+        for rule, expected_n in (("old", 40000), ("corrected", 20000)):
+            (a,), (b,) = honest[rule], harness.complete(_HYBRID_IDS, blocks, rule, "scattered")
+            assert len(a.result.fills) > 0, "fixture: the masked fit fills"
+            assert a.result.fills.tobytes() == b.result.fills.tobytes(), rule
+            assert a.result.quality_rows == b.result.quality_rows, rule
+            assert (a.reference_n, a.floors) == (b.reference_n, b.floors), rule
+            assert a.reference_n[lown] == expected_n
+            assert list(a.floors.values()) == pytest.approx([0.4] * 3, abs=1e-6)
+        (leaky,) = harness.complete(_HYBRID_IDS, blocks, "corrected", None)
+    assert leaky.result.fills.tobytes() != plain.result.fills.tobytes()
 
 
 # ── Seam 4: independent comparisons ──────────────────────────────────────────────────────
