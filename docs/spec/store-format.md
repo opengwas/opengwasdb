@@ -5281,6 +5281,48 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   "sha256": …, "n_files": …}`, the value a splice records as `source_fingerprint` (§2b,
   ADR 0112 §9), so a registry can compare a live release with a splice's parent through
   `info` alone. The text output is unchanged.
+
+  With `--content-digest` it adds `content_digest`, `{"algorithm":
+  "opengwasdb-store-content-sha256-v1", "sha256": …}` (lowercase hex), a digest of every
+  path and every byte under the directory `info` was given (#579,
+  opengwas/opengwasdb-stores#627; stores ADR 0023 has the registry read it through `info`).
+  It is opt-in: it reads the whole release, so it costs what reading every file costs, and
+  without the flag nothing is read and no key is added. `--fingerprint` is unchanged and the
+  two may be given together. `--content-digest` without `--format json` is refused (exit 2)
+  rather than ignored. The `sha256` is computed as follows:
+
+  1. **List** every regular file under the directory, recursively, by its path relative to
+     that directory: `/`-separated, each name the bytes the filesystem holds (not
+     re-encoded). Directories contribute only through the files in them. No timestamp,
+     mode or owner is read, so a copy or a move of the same files gives the same digest.
+     The directory itself may be named through a link; nothing under it may be one.
+  2. **Sort** the files by the bytes of that relative path.
+  3. **Hash**, with one sha256 over all files in that order, for each file: its path's
+     length as an unsigned 64-bit big-endian integer, the path, its content's length as an
+     unsigned 64-bit big-endian integer, and its content. Both lengths frame what follows,
+     so no two different sets of names and bytes share an input.
+
+  Any of these is refused by name, exit 1, with nothing on `stdout`: a directory with no
+  regular `manifest.json`; a symbolic link anywhere, the manifest included (its target's
+  name is not content, and its target's bytes are another file's); an entry that is
+  neither a regular file nor a directory; a file or directory that cannot be read; a file
+  that changes while it is read (its device, inode, size, modification or change time
+  differ from its listing, or the bytes read differ from its size); and a release whose
+  listing, taken again after every file is read, differs from the first. Files are read a
+  chunk at a time, so memory does not grow with a file's size.
+
+  The Dense Component of a Hybrid, given as `<release>/dense`, answers `info` as a Store
+  Release of its own, so `info <release>/dense --format json --content-digest` digests that
+  component alone, its paths relative to `dense/`. A change to the Overflow changes the
+  Hybrid's digest and not its Dense Component's.
+
+  The digest says only that two snapshots hold the same bytes. It does not replace the
+  fingerprint a splice records, a splice's proof, or a release's validation. A test
+  vector, computed with `printf` and `sha256sum`: a directory holding `manifest.json`
+  (`{}` and a newline), a file named `a`, tab, `b`, newline, `c` holding `xyz`, and an
+  empty file `d/e` has `sha256`
+  `4226027e2b45308b4865e7a12438d261d7e80f0ffde82997c792dd014b0d0826`
+  (`tests/test_release_fingerprint.py`).
 - `ogdb splice-release SOURCE DESTINATION --drop ID[,ID…]` writes a new Store Release of
   SOURCE's Store at DESTINATION without the named Analyses, physically and renumbered
   (ADR 0112; #521). SOURCE must be a Reference-Completed Hybrid at `0.3.0` or `0.3.1`.
