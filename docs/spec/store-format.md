@@ -5328,7 +5328,7 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   It prints one JSON object without writing to either release. `--plan` checks every
   refusal, by the one provenance check the writer also applies (ADR 0112, amendment 2,
   #597): on both manifests of SOURCE and of an Increment, each indexed record a count per
-  Analysis of its own input, each known keyed list keyed by distinct ids of that input, no
+  Analysis of its own input, each known keyed list keyed by `analysis_id`, no
   `analysis_index` anywhere, no positional counts under `completion` outside the indexed
   records, SOURCE's `sample_size_repair` as `repair-sample-sizes` writes it (its lines and
   `flagged` then filtered to the kept), and no repair record in an Increment. It prints

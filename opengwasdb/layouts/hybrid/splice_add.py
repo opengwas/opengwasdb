@@ -1069,8 +1069,8 @@ def refuse_unsupported_provenance(
 
     - an `INDEXED_RECORDS` block that is not a non-negative integer count per Analysis
       under each key (`_counts_held`);
-    - a list at a known keyed path that is not records keyed by `analysis_id`, each naming
-      a distinct Analysis of ``side``;
+    - a list at a known keyed path that is not records keyed by `analysis_id` (each list's
+      own id rules stay with its join: `_require_own`, the assembly records');
     - in an add, a keyed list at a path splice does not know (a drop filters one);
     - numbers by position under `completion`, whose writer counts per Analysis only in
       its `INDEXED_RECORDS`; any other list of numbers is ordinary metadata, kept whole;
@@ -1110,7 +1110,7 @@ def _schema_faults(value: Any, path: tuple[str, ...], side: ProvenanceSide) -> I
 def _list_faults(value: list[Any], path: tuple[str, ...], side: ProvenanceSide) -> Iterator[str]:
     where = "/".join(path)
     if path in _KNOWN:
-        yield from _known_list_faults(value, where, side)
+        yield from _unkeyed(value, where)
     elif follows_membership(value):
         if side.adding:
             yield (f"provenance {where} holds per-Analysis records splice does not know "
@@ -1121,27 +1121,14 @@ def _list_faults(value: list[Any], path: tuple[str, ...], side: ProvenanceSide) 
                "renumbers them")
 
 
-def _known_list_faults(value: list[Any], where: str, side: ProvenanceSide) -> Iterator[str]:
-    """A list at a known keyed path: records keyed by distinct ids of ``side``, or none."""
-    if not value:
-        return
-    if not follows_membership(value):
+def _unkeyed(value: list[Any], where: str) -> Iterator[str]:
+    """A list at a known keyed path that holds anything but records keyed by id."""
+    if value and not follows_membership(value):
         yield f"provenance {where} is not a list of records keyed by analysis_id"
-        return
-    yield from _keyed_id_faults(where, [item["analysis_id"] for item in value], side)
 
 
 def _numbers(value: list[Any]) -> bool:
     return bool(value) and all(type(item) in (int, float) for item in value)
-
-
-def _keyed_id_faults(where: str, named: list[Any], side: ProvenanceSide) -> Iterator[str]:
-    twice = sorted({str(aid) for aid in named if named.count(aid) > 1})
-    unheld = sorted({repr(aid) for aid in named if aid not in set(side.ids)})
-    if twice:
-        yield f"provenance {where} names {twice} more than once"
-    if unheld:
-        yield f"provenance {where} names [{', '.join(unheld)}], none of {side.name}'s Analyses"
 
 
 def _repair_faults(provenance: Mapping[str, Any], side: ProvenanceSide) -> list[str]:

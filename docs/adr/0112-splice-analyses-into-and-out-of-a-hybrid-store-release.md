@@ -83,7 +83,7 @@ Where each decision comes from:
      are read against each input's own Analyses, never inferred from a list's length: an
      indexed record (`se_out_of_range`, `crossover_overwritten`) is a non-negative integer
      count per Analysis under each key, and in an add both sides hold the same keys. A
-     known keyed list holds records keyed by distinct ids of its own input. An
+     known keyed list holds records keyed by `analysis_id`. An
      `analysis_index` is refused wherever it is, in a mapping or a list's records, lineage
      included, since no writer records one and no renumbering reaches it. Numbers by
      position under `completion`, whose writer counts per Analysis only in the indexed
