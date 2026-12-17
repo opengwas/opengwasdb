@@ -49,6 +49,7 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
+from opengwasdb.layouts.hybrid.splice_provenance import REPAIR, explicit_indices, repair_faults
 from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_reference_n
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
 from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane, observed_cells
@@ -109,7 +110,8 @@ def plan_add(
     ids = tuple(row["analysis_id"] for row in increment_table.rows)
     held = {row["analysis_id"] for row in source_rows}
     _refuse_unnamed_replace(ids, held, drop)
-    _refuse_uncarried_records(source, increment)
+    _refuse_uncarried_records(source, increment, ProvenanceSide(INCREMENT, ids, adding=True),
+                              len(source_rows))
     is_cpra = source.manifest.format_version == CPRA_FORMAT_VERSION
     pins, found = _input_pins(source, increment, record, source_rows, ids, is_cpra=is_cpra)
     if not found:
@@ -128,12 +130,20 @@ def plan_add(
     )
 
 
-def _refuse_uncarried_records(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> None:
-    """The per-Analysis provenance lists the tables phase carries, refused here, before
-    anything is staged, rather than hours into the splice (#579)."""
-    for side in (source, increment):
-        _refuse_unknown_records(side.manifest.provenance, ())
-        _refuse_unknown_records(side.dense_component().manifest.provenance, ())
+def _refuse_uncarried_records(
+    source: OpenGWASDBStore, increment: OpenGWASDBStore, side: ProvenanceSide, n_source: int,
+) -> None:
+    """The Increment's per-Analysis provenance, by the check its writing meets
+    (`refuse_unsupported_provenance`), on both manifests, and each indexed record beside
+    SOURCE's, before anything is staged rather than hours into the splice (#579, #597).
+    SOURCE's own is `splice.plan_splice`'s, a drop's too."""
+    for theirs, mine in ((source, increment), (source.dense_component(),
+                                               increment.dense_component())):
+        where = str(mine.path.relative_to(increment.path) / "manifest.json")
+        refuse_unsupported_provenance(mine.manifest.provenance, side, where)
+        for path in INDEXED_RECORDS:
+            _paired_indexed(theirs.manifest.provenance, mine.manifest.provenance, path,
+                            (n_source, len(side.ids)))
 
 
 def _input_pins(
@@ -841,12 +851,14 @@ class Membership:
 def appended_provenance(
     kept: dict[str, Any], increment: Mapping[str, Any], ids: Membership,
     *, orientation: Mapping[str, Any] | None = None, attested_assembly: str | None = None,
+    where: str = "manifest.json",
 ) -> dict[str, Any]:
     """`kept` (SOURCE's provenance, its per-Analysis lists already filtered) with the
     Increment's per-Analysis entries appended, by the known lists (`KEYED_RECORDS`,
     `INDEXED_RECORDS`), from both sides: a list one side lacks is reconstructed where
-    its absence says what each record is, and refused by name where it does not; any
-    other per-Analysis list is refused by name. An added orientation record carries the
+    its absence says what each record is, and refused by name where it does not; the
+    Increment's manifest ``where`` is first held to the check its plan met
+    (`refuse_unsupported_provenance`). An added orientation record carries the
     method and reference it was verified by (`orientation`, D1). Where SOURCE recorded no
     assembly records and the registry attested one assembly for every row
     (`attested_assembly`, §3), each kept Analysis's record is that, marked `attested`:
@@ -854,8 +866,8 @@ def appended_provenance(
     import copy
 
     out = copy.deepcopy(kept)
-    _refuse_unknown_records(out, ())
-    _refuse_unknown_records(increment, ())
+    refuse_unsupported_provenance(increment, ProvenanceSide(INCREMENT, ids.added, adding=True),
+                                  where)
     for path, absent in KEYED_RECORDS.items():
         joined = _joined_records(out, increment, path, absent, ids, attested_assembly)
         if joined is None:
@@ -950,34 +962,37 @@ def _reconstructed(
 def _join_indexed(
     out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...], ids: Membership,
 ) -> None:
-    theirs, mine = (_zero_filled(out, increment, path, ids) if path in ABSENT_MEANS_ZEROS
-                    else (_at(out, path), _at(increment, path)))
-    if theirs is None and mine is None:
-        return
-    if not isinstance(theirs, Mapping) or not isinstance(mine, Mapping) or set(theirs) != set(mine):
-        raise AddRefused(
-            f"provenance {'.'.join(path)}: SOURCE and the Increment do not hold the same "
-            "per-Analysis lists, so the added Analyses' entries cannot be appended (§4)"
-        )
-    _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
+    theirs, mine = _paired_indexed(out, increment, path, (len(ids.kept), len(ids.added)))
+    if theirs is not None:
+        _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
 
 
 #: A side whose provenance has no `ABSENT_MEANS_ZEROS` key at all: only that means zeros.
 _ABSENT = object()
 
 
-def _zero_filled(
-    out: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
-    ids: Membership,
+def _paired_indexed(
+    source: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
+    counts: tuple[int, int],
 ) -> tuple[Any, Any]:
-    """Each side's record at an `ABSENT_MEANS_ZEROS` path, a side without the key given
-    zeros under the other's keys; (None, None) where neither holds it."""
-    theirs = _counts_held(out, path, len(ids.kept), "SOURCE")
-    mine = _counts_held(increment, path, len(ids.added), "the Increment")
+    """Each side's record at an `INDEXED_RECORDS` path, a count per Analysis of its own
+    under each key (``counts``: SOURCE's, the Increment's; `_counts_held`), a side without
+    an `ABSENT_MEANS_ZEROS` key given zeros under the other's keys; (None, None) where
+    neither holds it; refused where the two cannot be appended (§4). The plan and the
+    writer both pair them here."""
+    theirs = _counts_held(source, path, counts[0], "SOURCE")
+    mine = _counts_held(increment, path, counts[1], INCREMENT)
     if theirs is _ABSENT and mine is _ABSENT:
         return None, None
-    return (_zeros_beside(theirs, mine, len(ids.kept)),
-            _zeros_beside(mine, theirs, len(ids.added)))
+    if path in ABSENT_MEANS_ZEROS:
+        theirs, mine = (_zeros_beside(theirs, mine, counts[0]),
+                        _zeros_beside(mine, theirs, counts[1]))
+    if theirs is _ABSENT or mine is _ABSENT or set(theirs) != set(mine):
+        raise AddRefused(
+            f"provenance {'.'.join(path)}: SOURCE and the Increment do not hold the same "
+            "per-Analysis lists, so the added Analyses' entries cannot be appended (§4)"
+        )
+    return theirs, mine
 
 
 def _counts_held(tree: Mapping[str, Any], path: tuple[str, ...], n: int, side: str) -> Any:
@@ -1019,6 +1034,13 @@ def _zeros_beside(record: Any, other: Any, n: int) -> Any:
 #: `KEYED_RECORDS`' paths, as tuples of keys.
 _KNOWN = frozenset(KEYED_RECORDS) | frozenset(SPARSE_RECORDS)
 
+#: The lists of `analysis_id`s a splice filters to the kept (`splice._kept_provenance`):
+#: `repair-sample-sizes`' flagged Analyses, beside its lines (`SPARSE_RECORDS`, #597).
+ID_LISTS = ((REPAIR, "flagged"),)
+
+#: The Increment, as a refusal names it.
+INCREMENT = "the Increment"
+
 
 def follows_membership(value: Any) -> bool:
     """Whether a provenance value is a list of records keyed by `analysis_id`, which a
@@ -1027,18 +1049,110 @@ def follows_membership(value: Any) -> bool:
         isinstance(item, Mapping) and "analysis_id" in item for item in value)
 
 
-def _refuse_unknown_records(value: Any, path: tuple[str, ...]) -> None:
-    """Refuse a list of `analysis_id`-keyed records at a path splice does not know. Paths
-    are tuples of keys, so a key that spells a dotted path is not that path."""
+@dataclass(frozen=True)
+class ProvenanceSide:
+    """One input of a splice as its provenance is checked: SOURCE or the Increment, its
+    Analyses in `analysis_index` order (the axis its per-Analysis records follow), and
+    whether the splice adds, so an unknown keyed list cannot be appended."""
+
+    name: str
+    ids: tuple[str, ...]
+    adding: bool
+
+
+def refuse_unsupported_provenance(
+    provenance: Mapping[str, Any], side: ProvenanceSide, where: str,
+) -> None:
+    """Refuse, naming ``side``, its manifest ``where`` and each path, the per-Analysis
+    provenance a splice cannot carry (ADR 0112 §4, #597): the one check `--plan` and the
+    writer share. Lengths are read against ``side``'s own Analyses, never inferred:
+
+    - an `INDEXED_RECORDS` block that is not a non-negative integer count per Analysis
+      under each key (`_counts_held`);
+    - a list at a known keyed path that is not records keyed by `analysis_id`, each naming
+      a distinct Analysis of ``side``;
+    - in an add, a keyed list at a path splice does not know (a drop filters one);
+    - numbers by position under `completion`, whose writer counts per Analysis only in
+      its `INDEXED_RECORDS`; any other list of numbers is ordinary metadata, kept whole;
+    - an `analysis_index` anywhere, lineage included (`splice_provenance.explicit_indices`);
+    - SOURCE's `sample_size_repair` other than its writer's, and any held by an Increment.
+    """
+    faults = [*_indexed_faults(provenance, side), *_schema_faults(provenance, (), side),
+              *(f"provenance {'/'.join(path)} names an analysis_index, which no splice "
+                "renumbers: an index is valid only in its own release (ADR 0112 §2)"
+                for path in explicit_indices(provenance)),
+              *_repair_faults(provenance, side)]
+    if faults:
+        raise AddRefused(f"{side.name}'s {where}: " + "; ".join(faults)
+                         + "; it is refused rather than carried stale or short (ADR 0112 §4)")
+
+
+def _indexed_faults(provenance: Mapping[str, Any], side: ProvenanceSide) -> Iterator[str]:
+    for path in INDEXED_RECORDS:
+        try:
+            _counts_held(provenance, path, len(side.ids), side.name)
+        except AddRefused as exc:
+            yield str(exc)
+
+
+def _schema_faults(value: Any, path: tuple[str, ...], side: ProvenanceSide) -> Iterator[str]:
+    """The faults of the lists under ``value``'s mappings (`refuse_unsupported_provenance`).
+    Paths are tuples of keys, so a key that spells a dotted path is not that path."""
+    if path in INDEXED_RECORDS or path[:1] == (REPAIR,):
+        return
     if isinstance(value, Mapping):
         for key, item in value.items():
-            _refuse_unknown_records(item, (*path, str(key)))
+            yield from _schema_faults(item, (*path, str(key)), side)
+    elif isinstance(value, list):
+        yield from _list_faults(value, path, side)
+
+
+def _list_faults(value: list[Any], path: tuple[str, ...], side: ProvenanceSide) -> Iterator[str]:
+    where = "/".join(path)
+    if path in _KNOWN:
+        yield from _known_list_faults(value, where, side)
+    elif follows_membership(value):
+        if side.adding:
+            yield (f"provenance {where} holds per-Analysis records splice does not know "
+                   "how to carry for an add")
+    elif path[:1] == ("completion",) and _numbers(value):
+        yield (f"provenance {where} holds counts by position, which the completion writes "
+               f"only in {sorted('/'.join(p) for p in INDEXED_RECORDS)}, so no splice "
+               "renumbers them")
+
+
+def _known_list_faults(value: list[Any], where: str, side: ProvenanceSide) -> Iterator[str]:
+    """A list at a known keyed path: records keyed by distinct ids of ``side``, or none."""
+    if not value:
         return
-    if path not in _KNOWN and follows_membership(value):
-        raise AddRefused(
-            f"provenance {'/'.join(path)} holds per-Analysis records splice does not know "
-            "how to carry for an add; it is refused rather than left short (ADR 0112 §4)"
-        )
+    if not follows_membership(value):
+        yield f"provenance {where} is not a list of records keyed by analysis_id"
+        return
+    yield from _keyed_id_faults(where, [item["analysis_id"] for item in value], side)
+
+
+def _numbers(value: list[Any]) -> bool:
+    return bool(value) and all(type(item) in (int, float) for item in value)
+
+
+def _keyed_id_faults(where: str, named: list[Any], side: ProvenanceSide) -> Iterator[str]:
+    twice = sorted({str(aid) for aid in named if named.count(aid) > 1})
+    unheld = sorted({repr(aid) for aid in named if aid not in set(side.ids)})
+    if twice:
+        yield f"provenance {where} names {twice} more than once"
+    if unheld:
+        yield f"provenance {where} names [{', '.join(unheld)}], none of {side.name}'s Analyses"
+
+
+def _repair_faults(provenance: Mapping[str, Any], side: ProvenanceSide) -> list[str]:
+    """SOURCE's repair record, held to its writer's; an Increment's, refused: it is built
+    with its N, so its Analyses hold no repair evidence to carry (#597)."""
+    if REPAIR not in provenance:
+        return []
+    if side.name == INCREMENT:
+        return [f"provenance {REPAIR}: an Increment is built with its N, and a repair record "
+                "there describes no Analysis a splice adds"]
+    return [f"provenance {fault}" for fault in repair_faults(provenance[REPAIR], side.ids)]
 
 
 # ── the new cells, coded under SOURCE's plan (§4, §5) ────────────────────────

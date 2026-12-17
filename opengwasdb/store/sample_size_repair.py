@@ -146,6 +146,16 @@ class RepairInputs:
     source_assembly: str | None = None
 
 
+#: The counts `AnalysisRepair.record` writes in each Analysis's line, each a non-negative
+#: integer (spec §21.4): what a reader of the record, a splice among them, holds it to.
+RECORD_COUNTERS = ("rows_read", "rows_routed", "rows_matched", "rows_unmatched", "cells_unreached")
+
+#: Every `AnalysisRepair.outcome`, and the one `_repair_record` writes no line for: an
+#: Analysis whose manifest opts its N column out is not examined.
+OUTCOMES = ("no_n_column", "excluded", "raw_constant", "stored_constant", "flagged")
+UNRECORDED = "excluded"
+
+
 @dataclass(frozen=True)
 class AnalysisRepair:
     """What the repair found for one Analysis (`RepairRun.analyses`)."""
@@ -172,11 +182,7 @@ class AnalysisRepair:
         return {
             "analysis_id": self.analysis_id,
             "outcome": self.outcome,
-            "rows_read": self.rows_read,
-            "rows_routed": self.rows_routed,
-            "rows_matched": self.rows_matched,
-            "rows_unmatched": self.rows_unmatched,
-            "cells_unreached": self.cells_unreached,
+            **{counter: getattr(self, counter) for counter in RECORD_COUNTERS},
         }
 
 
@@ -1310,12 +1316,15 @@ def _repair_record(outcomes: list[AnalysisRepair], inputs: RepairInputs) -> dict
         "opengwasdb_version": __version__,
         "inputs": {k: None if v is None else str(v) for k, v in vars(inputs).items()},
         "flagged": [o.analysis_id for o in outcomes if o.flagged],
-        "analyses": [o.record() for o in outcomes if o.outcome != "excluded"],
+        "analyses": [o.record() for o in outcomes if o.outcome != UNRECORDED],
     }
 
 
 __all__ = [
     "OPERATION",
+    "OUTCOMES",
+    "RECORD_COUNTERS",
+    "UNRECORDED",
     "AnalysisRepair",
     "DenseSink",
     "ReadOnce",

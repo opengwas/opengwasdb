@@ -15,8 +15,8 @@ ogquery 0.8's `array_differences(eaf_logit_tolerance=)`; the whole proof and `va
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -862,15 +862,212 @@ def test_a_crossover_record_held_but_malformed_is_refused(held: Any, on: str) ->
             appended_provenance(json.loads(json.dumps(kept)), increment, ids)
 
 
-def test_an_unknown_per_analysis_record_is_refused_by_name(
-    splice_seed: Path, splice_increment: Path, tmp_path: Path
-) -> None:
-    def unknown(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["mystery"] = {"analyses": [{"analysis_id": "f", "x": 1}]}
+# ── provenance a splice cannot carry, refused before anything is staged (#597) ──
 
-    increment = _edited_one(splice_increment, tmp_path, "manifest.json", unknown)
-    with pytest.raises(SpliceError, match=r"mystery/analyses holds per-Analysis records"):
-        _splice(splice_seed, increment, tmp_path / "out.opengwasdb", ["a"])
+
+#: The writer's outcome for each seed Analysis (`AnalysisRepair`): `b` and `d` flagged, `e`
+#: excluded, so it has no line; the counters each outcome sets, and no others.
+REPAIRED = (("a", "raw_constant", {"rows_read": 41}),
+            ("b", "flagged", {"rows_read": 50, "rows_routed": 47, "rows_matched": 45,
+                              "rows_unmatched": 2}),
+            ("c", "no_n_column", {}),
+            ("d", "flagged", {"rows_read": 30, "rows_routed": 30, "rows_matched": 30}),
+            ("e", "excluded", {}))
+
+
+def _repair_record() -> dict[str, Any]:
+    """SOURCE's `provenance.sample_size_repair` as `repair-sample-sizes` writes it."""
+    from opengwasdb.store.sample_size_repair import AnalysisRepair, RepairInputs, _repair_record
+
+    outcomes = [AnalysisRepair(aid, i, outcome, **counts)
+                for i, (aid, outcome, counts) in enumerate(REPAIRED)]
+    record = _repair_record(outcomes, RepairInputs(Path("m.tsv"), Path("g.2bit"), Path("d")))
+    assert record["flagged"] == ["b", "d"], "fixture: two flagged, one excluded"
+    assert [line["analysis_id"] for line in record["analyses"]] == ["a", "b", "c", "d"]
+    return {**record, "at": "2026-12-13T00:00:00+00:00"}
+
+
+@pytest.fixture(scope="module")
+def editable(
+    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
+    """Private copies of the seed and the Increment, whose manifests a case edits and
+    restores (`_edited_in_place`); each plans as it is, so a case's refusal is its edit's."""
+    root = tmp_path_factory.mktemp("editable")
+    copies = {"SOURCE": copied(splice_seed, root / "source"),
+              "the Increment": copied(splice_increment, root / "increment")}
+    plan_splice(copies["SOURCE"], drop=["a"])
+    plan_splice(copies["SOURCE"], add=copies["the Increment"], drop=["a"])
+    return copies
+
+
+@contextmanager
+def _edited_in_place(release: Path, name: str, edit: Callable[[dict[str, Any]], None]
+                     ) -> Iterator[None]:
+    path = release / name
+    held = path.read_bytes()
+    manifest = json.loads(held)
+    edit(manifest)
+    path.write_text(json.dumps(manifest))
+    try:
+        yield
+    finally:
+        path.write_bytes(held)
+
+
+def _put(*keys: str, value: Any) -> Callable[[dict[str, Any]], None]:
+    """An edit setting `provenance[keys...]` to `value`."""
+    def edit(manifest: dict[str, Any]) -> None:
+        block = manifest["provenance"]
+        for key in keys[:-1]:
+            block = block.setdefault(key, {})
+        block[keys[-1]] = value
+    return edit
+
+
+def _repair(change: Callable[[dict[str, Any]], None]) -> Callable[[dict[str, Any]], None]:
+    """An edit giving SOURCE the writer's repair record, then `change` to it."""
+    def edit(manifest: dict[str, Any]) -> None:
+        record = _repair_record()
+        change(record)
+        manifest["provenance"]["sample_size_repair"] = record
+    return edit
+
+
+def _no_out_of_range(manifest: dict[str, Any]) -> None:
+    del manifest["provenance"]["completion"]["se_out_of_range"]
+
+
+DENSE = "dense/manifest.json"
+ROOT = "manifest.json"
+
+#: Each case: the input and manifest edited, the edit, the refusal it meets, and whether
+#: the splice adds (replacing `a`) or only drops `a`. Each shape once, each manifest of
+#: each input once; every one planned, by the drop-only plan where SOURCE's is enough.
+UNCARRIED = {
+    # The one that began the class (#522): an add cannot append an unknown keyed list.
+    "unknown keyed": ("the Increment", ROOT, _put("mystery", "analyses", value=[
+        {"analysis_id": "f", "x": 1}]), r"mystery/analyses holds per-Analysis records", True),
+    # A count for one of SOURCE's five Analyses: the stamper refused it hours in (#597).
+    "short counts": ("SOURCE", DENSE, _put("completion", "crossover_overwritten", value={
+        "n_imputed": [1], "n_missing": [0]}), r"crossover_overwritten.*each of its 5 ", False),
+    # One count for the Increment's three: joined, five counts for seven Analyses (#597).
+    "short added counts": ("the Increment", DENSE, _put("completion", "se_out_of_range", value={
+        "observed": [0], "imputed": [0]}), r"se_out_of_range.*each of its 3 ", True),
+    "counts one side lacks": ("the Increment", DENSE, _no_out_of_range,
+                              r"se_out_of_range: SOURCE and the Increment do not hold", True),
+    # An index nested in a list's records, which no renumbering reaches (#597).
+    "nested index": ("SOURCE", ROOT, _put("extension", value=[
+        {"detail": {"analysis_index": 1, "count": 7}}]),
+        r"SOURCE's manifest\.json: provenance extension/\[0\]/detail names an analysis_index",
+        False),
+    "explicit index": ("the Increment", ROOT, _put("mystery", value=[{"analysis_index": 0}]),
+                       r"the Increment's manifest\.json: provenance mystery/\[0\] names", True),
+    # Counts by position where the completion writes only its indexed records (#597).
+    "positional counts": ("the Increment", DENSE, _put("completion", "extra_counts", value=[
+        2, 5, 7]), r"dense/manifest\.json: provenance completion/extra_counts holds", True),
+    "unkeyed list at a known path": ("SOURCE", ROOT, _put("sample_size", "excluded", value=[
+        "a"]), r"sample_size/excluded is not a list of records keyed by analysis_id", False),
+    # The repair writer's record, its lines sparse (#597).
+    "repair line null": ("SOURCE", ROOT, _repair(lambda r: r["analyses"].__setitem__(
+        0, {"analysis_id": "a", "outcome": None})), r"analyses\[0\] .*not a line", False),
+    "repair counter text": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][1].__setitem__(
+        "rows_matched", "45")), r"analyses\[1\] .*rows_matched", False),
+    "repair flags disagree": ("SOURCE", ROOT, _repair(lambda r: r.__setitem__(
+        "flagged", ["b"])), r"flagged \['b'\] .*\['b', 'd'\]", False),
+    "repair id twice": ("SOURCE", ROOT, _repair(lambda r: r["analyses"].append(
+        dict(r["analyses"][0]))), r"names \['a'\] more than once", False),
+    "repair id not held": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][0].__setitem__(
+        "analysis_id", "z")), r"names \['z'\], none of SOURCE's Analyses", False),
+    "repair without flagged": ("SOURCE", ROOT, _repair(lambda r: r.pop("flagged")),
+                               r"sample_size_repair holds no flagged list", False),
+    "added repair": ("the Increment", ROOT, _put("sample_size_repair", value={
+        "flagged": [], "analyses": []}), r"an Increment is built with its N", True),
+}
+
+
+@pytest.mark.parametrize("case", list(UNCARRIED))
+def test_an_unknown_per_analysis_record_is_refused_by_name(
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """A per-Analysis provenance record a splice cannot carry, filtered, renumbered and
+    appended, is refused by the plan, before anything is staged, naming the input, its
+    manifest and the path (ADR 0112 §4, #597): never carried stale or short."""
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.store.open import OpenGWASDBStore
+
+    side, name, edit, refusal, adds = UNCARRIED[case]
+    source = editable["SOURCE"]
+
+    def staged(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("staging began")
+
+    monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
+    destination = tmp_path / "out.opengwasdb"
+    with _edited_in_place(editable[side], name, edit), pytest.raises(SpliceError, match=refusal):
+        splice_release(source, destination, drop=["a"], ld_stores=EUR,
+                       add=editable["the Increment"] if adds else None,
+                       indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
+    assert not destination.exists()
+
+
+def test_a_drop_carries_what_the_kept_hold_and_ordinary_lists_whole(
+    editable: dict[str, Path], tmp_path: Path,
+) -> None:
+    """A drop of `d` keeps the repair writer's lines for the kept, their payloads exactly,
+    and the flags among them; a prior lineage entry; and a list as long as SOURCE's
+    Analyses that the schema does not make per-Analysis, whole: no axis is read from a
+    length (#597)."""
+    record = _repair_record()
+    history = {"source_release_id": "repaired-from", "added": [], "dropped": [],
+               "n_analyses_before": 5, "n_analyses_after": 5, "reason": "per-variant N"}
+    levels = [5, 4, 3, 2, 1]
+
+    def edit(manifest: dict[str, Any]) -> None:
+        manifest["provenance"].update(sample_size_repair=record, lineage=[history],
+                                      operator={"levels": levels})
+
+    destination = tmp_path / "dropped.opengwasdb"
+    with _edited_in_place(editable["SOURCE"], ROOT, edit), _edited_in_place(
+            editable["SOURCE"], DENSE, _put("lineage", value=[history])):
+        assert len(levels) == len(_ids(editable["SOURCE"])), "fixture: as long as the axis"
+        _drop_deferred(editable["SOURCE"], destination, ["d"])
+    provenance = _manifest(destination)["provenance"]
+    assert provenance["sample_size_repair"] == {
+        **record, "flagged": ["b"], "analyses": record["analyses"][:3]}
+    assert provenance["lineage"][0] == history and len(provenance["lineage"]) == 2
+    assert provenance["operator"] == {"levels": levels}
+
+
+def _drop_deferred(source: Path, destination: Path, drop: list[str]) -> None:
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    splice_release(source, destination, drop=drop, ld_stores=EUR, defer_proof=True,
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
+
+
+def test_the_writer_refuses_what_the_plan_refuses(
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The plan's check is the writer's (#597): an Increment whose counts are cut to one
+    after it was planned is refused as it is appended, and nothing is published, never
+    joined into five counts for seven Analyses."""
+    real = splice.preflight
+
+    def cut_after_planning(*args: Any, **kwargs: Any) -> Any:
+        planned = real(*args, **kwargs)
+        cut = _put("completion", "se_out_of_range", value={"observed": [0], "imputed": [0]})
+        manifest = _manifest(editable["the Increment"], DENSE)
+        cut(manifest)
+        (editable["the Increment"] / DENSE).write_text(json.dumps(manifest))
+        return planned
+
+    monkeypatch.setattr(splice, "preflight", cut_after_planning)
+    destination = tmp_path / "out.opengwasdb"
+    with _edited_in_place(editable["the Increment"], DENSE, lambda manifest: None), \
+            pytest.raises(SpliceError, match=r"se_out_of_range.*each of its 3 "):
+        _splice(editable["SOURCE"], editable["the Increment"], destination, ["a"])
+    assert not destination.exists()
 
 
 # ── §8b proves §7's names, and Rho under SOURCE's settings (#522 fix 5) ──────

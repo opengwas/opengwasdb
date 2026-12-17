@@ -5326,7 +5326,13 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   pins on both releases, then runs those proofs and `validate` again with all clumping
   reference maps.
   It prints one JSON object without writing to either release. `--plan` checks every
-  refusal and prints one JSON object without writing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
+  refusal, by the one provenance check the writer also applies (ADR 0112, amendment 2,
+  #597): on both manifests of SOURCE and of an Increment, each indexed record a count per
+  Analysis of its own input, each known keyed list keyed by distinct ids of that input, no
+  `analysis_index` anywhere, no positional counts under `completion` outside the indexed
+  records, SOURCE's `sample_size_repair` as `repair-sample-sizes` writes it (its lines and
+  `flagged` then filtered to the kept), and no repair record in an Increment. It prints
+  one JSON object without writing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
   `n_before`, `n_after` and `n_removed`), the variants removed, and `phases`, each with
   its `name` and the `work` it will do. Otherwise stdout is one JSON object: the plan's
   keys, `release_id`, the `validate` verdict as `validate --format json` gives it, the

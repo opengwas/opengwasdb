@@ -182,6 +182,7 @@ components:
       - opengwasdb/layouts/hybrid/splice_cpra.py
       - opengwasdb/layouts/hybrid/splice_n.py
       - opengwasdb/layouts/hybrid/splice_proof.py
+      - opengwasdb/layouts/hybrid/splice_provenance.py
       - opengwasdb/layouts/hybrid/splice_reference_n.py
       - opengwasdb/layouts/hybrid/splice_se.py
   # opengwasdb.ld, imported from opengwas/ogld whole (#455), is six components

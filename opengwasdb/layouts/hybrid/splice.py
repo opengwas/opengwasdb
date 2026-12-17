@@ -95,12 +95,14 @@ from opengwasdb.layouts.dense.indexed_subsets import (
 from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
 from opengwasdb.layouts.hybrid.complete import scatter_onto_axis
 from opengwasdb.layouts.hybrid.splice_add import (
+    ID_LISTS,
     INDEXED_RECORDS,
     AddedDense,
     AddedOverflow,
     AddRefused,
     AddSide,
     ExceptionShare,
+    ProvenanceSide,
     UnionAxis,
     follows_membership,
     increment_holds,
@@ -111,6 +113,7 @@ from opengwasdb.layouts.hybrid.splice_add import (
     recorded_collisions,
     recorded_disputes,
     refuse_fallback,
+    refuse_unsupported_provenance,
     source_disputes,
     spliced_record,
     union_axis,
@@ -479,6 +482,7 @@ def plan_splice(
     source_collisions = _as_refusal(recorded_collisions, root)
     table = _analyses_in_order(root)
     ids = tuple(row["analysis_id"] for row in table.rows)
+    _refuse_uncarried_records(root, ProvenanceSide("SOURCE", ids, adding=add is not None))
     side = None if add is None else _added(root, table, Path(add).resolve(), drop, source_record)
     dropped = _refuse_drop(ids, drop, adding=side is not None)
     admission = _plan_admission(root, ids, dropped, side)
@@ -518,6 +522,14 @@ def plan_splice(
         **union,
     )
     return plan if side is None else replace(plan, added_se=_added_se(plan))
+
+
+def _refuse_uncarried_records(root: OpenGWASDBStore, side: ProvenanceSide) -> None:
+    """SOURCE's per-Analysis provenance on both manifests, by the check its writing meets
+    (`refuse_unsupported_provenance`), before anything is staged, a drop's too (#597)."""
+    for component, where in ((root, "manifest.json"),
+                             (root.dense_component(), "dense/manifest.json")):
+        _as_refusal(refuse_unsupported_provenance, component.manifest.provenance, side, where)
 
 
 def _reference_n_fill(
@@ -2001,7 +2013,11 @@ def _stamp_manifests(
         None if plan.admission is None else write_membership_counts(staged, plan.admission)
     )
 
+    source = ProvenanceSide("SOURCE", plan.analysis_ids, adding=plan.add is not None)
+
     def edit(path: Path, data: dict[str, Any]) -> None:
+        _as_refusal(refuse_unsupported_provenance, data.get("provenance", {}), source,
+                    str(path.relative_to(staged)))
         provenance = _kept_provenance(data.get("provenance", {}), plan, kept_ids)
         if plan.add is not None:
             provenance = _added_provenance(provenance, plan, path.relative_to(staged))
@@ -2048,14 +2064,23 @@ def _kept_provenance(
 ) -> Any:
     """`value` with every per-Analysis list filtered to the kept, by the one registry an
     add appends by too (`splice_add.INDEXED_RECORDS`, `follows_membership`): a list of
-    records keyed by `analysis_id`, and the lists of an indexed block, by index."""
+    records keyed by `analysis_id`, the lists of an indexed block, by index, and a list
+    of ids (`splice_add.ID_LISTS`), by id."""
     if isinstance(value, dict):
-        if path in INDEXED_RECORDS:
-            return {k: _indexed(v, plan) for k, v in value.items()}
-        return {k: _kept_provenance(v, plan, kept_ids, (*path, k)) for k, v in value.items()}
+        return _kept_block(value, plan, kept_ids, path)
+    if path in ID_LISTS:
+        return [aid for aid in value if aid in kept_ids]
     if follows_membership(value):
         return [item for item in value if item["analysis_id"] in kept_ids]
     return value
+
+
+def _kept_block(
+    value: dict[str, Any], plan: SplicePlan, kept_ids: set[str], path: tuple[str, ...]
+) -> dict[str, Any]:
+    if path in INDEXED_RECORDS:
+        return {k: _indexed(v, plan) for k, v in value.items()}
+    return {k: _kept_provenance(v, plan, kept_ids, (*path, k)) for k, v in value.items()}
 
 
 def _indexed(values: Any, plan: SplicePlan) -> list[Any]:
@@ -2124,7 +2149,7 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     out: dict[str, Any] = _as_refusal(lambda: appended_provenance(
         provenance, theirs, Membership(tuple(plan.kept_ids), plan.added_ids),
         orientation={key: verified[key] for key in ("method", "reference_id") if key in verified},
-        attested_assembly=plan.add.pins.attested.get("source_assembly"),
+        attested_assembly=plan.add.pins.attested.get("source_assembly"), where=str(name),
     ))
     if BUILD_INPUTS not in theirs:
         return out

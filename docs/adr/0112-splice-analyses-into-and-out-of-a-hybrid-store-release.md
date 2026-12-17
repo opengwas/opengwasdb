@@ -77,6 +77,23 @@ Where each decision comes from:
      Analyses' lines are carried, and an added Analysis, built with its N, holds none.
      `--plan` now refuses any per-Analysis provenance list splice does not know, before
      anything is staged; OGS-00011's first splice met it only at the tables phase.
+     *Clarified 17 Dec (#597, the owner's decision of that day).* One schema check
+     (`splice_add.refuse_unsupported_provenance`) holds both manifests of SOURCE (a drop's
+     too) and of the Increment, in `--plan` and again as the writer carries them. Lengths
+     are read against each input's own Analyses, never inferred from a list's length: an
+     indexed record (`se_out_of_range`, `crossover_overwritten`) is a non-negative integer
+     count per Analysis under each key, and in an add both sides hold the same keys. A
+     known keyed list holds records keyed by distinct ids of its own input. An
+     `analysis_index` is refused wherever it is, in a mapping or a list's records, lineage
+     included, since no writer records one and no renumbering reaches it. Numbers by
+     position under `completion`, whose writer counts per Analysis only in the indexed
+     records, are refused; any other list, of any length, is ordinary metadata and is kept
+     whole. `sample_size_repair` is validated against what its writer writes
+     (`AnalysisRepair.record`, `_repair_record`): sparse lines with the writer's keys, a
+     written outcome and non-negative integer counters, distinct ids of SOURCE, and
+     `flagged` the lines whose outcome is `flagged`. Its lines and `flagged` are both
+     filtered to the kept, payloads unchanged; a replaced Analysis keeps no repair evidence,
+     and an Increment's repair record is refused, since it was built with its N.
   3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
      fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
      other side's keys, where before the add was refused. Only an absent key means that: a
