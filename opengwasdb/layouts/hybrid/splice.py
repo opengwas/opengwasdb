@@ -95,13 +95,16 @@ from opengwasdb.layouts.dense.indexed_subsets import (
 from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
 from opengwasdb.layouts.hybrid.complete import scatter_onto_axis
 from opengwasdb.layouts.hybrid.splice_add import (
+    DENSE_MANIFEST,
     ID_LISTS,
     INDEXED_RECORDS,
+    ROOT_MANIFEST,
     AddedDense,
     AddedOverflow,
     AddRefused,
     AddSide,
     ExceptionShare,
+    ProvenanceManifest,
     ProvenanceSide,
     UnionAxis,
     follows_membership,
@@ -527,9 +530,9 @@ def plan_splice(
 def _refuse_uncarried_records(root: OpenGWASDBStore, side: ProvenanceSide) -> None:
     """SOURCE's per-Analysis provenance on both manifests, by the check its writing meets
     (`refuse_unsupported_provenance`), before anything is staged, a drop's too (#597)."""
-    for component, where in ((root, "manifest.json"),
-                             (root.dense_component(), "dense/manifest.json")):
-        _as_refusal(refuse_unsupported_provenance, component.manifest.provenance, side, where)
+    for component, where in ((root, ROOT_MANIFEST), (root.dense_component(), DENSE_MANIFEST)):
+        _as_refusal(refuse_unsupported_provenance, component.manifest.provenance, side,
+                    ProvenanceManifest(where, component.manifest.format_version))
 
 
 def _reference_n_fill(
@@ -2017,7 +2020,7 @@ def _stamp_manifests(
 
     def edit(path: Path, data: dict[str, Any]) -> None:
         _as_refusal(refuse_unsupported_provenance, data.get("provenance", {}), source,
-                    str(path.relative_to(staged)))
+                    ProvenanceManifest(str(path.relative_to(staged)), data.get("format_version")))
         provenance = _kept_provenance(data.get("provenance", {}), plan, kept_ids)
         if plan.add is not None:
             provenance = _added_provenance(provenance, plan, path.relative_to(staged))
@@ -2143,13 +2146,14 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     )
 
     assert plan.add is not None
-    theirs = _with_added_se(_manifest(plan.add.path / name).get("provenance", {}), plan,
-                            provenance)
+    added = _manifest(plan.add.path / name)
+    theirs = _with_added_se(added.get("provenance", {}), plan, provenance)
     verified = theirs.get("eaf_orientation") or {}
     out: dict[str, Any] = _as_refusal(lambda: appended_provenance(
         provenance, theirs, Membership(tuple(plan.kept_ids), plan.added_ids),
         orientation={key: verified[key] for key in ("method", "reference_id") if key in verified},
-        attested_assembly=plan.add.pins.attested.get("source_assembly"), where=str(name),
+        attested_assembly=plan.add.pins.attested.get("source_assembly"),
+        manifest=ProvenanceManifest(str(name), added.get("format_version")),
     ))
     if BUILD_INPUTS not in theirs:
         return out

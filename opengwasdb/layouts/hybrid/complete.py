@@ -76,7 +76,7 @@ from opengwasdb.completion.not_imputed import (
 )
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
-from opengwasdb.completion.schema import N_BELOW_FLOOR
+from opengwasdb.completion.schema import CROSSOVER_OVERWRITTEN, CROSSOVER_PARTS, N_BELOW_FLOOR
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
@@ -1034,15 +1034,14 @@ def _less_overwritten(
         ),
         # What the crossover overwrote, which a block's quality row still counts as an
         # attempt (spec §12): `completion.quality_counts` needs it to judge the row.
-        "crossover_overwritten": {
-            "n_imputed": overwritten.imputed.tolist(),
-            "n_missing": overwritten.missing.tolist(),
-        },
+        CROSSOVER_OVERWRITTEN: dict(zip(
+            CROSSOVER_PARTS, (overwritten.imputed.tolist(), overwritten.missing.tolist()),
+            strict=True)),
     }
     if floored:
         # Of the missing ones, those skipped below the floor: `completion.below_floor_total`
         # holds the skip total to the blocks' rows less these (#565 fix round 2).
-        corrected["crossover_overwritten"][N_BELOW_FLOOR] = overwritten.skipped.tolist()
+        corrected[CROSSOVER_OVERWRITTEN][N_BELOW_FLOOR] = overwritten.skipped.tolist()
     if overwritten.se is not None and folded_se is not None:
         record = corrected_se_exception_record(
             completion["se_exceptions"], overwritten.se, folded_se

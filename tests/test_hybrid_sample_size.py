@@ -1145,7 +1145,8 @@ def _record_an_in_place_repair(source: Path) -> dict[str, Any]:
     ids = list(analyses_column(source, "analysis_id"))
     outcomes = [AnalysisRepair(aid, ids.index(aid), outcome, **counts)
                 for aid, (outcome, counts) in REPAIRED.items()]
-    record = _repair_record(outcomes, RepairInputs(Path("m.tsv"), Path("g.2bit"), Path("d")))
+    record = _repair_record(outcomes, RepairInputs(Path("m.tsv"), Path("g.2bit"), Path("d")),
+                            "2026-12-13T00:00:00+00:00")
     assert sorted(record["flagged"]) == sorted(FLAGGED), "fixture: the Analyses that keep N"
     open_store(source).amend_provenance({"sample_size_repair": record})
     return record

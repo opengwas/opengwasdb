@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,9 @@ import numpy as np
 
 from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
+from opengwasdb.completion.schema import CROSSOVER_OVERWRITTEN, crossover_parts
+from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE
+from opengwasdb.completion.se_out_of_range import LeftOut
 from opengwasdb.layouts.hybrid.increment import (
     BUILD_INPUTS,
     CPRA_BUILD_PINS,
@@ -49,13 +53,20 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
-from opengwasdb.layouts.hybrid.splice_provenance import REPAIR, explicit_indices, repair_faults
 from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_reference_n
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
-from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane, observed_cells
+from opengwasdb.store.arrays import (
+    R2_PRED,
+    SE_EXACT,
+    completed_mask_plane,
+    imputed_flags,
+    mask_plane,
+    observed_cells,
+)
 from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store.sample_size_repair import record_faults
 from opengwasdb.store_reader.analyses import AnalysesTable
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.format import (
@@ -137,10 +148,11 @@ def _refuse_uncarried_records(
     (`refuse_unsupported_provenance`), on both manifests, and each indexed record beside
     SOURCE's, before anything is staged rather than hours into the splice (#579, #597).
     SOURCE's own is `splice.plan_splice`'s, a drop's too."""
-    for theirs, mine in ((source, increment), (source.dense_component(),
-                                               increment.dense_component())):
-        where = str(mine.path.relative_to(increment.path) / "manifest.json")
-        refuse_unsupported_provenance(mine.manifest.provenance, side, where)
+    for theirs, mine, where in ((source, increment, ROOT_MANIFEST), (
+            source.dense_component(), increment.dense_component(), DENSE_MANIFEST)):
+        refuse_unsupported_provenance(
+            mine.manifest.provenance, side,
+            ProvenanceManifest(where, mine.manifest.format_version))
         for path in INDEXED_RECORDS:
             _paired_indexed(theirs.manifest.provenance, mine.manifest.provenance, path,
                             (n_source, len(side.ids)))
@@ -850,14 +862,14 @@ class Membership:
 
 def appended_provenance(
     kept: dict[str, Any], increment: Mapping[str, Any], ids: Membership,
-    *, orientation: Mapping[str, Any] | None = None, attested_assembly: str | None = None,
-    where: str = "manifest.json",
+    *, manifest: ProvenanceManifest, orientation: Mapping[str, Any] | None = None,
+    attested_assembly: str | None = None,
 ) -> dict[str, Any]:
     """`kept` (SOURCE's provenance, its per-Analysis lists already filtered) with the
     Increment's per-Analysis entries appended, by the known lists (`KEYED_RECORDS`,
     `INDEXED_RECORDS`), from both sides: a list one side lacks is reconstructed where
     its absence says what each record is, and refused by name where it does not; the
-    Increment's manifest ``where`` is first held to the check its plan met
+    Increment's ``manifest`` is first held to the check its plan met
     (`refuse_unsupported_provenance`). An added orientation record carries the
     method and reference it was verified by (`orientation`, D1). Where SOURCE recorded no
     assembly records and the registry attested one assembly for every row
@@ -867,7 +879,7 @@ def appended_provenance(
 
     out = copy.deepcopy(kept)
     refuse_unsupported_provenance(increment, ProvenanceSide(INCREMENT, ids.added, adding=True),
-                                  where)
+                                  manifest)
     for path, absent in KEYED_RECORDS.items():
         joined = _joined_records(out, increment, path, absent, ids, attested_assembly)
         if joined is None:
@@ -1034,12 +1046,17 @@ def _zeros_beside(record: Any, other: Any, n: int) -> Any:
 #: `KEYED_RECORDS`' paths, as tuples of keys.
 _KNOWN = frozenset(KEYED_RECORDS) | frozenset(SPARSE_RECORDS)
 
+#: `repair-sample-sizes`' record, which it writes on a release's root manifest only
+#: (`store.sample_size_repair`, spec §21.4).
+REPAIR = "sample_size_repair"
+
 #: The lists of `analysis_id`s a splice filters to the kept (`splice._kept_provenance`):
 #: `repair-sample-sizes`' flagged Analyses, beside its lines (`SPARSE_RECORDS`, #597).
 ID_LISTS = ((REPAIR, "flagged"),)
 
-#: The Increment, as a refusal names it.
+#: The Increment, as a refusal names it; each input's two manifests.
 INCREMENT = "the Increment"
+ROOT_MANIFEST, DENSE_MANIFEST = "manifest.json", "dense/manifest.json"
 
 
 def follows_membership(value: Any) -> bool:
@@ -1060,86 +1077,235 @@ class ProvenanceSide:
     adding: bool
 
 
-def refuse_unsupported_provenance(
-    provenance: Mapping[str, Any], side: ProvenanceSide, where: str,
-) -> None:
-    """Refuse, naming ``side``, its manifest ``where`` and each path, the per-Analysis
-    provenance a splice cannot carry (ADR 0112 §4, #597): the one check `--plan` and the
-    writer share. Lengths are read against ``side``'s own Analyses, never inferred:
+@dataclass(frozen=True)
+class ProvenanceManifest:
+    """Which of an input's manifests a provenance is, and the format it was written at,
+    which says what shape its writers gave it (a crossover record's counts)."""
 
-    - an `INDEXED_RECORDS` block that is not a non-negative integer count per Analysis
-      under each key (`_counts_held`);
-    - a list at a known keyed path that is not records keyed by `analysis_id` (each list's
-      own id rules stay with its join: `_require_own`, the assembly records');
-    - in an add, a keyed list at a path splice does not know (a drop filters one);
-    - numbers by position under `completion`, whose writer counts per Analysis only in
-      its `INDEXED_RECORDS`; any other list of numbers is ordinary metadata, kept whole;
-    - an `analysis_index` anywhere, lineage included (`splice_provenance.explicit_indices`);
-    - SOURCE's `sample_size_repair` other than its writer's, and any held by an Increment.
-    """
-    faults = [*_indexed_faults(provenance, side), *_schema_faults(provenance, (), side),
-              *(f"provenance {'/'.join(path)} names an analysis_index, which no splice "
-                "renumbers: an index is valid only in its own release (ADR 0112 §2)"
-                for path in explicit_indices(provenance)),
-              *_repair_faults(provenance, side)]
+    where: str
+    format_version: str | None
+
+    @property
+    def dense(self) -> bool:
+        return self.where == DENSE_MANIFEST
+
+    @property
+    def scored(self) -> bool:
+        return completed_mask_plane(self.format_version) == R2_PRED
+
+
+@dataclass(frozen=True)
+class _Check:
+    side: ProvenanceSide
+    manifest: ProvenanceManifest
+    held: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _At:
+    """Where the traversal is: the keys to a node (a list's item is `[i]`), whether a list
+    lies on the way, so that no filter or append reaches it, and whether it lies inside a
+    record whose contents only the index rule reads (a keyed row, an indexed record's
+    counts, the lineage, which records other releases)."""
+
+    path: tuple[str, ...] = ()
+    listed: bool = False
+    inside: bool = False
+
+    def into(self, key: str, *, listed: bool = False) -> _At:
+        held = not self.listed and (self.path in _CONTENTS_HELD or self.path == ("lineage",))
+        return _At((*self.path, key), self.listed or listed, self.inside or held)
+
+    @property
+    def named(self) -> str:
+        return "/".join(self.path)
+
+    @property
+    def registered(self) -> bool:
+        """Whether this is a registered path, reached through mappings alone."""
+        return not self.listed and not self.inside and self.path in _REGISTERED
+
+
+def refuse_unsupported_provenance(
+    provenance: Mapping[str, Any], side: ProvenanceSide, manifest: ProvenanceManifest,
+) -> None:
+    """Refuse, naming ``side``, its ``manifest`` and each path, the per-Analysis provenance
+    a splice cannot carry (ADR 0112 §4, #597): the one check `--plan` and the writer share,
+    by one traversal of every mapping and list (`_walk`). Lengths are read against
+    ``side``'s own Analyses, never inferred from a list's length."""
+    check = _Check(side, manifest, frozenset(side.ids))
+    faults = [*_enclosing_faults(provenance), *_walk(provenance, _At(), check)]
     if faults:
-        raise AddRefused(f"{side.name}'s {where}: " + "; ".join(faults)
+        raise AddRefused(f"{side.name}'s {manifest.where}: " + "; ".join(faults)
                          + "; it is refused rather than carried stale or short (ADR 0112 §4)")
 
 
-def _indexed_faults(provenance: Mapping[str, Any], side: ProvenanceSide) -> Iterator[str]:
-    for path in INDEXED_RECORDS:
-        try:
-            _counts_held(provenance, path, len(side.ids), side.name)
-        except AddRefused as exc:
-            yield str(exc)
+def _walk(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """Every fault under ``value``:
+
+    - an `analysis_index` anywhere, lineage and every record included: no writer records
+      one in `provenance`, and no renumbering reaches it (ADR 0112 §2);
+    - at a registered path, reached through mappings alone, what its writer does not
+      write (`_registered_faults`);
+    - elsewhere, a keyed list no filter or append reaches, and positional numbers under
+      `completion` (`_list_faults`); any other value is ordinary metadata, kept whole."""
+    if isinstance(value, Mapping) and "analysis_index" in value:
+        yield (f"provenance {at.named or '(the block)'} names an analysis_index, which no "
+               "splice renumbers: an index is valid only in its own release (ADR 0112 §2)")
+    if at.registered:
+        yield from _REGISTERED[at.path](value, at, check)
+    elif isinstance(value, list) and not at.inside:
+        yield from _list_faults(value, at, check)
+    for item, where in _children(value, at):
+        yield from _walk(item, where, check)
 
 
-def _schema_faults(value: Any, path: tuple[str, ...], side: ProvenanceSide) -> Iterator[str]:
-    """The faults of the lists under ``value``'s mappings (`refuse_unsupported_provenance`).
-    Paths are tuples of keys, so a key that spells a dotted path is not that path."""
-    if path in INDEXED_RECORDS or path[:1] == (REPAIR,):
-        return
+def _children(value: Any, at: _At) -> Iterator[tuple[Any, _At]]:
     if isinstance(value, Mapping):
         for key, item in value.items():
-            yield from _schema_faults(item, (*path, str(key)), side)
+            yield item, at.into(str(key))
     elif isinstance(value, list):
-        yield from _list_faults(value, path, side)
+        for i, item in enumerate(value):
+            yield item, at.into(f"[{i}]", listed=True)
 
 
-def _list_faults(value: list[Any], path: tuple[str, ...], side: ProvenanceSide) -> Iterator[str]:
-    where = "/".join(path)
-    if path in _KNOWN:
-        yield from _unkeyed(value, where)
-    elif follows_membership(value):
-        if side.adding:
-            yield (f"provenance {where} holds per-Analysis records splice does not know "
-                   "how to carry for an add")
-    elif path[:1] == ("completion",) and _numbers(value):
-        yield (f"provenance {where} holds counts by position, which the completion writes "
-               f"only in {sorted('/'.join(p) for p in INDEXED_RECORDS)}, so no splice "
-               "renumbers them")
+def _enclosing_faults(provenance: Mapping[str, Any]) -> Iterator[str]:
+    """Each block on the way to a registered path that is held but is not a mapping, null
+    included: what it would have held is lost, not absent."""
+    seen: set[tuple[str, ...]] = set()
+    for path in _REGISTERED:
+        node: Any = provenance
+        for depth, key in enumerate(path[:-1], start=1):
+            if key not in node:
+                break
+            node = node[key]
+            if not isinstance(node, Mapping) and path[:depth] not in seen:
+                seen.add(path[:depth])
+                yield (f"provenance {'/'.join(path[:depth])} is {node!r:.80}, not the block "
+                       f"that holds {'/'.join(path[depth:])}")
+            if not isinstance(node, Mapping):
+                break
 
 
-def _unkeyed(value: list[Any], where: str) -> Iterator[str]:
-    """A list at a known keyed path that holds anything but records keyed by id."""
-    if value and not follows_membership(value):
-        yield f"provenance {where} is not a list of records keyed by analysis_id"
+def _list_faults(value: list[Any], at: _At, check: _Check) -> Iterator[str]:
+    """A keyed list at an unregistered path: an add cannot append it, and nothing filters
+    one a list holds; a drop filters one a mapping holds, by valid ids of the input. A list
+    of numbers under `completion`, whose writer counts per Analysis only in its
+    `INDEXED_RECORDS`, is a positional count no splice renumbers."""
+    if follows_membership(value):
+        yield from _unknown_keyed(value, at, check)
+    elif at.path[:1] == ("completion",) and _numbers(value):
+        yield _positional(at)
+
+
+def _unknown_keyed(value: list[Any], at: _At, check: _Check) -> Iterator[str]:
+    if check.side.adding or at.listed:
+        yield (f"provenance {at.named} holds per-Analysis records splice does not know "
+               f"how to carry for {'an add' if check.side.adding else 'a drop'}")
+    else:
+        yield from _id_faults(at.named, [row["analysis_id"] for row in value], check)
+
+
+def _positional(at: _At) -> str:
+    return (f"provenance {at.named} holds counts by position, which the completion writes "
+            f"only in {sorted('/'.join(p) for p in INDEXED_RECORDS)}, so no splice "
+            "renumbers them")
 
 
 def _numbers(value: list[Any]) -> bool:
     return bool(value) and all(type(item) in (int, float) for item in value)
 
 
-def _repair_faults(provenance: Mapping[str, Any], side: ProvenanceSide) -> list[str]:
-    """SOURCE's repair record, held to its writer's; an Increment's, refused: it is built
-    with its N, so its Analyses hold no repair evidence to carry (#597)."""
-    if REPAIR not in provenance:
-        return []
-    if side.name == INCREMENT:
-        return [f"provenance {REPAIR}: an Increment is built with its N, and a repair record "
-                "there describes no Analysis a splice adds"]
-    return [f"provenance {fault}" for fault in repair_faults(provenance[REPAIR], side.ids)]
+def _keyed_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """A known keyed list: a list of records, each naming by `analysis_id` a distinct
+    Analysis of its own input (each writer writes one record per Analysis, some for only
+    some of them); held as anything else it would be rebuilt or dropped, so is refused."""
+    if not isinstance(value, list):
+        yield f"provenance {at.named} is {value!r:.80}, not a list of records keyed by analysis_id"
+        return
+    rows = [i for i, row in enumerate(value) if not isinstance(row, Mapping)
+            or "analysis_id" not in row]
+    if rows:
+        yield f"provenance {at.named}: items {rows[:5]} are not records keyed by analysis_id"
+        return
+    yield from _id_faults(at.named, [row["analysis_id"] for row in value], check,
+                          one_each=at.path[-1])
+
+
+def _id_list_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """A known list of `analysis_id`s (`ID_LISTS`): distinct ids of its own input."""
+    if not isinstance(value, list):
+        yield f"provenance {at.named} is {value!r:.80}, not a list of analysis_ids"
+        return
+    yield from _id_faults(at.named, value, check, one_each=at.path[-1])
+
+
+def _id_faults(
+    where: str, named: list[Any], check: _Check, *, one_each: str | None = None,
+) -> Iterator[str]:
+    """Each name that is not text, each named twice where its writer names each Analysis
+    once (``one_each``), and each that is none of the input's Analyses."""
+    text = [aid for aid in named if isinstance(aid, str)]
+    if odd := [aid for aid in named if not isinstance(aid, str)]:
+        yield f"provenance {where} names {odd[:5]!r:.80}, which are not analysis_ids"
+    if one_each is not None:
+        yield from _twice(where, text, one_each)
+    unheld = sorted(set(text) - check.held)
+    if unheld:
+        yield f"provenance {where} names {unheld}, none of {check.side.name}'s Analyses"
+
+
+def _twice(where: str, named: list[str], one_each: str) -> Iterator[str]:
+    if twice := sorted(aid for aid, n in Counter(named).items() if n > 1):
+        yield f"provenance {where} names {twice} more than once: one {one_each} record per Analysis"
+
+
+def _left_out_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """`completion.se_out_of_range`, by its owner (`LeftOut.from_provenance`)."""
+    try:
+        LeftOut.from_provenance({SE_OUT_OF_RANGE: value}, len(check.side.ids))
+    except ValueError as exc:
+        yield f"provenance {at.named}: {exc}"
+
+
+def _crossover_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """`completion.crossover_overwritten`, as `hybrid.complete` writes it: on the Dense
+    Component only, its format's counts (`crossover_parts`), each a non-negative integer
+    per Analysis (`_counts_per_analysis`)."""
+    parts = crossover_parts(scored=check.manifest.scored)
+    if not check.manifest.dense:
+        yield f"provenance {at.named} is written on the Dense Component only"
+    elif not (isinstance(value, Mapping) and set(value) == set(parts)
+              and _counts_per_analysis(value, len(check.side.ids))):
+        yield (f"provenance {at.named} is {value!r:.80}, not {list(parts)} each a "
+               f"non-negative integer count for each of its {len(check.side.ids)} Analyses")
+
+
+def _repair_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """SOURCE's root `sample_size_repair`, held to its writer (`record_faults`); an
+    Increment's, refused: it is built with its N, so no Analysis it adds holds repair
+    evidence; one on a Dense Component, refused: the writer writes the root's only."""
+    if check.side.name == INCREMENT:
+        yield (f"provenance {REPAIR}: an Increment is built with its N, and a repair record "
+               "there describes no Analysis a splice adds")
+    elif check.manifest.dense:
+        yield f"provenance {REPAIR} is written on the root manifest only"
+    else:
+        yield from (f"provenance {REPAIR} {fault}" for fault in record_faults(value))
+
+
+#: What each registered path's writer writes, by its check.
+_REGISTERED: Mapping[tuple[str, ...], Callable[[Any, _At, _Check], Iterator[str]]] = {
+    **{path: _keyed_faults for path in _KNOWN},
+    **{path: _id_list_faults for path in ID_LISTS},
+    ("completion", SE_OUT_OF_RANGE): _left_out_faults,
+    ("completion", CROSSOVER_OVERWRITTEN): _crossover_faults,
+    (REPAIR,): _repair_faults,
+}
+assert set(INDEXED_RECORDS) <= set(_REGISTERED), "every indexed record has its writer's check"
+
+#: The registered paths whose contents are their records' own (rows, counts, ids).
+_CONTENTS_HELD = frozenset(_KNOWN) | frozenset(INDEXED_RECORDS) | frozenset(ID_LISTS)
 
 
 # ── the new cells, coded under SOURCE's plan (§4, §5) ────────────────────────

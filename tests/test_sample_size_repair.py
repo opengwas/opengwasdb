@@ -231,6 +231,10 @@ def test_the_repair_records_itself_as_a_new_release(bare: Path, inputs: RepairIn
     assert by_id["vary"]["rows_unmatched"] == 0
     assert by_id["none"]["outcome"] == "no_n_column"
     assert by_id["const"]["outcome"] == "raw_constant"
+    # What a reader holds the record to (a splice, #597) is what the writer wrote.
+    from opengwasdb.store.sample_size_repair import record_faults
+
+    assert record_faults(record) == []
 
 
 def test_into_writes_a_repaired_copy_and_leaves_the_source_as_it_was(
