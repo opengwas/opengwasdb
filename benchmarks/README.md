@@ -1310,8 +1310,8 @@ stops if a worker count's reference differs, or a run exceeds 4 GiB RSS, 4 GiB s
 |---|---|
 | `opengwasdb_591_hybrid_finalisation.json` | Per workload: dimensions, reference, per-run phases, counters and resources, and each category's min/median/max over repetitions |
 
-**Usage**, on any node (about 45 minutes at three repetitions; each world is built once
-under `--work` and reused):
+**Usage**, on any node. Three repetitions took 40 minutes on 17 Dec 2026, with the worlds
+already under `--work`. Building a world the first time adds about 80 s:
 
 ```bash
 pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py \
