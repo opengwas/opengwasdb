@@ -50,6 +50,7 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -326,13 +327,9 @@ class WorkerMemory:
 
     @staticmethod
     def _children() -> list[int]:
-        pids: list[int] = []
-        for task in Path("/proc/self/task").iterdir():
-            try:
-                pids += [int(pid) for pid in (task / "children").read_text().split()]
-            except OSError:
-                continue
-        return pids
+        from benchmarks._rss import children
+
+        return children(os.getpid())
 
     @staticmethod
     def private_bytes(pid: int) -> int | None:
