@@ -261,15 +261,21 @@ def _draw_blocks(pool: Sequence[str], count: int, seed: list[int]) -> list[str]:
 def release_digest(root: Path) -> str:
     """The content of every file under a release, the nested Dense Component, its planes,
     maps and indexes included (`files_sha256` of each file's path, size and
-    `compute_file_sha256`): one changed byte anywhere changes it. A directory that cannot
-    be listed is refused, never skipped."""
+    `compute_file_sha256`): one changed byte anywhere changes it. A linked directory is
+    followed and bound under its link's path; a directory reached twice (a link loop, or
+    two links to one place) and one that cannot be listed are refused, never skipped."""
     root = Path(root)
 
     def refuse(exc: OSError) -> None:
         raise PlanRefused(f"{exc.filename}: cannot be listed to bind the release") from exc
 
     files: list[tuple[str, int, str]] = []
-    for directory, _, names in os.walk(root, onerror=refuse):
+    seen: set[str] = set()
+    for directory, _, names in os.walk(root, onerror=refuse, followlinks=True):
+        real = os.path.realpath(directory)
+        if real in seen:
+            raise PlanRefused(f"{directory}: reached twice through links; bind it once")
+        seen.add(real)
         for name in names:
             path = Path(directory) / name
             files.append((path.relative_to(root).as_posix(), path.stat().st_size,

@@ -24,6 +24,7 @@ approves the inputs (protocol §11), the harness is exercised only on synthetic 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from typing import Any
 
 import numpy as np
 
+from benchmarks._artifact import package_fingerprint
 from benchmarks._calibration_shared import BINS, band_r2, git_rev
 from benchmarks._variable_n_holdout import (
     OUTCOMES,
@@ -1354,70 +1356,112 @@ def gate_changes(
     return out
 
 
+#: What the replayed Analysis's and the controls' codes do on the control blocks (protocol
+#: §9, Z1): "should rise for GCST90239668 and be identical for GCST90239674".
+CONTROL_EXPECTED = {"analysis": "rose", "control": "identical"}
+
+
 def quality_reconciliation(
-    harness: Harness, analysis_ids: Sequence[str], completed: Mapping[str, Path],
-    extra_blocks: Sequence[str],
+    harness: Harness, analysis: str, controls: Sequence[str], completed: Mapping[str, Path],
+    control_blocks: Sequence[str],
 ) -> dict[str, Any]:
-    """Z1's second part: the public completion of ``analysis_ids`` with nothing hidden, under
-    each rule, against that rule's completed release (``completed``), block for block: r
-    and imputed count must be the release's. The blocks are those whose quality differs
-    between the two releases for any of the Analyses, and ``extra_blocks`` (controls). Also
-    the releases' own account: each Analysis's blocks by gate change (`gate_changes`), its
-    imputed cells under each rule, and on every block replayed whether its fills' codes
-    rose, fell or stayed under the corrected rule."""
+    """Z1's second part: the public completion of ``analysis`` and ``controls`` with nothing
+    hidden, under each rule, against that rule's completed release (``completed``), block
+    for block: r and imputed count must be the release's (`compare_quality`). The blocks
+    are those whose quality differs between the two releases for any of them, and the
+    ``control_blocks``. Also the releases' own account: each Analysis's blocks by gate
+    change (`gate_changes`) and its imputed cells under each rule; on every block replayed
+    whether each pair's codes rose, fell or stayed, target by target (`code_change`); and
+    on the control blocks whether they did as the protocol expects (`CONTROL_EXPECTED`).
+    Reproduced only when every expected pair agrees, a block changed, and the control
+    blocks, named, did as expected: never on no evidence."""
+    analysis_ids = [analysis, *controls]
     quality = {rule: production_quality(completed[rule]) for rule in RULES}
     changed = sorted({block for (a, block), q in quality["old"].items()
                       if a in analysis_ids and quality["corrected"].get((a, block)) != q}
                      | {block for (a, block), q in quality["corrected"].items()
                         if a in analysis_ids and quality["old"].get((a, block)) != q})
-    blocks = sorted(set(changed) | set(extra_blocks))
-    mismatched: list[dict[str, Any]] = []
-    codes: dict[str, dict[str, np.ndarray]] = {}
+    blocks = sorted(set(changed) | set(control_blocks))
+    ours: dict[tuple[str, str, str], tuple[float | None, int]] = {}
+    fills: dict[tuple[str, str], dict[str, np.ndarray]] = {}
     for rule in RULES:
         for run in harness.complete(analysis_ids, blocks, rule, None):
             for q in run.result.quality_rows:
-                analysis = harness.analyses[q.analysis_index].analysis_id
-                key = (analysis, run.block.block_id)
-                ours = (_r_value(q.pearson_r), int(q.n_imputed))
-                theirs = quality[rule].get(key)
-                theirs = None if theirs is None else (_r_value(theirs[0]), theirs[1])
-                if theirs is None or ours[1] != theirs[1] or (
-                        (ours[0] is None) != (theirs[0] is None)
-                        or (ours[0] is not None and abs(ours[0] - theirs[0]) > 1e-9)):
-                    mismatched.append({"rule": rule, "analysis": analysis,
-                                       "block": run.block.block_id, "ours": ours,
-                                       "release": theirs})
-                fills = run.result.fills
-                codes.setdefault(f"{analysis}|{run.block.block_id}", {})[rule] = np.sort(
-                    fills["r2_code"][fills["analysis_index"] == q.analysis_index])
+                name = harness.analyses[q.analysis_index].analysis_id
+                ours[rule, name, run.block.block_id] = (_r_value(q.pearson_r), int(q.n_imputed))
+                mine = run.result.fills[run.result.fills["analysis_index"] == q.analysis_index]
+                fills.setdefault((name, run.block.block_id), {})[rule] = mine
+    theirs = {(rule, a, b): q for rule in RULES for (a, b), q in quality[rule].items()}
+    expected = [(rule, a, b) for rule in RULES for a in analysis_ids for b in blocks]
+    compared = compare_quality(ours, theirs, expected)
+    codes = {f"{a}|{b}": code_change(f["old"], f["corrected"])
+             for (a, b), f in sorted(fills.items())}
+    outcomes = {b: {a: codes.get(f"{a}|{b}") for a in analysis_ids} for b in control_blocks}
     account = {}
-    for analysis in analysis_ids:
-        r = {rule: {b: q[0] for (a, b), q in quality[rule].items() if a == analysis}
+    for name in analysis_ids:
+        r = {rule: {b: q[0] for (a, b), q in quality[rule].items() if a == name}
              for rule in RULES}
-        imputed = {rule: sum(q[1] for (a, _), q in quality[rule].items() if a == analysis)
+        imputed = {rule: sum(q[1] for (a, _), q in quality[rule].items() if a == name)
                    for rule in RULES}
-        account[analysis] = {
+        account[name] = {
             "blocks": gate_changes(r["old"], r["corrected"], harness.store.min_cor),
             "imputed": {**imputed, "difference": imputed["corrected"] - imputed["old"]},
         }
-    return {
-        "blocks": blocks, "pairs": len(blocks) * len(analysis_ids) * len(RULES),
-        "mismatched": mismatched, "reproduced": not mismatched, "releases": account,
-        "codes": {key: _code_change(by_rule) for key, by_rule in sorted(codes.items())},
-    }
+    return {"blocks": blocks, "changed": changed, **compared, "releases": account,
+            "codes": codes, "control_outcomes": outcomes,
+            **reproduced(compared["agree"], changed, outcomes, analysis)}
 
 
-def _code_change(by_rule: Mapping[str, np.ndarray]) -> str:
-    """Whether a pair's fill codes rose, fell, stayed or changed otherwise from the old rule
-    to the corrected one, fill for fill."""
-    old, new = by_rule["old"], by_rule["corrected"]
-    if len(old) != len(new):
+def reproduced(
+    agree: bool, changed: Sequence[str], outcomes: Mapping[str, Mapping[str, str | None]],
+    analysis: str,
+) -> dict[str, bool]:
+    """Whether Z1's reconciliation reproduced the regression: every expected pair agreed
+    (`compare_quality`), some block changed, and on control blocks, at least one with a
+    control beside ``analysis``, ``analysis``'s codes did as `CONTROL_EXPECTED` says and
+    every control's did too (``outcomes``, by block and Analysis, `code_change`)."""
+    met = bool(outcomes) and all(len(by) > 1 and all(
+        v == CONTROL_EXPECTED["analysis" if a == analysis else "control"]
+        for a, v in by.items()) for by in outcomes.values())
+    return {"controls_met": met, "reproduced": agree and bool(changed) and met}
+
+
+def compare_quality(
+    ours: Mapping[tuple[str, str, str], tuple[float | None, int]],
+    theirs: Mapping[tuple[str, str, str], tuple[float | None, int]],
+    expected: Sequence[tuple[str, str, str]],
+) -> dict[str, Any]:
+    """Each ``expected`` (rule, Analysis, block)'s r and imputed count, replayed (``ours``)
+    against the release (``theirs``): r to 1e-9, none only against none. ``agree`` only
+    when there are expected pairs, each is on both sides and none differs; a pair missing
+    from either side is named, never passed over."""
+    missing = [list(k) for k in expected if k not in ours or k not in theirs]
+    mismatched = []
+    for k in expected:
+        if k in ours and k in theirs:
+            (r, n), (r2, n2) = ours[k], (_r_value(theirs[k][0]), theirs[k][1])
+            if n != n2 or (r is None) != (r2 is None) or (
+                    r is not None and r2 is not None and abs(r - r2) > 1e-9):
+                mismatched.append({"pair": list(k), "ours": [r, n], "release": [r2, n2]})
+    return {"pairs": len(expected), "missing": missing, "mismatched": mismatched,
+            "agree": bool(expected) and not missing and not mismatched}
+
+
+def code_change(old: np.ndarray, new: np.ndarray) -> str:
+    """What one pair's fill codes did from the old rule to the corrected, target by target
+    (each fill's ``local_index``): ``no fills``, ``fills changed`` (not the same targets),
+    ``identical``, ``rose``, ``fell`` or ``mixed``. Two targets trading codes is mixed."""
+    if not len(old) and not len(new):
+        return "no fills"
+    o, n = (x[np.argsort(x["local_index"], kind="stable")] for x in (old, new))
+    if not np.array_equal(o["local_index"], n["local_index"]):
         return "fills changed"
-    if np.array_equal(old, new):
+    a, b = o["r2_code"].astype(int), n["r2_code"].astype(int)
+    if np.array_equal(a, b):
         return "identical"
-    if np.all(new >= old):
+    if np.all(b >= a):
         return "rose"
-    return "fell" if np.all(new <= old) else "mixed"
+    return "fell" if np.all(b <= a) else "mixed"
 
 
 def rejected_block_holdouts(
@@ -1537,8 +1581,10 @@ def verify_store(
 
 
 def engine_revision() -> str:
-    """The commit this code runs at, marked ``-dirty`` when the package or the benchmarks
-    differ from it: a plan is drawn, and evaluated, only at a committed revision."""
+    """The commit this code runs at and the fingerprint of the `opengwasdb` this process
+    actually imported (`_artifact.package_fingerprint`, which may not be the checkout's),
+    marked ``-dirty`` when the package or the benchmarks differ from the commit: a plan is
+    drawn, and evaluated, only at a committed revision and the same imported code."""
     rev = git_rev()
     if not rev:
         return ""
@@ -1546,7 +1592,8 @@ def engine_revision() -> str:
         ["git", "status", "--porcelain", "--", "opengwasdb", "benchmarks"],
         capture_output=True, text=True, check=False, cwd=Path(__file__).resolve().parent.parent,
     ).stdout.strip()
-    return f"{rev}-dirty" if changed else rev
+    _, fingerprint = package_fingerprint()
+    return f"{rev}+{fingerprint}" + ("-dirty" if changed else "")
 
 
 #: Why the protocol's exclusions are not completed (protocol §5; owner ruling of 14 Dec
@@ -1601,11 +1648,28 @@ def _zscale(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     return out
 
 
-def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
-    """Z1 and Z3 on the comparison inputs (protocol §9): the probe refits, the quality
-    reconciliation against both completed releases, and holdouts on the blocks the
-    corrected rule rejected or left without r. Every input is bound by content in the
-    record. It needs the owner's approval of the inputs, as an evaluation does."""
+def replay_digests(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Every input a replay reads, bound by content: the Observed-Only release and byte
+    genome (`input_digests`), both completed releases (`release_digest`), and, with a
+    probe, each dumped fit input and the refit table."""
+    out: dict[str, Any] = {
+        "store": input_digests(Path(record["root"]), Path(record["byte_genome"])),
+        **{f"completed_{r}": release_digest(Path(record["completed"][r])) for r in RULES},
+    }
+    if record["probe"] is not None:
+        out["probe"] = {p.name: compute_file_sha256(p)
+                        for p in sorted(Path(record["probe"]).glob("*.npz"))}
+        out["refit"] = compute_file_sha256(Path(record["refit"]))
+    return out
+
+
+def _replay_inputs(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    """An **unapproved** record of a replay's inputs, drawn at a committed revision: the
+    paths, the Analysis, controls and control blocks, the probe's reference Ns, and their
+    content and panel digests. `replay` runs only once the owner approves it."""
+    rev = engine_revision()
+    if not rev or rev.endswith("-dirty"):
+        raise PlanRefused(f"engine revision {rev or 'unknown'}: record inputs at a commit")
     given = json.loads(Path(args.store).read_text())
     label = given["label"]
     if label not in protocol.stores:
@@ -1613,26 +1677,69 @@ def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     completed = dict(item.split("=", 1) for item in args.completed)
     if sorted(completed) != sorted(RULES):
         raise ValueError(f"--completed must name each of {RULES} once")
-    out: dict[str, Any] = {"status": REPLAY_STATUS, "inputs": {
-        "store": input_digests(Path(given["root"]), Path(given["byte_genome"])),
-        **{f"completed_{r}": release_digest(Path(p)) for r, p in completed.items()},
-    }}
-    if args.probe:
-        out["inputs"]["refit"] = compute_file_sha256(args.refit)
-        out["probe"] = probe_refits(
-            args.probe, args.refit, [float(v) for v in args.reference_n.split(",")],
-            float(args.weight_n), [float(v) for v in args.scales.split(",")])
-    rule = protocol.stores[label]
-    with open_harness(_store_input(label, given, rule)) as harness:
+    record: dict[str, Any] = {
+        "approved": False, "engine_rev": rev, "label": label,
+        **{k: str(given[k]) for k in ("root", "ld_dir", "byte_genome")},
+        "analysis": args.analysis, "controls": list(args.control),
+        "control_blocks": list(args.block), "completed": completed,
+        "probe": None if args.probe is None else str(args.probe),
+        "refit": None if args.refit is None else str(args.refit),
+        "reference_n": None if args.reference_n is None
+        else [float(v) for v in args.reference_n.split(",")],
+        "weight_n": None if args.weight_n is None else float(args.weight_n),
+        "scales": [float(v) for v in args.scales.split(",")],
+    }
+    record["digests"] = replay_digests(record)
+    with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
+        record["panel_digest"] = harness.bound.opened.digest
+    return {"replay_inputs": record}
+
+
+def load_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str, Any]:
+    """The approved replay inputs at ``path``, refused (`PlanRefused`) unless its sha256 is
+    ``sha256``, it is approved, drawn at the running engine revision for a Store of the
+    protocol, and every input still hashes to what it records."""
+    data = Path(path).read_bytes()
+    if not sha256 or hashlib.sha256(data).hexdigest() != sha256:
+        raise PlanRefused(f"{path}: its sha256 is not the one given; replay the approved record")
+    record = json.loads(data)["replay_inputs"]
+    if record.get("approved") is not True:
+        raise PlanRefused(f"{path}: the replay inputs are not approved by the owner")
+    if record["engine_rev"] != engine_revision():
+        raise PlanRefused(f"{path}: recorded at engine revision {record['engine_rev']}, not "
+                          "the running one")
+    if record["label"] not in protocol.stores:
+        raise PlanRefused(f"{record['label']}: the protocol has no Store {record['label']}")
+    now = replay_digests(record)
+    changed = sorted(k for k in set(now) | set(record["digests"])
+                     if now.get(k) != record["digests"].get(k))
+    if changed:
+        raise PlanRefused(f"{path}: inputs changed since approval: {changed}")
+    return record
+
+
+def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    """Z1 and Z3 on the approved comparison inputs (protocol §9, `load_replay`): the probe
+    refits, the quality reconciliation against both completed releases, and holdouts on
+    the blocks the corrected rule rejected or left without r."""
+    record = load_replay(args.inputs, args.inputs_sha256, protocol)
+    out: dict[str, Any] = {"status": REPLAY_STATUS, "inputs": record["digests"]}
+    if record["probe"] is not None:
+        out["probe"] = probe_refits(Path(record["probe"]), Path(record["refit"]),
+                                    record["reference_n"], record["weight_n"],
+                                    record["scales"])
+    label = record["label"]
+    with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
+        if harness.bound.opened.digest != record["panel_digest"]:
+            raise PlanRefused(f"{label}: the panel is not the one approved for the replay")
         harness.min_eligible = protocol.min_eligible
-        out["panel_digest"] = harness.bound.opened.digest
-        quality = quality_reconciliation(harness, [args.analysis, *args.control],
-                                         {r: Path(p) for r, p in completed.items()},
-                                         args.block)
+        quality = quality_reconciliation(
+            harness, record["analysis"], record["controls"],
+            {r: Path(p) for r, p in record["completed"].items()}, record["control_blocks"])
         out["quality"] = quality
-        changes = quality["releases"][args.analysis]["blocks"]
+        changes = quality["releases"][record["analysis"]]["blocks"]
         out["z3"] = rejected_block_holdouts(
-            harness, args.analysis,
+            harness, record["analysis"],
             {k: changes[k] for k in ("rejected", "undefined_r")}, protocol.tolerances)
     return out
 
@@ -1671,7 +1778,8 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         p.add_argument("--plan", type=Path, required=True)
         p.add_argument("--plan-sha256", required=True)
     sub.choices["zscale"].add_argument("--scales", default="0.5,1,1.83,3")
-    replay = sub.add_parser("replay", help="Z1 and Z3 of the AFR regression (protocol §9)")
+    replay = sub.add_parser("replay-inputs",
+                            help="record a replay's inputs, unapproved (protocol §9)")
     replay.add_argument("--store", type=Path, required=True,
                         help="JSON: {label, root, ld_dir, byte_genome} of the Observed-Only input")
     replay.add_argument("--analysis", required=True)
@@ -1684,15 +1792,18 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
     replay.add_argument("--reference-n", help="the two reference Ns refit.py used, e.g. a,b")
     replay.add_argument("--weight-n", help="the reference N whose weights the scales hold")
     replay.add_argument("--scales", default="1,3,10")
+    run_replay = sub.add_parser("replay", help="Z1 and Z3 of the AFR regression (protocol §9)")
+    run_replay.add_argument("--inputs", type=Path, required=True)
+    run_replay.add_argument("--inputs-sha256", required=True)
     for p in sub.choices.values():
         p.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     started = datetime.now(UTC)
-    if args.command == "replay" and args.probe and not (
+    if args.command == "replay-inputs" and args.probe and not (
             args.refit and args.reference_n and args.weight_n):
         ap.error("--probe needs --refit, --reference-n and --weight-n")
     run = {"plan": _plan, "evaluate": _evaluate, "zscale": _zscale,
-           "replay": _replay}[args.command]
+           "replay-inputs": _replay_inputs, "replay": _replay}[args.command]
     body = run(args, protocol)
     record = {
         "issue": "opengwas/opengwasdb#595", "command": args.command,
@@ -1700,6 +1811,7 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now(UTC).isoformat(timespec="seconds"),
         "engine_rev": engine_revision(), "plan_sha256": getattr(args, "plan_sha256", None),
+        "inputs_sha256": getattr(args, "inputs_sha256", None),
         **body,
     }
     args.out.write_text(strict_json(record) + "\n")

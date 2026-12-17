@@ -1366,8 +1366,9 @@ the protocol, at a committed engine revision. It records:
   per class-A Analysis outside R, by descending peak |z| with ties in genome order. A
   signal block that the extension also drew stays that Analysis's signal block: its
   targets are counted once, in S, and the number left out of E is named;
-- the content of every file of the release (planes, maps and indexes included), the byte
-  genome and the panel's own gate digest;
+- the content of every file of the release (planes, maps and indexes included; a linked
+  directory followed and bound, one reached twice refused), the byte genome and the
+  panel's own gate digest;
 - each selected Analysis's frozen metadata: scope, sample_size, reference N under each
   rule and Observed MAF Floor. These are fixed metadata, read over every row as production
   reads them, never training inputs.
@@ -1379,7 +1380,8 @@ the protocol, at a committed engine revision. It records:
   unique autosomal blocks, R the protocol's count, R and E apart, no S block in R, no set
   over its count;
 - every Store in it is marked approved;
-- the engine revision is the plan's, with no uncommitted change;
+- the engine revision is the plan's (the commit and the fingerprint of the `opengwasdb`
+  actually imported), with no uncommitted change;
 - drawn again from the open release, the plan is the same: content digests, panel digest,
   exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
   taken for its own membership. Binding the content hashes the whole release twice (plan
@@ -1393,16 +1395,27 @@ of them, it reports:
 - the refit of every dump against that table, to its 3 decimals (Z1);
 - the public completion with nothing hidden under each rule against that rule's release,
   r and imputed count block for block, on the blocks whose quality differs between the
-  releases and any control blocks named (Z1);
+  releases and the control blocks named (Z1), every expected pair present or named
+  missing;
 - the releases' own account per Analysis: blocks rejected by the corrected rule, without
   r, admitted or unchanged, imputed cells under each rule, and whether each replayed
-  pair's codes rose, fell or stayed;
+  pair's codes rose, fell, stayed, had no fills or filled other targets, compared target
+  by target;
+- whether the regression is reproduced: every expected pair agrees, a block changed, and
+  on the control blocks the Analysis's codes rose and each control's stayed identical
+  (protocol §9). No pair, a missing pair or a control block short of that is never
+  reproduced;
 - holdouts of the Analysis on its rejected and undefined-r blocks, apart, by rule and
   scheme, with fill coverage and the accuracy of what was filled (Z3).
 
-Each input is bound by content in the record. It has run only on synthetic stand-ins (a
-fit whose r follows the scale of z~); on the real AFR inputs it needs the owner's approval,
-as the evaluation does. Z2, the z-scale breadth on R, stays `zscale`.
+`replay-inputs` records the inputs unapproved, at a committed revision: the paths, the
+Analysis, controls and control blocks, and the content of the release, the byte genome,
+both completed releases, each probe dump and the refit table, with the panel's digest.
+`replay` reads that record only under its sha256, once the owner has marked it approved,
+and refuses it if any input has changed since. It has run only on synthetic stand-ins (a
+fit whose r follows the scale of z~), whose one-block panel has no control block, so the
+synthetic round trip is never called reproduced; on the real AFR inputs it needs the
+owner's approval, as the evaluation does. Z2, the z-scale breadth on R, stays `zscale`.
 
 **Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
 `label`, `root`, `ld_dir` and `byte_genome`):
@@ -1412,10 +1425,12 @@ H=benchmarks/benchmark_completion_calibration_variable_n.py
 pixi run -e dev python $H plan --stores stores.json --out plan.json  # unapproved draft
 pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
 pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
-pixi run -e dev python $H replay --store afr.json --analysis GCST90239668 \
+pixi run -e dev python $H replay-inputs --store afr.json --analysis GCST90239668 \
   --control GCST90239674 --completed old=<base release> --completed corrected=<new release> \
   --block <control block> --probe <dumps> --refit refit.txt --reference-n 29612,99432 \
-  --weight-n 29612 --out replay.json
+  --weight-n 29612 --out replay-inputs.json  # unapproved draft
+pixi run -e dev python $H replay --inputs replay-inputs.json --inputs-sha256 <sha256> \
+  --out replay.json
 ```
 
 It has been run only on the synthetic fixtures of `tests/test_completion_calibration.py`.

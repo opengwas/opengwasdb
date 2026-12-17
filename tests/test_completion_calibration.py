@@ -558,25 +558,28 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Z1 and Z3 through the command line, on synthetic stand-ins for the AFR comparison:
-    - two probe dumps refit as `refit.py` printed them: reproduced; one value changed in the
-      table, the dump is named as a mismatch and nothing is reproduced;
+    - `replay-inputs` records every input by content, unapproved; `replay` refuses it until
+      the owner approves it, and refuses it again once a probe dump changes;
+    - two probe dumps refit as `refit.py` printed them: reproduced;
     - the public completion with nothing hidden gives each rule's completed release's r and
-      imputed count, block for block. `lown` (reference N 40,000 old, 20,000 corrected) has
-      its block rejected by the corrected rule and loses its fills; `even` (control) is
-      unchanged and its codes identical;
+      imputed count, block for block, every expected pair present. `lown` (reference N
+      40,000 old, 20,000 corrected) has its block rejected by the corrected rule and loses
+      its fills; the control `even`, gated under both rules, has no fills, which the
+      unfixed replay called identical codes. The study's
+      panel has that one block, so there is no control block to show `lown`'s codes
+      rising (`reproduced` holds that part): the quality agrees, but the regression is
+      not called reproduced on that incomplete evidence;
     - the rejected block's holdouts are reported by rule and scheme with fill coverage and
-      counts, labelled outcome-selected, with no verdict anywhere;
-    - with the rules swapped in the harness, the reconciliation names `lown`'s pairs, and
-      the control's, whose N no rule changes, still agree."""
+      counts, labelled outcome-selected, with no verdict anywhere."""
+    import hashlib
     import json
-    from collections.abc import Iterator
-    from contextlib import contextmanager
 
     from benchmarks import benchmark_completion_calibration_variable_n as driver
-    from benchmarks._variable_n_plan import Protocol, StoreProtocol
+    from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
 
     source, panel, _ = hybrid_case
     _scale_gated_fit(monkeypatch)
+    monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
     protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 1, 1,
                         {"AFR": StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1})})
     probe = tmp_path / "probe"
@@ -591,30 +594,42 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     store = tmp_path / "store.json"
     store.write_text(json.dumps({"label": "AFR", "root": str(source), "ld_dir": str(panel),
                                  "byte_genome": str(genome)}))
-    out = tmp_path / "replay.json"
+    record, out = tmp_path / "inputs.json", tmp_path / "replay.json"
+    driver.main(["replay-inputs", "--store", str(store), "--analysis", "lown",
+                 "--control", "even", "--completed", f"old={replay_releases['old']}",
+                 "--completed", f"corrected={replay_releases['corrected']}",
+                 "--probe", str(probe), "--refit", str(refit),
+                 "--reference-n", "29612,99432", "--weight-n", "29612",
+                 "--out", str(record)], protocol=protocol)
 
     def replay() -> dict:
-        driver.main(["replay", "--store", str(store), "--analysis", "lown", "--control", "even",
-                     "--completed", f"old={replay_releases['old']}",
-                     "--completed", f"corrected={replay_releases['corrected']}",
-                     "--probe", str(probe), "--refit", str(refit),
-                     "--reference-n", "29612,99432", "--weight-n", "29612",
+        digest = hashlib.sha256(record.read_bytes()).hexdigest()
+        driver.main(["replay", "--inputs", str(record), "--inputs-sha256", digest,
                      "--out", str(out)], protocol=protocol)
         return json.loads(out.read_text())
 
+    drafted = json.loads(record.read_text())
+    inputs = drafted["replay_inputs"]
+    assert inputs["approved"] is False and sorted(inputs["digests"]["probe"]) == [
+        "dump0.npz", "dump1.npz"] and inputs["digests"]["refit"]
+    with pytest.raises(PlanRefused, match="approved"):
+        replay()
+    inputs["approved"] = True
+    record.write_text(json.dumps(drafted))
     result = replay()
     assert result["status"].startswith("sensitivity, outcome-selected")
     assert "verdict" not in json.dumps({k: v for k, v in result.items() if k != "status"})
     assert result["probe"] == {"dumps": 2, "mismatched": [], "reproduced": True}
     quality = result["quality"]
     lown = quality["releases"]["lown"]
-    assert lown["blocks"]["rejected"] == quality["blocks"], "fixture: the gate rejects it"
+    assert lown["blocks"]["rejected"] == quality["changed"], "fixture: the gate rejects it"
     assert lown["imputed"]["old"] > 0 and lown["imputed"]["corrected"] == 0
     assert quality["releases"]["even"]["imputed"]["difference"] == 0
-    assert quality["mismatched"] == [] and quality["reproduced"] is True
-    assert quality["pairs"] == 1 * 2 * 2
-    (key,) = [k for k in quality["codes"] if k.startswith("even|")]
-    assert quality["codes"][key] == "identical"
+    assert quality["blocks"] == quality["changed"] and quality["pairs"] == 2 * 2 * 1
+    assert quality["missing"] == [] and quality["mismatched"] == [] and quality["agree"]
+    (block,) = quality["changed"]
+    assert quality["codes"] == {f"lown|{block}": "fills changed", f"even|{block}": "no fills"}
+    assert quality["control_outcomes"] == {} and quality["reproduced"] is False
     z3 = result["z3"]
     assert z3["undefined_r"] == {"blocks": 0}
     cells = z3["rejected"]["cells"]
@@ -622,26 +637,98 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     assert cells["old/scattered"]["targets"] == 2 and cells["old/scattered"]["filled"] == 2
     assert cells["corrected/scattered"]["gate"] == 2
 
-    lines = refit.read_text().splitlines()
-    name, *rest = lines[0].split()
-    rest[-1] = f"{float(rest[-1]) + 0.01:.3f}"
-    refit.write_text("\n".join([" ".join([name, *rest]), *lines[1:]]) + "\n")
-    real_open = driver.open_harness
+    np.savez(probe / "dump0.npz", z=z * 2, n=z, vectors=vectors, values=values)
+    with pytest.raises(PlanRefused, match="probe"):
+        replay()
 
-    @contextmanager
-    def swapped(given: object) -> Iterator[object]:
-        with real_open(given) as harness:
-            harness.plans = {"old": harness.plans["corrected"],
-                             "corrected": harness.plans["old"]}
-            yield harness
 
-    monkeypatch.setattr(driver, "open_harness", swapped)
-    result = replay()
-    assert [m["dump"] for m in result["probe"]["mismatched"]] == [name]
-    assert result["probe"]["reproduced"] is False
-    assert result["quality"]["reproduced"] is False
-    assert sorted((m["analysis"], m["rule"]) for m in result["quality"]["mismatched"]) == [
-        ("lown", "corrected"), ("lown", "old")]
+def test_quality_is_reproduced_only_on_every_expected_pair() -> None:
+    """The review's repros: with no pair to compare the replay said reproduced. Now nothing
+    expected, a pair missing on either side, or one differing (r beyond 1e-9, a count, or
+    none against a value) is never agreement; every expected pair equal is."""
+    from benchmarks.benchmark_completion_calibration_variable_n import compare_quality
+
+    k1, k2 = ("old", "a", "1/b"), ("corrected", "a", "1/b")
+    same = {k1: (0.8, 10), k2: (None, 0)}
+    assert compare_quality({}, {}, [])["agree"] is False
+    assert compare_quality(same, same, [k1, k2])["agree"] is True
+    gone = compare_quality({k1: (0.8, 10)}, same, [k1, k2])
+    assert gone["agree"] is False and gone["missing"] == [list(k2)]
+    for theirs in ((0.8 + 1e-6, 10), (0.8, 11), (None, 10)):
+        out = compare_quality(same, {**same, k1: theirs}, [k1, k2])
+        assert out["agree"] is False and [m["pair"] for m in out["mismatched"]] == [list(k1)]
+
+
+def test_the_regression_is_reproduced_only_with_changed_blocks_and_expected_controls() -> None:
+    """Reproduced needs every pair to agree, a changed block, and control blocks on which
+    the replayed Analysis's codes rose and each control's stayed identical (protocol §9).
+    Short of any of them, or with a control block holding the Analysis alone, it is not."""
+    from benchmarks.benchmark_completion_calibration_variable_n import reproduced
+
+    good = {"1/c": {"a": "rose", "b": "identical"}}
+    assert reproduced(True, ["1/x"], good, "a") == {"controls_met": True, "reproduced": True}
+    assert reproduced(False, ["1/x"], good, "a")["reproduced"] is False
+    assert reproduced(True, [], good, "a")["reproduced"] is False
+    for outcomes in ({}, {"1/c": {"a": "rose"}}, {"1/c": {"a": "identical", "b": "identical"}},
+                     {"1/c": {"a": "rose", "b": "rose"}}, {"1/c": {"a": "rose", "b": None}}):
+        assert reproduced(True, ["1/x"], outcomes, "a") == {
+            "controls_met": False, "reproduced": False}, outcomes
+
+
+def test_codes_are_compared_target_by_target() -> None:
+    """The review's repro: two targets trading codes read as identical once each side was
+    sorted. By target they are mixed; one rising is rose; other targets are fills
+    changed; none on either side is no fills, never identical."""
+    from benchmarks.benchmark_completion_calibration_variable_n import code_change
+
+    def fills(pairs: list[tuple[int, int]]) -> np.ndarray:
+        out = np.zeros(len(pairs), dtype=[("local_index", np.int64), ("r2_code", np.uint8)])
+        for k, (row, code) in enumerate(pairs):
+            out[k] = row, code
+        return out
+
+    a = fills([(1, 100), (2, 200)])
+    assert code_change(a, fills([(2, 100), (1, 200)])) == "mixed"
+    assert code_change(a, fills([(2, 200), (1, 120)])) == "rose"
+    assert code_change(a, fills([(1, 90), (2, 200)])) == "fell"
+    assert code_change(a, a[::-1]) == "identical"
+    assert code_change(a, fills([(1, 100), (3, 200)])) == "fills changed"
+    assert code_change(fills([]), fills([])) == "no fills"
+
+
+def test_engine_revision_names_the_package_actually_imported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review's repro: the revision was the checkout's HEAD whatever was imported. It
+    now carries the imported `opengwasdb`'s fingerprint (`_artifact.package_fingerprint`),
+    so other code under the same commit is another revision."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._artifact import package_fingerprint
+
+    assert package_fingerprint()[1] in driver.engine_revision()
+    monkeypatch.setattr(driver, "package_fingerprint", lambda: ("elsewhere", "f" * 64))
+    assert "f" * 64 in driver.engine_revision()
+
+
+def test_the_release_digest_binds_linked_directories_and_refuses_a_loop(
+    tmp_path: Path,
+) -> None:
+    """The review's repro: a linked `data.zarr` was skipped, so its content was unbound. It
+    is followed and bound; a link back into the release is refused, never walked."""
+    from benchmarks._variable_n_plan import PlanRefused, release_digest
+
+    root, elsewhere = tmp_path / "release", tmp_path / "planes"
+    root.mkdir()
+    elsewhere.mkdir()
+    (root / "manifest.json").write_text("{}")
+    (elsewhere / "z").write_bytes(b"1")
+    (root / "data.zarr").symlink_to(elsewhere, target_is_directory=True)
+    before = release_digest(root)
+    (elsewhere / "z").write_bytes(b"2")
+    assert release_digest(root) != before
+    (elsewhere / "back").symlink_to(root, target_is_directory=True)
+    with pytest.raises(PlanRefused, match="twice"):
+        release_digest(root)
 
 
 def test_blocks_are_classed_by_what_the_corrected_rule_did_to_their_gate() -> None:
