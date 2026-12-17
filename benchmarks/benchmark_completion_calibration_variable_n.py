@@ -107,6 +107,7 @@ from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.hybrid import dense_component_path
+from opengwasdb.store_reader.stats import association_statistics
 
 #: The two reference-N rules compared on identical holdouts: ``old``, every Analysis at its
 #: ``sample_size``; ``corrected``, an Analysis that keeps per-variant N at its largest
@@ -488,7 +489,10 @@ def scheme_measures(
     bands = band_calibration(s["r2"][ok], s["imp"][ok], s["obs"][ok], clusters[ok],
                              t["ai"][ok], tol, scheme, production_share)
     rho = se_ratio(t["fill_se"], s["r2"], t["se_obs"], t["n_obs"], t["n_ref"])
-    beta_imp, beta_obs = t["fill_z"] * t["fill_se"], t["z_obs"] * t["se_obs"]
+    # Beta as the Store Reader derives it from a stored z and SE (ADR 0104): the fill's
+    # beta from its Z and SE, the truth's from the hidden z and SE.
+    beta_imp = association_statistics(t["fill_z"], t["fill_se"]).beta
+    beta_obs = association_statistics(t["z_obs"], t["se_obs"]).beta
     mid, high = ok & (s["r2"] >= 0.5), ok & (s["r2"] >= 0.8)
     band6 = ok & (s["r2"] >= 0.6) & (s["r2"] < 0.8)
 

@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.stats import norm
 
 from opengwasdb.completion.block import BlockReaderFactory, ObservedRead, ObservedReader
 from opengwasdb.completion.ld_panel import LDBlock
+from opengwasdb.store_reader.stats import z_critical
 
 #: The share of a pair's eligible observed rows hidden (protocol §3; the #579 precedent).
 HOLDOUT_FRACTION = 0.2
@@ -346,7 +346,7 @@ def signal_errors(
     """False imputed hits (imputed p < `hit_p`, observed p > `null_p`) over imputed hits,
     and missed hits (observed p < `hit_p`, imputed p > `null_p` or not filled) over observed
     hits. T6 judges the false share, and is inconclusive on too few imputed hits."""
-    hit, null = norm.isf(tol.hit_p / 2), norm.isf(tol.null_p / 2)
+    hit, null = z_critical(tol.hit_p), z_critical(tol.null_p)
     z_fill = np.where(filled, z_fill, 0.0)
     imputed_hit = filled & (np.abs(z_fill) > hit)
     observed_hit = np.abs(z_obs) > hit
