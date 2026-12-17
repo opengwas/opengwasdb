@@ -1277,6 +1277,54 @@ reproduces only while one exists.
 
 ---
 
+### `benchmark_hybrid_finalisation.py` (#591)
+
+Where a Hybrid completion spends its time after the LD blocks, on bounded worlds that need
+no production data. `_hybrid_world.py` writes each world (a Byte Genome, a dbSNP table, a
+panel keyed on read, GWAS-VCFs) and builds its Observed-Only Hybrid with the package's own
+extraction and `build_hybrid_from_vcf_manifest`. A world holds Overflow observations
+crossing onto fills, onto failed and onto skipped cells, an Analysis left Observed-Only by
+name, code-range exceptions, Analyses whose N varies (the narrow `n` grid), off-panel
+controls and enough backbone rows for six 100,000-row shards. `sparse` and `dense` place the
+same blocks across every row shard or inside the first; `no-crossover` is `sparse` with
+its crossover sites off the panel.
+
+Each run completes the world with `complete_hybrid_store`, unchanged, in a fresh
+interpreter with BLAS at one thread. The harness wraps the completion's own functions for
+the run and charges each one exclusively along its call path, so the phases partition the
+wall time: the Dense pass's axis, LD blocks, merge, band write and finalisation; Overflow
+and prior-state reads; mapping and crossover selection; encoding; each plane's write;
+side tables; the `n` grid; records; each index; the Overflow rebuild. Each phase records
+wall and CPU time, the workers' CPU, `/proc/self/io` and the workers' block I/O, and the
+peak RSS of the process tree. The run records the peak scratch, the crossover counts and
+the shards and coordinates `write_shard_cells` touched. The first repetition also records
+the reference #592-#594 compare against: digests of every array and file of the
+completed release, its completion records and Top-Hit Counts, named cells read through the
+Store Reader beside their source values, `validate` and `check-observed-view`. The run
+stops if a worker count's reference differs, or a run exceeds 4 GiB RSS, 4 GiB scratch or
+5 minutes.
+
+**Output file written to `docs/benchmark-output/`:**
+
+| File | Description |
+|---|---|
+| `opengwasdb_591_hybrid_finalisation.json` | Per workload: dimensions, reference, per-run phases, counters and resources, and each category's min/median/max over repetitions |
+
+**Usage**, on any node (about 45 minutes at three repetitions; each world is built once
+under `--work` and reused):
+
+```bash
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py \
+    --work /path/to/scratch/591 --workers 1 2 --reps 3 \
+    --logs /path/to/logs \
+    --out docs/benchmark-output/opengwasdb_591_hybrid_finalisation.json
+```
+
+The worlds are small enough for the LD blocks to stay cheap. They therefore show cost per
+crossover and per touched shard, not OGS-00011's totals. Splice is not run.
+
+---
+
 ### `measure_pilot_releases.py`
 
 Records, for each Store Release named on the command line, what the #117
