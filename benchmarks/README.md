@@ -1238,6 +1238,86 @@ cannot be mistaken about which format a latency column describes.
 
 ---
 
+### `benchmark_completion_calibration_variable_n.py` (#595)
+
+Calibrates variable-N Reference Completion with held-out observed associations. For each
+selected Analysis and LD block of an **Observed-Only** release, it hides a fifth of the
+observed rows. The holdouts are scattered or in windows of 40 consecutive rows, and both
+schemes run on every pair. The production completion (`completion.block.run_block`, through
+the pinned Dense reader) imputes them under two reference-N rules on the same holdouts:
+- `old`: `sample_size`;
+- `corrected`: the largest stored N over both components.
+
+The fills are compared with the hidden truths:
+- achieved against predicted r2 by band;
+- SE on the reference-N scale;
+- beta slope;
+- interval coverage and, apart from it, fill coverage (filled, below floor, gated,
+  undefined r, unscored), each with its denominator;
+- false and missed hits.
+
+The measures are split by N stratum and class:
+- A: reference N changed;
+- B: reference N unchanged;
+- C: no N, the controls.
+
+A control whose answer differs between the rules stops the run. The z-scale sensitivity
+(`zscale`) is reported apart from accuracy. Helpers: `_variable_n_holdout.py` (holdout,
+masking, comparisons, tolerances, offered verdict) and `_variable_n_plan.py` (selection,
+the evaluation gate).
+
+**Tolerances: owner ruling of 17 Dec 2026**
+([#595](https://github.com/opengwas/opengwasdb/issues/595#issuecomment-7814335688)). The
+owner approved the proposed tolerances, and they are the defaults of `Tolerances`:
+
+| Gate | Criterion |
+|---|---|
+| T1 r2 overstatement | ≤ 0.05 for bands from 0.8, ≤ 0.10 from 0.5 to 0.8; understatement ≤ 0.10 |
+| T2 weighted mean calibration gap | ≤ 0.05 scattered, ≤ 0.08 contiguous, scores from 0.5 |
+| T3 median scaled SE ratio | 0.90–1.20, scores from 0.5 |
+| T4 beta slope | 0.90–1.10, scores from 0.8 |
+| T5 interval coverage | ≥ 92% from 0.8, ≥ 80% from 0.6 to 0.8 |
+| T6 false significant hits | ≤ 5% of at least 20 imputed hits; fewer is inconclusive |
+
+The ruling also fixes how the gates are applied:
+- The gates judge targets observed at N ≥ 90% of the reference N. The lower-N strata are
+  reported separately and never gate.
+- A band is judged only with ≥ 200 targets, ≥ 5 Analysis × block clusters and ≥ 3
+  Analyses. A sparser band is reported but not judged.
+- If a sparse band from 0.5 holds ≥ 5% of production's fills, the random blocks are
+  extended once, with the plan's 40 predefined blocks `E`. If the band is still sparse, it
+  stays inconclusive. An unknown share counts as material.
+- Fill coverage and interval coverage are reported separately.
+- Each ancestry and each scheme is evaluated separately, with 95% cluster-bootstrap
+  intervals.
+
+Each result records its tolerances and whether they are the approved ones. Any other
+`--tolerances` file is recorded as not approved, and its verdict is never PASS.
+
+The verdict is PASS only on complete passing evidence, identical controls, approved inputs
+and approved tolerances. Any fail is FAIL, and anything else is INCONCLUSIVE. The verdict
+is offered for the owner's agreement. The ruling approves no real input and no evaluation:
+**any bounded input rebuild and the real evaluation need separate approval**, and no
+publication is authorised.
+
+`evaluate` and `zscale` stop unless all of these hold:
+- the plan's sha256 is given and matches;
+- every Store in it is marked approved;
+- each Store holds the manifest the plan names.
+
+`plan` writes an unapproved draft. **Usage**, once the owner has approved the inputs:
+
+```bash
+H=benchmarks/benchmark_completion_calibration_variable_n.py
+pixi run -e dev python $H plan --spec spec.json --out plan.json      # unapproved draft
+pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
+pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
+```
+
+It has been run only on the synthetic fixtures of `tests/test_completion_calibration.py`.
+
+---
+
 ### `benchmark_completion_calibration.py` (#579)
 
 Calibrates Reference Completion on the Pan-UKB EUR panel against the fit size. On real
@@ -1274,54 +1354,6 @@ pixi run -e report quarto render docs/benchmark-output/opengwasdb_579_completion
 A Store root without a checkpoint's `cpra-panel/` stops the run. The checkpoint is a
 completion's working state and is deleted when that completion publishes, so the run
 reproduces only while one exists.
-
----
-
-### `benchmark_completion_calibration_variable_n.py` (#595)
-
-Calibrates variable-N Reference Completion with held-out observed associations. For each
-selected Analysis and LD block of an **Observed-Only** release, it hides a fifth of the
-observed rows. The holdouts are scattered or in windows of 40 consecutive rows, and both
-schemes run on every pair. The production completion (`completion.block.run_block`, through
-the pinned Dense reader) imputes them under two reference-N rules on the same holdouts:
-- `old`: `sample_size`;
-- `corrected`: the largest stored N over both components.
-
-The fills are compared with the hidden truths:
-- achieved against predicted r2 by band;
-- SE on the reference-N scale;
-- beta slope;
-- interval coverage and, apart from it, fill coverage (filled, below floor, gated,
-  undefined r, unscored);
-- false and missed hits.
-
-The measures are split by N stratum and class:
-- A: reference N changed;
-- B: reference N unchanged;
-- C: no N, the controls.
-
-A control whose answer differs between the rules stops the run. The z-scale sensitivity
-(`zscale`) is reported apart from accuracy. Helpers: `_variable_n_holdout.py` (holdout,
-masking, comparisons, proposed tolerances, offered verdict) and `_variable_n_plan.py`
-(selection, the evaluation gate).
-
-**The tolerances are proposed, not approved, and the verdict is offered for the owner's
-agreement.** The protocol and its open decisions are in the #579 orchestration notes
-(`notes/595-protocol.md`). `evaluate` and `zscale` stop unless all of these hold:
-- the plan's sha256 is given and matches;
-- every Store in it is marked approved;
-- each Store holds the manifest the plan names.
-
-`plan` writes an unapproved draft. **Usage**, once the owner has approved the inputs:
-
-```bash
-H=benchmarks/benchmark_completion_calibration_variable_n.py
-pixi run -e dev python $H plan --spec spec.json --out plan.json      # unapproved draft
-pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
-pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
-```
-
-It has been run only on the synthetic fixtures of `tests/test_completion_calibration.py`.
 
 ---
 
