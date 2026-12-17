@@ -394,10 +394,14 @@ def summarise(phases: dict[str, dict[str, Any]]) -> dict[str, dict[str, float]]:
             category = "unattributed"
         else:
             category = CATEGORY[label]
-        # The Dense pass's own records and Top-Hit build are its finalisation, not the
-        # Hybrid's: they run inside it, whichever function did the work.
+        # Work inside the Dense pass is that pass's, charged to its innermost Dense phase:
+        # at one worker its band encode runs in this process (`dense_pass.band_write`), at
+        # two in its workers, so a fold category must not absorb it.
         if "/dense_pass/" in path and not category.startswith("dense_pass"):
-            category = "dense_pass.other"
+            category = next(
+                CATEGORY[part] for part in reversed(path.split("/"))
+                if CATEGORY.get(part, "").startswith("dense_pass")
+            )
         for field in _FIELDS:
             out[category][field] += charge[field]
     return {k: {f: round(v, 6) for f, v in fields.items()} for k, fields in sorted(out.items())}
@@ -688,8 +692,10 @@ def main(argv: list[str] | None = None) -> None:
     for name in args.workloads:
         w = WORKLOADS[name]
         world_dir = args.work / "worlds" / name
+        reused = (world_dir / "world.json").exists()
         started = time.perf_counter()
         build_world(world_dir, w)
+        built_s = round(time.perf_counter() - started, 3)
         runs = []
         for rep in range(args.reps):
             for workers in args.workers:
@@ -702,7 +708,8 @@ def main(argv: list[str] | None = None) -> None:
         ref = require_one_reference(runs, name)
         record["workloads"][name] = {
             "dimensions": w.record(),
-            "world_build_s": round(time.perf_counter() - started, 3),
+            # Untimed setup: the world's build, ~0 where --work already held it.
+            "world": {"build_s": built_s, "reused": reused},
             "reference": ref,
             "variation": variation(runs),
             "runs": [{k: v for k, v in run.items() if k != "reference"} for run in runs],
