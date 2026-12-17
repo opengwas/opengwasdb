@@ -35,6 +35,7 @@ from ogquery_seam import ogquery_source
 
 from opengwasdb.store.arrays import (
     PartialShardWriteError,
+    ShardWriteRecorder,
     _block_selection_to_elements,
     create_array,
     open_group_for_write,
@@ -716,6 +717,142 @@ def test_the_guard_covers_every_write_api(plane: tuple[object, object]) -> None:
         ):
             with pytest.raises(PartialShardWriteError):
                 write()
+
+
+#: A plane whose shards do not tile it: 3 x 3 shards of 10 x 8, the last row of shards 5
+#: rows high and the last column of shards 3 wide, as a Dense grid's last band is (#592).
+_EDGE_SHAPE = (25, 19)
+_EDGE_SHARD = (10, 8)
+
+
+def _edge_plane(root: object, name: str, dtype: str, *, shape: tuple[int, int] = _EDGE_SHAPE,
+                shards: tuple[int, int] = _EDGE_SHARD, inner: tuple[int, int] = (5, 4)) -> object:
+    array = create_array(
+        root, name, ArrayRole.DENSE_STATISTIC_PLANE, shape=shape, dtype=dtype,
+        fill_value=0, compressor=sharded_compressor(), inner_chunk=inner, shards=shards,
+    )
+    assert tuple(int(size) for size in array.shards) == shards
+    return array
+
+
+def _shards_written(recorder: ShardWriteRecorder) -> dict[str, dict[str, int]]:
+    return {array: dict(keys) for array, keys in recorder.chunk_writes().items()}
+
+
+def test_a_cell_write_rewrites_each_touched_shard_once_and_no_neighbour(tmp_path: Path) -> None:
+    """Cells in three of nine shards, two of them clipped at the plane's edge, are one
+    whole-shard write each, judged by the guard; every other cell of those shards, and
+    every other shard, keeps what it held (#592)."""
+    from opengwasdb.store.arrays import count_shard_writes, write_shard_cells
+
+    root = open_group_for_write(tmp_path / "data.zarr", "w", zarr_format=3)
+    array = _edge_plane(root, "z", "float32")
+    before = np.arange(25 * 19, dtype=np.float32).reshape(_EDGE_SHAPE)
+    array[...] = before
+    # Shard (0, 0); shard (2, 2), 5 x 3 at the corner; shard (1, 2), 10 x 3 at the edge.
+    rows = np.array([24, 3, 11, 0, 20, 19], dtype=np.int64)
+    cols = np.array([18, 7, 16, 0, 16, 18], dtype=np.int64)
+    values = np.array([-1.0, -2.0, -3.0, -4.0, -5.0, -6.0], dtype=np.float32)
+    with require_whole_shard_writes(), count_shard_writes() as recorder:
+        write_shard_cells(array, rows, cols, values)
+    assert _shards_written(recorder) == {"z": {"z/c/0/0": 1, "z/c/1/2": 1, "z/c/2/2": 1}}
+    after = np.asarray(array[...])
+    changed = np.argwhere(after != before)
+    assert sorted(map(tuple, changed.tolist())) == [
+        (0, 0), (3, 7), (11, 16), (19, 18), (20, 16), (24, 18)]
+    assert [after[r, c] for r, c in zip(rows, cols, strict=True)] == [
+        -1.0, -2.0, -3.0, -4.0, -5.0, -6.0]
+
+
+def test_one_partition_serves_every_plane_of_its_placement_and_no_other(
+    tmp_path: Path,
+) -> None:
+    """A batch of cells is partitioned once per placement: two planes of one shape and
+    shard share it, an array of another shard or shape is partitioned on its own, and a
+    partition handed to an array of another placement, or values that are not one per
+    cell, are refused before any shard is written (#592)."""
+    from opengwasdb.store.arrays import count_shard_writes, write_shard_groups
+    from opengwasdb.store.shard_groups import (
+        CellPartitions,
+        IncompatiblePlacementError,
+        Placement,
+    )
+
+    root = open_group_for_write(tmp_path / "data.zarr", "w", zarr_format=3)
+    z, r2 = _edge_plane(root, "z", "float32"), _edge_plane(root, "r2_pred", "uint8")
+    finer = _edge_plane(root, "finer", "float32", shards=(5, 8))
+    narrow = _edge_plane(root, "n", "uint32", shape=(25, 3), shards=(10, 3), inner=(5, 3))
+    rows = np.array([24, 3, 11, 0], dtype=np.int64)
+    cols = np.array([18, 7, 16, 0], dtype=np.int64)
+    cells = CellPartitions(rows, cols)
+    groups = cells.of(z)
+    assert cells.of(r2) is groups
+    assert cells.of(finer) is not groups
+    # 10 x 8 shards: (2, 2), (0, 0) twice, (1, 2). 5 x 8 shards: (4, 2), (0, 0) twice, (2, 2).
+    assert cells.partitions == {Placement((25, 19), (10, 8)): 3,
+                                Placement((25, 19), (5, 8)): 3}
+    with require_whole_shard_writes(), count_shard_writes() as recorder:
+        write_shard_groups(z, groups, np.array([1, 2, 3, 4], dtype=np.float32))
+        write_shard_groups(r2, groups, np.array([5, 6, 7, 8], dtype=np.uint8))
+        with pytest.raises(IncompatiblePlacementError, match="finer"):
+            write_shard_groups(finer, groups, np.zeros(4, dtype=np.float32))
+        with pytest.raises(IncompatiblePlacementError, match="'n'"):
+            write_shard_groups(narrow, groups, np.zeros(4, dtype=np.uint32))
+        with pytest.raises(ValueError, match="one per cell"):
+            write_shard_groups(r2, groups, np.zeros(3, dtype=np.uint8))
+    assert _shards_written(recorder) == {
+        name: {f"{name}/c/0/0": 1, f"{name}/c/1/2": 1, f"{name}/c/2/2": 1}
+        for name in ("z", "r2_pred")}
+    assert [int(r2[r, c]) for r, c in zip(rows, cols, strict=True)] == [5, 6, 7, 8]
+    assert not np.asarray(finer[...]).any() and not np.asarray(narrow[...]).any()
+    with pytest.raises(IndexError, match="column 3"):
+        CellPartitions(np.array([0]), np.array([3])).of(narrow)
+
+
+def test_partitioning_allocates_per_cell_whatever_the_coordinates() -> None:
+    """The partition's working memory is bounded by the cells and the shards they touch,
+    `PARTITION_BYTES_PER_CELL` and `PARTITION_BYTES_PER_GROUP`, never by the plane's
+    shape: 20,000 cells spread over a plane of 2**40 rows and 2**30 columns allocate no
+    more than the same cells over a 1,000 x 1,000 one, and no more than the bound. Each
+    cell is in exactly one group, the one whose region holds it (#592)."""
+    import tracemalloc
+
+    from opengwasdb.store.shard_groups import (
+        PARTITION_BYTES_PER_CELL,
+        PARTITION_BYTES_PER_GROUP,
+        Placement,
+        ShardGroups,
+    )
+
+    n = 20_000
+    generator = np.random.default_rng(592)
+
+    def peak(shape: tuple[int, int]) -> tuple[int, ShardGroups]:
+        rows = generator.integers(0, shape[0], n, dtype=np.int64)
+        cols = generator.integers(0, shape[1], n, dtype=np.int64)
+        tracemalloc.start()
+        try:
+            groups = ShardGroups.of(rows, cols, Placement(shape, (100_000, 1_024)))
+            return tracemalloc.get_traced_memory()[1], groups
+        finally:
+            tracemalloc.stop()
+
+    large, groups = peak((2**40, 2**30))
+    small, _ = peak((1_000, 1_000))
+    assert len(groups) > n // 2, "fixture: the large plane's cells fall in many shards"
+    bound = PARTITION_BYTES_PER_CELL * n + PARTITION_BYTES_PER_GROUP * len(groups) + 65_536
+    assert large <= bound and small <= bound, (large, small, bound)
+    seen = np.zeros(n, dtype=np.int64)
+    for group in groups:
+        seen[group.positions] += 1
+        (r0, r1), (c0, c1) = ((s.start, s.stop) for s in group.region)
+        held_rows, held_cols = groups.rows[group.positions], groups.cols[group.positions]
+        assert ((held_rows >= r0) & (held_rows < r1) & (held_cols >= c0)
+                & (held_cols < c1)).all()
+        assert r1 - r0 == 100_000 and c1 - c0 == 1_024
+    assert (seen == 1).all()
+    with pytest.raises(OverflowError):
+        ShardGroups.of(np.array([0]), np.array([0]), Placement((2**62, 2**62), (1, 1)))
 
 
 def test_an_inner_chunk_that_does_not_tile_the_dense_shard_is_refused() -> None:

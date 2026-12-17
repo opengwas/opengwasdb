@@ -329,8 +329,15 @@ CATEGORY = {label: category for _, _, label, category in WRAPPED}
 #: Categories that own every phase they call: the Dense pass (its innermost Dense label)
 #: and the after-fold Dense index build, so work they call is charged to them once.
 _OWNING = ("dense_pass", "indexing.dense_after_fold")
-#: The write path #592 changes, timed per plane.
-_SHARD_WRITER = "write_shard_cells"
+#: The write path #592 changed, timed per plane: the grouped whole-shard writer.
+_SHARD_WRITER = "write_shard_groups"
+#: The partition of a batch of cells by shard (#592), timed and counted per placement.
+_PARTITION = "partition"
+#: Labels charged to the category of the phase that calls them: the plane writer and the
+#: partition run inside the fold's own phases (its plane writes, `se_exact`, the `n` grid),
+#: so neither moves time between categories. ``write_shard_cells[`` is the baseline's
+#: (#591) spelling of the writer.
+_INHERITING = (f"{_SHARD_WRITER}[", "write_shard_cells[", _PARTITION)
 
 
 def _resolve(module: str, attribute: str) -> tuple[Any, str]:
@@ -348,14 +355,40 @@ def _plane_name(array: Any) -> str:
 
 
 def _timing_shard_writes(ledger: Ledger, original: Callable[..., Any]) -> Callable[..., Any]:
-    """`write_shard_cells`, its time charged by plane; its writes are the recorder's."""
+    """`write_shard_groups`, its time charged by plane and the shards its cells touch
+    counted (``shard_groups[<plane>]``); its writes are the recorder's."""
 
     @functools.wraps(original)
-    def wrapper(array: Any, *args: Any, **kwargs: Any) -> Any:
+    def wrapper(array: Any, groups: Any, *args: Any, **kwargs: Any) -> Any:
         plane = _plane_name(array)
         ledger.counters[f"calls.{_SHARD_WRITER}[{plane}]"] += 1
+        ledger.counters[f"shard_groups[{plane}]"] += len(groups)
         with ledger.phase(f"{_SHARD_WRITER}[{plane}]"):
-            return original(array, *args, **kwargs)
+            return original(array, groups, *args, **kwargs)
+
+    return wrapper
+
+
+def placement_key(placement: Any) -> str:
+    """A placement as a counter names it: ``<shape>/<shards>``, e.g. ``540000x32/100000x1024``."""
+    shards = "unsharded" if placement.shards is None else "x".join(map(str, placement.shards))
+    return f"{'x'.join(map(str, placement.shape))}/{shards}"
+
+
+def _counting_partitions(ledger: Ledger, original: Callable[..., Any]) -> Callable[..., Any]:
+    """`ShardGroups.of`, timed, and counted by placement: ``partitions[<placement>]`` the
+    partitions made, ``partition_groups[<placement>]`` the shards their cells touch,
+    ``partitioned_cells`` the cells."""
+
+    @functools.wraps(original)
+    def wrapper(cls: Any, rows: Any, cols: Any, placement: Any) -> Any:
+        with ledger.phase(_PARTITION):
+            groups = original(cls, rows, cols, placement)
+        key = placement_key(placement)
+        ledger.counters[f"partitions[{key}]"] += 1
+        ledger.counters[f"partition_groups[{key}]"] += len(groups)
+        ledger.counters["partitioned_cells"] += groups.n_cells
+        return groups
 
     return wrapper
 
@@ -376,8 +409,9 @@ def _wrapping(ledger: Ledger, label: str, original: Callable[..., Any]) -> Calla
 
 @contextmanager
 def instrumented(ledger: Ledger) -> Iterator[None]:
-    """Every `WRAPPED` function, and `write_shard_cells` where the fold calls it, charged
-    to ``ledger`` for the duration; each restored after, whatever happens."""
+    """Every `WRAPPED` function, `write_shard_groups` where the fold calls it and the
+    partition of its cells, charged to ``ledger`` for the duration; each restored after,
+    whatever happens."""
     restore: list[tuple[Any, str, Any]] = []
     try:
         for module, attribute, label, _ in WRAPPED:
@@ -393,6 +427,10 @@ def instrumented(ledger: Ledger) -> Iterator[None]:
             owner, name = _resolve(module, _SHARD_WRITER)
             restore.append((owner, name, getattr(owner, name)))
             setattr(owner, name, _timing_shard_writes(ledger, getattr(owner, name)))
+        owner, name = _resolve("opengwasdb.store.shard_groups", "ShardGroups.of")
+        original = owner.__dict__[name]
+        restore.append((owner, name, original))
+        setattr(owner, name, classmethod(_counting_partitions(ledger, original.__func__)))
         yield
     finally:
         for owner, name, original in reversed(restore):
@@ -439,7 +477,8 @@ def complete_once(world: World, destination: Path, n_workers: int) -> dict[str, 
 
 def category_of(path: str) -> str:
     """The category a path's own charge belongs to: its innermost wrapped label's, unless an
-    owning label (`_OWNING`) encloses it; the root's own time is ``unattributed``."""
+    owning label (`_OWNING`) encloses it; an inheriting label's (`_INHERITING`) is its
+    caller's; the root's own time is ``unattributed``."""
     labels = path.split("/")
     for label in reversed(labels):
         category = CATEGORY.get(label, "")
@@ -451,8 +490,8 @@ def category_of(path: str) -> str:
             if CATEGORY.get(label, "").startswith(_OWNING[0])
         )
     label = labels[-1]
-    if label.startswith(f"{_SHARD_WRITER}["):
-        return "plane_writes"
+    if label.startswith(_INHERITING) and len(labels) > 1:
+        return category_of("/".join(labels[:-1]))
     if label in ("complete_hybrid", "(outside)"):
         return "unattributed"
     return CATEGORY[label]

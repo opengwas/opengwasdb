@@ -379,7 +379,19 @@ def test_a_crossover_folds_its_observation_and_every_count_follows_it(tmp_path: 
     fold = bench.shard_writes_by_category(ledger["shard_writes_by_path"])["plane_writes"]
     assert {array: (e["writes"], e["shards"]) for array, e in fold.items()} == {
         plane: (1, 1) for plane in ("imputed", "se", "z")}
+    # One partition of the crossover's cells serves the three planes, each written once
+    # per shard it touches (#592); this component keeps no `n` grid, so nothing else.
+    assert {k: v for k, v in counters.items() if k.startswith("partitions[")} == {
+        f"partitions[{bench.placement_key(_placement(dense_arrays['z']))}]": 1}
+    assert {k: v for k, v in counters.items() if k.startswith("shard_groups[")} == {
+        f"shard_groups[{plane}]": 1 for plane in ("imputed", "se", "z")}
 
+
+
+def _placement(array: object) -> object:
+    from opengwasdb.store.shard_groups import Placement
+
+    return Placement.of(array)
 
 
 def _vcf_with_eaf(tmp_path: Path, name: str, rows: list[str]) -> Path:
@@ -804,6 +816,128 @@ def test_fold_panel_crossovers_overwrites_an_already_imputed_cell(tmp_path):
     # alone rather than fail trying to write one.
     assert "eaf" not in written
 
+
+
+#: A Dense Component of 25 variants x 6 Analyses in 10 x 4 shards, so its last row and
+#: column of shards are clipped; Analyses 1 and 4 keep a per-variant N in a narrow grid
+#: of 2 columns in 10 x 2 shards (#592).
+_FOLD_SHAPE, _FOLD_SHARD, _FOLD_N_COLUMNS = (25, 6), (10, 4), (1, 4)
+#: The crossovers, in the source Overflow's order (by Analysis): ``(row, Analysis, z, SE,
+#: EAF, N)``. Row 3's and row 21's N go to the grid's columns 0 and 1; row 12's Analysis
+#: keeps a column but this row holds no N; row 24's z is past the code's range and its EAF
+#: is missing.
+_FOLDED = (
+    (2, 0, -4.0, 0.3, 0.42, np.nan),
+    (3, 1, 2.5, 0.2, 0.1, 18000.0),
+    (21, 4, -1.0, 0.1, 0.6, 15000.0),
+    (12, 4, 1.5, 0.12, 0.33, np.nan),
+    (24, 5, 150.0, 0.05, np.nan, np.nan),
+)
+#: Each prior plane's value everywhere before the fold: Dense completion's fills, each
+#: with a score (code 200), and no N.
+_PRIOR = {"z": 100, "se": 0.5, "eaf": 0.25, "r2_pred": 200, "se_exact": 0.5}
+
+
+def _sharded_fold_component(dense_dir: Path, se_exact_shard: tuple[int, int]) -> object:
+    """The fold's target: every plane a 0.4.0 Dense Component holds, filled."""
+    from opengwasdb.store.arrays import create_array, open_group_for_write, sharded_compressor
+    from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MISSING
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    root = open_group_for_write(dense_dir / "data.zarr", "w", zarr_format=3)
+    for name, dtype, shard in (("z", "int16", _FOLD_SHARD), ("se", "float16", _FOLD_SHARD),
+                               ("eaf", "float32", _FOLD_SHARD), ("r2_pred", "uint8", _FOLD_SHARD),
+                               ("se_exact", "float32", se_exact_shard)):
+        array = create_array(root, name, ArrayRole.DENSE_STATISTIC_PLANE, shape=_FOLD_SHAPE,
+                             dtype=dtype, fill_value=0, compressor=sharded_compressor(),
+                             inner_chunk=(5, 2), shards=shard)
+        array[...] = np.full(_FOLD_SHAPE, _PRIOR[name], dtype=dtype)
+    # `create_dense_grid`'s array, in shards small enough to be several here.
+    grid = create_array(root, N_GRID_ARRAY, ArrayRole.DENSE_SAMPLE_SIZE_GRID,
+                        shape=(_FOLD_SHAPE[0], len(_FOLD_N_COLUMNS)), dtype=np.uint32,
+                        fill_value=N_MISSING, compressor=sharded_compressor(),
+                        inner_chunk=(5, 2), shards=(10, 2))
+    assert tuple(grid.shards) == (10, 2), "fixture: the narrow grid has its own placement"
+    return root
+
+
+@pytest.mark.parametrize(("se_exact_shard", "partitions"), [
+    # se_exact shares the planes' placement, so their one partition.
+    ((10, 4), {"partitions[25x6/10x4]": 1, "partitions[25x2/10x2]": 1}),
+    # se_exact in other shards is partitioned on its own, never handed the planes'.
+    ((5, 4), {"partitions[25x6/10x4]": 1, "partitions[25x6/5x4]": 1,
+              "partitions[25x2/10x2]": 1}),
+])
+def test_the_fold_writes_each_touched_shard_once_per_plane_from_one_partition_a_placement(
+    tmp_path: Path, se_exact_shard: tuple[int, int], partitions: dict[str, int],
+) -> None:
+    """Five crossovers over three of six shards, two of them clipped at the edge: each
+    plane, `se_exact` and the narrow `n` grid included, rewrites each shard it touches
+    once and whole, from one partition per placement (#592). Each cell gets its own
+    observation (z, an exception's exact z, SE, a missing EAF, its exact SE, its N through
+    the grid's column map, no score in place of the stale one); every other cell and
+    shard keeps what it held."""
+    import dataclasses
+
+    from benchmarks import benchmark_hybrid_finalisation as bench
+    from opengwasdb.layouts.hybrid.complete import _fold_panel_crossovers
+    from opengwasdb.store.arrays import require_whole_shard_writes
+    from opengwasdb.store_reader.encoding.plan import (
+        N_MISSING,
+        EafEncoding,
+        EncodingMeasurements,
+        NGridEncoding,
+        StoreEncoding,
+    )
+    from opengwasdb.store_reader.encoding.planes import DenseZPlane
+
+    encoding = dataclasses.replace(
+        StoreEncoding.decide(EncodingMeasurements(n_analyses=_FOLD_SHAPE[1])),
+        eaf=EafEncoding("float32"), n_grid=NGridEncoding(_FOLD_N_COLUMNS))
+    dense_dir = tmp_path / "dense"
+    _sharded_fold_component(dense_dir, se_exact_shard)
+    rows, cols, z, se, eaf, n = (np.array(column) for column in zip(*_FOLDED, strict=True))
+    # One Overflow row of Analysis 2 stays off the Dense axis: not a crossover.
+    alids = np.array([f"1:{r}:A:G" for r in rows[:2]] + ["1:999:A:G"]
+                     + [f"1:{r}:A:G" for r in rows[2:]], dtype=object)
+    crossover = alids != "1:999:A:G"
+    offsets = np.array([0, 1, 2, 3, 3, 5, 6])
+    flat = [np.insert(values.astype(np.float32), 2, np.float32(1.0)) for values in (z, se, eaf)]
+    with require_whole_shard_writes():
+        _, ledger = bench.measure(lambda: _fold_panel_crossovers(
+            dense_dir, {f"1:{r}:A:G": int(r) for r in rows}, offsets, *flat, alids, crossover,
+            dense_encoding=encoding, src_n=np.insert(n, 2, np.nan)))
+
+    written = bench.shard_writes_by_category(ledger["shard_writes_by_path"])
+    # se_exact touches 3 shards in either placement: (0, 0), (2, 1), (1, 1) of 10 x 4, and
+    # (0, 0), (4, 1), (2, 1) of 5 x 4.
+    assert {array: (e["writes"], e["shards"]) for array, e in written["plane_writes"].items()
+            if not array.startswith(("z_overflow",))} == {
+        "z": (3, 3), "se": (3, 3), "eaf": (3, 3), "r2_pred": (3, 3),
+        "se_exact": (3, 3)}
+    assert {array: (e["writes"], e["shards"]) for array, e in written["n_grid"].items()} == {
+        "n": (2, 2)}
+    assert {k: v for k, v in ledger["counters"].items() if k.startswith("partitions[")} == (
+        partitions)
+
+    root = zarr.open_group(str(dense_dir / "data.zarr"), mode="r")
+    decoded = DenseZPlane.open(root, encoding).points(rows, cols)
+    assert np.allclose(decoded[:4], [-4.0, 2.5, -1.0, 1.5], atol=1 / 2048)
+    assert decoded[4] == pytest.approx(150.0, rel=1e-6)
+    expected = {name: np.full(_FOLD_SHAPE, value, dtype=root[name].dtype)
+                for name, value in _PRIOR.items() if name != "z"}
+    for name, values in (("se", [0.3, 0.2, 0.1, 0.12, 0.05]),
+                         ("eaf", [0.42, 0.1, 0.6, 0.33, np.nan]),
+                         ("r2_pred", [255] * 5), ("se_exact", [0.3, 0.2, 0.1, 0.12, 0.05])):
+        expected[name][rows, cols] = values
+        assert np.array_equal(root[name][...], expected[name], equal_nan=True), name
+    z_codes = np.asarray(root["z"][...])
+    untouched = np.ones(_FOLD_SHAPE, dtype=bool)
+    untouched[rows, cols] = False
+    assert (z_codes[untouched] == 100).all()
+    grid = np.full((_FOLD_SHAPE[0], 2), N_MISSING, dtype=np.uint32)
+    grid[3, 0], grid[21, 1] = 18000, 15000
+    assert np.array_equal(root["n"][...], grid)
 
 
 def test_a_residual_dense_component_without_se_coefficients_is_refused_by_name(tmp_path):

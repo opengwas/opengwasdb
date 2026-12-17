@@ -83,9 +83,17 @@ def test_the_ledger_charges_each_second_and_shard_write_once_to_its_phase() -> N
     ("complete_hybrid/crossover/dense_hit_counts_after_fold/hit_counts",
      "indexing.dense_after_fold"),
     ("complete_hybrid/finalise/hit_counts", "indexing.hit_counts"),
-    # #592's seam, grouping included, is a plane write wherever the fold calls it.
+    # #592's seam, grouping included, is charged to the fold phase that calls it: a
+    # plane write, `se_exact`'s, or the `n` grid's; the baseline's spelling the same.
     ("complete_hybrid/crossover/fold/write_cells/write_dense_cells/write_shard_cells[z]",
      "plane_writes"),
+    ("complete_hybrid/crossover/fold/write_cells/write_dense_cells/write_shard_groups[z]",
+     "plane_writes"),
+    ("complete_hybrid/crossover/fold/write_cells/write_dense_cells/partition", "plane_writes"),
+    ("complete_hybrid/crossover/fold/write_cells/se_exact/write_shard_groups[se_exact]",
+     "plane_writes"),
+    ("complete_hybrid/crossover/fold/n_grid/partition", "n_grid"),
+    ("complete_hybrid/crossover/fold/n_grid/write_shard_groups[n]", "n_grid"),
     ("complete_hybrid/crossover/fold/prior_state_read", "prior_reads"),
 ])
 def test_each_path_is_charged_to_one_category(path: str, category: str) -> None:

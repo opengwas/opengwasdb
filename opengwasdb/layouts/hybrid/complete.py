@@ -118,7 +118,7 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
-from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
+from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_groups
 from opengwasdb.store.collisions import CollisionRecord, recorded
 from opengwasdb.store.largest_sample_size import sequence_largest_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
@@ -139,6 +139,7 @@ from opengwasdb.store.open import (
     envelope_at,
     open_store,
 )
+from opengwasdb.store.shard_groups import CellPartitions
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
 from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, StoreEncoding
@@ -1382,8 +1383,11 @@ def _fold_sample_sizes(
         return
     root = open_group_for_write(dense_dir / "data.zarr", "a")
     keep = held & flagged
-    root[N_GRID_ARRAY].set_coordinate_selection(
-        (rows[keep], at[keep]), encode_sample_sizes(n[keep])
+    # The grid's cells are its own coordinates, column `at` of the column map, so they
+    # are partitioned for its placement on their own (#592).
+    grid_cells = CellPartitions(rows[keep], at[keep])
+    write_shard_groups(
+        root[N_GRID_ARRAY], grid_cells.of(root[N_GRID_ARRAY]), encode_sample_sizes(n[keep])
     )
 
 
@@ -1424,21 +1428,27 @@ def _write_crossover_cells(
         carried=np.ones(len(row_idx), dtype=bool),
     )
     _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
-    write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
+    # The cells partitioned once per placement, and every plane of a placement handed
+    # that one partition: each plane rewrites each touched shard once and whole (#592).
+    cells = CellPartitions(row_idx, col_idx)
+    write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded, cells=cells)
     if R2_PRED in root:
         # A 0.4.0 component marks an observed cell by code 255 and no score (§15.1): the
         # crossover is an observation, so it stands in place of whatever fill was there.
-        write_shard_cells(root[R2_PRED], row_idx, col_idx, np.full(len(row_idx), R2_NONE, np.uint8))
-    _fold_exact_se(root, row_idx, col_idx, values.se)
+        write_shard_groups(
+            root[R2_PRED], cells.of(root[R2_PRED]), np.full(len(row_idx), R2_NONE, np.uint8)
+        )
+    _fold_exact_se(root, cells, values.se)
     se_codes: np.ndarray = encoded.se
     return se_codes
 
 
-def _fold_exact_se(root: Any, rows: np.ndarray, cols: np.ndarray, se: np.ndarray) -> None:
+def _fold_exact_se(root: Any, cells: CellPartitions, se: np.ndarray) -> None:
     """An Increment's exact SEs (`se_exact`, #522) moved with the crossover observations
-    they belong to; nothing for a Dense Component that carries none."""
+    they belong to, each touched shard rewritten whole; nothing for a Dense Component that
+    carries none."""
     if SE_EXACT in root:
-        root[SE_EXACT].set_coordinate_selection((rows, cols), se)
+        write_shard_groups(root[SE_EXACT], cells.of(root[SE_EXACT]), se)
 
 
 def _fold_se_counts(

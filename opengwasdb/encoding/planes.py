@@ -25,8 +25,9 @@ from opengwasdb.store.arrays import (
     component_variant_chunk,
     compressor,
     create_array,
-    write_shard_cells,
+    write_shard_groups,
 )
+from opengwasdb.store.shard_groups import CellPartitions
 from opengwasdb.store_reader.encoding.codec import (
     EAF_BASELINE,
     EAF_REFERENCE,
@@ -272,7 +273,13 @@ def write_encoded_planes(
 
 
 def write_dense_cells(
-    group: Any, plan: StoreEncoding, rows: np.ndarray, cols: np.ndarray, encoded: Encoded
+    group: Any,
+    plan: StoreEncoding,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    encoded: Encoded,
+    *,
+    cells: CellPartitions | None = None,
 ) -> None:
     """Overwrite the Dense cells `(rows[i], cols[i])` of a built grid with an encoded batch.
 
@@ -282,13 +289,19 @@ def write_dense_cells(
     enter or leave a table, and a table left describing the value a cell used
     to have is the stale-by-one-call-site defect the codec exists to prevent.
 
+    Each plane rewrites each shard the cells touch once and whole, from one
+    partition of the cells per placement (#592): ``cells`` is the caller's
+    partition when it writes the same cells to other planes too, or one made here.
+
     `rows`, `cols` and the batch address the same cells, and a call whose
-    arrays disagree is refused before the grid is touched (issue #392).
+    arrays disagree, or whose ``cells`` are other cells, is refused before the
+    grid is touched (issue #392).
     """
     rows, cols = np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)
     require_parallel(
         (("rows", rows), ("cols", cols), *_batch_arrays(encoded)), where="write_dense_cells"
     )
+    cells = _partitions_of(cells, rows, cols)
     if len(rows) == 0:
         return
     positions = positions_pairs(rows, cols, int(group["z"].shape[1]))
@@ -296,25 +309,51 @@ def write_dense_cells(
     # One whole-shard write per touched shard, not a per-cell `vindex` write:
     # the latter is a read-modify-write of the shard and is invisible to the
     # whole-shard guard (#247 review round 1).
-    write_shard_cells(group["z"], rows, cols, encoded.z)
+    _write_plane(group["z"], cells, encoded.z)
     if plan.z.is_fixed_point:
         # A float plane has no overflow table, and must not acquire an empty one.
         z_table = ZOverflowTable.read(group)
         write_exact_table(_merged(z_table, positions, tables.z_overflow, ZOverflowBuilder()), group)
     if encoded.imputed is not None:
-        write_shard_cells(group["imputed"], rows, cols, encoded.imputed)
+        _write_plane(group["imputed"], cells, encoded.imputed)
     if encoded.eaf is not None and "eaf" in group:
-        write_shard_cells(group["eaf"], rows, cols, encoded.eaf)
-        if plan.eaf.is_residual:
-            eaf_table = EafExceptionTable.read(group)
-            write_exact_table(
-                _merged(eaf_table, positions, tables.eaf_exceptions, EafExceptionBuilder()), group
-            )
-    write_shard_cells(group["se"], rows, cols, encoded.se)
+        _write_eaf_cells(group, plan, cells, encoded, positions)
+    _write_plane(group["se"], cells, encoded.se)
     if plan.se.is_residual:
         se_table = SeExceptionTable.read(group)
         merged = _merged(se_table, positions, tables.se_exceptions, SeExceptionBuilder())
         write_exact_table(merged, group, compressor=compressor())
+
+
+def _partitions_of(
+    cells: CellPartitions | None, rows: np.ndarray, cols: np.ndarray
+) -> CellPartitions:
+    """The caller's partition of exactly these cells, or a new one."""
+    if cells is None:
+        return CellPartitions(rows, cols)
+    cells.require_cells(rows, cols)
+    return cells
+
+
+def _write_eaf_cells(
+    group: Any, plan: StoreEncoding, cells: CellPartitions, encoded: Encoded,
+    positions: np.ndarray,
+) -> None:
+    """The `eaf` plane's cells, and its exception table with them for a residual plan."""
+    assert encoded.eaf is not None
+    _write_plane(group["eaf"], cells, encoded.eaf)
+    if plan.eaf.is_residual:
+        eaf_table = EafExceptionTable.read(group)
+        write_exact_table(
+            _merged(eaf_table, positions, encoded.tables.eaf_exceptions, EafExceptionBuilder()),
+            group,
+        )
+
+
+def _write_plane(array: Any, cells: CellPartitions, values: np.ndarray) -> None:
+    """One plane's codes, each touched shard rewritten once from the cells' partition
+    for its placement."""
+    write_shard_groups(array, cells.of(array), values)
 
 
 def _batch_arrays(encoded: Encoded) -> tuple[tuple[str, Any], ...]:
