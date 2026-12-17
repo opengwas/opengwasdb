@@ -86,8 +86,9 @@ def masking_reader(
     make_reader: BlockReaderFactory, choose: ChooseTargets, held: list[HeldOut]
 ) -> BlockReaderFactory:
     """``make_reader`` with the rows ``choose`` names hidden: NaN in Z, SE and N, so the
-    completion sees them as unobserved and imputes them. Each hiding is appended to
-    ``held`` with its truths. Nothing else of the read changes."""
+    completion sees them as unobserved and imputes them. Each non-empty hiding is appended
+    to ``held`` with its truths. Nothing else of the read changes, and a read with nothing
+    to hide is production's own."""
 
     def factory(block: LDBlock, alids: list[str | None]) -> tuple[Iterable[int], object]:
         indices, read = make_reader(block, alids)
@@ -101,6 +102,8 @@ def masking_reader(
                 raise ValueError(
                     f"LD block {block.block_id}, Analysis {ai}: a hidden row was not observed"
                 )
+            if len(rows) == 0:
+                return arrays
             held.append(HeldOut(
                 block.block_id, ai, rows, z[rows].copy(), se[rows].copy(),
                 None if n is None else n[rows].copy(),

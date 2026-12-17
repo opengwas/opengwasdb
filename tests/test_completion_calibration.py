@@ -23,7 +23,9 @@ from opengwasdb.completion.block import BlockScoring, run_block
 from opengwasdb.completion.checkpoint import BlockCompletionResult
 from opengwasdb.completion.ld_panel import LDBlock, load_block, load_ld_eigenvectors
 from opengwasdb.completion.r2_score import ReferenceSampleSizes
+from opengwasdb.encoding.r2_pred import decode_r2
 from opengwasdb.store.observed_maf_floor import ObservedMafFloors
+from tests.dbsnp_writer_fixtures import genome as genome
 from tests.ld_blocks import write_ld_block
 
 # ── Seam 1: observed holdout membership ──────────────────────────────────────────────────
@@ -157,3 +159,49 @@ def test_hidden_rows_reach_the_fit_by_no_route(tmp_path: Path) -> None:
     assert honest.quality_rows == absurd.quality_rows
     unmasked = _complete(block, _reader(absurd_z, absurd_se, absurd_n))
     assert unmasked.fills.tobytes() != _complete(block, _reader(z, se, n)).fills.tobytes()
+
+
+# ── Seam 3: public completion ────────────────────────────────────────────────────────────
+
+
+def test_with_nothing_hidden_the_harness_completes_as_production_does(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The weighted Dense study of `tests/test_dense_sample_size.py` (`lown` keeps per-variant
+    N, `flat` does not), completed by `complete_dense_store`, then by the harness with no
+    row hidden under the corrected rule, through the pinned production reader. Each
+    Analysis's imputed variants and r2_pred codes are the completed release's exactly, and
+    their Z and SE are within the release's codec step. The completed release itself is
+    refused as an input."""
+    from benchmarks.benchmark_completion_calibration_variable_n import StoreInput, open_harness
+    from tests.test_dense_sample_size import _complete_weighted, _rows
+
+    source, completed = _complete_weighted(tmp_path / "prod", genome, monkeypatch, with_n=True)
+    store = StoreInput("EUR", source, tmp_path / "prod" / "panel", "EUR", genome, None)
+    with open_harness(store) as harness:
+        runs = list(harness.complete(["lown", "flat"], harness.block_ids(), "corrected", None))
+    assert [run.held for run in runs] == [[]]
+    (run,) = runs
+    for name in ("lown", "flat"):
+        ai = harness.analysis_index(name)
+        fills = run.result.fills[run.result.fills["analysis_index"] == ai]
+        ours = {
+            run.block.alids[int(f["local_index"])]: (
+                float(decode_r2(f["r2_code"])), f["z"], f["se"]
+            )
+            for f in fills
+        }
+        theirs = {
+            cpra: row for cpra, row in _rows(completed, name).items()
+            if np.isfinite(row["r2_pred"])
+        }
+        assert len(theirs) >= 3, "fixture: production fills"
+        assert ours.keys() == theirs.keys(), name
+        for cpra, (r2, z, se) in ours.items():
+            assert r2 == pytest.approx(float(theirs[cpra]["r2_pred"]), abs=1e-6), (name, cpra)
+            assert z == pytest.approx(float(theirs[cpra]["z"]), rel=5e-3), (name, cpra)
+            assert se == pytest.approx(float(theirs[cpra]["se"]), rel=5e-3), (name, cpra)
+    # A completed release is refused: its observed cells were not all the fit's tags.
+    done = StoreInput("EUR", completed, tmp_path / "prod" / "panel", "EUR", genome, None)
+    with pytest.raises(ValueError, match="Observed-Only"), open_harness(done):
+        pass
