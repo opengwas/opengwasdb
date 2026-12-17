@@ -96274,5 +96274,51 @@
       13.66,
       12.49
     ]
+  },
+  "scope": {
+    "approves": "nothing: a record is a baseline of answers and costs, never a verdict on performance; no speedup has been accepted",
+    "counters": {
+      "wall_s": "wall time of the phase, exclusive of the phases it calls",
+      "cpu_s": "this process's user and system CPU (RUSAGE_SELF): no worker's",
+      "worker_cpu_s": "reaped workers' user and system CPU (RUSAGE_CHILDREN); a child's share is added when it is reaped, to the phase that reaped it",
+      "rchar": "/proc/self/io rchar: this process's AND every reaped worker's; a child's share is added when it is reaped, to the phase that reaped it; includes worker_read_bytes and worker_write_bytes",
+      "wchar": "/proc/self/io wchar: this process's AND every reaped worker's; a child's share is added when it is reaped, to the phase that reaped it; includes worker_read_bytes and worker_write_bytes",
+      "read_bytes": "/proc/self/io read_bytes: this process's AND every reaped worker's; a child's share is added when it is reaped, to the phase that reaped it; includes worker_read_bytes and worker_write_bytes",
+      "write_bytes": "/proc/self/io write_bytes: this process's AND every reaped worker's; a child's share is added when it is reaped, to the phase that reaped it; includes worker_read_bytes and worker_write_bytes",
+      "worker_read_bytes": "reaped workers' block input (ru_inblock x 512); a child's share is added when it is reaped, to the phase that reaped it; already inside read_bytes",
+      "worker_write_bytes": "reaped workers' block output (ru_oublock x 512); a child's share is added when it is reaped, to the phase that reaped it; already inside write_bytes",
+      "shard_writes": "storage writes this process's Store recorder saw, metadata included; a forked worker's are absent",
+      "shard_write_bytes": "the bytes of shard_writes; a forked worker's are absent"
+    },
+    "overlapping_counters": "rchar, wchar, read_bytes and write_bytes include the worker_read_bytes and worker_write_bytes of every reaped worker: never add them",
+    "partial_counters": "at n_workers >= 2 the Dense pass runs in forked workers whose shard writes the recorder does not see: shard_writes and shard_write_bytes under dense_pass.* are this process's only, and no figure infers the workers'; at n_workers 1 they are complete",
+    "peak_rss_bytes": "tree RSS (this process and its live descendants), sampled: a lower bound beside its sample count; a page two forks share counts twice",
+    "criteria": {
+      "protocol": "the same workload before and after, at comparable host load and cache state, BLAS at one thread, 1 and 2 workers, 3 repetitions each; medians of per-run sums, with ranges; an inconclusive result needs a paired rerun before any improvement is claimed",
+      "regression_fraction": 0.1,
+      "regression_s": 0.3,
+      "improvement_fraction_593": 0.1,
+      "budget": {
+        "rss_gib": 4.0,
+        "scratch_gib": 4.0,
+        "seconds_per_invocation": 300
+      }
+    },
+    "downstream": {
+      "592": "before any comparison: matched host, configuration, cache protocol, repetitions, resource use, answers and validation; the actual partition count; each fold plane's write count, N included, held on every repetition",
+      "593": "worker instrumentation: exactly one Dense index build per run, rewrites with the workers' activity measured, the Increment check, and the criteria's combined finalisation improvement",
+      "594": "interruption at each declared boundary: work replayed, rewrites of verified durable groups, wall time against uninterrupted work",
+      "597": "splice and its CLI"
+    }
+  },
+  "annotation": {
+    "raw_sha256": "e1f19e57653fb7e88a97d70f77bce9abf5eb3a269f5a554df98c2270cf70c15d",
+    "measured_at": "9b4a1129",
+    "added": [
+      "scope",
+      "annotation"
+    ],
+    "why": "the 17 Dec ruling: keep the 18 measured runs unchanged and say which counters overlap, which are partial and what the record does not settle",
+    "inverse": "drop scope and annotation and write the rest as json.dumps(indent=2) plus a newline: the bytes hash to raw_sha256 (`check` verifies it)"
   }
 }
