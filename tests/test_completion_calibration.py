@@ -477,6 +477,184 @@ def test_from_the_release_files_on_hidden_values_reach_no_fill_but_fixed_metadat
     assert frozen_above["lown"]["reference_n"] != frozen["lown"]["reference_n"]
 
 
+def _scale_gated_fit(patch: pytest.MonkeyPatch) -> None:
+    """The fit replaced by one whose r depends on the scale of z~ alone, as the AFR
+    regression's did (#587): the largest |z~| from 3.5 passes the gate (0.9), from 2.5 is
+    under it (0.6), below has no r (NaN). Its fills are the weighted mean of z~."""
+    from opengwasdb.completion import block
+
+    def fit(
+        z: np.ndarray, vectors: np.ndarray, values: np.ndarray, *, min_cor: float,
+        sample_weight: np.ndarray | None = None,
+    ) -> tuple[np.ndarray | None, float]:
+        seen = np.isfinite(z)
+        top = float(np.max(np.abs(z[seen])))
+        r = 0.9 if top >= 3.5 else 0.6 if top >= 2.5 else float("nan")
+        if not r >= min_cor:
+            return None, r
+        w = np.ones(len(z)) if sample_weight is None else np.asarray(sample_weight)
+        return np.full(len(z), float(np.sum(z[seen] * w[seen]) / np.sum(w[seen]))), r
+
+    patch.setattr(block, "impute_z_block", fit)
+
+
+@pytest.fixture(scope="module")
+def replay_releases(genome: Path, hybrid_case: tuple, tmp_path_factory: pytest.TempPathFactory
+                    ) -> dict[str, Path]:
+    """`hybrid_case`'s release completed by production under `_scale_gated_fit` twice: under
+    the corrected rule, and under the old one (production's largest-N reads returning none,
+    so every reference N is its sample_size), as the AFR comparison's two releases were."""
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.dbsnp_writer_fixtures import study_dbsnp
+
+    source, panel, _ = hybrid_case
+    tmp = tmp_path_factory.mktemp("replay")
+    out = {}
+    for rule in ("corrected", "old"):
+        with pytest.MonkeyPatch.context() as patch:
+            _scale_gated_fit(patch)
+            if rule == "old":
+                patch.setattr(dense_complete, "grid_largest_sample_sizes", lambda *a, **k: {})
+                patch.setattr(hybrid_complete, "sequence_largest_sample_sizes",
+                              lambda *a, **k: {})
+            out[rule] = tmp / f"{rule}.opengwasdb"
+            hybrid_complete.complete_hybrid_store(
+                source, out[rule], PanelSource(str(panel), "EUR"), byte_genome=genome,
+                dbsnp=study_dbsnp(genome))
+    return out
+
+
+def _refit_table(probe: Path, reference_ns: tuple[float, float], scales: tuple[float, ...]
+                 ) -> str:
+    """The table `$O/dryrun/587-refn/refit.py` prints, transcribed: z~ and the weights by
+    hand (not `_ReferenceScale`), each r rounded to 3 decimals."""
+    from opengwasdb.completion.impute import impute_z_block
+
+    lines = []
+    for path in sorted(probe.glob("*.npz")):
+        d = np.load(path)
+        z, n, e, vals = d["z"], d["n"], d["vectors"], d["values"]
+        tags = np.isfinite(z)
+        row = [path.stem, int(tags.sum()), e.shape[1]]
+        for ref in reference_ns:
+            zt = np.full_like(z, np.nan)
+            zt[tags] = z[tags] * np.sqrt(ref / n[tags])
+            w = np.zeros_like(z)
+            w[tags] = np.minimum(1, n[tags] / ref)
+            row.append(round(impute_z_block(zt, e, vals, min_cor=0.0, sample_weight=w)[1], 3))
+        w = np.zeros_like(z)
+        w[tags] = np.minimum(1, n[tags] / reference_ns[0])
+        for c in scales:
+            row.append(round(impute_z_block(z * c, e, vals, min_cor=0.0, sample_weight=w)[1], 3))
+        row.append(round(impute_z_block(z, e, vals, min_cor=0.0)[1], 3))
+        lines.append(" ".join(map(str, row)))
+    return "\n".join(lines) + "\n"
+
+
+def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
+    genome: Path, hybrid_case: tuple, replay_releases: dict[str, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Z1 and Z3 through the command line, on synthetic stand-ins for the AFR comparison:
+    - two probe dumps refit as `refit.py` printed them: reproduced; one value changed in the
+      table, the dump is named as a mismatch and nothing is reproduced;
+    - the public completion with nothing hidden gives each rule's completed release's r and
+      imputed count, block for block. `lown` (reference N 40,000 old, 20,000 corrected) has
+      its block rejected by the corrected rule and loses its fills; `even` (control) is
+      unchanged and its codes identical;
+    - the rejected block's holdouts are reported by rule and scheme with fill coverage and
+      counts, labelled outcome-selected, with no verdict anywhere;
+    - with the rules swapped in the harness, the reconciliation names `lown`'s pairs, and
+      the control's, whose N no rule changes, still agree."""
+    import json
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_plan import Protocol, StoreProtocol
+
+    source, panel, _ = hybrid_case
+    _scale_gated_fit(monkeypatch)
+    protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 1, 1,
+                        {"AFR": StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1})})
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    block, z, _, _ = _synthetic_block(tmp_path)
+    values, vectors = load_ld_eigenvectors(block, 0.9)
+    for k, n in enumerate((5_000.0, 29_612.0)):
+        np.savez(probe / f"dump{k}.npz", z=z, n=np.where(np.isfinite(z), n, np.nan),
+                 vectors=block.oriented_eigenvectors(vectors), values=values)
+    refit = tmp_path / "refit.txt"
+    refit.write_text(_refit_table(probe, (29_612.0, 99_432.0), (1.0, 3.0, 10.0)))
+    store = tmp_path / "store.json"
+    store.write_text(json.dumps({"label": "AFR", "root": str(source), "ld_dir": str(panel),
+                                 "byte_genome": str(genome)}))
+    out = tmp_path / "replay.json"
+
+    def replay() -> dict:
+        driver.main(["replay", "--store", str(store), "--analysis", "lown", "--control", "even",
+                     "--completed", f"old={replay_releases['old']}",
+                     "--completed", f"corrected={replay_releases['corrected']}",
+                     "--probe", str(probe), "--refit", str(refit),
+                     "--reference-n", "29612,99432", "--weight-n", "29612",
+                     "--out", str(out)], protocol=protocol)
+        return json.loads(out.read_text())
+
+    result = replay()
+    assert result["status"].startswith("sensitivity, outcome-selected")
+    assert "verdict" not in json.dumps({k: v for k, v in result.items() if k != "status"})
+    assert result["probe"] == {"dumps": 2, "mismatched": [], "reproduced": True}
+    quality = result["quality"]
+    lown = quality["releases"]["lown"]
+    assert lown["blocks"]["rejected"] == quality["blocks"], "fixture: the gate rejects it"
+    assert lown["imputed"]["old"] > 0 and lown["imputed"]["corrected"] == 0
+    assert quality["releases"]["even"]["imputed"]["difference"] == 0
+    assert quality["mismatched"] == [] and quality["reproduced"] is True
+    assert quality["pairs"] == 1 * 2 * 2
+    (key,) = [k for k in quality["codes"] if k.startswith("even|")]
+    assert quality["codes"][key] == "identical"
+    z3 = result["z3"]
+    assert z3["undefined_r"] == {"blocks": 0}
+    cells = z3["rejected"]["cells"]
+    # `lown` observes 7 Dense rows: ceil(0.2 x 7) = 2 targets, filled by the old rule only.
+    assert cells["old/scattered"]["targets"] == 2 and cells["old/scattered"]["filled"] == 2
+    assert cells["corrected/scattered"]["gate"] == 2
+
+    lines = refit.read_text().splitlines()
+    name, *rest = lines[0].split()
+    rest[-1] = f"{float(rest[-1]) + 0.01:.3f}"
+    refit.write_text("\n".join([" ".join([name, *rest]), *lines[1:]]) + "\n")
+    real_open = driver.open_harness
+
+    @contextmanager
+    def swapped(given: object) -> Iterator[object]:
+        with real_open(given) as harness:
+            harness.plans = {"old": harness.plans["corrected"],
+                             "corrected": harness.plans["old"]}
+            yield harness
+
+    monkeypatch.setattr(driver, "open_harness", swapped)
+    result = replay()
+    assert [m["dump"] for m in result["probe"]["mismatched"]] == [name]
+    assert result["probe"]["reproduced"] is False
+    assert result["quality"]["reproduced"] is False
+    assert sorted((m["analysis"], m["rule"]) for m in result["quality"]["mismatched"]) == [
+        ("lown", "corrected"), ("lown", "old")]
+
+
+def test_blocks_are_classed_by_what_the_corrected_rule_did_to_their_gate() -> None:
+    """r 0.75 -> 0.65 is rejected, r 0.8 -> NaN or none undefined, 0.6 -> 0.72 admitted,
+    0.9 -> 0.85 and 0.5 -> 0.4 unchanged."""
+    from benchmarks.benchmark_completion_calibration_variable_n import gate_changes
+
+    old = {"a": 0.75, "b": 0.8, "c": 0.6, "d": 0.9, "e": 0.5, "f": 0.8}
+    new = {"a": 0.65, "b": float("nan"), "c": 0.72, "d": 0.85, "e": 0.4, "f": None}
+    assert gate_changes(old, new, 0.7) == {"rejected": ["a"], "undefined_r": ["b", "f"],
+                                           "admitted": ["c"], "unchanged": ["d", "e"]}
+
+
 # ── Seam 4: independent comparisons ──────────────────────────────────────────────────────
 
 
@@ -942,8 +1120,9 @@ def _calibrated(scheme: str, rule: str, slope: float, n: int = 400) -> list[dict
 def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n() -> None:
     """Both schemes and rules over a judged band, with a bootstrap: every T measure of the
     verdict's rows has an interval; each scheme's old-to-corrected difference, on the
-    targets both rules filled, is reported with intervals for the T measures; beta is reported by MAF bin, outside the verdict's
-    MAF floor too; each band has its effective-N ratio. The record is strict JSON."""
+    targets both rules filled, is reported with intervals for the T measures; beta is
+    reported by MAF bin, outside the verdict's MAF floor too; each band has its effective-N
+    ratio. The record is strict JSON."""
     from benchmarks._variable_n_holdout import strict_json
 
     table = _targets([*_calibrated("scattered", "corrected", 1.0),
@@ -976,12 +1155,12 @@ def test_the_rules_are_compared_on_the_same_targets_in_the_corrected_stratum() -
     the same holdouts. The corrected rule fills one target the old rule's gate refused:
     fill and signal differences are +1 filled, -1 gated and +1 imputed hit. A target held
     out under one rule only is refused."""
+    from benchmarks._variable_n_holdout import Tolerances
     from benchmarks.benchmark_completion_calibration_variable_n import (
         _derived,
         paired_rules,
         paired_summary,
     )
-    from benchmarks._variable_n_holdout import Tolerances
 
     rows = []
     for rule, n_ref in (("old", 40_000.0), ("corrected", 20_000.0)):

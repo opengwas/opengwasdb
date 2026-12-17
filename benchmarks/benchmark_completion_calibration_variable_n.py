@@ -74,6 +74,7 @@ from benchmarks._variable_n_plan import (
     draw_selection,
     input_digests,
     load_plan,
+    release_digest,
     require_coverage,
     require_redrawn,
 )
@@ -102,6 +103,7 @@ from opengwasdb.completion.ld_panel import (
 )
 from opengwasdb.completion.prepared_panel import cpra_blocks
 from opengwasdb.encoding.r2_pred import R2_NONE, decode_r2
+from opengwasdb.index.release_index import QUALITY_COUNTS, ReleaseIndex
 
 # The pinned production Dense reader and row matching (protocol §3, decision D5): private
 # to `layouts.dense.complete`, read here exactly as a completion reads them, and held to
@@ -114,6 +116,7 @@ from opengwasdb.layouts.dense.complete import (
     observed_maf_floor_of,
 )
 from opengwasdb.model.analyses import Analysis, read_analysis_records
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.ld_panel_files import bound_panel_inputs
 from opengwasdb.store.largest_sample_size import (
     grid_largest_sample_sizes,
@@ -635,8 +638,7 @@ def scheme_measures(
         needs = {"T1": [f"over_{lo}" for lo in judged], "T2": ["error"], "T3": ["median_rho"],
                  "T4": ["slope"], "T5_high": ["coverage_high"], "T5_mid": ["coverage_mid"]}
         for g, names in needs.items():
-            if status[g] == "pass" and any(intervals[k] is None or intervals[k]["lo"] is None
-                                           for k in names):
+            if status[g] == "pass" and not all(_exists(intervals[k]) for k in names):
                 status[g] = "inconclusive"
     status["T5"] = worst([status["T5_high"], status["T5_mid"]])
     out = {
@@ -655,6 +657,16 @@ def scheme_measures(
     }
     out["uncertain"] = _uncertainty(out, intervals, tol, scheme, judged)
     return out
+
+
+def _exists(interval: Mapping[str, Any] | None) -> bool:
+    """Whether a bootstrap interval exists: drawn, with a bound."""
+    return interval is not None and interval["lo"] is not None
+
+
+def _minus(a: float | None, b: float | None) -> float | None:
+    """``a - b``, None where either is."""
+    return None if a is None or b is None else a - b
 
 
 def _within(value: float | None, bounds: tuple[float, float]) -> str:
@@ -751,7 +763,7 @@ def signal_summary(
         intervals[scheme] = cluster_interval(share, index.size, draws, rng)
     t6 = t6_evidence(verdict_rows, tol)
     for scheme, status in t6["by_scheme"].items():
-        if status == "pass" and (intervals[scheme] is None or intervals[scheme]["lo"] is None):
+        if status == "pass" and not _exists(intervals[scheme]):
             t6["by_scheme"][scheme] = "inconclusive"
     t6["T6"] = worst(t6["by_scheme"].values())
     t6_uncertain = [uncertain(intervals[s], None, tol.false_hit_share)
@@ -787,8 +799,7 @@ def paired_rules(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def _difference(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
     """Each key's old, corrected and corrected - old (None where either side has none)."""
-    return {k: {"old": old[k], "corrected": new[k],
-                "difference": None if old[k] is None or new[k] is None else new[k] - old[k]}
+    return {k: {"old": old[k], "corrected": new[k], "difference": _minus(new[k], old[k])}
             for k in old}
 
 
@@ -864,8 +875,7 @@ def _paired_accuracy(
     def stat(p: np.ndarray) -> dict[str, float | None]:
         rows = index.rows(p)
         x, y = _values(o[rows], judged["old"]), _values(n[rows], judged["corrected"])
-        return {k: None if x[k] is None or y[k] is None else y[k] - x[k]
-                for k in PAIRED_MEASURES}
+        return {k: _minus(y[k], x[k]) for k in PAIRED_MEASURES}
 
     out["intervals"] = (cluster_intervals(stat, PAIRED_MEASURES, index.size, draws, rng)
                         if draws else None)
@@ -1115,6 +1125,197 @@ def refit_probe(
     return [float(v) for v in out]
 
 
+# ── The AFR regression (protocol §9 Z1 and Z3): replayed, never a verdict ──────────────
+
+#: What every replay result says of itself.
+REPLAY_STATUS = ("sensitivity, outcome-selected (protocol §9): it reproduces or explains the "
+                 "AFR regression and is never a verdict or accuracy evidence")
+
+
+def probe_refits(
+    probe: Path, expected: Path, reference_ns: Sequence[float], weight_n: float,
+    scales: Sequence[float],
+) -> dict[str, Any]:
+    """Z1's refits: each dumped fit input under ``probe`` (`refit_probe`) against the table
+    `dryrun/587-refn/refit.py` printed (``expected``: per line the dump's name, its tags,
+    its components, then r at each reference N, at each scale and unweighted), to its 3
+    decimals. A dump or a line missing from the other side is a mismatch."""
+    table = {}
+    for line in Path(expected).read_text().splitlines():
+        if line.strip():
+            name, tags, components, *values = line.split()
+            table[name] = (int(tags), int(components), [float(v) for v in values])
+    mismatched: list[dict[str, Any]] = []
+    dumps = sorted(Path(probe).glob("*.npz"))
+    for path in dumps:
+        name = path.stem
+        d = np.load(path, allow_pickle=False)
+        ours = (int(np.isfinite(d["z"]).sum()), int(d["vectors"].shape[1]),
+                [round(v, 3) for v in refit_probe(path, reference_ns, scales, weight_n)])
+        theirs = table.pop(name, None)
+        same = theirs is not None and ours[:2] == theirs[:2] and len(ours[2]) == len(
+            theirs[2]) and all(a == b or (np.isnan(a) and np.isnan(b))
+                               for a, b in zip(ours[2], theirs[2], strict=True))
+        if not same:
+            mismatched.append({"dump": name, "ours": ours, "expected": theirs})
+    mismatched += [{"dump": name, "ours": None, "expected": row} for name, row in table.items()]
+    return {"dumps": len(dumps), "mismatched": mismatched, "reproduced": bool(dumps)
+            and not mismatched}
+
+
+def production_quality(completed: Path) -> dict[tuple[str, str], tuple[float | None, int]]:
+    """A completed release's `completion_quality`: each (Analysis id, block)'s r (None for
+    none) and imputed count, read by the release index's own reads."""
+    root = Path(completed)
+    release = open_store(root)
+    dense = (dense_component_path(root)
+             if release.manifest.primary_layout is PrimaryStorageLayout.HYBRID else root)
+    ids = [a.analysis_id for a in read_analysis_records(open_store(dense).analyses_path)]
+    with ReleaseIndex(dense) as index:
+        _, rows = index.completion_quality_copy()
+        counts = index.completion_quality(QUALITY_COUNTS)
+    # `SELECT *` follows the schema's column order: analysis, block, r, imputed (schema.py).
+    out = {(ids[int(r[0])], str(r[1])): (None if r[2] is None else float(r[2]), int(r[3]))
+           for r in rows}
+    if {(ids[int(c[0])], str(c[1])): int(c[2]) for c in counts} != {
+            k: v[1] for k, v in out.items()}:
+        raise ValueError(f"{completed}: completion_quality's columns are not in schema order")
+    return out
+
+
+def _r_value(r: float | None) -> float | None:
+    return r if r is not None and np.isfinite(r) else None
+
+
+def gate_changes(
+    old: Mapping[str, float | None], new: Mapping[str, float | None], min_cor: float
+) -> dict[str, list[str]]:
+    """Each block of an Analysis by what the corrected rule did to its gate: ``rejected``
+    (old r passed, corrected r is under the gate), ``undefined_r`` (corrected r none),
+    ``admitted`` (the reverse of rejected), and ``unchanged``."""
+    out: dict[str, list[str]] = {"rejected": [], "undefined_r": [], "admitted": [],
+                                 "unchanged": []}
+    for block in sorted(set(old) | set(new)):
+        a, b = _r_value(old.get(block)), _r_value(new.get(block))
+        passed_old = a is not None and a >= min_cor
+        if b is None:
+            out["undefined_r"].append(block)
+        elif passed_old and b < min_cor:
+            out["rejected"].append(block)
+        elif not passed_old and b >= min_cor:
+            out["admitted"].append(block)
+        else:
+            out["unchanged"].append(block)
+    return out
+
+
+def quality_reconciliation(
+    harness: Harness, analysis_ids: Sequence[str], completed: Mapping[str, Path],
+    extra_blocks: Sequence[str],
+) -> dict[str, Any]:
+    """Z1's second part: the public completion of ``analysis_ids`` with nothing hidden, under
+    each rule, against that rule's completed release (``completed``), block for block: r
+    and imputed count must be the release's. The blocks are those whose quality differs
+    between the two releases for any of the Analyses, and ``extra_blocks`` (controls). Also
+    the releases' own account: each Analysis's blocks by gate change (`gate_changes`), its
+    imputed cells under each rule, and on every block replayed whether its fills' codes
+    rose, fell or stayed under the corrected rule."""
+    quality = {rule: production_quality(completed[rule]) for rule in RULES}
+    changed = sorted({block for (a, block), q in quality["old"].items()
+                      if a in analysis_ids and quality["corrected"].get((a, block)) != q}
+                     | {block for (a, block), q in quality["corrected"].items()
+                        if a in analysis_ids and quality["old"].get((a, block)) != q})
+    blocks = sorted(set(changed) | set(extra_blocks))
+    mismatched: list[dict[str, Any]] = []
+    codes: dict[str, dict[str, np.ndarray]] = {}
+    for rule in RULES:
+        for run in harness.complete(analysis_ids, blocks, rule, None):
+            for q in run.result.quality_rows:
+                analysis = harness.analyses[q.analysis_index].analysis_id
+                key = (analysis, run.block.block_id)
+                ours = (_r_value(q.pearson_r), int(q.n_imputed))
+                theirs = quality[rule].get(key)
+                theirs = None if theirs is None else (_r_value(theirs[0]), theirs[1])
+                if theirs is None or ours[1] != theirs[1] or (
+                        (ours[0] is None) != (theirs[0] is None)
+                        or (ours[0] is not None and abs(ours[0] - theirs[0]) > 1e-9)):
+                    mismatched.append({"rule": rule, "analysis": analysis,
+                                       "block": run.block.block_id, "ours": ours,
+                                       "release": theirs})
+                fills = run.result.fills
+                codes.setdefault(f"{analysis}|{run.block.block_id}", {})[rule] = np.sort(
+                    fills["r2_code"][fills["analysis_index"] == q.analysis_index])
+    account = {}
+    for analysis in analysis_ids:
+        r = {rule: {b: q[0] for (a, b), q in quality[rule].items() if a == analysis}
+             for rule in RULES}
+        imputed = {rule: sum(q[1] for (a, _), q in quality[rule].items() if a == analysis)
+                   for rule in RULES}
+        account[analysis] = {
+            "blocks": gate_changes(r["old"], r["corrected"], harness.store.min_cor),
+            "imputed": {**imputed, "difference": imputed["corrected"] - imputed["old"]},
+        }
+    return {
+        "blocks": blocks, "pairs": len(blocks) * len(analysis_ids) * len(RULES),
+        "mismatched": mismatched, "reproduced": not mismatched, "releases": account,
+        "codes": {key: _code_change(by_rule) for key, by_rule in sorted(codes.items())},
+    }
+
+
+def _code_change(by_rule: Mapping[str, np.ndarray]) -> str:
+    """Whether a pair's fill codes rose, fell, stayed or changed otherwise from the old rule
+    to the corrected one, fill for fill."""
+    old, new = by_rule["old"], by_rule["corrected"]
+    if len(old) != len(new):
+        return "fills changed"
+    if np.array_equal(old, new):
+        return "identical"
+    if np.all(new >= old):
+        return "rose"
+    return "fell" if np.all(new <= old) else "mixed"
+
+
+def rejected_block_holdouts(
+    harness: Harness, analysis_id: str, blocks: Mapping[str, Sequence[str]], tol: Tolerances,
+) -> dict[str, Any]:
+    """Z3: holdouts of one Analysis on the blocks its gate changed (``blocks`` by kind, as
+    `gate_changes` names them), under both rules and schemes: each kind's fill coverage and,
+    over its filled targets from `Tolerances.maf_min`, the predicted and achieved r2,
+    interval coverage and beta slope, each with its count. Outcome-selected, so reported
+    only, never judged."""
+    classes = {harness.analysis_index(analysis_id): "A"}
+    out: dict[str, Any] = {}
+    for kind, ids in blocks.items():
+        if not ids:
+            out[kind] = {"blocks": 0}
+            continue
+        tables = [target_rows(run, classes, "R", harness.store.min_cor)
+                  for rule in RULES for scheme in SCHEMES
+                  for run in harness.complete([analysis_id], ids, rule, scheme)]
+        t = _derived(np.concatenate(tables))
+        cells = {}
+        for rule in RULES:
+            for scheme in SCHEMES:
+                m = t[(t["rule"] == rule) & (t["scheme"] == scheme)]
+                c = m[(m["outcome"] == "filled") & (m["maf"] >= tol.maf_min)]
+                predicted, achieved = band_r2(c["r2"], c["z_tilde_imp"], c["z_tilde_obs"]) if len(
+                    c) else (None, float("nan"))
+                cells[f"{rule}/{scheme}"] = {
+                    "targets": int(len(m)),
+                    **{o: int(np.sum(m["outcome"] == o)) for o in OUTCOMES},
+                    "accuracy_targets": int(len(c)), "predicted_r2": predicted,
+                    "achieved_r2": _finite(achieved),
+                    "coverage": interval_coverage(c["beta_imp"], c["beta_obs"], c["fill_se"]),
+                    "beta": beta_summary(c["beta_imp"], c["beta_obs"]),
+                }
+        out[kind] = {"blocks": len(ids), "cells": cells}
+    return out
+
+
+def _finite(value: float) -> float | None:
+    return float(value) if np.isfinite(value) else None
+
+
 # ── Plan (protocol §5) ───────────────────────────────────────────────────────────────────
 
 
@@ -1249,6 +1450,42 @@ def _zscale(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     return out
 
 
+def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    """Z1 and Z3 on the comparison inputs (protocol §9): the probe refits, the quality
+    reconciliation against both completed releases, and holdouts on the blocks the
+    corrected rule rejected or left without r. Every input is bound by content in the
+    record. It needs the owner's approval of the inputs, as an evaluation does."""
+    given = json.loads(Path(args.store).read_text())
+    label = given["label"]
+    if label not in protocol.stores:
+        raise PlanRefused(f"{label}: the protocol has no Store {label}")
+    completed = dict(item.split("=", 1) for item in args.completed)
+    if sorted(completed) != sorted(RULES):
+        raise ValueError(f"--completed must name each of {RULES} once")
+    out: dict[str, Any] = {"status": REPLAY_STATUS, "inputs": {
+        "store": input_digests(Path(given["root"]), Path(given["byte_genome"])),
+        **{f"completed_{r}": release_digest(Path(p)) for r, p in completed.items()},
+    }}
+    if args.probe:
+        out["inputs"]["refit"] = compute_file_sha256(args.refit)
+        out["probe"] = probe_refits(
+            args.probe, args.refit, [float(v) for v in args.reference_n.split(",")],
+            float(args.weight_n), [float(v) for v in args.scales.split(",")])
+    rule = protocol.stores[label]
+    with open_harness(_store_input(label, given, rule)) as harness:
+        harness.min_eligible = protocol.min_eligible
+        out["panel_digest"] = harness.bound.opened.digest
+        quality = quality_reconciliation(harness, [args.analysis, *args.control],
+                                         {r: Path(p) for r, p in completed.items()},
+                                         args.block)
+        out["quality"] = quality
+        changes = quality["releases"][args.analysis]["blocks"]
+        out["z3"] = rejected_block_holdouts(
+            harness, args.analysis,
+            {k: changes[k] for k in ("rejected", "undefined_r")}, protocol.tolerances)
+    return out
+
+
 def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     """An unapproved plan of the Stores given (label, root, ld_dir, byte_genome each),
     drawn under ``protocol`` at a committed engine revision."""
@@ -1283,11 +1520,28 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         p.add_argument("--plan", type=Path, required=True)
         p.add_argument("--plan-sha256", required=True)
     sub.choices["zscale"].add_argument("--scales", default="0.5,1,1.83,3")
+    replay = sub.add_parser("replay", help="Z1 and Z3 of the AFR regression (protocol §9)")
+    replay.add_argument("--store", type=Path, required=True,
+                        help="JSON: {label, root, ld_dir, byte_genome} of the Observed-Only input")
+    replay.add_argument("--analysis", required=True)
+    replay.add_argument("--control", action="append", default=[])
+    replay.add_argument("--completed", action="append", required=True,
+                        help="old=<release> and corrected=<release>, completed from the input")
+    replay.add_argument("--block", action="append", default=[], help="a control block")
+    replay.add_argument("--probe", type=Path, help="a directory of dumped fit inputs (.npz)")
+    replay.add_argument("--refit", type=Path, help="the table refit.py printed of them")
+    replay.add_argument("--reference-n", help="the two reference Ns refit.py used, e.g. a,b")
+    replay.add_argument("--weight-n", help="the reference N whose weights the scales hold")
+    replay.add_argument("--scales", default="1,3,10")
     for p in sub.choices.values():
         p.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     started = datetime.now(UTC)
-    run = {"plan": _plan, "evaluate": _evaluate, "zscale": _zscale}[args.command]
+    if args.command == "replay" and args.probe and not (
+            args.refit and args.reference_n and args.weight_n):
+        ap.error("--probe needs --refit, --reference-n and --weight-n")
+    run = {"plan": _plan, "evaluate": _evaluate, "zscale": _zscale,
+           "replay": _replay}[args.command]
     body = run(args, protocol)
     record = {
         "issue": "opengwas/opengwasdb#595", "command": args.command,

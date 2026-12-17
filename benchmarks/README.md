@@ -1366,6 +1366,25 @@ the protocol, at a committed engine revision. It records:
   taken for its own membership. Binding the content hashes the whole release twice (plan
   and evaluation); its cost on the real Stores is not yet measured.
 
+`replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the
+comparison inputs, apart from accuracy: it is labelled outcome-selected and gives no
+verdict. Given the Observed-Only input, the old- and corrected-rule releases completed from
+it, and optionally the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed
+of them, it reports:
+- the refit of every dump against that table, to its 3 decimals (Z1);
+- the public completion with nothing hidden under each rule against that rule's release,
+  r and imputed count block for block, on the blocks whose quality differs between the
+  releases and any control blocks named (Z1);
+- the releases' own account per Analysis: blocks rejected by the corrected rule, without
+  r, admitted or unchanged, imputed cells under each rule, and whether each replayed
+  pair's codes rose, fell or stayed;
+- holdouts of the Analysis on its rejected and undefined-r blocks, apart, by rule and
+  scheme, with fill coverage and the accuracy of what was filled (Z3).
+
+Each input is bound by content in the record. It has run only on synthetic stand-ins (a
+fit whose r follows the scale of z~); on the real AFR inputs it needs the owner's approval,
+as the evaluation does. Z2, the z-scale breadth on R, stays `zscale`.
+
 **Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
 `label`, `root`, `ld_dir` and `byte_genome`):
 
@@ -1374,6 +1393,10 @@ H=benchmarks/benchmark_completion_calibration_variable_n.py
 pixi run -e dev python $H plan --stores stores.json --out plan.json  # unapproved draft
 pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
 pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
+pixi run -e dev python $H replay --store afr.json --analysis GCST90239668 \
+  --control GCST90239674 --completed old=<base release> --completed corrected=<new release> \
+  --block <control block> --probe <dumps> --refit refit.txt --reference-n 29612,99432 \
+  --weight-n 29612 --out replay.json
 ```
 
 It has been run only on the synthetic fixtures of `tests/test_completion_calibration.py`.
