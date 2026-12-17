@@ -1346,9 +1346,10 @@ whose own verdict is wrong is refused.
 runs: the parent samples the process tree's RSS every 5 ms and the invocation's directory
 every 0.25 s (`TMPDIR` inside it), and kills the process group past 4 GiB RSS, 4 GiB
 scratch or 300 s, then holds the samplers' last readings and the whole wall time to the
-budget again once the child has exited. A peak shorter than its interval can be missed, so
-the recorded peaks
-are lower bounds beside their sample counts. Tree RSS counts a page two forks share in
+budget again once the child has exited. A sampler still running after its block is
+refused, and a scratch directory that cannot be listed is an error, never zero bytes (a
+temporary tree that vanished holds none). A peak shorter than its interval can be missed,
+so the recorded peaks are lower bounds beside their sample counts. Tree RSS counts a page two forks share in
 each, so it can overstate memory, never understate it. Linux only: `/proc/<pid>/statm`,
 `/proc/<pid>/task/<pid>/children`, `/proc/self/io` and `/proc/meminfo`, checked first.
 
@@ -1368,9 +1369,15 @@ same world inputs, each world's reference equal object for object (every probe's
 field, the ordered quality rows, Top-Hit Counts, both validators' full verdicts, arrays,
 tables and manifests), each run giving that answer and the same completion result. Both
 also refuse what a record's own evidence cannot carry: NaN or Infinity, a resource
-reading that is negative or missing, no samples, a peak past the budget, a digest that is
-not hex, an `argv` or `replay` that is not a `run` command, a probe whose reader fields are
-not valid values, a derived figure that is not its phases'. A record's own digests
+reading that is negative or missing, no samples, a peak past the budget, an invocation
+without its start or end load, a completion's own sampled RSS that is no whole reading of
+its phases inside the budget, a findings list that is not an explicit list, a worker count
+or repetition that is not a whole number, a digest that is not hex, an `argv` the
+harness's own parser refuses or whose worlds, worker counts and repetitions are not the
+protocol's and the record's, a `replay` that is not its `argv`'s, a probe whose reader
+fields are not valid values, a derived figure that is not its phases'. Passing `check
+--fresh` accepts no performance: it says the answers and evidence are a replay, nothing
+about cost. A record's own digests
 authenticate nothing. `run` holds each known world's reference to the frozen one before
 it reports a run without problems. The `tiny` world is a smoke of `run` only: `check`
 refuses its record, which is not the protocol. Neither command approves performance.

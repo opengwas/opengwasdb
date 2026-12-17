@@ -509,7 +509,30 @@ _SPOILS = [
     (lambda r: _reference_of(r)["validate"].pop("failed"), "validate"),
     (lambda r: _probe_of(r, "target_filled")["found"].update(
         beta=None, pval=-1.0, variant_index=-1, analysis_index=-1), "p"),
+    # The baseline reviews' repros (#592): a command its own replay agrees with but that
+    # is no replay of the protocol; findings that are not an explicit empty list; an
+    # identity that is a Boolean; a completion's own RSS evidence that is no reading; an
+    # invocation without its end load.
+    (lambda r: r.update(argv=["run"], replay=bench._replay(["run"])), "argv"),
+    (lambda r: r.update(argv=_TINY_ARGV, replay=bench._replay(_TINY_ARGV)), "argv"),
+    (lambda r: r.update(argv=_KEPT_ARGV[:-2], replay=bench._replay(_KEPT_ARGV[:-2])), "argv"),
+    (lambda r: _run_of(r)["reference"].update(problems=None), "problems"),
+    (lambda r: _run_of(r)["reference"].update(problems=()), "problems"),
+    (lambda r: _run_of(r).update(rep=False), "repetition"),
+    (lambda r: _run_of(r).update(n_workers=True), "worker"),
+    (lambda r: _run_of(r)["complete"].update(peak_rss_bytes=-1, rss_samples=0), "own RSS"),
+    (lambda r: _run_of(r)["complete"].update(peak_rss_bytes=5 * 1024**3), "own RSS"),
+    (lambda r: _run_of(r)["complete"].update(rss_samples=True), "own RSS"),
+    (lambda r: _run_of(r)["complete"]["invocation"].pop("loadavg_end"), "invocation"),
+    (lambda r: _run_of(r)["reference"]["invocation"].update(loadavg_end=[1.0]), "loadavg_end"),
+    (lambda r: _setup_of(r).update(loadavg_end=None), "loadavg_end"),
 ]
+
+#: Commands that parse but are not the protocol's: the tiny smoke, and the frozen run's
+#: own command with its `--out` taken away (no record could have been written).
+_TINY_ARGV = ["run", "--work", "W", "--out", "O", "--workloads", "tiny", "--workers", "1",
+              "--reps", "1"]
+_KEPT_ARGV = ["run", "--work", "W", "--workers", "1", "2", "--reps", "3", "--out", "O"]
 
 
 @pytest.mark.parametrize(("change", "refused"), _SPOILS)
@@ -724,6 +747,63 @@ def test_a_peak_sampler_raises_what_its_probe_raised() -> None:
     with pytest.raises(RuntimeError, match="no statm"):
         with PeakSampler(probe, 0.001):
             assert raised.wait(5), "the thread's second reading was taken"
+
+
+def test_a_sampler_still_reading_after_its_join_is_refused() -> None:
+    """A monitor that outlives its block is refused, not passed as a quiet one: its last
+    reading is still to come, so the peak it reports is not the block's (review of
+    7e212407). The probe here blocks on its second reading until released."""
+    import threading
+
+    from benchmarks._rss import PeakSampler
+
+    blocked, release = threading.Event(), threading.Event()
+    readings = iter([1.0])
+
+    def probe() -> float:
+        for value in readings:
+            return value
+        blocked.set()
+        release.wait(10)
+        return 2.0
+
+    try:
+        with pytest.raises(RuntimeError, match="still running"):
+            with PeakSampler(probe, 0.001, join_timeout=0.05):
+                assert blocked.wait(5), "the thread's second reading started"
+    finally:
+        release.set()
+
+
+def test_a_scratch_traversal_error_is_raised_not_read_as_no_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A directory the scratch reading cannot list is an error, not zero bytes (review of
+    7e212407: `os.walk` dropped it); a temporary tree that vanished before it was read is
+    no bytes, as it holds none. The listing is refused at `os.scandir`, which `os.walk`
+    lists with, so the refusal reaches the walk as a denied directory's would."""
+    import os
+
+    from benchmarks.completion_write_pilot import _tree_bytes
+
+    held = tmp_path / "held"
+    (held / "locked").mkdir(parents=True)
+    (held / "locked" / "bytes").write_bytes(b"x" * 4096)
+    (held / "open").write_bytes(b"y" * 100)
+    assert _tree_bytes(held) == 4196, "fixture: both files are counted while readable"
+    assert _tree_bytes(tmp_path / "gone") == 0
+    listing = os.scandir
+
+    def denied(path: Any = ".") -> Any:
+        if Path(path) == held / "locked":
+            raise PermissionError(13, "Permission denied", str(path))
+        return listing(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+    with pytest.raises(PermissionError):
+        _tree_bytes(held)
+    with pytest.raises(PermissionError):
+        bench._dir_bytes(held)
 
 
 def test_a_child_spawned_by_another_thread_is_a_descendant() -> None:

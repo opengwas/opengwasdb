@@ -1205,8 +1205,8 @@ def require_one_reference(runs: list[dict[str, Any]], workload: str) -> dict[str
     first: dict[str, Any] | None = None
     for run in runs:
         name = f"{workload} at {run['n_workers']} worker(s), repetition {run['rep']}"
-        if run["reference"]["problems"]:
-            raise SystemExit(f"{name}: not a reference: {run['reference']['problems']}")
+        if run["reference"]["problems"] != []:
+            raise SystemExit(f"{name}: not a reference: {run['reference']['problems']!r}")
         found = run["reference"]["reference"]
         if first is None:
             first = found
@@ -1363,10 +1363,14 @@ def _nonfinite(value: Any, where: str = "") -> list[str]:
     return [where] if isinstance(value, float) and not math.isfinite(value) else []
 
 
+_LOADS = ("loadavg_start", "loadavg_end")
+
+
 def _invocation_problems(invocation: Any, where: str) -> list[str]:
     """An invocation's resource evidence: every reading a finite, non-negative number,
-    at least one sample of each kind, a start load, and the budget held."""
-    fields = (*_READINGS, *_SAMPLE_COUNTS, "loadavg_start")
+    at least one sample of each kind, a load at its start and at its end, and the budget
+    held."""
+    fields = (*_READINGS, *_SAMPLE_COUNTS, *_LOADS)
     if not isinstance(invocation, dict) or any(f not in invocation for f in fields):
         return [f"{where}: no complete invocation record"]
     bad = [f for f in _READINGS if not _number(invocation[f]) or invocation[f] < 0]
@@ -1376,15 +1380,34 @@ def _invocation_problems(invocation: Any, where: str) -> list[str]:
     problems = [f"{where}: {f} {invocation[f]!r}, expected whole samples >= 1"
                 for f in _SAMPLE_COUNTS
                 if not _index(invocation[f]) or invocation[f] < 1]
-    load = invocation["loadavg_start"]
-    if not isinstance(load, list) or len(load) != 3 or not all(
-            _number(v) and v >= 0 for v in load):
-        problems.append(f"{where}: loadavg_start {load!r} is not a load reading")
+    problems += [f"{where}: {f} {invocation[f]!r} is not a load reading" for f in _LOADS
+                 if not _load_reading(invocation[f])]
     breach = over_budget(invocation["wall_s"], invocation["peak_tree_rss_bytes"],
                          invocation["peak_scratch_bytes"])
     if breach:
         problems.append(f"{where}: {breach}")
     return problems
+
+
+def _load_reading(load: Any) -> bool:
+    """Whether ``load`` is what `os.getloadavg` returns, as JSON keeps it."""
+    return isinstance(load, list) and len(load) == 3 and all(
+        _number(v) and v >= 0 for v in load)
+
+
+def _own_rss_problems(complete: dict[str, Any], where: str) -> list[str]:
+    """The completion's own sampled tree RSS (`Ledger.sampling`): whole samples, at
+    least one, and a whole peak above zero, no lower than any phase's and inside the
+    budget."""
+    peak, samples = complete["peak_rss_bytes"], complete["rss_samples"]
+    phases = [phase.get("peak_rss_bytes") for phase in complete["phases"].values()]
+    if not all(_index(p) for p in phases):
+        return [f"{where}: a phase's own RSS peak is not a whole number of bytes"]
+    if (not _index(peak) or not _index(samples) or samples < 1 or peak < 1
+            or peak < max(phases, default=0) or peak > BUDGET["rss_gib"] * _GIB):
+        return [f"{where}: the completion's own RSS peak {peak!r} from {samples!r} "
+                "samples is not a reading of its phases inside the budget"]
+    return []
 
 
 def _run_problems(run_: dict[str, Any], w: World, answer: str) -> list[str]:
@@ -1399,8 +1422,12 @@ def _run_problems(run_: dict[str, Any], w: World, answer: str) -> list[str]:
     problems = []
     if not is_sha256(run_.get("reference_sha256")) or run_["reference_sha256"] != answer:
         problems.append(f"{where}: another answer than the world's")
-    if ref["problems"]:
+    if not isinstance(ref["problems"], list):
+        problems.append(f"{where}: reference problems {ref['problems']!r}, not an explicit "
+                        "list of findings")
+    elif ref["problems"]:
         problems.append(f"{where}: its reference failed: {ref['problems']}")
+    problems += _own_rss_problems(complete, where)
     result = complete["result"]
     if not isinstance(result, dict) or sorted(result) != sorted(RESULT_KEYS) or not all(
             _index(v) for v in result.values()):
@@ -1431,6 +1458,9 @@ def _workload_problems(record: dict[str, Any], name: str) -> list[str]:
             "reference_sha256"]:
         problems.append("reference_sha256 is not the recorded reference's digest")
     runs = record.get("runs") or []
+    problems += [f"worker count {r.get('n_workers')!r}, repetition {r.get('rep')!r}: "
+                 "not whole numbers" for r in runs
+                 if not (_index(r.get("n_workers")) and _index(r.get("rep")))]
     covered = sorted((r.get("n_workers"), r.get("rep")) for r in runs)
     wanted = sorted((n, rep) for n in PROTOCOL["workers"] for rep in range(PROTOCOL["reps"]))
     if covered != wanted:
@@ -1461,12 +1491,7 @@ def baseline_problems(record: dict[str, Any]) -> list[str]:
                         ("workers", list(PROTOCOL["workers"]))):
         if record.get(key) != wanted:
             problems.append(f"{key} {record.get(key)!r}, expected {wanted!r}")
-    argv = record.get("argv")
-    if not isinstance(argv, list) or not argv or argv[0] != "run" or not all(
-            isinstance(a, str) for a in argv):
-        problems.append(f"argv {argv!r} is not a recorded `run` command")
-    elif record.get("replay") != _replay(argv):
-        problems.append(f"replay {record.get('replay')!r} is not its argv's")
+    problems += _command_problems(record)
     machines = [record.get(m) or {} for m in ("machine_before", "machine_after")]
     if any(not m.get("host") for m in machines) or len(
             {(m.get("host"), m.get("cpus"), m.get("mem_total")) for m in machines}) != 1:
@@ -1481,6 +1506,41 @@ def baseline_problems(record: dict[str, Any]) -> list[str]:
         problems.append(f"worlds {sorted(worlds)}, expected {sorted(PROTOCOL['workloads'])}")
     for name in sorted(set(worlds) & set(PROTOCOL["workloads"])):
         problems += [f"{name}: {problem}" for problem in _workload_problems(worlds[name], name)]
+    return problems
+
+
+def _parsed_run(argv: list[str]) -> argparse.Namespace | None:
+    """``argv`` as this harness's parser reads it, or None where it refuses it."""
+    import contextlib
+    import io
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            return _parser().parse_args(argv)
+        except SystemExit:
+            return None
+
+
+def _command_problems(record: dict[str, Any]) -> list[str]:
+    """The recorded command parsed by the harness's own parser, not read as text: a `run`
+    with its required arguments, whose worlds, worker counts and repetitions are the
+    protocol's and the record's, and whose replay is its own."""
+    argv = record.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        return [f"argv {argv!r} is not a recorded `run` command"]
+    args = _parsed_run(argv)
+    if args is None or args.command != "run":
+        return [f"argv {argv!r} is not a `run` command the harness parses"]
+    protocol = (sorted(PROTOCOL["workloads"]), list(PROTOCOL["workers"]), PROTOCOL["reps"])
+    found = (sorted(args.workloads), list(args.workers), args.reps)
+    recorded = (sorted(record.get("workloads") or {}), record.get("workers"),
+                record.get("reps"))
+    problems = []
+    if found != protocol or found != recorded:
+        problems.append(f"argv {argv!r} runs (worlds, workers, repetitions) {found}, not the "
+                        f"protocol's {protocol} the record holds as {recorded}")
+    if record.get("replay") != _replay(argv):
+        problems.append(f"replay {record.get('replay')!r} is not its argv's")
     return problems
 
 

@@ -84,9 +84,19 @@ def blocks(layout: str, src: Path, dst: Path, ld: Path, n_workers: int, subset: 
         print("stopped after the LD-block phase", flush=True)
 
 
+def _vanished(error: OSError) -> None:
+    """`os.walk`'s error handler: a directory gone before it was listed holds nothing
+    (a completion deletes its temporary trees as it goes); any other error is raised,
+    never read as no bytes."""
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
 def _tree_bytes(path: Path) -> int:
+    """Apparent bytes of the files under ``path``; a file or directory that vanishes
+    while it is read counts nothing, and an error reading one is raised."""
     total = 0
-    for dirpath, _dirs, files in os.walk(path):
+    for dirpath, _dirs, files in os.walk(path, onerror=_vanished):
         for name in files:
             try:
                 total += os.lstat(os.path.join(dirpath, name)).st_size

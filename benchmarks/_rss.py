@@ -27,13 +27,18 @@ from pathlib import Path
 from typing import Any, Self
 
 _PAGE_BYTES = resource.getpagesize()
-_PAGE_KB = _PAGE_BYTES / 1024.0
+
+
+def resident_bytes(pid: int | str = "self") -> int:
+    """Current (not high-water) resident bytes of process ``pid``, from its
+    `/proc/<pid>/statm`: the one reading every RSS here is made of."""
+    with open(f"/proc/{pid}/statm") as fh:
+        return int(fh.read().split()[1]) * _PAGE_BYTES
 
 
 def rss_mb() -> float:
     """Current (not high-water) RSS of this process in MB."""
-    with open("/proc/self/statm") as fh:
-        return int(fh.read().split()[1]) * _PAGE_KB / 1024.0
+    return resident_bytes() / 1024.0 / 1024.0
 
 
 class PeakSampler:
@@ -47,16 +52,19 @@ class PeakSampler:
 
     A reading that raises stops the thread and is kept as ``error``: a supervisor polls
     ``failed`` while the block runs, and leaving the block raises it, so a lost monitor
-    never passes as a quiet one.
+    never passes as a quiet one. A thread still running ``join_timeout`` seconds after the
+    block is left is refused the same way: its reading is still to come, so its peak is
+    not the block's.
     """
 
     def __init__(
         self, probe: Callable[[], float], interval: float = 0.005,
-        observe: Callable[[float], None] | None = None,
+        observe: Callable[[float], None] | None = None, join_timeout: float = 2.0,
     ) -> None:
         self._probe = probe
         self._interval = interval
         self._observe = observe
+        self._join_timeout = join_timeout
         self._stop = threading.Event()
         self.peak = 0.0
         self.samples = 0
@@ -93,7 +101,12 @@ class PeakSampler:
 
     def __exit__(self, *exc: object) -> None:
         self._stop.set()
-        self._thread.join(timeout=2.0)
+        self._thread.join(timeout=self._join_timeout)
+        if self._thread.is_alive():
+            raise RuntimeError(
+                f"the sampler thread is still running {self._join_timeout} s after its "
+                "block: its last reading is missing"
+            )
         if self.error is not None:
             raise RuntimeError(f"a sampler reading failed: {self.error}") from self.error
         self._take()
@@ -151,8 +164,7 @@ def tree_rss_bytes(pid: int) -> int:
     total = 0
     for current in [pid, *descendants(pid)]:
         try:
-            with open(f"/proc/{current}/statm") as fh:
-                total += int(fh.read().split()[1]) * _PAGE_BYTES
+            total += resident_bytes(current)
         except (FileNotFoundError, ProcessLookupError):
             continue
     return total
