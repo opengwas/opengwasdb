@@ -67,6 +67,7 @@ from opengwasdb.completion.block import (
     REGION_CAP_BP,
     BlockReaderFactory,
     ObservedRead,
+    ObservedReader,
     ScoringPlan,
     run_block,
 )
@@ -102,7 +103,7 @@ from opengwasdb.store.largest_sample_size import (
     sequence_largest_sample_sizes,
 )
 from opengwasdb.store.observed_maf_floor import ObservedMafFloors, recorded_floors
-from opengwasdb.store.open import open_store
+from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.hybrid import dense_component_path
@@ -299,24 +300,28 @@ class Harness:
 def _scaled(make_reader: BlockReaderFactory, c: float) -> BlockReaderFactory:
     """``make_reader`` with every observed z multiplied by ``c``; SE and N unchanged."""
 
-    def factory(block: LDBlock, alids: list[str | None]) -> tuple[Iterable[int], object]:
+    def factory(
+        block: LDBlock, alids: list[str | None]
+    ) -> tuple[Iterable[int], ObservedReader]:
         indices, read = make_reader(block, alids)
 
         def scaled(ai: int) -> ObservedRead:
             arrays = read(ai)
-            return (arrays[0] * c, *arrays[1:])  # type: ignore[return-value]
+            if len(arrays) == 3:
+                return arrays[0] * c, arrays[1], arrays[2]
+            return arrays[0] * c, arrays[1]
 
         return indices, scaled
 
-    return factory  # type: ignore[return-value]
+    return factory
 
 
-def _floors(root: Path, dense_store: object, hybrid: bool) -> ObservedMafFloors:
+def _floors(root: Path, dense_store: OpenGWASDBStore, hybrid: bool) -> ObservedMafFloors:
     """Production's floors: a Dense release's (`observed_maf_floor_of`); a Hybrid's as its
     build recorded them over both components (#568). A Hybrid recording none is refused
     rather than floored over its Dense Component alone."""
     if not hybrid:
-        return observed_maf_floor_of(dense_store)  # type: ignore[arg-type]
+        return observed_maf_floor_of(dense_store)
     recorded = recorded_floors(read_analysis_records(root / "analyses.tsv"))
     if recorded is None:
         raise ValueError(f"{root}: a Hybrid whose analyses.tsv records no observed MAF floors")

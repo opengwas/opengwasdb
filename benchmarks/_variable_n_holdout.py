@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 from scipy.stats import norm
 
-from opengwasdb.completion.block import BlockReaderFactory, ObservedRead
+from opengwasdb.completion.block import BlockReaderFactory, ObservedRead, ObservedReader
 from opengwasdb.completion.ld_panel import LDBlock
 
 #: The share of a pair's eligible observed rows hidden (protocol §3; the #579 precedent).
@@ -95,7 +95,9 @@ def masking_reader(
     to ``held`` with its truths. Nothing else of the read changes, and a read with nothing
     to hide is production's own."""
 
-    def factory(block: LDBlock, alids: list[str | None]) -> tuple[Iterable[int], object]:
+    def factory(
+        block: LDBlock, alids: list[str | None]
+    ) -> tuple[Iterable[int], ObservedReader]:
         indices, read = make_reader(block, alids)
 
         def masked(ai: int) -> ObservedRead:
@@ -113,14 +115,19 @@ def masking_reader(
                 block.block_id, ai, rows, z[rows].copy(), se[rows].copy(),
                 None if n is None else n[rows].copy(),
             ))
-            out = tuple(np.array(a, dtype=np.float64, copy=True) for a in arrays)
-            for a in out:
-                a[rows] = np.nan
-            return out  # type: ignore[return-value]
+            z, se = _hidden(z, rows), _hidden(se, rows)
+            return (z, se) if n is None else (z, se, _hidden(n, rows))
 
         return indices, masked
 
-    return factory  # type: ignore[return-value]
+    return factory
+
+
+def _hidden(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """A float64 copy of ``values`` with ``rows`` set to NaN."""
+    out = np.array(values, dtype=np.float64, copy=True)
+    out[rows] = np.nan
+    return out
 
 
 # ── Comparisons (protocol §7-§8): fills and truths only ─────────────────────────────────

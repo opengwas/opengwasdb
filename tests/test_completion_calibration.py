@@ -418,7 +418,8 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
 
     seen: list[list[str]] = []
 
-    def fake(harness, store, blocks, tol, **_):  # noqa: ANN001, ANN202
+    def fake(harness: object, store: object, blocks: list[str], tol: object,
+             **_: object) -> dict:
         seen.append(blocks)
         t1 = {"measures": {f"corrected/{s}/variable_n/full": {"T1": "inconclusive"}
                            for s in ("scattered", "contiguous")}}
