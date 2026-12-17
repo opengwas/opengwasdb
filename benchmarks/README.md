@@ -1310,8 +1310,9 @@ The ruling also fixes how the gates are applied:
 - Each ancestry and each scheme is evaluated separately, with 95% cluster-bootstrap
   intervals.
 
-Each result records its tolerances and whether they are the approved ones. Any other
-`--tolerances` file is recorded as not approved, and its verdict is never PASS.
+Each result records its tolerances, its bootstrap draws (1,000) and whether they are the
+approved ones. Only a protocol sets them; the command line offers neither, and a test
+protocol's other values are recorded as not approved, so its verdict is never PASS.
 
 The verdict is PASS only on complete passing evidence, identical controls, approved inputs
 and approved tolerances. Any fail is FAIL, and anything else is INCONCLUSIVE. A FAIL names
@@ -1321,20 +1322,33 @@ is offered for the owner's agreement. The ruling approves no real input and no e
 **any bounded input rebuild and the real evaluation need separate approval**, and no
 publication is authorised.
 
-The selection, seed, model (the EUR cap of 200, `min_cor` and `thresh`), exclusions and
-forced Analyses are `PROTOCOL_595`'s, bound to the protocol document's sha256; the command
-line offers no other. `plan` draws an unapproved plan at a committed engine revision and
-records the selection, each input file's sha256 (manifest and analyses.tsv, a Hybrid's
-Dense Component's too, and the byte genome), the bound panel's version and each selected
-Analysis's frozen metadata (scope, sample_size, reference N under each rule, Observed MAF
-Floor).
+The selection, seed, model (the EUR cap of 200, `min_cor` and `thresh`), exclusions,
+forced Analyses and tolerances are `PROTOCOL_595`'s, bound to the protocol document's
+sha256; the command line offers no other. `_variable_n_plan.py` is the one owner of
+drawing a plan and checking one. `plan` draws an unapproved plan, for every ancestry of
+the protocol, at a committed engine revision. It records:
+- each Analysis left out, with its reason (the protocol's exclusions, or not completed by
+  production), each class's population and the Analyses drawn from it;
+- R, 40 autosomal blocks; E, the 40 extension blocks, from the rest; and S, up to 5 blocks
+  per class-A Analysis outside R, by descending peak |z| with ties in genome order. A
+  signal block that the extension also drew is evaluated once, as R, and named;
+- the content of every file of the release (planes, maps and indexes included), the byte
+  genome and the panel's own gate digest;
+- each selected Analysis's frozen metadata: scope, sample_size, reference N under each
+  rule and Observed MAF Floor. These are fixed metadata, read over every row as production
+  reads them, never training inputs.
 
 `evaluate` and `zscale` read the plan once and stop unless all of these hold:
 - its sha256 is given and matches the bytes read;
-- it is complete and agrees with the protocol, with classes B and C both selected;
+- it covers each ancestry of the protocol once, and is complete and the protocol's: classes
+  A, B and C each selected and disjoint, frozen metadata of each Analysis's own class,
+  unique autosomal blocks, R and E apart, no S block in R, no set over its count;
 - every Store in it is marked approved;
 - the engine revision is the plan's, with no uncommitted change;
-- each input file, the panel version and the frozen metadata are the plan's.
+- drawn again from the open release, the plan is the same: content digests, panel digest,
+  exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
+  taken for its own membership. Binding the content hashes the whole release twice (plan
+  and evaluation); its cost on the real Stores is not yet measured.
 
 **Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
 `label`, `root`, `ld_dir` and `byte_genome`):

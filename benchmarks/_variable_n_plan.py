@@ -1,33 +1,43 @@
 """The variable-N calibration's plan: which Analyses and blocks are held out, and the
-gate evaluation passes before it reads anything (#595, protocol §5 and §10).
+check every plan passes before evaluation reads a result (#595, protocol §5 and §10).
 
-The protocol (`PROTOCOL_595`) fixes the selection rules, the seed and the model; a plan is
-drawn under it and fixed by its sha256. Evaluation reads the plan once, under that hash,
-and refuses it (`PlanRefused`) unless it is complete and agrees with the protocol:
-- every Store approved, and known to the protocol;
-- its model (the cap, the gate and thresh), exclusions and forced Analyses the protocol's;
-- classes B and C both present, the controls;
-- each input file holding the digest the plan recorded;
-- the engine revision the plan was drawn at.
-Nothing here substitutes a default for a missing approval or input.
+This module is the one owner of drawing a plan (`draw_selection`) and of checking one
+(`load_plan`, `require_redrawn`). The protocol (`PROTOCOL_595`) fixes the selection rules,
+the seed, the model and the tolerances; a plan is drawn under it and fixed by its sha256.
+Evaluation reads the plan once, under that hash, and refuses it (`PlanRefused`) unless:
+- it covers every ancestry of the protocol, and each Store in it is approved and complete;
+- its model, exclusions and forced Analyses are the protocol's;
+- its classes are disjoint, B and C (the controls) are both present, and every selected
+  Analysis has frozen metadata of its own class;
+- its blocks are unique and autosomal: R and E disjoint, each class-A Analysis's signal
+  blocks outside R and no more than the protocol's count;
+- it was drawn at the running engine revision;
+and, once each release is open (`require_redrawn`), unless the release's content, the
+byte genome and the panel hash to what the plan recorded and the whole selection, drawn
+again from the release under the protocol's seeds, is the plan's. A plan's word is never
+taken for its own membership. Nothing here substitutes a default for a missing input.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection, Iterable, Mapping, Sequence
+import os
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from opengwasdb.model.digests import compute_file_sha256
+from benchmarks._variable_n_holdout import Tolerances
+from opengwasdb.model.digests import compute_file_sha256, files_sha256
 
 #: Class A's strata of largest stored N / sample_size (protocol §5): half-open, and
 #: excluding 1, which is class B.
 STRATA = ((0.0, 0.5), (0.5, 0.95), (0.95, 1.0), (1.0, float("inf")))
+#: Chromosomes outside the draw (protocol §5).
+NOT_AUTOSOMAL = frozenset({"X", "Y", "MT"})
 
 
 class PlanRefused(ValueError):
@@ -35,7 +45,7 @@ class PlanRefused(ValueError):
 
 
 def analysis_classes(
-    rows: Iterable[tuple[str, str, float, float | None]], exclude: Collection[str] = ()
+    rows: Iterable[tuple[str, str, float, float | None]],
 ) -> dict[str, list[tuple[str, float]]]:
     """Each Analysis ``(analysis_id, sample_size_scope, sample_size, largest stored N)``
     by class, with its ratio largest / sample_size: A, a `variant_level` Analysis whose
@@ -43,8 +53,6 @@ def analysis_classes(
     keeps no N (the unchanged controls)."""
     classes: dict[str, list[tuple[str, float]]] = {"A": [], "B": [], "C": []}
     for analysis_id, scope, sample_size, largest in rows:
-        if analysis_id in exclude:
-            continue
         if scope != "variant_level":
             classes["C"].append((analysis_id, 1.0))
             continue
@@ -104,11 +112,18 @@ def select_class(
     return {"selected": selected, "shortfall": carry}
 
 
-def signal_blocks(peaks: Mapping[str, float], exclude: Collection[str], k: int) -> list[str]:
+def signal_blocks(
+    peaks: Mapping[str, float], position: Mapping[str, Any], exclude: Collection[str], k: int
+) -> list[str]:
     """The ``k`` blocks holding an Analysis's strongest observed |z| (``peaks``, by block),
-    outside the random set ``exclude``: the signal stratum, reported apart (protocol §5)."""
-    ranked = sorted((b for b in peaks if b not in exclude), key=lambda b: (-peaks[b], b))
+    outside the random set ``exclude``, walked by descending |z| with ties broken by
+    genome ``position``: the signal stratum, reported apart (protocol §5)."""
+    ranked = sorted((b for b in peaks if b not in exclude), key=lambda b: (-peaks[b], position[b]))
     return ranked[:k]
+
+
+def autosomal(block_id: str) -> bool:
+    return block_id.split("/", 1)[0] not in NOT_AUTOSOMAL
 
 
 @dataclass(frozen=True)
@@ -129,7 +144,8 @@ class StoreProtocol:
 
 @dataclass(frozen=True)
 class Protocol:
-    """The preregistered protocol a plan is drawn and evaluated under."""
+    """The preregistered protocol a plan is drawn and evaluated under, its tolerances and
+    bootstrap draws included: the command line offers no other."""
 
     name: str
     #: The protocol document's sha256: the plan names it, and evaluation checks it.
@@ -140,6 +156,7 @@ class Protocol:
     extension_blocks: int
     signal_blocks: int
     stores: Mapping[str, StoreProtocol]
+    tolerances: Tolerances = field(default_factory=Tolerances)
 
 
 #: The 15 study-count Analyses, GCST011071 to GCST011086 but GCST011079 (protocol §5).
@@ -162,17 +179,106 @@ PROTOCOL_595 = Protocol(
 )
 
 
-def input_digests(root: Path, byte_genome: Path, *, hybrid: bool) -> dict[str, str]:
-    """The sha256 (`compute_file_sha256`) of each file a Store's evaluation reads its
-    Analyses and their metadata from: the release's manifest and analyses.tsv, a Hybrid's
-    Dense Component's too, and the byte genome. Keys are paths under ``root``, or
-    ``byte_genome``."""
-    names = ["manifest.json", "analyses.tsv"]
-    if hybrid:
-        names += ["dense/manifest.json", "dense/analyses.tsv"]
-    out = {name: compute_file_sha256(Path(root) / name) for name in names}
-    out["byte_genome"] = compute_file_sha256(byte_genome)
-    return out
+# ── Drawing (protocol §5) ────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Census:
+    """What a Store offers a draw, read by the driver from the release: each Analysis
+    ``(analysis_id, scope, sample_size, largest stored N or None, completed by
+    production)``; its panel blocks in genome order, with each one's position; and, given
+    Analyses and blocks, each Analysis's largest observed |z| by block."""
+
+    analyses: Sequence[tuple[str, str, float, float | None, bool]]
+    blocks: Sequence[str]
+    position: Mapping[str, Any]
+    peaks: Callable[[Sequence[str], Sequence[str]], Mapping[str, Mapping[str, float]]]
+
+
+def draw_selection(
+    census: Census, rule: StoreProtocol, protocol: Protocol, store_no: int
+) -> dict[str, Any]:
+    """One Store's selection under ``protocol``, the same from the same release and seeds:
+    - each Analysis production does not complete, or the protocol excludes, with its reason;
+    - the population of each class and the Analyses drawn from it (`select_class`); "all"
+      takes the whole class;
+    - R, the protocol's random blocks from the autosomes (seed ``[seed, 1, store_no]``);
+    - E, the extension, from the rest (``[seed, 1, store_no, 1]``, protocol §8), kept
+      apart from S;
+    - S, up to the protocol's signal blocks per class-A Analysis outside R (`signal_blocks`).
+    """
+    excluded: dict[str, str] = {}
+    rows = []
+    for analysis_id, scope, sample_size, largest, completed in census.analyses:
+        if analysis_id in rule.exclude:
+            excluded[analysis_id] = "excluded by the protocol"
+        elif not completed:
+            excluded[analysis_id] = "not completed by production"
+        else:
+            rows.append((analysis_id, scope, sample_size, largest))
+    classes = analysis_classes(rows)
+    analyses: dict[str, list[str]] = {}
+    shortfall: dict[str, int] = {}
+    for k, klass in enumerate(("A", "B", "C")):
+        allocation = rule.allocation[klass]
+        if allocation == "all":
+            analyses[klass], shortfall[klass] = sorted(a for a, _ in classes[klass]), 0
+            continue
+        drawn = select_class(classes[klass], allocation, set(rule.forced.get(klass, ())),
+                             (protocol.seed, 0, store_no, k))
+        analyses[klass], shortfall[klass] = sorted(drawn["selected"]), drawn["shortfall"]
+    pool = [b for b in census.blocks if autosomal(b)]
+    random_blocks = _draw_blocks(pool, protocol.random_blocks, [protocol.seed, 1, store_no])
+    rest = [b for b in pool if b not in set(random_blocks)]
+    extension = _draw_blocks(rest, protocol.extension_blocks, [protocol.seed, 1, store_no, 1])
+    peaks = census.peaks(analyses["A"], pool) if analyses["A"] else {}
+    signal = {a: signal_blocks(peaks[a], census.position, random_blocks, protocol.signal_blocks)
+              for a in analyses["A"]}
+    return {
+        "excluded": dict(sorted(excluded.items())),
+        "population": {k: len(v) for k, v in classes.items()},
+        "analyses": analyses, "shortfall": shortfall,
+        "blocks": {"R": random_blocks, "E": extension, "S": signal},
+    }
+
+
+def _draw_blocks(pool: Sequence[str], count: int, seed: list[int]) -> list[str]:
+    take = min(count, len(pool))
+    rng = np.random.default_rng(seed)
+    return sorted(rng.choice(list(pool), take, replace=False).tolist()) if take else []
+
+
+# ── Binding the inputs ───────────────────────────────────────────────────────────────────
+
+
+def release_digest(root: Path) -> str:
+    """The content of every file under a release, the nested Dense Component, its planes,
+    maps and indexes included (`files_sha256` of each file's path, size and
+    `compute_file_sha256`): one changed byte anywhere changes it. A directory that cannot
+    be listed is refused, never skipped."""
+    root = Path(root)
+
+    def refuse(exc: OSError) -> None:
+        raise PlanRefused(f"{exc.filename}: cannot be listed to bind the release") from exc
+
+    files: list[tuple[str, int, str]] = []
+    for directory, _, names in os.walk(root, onerror=refuse):
+        for name in names:
+            path = Path(directory) / name
+            files.append((path.relative_to(root).as_posix(), path.stat().st_size,
+                          compute_file_sha256(path)))
+    if not files:
+        raise PlanRefused(f"{root}: no files to bind")
+    return files_sha256(sorted(files))
+
+
+def input_digests(root: Path, byte_genome: Path) -> dict[str, str]:
+    """What a Store's evaluation reads, bound by content: the release (`release_digest`)
+    and the byte genome. The panel is bound by its own gate's digest beside these."""
+    return {"release": release_digest(root), "byte_genome": compute_file_sha256(byte_genome)}
+
+
+# ── Checking a plan ──────────────────────────────────────────────────────────────────────
 
 
 def _require(record: Mapping[str, Any], keys: Iterable[str], where: str) -> None:
@@ -182,9 +288,11 @@ def _require(record: Mapping[str, Any], keys: Iterable[str], where: str) -> None
 
 
 _PLAN_KEYS = ("protocol", "seed", "min_eligible", "engine_rev", "stores")
+#: What `require_redrawn` draws again from the release and compares.
+REDRAWN = ("inputs", "panel_digest", "excluded", "population", "analyses", "shortfall",
+           "frozen", "blocks")
 _STORE_KEYS = ("label", "root", "ld_dir", "ancestry", "byte_genome", "max_components",
-               "min_cor", "thresh", "approved", "inputs", "panel_version", "exclude", "forced",
-               "analyses", "frozen", "blocks")
+               "min_cor", "thresh", "approved", "exclude", "forced", *REDRAWN)
 
 
 def load_plan(
@@ -192,8 +300,8 @@ def load_plan(
 ) -> dict[str, Any]:
     """The plan at ``path``, read once: its bytes are hashed and parsed. Refused unless its
     sha256 is ``sha256``, it was drawn at the running ``engine_rev`` under ``protocol``,
-    and each Store in it is complete, approved, agrees with the protocol and holds the
-    input files the plan recorded (`_check_store`)."""
+    it covers each of the protocol's Stores once, and each is complete, approved and
+    agrees with the protocol (`_check_store`)."""
     path = Path(path)
     if not sha256:
         raise PlanRefused(f"{path}: no plan sha256 given; evaluation reads only a recorded plan")
@@ -223,18 +331,27 @@ def load_plan(
             f"{path}: drawn at engine revision {plan['engine_rev']}, not the running "
             f"{engine_rev}: evaluate at the revision the plan was drawn and approved at"
         )
+    require_coverage([s.get("label") for s in plan["stores"]], protocol)
     for store in plan["stores"]:
         _check_store(store, protocol)
     return plan
 
 
+def require_coverage(labels: Sequence[Any], protocol: Protocol) -> None:
+    """Refused unless ``labels`` name each of the protocol's Stores exactly once: every
+    ancestry is evaluated (protocol §1), and none twice."""
+    if sorted(map(str, labels)) != sorted(protocol.stores):
+        raise PlanRefused(
+            f"the plan covers Stores {sorted(map(str, labels))}, not the protocol's "
+            f"{sorted(protocol.stores)} once each: every ancestry needs its own evidence"
+        )
+
+
 def _check_store(store: Mapping[str, Any], protocol: Protocol) -> None:
-    """One Store of a plan, refused unless complete, approved, the protocol's, and on the
-    inputs the plan recorded."""
+    """One Store of a plan, refused unless complete, approved, the protocol's, and its
+    selection shaped as the protocol draws one (`_check_selection`)."""
     _require(store, _STORE_KEYS, f"Store {store.get('label')}")
     label = store["label"]
-    if label not in protocol.stores:
-        raise PlanRefused(f"{label}: the protocol has no Store {label}")
     rule = protocol.stores[label]
     if store["approved"] is not True:
         raise PlanRefused(f"{label}: {store['root']} is not approved for evaluation")
@@ -244,10 +361,19 @@ def _check_store(store: Mapping[str, Any], protocol: Protocol) -> None:
                               f"{getattr(rule, key)!r}")
     if sorted(store["exclude"]) != sorted(rule.exclude):
         raise PlanRefused(f"{label}: its exclude list is not the protocol's")
+    _require(store["inputs"], ("release", "byte_genome"), f"{label} inputs")
+    _check_selection(label, store, rule, protocol)
+
+
+def _check_selection(
+    label: str, store: Mapping[str, Any], rule: StoreProtocol, protocol: Protocol
+) -> None:
     analyses = store["analyses"]
     _require(analyses, ("A", "B", "C"), f"{label} analyses")
     selected = [a for klass in ("A", "B", "C") for a in analyses[klass]]
-    excluded = sorted(set(selected) & rule.exclude)
+    if len(set(selected)) != len(selected):
+        raise PlanRefused(f"{label}: an Analysis is selected twice, in one class or two")
+    excluded = sorted(set(selected) & (rule.exclude | set(store["excluded"])))
     if excluded:
         raise PlanRefused(f"{label}: excluded Analyses {excluded} are selected")
     for klass, ids in rule.forced.items():
@@ -257,19 +383,43 @@ def _check_store(store: Mapping[str, Any], protocol: Protocol) -> None:
         if not analyses[klass]:
             raise PlanRefused(f"{label}: no class {klass} Analysis is selected; B and C are "
                               "the controls, A the question")
-    unfrozen = [a for a in selected if a not in store["frozen"]]
+    unfrozen = [a for k in ("A", "B", "C") for a in analyses[k]
+                if store["frozen"].get(a, {}).get("class") != k]
     if unfrozen:
-        raise PlanRefused(f"{label}: no frozen metadata for {unfrozen}")
-    _require(store["blocks"], ("R", "E", "S"), f"{label} blocks")
-    if sorted(store["blocks"]["S"]) != sorted(analyses["A"]):
+        raise PlanRefused(f"{label}: no frozen metadata of their own class for {unfrozen}")
+    blocks = store["blocks"]
+    _require(blocks, ("R", "E", "S"), f"{label} blocks")
+    random_blocks, extension = blocks["R"], blocks["E"]
+    for name, ids, cap in (("R", random_blocks, protocol.random_blocks),
+                           ("E", extension, protocol.extension_blocks)):
+        _check_blocks(label, name, ids, cap)
+    if set(random_blocks) & set(extension):
+        raise PlanRefused(f"{label}: blocks are in both R and E")
+    if sorted(blocks["S"]) != sorted(analyses["A"]):
         raise PlanRefused(f"{label}: the signal blocks are not one set per class-A Analysis")
-    root = Path(store["root"])
-    for name, digest in store["inputs"].items():
-        file = Path(store["byte_genome"]) if name == "byte_genome" else root / name
-        if not file.is_file():
-            raise PlanRefused(f"{label}: input {file} is missing")
-        if compute_file_sha256(file) != digest:
-            raise PlanRefused(
-                f"{label}: {name} has changed since the plan was drawn: the release is not "
-                "the one approved"
-            )
+    for analysis_id, ids in blocks["S"].items():
+        _check_blocks(label, f"S of {analysis_id}", ids, protocol.signal_blocks)
+        if set(ids) & set(random_blocks):
+            raise PlanRefused(f"{label}: signal blocks of {analysis_id} are in R")
+
+
+def _check_blocks(label: str, name: str, ids: Sequence[str], cap: int) -> None:
+    if len(set(ids)) != len(ids):
+        raise PlanRefused(f"{label}: blocks repeat within {name}")
+    if len(ids) > cap:
+        raise PlanRefused(f"{label}: {name} holds {len(ids)} blocks, over the protocol's {cap}")
+    outside = [b for b in ids if not autosomal(b)]
+    if outside:
+        raise PlanRefused(f"{label}: {name} holds blocks off the autosomes: {outside}")
+
+
+def require_redrawn(entry: Mapping[str, Any], redrawn: Mapping[str, Any]) -> None:
+    """Refused unless every `REDRAWN` field of a plan's Store ``entry`` is the one drawn
+    again from its open release (``redrawn``): the inputs' content and the panel's digest,
+    the exclusions and populations, the selection and its frozen metadata, and the blocks."""
+    changed = [key for key in REDRAWN if entry[key] != redrawn[key]]
+    if changed:
+        raise PlanRefused(
+            f"{entry['label']}: the plan's {changed} are not what the release gives when "
+            "drawn again under the protocol: the release or the plan is not the approved one"
+        )

@@ -14,9 +14,9 @@ production's. The default tolerances are the owner-approved ones (17 Dec 2026). 
 offered for the owner to agree.
 
 Evaluation of real Stores is gated (`evaluate`, `_variable_n_plan.load_plan` and
-`verify_frozen`). The plan, drawn under `PROTOCOL_595`, is read once under its sha256 and
-must be complete, approved and the protocol's, at the running committed engine revision,
-on the input files, panel and frozen Analysis metadata it recorded. Until the owner
+`verify_store`). The plan, drawn under `PROTOCOL_595`, is read once under its sha256 and
+must be complete, approved and the protocol's, at the running committed engine revision;
+each release, drawn again, must give the plan's content digests and selection. Until the owner
 approves the inputs (protocol §11), the harness is exercised only on synthetic fixtures
 (`tests/test_completion_calibration.py`), under a synthetic protocol passed to `main`.
 """
@@ -67,14 +67,15 @@ from benchmarks._variable_n_holdout import (
 )
 from benchmarks._variable_n_plan import (
     PROTOCOL_595,
+    Census,
     PlanRefused,
     Protocol,
     StoreProtocol,
-    analysis_classes,
+    draw_selection,
     input_digests,
     load_plan,
-    select_class,
-    signal_blocks,
+    require_coverage,
+    require_redrawn,
 )
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
@@ -252,19 +253,32 @@ class Harness:
             max_components=self.store.max_components, panel=self.bound.opened,
         )
 
-    def observed_peaks(self, analysis_id: str, block_ids: Sequence[str]) -> dict[str, float]:
-        """An Analysis's largest observed |z| in each block, read by the pinned reader, for
-        the signal stratum (protocol §5): a read of every block named, and no fit."""
-        ai = self.analysis_index(analysis_id)
-        peaks: dict[str, float] = {}
+    def position(self, block_id: str) -> tuple[int, int, int]:
+        """A block's place in the genome: its chromosome's rank in the panel, its start and
+        its end (the signal stratum's tie-break, protocol §5)."""
+        chrom = block_id.split("/", 1)[0]
+        block = self._chromosome(chrom)[0][block_id]
+        ranks = {c: k for k, c in enumerate(panel_chromosomes(
+            self.store.ld_dir, self.store.ancestry, self.bound.opened))}
+        return ranks[chrom], int(block.start_bp), int(block.end_bp)
+
+    def observed_peaks(
+        self, analysis_ids: Sequence[str], block_ids: Sequence[str]
+    ) -> dict[str, dict[str, float]]:
+        """Each Analysis's largest observed |z| in each block, read by the pinned reader, for
+        the signal stratum (protocol §5): one read of every block named, and no fit."""
+        index = {a: self.analysis_index(a) for a in analysis_ids}
+        peaks: dict[str, dict[str, float]] = {a: {} for a in analysis_ids}
         for block_id in block_ids:
             blocks, ceded = self._chromosome(block_id.split("/", 1)[0])
             block = blocks[block_id]
-            task = self._task(block, ceded.get(block_id, frozenset()), [ai], "corrected")
+            task = self._task(block, ceded.get(block_id, frozenset()), list(index.values()),
+                              "corrected")
             _, read = _make_reader(task)(block, block.alids)
-            z = read(ai)[0]
-            if np.isfinite(z).any():
-                peaks[block_id] = float(np.nanmax(np.abs(z)))
+            for analysis_id, ai in index.items():
+                z = read(ai)[0]
+                if np.isfinite(z).any():
+                    peaks[analysis_id][block_id] = float(np.nanmax(np.abs(z)))
         return peaks
 
     def _run(
@@ -882,7 +896,8 @@ def _evaluate_blocks(
     tables = [target_rows(r, classes, "R", min_cor) for rs in runs.values() for r in rs]
     ineligible = {(r.block.block_id, str(r.scheme), names[ai], n, why)
                   for rs in runs.values() for r in rs for ai, n, why in r.ineligible}
-    for analysis_id, blocks in store["blocks"]["S"].items():
+    signal, duplicates = signal_pairs(store["blocks"]["S"], random_blocks)
+    for analysis_id, blocks in signal.items():
         for rule in RULES:
             for scheme in SCHEMES:
                 for r in harness.complete([analysis_id], blocks, rule, scheme):
@@ -898,7 +913,18 @@ def _evaluate_blocks(
         inputs_approved=inputs_approved, ineligible=sorted(ineligible), draws=draws,
         seed=seed,
     )
-    return {**out, "controls_compared": compared}
+    return {**out, "controls_compared": compared, "signal_blocks_in_random": duplicates}
+
+
+def signal_pairs(
+    signal: Mapping[str, Sequence[str]], random_blocks: Sequence[str]
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Each class-A Analysis's signal blocks without those the evaluated random set holds
+    (an extension block can be one), so no target is evidence twice; and those left out."""
+    held = set(random_blocks)
+    kept = {a: [b for b in blocks if b not in held] for a, blocks in signal.items()}
+    dropped = {a: sorted(set(blocks) & held) for a, blocks in signal.items()}
+    return kept, {a: b for a, b in dropped.items() if b}
 
 
 def gate_sensitivity(
@@ -983,8 +1009,9 @@ def frozen_metadata(harness: Harness, analyses: Mapping[str, Sequence[str]]
                     ) -> dict[str, dict[str, Any]]:
     """The predeclared Analysis-level facts of each selected Analysis, as the release
     records them and before anything is hidden: its class, scope and ``sample_size``, its
-    reference N under each rule (`ScoringPlan`) and its Observed MAF Floor. A plan freezes
-    them; evaluation refuses a release whose facts differ (`verify_frozen`)."""
+    reference N under each rule (`ScoringPlan`) and its Observed MAF Floor. These are fixed
+    metadata, read over all of an Analysis's rows as production reads them, never training
+    inputs; a plan freezes them and evaluation draws them again (`verify_store`)."""
     out: dict[str, dict[str, Any]] = {}
     for klass, ids in analyses.items():
         for analysis_id in ids:
@@ -999,87 +1026,52 @@ def frozen_metadata(harness: Harness, analyses: Mapping[str, Sequence[str]]
     return out
 
 
-def verify_frozen(harness: Harness, entry: Mapping[str, Any]) -> None:
-    """Refuse (`PlanRefused`) a release opened for evaluation unless it is the one the plan
-    was drawn on: the same input files, the same bound panel and, for every selected
-    Analysis, the same frozen metadata."""
-    label = entry["label"]
-    found = input_digests(harness.store.root, harness.store.byte_genome, hybrid=harness.hybrid)
-    if found != entry["inputs"]:
-        raise PlanRefused(f"{label}: the release's input files are not the plan's")
-    if harness.bound.inputs.version != entry["panel_version"]:
-        raise PlanRefused(
-            f"{label}: the LD panel is {harness.bound.inputs.version}, not the plan's "
-            f"{entry['panel_version']}"
-        )
-    now = frozen_metadata(harness, entry["analyses"])
-    changed = sorted(a for a in now if now[a] != entry["frozen"].get(a))
-    if changed:
-        raise PlanRefused(
-            f"{label}: the frozen Analysis metadata of {changed} has changed since the plan "
-            "was drawn"
-        )
+def census(harness: Harness) -> Census:
+    """What the release offers a draw: each Analysis with its scope, sample_size, largest
+    stored N over both components and whether production completes it; its blocks in genome
+    order, with their positions; and the observed peaks, read when asked."""
+    reference = harness.plans["corrected"].reference_n
+    rows = [
+        (a.analysis_id, a.sample_size_scope, float(a.sample_size),
+         reference.of(ai) if ai in reference and reference.known(ai) else None,
+         ai in reference)
+        for ai, a in enumerate(harness.analyses)
+    ]
+    blocks = harness.block_ids()
+    position = {b: harness.position(b) for b in blocks}
+    return Census(rows, sorted(blocks, key=position.__getitem__), position,
+                  harness.observed_peaks)
 
 
 def make_plan_store(
     harness: Harness, rule: StoreProtocol, protocol: Protocol, store_no: int
 ) -> dict[str, Any]:
-    """One Store's entry of a plan, **unapproved**, drawn under ``protocol``.
-    - Its classes, by `select_class` under ``rule``'s allocation, forced Analyses and
-      exclusions; "all" takes the whole class.
-    - The protocol's random blocks R, from the autosomes.
-    - Its extension blocks E, outside R, from the seed stream ``[seed, 1, store_no, 1]``
-      (protocol §8).
-    - Up to the protocol's signal blocks per class-A Analysis, outside R and E.
-    - The model (``rule``), the input files' digests, the bound panel's version, and the
-      frozen metadata of every selected Analysis.
-    Only Analyses production completes are drawn."""
-    reference = harness.plans["corrected"].reference_n
-    rows = []
-    for ai, a in enumerate(harness.analyses):
-        if ai not in reference:
-            continue
-        largest = reference.of(ai) if reference.known(ai) else None
-        rows.append((a.analysis_id, a.sample_size_scope, float(a.sample_size), largest))
-    classes = analysis_classes(rows, rule.exclude)
-    analyses: dict[str, list[str]] = {}
-    shortfall: dict[str, int] = {}
-    for k, klass in enumerate(("A", "B", "C")):
-        allocation = rule.allocation[klass]
-        if allocation == "all":
-            analyses[klass], shortfall[klass] = sorted(a for a, _ in classes[klass]), 0
-            continue
-        drawn = select_class(classes[klass], allocation, set(rule.forced.get(klass, ())),
-                             (protocol.seed, 0, store_no, k))
-        analyses[klass], shortfall[klass] = sorted(drawn["selected"]), drawn["shortfall"]
-    autosomal = [b for b in harness.block_ids() if b.split("/", 1)[0] not in ("X", "Y", "MT")]
-    rng = np.random.default_rng([protocol.seed, 1, store_no])
-    take = min(protocol.random_blocks, len(autosomal))
-    random_blocks = sorted(rng.choice(autosomal, take, replace=False).tolist()) if take else []
-    rest = [b for b in autosomal if b not in set(random_blocks)]
-    rng = np.random.default_rng([protocol.seed, 1, store_no, 1])
-    take = min(protocol.extension_blocks, len(rest))
-    extension = sorted(rng.choice(rest, take, replace=False).tolist()) if take else []
-    drawn_blocks = set(random_blocks) | set(extension)
-    signal = {
-        a: signal_blocks(harness.observed_peaks(a, autosomal), drawn_blocks,
-                         protocol.signal_blocks)
-        for a in analyses["A"]
-    }
+    """One Store's entry of a plan, **unapproved**, drawn under ``protocol``
+    (`draw_selection`), with the model (``rule``), the content digests of its inputs, the
+    panel's digest from its own gate and the frozen metadata of every selected Analysis."""
+    drawn = draw_selection(census(harness), rule, protocol, store_no)
     store = harness.store
     return {
         "label": store.label, "root": str(store.root), "ld_dir": str(store.ld_dir),
         "ancestry": store.ancestry, "byte_genome": str(store.byte_genome),
         "max_components": store.max_components, "min_cor": store.min_cor,
         "thresh": store.thresh, "approved": False,
-        "inputs": input_digests(store.root, store.byte_genome, hybrid=harness.hybrid),
-        "panel_version": harness.bound.inputs.version,
+        "inputs": input_digests(store.root, store.byte_genome),
+        "panel_digest": harness.bound.opened.digest,
         "exclude": sorted(rule.exclude),
         "forced": {k: list(v) for k, v in rule.forced.items()},
-        "analyses": analyses, "frozen": frozen_metadata(harness, analyses),
-        "shortfall": shortfall, "population": {k: len(v) for k, v in classes.items()},
-        "blocks": {"R": random_blocks, "E": extension, "S": signal},
+        **drawn, "frozen": frozen_metadata(harness, drawn["analyses"]),
     }
+
+
+def verify_store(
+    harness: Harness, entry: Mapping[str, Any], rule: StoreProtocol, protocol: Protocol,
+    store_no: int,
+) -> None:
+    """Refuse (`PlanRefused`) a release opened for evaluation unless the plan's entry is what
+    it gives when drawn again (`require_redrawn`): its content, byte genome and panel, its
+    exclusions, populations and selection, the frozen metadata and every block."""
+    require_redrawn(entry, make_plan_store(harness, rule, protocol, store_no))
 
 
 # ── Command line ─────────────────────────────────────────────────────────────────────────
@@ -1105,17 +1097,29 @@ def _store_input(label: str, paths: Mapping[str, Any], rule: StoreProtocol) -> S
                       rule.thresh)
 
 
+@contextmanager
+def _verified(entry: Mapping[str, Any], protocol: Protocol) -> Iterator[Harness]:
+    """A plan's Store opened and verified against the plan (`verify_store`)."""
+    label = entry["label"]
+    rule = protocol.stores[label]
+    with open_harness(_store_input(label, entry, rule)) as harness:
+        verify_store(harness, entry, rule, protocol, _store_no(protocol, label))
+        harness.min_eligible = protocol.min_eligible
+        yield harness
+
+
+def _store_no(protocol: Protocol, label: str) -> int:
+    return list(protocol.stores).index(label) + 1
+
+
 def _evaluate(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
-    tol = Tolerances.from_json(args.tolerances) if args.tolerances else Tolerances()
+    tol = protocol.tolerances
     stores = {}
     for entry in plan["stores"]:
-        rule = protocol.stores[entry["label"]]
-        with open_harness(_store_input(entry["label"], entry, rule)) as harness:
-            verify_frozen(harness, entry)
-            harness.min_eligible = protocol.min_eligible
+        with _verified(entry, protocol) as harness:
             stores[entry["label"]] = evaluate_store(
-                harness, entry, tol, draws=args.bootstrap, seed=protocol.seed,
+                harness, entry, tol, draws=tol.bootstrap_draws, seed=protocol.seed,
                 inputs_approved=True,
             )
     return {"stores": stores, "tolerances": tol.to_dict()}
@@ -1126,9 +1130,7 @@ def _zscale(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     scales = [float(c) for c in args.scales.split(",")]
     out: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result"}
     for entry in plan["stores"]:
-        rule = protocol.stores[entry["label"]]
-        with open_harness(_store_input(entry["label"], entry, rule)) as harness:
-            verify_frozen(harness, entry)
+        with _verified(entry, protocol) as harness:
             out[entry["label"]] = gate_sensitivity(harness, entry["analyses"],
                                                    entry["blocks"]["R"], scales)
     return out
@@ -1141,15 +1143,13 @@ def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     if not rev or rev.endswith("-dirty"):
         raise PlanRefused(f"engine revision {rev or 'unknown'}: draw a plan at a commit")
     given = json.loads(Path(args.stores).read_text())
+    require_coverage([paths["label"] for paths in given["stores"]], protocol)
     stores = []
     for paths in given["stores"]:
         label = paths["label"]
-        if label not in protocol.stores:
-            raise PlanRefused(f"{label}: the protocol has no Store {label}")
         rule = protocol.stores[label]
-        store_no = list(protocol.stores).index(label) + 1
         with open_harness(_store_input(label, paths, rule)) as harness:
-            stores.append(make_plan_store(harness, rule, protocol, store_no))
+            stores.append(make_plan_store(harness, rule, protocol, _store_no(protocol, label)))
     return {
         "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
         "seed": protocol.seed, "min_eligible": protocol.min_eligible, "engine_rev": rev,
@@ -1158,8 +1158,8 @@ def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -> None:
-    """The command line. ``protocol`` is `PROTOCOL_595`; only a test passes another, and
-    none is offered on the command line."""
+    """The command line. ``protocol`` is `PROTOCOL_595`, with its tolerances and bootstrap
+    draws; only a test passes another, and none of them is offered on the command line."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
     plan = sub.add_parser("plan", help="draw an unapproved plan under the protocol")
@@ -1169,8 +1169,6 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         p = sub.add_parser(name)
         p.add_argument("--plan", type=Path, required=True)
         p.add_argument("--plan-sha256", required=True)
-    sub.choices["evaluate"].add_argument("--tolerances", type=Path)
-    sub.choices["evaluate"].add_argument("--bootstrap", type=int, default=1000)
     sub.choices["zscale"].add_argument("--scales", default="0.5,1,1.83,3")
     for p in sub.choices.values():
         p.add_argument("--out", type=Path, required=True)

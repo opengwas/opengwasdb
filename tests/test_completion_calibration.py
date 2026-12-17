@@ -709,12 +709,10 @@ def test_a_failing_verdict_names_its_uncertain_measures() -> None:
 
 
 def test_the_default_tolerances_are_the_owner_approved_ones_and_any_change_is_not() -> None:
-    """The owner approved the proposed tolerances on 17 Dec 2026 (#595). The defaults carry
-    that approval. A configured change keeps its values, names what differs and is not
-    approved. Complete passing evidence then stays INCONCLUSIVE, since the gates are not
-    the agreed ones. A recorded result's `to_dict` reads back as the same tolerances."""
-    import json
-
+    """The owner approved the proposed tolerances on 17 Dec 2026 (#595), with the protocol's
+    1,000 bootstrap draws. The defaults carry that approval. A configured change keeps its
+    values, names what differs and is not approved. Complete passing evidence then stays
+    INCONCLUSIVE, since the gates are not the agreed ones."""
     from benchmarks._variable_n_holdout import Tolerances, verdict
 
     agreed = Tolerances()
@@ -726,21 +724,18 @@ def test_the_default_tolerances_are_the_owner_approved_ones_and_any_change_is_no
     assert (agreed.coverage_high, agreed.coverage_mid) == (0.92, 0.80)
     assert (agreed.false_hit_share, agreed.min_imputed_hits) == (0.05, 20)
     assert (agreed.min_band_targets, agreed.min_band_clusters, agreed.min_band_analyses,
-            agreed.full_n) == (200, 5, 3, 0.9)
+            agreed.full_n, agreed.bootstrap_draws) == (200, 5, 3, 0.9, 1000)
 
-    looser = Tolerances(over_high=0.08, error={"scattered": 0.05, "contiguous": 0.10})
+    looser = Tolerances(over_high=0.08, error={"scattered": 0.05, "contiguous": 0.10},
+                        bootstrap_draws=0)
     assert looser.approval["approved"] is False
-    assert looser.approval["differs"] == ["error", "over_high"]
+    assert looser.approval["differs"] == ["bootstrap_draws", "error", "over_high"]
 
     passing = dict.fromkeys(("T1", "T2", "T3", "T4", "T5", "T6"), "pass")
     for tol, want in ((agreed, "PASS"), (looser, "INCONCLUSIVE")):
         out = verdict(passing, controls_identical=True, inputs_approved=True,
                       tolerances_approved=tol.approval["approved"], uncertain=[])
         assert out["verdict"] == want
-
-    path = Path(__import__("tempfile").mkdtemp()) / "tol.json"
-    path.write_text(json.dumps(looser.to_dict()))
-    assert Tolerances.from_json(path) == looser
 
 
 def test_the_extension_is_called_for_by_a_material_band_whatever_else_fails() -> None:
@@ -790,6 +785,17 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
     with pytest.raises(ValueError, match="extension"):
         driver.evaluate_store(harness, {"blocks": {"R": [], "S": {}}}, Tolerances(), draws=0,
                               seed=595, inputs_approved=True)
+
+
+def test_a_signal_block_the_extension_also_drew_is_evaluated_once() -> None:
+    """S is drawn outside R only (protocol §5), so an extension block can be a signal block
+    too; once R is extended, its pairs are R's alone and the S copy is left out, named."""
+    from benchmarks.benchmark_completion_calibration_variable_n import signal_pairs
+
+    signal = {"lown": ["3/d", "4/e"], "high": ["4/e"]}
+    assert signal_pairs(signal, ["1/b"]) == ({"lown": ["3/d", "4/e"], "high": ["4/e"]}, {})
+    assert signal_pairs(signal, ["1/b", "3/d"]) == (
+        {"lown": ["4/e"], "high": ["4/e"]}, {"lown": ["3/d"]})
 
 
 # ── The summary: populations, intervals, paired rules (protocol §6-§8) ───────────────────
@@ -916,13 +922,13 @@ def test_controls_are_evidence_only_when_both_classes_were_compared() -> None:
 
 def test_analyses_fall_into_classes_by_scope_and_largest_n() -> None:
     """A: keeps per-variant N and its largest differs from its sample_size; B: keeps N and
-    its largest equals it; C: keeps none. Excluded Analyses are in no class."""
+    its largest equals it; C: keeps none."""
     from benchmarks._variable_n_plan import analysis_classes
 
     rows = [("a1", "variant_level", 99_432.0, 29_612.0), ("a2", "variant_level", 19_133.0,
             19_500.0), ("b", "variant_level", 99_432.0, 99_432.0), ("c", "analysis_level",
-            5_000.0, None), ("x", "variant_level", 1_000.0, 14.0)]
-    got = analysis_classes(rows, exclude={"x"})
+            5_000.0, None)]
+    got = analysis_classes(rows)
     assert got == {"A": [("a1", 29_612 / 99_432), ("a2", 19_500 / 19_133)],
                    "B": [("b", 1.0)], "C": [("c", 1.0)]}
 
@@ -967,13 +973,23 @@ def test_the_protocol_pins_the_approved_selection_and_model() -> None:
     assert dict(eas.allocation) == {"A": "all", "B": 5, "C": 6}
     assert dict(afr.allocation) == {"A": (2, 1, 0, 2), "B": 3, "C": 6}
     assert {(s.min_cor, s.thresh) for s in p.stores.values()} == {(0.7, 0.9)}
+    assert p.tolerances.approval["approved"] and p.tolerances.bootstrap_draws == 1000
 
 
-def test_signal_blocks_are_the_strongest_outside_the_random_set() -> None:
+def test_signal_blocks_are_the_strongest_outside_the_random_set_ties_by_position() -> None:
+    """Walked by descending peak |z| outside R; equal peaks go in genome order (chromosome
+    rank, then start), not in the order of their ids: chromosome 2 before 10, and a block
+    starting at 900 before one at 1,000, though "10/" and "1/1000" sort first as text."""
     from benchmarks._variable_n_plan import signal_blocks
 
     peaks = {"1/a": 9.0, "1/b": 12.0, "2/c": 3.0, "2/d": 12.0, "3/e": 7.0}
-    assert signal_blocks(peaks, exclude={"2/d"}, k=3) == ["1/b", "1/a", "3/e"]
+    position = {b: (int(b[0]), k) for k, b in enumerate(sorted(peaks))}
+    assert signal_blocks(peaks, position, exclude={"2/d"}, k=3) == ["1/b", "1/a", "3/e"]
+    tied = {"10/0-5": 8.0, "2/0-5": 8.0, "1/1000-1100": 8.0, "1/900-1000": 8.0}
+    order = {"1/900-1000": (0, 900), "1/1000-1100": (0, 1000), "2/0-5": (1, 0),
+             "10/0-5": (9, 0)}
+    assert signal_blocks(tied, order, exclude=set(), k=3) == [
+        "1/900-1000", "1/1000-1100", "2/0-5"]
 
 
 def _fixture_protocol(document: Path) -> object:
@@ -984,7 +1000,7 @@ def _fixture_protocol(document: Path) -> object:
 
     return Protocol(
         name="synthetic", document_sha256=compute_file_sha256(document), seed=595,
-        min_eligible=4, random_blocks=1, extension_blocks=40, signal_blocks=1,
+        min_eligible=4, random_blocks=2, extension_blocks=2, signal_blocks=1,
         stores={"EUR": StoreProtocol("EUR", None, {"A": (0, 0, 0, 0), "B": 1, "C": 1},
                                      forced={"A": ("lown",)}, exclude=frozenset({"x1", "x2"}))},
     )
@@ -1003,18 +1019,19 @@ def _fake_plan(tmp_path: Path) -> tuple[dict, object]:
     protocol = _fixture_protocol(tmp_path / "protocol.md")
     plan = {
         "protocol": {"name": "synthetic", "document_sha256": protocol.document_sha256},
-        "seed": 595, "min_eligible": 4, "engine_rev": "abc", "engine_dirty": False,
+        "seed": 595, "min_eligible": 4, "engine_rev": "abc",
         "stores": [{
             "label": "EUR", "root": str(root), "ld_dir": str(tmp_path), "ancestry": "EUR",
             "byte_genome": str(tmp_path / "genome.bytes"), "max_components": None,
             "min_cor": 0.7, "thresh": 0.9, "approved": True,
-            "inputs": input_digests(root, tmp_path / "genome.bytes", hybrid=False),
-            "panel_version": "v", "exclude": ["x1", "x2"], "forced": {"A": ["lown"]},
+            "inputs": input_digests(root, tmp_path / "genome.bytes"),
+            "panel_digest": "p", "exclude": ["x1", "x2"], "forced": {"A": ["lown"]},
+            "excluded": {"x1": "excluded by the protocol", "gone": "not completed"},
             "analyses": {"A": ["lown"], "B": ["even"], "C": ["flat"]},
             "frozen": {a: {"class": k} for k, a in (("A", "lown"), ("B", "even"),
                                                     ("C", "flat"))},
             "shortfall": {"A": 0, "B": 0, "C": 0}, "population": {"A": 1, "B": 1, "C": 1},
-            "blocks": {"R": ["1/b"], "E": [], "S": {"lown": []}},
+            "blocks": {"R": ["1/b", "2/c"], "E": ["3/d"], "S": {"lown": ["3/d"]}},
         }],
     }
     return plan, protocol
@@ -1036,33 +1053,49 @@ def _tampered(plan: dict, change: Callable[[dict, dict], object]) -> dict:
     return out
 
 
-#: Each way a plan is not the approved one, and the word its refusal names.
+#: Each way a plan is not the approved one, and the word its refusal names. Signal blocks
+#: may be extension blocks (S is drawn outside R only; evaluation counts a pair once).
 _REFUSED = {
     "unapproved": (lambda p, s: s.update(approved=False), "approved"),
     "incomplete": (lambda p, s: s.pop("frozen"), "frozen"),
     "no-blocks-E": (lambda p, s: s["blocks"].pop("E"), "blocks"),
+    "no-release-digest": (lambda p, s: s["inputs"].pop("release"), "release"),
     "other-protocol": (lambda p, s: p["protocol"].update(document_sha256="0" * 64),
                        "protocol"),
     "other-seed": (lambda p, s: p.update(seed=1), "seed"),
     "other-engine": (lambda p, s: p.update(engine_rev="def"), "revision"),
     "other-cap": (lambda p, s: s.update(max_components=500), "max_components"),
     "other-gate": (lambda p, s: s.update(min_cor=0.6), "min_cor"),
-    "unknown-store": (lambda p, s: s.update(label="SAS"), "SAS"),
+    "no-ancestry": (lambda p, s: p.update(stores=[]), "ancestry"),
+    "ancestry-twice": (lambda p, s: p["stores"].append(dict(s)), "ancestry"),
+    "unknown-store": (lambda p, s: s.update(label="SAS"), "ancestry"),
     "exclusions-dropped": (lambda p, s: s.update(exclude=["x1"]), "exclude"),
     "excluded-selected": (lambda p, s: s["analyses"]["C"].append("x1"), "excluded"),
+    "unfit-selected": (lambda p, s: s["analyses"]["C"].append("gone"), "excluded"),
     "forced-missing": (lambda p, s: s["analyses"].update(A=["other"]), "forced"),
     "no-class-B": (lambda p, s: s["analyses"].update(B=[]), "class B"),
     "no-class-C": (lambda p, s: s["analyses"].update(C=[]), "class C"),
+    "in-two-classes": (lambda p, s: s["analyses"].update(C=["flat", "even"]), "twice"),
     "unfrozen-analysis": (lambda p, s: s["frozen"].pop("even"), "frozen"),
+    "frozen-other-class": (lambda p, s: s["frozen"]["even"].update({"class": "C"}),
+                           "frozen"),
     "signal-not-A": (lambda p, s: s["blocks"].update(S={}), "signal"),
+    "signal-in-R": (lambda p, s: s["blocks"]["S"].update(lown=["1/b"]), "in R"),
+    "R-in-E": (lambda p, s: s["blocks"].update(E=["1/b"]), "both R and E"),
+    "R-repeated": (lambda p, s: s["blocks"].update(R=["1/b", "1/b"]), "repeat"),
+    "S-repeated": (lambda p, s: s["blocks"]["S"].update(lown=["3/d", "3/d"]), "repeat"),
+    "R-over-count": (lambda p, s: s["blocks"].update(R=["1/b", "2/c", "4/e"]), "over"),
+    "X-block": (lambda p, s: s["blocks"].update(R=["1/b", "X/x"]), "autosomes"),
 }
 
 
 @pytest.mark.parametrize("case", sorted(_REFUSED))
 def test_evaluation_refuses_a_plan_that_is_not_the_approved_one(tmp_path: Path, case: str) -> None:
     """The plan is read under its recorded sha256 and must be complete and agree with the
-    protocol: its document, seed, model, exclusions, forced and control Analyses, frozen
-    Analysis metadata and the engine revision. Each departure stops evaluation, by name."""
+    protocol: every ancestry once, its document, seed, model, exclusions, forced and control
+    Analyses, classes disjoint, frozen metadata of each Analysis's own class, unique
+    autosomal blocks with R, E and each S apart as drawn, and the engine revision. Each
+    departure stops evaluation, by name."""
     from benchmarks._variable_n_plan import PlanRefused, load_plan
 
     plan, protocol = _fake_plan(tmp_path)
@@ -1074,12 +1107,11 @@ def test_evaluation_refuses_a_plan_that_is_not_the_approved_one(tmp_path: Path, 
         load_plan(path, digest, protocol, "abc")
 
 
-def test_evaluation_refuses_a_plan_without_its_hash_or_on_changed_inputs(
+def test_evaluation_refuses_a_plan_without_its_hash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No hash, a wrong one, or a blank running revision stops evaluation; so does an input
-    file that changed or went missing after the plan was drawn. The plan file is read once:
-    the bytes hashed are the bytes parsed."""
+    """No hash, a wrong one, or a blank running revision stops evaluation. The plan file is
+    read once: the bytes hashed are the bytes parsed."""
     import json
 
     from benchmarks._variable_n_plan import PlanRefused, load_plan
@@ -1107,15 +1139,6 @@ def test_evaluation_refuses_a_plan_without_its_hash_or_on_changed_inputs(
 
     monkeypatch.setattr(Path, "read_bytes", read_then_swap)
     assert load_plan(path, digest, protocol, "abc")["stores"][0]["approved"] is True
-    monkeypatch.undo()
-    digest = _write(path, plan)
-    root = Path(plan["stores"][0]["root"])
-    (root / "analyses.tsv").write_text("analysis_id\nlown\neven\n")
-    with pytest.raises(PlanRefused, match="analyses.tsv"):
-        load_plan(path, digest, protocol, "abc")
-    (root / "analyses.tsv").unlink()
-    with pytest.raises(PlanRefused, match="missing"):
-        load_plan(path, digest, protocol, "abc")
 
 
 # ── End to end, on the synthetic weighted study ──────────────────────────────────────────
@@ -1193,18 +1216,21 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
         (0, "tags after masking"), (1, "tags after masking")]
 
 
-def test_evaluation_refuses_a_release_that_is_not_the_one_planned(
+def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
     genome: Path, tmp_path: Path
 ) -> None:
-    """A plan entry is drawn on the release (`make_plan_store`), then the release is opened
-    again as evaluation opens it (`verify_frozen`): accepted as drawn; refused with a panel
-    of another version, with an Analysis's frozen metadata changed, or once its analyses.tsv
-    has been rewritten, even to a value the plan never read."""
+    """A plan entry is drawn on the release (`make_plan_store`), then drawn again from the
+    release as evaluation opens it (`verify_store`): accepted as drawn; refused when the
+    entry's panel digest, frozen metadata, classes, populations, exclusions or blocks are not
+    what the release gives, so a plan's word is never taken for its own membership; and
+    refused once one Z cell of the payload is rewritten, which no manifest or analyses.tsv
+    records."""
     import copy
+
+    import zarr
 
     from benchmarks import benchmark_completion_calibration_variable_n as driver
     from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
-    from tests.cpra_stores import set_analyses_cells
 
     source, panel = _study(tmp_path / "study", genome, control_b=True)
     rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})
@@ -1213,19 +1239,32 @@ def test_evaluation_refuses_a_release_that_is_not_the_one_planned(
     with driver.open_harness(store) as harness:
         entry = driver.make_plan_store(harness, rule, protocol, 1)
         assert entry["frozen"]["lown"]["observed_maf_floor"] is not None, "fixture: a floor"
-        driver.verify_frozen(harness, entry)
+        assert entry["analyses"] == {"A": ["lown"], "B": ["even"], "C": ["flat"]}
+        driver.verify_store(harness, entry, rule, protocol, 1)
+
+        def swap(e: dict) -> None:
+            e["analyses"].update(B=["flat"], C=["even"])
+            e["frozen"]["flat"]["class"], e["frozen"]["even"]["class"] = "B", "C"
+
         for change, word in (
-            (lambda e: e.update(panel_version="other"), "LD panel"),
+            (lambda e: e.update(panel_digest="other"), "panel_digest"),
             (lambda e: e["frozen"]["lown"].update(observed_maf_floor=0.5), "frozen"),
             (lambda e: e["frozen"]["even"]["reference_n"].update(corrected=1.0), "frozen"),
+            (swap, "analyses"),
+            (lambda e: e["population"].update(B=5), "population"),
+            (lambda e: e["excluded"].update(flat="not completed by production"), "excluded"),
+            (lambda e: e["blocks"].update(R=[], E=entry["blocks"]["R"]), "blocks"),
         ):
             tampered = copy.deepcopy(entry)
             change(tampered)
             with pytest.raises(PlanRefused, match=word):
-                driver.verify_frozen(harness, tampered)
-    set_analyses_cells(source, "sample_size", "30000", only="flat")
-    with driver.open_harness(store) as harness, pytest.raises(PlanRefused, match="input files"):
-        driver.verify_frozen(harness, entry)
+                driver.verify_store(harness, tampered, rule, protocol, 1)
+    z = zarr.open_group(source / "data.zarr", mode="r+")["z"]
+    before = int(z[0, 0])
+    z[0, 0] = before + 1
+    assert int(z[0, 0]) == before + 1, "fixture: one stored Z code rewritten"
+    with driver.open_harness(store) as harness, pytest.raises(PlanRefused, match="inputs"):
+        driver.verify_store(harness, entry, rule, protocol, 1)
 
 
 def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
@@ -1239,28 +1278,34 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     - Thin evidence gives INCONCLUSIVE under the approved tolerances, never PASS.
     - The same plan evaluates to the same numbers twice.
     - The z-scale run counts every pair, by class."""
+    import dataclasses
     import hashlib
     import json
 
     from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_holdout import Tolerances
     from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
 
     monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
     source, panel = _study(tmp_path / "study", genome, control_b=True)
+    rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})
     protocol = Protocol(
         name="synthetic", document_sha256="0" * 64, seed=595, min_eligible=4,
-        random_blocks=1, extension_blocks=40, signal_blocks=1,
-        stores={"EUR": StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})},
+        random_blocks=1, extension_blocks=40, signal_blocks=1, stores={"EUR": rule},
+        tolerances=Tolerances(bootstrap_draws=20),
     )
 
-    def main(argv: list[str]) -> None:
-        driver.main(argv, protocol=protocol)
+    def main(argv: list[str], under: Protocol = protocol) -> None:
+        driver.main(argv, protocol=under)
 
     stores = tmp_path / "stores.json"
     stores.write_text(json.dumps({"stores": [{
         "label": "EUR", "root": str(source), "ld_dir": str(panel), "byte_genome": str(genome),
     }]}))
     plan_path = tmp_path / "plan.json"
+    two = dataclasses.replace(protocol, stores={"EUR": rule, "AFR": rule})
+    with pytest.raises(PlanRefused, match="ancestry"):
+        main(["plan", "--stores", str(stores), "--out", str(plan_path)], two)
     main(["plan", "--stores", str(stores), "--out", str(plan_path)])
     plan = json.loads(plan_path.read_text())
     assert plan["engine_rev"] == "abc" and plan["protocol"]["name"] == "synthetic"
@@ -1269,26 +1314,30 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     assert entry["analyses"] == {"A": ["lown"], "B": ["even"], "C": ["flat"]}
     assert entry["frozen"]["lown"]["reference_n"] == {"old": 40000.0, "corrected": 10000.0}
     assert entry["frozen"]["even"]["reference_n"] == {"old": 10000.0, "corrected": 10000.0}
-    assert set(entry["inputs"]) == {"manifest.json", "analyses.tsv", "byte_genome"}
+    assert set(entry["inputs"]) == {"release", "byte_genome"} and entry["panel_digest"]
     # One block in the panel: R takes it, so the extension and the signal set are empty.
     assert entry["blocks"] == {"R": ["1/100001-100021"], "E": [], "S": {"lown": []}}
     out = tmp_path / "result.json"
 
-    def evaluate() -> dict:
+    def evaluate(*extra: str) -> dict:
         digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
         main(["evaluate", "--plan", str(plan_path), "--plan-sha256", digest,
-              "--bootstrap", "20", "--out", str(out)])
+              "--out", str(out), *extra])
         return json.loads(out.read_text())
 
     with pytest.raises(PlanRefused, match="approved"):
         evaluate()
     entry["approved"] = True
     plan_path.write_text(json.dumps({**plan, "stores": [entry]}))
+    # The draws and tolerances are the protocol's alone: the command line takes neither.
+    for extra in (("--bootstrap", "0"), ("--tolerances", str(stores))):
+        with pytest.raises(SystemExit):
+            evaluate(*extra)
     first, second = evaluate(), evaluate()
     result = first["stores"]["EUR"]
     assert result == second["stores"]["EUR"]
-    assert first["tolerances"]["approval"]["approved"] is True
-    assert result["verdict"]["tolerances_approved"] is True
+    assert first["tolerances"]["approval"]["differs"] == ["bootstrap_draws"]
+    assert result["verdict"]["tolerances_approved"] is False
     # Seven observed rows each: ceil(0.2 x 7) = 2 hidden per Analysis, scheme and rule.
     assert result["targets"] == 3 * 2 * 2 * 2
     assert len(result["fill_coverage"]) == 2 * 2 * 3, "rule x scheme x class"

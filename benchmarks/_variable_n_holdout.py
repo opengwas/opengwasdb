@@ -15,7 +15,6 @@ import hashlib
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -161,8 +160,9 @@ RULING = (
 
 @dataclass(frozen=True)
 class Tolerances:
-    """The tolerances of protocol §8. The defaults are the owner-approved ones (decision D1,
-    `RULING`). They are configurable, and every result records them with their `approval`."""
+    """The tolerances of protocol §8 and its bootstrap draws. The defaults are the
+    owner-approved ones (decision D1, `RULING`). Only a protocol sets them (the command line
+    offers none), and every result records them with their `approval`."""
 
     #: T1: overstatement (predicted - achieved) for bands from 0.8, and from 0.5 to 0.8;
     #: understatement in either.
@@ -194,6 +194,8 @@ class Tolerances:
     #: Verdict targets: n_obs / N_ref at least this (decision D2), panel MAF at least this.
     full_n: float = 0.9
     maf_min: float = 0.01
+    #: The cluster-bootstrap draws every interval is taken over (protocol §8).
+    bootstrap_draws: int = 1000
 
     @property
     def approval(self) -> dict[str, Any]:
@@ -202,17 +204,6 @@ class Tolerances:
             f.name for f in fields(self) if getattr(self, f.name) != getattr(_APPROVED, f.name)
         )
         return {"approved": not differs, "differs": differs, "ruling": RULING}
-
-    @classmethod
-    def from_json(cls, path: Path) -> Tolerances:
-        """Tolerances from a JSON object of fields, as `to_dict` writes it; its recorded
-        `approval` is ignored and recomputed."""
-        data = json.loads(Path(path).read_text())
-        data.pop("approval", None)
-        for key in ("se_ratio", "beta_slope"):
-            if key in data:
-                data[key] = tuple(data[key])
-        return cls(**data)
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
