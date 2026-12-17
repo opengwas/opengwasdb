@@ -1277,6 +1277,54 @@ reproduces only while one exists.
 
 ---
 
+### `benchmark_completion_calibration_variable_n.py` (#595)
+
+Calibrates variable-N Reference Completion with held-out observed associations. For each
+selected Analysis and LD block of an **Observed-Only** release, it hides a fifth of the
+observed rows. The holdouts are scattered or in windows of 40 consecutive rows, and both
+schemes run on every pair. The production completion (`completion.block.run_block`, through
+the pinned Dense reader) imputes them under two reference-N rules on the same holdouts:
+- `old`: `sample_size`;
+- `corrected`: the largest stored N over both components.
+
+The fills are compared with the hidden truths:
+- achieved against predicted r2 by band;
+- SE on the reference-N scale;
+- beta slope;
+- interval coverage and, apart from it, fill coverage (filled, below floor, gated,
+  undefined r, unscored);
+- false and missed hits.
+
+The measures are split by N stratum and class:
+- A: reference N changed;
+- B: reference N unchanged;
+- C: no N, the controls.
+
+A control whose answer differs between the rules stops the run. The z-scale sensitivity
+(`zscale`) is reported apart from accuracy. Helpers: `_variable_n_holdout.py` (holdout,
+masking, comparisons, proposed tolerances, offered verdict) and `_variable_n_plan.py`
+(selection, the evaluation gate).
+
+**The tolerances are proposed, not approved, and the verdict is offered for the owner's
+agreement.** The protocol and its open decisions are in the #579 orchestration notes
+(`notes/595-protocol.md`). `evaluate` and `zscale` stop unless all of these hold:
+- the plan's sha256 is given and matches;
+- every Store in it is marked approved;
+- each Store holds the manifest the plan names.
+
+`plan` writes an unapproved draft. **Usage**, once the owner has approved the inputs:
+
+```bash
+H=benchmarks/benchmark_completion_calibration_variable_n.py
+pixi run -e dev python $H plan --spec spec.json --out plan.json      # unapproved draft
+pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
+pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
+```
+
+It has been run only on the synthetic fixtures of `tests/test_completion_calibration.py`.
+
+---
+
 ### `measure_pilot_releases.py`
 
 Records, for each Store Release named on the command line, what the #117
