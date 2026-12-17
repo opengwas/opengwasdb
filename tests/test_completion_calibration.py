@@ -335,3 +335,91 @@ def test_a_verdict_passes_only_on_complete_evidence(
     out = verdict(evidence, controls_identical=controls, inputs_approved=inputs)
     assert out["verdict"] == want
     assert "owner" in out["status"]
+
+
+# ── The plan: selection and the evaluation gate (protocol §5, §10) ───────────────────────
+
+
+def test_analyses_fall_into_classes_by_scope_and_largest_n() -> None:
+    """A: keeps per-variant N and its largest differs from its sample_size; B: keeps N and
+    its largest equals it; C: keeps none. Excluded Analyses are in no class."""
+    from benchmarks._variable_n_plan import analysis_classes
+
+    rows = [("a1", "variant_level", 99_432.0, 29_612.0), ("a2", "variant_level", 19_133.0,
+            19_500.0), ("b", "variant_level", 99_432.0, 99_432.0), ("c", "analysis_level",
+            5_000.0, None), ("x", "variant_level", 1_000.0, 14.0)]
+    got = analysis_classes(rows, exclude={"x"})
+    assert got == {"A": [("a1", 29_612 / 99_432), ("a2", 19_500 / 19_133)],
+                   "B": [("b", 1.0)], "C": [("c", 1.0)]}
+
+
+def test_selection_fills_each_stratum_carries_a_shortfall_on_and_keeps_forced_analyses() -> None:
+    """A wants 3, 3, 1 and 1 from the ratio strata [0, 0.5), [0.5, 0.95), [0.95, 1) and
+    (1, inf), which hold 1, 5, 0 and 2: the first gives its one and carries 2 on, the
+    second gives all 5, the third none and carries 1 on, the last its 2: eight in all. A
+    forced Analysis is drawn first and counts against its stratum. The same seed draws the
+    same Analyses."""
+    from benchmarks._variable_n_plan import select_class
+
+    population = [("s0", 0.3), *[(f"s1-{i}", 0.7) for i in range(5)], ("s3a", 1.2), ("s3b", 1.5)]
+    allocation = [3, 3, 1, 1]
+    first = select_class(population, allocation, forced={"s1-4"}, seed=(595, 0, 1))
+    assert sorted(first["selected"]) == sorted(
+        ["s0", *[f"s1-{i}" for i in range(5)], "s3a", "s3b"])
+    assert first["shortfall"] == 0
+    small = select_class(population, [1, 1, 0, 0], forced={"s1-4"}, seed=(595, 0, 1))
+    assert "s1-4" in small["selected"] and len(small["selected"]) == 2
+    assert small == select_class(population, [1, 1, 0, 0], forced={"s1-4"}, seed=(595, 0, 1))
+
+
+def test_signal_blocks_are_the_strongest_outside_the_random_set() -> None:
+    from benchmarks._variable_n_plan import signal_blocks
+
+    peaks = {"1/a": 9.0, "1/b": 12.0, "2/c": 3.0, "2/d": 12.0, "3/e": 7.0}
+    assert signal_blocks(peaks, exclude={"2/d"}, k=3) == ["1/b", "1/a", "3/e"]
+
+
+def _plan(tmp_path: Path, *, approved: bool = True) -> tuple[Path, str]:
+    import hashlib
+    import json
+
+    root = tmp_path / "store.opengwasdb"
+    root.mkdir(exist_ok=True)
+    (root / "manifest.json").write_text('{"store_id": "x"}')
+    plan = {
+        "protocol": "notes/595-protocol.md", "seed": 595, "stores": [{
+            "label": "EUR", "root": str(root), "ld_dir": str(tmp_path), "ancestry": "EUR",
+            "byte_genome": str(tmp_path / "g"), "max_components": 200,
+            "manifest_sha256": hashlib.sha256(b'{"store_id": "x"}').hexdigest(),
+            "approved": approved, "analyses": {"A": [], "B": [], "C": []},
+            "blocks": {"R": [], "S": {}},
+        }],
+    }
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_evaluation_stops_without_the_plan_hash_its_approval_or_its_inputs(
+    tmp_path: Path,
+) -> None:
+    """The plan is read only under its recorded sha256, with every input approved, present
+    and holding the manifest the plan names; each lack stops evaluation, by name."""
+    from benchmarks._variable_n_plan import PlanRefused, load_plan
+
+    path, digest = _plan(tmp_path)
+    assert load_plan(path, digest)["stores"][0]["label"] == "EUR"
+    with pytest.raises(PlanRefused, match="sha256"):
+        load_plan(path, None)
+    with pytest.raises(PlanRefused, match="sha256"):
+        load_plan(path, "0" * 64)
+    unapproved, digest2 = _plan(tmp_path, approved=False)
+    with pytest.raises(PlanRefused, match="approved"):
+        load_plan(unapproved, digest2)
+    path, digest = _plan(tmp_path)
+    (tmp_path / "store.opengwasdb" / "manifest.json").write_text('{"store_id": "y"}')
+    with pytest.raises(PlanRefused, match="manifest"):
+        load_plan(path, digest)
+    (tmp_path / "store.opengwasdb" / "manifest.json").unlink()
+    with pytest.raises(PlanRefused, match="missing"):
+        load_plan(path, digest)
