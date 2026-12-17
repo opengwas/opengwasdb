@@ -79,6 +79,25 @@ def test_normalise_refuses_a_time_or_path_in_a_field_it_does_not_know(
         generator.normalise(release, tmp_path / "build")
 
 
+def test_a_pinned_version_is_what_every_build_reads_and_is_then_restored(
+    generator: ModuleType,
+):
+    """`pinned_version` is what the 0.4.0 build records of its software: the module's
+    `__version__`, read when the completion panel is written, and `installed_version`,
+    which the Clumps writer imported before the pin. Afterwards both are as before."""
+    import opengwasdb.version as installed
+    from opengwasdb.clumps import installed_version as clumps_version
+
+    before = (installed.__version__, installed.installed_version())
+    with generator.pinned_version("pinned-for-test"):
+        from opengwasdb.version import __version__ as read_by_the_panel
+
+        assert read_by_the_panel == "pinned-for-test"
+        assert clumps_version() == "pinned-for-test"
+        assert installed.version("numpy") != "pinned-for-test"
+    assert (installed.__version__, installed.installed_version()) == before
+
+
 def _readme_refusals(bundle: Path) -> dict[str, set[tuple[str, str]]]:
     """A bundle `README.md`'s table of what `ogdb validate` fails: release -> (rule, target)."""
     readme = (bundle / "README.md").read_text(encoding="utf-8")

@@ -190,6 +190,13 @@ re-stamped (`pin_build_record`: `2026-11-24T00:00:00Z`, `store-reader-contract`)
 any release is clumped against it, so the hash the Clumps record is the committed
 record's. `opengwasdb ld validate` passes both, placed.
 
+The releases themselves are built as by software of version `store-reader-contract`
+(`../generate.py`, `pinned_version`): the completion panel's provenance names the software
+that generated it, and each completed release records the panel's digest over its files, so
+an installed version that names its commit would otherwise change four manifests'
+`ld_panel_digest` and `ld_panel_id`, and the Ragged releases' Clumps record. A fresh install
+at any commit regenerates the same bytes.
+
 The Genotype Store is read through ogquery's `genotype` extra (pgenlib, threadpoolctl),
 which has no Windows wheel, so the contract tests that read it are marked `genotype`, as
 ogquery marks its own, and a suite on Windows skips them.
