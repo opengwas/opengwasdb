@@ -1280,48 +1280,103 @@ reproduces only while one exists.
 ### `benchmark_hybrid_finalisation.py` (#591)
 
 Where a Hybrid completion spends its time after the LD blocks, on bounded worlds that need
-no production data. `_hybrid_world.py` writes each world (a Byte Genome, a dbSNP table, a
+no production data, and the baseline #592-#594 are held to.
+
+**The worlds.** `_hybrid_world.py` writes each world (a Byte Genome, a dbSNP table, a
 panel keyed on read, GWAS-VCFs) and builds its Observed-Only Hybrid with the package's own
 extraction and `build_hybrid_from_vcf_manifest`. A world holds Overflow observations
 crossing onto fills, onto failed and onto skipped cells, an Analysis left Observed-Only by
 name, code-range exceptions, Analyses whose N varies (the narrow `n` grid), off-panel
-controls and enough backbone rows for six 100,000-row shards. `sparse` and `dense` place the
-same blocks across every row shard or inside the first; `no-crossover` is `sparse` with
-its crossover sites off the panel.
+controls and enough backbone rows for six 100,000-row shards. `sparse` and `dense` put the
+blocks across every row shard or inside the first, which also changes every site's values
+and which blocks the fit fills; `no-crossover` leaves the crossover sites off the panel,
+which changes every block's LD problem. Each world is its own workload: the control shows
+the path with no crossovers, and a crossover cost is never a difference between worlds.
+A world's inputs are byte-identical wherever it is built (`inputs_sha256`); a world is
+reused only after every file is read again and found as recorded. The GWAS-VCFs are
+written by the world's own writer, not `tests/pass2_fixtures.write_vcf`: that writer sits
+in the test tree (beside pytest and `extraction_fixtures`), which a benchmark does not
+import, and takes ES where the world writes ES from z.
 
-Each run completes the world with `complete_hybrid_store`, unchanged, in a fresh
+**What is measured.** Each completion runs `complete_hybrid_store`, unchanged, in a fresh
 interpreter with BLAS at one thread. The harness wraps the completion's own functions for
-the run and charges each one exclusively along its call path, so the phases partition the
-wall time: the Dense pass's axis, LD blocks, merge, band write and finalisation; Overflow
-and prior-state reads; mapping and crossover selection; encoding; each plane's write;
-side tables; the `n` grid; records; each index; the Overflow rebuild. Each phase records
-wall and CPU time, the workers' CPU, `/proc/self/io` and the workers' block I/O, and the
-peak RSS of the process tree. The run records the peak scratch, the crossover counts and
-the shards and coordinates `write_shard_cells` touched. The first repetition also records
-the reference #592-#594 compare against: digests of every array and file of the
-completed release, its completion records and Top-Hit Counts, named cells read through the
-Store Reader beside their source values, `validate` and `check-observed-view`. The run
-stops if a worker count's reference differs, or a run exceeds 4 GiB RSS, 4 GiB scratch or
-5 minutes.
+the run and charges each exclusively along its call path, so the phases partition the
+wall time: the Dense pass's axis, LD blocks, merge, band write, finalise and its Dense
+Top-Hit build; Overflow and prior-state reads; mapping and crossover selection; encoding;
+each plane's `write_shard_cells`; side tables; the `n` grid; records; the Dense Top-Hit
+build after the fold, the Overflow's, the hit counts and the Variant Index; the Overflow
+rebuild. Each phase records wall and CPU time, the workers' CPU, `/proc/self/io`, the
+workers' block I/O, the Store's shard writes and their bytes (`count_shard_writes`) and
+the peak RSS of the process tree. Each run's headline figures are its total, its LD block
+time and throughput (imputing Analysis-block pairs a second), its combined finalisation
+(everything after the LD blocks, the Dense pass's band write and index included), its
+Dense index builds and its `analyses.tsv` writes.
+
+**#592's seam** is `store.arrays.write_shard_cells`: it groups a plane's cells by shard,
+reads each touched shard's band, patches it and writes it whole. The harness times it per
+plane, grouping included, and counts its whole-shard writes and bytes per array from the
+Store's recorder. The coordinates it compares cannot be observed without editing it, and
+are not reported. Writes made in a forked Dense pass worker are not recorded.
+
+**The reference.** Each completion's release is judged in its own invocation, then
+deleted. `validate` and `check-observed-view` must pass; every probe must hold the literal
+answer worked from the world's formulas: a fill, the crossovers in a filled block, on a
+floor-skipped cell and in a failed block, a crossover carrying a stored N beside a fill
+with the fallback N, an exception's exact z and SE, an excluded Analysis's crossover and
+its missing target, the off-panel control and an observed tag. The rest is recorded
+decoded (ADR 0080): each array's metadata and decoded values, the `.npy` tables,
+`analyses.tsv`'s rows, `variants.tsv.gz`'s text, the ordered `completion_quality` rows
+(`ReleaseIndex`), both manifests but for `created_at`, each Analysis's Top-Hit Counts.
+Every run's reference must pass alone and equal every other's.
+
+**The budget** is enforced while each invocation (world setup, completion, reference)
+runs: the parent samples the process tree's RSS every 5 ms and the invocation's directory
+every 0.25 s (`TMPDIR` inside it), and kills the process group past 4 GiB RSS, 4 GiB
+scratch or 300 s. A peak shorter than its interval can be missed, so the recorded peaks
+are lower bounds beside their sample counts. Tree RSS counts a page two forks share in
+each, so it can overstate memory, never understate it. Linux only: `/proc/<pid>/statm`,
+`/proc/<pid>/task/<pid>/children`, `/proc/self/io` and `/proc/meminfo`, checked first.
+
+**Retention.** `run` refuses an `--out` or `--logs` that exists and writes each run under a
+new `WORK/runs/<stamp>`; each release is deleted after its reference
+(`--keep-releases` keeps them). Each invocation's log and result stay under `--logs`.
+The record holds the run's argv and a `replay` command with its paths as placeholders.
+
+**Comparing with the baseline.** `compare` holds a candidate record to a baseline, world
+by world and worker count by worker count, and exits non-zero unless it is accepted. It
+refuses a missing world, worker count or repetition, other inputs, a changed answer, a
+failed check, and its ticket's gate; it flags any category or total whose median is
+slower by more than the greater of 10% and 0.3 s; and it calls inconclusive a comparison
+whose runs started at a median load more than twice or under half the baseline's, or one
+whose improvement has ranges that overlap, either needing a rerun of both, paired. The
+gates, from #591's ruling:
+
+| Ticket | Gate |
+|---|---|
+| #592 | the fold's whole-shard writes per array held or reduced; no regression, partitioning included |
+| #593 | one Dense Top-Hit build per run, and the median combined finalisation at least 10% below the baseline's on `sparse` and `dense` at each worker count |
+| #594 | #593's gate still met |
+
+The Increment (`se_exact`) check (#593), interruptions at each declared boundary and the
+work they replay (#594), and splice are not measured here; the comparison lists what it
+cannot settle.
 
 **Output file written to `docs/benchmark-output/`:**
 
 | File | Description |
 |---|---|
-| `opengwasdb_591_hybrid_finalisation.json` | Per workload: dimensions, reference, per-run phases, counters and resources, and each category's min/median/max over repetitions |
+| `opengwasdb_591_hybrid_finalisation_baseline.json` | The baseline: per world, its dimensions, setup, reference and its digest, each run's phases, headline, shard writes, counters and invocation resources, and medians with ranges over repetitions |
 
-**Usage**, on any node. Three repetitions took 40 minutes on 17 Dec 2026, with the worlds
-already under `--work`. Building a world the first time adds about 80 s:
+**Usage**, on a Linux node:
 
 ```bash
-pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py \
-    --work /path/to/scratch/591 --workers 1 2 --reps 3 \
-    --logs /path/to/logs \
-    --out docs/benchmark-output/opengwasdb_591_hybrid_finalisation.json
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py run \
+    --work /path/to/scratch/591 --workers 1 2 --reps 3 --logs /path/to/logs \
+    --out docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py compare \
+    docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json \
+    candidate.json --ticket 592 --out comparison.json
 ```
-
-The worlds are small enough for the LD blocks to stay cheap. They therefore show cost per
-crossover and per touched shard, not OGS-00011's totals. Splice is not run.
 
 ---
 

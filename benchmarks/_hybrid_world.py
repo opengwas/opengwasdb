@@ -22,12 +22,29 @@ small world with the same shapes, built and completed by the package's own build
 - **One off-panel control** after each block: observed in the Overflow, on no panel.
 - **Analyses** ``a00``..: Analysis ``a`` observes no tag of block ``b`` where
   ``(a + b) % 4 == 0``, so its cells there fail to impute and its crossovers land on missing
-  cells; elsewhere they land on fills. The last Analysis is left Observed-Only by name
+  cells. Elsewhere the block is filled only where the fit of its formula z values passes
+  the completion's ``min_cor`` gate (0.7, `impute_z_block`), and the rest fail: about one
+  block in five per Analysis fills, which block depending on the positions, so the
+  ``sparse`` and ``dense`` worlds fill different blocks. The Dense manifest's
+  ``crossover_overwritten`` and the ``completion_quality`` rows record which; the
+  benchmark's probes pair each crossover with a target of the same block and Analysis, so
+  a probe shows what the fold overwrote. The last Analysis is left Observed-Only by name
   (``--not-imputed``). ``a % 3 == 0`` reports a per-row N that varies (the narrow `n`
   grid), ``a % 3 == 1`` a constant N, ``a % 3 == 2`` none. Where ``(a + b) % 5 == 1`` the
   block's first crossover carries an extreme z and SE (code-range exceptions).
 
 Every value is a formula of a site's and an Analysis's index, never a random draw.
+
+The ``sparse`` and ``dense`` worlds differ in more than shard placement: a site's index
+sets its z, EAF and N, so moving the blocks changes the values and which blocks fill. The
+``no-crossover`` control leaves the crossover sites off the panel, which changes every
+block's LD problem and leaves 75,264 Overflow associations against the crossover worlds'
+1,536. It shows the path with no crossovers; subtracting it from a crossover world does not
+isolate the crossovers' cost (#591 ruling).
+
+`build_world` records every file it wrote, by SHA-256 (`world.json`), and reuses a world
+only after reading every file again and finding each unchanged, with this module's own
+source unchanged too; anything else is refused, never rebuilt over.
 """
 
 from __future__ import annotations
@@ -328,8 +345,11 @@ def build_world(root: Path, w: Workload, *, n_workers: int = 1) -> World:
         root, w, genome_path, root / "dbsnp" / "table", source, root / "panel"
     )
     done = root / "world.json"
-    if done.exists() and json.loads(done.read_text()) == w.record():
+    if done.exists():
+        verify_world(root, w)
         return world
+    if root.exists() and any(root.iterdir()):
+        raise SystemExit(f"{root} holds files but no world.json: not a world to reuse or overwrite")
     root.mkdir(parents=True, exist_ok=True)
     genome = write_genome(genome_path, all_sites[-1].pos)
     dbsnp = write_dbsnp(root / "dbsnp", genome, all_sites[:2])
@@ -362,5 +382,54 @@ def build_world(root: Path, w: Workload, *, n_workers: int = 1) -> World:
         manifest, source, variant_reference=reference, byte_genome=genome, dbsnp=dbsnp,
         store_id="OGS-BENCH-591", release_id=w.name, n_workers=n_workers, overwrite=True,
     )
-    done.write_text(json.dumps(w.record()))
+    done.write_text(json.dumps(_world_record(root, w), indent=1, sort_keys=True))
     return world
+
+
+#: The files that are the world's inputs, as the generator wrote them: their digest is the
+#: same wherever and whenever the world is built. The manifests name absolute paths, and
+#: the dbSNP table and the source are what the package's own builders made of the inputs.
+_INPUTS = ("grch38.bytes", "reference.vcf", "a*.vcf", "panel/**/*")
+
+
+def _files(root: Path) -> dict[str, tuple[int, str]]:
+    from opengwasdb.model.digests import compute_file_sha256
+
+    return {
+        path.relative_to(root).as_posix(): (path.stat().st_size, compute_file_sha256(path))
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and path.name != "world.json"
+    }
+
+
+def _inputs(files: dict[str, tuple[int, str]], root: Path) -> list[str]:
+    chosen = {p.relative_to(root).as_posix() for g in _INPUTS for p in root.glob(g)}
+    return sorted(name for name in files if name in chosen)
+
+
+def _world_record(root: Path, w: Workload) -> dict[str, object]:
+    from opengwasdb.model.digests import compute_file_sha256, files_sha256
+
+    files = _files(root)
+    inputs = _inputs(files, root)
+    return {
+        "workload": w.record(),
+        "generator_sha256": compute_file_sha256(Path(__file__)),
+        "inputs_sha256": files_sha256((n, files[n][0], files[n][1]) for n in inputs),
+        "n_inputs": len(inputs),
+        "files": {name: list(entry) for name, entry in files.items()},
+    }
+
+
+def verify_world(root: Path, w: Workload) -> dict[str, object]:
+    """``root``'s world record, after reading every file again: refused unless the
+    workload, this generator's source and every file's size and digest are as recorded."""
+    recorded = json.loads((root / "world.json").read_text())
+    found = _world_record(root, w)
+    for key in ("workload", "generator_sha256", "files"):
+        if recorded.get(key) != found[key]:
+            raise SystemExit(
+                f"{root}: the world's {key} differs from its world.json; build it again "
+                "under a fresh --work"
+            )
+    return found

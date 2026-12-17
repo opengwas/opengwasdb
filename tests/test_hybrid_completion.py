@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import shutil as file_ops
+import time
 from pathlib import Path
 
 import numpy as np
@@ -289,17 +290,25 @@ def test_a_crossover_folds_its_observation_and_every_count_follows_it(tmp_path: 
     trait_a's real observation (ES:SE=1.2:0.3, ALT>REF, so z=-4.0). The fold carries the
     observation into the Dense Component, not an imputed guess (#99); the rebuilt 5e-4 tier
     holds it and every Top-Hit Count is the final tiers' (#509); and the result, the manifest
-    and the arrays report the same counts (#130). Each was a silent wrong answer."""
+    and the arrays report the same counts (#130). Each was a silent wrong answer.
+
+    The completion runs under #591's benchmark ledger, which must change none of that: its
+    phases partition the run, it counts each Dense Top-Hit build apart (the Dense pass's,
+    then the one after the fold, #593), and the fold's one crossover is one whole-shard
+    write per plane, as the Store's own recorder saw it (#592)."""
+    from benchmarks import benchmark_hybrid_finalisation as bench
     from opengwasdb.store_reader.csr import RaggedCSRReader
     from opengwasdb.store_reader.release import release_arrays
     from opengwasdb.store_reader.top_hits import index_group, threshold_key, tier_arrays
     from opengwasdb.variants.axis import VariantAxis
 
     dst = tmp_path / "dst.opengwasdb"
-    result = complete_hybrid_store(
-        _build_source(tmp_path), dst, PanelSource(_make_ld_panel_with_crossover(tmp_path)),
-        CompletionOptions(min_cor=0.0, thresh=0.9),
-    )
+    source, panel = _build_source(tmp_path), _make_ld_panel_with_crossover(tmp_path)
+    started = time.perf_counter()
+    result, ledger = bench.measure(lambda: complete_hybrid_store(
+        source, dst, PanelSource(panel), CompletionOptions(min_cor=0.0, thresh=0.9),
+    ))
+    elapsed = time.perf_counter() - started
     validation = validate_store(dst)
     assert validation.ok, validation.errors
 
@@ -352,6 +361,24 @@ def test_a_crossover_folds_its_observation_and_every_count_follows_it(tmp_path: 
     )
     dense_arrays = open_store(dst).dense_component().arrays(mode="r")
     assert result.n_imputed == int(dense_arrays["imputed"][:].sum())
+
+    # #591: the ledger charged each second once and saw the fold's writes.
+    assert ledger["counters"]["crossovers_folded"] == 1
+    charged = sum(phase["wall_s"] for phase in ledger["phases"].values())
+    assert 0.9 * elapsed <= charged <= elapsed
+    summary = bench.summarise(ledger["phases"])
+    for category in ("dense_pass.ld_blocks", "dense_pass.index", "prior_reads", "plane_writes",
+                     "indexing.dense_after_fold", "indexing.overflow", "overflow_rebuild"):
+        assert summary[category]["wall_s"] > 0, category
+    counters = ledger["counters"]
+    assert (counters["calls.dense_index_build_first"],
+            counters["calls.dense_index_build_after_fold"]) == (1, 1)
+    # This Dense Component holds no EAF or r2_pred plane, so the fold writes neither
+    # (`_write_crossover_cells` writes those only where they are).
+    assert {"eaf", "r2_pred"}.isdisjoint(set(dense_arrays))
+    fold = bench.shard_writes_by_category(ledger["shard_writes_by_path"])["plane_writes"]
+    assert {array: (e["writes"], e["shards"]) for array, e in fold.items()} == {
+        plane: (1, 1) for plane in ("imputed", "se", "z")}
 
 
 
