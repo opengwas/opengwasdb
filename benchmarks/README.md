@@ -1361,6 +1361,42 @@ The Increment (`se_exact`) check (#593), interruptions at each declared boundary
 work they replay (#594), and splice are not measured here; the comparison lists what it
 cannot settle.
 
+**The baseline**, run at 9b4a1129 on 17 Dec 2026 (19:49-20:48 UTC, a 224-core node at load 9-16, BLAS at one thread). Each world was built fresh: setup took 71-102 s, 1.5 GiB and 99 MiB. All 18 runs passed every check and gave their world's one reference. The medians below have their min-max ranges over 3 repetitions. The longest invocation took 146 s.
+
+| World | Workers | Total s | LD blocks s | LD pairs/s | Combined finalisation s | Dense index builds | Peak tree RSS GiB (complete / reference) | Peak scratch MiB | Start load |
+|---|---|---|---|---|---|---|---|---|---|
+| sparse | 1 | 138.5 (133.4-142.1) | 89.7 (87.7-90.1) | 16.6 | 42.0 (34.8-43.4) | 2 | 1.13 / 0.94 | 73 | 9.7 |
+| sparse | 2 | 82.1 (78.3-85.1) | 40.5 (38.8-42.6) | 36.8 | 32.3 (30.2-34.0) | 2 | 2.51 / 0.94 | 73 | 9.9 |
+| dense | 1 | 138.9 (138.8-139.8) | 89.6 (89.4-92.3) | 16.6 | 40.7 (38.0-42.1) | 2 | 1.06 / 0.91 | 73 | 9.3 |
+| dense | 2 | 84.0 (83.7-84.4) | 43.0 (42.9-43.4) | 34.6 | 31.9 (31.4-32.9) | 2 | 2.26 / 0.89 | 73 | 9.7 |
+| no-crossover | 1 | 132.9 (132.1-133.9) | 88.2 (87.8-88.3) | 16.9 | 36.2 (35.3-37.2) | 1 | 1.12 / 0.94 | 73 | 11.5 |
+| no-crossover | 2 | 79.4 (78.3-80.2) | 41.4 (41.0-41.5) | 35.9 | 29.5 (28.3-29.8) | 1 | 2.46 / 0.94 | 73 | 12.3 |
+
+Each category's median exclusive time, at 1 / 2 workers:
+
+| Category (median s, 1 / 2 workers) | sparse | dense | no-crossover |
+|---|---|---|---|
+| dense_pass.band_write | 11.77 / 6.78 | 11.26 / 6.02 | 12.39 / 7.31 |
+| dense_pass.index | 5.15 / 3.30 | 5.47 / 3.06 | 5.40 / 3.33 |
+| dense_pass.finalise | 0.07 / 0.06 | 0.06 / 0.06 | 0.06 / 0.06 |
+| mapping | 2.57 / 2.67 | 2.66 / 2.77 | 2.73 / 2.71 |
+| prior_reads | 2.67 / 2.79 | 2.69 / 2.79 | 2.40 / 2.52 |
+| plane_writes | 0.91 / 0.93 | 0.31 / 0.32 | 0.00 / 0.00 |
+| side_tables | 0.24 / 0.24 | 0.15 / 0.14 | 0.00 / 0.00 |
+| n_grid | 0.05 / 0.05 | 0.03 / 0.03 | 0.00 / 0.00 |
+| records | 0.10 / 0.10 | 0.10 / 0.10 | 0.02 / 0.02 |
+| indexing.dense_after_fold | 5.66 / 3.46 | 5.53 / 3.46 | 0.00 / 0.00 |
+| indexing.overflow | 0.51 / 0.51 | 0.46 / 0.52 | 0.65 / 0.66 |
+| indexing.hit_counts | 0.04 / 0.04 | 0.04 / 0.04 | 0.05 / 0.04 |
+| indexing.variant_index | 1.80 / 1.81 | 1.70 / 1.76 | 1.89 / 1.84 |
+| overflow_rebuild | 0.70 / 0.72 | 0.70 / 0.73 | 0.77 / 0.76 |
+| shared_tables | 2.77 / 2.84 | 2.81 / 2.93 | 2.89 / 2.89 |
+| finalise | 1.08 / 1.12 | 1.10 / 1.12 | 1.09 / 1.16 |
+| encoding | 0.02 / 0.02 | 0.02 / 0.02 | 0.00 / 0.00 |
+| unattributed | 0.37 / 0.33 | 0.34 / 0.36 | 0.36 / 0.38 |
+
+Both crossover worlds fold 73,728 crossovers and leave none out. `sparse`'s fold writes each of z, SE, EAF and r2_pred 6 whole shards, against `dense`'s 1. The Dense Top-Hit Index is built twice in a crossover world and once in the control. `sparse` at one worker spans 34.8-43.4 s of combined finalisation, so #593's 10% must clear that spread, or its comparison is inconclusive and is rerun paired.
+
 **Output file written to `docs/benchmark-output/`:**
 
 | File | Description |
