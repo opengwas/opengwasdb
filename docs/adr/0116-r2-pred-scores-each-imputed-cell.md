@@ -73,6 +73,21 @@ shared contract the later tickets build on.
     named Analyses Observed-Only, each with its reason in `provenance.completion.not_imputed`,
     blank `completed_against` and `completion_reference_n` (spec §12).
 
+- **Clarified, 17 December 2026** (#597, opengwas/ogquery#66, epic #579, owner decision):
+  how a reader uses the recorded reference N.
+  - `completion_reference_n` is `effective_n`'s alone. A row's observed `n` that falls back to
+    the Analysis's figure is its `sample_size`, as ogquery ADR 0006 §2 says. Bundle 8's
+    expected answers had read the reference N there, because the reader that wrote them did.
+    Contract bundle 0.4.0 version 9 is regenerated with the corrected reader, and only `n`
+    moves (spec §19).
+  - A missing column alone is no evidence of which rule a completion applied (#579). So
+    without it a reader takes `sample_size` as the reference N only where both rules give
+    it: the release keeps no per-variant N, or the Analysis is `analysis_level`.
+  - An imputed row of an Analysis that keeps per-variant N in such a release is refused,
+    unless that reference has been verified and recorded (a splice's fill, ADR 0112). So is
+    an imputed row whose recorded value is blank or not a positive number (spec §7a, §8,
+    §12.2).
+
 What this ADR changes in other documents:
 
 - `docs/spec/store-format.md`: §12.1's binding of the
