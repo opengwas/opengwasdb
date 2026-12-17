@@ -13,15 +13,28 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from opengwasdb.completion.block import BlockReaderFactory, ObservedRead, ObservedReader
+from benchmarks._calibration_shared import (
+    BINS,
+    MAF_BINS,
+    ols_slope,
+    squared_correlation,
+)
+from opengwasdb.completion.block import (
+    BlockReaderFactory,
+    ObservedRead,
+    ObservedReader,
+    _Observed,
+    _ReferenceScale,
+)
 from opengwasdb.completion.ld_panel import LDBlock
+from opengwasdb.encoding.r2_pred import R2_DROPPED, R2_NONE, decode_r2
 from opengwasdb.store_reader.stats import z_critical
 
 #: The share of a pair's eligible observed rows hidden (protocol §3; the #579 precedent).
@@ -132,13 +145,11 @@ def _hidden(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
 
 # ── Comparisons (protocol §7-§8): fills and truths only ─────────────────────────────────
 
-#: Predicted-r2 bands, the #579 calibration's (`benchmark_completion_calibration.BINS`).
-BINS = (0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 1.01)
-#: What became of each hidden target.
-OUTCOMES = ("filled", "below_floor", "gate", "undefined_r", "not_scored")
-#: The step of an r2_pred code (spec: an r2 of 1 is code 254); computed here, not decoded
-#: by the code under test.
-_R2_STEP = 254.0
+#: What became of each hidden target (protocol §7, fill coverage), every one counted:
+#: filled; skipped below the Analysis's observed MAF floor; unfilled as its pair's r is
+#: under the gate; unfilled as the fit returned none (too few tags, or no r); or dropped,
+#: scored but code 0 or not a storable Z and SE, which production removes before its rows.
+OUTCOMES = ("filled", "below_floor", "gate", "no_r", "dropped")
 
 
 #: The owner's approval of the proposed tolerances (decision D1), 17 Dec 2026.
@@ -215,93 +226,128 @@ _APPROVED = Tolerances()
 
 def classify(
     rows: np.ndarray, filled: np.ndarray, below: np.ndarray, pearson_r: float | None,
-    min_cor: float,
+    scored: bool, min_cor: float,
 ) -> np.ndarray:
-    """Each hidden target's `OUTCOMES`: filled; skipped below the Analysis's floor; or,
-    unfilled, by the pair's r: below ``min_cor`` the gate, None or NaN undefined, else a fill
-    production did not keep (its code 0, or not a storable Z and SE)."""
-    out = np.full(len(rows), "not_scored", dtype="<U11")
+    """Each hidden target's `OUTCOMES`, from production's result for its pair: its fill
+    rows (``filled``), the rows its floor skipped (``below``), its r and whether its fills
+    were scored. A pair at or above the gate that production did not score is no outcome
+    production has, and is refused."""
     if pearson_r is None or not np.isfinite(pearson_r):
-        out[:] = "undefined_r"
+        rest = "no_r"
     elif pearson_r < min_cor:
-        out[:] = "gate"
+        rest = "gate"
+    elif scored:
+        rest = "dropped"
+    else:
+        raise ValueError(
+            f"r {pearson_r} passes the gate at {min_cor} but production left the pair "
+            "unscored: no recorded outcome explains its unfilled targets"
+        )
+    out = np.full(len(rows), rest, dtype="<U11")
     out[np.isin(rows, below)] = "below_floor"
     out[np.isin(rows, filled)] = "filled"
     return out
 
 
-def reference_scale(
-    fill_z: np.ndarray, code: np.ndarray, z_obs: np.ndarray, n_obs: np.ndarray,
-    n_ref: np.ndarray,
-) -> dict[str, np.ndarray]:
-    """Fills and truths on the reference-N scale (protocol §7). The fit's imputed z~ is a
-    fill's Z over sqrt(r2), since Z = z~ sqrt(r2) (ADR 0116 d3); the truth's
-    z~ = z sqrt(N_ref / n). A fill scored 0 has no z~ and is flagged, never divided by."""
-    r2 = np.asarray(code, dtype=np.float64) / _R2_STEP
-    zero = r2 <= 0
-    imp = np.full(len(r2), np.nan)
-    imp[~zero] = np.asarray(fill_z, dtype=np.float64)[~zero] / np.sqrt(r2[~zero])
-    obs = np.asarray(z_obs, dtype=np.float64) * np.sqrt(np.asarray(n_ref) / np.asarray(n_obs))
-    return {"r2": r2, "imp": imp, "obs": obs, "zero_score": zero}
+def imputed_z_tilde(fill_z: np.ndarray, code: np.ndarray) -> np.ndarray:
+    """A fill's imputed z~, its Z over sqrt(r2) since Z = z~ sqrt(r2) (ADR 0116 d3), r2
+    decoded by `decode_r2`. Production writes no fill of code 0 (`R2_DROPPED`) or 255
+    (`R2_NONE`): one here is refused, never divided by."""
+    code = np.asarray(code)
+    bad = (code == R2_DROPPED) | (code == R2_NONE)
+    if bad.any():
+        raise ValueError(
+            f"{int(bad.sum())} fill(s) carry r2 code {int(code[bad][0])}, which production "
+            "never writes: the result is not a 0.4.0 completion's"
+        )
+    return np.asarray(fill_z, dtype=np.float64) / np.sqrt(decode_r2(code))
 
 
-def _r2(x: np.ndarray, y: np.ndarray) -> float:
-    if len(x) < 2 or np.std(x) == 0 or np.std(y) == 0:
-        return float("nan")
-    return float(np.corrcoef(x, y)[0, 1] ** 2)
+def true_z_tilde(z: np.ndarray, n: np.ndarray | None, reference_n: float) -> np.ndarray:
+    """A hidden truth on the reference-N scale, as the fit puts a tag there
+    (`block._ReferenceScale`): z sqrt(N_ref / n); an Analysis read without N is its z."""
+    z = np.asarray(z, dtype=np.float64)
+    placeholder = np.zeros(len(z))
+    observed = _Observed(z, placeholder, placeholder, np.arange(len(z)))
+    scaled: np.ndarray = _ReferenceScale.of(observed, float(reference_n), n).z
+    return scaled
+
+
+def effective_n_ratio(r2: np.ndarray, n_ref: np.ndarray, n_obs: np.ndarray) -> np.ndarray:
+    """A fill's effective N, N_ref r2 (its SE is s / sqrt(2pq N_ref r2)), over the N its
+    truth was observed at (protocol §7)."""
+    return np.asarray(n_ref) * np.asarray(r2) / np.asarray(n_obs)
+
+
+def _finite_or_none(value: float) -> float | None:
+    return float(value) if np.isfinite(value) else None
 
 
 def band_calibration(
     r2: np.ndarray, imp: np.ndarray, obs: np.ndarray, clusters: np.ndarray,
     analyses: np.ndarray, tol: Tolerances, scheme: str,
-    production_share: Mapping[float, float] | None = None,
+    production_share: Mapping[float, float] | None, n_ratio: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Achieved r2, the squared correlation of imputed and true z~, by band of predicted r2
-    (T1), and their target-weighted mean error over the bands from 0.5 (T2). A band with
-    too few targets, pairs or Analyses is ``sparse`` and outside T2. A sparse band from 0.5
-    makes T1 inconclusive unless production's share of it (``production_share`` by band
-    ``lo``) is known and under `Tolerances.sparse_production_share`. An unknown share counts
-    as material: None (production made no fills) or a band not recorded. Bands below 0.5 are
-    reported only."""
+    (T1), and their target-weighted mean error over the bands judged from 0.5 (T2).
+
+    A band with too few targets, pairs or Analyses is ``sparse``; one with enough but no
+    correlation (a series without variance) is ``undefined``. Neither is judged nor enters
+    T2. Either, from 0.5, is material unless production's share of it (``production_share``
+    by band ``lo``) is known and under `Tolerances.sparse_production_share`: None or a band
+    not recorded is unknown, so material. A material band makes T1 inconclusive unless
+    another band fails, and calls for the extension (``extend``) whatever the others show.
+    Bands below 0.5 are reported only. ``n_ratio`` adds each band's median
+    `effective_n_ratio`."""
     bands: list[dict[str, Any]] = []
-    total, weight, t1 = 0.0, 0, "pass"
+    total, weight, failed, extend, judged = 0.0, 0, False, False, False
     for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
         m = (r2 >= lo) & (r2 < hi)
         band: dict[str, Any] = {
             "lo": lo, "hi": min(hi, 1.0), "n": int(m.sum()),
             "clusters": int(len(np.unique(clusters[m]))),
             "analyses": int(len(np.unique(analyses[m]))),
+            "predicted": float(r2[m].mean()) if m.any() else None,
+            "achieved": None,
         }
-        if (band["n"] < tol.min_band_targets or band["clusters"] < tol.min_band_clusters
-                or band["analyses"] < tol.min_band_analyses):
-            band["status"] = "sparse"
+        if n_ratio is not None:
+            band["median_effective_n_ratio"] = (
+                float(np.median(n_ratio[m])) if m.any() else None
+            )
+        sparse = (band["n"] < tol.min_band_targets or band["clusters"] < tol.min_band_clusters
+                  or band["analyses"] < tol.min_band_analyses)
+        achieved = None if sparse else _finite_or_none(squared_correlation(imp[m], obs[m]))
+        if sparse or achieved is None:
+            band["status"] = "sparse" if sparse else "undefined"
             share = None if production_share is None else production_share.get(lo)
-            material = share is None or share >= tol.sparse_production_share
-            if lo >= 0.5 and material and t1 != "fail":
-                t1 = "inconclusive"
+            band["material"] = share is None or share >= tol.sparse_production_share
+            extend |= lo >= 0.5 and band["material"]
             bands.append(band)
             continue
-        band["predicted"] = float(r2[m].mean())
-        band["achieved"] = _r2(imp[m], obs[m])
-        over = band["predicted"] - band["achieved"]
+        band["achieved"] = achieved
+        over = band["predicted"] - achieved
         band["overstatement"] = over
+        band["sqrt_achieved_over_predicted"] = (
+            float(np.sqrt(achieved / band["predicted"])) if band["predicted"] > 0 else None
+        )
         if lo < 0.5:
             band["status"] = "reported"
         else:
             limit = tol.over_high if lo >= 0.8 else tol.over_mid
+            band["limit"] = limit
             band["status"] = "pass" if (over <= limit and -over <= tol.under) else "fail"
-            if band["status"] == "fail":
-                t1 = "fail"
+            failed |= band["status"] == "fail"
+            judged = True
             total += band["n"] * abs(over)
             weight += band["n"]
         bands.append(band)
     error = total / weight if weight else None
+    t1 = ("fail" if failed else "inconclusive" if extend else "pass" if judged else "absent")
     if error is None:
         t2 = "absent"
-        t1 = "absent" if t1 == "pass" else t1
     else:
         t2 = "pass" if error <= tol.error[scheme] else "fail"
-    return {"bands": bands, "error": error, "T1": t1, "T2": t2}
+    return {"bands": bands, "error": error, "T1": t1, "T2": t2, "extend": extend}
 
 
 def se_ratio(
@@ -316,36 +362,50 @@ def se_ratio(
 
 
 def beta_summary(beta_imp: np.ndarray, beta_obs: np.ndarray) -> dict[str, Any]:
-    """The OLS slope of observed on imputed beta, their r2, and the relative RMSE."""
+    """The OLS slope of observed on imputed beta, their r2, and the relative RMSE; None for
+    each that does not exist (fewer than three targets, or no variance)."""
     n = int(len(beta_imp))
+    none = {"n": n, "slope": None, "r2": None, "relative_rmse": None}
     if n < 3 or np.std(beta_imp) == 0:
-        return {"n": n, "slope": None, "r2": None, "relative_rmse": None}
+        return none
+    scale = np.sqrt(np.mean(beta_obs**2))
     return {
         "n": n,
-        "slope": float(np.polyfit(beta_imp, beta_obs, 1)[0]),
-        "r2": _r2(beta_imp, beta_obs),
-        "relative_rmse": float(
-            np.sqrt(np.mean((beta_imp - beta_obs) ** 2)) / np.sqrt(np.mean(beta_obs**2))
+        "slope": ols_slope(beta_imp, beta_obs),
+        "r2": _finite_or_none(squared_correlation(beta_imp, beta_obs)),
+        "relative_rmse": (
+            float(np.sqrt(np.mean((beta_imp - beta_obs) ** 2)) / scale) if scale > 0 else None
         ),
     }
+
+
+def beta_by_maf(
+    beta_imp: np.ndarray, beta_obs: np.ndarray, maf: np.ndarray
+) -> list[dict[str, Any]]:
+    """`beta_summary` in each of the shared `MAF_BINS` of panel MAF (protocol §7)."""
+    out = []
+    for lo, hi in zip(MAF_BINS[:-1], MAF_BINS[1:], strict=True):
+        m = (maf >= lo) & (maf < hi)
+        out.append({"lo": lo, "hi": min(hi, 0.5), **beta_summary(beta_imp[m], beta_obs[m])})
+    return out
 
 
 def interval_coverage(
     beta_imp: np.ndarray, beta_obs: np.ndarray, se_imp: np.ndarray
 ) -> dict[str, Any]:
     """The share of targets with |beta_imp - beta_obs| <= 1.96 SE_imp (ADR 0116's
-    coverage): interval coverage, apart from fill coverage."""
+    coverage): interval coverage, apart from fill coverage. None of no targets."""
     covered = int(np.sum(np.abs(beta_imp - beta_obs) <= 1.96 * se_imp))
     n = int(len(beta_imp))
     return {"covered": covered, "n": n, "share": covered / n if n else None}
 
 
-def signal_errors(
+def signal_counts(
     filled: np.ndarray, z_fill: np.ndarray, z_obs: np.ndarray, tol: Tolerances
 ) -> dict[str, Any]:
     """False imputed hits (imputed p < `hit_p`, observed p > `null_p`) over imputed hits,
     and missed hits (observed p < `hit_p`, imputed p > `null_p` or not filled) over observed
-    hits. T6 judges the false share, and is inconclusive on too few imputed hits."""
+    hits, each with its denominator; a share without one is None."""
     hit, null = z_critical(tol.hit_p), z_critical(tol.null_p)
     z_fill = np.where(filled, z_fill, 0.0)
     imputed_hit = filled & (np.abs(z_fill) > hit)
@@ -357,13 +417,167 @@ def signal_errors(
         "false_hits": int(false.sum()), "observed_hits": int(observed_hit.sum()),
         "missed_hits": int(missed.sum()),
     }
-    if out["imputed_hits"] < tol.min_imputed_hits:
-        out["T6"] = "inconclusive"
-    else:
-        share = out["false_hits"] / out["imputed_hits"]
-        out["false_hit_share"] = share
-        out["T6"] = "pass" if share <= tol.false_hit_share else "fail"
+    out["false_share"] = (
+        out["false_hits"] / out["imputed_hits"] if out["imputed_hits"] else None
+    )
+    out["missed_share"] = (
+        out["missed_hits"] / out["observed_hits"] if out["observed_hits"] else None
+    )
     return out
+
+
+def t6_evidence(by_scheme: Mapping[str, Mapping[str, Any]], tol: Tolerances) -> dict[str, Any]:
+    """T6 for each scheme on its own counts (R and S together): inconclusive under
+    `Tolerances.min_imputed_hits` imputed hits, else whether false hits are at most
+    `Tolerances.false_hit_share` of them; T6 itself the worst scheme's. One scheme's hits
+    never stand in for the other's."""
+    status = {}
+    for scheme in SCHEMES:
+        counts = by_scheme[scheme]
+        if counts["imputed_hits"] < tol.min_imputed_hits:
+            status[scheme] = "inconclusive"
+        else:
+            share = counts["false_hits"] / counts["imputed_hits"]
+            status[scheme] = "pass" if share <= tol.false_hit_share else "fail"
+    return {"by_scheme": status, "T6": worst(status.values())}
+
+
+#: Statuses from worst to best: a verdict reads the first present.
+_ORDER = ("fail", "inconclusive", "absent", "pass")
+
+
+def worst(statuses: Iterable[str]) -> str:
+    """The worst of ``statuses`` (`_ORDER`); absent where there are none."""
+    seen = set(statuses)
+    unknown = seen - set(_ORDER)
+    if unknown:
+        raise ValueError(f"unknown status {sorted(unknown)}")
+    return next((s for s in _ORDER if s in seen), "absent")
+
+
+# ── Uncertainty: a cluster bootstrap over (Analysis, block) pairs (protocol §8) ──────────
+
+
+class ClusterIndex:
+    """The rows of each cluster of a table, so a draw of clusters (with repeats) is a draw
+    of their rows, each cluster's as often as it was drawn."""
+
+    def __init__(self, clusters: np.ndarray, universe: Sequence[Any] | None = None) -> None:
+        clusters = np.asarray(clusters)
+        self.ids = list(np.unique(clusters)) if universe is None else list(universe)
+        order = np.argsort(clusters, kind="stable")
+        keys, starts = np.unique(clusters[order], return_index=True)
+        ends = [*starts[1:].tolist(), len(order)] if len(keys) else []
+        bounds = dict(zip(keys.tolist(), zip(starts.tolist(), ends, strict=True), strict=True))
+        empty = np.empty(0, dtype=np.int64)
+        self._members = [
+            order[slice(*bounds[c])] if c in bounds else empty for c in
+            (k.item() if hasattr(k, "item") else k for k in self.ids)
+        ]
+
+    @property
+    def size(self) -> int:
+        return len(self.ids)
+
+    def position(self, cluster: Any) -> int:
+        return self.ids.index(cluster)
+
+    def rows(self, picks: np.ndarray) -> np.ndarray:
+        """The rows of the drawn clusters ``picks`` (positions in `ids`), repeats kept."""
+        if not len(picks):
+            return np.empty(0, dtype=np.int64)
+        return np.concatenate([self._members[int(k)] for k in picks])
+
+
+def cluster_intervals(
+    stat: Callable[[np.ndarray], Mapping[str, float | None]], keys: Sequence[str],
+    n_clusters: int, draws: int, rng: np.random.Generator,
+) -> dict[str, dict[str, Any] | None]:
+    """The 95% percentile interval of each of ``keys`` of ``stat`` over the same ``draws``
+    cluster bootstrap draws, each ``n_clusters`` cluster positions drawn with replacement
+    and given to ``stat``. A draw where a key's statistic does not exist is counted for it
+    (``undefined``) and left out; None for every key with fewer than two clusters or no
+    draws. One draw at a time, so memory is one draw's."""
+    if n_clusters < 2 or draws < 1:
+        return dict.fromkeys(keys)
+    values: dict[str, list[float]] = {k: [] for k in keys}
+    for _ in range(draws):
+        got = stat(rng.integers(0, n_clusters, n_clusters))
+        for k in keys:
+            v = got[k]
+            if v is not None and np.isfinite(v):
+                values[k].append(float(v))
+    out: dict[str, dict[str, Any] | None] = {}
+    for k in keys:
+        kept = values[k]
+        out[k] = {"draws": draws, "undefined": draws - len(kept),
+                  "lo": float(np.percentile(kept, 2.5)) if kept else None,
+                  "hi": float(np.percentile(kept, 97.5)) if kept else None}
+    return out
+
+
+def cluster_interval(
+    stat: Callable[[np.ndarray], float | None], n_clusters: int, draws: int,
+    rng: np.random.Generator,
+) -> dict[str, Any] | None:
+    """`cluster_intervals` of one statistic."""
+    return cluster_intervals(lambda p: {"v": stat(p)}, ["v"], n_clusters, draws, rng)["v"]
+
+
+def uncertain(
+    interval: Mapping[str, Any] | None, low: float | None, high: float | None
+) -> bool | None:
+    """Whether a failing measure's interval reaches its pass region [``low``, ``high``]
+    (None: unbounded on that side), so the failure is uncertain (protocol §8); None
+    without an interval."""
+    if interval is None or interval["lo"] is None:
+        return None
+    lo = -np.inf if low is None else low
+    hi = np.inf if high is None else high
+    return bool(interval["hi"] >= lo and interval["lo"] <= hi)
+
+
+def paired_difference(old: Any, new: Any) -> Any:
+    """Corrected minus old (``new`` - ``old``), leaf by leaf over the numbers both rules
+    report, for the paired comparison of every measure (protocol §6). A number one side
+    lacks gives None; text and flags are left out."""
+    if isinstance(old, Mapping) and isinstance(new, Mapping):
+        out = {}
+        for key in old.keys() & new.keys():
+            d = paired_difference(old[key], new[key])
+            if d is not _NOT_NUMERIC:
+                out[key] = d
+        return {k: out[k] for k in old if k in out}
+    if isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        return [paired_difference(a, b) for a, b in zip(old, new, strict=True)]
+    numeric = (int, float, type(None))
+    if (isinstance(old, numeric) and isinstance(new, numeric)
+            and not isinstance(old, bool) and not isinstance(new, bool)
+            and (old is not None or new is not None)):
+        return None if old is None or new is None else new - old
+    return _NOT_NUMERIC
+
+
+_NOT_NUMERIC = object()
+
+
+def strict_json(record: object) -> str:
+    """``record`` as JSON with no NaN or infinity: a measure that does not exist is null,
+    and a non-finite number reaching here is a fault, refused (`json.dumps` allow_nan)."""
+    try:
+        return json.dumps(record, indent=1, allow_nan=False, default=_json_default)
+    except ValueError as exc:
+        raise ValueError(f"a result is not strict JSON (a NaN or infinity): {exc}") from exc
+
+
+def _json_default(value: object) -> object:
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    raise TypeError(f"{type(value).__name__} is not JSON")
 
 
 #: The measures a PASS needs, every one of them.
@@ -373,11 +587,13 @@ REQUIRED = ("T1", "T2", "T3", "T4", "T5", "T6")
 def verdict(
     evidence: Mapping[str, str], *, controls_identical: bool | None,
     inputs_approved: bool | None, tolerances_approved: bool | None,
+    uncertain: Sequence[str],
 ) -> dict[str, Any]:
-    """The verdict offered for one ancestry: FAIL where any measure fails; PASS only where
-    every `REQUIRED` measure passes, the controls were identical under both rules, the
+    """The verdict offered for one ancestry: FAIL where any measure fails, naming the
+    failures whose interval reaches their pass region (``uncertain``); PASS only where every
+    `REQUIRED` measure passes, the controls were shown identical under both rules, the
     inputs were approved and the tolerances are the approved ones; INCONCLUSIVE otherwise
-    (absent, sparse or inconclusive)."""
+    (absent, sparse, undefined or inconclusive)."""
     missing = [t for t in REQUIRED if t not in evidence]
     if any(v == "fail" for v in evidence.values()):
         out = "FAIL"
@@ -389,6 +605,7 @@ def verdict(
         out = "PASS"
     return {
         "verdict": out, "evidence": dict(evidence), "absent": missing,
+        "uncertain": sorted(uncertain) if out == "FAIL" else [],
         "controls_identical": controls_identical, "inputs_approved": inputs_approved,
         "tolerances_approved": tolerances_approved,
         "status": "offered for the owner's agreement",

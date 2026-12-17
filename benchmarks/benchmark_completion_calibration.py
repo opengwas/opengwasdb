@@ -43,7 +43,6 @@ import csv
 import dataclasses
 import json
 import platform
-import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
@@ -54,6 +53,7 @@ import numpy as np
 
 import opengwasdb
 import opengwasdb.layouts.dense.complete as dc
+from benchmarks._calibration_shared import BINS, MAF_BINS, git_rev, ols_slope, squared_correlation
 from opengwasdb.completion.impute import impute_z_block
 from opengwasdb.completion.ld_panel import load_ld_eigenvectors
 from opengwasdb.completion.precision import se_scale_s
@@ -68,8 +68,6 @@ CHECKPOINT = ".store.opengwasdb.partial.checkpoint"
 SCORE_VARIANCE = 0.95
 FITS = ("200", "500", "full")
 SCORES = ("r95", "rfullc", "rfull", "r500c", "r500", "r200c", "r200")
-BINS = (0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 1.01)
-MAF_BINS = (0.0, 0.001, 0.01, 0.05, 0.51)
 K90_BINS = (0, 300, 600, 1000, 1500, 100_000)
 SHARE_BINS = (0.0, 0.2, 0.35, 0.5, 0.7, 1.01)
 RUN = 40
@@ -210,8 +208,7 @@ def run_block(job: tuple[str, str, list[int], dict[int, float], dict[str, int], 
 # --------------------------------------------------------------------------- aggregates
 
 
-def _r2(x: np.ndarray, y: np.ndarray) -> float:
-    return float(np.corrcoef(x, y)[0, 1] ** 2)
+_r2 = squared_correlation
 
 
 def calibration(d: dict[str, np.ndarray], fit: int, score: str, sel: np.ndarray) -> dict[str, Any]:
@@ -320,7 +317,7 @@ def _against_truth(fit: str, x: np.ndarray, t: np.ndarray) -> dict[str, Any]:
     return {
         f"n_fit{fit}": int(f.sum()),
         f"r2_fit{fit}": _r2(x[f], t[f]),
-        f"slope_true_on_fit{fit}": float(np.polyfit(x[f], t[f], 1)[0]),
+        f"slope_true_on_fit{fit}": ols_slope(x[f], t[f]),
     }
 
 
@@ -482,15 +479,7 @@ def run_store(
     }
 
 
-def _git_rev() -> str:
-    out = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=Path(__file__).resolve().parent,
-    )
-    return out.stdout.strip()
+_git_rev = git_rev
 
 
 def main() -> None:
