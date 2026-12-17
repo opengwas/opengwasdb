@@ -546,30 +546,6 @@ def uncertain(
     return bool(interval["hi"] >= lo and interval["lo"] <= hi)
 
 
-def paired_difference(old: Any, new: Any) -> Any:
-    """Corrected minus old (``new`` - ``old``), leaf by leaf over the numbers both rules
-    report, for the paired comparison of every measure (protocol §6). A number one side
-    lacks gives None; text and flags are left out."""
-    if isinstance(old, Mapping) and isinstance(new, Mapping):
-        out = {}
-        for key in old.keys() & new.keys():
-            d = paired_difference(old[key], new[key])
-            if d is not _NOT_NUMERIC:
-                out[key] = d
-        return {k: out[k] for k in old if k in out}
-    if isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
-        return [paired_difference(a, b) for a, b in zip(old, new, strict=True)]
-    numeric = (int, float, type(None))
-    if (isinstance(old, numeric) and isinstance(new, numeric)
-            and not isinstance(old, bool) and not isinstance(new, bool)
-            and (old is not None or new is not None)):
-        return None if old is None or new is None else new - old
-    return _NOT_NUMERIC
-
-
-_NOT_NUMERIC = object()
-
-
 def strict_json(record: object) -> str:
     """``record`` as JSON with no NaN or infinity: a measure that does not exist is null,
     and a non-finite number reaching here is a fault, refused (`json.dumps` allow_nan)."""

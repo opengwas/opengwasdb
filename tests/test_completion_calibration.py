@@ -661,18 +661,6 @@ def test_a_failure_whose_interval_crosses_its_threshold_is_labelled_uncertain() 
     assert uncertain(None, 0.9, 1.1) is None
 
 
-def test_old_against_corrected_is_the_difference_of_every_measure() -> None:
-    """Corrected minus old, leaf by leaf, over the numbers both rules have; a measure one
-    rule lacks has no difference (None); text is not differenced."""
-    from benchmarks._variable_n_holdout import paired_difference
-
-    old = {"error": 0.1, "T1": "pass", "bands": [{"n": 3, "achieved": None}], "x": {"y": 1}}
-    new = {"error": 0.04, "T1": "fail", "bands": [{"n": 5, "achieved": 0.5}], "x": {"y": 4}}
-    assert paired_difference(old, new) == {
-        "error": pytest.approx(-0.06), "bands": [{"n": 2, "achieved": None}], "x": {"y": 3},
-    }
-
-
 _PASSING = dict.fromkeys(("T1", "T2", "T3", "T4", "T5", "T6"), "pass")
 
 
@@ -822,9 +810,17 @@ def _targets(rows: list[dict]) -> np.ndarray:
     return table
 
 
-def _hits(count: int, scheme: str, **extra: object) -> list[dict]:
-    return [{"scheme": scheme, "ai": k % 3, "block_id": f"1/b{k % 5}", "row": k,
+def _hits(count: int, scheme: str, start: int = 0, **extra: object) -> list[dict]:
+    return [{"scheme": scheme, "ai": k % 3, "block_id": f"1/b{k % 5}", "row": start + k,
              "z_obs": 8.0, "z_tilde_obs": 8.0, "fill_z": 8.0, **extra} for k in range(count)]
+
+
+def _paired(rows: list[dict]) -> list[dict]:
+    """``rows`` and each one under the other rule, imputed at Z 0 there: the two rules hold
+    out the same targets, as the harness's do."""
+    other = {"old": "corrected", "corrected": "old"}
+    return [*rows, *({**r, "rule": other[r.get("rule", "corrected")], "fill_z": 0.0}
+                     for r in rows)]
 
 
 def _summarize(table: np.ndarray, draws: int = 0) -> dict:
@@ -843,12 +839,12 @@ def test_t6_counts_each_scheme_s_own_hits_at_full_n_and_never_pools() -> None:
     reference N, 30 among the controls and 30 under the old rule: each of those is reported
     in its own cell, and none of them stands in for the contiguous scheme's missing hits, so
     T6 is inconclusive, not a pass."""
-    table = _targets([
+    table = _targets(_paired([
         *_hits(395, "scattered"),
         *_hits(30, "contiguous", n_obs=1_000.0),
-        *_hits(30, "contiguous", klass="C"),
-        *_hits(30, "contiguous", rule="old"),
-    ])
+        *_hits(30, "contiguous", 100, klass="C"),
+        *_hits(30, "contiguous", 200, rule="old"),
+    ]))
     out = _summarize(table, draws=20)
     t6 = out["signal"]["T6"]
     assert t6["by_scheme"] == {"scattered": "pass", "contiguous": "inconclusive"}
@@ -875,8 +871,8 @@ def _calibrated(scheme: str, rule: str, slope: float, n: int = 400) -> list[dict
 
 def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n() -> None:
     """Both schemes and rules over a judged band, with a bootstrap: every T measure of the
-    verdict's rows has an interval; each scheme's old-to-corrected difference is reported
-    with intervals for the T measures; beta is reported by MAF bin, outside the verdict's
+    verdict's rows has an interval; each scheme's old-to-corrected difference, on the
+    targets both rules filled, is reported with intervals for the T measures; beta is reported by MAF bin, outside the verdict's
     MAF floor too; each band has its effective-N ratio. The record is strict JSON."""
     from benchmarks._variable_n_holdout import strict_json
 
@@ -891,8 +887,9 @@ def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n(
         assert m["intervals"][key]["lo"] is not None, key
     assert m["T4"] == "pass" and m["beta"]["slope"] == pytest.approx(1.0, abs=0.05)
     assert out["measures"]["old/scattered/variable_n/full"]["T4"] == "fail"
-    diff = out["paired"]["scattered/variable_n/full"]
-    assert diff["difference"]["beta"]["slope"] == pytest.approx(0.2, abs=0.05)
+    diff = out["paired"]["cells"]["R/scattered/variable_n/full"]["accuracy"]
+    assert diff["targets"] == 360, "fixture: both rules fill the targets from MAF 0.01"
+    assert diff["measures"]["slope"]["difference"] == pytest.approx(0.2, abs=0.05)
     assert diff["intervals"]["slope"]["lo"] > 0
     maf = {b["lo"]: b for b in m["beta_by_maf"]}
     assert maf[0.001]["n"] == 40 and maf[0.05]["n"] == 360
@@ -901,12 +898,50 @@ def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n(
     strict_json(out)
 
 
+def test_the_rules_are_compared_on_the_same_targets_in_the_corrected_stratum() -> None:
+    """Two class-A targets observed at N 20,000: under the old rule (reference 40,000) at
+    half the reference N, under the corrected one (20,000) at full N. Paired, both sit in
+    the corrected full-N cell under both rules, and the move is counted (mid -> full),
+    where splitting each rule by its own stratum gave a full-N count differing by 2 for
+    the same holdouts. The corrected rule fills one target the old rule's gate refused:
+    fill and signal differences are +1 filled, -1 gated and +1 imputed hit. A target held
+    out under one rule only is refused."""
+    from benchmarks.benchmark_completion_calibration_variable_n import (
+        _derived,
+        paired_rules,
+        paired_summary,
+    )
+    from benchmarks._variable_n_holdout import Tolerances
+
+    rows = []
+    for rule, n_ref in (("old", 40_000.0), ("corrected", 20_000.0)):
+        rows += [{"rule": rule, "row": 1, "n_obs": 20_000.0, "n_ref": n_ref, "z_obs": 8.0,
+                  "fill_z": 8.0},
+                 {"rule": rule, "row": 2, "n_obs": 20_000.0, "n_ref": n_ref, "z_obs": 8.0,
+                  "fill_z": 8.0 if rule == "corrected" else np.nan,
+                  "outcome": "filled" if rule == "corrected" else "gate",
+                  "code": 254 if rule == "corrected" else 255}]
+    table = _derived(_targets(rows))
+    out = paired_summary(table, Tolerances(), 0, np.random.default_rng(0))
+    assert out["moved"] == {"mid->full": 2}
+    cell = out["cells"]["R/scattered/variable_n/full"]
+    assert cell["targets"] == 2 and out["cells"]["R/scattered/variable_n/mid"]["targets"] == 0
+    assert cell["fill"]["filled"] == {"old": 1, "corrected": 2, "difference": 1}
+    assert cell["fill"]["gate"] == {"old": 1, "corrected": 0, "difference": -1}
+    assert cell["signal"]["imputed_hits"]["difference"] == 1
+    assert cell["accuracy"]["targets"] == 1
+    with pytest.raises(ValueError, match="different targets"):
+        paired_rules(table[[0, 1, 3]])
+
+
 def test_a_failure_is_uncertain_only_while_its_interval_reaches_the_threshold() -> None:
     """The old rule's slope of 0.8 fails T4 with an interval well below 0.9: certain. The
     verdict names a failure uncertain only when every scheme's failing interval reaches its
     pass region."""
     table = _targets([*_calibrated("scattered", "corrected", 0.8),
-                      *_calibrated("contiguous", "corrected", 0.8)])
+                      *_calibrated("contiguous", "corrected", 0.8),
+                      *_calibrated("scattered", "old", 0.8),
+                      *_calibrated("contiguous", "old", 0.8)])
     out = _summarize(table, draws=50)
     assert out["verdict"]["verdict"] == "FAIL"
     assert out["measures"]["corrected/scattered/variable_n/full"]["uncertain"]["T4"] is False
@@ -978,7 +1013,7 @@ def test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws() -> None:
 def test_a_gate_without_its_interval_does_not_pass() -> None:
     """A gate whose point estimate passes on enough targets still needs its interval: with
     no bootstrap draw it is inconclusive in the verdict's cell, and so is T6."""
-    rows = [r for s in SCHEMES_ for r in _passing(s, "corrected")]
+    rows = [r for s in SCHEMES_ for rule in ("corrected", "old") for r in _passing(s, rule)]
     m = _summarize(_targets(rows), draws=0)
     cell = m["measures"]["corrected/scattered/variable_n/full"]
     assert cell["gates"]["T3"]["enough"] is True and cell["median_rho"] is not None

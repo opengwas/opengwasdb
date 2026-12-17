@@ -56,7 +56,6 @@ from benchmarks._variable_n_holdout import (
     imputed_z_tilde,
     interval_coverage,
     masking_reader,
-    paired_difference,
     se_ratio,
     signal_counts,
     strict_json,
@@ -765,38 +764,111 @@ def signal_summary(
     }
 
 
-def _paired(
-    t: np.ndarray, tol: Tolerances, measures: Mapping[str, Any], scheme: str, group: str,
-    stratum: str, draws: int, rng: np.random.Generator,
-) -> dict[str, Any]:
-    """Corrected minus old for one scheme, group and stratum (protocol §6): every measure's
-    difference, and, for the verdict's cell, intervals of the T measures' differences from
-    the same cluster draws for both rules (the holdouts are identical)."""
-    old, new = (measures[f"{r}/{scheme}/{group}/{stratum}"] for r in RULES)
-    out: dict[str, Any] = {"difference": paired_difference(old, new)}
-    if (group, stratum) != ("variable_n", "full") or draws < 1:
-        return out
-    cells = {}
-    strata = _strata(t, tol)
-    for rule in RULES:
-        m = ((t["rule"] == rule) & (t["scheme"] == scheme) & (t["block_set"] == "R")
-             & np.isin(t["klass"], GROUPS[group]) & strata[stratum]
-             & (t["outcome"] == "filled") & (t["maf"] >= tol.maf_min))
-        cells[rule] = t[m]
-    universe = sorted(set(_clusters(cells["old"])) | set(_clusters(cells["corrected"])))
-    index = {r: ClusterIndex(_clusters(cells[r]), universe) for r in RULES}
-    keys = ["error", "median_rho", "slope", "coverage_high", "coverage_mid"]
+#: A target's identity, the same under both rules (the holdouts are identical).
+PAIR_KEY = ("scheme", "block_set", "ai", "block_id", "row")
+#: The paired accuracy measures, each a difference of `_values` on the same targets.
+PAIRED_MEASURES = ("error", "median_rho", "slope", "coverage_high", "coverage_mid")
 
-    def judged(rule: str) -> list[float]:
-        return [b["lo"] for b in measures[f"{rule}/{scheme}/{group}/{stratum}"]["bands"]
-                if b["status"] in ("pass", "fail")]
+
+def paired_rules(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The old and corrected rules' targets, each the other's row for row: the same
+    targets (`PAIR_KEY`) in the same order. The two rules hold out the same rows, so any
+    target under one rule alone is a harness fault, refused."""
+    old, new = (t[t["rule"] == r] for r in RULES)
+    old = old[np.argsort(old, order=list(PAIR_KEY), kind="stable")]
+    new = new[np.argsort(new, order=list(PAIR_KEY), kind="stable")]
+    if len(old) != len(new) or not all(np.array_equal(old[k], new[k]) for k in PAIR_KEY):
+        raise ValueError(
+            f"the rules hold out different targets ({len(old)} old, {len(new)} corrected): "
+            "a paired comparison of different targets is not one"
+        )
+    return old, new
+
+
+def _difference(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
+    """Each key's old, corrected and corrected - old (None where either side has none)."""
+    return {k: {"old": old[k], "corrected": new[k],
+                "difference": None if old[k] is None or new[k] is None else new[k] - old[k]}
+            for k in old}
+
+
+def _judged(c: np.ndarray, tol: Tolerances, scheme: str) -> list[float]:
+    """The bands of ``c`` (`_derived`) T1 can judge: enough targets and a correlation."""
+    bands = band_calibration(c["r2"], c["z_tilde_imp"], c["z_tilde_obs"], _clusters(c), c["ai"],
+                             tol, scheme, None)["bands"]
+    return [b["lo"] for b in bands if b["status"] in ("pass", "fail")]
+
+
+def paired_summary(
+    t: np.ndarray, tol: Tolerances, draws: int, rng: np.random.Generator
+) -> dict[str, Any]:
+    """Corrected against old on the same targets (protocol §6), by block set, scheme, group
+    and N stratum. A target's stratum is its corrected one in both, so a target that a
+    changed reference N moves between strata is compared with itself; how many moved, and
+    where, is reported (``moved``). In each cell, each rule's fill coverage and signal
+    counts (MAF from `Tolerances.maf_min`), and on random blocks the T measures of the
+    targets both rules filled, each with its difference. The verdict's cell carries an
+    interval of each difference, both rules drawn on the same clusters."""
+    t = t[t["maf"] >= tol.maf_min]
+    old, new = paired_rules(t)
+    before, after = _strata(old, tol), _strata(new, tol)
+    moved: dict[str, int] = {}
+    for a in before:
+        for b in after:
+            count = int(np.sum(before[a] & after[b]))
+            if a != b and count:
+                moved[f"{a}->{b}"] = count
+    cells: dict[str, Any] = {}
+    for block_set in ("R", "S"):
+        for scheme in SCHEMES:
+            for group, classes in GROUPS.items():
+                for stratum, in_stratum in after.items():
+                    m = ((new["block_set"] == block_set) & (new["scheme"] == scheme)
+                         & np.isin(new["klass"], classes) & in_stratum)
+                    o, n = old[m], new[m]
+                    cell: dict[str, Any] = {
+                        "targets": int(m.sum()),
+                        "fill": _difference(
+                            {k: int(np.sum(o["outcome"] == k)) for k in OUTCOMES},
+                            {k: int(np.sum(n["outcome"] == k)) for k in OUTCOMES}),
+                        "signal": _difference(*(
+                            signal_counts(x["outcome"] == "filled", x["fill_z"], x["z_obs"], tol)
+                            for x in (o, n))),
+                    }
+                    if block_set == "R":
+                        verdict_cell = (group, stratum) == ("variable_n", "full")
+                        cell["accuracy"] = _paired_accuracy(
+                            o, n, tol, scheme, draws if verdict_cell else 0, rng)
+                    cells[f"{block_set}/{scheme}/{group}/{stratum}"] = cell
+    return {"moved": moved, "cells": cells}
+
+
+def _paired_accuracy(
+    old: np.ndarray, new: np.ndarray, tol: Tolerances, scheme: str, draws: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """The T measures of the targets both rules filled, under each rule and their
+    difference; with ``draws``, intervals of the differences, the same clusters drawn for
+    both rules (the rows are aligned)."""
+    both = (old["outcome"] == "filled") & (new["outcome"] == "filled")
+    o, n = old[both], new[both]
+    judged = {"old": _judged(o, tol, scheme), "corrected": _judged(n, tol, scheme)}
+    a, b = _values(o, judged["old"]), _values(n, judged["corrected"])
+    out: dict[str, Any] = {
+        "targets": int(both.sum()), "judged_bands": judged,
+        "measures": _difference({k: a[k] for k in PAIRED_MEASURES},
+                                {k: b[k] for k in PAIRED_MEASURES}),
+    }
+    index = ClusterIndex(_clusters(n))
 
     def stat(p: np.ndarray) -> dict[str, float | None]:
-        a = _values(cells["old"][index["old"].rows(p)], judged("old"))
-        b = _values(cells["corrected"][index["corrected"].rows(p)], judged("corrected"))
-        return {k: None if a[k] is None or b[k] is None else b[k] - a[k] for k in keys}
+        rows = index.rows(p)
+        x, y = _values(o[rows], judged["old"]), _values(n[rows], judged["corrected"])
+        return {k: None if x[k] is None or y[k] is None else y[k] - x[k]
+                for k in PAIRED_MEASURES}
 
-    out["intervals"] = cluster_intervals(stat, keys, len(universe), draws, rng)
+    out["intervals"] = (cluster_intervals(stat, PAIRED_MEASURES, index.size, draws, rng)
+                        if draws else None)
     return out
 
 
@@ -810,7 +882,7 @@ def summarize(
       held out, with its reason.
     - The measures of every cell (rule, scheme, group, N stratum) on random blocks; the
       verdict's cell is the corrected rule's variable-N classes at full N, per scheme.
-    - Old against corrected, paired, for every cell.
+    - Old against corrected on the same targets (`paired_summary`), every cell.
     - Signal errors in every cell, and T6 (`SIGNAL_POPULATION`).
     - The offered verdict, naming its uncertain failures, and which failures the controls
       share (not N-specific)."""
@@ -828,14 +900,9 @@ def summarize(
                     verdict_cell = (rule, group, stratum) == ("corrected", "variable_n", "full")
                     measures[f"{rule}/{scheme}/{group}/{stratum}"] = scheme_measures(
                         t[m], tol, scheme, production["share"], rng if verdict_cell else None)
-    paired = {
-        f"{scheme}/{group}/{stratum}": _paired(t, tol, measures, scheme, group, stratum,
-                                               draws, rng)
-        for scheme in SCHEMES for group in GROUPS for stratum in strata
-    }
+    paired = paired_summary(t, tol, draws, rng)
     signal = signal_summary(t, tol, draws, rng)
     tests = ("T1", "T2", "T3", "T4", "T5")
-    parts = ("T5_high", "T5_mid")
     cells = [measures[f"corrected/{s}/variable_n/full"] for s in SCHEMES]
     evidence = {test: worst(c[test] for c in cells) for test in tests}
     evidence["T6"] = signal["T6"]["T6"]
@@ -849,7 +916,7 @@ def summarize(
     controls_fail = {test for test in tests
                      if worst(measures[f"corrected/{s}/controls/full"][test]
                               for s in SCHEMES) == "fail"}
-    offered["parts"] = {p: worst(c[p] for c in cells) for p in parts}
+    offered["parts"] = {p: worst(c[p] for c in cells) for p in ("T5_high", "T5_mid")}
     offered["not_n_specific"] = sorted(controls_fail & {
         test for test, status in evidence.items() if status == "fail"})
     return {

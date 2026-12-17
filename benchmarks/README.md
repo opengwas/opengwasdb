@@ -1261,8 +1261,13 @@ The fills are compared with the hidden truths:
 
 Each T measure of the verdict's cell carries a 95% cluster-bootstrap interval (clusters
 are Analysis × block, drawn with replacement, a repeated cluster counted each time). The
-old and corrected rules are paired: every measure's difference, with intervals for the
-T measures.
+old and corrected rules are paired on the same targets: the two rules hold out the same
+rows, and a target held out under one rule only stops the run. A target keeps its
+corrected N stratum under both rules, so a target that the changed reference N moves
+between strata is compared with itself; how many moved, and where, is reported. Each
+paired cell gives both rules' fill coverage and signal counts and their differences, and,
+on the targets both rules filled, the T measures and their differences, with intervals in
+the verdict's cell. Each rule's own strata are reported apart (`measures`).
 
 The measures are split by N stratum and class:
 - A: reference N changed;
