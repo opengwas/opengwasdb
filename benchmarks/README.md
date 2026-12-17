@@ -1268,8 +1268,11 @@ rows, and a target held out under one rule only stops the run. A target keeps it
 corrected N stratum under both rules, so a target that the changed reference N moves
 between strata is compared with itself; how many moved, and where, is reported. Each
 paired cell gives both rules' fill coverage and signal counts and their differences, and,
-on the targets both rules filled, the T measures and their differences, with intervals in
-the verdict's cell. Each rule's own strata are reported apart (`measures`).
+on the targets both rules filled, each measure on the targets in the same score band and
+gate range under both rules: band by band every measure and its difference, then the T
+measures, with intervals in the verdict's cell. A target whose score moves it between
+bands is counted (`moved`) and compared in none, so a difference is never of different
+targets. Each rule's own strata and bands are reported apart (`measures`).
 
 The measures are split by N stratum and class:
 - A: reference N changed;
@@ -1355,9 +1358,11 @@ forced Analyses and tolerances are `PROTOCOL_595`'s, bound to the protocol docum
 sha256; the command line offers no other. `_variable_n_plan.py` is the one owner of
 drawing a plan and checking one. `plan` draws an unapproved plan, for every ancestry of
 the protocol, at a committed engine revision. It records:
-- each Analysis left out, with its reason (the protocol's exclusions, or not completed by
-  production), each class's population and the Analyses drawn from it;
-- R, 40 autosomal blocks; E, the 40 extension blocks, from the rest; and S, up to 5 blocks
+- each Analysis left out, with its reason (the protocol's exclusions, not completed by
+  production, or no usable sample_size), each class's population and the Analyses drawn
+  from it. Production's own `impute_set` decides what it completes: the ancestry filter
+  less the protocol's exclusions, named not imputed as the completion names them;
+- R, exactly 40 autosomal blocks (a Store with fewer has no plan); E, the 40 extension blocks, from the rest; and S, up to 5 blocks
   per class-A Analysis outside R, by descending peak |z| with ties in genome order. A
   signal block that the extension also drew stays that Analysis's signal block: its
   targets are counted once, in S, and the number left out of E is named;
@@ -1371,7 +1376,8 @@ the protocol, at a committed engine revision. It records:
 - its sha256 is given and matches the bytes read;
 - it covers each ancestry of the protocol once, and is complete and the protocol's: classes
   A, B and C each selected and disjoint, frozen metadata of each Analysis's own class,
-  unique autosomal blocks, R and E apart, no S block in R, no set over its count;
+  unique autosomal blocks, R the protocol's count, R and E apart, no S block in R, no set
+  over its count;
 - every Store in it is marked approved;
 - the engine revision is the plan's, with no uncommitted change;
 - drawn again from the open release, the plan is the same: content digests, panel digest,

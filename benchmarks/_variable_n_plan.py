@@ -199,10 +199,12 @@ def draw_selection(
     census: Census, rule: StoreProtocol, protocol: Protocol, store_no: int
 ) -> dict[str, Any]:
     """One Store's selection under ``protocol``, the same from the same release and seeds:
-    - each Analysis production does not complete, or the protocol excludes, with its reason;
+    - each Analysis production does not complete, the protocol excludes, or without a
+      usable (finite, positive) sample_size, with its reason;
     - the population of each class and the Analyses drawn from it (`select_class`); "all"
       takes the whole class;
-    - R, the protocol's random blocks from the autosomes (seed ``[seed, 1, store_no]``);
+    - R, the protocol's random blocks from the autosomes (seed ``[seed, 1, store_no]``),
+      refused (`PlanRefused`) where the autosomes hold fewer;
     - E, the extension, from the rest (``[seed, 1, store_no, 1]``, protocol §8), kept
       apart from S;
     - S, up to the protocol's signal blocks per class-A Analysis outside R (`signal_blocks`).
@@ -214,6 +216,8 @@ def draw_selection(
             excluded[analysis_id] = "excluded by the protocol"
         elif not completed:
             excluded[analysis_id] = "not completed by production"
+        elif not (np.isfinite(sample_size) and sample_size > 0):
+            excluded[analysis_id] = "no usable sample_size"
         else:
             rows.append((analysis_id, scope, sample_size, largest))
     classes = analysis_classes(rows)
@@ -229,6 +233,9 @@ def draw_selection(
         analyses[klass], shortfall[klass] = sorted(drawn["selected"]), drawn["shortfall"]
     pool = [b for b in census.blocks if autosomal(b)]
     random_blocks = _draw_blocks(pool, protocol.random_blocks, [protocol.seed, 1, store_no])
+    if len(random_blocks) != protocol.random_blocks:
+        raise PlanRefused(f"{len(pool)} autosomal blocks: fewer than the protocol's "
+                          f"{protocol.random_blocks} random blocks")
     rest = [b for b in pool if b not in set(random_blocks)]
     extension = _draw_blocks(rest, protocol.extension_blocks, [protocol.seed, 1, store_no, 1])
     peaks = census.peaks(analyses["A"], pool) if analyses["A"] else {}
@@ -393,6 +400,9 @@ def _check_selection(
     for name, ids, cap in (("R", random_blocks, protocol.random_blocks),
                            ("E", extension, protocol.extension_blocks)):
         _check_blocks(label, name, ids, cap)
+    if len(random_blocks) != protocol.random_blocks:
+        raise PlanRefused(f"{label}: R holds {len(random_blocks)} random blocks, not the "
+                          f"protocol's {protocol.random_blocks}")
     if set(random_blocks) & set(extension):
         raise PlanRefused(f"{label}: blocks are in both R and E")
     if sorted(blocks["S"]) != sorted(analyses["A"]):

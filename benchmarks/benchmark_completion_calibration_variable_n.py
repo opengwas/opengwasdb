@@ -104,6 +104,7 @@ from opengwasdb.completion.ld_panel import (
     panel_chromosomes,
     panel_tables,
 )
+from opengwasdb.completion.not_imputed import impute_set
 from opengwasdb.completion.prepared_panel import cpra_blocks
 from opengwasdb.encoding.r2_pred import R2_NONE, decode_r2
 from opengwasdb.index.release_index import QUALITY_COUNTS, ReleaseIndex
@@ -160,6 +161,9 @@ class StoreInput:
     max_components: int | None
     min_cor: float = 0.7
     thresh: float = 0.9
+    #: The Analyses production's completion leaves Observed-Only by name, with reasons
+    #: (`not_imputed.impute_set`, `--not-imputed`); none named, the ancestry filter alone.
+    not_imputed: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -424,7 +428,8 @@ def _floors(root: Path, dense_store: OpenGWASDBStore, hybrid: bool) -> ObservedM
 def open_harness(store: StoreInput) -> Iterator[Harness]:
     """``store`` opened as its production completion opens it. The genome is verified
     against the release, the panel is gated under its bound inputs, and each rule's
-    `ScoringPlan` is read for the Analyses production imputes."""
+    `ScoringPlan` is read for the Analyses production imputes: the ancestry filter's, less
+    those named not imputed (`impute_set`, which refuses a name it cannot honour)."""
     root = Path(store.root)
     release = open_store(root)
     if release.manifest.completion_state is not CompletionState.OBSERVED_ONLY:
@@ -437,7 +442,10 @@ def open_harness(store: StoreInput) -> Iterator[Harness]:
     dense = dense_component_path(root) if hybrid else root
     source = open_store(dense)
     analyses = read_analysis_records(source.analyses_path)
-    impute = derive_impute_analysis_ids(read_analyses(source.analyses_path).rows, store.ancestry)
+    rows = read_analyses(source.analyses_path).rows
+    # As the completion decides (`complete_hybrid_store`'s `_NotImputed.of`).
+    impute = (impute_set(rows, store.ancestry, store.not_imputed) if store.not_imputed
+              else derive_impute_analysis_ids(rows, store.ancestry))
     completed = [(i, a) for i, a in enumerate(analyses)
                  if impute is None or a.analysis_id in impute]
     floors = _floors(root, source, hybrid)
@@ -830,13 +838,6 @@ def _difference(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any
             for k in old}
 
 
-def _judged(c: np.ndarray, tol: Tolerances, scheme: str) -> list[float]:
-    """The bands of ``c`` (`_derived`) T1 can judge: enough targets and a correlation."""
-    bands = band_calibration(c["r2"], c["z_tilde_imp"], c["z_tilde_obs"], _clusters(c), c["ai"],
-                             tol, scheme, None)["bands"]
-    return [b["lo"] for b in bands if b["status"] in ("pass", "fail")]
-
-
 def paired_summary(
     t: np.ndarray, tol: Tolerances, draws: int, rng: np.random.Generator
 ) -> dict[str, Any]:
@@ -881,27 +882,72 @@ def paired_summary(
     return {"moved": moved, "cells": cells}
 
 
+#: The edges of every band and gate range (`BINS`, `GATE_RANGES`): a target in the same
+#: interval of these under both rules is in the same band and the same gate ranges.
+_EDGES = sorted(set(BINS) | {lo for lo, _ in GATE_RANGES.values()})
+
+
+def _membership(r2: np.ndarray) -> np.ndarray:
+    """Each predicted r2's interval of `_EDGES`, by its lower edge."""
+    edges = np.asarray(_EDGES)
+    return edges[np.clip(np.searchsorted(edges, r2, side="right") - 1, 0, len(edges) - 2)]
+
+
+def _band_values(c: np.ndarray) -> dict[str, float | None]:
+    """Every measure of one band's targets ``c`` (`_derived`): its mean predicted and its
+    achieved r2, overstatement, median rho, beta slope and interval coverage."""
+    if not len(c):
+        return dict.fromkeys(("predicted", "achieved", "overstatement", "median_rho", "slope",
+                              "coverage"))
+    predicted, achieved = band_r2(c["r2"], c["z_tilde_imp"], c["z_tilde_obs"])
+    found = _finite(achieved)
+    rho = se_ratio(c["fill_se"], c["r2"], c["se_obs"], c["n_obs"], c["n_ref"])
+    return {"predicted": predicted, "achieved": found,
+            "overstatement": None if found is None else predicted - found,
+            "median_rho": float(np.median(rho)),
+            "slope": beta_summary(c["beta_imp"], c["beta_obs"])["slope"],
+            "coverage": interval_coverage(c["beta_imp"], c["beta_obs"], c["fill_se"])["share"]}
+
+
 def _paired_accuracy(
     old: np.ndarray, new: np.ndarray, tol: Tolerances, scheme: str, draws: int,
     rng: np.random.Generator,
 ) -> dict[str, Any]:
-    """The T measures of the targets both rules filled, under each rule and their
-    difference; with ``draws``, intervals of the differences, the same clusters drawn for
-    both rules (the rows are aligned)."""
+    """The rules compared on the targets both filled, each measure on the targets in the
+    same band and gate ranges under both (`_membership`): a target whose score moves it is
+    counted (``moved``, by band) and compared in none, so a band's difference is never of
+    different targets. Band by band, every measure under each rule and their difference;
+    then the T measures over the bands from 0.5 with enough evidence (`gate_evidence`, the
+    same targets under both). With ``draws``, intervals of the T differences, the same
+    clusters drawn for both rules (the rows are aligned)."""
     both = (old["outcome"] == "filled") & (new["outcome"] == "filled")
-    o, n = old[both], new[both]
-    judged = {"old": _judged(o, tol, scheme), "corrected": _judged(n, tol, scheme)}
-    a, b = _values(o, judged["old"]), _values(n, judged["corrected"])
+    was, now = _membership(old["r2"][both]), _membership(new["r2"][both])
+    keep = was == now
+    o, n = old[both][keep], new[both][keep]
+    moved: dict[str, int] = {}
+    for a, b in zip(was[~keep], now[~keep], strict=True):
+        moved[f"{a}->{b}"] = moved.get(f"{a}->{b}", 0) + 1
+    bands: dict[str, Any] = {}
+    judged = []
+    clusters = _clusters(n)
+    for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
+        m = (n["r2"] >= lo) & (n["r2"] < hi)
+        bands[str(lo)] = {"targets": int(m.sum()),
+                          **_difference(_band_values(o[m]), _band_values(n[m]))}
+        if lo >= 0.5 and gate_evidence(clusters[m], n["ai"][m], tol)["enough"]:
+            judged.append(lo)
+    a, b = _values(o, judged), _values(n, judged)
     out: dict[str, Any] = {
-        "targets": int(both.sum()), "judged_bands": judged,
+        "targets": int(both.sum()), "common": int(keep.sum()), "moved": moved,
+        "judged_bands": judged, "bands": bands,
         "measures": _difference({k: a[k] for k in PAIRED_MEASURES},
                                 {k: b[k] for k in PAIRED_MEASURES}),
     }
-    index = ClusterIndex(_clusters(n))
+    index = ClusterIndex(clusters)
 
     def stat(p: np.ndarray) -> dict[str, float | None]:
         rows = index.rows(p)
-        x, y = _values(o[rows], judged["old"]), _values(n[rows], judged["corrected"])
+        x, y = _values(o[rows], judged), _values(n[rows], judged)
         return {k: _minus(y[k], x[k]) for k in PAIRED_MEASURES}
 
     out["intervals"] = (cluster_intervals(stat, PAIRED_MEASURES, index.size, draws, rng)
@@ -1503,11 +1549,17 @@ def engine_revision() -> str:
     return f"{rev}-dirty" if changed else rev
 
 
+#: Why the protocol's exclusions are not completed (protocol §5; owner ruling of 14 Dec
+#: 2026, `not_imputed`): their `n` column counts studies.
+EXCLUDED_REASON = "its n column counts studies, not samples (protocol §5)"
+
+
 def _store_input(label: str, paths: Mapping[str, Any], rule: StoreProtocol) -> StoreInput:
-    """A Store's input: its paths as given, its model as the protocol fixes it."""
+    """A Store's input: its paths as given, its model as the protocol fixes it, and the
+    protocol's exclusions named not imputed, as the production completion names them."""
     return StoreInput(label, Path(paths["root"]), Path(paths["ld_dir"]), rule.ancestry,
                       Path(paths["byte_genome"]), rule.max_components, rule.min_cor,
-                      rule.thresh)
+                      rule.thresh, dict.fromkeys(sorted(rule.exclude), EXCLUDED_REASON))
 
 
 @contextmanager

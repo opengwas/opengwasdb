@@ -1249,6 +1249,34 @@ def test_the_rules_are_compared_on_the_same_targets_in_the_corrected_stratum() -
         paired_rules(table[[0, 1, 3]])
 
 
+def test_paired_measures_compare_targets_in_the_same_band_under_both_rules() -> None:
+    """The review's repro: two targets swap score bands between the rules (0.9 and 0.65),
+    one covered, one not, their betas otherwise alike. Each rule's own bands compared high
+    band coverage 1 against 0, a difference of -1 though no target changed. Paired, a
+    measure compares only targets in the same band (and gate range) under both rules: the
+    swapped two are counted as moved, and no band holds them; a third target, in the 0.9
+    band under both, is compared band by band, every measure with its difference."""
+    from benchmarks._variable_n_holdout import Tolerances
+    from benchmarks.benchmark_completion_calibration_variable_n import _derived, paired_summary
+
+    high, mid = 230, 165  # 0.906 and 0.650
+    rows = []
+    for rule, (x, y) in (("old", (high, mid)), ("corrected", (mid, high))):
+        rows += [{"rule": rule, "row": 1, "code": x, "fill_z": 4.0, "z_obs": 4.0},
+                 {"rule": rule, "row": 2, "code": y, "fill_z": 4.0, "z_obs": -4.0},
+                 {"rule": rule, "row": 3, "code": high, "fill_z": 4.0, "z_obs": 4.0}]
+    out = paired_summary(_derived(_targets(rows)), Tolerances(), 0, np.random.default_rng(0))
+    accuracy = out["cells"]["R/scattered/variable_n/full"]["accuracy"]
+    assert accuracy["targets"] == 3 and accuracy["moved"] == {"0.9->0.6": 1, "0.6->0.9": 1}
+    assert accuracy["measures"]["coverage_high"] == {
+        "old": 1.0, "corrected": 1.0, "difference": 0.0}
+    band = accuracy["bands"]["0.9"]
+    assert band["targets"] == 1
+    assert band["coverage"] == {"old": 1.0, "corrected": 1.0, "difference": 0.0}
+    assert set(band) >= {"predicted", "achieved", "overstatement", "median_rho", "slope"}
+    assert accuracy["bands"]["0.5"]["targets"] == 0
+
+
 def test_a_failure_is_uncertain_only_while_its_interval_reaches_the_threshold() -> None:
     """The old rule's slope of 0.8 fails T4 with an interval well below 0.9: certain. The
     verdict names a failure uncertain only when every scheme's failing interval reaches its
@@ -1474,8 +1502,11 @@ def test_the_protocol_pins_the_approved_selection_and_model() -> None:
     """The real evaluation's protocol (`PROTOCOL_595`): seed 595, 50 eligible rows, 40
     random and 40 extension blocks, 5 signal blocks; EUR at the Pan-UKB cap of 200 without
     its 15 study-count Analyses; AFR forcing GCST90239668 into A and GCST90239674 into B;
-    the thresh and gate unchanged; and the protocol document by its recorded hash."""
+    the thresh and gate unchanged; and the protocol document by its recorded hash. The
+    harness names EUR's exclusions not imputed, each with its reason, as the production
+    completion names them; the other Stores name none."""
     from benchmarks._variable_n_plan import PROTOCOL_595
+    from benchmarks.benchmark_completion_calibration_variable_n import _store_input
 
     p = PROTOCOL_595
     assert (p.seed, p.min_eligible, p.random_blocks, p.extension_blocks, p.signal_blocks) == (
@@ -1491,6 +1522,10 @@ def test_the_protocol_pins_the_approved_selection_and_model() -> None:
     assert dict(afr.allocation) == {"A": (2, 1, 0, 2), "B": 3, "C": 6}
     assert {(s.min_cor, s.thresh) for s in p.stores.values()} == {(0.7, 0.9)}
     assert p.tolerances.approval["approved"] and p.tolerances.bootstrap_draws == 1000
+    paths = {"root": "r", "ld_dir": "l", "byte_genome": "g"}
+    named = _store_input("EUR", paths, eur).not_imputed
+    assert sorted(named) == sorted(eur.exclude) and all("studies" in v for v in named.values())
+    assert _store_input("AFR", paths, afr).not_imputed == {}
 
 
 def test_signal_blocks_are_the_strongest_outside_the_random_set_ties_by_position() -> None:
@@ -1507,6 +1542,36 @@ def test_signal_blocks_are_the_strongest_outside_the_random_set_ties_by_position
              "10/0-5": (9, 0)}
     assert signal_blocks(tied, order, exclude=set(), k=3) == [
         "1/900-1000", "1/1000-1100", "2/0-5"]
+
+
+def test_a_draw_leaves_out_an_unusable_sample_size_and_refuses_too_few_blocks() -> None:
+    """The population needs a usable sample_size (protocol §5): zero, negative or not finite
+    is left out with its reason, never divided by. R is the protocol's 40 blocks or none: a
+    Store with fewer autosomal blocks has no plan (the review's repro drew one block)."""
+    import dataclasses
+
+    from benchmarks._variable_n_plan import (
+        PROTOCOL_595,
+        Census,
+        PlanRefused,
+        StoreProtocol,
+        draw_selection,
+    )
+
+    rows = [("a0", "variant_level", 0.0, 10.0, True), ("a1", "variant_level", float("nan"),
+            10.0, True), ("a2", "variant_level", -5.0, 10.0, True),
+            ("b", "variant_level", 10.0, 10.0, True), ("c", "analysis_level", 10.0, None, True)]
+    blocks = [f"1/{k:03d}" for k in range(50)]
+    census = Census(rows, blocks, {b: (1, k) for k, b in enumerate(blocks)},
+                    lambda ids, bl: {a: {} for a in ids})
+    rule = StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1})
+    drawn = draw_selection(census, rule, PROTOCOL_595, 1)
+    assert drawn["excluded"] == dict.fromkeys(("a0", "a1", "a2"), "no usable sample_size")
+    assert drawn["population"] == {"A": 0, "B": 1, "C": 1}
+    assert len(drawn["blocks"]["R"]) == 40
+    short = dataclasses.replace(census, blocks=blocks[:39])
+    with pytest.raises(PlanRefused, match="random blocks"):
+        draw_selection(short, rule, PROTOCOL_595, 1)
 
 
 def _fixture_protocol(document: Path) -> object:
@@ -1603,6 +1668,7 @@ _REFUSED = {
     "S-repeated": (lambda p, s: s["blocks"]["S"].update(lown=["3/d", "3/d"]), "repeat"),
     "R-over-count": (lambda p, s: s["blocks"].update(R=["1/b", "2/c", "4/e"]), "over"),
     "X-block": (lambda p, s: s["blocks"].update(R=["1/b", "X/x"]), "autosomes"),
+    "R-short": (lambda p, s: s["blocks"].update(R=["1/b"]), "random blocks"),
 }
 
 
@@ -1701,9 +1767,15 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
     A fit returning none is the Analysis's whose read it followed: production reads `lown`
     then fits it, then `flat`; with the second fit returning none, `flat`'s alone is, and
     each of its hidden targets is `fit_none`. A pair left with fewer tags than the fit
-    needs once masked is counted with its reason, and nothing of it is hidden."""
+    needs once masked is counted with its reason, and nothing of it is hidden. An
+    Analysis the protocol names is left out as production leaves it (`impute_set`): no
+    scoring plan, so not completed in the census; a name the source does not hold is
+    refused, as production refuses it."""
+    import dataclasses
+
     from benchmarks import benchmark_completion_calibration_variable_n as driver
     from opengwasdb.completion.checkpoint import BlockCompletionResult
+    from opengwasdb.completion.not_imputed import NotImputedError
 
     source, panel = _study(tmp_path / "study", genome)
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
@@ -1750,6 +1822,15 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
     assert run.held == []
     assert sorted((ai, reason) for ai, _, reason in run.ineligible) == [
         (0, "tags after masking"), (1, "tags after masking")]
+    named = dataclasses.replace(store, not_imputed={"flat": "counts studies"})
+    with driver.open_harness(named) as harness:
+        flat = harness.analysis_index("flat")
+        assert flat not in harness.plans["corrected"].reference_n
+        rows = {row[0]: row for row in driver.census(harness).analyses}
+        assert rows["flat"][4] is False and rows["lown"][4] is True
+    with pytest.raises(NotImputedError, match="absent"):
+        with driver.open_harness(dataclasses.replace(store, not_imputed={"absent": "x"})):
+            pass
 
 
 def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
