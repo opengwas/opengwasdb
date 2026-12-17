@@ -332,9 +332,45 @@ def test_a_verdict_passes_only_on_complete_evidence(
     sparse or inconclusive, is INCONCLUSIVE. It is offered for the owner, not asserted."""
     from benchmarks._variable_n_holdout import verdict
 
-    out = verdict(evidence, controls_identical=controls, inputs_approved=inputs)
+    out = verdict(evidence, controls_identical=controls, inputs_approved=inputs,
+                  tolerances_approved=True)
     assert out["verdict"] == want
     assert "owner" in out["status"]
+
+
+def test_the_default_tolerances_are_the_owner_approved_ones_and_any_change_is_not() -> None:
+    """The owner approved the proposed tolerances on 17 Dec 2026 (#595). The defaults carry
+    that approval. A configured change keeps its values, names what differs and is not
+    approved. Complete passing evidence then stays INCONCLUSIVE, since the gates are not
+    the agreed ones. A recorded result's `to_dict` reads back as the same tolerances."""
+    import json
+
+    from benchmarks._variable_n_holdout import Tolerances, verdict
+
+    agreed = Tolerances()
+    assert agreed.approval["approved"] is True
+    assert "issuecomment-7814335688" in agreed.approval["ruling"]
+    assert (agreed.over_high, agreed.over_mid, agreed.under) == (0.05, 0.10, 0.10)
+    assert dict(agreed.error) == {"scattered": 0.05, "contiguous": 0.08}
+    assert (agreed.se_ratio, agreed.beta_slope) == ((0.90, 1.20), (0.90, 1.10))
+    assert (agreed.coverage_high, agreed.coverage_mid) == (0.92, 0.80)
+    assert (agreed.false_hit_share, agreed.min_imputed_hits) == (0.05, 20)
+    assert (agreed.min_band_targets, agreed.min_band_clusters, agreed.min_band_analyses,
+            agreed.full_n) == (200, 5, 3, 0.9)
+
+    looser = Tolerances(over_high=0.08, error={"scattered": 0.05, "contiguous": 0.10})
+    assert looser.approval["approved"] is False
+    assert looser.approval["differs"] == ["error", "over_high"]
+
+    passing = dict.fromkeys(("T1", "T2", "T3", "T4", "T5", "T6"), "pass")
+    for tol, want in ((agreed, "PASS"), (looser, "INCONCLUSIVE")):
+        out = verdict(passing, controls_identical=True, inputs_approved=True,
+                      tolerances_approved=tol.approval["approved"])
+        assert out["verdict"] == want
+
+    path = Path(__import__("tempfile").mkdtemp()) / "tol.json"
+    path.write_text(json.dumps(looser.to_dict()))
+    assert Tolerances.from_json(path) == looser
 
 
 # ── The plan: selection and the evaluation gate (protocol §5, §10) ───────────────────────
@@ -448,7 +484,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     - The plan is drawn unapproved and evaluation refuses it until it is approved.
     - Every hidden target is counted under one outcome, beside its denominator.
     - The control is identical under both rules.
-    - Thin evidence gives INCONCLUSIVE under the proposed tolerances, never PASS.
+    - Thin evidence gives INCONCLUSIVE under the approved tolerances, never PASS.
     - The same plan evaluates to the same numbers twice.
     - The z-scale run counts both pairs."""
     import hashlib
@@ -490,7 +526,8 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     first, second = evaluate(), evaluate()
     result = first["stores"]["EUR"]
     assert result == second["stores"]["EUR"]
-    assert first["tolerances"]["status"].startswith("proposed")
+    assert first["tolerances"]["approval"]["approved"] is True
+    assert result["verdict"]["tolerances_approved"] is True
     # Seven observed rows each: ceil(0.2 x 7) = 2 hidden per Analysis, scheme and rule.
     assert result["targets"] == 2 * 2 * 2 * 2
     assert len(result["fill_coverage"]) == 2 * 2 * 2, "rule x scheme x class"

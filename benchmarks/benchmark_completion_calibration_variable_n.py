@@ -10,7 +10,8 @@ same holdouts. The fills are compared with the hidden truths (`_variable_n_holdo
 measures).
 
 Nothing here changes the approved model: the fit, gate, score basis, floor, cap and tags are
-production's. The tolerances are **proposed**. The verdict is offered for the owner to agree.
+production's. The default tolerances are the owner-approved ones (17 Dec 2026). The verdict is
+offered for the owner to agree.
 
 Evaluation of real Stores is gated (`evaluate`):
 - the plan must name every input as approved;
@@ -582,7 +583,8 @@ def summarize(
     }
     evidence["T6"] = signal["T6"]
     offered = verdict(evidence, controls_identical=controls_identical,
-                      inputs_approved=inputs_approved)
+                      inputs_approved=inputs_approved,
+                      tolerances_approved=tol.approval["approved"])
     controls_fail = [
         test for test in ("T1", "T2", "T3", "T4", "T5")
         if _worst(measures[f"corrected/{s}/controls/full"][test] for s in SCHEMES) == "fail"

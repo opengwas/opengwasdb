@@ -4,8 +4,9 @@ Held-out observed associations are hidden from the production completion, which 
 imputes them. Each comparison here reads only fills and truths, never the production code
 that made them. The driver is `benchmark_completion_calibration_variable_n.py`.
 
-Every tolerance here is **proposed** (protocol §8, decision D1), not approved. A verdict is
-offered for the owner to agree, never asserted.
+The default tolerances are the ones the owner approved on 17 Dec 2026 (decision D1,
+`RULING`). Any other value is recorded as not approved, and a verdict reached under it is
+never PASS. A verdict is offered for the owner to agree, never asserted.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -133,12 +134,18 @@ OUTCOMES = ("filled", "below_floor", "gate", "undefined_r", "not_scored")
 _R2_STEP = 254.0
 
 
+#: The owner's approval of the proposed tolerances (decision D1), 17 Dec 2026.
+RULING = (
+    "approved by the owner on 17 Dec 2026: "
+    "https://github.com/opengwas/opengwasdb/issues/595#issuecomment-7814335688"
+)
+
+
 @dataclass(frozen=True)
 class Tolerances:
-    """The **proposed** tolerances of protocol §8 (decision D1): configurable, recorded with
-    every result, and not approved until the owner agrees them."""
+    """The tolerances of protocol §8. The defaults are the owner-approved ones (decision D1,
+    `RULING`). They are configurable, and every result records them with their `approval`."""
 
-    status: str = "proposed, not approved (protocol §8, decision D1)"
     #: T1: overstatement (predicted - achieved) for bands from 0.8, and from 0.5 to 0.8;
     #: understatement in either.
     over_high: float = 0.05
@@ -170,9 +177,20 @@ class Tolerances:
     full_n: float = 0.9
     maf_min: float = 0.01
 
+    @property
+    def approval(self) -> dict[str, Any]:
+        """Whether these are the approved tolerances, and the fields that differ if not."""
+        differs = sorted(
+            f.name for f in fields(self) if getattr(self, f.name) != getattr(_APPROVED, f.name)
+        )
+        return {"approved": not differs, "differs": differs, "ruling": RULING}
+
     @classmethod
     def from_json(cls, path: Path) -> Tolerances:
+        """Tolerances from a JSON object of fields, as `to_dict` writes it; its recorded
+        `approval` is ignored and recomputed."""
         data = json.loads(Path(path).read_text())
+        data.pop("approval", None)
         for key in ("se_ratio", "beta_slope"):
             if key in data:
                 data[key] = tuple(data[key])
@@ -181,7 +199,11 @@ class Tolerances:
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
         out["error"] = dict(self.error)
+        out["approval"] = self.approval
         return out
+
+
+_APPROVED = Tolerances()
 
 
 def classify(
@@ -340,21 +362,24 @@ REQUIRED = ("T1", "T2", "T3", "T4", "T5", "T6")
 
 def verdict(
     evidence: Mapping[str, str], *, controls_identical: bool | None,
-    inputs_approved: bool | None,
+    inputs_approved: bool | None, tolerances_approved: bool | None,
 ) -> dict[str, Any]:
     """The verdict offered for one ancestry: FAIL where any measure fails; PASS only where
-    every `REQUIRED` measure passes, the controls were identical under both rules and the
-    inputs were approved; INCONCLUSIVE otherwise (absent, sparse or inconclusive)."""
+    every `REQUIRED` measure passes, the controls were identical under both rules, the
+    inputs were approved and the tolerances are the approved ones; INCONCLUSIVE otherwise
+    (absent, sparse or inconclusive)."""
     missing = [t for t in REQUIRED if t not in evidence]
     if any(v == "fail" for v in evidence.values()):
         out = "FAIL"
     elif (missing or any(evidence[t] != "pass" for t in REQUIRED)
-          or controls_identical is not True or inputs_approved is not True):
+          or controls_identical is not True or inputs_approved is not True
+          or tolerances_approved is not True):
         out = "INCONCLUSIVE"
     else:
         out = "PASS"
     return {
         "verdict": out, "evidence": dict(evidence), "absent": missing,
         "controls_identical": controls_identical, "inputs_approved": inputs_approved,
-        "status": "offered for the owner's agreement; tolerances proposed (D1)",
+        "tolerances_approved": tolerances_approved,
+        "status": "offered for the owner's agreement",
     }
