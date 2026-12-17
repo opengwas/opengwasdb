@@ -1277,6 +1277,178 @@ reproduces only while one exists.
 
 ---
 
+### `benchmark_hybrid_finalisation.py` (#591)
+
+Where a Hybrid completion spends its time after the LD blocks, on bounded worlds that need
+no production data, and the baseline #592-#594 are held to.
+
+**The worlds.** `_hybrid_world.py` writes each world (a Byte Genome, a dbSNP table, a
+panel keyed on read, GWAS-VCFs) and builds its Observed-Only Hybrid with the package's own
+extraction and `build_hybrid_from_vcf_manifest`. A world holds Overflow observations
+crossing onto fills, onto failed and onto skipped cells, an Analysis left Observed-Only by
+name, code-range exceptions, Analyses whose N varies (the narrow `n` grid), off-panel
+controls and enough backbone rows for six 100,000-row shards. `sparse` and `dense` put the
+blocks across every row shard or inside the first, which also changes every site's values
+and which blocks the fit fills; `no-crossover` leaves the crossover sites off the panel,
+which changes every block's LD problem. Each world is its own workload: the control shows
+the path with no crossovers, and a crossover cost is never a difference between worlds.
+A world's inputs are byte-identical wherever it is built (`inputs_sha256`); a world is
+reused only after every file is read again and found as recorded. The GWAS-VCFs are
+written by the world's own writer, not `tests/pass2_fixtures.write_vcf`: that writer sits
+in the test tree (beside pytest and `extraction_fixtures`), which a benchmark does not
+import, and takes ES where the world writes ES from z.
+
+**What is measured.** Each completion runs `complete_hybrid_store`, unchanged, in a fresh
+interpreter with BLAS at one thread. The harness wraps the completion's own functions for
+the run and charges each exclusively along its call path, so the phases partition the
+wall time: the Dense pass's axis, LD blocks, merge, band write, finalise and its Dense
+Top-Hit build; Overflow and prior-state reads; mapping and crossover selection; encoding;
+each plane's `write_shard_cells`; side tables; the `n` grid; records; the Dense Top-Hit
+build after the fold, the Overflow's, the hit counts and the Variant Index; the Overflow
+rebuild. Each phase records wall and CPU time, the workers' CPU, `/proc/self/io`, the
+workers' block I/O, the Store's shard writes and their bytes (`count_shard_writes`) and
+the peak RSS of the process tree. Each run's headline figures are its total, its LD block
+time and throughput (imputing Analysis-block pairs a second), its combined finalisation
+(everything after the LD blocks, the Dense pass's band write and index included), its
+Dense index builds and its `analyses.tsv` writes.
+
+**#592's seam** is `store.arrays.write_shard_cells`: it groups a plane's cells by shard,
+reads each touched shard's band, patches it and writes it whole. The harness times it per
+plane, grouping included, and counts its whole-shard writes and bytes per array from the
+Store's recorder. The coordinates it compares cannot be observed without editing it, and
+are not reported.
+
+**Partial and overlapping counters.** The recorder sees this process's writes only. At
+two workers the Dense pass runs in forked workers, so its shard writes and their bytes
+under `dense_pass.*` are partial (the sparse band write records 48 writes at one worker and
+18 at two); nothing infers the missing ones. `/proc/self/io` adds each reaped worker's I/O
+to the parent's, so `rchar`, `wchar`, `read_bytes` and `write_bytes` already hold
+`worker_read_bytes` and `worker_write_bytes`, charged to the phase that reaped the worker:
+never add the two. `cpu_s` is the parent's alone, `worker_cpu_s` the reaped workers'. Every
+record states this per field under `scope`.
+
+**The reference.** Each completion's release is judged in its own invocation, then
+deleted. `validate` and `check-observed-view` must pass; every probe must hold the literal
+answer worked from the world's formulas: a fill (its score a code, its effective N the
+reference N times it, its SE ADR 0116's `s / sqrt(2p(1 - p) N r)` with `s` worked from its
+block's tags, its EAF the panel's), the crossovers in a filled block, on a
+floor-skipped cell and in a failed block, a crossover carrying a stored N beside a fill
+with the fallback N, an exception's exact z and SE, an excluded Analysis's crossover and
+its missing target, the off-panel control and an observed tag. The rest is recorded
+decoded (ADR 0080): each array's metadata and decoded values, the `.npy` tables,
+`analyses.tsv`'s rows, `variants.tsv.gz`'s text, the ordered `completion_quality` rows
+(`ReleaseIndex`), both manifests but for `created_at`, each Analysis's Top-Hit Counts.
+Every run's reference must pass alone and equal every other's. A probe's record must be
+complete, and is judged again from the cell it recorded, so an empty record or a record
+whose own verdict is wrong is refused.
+
+**The budget** is enforced while each invocation (world setup, completion, reference)
+runs: the parent samples the process tree's RSS every 5 ms and the invocation's directory
+every 0.25 s (`TMPDIR` inside it), and kills the process group past 4 GiB RSS, 4 GiB
+scratch or 300 s, then holds the samplers' last readings and the whole wall time to the
+budget again once the child has exited. A peak shorter than its interval can be missed, so
+the recorded peaks
+are lower bounds beside their sample counts. Tree RSS counts a page two forks share in
+each, so it can overstate memory, never understate it. Linux only: `/proc/<pid>/statm`,
+`/proc/<pid>/task/<pid>/children`, `/proc/self/io` and `/proc/meminfo`, checked first.
+
+**Retention.** `run` refuses an `--out` or `--logs` that exists and writes each run under a
+new `WORK/runs/<stamp>`; each release is deleted after its reference
+(`--keep-releases` keeps them). Each invocation's log and result stay under `--logs`.
+The record holds the run's argv and a `replay` command with its paths as placeholders.
+
+**Checking a baseline.** `check` (the default) holds the committed record to the SHA-256
+of the 18 runs' record as `run` wrote it, pinned in the harness (`FROZEN_RAW_SHA256`,
+`e1f19e57…0c15d`, verified against the archived per-run records by both reviews of
+17 Dec): it refuses the record unless, without `scope` and `annotation`, it hashes to that
+digest, its annotation names it, and its `scope` is the harness's, criteria included.
+`check --fresh` holds a new run's record to that verified one: the ruling's protocol
+(`sparse`, `dense` and `no-crossover`, 1 and 2 workers, 3 repetitions, each once), the
+same world inputs, each world's reference equal object for object (every probe's every
+field, the ordered quality rows, Top-Hit Counts, both validators' full verdicts, arrays,
+tables and manifests), each run giving that answer and the same completion result. Both
+also refuse what a record's own evidence cannot carry: NaN or Infinity, a resource
+reading that is negative or missing, no samples, a peak past the budget, a digest that is
+not hex, an `argv` or `replay` that is not a `run` command, a probe whose reader fields are
+not valid values, a derived figure that is not its phases'. A record's own digests
+authenticate nothing. `run` holds each known world's reference to the frozen one before
+it reports a run without problems. The `tiny` world is a smoke of `run` only: `check`
+refuses its record, which is not the protocol. Neither command approves performance.
+
+**What the probes can and cannot tell.** A fill's score code and z are the fit's output,
+pinned from the verified baseline; its SE and effective N follow from them by ADR 0116.
+Every Analysis of these worlds has a reference N equal to its declared 20,000, so the
+probes cannot tell the largest-stored-N rule from the declared N; #596 holds distinct
+values.
+
+**What belongs downstream** (ruling of 17 Dec). No code here compares a candidate with
+the baseline. #592 checks matched host, configuration, cache protocol, repetitions,
+resource use, answers and validation before comparing, the actual partition count, and
+each fold plane's write count, N included, on every repetition. #593 adds worker
+instrumentation: exactly one Dense index build per run, rewrites including the workers',
+the Increment check and the combined finalisation criterion. #594 interrupts at each
+declared boundary. Splice is #597's. The criteria they apply are the ruling's, recorded
+under `scope.criteria`: a regression is a median slower by more than the greater of 10%
+and 0.3 s, for equivalent phases or in total; #593 needs a median combined finalisation at
+least 10% lower on both crossover worlds at each worker count, work moved into the Dense
+output included; an inconclusive result needs a paired rerun. No speedup has been accepted.
+
+**The baseline**, run at 9b4a1129 on 17 Dec 2026 (19:49-20:48 UTC, a 224-core node at load 9-16, BLAS at one thread). Each world was built fresh: setup took 71-102 s, 1.5 GiB and 99 MiB. All 18 runs passed every check and gave their world's one reference. The medians below have their min-max ranges over 3 repetitions. The longest invocation took 146 s.
+
+| World | Workers | Total s | LD blocks s | LD pairs/s | Combined finalisation s | Dense index builds | Peak tree RSS GiB (complete / reference) | Peak scratch MiB | Start load |
+|---|---|---|---|---|---|---|---|---|---|
+| sparse | 1 | 138.5 (133.4-142.1) | 89.7 (87.7-90.1) | 16.6 | 42.0 (34.8-43.4) | 2 | 1.13 / 0.94 | 73 | 9.7 |
+| sparse | 2 | 82.1 (78.3-85.1) | 40.5 (38.8-42.6) | 36.8 | 32.3 (30.2-34.0) | 2 | 2.51 / 0.94 | 73 | 9.9 |
+| dense | 1 | 138.9 (138.8-139.8) | 89.6 (89.4-92.3) | 16.6 | 40.7 (38.0-42.1) | 2 | 1.06 / 0.91 | 73 | 9.3 |
+| dense | 2 | 84.0 (83.7-84.4) | 43.0 (42.9-43.4) | 34.6 | 31.9 (31.4-32.9) | 2 | 2.26 / 0.89 | 73 | 9.7 |
+| no-crossover | 1 | 132.9 (132.1-133.9) | 88.2 (87.8-88.3) | 16.9 | 36.2 (35.3-37.2) | 1 | 1.12 / 0.94 | 73 | 11.5 |
+| no-crossover | 2 | 79.4 (78.3-80.2) | 41.4 (41.0-41.5) | 35.9 | 29.5 (28.3-29.8) | 1 | 2.46 / 0.94 | 73 | 12.3 |
+
+Each category's median exclusive time, at 1 / 2 workers:
+
+| Category (median s, 1 / 2 workers) | sparse | dense | no-crossover |
+|---|---|---|---|
+| dense_pass.band_write | 11.77 / 6.78 | 11.26 / 6.02 | 12.39 / 7.31 |
+| dense_pass.index | 5.15 / 3.30 | 5.47 / 3.06 | 5.40 / 3.33 |
+| dense_pass.finalise | 0.07 / 0.06 | 0.06 / 0.06 | 0.06 / 0.06 |
+| mapping | 2.57 / 2.67 | 2.66 / 2.77 | 2.73 / 2.71 |
+| prior_reads | 2.67 / 2.79 | 2.69 / 2.79 | 2.40 / 2.52 |
+| plane_writes | 0.91 / 0.93 | 0.31 / 0.32 | 0.00 / 0.00 |
+| side_tables | 0.24 / 0.24 | 0.15 / 0.14 | 0.00 / 0.00 |
+| n_grid | 0.05 / 0.05 | 0.03 / 0.03 | 0.00 / 0.00 |
+| records | 0.10 / 0.10 | 0.10 / 0.10 | 0.02 / 0.02 |
+| indexing.dense_after_fold | 5.66 / 3.46 | 5.53 / 3.46 | 0.00 / 0.00 |
+| indexing.overflow | 0.51 / 0.51 | 0.46 / 0.52 | 0.65 / 0.66 |
+| indexing.hit_counts | 0.04 / 0.04 | 0.04 / 0.04 | 0.05 / 0.04 |
+| indexing.variant_index | 1.80 / 1.81 | 1.70 / 1.76 | 1.89 / 1.84 |
+| overflow_rebuild | 0.70 / 0.72 | 0.70 / 0.73 | 0.77 / 0.76 |
+| shared_tables | 2.77 / 2.84 | 2.81 / 2.93 | 2.89 / 2.89 |
+| finalise | 1.08 / 1.12 | 1.10 / 1.12 | 1.09 / 1.16 |
+| encoding | 0.02 / 0.02 | 0.02 / 0.02 | 0.00 / 0.00 |
+| unattributed | 0.37 / 0.33 | 0.34 / 0.36 | 0.36 / 0.38 |
+
+Both crossover worlds fold 73,728 crossovers and leave none out. `sparse`'s fold writes each of z, SE, EAF and r2_pred 6 whole shards, against `dense`'s 1 (at one worker; at two the parent's writes only). The Dense Top-Hit Index is built twice in a crossover world and once in the control. `sparse` at one worker spans 34.8-43.4 s of combined finalisation.
+
+The committed record is the run's output with two keys appended on 17 Dec, `scope` and `annotation`; no measured value moved. Without them it hashes to the run's raw `e1f19e57…0c15d`, which `check` verifies.
+
+**Output file written to `docs/benchmark-output/`:**
+
+| File | Description |
+|---|---|
+| `opengwasdb_591_hybrid_finalisation_baseline.json` | The baseline: per world, its dimensions, setup, reference and its digest, each run's phases, headline, shard writes, counters and invocation resources, and medians with ranges over repetitions; `scope` (what each counter counts, what is partial, the criteria and who owns each later check) and `annotation` (the raw digest) |
+
+**Usage**, on a Linux node:
+
+```bash
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py run \
+    --work /path/to/scratch/591 --workers 1 2 --reps 3 --logs /path/to/logs \
+    --out docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check \
+    docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
+```
+
+---
+
 ### `measure_pilot_releases.py`
 
 Records, for each Store Release named on the command line, what the #117
