@@ -274,6 +274,20 @@ def test_achieved_against_predicted_by_band_with_sparse_bands_set_apart() -> Non
     assert out["error"] == pytest.approx((200 * 0.02 + 200 * (216 / 254 - 0.5)) / 400)
     assert out["T1"] == "fail" and out["T2"] == "fail"
 
+    # Without the failing band, the sparse band decides T1. It is immaterial only when
+    # production's share of it is known and under 5%. Unknown, either because production
+    # made no fills (None) or because the band is not recorded, is inconclusive, never 0.
+    keep = r2 != 216 / 254
+    x, y = np.concatenate([x1, x2, x3])[keep], np.concatenate([y1, y2, y3])[keep]
+    # The empty bands 0.7-0.95 are sparse too, so each needs a known share.
+    small = dict.fromkeys((0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95), 0.01)
+    unrecorded = {k: v for k, v in small.items() if k != 0.7}
+    for share, t1 in ((None, "inconclusive"), (small, "pass"),
+                      ({**small, 0.5: 0.20}, "inconclusive"), (unrecorded, "inconclusive")):
+        out = band_calibration(r2[keep], x, y, clusters[keep], analyses[keep], Tolerances(),
+                               "scattered", share)
+        assert (out["T1"], out["T2"]) == (t1, "pass"), share
+
 
 def test_se_beta_and_interval_coverage_worked_by_hand() -> None:
     """SE: an imputed 0.02 scored 1 against an observed 0.01 at N 2,500 of a reference
@@ -371,6 +385,55 @@ def test_the_default_tolerances_are_the_owner_approved_ones_and_any_change_is_no
     path = Path(__import__("tempfile").mkdtemp()) / "tol.json"
     path.write_text(json.dumps(looser.to_dict()))
     assert Tolerances.from_json(path) == looser
+
+
+def test_a_material_sparse_band_alone_calls_for_the_extension() -> None:
+    """R is extended once (protocol §8) exactly when the verdict's T1 is inconclusive under
+    either scheme: a sparse band holding a material share of production's fills. A fail,
+    absent evidence or a sparse band elsewhere does not call for it."""
+    from benchmarks.benchmark_completion_calibration_variable_n import extension_needed
+
+    def summary(scattered: str, contiguous: str) -> dict:
+        return {"measures": {
+            "corrected/scattered/variable_n/full": {"T1": scattered},
+            "corrected/contiguous/variable_n/full": {"T1": contiguous},
+            "old/scattered/variable_n/full": {"T1": "inconclusive"},
+            "corrected/scattered/variable_n/mid": {"T1": "inconclusive"},
+        }}
+
+    assert extension_needed(summary("pass", "inconclusive"))
+    assert extension_needed(summary("inconclusive", "fail"))
+    for other in ("pass", "fail", "absent"):
+        assert not extension_needed(summary(other, "pass"))
+
+
+def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Store whose first evaluation calls for the extension is evaluated once more, on R
+    and E together. That second result stands even if it is still inconclusive: no third
+    pass. A plan without E stops the run."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_holdout import Tolerances
+
+    seen: list[list[str]] = []
+
+    def fake(harness, store, blocks, tol, **_):  # noqa: ANN001, ANN202
+        seen.append(blocks)
+        t1 = {"measures": {f"corrected/{s}/variable_n/full": {"T1": "inconclusive"}
+                           for s in ("scattered", "contiguous")}}
+        return {**t1, "pass": len(seen)}
+
+    monkeypatch.setattr(driver, "_evaluate_blocks", fake)
+    store = {"blocks": {"R": ["1/a", "1/b"], "E": ["2/c"], "S": {}}}
+    harness = type("H", (), {"store": type("S", (), {"label": "EUR"})})()
+    out = driver.evaluate_store(harness, store, Tolerances(), draws=0, seed=595,
+                                inputs_approved=True)
+    assert seen == [["1/a", "1/b"], ["1/a", "1/b", "2/c"]]
+    assert out["pass"] == 2 and out["extension"] == {"needed": True, "used": True, "blocks": 1}
+    with pytest.raises(ValueError, match="extension"):
+        driver.evaluate_store(harness, {"blocks": {"R": [], "S": {}}}, Tolerances(), draws=0,
+                              seed=595, inputs_approved=True)
 
 
 # ── The plan: selection and the evaluation gate (protocol §5, §10) ───────────────────────
@@ -509,7 +572,8 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     (entry,) = plan["stores"]
     assert entry["approved"] is False
     assert entry["analyses"] == {"A": ["lown"], "B": [], "C": ["flat"]}
-    assert entry["blocks"] == {"R": ["1/100001-100021"], "S": {"lown": []}}
+    # One block in the panel: R takes it, so the extension and the signal set are empty.
+    assert entry["blocks"] == {"R": ["1/100001-100021"], "E": [], "S": {"lown": []}}
 
     out = tmp_path / "result.json"
 
@@ -537,6 +601,10 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     for stratum in ("full", "mid", "low"):
         assert f"corrected/scattered/variable_n/{stratum}" in result["measures"]
     assert result["ineligible_pairs"] == 0 and result["zero_scores"] == 0
+    # Production made no fills here, so a sparse band's weight is unknown: inconclusive,
+    # which calls for the extension, and there is none to draw.
+    assert result["production"] == {"fills": 0, "share": None}
+    assert result["extension"] == {"needed": True, "used": False, "blocks": 0}
     offered = result["verdict"]
     assert offered["controls_identical"] is True and offered["inputs_approved"] is True
     assert offered["verdict"] == "INCONCLUSIVE"

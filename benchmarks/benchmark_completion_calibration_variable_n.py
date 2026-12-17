@@ -473,7 +473,7 @@ def _worst(statuses: Iterable[str]) -> str:
 
 def scheme_measures(
     t: Mapping[str, np.ndarray], tol: Tolerances, scheme: str,
-    production_share: Mapping[float, float], draws: int, rng: np.random.Generator,
+    production_share: Mapping[float, float] | None, draws: int, rng: np.random.Generator,
 ) -> dict[str, Any]:
     """T1-T5 for one scheme's filled targets ``t`` (already restricted to the verdict's
     rows), with cluster-bootstrap intervals."""
@@ -542,7 +542,7 @@ def fill_coverage(t: Mapping[str, np.ndarray]) -> list[dict[str, Any]]:
 
 
 def summarize(
-    t: Mapping[str, np.ndarray], tol: Tolerances, *, production_share: Mapping[float, float],
+    t: Mapping[str, np.ndarray], tol: Tolerances, *, production: Mapping[str, Any],
     controls_identical: bool | None, inputs_approved: bool | None, ineligible: int,
     draws: int, seed: int,
 ) -> dict[str, Any]:
@@ -571,7 +571,7 @@ def summarize(
                 for stratum in strata:
                     key = f"{rule}/{scheme}/{name}/{stratum}"
                     measures[key] = scheme_measures(
-                        rows(rule, scheme, classes, stratum), tol, scheme, production_share,
+                        rows(rule, scheme, classes, stratum), tol, scheme, production["share"],
                         draws if (rule, name, stratum) == ("corrected", "variable_n", "full")
                         else 0, rng,
                     )
@@ -595,7 +595,11 @@ def summarize(
         "targets": int(len(t["rule"])), "ineligible_pairs": ineligible,
         "zero_scores": int(np.sum(filled & (t["code"] == 0))),
         "fill_coverage": fill_coverage(t), "measures": measures, "signal": signal,
-        "production_share": {str(k): v for k, v in production_share.items()},
+        "production": {
+            "fills": production["fills"],
+            "share": None if production["share"] is None
+            else {str(k): v for k, v in production["share"].items()},
+        },
         "verdict": offered,
     }
 
@@ -604,29 +608,58 @@ def _classes_of(harness: Harness, analyses: Mapping[str, Sequence[str]]) -> dict
     return {harness.analysis_index(a): klass for klass, ids in analyses.items() for a in ids}
 
 
-def _production_share(runs: Iterable[BlockRun], selected: Collection[int]) -> dict[float, float]:
+def _production_share(runs: Iterable[BlockRun], selected: Collection[int]) -> dict[str, Any]:
     """Each band's share of the fills production makes with every tag (nothing hidden): how
-    much a sparse band matters (protocol §8)."""
+    much a sparse band matters (protocol §8). With no fills the shares are undefined (None),
+    never 0."""
     codes = np.concatenate([
         r.result.fills["r2_code"][np.isin(r.result.fills["analysis_index"], list(selected))]
         for r in runs
     ] or [np.empty(0)])
     r2 = codes.astype(np.float64) / 254.0
     if not len(r2):
-        return {}
-    return {lo: float(np.mean((r2 >= lo) & (r2 < hi)))
-            for lo, hi in zip(BINS[:-1], BINS[1:], strict=True)}
+        return {"fills": 0, "share": None}
+    return {"fills": int(len(r2)),
+            "share": {lo: float(np.mean((r2 >= lo) & (r2 < hi)))
+                      for lo, hi in zip(BINS[:-1], BINS[1:], strict=True)}}
+
+
+def extension_needed(summary: Mapping[str, Any]) -> bool:
+    """Whether R is to be extended once (protocol §8, owner ruling of 17 Dec 2026). That is
+    when the verdict's T1 is inconclusive under either scheme: a sparse band from 0.5 holds
+    a material share of production's fills."""
+    return any(summary["measures"][f"corrected/{s}/variable_n/full"]["T1"] == "inconclusive"
+               for s in SCHEMES)
 
 
 def evaluate_store(
     harness: Harness, store: Mapping[str, Any], tol: Tolerances, *, draws: int, seed: int,
     inputs_approved: bool,
 ) -> dict[str, Any]:
-    """One Store's holdouts, both rules and schemes, random and signal blocks, summarised.
-    A control whose answer differs between the rules stops the run (protocol §6)."""
+    """One Store's holdouts on its random blocks R, under both rules and both schemes, and
+    on its signal blocks, summarised. A material sparse band extends R once with the plan's
+    predefined blocks E (protocol §8). If the band is still sparse it stays inconclusive. A
+    control whose answer differs between the rules stops the run (protocol §6)."""
+    blocks = store["blocks"]
+    if "E" not in blocks:
+        raise ValueError(f"{harness.store.label}: the plan names no extension blocks (E)")
+    first = _evaluate_blocks(harness, store, list(blocks["R"]), tol, draws=draws, seed=seed,
+                             inputs_approved=inputs_approved)
+    needed = extension_needed(first)
+    if not (needed and blocks["E"]):
+        return {**first, "extension": {"needed": needed, "used": False, "blocks": 0}}
+    extended = _evaluate_blocks(harness, store, [*blocks["R"], *blocks["E"]], tol,
+                                draws=draws, seed=seed, inputs_approved=inputs_approved)
+    return {**extended, "extension": {"needed": True, "used": True,
+                                      "blocks": len(blocks["E"])}}
+
+
+def _evaluate_blocks(
+    harness: Harness, store: Mapping[str, Any], random_blocks: list[str], tol: Tolerances, *,
+    draws: int, seed: int, inputs_approved: bool,
+) -> dict[str, Any]:
     classes = _classes_of(harness, store["analyses"])
     ids = [a for klass in ("A", "B", "C") for a in store["analyses"][klass]]
-    random_blocks = list(store["blocks"]["R"])
     runs: dict[tuple[str, str], list[BlockRun]] = {
         (rule, scheme): list(harness.complete(ids, random_blocks, rule, scheme))
         for rule in RULES for scheme in SCHEMES
@@ -652,7 +685,7 @@ def evaluate_store(
         harness.complete(ids, random_blocks, "corrected", None), set(classes)
     )
     return summarize(
-        _cat(tables), tol, production_share=production,
+        _cat(tables), tol, production=production,
         controls_identical=True if controls else None, inputs_approved=inputs_approved,
         ineligible=len(ineligible), draws=draws, seed=seed,
     )
@@ -723,10 +756,13 @@ def refit_probe(
 def make_plan_store(
     harness: Harness, *, allocation: Mapping[str, Any], forced: Mapping[str, Collection[str]],
     exclude: Collection[str], n_random: int, k_signal: int, seed: int, store_no: int,
+    n_extension: int = 40,
 ) -> dict[str, Any]:
     """One Store's entry of a plan, **unapproved**: its classes drawn by `select_class`,
     ``n_random`` autosomal random blocks and up to ``k_signal`` signal blocks per class-A
-    Analysis. Only Analyses production completes are drawn."""
+    Analysis. It also draws ``n_extension`` predefined extension blocks E, from the seed
+    stream ``[seed, 1, store_no, 1]`` and outside R, for a material sparse band (protocol
+    §8). Signal blocks lie outside R and E. Only Analyses production completes are drawn."""
     reference = harness.plans["corrected"].reference_n
     rows = []
     for ai, a in enumerate(harness.analyses):
@@ -745,8 +781,13 @@ def make_plan_store(
     rng = np.random.default_rng([seed, 1, store_no])
     take = min(n_random, len(autosomal))
     random_blocks = sorted(rng.choice(autosomal, take, replace=False).tolist()) if take else []
+    rest = [b for b in autosomal if b not in set(random_blocks)]
+    rng = np.random.default_rng([seed, 1, store_no, 1])
+    take = min(n_extension, len(rest))
+    extension = sorted(rng.choice(rest, take, replace=False).tolist()) if take else []
+    drawn = set(random_blocks) | set(extension)
     signal = {
-        a: signal_blocks(harness.observed_peaks(a, autosomal), set(random_blocks), k_signal)
+        a: signal_blocks(harness.observed_peaks(a, autosomal), drawn, k_signal)
         for a in analyses["A"]
     }
     root = Path(harness.store.root)
@@ -757,7 +798,7 @@ def make_plan_store(
         "manifest_sha256": hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest(),
         "approved": False, "analyses": analyses, "shortfall": shortfall,
         "population": {k: len(v) for k, v in classes.items()},
-        "blocks": {"R": random_blocks, "S": signal},
+        "blocks": {"R": random_blocks, "E": extension, "S": signal},
     }
 
 
@@ -809,6 +850,7 @@ def _plan(args: argparse.Namespace) -> dict[str, Any]:
                 harness, allocation=entry["allocation"], forced=entry.get("forced", {}),
                 exclude=set(entry.get("exclude", ())), n_random=int(spec["random_blocks"]),
                 k_signal=int(spec["signal_blocks"]), seed=int(spec["seed"]), store_no=k,
+                n_extension=int(spec.get("extension_blocks", 40)),
             ))
     return {"protocol": spec.get("protocol"), "seed": int(spec["seed"]),
             "min_eligible": int(spec.get("min_eligible", MIN_ELIGIBLE)), "stores": stores}

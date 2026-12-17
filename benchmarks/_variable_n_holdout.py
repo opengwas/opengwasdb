@@ -252,8 +252,10 @@ def band_calibration(
     """Achieved r2, the squared correlation of imputed and true z~, by band of predicted r2
     (T1), and their target-weighted mean error over the bands from 0.5 (T2). A band with
     too few targets, pairs or Analyses is ``sparse`` and outside T2. A sparse band from 0.5
-    that holds a large share of production's fills (``production_share`` by band ``lo``)
-    makes T1 inconclusive. Bands below 0.5 are reported only."""
+    makes T1 inconclusive unless production's share of it (``production_share`` by band
+    ``lo``) is known and under `Tolerances.sparse_production_share`. An unknown share counts
+    as material: None (production made no fills) or a band not recorded. Bands below 0.5 are
+    reported only."""
     bands: list[dict[str, Any]] = []
     total, weight, t1 = 0.0, 0, "pass"
     for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
@@ -266,8 +268,9 @@ def band_calibration(
         if (band["n"] < tol.min_band_targets or band["clusters"] < tol.min_band_clusters
                 or band["analyses"] < tol.min_band_analyses):
             band["status"] = "sparse"
-            share = (production_share or {}).get(lo, 0.0)
-            if lo >= 0.5 and share >= tol.sparse_production_share and t1 != "fail":
+            share = None if production_share is None else production_share.get(lo)
+            material = share is None or share >= tol.sparse_production_share
+            if lo >= 0.5 and material and t1 != "fail":
                 t1 = "inconclusive"
             bands.append(band)
             continue
