@@ -50,7 +50,9 @@ source unchanged too; anything else is refused, never rebuilt over.
 from __future__ import annotations
 
 import bz2
+import hashlib
 import json
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -369,6 +371,7 @@ def build_world(root: Path, w: Workload, *, n_workers: int = 1) -> World:
     ])
     if extracted.exit_code != 0:
         raise RuntimeError(f"extraction failed: {extracted.output}") from extracted.exception
+    stamp_frozen_variant_reference(reference, w.name)
 
     rows = []
     for a in range(w.n_analyses):
@@ -384,6 +387,78 @@ def build_world(root: Path, w: Workload, *, n_workers: int = 1) -> World:
     )
     done.write_text(json.dumps(_world_record(root, w), indent=1, sort_keys=True))
     return world
+
+
+#: Each #591 frozen world's variant reference: its two gzip members' header mtimes and
+#: the file's SHA-256, the digest each frozen manifest records as
+#: `build_inputs.variant_reference_sha256` (docs/benchmark-output/
+#: opengwasdb_591_hybrid_finalisation_baseline.json). `extract-variant-reference` stamps
+#: each member's 4-byte MTIME with the wall clock, so a fresh world's file can differ
+#: from the frozen one only in those two fields, eight bytes; four of them changed in the
+#: observed replay (https://github.com/opengwas/opengwasdb/issues/592#issuecomment-7824993953).
+FROZEN_VARIANT_REFERENCE: dict[str, tuple[tuple[int, int], str]] = {
+    "sparse": ((1797536984, 1797536982),
+               "162380a4cf3cc3d8c08f728afc487ea3b96d21eea8ccaad641196d535bbc95c2"),
+    "dense": ((1797538175, 1797538174),
+              "959a05e6e1c8b37e831fe43104e0b9f256a031c88de656b6cf0acabd6f72e411"),
+    "no-crossover": ((1797539335, 1797539333),
+                     "b6d3684d37e0cbae6736a7e1f2f7c8da15a88c2cf01021f28d7a4c6287c6f819"),
+}
+#: The frozen worlds' members by name, in order: the extractor's header member, named for
+#: the output, then its one window's member; each header flags its name (FNAME) alone.
+_MEMBER_NAMES = (b"world.variant-ref.tsv", b"member.000000.tsv")
+_FNAME = 0x08
+
+
+def _gzip_members(raw: bytes) -> list[int]:
+    """The offset of each gzip member of ``raw``, each read through: a header of the
+    extractor's form (deflate, FNAME alone, the name of `_MEMBER_NAMES` in its place), a
+    deflate stream and a trailer whose CRC-32 and length are its data's. Anything else
+    stops generation."""
+    offsets, at = [], 0
+    while at < len(raw):
+        name = _MEMBER_NAMES[min(len(offsets), len(_MEMBER_NAMES) - 1)]
+        name_end = at + 10 + len(name)
+        if (raw[at:at + 4] != bytes([0x1F, 0x8B, 0x08, _FNAME])
+                or raw[at + 10:name_end + 1] != name + b"\0"):
+            raise SystemExit(f"the variant reference's member at byte {at} has another "
+                             f"header than the extractor writes (named {name.decode()})")
+        stream = zlib.decompressobj(-zlib.MAX_WBITS)
+        data = stream.decompress(raw[name_end + 1:])
+        trailer = stream.unused_data[:8]
+        if not stream.eof or len(trailer) != 8 or trailer != (
+                zlib.crc32(data).to_bytes(4, "little")
+                + (len(data) % 2**32).to_bytes(4, "little")):
+            raise SystemExit(f"the variant reference's member at byte {at} is not whole")
+        offsets.append(at)
+        at = len(raw) - len(stream.unused_data) + 8
+    return offsets
+
+
+def stamp_frozen_variant_reference(path: Path, workload: str) -> None:
+    """Give a frozen world's freshly extracted variant reference the frozen members'
+    mtimes, at generation only, so a fresh world reproduces the frozen one byte for byte
+    (#592): refused, the file left as it was, unless it is two members of the extractor's
+    form and, so stamped, the frozen file byte for byte. A world the baseline does not
+    hold is left alone; the extractor itself is unchanged."""
+    held = FROZEN_VARIANT_REFERENCE.get(workload)
+    if held is None:
+        return
+    mtimes, sha256 = held
+    raw = path.read_bytes()
+    members = _gzip_members(raw)
+    if len(members) != len(mtimes):
+        raise SystemExit(f"{path}: {len(members)} gzip member(s), not the frozen world's "
+                         f"{len(mtimes)} gzip members")
+    stamped = bytearray(raw)
+    for at, mtime in zip(members, mtimes, strict=True):
+        stamped[at + 4:at + 8] = mtime.to_bytes(4, "little")
+    found = hashlib.sha256(stamped).hexdigest()
+    if found != sha256:
+        raise SystemExit(f"{path}: stamped with the frozen mtimes it has SHA-256 {found}, "
+                         f"not the frozen {workload} world's {sha256}: more than the "
+                         "mtimes changed")
+    path.write_bytes(bytes(stamped))
 
 
 #: The files that are the world's inputs, as the generator wrote them: their digest is the

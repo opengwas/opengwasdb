@@ -118,7 +118,7 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
-from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
+from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_groups
 from opengwasdb.store.collisions import CollisionRecord, recorded
 from opengwasdb.store.largest_sample_size import sequence_largest_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
@@ -139,6 +139,7 @@ from opengwasdb.store.open import (
     envelope_at,
     open_store,
 )
+from opengwasdb.store.shard_groups import CellPartitions
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
 from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, StoreEncoding
@@ -1352,38 +1353,59 @@ def _fold_panel_crossovers(
     )
     col_idx = assoc_ai[crossover_idx].astype(np.int64)
     values = _Crossed(*(src[crossover_idx].astype(np.float32) for src in (src_z, src_se, src_eaf)))
+    # Judged before any plane is written: an N with nowhere to go stops the fold first.
+    sizes = None if src_n is None else _crossover_sample_sizes(
+        dense_encoding, row_idx, col_idx, src_n[crossover_idx])
     encoded_se = _write_crossover_cells(dense_dir, dense_encoding, row_idx, col_idx, values)
-    if src_n is not None:
-        _fold_sample_sizes(dense_dir, dense_encoding, row_idx, col_idx, src_n[crossover_idx])
+    if sizes is not None:
+        _fold_sample_sizes(dense_dir, sizes)
     return _fold_se_counts(encoded_se, col_idx, n_analyses, dense_encoding)
 
 
-def _fold_sample_sizes(
-    dense_dir: Path, dense_encoding: StoreEncoding, rows: np.ndarray, cols: np.ndarray,
-    n: np.ndarray,
-) -> None:
-    """Each crossover's stored N, written into the completed Dense Component's `n` grid at
-    its cell where its Analysis has a column there; the cell held the missing code, as a
-    fill or a cell completion never reached does. An Analysis without a column keeps no N,
-    so its Overflow rows hold none either, and one that does is refused: dropping it would
-    lose the N the source kept."""
+class _GridCells(NamedTuple):
+    """Crossover Ns bound for the `n` grid: each one's row, grid column and N."""
+
+    rows: np.ndarray
+    columns: np.ndarray
+    n: np.ndarray
+
+
+def _crossover_sample_sizes(
+    dense_encoding: StoreEncoding, rows: np.ndarray, cols: np.ndarray, n: np.ndarray,
+) -> _GridCells | None:
+    """The crossovers' stored Ns at their `n` grid cells, column `at` of the grid's column
+    map; None when none holds an N. An Analysis without a column keeps no N, so its
+    Overflow rows hold none either; one that does is refused, by Analysis, whether the
+    Dense Component has a narrow grid or none: dropping it would lose the N the source
+    kept."""
+    held = np.isfinite(n)
     grid = dense_encoding.n_grid
     columns = np.array([] if grid is None else grid.analysis_index, dtype=np.int64)
     at = np.searchsorted(columns, cols)
-    flagged = (at < len(columns)) & (columns[np.minimum(at, len(columns) - 1)] == cols)
-    held = np.isfinite(n)
+    flagged = np.zeros(len(cols), dtype=bool)
+    inside = at < len(columns)
+    flagged[inside] = columns[at[inside]] == cols[inside]
     if (held & ~flagged).any():
         k = int(np.flatnonzero(held & ~flagged)[0])
         raise HybridCompletionError(
             f"a crossover of analysis_index {int(cols[k])} holds an N, but the Dense "
             "Component's n grid has no column for it (ADR 0117)"
         )
-    if not (held & flagged).any():
-        return
+    if not held.any():
+        return None
+    return _GridCells(rows[held], at[held], n[held])
+
+
+def _fold_sample_sizes(dense_dir: Path, sizes: _GridCells) -> None:
+    """Each crossover's stored N, written into the completed Dense Component's `n` grid at
+    its cell; the cell held the missing code, as a fill or a cell completion never reached
+    does."""
     root = open_group_for_write(dense_dir / "data.zarr", "a")
-    keep = held & flagged
-    root[N_GRID_ARRAY].set_coordinate_selection(
-        (rows[keep], at[keep]), encode_sample_sizes(n[keep])
+    # The grid's cells are its own coordinates, column `at` of the column map, so they
+    # are partitioned for its placement on their own (#592).
+    grid_cells = CellPartitions(sizes.rows, sizes.columns)
+    write_shard_groups(
+        root[N_GRID_ARRAY], grid_cells.of(root[N_GRID_ARRAY]), encode_sample_sizes(sizes.n)
     )
 
 
@@ -1424,21 +1446,27 @@ def _write_crossover_cells(
         carried=np.ones(len(row_idx), dtype=bool),
     )
     _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
-    write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
+    # The cells partitioned once per placement, and every plane of a placement handed
+    # that one partition: each plane rewrites each touched shard once and whole (#592).
+    cells = CellPartitions(row_idx, col_idx)
+    write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded, cells=cells)
     if R2_PRED in root:
         # A 0.4.0 component marks an observed cell by code 255 and no score (§15.1): the
         # crossover is an observation, so it stands in place of whatever fill was there.
-        write_shard_cells(root[R2_PRED], row_idx, col_idx, np.full(len(row_idx), R2_NONE, np.uint8))
-    _fold_exact_se(root, row_idx, col_idx, values.se)
+        write_shard_groups(
+            root[R2_PRED], cells.of(root[R2_PRED]), np.full(len(row_idx), R2_NONE, np.uint8)
+        )
+    _fold_exact_se(root, cells, values.se)
     se_codes: np.ndarray = encoded.se
     return se_codes
 
 
-def _fold_exact_se(root: Any, rows: np.ndarray, cols: np.ndarray, se: np.ndarray) -> None:
+def _fold_exact_se(root: Any, cells: CellPartitions, se: np.ndarray) -> None:
     """An Increment's exact SEs (`se_exact`, #522) moved with the crossover observations
-    they belong to; nothing for a Dense Component that carries none."""
+    they belong to, each touched shard rewritten whole; nothing for a Dense Component that
+    carries none."""
     if SE_EXACT in root:
-        root[SE_EXACT].set_coordinate_selection((rows, cols), se)
+        write_shard_groups(root[SE_EXACT], cells.of(root[SE_EXACT]), se)
 
 
 def _fold_se_counts(

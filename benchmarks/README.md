@@ -1293,8 +1293,13 @@ and which blocks the fit fills; `no-crossover` leaves the crossover sites off th
 which changes every block's LD problem. Each world is its own workload: the control shows
 the path with no crossovers, and a crossover cost is never a difference between worlds.
 A world's inputs are byte-identical wherever it is built (`inputs_sha256`); a world is
-reused only after every file is read again and found as recorded. The GWAS-VCFs are
-written by the world's own writer, not `tests/pass2_fixtures.write_vcf`: that writer sits
+reused only after every file is read again and found as recorded. The variant reference
+the world extracts is not an input, but its digest is in the built Store's manifest:
+`extract-variant-reference` stamps each of its two gzip members with the wall clock, so
+for each frozen world the generator writes the frozen members' mtimes into it after
+extraction, and stops unless the file is then the frozen one byte for byte, its digest
+the frozen manifest's (#592; any other change is refused, and the extractor is
+unchanged). The GWAS-VCFs are written by the world's own writer, not `tests/pass2_fixtures.write_vcf`: that writer sits
 in the test tree (beside pytest and `extraction_fixtures`), which a benchmark does not
 import, and takes ES where the world writes ES from z.
 
@@ -1312,11 +1317,16 @@ time and throughput (imputing Analysis-block pairs a second), its combined final
 (everything after the LD blocks, the Dense pass's band write and index included), its
 Dense index builds and its `analyses.tsv` writes.
 
-**#592's seam** is `store.arrays.write_shard_cells`: it groups a plane's cells by shard,
-reads each touched shard's band, patches it and writes it whole. The harness times it per
-plane, grouping included, and counts its whole-shard writes and bytes per array from the
-Store's recorder. The coordinates it compares cannot be observed without editing it, and
-are not reported.
+**#592's seam** was `store.arrays.write_shard_cells`, which grouped a plane's cells by
+shard with one comparison of every coordinate per touched shard, plane by plane. Since
+#592 the fold partitions its cells once per placement (`store.shard_groups.ShardGroups.of`)
+and `store.arrays.write_shard_groups` reads each touched shard's band, patches it and writes
+it whole, for every plane of that placement. The harness times both, charged to the fold
+phase that calls them (a plane write, `se_exact` or the `n` grid), so no time moves between
+categories; it counts `partitions[<shape>/<shards>]` and `partition_groups[...]` per
+placement, `shard_groups[<plane>]` per plane, and the whole-shard writes and bytes per array
+from the Store's recorder. The baseline's `write_shard_cells[<plane>]` paths keep their
+category.
 
 **Partial and overlapping counters.** The recorder sees this process's writes only. At
 two workers the Dense pass runs in forked workers, so its shard writes and their bytes
@@ -1346,9 +1356,10 @@ whose own verdict is wrong is refused.
 runs: the parent samples the process tree's RSS every 5 ms and the invocation's directory
 every 0.25 s (`TMPDIR` inside it), and kills the process group past 4 GiB RSS, 4 GiB
 scratch or 300 s, then holds the samplers' last readings and the whole wall time to the
-budget again once the child has exited. A peak shorter than its interval can be missed, so
-the recorded peaks
-are lower bounds beside their sample counts. Tree RSS counts a page two forks share in
+budget again once the child has exited. A sampler still running after its block is
+refused, and a scratch directory that cannot be listed is an error, never zero bytes (a
+temporary tree that vanished holds none). A peak shorter than its interval can be missed,
+so the recorded peaks are lower bounds beside their sample counts. Tree RSS counts a page two forks share in
 each, so it can overstate memory, never understate it. Linux only: `/proc/<pid>/statm`,
 `/proc/<pid>/task/<pid>/children`, `/proc/self/io` and `/proc/meminfo`, checked first.
 
@@ -1368,9 +1379,15 @@ same world inputs, each world's reference equal object for object (every probe's
 field, the ordered quality rows, Top-Hit Counts, both validators' full verdicts, arrays,
 tables and manifests), each run giving that answer and the same completion result. Both
 also refuse what a record's own evidence cannot carry: NaN or Infinity, a resource
-reading that is negative or missing, no samples, a peak past the budget, a digest that is
-not hex, an `argv` or `replay` that is not a `run` command, a probe whose reader fields are
-not valid values, a derived figure that is not its phases'. A record's own digests
+reading that is negative or missing, no samples, a peak past the budget, an invocation
+without its start or end load, a completion's own sampled RSS that is no whole reading of
+its phases inside the budget, a findings list that is not an explicit list, a worker count
+or repetition that is not a whole number, a digest that is not hex, an `argv` the
+harness's own parser refuses or whose worlds, worker counts and repetitions are not the
+protocol's and the record's, a `replay` that is not its `argv`'s, a probe whose reader
+fields are not valid values, a derived figure that is not its phases'. Passing `check
+--fresh` accepts no performance: it says the answers and evidence are a replay, nothing
+about cost. A record's own digests
 authenticate nothing. `run` holds each known world's reference to the frozen one before
 it reports a run without problems. The `tiny` world is a smoke of `run` only: `check`
 refuses its record, which is not the protocol. Neither command approves performance.
@@ -1381,12 +1398,90 @@ Every Analysis of these worlds has a reference N equal to its declared 20,000, s
 probes cannot tell the largest-stored-N rule from the declared N; #596 holds distinct
 values.
 
-**What belongs downstream** (ruling of 17 Dec). No code here compares a candidate with
-the baseline. #592 checks matched host, configuration, cache protocol, repetitions,
-resource use, answers and validation before comparing, the actual partition count, and
-each fold plane's write count, N included, on every repetition. #593 adds worker
-instrumentation: exactly one Dense index build per run, rewrites including the workers',
-the Increment check and the combined finalisation criterion. #594 interrupts at each
+**Comparing a candidate (#592).** `compare CANDIDATE --out REPORT` holds a fresh record to
+the frozen baseline and writes what it finds; it approves no speedup. It **refuses** when
+the baseline is not the frozen record, when the candidate is no replay of it (every check
+of `check --fresh`, which also refuses a zero wall time or tree RSS, and a run's reference
+record holding anything beside its findings, time and invocation, or a time outside its
+invocation's), when the two are not matched (host, CPU count and memory throughout,
+thread settings, budget, sampling, worker counts, repetitions, and each world built afresh
+or reused alike), and repetition by repetition: when it writes other fold arrays than the
+baseline wrote (one missing, the `n` grid's included, is refused) or any more often than
+the baseline's most for that array, judged array by array and never as a sum; when its
+partition evidence is not exactly one whole `partitions[...]` and `partition_groups[...]`
+counter for each placement its fold arrays have, as the verified reference records their
+shape and shard, one partition each, touching the shards each of its arrays wrote, with
+one `shard_groups[...]` counter per fold array equal to its writes and written shards and
+the cells partitioned counted; and when any category the baseline timed is missing or
+timed at no time, or one it did not time appears. It calls a comparison **inconclusive**
+when a median start or end load is more than twice or less than half the baseline's (the
+ratio #591's first comparison applied), and lists every **regression**, a category, the
+total or the combined finalisation whose median is slower by more than the greater of 10%
+and 0.3 s, whatever else it finds. It reports medians and ranges of time, I/O (the run's
+and the fold's) and each invocation's peak RSS and scratch, before and after, per world
+and worker count.
+
+**#592's measurement.** `opengwasdb_592_hybrid_finalisation_candidate.json` is the
+protocol run at 3118273f, every world built afresh, and
+`opengwasdb_592_hybrid_finalisation_comparison.json` is `compare`'s report on it (both in
+`docs/benchmark-output/`). All 18 runs reproduce the frozen references; nothing is refused
+or inconclusive. Each crossover repetition partitions once per placement (two placements)
+and writes each fold array exactly as often as the baseline's most: 6 times per array on
+`sparse`, once on `dense`. The fold's shard-write bytes are equal, run for run (1,514,017
+on `sparse`, 1,269,678 on `dense`); peak tree RSS (1.04-1.13 GiB at one worker, 2.22-2.51
+at two, before and after) and peak scratch (72.9-73.4 MiB) are comparable, not
+equal. `compare` lists seven regressions, all at one worker:
+
+| World | Figure | Baseline median (s) | Candidate median (s) |
+|---|---|---|---|
+| sparse | total | 138.473 | 152.886 |
+| sparse | `dense_pass.ld_blocks` | 89.655 | 104.639 |
+| dense | total | 138.943 | 157.071 |
+| dense | `dense_pass.ld_blocks` | 89.622 | 104.398 |
+| dense | `dense_pass.other` | 4.673 | 5.158 |
+| dense | `indexing.variant_index` | 1.700 | 2.061 |
+| no-crossover | `dense_pass.ld_blocks` | 88.212 | 100.271 |
+
+Their cause is not established. The product code those phases run is the base's (the
+changed write path runs only in the crossover fold), but the harness around them is not:
+#592 changed `_rss.py` (one statm reader for both samplers) and the instrumentation. The
+`no-crossover` world, which never folds, slowed alike; CPU time in those phases rose more
+than wall time (`ld_blocks` 95 to 123 CPU s at one worker); and the supervisor's RSS
+sampler took 133 readings a second where the baseline's took 184. These are correlations
+from one unpaired run each side, hours apart, not a measured cause; start and end loads
+were within the ratio `compare` accepts. Within the fold, the `n` grid's write rose from
+0.05 to 0.25 s on `sparse` (0.03 to 0.06 s on `dense`), the same bytes now written as six
+whole-shard writes, below the 0.3 s floor; partitioning took about 2 ms a placement. The
+combined finalisation went from 42.0 to 38.8 s on `sparse` at one worker and from 32.3 to
+34.8 s at two, both inside the threshold. #592 has no speed target and claims none;
+proving an improvement is #593's.
+
+**#592's final measurement.** After the review fixes, the protocol ran once more from a
+clean, read-only checkout of f29c5bea, every world built afresh
+(`opengwasdb_592_hybrid_finalisation_final_candidate.json`, `compare`'s report
+`opengwasdb_592_hybrid_finalisation_final_comparison.json`; 02:00-02:57 UTC on 18 Dec). All
+18 runs reproduce the frozen references, and nothing is refused: every crossover
+repetition partitions once per placement, writes each of the five fold arrays exactly as
+often as the baseline's most (6 on `sparse`, 1 on `dense`), and writes the same fold
+shard-write bytes run for run; peak tree RSS and scratch are comparable. Three
+comparisons are **inconclusive** by load: `dense` at one worker (median start load 18.9
+against 9.3, end 28.1 against 9.5) and `no-crossover` at two (median end load 6.0 against
+12.3); `compare` says to rerun them paired, and that rerun has not been made. Five
+regressions are listed; their causes are not established:
+
+| World, workers | Figure | Baseline median (s) | Candidate median, range (s) |
+|---|---|---|---|
+| sparse, 1 | total | 138.473 | 158.355 (116.0-161.1) |
+| sparse, 1 | `dense_pass.ld_blocks` | 89.655 | 104.720 (80.2-108.3) |
+| dense, 1 | `indexing.dense_after_fold` | 5.531 | 6.117 (5.78-6.15) |
+| dense, 2 | `dense_pass.band_write` | 6.020 | 7.188 (4.15-26.15) |
+| no-crossover, 1 | `dense_pass.ld_blocks` | 88.212 | 100.980 (100.3-102.0) |
+
+The `n` grid's write is again 0.05 to 0.24 s on `sparse` and 0.03 to 0.06 s on `dense`.
+
+**What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
+#593 adds worker instrumentation: exactly one Dense index build per run, rewrites
+including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
 declared boundary. Splice is #597's. The criteria they apply are the ruling's, recorded
 under `scope.criteria`: a regression is a median slower by more than the greater of 10%
 and 0.3 s, for equivalent phases or in total; #593 needs a median combined finalisation at

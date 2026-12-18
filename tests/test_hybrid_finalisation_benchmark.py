@@ -83,9 +83,17 @@ def test_the_ledger_charges_each_second_and_shard_write_once_to_its_phase() -> N
     ("complete_hybrid/crossover/dense_hit_counts_after_fold/hit_counts",
      "indexing.dense_after_fold"),
     ("complete_hybrid/finalise/hit_counts", "indexing.hit_counts"),
-    # #592's seam, grouping included, is a plane write wherever the fold calls it.
+    # #592's seam, grouping included, is charged to the fold phase that calls it: a
+    # plane write, `se_exact`'s, or the `n` grid's; the baseline's spelling the same.
     ("complete_hybrid/crossover/fold/write_cells/write_dense_cells/write_shard_cells[z]",
      "plane_writes"),
+    ("complete_hybrid/crossover/fold/write_cells/write_dense_cells/write_shard_groups[z]",
+     "plane_writes"),
+    ("complete_hybrid/crossover/fold/write_cells/write_dense_cells/partition", "plane_writes"),
+    ("complete_hybrid/crossover/fold/write_cells/se_exact/write_shard_groups[se_exact]",
+     "plane_writes"),
+    ("complete_hybrid/crossover/fold/n_grid/partition", "n_grid"),
+    ("complete_hybrid/crossover/fold/n_grid/write_shard_groups[n]", "n_grid"),
     ("complete_hybrid/crossover/fold/prior_state_read", "prior_reads"),
 ])
 def test_each_path_is_charged_to_one_category(path: str, category: str) -> None:
@@ -509,7 +517,40 @@ _SPOILS = [
     (lambda r: _reference_of(r)["validate"].pop("failed"), "validate"),
     (lambda r: _probe_of(r, "target_filled")["found"].update(
         beta=None, pval=-1.0, variant_index=-1, analysis_index=-1), "p"),
+    # The baseline reviews' repros (#592): a command its own replay agrees with but that
+    # is no replay of the protocol; findings that are not an explicit empty list; an
+    # identity that is a Boolean; a completion's own RSS evidence that is no reading; an
+    # invocation without its end load.
+    (lambda r: r.update(argv=["run"], replay=bench._replay(["run"])), "argv"),
+    (lambda r: r.update(argv=_TINY_ARGV, replay=bench._replay(_TINY_ARGV)), "argv"),
+    (lambda r: r.update(argv=_KEPT_ARGV[:-2], replay=bench._replay(_KEPT_ARGV[:-2])), "argv"),
+    (lambda r: _run_of(r)["reference"].update(problems=None), "problems"),
+    (lambda r: _run_of(r)["reference"].update(problems=()), "problems"),
+    (lambda r: _run_of(r).update(rep=False), "repetition"),
+    (lambda r: _run_of(r).update(n_workers=True), "worker"),
+    (lambda r: _run_of(r)["complete"].update(peak_rss_bytes=-1, rss_samples=0), "own RSS"),
+    (lambda r: _run_of(r)["complete"].update(peak_rss_bytes=5 * 1024**3), "own RSS"),
+    (lambda r: _run_of(r)["complete"].update(rss_samples=True), "own RSS"),
+    (lambda r: _run_of(r)["complete"]["invocation"].pop("loadavg_end"), "invocation"),
+    (lambda r: _run_of(r)["reference"]["invocation"].update(loadavg_end=[1.0]), "loadavg_end"),
+    (lambda r: _setup_of(r).update(loadavg_end=None), "loadavg_end"),
+    # The #592 reviews' repros: a zero wall time or tree RSS is no reading of a run that
+    # ran; a run's own reference record carrying a verdict beside its findings.
+    (lambda r: _run_of(r)["complete"]["invocation"].update(wall_s=0.0), "not a positive"),
+    (lambda r: _run_of(r)["complete"]["invocation"].update(peak_tree_rss_bytes=0),
+     "not a positive"),
+    (lambda r: _setup_of(r).update(peak_tree_rss_bytes=0.5), "not a positive"),
+    (lambda r: _run_of(r)["reference"].update(validate={"ok": False, "failed": ["x"]}),
+     "reference record"),
+    (lambda r: _run_of(r)["reference"].update(reference_s=0.0), "reference_s"),
+    (lambda r: _run_of(r)["reference"].update(reference_s=1e6), "reference_s"),
 ]
+
+#: Commands that parse but are not the protocol's: the tiny smoke, and the frozen run's
+#: own command with its `--out` taken away (no record could have been written).
+_TINY_ARGV = ["run", "--work", "W", "--out", "O", "--workloads", "tiny", "--workers", "1",
+              "--reps", "1"]
+_KEPT_ARGV = ["run", "--work", "W", "--workers", "1", "2", "--reps", "3", "--out", "O"]
 
 
 @pytest.mark.parametrize(("change", "refused"), _SPOILS)
@@ -726,6 +767,63 @@ def test_a_peak_sampler_raises_what_its_probe_raised() -> None:
             assert raised.wait(5), "the thread's second reading was taken"
 
 
+def test_a_sampler_still_reading_after_its_join_is_refused() -> None:
+    """A monitor that outlives its block is refused, not passed as a quiet one: its last
+    reading is still to come, so the peak it reports is not the block's (review of
+    7e212407). The probe here blocks on its second reading until released."""
+    import threading
+
+    from benchmarks._rss import PeakSampler
+
+    blocked, release = threading.Event(), threading.Event()
+    readings = iter([1.0])
+
+    def probe() -> float:
+        for value in readings:
+            return value
+        blocked.set()
+        release.wait(10)
+        return 2.0
+
+    try:
+        with pytest.raises(RuntimeError, match="still running"):
+            with PeakSampler(probe, 0.001, join_timeout=0.05):
+                assert blocked.wait(5), "the thread's second reading started"
+    finally:
+        release.set()
+
+
+def test_a_scratch_traversal_error_is_raised_not_read_as_no_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A directory the scratch reading cannot list is an error, not zero bytes (review of
+    7e212407: `os.walk` dropped it); a temporary tree that vanished before it was read is
+    no bytes, as it holds none. The listing is refused at `os.scandir`, which `os.walk`
+    lists with, so the refusal reaches the walk as a denied directory's would."""
+    import os
+
+    from benchmarks.completion_write_pilot import _tree_bytes
+
+    held = tmp_path / "held"
+    (held / "locked").mkdir(parents=True)
+    (held / "locked" / "bytes").write_bytes(b"x" * 4096)
+    (held / "open").write_bytes(b"y" * 100)
+    assert _tree_bytes(held) == 4196, "fixture: both files are counted while readable"
+    assert _tree_bytes(tmp_path / "gone") == 0
+    listing = os.scandir
+
+    def denied(path: Any = ".") -> Any:
+        if Path(path) == held / "locked":
+            raise PermissionError(13, "Permission denied", str(path))
+        return listing(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+    with pytest.raises(PermissionError):
+        _tree_bytes(held)
+    with pytest.raises(PermissionError):
+        bench._dir_bytes(held)
+
+
 def test_a_child_spawned_by_another_thread_is_a_descendant() -> None:
     """Descendants are read from every task's `children`, not the leader's alone: a pool
     or a thread that forks is in the tree whose RSS is held to the budget."""
@@ -769,3 +867,275 @@ def test_a_known_world_s_fresh_reference_is_pinned_to_the_trusted_one(
     _probe_of({"workloads": {"sparse": {"reference": ref}}}, "target_filled")["found"].update(
         pval=0.25)
     assert any("pval" in p for p in bench.pinned_problems("sparse", ref, trusted))
+
+
+# ── #592: a candidate held to the baseline ───────────────────────────────────────────
+
+
+def _rederived(record: dict[str, Any]) -> dict[str, Any]:
+    """Every derived figure worked again from its run's phases and writes, as `run` would
+    have written it: an edit to a phase or a write is then the run's own evidence."""
+    for name, world in record["workloads"].items():
+        w = World(Path(), WORKLOADS[name], Path(), Path(), Path(), Path())
+        for run in world["runs"]:
+            complete = run["complete"]
+            complete["summary"] = bench.summarise(complete["phases"])
+            complete["shard_writes"] = bench.shard_writes_by_category(
+                complete["shard_writes_by_path"])
+            complete["headline"] = bench.headline(complete, w)
+        world["variation"] = bench.variation(world["runs"])
+    return record
+
+
+#: The fold's placements, as the frozen references record the crossover worlds' Dense
+#: planes (`dense/data.zarr/<array>`: shape and shard): z, SE, EAF and r2_pred share one;
+#: the narrow `n` grid has its own.
+_PLANES, _GRID = "549216x32/100000x32", "549216x11/100000x11"
+
+
+def _candidate(text: str) -> dict[str, Any]:
+    """The frozen runs as a #592 candidate: fresh, each crossover run recording one
+    partition of the planes' placement and one of the `n` grid's, each touching the
+    shards its arrays wrote, and each fold array's touched shards its writes; the same
+    answers and costs as the baseline."""
+    record = _fresh(text)
+    for world in record["workloads"].values():
+        for run in world["runs"]:
+            writes = bench._fold_writes(run)
+            counters = run["complete"]["counters"]
+            if writes:
+                counters.update({f"partitions[{_PLANES}]": 1, f"partitions[{_GRID}]": 1,
+                                 f"partition_groups[{_PLANES}]": writes["z"],
+                                 f"partition_groups[{_GRID}]": writes["n"],
+                                 "partitioned_cells": 2_000})
+            counters.update({f"shard_groups[{array}]": n for array, n in writes.items()})
+    return record
+
+
+def _drop_fold_write(record: dict[str, Any], array: str) -> None:
+    """Sparse, one worker, repetition 0: no write of ``array`` recorded, nor its touched
+    shards: the evidence of that write deleted."""
+    run = _run_of(record)
+    for arrays in run["complete"]["shard_writes_by_path"].values():
+        arrays.pop(array, None)
+    run["complete"]["counters"].pop(f"shard_groups[{array}]")
+
+
+def _drop_phases(record: dict[str, Any], category: str | None) -> None:
+    """Sparse, one worker, repetition 0: every phase of ``category`` gone (all, for
+    None), its summary then worked again from what is left."""
+    phases = _run_of(record)["complete"]["phases"]
+    for label in [p for p in phases if category is None or bench.category_of(p) == category]:
+        phases.pop(label)
+
+
+def _fold_write(record: dict[str, Any], rep: int, array: str, writes: int) -> None:
+    """Sparse, one worker, repetition ``rep``: the fold's writes of ``array`` set to
+    ``writes`` in the Store recorder's evidence, its partition counting as many."""
+    run = next(r for r in _at(record, *_SPARSE, "runs") if (r["n_workers"], r["rep"]) == (1, rep))
+    for arrays in run["complete"]["shard_writes_by_path"].values():
+        if array in arrays and arrays[array]["writes"] == 6:
+            arrays[array].update(writes=writes, shards=writes)
+    run["complete"]["counters"][f"shard_groups[{array}]"] = writes
+
+
+def test_a_matched_candidate_with_the_baseline_s_answers_is_comparable(frozen_text: str) -> None:
+    """The baseline's own runs, with partition evidence, are comparable with it: nothing
+    refused, inconclusive or regressed, and the write table names each fold array's most
+    per repetition, the `n` grid's included."""
+    report = bench.compare(_frozen(frozen_text), _rederived(_candidate(frozen_text)))
+    assert (report["refused"], report["inconclusive"], report["regressions"]) == ([], [], [])
+    sparse = report["worlds"]["sparse at 1 worker(s)"]
+    assert sparse["writes"]["baseline_max"] == {
+        "eaf": 6, "n": 6, "r2_pred": 6, "se": 6, "z": 6}
+    assert report["worlds"]["dense at 2 worker(s)"]["writes"]["candidate"]["2"]["n"] == 1
+    assert report["worlds"]["no-crossover at 1 worker(s)"]["writes"]["baseline_max"] == {}
+    assert report["scope"].startswith("approves nothing")
+
+
+def test_a_candidate_without_partition_evidence_is_refused(frozen_text: str) -> None:
+    """The baseline's own runs as a candidate, with no partition recorded: an evidence
+    gap, never a pass."""
+    report = bench.compare(_frozen(frozen_text), _fresh(frozen_text))
+    assert any("records no partition" in p for p in report["refused"]), report["refused"]
+
+
+@pytest.mark.parametrize(("change", "refused"), [
+    # Not matched: another host or CPU count throughout, other BLAS threads, a world
+    # reused where the baseline built it afresh.
+    (lambda r: [r[m].update(host="elsewhere") for m in ("machine_before", "machine_after")],
+     "machine host"),
+    (lambda r: [r[m].update(cpus=8) for m in ("machine_before", "machine_after")],
+     "machine cpus"),
+    (lambda r: r["thread_env"].update(OPENBLAS_NUM_THREADS="4"), "thread_env"),
+    (lambda r: _at(r, *_SPARSE, "setup").update(reused=True), "cache protocol"),
+    # A recorded 999 s or 99 GiB invocation (591 spec review).
+    (lambda r: _run_of(r)["complete"]["invocation"].update(wall_s=999.0), "ran past 300 s"),
+    (lambda r: _run_of(r)["complete"]["invocation"].update(peak_tree_rss_bytes=99 * 1024**3),
+     "tree RSS"),
+    # SE up 6 -> 7 in one repetition while z falls 6 -> 4: no sum across planes hides it.
+    (lambda r: (_fold_write(r, 1, "se", 7), _fold_write(r, 1, "z", 4)),
+     "se written 7 times, the baseline at most 6"),
+    # The `n` grid, outside the planes' category, held too.
+    (lambda r: _fold_write(r, 2, "n", 60), "n written 60 times"),
+    # Partition evidence: twice for one placement, or a plane's writes not its shards.
+    (lambda r: _run_of(r)["complete"]["counters"].update({f"partitions[{_PLANES}]": 2}),
+     "not one partition"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({"shard_groups[eaf]": 5}),
+     "its partition touched 5"),
+    # The #592 reviews' repros. A deleted `n` (or z) write: fewer arrays than the
+    # baseline's is no pass.
+    (lambda r: _drop_fold_write(r, "n"), "fold arrays"),
+    (lambda r: _drop_fold_write(r, "z"), "fold arrays"),
+    # Partition counters malformed, a Boolean, extra or absent.
+    (lambda r: [_run_of(r)["complete"]["counters"].pop(k) for k in (
+        f"partitions[{_PLANES}]", f"partitions[{_GRID}]")]
+     and _run_of(r)["complete"]["counters"].update({"partitions[bogus": True}),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({f"partitions[{_GRID}]": True}),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({"partitions[1x1/1x1]": 1}),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].pop(f"partitions[{_GRID}]"),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].pop(f"partition_groups[{_PLANES}]"),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({"partitioned_cells": 0}),
+     "partitioned_cells"),
+    # Inconsistent: the planes' partition touched other shards than they wrote.
+    (lambda r: _run_of(r)["complete"]["counters"].update({f"partition_groups[{_PLANES}]": 5}),
+     "partition of 549216x32/100000x32 touched 5"),
+    # Timings missing or empty, the LD blocks' included.
+    (lambda r: _drop_phases(r, "dense_pass.ld_blocks"), "dense_pass.ld_blocks"),
+    (lambda r: _drop_phases(r, None), "categories"),
+    (lambda r: _run_of(r)["complete"]["phases"]["complete_hybrid/dense_pass/ld_blocks"].update(
+        wall_s=0.0), "dense_pass.ld_blocks"),
+])
+def test_an_unmatched_or_rewriting_candidate_is_refused(
+    frozen_text: str, change: Any, refused: str,
+) -> None:
+    candidate = _candidate(frozen_text)
+    change(candidate)
+    _redigest(_rederived(candidate))
+    report = bench.compare(_frozen(frozen_text), candidate)
+    assert any(refused in p for p in report["refused"]), report["refused"]
+
+
+def test_regressions_and_load_are_reported_apart_from_refusals(frozen_text: str) -> None:
+    """A candidate 5 s slower in mapping at one worker on the sparse world is comparable,
+    and its regression listed, not hidden: the category (2.57 -> 7.57 s, past 0.3 s) and
+    the combined finalisation (41.96 -> 46.96 s, past its 10%), but not the 138.5 s total,
+    whose 10% is 13.9 s. One whose start load is four times the baseline's is
+    inconclusive."""
+    candidate = _candidate(frozen_text)
+    for run in _at(candidate, *_SPARSE, "runs"):
+        if run["n_workers"] == 1:
+            run["complete"]["phases"]["complete_hybrid/crossover"]["wall_s"] += 5.0
+            run["complete"]["invocation"]["loadavg_start"][0] *= 4
+    report = bench.compare(_frozen(frozen_text), _rederived(candidate))
+    assert report["refused"] == []
+    flagged = [r for r in report["regressions"] if r.startswith("sparse at 1 worker(s)")]
+    assert any(": mapping median" in r for r in flagged), flagged
+    assert any(": (combined finalisation) median" in r for r in flagged), flagged
+    assert not any(": (total) median" in r for r in flagged), flagged
+    assert not [r for r in report["regressions"] if "2 worker" in r]
+    assert report["inconclusive"] == [
+        r for r in report["inconclusive"] if r.startswith("sparse at 1 worker(s): median "
+                                                         "loadavg_start")] != []
+
+
+# ── the frozen worlds' variant reference, byte for byte (#592) ──────────────────────
+
+
+def _member(text: bytes, mtime: int, name: str = "world.variant-ref.tsv") -> bytes:
+    """One gzip member as `extract-variant-reference` writes each, named ``name`` and
+    stamped ``mtime``; written here by the standard library, not by the code under test."""
+    import gzip
+    import io
+
+    member = io.BytesIO()
+    with gzip.GzipFile(filename=name, mode="wb", fileobj=member, mtime=mtime) as handle:
+        handle.write(text)
+    return member.getvalue()
+
+
+def _two_members(rows: bytes, mtimes: tuple[int, int]) -> bytes:
+    """A variant reference as the archived worlds hold one: the header member, named for
+    the output, then its one window's member, ``member.000000.tsv``."""
+    return _member(b"alid\n", mtimes[0]) + _member(rows, mtimes[1], "member.000000.tsv")
+
+
+@pytest.fixture
+def frozen_reference(monkeypatch: pytest.MonkeyPatch) -> tuple[bytes, bytes]:
+    """A fresh reference (mtimes of now) and the frozen bytes it must become, the frozen
+    table pointed at the latter for a world named ``sparse``."""
+    import hashlib
+
+    from benchmarks import _hybrid_world as world
+
+    rows = b"".join(b"1:%d:A:G\n" % (2_800_001 + 16 * i) for i in range(500))
+    frozen, fresh = _two_members(rows, (1797536984, 1797536982)), _two_members(rows, (5, 4))
+    assert frozen != fresh and len(frozen) == len(fresh), "fixture: only the mtimes differ"
+    monkeypatch.setitem(world.FROZEN_VARIANT_REFERENCE, "sparse", (
+        (1797536984, 1797536982), hashlib.sha256(frozen).hexdigest()))
+    return fresh, frozen
+
+
+def test_a_fresh_world_s_variant_reference_is_stamped_with_the_frozen_mtimes(
+    tmp_path: Path, frozen_reference: tuple[bytes, bytes],
+) -> None:
+    """The two members' wall-clock mtimes are the only bytes a fresh extraction changes:
+    stamped with the frozen world's, its file is the frozen file, byte for byte (#592)."""
+    from benchmarks._hybrid_world import stamp_frozen_variant_reference
+
+    fresh, frozen = frozen_reference
+    path = tmp_path / "world.variant-ref.tsv.gz"
+    path.write_bytes(fresh)
+    stamp_frozen_variant_reference(path, "sparse")
+    assert path.read_bytes() == frozen
+    # A world the baseline does not hold is left as extraction wrote it.
+    path.write_bytes(fresh)
+    stamp_frozen_variant_reference(path, "tiny")
+    assert path.read_bytes() == fresh
+
+
+def _renamed(data: bytes) -> bytes:
+    return data.replace(b"member.000000.tsv\x00", b"member.000001.tsv\x00", 1)
+
+
+@pytest.mark.parametrize(("spoil", "refused"), [
+    # Another row: the content changed, not just the mtimes.
+    (lambda fresh: _two_members(b"1:9:A:G\n" * 500, (5, 4)), "SHA-256"),
+    # One member, or three.
+    (lambda fresh: _member(b"alid\n", 5), "2 gzip members"),
+    (lambda fresh: fresh + _member(b"x\n", 5, "member.000000.tsv"), "2 gzip members"),
+    # A member named otherwise, or a header flag beyond its name.
+    (_renamed, "header"),
+    (lambda fresh: fresh[:3] + bytes([fresh[3] | 0x10]) + fresh[4:], "header"),
+    # A truncated member: its deflate stream or trailer cut short.
+    (lambda fresh: fresh[:-3], "member"),
+])
+def test_any_other_change_to_a_frozen_world_s_variant_reference_is_refused(
+    tmp_path: Path, frozen_reference: tuple[bytes, bytes], spoil: Any, refused: str,
+) -> None:
+    from benchmarks._hybrid_world import stamp_frozen_variant_reference
+
+    fresh, _ = frozen_reference
+    path = tmp_path / "world.variant-ref.tsv.gz"
+    spoiled = spoil(fresh)
+    path.write_bytes(spoiled)
+    with pytest.raises(SystemExit, match=refused):
+        stamp_frozen_variant_reference(path, "sparse")
+    assert path.read_bytes() == spoiled, "a refused file is left as it was"
+
+
+def test_the_frozen_variant_reference_table_is_the_frozen_baseline_s(frozen_text: str) -> None:
+    """Each frozen world's pinned digest is the one its frozen manifests record."""
+    from benchmarks._hybrid_world import FROZEN_VARIANT_REFERENCE
+
+    worlds = _frozen(frozen_text)["workloads"]
+    assert sorted(FROZEN_VARIANT_REFERENCE) == sorted(worlds)
+    for name, (mtimes, sha) in FROZEN_VARIANT_REFERENCE.items():
+        manifest = worlds[name]["reference"]["manifests"]["root"]
+        assert manifest["provenance"]["build_inputs"]["variant_reference_sha256"] == sha, name
+        assert len(mtimes) == 2 and all(isinstance(m, int) for m in mtimes)

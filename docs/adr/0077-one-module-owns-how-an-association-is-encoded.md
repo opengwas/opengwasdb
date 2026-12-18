@@ -107,7 +107,10 @@ associations.**
     use it.
   - `write_dense_cells` overwrites cells of a built grid, rewriting each side
     table with its plane. The crossover fold uses it, under the Dense
-    Component's own plan.
+    Component's own plan. Each plane rewrites each shard the cells touch once
+    and whole, from one partition of the cells per placement
+    (`store.shard_groups`, #592), which the fold hands its `r2_pred` and
+    `se_exact` writes too.
   - The three `patch` methods leave production. A test that must plant a
     state no writer would produce writes one plane through
     `tests/plane_edits.py`.
