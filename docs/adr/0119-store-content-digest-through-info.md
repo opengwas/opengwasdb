@@ -47,7 +47,10 @@ three faults:
    anything unreadable, and a missing or non-regular `manifest.json`. Every directory and
    file is stamped with device, inode, size, mtime and ctime. When the release is a Dense
    Component, the enclosing Hybrid's directory, `manifest.json` and `analyses.tsv` are
-   stamped too, since `info` reads them.
+   stamped too, since `info` reads them. They lie above the named release, so they are
+   compared by their own stamps, without following a link, and never refused for their
+   kind. The checks cover the named directory and what lies under it. A link among the
+   path's ancestors is followed as the system follows it.
 
    Then the following run:
    - the manifest read;
@@ -58,7 +61,8 @@ three faults:
 
    A second inventory must equal the first. Otherwise the run is refused by name, exit 1,
    with nothing on stdout. An error raised inside while the release changed is reported
-   as that change.
+   as that change. Any other error, such as a Store `info` cannot open, is printed as
+   `error: <path>: <type>: <message>`, exit 1, without a traceback.
 4. **One shared stamp.** `opengwasdb.model.file_stamp.FileStamp` is the stamp the LD panel
    inventory already took. Each user keeps its own use of it: the LD inventory holds a
    directory to its identity only, and the digest holds directories to the full stamp.
@@ -68,9 +72,13 @@ three faults:
 
 - A digest reads every byte once, plus two stat walks. Its cost on a real release is the
   cost of reading it. It was not measured here.
-- A change that restores every stamp is not seen. The digest detects what device,
-  inode, size and the two times show, and does not make the filesystem atomic.
-- A release under a link must be named by its real path.
+- Only a change the stamps show is detected: device, inode, size, mtime and ctime of the
+  entries the inventory records. A change that leaves every one of them as it was is not
+  seen. Nothing here makes the filesystem atomic.
+- A release path that is itself a link is refused. A link among its ancestors is not.
+- The refusals, a FIFO's included, come with `--content-digest` only. Without the flag,
+  `info` opens the release as it always did, and a FIFO at its manifest blocks it as
+  before.
 - The digest says that two snapshots hold the same bytes, nothing more. It does not
   replace a splice's recorded fingerprint, its proof, the enriched validation of
   opengwas/opengwasdb#596, or a producer's receipt, which the registry keeps outside the

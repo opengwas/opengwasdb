@@ -5311,14 +5311,19 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   time and change time of the release directory, of every directory under it and of every
   regular file. Where the directory's parent holds a `manifest.json`, as a Dense
   Component's Hybrid does (its reader also reads the Hybrid's `manifest.json` and
-  `analyses.tsv`), it also records that parent and those two files, which must be regular;
-  they are not digested. Each directory is opened from its parent without following a
+  `analyses.tsv`), it also records the stamps of that parent and those two entries, taken
+  without following a link; they lie above the named release, so their kind is not
+  refused, and they are not digested. Each directory is opened from its parent without following a
   link and held to its stamp. Each file is opened the same way and held to its stamp
   before and after its bytes are read. The second inventory must equal the first. So the metadata
   and the digests on `stdout` describe the same files, and a change made meanwhile is
   refused, even if it was put back or left every byte equal (a directory swapped for a
-  copy of itself). This detects what those stamps show and does not make the filesystem
-  atomic: a writer that restores every stamp is not seen.
+  copy of itself), as far as those stamps show it. It does not make the filesystem
+  atomic: a change that leaves every recorded stamp as it was is not seen.
+
+  The checks cover the named directory and what lies under it. A link among the path's
+  ancestors is followed as the system follows it; only the last component must not be a
+  link.
 
   Any of these is refused by name, exit 1, with nothing on `stdout`. The first inventory
   refuses a link, a special file, a directory it cannot list and a missing manifest
@@ -5333,7 +5338,13 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   - a file or directory whose stamp changes while it is read, or whose bytes read differ
     from its size;
   - a second inventory that differs from the first. An error raised while the release was
-    changing is reported as that change.
+    changing is reported as that change;
+  - a Store `info` cannot open (an unreadable, incomplete or unsupported manifest, say):
+    with the flag it is `error: <path>: <exception type>: <message>`, never a traceback.
+    Without the flag `info` fails as it did before.
+
+  These refusals, the FIFO's included, hold only with `--content-digest`: without it
+  `info` opens the release as before, and a FIFO at its manifest blocks it as before.
 
   Files are read a chunk at a time, and only one file's chain of directories is open at
   once: beyond the inventory itself, memory and open descriptors do not grow with the

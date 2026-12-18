@@ -552,6 +552,12 @@ def _info_json(store_path: Path, fingerprint: bool, content_digest: bool) -> dic
     except FingerprintError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
+    except Exception as exc:
+        # A caller that asked for the digest reads stdout as an answer: an invalid Store
+        # (an unreadable or unsupported manifest, say) is a named refusal, never a traceback
+        # beside a half-written page. The release held still, or this would be that change.
+        typer.echo(f"error: {store_path}: {type(exc).__name__}: {exc}", err=True)
+        raise typer.Exit(1) from exc
     return payload
 
 

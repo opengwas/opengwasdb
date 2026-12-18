@@ -282,6 +282,15 @@ def _unreadable_directory(release: Path) -> Path:
     return release / "z"
 
 
+def _unsearchable_directory(release: Path) -> Path:
+    """Readable, so it opens and lists, but not searchable, so its entries cannot be
+    stamped: refused, never digested without them."""
+    (release / "z").mkdir()
+    (release / "z" / "c0").write_bytes(b"x")
+    os.chmod(release / "z", 0o444)
+    return release / "z"
+
+
 def _no_manifest(release: Path) -> Path:
     (release / "manifest.json").unlink()
     return release
@@ -294,7 +303,7 @@ def _missing(release: Path) -> Path:
 
 @pytest.mark.parametrize("make", [
     _symlink_to_file, _symlink_to_directory, _linked_manifest, _manifest_directory, _fifo,
-    _unreadable_file, _unreadable_directory, _no_manifest, _missing,
+    _unreadable_file, _unreadable_directory, _unsearchable_directory, _no_manifest, _missing,
 ])
 def test_the_content_digest_refuses_what_it_cannot_read_whole_by_name(
     tmp_path: Path, make: Any
@@ -336,12 +345,22 @@ def _fifo_manifest(release: Path) -> tuple[Path, Path]:
 
 @pytest.mark.parametrize("make", [_link_inside, _linked_root, _fifo_manifest])
 def test_info_refuses_a_release_it_cannot_digest_before_reading_it(
-    splice_seed: Path, tmp_path: Path, make: Any
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any
 ) -> None:
     """Refused by name, exit 1, nothing on stdout, and before any reader opens the release:
     a FIFO at `manifest.json` would otherwise block `info` (bounded here by a timeout)."""
+    import opengwasdb.cli.main as cli
+
     copy = copied(splice_seed, tmp_path)
     given, named = make(copy)
+    opened: list[Any] = []
+    real = cli.open_store
+
+    def open_store(path: Any, **kwargs: Any) -> Any:
+        opened.append(path)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(cli, "open_store", open_store)
     results: list[Any] = []
     worker = threading.Thread(target=lambda: results.append(
         _info(str(given), "--format", "json", "--content-digest")), daemon=True)
@@ -354,6 +373,61 @@ def test_info_refuses_a_release_it_cannot_digest_before_reading_it(
     result = results[0]
     assert result.exit_code == 1 and result.stdout == "", result.output
     assert str(named) in result.stderr
+    assert opened == [], "the release was opened before it was refused"
+
+
+def _malformed_manifest(release: Path) -> None:
+    (release / "manifest.json").write_text("{not json")
+
+
+def _manifest_without_keys(release: Path) -> None:
+    (release / "manifest.json").write_text("{}")
+
+
+def _unsupported_format(release: Path) -> None:
+    manifest = json.loads((release / "manifest.json").read_text())
+    manifest["format_version"] = "9.9.9"
+    (release / "manifest.json").write_text(json.dumps(manifest))
+
+
+@pytest.mark.parametrize("spoil", [_malformed_manifest, _manifest_without_keys,
+                                   _unsupported_format])
+def test_info_names_an_invalid_store_and_prints_nothing(
+    splice_seed: Path, tmp_path: Path, spoil: Any
+) -> None:
+    """With the flag, a Store `info` cannot open is a named refusal, exit 1: no traceback,
+    no partial JSON. Without it, `info` fails as it always did."""
+    copy = copied(splice_seed, tmp_path)
+    spoil(copy)
+    result = _info(str(copy), "--format", "json", "--content-digest")
+    assert result.exit_code == 1 and result.stdout == "", result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(f"error: {copy}: ") and "Traceback" not in result.output
+    plain = _info(str(copy), "--format", "json")
+    assert plain.exit_code != 0 and not isinstance(plain.exception, SystemExit), \
+        "fixture: the release is invalid to `info` itself"
+
+
+def test_links_above_the_named_release_are_followed(splice_seed: Path, tmp_path: Path) -> None:
+    """The guard covers the named release and what lies under it. A link among the path's
+    ancestors is followed as the system follows it. A Hybrid whose manifest is a link is
+    refused when named, and its Dense Component, named alone, still answers."""
+    copy = copied(splice_seed, tmp_path)
+    (tmp_path / "via").symlink_to(tmp_path, target_is_directory=True)
+    direct = _info(str(copy), "--format", "json", "--content-digest")
+    through = _info(str(tmp_path / "via" / copy.name), "--format", "json", "--content-digest")
+    assert through.exit_code == 0, through.output
+    assert json.loads(through.stdout) == json.loads(direct.stdout)
+
+    dense = json.loads(_info(str(copy / "dense"), "--format", "json",
+                             "--content-digest").stdout)
+    os.rename(copy / "manifest.json", tmp_path / "hybrid-manifest.json")
+    (copy / "manifest.json").symlink_to(tmp_path / "hybrid-manifest.json")
+    named = _info(str(copy), "--format", "json", "--content-digest")
+    assert named.exit_code == 1 and str(copy / "manifest.json") in named.stderr
+    alone = _info(str(copy / "dense"), "--format", "json", "--content-digest")
+    assert alone.exit_code == 0, alone.output
+    assert json.loads(alone.stdout) == dense
 
 
 def _replace_manifest(release: Path) -> None:
@@ -454,6 +528,18 @@ def _append_on_first_read(target: Path) -> Any:
     return read
 
 
+def _end_early_on_first_read(target: Path) -> Any:
+    """A read that ends before the size the stamp gives, the file's stamp untouched: what a
+    filesystem returning short data looks like."""
+    real = os.read
+
+    def read(fd: int, n: int) -> bytes:
+        if os.path.samestat(os.fstat(fd), target.stat()):
+            return b""
+        return real(fd, n)
+    return read
+
+
 def _add_a_file_on_first_read(target: Path) -> Any:
     real = os.read
     state = {"done": False}
@@ -483,6 +569,7 @@ def _replace_before_open(target: Path) -> Any:
 @pytest.mark.parametrize(("hook", "attribute", "message"), [
     (_append_on_first_read, "read", "changed while it was read"),
     (_replace_before_open, "open", "changed while it was read"),
+    (_end_early_on_first_read, "read", "changed while it was read"),
     (_add_a_file_on_first_read, "read", "changed while the digest was taken"),
 ])
 def test_the_content_digest_refuses_a_release_that_changes_during_the_walk(

@@ -9,7 +9,9 @@
   manifest's identity included, comes from one observation of the release (ADR 0119): an
   inventory taken before any reader opens it and again before anything is printed. It
   refuses, by name and with nothing on stdout, a release path that is a link, any link or
-  special file under it (a FIFO manifest no longer blocks `info`), anything unreadable, and
-  a release that changes meanwhile, even if the change is put back. The flag is refused
-  without `--format json` rather than ignored. A Hybrid's Dense Component answers on its
+  special file under it (so with the flag a FIFO manifest no longer blocks `info`),
+  anything unreadable, a Store it cannot open (without a traceback), and a change while it
+  runs that the entries' stamps show, even if it is put back. Links among the path's
+  ancestors are followed. The flag is refused without `--format json` rather than
+  ignored. A Hybrid's Dense Component answers on its
   own as `info <release>/dense`.

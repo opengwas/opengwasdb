@@ -216,27 +216,26 @@ def take_inventory(release: str | Path) -> ReleaseInventory:
 
 def _enclosing(path: bytes) -> tuple[tuple[bytes, FileStamp], ...]:
     """A Dense Component's reader also reads its Hybrid's `manifest.json` (to know it is a
-    component) and `analyses.tsv` (its Analyses): where the parent directory holds a
-    manifest, the directory and those two are stamped, and refused if not regular."""
+    component) and `analyses.tsv` (its Analyses). Where the parent directory holds a
+    manifest, the directory and those two are stamped by `lstat`, to be compared at the
+    end. They lie above the named release, so their kind is not refused: a link among them
+    is compared by its own stamp, not its target's."""
     parent = os.path.dirname(os.path.abspath(path))
-    manifest = _regular_stamp(os.path.join(parent, _MANIFEST))
+    manifest = _entry_stamp(os.path.join(parent, _MANIFEST))
     if manifest is None:
         return ()
-    analyses = _regular_stamp(os.path.join(parent, b"analyses.tsv"))
+    analyses = _entry_stamp(os.path.join(parent, b"analyses.tsv"))
     return ((parent, file_stamp(os.lstat(parent))), manifest,
             *(() if analyses is None else (analyses,)))
 
 
-def _regular_stamp(path: bytes) -> tuple[bytes, FileStamp] | None:
+def _entry_stamp(path: bytes) -> tuple[bytes, FileStamp] | None:
     try:
-        status = os.lstat(path)
+        return path, file_stamp(os.lstat(path))
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise _unread(os.fsdecode(path), exc) from exc
-    if not stat.S_ISREG(status.st_mode):
-        raise _not_a_file(path, status.st_mode)
-    return path, file_stamp(status)
 
 
 def digest_of(inventory: ReleaseInventory) -> dict[str, str]:
