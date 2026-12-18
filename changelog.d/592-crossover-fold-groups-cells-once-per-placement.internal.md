@@ -10,3 +10,12 @@
   `set_coordinate_selection`, a read-modify-write the whole-shard guard refused;
   they are now whole-shard writes. No answer, count, quality record or
   `format_version` changes.
+  Measured at 3118273f on the #591 protocol, worlds built afresh: every frozen
+  reference is reproduced, each crossover repetition partitions once per
+  placement and writes each fold array no more often than the baseline (6 per
+  array on `sparse`, 1 on `dense`), with shard-write bytes, peak RSS and scratch
+  unchanged. The `n` grid's write rose from 0.05 to 0.25 s on `sparse`; the
+  one-worker slowdowns `compare` lists are in phases this change does not run
+  (`benchmarks/README.md`). The benchmark world now stamps its extracted variant
+  reference with the frozen gzip mtimes, so a fresh world is the frozen one byte
+  for byte.

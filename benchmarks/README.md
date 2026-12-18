@@ -1298,8 +1298,8 @@ the world extracts is not an input, but its digest is in the built Store's manif
 `extract-variant-reference` stamps each of its two gzip members with the wall clock, so
 for each frozen world the generator writes the frozen members' mtimes into it after
 extraction, and stops unless the file is then the frozen one byte for byte, its digest
-the frozen manifest's (#592; any other change is refused, and the extractor is unchanged). The GWAS-VCFs are
-written by the world's own writer, not `tests/pass2_fixtures.write_vcf`: that writer sits
+the frozen manifest's (#592; any other change is refused, and the extractor is
+unchanged). The GWAS-VCFs are written by the world's own writer, not `tests/pass2_fixtures.write_vcf`: that writer sits
 in the test tree (beside pytest and `extraction_fixtures`), which a benchmark does not
 import, and takes ES where the world writes ES from z.
 
@@ -1415,10 +1415,31 @@ whatever else it finds. It reports medians and ranges of time, I/O (the run's an
 fold's) and each invocation's peak RSS and scratch, before and after, per world and worker
 count.
 
+**#592's measurement.** `opengwasdb_592_hybrid_finalisation_candidate.json` is the
+protocol run at 3118273f, every world built afresh, and
+`opengwasdb_592_hybrid_finalisation_comparison.json` is `compare`'s report on it (both in
+`docs/benchmark-output/`). All 18 runs reproduce the frozen references; nothing is refused
+or inconclusive. Each crossover repetition partitions once per placement (two placements)
+and writes each fold array exactly as often as the baseline's most: 6 times per array on
+`sparse`, once on `dense`; the fold's shard-write bytes are unchanged (1,514,017 and
+1,269,678), as are peak RSS and scratch. `compare` lists seven regressions, all at one
+worker: the total on `sparse` (138.5 to 152.9 s) and `dense` (138.9 to 157.1 s), and
+`dense_pass.ld_blocks` on all three worlds (about 89 to 100-105 s), with `dense`'s
+`dense_pass.other` and `indexing.variant_index`. None of them runs code #592 changed: the
+new write path runs only in the crossover fold, and the `no-crossover` world, which never
+folds, slows alike (`ld_blocks` 88.2 to 100.3 s). In those unchanged phases CPU time rose
+more than wall time (`ld_blocks` 95 to 123 CPU s), and the supervisor's RSS sampler, a
+separate process running unchanged code, took 184 readings a second before and 133 after:
+the host ran the same code slower, though start and end loads were within the ratio
+`compare` accepts. What #592 does cost is the `n` grid: the same 69,632 bytes now go
+through six whole-shard writes instead of one `set_coordinate_selection`, 0.05 to 0.25 s
+on `sparse` (0.03 to 0.06 s on `dense`), below the 0.3 s floor; partitioning takes 2 ms a
+placement. The combined finalisation is 42.0 to 38.8 s on `sparse` at one worker and 32.3
+to 34.8 s at two, inside the threshold either way; #592 claims no speedup.
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
-#593 adds worker
-instrumentation: exactly one Dense index build per run, rewrites including the workers',
-the Increment check and the combined finalisation criterion. #594 interrupts at each
+#593 adds worker instrumentation: exactly one Dense index build per run, rewrites
+including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
 declared boundary. Splice is #597's. The criteria they apply are the ruling's, recorded
 under `scope.criteria`: a regression is a median slower by more than the greater of 10%
 and 0.3 s, for equivalent phases or in total; #593 needs a median combined finalisation at
