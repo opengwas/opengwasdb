@@ -144,6 +144,27 @@ class StoreProtocol:
 
 
 @dataclass(frozen=True)
+class FrozenRegression:
+    """What the AFR comparison observed, which a replay must reproduce, not merely some
+    change (protocol §9; #595's issue text): the Analysis lost ``lost_cells`` fills on
+    ``lost_blocks`` blocks whose gate the corrected rule failed, ``undefined_blocks`` of
+    them without r, and gained none; the control changed no block's count; on
+    ``control_blocks`` control blocks the Analysis's codes rose and the control's stayed;
+    and the ``probe_dumps`` dumped fit inputs refit, at ``reference_ns`` and each of
+    ``scales``, to the recorded table."""
+
+    analysis: str
+    control: str
+    lost_cells: int
+    lost_blocks: int
+    undefined_blocks: int
+    control_blocks: int
+    probe_dumps: int
+    reference_ns: tuple[float, ...]
+    scales: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class Protocol:
     """The preregistered protocol a plan is drawn and evaluated under, its tolerances and
     bootstrap draws included: the command line offers no other."""
@@ -161,6 +182,8 @@ class Protocol:
     #: Each Store's evaluation limit (protocol §10, "3 h per Store, then abort with a
     #: partial record"): past it, no further block is started.
     store_hours: float = 3.0
+    #: The AFR regression a replay reproduces (protocol §9); None, a protocol with none.
+    regression: FrozenRegression | None = None
 
 
 #: The 15 study-count Analyses, GCST011071 to GCST011086 but GCST011079 (protocol §5).
@@ -180,6 +203,11 @@ PROTOCOL_595 = Protocol(
         "AFR": StoreProtocol("AFR", None, {"A": (2, 1, 0, 2), "B": 3, "C": 6},
                              forced={"A": ("GCST90239668",), "B": ("GCST90239674",)}),
     },
+    regression=FrozenRegression(
+        "GCST90239668", "GCST90239674", lost_cells=19_783, lost_blocks=18,
+        undefined_blocks=3, control_blocks=3, probe_dumps=21,
+        reference_ns=(29_612.0, 99_432.0), scales=(1.0, 3.0, 10.0),
+    ),
 )
 
 

@@ -567,21 +567,32 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
       its fills; the control `even`, gated under both rules, has no fills, which the
       unfixed replay called identical codes. The study's
       panel has that one block, so there is no control block to show `lown`'s codes
-      rising (`reproduced` holds that part): the quality agrees, but the regression is
-      not called reproduced on that incomplete evidence;
+      rising (`reproduced` holds that part): the quality agrees and the refits reproduce,
+      but the regression is not called reproduced on that incomplete evidence;
+    - the inputs are bound to the protocol's frozen regression (`FrozenRegression`): an
+      Analysis, control or reference N other than the frozen ones is refused, unrecorded;
     - the rejected block's holdouts are reported by rule and scheme with fill coverage and
       counts, labelled outcome-selected, with no verdict anywhere."""
     import hashlib
     import json
 
     from benchmarks import benchmark_completion_calibration_variable_n as driver
-    from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
+    from benchmarks._variable_n_plan import (
+        FrozenRegression,
+        PlanRefused,
+        Protocol,
+        StoreProtocol,
+    )
 
     source, panel, _ = hybrid_case
     _scale_gated_fit(monkeypatch)
     monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
+    frozen = FrozenRegression("lown", "even", lost_cells=7, lost_blocks=1, undefined_blocks=0,
+                              control_blocks=0, probe_dumps=2,
+                              reference_ns=(29_612.0, 99_432.0), scales=(1.0, 3.0, 10.0))
     protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 1, 1,
-                        {"AFR": StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1})})
+                        {"AFR": StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1})},
+                        regression=frozen)
     probe = tmp_path / "probe"
     probe.mkdir()
     block, z, _, _ = _synthetic_block(tmp_path)
@@ -595,12 +606,22 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     store.write_text(json.dumps({"label": "AFR", "root": str(source), "ld_dir": str(panel),
                                  "byte_genome": str(genome)}))
     record, out = tmp_path / "inputs.json", tmp_path / "replay.json"
-    driver.main(["replay-inputs", "--store", str(store), "--analysis", "lown",
-                 "--control", "even", "--completed", f"old={replay_releases['old']}",
-                 "--completed", f"corrected={replay_releases['corrected']}",
-                 "--probe", str(probe), "--refit", str(refit),
-                 "--reference-n", "29612,99432", "--weight-n", "29612",
-                 "--out", str(record)], protocol=protocol)
+
+    def record_inputs(analysis: str = "lown", control: str = "even",
+                      reference_n: str = "29612,99432") -> None:
+        driver.main(["replay-inputs", "--store", str(store), "--analysis", analysis,
+                     "--control", control, "--completed", f"old={replay_releases['old']}",
+                     "--completed", f"corrected={replay_releases['corrected']}",
+                     "--probe", str(probe), "--refit", str(refit),
+                     "--reference-n", reference_n, "--weight-n", "29612",
+                     "--out", str(record)], protocol=protocol)
+
+    for given in ({"analysis": "even", "control": "lown"}, {"control": "flat"},
+                  {"reference_n": "29612,50000"}):
+        with pytest.raises(PlanRefused, match="frozen"):
+            record_inputs(**given)
+    assert not record.exists()
+    record_inputs()
 
     def replay() -> dict:
         digest = hashlib.sha256(record.read_bytes()).hexdigest()
@@ -628,8 +649,12 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     assert quality["blocks"] == quality["changed"] and quality["pairs"] == 2 * 2 * 1
     assert quality["missing"] == [] and quality["mismatched"] == [] and quality["agree"]
     (block,) = quality["changed"]
+    assert lown["count_changed"] == [block] and quality["releases"]["even"]["count_changed"] == []
     assert quality["codes"] == {f"lown|{block}": "fills changed", f"even|{block}": "no fills"}
-    assert quality["control_outcomes"] == {} and quality["reproduced"] is False
+    assert quality["control_outcomes"] == {}
+    checks = result["reproduction"]["checks"]
+    assert checks["quality_agrees"] and checks["refits"] and checks["control_unchanged"]
+    assert checks["control_blocks"] is False and result["reproduction"]["reproduced"] is False
     z3 = result["z3"]
     assert z3["undefined_r"] == {"blocks": 0}
     cells = z3["rejected"]["cells"]
@@ -659,20 +684,66 @@ def test_quality_is_reproduced_only_on_every_expected_pair() -> None:
         assert out["agree"] is False and [m["pair"] for m in out["mismatched"]] == [list(k1)]
 
 
-def test_the_regression_is_reproduced_only_with_changed_blocks_and_expected_controls() -> None:
-    """Reproduced needs every pair to agree, a changed block, and control blocks on which
-    the replayed Analysis's codes rose and each control's stayed identical (protocol §9).
-    Short of any of them, or with a control block holding the Analysis alone, it is not."""
+def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> None:
+    """Reproduced is bound to what the AFR comparison observed (protocol §9, the issue):
+    GCST90239668 lost 19,783 fills on 18 blocks, 3 without r, gained none, kept every other
+    block's count; GCST90239674 changed no count; on the 3 control blocks the Analysis's
+    codes rose and the control's stayed; the 21 probe dumps refit to refit.txt; and every
+    replayed pair agrees. The spec review's repro (one lost fill, one control block, no
+    undefined block, no probe) was called reproduced on any change: now each departure
+    is named, and only the whole account is reproduced."""
+    import copy
+
+    from benchmarks._variable_n_plan import PROTOCOL_595
     from benchmarks.benchmark_completion_calibration_variable_n import reproduced
 
-    good = {"1/c": {"a": "rose", "b": "identical"}}
-    assert reproduced(True, ["1/x"], good, "a") == {"controls_met": True, "reproduced": True}
-    assert reproduced(False, ["1/x"], good, "a")["reproduced"] is False
-    assert reproduced(True, [], good, "a")["reproduced"] is False
-    for outcomes in ({}, {"1/c": {"a": "rose"}}, {"1/c": {"a": "identical", "b": "identical"}},
-                     {"1/c": {"a": "rose", "b": "rose"}}, {"1/c": {"a": "rose", "b": None}}):
-        assert reproduced(True, ["1/x"], outcomes, "a") == {
-            "controls_met": False, "reproduced": False}, outcomes
+    frozen = PROTOCOL_595.regression
+    assert frozen is not None
+    a, c = frozen.analysis, frozen.control
+    assert (a, c) == ("GCST90239668", "GCST90239674")
+    lost = [f"1/r{k:02d}" for k in range(15)] + ["2/u0", "2/u1", "2/u2"]
+    account = {
+        a: {"blocks": {"rejected": lost[:15], "undefined_r": lost[15:], "admitted": [],
+                       "unchanged": ["3/k"]},
+            "imputed": {"old": 25_000, "corrected": 5_217, "difference": -19_783},
+            "count_changed": sorted(lost)},
+        c: {"blocks": {"rejected": [], "undefined_r": [], "admitted": [], "unchanged": lost},
+            "imputed": {"old": 900, "corrected": 900, "difference": 0}, "count_changed": []},
+    }
+    outcomes = {f"4/c{k}": {a: "rose", c: "identical"} for k in range(3)}
+    probe = {"dumps": 21, "mismatched": [], "reproduced": True}
+    good = reproduced(True, account, outcomes, probe, frozen)
+    assert good["reproduced"] is True and all(good["checks"].values())
+
+    def departs(**change: object) -> dict:
+        args = {"agree": True, "account": copy.deepcopy(account),
+                "outcomes": copy.deepcopy(outcomes), "probe": probe, **change}
+        out = reproduced(args["agree"], args["account"], args["outcomes"], args["probe"],
+                         frozen)
+        assert out["reproduced"] is False
+        return {k for k, v in out["checks"].items() if not v}
+
+    repro = copy.deepcopy(account)
+    repro[a]["blocks"].update(rejected=["1/r00"], undefined_r=[])
+    repro[a]["imputed"]["difference"], repro[a]["count_changed"] = -1, ["1/r00"]
+    assert departs(account=repro, outcomes={"4/c0": outcomes["4/c0"]}, probe=None) == {
+        "refits", "lost_blocks", "undefined_blocks", "lost_cells", "control_blocks"}
+    assert departs(agree=False) == {"quality_agrees"}
+    assert departs(probe={**probe, "dumps": 20}) == {"refits"}
+    assert departs(probe={**probe, "reproduced": False}) == {"refits"}
+    other = copy.deepcopy(account)
+    other[a]["count_changed"] = sorted([*lost, "3/k"])
+    assert departs(account=other) == {"lost_blocks"}
+    gained = copy.deepcopy(account)
+    gained[a]["blocks"]["admitted"] = ["3/k"]
+    assert departs(account=gained) == {"none_admitted"}
+    moved = copy.deepcopy(account)
+    moved[c]["count_changed"], moved[c]["imputed"]["difference"] = ["1/r00"], -4
+    assert departs(account=moved) == {"control_unchanged"}
+    for by in ({a: "rose", c: "rose"}, {a: "identical", c: "identical"}, {a: "rose"}):
+        assert departs(outcomes={**outcomes, "4/c0": by}) == {"control_blocks"}
+    assert departs(outcomes={}) == {"control_blocks"}
+    assert departs(account={c: account[c]}) >= {"lost_blocks", "lost_cells"}
 
 
 def test_codes_are_compared_target_by_target() -> None:
@@ -733,13 +804,17 @@ def test_the_release_digest_binds_linked_directories_and_refuses_a_loop(
 
 def test_blocks_are_classed_by_what_the_corrected_rule_did_to_their_gate() -> None:
     """r 0.75 -> 0.65 is rejected, r 0.8 -> NaN or none undefined, 0.6 -> 0.72 admitted,
-    0.9 -> 0.85 and 0.5 -> 0.4 unchanged."""
+    0.9 -> 0.85 and 0.5 -> 0.4 unchanged. The reviews' repro: a block with no r under
+    either rule (g), or under the gate before and without r after (h), was undefined, so
+    Z3 held out blocks the old rule never filled. Only an old-rule fill the corrected rule
+    leaves without r is undefined (protocol §9); the others kept their gate decision."""
     from benchmarks.benchmark_completion_calibration_variable_n import gate_changes
 
-    old = {"a": 0.75, "b": 0.8, "c": 0.6, "d": 0.9, "e": 0.5, "f": 0.8}
-    new = {"a": 0.65, "b": float("nan"), "c": 0.72, "d": 0.85, "e": 0.4, "f": None}
+    old = {"a": 0.75, "b": 0.8, "c": 0.6, "d": 0.9, "e": 0.5, "f": 0.8, "g": None, "h": 0.5}
+    new = {"a": 0.65, "b": float("nan"), "c": 0.72, "d": 0.85, "e": 0.4, "f": None,
+           "g": float("nan"), "h": None}
     assert gate_changes(old, new, 0.7) == {"rejected": ["a"], "undefined_r": ["b", "f"],
-                                           "admitted": ["c"], "unchanged": ["d", "e"]}
+                                           "admitted": ["c"], "unchanged": ["d", "e", "g", "h"]}
 
 
 # ── Seam 4: independent comparisons ──────────────────────────────────────────────────────
@@ -1702,6 +1777,10 @@ def test_the_protocol_pins_the_approved_selection_and_model() -> None:
     assert {(s.min_cor, s.thresh) for s in p.stores.values()} == {(0.7, 0.9)}
     assert p.tolerances.approval["approved"] and p.tolerances.bootstrap_draws == 1000
     assert p.store_hours == 3.0, "protocol §10: 3 h per Store, then a partial record"
+    r = p.regression
+    assert r is not None and (r.lost_cells, r.lost_blocks, r.undefined_blocks) == (19_783, 18, 3)
+    assert (r.control_blocks, r.probe_dumps) == (3, 21)
+    assert sorted(r.reference_ns) == [29_612.0, 99_432.0] and sorted(r.scales) == [1, 3, 10]
     paths = {"root": "r", "ld_dir": "l", "byte_genome": "g"}
     named = _store_input("EUR", paths, eur).not_imputed
     assert sorted(named) == sorted(eur.exclude) and all("studies" in v for v in named.values())

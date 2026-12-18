@@ -73,6 +73,7 @@ from benchmarks._variable_n_holdout import (
 from benchmarks._variable_n_plan import (
     PROTOCOL_595,
     Census,
+    FrozenRegression,
     PlanRefused,
     Protocol,
     StoreProtocol,
@@ -1400,18 +1401,20 @@ def gate_changes(
     old: Mapping[str, float | None], new: Mapping[str, float | None], min_cor: float
 ) -> dict[str, list[str]]:
     """Each block of an Analysis by what the corrected rule did to its gate: ``rejected``
-    (old r passed, corrected r is under the gate), ``undefined_r`` (corrected r none),
-    ``admitted`` (the reverse of rejected), and ``unchanged``."""
+    (old r passed, corrected r is under the gate), ``undefined_r`` (old r passed, corrected
+    r none), ``admitted`` (old r did not pass, corrected r does), and ``unchanged``: the
+    gate's decision the same, a block without r or under the gate under both rules
+    included. Only the first two lose old-rule fills (protocol §9, Z3)."""
     out: dict[str, list[str]] = {"rejected": [], "undefined_r": [], "admitted": [],
                                  "unchanged": []}
     for block in sorted(set(old) | set(new)):
         a, b = _r_value(old.get(block)), _r_value(new.get(block))
         passed_old = a is not None and a >= min_cor
-        if b is None:
+        if passed_old and b is None:
             out["undefined_r"].append(block)
-        elif passed_old and b < min_cor:
+        elif passed_old and b is not None and b < min_cor:
             out["rejected"].append(block)
-        elif not passed_old and b >= min_cor:
+        elif not passed_old and b is not None and b >= min_cor:
             out["admitted"].append(block)
         else:
             out["unchanged"].append(block)
@@ -1430,19 +1433,22 @@ def quality_reconciliation(
     """Z1's second part: the public completion of ``analysis`` and ``controls`` with nothing
     hidden, under each rule, against that rule's completed release (``completed``), block
     for block: r and imputed count must be the release's (`compare_quality`). The blocks
-    are those whose quality differs between the two releases for any of them, and the
-    ``control_blocks``. Also the releases' own account: each Analysis's blocks by gate
-    change (`gate_changes`) and its imputed cells under each rule; on every block replayed
-    whether each pair's codes rose, fell or stayed, target by target (`code_change`); and
-    on the control blocks whether they did as the protocol expects (`CONTROL_EXPECTED`).
-    Reproduced only when every expected pair agrees, a block changed, and the control
-    blocks, named, did as expected: never on no evidence."""
+    are those whose imputed count differs between the two releases for any of them (the
+    AFR comparison's 18; r moves on every block of a rescaled Analysis), and the
+    ``control_blocks`` (protocol §9: "18 + 3 blocks"). Also the releases' own account:
+    each Analysis's blocks by gate change (`gate_changes`), the blocks whose count changed
+    and its imputed cells under each rule; on every block replayed whether each pair's
+    codes rose, fell or stayed, target by target (`code_change`); and, by control block,
+    each Analysis's codes. Whether that is the regression observed is `reproduced`'s."""
     analysis_ids = [analysis, *controls]
     quality = {rule: production_quality(completed[rule]) for rule in RULES}
-    changed = sorted({block for (a, block), q in quality["old"].items()
-                      if a in analysis_ids and quality["corrected"].get((a, block)) != q}
-                     | {block for (a, block), q in quality["corrected"].items()
-                        if a in analysis_ids and quality["old"].get((a, block)) != q})
+
+    def counted(name: str) -> list[str]:
+        keys = {b for (a, b) in (*quality["old"], *quality["corrected"]) if a == name}
+        return sorted(b for b in keys if _count(quality["old"], name, b)
+                      != _count(quality["corrected"], name, b))
+
+    changed = sorted({b for name in analysis_ids for b in counted(name)})
     blocks = sorted(set(changed) | set(control_blocks))
     ours: dict[tuple[str, str, str], tuple[float | None, int]] = {}
     fills: dict[tuple[str, str], dict[str, np.ndarray]] = {}
@@ -1468,24 +1474,86 @@ def quality_reconciliation(
         account[name] = {
             "blocks": gate_changes(r["old"], r["corrected"], harness.store.min_cor),
             "imputed": {**imputed, "difference": imputed["corrected"] - imputed["old"]},
+            "count_changed": counted(name),
         }
     return {"blocks": blocks, "changed": changed, **compared, "releases": account,
-            "codes": codes, "control_outcomes": outcomes,
-            **reproduced(compared["agree"], changed, outcomes, analysis)}
+            "codes": codes, "control_outcomes": outcomes}
+
+
+def _count(quality: Mapping[tuple[str, str], tuple[float | None, int]], analysis: str,
+           block: str) -> int:
+    """A release's imputed count of one pair; a pair it records no row of imputed none."""
+    return quality.get((analysis, block), (None, 0))[1]
 
 
 def reproduced(
-    agree: bool, changed: Sequence[str], outcomes: Mapping[str, Mapping[str, str | None]],
-    analysis: str,
-) -> dict[str, bool]:
-    """Whether Z1's reconciliation reproduced the regression: every expected pair agreed
-    (`compare_quality`), some block changed, and on control blocks, at least one with a
-    control beside ``analysis``, ``analysis``'s codes did as `CONTROL_EXPECTED` says and
-    every control's did too (``outcomes``, by block and Analysis, `code_change`)."""
-    met = bool(outcomes) and all(len(by) > 1 and all(
-        v == CONTROL_EXPECTED["analysis" if a == analysis else "control"]
-        for a, v in by.items()) for by in outcomes.values())
-    return {"controls_met": met, "reproduced": agree and bool(changed) and met}
+    agree: bool, account: Mapping[str, Mapping[str, Any]],
+    outcomes: Mapping[str, Mapping[str, str | None]], probe: Mapping[str, Any] | None,
+    frozen: FrozenRegression,
+) -> dict[str, Any]:
+    """Whether the replay reproduced the regression the comparison observed (``frozen``),
+    each part named in ``checks``, never any change:
+    - ``quality_agrees``: every expected pair agreed with its release (`compare_quality`);
+    - ``refits``: the probe refit, all of its ``probe_dumps`` dumps, to the table;
+    - ``lost_blocks``: the Analysis's rejected and undefined-r blocks are ``lost_blocks``
+      in number and are exactly the blocks whose count changed;
+    - ``undefined_blocks``: ``undefined_blocks`` of them have no r;
+    - ``none_admitted``: no block gained fills;
+    - ``lost_cells``: it imputed ``lost_cells`` fewer cells;
+    - ``control_unchanged``: the control changed no block's count;
+    - ``control_blocks``: ``control_blocks`` control blocks, at least one, on each of which
+      the Analysis's codes rose and every control's stayed (`CONTROL_EXPECTED`)."""
+    a, c = account.get(frozen.analysis), account.get(frozen.control)
+    checks = {
+        "quality_agrees": agree is True,
+        "refits": probe is not None and probe.get("reproduced") is True
+        and probe.get("dumps") == frozen.probe_dumps,
+    }
+    if a is None:
+        checks.update(dict.fromkeys(("lost_blocks", "undefined_blocks", "none_admitted",
+                                     "lost_cells"), False))
+    else:
+        blocks = a["blocks"]
+        lost = sorted([*blocks["rejected"], *blocks["undefined_r"]])
+        checks["lost_blocks"] = (len(lost) == frozen.lost_blocks
+                                 and list(a["count_changed"]) == lost)
+        checks["undefined_blocks"] = len(blocks["undefined_r"]) == frozen.undefined_blocks
+        checks["none_admitted"] = not blocks["admitted"]
+        checks["lost_cells"] = a["imputed"]["difference"] == -frozen.lost_cells
+    checks["control_unchanged"] = (c is not None and not c["count_changed"]
+                                   and c["imputed"]["difference"] == 0)
+    checks["control_blocks"] = (
+        0 < len(outcomes) == frozen.control_blocks
+        and all(len(by) > 1 and frozen.control in by and all(
+            v == CONTROL_EXPECTED["analysis" if name == frozen.analysis else "control"]
+            for name, v in by.items()) for by in outcomes.values()))
+    return {"checks": checks, "reproduced": all(checks.values())}
+
+
+def require_frozen(record: Mapping[str, Any], protocol: Protocol) -> FrozenRegression:
+    """The protocol's frozen regression, refused (`PlanRefused`) unless a replay's inputs
+    are of it: its Analysis and control, its count of control blocks, a probe with its
+    refit table, at its reference Ns and scales."""
+    frozen = protocol.regression
+    if frozen is None:
+        raise PlanRefused(f"{protocol.name}: the protocol has no frozen regression to replay")
+    problems = []
+    if record["analysis"] != frozen.analysis:
+        problems.append(f"analysis {record['analysis']}, not {frozen.analysis}")
+    if frozen.control not in record["controls"]:
+        problems.append(f"no control {frozen.control}")
+    if len(record["control_blocks"]) != frozen.control_blocks:
+        problems.append(f"{len(record['control_blocks'])} control blocks, not "
+                        f"{frozen.control_blocks}")
+    if record["probe"] is None or record["refit"] is None:
+        problems.append("no probe and refit table")
+    if sorted(record["reference_n"] or []) != sorted(frozen.reference_ns):
+        problems.append(f"reference N {record['reference_n']}, not {frozen.reference_ns}")
+    if sorted(record["scales"]) != sorted(frozen.scales):
+        problems.append(f"scales {record['scales']}, not {frozen.scales}")
+    if problems:
+        raise PlanRefused(f"the replay's inputs are not the frozen regression's: {problems}")
+    return frozen
 
 
 def compare_quality(
@@ -1784,6 +1852,7 @@ def _replay_inputs(args: argparse.Namespace, protocol: Protocol) -> dict[str, An
         "weight_n": None if args.weight_n is None else float(args.weight_n),
         "scales": [float(v) for v in args.scales.split(",")],
     }
+    require_frozen(record, protocol)
     record["digests"] = replay_digests(record)
     with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
         record["panel_digest"] = harness.bound.opened.digest
@@ -1805,6 +1874,7 @@ def load_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str,
                           "the running one")
     if record["label"] not in protocol.stores:
         raise PlanRefused(f"{record['label']}: the protocol has no Store {record['label']}")
+    require_frozen(record, protocol)
     now = replay_digests(record)
     changed = sorted(k for k in set(now) | set(record["digests"])
                      if now.get(k) != record["digests"].get(k))
@@ -1815,14 +1885,14 @@ def load_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str,
 
 def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     """Z1 and Z3 on the approved comparison inputs (protocol §9, `load_replay`): the probe
-    refits, the quality reconciliation against both completed releases, and holdouts on
-    the blocks the corrected rule rejected or left without r."""
+    refits, the quality reconciliation against both completed releases, whether they
+    reproduce the frozen regression (`reproduced`), and holdouts on the blocks whose
+    old-rule fills the corrected rule rejected or left without r."""
     record = load_replay(args.inputs, args.inputs_sha256, protocol)
+    frozen = require_frozen(record, protocol)
     out: dict[str, Any] = {"status": REPLAY_STATUS, "inputs": record["digests"]}
-    if record["probe"] is not None:
-        out["probe"] = probe_refits(Path(record["probe"]), Path(record["refit"]),
-                                    record["reference_n"], record["weight_n"],
-                                    record["scales"])
+    out["probe"] = probe_refits(Path(record["probe"]), Path(record["refit"]),
+                                record["reference_n"], record["weight_n"], record["scales"])
     label = record["label"]
     with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
         if harness.bound.opened.digest != record["panel_digest"]:
@@ -1832,6 +1902,8 @@ def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
             harness, record["analysis"], record["controls"],
             {r: Path(p) for r, p in record["completed"].items()}, record["control_blocks"])
         out["quality"] = quality
+        out["reproduction"] = reproduced(quality["agree"], quality["releases"],
+                                         quality["control_outcomes"], out["probe"], frozen)
         changes = quality["releases"][record["analysis"]]["blocks"]
         out["z3"] = rejected_block_holdouts(
             harness, record["analysis"],
@@ -1894,9 +1966,10 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         p.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     started = datetime.now(UTC)
-    if args.command == "replay-inputs" and args.probe and not (
-            args.refit and args.reference_n and args.weight_n):
-        ap.error("--probe needs --refit, --reference-n and --weight-n")
+    if args.command == "replay-inputs" and not (
+            args.probe and args.refit and args.reference_n and args.weight_n):
+        ap.error("a replay reproduces the refits too: give --probe, --refit, --reference-n "
+                 "and --weight-n")
 
     def write(body: dict[str, Any]) -> None:
         record = {
