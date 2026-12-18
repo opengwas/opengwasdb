@@ -1419,9 +1419,17 @@ def _invocation_problems(invocation: Any, where: str) -> list[str]:
     if bad:
         return [f"{where}: {f} {invocation[f]!r} is not a finite, non-negative reading"
                 for f in bad]
-    problems = [f"{where}: {f} {invocation[f]!r}, expected whole samples >= 1"
-                for f in _SAMPLE_COUNTS
-                if not _index(invocation[f]) or invocation[f] < 1]
+    # A run that ran took time and held memory: zero is no reading of it. Scratch may be
+    # empty (a reference writes none), but is whole bytes.
+    problems = [f"{where}: {f} {invocation[f]!r} is not a positive reading of a run that ran"
+                for f, ok in (("wall_s", invocation["wall_s"] > 0),
+                              ("peak_tree_rss_bytes", _index(invocation["peak_tree_rss_bytes"])
+                               and invocation["peak_tree_rss_bytes"] >= 1),
+                              ("peak_scratch_bytes", _index(invocation["peak_scratch_bytes"])))
+                if not ok]
+    problems += [f"{where}: {f} {invocation[f]!r}, expected whole samples >= 1"
+                 for f in _SAMPLE_COUNTS
+                 if not _index(invocation[f]) or invocation[f] < 1]
     problems += [f"{where}: {f} {invocation[f]!r} is not a load reading" for f in _LOADS
                  if not _load_reading(invocation[f])]
     breach = over_budget(invocation["wall_s"], invocation["peak_tree_rss_bytes"],
@@ -1469,6 +1477,7 @@ def _run_problems(run_: dict[str, Any], w: World, answer: str) -> list[str]:
                         "list of findings")
     elif ref["problems"]:
         problems.append(f"{where}: its reference failed: {ref['problems']}")
+    problems += _run_reference_problems(ref, where)
     problems += _own_rss_problems(complete, where)
     result = complete["result"]
     if not isinstance(result, dict) or sorted(result) != sorted(RESULT_KEYS) or not all(
@@ -1484,6 +1493,23 @@ def _run_problems(run_: dict[str, Any], w: World, answer: str) -> list[str]:
     problems += [f"{where}: {key} is not its phases'" for key, value in worked.items()
                  if value != complete[key]]
     return problems
+
+
+#: What a run's own reference record holds: its findings, its time and its invocation;
+#: a verdict beside them would be a second, possibly contradictory, one.
+RUN_REFERENCE_KEYS = ("invocation", "problems", "reference_s")
+
+
+def _run_reference_problems(ref: dict[str, Any], where: str) -> list[str]:
+    """A run's reference record: exactly `RUN_REFERENCE_KEYS`, and a reference time that
+    is positive and inside its invocation's wall time."""
+    if sorted(ref) != sorted(RUN_REFERENCE_KEYS):
+        return [f"{where}: reference record keys {sorted(ref)}, expected "
+                f"{sorted(RUN_REFERENCE_KEYS)}"]
+    took, wall = ref["reference_s"], (ref.get("invocation") or {}).get("wall_s")
+    if not (_number(took) and _number(wall) and 0 < took <= wall):
+        return [f"{where}: reference_s {took!r} is not a time inside its invocation's {wall!r}"]
+    return []
 
 
 def _workload_problems(record: dict[str, Any], name: str) -> list[str]:
@@ -1699,11 +1725,26 @@ def _matched_problems(baseline: dict[str, Any], candidate: dict[str, Any]) -> li
     return problems
 
 
+def _placements(reference: dict[str, Any]) -> dict[str, str]:
+    """Each Dense array's placement as a partition counter names it (`placement_key`),
+    from a verified reference's array record (``dense/data.zarr/<array>``)."""
+    out = {}
+    for path, entry in reference["arrays"].items():
+        parent, _, array = path.rpartition("/")
+        if parent == "dense/data.zarr" and entry.get("shard"):
+            shape, shard = ("x".join(map(str, entry[k])) for k in ("shape", "shard"))
+            out[array] = f"{shape}/{shard}"
+    return out
+
+
 def _write_problems(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
-                    where: str) -> tuple[list[str], dict[str, Any]]:
-    """#592's write criterion, array by array and repetition by repetition: no candidate
-    repetition writes a fold array more often than the baseline's most, and each fold
-    array's writes are the touched shards its cells were partitioned into, once each."""
+                    where: str, placements: dict[str, str],
+                    ) -> tuple[list[str], dict[str, Any]]:
+    """#592's write criterion, array by array and repetition by repetition: every
+    candidate repetition writes the fold arrays the baseline wrote, no other and none
+    more often than the baseline's most; each fold array's writes are the touched shards
+    its cells were partitioned into, once each; and every category the baseline timed is
+    timed. Placements come from the verified reference (`_placements`)."""
     allowed: dict[str, int] = {}
     for run_ in b_runs:
         for array, count in _fold_writes(run_).items():
@@ -1716,26 +1757,74 @@ def _write_problems(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
         problems += [f"{rep}: {array} written {count} times, the baseline at most "
                      f"{allowed.get(array, 0)}"
                      for array, count in sorted(found.items()) if count > allowed.get(array, 0)]
-        problems += _partition_problems(run_, found, rep)
+        if sorted(found) != sorted(allowed):
+            problems.append(f"{rep}: wrote fold arrays {sorted(found)}, the baseline's "
+                            f"{sorted(allowed)}")
+        else:
+            problems += _partition_problems(run_, found, placements, rep)
+        problems += _timing_problems(b_runs, run_, rep)
     return problems, table
 
 
-def _partition_problems(run_: dict[str, Any], found: dict[str, int], rep: str) -> list[str]:
-    """The run's partition evidence: each placement partitioned once, and each fold
-    array's writes, and the shards they wrote, the shards its partition touched."""
+_PARTITION_COUNTERS = ("partitions[", "partition_groups[")
+
+
+def _partition_problems(run_: dict[str, Any], found: dict[str, int],
+                        placements: dict[str, str], rep: str) -> list[str]:
+    """The run's partition evidence: exactly one ``partitions[...]`` and one
+    ``partition_groups[...]`` counter per placement its fold arrays have, whole counts,
+    one partition each, touching the shards each of its arrays wrote; one
+    ``shard_groups[...]`` per fold array, its writes and written shards; and the cells
+    partitioned counted. Nothing for a run whose fold wrote nothing, and nothing else."""
     counters = run_["complete"]["counters"]
-    partitions = {k: v for k, v in counters.items() if k.startswith("partitions[")}
-    if found and not partitions:
+    unplaced = sorted(a for a in found if a not in placements)
+    if unplaced:
+        return [f"{rep}: the reference records no placement for {unplaced}"]
+    keys = sorted({placements[a] for a in found})
+    wanted = sorted(f"{c}{k}]" for c in _PARTITION_COUNTERS for k in keys)
+    held = sorted(k for k in counters if k.startswith(_PARTITION_COUNTERS))
+    if found and not held:
         return [f"{rep}: the fold wrote {sorted(found)} but records no partition"]
-    problems = [f"{rep}: {key} is {count}, not one partition for the placement"
-                for key, count in sorted(partitions.items()) if count != 1]
+    if held != wanted or not all(_index(counters[k]) for k in held):
+        return [f"{rep}: partition counters {({k: counters[k] for k in held})!r}, expected "
+                f"whole counts of {wanted}"]
+    problems = [f"{rep}: partitions[{k}] is {counters[f'partitions[{k}]']}, not one partition "
+                "for the placement" for k in keys if counters[f"partitions[{k}]"] != 1]
+    cells = counters.get("partitioned_cells")
+    if found and not (_index(cells) and cells >= 1):
+        problems.append(f"{rep}: partitioned_cells {cells!r}, not a whole count of cells")
+    touched_keys = sorted(k for k in counters if k.startswith("shard_groups["))
+    if touched_keys != sorted(f"shard_groups[{a}]" for a in found):
+        problems.append(f"{rep}: touched-shard counters {touched_keys}, expected one per "
+                        f"fold array {sorted(found)}")
     shards = {array: entry["shards"] for category in FOLD_WRITES
               for array, entry in run_["complete"]["shard_writes"].get(category, {}).items()}
     for array, count in sorted(found.items()):
         touched = counters.get(f"shard_groups[{array}]")
-        if not _index(touched) or count != touched or shards[array] != touched:
+        if not _index(touched) or count < 1 or count != touched or shards[array] != touched:
             problems.append(f"{rep}: {array} wrote {count} times to {shards[array]} shards, "
                             f"its partition touched {touched!r}")
+        grouped = counters[f"partition_groups[{placements[array]}]"]
+        if grouped != touched:
+            problems.append(f"{rep}: the partition of {placements[array]} touched {grouped!r} "
+                            f"shards, {array}'s writes {touched!r}")
+    return problems
+
+
+def _timing_problems(b_runs: list[dict[str, Any]], run_: dict[str, Any], rep: str,
+                     ) -> list[str]:
+    """Every category the baseline's runs timed, timed in this run at a positive time,
+    and none the baseline has not: a timing missing or empty is an evidence gap."""
+    wanted = sorted({c for r in b_runs for c in r["complete"]["summary"]})
+    summary = run_["complete"]["summary"]
+    problems = []
+    missing, extra = sorted(set(wanted) - set(summary)), sorted(set(summary) - set(wanted))
+    if missing or extra:
+        problems.append(f"{rep}: timed categories lack {missing} and add {extra}")
+    empty = sorted(c for c in set(wanted) & set(summary)
+                   if not (_number(summary[c].get("wall_s")) and summary[c]["wall_s"] > 0))
+    if empty:
+        problems.append(f"{rep}: categories {empty} timed at no time")
     return problems
 
 
@@ -1829,7 +1918,8 @@ def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, An
             b_runs = [r for r in held["runs"] if r["n_workers"] == workers]
             c_runs = [r for r in candidate["workloads"][name]["runs"]
                       if r["n_workers"] == workers]
-            problems, writes = _write_problems(b_runs, c_runs, where)
+            problems, writes = _write_problems(b_runs, c_runs, where,
+                                               _placements(held["reference"]))
             refused += problems
             report["inconclusive"] += _load_problems(b_runs, c_runs, where)
             report["regressions"] += _regressions(b_runs, c_runs, where)

@@ -1401,19 +1401,25 @@ values.
 **Comparing a candidate (#592).** `compare CANDIDATE --out REPORT` holds a fresh record to
 the frozen baseline and writes what it finds; it approves no speedup. It **refuses** when
 the baseline is not the frozen record, when the candidate is no replay of it (every check
-of `check --fresh`), when the two are not matched (host, CPU count and memory throughout,
+of `check --fresh`, which also refuses a zero wall time or tree RSS, and a run's reference
+record holding anything beside its findings, time and invocation, or a time outside its
+invocation's), when the two are not matched (host, CPU count and memory throughout,
 thread settings, budget, sampling, worker counts, repetitions, and each world built afresh
-or reused alike), when any repetition writes any fold array (each plane, and the `n` grid)
-more often than the baseline's most for that array, judged array by array and never as a
-sum, and when a crossover run lacks its partition evidence: no partition recorded, a
-placement partitioned more than once, or a fold array whose writes or written shards are
-not the shards its partition touched. It calls a comparison **inconclusive** when a
-median start or end load is more than twice or less than half the baseline's (the ratio
-#591's first comparison applied), and lists every **regression**, a category, the total or
-the combined finalisation whose median is slower by more than the greater of 10% and 0.3 s,
-whatever else it finds. It reports medians and ranges of time, I/O (the run's and the
-fold's) and each invocation's peak RSS and scratch, before and after, per world and worker
-count.
+or reused alike), and repetition by repetition: when it writes other fold arrays than the
+baseline wrote (one missing, the `n` grid's included, is refused) or any more often than
+the baseline's most for that array, judged array by array and never as a sum; when its
+partition evidence is not exactly one whole `partitions[...]` and `partition_groups[...]`
+counter for each placement its fold arrays have, as the verified reference records their
+shape and shard, one partition each, touching the shards each of its arrays wrote, with
+one `shard_groups[...]` counter per fold array equal to its writes and written shards and
+the cells partitioned counted; and when any category the baseline timed is missing or
+timed at no time, or one it did not time appears. It calls a comparison **inconclusive**
+when a median start or end load is more than twice or less than half the baseline's (the
+ratio #591's first comparison applied), and lists every **regression**, a category, the
+total or the combined finalisation whose median is slower by more than the greater of 10%
+and 0.3 s, whatever else it finds. It reports medians and ranges of time, I/O (the run's
+and the fold's) and each invocation's peak RSS and scratch, before and after, per world
+and worker count.
 
 **#592's measurement.** `opengwasdb_592_hybrid_finalisation_candidate.json` is the
 protocol run at 3118273f, every world built afresh, and

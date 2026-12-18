@@ -534,6 +534,16 @@ _SPOILS = [
     (lambda r: _run_of(r)["complete"]["invocation"].pop("loadavg_end"), "invocation"),
     (lambda r: _run_of(r)["reference"]["invocation"].update(loadavg_end=[1.0]), "loadavg_end"),
     (lambda r: _setup_of(r).update(loadavg_end=None), "loadavg_end"),
+    # The #592 reviews' repros: a zero wall time or tree RSS is no reading of a run that
+    # ran; a run's own reference record carrying a verdict beside its findings.
+    (lambda r: _run_of(r)["complete"]["invocation"].update(wall_s=0.0), "not a positive"),
+    (lambda r: _run_of(r)["complete"]["invocation"].update(peak_tree_rss_bytes=0),
+     "not a positive"),
+    (lambda r: _setup_of(r).update(peak_tree_rss_bytes=0.5), "not a positive"),
+    (lambda r: _run_of(r)["reference"].update(validate={"ok": False, "failed": ["x"]}),
+     "reference record"),
+    (lambda r: _run_of(r)["reference"].update(reference_s=0.0), "reference_s"),
+    (lambda r: _run_of(r)["reference"].update(reference_s=1e6), "reference_s"),
 ]
 
 #: Commands that parse but are not the protocol's: the tiny smoke, and the frozen run's
@@ -877,20 +887,46 @@ def _rederived(record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+#: The fold's placements, as the frozen references record the crossover worlds' Dense
+#: planes (`dense/data.zarr/<array>`: shape and shard): z, SE, EAF and r2_pred share one;
+#: the narrow `n` grid has its own.
+_PLANES, _GRID = "549216x32/100000x32", "549216x11/100000x11"
+
+
 def _candidate(text: str) -> dict[str, Any]:
     """The frozen runs as a #592 candidate: fresh, each crossover run recording one
-    partition of the planes' placement and one of the `n` grid's, and each fold array's
-    touched shards its writes; the same answers and costs as the baseline."""
+    partition of the planes' placement and one of the `n` grid's, each touching the
+    shards its arrays wrote, and each fold array's touched shards its writes; the same
+    answers and costs as the baseline."""
     record = _fresh(text)
     for world in record["workloads"].values():
         for run in world["runs"]:
             writes = bench._fold_writes(run)
             counters = run["complete"]["counters"]
             if writes:
-                counters["partitions[540056x32/100000x1024]"] = 1
-                counters["partitions[540056x11/100000x11]"] = 1
+                counters.update({f"partitions[{_PLANES}]": 1, f"partitions[{_GRID}]": 1,
+                                 f"partition_groups[{_PLANES}]": writes["z"],
+                                 f"partition_groups[{_GRID}]": writes["n"],
+                                 "partitioned_cells": 2_000})
             counters.update({f"shard_groups[{array}]": n for array, n in writes.items()})
     return record
+
+
+def _drop_fold_write(record: dict[str, Any], array: str) -> None:
+    """Sparse, one worker, repetition 0: no write of ``array`` recorded, nor its touched
+    shards: the evidence of that write deleted."""
+    run = _run_of(record)
+    for arrays in run["complete"]["shard_writes_by_path"].values():
+        arrays.pop(array, None)
+    run["complete"]["counters"].pop(f"shard_groups[{array}]")
+
+
+def _drop_phases(record: dict[str, Any], category: str | None) -> None:
+    """Sparse, one worker, repetition 0: every phase of ``category`` gone (all, for
+    None), its summary then worked again from what is left."""
+    phases = _run_of(record)["complete"]["phases"]
+    for label in [p for p in phases if category is None or bench.category_of(p) == category]:
+        phases.pop(label)
 
 
 def _fold_write(record: dict[str, Any], rep: int, array: str, writes: int) -> None:
@@ -943,10 +979,37 @@ def test_a_candidate_without_partition_evidence_is_refused(frozen_text: str) -> 
     # The `n` grid, outside the planes' category, held too.
     (lambda r: _fold_write(r, 2, "n", 60), "n written 60 times"),
     # Partition evidence: twice for one placement, or a plane's writes not its shards.
-    (lambda r: _run_of(r)["complete"]["counters"].update(
-        {"partitions[540056x32/100000x1024]": 2}), "not one partition"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({f"partitions[{_PLANES}]": 2}),
+     "not one partition"),
     (lambda r: _run_of(r)["complete"]["counters"].update({"shard_groups[eaf]": 5}),
      "its partition touched 5"),
+    # The #592 reviews' repros. A deleted `n` (or z) write: fewer arrays than the
+    # baseline's is no pass.
+    (lambda r: _drop_fold_write(r, "n"), "fold arrays"),
+    (lambda r: _drop_fold_write(r, "z"), "fold arrays"),
+    # Partition counters malformed, a Boolean, extra or absent.
+    (lambda r: [_run_of(r)["complete"]["counters"].pop(k) for k in (
+        f"partitions[{_PLANES}]", f"partitions[{_GRID}]")]
+     and _run_of(r)["complete"]["counters"].update({"partitions[bogus": True}),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({f"partitions[{_GRID}]": True}),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({"partitions[1x1/1x1]": 1}),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].pop(f"partitions[{_GRID}]"),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].pop(f"partition_groups[{_PLANES}]"),
+     "partition counters"),
+    (lambda r: _run_of(r)["complete"]["counters"].update({"partitioned_cells": 0}),
+     "partitioned_cells"),
+    # Inconsistent: the planes' partition touched other shards than they wrote.
+    (lambda r: _run_of(r)["complete"]["counters"].update({f"partition_groups[{_PLANES}]": 5}),
+     "partition of 549216x32/100000x32 touched 5"),
+    # Timings missing or empty, the LD blocks' included.
+    (lambda r: _drop_phases(r, "dense_pass.ld_blocks"), "dense_pass.ld_blocks"),
+    (lambda r: _drop_phases(r, None), "categories"),
+    (lambda r: _run_of(r)["complete"]["phases"]["complete_hybrid/dense_pass/ld_blocks"].update(
+        wall_s=0.0), "dense_pass.ld_blocks"),
 ])
 def test_an_unmatched_or_rewriting_candidate_is_refused(
     frozen_text: str, change: Any, refused: str,
