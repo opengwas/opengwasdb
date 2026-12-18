@@ -1456,6 +1456,29 @@ combined finalisation went from 42.0 to 38.8 s on `sparse` at one worker and fro
 34.8 s at two, both inside the threshold. #592 has no speed target and claims none;
 proving an improvement is #593's.
 
+**#592's final measurement.** After the review fixes, the protocol ran once more from a
+clean, read-only checkout of f29c5bea, every world built afresh
+(`opengwasdb_592_hybrid_finalisation_final_candidate.json`, `compare`'s report
+`opengwasdb_592_hybrid_finalisation_final_comparison.json`; 02:00-02:57 UTC on 18 Dec). All
+18 runs reproduce the frozen references, and nothing is refused: every crossover
+repetition partitions once per placement, writes each of the five fold arrays exactly as
+often as the baseline's most (6 on `sparse`, 1 on `dense`), and writes the same fold
+shard-write bytes run for run; peak tree RSS and scratch are comparable. Three
+comparisons are **inconclusive** by load: `dense` at one worker (median start load 18.9
+against 9.3, end 28.1 against 9.5) and `no-crossover` at two (median end load 6.0 against
+12.3); `compare` says to rerun them paired, and that rerun has not been made. Five
+regressions are listed; their causes are not established:
+
+| World, workers | Figure | Baseline median (s) | Candidate median, range (s) |
+|---|---|---|---|
+| sparse, 1 | total | 138.473 | 158.355 (116.0-161.1) |
+| sparse, 1 | `dense_pass.ld_blocks` | 89.655 | 104.720 (80.2-108.3) |
+| dense, 1 | `indexing.dense_after_fold` | 5.531 | 6.117 (5.78-6.15) |
+| dense, 2 | `dense_pass.band_write` | 6.020 | 7.188 (4.15-26.15) |
+| no-crossover, 1 | `dense_pass.ld_blocks` | 88.212 | 100.980 (100.3-102.0) |
+
+The `n` grid's write is again 0.05 to 0.24 s on `sparse` and 0.03 to 0.06 s on `dense`.
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
 including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
