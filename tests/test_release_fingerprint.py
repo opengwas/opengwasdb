@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cli_output import normalize_cli_output
 from splice_releases import RHO_MIN_NULLS, RHO_WINDOW_BP, copied
 
 from opengwasdb.store.fingerprint import FingerprintError, content_digest, release_fingerprint
@@ -213,8 +214,13 @@ def test_info_prints_the_content_digest_only_when_asked_and_only_as_json(
     assert payload["content_digest"] == content_digest(splice_seed)
 
     text = _info(str(splice_seed), "--content-digest")
-    assert text.exit_code != 0 and text.stdout == ""
-    assert "--content-digest" in text.stderr and "--format json" in text.stderr
+    assert text.exit_code == 2 and text.stdout == ""
+    # Rich colours, boxes and wraps the refusal by terminal; compare the words only.
+    # The refusal is the last thing rendered, so it must end the output: a longer
+    # format name or a contradictory remedy after it fails too.
+    assert normalize_cli_output(text.stderr).endswith(
+        "Invalid value: --content-digest needs --format json"
+    )
 
     copy = copied(splice_seed, tmp_path)
     identities = {}
