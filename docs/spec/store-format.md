@@ -5307,23 +5307,26 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   **One observation.** With the flag, `info` takes an inventory of the release before
   anything else opens it, the manifest included, and takes it again after it has read
   everything it prints: the manifest, `analyses.tsv`, `regions.tsv`, the `--fingerprint`
-  and the content digest. The inventory records the device, inode, size, modification
-  time and change time of the release directory, of every directory under it and of every
-  regular file. Where the directory's parent holds a `manifest.json`, as a Dense
-  Component's Hybrid does (its reader also reads the Hybrid's `manifest.json` and
-  `analyses.tsv`), it also records the stamps of that parent and those two entries, taken
-  without following a link; they lie above the named release, so their kind is not
-  refused, and they are not digested. Each directory is opened from its parent without following a
-  link and held to its stamp. Each file is opened the same way and held to its stamp
-  before and after its bytes are read. The second inventory must equal the first. So the metadata
-  and the digests on `stdout` describe the same files, and a change made meanwhile is
-  refused, even if it was put back or left every byte equal (a directory swapped for a
-  copy of itself), as far as those stamps show it. It does not make the filesystem
-  atomic: a change that leaves every recorded stamp as it was is not seen.
+  and the content digest. The inventory records the device, inode, size, modification time
+  and change time of the release directory, of every directory under it and of every
+  regular file. A Dense Component's reader also consumes two of its Hybrid's files: when
+  the named directory is called `dense` and its parent holds a `manifest.json`, the reader
+  reads that manifest whole to tell it is a component, then counts the parent's
+  `analyses.tsv`. These two are inputs of the run, though not of the digest. Each must be
+  a regular file, not a link or special file, and is refused by name otherwise, before any
+  reader opens it. The inventory records their stamps and the parent directory's. A
+  release of any other name has no parent file read, and none is looked at. Each directory
+  is opened from its parent without following a link and held to its stamp. Each file is
+  opened the same way and held to its stamp before and after its bytes are read. The
+  second inventory must equal the first. So the metadata and the digests on `stdout`
+  describe the same files, and a change made meanwhile is refused, even if it was put back
+  or left every byte equal (a directory swapped for a copy of itself), as far as those
+  stamps show it. It does not make the filesystem atomic: a change that leaves every
+  recorded stamp as it was is not seen.
 
-  The checks cover the named directory and what lies under it. A link among the path's
-  ancestors is followed as the system follows it; only the last component must not be a
-  link.
+  The checks cover the named directory, what lies under it, and a Dense Component's two
+  Hybrid inputs. A link among the path's ancestor directories is followed as the system
+  follows it; only the last component must not be a link.
 
   Any of these is refused by name, exit 1, with nothing on `stdout`. The first inventory
   refuses a link, a special file, a directory it cannot list and a missing manifest
@@ -5335,6 +5338,8 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
     `info`;
   - a directory or file that cannot be read;
   - no regular `manifest.json` in the inventory;
+  - for a Dense Component, a Hybrid `manifest.json` or `analyses.tsv` that is a link or
+    special file;
   - a file or directory whose stamp changes while it is read, or whose bytes read differ
     from its size;
   - a second inventory that differs from the first. An error raised while the release was

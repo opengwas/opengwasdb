@@ -343,7 +343,29 @@ def _fifo_manifest(release: Path) -> tuple[Path, Path]:
     return release, release / "manifest.json"
 
 
-@pytest.mark.parametrize("make", [_link_inside, _linked_root, _fifo_manifest])
+def _component_under_a_fifo_manifest(release: Path) -> tuple[Path, Path]:
+    """The reader of `<hybrid>/dense` reads the Hybrid's manifest whole to tell it is a
+    component: a FIFO there would block it."""
+    _, named = _fifo_manifest(release)
+    return release / "dense", named
+
+
+def _component_under_a_linked_manifest(release: Path) -> tuple[Path, Path]:
+    os.rename(release / "manifest.json", release.parent / "hybrid-manifest.json")
+    (release / "manifest.json").symlink_to(release.parent / "hybrid-manifest.json")
+    return release / "dense", release / "manifest.json"
+
+
+def _component_under_linked_analyses(release: Path) -> tuple[Path, Path]:
+    os.rename(release / "analyses.tsv", release.parent / "hybrid-analyses.tsv")
+    (release / "analyses.tsv").symlink_to(release.parent / "hybrid-analyses.tsv")
+    return release / "dense", release / "analyses.tsv"
+
+
+@pytest.mark.parametrize("make", [
+    _link_inside, _linked_root, _fifo_manifest, _component_under_a_fifo_manifest,
+    _component_under_a_linked_manifest, _component_under_linked_analyses,
+])
 def test_info_refuses_a_release_it_cannot_digest_before_reading_it(
     splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any
 ) -> None:
@@ -409,25 +431,25 @@ def test_info_names_an_invalid_store_and_prints_nothing(
 
 
 def test_links_above_the_named_release_are_followed(splice_seed: Path, tmp_path: Path) -> None:
-    """The guard covers the named release and what lies under it. A link among the path's
-    ancestors is followed as the system follows it. A Hybrid whose manifest is a link is
-    refused when named, and its Dense Component, named alone, still answers."""
+    """The guard covers the named release, what lies under it and, for a Dense Component,
+    the two Hybrid files its reader consumes. A link among the path's ancestor directories
+    is followed as the system follows it, and a release that is not a component has no
+    parent file looked at, a FIFO beside it included."""
     copy = copied(splice_seed, tmp_path)
     (tmp_path / "via").symlink_to(tmp_path, target_is_directory=True)
     direct = _info(str(copy), "--format", "json", "--content-digest")
     through = _info(str(tmp_path / "via" / copy.name), "--format", "json", "--content-digest")
     assert through.exit_code == 0, through.output
     assert json.loads(through.stdout) == json.loads(direct.stdout)
+    dense = _info(str(copy / "dense"), "--format", "json", "--content-digest")
+    beside = _info(str(tmp_path / "via" / copy.name / "dense"), "--format", "json",
+                   "--content-digest")
+    assert beside.exit_code == 0 and json.loads(beside.stdout) == json.loads(dense.stdout)
 
-    dense = json.loads(_info(str(copy / "dense"), "--format", "json",
-                             "--content-digest").stdout)
-    os.rename(copy / "manifest.json", tmp_path / "hybrid-manifest.json")
-    (copy / "manifest.json").symlink_to(tmp_path / "hybrid-manifest.json")
-    named = _info(str(copy), "--format", "json", "--content-digest")
-    assert named.exit_code == 1 and str(copy / "manifest.json") in named.stderr
-    alone = _info(str(copy / "dense"), "--format", "json", "--content-digest")
-    assert alone.exit_code == 0, alone.output
-    assert json.loads(alone.stdout) == dense
+    os.mkfifo(tmp_path / "manifest.json")
+    assert copy.name != "dense", "fixture: the Hybrid is not a component"
+    beneath = _info(str(copy), "--format", "json", "--content-digest")
+    assert beneath.exit_code == 0 and json.loads(beneath.stdout) == json.loads(direct.stdout)
 
 
 def _replace_manifest(release: Path) -> None:

@@ -46,11 +46,14 @@ three faults:
    anything opens it. It refuses a linked or non-directory path, any link or special file,
    anything unreadable, and a missing or non-regular `manifest.json`. Every directory and
    file is stamped with device, inode, size, mtime and ctime. When the release is a Dense
-   Component, the enclosing Hybrid's directory, `manifest.json` and `analyses.tsv` are
-   stamped too, since `info` reads them. They lie above the named release, so they are
-   compared by their own stamps, without following a link, and never refused for their
-   kind. The checks cover the named directory and what lies under it. A link among the
-   path's ancestors is followed as the system follows it.
+   Component, its reader consumes two Hybrid files: the parent's `manifest.json`, read
+   whole to tell the directory is a component, and its `analyses.tsv`. The reader's own
+   test applies (`store_reader.hybrid.hybrid_manifest_of`: a directory named `DENSE_SUBDIR`
+   under a `manifest.json`). Those two files are inputs, not ancestors. They must be
+   regular, not a link or special file, or the run is refused by name before any reader
+   opens them; a FIFO there would block the reader. They are stamped with the parent
+   directory, and never digested. A release of any other name has no parent file looked
+   at. A link among the path's ancestor directories is followed as the system follows it.
 
    Then the following run:
    - the manifest read;
@@ -75,7 +78,9 @@ three faults:
 - Only a change the stamps show is detected: device, inode, size, mtime and ctime of the
   entries the inventory records. A change that leaves every one of them as it was is not
   seen. Nothing here makes the filesystem atomic.
-- A release path that is itself a link is refused. A link among its ancestors is not.
+- A release path that is itself a link is refused, and so is a link at a Dense
+  Component's Hybrid manifest or `analyses.tsv`. A link among the ancestor directories
+  is not.
 - The refusals, a FIFO's included, come with `--content-digest` only. Without the flag,
   `info` opens the release as it always did, and a FIFO at its manifest blocks it as
   before.

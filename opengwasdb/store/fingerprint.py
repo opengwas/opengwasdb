@@ -41,6 +41,7 @@ from typing import Any
 
 from opengwasdb.model.file_stamp import FileStamp, file_stamp
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
+from opengwasdb.store_reader.hybrid import DENSE_SUBDIR
 
 #: The algorithm's name, recorded beside the digest so a later one can be told apart.
 ALGORITHM = "opengwasdb-release-fingerprint-v1"
@@ -139,8 +140,8 @@ class ReleaseInventory:
     root: Path
     directories: dict[bytes, FileStamp]
     files: tuple[tuple[bytes, FileStamp], ...]
-    #: The enclosing release's directory, `manifest.json` and `analyses.tsv`, by absolute
-    #: path, where the release sits in one (`_enclosing`): compared, never digested.
+    #: A Dense Component's Hybrid directory, `manifest.json` and `analyses.tsv`, by real
+    #: path, which its reader consumes (`_enclosing`): compared, never digested.
     enclosing: tuple[tuple[bytes, FileStamp], ...] = ()
 
 
@@ -215,27 +216,39 @@ def take_inventory(release: str | Path) -> ReleaseInventory:
 
 
 def _enclosing(path: bytes) -> tuple[tuple[bytes, FileStamp], ...]:
-    """A Dense Component's reader also reads its Hybrid's `manifest.json` (to know it is a
-    component) and `analyses.tsv` (its Analyses). Where the parent directory holds a
-    manifest, the directory and those two are stamped by `lstat`, to be compared at the
-    end. They lie above the named release, so their kind is not refused: a link among them
-    is compared by its own stamp, not its target's."""
-    parent = os.path.dirname(os.path.abspath(path))
-    manifest = _entry_stamp(os.path.join(parent, _MANIFEST))
+    """The Hybrid files a Dense Component's reader consumes, refused unless regular and
+    stamped: inputs of the run, though they lie outside the component and its digest.
+
+    The reader tells a component by its place (`store_reader.hybrid.hybrid_manifest_of`): a
+    directory named `DENSE_SUBDIR` whose parent holds a `manifest.json`, which it reads
+    whole, and it then counts the parent's `analyses.tsv`. A FIFO or link there would block
+    or redirect that read, so it is refused before any reader opens anything. A release of
+    any other name has no parent file read, and none is looked at. Ancestor directories
+    are followed (`os.path.realpath`); only these two files are held to their kind.
+    """
+    real = os.path.realpath(path)
+    if os.path.basename(real) != os.fsencode(DENSE_SUBDIR):
+        return ()
+    parent = os.path.dirname(real)
+    manifest = _input_stamp(os.path.join(parent, _MANIFEST))
     if manifest is None:
         return ()
-    analyses = _entry_stamp(os.path.join(parent, b"analyses.tsv"))
+    analyses = _input_stamp(os.path.join(parent, b"analyses.tsv"))
     return ((parent, file_stamp(os.lstat(parent))), manifest,
             *(() if analyses is None else (analyses,)))
 
 
-def _entry_stamp(path: bytes) -> tuple[bytes, FileStamp] | None:
+def _input_stamp(path: bytes) -> tuple[bytes, FileStamp] | None:
+    """A reader input's stamp, None when absent; a link or special file is refused."""
     try:
-        return path, file_stamp(os.lstat(path))
+        status = os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise _unread(os.fsdecode(path), exc) from exc
+    if not stat.S_ISREG(status.st_mode):
+        raise _not_a_file(path, status.st_mode)
+    return path, file_stamp(status)
 
 
 def digest_of(inventory: ReleaseInventory) -> dict[str, str]:
