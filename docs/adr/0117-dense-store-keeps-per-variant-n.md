@@ -138,7 +138,16 @@ that will.
     digits (`1000001` and `1000002` both as `1e+06`, `0.9999999` as `1`), so the query
     reads the source through `bcftools reheader` with `SS` declared a String, in the same
     single pass and at no measured cost (32.3 and 35.0 s against 32.7 and 34.4 s for
-    `ukb-b-10001`'s 5,352,901 records). Only `.` is missing: any other cell that is not a
+    `ukb-b-10001`'s 5,352,901 records). `reheader` reads a BGZF or plain source itself
+    but refuses an ordinary gzip one, which is recognised by its first bytes as htslib
+    recognises it, never by its name. That is streamed into it from the opened file by
+    the package's own `_gunzip`, run isolated (`python -I -S`), so no tool but bcftools is
+    needed. zlib's gzip wrapper checks every member as htslib does: its header, with any
+    FEXTRA, FNAME, FCOMMENT and FHCRC field, its reserved flags and method, and its
+    trailer's CRC-32 and length; members may follow one another, and anything else after
+    the last (padding, stray bytes) is refused, as htslib refuses it. Every process is
+    registered as it starts and exit-checked, so a damaged source fails the read; a read
+    that stops early or cannot start stops and reaps them all. Only `.` is missing: any other cell that is not a
     finite number (`12,14` on a biallelic record, text, `inf`) stops the read, naming the
     record. A header
     without `SS` carries no N, and none is derived from another tag (`NC`, a header's
