@@ -538,8 +538,7 @@ def plan_splice(
         reference_n_fill=_reference_n_fill(root, table, keep, side),
         **union,
     )
-    if side is not None:
-        plan = replace(plan, added_se=_added_se(plan))
+    plan = plan if side is None else replace(plan, added_se=_added_se(plan))
     return replace(plan, provenance=_planned_provenance(plan))
 
 
