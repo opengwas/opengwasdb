@@ -488,6 +488,9 @@ TARGET_DTYPE = np.dtype([
 ])
 #: The classes the verdict reads (variable N) and the controls, reported beside it.
 GROUPS = {"variable_n": ("A", "B"), "controls": ("C",)}
+#: Every group reported (protocol §6, the class matrix): the verdict's pool and the
+#: controls, and classes A and B each apart from the pool, reported only.
+REPORTED = {**GROUPS, "A": ("A",), "B": ("B",)}
 #: Who T6 is judged on (protocol §8): stated with every result.
 SIGNAL_POPULATION = (
     "T6: the corrected rule, classes A and B, full-N targets (n_obs / N_ref at least "
@@ -647,7 +650,9 @@ def scheme_measures(
     each band of T1, and T3, T4 and each part of T5 on its predicted-r2 range
     (`GATE_RANGES`); fewer is inconclusive, never a pass or a fail. In the verdict's cell a
     gate passing at its point estimate is inconclusive unless its interval is `complete`.
-    ``required`` names the bands that called for the extension (`band_calibration`)."""
+    ``required`` names the bands that called for the extension (`band_calibration`).
+    ``informative`` counts, by class, the targets that feed a judged gate (`informative`).
+    """
     filled = t[t["outcome"] == "filled"]
     c = filled[filled["maf"] >= tol.maf_min]
     r2 = c["r2"]
@@ -696,9 +701,30 @@ def scheme_measures(
                                           beta_obs[within["T5_mid"]],
                                           c["fill_se"][within["T5_mid"]]),
         "gates": gates, **status, "intervals": intervals,
+        "informative": informative(c, judged, gates),
     }
     out["uncertain"] = _uncertainty(out, intervals, tol, scheme, judged)
     return out
+
+
+def informative(
+    c: np.ndarray, judged: Sequence[float], gates: Mapping[str, Mapping[str, Any]]
+) -> dict[str, dict[str, int]]:
+    """By class, how many of the targets ``c`` (filled, from the MAF floor) feed each gate
+    judged on them: T1 (and T2) through a band judged pass or fail (``judged``), and T3, T4
+    and each part of T5 through a predicted-r2 range with enough evidence (``gates``);
+    ``any``, those feeding at least one. A target in a band reported only, sparse or
+    undefined, or in a range too thin to judge, feeds none: it is a prediction, not
+    evidence."""
+    r2 = c["r2"]
+    fed = {"T1": np.zeros(len(c), dtype=bool)}
+    for lo in judged:
+        fed["T1"] |= (r2 >= lo) & (r2 < BINS[BINS.index(lo) + 1])
+    for g, (lo, hi) in GATE_RANGES.items():
+        fed[g] = (r2 >= lo) & (r2 < hi) & bool(gates[g]["enough"])
+    fed["any"] = np.logical_or.reduce(list(fed.values()))
+    return {k: {g: int(np.sum(m & (c["klass"] == k))) for g, m in fed.items()}
+            for k in ("A", "B", "C")}
 
 
 def _minus(a: float | None, b: float | None) -> float | None:
@@ -970,8 +996,9 @@ def summarize(
       verdict's cell is the corrected rule's variable-N classes at full N, per scheme.
     - Old against corrected on the same targets (`paired_summary`), every cell.
     - Signal errors in every cell, and T6 (`SIGNAL_POPULATION`).
-    - Each scheme's predictions by class in the verdict's population (``contribution``):
-      class A, whose reference N changed, must have some in every scheme.
+    - By scheme and class, the verdict population's targets feeding each judged gate
+      (``contribution``, `informative`): class A, whose reference N changed, must feed one
+      in every scheme, or the pooled gates say nothing of it.
     - The offered verdict, naming its uncertain failures and unmet requirements, and which
       failures the controls share (not N-specific). ``required_bands`` (by scheme) are the
       verdict's bands that called for the extension, required since."""
@@ -982,7 +1009,7 @@ def summarize(
     measures: dict[str, Any] = {}
     for rule in RULES:
         for scheme in SCHEMES:
-            for group, classes in GROUPS.items():
+            for group, classes in REPORTED.items():
                 for stratum, in_stratum in strata.items():
                     m = ((t["rule"] == rule) & (t["scheme"] == scheme)
                          & (t["block_set"] == "R") & np.isin(t["klass"], classes) & in_stratum)
@@ -1000,15 +1027,13 @@ def summarize(
               for test in tests}
     labels["T6"] = [signal["T6"]["uncertain"]] if evidence["T6"] == "fail" else []
     unsure = [test for test, parts in labels.items() if parts and all(p is True for p in parts)]
-    judged = ((t["rule"] == "corrected") & (t["block_set"] == "R") & strata["full"]
-              & (t["maf"] >= tol.maf_min) & (t["outcome"] == "filled"))
-    contribution = {s: {k: int(np.sum(judged & (t["scheme"] == s) & (t["klass"] == k)))
-                        for k in GROUPS["variable_n"]} for s in SCHEMES}
+    contribution = {s: measures[f"corrected/{s}/variable_n/full"]["informative"]
+                    for s in SCHEMES}
     offered = verdict(evidence, controls_identical=controls_identical,
                       inputs_approved=inputs_approved,
                       tolerances_approved=tol.approval["approved"], uncertain=unsure,
-                      requirements={"class_a_predicted": all(
-                          c["A"] > 0 for c in contribution.values())})
+                      requirements={"class_a_informative": all(
+                          c["A"]["any"] > 0 for c in contribution.values())})
     controls_fail = {test for test in tests
                      if worst(measures[f"corrected/{s}/controls/full"][test]
                               for s in SCHEMES) == "fail"}

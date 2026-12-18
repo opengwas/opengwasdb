@@ -23,6 +23,7 @@ from benchmarks._calibration_shared import (
     BINS,
     MAF_BINS,
     band_r2,
+    constant,
     ols_slope,
     squared_correlation,
 )
@@ -388,10 +389,11 @@ def se_ratio(
 
 def beta_summary(beta_imp: np.ndarray, beta_obs: np.ndarray) -> dict[str, Any]:
     """The OLS slope of observed on imputed beta, their r2, and the relative RMSE; None for
-    each that does not exist (fewer than three targets, or no variance)."""
+    each where the regression does not exist: fewer than three targets, or imputed betas
+    all equal (`constant`), which no slope is fitted through."""
     n = int(len(beta_imp))
     none = {"n": n, "slope": None, "r2": None, "relative_rmse": None}
-    if n < 3 or np.std(beta_imp) == 0:
+    if n < 3 or constant(beta_imp):
         return none
     scale = np.sqrt(np.mean(beta_obs**2))
     return {

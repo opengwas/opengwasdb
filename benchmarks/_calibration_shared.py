@@ -22,11 +22,18 @@ MAF_BINS = (0.0, 0.001, 0.01, 0.05, 0.51)
 
 def squared_correlation(x: np.ndarray, y: np.ndarray) -> float:
     """The squared Pearson correlation of ``x`` and ``y``. NaN where none exists, with fewer
-    than two values or either without variance, as numpy's corrcoef gives it."""
+    than two values or either without variance (`constant`), as numpy's corrcoef gives it."""
     x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
-    if len(x) < 2 or np.std(x) == 0 or np.std(y) == 0:
+    if len(x) < 2 or constant(x) or constant(y):
         return float("nan")
     return float(np.corrcoef(x, y)[0, 1] ** 2)
+
+
+def constant(x: np.ndarray) -> bool:
+    """Whether every value of ``x`` is the same: no variance, so no correlation or slope on
+    it. Read from the values, not from `np.std`, which rounding leaves above 0 for equal
+    values (240 of 0.1 give 1.4e-17)."""
+    return bool(np.ptp(x) == 0)
 
 
 def band_r2(predicted: np.ndarray, imputed: np.ndarray, truth: np.ndarray

@@ -767,6 +767,12 @@ def test_the_bands_and_measures_are_the_579_calibration_s_own() -> None:
     assert shared.ols_slope(x, 3 * x + 1) == pytest.approx(3.0)
     assert np.isnan(shared.squared_correlation(np.ones(5), y[:5]))
     assert np.isnan(shared.squared_correlation(x[:1], y[:1]))
+    # The review's repro: 240 equal values of 0.1 have a float std of 1.4e-17, not 0, and
+    # corrcoef gave them a correlation. Equal values have no variance, whatever rounding says.
+    constant = np.full(240, 0.1)
+    assert np.std(constant) > 0, "fixture: rounding leaves a std"
+    assert np.isnan(shared.squared_correlation(constant, rng.standard_normal(240)))
+    assert np.isnan(shared.squared_correlation(rng.standard_normal(240), constant))
 
 
 def test_each_target_is_filled_skipped_gated_unfitted_or_dropped() -> None:
@@ -936,6 +942,11 @@ def test_se_beta_effective_n_and_interval_coverage_worked_by_hand() -> None:
     imputed = np.array([1.0, 2.0, 3.0, 4.0])
     assert beta_summary(imputed, 2 * imputed)["slope"] == pytest.approx(2.0)
     assert beta_summary(np.ones(4), imputed)["slope"] is None
+    # The review's repro: 240 constant imputed betas of 0.1 against truths near 0.2 gave a
+    # slope of about 1 (polyfit through a rounding residue). No regression exists on them.
+    truth = 0.2 + np.random.default_rng(0).normal(0, 0.01, 240)
+    assert beta_summary(np.full(240, 0.1), truth) == {
+        "n": 240, "slope": None, "r2": None, "relative_rmse": None}
     by_maf = {b["lo"]: b for b in beta_by_maf(imputed, 2 * imputed, np.full(4, 0.2))}
     assert by_maf[0.05]["n"] == 4 and by_maf[0.05]["slope"] == pytest.approx(2.0)
     assert by_maf[0.0]["n"] == 0 and by_maf[0.0]["slope"] is None
@@ -1457,19 +1468,46 @@ SCHEMES_ = ("scattered", "contiguous")
 def test_no_pass_without_class_a_s_predictions_in_every_scheme() -> None:
     """The review's repro: every gate met by 600 class-B fills per scheme and none of class
     A, whose reference N the correction changed. The pooled A and B measures are unchanged
-    (T4 passes on B's targets), but class A predicted nothing in the verdict's population,
+    (T4 passes on B's targets), but class A fed no judged gate in the verdict's population,
     so the verdict names that requirement unmet and is never PASS; with A's targets in one
-    scheme only, the other scheme is still unmet."""
+    scheme only, the other scheme is still unmet.
+
+    The second review's repro: one class-A fill per scheme scored 25/254 (0.098), in a band
+    reported only, beside B's 600. It is a prediction, but it enters no T1 band, T2, or the
+    range of T3, T4 or T5, so A still informs no gate: unmet. Moved into the judged 0.95
+    band, the same single fill feeds T1, T2, T3, T4 and T5's high part, and A is met. Each
+    class is also reported in its own cells (protocol §6), A and B apart from the pool."""
     rows = [{**r, "klass": "B"} for s in SCHEMES_ for rule in ("corrected", "old")
             for r in _passing(s, rule)]
     out = _summarize(_targets(rows), draws=20)
     assert out["measures"]["corrected/scattered/variable_n/full"]["T4"] == "pass"
-    assert out["contribution"] == {s: {"A": 0, "B": 600} for s in SCHEMES_}
-    assert "class_a_predicted" in out["verdict"]["unmet"]
+    for s in SCHEMES_:
+        assert out["contribution"][s]["A"]["any"] == 0
+        assert out["contribution"][s]["B"]["any"] == 600
+    assert "class_a_informative" in out["verdict"]["unmet"]
+
+    lone = [{"scheme": s, "rule": rule, "klass": "A", "ai": 7, "block_id": "1/b9",
+             "row": 9_000, "code": code, "fill_z": 2.0, "z_obs": 2.0, "z_tilde_obs": 2.0}
+            for s in SCHEMES_ for rule in ("corrected", "old") for code in (25,)]
+    out = _summarize(_targets([*rows, *lone]), draws=20)
+    for s in SCHEMES_:
+        assert out["measures"][f"corrected/{s}/A/full"]["filled"] == 1, "fixture: A filled"
+        assert out["contribution"][s]["A"]["any"] == 0
+    assert "class_a_informative" in out["verdict"]["unmet"]
+    high = [{**r, "code": 254, "fill_z": 2.0} for r in lone]
+    out = _summarize(_targets([*rows, *high]), draws=20)
+    judged = {g: 1 for g in ("T1", "T3", "T4", "T5_high")}
+    for s in SCHEMES_:
+        a = out["contribution"][s]["A"]
+        assert {g: a[g] for g in judged} == judged and a["T5_mid"] == 0 and a["any"] == 1
+        assert out["measures"][f"corrected/{s}/B/full"]["common"] == 600
+    assert "class_a_informative" not in out["verdict"]["unmet"]
+
     rows = [{**r, "klass": "A" if r["scheme"] == "scattered" else "B"} for r in rows]
     out = _summarize(_targets(rows), draws=20)
-    assert out["contribution"]["scattered"] == {"A": 600, "B": 0}
-    assert "class_a_predicted" in out["verdict"]["unmet"]
+    assert out["contribution"]["scattered"]["A"]["any"] == 600
+    assert out["contribution"]["scattered"]["B"]["any"] == 0
+    assert "class_a_informative" in out["verdict"]["unmet"]
 
 
 def test_an_interval_with_an_undefined_or_nonfinite_draw_is_incomplete() -> None:
