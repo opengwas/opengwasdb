@@ -108,6 +108,7 @@ from opengwasdb.completion.ld_panel import (
 )
 from opengwasdb.completion.not_imputed import impute_set
 from opengwasdb.completion.prepared_panel import cpra_blocks
+from opengwasdb.completion.r2_score import sample_size_reference_n
 from opengwasdb.encoding.r2_pred import R2_NONE, decode_r2
 from opengwasdb.index.release_index import QUALITY_COUNTS, ReleaseIndex
 
@@ -1121,14 +1122,15 @@ def triggering_bands(summary: Mapping[str, Any]) -> dict[str, list[float]]:
 
 def evaluate_store(
     harness: Harness, store: Mapping[str, Any], tol: Tolerances, *, seed: int,
-    inputs_approved: bool,
+    inputs_approved: bool, extension_blocks: int,
 ) -> dict[str, Any]:
     """One Store's holdouts on its random blocks R, under both rules and both schemes, and
     on its signal blocks, summarised. A material sparse band extends R once with the plan's
     predefined blocks E (protocol §8): E alone is run, and summarised with R's evidence,
     the bands that called for it still required. If one is still sparse it stays
-    inconclusive. A control whose answer differs between the rules stops the run
-    (protocol §6)."""
+    inconclusive. An E short of the protocol's ``extension_blocks`` is not the extension
+    the protocol plans: it is not run, and the first summary, inconclusive, stands. A
+    control whose answer differs between the rules stops the run (protocol §6)."""
     blocks = store["blocks"]
     if "E" not in blocks:
         raise ValueError(f"{harness.store.label}: the plan names no extension blocks (E)")
@@ -1136,13 +1138,14 @@ def evaluate_store(
     out = summarize_evidence(first, tol, seed=seed, inputs_approved=inputs_approved,
                              required={})
     needed = extension_needed(out)
-    if not (needed and blocks["E"]):
-        return {**out, "extension": {"needed": needed, "used": False, "blocks": 0}}
+    planned = {"blocks": len(blocks["E"]), "planned": extension_blocks}
+    if not needed or len(blocks["E"]) != extension_blocks:
+        return {**out, "extension": {"needed": needed, "used": False, **planned}}
     required = triggering_bands(out)
     more = collect_evidence(harness, store, list(blocks["E"]), signal=False)
     out = summarize_evidence(joined(first, more), tol, seed=seed,
                              inputs_approved=inputs_approved, required=required)
-    return {**out, "extension": {"needed": True, "used": True, "blocks": len(blocks["E"]),
+    return {**out, "extension": {"needed": True, "used": True, **planned,
                                  "required_bands": required}}
 
 
@@ -1570,7 +1573,7 @@ def frozen_metadata(harness: Harness, analyses: Mapping[str, Sequence[str]]
             a = harness.analyses[ai]
             out[analysis_id] = {
                 "class": klass, "scope": a.sample_size_scope,
-                "sample_size": float(a.sample_size),
+                "sample_size": sample_size_reference_n(a.sample_size),
                 "reference_n": {r: float(harness.plans[r].reference_n.of(ai)) for r in RULES},
                 "observed_maf_floor": harness.floors.get(ai),
             }
@@ -1580,10 +1583,12 @@ def frozen_metadata(harness: Harness, analyses: Mapping[str, Sequence[str]]
 def census(harness: Harness) -> Census:
     """What the release offers a draw: each Analysis with its scope, sample_size, largest
     stored N over both components and whether production completes it; its blocks in genome
-    order, with their positions; and the observed peaks, read when asked."""
+    order, with their positions; and the observed peaks, read when asked. A sample_size is
+    read by production's own rule (`sample_size_reference_n`): blank, unreadable or not
+    positive is none, which the draw leaves out with its reason."""
     reference = harness.plans["corrected"].reference_n
     rows = [
-        (a.analysis_id, a.sample_size_scope, float(a.sample_size),
+        (a.analysis_id, a.sample_size_scope, sample_size_reference_n(a.sample_size),
          reference.of(ai) if ai in reference and reference.known(ai) else None,
          ai in reference)
         for ai, a in enumerate(harness.analyses)
@@ -1680,7 +1685,7 @@ def _evaluate(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
         with _verified(entry, protocol) as harness:
             stores[entry["label"]] = evaluate_store(
                 harness, entry, tol, seed=protocol.seed,
-                inputs_approved=True,
+                inputs_approved=True, extension_blocks=protocol.extension_blocks,
             )
     return {"stores": stores, "tolerances": tol.to_dict()}
 

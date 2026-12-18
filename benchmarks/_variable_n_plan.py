@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 
 from benchmarks._variable_n_holdout import Tolerances
+from opengwasdb.completion.r2_score import sample_size_reference_n
 from opengwasdb.model.digests import compute_file_sha256, files_sha256
 
 #: Class A's strata of largest stored N / sample_size (protocol §5): half-open, and
@@ -74,13 +75,14 @@ def _stratum(ratio: float) -> int:
 
 def select_class(
     population: Sequence[tuple[str, float]], allocation: int | Sequence[int],
-    forced: Collection[str], seed: Sequence[int],
+    forced: Collection[str], rng: np.random.Generator,
 ) -> dict[str, Any]:
     """Draw a class's Analyses: the ``forced`` ones first, then ``allocation`` more, a count,
     or one per `STRATA` for class A (protocol §5: "GCST90239668 (forced) + 5"). A stratum
     short of its count gives all it has and carries the rest to the next stratum in order
     (then from the first, once); what is still short is the ``shortfall``. Members are drawn
-    in id order from ``default_rng(seed)``, so a plan is reproducible from its seed."""
+    in id order from ``rng``, the Store's one Analysis stream (`draw_selection`), so a plan
+    is reproducible from its seed."""
     single = isinstance(allocation, int)
     want = [int(allocation)] if single else [int(a) for a in allocation]
     members: list[list[str]] = [[] for _ in want]
@@ -93,7 +95,6 @@ def select_class(
             raise ValueError(f"forced Analysis {analysis_id} is not in this class")
         members[k].remove(analysis_id)
         selected.append(analysis_id)
-    rng = np.random.default_rng(list(seed))
 
     def draw(k: int, need: int) -> int:
         take = min(need, len(members[k]))
@@ -185,11 +186,12 @@ PROTOCOL_595 = Protocol(
 @dataclass(frozen=True)
 class Census:
     """What a Store offers a draw, read by the driver from the release: each Analysis
-    ``(analysis_id, scope, sample_size, largest stored N or None, completed by
-    production)``; its panel blocks in genome order, with each one's position; and, given
-    Analyses and blocks, each Analysis's largest observed |z| by block."""
+    ``(analysis_id, scope, sample_size as a reference N or None where it is not usable
+    (`sample_size_reference_n`), largest stored N or None, completed by production)``;
+    its panel blocks in genome order, with each one's position; and, given Analyses
+    and blocks, each Analysis's largest observed |z| by block."""
 
-    analyses: Sequence[tuple[str, str, float, float | None, bool]]
+    analyses: Sequence[tuple[str, str, float | None, float | None, bool]]
     blocks: Sequence[str]
     position: Mapping[str, Any]
     peaks: Callable[[Sequence[str], Sequence[str]], Mapping[str, Mapping[str, float]]]
@@ -201,8 +203,9 @@ def draw_selection(
     """One Store's selection under ``protocol``, the same from the same release and seeds:
     - each Analysis production does not complete, the protocol excludes, or without a
       usable (finite, positive) sample_size, with its reason;
-    - the population of each class and the Analyses drawn from it (`select_class`); "all"
-      takes the whole class;
+    - the population of each class and the Analyses drawn from it (`select_class`), A, B
+      then C from one stream, ``default_rng([seed, 0, store_no])``; "all" takes the whole
+      class and draws nothing;
     - R, the protocol's random blocks from the autosomes (seed ``[seed, 1, store_no]``),
       refused (`PlanRefused`) where the autosomes hold fewer;
     - E, the extension, from the rest (``[seed, 1, store_no, 1]``, protocol §8), kept
@@ -216,20 +219,21 @@ def draw_selection(
             excluded[analysis_id] = "excluded by the protocol"
         elif not completed:
             excluded[analysis_id] = "not completed by production"
-        elif not (np.isfinite(sample_size) and sample_size > 0):
+        elif sample_size is None or sample_size_reference_n(sample_size) is None:
             excluded[analysis_id] = "no usable sample_size"
         else:
-            rows.append((analysis_id, scope, sample_size, largest))
+            rows.append((analysis_id, scope, float(sample_size), largest))
     classes = analysis_classes(rows)
     analyses: dict[str, list[str]] = {}
     shortfall: dict[str, int] = {}
-    for k, klass in enumerate(("A", "B", "C")):
+    stream = np.random.default_rng([protocol.seed, 0, store_no])
+    for klass in ("A", "B", "C"):
         allocation = rule.allocation[klass]
         if allocation == "all":
             analyses[klass], shortfall[klass] = sorted(a for a, _ in classes[klass]), 0
             continue
         drawn = select_class(classes[klass], allocation, set(rule.forced.get(klass, ())),
-                             (protocol.seed, 0, store_no, k))
+                             stream)
         analyses[klass], shortfall[klass] = sorted(drawn["selected"]), drawn["shortfall"]
     pool = [b for b in census.blocks if autosomal(b)]
     random_blocks = _draw_blocks(pool, protocol.random_blocks, [protocol.seed, 1, store_no])

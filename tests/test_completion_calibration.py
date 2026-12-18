@@ -1155,16 +1155,26 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
     monkeypatch.setattr(driver, "joined", lambda a, b: [*a, *b])
     store = {"blocks": {"R": ["1/a", "1/b"], "E": ["2/c"], "S": {}}}
     harness = type("H", (), {"store": type("S", (), {"label": "EUR"})})()
-    out = driver.evaluate_store(harness, store, Tolerances(), seed=595, inputs_approved=True)
+    out = driver.evaluate_store(harness, store, Tolerances(), seed=595, inputs_approved=True,
+                                extension_blocks=1)
     assert seen == [(["1/a", "1/b"], True), (["2/c"], False)]
     assert summaries[0] == (["1/a", "1/b"], {})
     assert summaries[1] == (["1/a", "1/b", "2/c"], {"scattered": [0.5], "contiguous": [0.5]})
     assert out["pass"] == 2 and out["extension"] == {
-        "needed": True, "used": True, "blocks": 1,
+        "needed": True, "used": True, "blocks": 1, "planned": 1,
         "required_bands": {"scattered": [0.5], "contiguous": [0.5]}}
     with pytest.raises(ValueError, match="extension"):
         driver.evaluate_store(harness, {"blocks": {"R": [], "S": {}}}, Tolerances(),
-                              seed=595, inputs_approved=True)
+                              seed=595, inputs_approved=True, extension_blocks=1)
+    # The reviews' repro: a panel with 41 autosomal blocks drew R = 40 and E = 1, and the
+    # one block was run as "40 more" (protocol §8). An extension short of the protocol's
+    # size is not run: the first summary stands, its material band still inconclusive.
+    seen.clear()
+    summaries.clear()
+    out = driver.evaluate_store(harness, store, Tolerances(), seed=595, inputs_approved=True,
+                                extension_blocks=40)
+    assert seen == [(["1/a", "1/b"], True)] and out["pass"] == 1
+    assert out["extension"] == {"needed": True, "used": False, "blocks": 1, "planned": 40}
 
 
 def test_a_band_that_called_for_the_extension_stays_required_whatever_its_new_share() -> None:
@@ -1652,16 +1662,19 @@ def test_selection_fills_each_stratum_carries_a_shortfall_on_and_adds_forced_ana
     (forced) + 5"). The same seed draws the same Analyses."""
     from benchmarks._variable_n_plan import select_class
 
+    def rng() -> np.random.Generator:
+        return np.random.default_rng([595, 0, 1])
+
     population = [("s0", 0.3), *[(f"s1-{i}", 0.7) for i in range(5)], ("s3a", 1.2), ("s3b", 1.5)]
-    first = select_class(population, [3, 3, 1, 1], forced=set(), seed=(595, 0, 1))
+    first = select_class(population, [3, 3, 1, 1], forced=set(), rng=rng())
     assert sorted(first["selected"]) == sorted(
         ["s0", *[f"s1-{i}" for i in range(5)], "s3a", "s3b"])
     assert first["shortfall"] == 0
-    small = select_class(population, [1, 1, 0, 0], forced={"s1-4"}, seed=(595, 0, 1))
+    small = select_class(population, [1, 1, 0, 0], forced={"s1-4"}, rng=rng())
     assert "s1-4" in small["selected"] and len(small["selected"]) == 3
-    assert small == select_class(population, [1, 1, 0, 0], forced={"s1-4"}, seed=(595, 0, 1))
+    assert small == select_class(population, [1, 1, 0, 0], forced={"s1-4"}, rng=rng())
     with pytest.raises(ValueError, match="forced"):
-        select_class(population, [1, 1, 0, 0], forced={"absent"}, seed=(595, 0, 1))
+        select_class(population, [1, 1, 0, 0], forced={"absent"}, rng=rng())
 
 
 def test_the_protocol_pins_the_approved_selection_and_model() -> None:
@@ -1713,8 +1726,16 @@ def test_signal_blocks_are_the_strongest_outside_the_random_set_ties_by_position
 def test_a_draw_leaves_out_an_unusable_sample_size_and_refuses_too_few_blocks() -> None:
     """The population needs a usable sample_size (protocol §5): zero, negative or not finite
     is left out with its reason, never divided by. R is the protocol's 40 blocks or none: a
-    Store with fewer autosomal blocks has no plan (the review's repro drew one block)."""
+    Store with fewer autosomal blocks has no plan (the review's repro drew one block).
+
+    The reviews' repros: a blank sample_size, which production completes without a
+    reference N, crashed the census (`float("")`) before it could be left out; the census
+    now reads it by production's own rule (`sample_size_reference_n`), as no usable N.
+    And the Analyses are drawn from one stream, ``default_rng([595, 0, store_no])``, class
+    by class in order (protocol §5), not a stream per class: B's three of ten are the
+    stream's first draw (A draws none), C's one its next."""
     import dataclasses
+    from types import SimpleNamespace
 
     from benchmarks._variable_n_plan import (
         PROTOCOL_595,
@@ -1723,6 +1744,35 @@ def test_a_draw_leaves_out_an_unusable_sample_size_and_refuses_too_few_blocks() 
         StoreProtocol,
         draw_selection,
     )
+    from benchmarks.benchmark_completion_calibration_variable_n import census as census_of
+    from opengwasdb.model.analyses import Analysis
+
+    analyses = [Analysis("blank", sample_size_scope="variant_level", sample_size=""),
+                Analysis("b", sample_size_scope="variant_level", sample_size="10"),
+                Analysis("c", sample_size_scope="analysis_level", sample_size="10")]
+    reference = ReferenceSampleSizes({1: 10.0, 2: 10.0}, {0: "blank ('')"})
+    blocks = [f"1/{k:03d}" for k in range(80)]
+    harness = SimpleNamespace(
+        analyses=analyses, plans={"corrected": SimpleNamespace(reference_n=reference)},
+        block_ids=lambda: blocks, position=lambda b: (1, blocks.index(b)),
+        observed_peaks=lambda ids, bl: {a: {} for a in ids})
+    found = census_of(harness)
+    assert found.analyses[0] == ("blank", "variant_level", None, None, True)
+    drawn = draw_selection(found, StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1}),
+                           PROTOCOL_595, 1)
+    assert drawn["excluded"] == {"blank": "no usable sample_size"}
+    assert drawn["analyses"] == {"A": [], "B": ["b"], "C": ["c"]}
+
+    many = [(f"b{k}", "variant_level", 10.0, 10.0, True) for k in range(10)]
+    many += [(f"c{k}", "analysis_level", 10.0, None, True) for k in range(4)]
+    split = draw_selection(Census(many, blocks, {b: (1, k) for k, b in enumerate(blocks)},
+                                  lambda ids, bl: {a: {} for a in ids}),
+                           StoreProtocol("EUR", None, {"A": (1, 1, 1, 1), "B": 3, "C": 1}),
+                           PROTOCOL_595, 2)
+    stream = np.random.default_rng([595, 0, 2])
+    want_b = sorted(stream.choice(sorted(f"b{k}" for k in range(10)), 3, replace=False))
+    want_c = sorted(stream.choice(sorted(f"c{k}" for k in range(4)), 1, replace=False))
+    assert split["analyses"] == {"A": [], "B": want_b, "C": want_c}
 
     rows = [("a0", "variant_level", 0.0, 10.0, True), ("a1", "variant_level", float("nan"),
             10.0, True), ("a2", "variant_level", -5.0, 10.0, True),
@@ -2134,7 +2184,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     # Production made no fills here, so a sparse band's weight is unknown: inconclusive,
     # which calls for the extension, and there is none to draw.
     assert result["production"] == {"fills": 0, "share": None}
-    assert result["extension"] == {"needed": True, "used": False, "blocks": 0}
+    assert result["extension"] == {"needed": True, "used": False, "blocks": 0, "planned": 40}
     offered = result["verdict"]
     # Both controls are held out and identical, but neither filled a hidden target: they
     # predicted nothing, so they compared nothing (the review's repro counted them).

@@ -1268,23 +1268,32 @@ rows, and a target held out under one rule only stops the run. A target keeps it
 corrected N stratum under both rules, so a target that the changed reference N moves
 between strata is compared with itself; how many moved, and where, is reported. Each
 paired cell gives both rules' fill coverage and signal counts and their differences, and,
-on the targets both rules filled, each measure on the targets in the same score band and
-gate range under both rules: band by band every measure and its difference, then the T
-measures, with intervals in the verdict's cell. A target whose score moves it between
-bands is counted (`moved`) and compared in none, so a difference is never of different
-targets. Each rule's own strata and bands are reported apart (`measures`).
+on the targets both rules filled, matched by identity, each measure on the targets in its
+own band or range under both rules: band by band (`BINS`) every measure and its
+difference, then the T measures, T1 on common band members and T3, T4 and each part of T5
+on their own predicted-r2 ranges, with intervals in the verdict's cell. A target whose
+score moves it between bands is counted (`moved`) and compared in neither band, so a
+difference is never of different targets; one crossing a gate's edge inside its band
+(0.571 to 0.630 crosses T5's 0.6) stays in its band and leaves that gate alone. Each rule's own strata and bands are reported apart (`measures`).
 
 The measures are split by N stratum and class:
 - A: reference N changed;
 - B: reference N unchanged;
 - C: no N, the controls.
 
+Classes A and B are also reported each in its own cells, apart from the pooled A and B
+(`variable_n`) the verdict reads; they never gate.
+
 A control whose answer differs between the rules stops the run; the controls count as
 identical only once classes B and C were each compared informatively in each scheme: a
 pair with a defined r and a fill at a hidden target. A pair with nothing held out, no r or
 no prediction at a hidden target compares nothing. Class A, whose reference N changed, must
-have predictions in the verdict's population in each scheme (`contribution`); the pooled
-A and B measures are unchanged. A block that did not load, an
+feed a judged gate in the verdict's population in each scheme (`contribution`, by class
+and gate): a target in a T1 band judged pass or fail, or in a T3, T4 or T5 range with
+enough evidence. A fill in a band reported only (below 0.5), sparse or undefined is a
+prediction, not evidence. The pooled A and B measures are unchanged. Equal estimates have
+no regression or correlation: `constant` reads equality from the values, since rounding
+leaves 240 copies of 0.1 a std of 1.4e-17. A block that did not load, an
 empty result (its eigensystem did not load) or a selected Analysis without a completion
 row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
 are counted with their reason. Isolation is tested from the release files on: a copy of a
@@ -1331,11 +1340,13 @@ The ruling also fixes how the gates are applied:
   cannot pass on one pair's hits. A failure stays a failure; without a complete interval
   it is not labelled uncertain.
 - If a sparse band from 0.5 holds ≥ 5% of production's fills, the random blocks are
-  extended once, with the plan's 40 predefined blocks `E`. Only E is run, and summarised
+  extended once, with the plan's 40 predefined blocks `E`. An E short of 40 (a panel with
+  too few autosomal blocks left) is not run: the first summary, inconclusive, stands. Only E is run, and summarised
   with R's evidence. The bands that called for the extension stay required, whatever the
   new production shares: if one is still sparse, it stays inconclusive. An unknown share
   counts as material. An Analysis's targets in an extension block that is one of its own
-  signal blocks stay in S, and never enter accuracy.
+  signal blocks stay in S, and never enter accuracy; nor do its full-tag fills there enter
+  the production shares a sparse band is weighed by.
 - Fill coverage and interval coverage are reported separately.
 - Each ancestry and each scheme is evaluated separately, with 95% cluster-bootstrap
   intervals.
@@ -1345,7 +1356,7 @@ approved ones. Only a protocol sets them; the command line offers neither, and a
 protocol's other values are recorded as not approved, so its verdict is never PASS.
 
 The verdict is PASS only on complete passing evidence, identical controls, class A's
-predictions, approved inputs and approved tolerances. Any fail is FAIL, and anything else
+evidence in a judged gate in each scheme, approved inputs and approved tolerances. Any fail is FAIL, and anything else
 is INCONCLUSIVE, naming each requirement unmet (`unmet`). A FAIL names
 its uncertain measures (intervals reaching the pass region), and those the controls fail
 too (not N-specific). Results are strict JSON: an absent measure is null, never NaN. The verdict
@@ -1359,8 +1370,9 @@ sha256; the command line offers no other. `_variable_n_plan.py` is the one owner
 drawing a plan and checking one. `plan` draws an unapproved plan, for every ancestry of
 the protocol, at a committed engine revision. It records:
 - each Analysis left out, with its reason (the protocol's exclusions, not completed by
-  production, or no usable sample_size), each class's population and the Analyses drawn
-  from it. Production's own `impute_set` decides what it completes: the ancestry filter
+  production, or no usable sample_size, read by production's `sample_size_reference_n`,
+  so a blank one is left out rather than crashing the census), each class's population and
+  the Analyses drawn from it, A, B then C from one stream `default_rng([595, 0, store_no])`. Production's own `impute_set` decides what it completes: the ancestry filter
   less the protocol's exclusions, named not imputed as the completion names them;
 - R, exactly 40 autosomal blocks (a Store with fewer has no plan); E, the 40 extension blocks, from the rest; and S, up to 5 blocks
   per class-A Analysis outside R, by descending peak |z| with ties in genome order. A
