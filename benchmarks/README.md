@@ -1427,21 +1427,34 @@ protocol run at 3118273f, every world built afresh, and
 `docs/benchmark-output/`). All 18 runs reproduce the frozen references; nothing is refused
 or inconclusive. Each crossover repetition partitions once per placement (two placements)
 and writes each fold array exactly as often as the baseline's most: 6 times per array on
-`sparse`, once on `dense`; the fold's shard-write bytes are unchanged (1,514,017 and
-1,269,678), as are peak RSS and scratch. `compare` lists seven regressions, all at one
-worker: the total on `sparse` (138.5 to 152.9 s) and `dense` (138.9 to 157.1 s), and
-`dense_pass.ld_blocks` on all three worlds (about 89 to 100-105 s), with `dense`'s
-`dense_pass.other` and `indexing.variant_index`. None of them runs code #592 changed: the
-new write path runs only in the crossover fold, and the `no-crossover` world, which never
-folds, slows alike (`ld_blocks` 88.2 to 100.3 s). In those unchanged phases CPU time rose
-more than wall time (`ld_blocks` 95 to 123 CPU s), and the supervisor's RSS sampler, a
-separate process running unchanged code, took 184 readings a second before and 133 after:
-the host ran the same code slower, though start and end loads were within the ratio
-`compare` accepts. What #592 does cost is the `n` grid: the same 69,632 bytes now go
-through six whole-shard writes instead of one `set_coordinate_selection`, 0.05 to 0.25 s
-on `sparse` (0.03 to 0.06 s on `dense`), below the 0.3 s floor; partitioning takes 2 ms a
-placement. The combined finalisation is 42.0 to 38.8 s on `sparse` at one worker and 32.3
-to 34.8 s at two, inside the threshold either way; #592 claims no speedup.
+`sparse`, once on `dense`. The fold's shard-write bytes are equal, run for run (1,514,017
+on `sparse`, 1,269,678 on `dense`); peak tree RSS (1.04-1.13 GiB at one worker, 2.22-2.51
+at two, before and after) and peak scratch (72.9-73.4 MiB) are comparable, not
+equal. `compare` lists seven regressions, all at one worker:
+
+| World | Figure | Baseline median (s) | Candidate median (s) |
+|---|---|---|---|
+| sparse | total | 138.473 | 152.886 |
+| sparse | `dense_pass.ld_blocks` | 89.655 | 104.639 |
+| dense | total | 138.943 | 157.071 |
+| dense | `dense_pass.ld_blocks` | 89.622 | 104.398 |
+| dense | `dense_pass.other` | 4.673 | 5.158 |
+| dense | `indexing.variant_index` | 1.700 | 2.061 |
+| no-crossover | `dense_pass.ld_blocks` | 88.212 | 100.271 |
+
+Their cause is not established. The product code those phases run is the base's (the
+changed write path runs only in the crossover fold), but the harness around them is not:
+#592 changed `_rss.py` (one statm reader for both samplers) and the instrumentation. The
+`no-crossover` world, which never folds, slowed alike; CPU time in those phases rose more
+than wall time (`ld_blocks` 95 to 123 CPU s at one worker); and the supervisor's RSS
+sampler took 133 readings a second where the baseline's took 184. These are correlations
+from one unpaired run each side, hours apart, not a measured cause; start and end loads
+were within the ratio `compare` accepts. Within the fold, the `n` grid's write rose from
+0.05 to 0.25 s on `sparse` (0.03 to 0.06 s on `dense`), the same bytes now written as six
+whole-shard writes, below the 0.3 s floor; partitioning took about 2 ms a placement. The
+combined finalisation went from 42.0 to 38.8 s on `sparse` at one worker and from 32.3 to
+34.8 s at two, both inside the threshold. #592 has no speed target and claims none;
+proving an improvement is #593's.
 
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
