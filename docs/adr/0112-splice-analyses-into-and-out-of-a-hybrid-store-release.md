@@ -101,6 +101,14 @@ Where each decision comes from:
      that are the lines whose outcome is `flagged`. Its lines and `flagged` are both
      filtered to the kept, payloads unchanged; a replaced Analysis keeps no repair
      evidence, and an Increment's repair record is refused, since it was built with its N.
+     *Clarified 18 Dec (#597).* The plan makes the provenance join, not only its check
+     (`splice.PlannedProvenance`): each manifest's per-Analysis lists are resolved against
+     the kept, dropped and added ids by the rules the writing meets (the sparse lists, a
+     list one side lacks rebuilt where its absence says what each record is, refused
+     where it does not), so an Increment without SOURCE's `eaf_orientation.analyses` is
+     refused by `--plan` and before staging. The writer writes that planned join, once
+     each input's manifest still holds what it was planned from, and refuses it
+     otherwise; it never joins a second time.
   3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
      fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
      other side's keys, where before the add was refused. Only an absent key means that: a

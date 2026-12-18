@@ -5420,7 +5420,12 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   no `analysis_index` anywhere; no positional counts under `completion`, through lists
   too, outside the indexed records; SOURCE's root `sample_size_repair` as
   `repair-sample-sizes` writes it (its lines and `flagged` then filtered to the kept); and
-  no repair record in an Increment. It prints
+  no repair record in an Increment. The plan also makes the provenance join the write
+  writes: each per-Analysis list resolved against the kept, dropped and added Analyses,
+  a sparse list joined as each side holds it, and a keyed list one input lacks rebuilt
+  where its absence says what each record is and refused where it does not (an
+  Increment without SOURCE's `eaf_orientation.analyses`). The write writes that join, and
+  refuses a manifest of either input changed since it was planned. It prints
   one JSON object without writing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
   `n_before`, `n_after` and `n_removed`), the variants removed, and `phases`, each with
   its `name` and the `work` it will do. Otherwise stdout is one JSON object: the plan's

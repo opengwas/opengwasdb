@@ -286,6 +286,18 @@ class IndexMap:
 
 
 @dataclass(frozen=True)
+class PlannedProvenance:
+    """One manifest's provenance join, planned (#597): what SOURCE's manifest and the
+    Increment's held when it was planned, and the provenance the splice writes from them,
+    its per-Analysis lists filtered to the kept and the added appended (§4). The writer
+    writes this, and only while both inputs still hold what it was planned from."""
+
+    source: Mapping[str, Any]
+    increment: Mapping[str, Any] | None
+    spliced: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
 class SplicePlan:
     """What a splice will do, computed before anything is written (`plan_splice`)."""
 
@@ -345,6 +357,8 @@ class SplicePlan:
     #: `sample_size`, for a SOURCE completed before #587's ruling (`splice_reference_n`);
     #: None where the splice fills none.
     reference_n_fill: tuple[str, ...] | None = None
+    #: Each manifest's provenance join (`_planned_provenance`), by its path in the release.
+    provenance: Mapping[str, PlannedProvenance] = field(default_factory=dict)
 
     @property
     def added_se_coefficients(self) -> np.ndarray | None:
@@ -524,7 +538,30 @@ def plan_splice(
         reference_n_fill=_reference_n_fill(root, table, keep, side),
         **union,
     )
-    return plan if side is None else replace(plan, added_se=_added_se(plan))
+    if side is not None:
+        plan = replace(plan, added_se=_added_se(plan))
+    return replace(plan, provenance=_planned_provenance(plan))
+
+
+def _planned_provenance(plan: SplicePlan) -> dict[str, PlannedProvenance]:
+    """Each manifest's provenance join, resolved against the kept, dropped and added ids
+    while planning (#597), by the rules its writing would meet (`_kept_provenance`,
+    `appended_provenance`: the sparse lists, the reconstructed and the refused): a keyed
+    list one input lacks and nothing rebuilds is refused here, before anything is
+    staged, not hours into the surgery."""
+    import copy
+
+    planned = {}
+    for name in (ROOT_MANIFEST, DENSE_MANIFEST):
+        held = copy.deepcopy(_manifest(plan.source / name).get("provenance", {}))
+        spliced = _kept_provenance(held, plan, set(plan.kept_ids))
+        added = None
+        if plan.add is not None:
+            added = copy.deepcopy(_manifest(plan.add.path / name))
+            spliced = _added_provenance(spliced, plan, Path(name), added)
+        planned[name] = PlannedProvenance(
+            held, None if added is None else added.get("provenance", {}), spliced)
+    return planned
 
 
 def _refuse_uncarried_records(root: OpenGWASDBStore, side: ProvenanceSide) -> None:
@@ -2009,22 +2046,19 @@ def _stamp_manifests(
     dbsnp_provenance: dict[str, Any] | None,
 ) -> None:
     """Both manifests, by the rewrite's stamper (`stamp_manifests`): the new `release_id`
-    and `created_at`, the counts recomputed, the per-Analysis provenance lists filtered,
-    and the lineage entry appended (§4, §9)."""
-    kept_ids = set(plan.kept_ids)
+    and `created_at`, the counts recomputed, the per-Analysis provenance the plan joined
+    (`PlannedProvenance`), and the lineage entry appended (§4, §9)."""
+    import copy
+
     admission_digest = (
         None if plan.admission is None else write_membership_counts(staged, plan.admission)
     )
 
-    source = ProvenanceSide("SOURCE", plan.analysis_ids, adding=plan.add is not None)
-
     def edit(path: Path, data: dict[str, Any]) -> None:
-        _as_refusal(refuse_unsupported_provenance, data.get("provenance", {}), source,
-                    ProvenanceManifest(str(path.relative_to(staged)), data.get("format_version")))
-        provenance = _kept_provenance(data.get("provenance", {}), plan, kept_ids)
-        if plan.add is not None:
-            provenance = _added_provenance(provenance, plan, path.relative_to(staged))
-        elif dbsnp_provenance is None:
+        name = path.relative_to(staged).as_posix()
+        planned = _unchanged_since_planned(plan, name, data.get("provenance", {}))
+        provenance: dict[str, Any] = copy.deepcopy(dict(planned.spliced))
+        if plan.add is None and dbsnp_provenance is None:
             _dropped_disputes(provenance, plan)
         if plan.admission is not None:
             _stamp_admission(provenance, plan.admission, admission_digest)
@@ -2050,6 +2084,23 @@ def _stamp_manifests(
         stamp_sample_size_encodings(plan, data, root=path == staged / "manifest.json")
 
     stamp_manifests(staged, release_id, entry["at"], edit)
+
+
+def _unchanged_since_planned(
+    plan: SplicePlan, name: str, staged: Mapping[str, Any]
+) -> PlannedProvenance:
+    """The join the plan made for manifest ``name``, while SOURCE's copy of it (``staged``)
+    and the Increment's still hold what it was planned from: a manifest changed since is
+    refused, never joined again by a second reading or written stale (#597)."""
+    planned = plan.provenance[name]
+    if staged != planned.source:
+        raise SpliceError(f"SOURCE's {name} provenance changed after the splice was planned: "
+                          "it writes the provenance it planned, or nothing (#597)")
+    if plan.add is not None and _manifest(plan.add.path / name).get(
+            "provenance", {}) != planned.increment:
+        raise SpliceError(f"the Increment's {name} provenance changed after the splice was "
+                          "planned: it writes the provenance it planned, or nothing (#597)")
+    return planned
 
 
 def _stamp_admission(
@@ -2133,10 +2184,12 @@ def _unknown_dispute_count(provenance: dict[str, Any]) -> None:
         disputes["n_keys"] = None
 
 
-def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) -> dict[str, Any]:
-    """`provenance` (SOURCE's, filtered to the kept) with the Increment's per-Analysis
-    entries appended (§4), and the variants either build recorded a dispute reaching
-    (§7): a later splice withholds a name at them too."""
+def _added_provenance(
+    provenance: dict[str, Any], plan: SplicePlan, name: Path, added: Mapping[str, Any],
+) -> dict[str, Any]:
+    """`provenance` (SOURCE's, filtered to the kept) with the per-Analysis entries of the
+    Increment's manifest ``added`` appended (§4), and the variants either build recorded a
+    dispute reaching (§7): a later splice withholds a name at them too."""
     from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS, CPRA_BUILD_PINS
     from opengwasdb.layouts.hybrid.splice_add import (
         Membership,
@@ -2146,7 +2199,6 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     )
 
     assert plan.add is not None
-    added = _manifest(plan.add.path / name)
     theirs = _with_added_se(added.get("provenance", {}), plan, provenance)
     verified = theirs.get("eaf_orientation") or {}
     out: dict[str, Any] = _as_refusal(lambda: appended_provenance(

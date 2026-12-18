@@ -763,16 +763,24 @@ def _splice(source: Path, increment: Path, destination: Path, drop: list[str]) -
 
 
 def test_added_orientation_evidence_carries_its_own_method_and_reference(
-    replaced: dict[str, Any], splice_seed: Path
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path
 ) -> None:
     """D1: an added Analysis was verified against the release's baselines, never by
-    SOURCE's consensus; its record says so."""
-    records = {r["analysis_id"]: r for r in _manifest(replaced["path"])["provenance"][
-        "eaf_orientation"]["analyses"]}
+    SOURCE's consensus; its record says so. The planned join keeps each retained
+    Analysis's record exactly and the replacement's as the Increment wrote it (#597)."""
+    written = _manifest(replaced["path"])["provenance"]["eaf_orientation"]["analyses"]
+    records = {r["analysis_id"]: r for r in written}
     for aid in ADDED:
         assert (records[aid]["method"], records[aid]["reference_id"]) == (
             "reference_panel", f"release:{_manifest(splice_seed)['release_id']}")
     assert "method" not in records["b"]
+    held = {r["analysis_id"]: r for r in _orientation(_manifest(splice_seed)["provenance"])}
+    built = _manifest(splice_increment)["provenance"]["eaf_orientation"]
+    added = {r["analysis_id"]: r for r in built["analyses"]}
+    assert held["a"] != added["a"], "fixture: the replacement's record differs from SOURCE's"
+    assert written == [*(held[aid] for aid in ("b", "c", "d", "e")), *(
+        {**added[aid], "method": built["method"], "reference_id": built["reference_id"]}
+        for aid in ADDED)]
 
 
 def test_replacing_every_analysis_keeps_both_sides_evidence_and_validates(
@@ -1090,19 +1098,55 @@ def test_an_unknown_per_analysis_record_is_refused_by_name(
     assert not any(tmp_path.iterdir())
 
 
-#: A case of each class, met by the writer where it was changed after planning.
-WRITTEN = ["short added counts", "keyed id not text", "nested positional counts",
-           "explicit index", "repair cells unreached", "added repair"]
+@pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
+def test_a_keyed_list_one_input_lacks_is_refused_by_the_plan_before_staging(
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    mode: list[str],
+) -> None:
+    """The join itself is planned (#597): an Increment without the
+    `eaf_orientation.analyses` records SOURCE holds, which nothing says how to rebuild
+    (ADR 0112 §4), is refused by `--plan` and by the write before anything is staged,
+    never found out after hours of surgery."""
+    from opengwasdb.store.open import OpenGWASDBStore
+
+    increment = editable["the Increment"]
+    assert _orientation(_manifest(editable["SOURCE"])["provenance"]), "fixture: SOURCE holds"
+
+    def staged(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("staging began")
+
+    monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
+    destination = tmp_path / "out" / "spliced.opengwasdb"
+    with _edited_in_place(increment, ROOT, _in(lambda p: p["eaf_orientation"].pop("analyses"))):
+        result = CliRunner().invoke(app, [
+            "splice-release", str(editable["SOURCE"]), str(destination), "--drop", "a",
+            "--add", str(increment), "--ld-store", f"EUR={LD_STORE}",
+            *_subsets(editable["SOURCE"].parent), *mode,
+        ])
+    assert result.exit_code == 1, result.output
+    assert ("eaf_orientation.analyses holds per-Analysis records in one release and none "
+            "in the Increment") in " ".join(result.stderr.split())
+    assert not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize("case", WRITTEN)
-def test_the_writer_refuses_what_the_plan_refuses(
+#: A manifest changed after it was planned: malformed on each input, and well formed
+#: (a record the join would carry, changed), which no schema check would refuse.
+WRITTEN = {
+    "SOURCE malformed": ("SOURCE", ROOT, UNCARRIED["keyed id not text"][2]),
+    "Increment malformed": ("the Increment", DENSE, UNCARRIED["short added counts"][2]),
+    "Increment well formed": ("the Increment", ROOT, _in(lambda p: _orientation(p)[0].update(
+        n_overlap=1))),
+}
+
+
+@pytest.mark.parametrize("case", list(WRITTEN))
+def test_the_writer_writes_only_the_join_it_planned(
     editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    """The plan's check is the writer's (#597): a record changed after it was planned is
-    refused as it is written, and nothing is published: never joined short (five counts
-    for seven Analyses), filtered by a raw error, or carried stale."""
-    side, name, edit, refusal, adds = UNCARRIED[case]
+    """The plan makes the join and the writer writes it (#597): a manifest changed after
+    it was planned, on either input, is refused as it is written, and nothing is
+    published: never joined again by a second reading, short or stale."""
+    side, name, edit = WRITTEN[case]
     real = splice.preflight
 
     def changed_after_planning(*args: Any, **kwargs: Any) -> Any:
@@ -1112,8 +1156,9 @@ def test_the_writer_refuses_what_the_plan_refuses(
 
     monkeypatch.setattr(splice, "preflight", changed_after_planning)
     with _edited_in_place(editable[side], name, lambda manifest: None), \
-            pytest.raises(SpliceError, match=refusal):
-        _splice_case(editable, tmp_path / "out.opengwasdb", adds)
+            pytest.raises(SpliceError, match=rf"{side}'s {name} provenance changed after the "
+                          "splice was planned"):
+        _splice_case(editable, tmp_path / "out.opengwasdb", adds=True)
     assert not any(tmp_path.iterdir()), "nothing published, nothing left staged"
 
 

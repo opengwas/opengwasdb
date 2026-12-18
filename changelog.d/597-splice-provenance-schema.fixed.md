@@ -1,6 +1,11 @@
 `splice-release` holds every input's per-Analysis provenance to one schema check, by one
-traversal, in `--plan` and again as it writes, before anything is staged, a drop-only plan
-included (#597). Each record is held to its writer: `se_out_of_range` and
+traversal, in `--plan`, before anything is staged, a drop-only plan included (#597). The
+plan now makes the provenance join itself, each manifest's per-Analysis lists resolved
+against the kept, dropped and added Analyses, and the write writes that join: an
+Increment lacking a keyed list SOURCE holds and nothing rebuilds (its
+`eaf_orientation.analyses`) is refused by `--plan` and before staging, where it was found
+only at the tables phase, and a manifest of either input changed after planning is
+refused rather than joined again. Each record is held to its writer: `se_out_of_range` and
 `crossover_overwritten` must hold exactly their writer's counts for the release's format,
 one non-negative integer per Analysis of their own input (a short Increment list was joined
 into fewer counts than Analyses; a part missing on both sides was carried); a known keyed
