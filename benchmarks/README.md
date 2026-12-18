@@ -1238,6 +1238,205 @@ cannot be mistaken about which format a latency column describes.
 
 ---
 
+### `benchmark_completion_calibration_variable_n.py` (#595)
+
+Calibrates variable-N Reference Completion with held-out observed associations. For each
+selected Analysis and LD block of an **Observed-Only** release, it hides a fifth of the
+observed rows. The holdouts are scattered or in windows of 40 consecutive rows, and both
+schemes run on every pair. The production completion (`completion.block.run_block`, through
+the pinned Dense reader) imputes them under two reference-N rules on the same holdouts:
+- `old`: `sample_size`;
+- `corrected`: the largest stored N over both components.
+
+The fills are compared with the hidden truths:
+- achieved against predicted r2 by band;
+- SE on the reference-N scale;
+- beta slope;
+- beta by MAF bin, and the effective N (N_ref × r2) against the observed N, by band;
+- interval coverage and, apart from it, fill coverage, each with its denominator. Fill
+  coverage counts each hidden target as filled, below its Observed MAF Floor, gated
+  (r < `min_cor`), without r from a fit (`no_r`), unfitted as the fit returned none
+  (`fit_none`; production records no r for both, so the harness watches the fit) or
+  dropped (scored, but code 0 or not admissible, which production removes before its fill
+  rows);
+- false and missed hits, in every cell, with their denominators.
+
+Each T measure of the verdict's cell carries a 95% cluster-bootstrap interval (clusters
+are Analysis × block, drawn with replacement, a repeated cluster counted each time). The
+old and corrected rules are paired on the same targets: the two rules hold out the same
+rows, and a target held out under one rule only stops the run. A target keeps its
+corrected N stratum under both rules, so a target that the changed reference N moves
+between strata is compared with itself; how many moved, and where, is reported. Each
+paired cell gives both rules' fill coverage and signal counts and their differences, and,
+on the targets both rules filled, each measure on the targets in the same score band and
+gate range under both rules: band by band every measure and its difference, then the T
+measures, with intervals in the verdict's cell. A target whose score moves it between
+bands is counted (`moved`) and compared in none, so a difference is never of different
+targets. Each rule's own strata and bands are reported apart (`measures`).
+
+The measures are split by N stratum and class:
+- A: reference N changed;
+- B: reference N unchanged;
+- C: no N, the controls.
+
+A control whose answer differs between the rules stops the run; the controls count as
+identical only once classes B and C were each compared informatively in each scheme: a
+pair with a defined r and a fill at a hidden target. A pair with nothing held out, no r or
+no prediction at a hidden target compares nothing. Class A, whose reference N changed, must
+have predictions in the verdict's population in each scheme (`contribution`); the pooled
+A and B measures are unchanged. A block that did not load, an
+empty result (its eigensystem did not load) or a selected Analysis without a completion
+row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
+are counted with their reason. Isolation is tested from the release files on: a copy of a
+synthetic Hybrid whose stored Z, SE and N are rewritten at the hidden targets, opened
+afresh, gives the same frozen metadata and the same fills under both rules; only N above
+the largest, which is fixed metadata read over every row as production reads it, moves the
+reference N, and a plan drawn before is then refused. The z-scale sensitivity (`zscale`) is reported by class,
+apart from accuracy. Helpers: `_calibration_shared.py` (bands, MAF bins and measures
+shared with #579), `_variable_n_holdout.py` (holdout, masking, comparisons, tolerances,
+offered verdict) and `_variable_n_plan.py` (the protocol, selection and the evaluation
+gate).
+
+**Tolerances: owner ruling of 17 Dec 2026**
+([#595](https://github.com/opengwas/opengwasdb/issues/595#issuecomment-7814335688)). The
+owner approved the proposed tolerances, and they are the defaults of `Tolerances`:
+
+| Gate | Criterion |
+|---|---|
+| T1 r2 overstatement | ≤ 0.05 for bands from 0.8, ≤ 0.10 from 0.5 to 0.8; understatement ≤ 0.10 |
+| T2 weighted mean calibration gap | ≤ 0.05 scattered, ≤ 0.08 contiguous, scores from 0.5 |
+| T3 median scaled SE ratio | 0.90–1.20, scores from 0.5 |
+| T4 beta slope | 0.90–1.10, scores from 0.8 |
+| T5 interval coverage | ≥ 92% from 0.8, ≥ 80% from 0.6 to 0.8 |
+| T6 false significant hits | ≤ 5% of at least 20 imputed hits; fewer is inconclusive |
+
+The ruling also fixes how the gates are applied:
+- The gates judge targets observed at N ≥ 90% of the reference N (protocol D2). The
+  lower-N strata are reported separately and never gate.
+- T6 is judged under the corrected rule on classes A and B, full N, MAF ≥ 1%, random and
+  signal blocks together, and each scheme on its own hits: one scheme cannot rescue the
+  other. Every other cell is reported only.
+- A band with no achieved r2 (no correlation) is undefined: inconclusive, never a fail.
+  A material sparse or undefined band calls for the extension whatever any other band
+  shows.
+- A band is judged only with ≥ 200 targets, ≥ 5 Analysis × block clusters and ≥ 3
+  Analyses. A sparser band is reported but not judged. The harness holds every gate to the
+  same minima on its own targets: T3 (scores from 0.5), T4 (from 0.8) and each part of T5
+  (from 0.8; 0.6 to 0.8), reported apart. A gate short of them is inconclusive, so a
+  single perfect target cannot pass it. The protocol exempts an immaterial sparse band of
+  T1 only; T3–T5 have no such exemption here (a conservative reading, for the owner).
+- In the verdict's cell a gate passing at its point estimate is inconclusive without a
+  complete interval: all 1,000 planned draws must give its statistic. Draws where it is
+  undefined or not finite are counted apart, never redrawn or replaced. So is T6, which
+  cannot pass on one pair's hits. A failure stays a failure; without a complete interval
+  it is not labelled uncertain.
+- If a sparse band from 0.5 holds ≥ 5% of production's fills, the random blocks are
+  extended once, with the plan's 40 predefined blocks `E`. Only E is run, and summarised
+  with R's evidence. The bands that called for the extension stay required, whatever the
+  new production shares: if one is still sparse, it stays inconclusive. An unknown share
+  counts as material. An Analysis's targets in an extension block that is one of its own
+  signal blocks stay in S, and never enter accuracy.
+- Fill coverage and interval coverage are reported separately.
+- Each ancestry and each scheme is evaluated separately, with 95% cluster-bootstrap
+  intervals.
+
+Each result records its tolerances, its bootstrap draws (1,000) and whether they are the
+approved ones. Only a protocol sets them; the command line offers neither, and a test
+protocol's other values are recorded as not approved, so its verdict is never PASS.
+
+The verdict is PASS only on complete passing evidence, identical controls, class A's
+predictions, approved inputs and approved tolerances. Any fail is FAIL, and anything else
+is INCONCLUSIVE, naming each requirement unmet (`unmet`). A FAIL names
+its uncertain measures (intervals reaching the pass region), and those the controls fail
+too (not N-specific). Results are strict JSON: an absent measure is null, never NaN. The verdict
+is offered for the owner's agreement. The ruling approves no real input and no evaluation:
+**any bounded input rebuild and the real evaluation need separate approval**, and no
+publication is authorised.
+
+The selection, seed, model (the EUR cap of 200, `min_cor` and `thresh`), exclusions,
+forced Analyses and tolerances are `PROTOCOL_595`'s, bound to the protocol document's
+sha256; the command line offers no other. `_variable_n_plan.py` is the one owner of
+drawing a plan and checking one. `plan` draws an unapproved plan, for every ancestry of
+the protocol, at a committed engine revision. It records:
+- each Analysis left out, with its reason (the protocol's exclusions, not completed by
+  production, or no usable sample_size), each class's population and the Analyses drawn
+  from it. Production's own `impute_set` decides what it completes: the ancestry filter
+  less the protocol's exclusions, named not imputed as the completion names them;
+- R, exactly 40 autosomal blocks (a Store with fewer has no plan); E, the 40 extension blocks, from the rest; and S, up to 5 blocks
+  per class-A Analysis outside R, by descending peak |z| with ties in genome order. A
+  signal block that the extension also drew stays that Analysis's signal block: its
+  targets are counted once, in S, and the number left out of E is named;
+- the content of every file of the release (planes, maps and indexes included; a linked
+  directory followed and bound, one reached twice refused), the byte genome and the
+  panel's own gate digest;
+- each selected Analysis's frozen metadata: scope, sample_size, reference N under each
+  rule and Observed MAF Floor. These are fixed metadata, read over every row as production
+  reads them, never training inputs.
+
+`evaluate` and `zscale` read the plan once and stop unless all of these hold:
+- its sha256 is given and matches the bytes read;
+- it covers each ancestry of the protocol once, and is complete and the protocol's: classes
+  A, B and C each selected and disjoint, frozen metadata of each Analysis's own class,
+  unique autosomal blocks, R the protocol's count, R and E apart, no S block in R, no set
+  over its count;
+- every Store in it is marked approved;
+- the engine revision is the plan's (the commit and the fingerprint of the `opengwasdb`
+  actually imported), with no uncommitted change;
+- drawn again from the open release, the plan is the same: content digests, panel digest,
+  exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
+  taken for its own membership. Binding the content hashes the whole release twice (plan
+  and evaluation); its cost on the real Stores is not yet measured.
+
+`replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the
+comparison inputs, apart from accuracy: it is labelled outcome-selected and gives no
+verdict. Given the Observed-Only input, the old- and corrected-rule releases completed from
+it, and optionally the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed
+of them, it reports:
+- the refit of every dump against that table, to its 3 decimals (Z1);
+- the public completion with nothing hidden under each rule against that rule's release,
+  r and imputed count block for block, on the blocks whose quality differs between the
+  releases and the control blocks named (Z1), every expected pair present or named
+  missing;
+- the releases' own account per Analysis: blocks rejected by the corrected rule, without
+  r, admitted or unchanged, imputed cells under each rule, and whether each replayed
+  pair's codes rose, fell, stayed, had no fills or filled other targets, compared target
+  by target;
+- whether the regression is reproduced: every expected pair agrees, a block changed, and
+  on the control blocks the Analysis's codes rose and each control's stayed identical
+  (protocol §9). No pair, a missing pair or a control block short of that is never
+  reproduced;
+- holdouts of the Analysis on its rejected and undefined-r blocks, apart, by rule and
+  scheme, with fill coverage and the accuracy of what was filled (Z3).
+
+`replay-inputs` records the inputs unapproved, at a committed revision: the paths, the
+Analysis, controls and control blocks, and the content of the release, the byte genome,
+both completed releases, each probe dump and the refit table, with the panel's digest.
+`replay` reads that record only under its sha256, once the owner has marked it approved,
+and refuses it if any input has changed since. It has run only on synthetic stand-ins (a
+fit whose r follows the scale of z~), whose one-block panel has no control block, so the
+synthetic round trip is never called reproduced; on the real AFR inputs it needs the
+owner's approval, as the evaluation does. Z2, the z-scale breadth on R, stays `zscale`.
+
+**Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
+`label`, `root`, `ld_dir` and `byte_genome`):
+
+```bash
+H=benchmarks/benchmark_completion_calibration_variable_n.py
+pixi run -e dev python $H plan --stores stores.json --out plan.json  # unapproved draft
+pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
+pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
+pixi run -e dev python $H replay-inputs --store afr.json --analysis GCST90239668 \
+  --control GCST90239674 --completed old=<base release> --completed corrected=<new release> \
+  --block <control block> --probe <dumps> --refit refit.txt --reference-n 29612,99432 \
+  --weight-n 29612 --out replay-inputs.json  # unapproved draft
+pixi run -e dev python $H replay --inputs replay-inputs.json --inputs-sha256 <sha256> \
+  --out replay.json
+```
+
+It has been run only on the synthetic fixtures of `tests/test_completion_calibration.py`.
+
+---
+
 ### `benchmark_completion_calibration.py` (#579)
 
 Calibrates Reference Completion on the Pan-UKB EUR panel against the fit size. On real

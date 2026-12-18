@@ -1,0 +1,1822 @@
+"""Calibration of variable-N Reference Completion with held-out observed associations
+(opengwas/opengwasdb#595; protocol `notes/595-protocol.md` of the #579 orchestration).
+
+For each selected Analysis and LD block of an Observed-Only release, a fifth of the
+observed rows is hidden (`_variable_n_holdout.holdout`). The production completion
+(`completion.block.run_block`) then imputes them through the pinned production Dense reader,
+with the rows masked (`masking_reader`). This runs under the old reference-N rule
+(`sample_size`) and the corrected one (the largest N stored over both components), on the
+same holdouts. The fills are compared with the hidden truths (`_variable_n_holdout`'s
+measures).
+
+Nothing here changes the approved model: the fit, gate, score basis, floor, cap and tags are
+production's. The default tolerances are the owner-approved ones (17 Dec 2026). The verdict is
+offered for the owner to agree.
+
+Evaluation of real Stores is gated (`evaluate`, `_variable_n_plan.load_plan` and
+`verify_store`). The plan, drawn under `PROTOCOL_595`, is read once under its sha256 and
+must be complete, approved and the protocol's, at the running committed engine revision;
+each release, drawn again, must give the plan's content digests and selection. Until the owner
+approves the inputs (protocol §11), the harness is exercised only on synthetic fixtures
+(`tests/test_completion_calibration.py`), under a synthetic protocol passed to `main`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from benchmarks._artifact import package_fingerprint
+from benchmarks._calibration_shared import BINS, band_r2, git_rev
+from benchmarks._variable_n_holdout import (
+    OUTCOMES,
+    SCHEMES,
+    ClusterIndex,
+    HeldOut,
+    Tolerances,
+    band_calibration,
+    beta_by_maf,
+    beta_summary,
+    classify,
+    cluster_interval,
+    cluster_intervals,
+    complete,
+    effective_n_ratio,
+    gate_evidence,
+    holdout,
+    holdout_rng,
+    imputed_z_tilde,
+    interval_coverage,
+    masking_reader,
+    se_ratio,
+    signal_counts,
+    strict_json,
+    t6_evidence,
+    true_z_tilde,
+    uncertain,
+    verdict,
+    weighted_error,
+    worst,
+)
+from benchmarks._variable_n_plan import (
+    PROTOCOL_595,
+    Census,
+    PlanRefused,
+    Protocol,
+    StoreProtocol,
+    draw_selection,
+    input_digests,
+    load_plan,
+    release_digest,
+    require_coverage,
+    require_redrawn,
+)
+from opengwasdb.completion import impute
+from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
+from opengwasdb.completion.block import (
+    REGION_CAP_BP,
+    BlockReaderFactory,
+    ObservedRead,
+    ObservedReader,
+    ScoringPlan,
+    _Observed,
+    _ReferenceScale,
+    run_block,
+)
+from opengwasdb.completion.checkpoint import BlockCompletionResult
+from opengwasdb.completion.genome import CompletionGenome, completion_genome
+from opengwasdb.completion.impute import impute_z_block, min_observed_points
+from opengwasdb.completion.ld_panel import (
+    BoundPanel,
+    LDBlock,
+    bound_cpra_panel,
+    ceded_at_end,
+    open_panel_indel_reference,
+    panel_chromosomes,
+    panel_tables,
+)
+from opengwasdb.completion.not_imputed import impute_set
+from opengwasdb.completion.prepared_panel import cpra_blocks
+from opengwasdb.encoding.r2_pred import R2_NONE, decode_r2
+from opengwasdb.index.release_index import QUALITY_COUNTS, ReleaseIndex
+
+# The pinned production Dense reader and row matching (protocol §3, decision D5): private
+# to `layouts.dense.complete`, read here exactly as a completion reads them, and held to
+# production by the parity test.
+from opengwasdb.layouts.dense.complete import (
+    _block_sample_sizes,
+    _BlockTask,
+    _make_reader,
+    _match_source_rows,
+    observed_maf_floor_of,
+)
+from opengwasdb.model.analyses import Analysis, read_analysis_records
+from opengwasdb.model.digests import compute_file_sha256
+from opengwasdb.model.ld_panel_files import bound_panel_inputs
+from opengwasdb.store.largest_sample_size import (
+    grid_largest_sample_sizes,
+    larger_sample_sizes,
+    sequence_largest_sample_sizes,
+)
+from opengwasdb.store.observed_maf_floor import (
+    ObservedMafFloors,
+    below_floor,
+    panel_maf,
+    recorded_floors,
+)
+from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
+from opengwasdb.store_reader.hybrid import dense_component_path
+from opengwasdb.store_reader.stats import association_statistics
+
+#: The two reference-N rules compared on identical holdouts: ``old``, every Analysis at its
+#: ``sample_size``; ``corrected``, an Analysis that keeps per-variant N at its largest
+#: stored N over both components (#587).
+RULES = ("old", "corrected")
+#: A pair (Analysis, block) with fewer eligible observed rows is not held out, and counted;
+#: evaluation sets the protocol's (`Protocol.min_eligible`).
+MIN_ELIGIBLE = PROTOCOL_595.min_eligible
+
+
+@dataclass(frozen=True)
+class StoreInput:
+    """One Observed-Only release and the panel its production completion read."""
+
+    label: str
+    root: Path
+    ld_dir: Path
+    ancestry: str
+    byte_genome: Path
+    #: The Pan-UKB EUR cap (200); None for an uncapped panel (HGDP+1kGP).
+    max_components: int | None
+    min_cor: float = 0.7
+    thresh: float = 0.9
+    #: The Analyses production's completion leaves Observed-Only by name, with reasons
+    #: (`not_imputed.impute_set`, `--not-imputed`); none named, the ancestry filter alone.
+    not_imputed: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class BlockRun:
+    """One block completed under one rule and scheme: production's result, the rows hidden
+    and their truths, and the pairs not held out (analysis_index, eligible rows, reason):
+    too few eligible rows, or too few tags left once masked (protocol §5)."""
+
+    block: LDBlock
+    rule: str
+    scheme: str | None
+    result: BlockCompletionResult
+    held: list[HeldOut]
+    ineligible: list[tuple[int, int, str]] = field(default_factory=list)
+    #: Each completed Analysis's reference N and observed MAF floor under this rule.
+    reference_n: dict[int, float] = field(default_factory=dict)
+    floors: dict[int, float] = field(default_factory=dict)
+    #: The Analyses whose fit returned none (`fits_returning_none`): no r, as production
+    #: records a fit with an undefined r, but its own outcome (protocol §7).
+    fit_none: set[int] = field(default_factory=set)
+
+
+@contextmanager
+def fits_returning_none(seen: Callable[[], None]) -> Iterator[None]:
+    """Production's elastic net (`impute.elastic_net_impute`, which `impute_z_block` calls)
+    watched while a block completes: ``seen`` is called each time it returns none. Its
+    results pass through untouched; production records none and an undefined r alike."""
+    real = impute.elastic_net_impute
+
+    def watched(*args: Any, **kwargs: Any) -> np.ndarray | None:
+        out = real(*args, **kwargs)
+        if out is None:
+            seen()
+        return out
+
+    impute.elastic_net_impute = watched
+    try:
+        yield
+    finally:
+        impute.elastic_net_impute = real
+
+
+class Harness:
+    """A release opened for holdouts: its Dense source, gated panel and genome, and each
+    rule's scoring plan, built by the production owners."""
+
+    def __init__(
+        self, store: StoreInput, dense: Path, genome: CompletionGenome, bound: BoundPanel,
+        analyses: list[Analysis], plans: dict[str, ScoringPlan], floors: ObservedMafFloors,
+    ) -> None:
+        self.store, self.dense, self.genome, self.bound = store, dense, genome, bound
+        self.hybrid = dense != Path(store.root)
+        self.analyses, self.plans, self.floors = analyses, plans, floors
+        self._index = {a.analysis_id: i for i, a in enumerate(analyses)}
+        #: Pairs with fewer eligible rows are not held out (protocol §5); a plan may set it.
+        self.min_eligible = MIN_ELIGIBLE
+        self._chromosomes: dict[str, tuple[dict[str, LDBlock], dict[str, frozenset[str]]]] = {}
+        self._stored: dict[str, dict[int, np.ndarray] | None] = {}
+
+    def analysis_index(self, analysis_id: str) -> int:
+        return self._index[analysis_id]
+
+    def variant_level(self, ai: int) -> bool:
+        return self.analyses[ai].sample_size_scope == "variant_level"
+
+    def block_ids(self) -> list[str]:
+        """Every block the gated panel declares, in chromosome order."""
+        ld, anc, opened = self.store.ld_dir, self.store.ancestry, self.bound.opened
+        return [
+            f"{chrom}/{table.stem}"
+            for chrom in panel_chromosomes(ld, anc, opened)
+            for table in panel_tables(ld, anc, chrom, opened)
+        ]
+
+    def _chromosome(self, chrom: str) -> tuple[dict[str, LDBlock], dict[str, frozenset[str]]]:
+        """A chromosome's blocks keyed as production keys them, and the variants each cedes
+        to the next (`ceded_at_end`, over the whole chromosome as the planner does)."""
+        if chrom not in self._chromosomes:
+            ld = Path(self.store.ld_dir)
+            with open_panel_indel_reference(ld / self.store.ancestry) as indels:
+                blocks = list(cpra_blocks(
+                    None, ld, self.store.ancestry, chrom, self.genome.handle,
+                    indel_reference=indels, panel=self.bound.opened,
+                ))
+            self._chromosomes[chrom] = (
+                {b.block_id: b for b in blocks}, dict(ceded_at_end(blocks))
+            )
+        return self._chromosomes[chrom]
+
+    def complete(
+        self, analysis_ids: Sequence[str], block_ids: Sequence[str], rule: str,
+        scheme: str | None, *, z_scale: float = 1.0,
+    ) -> Iterator[BlockRun]:
+        """Each block completed for ``analysis_ids`` under ``rule``, with ``scheme``'s
+        holdout hidden (None: nothing hidden). ``z_scale`` multiplies every observed z, so
+        z~ by the same factor with the weights unchanged: the gate's z-scale sensitivity
+        (protocol §9), never an accuracy run."""
+        if rule not in RULES:
+            raise ValueError(f"reference-N rule {rule!r} is not one of {RULES}")
+        selected = [self.analysis_index(a) for a in analysis_ids]
+        plan = self.plans[rule]
+        not_completed = [a for a, i in zip(analysis_ids, selected, strict=True)
+                         if i not in plan.reference_n]
+        if not_completed:
+            raise ValueError(
+                f"{self.store.label}: {not_completed} are not completed by production "
+                "(ancestry filter): a holdout of them measures nothing production imputes"
+            )
+        for block_id in block_ids:
+            blocks, ceded = self._chromosome(block_id.split("/", 1)[0])
+            yield self._run(blocks[block_id], ceded.get(block_id, frozenset()), selected,
+                            rule, scheme, z_scale)
+
+    def _task(self, block: LDBlock, ceded: frozenset[str], selected: list[int], rule: str
+              ) -> _BlockTask:
+        return _BlockTask(
+            tsv_path=block.tsv_path, source_path=self.dense, min_cor=self.store.min_cor,
+            thresh=self.store.thresh, checkpoint_path=Path("/nonexistent"), placement=None,
+            ceded=ceded, scoring=self.plans[rule].block(block.block_id, selected),
+            max_components=self.store.max_components, panel=self.bound.opened,
+        )
+
+    def position(self, block_id: str) -> tuple[int, int, int]:
+        """A block's place in the genome: its chromosome's rank in the panel, its start and
+        its end (the signal stratum's tie-break, protocol §5)."""
+        chrom = block_id.split("/", 1)[0]
+        block = self._chromosome(chrom)[0][block_id]
+        ranks = {c: k for k, c in enumerate(panel_chromosomes(
+            self.store.ld_dir, self.store.ancestry, self.bound.opened))}
+        return ranks[chrom], int(block.start_bp), int(block.end_bp)
+
+    def observed_peaks(
+        self, analysis_ids: Sequence[str], block_ids: Sequence[str]
+    ) -> dict[str, dict[str, float]]:
+        """Each Analysis's largest observed |z| in each block, read by the pinned reader, for
+        the signal stratum (protocol §5): one read of every block named, and no fit."""
+        index = {a: self.analysis_index(a) for a in analysis_ids}
+        peaks: dict[str, dict[str, float]] = {a: {} for a in analysis_ids}
+        for block_id in block_ids:
+            blocks, ceded = self._chromosome(block_id.split("/", 1)[0])
+            block = blocks[block_id]
+            task = self._task(block, ceded.get(block_id, frozenset()), list(index.values()),
+                              "corrected")
+            _, read = _make_reader(task)(block, block.alids)
+            for analysis_id, ai in index.items():
+                z = read(ai)[0]
+                if np.isfinite(z).any():
+                    peaks[analysis_id][block_id] = float(np.nanmax(np.abs(z)))
+        return peaks
+
+    def _run(
+        self, block: LDBlock, ceded: frozenset[str], selected: list[int], rule: str,
+        scheme: str | None, z_scale: float = 1.0,
+    ) -> BlockRun:
+        task = self._task(block, ceded, selected, rule)
+        scoring = task.scoring
+        assert scoring is not None
+        run = BlockRun(
+            block, rule, scheme, BlockCompletionResult(block.block_id, []), [],
+            reference_n={i: scoring.reference_n.of(i) for i in selected},
+            floors={i: self.floors.of(i) for i in selected},
+        )
+        if block.block_id not in self._stored:
+            self._stored[block.block_id] = self._stored_n(block.alids)
+        stored = self._stored[block.block_id]
+        eaf = block.eaf_for_a1()
+        named = np.array([a is not None and a not in ceded for a in block.alids], dtype=bool)
+
+        reading: list[int] = []
+
+        def choose(blk: LDBlock, ai: int, read: ObservedRead) -> np.ndarray:
+            # Production reads an Analysis, then fits it, before reading the next.
+            reading[:] = [ai]
+            if scheme is None:
+                return np.empty(0, dtype=np.int64)
+            ok = np.isfinite(read[0]) & np.isfinite(read[1]) & named & (eaf > 0) & (eaf < 1)
+            if stored is not None and ai in stored:
+                ok &= np.isfinite(stored[ai])
+            eligible = np.flatnonzero(ok)
+            if len(eligible) < self.min_eligible:
+                run.ineligible.append((ai, len(eligible), "eligible rows"))
+                return np.empty(0, dtype=np.int64)
+            key = (self.store.label, self.analyses[ai].analysis_id, blk.block_id, scheme)
+            held = holdout(eligible, scheme, holdout_rng(*key))
+            if int(np.isfinite(read[0]).sum()) - len(held) < min_observed_points():
+                run.ineligible.append((ai, len(eligible), "tags after masking"))
+                return np.empty(0, dtype=np.int64)
+            return held
+
+        reader = _make_reader(task)
+        if z_scale != 1.0:
+            reader = _scaled(reader, z_scale)
+        with fits_returning_none(lambda: run.fit_none.update(reading)):
+            result = run_block(
+                block.tsv_path, self.store.thresh, self.store.min_cor, REGION_CAP_BP,
+                masking_reader(reader, choose, run.held),
+                ceded=lambda _analysis: ceded, prepared=block, panel=self.bound.opened,
+                scoring=scoring, max_components=self.store.max_components,
+            )
+        if result is None:
+            raise ValueError(f"LD block {block.block_id} did not load (run_block gave None)")
+        rows = {q.analysis_index for q in result.quality_rows}
+        if not rows:
+            raise ValueError(
+                f"LD block {block.block_id}: its eigensystem did not load (run_block's empty "
+                "result); its pairs would drop out of every denominator"
+            )
+        missing = [self.analyses[ai].analysis_id for ai in selected if ai not in rows]
+        if missing:
+            raise ValueError(f"LD block {block.block_id}: no completion row for {missing}")
+        if scheme is not None:
+            reached = {h.analysis_index for h in run.held} | {i for i, *_ in run.ineligible}
+            unread = [self.analyses[ai].analysis_id for ai in selected if ai not in reached]
+            if unread:
+                raise ValueError(f"LD block {block.block_id}: {unread} never reached the reader")
+        run.result = result
+        return run
+
+    def _stored_n(self, alids: list[str | None]) -> dict[int, np.ndarray] | None:
+        """Each `variant_level` Analysis's stored N at the block's rows, before production's
+        reader gives a tag missing N its reference N: a target needs its own."""
+        source = open_store(self.dense)
+        group = source.arrays(mode="r")
+        matched = _match_source_rows(self.dense, alids)
+        return _block_sample_sizes(
+            group, source.manifest.encoding, int(group["z"].shape[0]), matched, len(alids)
+        )
+
+
+def _scaled(make_reader: BlockReaderFactory, c: float) -> BlockReaderFactory:
+    """``make_reader`` with every observed z multiplied by ``c``; SE and N unchanged."""
+
+    def factory(
+        block: LDBlock, alids: list[str | None]
+    ) -> tuple[Iterable[int], ObservedReader]:
+        indices, read = make_reader(block, alids)
+
+        def scaled(ai: int) -> ObservedRead:
+            arrays = read(ai)
+            if len(arrays) == 3:
+                return arrays[0] * c, arrays[1], arrays[2]
+            return arrays[0] * c, arrays[1]
+
+        return indices, scaled
+
+    return factory
+
+
+def _floors(root: Path, dense_store: OpenGWASDBStore, hybrid: bool) -> ObservedMafFloors:
+    """Production's floors: a Dense release's (`observed_maf_floor_of`); a Hybrid's as its
+    build recorded them over both components (#568). A Hybrid recording none is refused
+    rather than floored over its Dense Component alone."""
+    if not hybrid:
+        return observed_maf_floor_of(dense_store)
+    recorded = recorded_floors(read_analysis_records(root / "analyses.tsv"))
+    if recorded is None:
+        raise ValueError(f"{root}: a Hybrid whose analyses.tsv records no observed MAF floors")
+    return recorded
+
+
+@contextmanager
+def open_harness(store: StoreInput) -> Iterator[Harness]:
+    """``store`` opened as its production completion opens it. The genome is verified
+    against the release, the panel is gated under its bound inputs, and each rule's
+    `ScoringPlan` is read for the Analyses production imputes: the ancestry filter's, less
+    those named not imputed (`impute_set`, which refuses a name it cannot honour)."""
+    root = Path(store.root)
+    release = open_store(root)
+    if release.manifest.completion_state is not CompletionState.OBSERVED_ONLY:
+        raise ValueError(
+            f"{root} is {release.manifest.completion_state.value}: its observed cells include "
+            "a completion's (a Hybrid's crossover), which were never tags; hold out on the "
+            "Observed-Only release"
+        )
+    hybrid = release.manifest.primary_layout is PrimaryStorageLayout.HYBRID
+    dense = dense_component_path(root) if hybrid else root
+    source = open_store(dense)
+    analyses = read_analysis_records(source.analyses_path)
+    rows = read_analyses(source.analyses_path).rows
+    # As the completion decides (`complete_hybrid_store`'s `_NotImputed.of`).
+    impute = (impute_set(rows, store.ancestry, store.not_imputed) if store.not_imputed
+              else derive_impute_analysis_ids(rows, store.ancestry))
+    completed = [(i, a) for i, a in enumerate(analyses)
+                 if impute is None or a.analysis_id in impute]
+    floors = _floors(root, source, hybrid)
+    largest = larger_sample_sizes(
+        grid_largest_sample_sizes(source), sequence_largest_sample_sizes(root) if hybrid else None
+    )
+    with ExitStack() as stack:
+        genome = stack.enter_context(
+            completion_genome(source.manifest, store.byte_genome, source=f"calibration {root}")
+        )
+        if genome is None:
+            raise ValueError(f"{root}: the harness reads 0.4.0 releases only")
+        bound = bound_cpra_panel(store.ld_dir, store.ancestry, genome.handle)
+        stack.enter_context(bound_panel_inputs(bound.inputs))
+        plans = {
+            "old": ScoringPlan.read(completed, bound.opened, floors, {}),
+            "corrected": ScoringPlan.read(completed, bound.opened, floors, largest),
+        }
+        yield Harness(store, dense, genome, bound, analyses, plans, floors)
+
+
+# ── Evaluation (protocol §6-§9) ──────────────────────────────────────────────────────────
+
+#: One hidden target under one rule and scheme: its truth, what became of it and its fill.
+#: A structured row, so a target's columns cannot fall out of step. ``code`` is `R2_NONE`
+#: for a target production did not fill; ``n_obs`` is the reference N for an Analysis
+#: without N (protocol §7: its truth is its z).
+TARGET_DTYPE = np.dtype([
+    ("rule", "U9"), ("scheme", "U10"), ("block_set", "U1"), ("klass", "U1"),
+    ("ai", np.int32), ("block_id", "U96"), ("row", np.int64),
+    ("z_obs", np.float64), ("se_obs", np.float64), ("n_obs", np.float64),
+    ("n_ref", np.float64), ("z_tilde_obs", np.float64), ("maf", np.float64),
+    ("outcome", "U11"), ("fill_z", np.float64), ("fill_se", np.float64),
+    ("code", np.uint8), ("pearson_r", np.float64),
+    # Set once per target by `summarize` (`_derived`), never in a bootstrap draw.
+    ("r2", np.float64), ("z_tilde_imp", np.float64), ("beta_imp", np.float64),
+    ("beta_obs", np.float64),
+])
+#: The classes the verdict reads (variable N) and the controls, reported beside it.
+GROUPS = {"variable_n": ("A", "B"), "controls": ("C",)}
+#: Who T6 is judged on (protocol §8): stated with every result.
+SIGNAL_POPULATION = (
+    "T6: the corrected rule, classes A and B, full-N targets (n_obs / N_ref at least "
+    "Tolerances.full_n), panel MAF at least Tolerances.maf_min, random (R) and signal (S) "
+    "blocks together, each scheme on its own hits; every other cell is reported only"
+)
+
+
+def target_rows(
+    run: BlockRun, classes: Mapping[int, str], block_set: str, min_cor: float
+) -> np.ndarray:
+    """One run's hidden targets (`TARGET_DTYPE`): each truth as read before it was hidden,
+    on the reference-N scale (`true_z_tilde`), and what production made of it (`classify`):
+    its fill, matched by block row, the floor it was skipped below (`below_floor`, on the
+    panel frequency as production rounds it), or why it was not filled."""
+    quality = {q.analysis_index: q for q in run.result.quality_rows}
+    fills = run.result.fills
+    eaf = run.block.eaf_for_a1()
+    maf = panel_maf(eaf)
+    parts: list[np.ndarray] = []
+    for h in run.held:
+        ai, rows, q = h.analysis_index, h.rows, quality[h.analysis_index]
+        mine = fills[fills["analysis_index"] == ai]
+        at = {int(i): k for k, i in enumerate(mine["local_index"])}
+        floor = run.floors[ai]
+        below = rows[below_floor(eaf[rows], floor)] if floor is not None else rows[:0]
+        outcome = classify(rows, mine["local_index"], below, q.pearson_r,
+                           q.r2_pred_scoring is not None, min_cor, fit_none=ai in run.fit_none)
+        part = np.zeros(len(rows), dtype=TARGET_DTYPE)
+        part["rule"], part["scheme"], part["block_set"] = run.rule, run.scheme, block_set
+        part["klass"], part["ai"], part["block_id"] = classes[ai], ai, run.block.block_id
+        part["row"], part["z_obs"], part["se_obs"] = rows, h.z, h.se
+        n_ref = run.reference_n[ai]
+        part["n_obs"] = n_ref if h.n is None else h.n
+        part["n_ref"] = n_ref
+        part["z_tilde_obs"] = true_z_tilde(h.z, h.n, n_ref)
+        part["maf"], part["outcome"] = maf[rows], outcome
+        part["pearson_r"] = np.nan if q.pearson_r is None else q.pearson_r
+        part["fill_z"], part["fill_se"], part["code"] = np.nan, np.nan, R2_NONE
+        for k, row in enumerate(rows):
+            if outcome[k] == "filled":
+                f = mine[at[int(row)]]
+                part["fill_z"][k], part["fill_se"][k], part["code"][k] = (
+                    f["z"], f["se"], f["r2_code"])
+        parts.append(part)
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=TARGET_DTYPE)
+
+
+def control_mismatches(
+    old: Sequence[BlockRun], corrected: Sequence[BlockRun], controls: Mapping[int, str]
+) -> tuple[list[str], dict[str, int]]:
+    """The controls (classes B and C, ``controls`` by Analysis index) whose fills or r differ
+    between the rules on the same block and holdout, each a harness fault since neither rule
+    changes their N; and, by class, how many control pairs were compared informatively: a
+    defined r and a fill at a hidden target, the same under both rules. A pair with nothing
+    held out, no r or no prediction at a hidden target compares nothing and is not counted.
+    The two rules' holdouts must be the same pairs, or the runs are refused as unpaired."""
+    out: list[str] = []
+    compared = dict.fromkeys(sorted(set(controls.values())), 0)
+    for a, b in zip(old, corrected, strict=True):
+        held = {h.analysis_index: h.rows for h in a.held}
+        if ((a.block.block_id, a.scheme) != (b.block.block_id, b.scheme)
+                or {k: v.tobytes() for k, v in held.items()}
+                != {h.analysis_index: h.rows.tobytes() for h in b.held}):
+            raise ValueError(f"unpaired runs {a.block.block_id} {a.scheme}, {b.block.block_id}")
+        qa = {q.analysis_index: q for q in a.result.quality_rows}
+        qb = {q.analysis_index: q for q in b.result.quality_rows}
+        for ai, klass in controls.items():
+            fa = a.result.fills[a.result.fills["analysis_index"] == ai]
+            fb = b.result.fills[b.result.fills["analysis_index"] == ai]
+            if fa.tobytes() != fb.tobytes() or qa[ai] != qb[ai]:
+                out.append(f"{a.block.block_id} {a.scheme} Analysis {ai}")
+            r = qa[ai].pearson_r
+            compared[klass] += bool(ai in held and r is not None and np.isfinite(r)
+                                    and np.isin(fa["local_index"], held.get(ai, [])).any())
+    return out, compared
+
+
+def control_evidence(compared: Mapping[str, Mapping[str, int]]) -> bool | None:
+    """Whether the controls showed the rules identical: True only once, in every scheme,
+    pairs of both class B and class C were compared informatively (`control_mismatches`;
+    a mismatch stops the run before here); else absent (None)."""
+    shown = all(compared.get(s, {}).get(k, 0) > 0 for s in SCHEMES for k in ("B", "C"))
+    return True if shown else None
+
+
+def _clusters(t: np.ndarray) -> np.ndarray:
+    return np.char.add(np.char.add(t["block_id"], "|"), t["ai"].astype(str))
+
+
+def _strata(t: np.ndarray, tol: Tolerances) -> dict[str, np.ndarray]:
+    """N strata by n_obs / N_ref (protocol §7): full-N, the verdict's (decision D2, owner
+    ruling), then from 0.5, then below, reported only."""
+    share = t["n_obs"] / t["n_ref"]
+    return {"full": share >= tol.full_n, "mid": (share >= 0.5) & (share < tol.full_n),
+            "low": share < 0.5}
+
+
+#: The predicted-r2 range each gate past T1 and T2 judges (protocol §8), [lo, hi).
+GATE_RANGES = {"T3": (0.5, 2.0), "T4": (0.8, 2.0), "T5_high": (0.8, 2.0),
+               "T5_mid": (0.6, 0.8)}
+
+
+def _derived(t: np.ndarray) -> np.ndarray:
+    """``t`` with each target's derived columns set once: its predicted r2 (`decode_r2`)
+    and imputed z~ (`imputed_z_tilde`) where filled, and its observed and imputed beta by
+    the Store Reader's `association_statistics`."""
+    t = t.copy()
+    filled = t["outcome"] == "filled"
+    t["r2"] = t["z_tilde_imp"] = t["beta_imp"] = np.nan
+    t["r2"][filled] = decode_r2(t["code"][filled])
+    t["z_tilde_imp"][filled] = imputed_z_tilde(t["fill_z"][filled], t["code"][filled])
+    t["beta_imp"][filled] = association_statistics(t["fill_z"][filled],
+                                                   t["fill_se"][filled]).beta
+    t["beta_obs"] = association_statistics(t["z_obs"], t["se_obs"]).beta
+    return t
+
+
+def _values(c: np.ndarray, judged: Sequence[float]) -> dict[str, float | None]:
+    """The T measures of the filled, common targets ``c`` (`_derived`): each judged band's
+    overstatement (``over_<lo>``), their weighted mean error, median rho, beta slope and both
+    interval coverages; None for each that does not exist."""
+    r2, imp = c["r2"], c["z_tilde_imp"]
+    out: dict[str, float | None] = {}
+    sizes = []
+    for lo in judged:
+        hi = BINS[BINS.index(lo) + 1]
+        m = (r2 >= lo) & (r2 < hi)
+        predicted, achieved = band_r2(r2[m], imp[m], c["z_tilde_obs"][m]) if m.any() else (
+            None, float("nan"))
+        over = predicted - achieved if predicted is not None and np.isfinite(achieved) else None
+        out[f"over_{lo}"] = over
+        sizes.append((int(m.sum()), over))
+    out["error"] = weighted_error(sizes)
+    rho = se_ratio(c["fill_se"], r2, c["se_obs"], c["n_obs"], c["n_ref"])
+    beta_imp, beta_obs = c["beta_imp"], c["beta_obs"]
+    within = {g: (r2 >= lo) & (r2 < hi) for g, (lo, hi) in GATE_RANGES.items()}
+    out["median_rho"] = float(np.median(rho[within["T3"]])) if within["T3"].any() else None
+    out["slope"] = beta_summary(beta_imp[within["T4"]], beta_obs[within["T4"]])["slope"]
+    for part, key in (("T5_high", "coverage_high"), ("T5_mid", "coverage_mid")):
+        m = within[part]
+        out[key] = interval_coverage(beta_imp[m], beta_obs[m], c["fill_se"][m])["share"]
+    return out
+
+
+def scheme_measures(
+    t: np.ndarray, tol: Tolerances, scheme: str, production_share: Mapping[float, float] | None,
+    rng: np.random.Generator | None, required: Collection[float] = (),
+) -> dict[str, Any]:
+    """T1-T5 for one scheme's targets ``t`` (one rule, group and stratum, random blocks):
+    the measures on its filled targets at panel MAF from `Tolerances.maf_min`, beta by MAF
+    bin over every filled target, and, for the verdict's cell (``rng`` given), an interval
+    of each T measure over `Tolerances.bootstrap_draws` cluster-bootstrap draws and whether
+    each failure is uncertain.
+
+    Every gate is judged on its own targets only when they are enough (`gate_evidence`):
+    each band of T1, and T3, T4 and each part of T5 on its predicted-r2 range
+    (`GATE_RANGES`); fewer is inconclusive, never a pass or a fail. In the verdict's cell a
+    gate passing at its point estimate is inconclusive unless its interval is `complete`.
+    ``required`` names the bands that called for the extension (`band_calibration`)."""
+    filled = t[t["outcome"] == "filled"]
+    c = filled[filled["maf"] >= tol.maf_min]
+    r2 = c["r2"]
+    clusters = _clusters(c)
+    bands = band_calibration(r2, c["z_tilde_imp"], c["z_tilde_obs"], clusters, c["ai"], tol,
+                             scheme, production_share,
+                             effective_n_ratio(c["code"], c["n_ref"], c["n_obs"]), required)
+    judged = [b["lo"] for b in bands["bands"] if b["status"] in ("pass", "fail")]
+    point = _values(c, judged)
+    beta_imp, beta_obs = c["beta_imp"], c["beta_obs"]
+    within = {g: (r2 >= lo) & (r2 < hi) for g, (lo, hi) in GATE_RANGES.items()}
+    gates = {g: gate_evidence(clusters[m], c["ai"][m], tol) for g, m in within.items()}
+    index = ClusterIndex(clusters)
+    keys = [*(f"over_{lo}" for lo in judged), "error", "median_rho", "slope",
+            "coverage_high", "coverage_mid"]
+    draws = 0 if rng is None else tol.bootstrap_draws
+    intervals = cluster_intervals(lambda p: _values(c[index.rows(p)], judged), keys,
+                                  index.size, draws, rng or np.random.default_rng(0))
+    status = {
+        "T1": bands["T1"], "T2": bands["T2"],
+        "T3": _within(point["median_rho"], tol.se_ratio),
+        "T4": _within(point["slope"], tol.beta_slope),
+        "T5_high": _within(point["coverage_high"], (tol.coverage_high, 1.0)),
+        "T5_mid": _within(point["coverage_mid"], (tol.coverage_mid, 1.0)),
+    }
+    for g, evidence in gates.items():
+        if not evidence["enough"]:
+            status[g] = "inconclusive"
+    if rng is not None:
+        needs = {"T1": [f"over_{lo}" for lo in judged], "T2": ["error"], "T3": ["median_rho"],
+                 "T4": ["slope"], "T5_high": ["coverage_high"], "T5_mid": ["coverage_mid"]}
+        for g, names in needs.items():
+            if status[g] == "pass" and not all(complete(intervals[k]) for k in names):
+                status[g] = "inconclusive"
+    status["T5"] = worst([status["T5_high"], status["T5_mid"]])
+    out = {
+        "targets": int(len(t)), "filled": int(len(filled)), "common": int(len(c)),
+        "clusters": index.size, "bands": bands["bands"], "extend": bands["extend"],
+        "error": bands["error"], "median_rho": point["median_rho"],
+        "beta": beta_summary(beta_imp[within["T4"]], beta_obs[within["T4"]]),
+        "beta_by_maf": beta_by_maf(filled["beta_imp"], filled["beta_obs"], filled["maf"]),
+        "coverage_high": interval_coverage(beta_imp[within["T5_high"]],
+                                           beta_obs[within["T5_high"]],
+                                           c["fill_se"][within["T5_high"]]),
+        "coverage_mid": interval_coverage(beta_imp[within["T5_mid"]],
+                                          beta_obs[within["T5_mid"]],
+                                          c["fill_se"][within["T5_mid"]]),
+        "gates": gates, **status, "intervals": intervals,
+    }
+    out["uncertain"] = _uncertainty(out, intervals, tol, scheme, judged)
+    return out
+
+
+def _minus(a: float | None, b: float | None) -> float | None:
+    """``a - b``, None where either is."""
+    return None if a is None or b is None else a - b
+
+
+def _within(value: float | None, bounds: tuple[float, float]) -> str:
+    if value is None:
+        return "absent"
+    return "pass" if bounds[0] <= value <= bounds[1] else "fail"
+
+
+def _uncertainty(
+    m: Mapping[str, Any], intervals: Mapping[str, Any], tol: Tolerances, scheme: str,
+    judged: Sequence[float],
+) -> dict[str, bool | None]:
+    """For each failing T measure, whether its interval reaches its pass region (protocol
+    §8, `uncertain`); a T with several failing parts is uncertain only if each is."""
+
+    def label(parts: list[bool | None]) -> bool | None:
+        return None if not parts or None in parts else all(parts)
+
+    bands = {b["lo"]: b for b in m["bands"]}
+    out: dict[str, bool | None] = {}
+    if m["T1"] == "fail":
+        out["T1"] = label([uncertain(intervals[f"over_{lo}"], -tol.under, bands[lo]["limit"])
+                           for lo in judged if bands[lo]["status"] == "fail"])
+    if m["T2"] == "fail":
+        out["T2"] = uncertain(intervals["error"], None, tol.error[scheme])
+    if m["T3"] == "fail":
+        out["T3"] = uncertain(intervals["median_rho"], *tol.se_ratio)
+    if m["T4"] == "fail":
+        out["T4"] = uncertain(intervals["slope"], *tol.beta_slope)
+    if m["T5"] == "fail":
+        out["T5"] = label([
+            uncertain(intervals[key], floor, None)
+            for part, key, floor in (("T5_high", "coverage_high", tol.coverage_high),
+                                     ("T5_mid", "coverage_mid", tol.coverage_mid))
+            if m[part] == "fail"
+        ])
+    return out
+
+
+def fill_coverage(t: np.ndarray) -> list[dict[str, Any]]:
+    """Each (rule, scheme, block set, class)'s hidden targets by outcome, beside their
+    denominator: fill coverage, apart from interval coverage."""
+    out = []
+    keys = sorted({(str(r["rule"]), str(r["scheme"]), str(r["block_set"]), str(r["klass"]))
+                   for r in t})
+    for rule, scheme, block_set, klass in keys:
+        m = ((t["rule"] == rule) & (t["scheme"] == scheme) & (t["block_set"] == block_set)
+             & (t["klass"] == klass))
+        counts = {o: int(np.sum(t["outcome"][m] == o)) for o in OUTCOMES}
+        if sum(counts.values()) != int(m.sum()):
+            raise ValueError(f"{rule} {scheme} {block_set} {klass}: an outcome is unknown")
+        out.append({"rule": rule, "scheme": scheme, "block_set": block_set, "class": klass,
+                    "targets": int(m.sum()), **counts})
+    return out
+
+
+def signal_summary(
+    t: np.ndarray, tol: Tolerances, draws: int, rng: np.random.Generator
+) -> dict[str, Any]:
+    """Signal errors in every cell (rule, scheme, block set, group, N stratum) of the
+    targets at panel MAF from `Tolerances.maf_min`, each with its denominators, and T6 as
+    `SIGNAL_POPULATION` defines it, each scheme on its own, with an interval of each
+    scheme's false share."""
+    common = t[t["maf"] >= tol.maf_min]
+    strata = _strata(common, tol)
+    counts: dict[str, Any] = {}
+    for rule in RULES:
+        for scheme in SCHEMES:
+            for block_set in ("R", "S"):
+                for group, classes in GROUPS.items():
+                    for stratum, in_stratum in strata.items():
+                        m = ((common["rule"] == rule) & (common["scheme"] == scheme)
+                             & (common["block_set"] == block_set)
+                             & np.isin(common["klass"], classes) & in_stratum)
+                        c = common[m]
+                        counts[f"{rule}/{scheme}/{block_set}/{group}/{stratum}"] = signal_counts(
+                            c["outcome"] == "filled", c["fill_z"], c["z_obs"], tol)
+    verdict_rows: dict[str, Any] = {}
+    intervals: dict[str, Any] = {}
+    for scheme in SCHEMES:
+        m = ((common["rule"] == "corrected") & (common["scheme"] == scheme)
+             & np.isin(common["klass"], GROUPS["variable_n"]) & strata["full"])
+        c = common[m]
+        verdict_rows[scheme] = signal_counts(c["outcome"] == "filled", c["fill_z"],
+                                             c["z_obs"], tol)
+        index = ClusterIndex(_clusters(c))
+
+        def share(p: np.ndarray, c: np.ndarray = c, index: ClusterIndex = index
+                  ) -> float | None:
+            d = c[index.rows(p)]
+            v = signal_counts(d["outcome"] == "filled", d["fill_z"], d["z_obs"], tol)
+            return v["false_share"]
+
+        intervals[scheme] = cluster_interval(share, index.size, draws, rng)
+    t6 = t6_evidence(verdict_rows, tol)
+    for scheme, status in t6["by_scheme"].items():
+        if status == "pass" and not complete(intervals[scheme]):
+            t6["by_scheme"][scheme] = "inconclusive"
+    t6["T6"] = worst(t6["by_scheme"].values())
+    t6_uncertain = [uncertain(intervals[s], None, tol.false_hit_share)
+                    for s, status in t6["by_scheme"].items() if status == "fail"]
+    return {
+        "population": SIGNAL_POPULATION, "counts": counts,
+        "T6": {**t6, "counts": verdict_rows, "false_share_intervals": intervals,
+               "uncertain": (None if not t6_uncertain or None in t6_uncertain
+                             else all(t6_uncertain))},
+    }
+
+
+#: A target's identity, the same under both rules (the holdouts are identical).
+PAIR_KEY = ("scheme", "block_set", "ai", "block_id", "row")
+#: The paired accuracy measures, each a difference of `_values` on the same targets.
+PAIRED_MEASURES = ("error", "median_rho", "slope", "coverage_high", "coverage_mid")
+
+
+def paired_rules(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The old and corrected rules' targets, each the other's row for row: the same
+    targets (`PAIR_KEY`) in the same order. The two rules hold out the same rows, so any
+    target under one rule alone is a harness fault, refused."""
+    old, new = (t[t["rule"] == r] for r in RULES)
+    old = old[np.argsort(old, order=list(PAIR_KEY), kind="stable")]
+    new = new[np.argsort(new, order=list(PAIR_KEY), kind="stable")]
+    if len(old) != len(new) or not all(np.array_equal(old[k], new[k]) for k in PAIR_KEY):
+        raise ValueError(
+            f"the rules hold out different targets ({len(old)} old, {len(new)} corrected): "
+            "a paired comparison of different targets is not one"
+        )
+    return old, new
+
+
+def _difference(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
+    """Each key's old, corrected and corrected - old (None where either side has none)."""
+    return {k: {"old": old[k], "corrected": new[k], "difference": _minus(new[k], old[k])}
+            for k in old}
+
+
+def paired_summary(
+    t: np.ndarray, tol: Tolerances, draws: int, rng: np.random.Generator
+) -> dict[str, Any]:
+    """Corrected against old on the same targets (protocol §6), by block set, scheme, group
+    and N stratum. A target's stratum is its corrected one in both, so a target that a
+    changed reference N moves between strata is compared with itself; how many moved, and
+    where, is reported (``moved``). In each cell, each rule's fill coverage and signal
+    counts (MAF from `Tolerances.maf_min`), and on random blocks the T measures of the
+    targets both rules filled, each with its difference. The verdict's cell carries an
+    interval of each difference, both rules drawn on the same clusters."""
+    t = t[t["maf"] >= tol.maf_min]
+    old, new = paired_rules(t)
+    before, after = _strata(old, tol), _strata(new, tol)
+    moved: dict[str, int] = {}
+    for a in before:
+        for b in after:
+            count = int(np.sum(before[a] & after[b]))
+            if a != b and count:
+                moved[f"{a}->{b}"] = count
+    cells: dict[str, Any] = {}
+    for block_set in ("R", "S"):
+        for scheme in SCHEMES:
+            for group, classes in GROUPS.items():
+                for stratum, in_stratum in after.items():
+                    m = ((new["block_set"] == block_set) & (new["scheme"] == scheme)
+                         & np.isin(new["klass"], classes) & in_stratum)
+                    o, n = old[m], new[m]
+                    cell: dict[str, Any] = {
+                        "targets": int(m.sum()),
+                        "fill": _difference(
+                            {k: int(np.sum(o["outcome"] == k)) for k in OUTCOMES},
+                            {k: int(np.sum(n["outcome"] == k)) for k in OUTCOMES}),
+                        "signal": _difference(*(
+                            signal_counts(x["outcome"] == "filled", x["fill_z"], x["z_obs"], tol)
+                            for x in (o, n))),
+                    }
+                    if block_set == "R":
+                        verdict_cell = (group, stratum) == ("variable_n", "full")
+                        cell["accuracy"] = _paired_accuracy(
+                            o, n, tol, scheme, draws if verdict_cell else 0, rng)
+                    cells[f"{block_set}/{scheme}/{group}/{stratum}"] = cell
+    return {"moved": moved, "cells": cells}
+
+
+#: The edges of every band and gate range (`BINS`, `GATE_RANGES`): a target in the same
+#: interval of these under both rules is in the same band and the same gate ranges.
+_EDGES = sorted(set(BINS) | {lo for lo, _ in GATE_RANGES.values()})
+
+
+def _membership(r2: np.ndarray) -> np.ndarray:
+    """Each predicted r2's interval of `_EDGES`, by its lower edge."""
+    edges = np.asarray(_EDGES)
+    return edges[np.clip(np.searchsorted(edges, r2, side="right") - 1, 0, len(edges) - 2)]
+
+
+def _band_values(c: np.ndarray) -> dict[str, float | None]:
+    """Every measure of one band's targets ``c`` (`_derived`): its mean predicted and its
+    achieved r2, overstatement, median rho, beta slope and interval coverage."""
+    if not len(c):
+        return dict.fromkeys(("predicted", "achieved", "overstatement", "median_rho", "slope",
+                              "coverage"))
+    predicted, achieved = band_r2(c["r2"], c["z_tilde_imp"], c["z_tilde_obs"])
+    found = _finite(achieved)
+    rho = se_ratio(c["fill_se"], c["r2"], c["se_obs"], c["n_obs"], c["n_ref"])
+    return {"predicted": predicted, "achieved": found,
+            "overstatement": None if found is None else predicted - found,
+            "median_rho": float(np.median(rho)),
+            "slope": beta_summary(c["beta_imp"], c["beta_obs"])["slope"],
+            "coverage": interval_coverage(c["beta_imp"], c["beta_obs"], c["fill_se"])["share"]}
+
+
+def _paired_accuracy(
+    old: np.ndarray, new: np.ndarray, tol: Tolerances, scheme: str, draws: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """The rules compared on the targets both filled, each measure on the targets in the
+    same band and gate ranges under both (`_membership`): a target whose score moves it is
+    counted (``moved``, by band) and compared in none, so a band's difference is never of
+    different targets. Band by band, every measure under each rule and their difference;
+    then the T measures over the bands from 0.5 with enough evidence (`gate_evidence`, the
+    same targets under both). With ``draws``, intervals of the T differences, the same
+    clusters drawn for both rules (the rows are aligned)."""
+    both = (old["outcome"] == "filled") & (new["outcome"] == "filled")
+    was, now = _membership(old["r2"][both]), _membership(new["r2"][both])
+    keep = was == now
+    o, n = old[both][keep], new[both][keep]
+    moved: dict[str, int] = {}
+    for a, b in zip(was[~keep], now[~keep], strict=True):
+        moved[f"{a}->{b}"] = moved.get(f"{a}->{b}", 0) + 1
+    bands: dict[str, Any] = {}
+    judged = []
+    clusters = _clusters(n)
+    for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
+        m = (n["r2"] >= lo) & (n["r2"] < hi)
+        bands[str(lo)] = {"targets": int(m.sum()),
+                          **_difference(_band_values(o[m]), _band_values(n[m]))}
+        if lo >= 0.5 and gate_evidence(clusters[m], n["ai"][m], tol)["enough"]:
+            judged.append(lo)
+    a, b = _values(o, judged), _values(n, judged)
+    out: dict[str, Any] = {
+        "targets": int(both.sum()), "common": int(keep.sum()), "moved": moved,
+        "judged_bands": judged, "bands": bands,
+        "measures": _difference({k: a[k] for k in PAIRED_MEASURES},
+                                {k: b[k] for k in PAIRED_MEASURES}),
+    }
+    index = ClusterIndex(clusters)
+
+    def stat(p: np.ndarray) -> dict[str, float | None]:
+        rows = index.rows(p)
+        x, y = _values(o[rows], judged), _values(n[rows], judged)
+        return {k: _minus(y[k], x[k]) for k in PAIRED_MEASURES}
+
+    out["intervals"] = (cluster_intervals(stat, PAIRED_MEASURES, index.size, draws, rng)
+                        if draws else None)
+    return out
+
+
+def summarize(
+    t: np.ndarray, tol: Tolerances, *, production: Mapping[str, Any],
+    controls_identical: bool | None, inputs_approved: bool | None,
+    ineligible: Sequence[tuple[str, str, str, int, str]], seed: int,
+    required_bands: Mapping[str, Collection[float]] | None = None,
+) -> dict[str, Any]:
+    """One ancestry's results.
+    - Fill coverage of every target, by outcome with its denominator, and every pair not
+      held out, with its reason.
+    - The measures of every cell (rule, scheme, group, N stratum) on random blocks; the
+      verdict's cell is the corrected rule's variable-N classes at full N, per scheme.
+    - Old against corrected on the same targets (`paired_summary`), every cell.
+    - Signal errors in every cell, and T6 (`SIGNAL_POPULATION`).
+    - Each scheme's predictions by class in the verdict's population (``contribution``):
+      class A, whose reference N changed, must have some in every scheme.
+    - The offered verdict, naming its uncertain failures and unmet requirements, and which
+      failures the controls share (not N-specific). ``required_bands`` (by scheme) are the
+      verdict's bands that called for the extension, required since."""
+    rng = np.random.default_rng([seed, 9])
+    draws = tol.bootstrap_draws
+    t = _derived(t)
+    strata = _strata(t, tol)
+    measures: dict[str, Any] = {}
+    for rule in RULES:
+        for scheme in SCHEMES:
+            for group, classes in GROUPS.items():
+                for stratum, in_stratum in strata.items():
+                    m = ((t["rule"] == rule) & (t["scheme"] == scheme)
+                         & (t["block_set"] == "R") & np.isin(t["klass"], classes) & in_stratum)
+                    verdict_cell = (rule, group, stratum) == ("corrected", "variable_n", "full")
+                    measures[f"{rule}/{scheme}/{group}/{stratum}"] = scheme_measures(
+                        t[m], tol, scheme, production["share"], rng if verdict_cell else None,
+                        (required_bands or {}).get(scheme, ()) if verdict_cell else ())
+    paired = paired_summary(t, tol, draws, rng)
+    signal = signal_summary(t, tol, draws, rng)
+    tests = ("T1", "T2", "T3", "T4", "T5")
+    cells = [measures[f"corrected/{s}/variable_n/full"] for s in SCHEMES]
+    evidence = {test: worst(c[test] for c in cells) for test in tests}
+    evidence["T6"] = signal["T6"]["T6"]
+    labels = {test: [c["uncertain"].get(test) for c in cells if c[test] == "fail"]
+              for test in tests}
+    labels["T6"] = [signal["T6"]["uncertain"]] if evidence["T6"] == "fail" else []
+    unsure = [test for test, parts in labels.items() if parts and all(p is True for p in parts)]
+    judged = ((t["rule"] == "corrected") & (t["block_set"] == "R") & strata["full"]
+              & (t["maf"] >= tol.maf_min) & (t["outcome"] == "filled"))
+    contribution = {s: {k: int(np.sum(judged & (t["scheme"] == s) & (t["klass"] == k)))
+                        for k in GROUPS["variable_n"]} for s in SCHEMES}
+    offered = verdict(evidence, controls_identical=controls_identical,
+                      inputs_approved=inputs_approved,
+                      tolerances_approved=tol.approval["approved"], uncertain=unsure,
+                      requirements={"class_a_predicted": all(
+                          c["A"] > 0 for c in contribution.values())})
+    controls_fail = {test for test in tests
+                     if worst(measures[f"corrected/{s}/controls/full"][test]
+                              for s in SCHEMES) == "fail"}
+    offered["parts"] = {p: worst(c[p] for c in cells) for p in ("T5_high", "T5_mid")}
+    offered["not_n_specific"] = sorted(controls_fail & {
+        test for test, status in evidence.items() if status == "fail"})
+    return {
+        "targets": int(len(t)), "fill_coverage": fill_coverage(t),
+        "ineligible_pairs": [
+            {"block_id": b, "scheme": s, "analysis": a, "eligible": n, "reason": why}
+            for b, s, a, n, why in sorted(ineligible)
+        ],
+        "measures": measures, "contribution": contribution, "paired": paired,
+        "signal": signal,
+        "production": {
+            "fills": production["fills"],
+            "share": None if production["share"] is None
+            else {str(k): v for k, v in production["share"].items()},
+        },
+        "verdict": offered,
+    }
+
+
+def _classes_of(harness: Harness, analyses: Mapping[str, Sequence[str]]) -> dict[int, str]:
+    return {harness.analysis_index(a): klass for klass, ids in analyses.items() for a in ids}
+
+
+def _production_codes(runs: Iterable[BlockRun], selected: Collection[int]) -> np.ndarray:
+    """The codes of the fills production makes for ``selected`` with every tag."""
+    return np.concatenate([
+        r.result.fills["r2_code"][np.isin(r.result.fills["analysis_index"], list(selected))]
+        for r in runs
+    ] or [np.empty(0, dtype=np.uint8)])
+
+
+def _production_share(codes: np.ndarray) -> dict[str, Any]:
+    """Each band's share of the fills production makes with every tag (nothing hidden,
+    `_production_codes`): how much a sparse band matters (protocol §8). With no fills the
+    shares are undefined (None), never 0."""
+    if not len(codes):
+        return {"fills": 0, "share": None}
+    r2 = decode_r2(codes)
+    return {"fills": int(len(r2)),
+            "share": {lo: float(np.mean((r2 >= lo) & (r2 < hi)))
+                      for lo, hi in zip(BINS[:-1], BINS[1:], strict=True)}}
+
+
+def extension_needed(summary: Mapping[str, Any]) -> bool:
+    """Whether R is to be extended once (protocol §8, owner ruling of 17 Dec 2026): when the
+    verdict's bands, under either scheme, hold a material sparse or undefined band from 0.5
+    (`band_calibration`'s ``extend``), whatever any other band shows."""
+    return any(summary["measures"][f"corrected/{s}/variable_n/full"]["extend"]
+               for s in SCHEMES)
+
+
+def triggering_bands(summary: Mapping[str, Any]) -> dict[str, list[float]]:
+    """By scheme, the verdict's bands from 0.5 that called for the extension: material and
+    sparse or undefined (`band_calibration`). They stay required after it."""
+    return {s: [b["lo"] for b in summary["measures"][f"corrected/{s}/variable_n/full"]["bands"]
+                if b["lo"] >= 0.5 and b["status"] in ("sparse", "undefined") and b["material"]]
+            for s in SCHEMES}
+
+
+def evaluate_store(
+    harness: Harness, store: Mapping[str, Any], tol: Tolerances, *, seed: int,
+    inputs_approved: bool,
+) -> dict[str, Any]:
+    """One Store's holdouts on its random blocks R, under both rules and both schemes, and
+    on its signal blocks, summarised. A material sparse band extends R once with the plan's
+    predefined blocks E (protocol §8): E alone is run, and summarised with R's evidence,
+    the bands that called for it still required. If one is still sparse it stays
+    inconclusive. A control whose answer differs between the rules stops the run
+    (protocol §6)."""
+    blocks = store["blocks"]
+    if "E" not in blocks:
+        raise ValueError(f"{harness.store.label}: the plan names no extension blocks (E)")
+    first = collect_evidence(harness, store, list(blocks["R"]), signal=True)
+    out = summarize_evidence(first, tol, seed=seed, inputs_approved=inputs_approved,
+                             required={})
+    needed = extension_needed(out)
+    if not (needed and blocks["E"]):
+        return {**out, "extension": {"needed": needed, "used": False, "blocks": 0}}
+    required = triggering_bands(out)
+    more = collect_evidence(harness, store, list(blocks["E"]), signal=False)
+    out = summarize_evidence(joined(first, more), tol, seed=seed,
+                             inputs_approved=inputs_approved, required=required)
+    return {**out, "extension": {"needed": True, "used": True, "blocks": len(blocks["E"]),
+                                 "required_bands": required}}
+
+
+@dataclass
+class Evidence:
+    """What blocks gave an evaluation: their hidden targets (`TARGET_DTYPE`), the pairs not
+    held out, the controls compared by scheme (`control_mismatches`), production's fill
+    codes with nothing hidden, and the signal pairs an extension left to S."""
+
+    table: np.ndarray
+    ineligible: set[tuple[str, str, str, int, str]]
+    compared: dict[str, dict[str, int]]
+    production: np.ndarray
+    signal_in_extension: int = 0
+
+
+def joined(a: Evidence, b: Evidence) -> Evidence:
+    """``a`` and ``b`` together: their targets, pairs, comparisons and fills."""
+    return Evidence(
+        np.concatenate([a.table, b.table]), a.ineligible | b.ineligible,
+        {s: {k: a.compared[s][k] + b.compared[s][k] for k in a.compared[s]} for s in SCHEMES},
+        np.concatenate([a.production, b.production]),
+        a.signal_in_extension + b.signal_in_extension,
+    )
+
+
+def collect_evidence(
+    harness: Harness, store: Mapping[str, Any], random_blocks: list[str], *, signal: bool
+) -> Evidence:
+    """``random_blocks`` held out for every selected Analysis under both rules and schemes;
+    with ``signal``, each class-A Analysis's signal blocks S too. Without it (the
+    extension), an Analysis's targets in one of its own signal blocks are left to S, which
+    holds them already (`without_signal`)."""
+    classes = _classes_of(harness, store["analyses"])
+    ids = [a for klass in ("A", "B", "C") for a in store["analyses"][klass]]
+    min_cor = harness.store.min_cor
+    runs: dict[tuple[str, str], list[BlockRun]] = {
+        (rule, scheme): list(harness.complete(ids, random_blocks, rule, scheme))
+        for rule in RULES for scheme in SCHEMES
+    }
+    controls = {ai: klass for ai, klass in classes.items() if klass in ("B", "C")}
+    compared: dict[str, dict[str, int]] = {}
+    for scheme in SCHEMES:
+        bad, compared[scheme] = control_mismatches(runs["old", scheme],
+                                                   runs["corrected", scheme], controls)
+        if bad:
+            raise ValueError(
+                f"{harness.store.label}: controls differ between the reference-N rules: "
+                f"{bad[:5]}; neither rule changes their N, so the harness is at fault"
+            )
+    names = {ai: harness.analyses[ai].analysis_id for ai in classes}
+    tables = [target_rows(r, classes, "R", min_cor) for rs in runs.values() for r in rs]
+    ineligible = {(r.block.block_id, str(r.scheme), names[ai], n, why)
+                  for rs in runs.values() for r in rs for ai, n, why in r.ineligible}
+    table = np.concatenate(tables) if tables else np.zeros(0, dtype=TARGET_DTYPE)
+    dropped = 0
+    if signal:
+        parts = [table]
+        for analysis_id, blocks in store["blocks"]["S"].items():
+            for rule in RULES:
+                for scheme in SCHEMES:
+                    for r in harness.complete([analysis_id], blocks, rule, scheme):
+                        parts.append(target_rows(r, classes, "S", min_cor))
+                        ineligible |= {(r.block.block_id, str(r.scheme), names[ai], n, why)
+                                       for ai, n, why in r.ineligible}
+        table = np.concatenate(parts)
+    else:
+        table, dropped = without_signal(table, {
+            harness.analysis_index(a): b for a, b in store["blocks"]["S"].items()})
+    production = _production_codes(
+        harness.complete(ids, random_blocks, "corrected", None), set(classes))
+    return Evidence(table, ineligible, compared, production, dropped)
+
+
+def summarize_evidence(
+    evidence: Evidence, tol: Tolerances, *, seed: int, inputs_approved: bool,
+    required: Mapping[str, Collection[float]],
+) -> dict[str, Any]:
+    """`summarize` of ``evidence``, with its control comparisons."""
+    out = summarize(
+        evidence.table, tol, production=_production_share(evidence.production),
+        controls_identical=control_evidence(evidence.compared),
+        inputs_approved=inputs_approved, ineligible=sorted(evidence.ineligible), seed=seed,
+        required_bands=required,
+    )
+    return {**out, "controls_compared": evidence.compared,
+            "signal_in_extension": evidence.signal_in_extension}
+
+
+def without_signal(
+    table: np.ndarray, signal: Mapping[int, Sequence[str]]
+) -> tuple[np.ndarray, int]:
+    """``table`` without each Analysis's targets in its own signal blocks (``signal``, by
+    Analysis index): signal-selected, they are S's alone and never random-block evidence;
+    and how many were left out."""
+    mine = np.zeros(len(table), dtype=bool)
+    for ai, blocks in signal.items():
+        mine |= (table["ai"] == ai) & np.isin(table["block_id"], list(blocks))
+    return table[~mine], int(mine.sum())
+
+
+def gate_sensitivity(
+    harness: Harness, classes: Mapping[str, Sequence[str]], block_ids: Sequence[str],
+    scales: Sequence[float],
+) -> dict[str, Any]:
+    """Z2 of protocol §9, apart from accuracy: each pair's gate r with every observed z
+    multiplied by each scale (corrected rule, nothing hidden), by class: how many pairs'
+    gate decisions differ from scale 1, the change in r from scale 1 (its median, over
+    pairs where both exist), and the pairs with no r."""
+    if 1.0 not in scales:
+        raise ValueError("the scales must include 1, the approved model")
+    ids = [a for klass in ("A", "B", "C") for a in classes.get(klass, ())]
+    klass_of = {harness.analysis_index(a): k for k, members in classes.items() for a in members}
+    r: dict[float, dict[tuple[str, int], float | None]] = {}
+    for c in scales:
+        r[c] = {
+            (run.block.block_id, q.analysis_index): q.pearson_r
+            for run in harness.complete(ids, block_ids, "corrected", None, z_scale=c)
+            for q in run.result.quality_rows
+        }
+
+    def value(v: float | None) -> float | None:
+        """A gate r that exists: None for none or NaN."""
+        return v if v is not None and np.isfinite(v) else None
+
+    def accepted(v: float | None) -> bool:
+        r_value = value(v)
+        return r_value is not None and r_value >= harness.store.min_cor
+
+    base = r[1.0]
+    by_class: dict[str, Any] = {}
+    for klass in sorted(set(klass_of.values())):
+        pairs = [k for k in base if klass_of[k[1]] == klass]
+        by_scale = {}
+        for c in scales:
+            deltas = []
+            for k in pairs:
+                now, then = value(r[c][k]), value(base[k])
+                if now is not None and then is not None:
+                    deltas.append(now - then)
+            by_scale[str(c)] = {
+                "pairs": len(pairs),
+                "accepted": sum(accepted(r[c][k]) for k in pairs),
+                "undefined_r": sum(value(r[c][k]) is None for k in pairs),
+                "flips_from_1": sum(accepted(r[c][k]) != accepted(base[k]) for k in pairs),
+                "median_change_in_r": float(np.median(deltas)) if deltas else None,
+                "change_undefined": len(pairs) - len(deltas),
+            }
+        by_class[klass] = by_scale
+    return {"pairs": len(base), "by_class": by_class,
+            "status": "z-scale sensitivity: not an accuracy result (protocol §9)"}
+
+
+def refit_probe(
+    path: Path, reference_ns: Sequence[float], scales: Sequence[float], weight_n: float
+) -> list[float]:
+    """Z1 of protocol §9: one dumped fit input (``z``, ``n``, ``vectors``, ``values``) refit as
+    `dryrun/587-refn/refit.py` did, z~ and the weights by production's `_ReferenceScale`.
+    The gate r at each reference N; at each scale of z with the weights fixed at
+    ``weight_n``'s; and unweighted."""
+    d = np.load(path, allow_pickle=False)
+    z, n, vectors, values = d["z"], d["n"], d["vectors"], d["values"]
+    placeholder = np.zeros(len(z))
+    observed = _Observed(z, placeholder, placeholder, np.arange(len(z)))
+    out = []
+    for ref in reference_ns:
+        scale = _ReferenceScale.of(observed, float(ref), n)
+        out.append(impute_z_block(scale.z, vectors, values, min_cor=0.0,
+                                  sample_weight=scale.weights)[1])
+    fixed = _ReferenceScale.of(observed, float(weight_n), n).weights
+    for c in scales:
+        out.append(impute_z_block(z * c, vectors, values, min_cor=0.0, sample_weight=fixed)[1])
+    out.append(impute_z_block(z, vectors, values, min_cor=0.0)[1])
+    return [float(v) for v in out]
+
+
+# ── The AFR regression (protocol §9 Z1 and Z3): replayed, never a verdict ──────────────
+
+#: What every replay result says of itself.
+REPLAY_STATUS = ("sensitivity, outcome-selected (protocol §9): it reproduces or explains the "
+                 "AFR regression and is never a verdict or accuracy evidence")
+
+
+def probe_refits(
+    probe: Path, expected: Path, reference_ns: Sequence[float], weight_n: float,
+    scales: Sequence[float],
+) -> dict[str, Any]:
+    """Z1's refits: each dumped fit input under ``probe`` (`refit_probe`) against the table
+    `dryrun/587-refn/refit.py` printed (``expected``: per line the dump's name, its tags,
+    its components, then r at each reference N, at each scale and unweighted), to its 3
+    decimals. A dump or a line missing from the other side is a mismatch."""
+    table = {}
+    for line in Path(expected).read_text().splitlines():
+        if line.strip():
+            name, tags, components, *values = line.split()
+            table[name] = (int(tags), int(components), [float(v) for v in values])
+    mismatched: list[dict[str, Any]] = []
+    dumps = sorted(Path(probe).glob("*.npz"))
+    for path in dumps:
+        name = path.stem
+        d = np.load(path, allow_pickle=False)
+        ours = (int(np.isfinite(d["z"]).sum()), int(d["vectors"].shape[1]),
+                [round(v, 3) for v in refit_probe(path, reference_ns, scales, weight_n)])
+        theirs = table.pop(name, None)
+        same = theirs is not None and ours[:2] == theirs[:2] and len(ours[2]) == len(
+            theirs[2]) and all(a == b or (np.isnan(a) and np.isnan(b))
+                               for a, b in zip(ours[2], theirs[2], strict=True))
+        if not same:
+            mismatched.append({"dump": name, "ours": ours, "expected": theirs})
+    mismatched += [{"dump": name, "ours": None, "expected": row} for name, row in table.items()]
+    return {"dumps": len(dumps), "mismatched": mismatched, "reproduced": bool(dumps)
+            and not mismatched}
+
+
+def production_quality(completed: Path) -> dict[tuple[str, str], tuple[float | None, int]]:
+    """A completed release's `completion_quality`: each (Analysis id, block)'s r (None for
+    none) and imputed count, read by the release index's own reads."""
+    root = Path(completed)
+    release = open_store(root)
+    dense = (dense_component_path(root)
+             if release.manifest.primary_layout is PrimaryStorageLayout.HYBRID else root)
+    ids = [a.analysis_id for a in read_analysis_records(open_store(dense).analyses_path)]
+    with ReleaseIndex(dense) as index:
+        _, rows = index.completion_quality_copy()
+        counts = index.completion_quality(QUALITY_COUNTS)
+    # `SELECT *` follows the schema's column order: analysis, block, r, imputed (schema.py).
+    out = {(ids[int(r[0])], str(r[1])): (None if r[2] is None else float(r[2]), int(r[3]))
+           for r in rows}
+    if {(ids[int(c[0])], str(c[1])): int(c[2]) for c in counts} != {
+            k: v[1] for k, v in out.items()}:
+        raise ValueError(f"{completed}: completion_quality's columns are not in schema order")
+    return out
+
+
+def _r_value(r: float | None) -> float | None:
+    return r if r is not None and np.isfinite(r) else None
+
+
+def gate_changes(
+    old: Mapping[str, float | None], new: Mapping[str, float | None], min_cor: float
+) -> dict[str, list[str]]:
+    """Each block of an Analysis by what the corrected rule did to its gate: ``rejected``
+    (old r passed, corrected r is under the gate), ``undefined_r`` (corrected r none),
+    ``admitted`` (the reverse of rejected), and ``unchanged``."""
+    out: dict[str, list[str]] = {"rejected": [], "undefined_r": [], "admitted": [],
+                                 "unchanged": []}
+    for block in sorted(set(old) | set(new)):
+        a, b = _r_value(old.get(block)), _r_value(new.get(block))
+        passed_old = a is not None and a >= min_cor
+        if b is None:
+            out["undefined_r"].append(block)
+        elif passed_old and b < min_cor:
+            out["rejected"].append(block)
+        elif not passed_old and b >= min_cor:
+            out["admitted"].append(block)
+        else:
+            out["unchanged"].append(block)
+    return out
+
+
+#: What the replayed Analysis's and the controls' codes do on the control blocks (protocol
+#: §9, Z1): "should rise for GCST90239668 and be identical for GCST90239674".
+CONTROL_EXPECTED = {"analysis": "rose", "control": "identical"}
+
+
+def quality_reconciliation(
+    harness: Harness, analysis: str, controls: Sequence[str], completed: Mapping[str, Path],
+    control_blocks: Sequence[str],
+) -> dict[str, Any]:
+    """Z1's second part: the public completion of ``analysis`` and ``controls`` with nothing
+    hidden, under each rule, against that rule's completed release (``completed``), block
+    for block: r and imputed count must be the release's (`compare_quality`). The blocks
+    are those whose quality differs between the two releases for any of them, and the
+    ``control_blocks``. Also the releases' own account: each Analysis's blocks by gate
+    change (`gate_changes`) and its imputed cells under each rule; on every block replayed
+    whether each pair's codes rose, fell or stayed, target by target (`code_change`); and
+    on the control blocks whether they did as the protocol expects (`CONTROL_EXPECTED`).
+    Reproduced only when every expected pair agrees, a block changed, and the control
+    blocks, named, did as expected: never on no evidence."""
+    analysis_ids = [analysis, *controls]
+    quality = {rule: production_quality(completed[rule]) for rule in RULES}
+    changed = sorted({block for (a, block), q in quality["old"].items()
+                      if a in analysis_ids and quality["corrected"].get((a, block)) != q}
+                     | {block for (a, block), q in quality["corrected"].items()
+                        if a in analysis_ids and quality["old"].get((a, block)) != q})
+    blocks = sorted(set(changed) | set(control_blocks))
+    ours: dict[tuple[str, str, str], tuple[float | None, int]] = {}
+    fills: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+    for rule in RULES:
+        for run in harness.complete(analysis_ids, blocks, rule, None):
+            for q in run.result.quality_rows:
+                name = harness.analyses[q.analysis_index].analysis_id
+                ours[rule, name, run.block.block_id] = (_r_value(q.pearson_r), int(q.n_imputed))
+                mine = run.result.fills[run.result.fills["analysis_index"] == q.analysis_index]
+                fills.setdefault((name, run.block.block_id), {})[rule] = mine
+    theirs = {(rule, a, b): q for rule in RULES for (a, b), q in quality[rule].items()}
+    expected = [(rule, a, b) for rule in RULES for a in analysis_ids for b in blocks]
+    compared = compare_quality(ours, theirs, expected)
+    codes = {f"{a}|{b}": code_change(f["old"], f["corrected"])
+             for (a, b), f in sorted(fills.items())}
+    outcomes = {b: {a: codes.get(f"{a}|{b}") for a in analysis_ids} for b in control_blocks}
+    account = {}
+    for name in analysis_ids:
+        r = {rule: {b: q[0] for (a, b), q in quality[rule].items() if a == name}
+             for rule in RULES}
+        imputed = {rule: sum(q[1] for (a, _), q in quality[rule].items() if a == name)
+                   for rule in RULES}
+        account[name] = {
+            "blocks": gate_changes(r["old"], r["corrected"], harness.store.min_cor),
+            "imputed": {**imputed, "difference": imputed["corrected"] - imputed["old"]},
+        }
+    return {"blocks": blocks, "changed": changed, **compared, "releases": account,
+            "codes": codes, "control_outcomes": outcomes,
+            **reproduced(compared["agree"], changed, outcomes, analysis)}
+
+
+def reproduced(
+    agree: bool, changed: Sequence[str], outcomes: Mapping[str, Mapping[str, str | None]],
+    analysis: str,
+) -> dict[str, bool]:
+    """Whether Z1's reconciliation reproduced the regression: every expected pair agreed
+    (`compare_quality`), some block changed, and on control blocks, at least one with a
+    control beside ``analysis``, ``analysis``'s codes did as `CONTROL_EXPECTED` says and
+    every control's did too (``outcomes``, by block and Analysis, `code_change`)."""
+    met = bool(outcomes) and all(len(by) > 1 and all(
+        v == CONTROL_EXPECTED["analysis" if a == analysis else "control"]
+        for a, v in by.items()) for by in outcomes.values())
+    return {"controls_met": met, "reproduced": agree and bool(changed) and met}
+
+
+def compare_quality(
+    ours: Mapping[tuple[str, str, str], tuple[float | None, int]],
+    theirs: Mapping[tuple[str, str, str], tuple[float | None, int]],
+    expected: Sequence[tuple[str, str, str]],
+) -> dict[str, Any]:
+    """Each ``expected`` (rule, Analysis, block)'s r and imputed count, replayed (``ours``)
+    against the release (``theirs``): r to 1e-9, none only against none. ``agree`` only
+    when there are expected pairs, each is on both sides and none differs; a pair missing
+    from either side is named, never passed over."""
+    missing = [list(k) for k in expected if k not in ours or k not in theirs]
+    mismatched = []
+    for k in expected:
+        if k in ours and k in theirs:
+            (r, n), (r2, n2) = ours[k], (_r_value(theirs[k][0]), theirs[k][1])
+            if n != n2 or (r is None) != (r2 is None) or (
+                    r is not None and r2 is not None and abs(r - r2) > 1e-9):
+                mismatched.append({"pair": list(k), "ours": [r, n], "release": [r2, n2]})
+    return {"pairs": len(expected), "missing": missing, "mismatched": mismatched,
+            "agree": bool(expected) and not missing and not mismatched}
+
+
+def code_change(old: np.ndarray, new: np.ndarray) -> str:
+    """What one pair's fill codes did from the old rule to the corrected, target by target
+    (each fill's ``local_index``): ``no fills``, ``fills changed`` (not the same targets),
+    ``identical``, ``rose``, ``fell`` or ``mixed``. Two targets trading codes is mixed."""
+    if not len(old) and not len(new):
+        return "no fills"
+    o, n = (x[np.argsort(x["local_index"], kind="stable")] for x in (old, new))
+    if not np.array_equal(o["local_index"], n["local_index"]):
+        return "fills changed"
+    a, b = o["r2_code"].astype(int), n["r2_code"].astype(int)
+    if np.array_equal(a, b):
+        return "identical"
+    if np.all(b >= a):
+        return "rose"
+    return "fell" if np.all(b <= a) else "mixed"
+
+
+def rejected_block_holdouts(
+    harness: Harness, analysis_id: str, blocks: Mapping[str, Sequence[str]], tol: Tolerances,
+) -> dict[str, Any]:
+    """Z3: holdouts of one Analysis on the blocks its gate changed (``blocks`` by kind, as
+    `gate_changes` names them), under both rules and schemes: each kind's fill coverage and,
+    over its filled targets from `Tolerances.maf_min`, the predicted and achieved r2,
+    interval coverage and beta slope, each with its count. Outcome-selected, so reported
+    only, never judged."""
+    classes = {harness.analysis_index(analysis_id): "A"}
+    out: dict[str, Any] = {}
+    for kind, ids in blocks.items():
+        if not ids:
+            out[kind] = {"blocks": 0}
+            continue
+        tables = [target_rows(run, classes, "R", harness.store.min_cor)
+                  for rule in RULES for scheme in SCHEMES
+                  for run in harness.complete([analysis_id], ids, rule, scheme)]
+        t = _derived(np.concatenate(tables))
+        cells = {}
+        for rule in RULES:
+            for scheme in SCHEMES:
+                m = t[(t["rule"] == rule) & (t["scheme"] == scheme)]
+                c = m[(m["outcome"] == "filled") & (m["maf"] >= tol.maf_min)]
+                predicted, achieved = band_r2(c["r2"], c["z_tilde_imp"], c["z_tilde_obs"]) if len(
+                    c) else (None, float("nan"))
+                cells[f"{rule}/{scheme}"] = {
+                    "targets": int(len(m)),
+                    **{o: int(np.sum(m["outcome"] == o)) for o in OUTCOMES},
+                    "accuracy_targets": int(len(c)), "predicted_r2": predicted,
+                    "achieved_r2": _finite(achieved),
+                    "coverage": interval_coverage(c["beta_imp"], c["beta_obs"], c["fill_se"]),
+                    "beta": beta_summary(c["beta_imp"], c["beta_obs"]),
+                }
+        out[kind] = {"blocks": len(ids), "cells": cells}
+    return out
+
+
+def _finite(value: float) -> float | None:
+    return float(value) if np.isfinite(value) else None
+
+
+# ── Plan (protocol §5) ───────────────────────────────────────────────────────────────────
+
+
+def frozen_metadata(harness: Harness, analyses: Mapping[str, Sequence[str]]
+                    ) -> dict[str, dict[str, Any]]:
+    """The predeclared Analysis-level facts of each selected Analysis, as the release
+    records them and before anything is hidden: its class, scope and ``sample_size``, its
+    reference N under each rule (`ScoringPlan`) and its Observed MAF Floor. These are fixed
+    metadata, read over all of an Analysis's rows as production reads them, never training
+    inputs; a plan freezes them and evaluation draws them again (`verify_store`)."""
+    out: dict[str, dict[str, Any]] = {}
+    for klass, ids in analyses.items():
+        for analysis_id in ids:
+            ai = harness.analysis_index(analysis_id)
+            a = harness.analyses[ai]
+            out[analysis_id] = {
+                "class": klass, "scope": a.sample_size_scope,
+                "sample_size": float(a.sample_size),
+                "reference_n": {r: float(harness.plans[r].reference_n.of(ai)) for r in RULES},
+                "observed_maf_floor": harness.floors.get(ai),
+            }
+    return out
+
+
+def census(harness: Harness) -> Census:
+    """What the release offers a draw: each Analysis with its scope, sample_size, largest
+    stored N over both components and whether production completes it; its blocks in genome
+    order, with their positions; and the observed peaks, read when asked."""
+    reference = harness.plans["corrected"].reference_n
+    rows = [
+        (a.analysis_id, a.sample_size_scope, float(a.sample_size),
+         reference.of(ai) if ai in reference and reference.known(ai) else None,
+         ai in reference)
+        for ai, a in enumerate(harness.analyses)
+    ]
+    blocks = harness.block_ids()
+    position = {b: harness.position(b) for b in blocks}
+    return Census(rows, sorted(blocks, key=position.__getitem__), position,
+                  harness.observed_peaks)
+
+
+def make_plan_store(
+    harness: Harness, rule: StoreProtocol, protocol: Protocol, store_no: int
+) -> dict[str, Any]:
+    """One Store's entry of a plan, **unapproved**, drawn under ``protocol``
+    (`draw_selection`), with the model (``rule``), the content digests of its inputs, the
+    panel's digest from its own gate and the frozen metadata of every selected Analysis."""
+    drawn = draw_selection(census(harness), rule, protocol, store_no)
+    store = harness.store
+    return {
+        "label": store.label, "root": str(store.root), "ld_dir": str(store.ld_dir),
+        "ancestry": store.ancestry, "byte_genome": str(store.byte_genome),
+        "max_components": store.max_components, "min_cor": store.min_cor,
+        "thresh": store.thresh, "approved": False,
+        "inputs": input_digests(store.root, store.byte_genome),
+        "panel_digest": harness.bound.opened.digest,
+        "exclude": sorted(rule.exclude),
+        "forced": {k: list(v) for k, v in rule.forced.items()},
+        **drawn, "frozen": frozen_metadata(harness, drawn["analyses"]),
+    }
+
+
+def verify_store(
+    harness: Harness, entry: Mapping[str, Any], rule: StoreProtocol, protocol: Protocol,
+    store_no: int,
+) -> None:
+    """Refuse (`PlanRefused`) a release opened for evaluation unless the plan's entry is what
+    it gives when drawn again (`require_redrawn`): its content, byte genome and panel, its
+    exclusions, populations and selection, the frozen metadata and every block."""
+    require_redrawn(entry, make_plan_store(harness, rule, protocol, store_no))
+
+
+# ── Command line ─────────────────────────────────────────────────────────────────────────
+
+
+def engine_revision() -> str:
+    """The commit this code runs at and the fingerprint of the `opengwasdb` this process
+    actually imported (`_artifact.package_fingerprint`, which may not be the checkout's),
+    marked ``-dirty`` when the package or the benchmarks differ from the commit: a plan is
+    drawn, and evaluated, only at a committed revision and the same imported code."""
+    rev = git_rev()
+    if not rev:
+        return ""
+    changed = subprocess.run(
+        ["git", "status", "--porcelain", "--", "opengwasdb", "benchmarks"],
+        capture_output=True, text=True, check=False, cwd=Path(__file__).resolve().parent.parent,
+    ).stdout.strip()
+    _, fingerprint = package_fingerprint()
+    return f"{rev}+{fingerprint}" + ("-dirty" if changed else "")
+
+
+#: Why the protocol's exclusions are not completed (protocol §5; owner ruling of 14 Dec
+#: 2026, `not_imputed`): their `n` column counts studies.
+EXCLUDED_REASON = "its n column counts studies, not samples (protocol §5)"
+
+
+def _store_input(label: str, paths: Mapping[str, Any], rule: StoreProtocol) -> StoreInput:
+    """A Store's input: its paths as given, its model as the protocol fixes it, and the
+    protocol's exclusions named not imputed, as the production completion names them."""
+    return StoreInput(label, Path(paths["root"]), Path(paths["ld_dir"]), rule.ancestry,
+                      Path(paths["byte_genome"]), rule.max_components, rule.min_cor,
+                      rule.thresh, dict.fromkeys(sorted(rule.exclude), EXCLUDED_REASON))
+
+
+@contextmanager
+def _verified(entry: Mapping[str, Any], protocol: Protocol) -> Iterator[Harness]:
+    """A plan's Store opened and verified against the plan (`verify_store`)."""
+    label = entry["label"]
+    rule = protocol.stores[label]
+    with open_harness(_store_input(label, entry, rule)) as harness:
+        verify_store(harness, entry, rule, protocol, _store_no(protocol, label))
+        harness.min_eligible = protocol.min_eligible
+        yield harness
+
+
+def _store_no(protocol: Protocol, label: str) -> int:
+    return list(protocol.stores).index(label) + 1
+
+
+def _evaluate(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
+    tol = protocol.tolerances
+    stores = {}
+    for entry in plan["stores"]:
+        with _verified(entry, protocol) as harness:
+            stores[entry["label"]] = evaluate_store(
+                harness, entry, tol, seed=protocol.seed,
+                inputs_approved=True,
+            )
+    return {"stores": stores, "tolerances": tol.to_dict()}
+
+
+def _zscale(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
+    scales = [float(c) for c in args.scales.split(",")]
+    out: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result"}
+    for entry in plan["stores"]:
+        with _verified(entry, protocol) as harness:
+            out[entry["label"]] = gate_sensitivity(harness, entry["analyses"],
+                                                   entry["blocks"]["R"], scales)
+    return out
+
+
+def replay_digests(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Every input a replay reads, bound by content: the Observed-Only release and byte
+    genome (`input_digests`), both completed releases (`release_digest`), and, with a
+    probe, each dumped fit input and the refit table."""
+    out: dict[str, Any] = {
+        "store": input_digests(Path(record["root"]), Path(record["byte_genome"])),
+        **{f"completed_{r}": release_digest(Path(record["completed"][r])) for r in RULES},
+    }
+    if record["probe"] is not None:
+        out["probe"] = {p.name: compute_file_sha256(p)
+                        for p in sorted(Path(record["probe"]).glob("*.npz"))}
+        out["refit"] = compute_file_sha256(Path(record["refit"]))
+    return out
+
+
+def _replay_inputs(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    """An **unapproved** record of a replay's inputs, drawn at a committed revision: the
+    paths, the Analysis, controls and control blocks, the probe's reference Ns, and their
+    content and panel digests. `replay` runs only once the owner approves it."""
+    rev = engine_revision()
+    if not rev or rev.endswith("-dirty"):
+        raise PlanRefused(f"engine revision {rev or 'unknown'}: record inputs at a commit")
+    given = json.loads(Path(args.store).read_text())
+    label = given["label"]
+    if label not in protocol.stores:
+        raise PlanRefused(f"{label}: the protocol has no Store {label}")
+    completed = dict(item.split("=", 1) for item in args.completed)
+    if sorted(completed) != sorted(RULES):
+        raise ValueError(f"--completed must name each of {RULES} once")
+    record: dict[str, Any] = {
+        "approved": False, "engine_rev": rev, "label": label,
+        **{k: str(given[k]) for k in ("root", "ld_dir", "byte_genome")},
+        "analysis": args.analysis, "controls": list(args.control),
+        "control_blocks": list(args.block), "completed": completed,
+        "probe": None if args.probe is None else str(args.probe),
+        "refit": None if args.refit is None else str(args.refit),
+        "reference_n": None if args.reference_n is None
+        else [float(v) for v in args.reference_n.split(",")],
+        "weight_n": None if args.weight_n is None else float(args.weight_n),
+        "scales": [float(v) for v in args.scales.split(",")],
+    }
+    record["digests"] = replay_digests(record)
+    with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
+        record["panel_digest"] = harness.bound.opened.digest
+    return {"replay_inputs": record}
+
+
+def load_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str, Any]:
+    """The approved replay inputs at ``path``, refused (`PlanRefused`) unless its sha256 is
+    ``sha256``, it is approved, drawn at the running engine revision for a Store of the
+    protocol, and every input still hashes to what it records."""
+    data = Path(path).read_bytes()
+    if not sha256 or hashlib.sha256(data).hexdigest() != sha256:
+        raise PlanRefused(f"{path}: its sha256 is not the one given; replay the approved record")
+    record = json.loads(data)["replay_inputs"]
+    if record.get("approved") is not True:
+        raise PlanRefused(f"{path}: the replay inputs are not approved by the owner")
+    if record["engine_rev"] != engine_revision():
+        raise PlanRefused(f"{path}: recorded at engine revision {record['engine_rev']}, not "
+                          "the running one")
+    if record["label"] not in protocol.stores:
+        raise PlanRefused(f"{record['label']}: the protocol has no Store {record['label']}")
+    now = replay_digests(record)
+    changed = sorted(k for k in set(now) | set(record["digests"])
+                     if now.get(k) != record["digests"].get(k))
+    if changed:
+        raise PlanRefused(f"{path}: inputs changed since approval: {changed}")
+    return record
+
+
+def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    """Z1 and Z3 on the approved comparison inputs (protocol §9, `load_replay`): the probe
+    refits, the quality reconciliation against both completed releases, and holdouts on
+    the blocks the corrected rule rejected or left without r."""
+    record = load_replay(args.inputs, args.inputs_sha256, protocol)
+    out: dict[str, Any] = {"status": REPLAY_STATUS, "inputs": record["digests"]}
+    if record["probe"] is not None:
+        out["probe"] = probe_refits(Path(record["probe"]), Path(record["refit"]),
+                                    record["reference_n"], record["weight_n"],
+                                    record["scales"])
+    label = record["label"]
+    with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
+        if harness.bound.opened.digest != record["panel_digest"]:
+            raise PlanRefused(f"{label}: the panel is not the one approved for the replay")
+        harness.min_eligible = protocol.min_eligible
+        quality = quality_reconciliation(
+            harness, record["analysis"], record["controls"],
+            {r: Path(p) for r, p in record["completed"].items()}, record["control_blocks"])
+        out["quality"] = quality
+        changes = quality["releases"][record["analysis"]]["blocks"]
+        out["z3"] = rejected_block_holdouts(
+            harness, record["analysis"],
+            {k: changes[k] for k in ("rejected", "undefined_r")}, protocol.tolerances)
+    return out
+
+
+def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+    """An unapproved plan of the Stores given (label, root, ld_dir, byte_genome each),
+    drawn under ``protocol`` at a committed engine revision."""
+    rev = engine_revision()
+    if not rev or rev.endswith("-dirty"):
+        raise PlanRefused(f"engine revision {rev or 'unknown'}: draw a plan at a commit")
+    given = json.loads(Path(args.stores).read_text())
+    require_coverage([paths["label"] for paths in given["stores"]], protocol)
+    stores = []
+    for paths in given["stores"]:
+        label = paths["label"]
+        rule = protocol.stores[label]
+        with open_harness(_store_input(label, paths, rule)) as harness:
+            stores.append(make_plan_store(harness, rule, protocol, _store_no(protocol, label)))
+    return {
+        "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
+        "seed": protocol.seed, "min_eligible": protocol.min_eligible, "engine_rev": rev,
+        "stores": stores,
+    }
+
+
+def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -> None:
+    """The command line. ``protocol`` is `PROTOCOL_595`, with its tolerances and bootstrap
+    draws; only a test passes another, and none of them is offered on the command line."""
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="command", required=True)
+    plan = sub.add_parser("plan", help="draw an unapproved plan under the protocol")
+    plan.add_argument("--stores", type=Path, required=True,
+                      help="JSON: {stores: [{label, root, ld_dir, byte_genome}]}")
+    for name in ("evaluate", "zscale"):
+        p = sub.add_parser(name)
+        p.add_argument("--plan", type=Path, required=True)
+        p.add_argument("--plan-sha256", required=True)
+    sub.choices["zscale"].add_argument("--scales", default="0.5,1,1.83,3")
+    replay = sub.add_parser("replay-inputs",
+                            help="record a replay's inputs, unapproved (protocol §9)")
+    replay.add_argument("--store", type=Path, required=True,
+                        help="JSON: {label, root, ld_dir, byte_genome} of the Observed-Only input")
+    replay.add_argument("--analysis", required=True)
+    replay.add_argument("--control", action="append", default=[])
+    replay.add_argument("--completed", action="append", required=True,
+                        help="old=<release> and corrected=<release>, completed from the input")
+    replay.add_argument("--block", action="append", default=[], help="a control block")
+    replay.add_argument("--probe", type=Path, help="a directory of dumped fit inputs (.npz)")
+    replay.add_argument("--refit", type=Path, help="the table refit.py printed of them")
+    replay.add_argument("--reference-n", help="the two reference Ns refit.py used, e.g. a,b")
+    replay.add_argument("--weight-n", help="the reference N whose weights the scales hold")
+    replay.add_argument("--scales", default="1,3,10")
+    run_replay = sub.add_parser("replay", help="Z1 and Z3 of the AFR regression (protocol §9)")
+    run_replay.add_argument("--inputs", type=Path, required=True)
+    run_replay.add_argument("--inputs-sha256", required=True)
+    for p in sub.choices.values():
+        p.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args(argv)
+    started = datetime.now(UTC)
+    if args.command == "replay-inputs" and args.probe and not (
+            args.refit and args.reference_n and args.weight_n):
+        ap.error("--probe needs --refit, --reference-n and --weight-n")
+    run = {"plan": _plan, "evaluate": _evaluate, "zscale": _zscale,
+           "replay-inputs": _replay_inputs, "replay": _replay}[args.command]
+    body = run(args, protocol)
+    record = {
+        "issue": "opengwas/opengwasdb#595", "command": args.command,
+        "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
+        "started": started.isoformat(timespec="seconds"),
+        "finished": datetime.now(UTC).isoformat(timespec="seconds"),
+        "engine_rev": engine_revision(), "plan_sha256": getattr(args, "plan_sha256", None),
+        "inputs_sha256": getattr(args, "inputs_sha256", None),
+        **body,
+    }
+    args.out.write_text(strict_json(record) + "\n")
+    print("wrote", args.out, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

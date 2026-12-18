@@ -1,0 +1,2101 @@
+"""The variable-N calibration harness (#595, `notes/595-protocol.md` §3) at its four seams.
+
+These tests check that the harness fails loudly rather than report a wrong number
+(CONTRIBUTING, "Benchmark figures are re-run, not unit-tested"). They run only on synthetic
+arrays and the tiny Dense Store of `tests/test_dense_sample_size.py`, never on study data.
+
+1. Observed holdout membership: which observed rows are hidden.
+2. Disjoint training: a hidden row reaches the fit by no route.
+3. Public completion: with nothing hidden, the harness completes as production does.
+4. Independent comparisons: bands, beta, SE, both coverages, signal errors, the rule
+   identity of controls, and the verdict, from fills and truths only.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from benchmarks._variable_n_holdout import HeldOut, holdout, holdout_rng, masking_reader
+from opengwasdb.completion.block import (
+    BlockReaderFactory,
+    BlockScoring,
+    ObservedReader,
+    run_block,
+)
+from opengwasdb.completion.checkpoint import BlockCompletionResult
+from opengwasdb.completion.ld_panel import LDBlock, load_block, load_ld_eigenvectors
+from opengwasdb.completion.r2_score import ReferenceSampleSizes
+from opengwasdb.encoding.r2_pred import decode_r2
+from opengwasdb.store.observed_maf_floor import ObservedMafFloors
+from tests.dbsnp_writer_fixtures import genome as genome
+from tests.ld_blocks import write_ld_block
+
+# ── Seam 1: observed holdout membership ──────────────────────────────────────────────────
+
+
+def _runs(ranks: np.ndarray) -> list[np.ndarray]:
+    """``ranks`` (sorted) cut into maximal runs of consecutive integers."""
+    return np.split(ranks, np.flatnonzero(np.diff(ranks) != 1) + 1)
+
+
+@pytest.mark.parametrize("scheme", ["scattered", "contiguous"])
+def test_a_holdout_hides_exactly_a_fifth_of_the_eligible_rows(scheme: str) -> None:
+    """500 eligible rows (every other block row): ceil(0.2 x 500) = 100 are hidden, all of
+    them eligible, none twice; the same key draws the same rows, another key others."""
+    eligible = np.arange(0, 1000, 2)
+    held = holdout(eligible, scheme, holdout_rng("EUR", "GCST1", "1/100-200", scheme))
+    assert len(held) == 100
+    assert len(np.unique(held)) == 100
+    assert np.isin(held, eligible).all()
+    again = holdout(eligible, scheme, holdout_rng("EUR", "GCST1", "1/100-200", scheme))
+    other = holdout(eligible, scheme, holdout_rng("EUR", "GCST2", "1/100-200", scheme))
+    assert np.array_equal(held, again)
+    assert not np.array_equal(held, other)
+
+
+def test_a_contiguous_holdout_hides_runs_of_forty_consecutive_eligible_rows() -> None:
+    """100 targets from windows of 40 consecutive eligible rows: at most four windows (two
+    full, a trimmed one and at most one edge window cut short by the offset), so at most
+    four runs in eligible-row order, and the scattered draw of the same size has many."""
+    eligible = np.arange(0, 1000, 2)
+    rng = holdout_rng("EUR", "GCST1", "1/100-200", "contiguous")
+    ranks = np.searchsorted(eligible, holdout(eligible, "contiguous", rng))
+    assert len(_runs(ranks)) <= 4
+    assert max(len(run) for run in _runs(ranks)) >= 40
+    scattered = holdout(eligible, "scattered", holdout_rng("EUR", "GCST1", "1/100-200", "s"))
+    assert len(_runs(np.searchsorted(eligible, scattered))) > 20
+
+
+def test_a_holdout_refuses_an_unknown_scheme_and_too_few_rows() -> None:
+    with pytest.raises(ValueError, match="scheme"):
+        holdout(np.arange(100), "blocky", holdout_rng("x"))
+    with pytest.raises(ValueError, match="eligible"):
+        holdout(np.arange(1), "scattered", holdout_rng("x"))
+
+
+# ── Seam 2: disjoint training ────────────────────────────────────────────────────────────
+
+#: A synthetic block's Analysis: N varies over its tags, its largest 20,000 (reference N).
+_N_REF = 20_000.0
+
+
+def _synthetic_block(tmp: Path) -> tuple[LDBlock, np.ndarray, np.ndarray, np.ndarray]:
+    """A 60-variant block from the completion tests' LD writer and one Analysis on it: z
+    tagging variant 20 with noise, SE for its N, N from 5,000 to 20,000, every fifth row
+    unobserved."""
+    rng = np.random.default_rng(595)
+    snps = [
+        (f"1:{1000 + 10 * i}:A:G", float(rng.uniform(0.1, 0.9)), 1000 + 10 * i)
+        for i in range(60)
+    ]
+    write_ld_block(tmp / "EUR" / "1", "1000-1590", snps, write_matrix=False, write_npz=True)
+    block = load_block(tmp / "EUR" / "1" / "1000-1590.tsv")
+    assert block is not None
+    values, vectors = load_ld_eigenvectors(block, 0.9)
+    ld = vectors @ np.diag(values) @ vectors.T
+    corr = ld / np.sqrt(np.outer(np.diag(ld), np.diag(ld)))
+    n = rng.choice([5_000.0, 10_000.0, 20_000.0], 60)
+    z = 8.0 * corr[:, 20] * np.sqrt(n / _N_REF) + rng.standard_normal(60)
+    se = 1 / np.sqrt(2 * 0.3 * 0.7 * n)
+    z[::5] = se[::5] = n[::5] = np.nan
+    return block, z, se, n
+
+
+def _reader(z: np.ndarray, se: np.ndarray, n: np.ndarray):
+    """A block reader factory of the one Analysis (index 0), as production's gives a
+    `variant_level` Analysis's reads: Z, SE and N."""
+
+    def make_reader(block, alids):
+        return [0], lambda ai: (z.copy(), se.copy(), n.copy())
+
+    return make_reader
+
+
+def _scoring() -> BlockScoring:
+    return BlockScoring(
+        ReferenceSampleSizes({0: _N_REF}, {}), 1_000, ObservedMafFloors({0: 0.0}, {})
+    )
+
+
+def _complete(block: LDBlock, make_reader) -> BlockCompletionResult:
+    result = run_block(
+        block.tsv_path, 0.9, 0.7, None, make_reader, prepared=block, scoring=_scoring(),
+    )
+    assert result is not None
+    return result
+
+
+def test_hidden_rows_reach_the_fit_by_no_route(tmp_path: Path) -> None:
+    """Every third observed row is hidden. The masked read is NaN there in Z, SE and N, and
+    the truths are kept as read. Replacing the hidden truths by absurd values (Z 1,000, SE
+    1e-9, N 1) changes nothing the completion returns, bit for bit: no fill, score, r or
+    count reads a hidden row. Without the mask the same change does reach the fills."""
+    block, z, se, n = _synthetic_block(tmp_path)
+    observed = np.flatnonzero(np.isfinite(z))
+    targets = observed[::3]
+
+    def choose(blk, ai, read):
+        return targets
+
+    held: list[HeldOut] = []
+    reader = masking_reader(_reader(z, se, n), choose, held)
+    indices, read = reader(block, block.alids)
+    masked = read(0)
+    assert list(indices) == [0]
+    for array in masked:
+        assert np.isnan(array[targets]).all()
+    tags = np.flatnonzero(np.isfinite(masked[0]))
+    assert len(np.intersect1d(tags, targets)) == 0
+    assert np.array_equal(np.sort(np.concatenate([tags, targets])), observed)
+    (record,) = held
+    assert record.block_id == block.block_id and record.analysis_index == 0
+    assert np.array_equal(record.rows, targets)
+    assert np.array_equal(record.z, z[targets]) and np.array_equal(record.n, n[targets])
+
+    absurd_z, absurd_se, absurd_n = z.copy(), se.copy(), n.copy()
+    absurd_z[targets], absurd_se[targets], absurd_n[targets] = 1_000.0, 1e-9, 1.0
+    honest = _complete(block, masking_reader(_reader(z, se, n), choose, []))
+    absurd = _complete(block, masking_reader(_reader(absurd_z, absurd_se, absurd_n), choose, []))
+    assert len(honest.fills) > 0, "fixture: the masked fit fills"
+    assert honest.fills.tobytes() == absurd.fills.tobytes()
+    assert honest.quality_rows == absurd.quality_rows
+    unmasked = _complete(block, _reader(absurd_z, absurd_se, absurd_n))
+    assert unmasked.fills.tobytes() != _complete(block, _reader(z, se, n)).fills.tobytes()
+
+
+# ── Seam 3: public completion ────────────────────────────────────────────────────────────
+
+
+def test_with_nothing_hidden_the_harness_completes_as_production_does(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The weighted Dense study of `tests/test_dense_sample_size.py` (`lown` keeps per-variant
+    N, `flat` does not), completed by `complete_dense_store`, then by the harness with no
+    row hidden under the corrected rule, through the pinned production reader. Each
+    Analysis's imputed variants and r2_pred codes are the completed release's exactly, and
+    their Z and SE are within the release's codec step. The completed release itself is
+    refused as an input."""
+    from benchmarks.benchmark_completion_calibration_variable_n import StoreInput, open_harness
+    from tests.test_dense_sample_size import _complete_weighted, _rows
+
+    source, completed = _complete_weighted(tmp_path / "prod", genome, monkeypatch, with_n=True)
+    store = StoreInput("EUR", source, tmp_path / "prod" / "panel", "EUR", genome, None)
+    with open_harness(store) as harness:
+        runs = list(harness.complete(["lown", "flat"], harness.block_ids(), "corrected", None))
+    assert [run.held for run in runs] == [[]]
+    (run,) = runs
+    for name in ("lown", "flat"):
+        ai = harness.analysis_index(name)
+        fills = run.result.fills[run.result.fills["analysis_index"] == ai]
+        ours = {
+            run.block.alids[int(f["local_index"])]: (
+                float(decode_r2(f["r2_code"])), f["z"], f["se"]
+            )
+            for f in fills
+        }
+        theirs = {
+            cpra: row for cpra, row in _rows(completed, name).items()
+            if np.isfinite(row["r2_pred"])
+        }
+        assert len(theirs) >= 3, "fixture: production fills"
+        assert ours.keys() == theirs.keys(), name
+        for cpra, (r2, z, se) in ours.items():
+            assert r2 == pytest.approx(float(theirs[cpra]["r2_pred"]), abs=1e-6), (name, cpra)
+            assert z == pytest.approx(float(theirs[cpra]["z"]), rel=5e-3), (name, cpra)
+            assert se == pytest.approx(float(theirs[cpra]["se"]), rel=5e-3), (name, cpra)
+    # A completed release is refused: its observed cells were not all the fit's tags.
+    done = StoreInput("EUR", completed, tmp_path / "prod" / "panel", "EUR", genome, None)
+    with pytest.raises(ValueError, match="Observed-Only"), open_harness(done):
+        pass
+
+
+def _hybrid_study(
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    """An Observed-Only Hybrid of the two-cluster study, its Dense Component the panel's
+    rows (`tests/test_hybrid_sample_size.build_study`):
+    - `lown` (class A) and `even` (class B) observe the seven tags at N 1,000 to 10,000,
+      and 3:100002:A:C, off the panel and so in the Overflow, at N 20,000: their largest N
+      is in the Overflow alone. `lown`'s sample_size is 40,000, `even`'s 20,000.
+    - `flat` (class C) observes the tags at a constant 10,000.
+    - `wide` observes every panel row, so the cluster-B targets are on the axis.
+    Every row's panel frequency is 0.4, so each Analysis's Observed MAF Floor is too."""
+    import tests.test_hybrid_sample_size as hybrid
+    from tests.cpra_stores import set_analyses_cells
+    from tests.test_dense_sample_size import (
+        _CLUSTER_A,
+        _CLUSTER_B_TAGS,
+        _CLUSTER_B_TARGETS,
+        _REFERENCE_N,
+        _two_cluster_panel,
+    )
+
+    tags = [*_CLUSTER_A, *_CLUSTER_B_TAGS]
+    panel_rows = [(pos, alt, ref) for pos, alt, ref, _ in tags] + list(_CLUSTER_B_TARGETS)
+
+    def row(chrom: str, pos: int, ref: str, alt: str, n: float) -> tuple:
+        return (chrom, pos, ref, alt, 0.02, 0.01 * np.sqrt(_REFERENCE_N / n), 0.4)
+
+    varying = [row("1", pos, ref, alt, n) for pos, alt, ref, n in tags]
+    varying.append(row("3", 100_002, "A", "C", 20_000))
+    sizes = [str(n) for *_, n in tags] + ["20000"]
+    study = {
+        "lown": ("hg38", varying, sizes),
+        "even": ("hg38", varying, sizes),
+        "flat": ("hg38", [row("1", pos, ref, alt, _REFERENCE_N) for pos, alt, ref, _ in tags],
+                 ["10000"] * len(tags)),
+        "wide": ("hg38", [row("1", pos, ref, alt, _REFERENCE_N) for pos, alt, ref in panel_rows],
+                 ["10000"] * len(panel_rows)),
+    }
+    tmp.mkdir(parents=True)
+    manifest = hybrid.write_study(tmp, study, opt_out={})
+    (tmp / "extract.tsv").write_text(manifest.read_text())
+    monkeypatch.setattr(hybrid, "PANEL", tuple(f"1:{p}:{r}:{a}" for p, a, r in panel_rows))
+    source = hybrid.build_study(tmp, genome, manifest)
+    set_analyses_cells(source, "sample_size", "40000", only="lown")
+    set_analyses_cells(source, "sample_size", "20000", only="even")
+    return source, _two_cluster_panel(tmp / "panel")
+
+
+def _z_dependent_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fit replaced by one that passes the gate and predicts, everywhere, the weighted
+    mean of the observed z it is given: a fill moves with any tag's z, SE (through the
+    score) or N (through the weights)."""
+    from opengwasdb.completion import block
+
+    def fit(
+        z: np.ndarray, vectors: np.ndarray, values: np.ndarray, *, min_cor: float,
+        sample_weight: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, float]:
+        seen = np.isfinite(z)
+        w = np.ones(len(z)) if sample_weight is None else np.asarray(sample_weight)
+        mean = float(np.sum(z[seen] * w[seen]) / np.sum(w[seen]))
+        return np.full(len(z), mean), 0.9
+
+    monkeypatch.setattr(block, "impute_z_block", fit)
+
+
+_HYBRID_IDS = ["lown", "even", "flat"]
+
+
+@pytest.fixture(scope="module")
+def hybrid_case(
+    genome: Path, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Path, Path, dict[str, dict[str, tuple[float, float, float]]]]:
+    """`_hybrid_study`, and production's fills of it (`complete_hybrid_store`, under
+    `_z_dependent_fit`): each selected Analysis's imputed cells by CPRA, (r2_pred, z, se)."""
+    from ogquery.release import open_release
+
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+    from tests.dbsnp_writer_fixtures import study_dbsnp
+
+    tmp = tmp_path_factory.mktemp("hybrid-calibration")
+    with pytest.MonkeyPatch.context() as patch:
+        _z_dependent_fit(patch)
+        source, panel = _hybrid_study(tmp / "study", genome, patch)
+        completed = tmp / "completed.opengwasdb"
+        complete_hybrid_store(source, completed, PanelSource(str(panel), "EUR"),
+                              byte_genome=genome, dbsnp=study_dbsnp(genome))
+    release = open_release(completed)
+    axis = release.variant_axis(aliases=False)
+    production = {}
+    with release.query() as q:
+        for name in _HYBRID_IDS:
+            found = q.analysis(name)
+            cpras = axis.identity_by_indices(
+                np.asarray(found["variant_index"], dtype=np.int64),
+                expect_space=axis.index_space)["cpra"]
+            production[name] = {
+                str(c): (float(found["r2_pred"][k]), float(found["z"][k]), float(found["se"][k]))
+                for k, c in enumerate(cpras) if np.isfinite(found["r2_pred"][k])
+            }
+    return source, panel, production
+
+
+def test_on_a_hybrid_the_harness_reads_production_s_n_and_completes_as_it_does(
+    genome: Path, hybrid_case: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a Hybrid whose largest N lies in the Overflow alone, the harness reads each rule's
+    reference N as production does: the corrected one is the Overflow's 20,000 (the Dense
+    Component holds at most 10,000), the old one each sample_size. With nothing hidden its
+    fills are `complete_hybrid_store`'s, variant for variant and code for code, Z and SE
+    within the codec step."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    source, panel, production = hybrid_case
+    _z_dependent_fit(monkeypatch)
+    store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    with driver.open_harness(store) as harness:
+        assert harness.hybrid
+        index = {a: harness.analysis_index(a) for a in _HYBRID_IDS}
+        reference = {r: {a: harness.plans[r].reference_n.of(i) for a, i in index.items()}
+                     for r in driver.RULES}
+        (plain,) = harness.complete(_HYBRID_IDS, harness.block_ids(), "corrected", None)
+    assert reference == {"old": {"lown": 40000, "even": 20000, "flat": 10000},
+                         "corrected": {"lown": 20000, "even": 20000, "flat": 10000}}
+    for name in _HYBRID_IDS:
+        fills = plain.result.fills[plain.result.fills["analysis_index"] == index[name]]
+        ours = {plain.block.alids[int(f["local_index"])]: (float(decode_r2(f["r2_code"])),
+                                                           f["z"], f["se"]) for f in fills}
+        theirs = production[name]
+        assert len(theirs) == 3, ("fixture: production fills each target", name)
+        assert ours.keys() == theirs.keys(), name
+        for cpra, (r2, z, se) in ours.items():
+            assert r2 == pytest.approx(theirs[cpra][0], abs=1e-6), (name, cpra)
+            assert z == pytest.approx(theirs[cpra][1], rel=5e-3), (name, cpra)
+            assert se == pytest.approx(theirs[cpra][2], rel=5e-3), (name, cpra)
+
+
+def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
+    genome: Path, hybrid_case: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a fifth of each pair hidden, replacing the hidden values by absurd ones (Z 1,000,
+    SE 1e-9, N 1) changes no fill, quality row, reference N or floor, under either rule,
+    on the Hybrid of `hybrid_case` (its largest N in the Overflow). The same replacement
+    with nothing masked does change the fills."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    source, panel, _ = hybrid_case
+    _z_dependent_fit(monkeypatch)
+    store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    real_reader = driver._make_reader
+    with driver.open_harness(store) as harness:
+        harness.min_eligible = 4
+        blocks = harness.block_ids()
+        lown = harness.analysis_index("lown")
+        honest = {r: list(harness.complete(_HYBRID_IDS, blocks, r, "scattered"))
+                  for r in driver.RULES}
+        (plain,) = harness.complete(_HYBRID_IDS, blocks, "corrected", None)
+        hidden = {h.analysis_index: h.rows for h in honest["corrected"][0].held}
+        assert len(hidden) == 3 and all(len(rows) == 2 for rows in hidden.values()), (
+            "fixture: two of seven hidden each")
+
+        def absurd(task: object) -> BlockReaderFactory:
+            inner = real_reader(task)
+
+            def factory(
+                blk: LDBlock, alids: list[str | None]
+            ) -> tuple[Iterable[int], ObservedReader]:
+                indices, read = inner(blk, alids)
+
+                def tampered(ai: int) -> tuple:
+                    out = [np.array(a, dtype=np.float64, copy=True) for a in read(ai)]
+                    rows = hidden.get(ai, np.empty(0, dtype=np.int64))
+                    for array, value in zip(out, (1_000.0, 1e-9, 1.0), strict=False):
+                        array[rows] = value
+                    return tuple(out)
+
+                return indices, tampered
+
+            return factory
+
+        monkeypatch.setattr(driver, "_make_reader", absurd)
+        for rule, expected_n in (("old", 40000), ("corrected", 20000)):
+            (a,), (b,) = honest[rule], harness.complete(_HYBRID_IDS, blocks, rule, "scattered")
+            assert len(a.result.fills) > 0, "fixture: the masked fit fills"
+            assert a.result.fills.tobytes() == b.result.fills.tobytes(), rule
+            assert a.result.quality_rows == b.result.quality_rows, rule
+            assert (a.reference_n, a.floors) == (b.reference_n, b.floors), rule
+            assert a.reference_n[lown] == expected_n
+            assert list(a.floors.values()) == pytest.approx([0.4] * 3, abs=1e-6)
+        (leaky,) = harness.complete(_HYBRID_IDS, blocks, "corrected", None)
+    assert leaky.result.fills.tobytes() != plain.result.fills.tobytes()
+
+
+def test_from_the_release_files_on_hidden_values_reach_no_fill_but_fixed_metadata_reads_all(
+    genome: Path, hybrid_case: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Isolation from the point the inputs are frozen: a copy of `hybrid_case`'s release
+    whose stored Z, SE and N are rewritten at the targets the harness hides (Z codes +500,
+    SE x3, N 500, under the largest), opened afresh. Its frozen metadata (reference N under
+    each rule, floors, sample_size) is the original's, and under both rules every fill,
+    quality row, reference N and floor is too, while the truths read are the rewritten
+    ones. N is also fixed metadata, read over every row as production reads it: a target's
+    N rewritten above the largest moves the corrected reference N, and a plan drawn before
+    would be refused (`verify_store`)."""
+    import shutil
+
+    import zarr
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.hybrid import dense_component_path
+
+    source, panel, _ = hybrid_case
+    _z_dependent_fit(monkeypatch)
+    selected = {"A": ["lown"], "B": ["even"], "C": ["flat"]}
+
+    def opened(root: Path) -> tuple[dict, dict]:
+        store = driver.StoreInput("EUR", root, panel, "EUR", genome, None)
+        with driver.open_harness(store) as harness:
+            harness.min_eligible = 4
+            runs = {r: list(harness.complete(_HYBRID_IDS, harness.block_ids(), r, "scattered"))
+                    for r in driver.RULES}
+            return driver.frozen_metadata(harness, selected), runs
+
+    frozen, honest = opened(source)
+    (run,) = honest["corrected"]
+    hidden = {h.analysis_index: h.rows for h in run.held}
+    assert len(hidden) == 3, "fixture: every Analysis has targets"
+    local, src = driver._match_source_rows(dense_component_path(source), run.block.alids)
+    to_source = dict(zip(local, src, strict=True))
+
+    def rewritten(name: str, n_value: int) -> Path:
+        root = tmp_path / name
+        shutil.copytree(source, root, symlinks=True)
+        dense = dense_component_path(root)
+        grid = zarr.open_group(dense / "data.zarr", mode="r+")
+        n_grid = open_store(dense).manifest.encoding.n_grid
+        assert n_grid is not None, "fixture: the Dense Component keeps per-variant N"
+        columns = [int(ai) for ai in n_grid.analysis_index]
+        for ai, rows in hidden.items():
+            for row in (to_source[int(r)] for r in rows):
+                grid["z"][row, ai] = int(grid["z"][row, ai]) + 500
+                grid["se"][row, ai] = float(grid["se"][row, ai]) * 3
+                if ai in columns:
+                    grid["n"][row, columns.index(ai)] = n_value
+        return root
+
+    frozen_after, tampered = opened(rewritten("lower", 500))
+    assert frozen_after == frozen
+    for rule in driver.RULES:
+        (a,), (b,) = honest[rule], tampered[rule]
+        assert len(a.result.fills) > 0, "fixture: the masked fit fills"
+        assert a.result.fills.tobytes() == b.result.fills.tobytes(), rule
+        assert a.result.quality_rows == b.result.quality_rows, rule
+        assert (a.reference_n, a.floors) == (b.reference_n, b.floors), rule
+        truths = {h.analysis_index: h.z for h in a.held}
+        for h in b.held:
+            assert not np.array_equal(h.z, truths[h.analysis_index]), "fixture: rewritten"
+    frozen_above, _ = opened(rewritten("above", 50_000))
+    assert frozen_above["lown"]["reference_n"]["corrected"] == 50_000
+    assert frozen_above["lown"]["reference_n"] != frozen["lown"]["reference_n"]
+
+
+def _scale_gated_fit(patch: pytest.MonkeyPatch) -> None:
+    """The fit replaced by one whose r depends on the scale of z~ alone, as the AFR
+    regression's did (#587): the largest |z~| from 3.5 passes the gate (0.9), from 2.5 is
+    under it (0.6), below has no r (NaN). Its fills are the weighted mean of z~."""
+    from opengwasdb.completion import block
+
+    def fit(
+        z: np.ndarray, vectors: np.ndarray, values: np.ndarray, *, min_cor: float,
+        sample_weight: np.ndarray | None = None,
+    ) -> tuple[np.ndarray | None, float]:
+        seen = np.isfinite(z)
+        top = float(np.max(np.abs(z[seen])))
+        r = 0.9 if top >= 3.5 else 0.6 if top >= 2.5 else float("nan")
+        if not r >= min_cor:
+            return None, r
+        w = np.ones(len(z)) if sample_weight is None else np.asarray(sample_weight)
+        return np.full(len(z), float(np.sum(z[seen] * w[seen]) / np.sum(w[seen]))), r
+
+    patch.setattr(block, "impute_z_block", fit)
+
+
+@pytest.fixture(scope="module")
+def replay_releases(genome: Path, hybrid_case: tuple, tmp_path_factory: pytest.TempPathFactory
+                    ) -> dict[str, Path]:
+    """`hybrid_case`'s release completed by production under `_scale_gated_fit` twice: under
+    the corrected rule, and under the old one (production's largest-N reads returning none,
+    so every reference N is its sample_size), as the AFR comparison's two releases were."""
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.dbsnp_writer_fixtures import study_dbsnp
+
+    source, panel, _ = hybrid_case
+    tmp = tmp_path_factory.mktemp("replay")
+    out = {}
+    for rule in ("corrected", "old"):
+        with pytest.MonkeyPatch.context() as patch:
+            _scale_gated_fit(patch)
+            if rule == "old":
+                patch.setattr(dense_complete, "grid_largest_sample_sizes", lambda *a, **k: {})
+                patch.setattr(hybrid_complete, "sequence_largest_sample_sizes",
+                              lambda *a, **k: {})
+            out[rule] = tmp / f"{rule}.opengwasdb"
+            hybrid_complete.complete_hybrid_store(
+                source, out[rule], PanelSource(str(panel), "EUR"), byte_genome=genome,
+                dbsnp=study_dbsnp(genome))
+    return out
+
+
+def _refit_table(probe: Path, reference_ns: tuple[float, float], scales: tuple[float, ...]
+                 ) -> str:
+    """The table `$O/dryrun/587-refn/refit.py` prints, transcribed: z~ and the weights by
+    hand (not `_ReferenceScale`), each r rounded to 3 decimals."""
+    from opengwasdb.completion.impute import impute_z_block
+
+    lines = []
+    for path in sorted(probe.glob("*.npz")):
+        d = np.load(path)
+        z, n, e, vals = d["z"], d["n"], d["vectors"], d["values"]
+        tags = np.isfinite(z)
+        row = [path.stem, int(tags.sum()), e.shape[1]]
+        for ref in reference_ns:
+            zt = np.full_like(z, np.nan)
+            zt[tags] = z[tags] * np.sqrt(ref / n[tags])
+            w = np.zeros_like(z)
+            w[tags] = np.minimum(1, n[tags] / ref)
+            row.append(round(impute_z_block(zt, e, vals, min_cor=0.0, sample_weight=w)[1], 3))
+        w = np.zeros_like(z)
+        w[tags] = np.minimum(1, n[tags] / reference_ns[0])
+        for c in scales:
+            row.append(round(impute_z_block(z * c, e, vals, min_cor=0.0, sample_weight=w)[1], 3))
+        row.append(round(impute_z_block(z, e, vals, min_cor=0.0)[1], 3))
+        lines.append(" ".join(map(str, row)))
+    return "\n".join(lines) + "\n"
+
+
+def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
+    genome: Path, hybrid_case: tuple, replay_releases: dict[str, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Z1 and Z3 through the command line, on synthetic stand-ins for the AFR comparison:
+    - `replay-inputs` records every input by content, unapproved; `replay` refuses it until
+      the owner approves it, and refuses it again once a probe dump changes;
+    - two probe dumps refit as `refit.py` printed them: reproduced;
+    - the public completion with nothing hidden gives each rule's completed release's r and
+      imputed count, block for block, every expected pair present. `lown` (reference N
+      40,000 old, 20,000 corrected) has its block rejected by the corrected rule and loses
+      its fills; the control `even`, gated under both rules, has no fills, which the
+      unfixed replay called identical codes. The study's
+      panel has that one block, so there is no control block to show `lown`'s codes
+      rising (`reproduced` holds that part): the quality agrees, but the regression is
+      not called reproduced on that incomplete evidence;
+    - the rejected block's holdouts are reported by rule and scheme with fill coverage and
+      counts, labelled outcome-selected, with no verdict anywhere."""
+    import hashlib
+    import json
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
+
+    source, panel, _ = hybrid_case
+    _scale_gated_fit(monkeypatch)
+    monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
+    protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 1, 1,
+                        {"AFR": StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1})})
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    block, z, _, _ = _synthetic_block(tmp_path)
+    values, vectors = load_ld_eigenvectors(block, 0.9)
+    for k, n in enumerate((5_000.0, 29_612.0)):
+        np.savez(probe / f"dump{k}.npz", z=z, n=np.where(np.isfinite(z), n, np.nan),
+                 vectors=block.oriented_eigenvectors(vectors), values=values)
+    refit = tmp_path / "refit.txt"
+    refit.write_text(_refit_table(probe, (29_612.0, 99_432.0), (1.0, 3.0, 10.0)))
+    store = tmp_path / "store.json"
+    store.write_text(json.dumps({"label": "AFR", "root": str(source), "ld_dir": str(panel),
+                                 "byte_genome": str(genome)}))
+    record, out = tmp_path / "inputs.json", tmp_path / "replay.json"
+    driver.main(["replay-inputs", "--store", str(store), "--analysis", "lown",
+                 "--control", "even", "--completed", f"old={replay_releases['old']}",
+                 "--completed", f"corrected={replay_releases['corrected']}",
+                 "--probe", str(probe), "--refit", str(refit),
+                 "--reference-n", "29612,99432", "--weight-n", "29612",
+                 "--out", str(record)], protocol=protocol)
+
+    def replay() -> dict:
+        digest = hashlib.sha256(record.read_bytes()).hexdigest()
+        driver.main(["replay", "--inputs", str(record), "--inputs-sha256", digest,
+                     "--out", str(out)], protocol=protocol)
+        return json.loads(out.read_text())
+
+    drafted = json.loads(record.read_text())
+    inputs = drafted["replay_inputs"]
+    assert inputs["approved"] is False and sorted(inputs["digests"]["probe"]) == [
+        "dump0.npz", "dump1.npz"] and inputs["digests"]["refit"]
+    with pytest.raises(PlanRefused, match="approved"):
+        replay()
+    inputs["approved"] = True
+    record.write_text(json.dumps(drafted))
+    result = replay()
+    assert result["status"].startswith("sensitivity, outcome-selected")
+    assert "verdict" not in json.dumps({k: v for k, v in result.items() if k != "status"})
+    assert result["probe"] == {"dumps": 2, "mismatched": [], "reproduced": True}
+    quality = result["quality"]
+    lown = quality["releases"]["lown"]
+    assert lown["blocks"]["rejected"] == quality["changed"], "fixture: the gate rejects it"
+    assert lown["imputed"]["old"] > 0 and lown["imputed"]["corrected"] == 0
+    assert quality["releases"]["even"]["imputed"]["difference"] == 0
+    assert quality["blocks"] == quality["changed"] and quality["pairs"] == 2 * 2 * 1
+    assert quality["missing"] == [] and quality["mismatched"] == [] and quality["agree"]
+    (block,) = quality["changed"]
+    assert quality["codes"] == {f"lown|{block}": "fills changed", f"even|{block}": "no fills"}
+    assert quality["control_outcomes"] == {} and quality["reproduced"] is False
+    z3 = result["z3"]
+    assert z3["undefined_r"] == {"blocks": 0}
+    cells = z3["rejected"]["cells"]
+    # `lown` observes 7 Dense rows: ceil(0.2 x 7) = 2 targets, filled by the old rule only.
+    assert cells["old/scattered"]["targets"] == 2 and cells["old/scattered"]["filled"] == 2
+    assert cells["corrected/scattered"]["gate"] == 2
+
+    np.savez(probe / "dump0.npz", z=z * 2, n=z, vectors=vectors, values=values)
+    with pytest.raises(PlanRefused, match="probe"):
+        replay()
+
+
+def test_quality_is_reproduced_only_on_every_expected_pair() -> None:
+    """The review's repros: with no pair to compare the replay said reproduced. Now nothing
+    expected, a pair missing on either side, or one differing (r beyond 1e-9, a count, or
+    none against a value) is never agreement; every expected pair equal is."""
+    from benchmarks.benchmark_completion_calibration_variable_n import compare_quality
+
+    k1, k2 = ("old", "a", "1/b"), ("corrected", "a", "1/b")
+    same = {k1: (0.8, 10), k2: (None, 0)}
+    assert compare_quality({}, {}, [])["agree"] is False
+    assert compare_quality(same, same, [k1, k2])["agree"] is True
+    gone = compare_quality({k1: (0.8, 10)}, same, [k1, k2])
+    assert gone["agree"] is False and gone["missing"] == [list(k2)]
+    for theirs in ((0.8 + 1e-6, 10), (0.8, 11), (None, 10)):
+        out = compare_quality(same, {**same, k1: theirs}, [k1, k2])
+        assert out["agree"] is False and [m["pair"] for m in out["mismatched"]] == [list(k1)]
+
+
+def test_the_regression_is_reproduced_only_with_changed_blocks_and_expected_controls() -> None:
+    """Reproduced needs every pair to agree, a changed block, and control blocks on which
+    the replayed Analysis's codes rose and each control's stayed identical (protocol §9).
+    Short of any of them, or with a control block holding the Analysis alone, it is not."""
+    from benchmarks.benchmark_completion_calibration_variable_n import reproduced
+
+    good = {"1/c": {"a": "rose", "b": "identical"}}
+    assert reproduced(True, ["1/x"], good, "a") == {"controls_met": True, "reproduced": True}
+    assert reproduced(False, ["1/x"], good, "a")["reproduced"] is False
+    assert reproduced(True, [], good, "a")["reproduced"] is False
+    for outcomes in ({}, {"1/c": {"a": "rose"}}, {"1/c": {"a": "identical", "b": "identical"}},
+                     {"1/c": {"a": "rose", "b": "rose"}}, {"1/c": {"a": "rose", "b": None}}):
+        assert reproduced(True, ["1/x"], outcomes, "a") == {
+            "controls_met": False, "reproduced": False}, outcomes
+
+
+def test_codes_are_compared_target_by_target() -> None:
+    """The review's repro: two targets trading codes read as identical once each side was
+    sorted. By target they are mixed; one rising is rose; other targets are fills
+    changed; none on either side is no fills, never identical."""
+    from benchmarks.benchmark_completion_calibration_variable_n import code_change
+
+    def fills(pairs: list[tuple[int, int]]) -> np.ndarray:
+        out = np.zeros(len(pairs), dtype=[("local_index", np.int64), ("r2_code", np.uint8)])
+        for k, (row, code) in enumerate(pairs):
+            out[k] = row, code
+        return out
+
+    a = fills([(1, 100), (2, 200)])
+    assert code_change(a, fills([(2, 100), (1, 200)])) == "mixed"
+    assert code_change(a, fills([(2, 200), (1, 120)])) == "rose"
+    assert code_change(a, fills([(1, 90), (2, 200)])) == "fell"
+    assert code_change(a, a[::-1]) == "identical"
+    assert code_change(a, fills([(1, 100), (3, 200)])) == "fills changed"
+    assert code_change(fills([]), fills([])) == "no fills"
+
+
+def test_engine_revision_names_the_package_actually_imported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review's repro: the revision was the checkout's HEAD whatever was imported. It
+    now carries the imported `opengwasdb`'s fingerprint (`_artifact.package_fingerprint`),
+    so other code under the same commit is another revision."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._artifact import package_fingerprint
+
+    assert package_fingerprint()[1] in driver.engine_revision()
+    monkeypatch.setattr(driver, "package_fingerprint", lambda: ("elsewhere", "f" * 64))
+    assert "f" * 64 in driver.engine_revision()
+
+
+def test_the_release_digest_binds_linked_directories_and_refuses_a_loop(
+    tmp_path: Path,
+) -> None:
+    """The review's repro: a linked `data.zarr` was skipped, so its content was unbound. It
+    is followed and bound; a link back into the release is refused, never walked."""
+    from benchmarks._variable_n_plan import PlanRefused, release_digest
+
+    root, elsewhere = tmp_path / "release", tmp_path / "planes"
+    root.mkdir()
+    elsewhere.mkdir()
+    (root / "manifest.json").write_text("{}")
+    (elsewhere / "z").write_bytes(b"1")
+    (root / "data.zarr").symlink_to(elsewhere, target_is_directory=True)
+    before = release_digest(root)
+    (elsewhere / "z").write_bytes(b"2")
+    assert release_digest(root) != before
+    (elsewhere / "back").symlink_to(root, target_is_directory=True)
+    with pytest.raises(PlanRefused, match="twice"):
+        release_digest(root)
+
+
+def test_blocks_are_classed_by_what_the_corrected_rule_did_to_their_gate() -> None:
+    """r 0.75 -> 0.65 is rejected, r 0.8 -> NaN or none undefined, 0.6 -> 0.72 admitted,
+    0.9 -> 0.85 and 0.5 -> 0.4 unchanged."""
+    from benchmarks.benchmark_completion_calibration_variable_n import gate_changes
+
+    old = {"a": 0.75, "b": 0.8, "c": 0.6, "d": 0.9, "e": 0.5, "f": 0.8}
+    new = {"a": 0.65, "b": float("nan"), "c": 0.72, "d": 0.85, "e": 0.4, "f": None}
+    assert gate_changes(old, new, 0.7) == {"rejected": ["a"], "undefined_r": ["b", "f"],
+                                           "admitted": ["c"], "unchanged": ["d", "e"]}
+
+
+# ── Seam 4: independent comparisons ──────────────────────────────────────────────────────
+
+
+def test_the_bands_and_measures_are_the_579_calibration_s_own() -> None:
+    """One owner of the bands, a band's predicted and achieved r2, the squared correlation
+    and the beta slope: the #579
+    calibration benchmark and this harness import them from `benchmarks._calibration_shared`.
+    On ordinary data they are numpy's corrcoef squared and polyfit slope, and the #579
+    numbers are unchanged. A series without variance has no correlation: NaN, not a number."""
+    from benchmarks import _calibration_shared as shared
+    from benchmarks import _variable_n_holdout as holdout_mod
+    from benchmarks import benchmark_completion_calibration as calibration_579
+
+    assert calibration_579.BINS is shared.BINS is holdout_mod.BINS
+    assert calibration_579.MAF_BINS is shared.MAF_BINS
+    assert calibration_579._r2 is shared.squared_correlation
+    assert calibration_579.band_r2 is shared.band_r2 is holdout_mod.band_r2
+    pred, imp, truth = np.array([0.9, 0.7]), np.array([1.0, 2.0]), np.array([1.0, 3.0])
+    assert shared.band_r2(pred, imp, truth) == pytest.approx((0.8, 1.0))
+    rng = np.random.default_rng(595)
+    x, y = rng.standard_normal(50), rng.standard_normal(50)
+    assert shared.squared_correlation(x, y) == float(np.corrcoef(x, y)[0, 1] ** 2)
+    assert shared.ols_slope(x, 3 * x + 1) == pytest.approx(3.0)
+    assert np.isnan(shared.squared_correlation(np.ones(5), y[:5]))
+    assert np.isnan(shared.squared_correlation(x[:1], y[:1]))
+
+
+def test_each_target_is_filled_skipped_gated_unfitted_or_dropped() -> None:
+    """Five targets of one pair: row 3 filled, row 5 below the floor, the rest unfilled, by
+    the pair's r, whether its fit returned none and whether production scored it: below 0.7
+    the gate; no r with a fit, no r (``no_r``); no r as the fit returned none, its own
+    outcome (``fit_none``, protocol §7); at or above 0.7 and scored, dropped (code 0 or not
+    a storable Z and SE, which production removes before its fill rows). At or above 0.7
+    unscored is no outcome production has: it is refused."""
+    from benchmarks._variable_n_holdout import classify
+
+    rows, filled, below = np.array([3, 5, 7, 9]), np.array([3]), np.array([5])
+    assert classify(rows, filled, below, 0.9, True, 0.7, fit_none=False).tolist() == [
+        "filled", "below_floor", "dropped", "dropped"]
+    assert classify(rows, filled, below, 0.5, True, 0.7, fit_none=False).tolist() == [
+        "filled", "below_floor", "gate", "gate"]
+    for r in (None, float("nan")):
+        assert classify(rows, filled, below, r, False, 0.7, fit_none=False).tolist() == [
+            "filled", "below_floor", "no_r", "no_r"]
+        assert classify(rows, filled, below, r, False, 0.7, fit_none=True).tolist() == [
+            "filled", "below_floor", "fit_none", "fit_none"]
+    with pytest.raises(ValueError, match="unscored"):
+        classify(rows, filled, below, 0.9, False, 0.7, fit_none=False)
+
+
+def test_a_fit_that_returned_none_is_seen_apart_from_one_without_r() -> None:
+    """Production records no r for both (`run_block`), so the harness watches the fit:
+    constant tags give the elastic net nothing to fit (None), varied ones a fit whose r
+    may still be undefined. Only the first is counted, and the fit's results are its own."""
+    from benchmarks.benchmark_completion_calibration_variable_n import fits_returning_none
+    from opengwasdb.completion.impute import impute_z_block
+
+    vectors = np.linalg.qr(np.random.default_rng(1).normal(size=(12, 4)))[0]
+    values = np.ones(4)
+    flat = np.r_[np.full(6, 1.5), np.full(6, np.nan)]
+    varied = np.r_[np.random.default_rng(2).normal(size=6), np.full(6, np.nan)]
+    seen: list[int] = []
+    with fits_returning_none(lambda: seen.append(1)):
+        got = impute_z_block(flat, vectors, values)
+        impute_z_block(varied, vectors, values)
+    assert got[0] is None and seen == [1], "the constant tags' fit, not the varied one"
+    impute_z_block(flat, vectors, values)
+    assert seen == [1], "unwatched once the block is done"
+
+
+def test_truths_and_fills_meet_on_the_reference_n_scale() -> None:
+    """A fill scored code 254 (r2 1) of Z 2 imputes z~ = 2; code 64 (decoded 64 / 254)
+    imputes 2 / sqrt(64 / 254). A truth z 3 at N 2,500 against a reference N of 10,000 is
+    z~ = 3 x 2 = 6 (`_ReferenceScale`'s z~); an Analysis without N is its z. A fill carrying
+    code 0 or 255 is none production writes, and is refused rather than divided by."""
+    from benchmarks._variable_n_holdout import imputed_z_tilde, true_z_tilde
+
+    imp = imputed_z_tilde(np.array([2.0, 2.0]), np.array([254, 64], dtype=np.uint8))
+    assert imp.tolist() == pytest.approx([2.0, 2.0 / np.sqrt(64 / 254)])
+    for code in (0, 255):
+        with pytest.raises(ValueError, match="code"):
+            imputed_z_tilde(np.array([2.0]), np.array([code], dtype=np.uint8))
+    truth = true_z_tilde(np.array([3.0, 3.0]), np.array([2_500.0, 10_000.0]), 10_000.0)
+    assert truth.tolist() == pytest.approx([6.0, 3.0])
+    assert true_z_tilde(np.array([3.0]), None, 10_000.0).tolist() == [3.0]
+
+
+def _orthogonal(n: int, achieved: float) -> tuple[np.ndarray, np.ndarray]:
+    """Two zero-mean series whose squared correlation is ``achieved`` exactly: x of +-1
+    and y = x + a e, e orthogonal to x, so r^2 = 1 / (1 + a^2)."""
+    x = np.tile([1.0, -1.0, 1.0, -1.0], n // 4)
+    e = np.tile([1.0, 1.0, -1.0, -1.0], n // 4)
+    return x, x + np.sqrt(1 / achieved - 1) * e
+
+
+#: Every band's production share, small: no sparse band is material unless a case says.
+_SMALL = dict.fromkeys((0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95), 0.01)
+
+
+def test_achieved_against_predicted_by_band_with_sparse_bands_set_apart() -> None:
+    """Three bands of predicted r2: 200 targets at code 254 (1.0) achieving 0.98, 200 at
+    code 216 (0.8504) achieving 0.5, and 100 at code 152 (0.5984), too few to judge. Over
+    5 pairs of 3 Analyses: the first band passes (overstatement 0.02, under the approved
+    0.05), the second fails (0.3504 over the approved 0.05), the third is sparse and outside
+    the mean error, which is (200 x 0.02 + 200 x 0.3504) / 400 = 0.1852."""
+    from benchmarks._variable_n_holdout import Tolerances, band_calibration
+
+    x1, y1 = _orthogonal(200, 0.98)
+    x2, y2 = _orthogonal(200, 0.5)
+    x3, y3 = _orthogonal(100, 0.9)
+    r2 = np.concatenate([np.full(200, 1.0), np.full(200, 216 / 254), np.full(100, 152 / 254)])
+    clusters = np.tile(np.arange(5), 100)
+    analyses = clusters % 3
+    out = band_calibration(r2, np.concatenate([x1, x2, x3]), np.concatenate([y1, y2, y3]),
+                           clusters, analyses, Tolerances(), "scattered", _SMALL)
+    bands = {b["lo"]: b for b in out["bands"]}
+    assert bands[0.95]["achieved"] == pytest.approx(0.98) and bands[0.95]["status"] == "pass"
+    assert bands[0.8]["achieved"] == pytest.approx(0.5) and bands[0.8]["status"] == "fail"
+    assert bands[0.5]["n"] == 100 and bands[0.5]["status"] == "sparse"
+    assert bands[0.95]["sqrt_achieved_over_predicted"] == pytest.approx(np.sqrt(0.98))
+    assert out["error"] == pytest.approx((200 * 0.02 + 200 * (216 / 254 - 0.5)) / 400)
+    assert out["T1"] == "fail" and out["T2"] == "fail" and out["extend"] is False
+
+    # Without the failing band, the sparse band decides T1. It is immaterial only when
+    # production's share of it is known and under 5%. Unknown, either because production
+    # made no fills (None) or because the band is not recorded, is inconclusive, never 0.
+    keep = r2 != 216 / 254
+    x, y = np.concatenate([x1, x2, x3])[keep], np.concatenate([y1, y2, y3])[keep]
+    unrecorded = {k: v for k, v in _SMALL.items() if k != 0.7}
+    for share, t1 in ((None, "inconclusive"), (_SMALL, "pass"),
+                      ({**_SMALL, 0.5: 0.20}, "inconclusive"), (unrecorded, "inconclusive")):
+        out = band_calibration(r2[keep], x, y, clusters[keep], analyses[keep], Tolerances(),
+                               "scattered", share)
+        assert (out["T1"], out["T2"]) == (t1, "pass"), share
+        assert out["extend"] is (t1 == "inconclusive"), share
+
+
+def test_a_material_sparse_band_calls_for_the_extension_beside_a_failing_band() -> None:
+    """A failing band does not hide a material sparse one, below it or above it: T1 is FAIL,
+    and the extension is still called for, since the sparse band's evidence is missing."""
+    from benchmarks._variable_n_holdout import Tolerances, band_calibration
+
+    x2, y2 = _orthogonal(200, 0.5)
+    x3, y3 = _orthogonal(100, 0.9)
+    clusters = np.tile(np.arange(5), 60)
+    for sparse_code, lo in ((152, 0.5), (254, 0.95)):
+        r2 = np.concatenate([np.full(200, 216 / 254), np.full(100, sparse_code / 254)])
+        out = band_calibration(r2, np.concatenate([x2, x3]), np.concatenate([y2, y3]),
+                               clusters, clusters % 3, Tolerances(), "scattered",
+                               {**_SMALL, lo: 0.20})
+        assert out["T1"] == "fail" and out["extend"] is True, lo
+
+
+def test_a_band_without_a_correlation_is_inconclusive_never_a_fail_or_nan() -> None:
+    """200 targets over 5 pairs and 3 Analyses, enough to judge, whose imputed z~ is
+    constant: no achieved r2 exists. The band is `undefined`, outside T2, and, being
+    material, inconclusive and a call for the extension. Nothing in the result is NaN, so
+    it writes as strict JSON."""
+    from benchmarks._variable_n_holdout import Tolerances, band_calibration, strict_json
+
+    clusters = np.tile(np.arange(5), 40)
+    out = band_calibration(np.full(200, 1.0), np.ones(200), np.arange(200.0), clusters,
+                           clusters % 3, Tolerances(), "scattered", {**_SMALL, 0.95: 0.5})
+    band = next(b for b in out["bands"] if b["lo"] == 0.95)
+    assert band["status"] == "undefined" and band["achieved"] is None
+    assert (out["T1"], out["T2"], out["extend"]) == ("inconclusive", "absent", True)
+    strict_json(out)
+    with pytest.raises(ValueError, match="JSON"):
+        strict_json({"x": float("nan")})
+
+
+def test_se_beta_effective_n_and_interval_coverage_worked_by_hand() -> None:
+    """SE: an imputed 0.02 scored 1 against an observed 0.01 at N 2,500 of a reference
+    10,000 (0.005 on its scale) is rho = 4. Effective N: a score of 0.5 at reference N 10,000
+    is an N of 5,000, so a ratio of 1 to an observed 5,000. Beta: observed twice imputed,
+    slope 2, in its MAF bin. Interval: |beta_imp - beta_obs| = beta_imp of 1..4 within
+    1.96 x SE 1 covers one of four. Effective N is production's (`precision.effective_n`),
+    from the code."""
+    from benchmarks._variable_n_holdout import (
+        beta_by_maf,
+        beta_summary,
+        effective_n_ratio,
+        interval_coverage,
+        se_ratio,
+    )
+
+    rho = se_ratio(np.array([0.02]), np.array([1.0]), np.array([0.01]),
+                   np.array([2_500.0]), np.array([10_000.0]))
+    assert rho.tolist() == pytest.approx([4.0])
+    assert effective_n_ratio(np.array([127], dtype=np.uint8), np.array([10_000.0]),
+                             np.array([5_000.0])).tolist() == [1.0]
+    imputed = np.array([1.0, 2.0, 3.0, 4.0])
+    assert beta_summary(imputed, 2 * imputed)["slope"] == pytest.approx(2.0)
+    assert beta_summary(np.ones(4), imputed)["slope"] is None
+    by_maf = {b["lo"]: b for b in beta_by_maf(imputed, 2 * imputed, np.full(4, 0.2))}
+    assert by_maf[0.05]["n"] == 4 and by_maf[0.05]["slope"] == pytest.approx(2.0)
+    assert by_maf[0.0]["n"] == 0 and by_maf[0.0]["slope"] is None
+    coverage = interval_coverage(imputed, 2 * imputed, np.ones(4))
+    assert (coverage["covered"], coverage["n"]) == (1, 4)
+    assert coverage["share"] == pytest.approx(0.25)
+    assert interval_coverage(np.empty(0), np.empty(0), np.empty(0))["share"] is None
+
+
+def test_signal_errors_count_false_and_missed_hits_with_their_denominators() -> None:
+    """Four targets: imputed Z 6 / observed 6 (a true hit), 6 / 1 (false: observed p above
+    1e-5), 1 / 6 (missed) and an unfilled one observed at 7 (missed)."""
+    from benchmarks._variable_n_holdout import Tolerances, signal_counts
+
+    out = signal_counts(np.array([True, True, True, False]),
+                        np.array([6.0, 6.0, 1.0, np.nan]), np.array([6.0, 1.0, 6.0, 7.0]),
+                        Tolerances())
+    assert (out["targets"], out["imputed_hits"], out["false_hits"]) == (4, 2, 1)
+    assert (out["observed_hits"], out["missed_hits"]) == (3, 2)
+    assert out["false_share"] == pytest.approx(0.5)
+    assert signal_counts(np.zeros(2, bool), np.full(2, np.nan), np.zeros(2),
+                         Tolerances())["false_share"] is None
+
+
+@pytest.mark.parametrize(
+    ("scattered", "contiguous", "want"),
+    [
+        ((395, 0), (0, 0), "inconclusive"),
+        ((20, 1), (20, 1), "pass"),
+        ((19, 0), (40, 0), "inconclusive"),
+        ((20, 2), (40, 0), "fail"),
+        ((21, 1), (100, 6), "fail"),
+    ],
+    ids=["one-scheme-only", "edge-20-and-5pc", "19-hits", "10pc", "6pc-other-scheme"],
+)
+def test_t6_judges_each_scheme_on_its_own_hits(
+    scattered: tuple[int, int], contiguous: tuple[int, int], want: str
+) -> None:
+    """T6 is each scheme's own: (imputed hits, false hits) per scheme over R and S. Each needs
+    20 imputed hits and at most 5% false; hits in one scheme never stand in for the other's.
+    395 scattered hits beside none contiguous is inconclusive, not a pass."""
+    from benchmarks._variable_n_holdout import Tolerances, t6_evidence
+
+    def counts(hits: int, false: int) -> dict:
+        return {"imputed_hits": hits, "false_hits": false}
+
+    out = t6_evidence({"scattered": counts(*scattered), "contiguous": counts(*contiguous)},
+                      Tolerances())
+    assert out["T6"] == want
+
+
+def test_a_cluster_bootstrap_keeps_each_draw_s_multiplicity() -> None:
+    """Clusters A, B and C hold the values 0, 3 and 90. A draw of A, A and C stands for
+    three clusters, A twice: its mean is (0 + 0 + 90) / 3 = 30, not the 45 of a mask that
+    keeps A once. The interval is over the draws whose statistic exists, and the ones
+    without are counted."""
+    from benchmarks._variable_n_holdout import ClusterIndex, cluster_interval
+
+    values = np.array([0.0, 3.0, 90.0])
+    index = ClusterIndex(np.array(["A", "B", "C"]))
+    picks = np.array([index.position("A"), index.position("A"), index.position("C")])
+    assert float(values[index.rows(picks)].mean()) == 30.0
+    rng = np.random.default_rng(595)
+    out = cluster_interval(lambda p: float(values[index.rows(p)].mean()), index.size, 200, rng)
+    assert out["draws"] == 200 and out["undefined"] == 0
+    assert 0.0 <= out["lo"] <= out["hi"] <= 90.0
+    none = cluster_interval(lambda p: None, index.size, 10, rng)
+    assert none["lo"] is None and none["undefined"] == 10
+    assert cluster_interval(lambda p: 1.0, 1, 10, rng) is None, "one cluster: no interval"
+
+
+def test_a_failure_whose_interval_crosses_its_threshold_is_labelled_uncertain() -> None:
+    """A fail is `uncertain` when its 95% interval reaches the pass region, else certain. An
+    absent interval labels nothing, nor does one with a draw missing (not `complete`)."""
+    from benchmarks._variable_n_holdout import uncertain
+
+    def drawn(lo: float, hi: float, whole: bool = True) -> dict:
+        return {"lo": lo, "hi": hi, "complete": whole}
+
+    assert uncertain(drawn(0.04, 0.06), None, 0.05) is True
+    assert uncertain(drawn(0.06, 0.08), None, 0.05) is False
+    assert uncertain(drawn(0.85, 0.89), 0.90, 1.10) is False
+    assert uncertain(drawn(0.85, 0.95), 0.90, 1.10) is True
+    assert uncertain(drawn(0.04, 0.06, whole=False), None, 0.05) is None
+    assert uncertain(None, 0.9, 1.1) is None
+
+
+_PASSING = dict.fromkeys(("T1", "T2", "T3", "T4", "T5", "T6"), "pass")
+
+
+@pytest.mark.parametrize(
+    ("evidence", "controls", "inputs", "want"),
+    [
+        (_PASSING, True, True, "PASS"),
+        ({k: v for k, v in _PASSING.items() if k != "T6"}, True, True, "INCONCLUSIVE"),
+        ({**_PASSING, "T6": "inconclusive"}, True, True, "INCONCLUSIVE"),
+        ({**_PASSING, "T2": "absent"}, True, True, "INCONCLUSIVE"),
+        (_PASSING, None, True, "INCONCLUSIVE"),
+        (_PASSING, False, True, "INCONCLUSIVE"),
+        (_PASSING, True, False, "INCONCLUSIVE"),
+        ({**_PASSING, "T1": "fail", "T3": "inconclusive"}, True, True, "FAIL"),
+    ],
+    ids=["all-pass", "t6-absent", "t6-inconclusive", "t2-absent", "controls-absent",
+         "controls-unproven", "inputs-unapproved", "one-fail"],
+)
+def test_a_verdict_passes_only_on_complete_evidence(
+    evidence: dict[str, str], controls: bool | None, inputs: bool, want: str
+) -> None:
+    """The offered verdict: PASS only when every T is a pass, the controls were identical
+    under both rules and the inputs approved; any fail is FAIL; anything else, absent,
+    sparse or inconclusive, is INCONCLUSIVE. It is offered for the owner, not asserted."""
+    from benchmarks._variable_n_holdout import verdict
+
+    out = verdict(evidence, controls_identical=controls, inputs_approved=inputs,
+                  tolerances_approved=True, uncertain=[])
+    assert out["verdict"] == want
+    assert "owner" in out["status"]
+
+
+def test_a_failing_verdict_names_its_uncertain_measures() -> None:
+    from benchmarks._variable_n_holdout import verdict
+
+    out = verdict({**_PASSING, "T2": "fail", "T4": "fail"}, controls_identical=True,
+                  inputs_approved=True, tolerances_approved=True, uncertain=["T2"])
+    assert out["verdict"] == "FAIL" and out["uncertain"] == ["T2"]
+
+
+def test_the_default_tolerances_are_the_owner_approved_ones_and_any_change_is_not() -> None:
+    """The owner approved the proposed tolerances on 17 Dec 2026 (#595), with the protocol's
+    1,000 bootstrap draws. The defaults carry that approval. A configured change keeps its
+    values, names what differs and is not approved. Complete passing evidence then stays
+    INCONCLUSIVE, since the gates are not the agreed ones."""
+    from benchmarks._variable_n_holdout import Tolerances, verdict
+
+    agreed = Tolerances()
+    assert agreed.approval["approved"] is True
+    assert "issuecomment-7814335688" in agreed.approval["ruling"]
+    assert (agreed.over_high, agreed.over_mid, agreed.under) == (0.05, 0.10, 0.10)
+    assert dict(agreed.error) == {"scattered": 0.05, "contiguous": 0.08}
+    assert (agreed.se_ratio, agreed.beta_slope) == ((0.90, 1.20), (0.90, 1.10))
+    assert (agreed.coverage_high, agreed.coverage_mid) == (0.92, 0.80)
+    assert (agreed.false_hit_share, agreed.min_imputed_hits) == (0.05, 20)
+    assert (agreed.min_band_targets, agreed.min_band_clusters, agreed.min_band_analyses,
+            agreed.full_n, agreed.bootstrap_draws) == (200, 5, 3, 0.9, 1000)
+
+    looser = Tolerances(over_high=0.08, error={"scattered": 0.05, "contiguous": 0.10},
+                        bootstrap_draws=0)
+    assert looser.approval["approved"] is False
+    assert looser.approval["differs"] == ["bootstrap_draws", "error", "over_high"]
+
+    passing = dict.fromkeys(("T1", "T2", "T3", "T4", "T5", "T6"), "pass")
+    for tol, want in ((agreed, "PASS"), (looser, "INCONCLUSIVE")):
+        out = verdict(passing, controls_identical=True, inputs_approved=True,
+                      tolerances_approved=tol.approval["approved"], uncertain=[])
+        assert out["verdict"] == want
+
+
+def test_the_extension_is_called_for_by_a_material_band_whatever_else_fails() -> None:
+    """R is extended once (protocol §8) when, under either scheme, the verdict's bands hold a
+    material sparse or undefined band (`band_calibration`'s ``extend``), even where another
+    band fails; never for the old rule's or a lower stratum's bands."""
+    from benchmarks.benchmark_completion_calibration_variable_n import extension_needed
+
+    def summary(scattered: bool, contiguous: bool) -> dict:
+        return {"measures": {
+            "corrected/scattered/variable_n/full": {"T1": "fail", "extend": scattered},
+            "corrected/contiguous/variable_n/full": {"T1": "pass", "extend": contiguous},
+            "old/scattered/variable_n/full": {"extend": True},
+            "corrected/scattered/variable_n/mid": {"extend": True},
+        }}
+
+    assert extension_needed(summary(True, False))
+    assert extension_needed(summary(False, True))
+    assert not extension_needed(summary(False, False))
+
+
+def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Store whose first evaluation calls for the extension evaluates E alone, once, and
+    is summarised again on R's evidence and E's together: R is not run again. The bands
+    that called for it stay required in the second summary, whatever the new production
+    shares. That result stands even if it still calls for one: no third pass. A plan
+    without E stops the run."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_holdout import Tolerances
+
+    seen: list[tuple[list[str], bool]] = []
+    summaries: list[tuple[list[str], dict]] = []
+
+    def collect(harness: object, store: object, blocks: list[str], *, signal: bool) -> list:
+        seen.append((list(blocks), signal))
+        return list(blocks)
+
+    def summarize_evidence(evidence: list, tol: object, *, required: dict,
+                           **_: object) -> dict:
+        summaries.append((evidence, required))
+        bands = [{"lo": 0.5, "status": "sparse", "material": True},
+                 {"lo": 0.8, "status": "pass", "material": False},
+                 {"lo": 0.3, "status": "sparse", "material": True}]
+        return {"measures": {f"corrected/{s}/variable_n/full": {"extend": True, "bands": bands}
+                             for s in ("scattered", "contiguous")}, "pass": len(summaries)}
+
+    monkeypatch.setattr(driver, "collect_evidence", collect)
+    monkeypatch.setattr(driver, "summarize_evidence", summarize_evidence)
+    monkeypatch.setattr(driver, "joined", lambda a, b: [*a, *b])
+    store = {"blocks": {"R": ["1/a", "1/b"], "E": ["2/c"], "S": {}}}
+    harness = type("H", (), {"store": type("S", (), {"label": "EUR"})})()
+    out = driver.evaluate_store(harness, store, Tolerances(), seed=595, inputs_approved=True)
+    assert seen == [(["1/a", "1/b"], True), (["2/c"], False)]
+    assert summaries[0] == (["1/a", "1/b"], {})
+    assert summaries[1] == (["1/a", "1/b", "2/c"], {"scattered": [0.5], "contiguous": [0.5]})
+    assert out["pass"] == 2 and out["extension"] == {
+        "needed": True, "used": True, "blocks": 1,
+        "required_bands": {"scattered": [0.5], "contiguous": [0.5]}}
+    with pytest.raises(ValueError, match="extension"):
+        driver.evaluate_store(harness, {"blocks": {"R": [], "S": {}}}, Tolerances(),
+                              seed=595, inputs_approved=True)
+
+
+def test_a_band_that_called_for_the_extension_stays_required_whatever_its_new_share() -> None:
+    """The review's repro: a band from 0.5 with no target called for the extension at a 5%
+    production share. Evaluated again at 4.9%, it would be immaterial and T1 would pass on
+    the other bands; required, it stays material and T1 is inconclusive."""
+    from benchmarks._variable_n_holdout import Tolerances, band_calibration
+
+    rng = np.random.default_rng(0)
+    z = rng.normal(size=600)
+    truth = z + rng.normal(0, np.sqrt(1 / 0.85 - 1), 600)  # achieved about 0.85
+    clusters = np.array([f"c{k % 6}" for k in range(600)])
+    share = dict.fromkeys((0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95), 0.0)
+    share[0.5] = 0.049
+    args = (np.full(600, 0.85), z, truth, clusters, np.arange(600) % 3, Tolerances(),
+            "scattered", share)
+    assert band_calibration(*args)["T1"] == "pass", "fixture: immaterial at 4.9%"
+    out = band_calibration(*args, required=[0.5])
+    band = next(b for b in out["bands"] if b["lo"] == 0.5)
+    assert band["status"] == "sparse" and band["material"] is True
+    assert out["T1"] == "inconclusive"
+
+
+def test_a_signal_block_the_extension_also_drew_stays_signal_only() -> None:
+    """S is drawn outside R only (protocol §5), so an extension block can be one of an
+    Analysis's signal blocks. Its targets there are signal-selected: they are counted once,
+    in S, and never in the accuracy verdict's random blocks; every other Analysis's targets
+    in that block are the extension's."""
+    from benchmarks.benchmark_completion_calibration_variable_n import without_signal
+
+    table = _targets([{"ai": 0, "block_id": "3/d", "row": 1}, {"ai": 1, "block_id": "3/d"},
+                      {"ai": 0, "block_id": "4/e", "row": 2}])
+    kept, dropped = without_signal(table, {0: ["3/d"]})
+    assert [(int(r["ai"]), str(r["block_id"])) for r in kept] == [(1, "3/d"), (0, "4/e")]
+    assert dropped == 1
+
+
+# ── The summary: populations, intervals, paired rules (protocol §6-§8) ───────────────────
+
+
+def _targets(rows: list[dict]) -> np.ndarray:
+    """A target table (`TARGET_DTYPE`) of ``rows``, each a dict of the columns it sets over
+    a full-N, common, filled class-A target on random blocks under the corrected rule."""
+    from benchmarks.benchmark_completion_calibration_variable_n import TARGET_DTYPE
+
+    base = {"rule": "corrected", "scheme": "scattered", "block_set": "R", "klass": "A",
+            "ai": 0, "block_id": "1/b0", "row": 0, "z_obs": 0.0, "se_obs": 0.01,
+            "n_obs": 10_000.0, "n_ref": 10_000.0, "z_tilde_obs": 0.0, "maf": 0.3,
+            "outcome": "filled", "fill_z": 0.0, "fill_se": 0.01, "code": 254,
+            "pearson_r": 0.9}
+    table = np.zeros(len(rows), dtype=TARGET_DTYPE)
+    for k, row in enumerate(rows):
+        for key, value in {**base, **row}.items():
+            table[key][k] = value
+    return table
+
+
+def _hits(count: int, scheme: str, start: int = 0, **extra: object) -> list[dict]:
+    return [{"scheme": scheme, "ai": k % 3, "block_id": f"1/b{k % 5}", "row": start + k,
+             "z_obs": 8.0, "z_tilde_obs": 8.0, "fill_z": 8.0, **extra} for k in range(count)]
+
+
+def _paired(rows: list[dict]) -> list[dict]:
+    """``rows`` and each one under the other rule, imputed at Z 0 there: the two rules hold
+    out the same targets, as the harness's do."""
+    other = {"old": "corrected", "corrected": "old"}
+    return [*rows, *({**r, "rule": other[r.get("rule", "corrected")], "fill_z": 0.0}
+                     for r in rows)]
+
+
+def _summarize(table: np.ndarray, draws: int = 0) -> dict:
+    """`summarize` under the approved tolerances, but for ``draws`` bootstrap draws (only
+    1,000 is approved), every band's production share small."""
+    from benchmarks._variable_n_holdout import Tolerances
+    from benchmarks.benchmark_completion_calibration_variable_n import summarize
+
+    return summarize(table, Tolerances(bootstrap_draws=draws),
+                     production={"fills": 1, "share": _SMALL}, controls_identical=True,
+                     inputs_approved=True, ineligible=[], seed=595)
+
+
+def test_t6_counts_each_scheme_s_own_hits_at_full_n_and_never_pools() -> None:
+    """395 scattered imputed hits at full N, none contiguous but 30 at a tenth of the
+    reference N, 30 among the controls and 30 under the old rule: each of those is reported
+    in its own cell, and none of them stands in for the contiguous scheme's missing hits, so
+    T6 is inconclusive, not a pass."""
+    table = _targets(_paired([
+        *_hits(395, "scattered"),
+        *_hits(30, "contiguous", n_obs=1_000.0),
+        *_hits(30, "contiguous", 100, klass="C"),
+        *_hits(30, "contiguous", 200, rule="old"),
+    ]))
+    out = _summarize(table, draws=20)
+    t6 = out["signal"]["T6"]
+    assert t6["by_scheme"] == {"scattered": "pass", "contiguous": "inconclusive"}
+    assert out["verdict"]["evidence"]["T6"] == "inconclusive"
+    cells = out["signal"]["counts"]
+    assert cells["corrected/scattered/R/variable_n/full"]["imputed_hits"] == 395
+    assert cells["corrected/contiguous/R/variable_n/low"]["imputed_hits"] == 30
+    assert cells["corrected/contiguous/R/controls/full"]["imputed_hits"] == 30
+    assert cells["old/contiguous/R/variable_n/full"]["imputed_hits"] == 30
+    assert cells["corrected/contiguous/R/variable_n/full"]["imputed_hits"] == 0
+    assert "full-N" in out["signal"]["population"]
+
+
+def _calibrated(scheme: str, rule: str, slope: float, n: int = 400) -> list[dict]:
+    """``n`` targets scored 1 over 5 blocks and 3 Analyses whose truth is the fill times
+    ``slope``, plus noise: a judged band from 0.95 with beta, SE and coverage to measure."""
+    rng = np.random.default_rng([595, len(scheme), len(rule)])
+    z = rng.normal(0, 3, n)
+    truth = slope * z + rng.normal(0, 0.3, n)
+    return [{"scheme": scheme, "rule": rule, "ai": k % 3, "block_id": f"1/b{k % 5}",
+             "row": k, "fill_z": z[k], "z_obs": truth[k], "z_tilde_obs": truth[k],
+             "maf": 0.004 if k % 10 == 0 else 0.3} for k in range(n)]
+
+
+def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n() -> None:
+    """Both schemes and rules over a judged band, with a bootstrap: every T measure of the
+    verdict's rows has an interval; each scheme's old-to-corrected difference, on the
+    targets both rules filled, is reported with intervals for the T measures; beta is
+    reported by MAF bin, outside the verdict's MAF floor too; each band has its effective-N
+    ratio. The record is strict JSON."""
+    from benchmarks._variable_n_holdout import strict_json
+
+    table = _targets([*_calibrated("scattered", "corrected", 1.0),
+                      *_calibrated("contiguous", "corrected", 1.0),
+                      *_calibrated("scattered", "old", 0.8),
+                      *_calibrated("contiguous", "old", 0.8)])
+    out = _summarize(table, draws=50)
+    m = out["measures"]["corrected/scattered/variable_n/full"]
+    for key in ("error", "median_rho", "slope", "coverage_high", "over_0.95"):
+        assert m["intervals"][key]["draws"] == 50, key
+        assert m["intervals"][key]["lo"] is not None, key
+    assert m["T4"] == "pass" and m["beta"]["slope"] == pytest.approx(1.0, abs=0.05)
+    assert out["measures"]["old/scattered/variable_n/full"]["T4"] == "fail"
+    diff = out["paired"]["cells"]["R/scattered/variable_n/full"]["accuracy"]
+    assert diff["targets"] == 360, "fixture: both rules fill the targets from MAF 0.01"
+    assert diff["measures"]["slope"]["difference"] == pytest.approx(0.2, abs=0.05)
+    assert diff["intervals"]["slope"]["lo"] > 0
+    maf = {b["lo"]: b for b in m["beta_by_maf"]}
+    assert maf[0.001]["n"] == 40 and maf[0.05]["n"] == 360
+    band = next(b for b in m["bands"] if b["lo"] == 0.95)
+    assert band["median_effective_n_ratio"] == pytest.approx(1.0)
+    strict_json(out)
+
+
+def test_the_rules_are_compared_on_the_same_targets_in_the_corrected_stratum() -> None:
+    """Two class-A targets observed at N 20,000: under the old rule (reference 40,000) at
+    half the reference N, under the corrected one (20,000) at full N. Paired, both sit in
+    the corrected full-N cell under both rules, and the move is counted (mid -> full),
+    where splitting each rule by its own stratum gave a full-N count differing by 2 for
+    the same holdouts. The corrected rule fills one target the old rule's gate refused:
+    fill and signal differences are +1 filled, -1 gated and +1 imputed hit. A target held
+    out under one rule only is refused."""
+    from benchmarks._variable_n_holdout import Tolerances
+    from benchmarks.benchmark_completion_calibration_variable_n import (
+        _derived,
+        paired_rules,
+        paired_summary,
+    )
+
+    rows = []
+    for rule, n_ref in (("old", 40_000.0), ("corrected", 20_000.0)):
+        rows += [{"rule": rule, "row": 1, "n_obs": 20_000.0, "n_ref": n_ref, "z_obs": 8.0,
+                  "fill_z": 8.0},
+                 {"rule": rule, "row": 2, "n_obs": 20_000.0, "n_ref": n_ref, "z_obs": 8.0,
+                  "fill_z": 8.0 if rule == "corrected" else np.nan,
+                  "outcome": "filled" if rule == "corrected" else "gate",
+                  "code": 254 if rule == "corrected" else 255}]
+    table = _derived(_targets(rows))
+    out = paired_summary(table, Tolerances(), 0, np.random.default_rng(0))
+    assert out["moved"] == {"mid->full": 2}
+    cell = out["cells"]["R/scattered/variable_n/full"]
+    assert cell["targets"] == 2 and out["cells"]["R/scattered/variable_n/mid"]["targets"] == 0
+    assert cell["fill"]["filled"] == {"old": 1, "corrected": 2, "difference": 1}
+    assert cell["fill"]["gate"] == {"old": 1, "corrected": 0, "difference": -1}
+    assert cell["signal"]["imputed_hits"]["difference"] == 1
+    assert cell["accuracy"]["targets"] == 1
+    with pytest.raises(ValueError, match="different targets"):
+        paired_rules(table[[0, 1, 3]])
+
+
+def test_paired_measures_compare_targets_in_the_same_band_under_both_rules() -> None:
+    """The review's repro: two targets swap score bands between the rules (0.9 and 0.65),
+    one covered, one not, their betas otherwise alike. Each rule's own bands compared high
+    band coverage 1 against 0, a difference of -1 though no target changed. Paired, a
+    measure compares only targets in the same band (and gate range) under both rules: the
+    swapped two are counted as moved, and no band holds them; a third target, in the 0.9
+    band under both, is compared band by band, every measure with its difference."""
+    from benchmarks._variable_n_holdout import Tolerances
+    from benchmarks.benchmark_completion_calibration_variable_n import _derived, paired_summary
+
+    high, mid = 230, 165  # 0.906 and 0.650
+    rows = []
+    for rule, (x, y) in (("old", (high, mid)), ("corrected", (mid, high))):
+        rows += [{"rule": rule, "row": 1, "code": x, "fill_z": 4.0, "z_obs": 4.0},
+                 {"rule": rule, "row": 2, "code": y, "fill_z": 4.0, "z_obs": -4.0},
+                 {"rule": rule, "row": 3, "code": high, "fill_z": 4.0, "z_obs": 4.0}]
+    out = paired_summary(_derived(_targets(rows)), Tolerances(), 0, np.random.default_rng(0))
+    accuracy = out["cells"]["R/scattered/variable_n/full"]["accuracy"]
+    assert accuracy["targets"] == 3 and accuracy["moved"] == {"0.9->0.6": 1, "0.6->0.9": 1}
+    assert accuracy["measures"]["coverage_high"] == {
+        "old": 1.0, "corrected": 1.0, "difference": 0.0}
+    band = accuracy["bands"]["0.9"]
+    assert band["targets"] == 1
+    assert band["coverage"] == {"old": 1.0, "corrected": 1.0, "difference": 0.0}
+    assert set(band) >= {"predicted", "achieved", "overstatement", "median_rho", "slope"}
+    assert accuracy["bands"]["0.5"]["targets"] == 0
+
+
+def test_a_failure_is_uncertain_only_while_its_interval_reaches_the_threshold() -> None:
+    """The old rule's slope of 0.8 fails T4 with an interval well below 0.9: certain. The
+    verdict names a failure uncertain only when every scheme's failing interval reaches its
+    pass region."""
+    table = _targets([*_calibrated("scattered", "corrected", 0.8),
+                      *_calibrated("contiguous", "corrected", 0.8),
+                      *_calibrated("scattered", "old", 0.8),
+                      *_calibrated("contiguous", "old", 0.8)])
+    out = _summarize(table, draws=50)
+    assert out["verdict"]["verdict"] == "FAIL"
+    assert out["measures"]["corrected/scattered/variable_n/full"]["uncertain"]["T4"] is False
+    assert "T4" not in out["verdict"]["uncertain"]
+
+
+def test_controls_are_evidence_only_when_both_classes_were_compared_in_each_scheme() -> None:
+    """Identity under both rules is shown only by controls of class B and C compared on
+    held-out targets in each scheme: a class or scheme with none is absent evidence
+    (None), never True."""
+    from benchmarks.benchmark_completion_calibration_variable_n import control_evidence
+
+    both = {"B": 2, "C": 1}
+    assert control_evidence({"scattered": both, "contiguous": both}) is True
+    assert control_evidence({"scattered": both, "contiguous": {"B": 1, "C": 0}}) is None
+    assert control_evidence({"scattered": both}) is None
+    assert control_evidence({"scattered": {"C": 3}, "contiguous": both}) is None
+
+
+def _passing(scheme: str, rule: str, n_high: int = 400, n_mid: int = 200) -> list[dict]:
+    """Targets that meet every gate, over 5 blocks and 3 Analyses: ``n_high`` scored 1
+    (code 254) whose truth is the fill plus noise of SD 0.3 (achieved about 0.99), and
+    ``n_mid`` scored 0.7008 (code 178) achieving about 0.78. SE is the fill's on the
+    reference scale (rho 1), so beta's slope is about 1 and coverage high."""
+    rng = np.random.default_rng([595, len(scheme), len(rule)])
+    rows = []
+    for k in range(n_high + n_mid):
+        x = rng.normal(0, 3)
+        mid = k >= n_high
+        code, r2 = (178, 178 / 254) if mid else (254, 1.0)
+        noise = rng.normal(0, 3 * np.sqrt(1 / 0.78 - 1)) if mid else rng.normal(0, 0.3)
+        rows.append({"scheme": scheme, "rule": rule, "ai": k % 3, "block_id": f"1/b{k % 5}",
+                     "row": k, "code": code, "fill_z": x * np.sqrt(r2), "z_obs": x + noise,
+                     "z_tilde_obs": x + noise, "fill_se": 0.01 / np.sqrt(r2)})
+    return rows
+
+
+def test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws() -> None:
+    """Targets meeting every gate in both schemes, with 1,000 draws: PASS. The same with one
+    T5 mid-band target, covered, in place of the 200: T5's mid band holds one target (the
+    review's 1/1), short of 200 targets, 5 pairs and 3 Analyses, so it is inconclusive and
+    so is the verdict, though the target is perfect; T3, T4 and T5's high band are judged on
+    their own populations. With 50 draws, not the approved 1,000, the same gates pass but
+    the verdict is never PASS."""
+    rows = [r for s in SCHEMES_ for rule in ("corrected", "old") for r in _passing(s, rule)]
+    out = _summarize(_targets(rows), draws=1000)
+    m = out["measures"]["corrected/scattered/variable_n/full"]
+    assert m["coverage_mid"]["n"] == 200 and m["gates"]["T5_mid"]["enough"] is True, "fixture"
+    assert {t: m[t] for t in ("T1", "T2", "T3", "T4", "T5_high", "T5_mid", "T5")} == dict.fromkeys(
+        ("T1", "T2", "T3", "T4", "T5_high", "T5_mid", "T5"), "pass")
+    assert out["verdict"]["verdict"] == "PASS", out["verdict"]
+
+    fewer = _summarize(_targets(rows), draws=50)
+    assert fewer["measures"]["corrected/scattered/variable_n/full"]["T5"] == "pass"
+    assert fewer["verdict"]["verdict"] == "INCONCLUSIVE"
+
+    lone = [r for s in SCHEMES_ for rule in ("corrected", "old")
+            for r in _passing(s, rule, n_mid=1)]
+    out = _summarize(_targets(lone), draws=50)
+    m = out["measures"]["corrected/scattered/variable_n/full"]
+    assert (m["coverage_mid"]["covered"], m["coverage_mid"]["n"]) == (1, 1)
+    gate = m["gates"]["T5_mid"]
+    assert (gate["targets"], gate["clusters"], gate["analyses"], gate["enough"]) == (
+        1, 1, 1, False)
+    assert (m["T5_high"], m["T5_mid"], m["T5"]) == ("pass", "inconclusive", "inconclusive")
+    assert out["verdict"]["evidence"]["T5"] == "inconclusive"
+
+
+def test_a_gate_without_its_interval_does_not_pass() -> None:
+    """A gate whose point estimate passes on enough targets still needs its interval: with
+    no bootstrap draw it is inconclusive in the verdict's cell, and so is T6."""
+    rows = [r for s in SCHEMES_ for rule in ("corrected", "old") for r in _passing(s, rule)]
+    m = _summarize(_targets(rows), draws=0)
+    cell = m["measures"]["corrected/scattered/variable_n/full"]
+    assert cell["gates"]["T3"]["enough"] is True and cell["median_rho"] is not None
+    assert cell["T3"] == "inconclusive" and cell["T5_high"] == "inconclusive"
+    assert m["signal"]["T6"]["by_scheme"]["scattered"] == "inconclusive"
+
+
+SCHEMES_ = ("scattered", "contiguous")
+
+
+def test_no_pass_without_class_a_s_predictions_in_every_scheme() -> None:
+    """The review's repro: every gate met by 600 class-B fills per scheme and none of class
+    A, whose reference N the correction changed. The pooled A and B measures are unchanged
+    (T4 passes on B's targets), but class A predicted nothing in the verdict's population,
+    so the verdict names that requirement unmet and is never PASS; with A's targets in one
+    scheme only, the other scheme is still unmet."""
+    rows = [{**r, "klass": "B"} for s in SCHEMES_ for rule in ("corrected", "old")
+            for r in _passing(s, rule)]
+    out = _summarize(_targets(rows), draws=20)
+    assert out["measures"]["corrected/scattered/variable_n/full"]["T4"] == "pass"
+    assert out["contribution"] == {s: {"A": 0, "B": 600} for s in SCHEMES_}
+    assert "class_a_predicted" in out["verdict"]["unmet"]
+    rows = [{**r, "klass": "A" if r["scheme"] == "scattered" else "B"} for r in rows]
+    out = _summarize(_targets(rows), draws=20)
+    assert out["contribution"]["scattered"] == {"A": 600, "B": 0}
+    assert "class_a_predicted" in out["verdict"]["unmet"]
+
+
+def test_an_interval_with_an_undefined_or_nonfinite_draw_is_incomplete() -> None:
+    """Every planned draw must give the statistic for its interval to stand: a draw where it
+    is undefined (None) or not finite is counted apart, and the interval is incomplete;
+    never a narrower interval of the draws left, nor a draw made again."""
+    from benchmarks._variable_n_holdout import cluster_intervals
+
+    def stat(picks: np.ndarray) -> dict:
+        drawn = set(picks.tolist())
+        return {"all": 1.0, "none": None if 0 not in drawn else 1.0,
+                "nan": float("nan") if 1 not in drawn else 1.0}
+
+    out = cluster_intervals(stat, ["all", "none", "nan"], 3, 200, np.random.default_rng(0))
+    assert out["all"]["complete"] is True and out["all"]["undefined"] == 0
+    assert out["none"]["undefined"] > 0 and out["none"]["nonfinite"] == 0
+    assert out["nan"]["nonfinite"] > 0 and out["nan"]["undefined"] == 0
+    assert out["none"]["complete"] is False and out["nan"]["complete"] is False
+    assert out["none"]["draws"] == 200
+
+
+def test_t6_on_one_cluster_s_hits_is_never_a_pass() -> None:
+    """The review's repro: 20 imputed hits, none false, all in one Analysis x block pair
+    beside 20 pairs without one. Draws that miss the pair have no imputed hit, so T6's
+    false share is undefined there: the interval is incomplete and T6 inconclusive."""
+    rows = []
+    for s in SCHEMES_:
+        rows += _hits(20, s, ai=0, block_id="1/b0")
+        rows += [{"scheme": s, "ai": k % 4, "block_id": f"1/c{k % 5}", "row": 100 + k}
+                 for k in range(200)]
+    out = _summarize(_targets(_paired(rows)), draws=50)
+    t6 = out["signal"]["T6"]
+    assert t6["counts"]["scattered"]["imputed_hits"] == 20, "fixture: T6's count is met"
+    assert t6["false_share_intervals"]["scattered"]["undefined"] > 0
+    assert t6["by_scheme"] == dict.fromkeys(SCHEMES_, "inconclusive")
+
+
+def _control_run(held: dict[int, list[int]], fills: dict[int, list[int]],
+                 r: dict[int, float | None]) -> object:
+    """A stand-in `BlockRun` of one block: each Analysis's hidden rows, its fill rows and
+    its r, as production's result gives them."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion.block import PREPARED_FILL_DTYPE
+
+    table = np.zeros(sum(len(v) for v in fills.values()),
+                     dtype=[("analysis_index", np.int32), *PREPARED_FILL_DTYPE.descr])
+    k = 0
+    for ai, rows in fills.items():
+        for row in rows:
+            table[k]["analysis_index"], table[k]["local_index"], table[k]["r2_code"] = ai, row, 200
+            k += 1
+    quality = [SimpleNamespace(analysis_index=ai, pearson_r=v) for ai, v in r.items()]
+    return SimpleNamespace(
+        block=SimpleNamespace(block_id="1/b"), scheme="scattered",
+        held=[SimpleNamespace(analysis_index=ai, rows=np.array(v)) for ai, v in held.items()],
+        result=SimpleNamespace(quality_rows=quality, fills=table))
+
+
+def test_controls_are_compared_only_where_they_predicted_a_hidden_target_with_r() -> None:
+    """A control pair is evidence of identity only if, under both rules, it has a defined
+    r and a fill at a hidden target. The review's repros, each identical under both rules
+    and none counted: B with no fills and r 0.2 (gated), C with no r, B with nothing
+    hidden, C filled only where nothing was hidden. Then B and C each with a fill at a
+    hidden target and r 0.9: counted, one each. A fill at a hidden target beside no r is no
+    outcome production gives; it compares nothing either."""
+    from benchmarks.benchmark_completion_calibration_variable_n import control_mismatches
+
+    controls = {1: "B", 2: "C", 3: "B", 4: "C"}
+    empty = _control_run({1: [5], 2: [5], 4: [5]}, {4: [7]},
+                         {1: 0.2, 2: None, 3: 0.9, 4: 0.9})
+    assert control_mismatches([empty], [empty], controls) == ([], {"B": 0, "C": 0})
+    filled = _control_run({1: [5], 2: [5, 6]}, {1: [5, 8], 2: [6]},
+                          {1: 0.9, 2: 0.9, 3: 0.9, 4: 0.9})
+    assert control_mismatches([filled], [filled], controls) == ([], {"B": 1, "C": 1})
+    unscored = _control_run({1: [5]}, {1: [5]}, {1: None, 2: 0.9, 3: 0.9, 4: 0.9})
+    assert control_mismatches([unscored], [unscored], controls) == ([], {"B": 0, "C": 0})
+
+
+# ── The plan: selection and the evaluation gate (protocol §5, §10) ───────────────────────
+
+
+def test_analyses_fall_into_classes_by_scope_and_largest_n() -> None:
+    """A: keeps per-variant N and its largest differs from its sample_size; B: keeps N and
+    its largest equals it; C: keeps none."""
+    from benchmarks._variable_n_plan import analysis_classes
+
+    rows = [("a1", "variant_level", 99_432.0, 29_612.0), ("a2", "variant_level", 19_133.0,
+            19_500.0), ("b", "variant_level", 99_432.0, 99_432.0), ("c", "analysis_level",
+            5_000.0, None)]
+    got = analysis_classes(rows)
+    assert got == {"A": [("a1", 29_612 / 99_432), ("a2", 19_500 / 19_133)],
+                   "B": [("b", 1.0)], "C": [("c", 1.0)]}
+
+
+def test_selection_fills_each_stratum_carries_a_shortfall_on_and_adds_forced_analyses() -> None:
+    """A wants 3, 3, 1 and 1 from the ratio strata [0, 0.5), [0.5, 0.95), [0.95, 1) and
+    (1, inf), which hold 1, 5, 0 and 2: the first gives its one and carries 2 on, the
+    second gives all 5, the third none and carries 1 on, the last its 2: eight in all. A
+    forced Analysis is drawn first, beside the allocation (protocol §5: "GCST90239668
+    (forced) + 5"). The same seed draws the same Analyses."""
+    from benchmarks._variable_n_plan import select_class
+
+    population = [("s0", 0.3), *[(f"s1-{i}", 0.7) for i in range(5)], ("s3a", 1.2), ("s3b", 1.5)]
+    first = select_class(population, [3, 3, 1, 1], forced=set(), seed=(595, 0, 1))
+    assert sorted(first["selected"]) == sorted(
+        ["s0", *[f"s1-{i}" for i in range(5)], "s3a", "s3b"])
+    assert first["shortfall"] == 0
+    small = select_class(population, [1, 1, 0, 0], forced={"s1-4"}, seed=(595, 0, 1))
+    assert "s1-4" in small["selected"] and len(small["selected"]) == 3
+    assert small == select_class(population, [1, 1, 0, 0], forced={"s1-4"}, seed=(595, 0, 1))
+    with pytest.raises(ValueError, match="forced"):
+        select_class(population, [1, 1, 0, 0], forced={"absent"}, seed=(595, 0, 1))
+
+
+def test_the_protocol_pins_the_approved_selection_and_model() -> None:
+    """The real evaluation's protocol (`PROTOCOL_595`): seed 595, 50 eligible rows, 40
+    random and 40 extension blocks, 5 signal blocks; EUR at the Pan-UKB cap of 200 without
+    its 15 study-count Analyses; AFR forcing GCST90239668 into A and GCST90239674 into B;
+    the thresh and gate unchanged; and the protocol document by its recorded hash. The
+    harness names EUR's exclusions not imputed, each with its reason, as the production
+    completion names them; the other Stores name none."""
+    from benchmarks._variable_n_plan import PROTOCOL_595
+    from benchmarks.benchmark_completion_calibration_variable_n import _store_input
+
+    p = PROTOCOL_595
+    assert (p.seed, p.min_eligible, p.random_blocks, p.extension_blocks, p.signal_blocks) == (
+        595, 50, 40, 40, 5)
+    assert p.document_sha256.startswith("9f813c6518f4752b")
+    eur, eas, afr = p.stores["EUR"], p.stores["EAS"], p.stores["AFR"]
+    assert (eur.max_components, eas.max_components, afr.max_components) == (200, None, None)
+    assert len(eur.exclude) == 15 and "GCST011071" in eur.exclude
+    assert "GCST011086" in eur.exclude and "GCST011079" not in eur.exclude
+    assert dict(afr.forced) == {"A": ("GCST90239668",), "B": ("GCST90239674",)}
+    assert dict(eur.allocation) == {"A": (3, 3, 1, 1), "B": 6, "C": 6}
+    assert dict(eas.allocation) == {"A": "all", "B": 5, "C": 6}
+    assert dict(afr.allocation) == {"A": (2, 1, 0, 2), "B": 3, "C": 6}
+    assert {(s.min_cor, s.thresh) for s in p.stores.values()} == {(0.7, 0.9)}
+    assert p.tolerances.approval["approved"] and p.tolerances.bootstrap_draws == 1000
+    paths = {"root": "r", "ld_dir": "l", "byte_genome": "g"}
+    named = _store_input("EUR", paths, eur).not_imputed
+    assert sorted(named) == sorted(eur.exclude) and all("studies" in v for v in named.values())
+    assert _store_input("AFR", paths, afr).not_imputed == {}
+
+
+def test_signal_blocks_are_the_strongest_outside_the_random_set_ties_by_position() -> None:
+    """Walked by descending peak |z| outside R; equal peaks go in genome order (chromosome
+    rank, then start), not in the order of their ids: chromosome 2 before 10, and a block
+    starting at 900 before one at 1,000, though "10/" and "1/1000" sort first as text."""
+    from benchmarks._variable_n_plan import signal_blocks
+
+    peaks = {"1/a": 9.0, "1/b": 12.0, "2/c": 3.0, "2/d": 12.0, "3/e": 7.0}
+    position = {b: (int(b[0]), k) for k, b in enumerate(sorted(peaks))}
+    assert signal_blocks(peaks, position, exclude={"2/d"}, k=3) == ["1/b", "1/a", "3/e"]
+    tied = {"10/0-5": 8.0, "2/0-5": 8.0, "1/1000-1100": 8.0, "1/900-1000": 8.0}
+    order = {"1/900-1000": (0, 900), "1/1000-1100": (0, 1000), "2/0-5": (1, 0),
+             "10/0-5": (9, 0)}
+    assert signal_blocks(tied, order, exclude=set(), k=3) == [
+        "1/900-1000", "1/1000-1100", "2/0-5"]
+
+
+def test_a_draw_leaves_out_an_unusable_sample_size_and_refuses_too_few_blocks() -> None:
+    """The population needs a usable sample_size (protocol §5): zero, negative or not finite
+    is left out with its reason, never divided by. R is the protocol's 40 blocks or none: a
+    Store with fewer autosomal blocks has no plan (the review's repro drew one block)."""
+    import dataclasses
+
+    from benchmarks._variable_n_plan import (
+        PROTOCOL_595,
+        Census,
+        PlanRefused,
+        StoreProtocol,
+        draw_selection,
+    )
+
+    rows = [("a0", "variant_level", 0.0, 10.0, True), ("a1", "variant_level", float("nan"),
+            10.0, True), ("a2", "variant_level", -5.0, 10.0, True),
+            ("b", "variant_level", 10.0, 10.0, True), ("c", "analysis_level", 10.0, None, True)]
+    blocks = [f"1/{k:03d}" for k in range(50)]
+    census = Census(rows, blocks, {b: (1, k) for k, b in enumerate(blocks)},
+                    lambda ids, bl: {a: {} for a in ids})
+    rule = StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1})
+    drawn = draw_selection(census, rule, PROTOCOL_595, 1)
+    assert drawn["excluded"] == dict.fromkeys(("a0", "a1", "a2"), "no usable sample_size")
+    assert drawn["population"] == {"A": 0, "B": 1, "C": 1}
+    assert len(drawn["blocks"]["R"]) == 40
+    short = dataclasses.replace(census, blocks=blocks[:39])
+    with pytest.raises(PlanRefused, match="random blocks"):
+        draw_selection(short, rule, PROTOCOL_595, 1)
+
+
+def _fixture_protocol(document: Path) -> object:
+    """A protocol for the synthetic fixtures: one EUR Store, uncapped, two Analyses
+    excluded, one forced into A; the gates the real one has."""
+    from benchmarks._variable_n_plan import Protocol, StoreProtocol
+    from opengwasdb.model.digests import compute_file_sha256
+
+    return Protocol(
+        name="synthetic", document_sha256=compute_file_sha256(document), seed=595,
+        min_eligible=4, random_blocks=2, extension_blocks=2, signal_blocks=1,
+        stores={"EUR": StoreProtocol("EUR", None, {"A": (0, 0, 0, 0), "B": 1, "C": 1},
+                                     forced={"A": ("lown",)}, exclude=frozenset({"x1", "x2"}))},
+    )
+
+
+def _fake_plan(tmp_path: Path) -> tuple[dict, object]:
+    """A complete plan of one fake EUR Store, whose inputs are files on disk."""
+    from benchmarks._variable_n_plan import input_digests
+
+    root = tmp_path / "store.opengwasdb"
+    root.mkdir(exist_ok=True)
+    (root / "manifest.json").write_text('{"store_id": "x"}')
+    (root / "analyses.tsv").write_text("analysis_id\nlown\n")
+    (tmp_path / "genome.bytes").write_bytes(b"ACGT")
+    (tmp_path / "protocol.md").write_text("synthetic protocol\n")
+    protocol = _fixture_protocol(tmp_path / "protocol.md")
+    plan = {
+        "protocol": {"name": "synthetic", "document_sha256": protocol.document_sha256},
+        "seed": 595, "min_eligible": 4, "engine_rev": "abc",
+        "stores": [{
+            "label": "EUR", "root": str(root), "ld_dir": str(tmp_path), "ancestry": "EUR",
+            "byte_genome": str(tmp_path / "genome.bytes"), "max_components": None,
+            "min_cor": 0.7, "thresh": 0.9, "approved": True,
+            "inputs": input_digests(root, tmp_path / "genome.bytes"),
+            "panel_digest": "p", "exclude": ["x1", "x2"], "forced": {"A": ["lown"]},
+            "excluded": {"x1": "excluded by the protocol", "gone": "not completed"},
+            "analyses": {"A": ["lown"], "B": ["even"], "C": ["flat"]},
+            "frozen": {a: {"class": k} for k, a in (("A", "lown"), ("B", "even"),
+                                                    ("C", "flat"))},
+            "shortfall": {"A": 0, "B": 0, "C": 0}, "population": {"A": 1, "B": 1, "C": 1},
+            "blocks": {"R": ["1/b", "2/c"], "E": ["3/d"], "S": {"lown": ["3/d"]}},
+        }],
+    }
+    return plan, protocol
+
+
+def _write(path: Path, plan: dict) -> str:
+    import hashlib
+    import json
+
+    path.write_text(json.dumps(plan))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _tampered(plan: dict, change: Callable[[dict, dict], object]) -> dict:
+    import copy
+
+    out = copy.deepcopy(plan)
+    change(out, out["stores"][0])
+    return out
+
+
+#: Each way a plan is not the approved one, and the word its refusal names. Signal blocks
+#: may be extension blocks (S is drawn outside R only; evaluation counts a pair once).
+_REFUSED = {
+    "unapproved": (lambda p, s: s.update(approved=False), "approved"),
+    "incomplete": (lambda p, s: s.pop("frozen"), "frozen"),
+    "no-blocks-E": (lambda p, s: s["blocks"].pop("E"), "blocks"),
+    "no-release-digest": (lambda p, s: s["inputs"].pop("release"), "release"),
+    "other-protocol": (lambda p, s: p["protocol"].update(document_sha256="0" * 64),
+                       "protocol"),
+    "other-seed": (lambda p, s: p.update(seed=1), "seed"),
+    "other-engine": (lambda p, s: p.update(engine_rev="def"), "revision"),
+    "other-cap": (lambda p, s: s.update(max_components=500), "max_components"),
+    "other-gate": (lambda p, s: s.update(min_cor=0.6), "min_cor"),
+    "no-ancestry": (lambda p, s: p.update(stores=[]), "ancestry"),
+    "ancestry-twice": (lambda p, s: p["stores"].append(dict(s)), "ancestry"),
+    "unknown-store": (lambda p, s: s.update(label="SAS"), "ancestry"),
+    "exclusions-dropped": (lambda p, s: s.update(exclude=["x1"]), "exclude"),
+    "excluded-selected": (lambda p, s: s["analyses"]["C"].append("x1"), "excluded"),
+    "unfit-selected": (lambda p, s: s["analyses"]["C"].append("gone"), "excluded"),
+    "forced-missing": (lambda p, s: s["analyses"].update(A=["other"]), "forced"),
+    "no-class-B": (lambda p, s: s["analyses"].update(B=[]), "class B"),
+    "no-class-C": (lambda p, s: s["analyses"].update(C=[]), "class C"),
+    "in-two-classes": (lambda p, s: s["analyses"].update(C=["flat", "even"]), "twice"),
+    "unfrozen-analysis": (lambda p, s: s["frozen"].pop("even"), "frozen"),
+    "frozen-other-class": (lambda p, s: s["frozen"]["even"].update({"class": "C"}),
+                           "frozen"),
+    "signal-not-A": (lambda p, s: s["blocks"].update(S={}), "signal"),
+    "signal-in-R": (lambda p, s: s["blocks"]["S"].update(lown=["1/b"]), "in R"),
+    "R-in-E": (lambda p, s: s["blocks"].update(E=["1/b"]), "both R and E"),
+    "R-repeated": (lambda p, s: s["blocks"].update(R=["1/b", "1/b"]), "repeat"),
+    "S-repeated": (lambda p, s: s["blocks"]["S"].update(lown=["3/d", "3/d"]), "repeat"),
+    "R-over-count": (lambda p, s: s["blocks"].update(R=["1/b", "2/c", "4/e"]), "over"),
+    "X-block": (lambda p, s: s["blocks"].update(R=["1/b", "X/x"]), "autosomes"),
+    "R-short": (lambda p, s: s["blocks"].update(R=["1/b"]), "random blocks"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_REFUSED))
+def test_evaluation_refuses_a_plan_that_is_not_the_approved_one(tmp_path: Path, case: str) -> None:
+    """The plan is read under its recorded sha256 and must be complete and agree with the
+    protocol: every ancestry once, its document, seed, model, exclusions, forced and control
+    Analyses, classes disjoint, frozen metadata of each Analysis's own class, unique
+    autosomal blocks with R, E and each S apart as drawn, and the engine revision. Each
+    departure stops evaluation, by name."""
+    from benchmarks._variable_n_plan import PlanRefused, load_plan
+
+    plan, protocol = _fake_plan(tmp_path)
+    path = tmp_path / "plan.json"
+    assert load_plan(path, _write(path, plan), protocol, "abc")["stores"][0]["label"] == "EUR"
+    change, word = _REFUSED[case]
+    digest = _write(path, _tampered(plan, change))
+    with pytest.raises(PlanRefused, match=word):
+        load_plan(path, digest, protocol, "abc")
+
+
+def test_evaluation_refuses_a_plan_without_its_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No hash, a wrong one, or a blank running revision stops evaluation. The plan file is
+    read once: the bytes hashed are the bytes parsed."""
+    import json
+
+    from benchmarks._variable_n_plan import PlanRefused, load_plan
+
+    plan, protocol = _fake_plan(tmp_path)
+    path = tmp_path / "plan.json"
+    digest = _write(path, plan)
+    for given, word in ((None, "sha256"), ("0" * 64, "sha256")):
+        with pytest.raises(PlanRefused, match=word):
+            load_plan(path, given, protocol, "abc")
+    with pytest.raises(PlanRefused, match="revision"):
+        load_plan(path, digest, protocol, "")
+    with pytest.raises(PlanRefused, match="uncommitted"):
+        load_plan(path, digest, protocol, "abc-dirty")
+    # Swap the file for an unapproved plan the moment it has been read: a second read, by
+    # any route, would see it.
+    real = Path.read_bytes
+    swapped = json.dumps(_tampered(plan, lambda p, s: s.update(approved=False)))
+
+    def read_then_swap(self: Path) -> bytes:
+        raw = real(self)
+        if self == path:
+            self.write_text(swapped)
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_swap)
+    assert load_plan(path, digest, protocol, "abc")["stores"][0]["approved"] is True
+
+
+# ── End to end, on the synthetic weighted study ──────────────────────────────────────────
+
+
+def _study(tmp: Path, genome: Path, *, control_b: bool = False) -> tuple[Path, Path]:
+    """The weighted study of `tests/test_dense_sample_size.py`, Observed-Only, with `lown`'s
+    sample_size recorded at 40,000 against its largest stored N of 10,000 (class A, as
+    GCST90239668 is) and `flat` keeping no N (class C), and its two-cluster panel. With
+    ``control_b``, `even` too, after them: `lown`'s rows at its own largest N (class B)."""
+    from tests.cpra_stores import set_analyses_cells
+    from tests.test_dense_sample_size import (
+        _CLUSTER_A,
+        _CLUSTER_B_TAGS,
+        _REFERENCE_N,
+        _two_cluster_panel,
+        _weighted_study,
+        build_study,
+        write_study,
+    )
+
+    tmp.mkdir(parents=True)
+    manifest = _weighted_study(tmp)
+    if control_b:
+        rows = [*_CLUSTER_A, *_CLUSTER_B_TAGS]
+        varying = [(pos, alt, ref, 0.02, 0.01 * np.sqrt(_REFERENCE_N / n), str(n))
+                   for pos, alt, ref, n in rows]
+        flat = [(pos, alt, ref, 0.02, 0.01, "10000") for pos, alt, ref, _ in rows]
+        manifest = write_study(tmp, {"lown": varying, "flat": flat, "even": varying},
+                               opt_out={})
+    source = build_study(tmp, genome, manifest)
+    set_analyses_cells(source, "sample_size", "40000", only="lown")
+    return source, _two_cluster_panel(tmp / "panel")
+
+
+def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing production failed to complete drops out of a denominator quietly:
+    - run_block's None (the block did not load) stops the run;
+    - so does its empty result (the eigensystem did not load);
+    - so does an Analysis the reader never offered, which has no completion row.
+    A fit returning none is the Analysis's whose read it followed: production reads `lown`
+    then fits it, then `flat`; with the second fit returning none, `flat`'s alone is, and
+    each of its hidden targets is `fit_none`. A pair left with fewer tags than the fit
+    needs once masked is counted with its reason, and nothing of it is hidden. An
+    Analysis the protocol names is left out as production leaves it (`impute_set`): no
+    scoring plan, so not completed in the census; a name the source does not hold is
+    refused, as production refuses it."""
+    import dataclasses
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.completion.checkpoint import BlockCompletionResult
+    from opengwasdb.completion.not_imputed import NotImputedError
+
+    source, panel = _study(tmp_path / "study", genome)
+    store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    real_run, real_reader = driver.run_block, driver._make_reader
+    with driver.open_harness(store) as harness:
+        harness.min_eligible = 4
+        blocks = harness.block_ids()
+
+        def attempt() -> list:
+            return list(harness.complete(["lown", "flat"], blocks, "corrected", "scattered"))
+
+        monkeypatch.setattr(driver, "run_block", lambda *a, **k: None)
+        with pytest.raises(ValueError, match="did not load"):
+            attempt()
+        monkeypatch.setattr(driver, "run_block",
+                            lambda *a, **k: BlockCompletionResult(blocks[0], []))
+        with pytest.raises(ValueError, match="eigensystem"):
+            attempt()
+        monkeypatch.setattr(driver, "run_block", real_run)
+        monkeypatch.setattr(driver, "_make_reader", lambda task: (
+            lambda block, alids: ([0], real_reader(task)(block, alids)[1])))
+        with pytest.raises(ValueError, match="no completion row"):
+            attempt()
+        monkeypatch.setattr(driver, "_make_reader", real_reader)
+        calls: list[int] = []
+        real_fit = driver.impute.elastic_net_impute
+
+        def second_none(*args: object, **kwargs: object) -> object:
+            calls.append(1)
+            return None if len(calls) == 2 else real_fit(*args, **kwargs)
+
+        monkeypatch.setattr(driver.impute, "elastic_net_impute", second_none)
+        (watched,) = attempt()
+        assert len(calls) == 2, "fixture: one fit per Analysis"
+        flat = harness.analysis_index("flat")
+        assert watched.fit_none == {flat}
+        classes = {harness.analysis_index("lown"): "A", flat: "C"}
+        outcomes = driver.target_rows(watched, classes, "R", 0.7)
+        assert set(outcomes["outcome"][outcomes["ai"] == flat]) == {"fit_none"}
+        assert "fit_none" not in set(outcomes["outcome"][outcomes["ai"] != flat])
+        monkeypatch.setattr(driver.impute, "elastic_net_impute", real_fit)
+        monkeypatch.setattr(driver, "min_observed_points", lambda: 100)
+        (run,) = attempt()
+    assert run.held == []
+    assert sorted((ai, reason) for ai, _, reason in run.ineligible) == [
+        (0, "tags after masking"), (1, "tags after masking")]
+    named = dataclasses.replace(store, not_imputed={"flat": "counts studies"})
+    with driver.open_harness(named) as harness:
+        flat = harness.analysis_index("flat")
+        assert flat not in harness.plans["corrected"].reference_n
+        rows = {row[0]: row for row in driver.census(harness).analyses}
+        assert rows["flat"][4] is False and rows["lown"][4] is True
+    with pytest.raises(NotImputedError, match="absent"):
+        with driver.open_harness(dataclasses.replace(store, not_imputed={"absent": "x"})):
+            pass
+
+
+def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
+    genome: Path, tmp_path: Path
+) -> None:
+    """A plan entry is drawn on the release (`make_plan_store`), then drawn again from the
+    release as evaluation opens it (`verify_store`): accepted as drawn; refused when the
+    entry's panel digest, frozen metadata, classes, populations, exclusions or blocks are not
+    what the release gives, so a plan's word is never taken for its own membership; and
+    refused once one Z cell of the payload is rewritten, which no manifest or analyses.tsv
+    records."""
+    import copy
+
+    import zarr
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
+
+    source, panel = _study(tmp_path / "study", genome, control_b=True)
+    rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})
+    protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 40, 1, {"EUR": rule})
+    store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    with driver.open_harness(store) as harness:
+        entry = driver.make_plan_store(harness, rule, protocol, 1)
+        assert entry["frozen"]["lown"]["observed_maf_floor"] is not None, "fixture: a floor"
+        assert entry["analyses"] == {"A": ["lown"], "B": ["even"], "C": ["flat"]}
+        driver.verify_store(harness, entry, rule, protocol, 1)
+
+        def swap(e: dict) -> None:
+            e["analyses"].update(B=["flat"], C=["even"])
+            e["frozen"]["flat"]["class"], e["frozen"]["even"]["class"] = "B", "C"
+
+        for change, word in (
+            (lambda e: e.update(panel_digest="other"), "panel_digest"),
+            (lambda e: e["frozen"]["lown"].update(observed_maf_floor=0.5), "frozen"),
+            (lambda e: e["frozen"]["even"]["reference_n"].update(corrected=1.0), "frozen"),
+            (swap, "analyses"),
+            (lambda e: e["population"].update(B=5), "population"),
+            (lambda e: e["excluded"].update(flat="not completed by production"), "excluded"),
+            (lambda e: e["blocks"].update(R=[], E=entry["blocks"]["R"]), "blocks"),
+        ):
+            tampered = copy.deepcopy(entry)
+            change(tampered)
+            with pytest.raises(PlanRefused, match=word):
+                driver.verify_store(harness, tampered, rule, protocol, 1)
+    z = zarr.open_group(source / "data.zarr", mode="r+")["z"]
+    before = int(z[0, 0])
+    z[0, 0] = before + 1
+    assert int(z[0, 0]) == before + 1, "fixture: one stored Z code rewritten"
+    with driver.open_harness(store) as harness, pytest.raises(PlanRefused, match="inputs"):
+        driver.verify_store(harness, entry, rule, protocol, 1)
+
+
+def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """plan, then evaluate, through the command line on a 10-variant study, under a
+    synthetic protocol (the command line offers none but the approved one).
+    - The plan is drawn unapproved and evaluation refuses it until it is approved.
+    - Every hidden target is counted under one outcome, beside its denominator.
+    - Both controls are identical under both rules, but predicted no hidden target, so
+      they are no evidence of identity.
+    - Thin evidence gives INCONCLUSIVE under the approved tolerances, never PASS.
+    - The same plan evaluates to the same numbers twice.
+    - The z-scale run counts every pair, by class."""
+    import dataclasses
+    import hashlib
+    import json
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_holdout import Tolerances
+    from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
+
+    monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
+    source, panel = _study(tmp_path / "study", genome, control_b=True)
+    rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})
+    protocol = Protocol(
+        name="synthetic", document_sha256="0" * 64, seed=595, min_eligible=4,
+        random_blocks=1, extension_blocks=40, signal_blocks=1, stores={"EUR": rule},
+        tolerances=Tolerances(bootstrap_draws=20),
+    )
+
+    def main(argv: list[str], under: Protocol = protocol) -> None:
+        driver.main(argv, protocol=under)
+
+    stores = tmp_path / "stores.json"
+    stores.write_text(json.dumps({"stores": [{
+        "label": "EUR", "root": str(source), "ld_dir": str(panel), "byte_genome": str(genome),
+    }]}))
+    plan_path = tmp_path / "plan.json"
+    two = dataclasses.replace(protocol, stores={"EUR": rule, "AFR": rule})
+    with pytest.raises(PlanRefused, match="ancestry"):
+        main(["plan", "--stores", str(stores), "--out", str(plan_path)], two)
+    main(["plan", "--stores", str(stores), "--out", str(plan_path)])
+    plan = json.loads(plan_path.read_text())
+    assert plan["engine_rev"] == "abc" and plan["protocol"]["name"] == "synthetic"
+    (entry,) = plan["stores"]
+    assert entry["approved"] is False
+    assert entry["analyses"] == {"A": ["lown"], "B": ["even"], "C": ["flat"]}
+    assert entry["frozen"]["lown"]["reference_n"] == {"old": 40000.0, "corrected": 10000.0}
+    assert entry["frozen"]["even"]["reference_n"] == {"old": 10000.0, "corrected": 10000.0}
+    assert set(entry["inputs"]) == {"release", "byte_genome"} and entry["panel_digest"]
+    # One block in the panel: R takes it, so the extension and the signal set are empty.
+    assert entry["blocks"] == {"R": ["1/100001-100021"], "E": [], "S": {"lown": []}}
+    out = tmp_path / "result.json"
+
+    def evaluate(*extra: str) -> dict:
+        digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+        main(["evaluate", "--plan", str(plan_path), "--plan-sha256", digest,
+              "--out", str(out), *extra])
+        return json.loads(out.read_text())
+
+    with pytest.raises(PlanRefused, match="approved"):
+        evaluate()
+    entry["approved"] = True
+    plan_path.write_text(json.dumps({**plan, "stores": [entry]}))
+    # The draws and tolerances are the protocol's alone: the command line takes neither.
+    for extra in (("--bootstrap", "0"), ("--tolerances", str(stores))):
+        with pytest.raises(SystemExit):
+            evaluate(*extra)
+    first, second = evaluate(), evaluate()
+    result = first["stores"]["EUR"]
+    assert result == second["stores"]["EUR"]
+    assert first["tolerances"]["approval"]["differs"] == ["bootstrap_draws"]
+    assert result["verdict"]["tolerances_approved"] is False
+    # Seven observed rows each: ceil(0.2 x 7) = 2 hidden per Analysis, scheme and rule.
+    assert result["targets"] == 3 * 2 * 2 * 2
+    assert len(result["fill_coverage"]) == 2 * 2 * 3, "rule x scheme x class"
+    for row in result["fill_coverage"]:
+        assert row["targets"] == 2 and sum(row[o] for o in
+            ("filled", "below_floor", "gate", "no_r", "fit_none", "dropped")) == 2
+    for stratum in ("full", "mid", "low"):
+        assert f"corrected/scattered/variable_n/{stratum}" in result["measures"]
+    assert result["ineligible_pairs"] == []
+    # Production made no fills here, so a sparse band's weight is unknown: inconclusive,
+    # which calls for the extension, and there is none to draw.
+    assert result["production"] == {"fills": 0, "share": None}
+    assert result["extension"] == {"needed": True, "used": False, "blocks": 0}
+    offered = result["verdict"]
+    # Both controls are held out and identical, but neither filled a hidden target: they
+    # predicted nothing, so they compared nothing (the review's repro counted them).
+    assert sum(row["filled"] for row in result["fill_coverage"] if row["class"] != "A") == 0
+    assert result["controls_compared"] == dict.fromkeys(("scattered", "contiguous"),
+                                                         {"B": 0, "C": 0})
+    assert offered["controls_identical"] is None and offered["inputs_approved"] is True
+    assert {"controls_identical", "tolerances_approved"} <= set(offered["unmet"])
+    assert offered["verdict"] == "INCONCLUSIVE"
+    assert offered["evidence"]["T6"] == "inconclusive"
+
+    zout = tmp_path / "zscale.json"
+    digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    main(["zscale", "--plan", str(plan_path), "--plan-sha256", digest, "--scales", "1,3",
+          "--out", str(zout)])
+    z = json.loads(zout.read_text())["EUR"]
+    assert z["pairs"] == 3 and set(z["by_class"]) == {"A", "B", "C"}
+    assert set(z["by_class"]["A"]) == {"1.0", "3.0"}
+    assert z["by_class"]["A"]["1.0"]["flips_from_1"] == 0
+    assert z["by_class"]["A"]["1.0"]["median_change_in_r"] == 0.0
+
+
+def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -> None:
+    """Z1's refit of a dumped fit input, the synthetic block's Analysis at one N of 29,612.
+    At reference N 29,612, z~ is z and every weight 1: the same fit as z at scale 1 with the
+    weights fixed at 29,612, bit for bit. At 99,432, z~ is z x sqrt(99,432 / 29,612) with
+    every weight 0.298: the elastic net renormalises equal weights (the #587 finding), so
+    its r is the scale-sqrt(3.36) refit's, to rounding."""
+    from benchmarks.benchmark_completion_calibration_variable_n import refit_probe
+
+    block, z, _, _ = _synthetic_block(tmp_path)
+    values, vectors = load_ld_eigenvectors(block, 0.9)
+    n = np.where(np.isfinite(z), 29_612.0, np.nan)
+    path = tmp_path / "probe.npz"
+    np.savez(path, z=z, n=n, vectors=block.oriented_eigenvectors(vectors), values=values)
+    c = float(np.sqrt(99_432 / 29_612))
+    at_new, at_base, at_one, at_c, unweighted = refit_probe(
+        path, [29_612.0, 99_432.0], [1.0, c], 29_612.0
+    )
+    assert np.isfinite(at_new), "fixture: the fit gives an r"
+    assert at_new == at_one
+    assert at_base == pytest.approx(at_c, abs=1e-6)
+    assert unweighted == pytest.approx(at_one, abs=1e-6)
