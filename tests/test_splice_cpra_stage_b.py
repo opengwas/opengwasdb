@@ -25,7 +25,7 @@ from opengwasdb.layouts.hybrid.splice import (
     prove_staged,
     splice_release,
 )
-from opengwasdb.store.fingerprint import release_fingerprint
+from opengwasdb.store.fingerprint import content_digest, release_fingerprint
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES
 from tests.pass2_fixtures import write_vcf
@@ -381,6 +381,16 @@ def test_info_exports_the_cpra_manifest_and_its_content_fingerprint(
     plain = CliRunner().invoke(app, args)
     assert plain.exit_code == 0
     assert "fingerprint" not in json.loads(plain.stdout)
+    # A CPRA Hybrid's Dense Component shares the root's rsid index, and `info` opens it on
+    # its own all the same: the registry digests it by path (opengwasdb-stores#627).
+    dense = CliRunner().invoke(
+        app, ["info", str(completed_hybrid / "dense"), "--format", "json", "--content-digest"]
+    )
+    assert dense.exit_code == 0, (dense.output, dense.exception)
+    component = json.loads(dense.stdout)
+    assert "cpra_normal_form" in component, "fixture: the component is a CPRA release"
+    assert (component["primary_layout"], component["release_id"]) == ("dense", "completed")
+    assert component["content_digest"] == content_digest(completed_hybrid / "dense")
 
 
 def _rules_17(admission: dict[str, Any]) -> None:

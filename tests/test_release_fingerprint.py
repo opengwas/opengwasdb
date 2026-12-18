@@ -1,15 +1,21 @@
-"""A Store Release's content fingerprint (`store.fingerprint`, ADR 0112 §9, #521)."""
+"""A Store Release's content fingerprint (`store.fingerprint`, ADR 0112 §9, #521) and its
+opt-in full-byte content digest (#579, opengwas/opengwasdb-stores#627)."""
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
+import threading
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from splice_releases import RHO_MIN_NULLS, RHO_WINDOW_BP, copied
 
-from opengwasdb.store.fingerprint import FingerprintError, release_fingerprint
+from opengwasdb.store.fingerprint import FingerprintError, content_digest, release_fingerprint
 
 
 def test_the_fingerprint_is_stable_and_sees_a_post_addition(
@@ -33,12 +39,21 @@ def test_the_fingerprint_sees_a_same_size_metadata_edit(
 ) -> None:
     copy = copied(splice_seed, tmp_path)
     before = release_fingerprint(copy)
+    before_sizes = [(e[0], e[1].stat().st_size) for e in _files_of(copy)]
     table = copy / "analyses.tsv"
-    text = table.read_text(encoding="utf-8")
-    edited = text.replace("\tb\tb\t", "\tb\tB\t", 1)
-    assert edited != text and len(edited) == len(text)
-    table.write_text(edited, encoding="utf-8")
+    # Bytes, not text: a text round trip turns the table's `\r\n` into `\n`, which changes
+    # its size, and then the size listing, not the metadata hash, is what sees the edit.
+    data = table.read_bytes()
+    edited = data.replace(b"\tb\tb\t", b"\tb\tB\t", 1)
+    assert edited != data and len(edited) == len(data)
+    table.write_bytes(edited)
+    assert [(e[0], e[1].stat().st_size) for e in _files_of(copy)] == before_sizes
     assert release_fingerprint(copy)["sha256"] != before["sha256"]
+
+
+def _files_of(release: Path) -> list[tuple[str, Path]]:
+    return sorted((p.relative_to(release).as_posix(), p) for p in release.rglob("*")
+                  if p.is_file())
 
 
 def test_a_directory_the_scan_cannot_read_is_refused_by_name(tmp_path: Path) -> None:
@@ -73,3 +88,519 @@ def test_a_link_to_a_directory_is_listed_by_its_target(tmp_path: Path) -> None:
     link.symlink_to(tmp_path / "two", target_is_directory=True)
     assert release_fingerprint(release)["sha256"] != before["sha256"]
     assert before["n_files"] == 2
+
+
+# ── The opt-in content digest: every path and every byte (#579, stores#627) ──────────────
+
+#: An independent vector: `sha256sum` over the framing the spec gives (§ `info`), written by
+#: `printf` in a shell, not by the engine, for the three files `_vector_tree` writes. The
+#: registry's fixture checks its reader of `info --content-digest` against the same value.
+VECTOR_SHA256 = "4226027e2b45308b4865e7a12438d261d7e80f0ffde82997c792dd014b0d0826"
+
+
+def _vector_tree(root: Path) -> Path:
+    (root / "d").mkdir(parents=True)
+    (root / "manifest.json").write_bytes(b"{}\n")
+    (root / "a\tb\nc").write_bytes(b"xyz")
+    (root / "d" / "e").write_bytes(b"")
+    return root
+
+
+def _tree(root: Path, files: dict[bytes, bytes]) -> Path:
+    """A release-shaped directory of `files`, keyed by raw relative path bytes."""
+    root.mkdir(parents=True)
+    (root / "manifest.json").write_bytes(b"{}\n")
+    for relative, content in files.items():
+        path = os.path.join(os.fsencode(root), relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(content)
+    return root
+
+
+def test_the_content_digest_matches_the_independent_vector_wherever_it_lies(
+    tmp_path: Path,
+) -> None:
+    """Paths and bytes only: the same files moved elsewhere, with every timestamp changed,
+    give the recorded vector."""
+    from opengwasdb.store.fingerprint import content_digest
+
+    release = _vector_tree(tmp_path / "one")
+    expected = {"algorithm": "opengwasdb-store-content-sha256-v1", "sha256": VECTOR_SHA256}
+    assert content_digest(release) == expected
+    moved = tmp_path / "elsewhere" / "two"
+    moved.parent.mkdir()
+    shutil.move(release, moved)
+    for path in [moved, *moved.rglob("*")]:
+        os.utime(path, ns=(1_000_000_000, 2_000_000_000))
+    assert content_digest(moved) == expected
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ({b"ab": b"c"}, {b"a": b"bc"}),
+        ({b"x": b"same"}, {b"y": b"same"}),
+        ({b"d/x": b"same"}, {b"x": b"same"}),
+        ({b"n\xff": b""}, {b"n\xfe": b""}),
+        ({b"a\n": b"b"}, {b"a": b"\nb"}),
+    ],
+    ids=["boundary", "renamed", "moved-into-a-directory", "non-utf8-names", "newline-name"],
+)
+def test_the_content_digest_frames_names_and_bytes_apart(
+    tmp_path: Path, left: dict[bytes, bytes], right: dict[bytes, bytes]
+) -> None:
+    """Two trees a naive concatenation of names and bytes would confuse differ."""
+    from opengwasdb.store.fingerprint import content_digest
+
+    one, two = _tree(tmp_path / "l", left), _tree(tmp_path / "r", right)
+    assert content_digest(one)["sha256"] != content_digest(two)["sha256"]
+
+
+def _flip(path: Path, offset: int = 0) -> None:
+    """Flip one byte of `path` in place, keeping its size and timestamps."""
+    stat = path.stat()
+    data = bytearray(path.read_bytes())
+    data[offset] ^= 0xFF
+    path.write_bytes(bytes(data))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert path.stat().st_size == stat.st_size
+
+
+#: A Dense plane chunk and an Overflow plane chunk of `splice_seed`, relative to the release.
+DENSE_PLANE = "dense/data.zarr/z/c/0/0"
+OVERFLOW_PLANE = "data.zarr/ragged/z/c/0"
+
+
+def test_the_content_digest_sees_a_nested_plane_byte_flip_the_fingerprint_misses(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    from opengwasdb.store.fingerprint import content_digest
+
+    copy = copied(splice_seed, tmp_path)
+    assert (copy / DENSE_PLANE).stat().st_size > 0, "fixture: the Dense z plane has a chunk"
+    before, digest = release_fingerprint(copy), content_digest(copy)
+    _flip(copy / DENSE_PLANE)
+    assert release_fingerprint(copy) == before, "the lightweight fingerprint's known gap"
+    assert content_digest(copy) != digest
+    assert content_digest(splice_seed) == digest
+
+
+def _info(*args: str) -> Any:
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    return CliRunner().invoke(app, ["info", *args])
+
+
+def test_info_prints_the_content_digest_only_when_asked_and_only_as_json(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """The key is opt-in, beside `--fingerprint` and unchanged by it; text output refuses
+    the flag rather than drop it; a Hybrid and its Dense Component each answer through
+    `info`, and a copy elsewhere answers the same."""
+    from opengwasdb.store.fingerprint import content_digest
+
+    plain = _info(str(splice_seed), "--format", "json")
+    assert plain.exit_code == 0, plain.output
+    assert not {"content_digest", "fingerprint"} & set(json.loads(plain.stdout))
+    both = _info(str(splice_seed), "--format", "json", "--fingerprint", "--content-digest")
+    assert both.exit_code == 0, both.output
+    payload = json.loads(both.stdout)
+    assert set(payload) == set(json.loads(plain.stdout)) | {"content_digest", "fingerprint"}
+    assert payload["fingerprint"] == release_fingerprint(splice_seed)
+    assert payload["content_digest"] == content_digest(splice_seed)
+
+    text = _info(str(splice_seed), "--content-digest")
+    assert text.exit_code != 0 and text.stdout == ""
+    assert "--content-digest" in text.stderr and "--format json" in text.stderr
+
+    copy = copied(splice_seed, tmp_path)
+    identities = {}
+    for name, release in (("seed", splice_seed), ("copy", copy)):
+        for part in ("", "dense"):
+            result = _info(str(release / part), "--format", "json", "--content-digest")
+            assert result.exit_code == 0, result.output
+            identities[name, part] = json.loads(result.stdout)
+    hybrid, dense = identities["seed", ""], identities["seed", "dense"]
+    assert (hybrid["primary_layout"], dense["primary_layout"]) == ("hybrid", "dense")
+    assert dense["content_digest"] != hybrid["content_digest"]
+    assert identities["copy", ""] == hybrid and identities["copy", "dense"] == dense
+
+    _flip(copy / OVERFLOW_PLANE)
+    after = {part: json.loads(_info(str(copy / part), "--format", "json",
+                                    "--content-digest").stdout)["content_digest"]
+             for part in ("", "dense")}
+    assert after["dense"] == dense["content_digest"]
+    assert after[""] != hybrid["content_digest"]
+    _flip(copy / DENSE_PLANE)
+    changed = json.loads(_info(str(copy / "dense"), "--format", "json",
+                               "--content-digest").stdout)["content_digest"]
+    assert changed != dense["content_digest"]
+
+
+def _symlink_to_file(release: Path) -> Path:
+    (release / "target").write_bytes(b"x")
+    (release / "link").symlink_to(release / "target")
+    return release / "link"
+
+
+def _symlink_to_directory(release: Path) -> Path:
+    (release / "sub").mkdir()
+    (release / "dense").symlink_to(release / "sub", target_is_directory=True)
+    return release / "dense"
+
+
+def _linked_manifest(release: Path) -> Path:
+    (release / "manifest.json").rename(release / "real.json")
+    (release / "manifest.json").symlink_to(release / "real.json")
+    return release / "manifest.json"
+
+
+def _manifest_directory(release: Path) -> Path:
+    (release / "manifest.json").unlink()
+    (release / "manifest.json").mkdir()
+    return release / "manifest.json"
+
+
+def _fifo(release: Path) -> Path:
+    os.mkfifo(release / "pipe")
+    return release / "pipe"
+
+
+def _unreadable_file(release: Path) -> Path:
+    (release / "chunk").write_bytes(b"x")
+    os.chmod(release / "chunk", 0)
+    return release / "chunk"
+
+
+def _unreadable_directory(release: Path) -> Path:
+    (release / "z").mkdir()
+    (release / "z" / "c0").write_bytes(b"x")
+    os.chmod(release / "z", 0)
+    return release / "z"
+
+
+def _unsearchable_directory(release: Path) -> Path:
+    """Readable, so it opens and lists, but not searchable, so its entries cannot be
+    stamped: refused, never digested without them."""
+    (release / "z").mkdir()
+    (release / "z" / "c0").write_bytes(b"x")
+    os.chmod(release / "z", 0o444)
+    return release / "z"
+
+
+def _no_manifest(release: Path) -> Path:
+    (release / "manifest.json").unlink()
+    return release
+
+
+def _missing(release: Path) -> Path:
+    shutil.rmtree(release)
+    return release
+
+
+@pytest.mark.parametrize("make", [
+    _symlink_to_file, _symlink_to_directory, _linked_manifest, _manifest_directory, _fifo,
+    _unreadable_file, _unreadable_directory, _unsearchable_directory, _no_manifest, _missing,
+])
+def test_the_content_digest_refuses_what_it_cannot_read_whole_by_name(
+    tmp_path: Path, make: Any
+) -> None:
+    """A link is refused, not hashed by its target's name; so is anything not a regular file
+    or directory, anything unreadable, and a directory that is not a Store Release."""
+    from opengwasdb.store.fingerprint import FingerprintError, content_digest
+
+    release = _tree(tmp_path / "release", {b"data.zarr/z/c/0": b"bytes"})
+    content_digest(release)
+    named = make(release)
+    try:
+        with pytest.raises(FingerprintError, match=re.escape(str(named))):
+            content_digest(release)
+        if make in (_no_manifest, _missing):
+            with pytest.raises(FingerprintError, match="not a Store Release"):
+                release_fingerprint(release)
+    finally:
+        for path in (named, release / "chunk", release / "z"):
+            if path.exists() and not path.is_symlink():
+                os.chmod(path, 0o755)
+
+
+def _link_inside(release: Path) -> tuple[Path, Path]:
+    return release, _symlink_to_file(release / "dense")
+
+
+def _linked_root(release: Path) -> tuple[Path, Path]:
+    link = release.parent / "linked"
+    link.symlink_to(release, target_is_directory=True)
+    return link, link
+
+
+def _fifo_manifest(release: Path) -> tuple[Path, Path]:
+    (release / "manifest.json").unlink()
+    os.mkfifo(release / "manifest.json")
+    return release, release / "manifest.json"
+
+
+def _component_under_a_fifo_manifest(release: Path) -> tuple[Path, Path]:
+    """The reader of `<hybrid>/dense` reads the Hybrid's manifest whole to tell it is a
+    component: a FIFO there would block it."""
+    _, named = _fifo_manifest(release)
+    return release / "dense", named
+
+
+def _component_under_a_linked_manifest(release: Path) -> tuple[Path, Path]:
+    os.rename(release / "manifest.json", release.parent / "hybrid-manifest.json")
+    (release / "manifest.json").symlink_to(release.parent / "hybrid-manifest.json")
+    return release / "dense", release / "manifest.json"
+
+
+def _component_under_linked_analyses(release: Path) -> tuple[Path, Path]:
+    os.rename(release / "analyses.tsv", release.parent / "hybrid-analyses.tsv")
+    (release / "analyses.tsv").symlink_to(release.parent / "hybrid-analyses.tsv")
+    return release / "dense", release / "analyses.tsv"
+
+
+@pytest.mark.parametrize("make", [
+    _link_inside, _linked_root, _fifo_manifest, _component_under_a_fifo_manifest,
+    _component_under_a_linked_manifest, _component_under_linked_analyses,
+])
+def test_info_refuses_a_release_it_cannot_digest_before_reading_it(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any
+) -> None:
+    """Refused by name, exit 1, nothing on stdout, and before any reader opens the release:
+    a FIFO at `manifest.json` would otherwise block `info` (bounded here by a timeout)."""
+    import opengwasdb.cli.main as cli
+
+    copy = copied(splice_seed, tmp_path)
+    given, named = make(copy)
+    opened: list[Any] = []
+    real = cli.open_store
+
+    def open_store(path: Any, **kwargs: Any) -> Any:
+        opened.append(path)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(cli, "open_store", open_store)
+    results: list[Any] = []
+    worker = threading.Thread(target=lambda: results.append(
+        _info(str(given), "--format", "json", "--content-digest")), daemon=True)
+    worker.start()
+    worker.join(timeout=60)
+    if worker.is_alive():  # Unblock a reader stuck on the FIFO before failing.
+        os.close(os.open(copy / "manifest.json", os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(timeout=10)
+        pytest.fail("info blocked on the release")
+    result = results[0]
+    assert result.exit_code == 1 and result.stdout == "", result.output
+    assert str(named) in result.stderr
+    assert opened == [], "the release was opened before it was refused"
+
+
+def _malformed_manifest(release: Path) -> None:
+    (release / "manifest.json").write_text("{not json")
+
+
+def _manifest_without_keys(release: Path) -> None:
+    (release / "manifest.json").write_text("{}")
+
+
+def _unsupported_format(release: Path) -> None:
+    manifest = json.loads((release / "manifest.json").read_text())
+    manifest["format_version"] = "9.9.9"
+    (release / "manifest.json").write_text(json.dumps(manifest))
+
+
+@pytest.mark.parametrize("spoil", [_malformed_manifest, _manifest_without_keys,
+                                   _unsupported_format])
+def test_info_names_an_invalid_store_and_prints_nothing(
+    splice_seed: Path, tmp_path: Path, spoil: Any
+) -> None:
+    """With the flag, a Store `info` cannot open is a named refusal, exit 1: no traceback,
+    no partial JSON. Without it, `info` fails as it always did."""
+    copy = copied(splice_seed, tmp_path)
+    spoil(copy)
+    result = _info(str(copy), "--format", "json", "--content-digest")
+    assert result.exit_code == 1 and result.stdout == "", result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(f"error: {copy}: ") and "Traceback" not in result.output
+    plain = _info(str(copy), "--format", "json")
+    assert plain.exit_code != 0 and not isinstance(plain.exception, SystemExit), \
+        "fixture: the release is invalid to `info` itself"
+
+
+def test_links_above_the_named_release_are_followed(splice_seed: Path, tmp_path: Path) -> None:
+    """The guard covers the named release, what lies under it and, for a Dense Component,
+    the two Hybrid files its reader consumes. A link among the path's ancestor directories
+    is followed as the system follows it, and a release that is not a component has no
+    parent file looked at, a FIFO beside it included."""
+    copy = copied(splice_seed, tmp_path)
+    (tmp_path / "via").symlink_to(tmp_path, target_is_directory=True)
+    direct = _info(str(copy), "--format", "json", "--content-digest")
+    through = _info(str(tmp_path / "via" / copy.name), "--format", "json", "--content-digest")
+    assert through.exit_code == 0, through.output
+    assert json.loads(through.stdout) == json.loads(direct.stdout)
+    dense = _info(str(copy / "dense"), "--format", "json", "--content-digest")
+    beside = _info(str(tmp_path / "via" / copy.name / "dense"), "--format", "json",
+                   "--content-digest")
+    assert beside.exit_code == 0 and json.loads(beside.stdout) == json.loads(dense.stdout)
+
+    os.mkfifo(tmp_path / "manifest.json")
+    assert copy.name != "dense", "fixture: the Hybrid is not a component"
+    beneath = _info(str(copy), "--format", "json", "--content-digest")
+    assert beneath.exit_code == 0 and json.loads(beneath.stdout) == json.loads(direct.stdout)
+
+
+def _replace_manifest(release: Path) -> None:
+    manifest = json.loads((release / "manifest.json").read_text())
+    manifest["release_id"] = "changed-during-info"
+    (release / "manifest.json.new").write_text(json.dumps(manifest))
+    os.replace(release / "manifest.json.new", release / "manifest.json")
+
+
+def _manifest_replaced(release: Path) -> Iterator[None]:
+    _replace_manifest(release)
+    yield
+
+
+def _manifest_replaced_and_put_back(release: Path) -> Iterator[None]:
+    original = (release / "manifest.json").read_bytes()
+    _replace_manifest(release)
+    yield
+    (release / "manifest.json.back").write_bytes(original)
+    os.replace(release / "manifest.json.back", release / "manifest.json")
+
+
+def _manifest_removed(release: Path) -> Iterator[None]:
+    (release / "manifest.json").unlink()
+    yield
+
+
+def _dense_swapped_for_its_twin(release: Path) -> Iterator[None]:
+    twin = shutil.copytree(release / "dense", release.parent / "twin")
+    os.rename(release / "dense", release.parent / "old")
+    os.rename(twin, release / "dense")
+    yield
+
+
+def _dense_briefly_a_link_to_itself(release: Path) -> Iterator[None]:
+    os.rename(release / "dense", release / "moved")
+    (release / "dense").symlink_to("moved", target_is_directory=True)
+    yield
+    (release / "dense").unlink()
+    os.rename(release / "moved", release / "dense")
+
+
+def _hybrid_analyses_rewritten_under_its_component(release: Path) -> Iterator[None]:
+    """`info <release>/dense` counts the Hybrid's `analyses.tsv`, outside the component."""
+    table = release / "analyses.tsv"
+    rows = table.read_bytes().splitlines(keepends=True)
+    (release / "analyses.tsv.new").write_bytes(b"".join(rows[:-1]))
+    os.replace(release / "analyses.tsv.new", table)
+    yield
+
+
+@pytest.mark.parametrize(("change", "part"), [
+    (_manifest_replaced, ""), (_manifest_replaced_and_put_back, ""), (_manifest_removed, ""),
+    (_dense_swapped_for_its_twin, ""), (_dense_briefly_a_link_to_itself, ""),
+    (_hybrid_analyses_rewritten_under_its_component, "dense"),
+], ids=lambda value: getattr(value, "__name__", value or "release"))
+def test_info_refuses_a_release_that_changes_while_it_reports_on_it(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Any, part: str
+) -> None:
+    """The metadata `info` prints and the digest describe one observation: a change while
+    the manifest is read, even one put back or one that leaves every byte equal, is refused,
+    exit 1, nothing on stdout."""
+    import opengwasdb.cli.main as cli
+
+    copy = copied(splice_seed, tmp_path)
+    real = cli.open_store
+
+    def open_store(path: Any, **kwargs: Any) -> Any:
+        steps = change(copy)
+        next(steps)
+        store = real(path, **kwargs)
+        next(steps, None)
+        return store
+
+    given = copy / part
+    unchanged = _info(str(given), "--format", "json", "--content-digest")
+    assert unchanged.exit_code == 0, "fixture: info reports on the release as it is"
+    monkeypatch.setattr(cli, "open_store", open_store)
+    result = _info(str(given), "--format", "json", "--content-digest")
+    assert result.exit_code == 1 and result.stdout == "", result.output
+    # Refused as the content pass reopens the release, or by the second inventory.
+    assert str(given) in result.stderr and "changed while" in result.stderr
+    monkeypatch.setattr(cli, "open_store", real)
+    if change is _dense_swapped_for_its_twin:  # fixture: the swap left every byte equal
+        assert content_digest(copy) == content_digest(splice_seed)
+
+
+def _append_on_first_read(target: Path) -> Any:
+    real = os.read
+    state = {"done": False}
+
+    def read(fd: int, n: int) -> bytes:
+        if not state["done"] and os.path.samestat(os.fstat(fd), target.stat()):
+            state["done"] = True
+            with target.open("ab") as handle:
+                handle.write(b"grown")
+        return real(fd, n)
+    return read
+
+
+def _end_early_on_first_read(target: Path) -> Any:
+    """A read that ends before the size the stamp gives, the file's stamp untouched: what a
+    filesystem returning short data looks like."""
+    real = os.read
+
+    def read(fd: int, n: int) -> bytes:
+        if os.path.samestat(os.fstat(fd), target.stat()):
+            return b""
+        return real(fd, n)
+    return read
+
+
+def _add_a_file_on_first_read(target: Path) -> Any:
+    real = os.read
+    state = {"done": False}
+
+    def read(fd: int, n: int) -> bytes:
+        if not state["done"]:
+            state["done"] = True
+            (target.parent / "late").write_bytes(b"late")
+        return real(fd, n)
+    return read
+
+
+def _replace_before_open(target: Path) -> Any:
+    real = os.open
+    state = {"done": False}
+
+    def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        named = os.fsencode(path) == os.fsencode(target.name) and not flags & os.O_DIRECTORY
+        if not state["done"] and named:
+            state["done"] = True
+            (target.parent / "swap").write_bytes(b"other")
+            os.replace(target.parent / "swap", target)
+        return real(path, flags, *args, **kwargs)
+    return open_
+
+
+@pytest.mark.parametrize(("hook", "attribute", "message"), [
+    (_append_on_first_read, "read", "changed while it was read"),
+    (_replace_before_open, "open", "changed while it was read"),
+    (_end_early_on_first_read, "read", "changed while it was read"),
+    (_add_a_file_on_first_read, "read", "changed while the digest was taken"),
+])
+def test_the_content_digest_refuses_a_release_that_changes_during_the_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: Any, attribute: str, message: str,
+) -> None:
+    from opengwasdb.store.fingerprint import FingerprintError, content_digest
+
+    release = _tree(tmp_path / "release", {b"data.zarr/z/c/0": b"bytes"})
+    target = release / "data.zarr" / "z" / "c" / "0"
+    monkeypatch.setattr(os, attribute, hook(target))
+    with pytest.raises(FingerprintError, match=message):
+        content_digest(release)

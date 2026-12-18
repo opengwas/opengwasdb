@@ -69,6 +69,21 @@ def test_a_member_resolving_to_the_filesystem_root_is_stamped(tmp_path: Path) ->
     assert legacy[root].st_ino == stat.st_ino
 
 
+def test_the_panel_version_hashes_each_stamp_as_plain_integers(tmp_path: Path) -> None:
+    """A captured version names a checkpoint's panel, so its text must not move when the
+    stamp gains a type (`model.file_stamp`, #579): each entry is its path, then its stamp
+    written as a tuple of integers, as before the type existed."""
+    import hashlib
+
+    panel = _tiny_panel(tmp_path)
+    inputs = scan_panel_inputs(panel, "EUR")
+    directories = (panel / "EUR", *(panel / "EUR" / chrom for chrom in inputs.tables))
+    entries, _, _ = _versioned_entries((panel, *directories, *inputs.files))
+    text = "".join(f"{path}\n{tuple(int(v) for v in stamp)}\n" for path, stamp in entries.items())
+    assert len(inputs.files) == 6, "fixture: tables, matrices and the provenance are inputs"
+    assert inputs.version == hashlib.sha256(text.encode()).hexdigest()
+
+
 def _open_after_worker_failure(path: Path | None) -> None:
     if path is None:
         raise RuntimeError("first worker failed")
