@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.completion.options import CompletionOptions
     from opengwasdb.layouts.hybrid.build import HybridBuildResult
+    from opengwasdb.store.fingerprint import ReleaseInventory
     from opengwasdb.store.open import OpenGWASDBStore
     from opengwasdb.store_reader.manifest import StoreManifest
     from opengwasdb.variants.routing import UnionOptions, VariantReferenceExtraction
@@ -530,28 +531,52 @@ def info(
         # Refused, not dropped: a caller asking for the digest must never get a page
         # without it that it could mistake for an answer.
         raise typer.BadParameter("--content-digest needs --format json")
+    if output_format is ReportFormat.json:
+        typer.echo(json.dumps(_info_json(store_path, fingerprint, content_digest),
+                              sort_keys=True))
+        return
+    _echo_info_text(open_store(store_path).manifest, _regions_summary(store_path))
+
+
+def _info_json(store_path: Path, fingerprint: bool, content_digest: bool) -> dict[str, Any]:
+    """`info`'s JSON object. With `--content-digest`, every read behind it, the manifest's
+    included, lies inside one guarded inventory of the release (`guarded_release`): the
+    metadata and both digests describe one observation, or a refusal is printed instead."""
+    if not content_digest:
+        return _info_payload(store_path, fingerprint, None)
+    from opengwasdb.store.fingerprint import FingerprintError, guarded_release
+
+    try:
+        with guarded_release(store_path) as inventory:
+            payload = _info_payload(store_path, fingerprint, inventory)
+    except FingerprintError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    return payload
+
+
+def _info_payload(
+    store_path: Path, fingerprint: bool, inventory: "ReleaseInventory | None"
+) -> dict[str, Any]:
+    from opengwasdb.store.fingerprint import digest_of
+
     store = open_store(store_path)
     manifest = store.manifest
     regions = _regions_summary(store_path)
-    if output_format is ReportFormat.json:
-        payload = {
-            "store_id": manifest.store_id,
-            "release_id": manifest.release_id,
-            "format_version": manifest.format_version,
-            "primary_layout": manifest.primary_layout.value,
-            "association_coverage": manifest.association_coverage.value,
-            "completion_state": manifest.completion_state.value,
-            "reference_assembly": manifest.reference_assembly,
-            "encoding": manifest.encoding.to_manifest(),
-            "opengwasdb_version": __version__,
-            **({} if regions is None else {"regions": regions}),
-            **_info_provenance(store, fingerprint),
-            **(_info_content_digest(store.path) if content_digest else {}),
-        }
-        typer.echo(json.dumps(payload, sort_keys=True))
-        return
-
-    _echo_info_text(manifest, regions)
+    return {
+        "store_id": manifest.store_id,
+        "release_id": manifest.release_id,
+        "format_version": manifest.format_version,
+        "primary_layout": manifest.primary_layout.value,
+        "association_coverage": manifest.association_coverage.value,
+        "completion_state": manifest.completion_state.value,
+        "reference_assembly": manifest.reference_assembly,
+        "encoding": manifest.encoding.to_manifest(),
+        "opengwasdb_version": __version__,
+        **({} if regions is None else {"regions": regions}),
+        **_info_provenance(store, fingerprint),
+        **({} if inventory is None else {"content_digest": digest_of(inventory)}),
+    }
 
 
 def _echo_info_text(manifest: "StoreManifest", regions: dict[str, Any] | None) -> None:
@@ -603,18 +628,6 @@ def _info_provenance(store: "OpenGWASDBStore", fingerprint: bool) -> dict[str, A
     if fingerprint:
         payload["fingerprint"] = release_fingerprint(store.path)
     return payload
-
-
-def _info_content_digest(path: Path) -> dict[str, Any]:
-    """`content_digest`, or the refusal on stderr and exit 1: never a payload without it."""
-    from opengwasdb.store.fingerprint import FingerprintError
-    from opengwasdb.store.fingerprint import content_digest as digest_of
-
-    try:
-        return {"content_digest": digest_of(path)}
-    except FingerprintError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(1) from exc
 
 
 # Issue #315: validation's band pass. A module-level singleton, as above, so it adds

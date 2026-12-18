@@ -7,13 +7,15 @@ import json
 import os
 import re
 import shutil
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from splice_releases import RHO_MIN_NULLS, RHO_WINDOW_BP, copied
 
-from opengwasdb.store.fingerprint import FingerprintError, release_fingerprint
+from opengwasdb.store.fingerprint import FingerprintError, content_digest, release_fingerprint
 
 
 def test_the_fingerprint_is_stable_and_sees_a_post_addition(
@@ -316,14 +318,127 @@ def test_the_content_digest_refuses_what_it_cannot_read_whole_by_name(
                 os.chmod(path, 0o755)
 
 
-def test_info_refuses_a_release_it_cannot_digest_and_prints_nothing(
-    splice_seed: Path, tmp_path: Path
+def _link_inside(release: Path) -> tuple[Path, Path]:
+    return release, _symlink_to_file(release / "dense")
+
+
+def _linked_root(release: Path) -> tuple[Path, Path]:
+    link = release.parent / "linked"
+    link.symlink_to(release, target_is_directory=True)
+    return link, link
+
+
+def _fifo_manifest(release: Path) -> tuple[Path, Path]:
+    (release / "manifest.json").unlink()
+    os.mkfifo(release / "manifest.json")
+    return release, release / "manifest.json"
+
+
+@pytest.mark.parametrize("make", [_link_inside, _linked_root, _fifo_manifest])
+def test_info_refuses_a_release_it_cannot_digest_before_reading_it(
+    splice_seed: Path, tmp_path: Path, make: Any
 ) -> None:
+    """Refused by name, exit 1, nothing on stdout, and before any reader opens the release:
+    a FIFO at `manifest.json` would otherwise block `info` (bounded here by a timeout)."""
     copy = copied(splice_seed, tmp_path)
-    _symlink_to_file(copy / "dense")
-    result = _info(str(copy), "--format", "json", "--content-digest")
-    assert result.exit_code == 1 and result.stdout == ""
-    assert str(copy / "dense" / "link") in result.stderr
+    given, named = make(copy)
+    results: list[Any] = []
+    worker = threading.Thread(target=lambda: results.append(
+        _info(str(given), "--format", "json", "--content-digest")), daemon=True)
+    worker.start()
+    worker.join(timeout=60)
+    if worker.is_alive():  # Unblock a reader stuck on the FIFO before failing.
+        os.close(os.open(copy / "manifest.json", os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(timeout=10)
+        pytest.fail("info blocked on the release")
+    result = results[0]
+    assert result.exit_code == 1 and result.stdout == "", result.output
+    assert str(named) in result.stderr
+
+
+def _replace_manifest(release: Path) -> None:
+    manifest = json.loads((release / "manifest.json").read_text())
+    manifest["release_id"] = "changed-during-info"
+    (release / "manifest.json.new").write_text(json.dumps(manifest))
+    os.replace(release / "manifest.json.new", release / "manifest.json")
+
+
+def _manifest_replaced(release: Path) -> Iterator[None]:
+    _replace_manifest(release)
+    yield
+
+
+def _manifest_replaced_and_put_back(release: Path) -> Iterator[None]:
+    original = (release / "manifest.json").read_bytes()
+    _replace_manifest(release)
+    yield
+    (release / "manifest.json.back").write_bytes(original)
+    os.replace(release / "manifest.json.back", release / "manifest.json")
+
+
+def _manifest_removed(release: Path) -> Iterator[None]:
+    (release / "manifest.json").unlink()
+    yield
+
+
+def _dense_swapped_for_its_twin(release: Path) -> Iterator[None]:
+    twin = shutil.copytree(release / "dense", release.parent / "twin")
+    os.rename(release / "dense", release.parent / "old")
+    os.rename(twin, release / "dense")
+    yield
+
+
+def _dense_briefly_a_link_to_itself(release: Path) -> Iterator[None]:
+    os.rename(release / "dense", release / "moved")
+    (release / "dense").symlink_to("moved", target_is_directory=True)
+    yield
+    (release / "dense").unlink()
+    os.rename(release / "moved", release / "dense")
+
+
+def _hybrid_analyses_rewritten_under_its_component(release: Path) -> Iterator[None]:
+    """`info <release>/dense` counts the Hybrid's `analyses.tsv`, outside the component."""
+    table = release / "analyses.tsv"
+    rows = table.read_bytes().splitlines(keepends=True)
+    (release / "analyses.tsv.new").write_bytes(b"".join(rows[:-1]))
+    os.replace(release / "analyses.tsv.new", table)
+    yield
+
+
+@pytest.mark.parametrize(("change", "part"), [
+    (_manifest_replaced, ""), (_manifest_replaced_and_put_back, ""), (_manifest_removed, ""),
+    (_dense_swapped_for_its_twin, ""), (_dense_briefly_a_link_to_itself, ""),
+    (_hybrid_analyses_rewritten_under_its_component, "dense"),
+], ids=lambda value: getattr(value, "__name__", value or "release"))
+def test_info_refuses_a_release_that_changes_while_it_reports_on_it(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Any, part: str
+) -> None:
+    """The metadata `info` prints and the digest describe one observation: a change while
+    the manifest is read, even one put back or one that leaves every byte equal, is refused,
+    exit 1, nothing on stdout."""
+    import opengwasdb.cli.main as cli
+
+    copy = copied(splice_seed, tmp_path)
+    real = cli.open_store
+
+    def open_store(path: Any, **kwargs: Any) -> Any:
+        steps = change(copy)
+        next(steps)
+        store = real(path, **kwargs)
+        next(steps, None)
+        return store
+
+    given = copy / part
+    unchanged = _info(str(given), "--format", "json", "--content-digest")
+    assert unchanged.exit_code == 0, "fixture: info reports on the release as it is"
+    monkeypatch.setattr(cli, "open_store", open_store)
+    result = _info(str(given), "--format", "json", "--content-digest")
+    assert result.exit_code == 1 and result.stdout == "", result.output
+    # Refused as the content pass reopens the release, or by the second inventory.
+    assert str(given) in result.stderr and "changed while" in result.stderr
+    monkeypatch.setattr(cli, "open_store", real)
+    if change is _dense_swapped_for_its_twin:  # fixture: the swap left every byte equal
+        assert content_digest(copy) == content_digest(splice_seed)
 
 
 def _append_on_first_read(target: Path) -> Any:
@@ -356,7 +471,8 @@ def _replace_before_open(target: Path) -> Any:
     state = {"done": False}
 
     def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-        if not state["done"] and os.fsencode(path) == os.fsencode(target):
+        named = os.fsencode(path) == os.fsencode(target.name) and not flags & os.O_DIRECTORY
+        if not state["done"] and named:
             state["done"] = True
             (target.parent / "swap").write_bytes(b"other")
             os.replace(target.parent / "swap", target)

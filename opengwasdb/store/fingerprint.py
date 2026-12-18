@@ -24,7 +24,8 @@ byte, for a registry that must know two snapshots of a release hold the same byt
 (#579, opengwas/opengwasdb-stores#627). It reads the whole release, so nothing computes it
 unless asked (`info --content-digest`). It does not replace the fingerprint, which a splice
 records, nor a splice's proof or a release's validation: equal bytes say nothing about
-whether those bytes are right.
+whether those bytes are right. `guarded_release` holds a whole `info` run to one observation
+of the release, so the identity it prints and the digest describe the same files (ADR 0119).
 """
 
 from __future__ import annotations
@@ -32,9 +33,13 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from opengwasdb.model.file_stamp import FileStamp, file_stamp
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 
 #: The algorithm's name, recorded beside the digest so a later one can be told apart.
@@ -125,114 +130,268 @@ def _content_sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-#: What a listed file must still be when it is opened, read and listed again.
-_Key = tuple[int, int, int, int, int]
+@dataclass(frozen=True)
+class ReleaseInventory:
+    """One observation of a release (`take_inventory`): the stamp of the release directory
+    itself (key `b""`), of every directory under it, and of every regular file, by path
+    relative to the release as the filesystem's bytes. Files are sorted by that path."""
+
+    root: Path
+    directories: dict[bytes, FileStamp]
+    files: tuple[tuple[bytes, FileStamp], ...]
+    #: The enclosing release's directory, `manifest.json` and `analyses.tsv`, by absolute
+    #: path, where the release sits in one (`_enclosing`): compared, never digested.
+    enclosing: tuple[tuple[bytes, FileStamp], ...] = ()
 
 
 def content_digest(release: str | Path) -> dict[str, str]:
     """The sha256 of every regular file under `release`, path and bytes:
-    `{"algorithm": CONTENT_ALGORITHM, "sha256": ...}`.
+    `{"algorithm": CONTENT_ALGORITHM, "sha256": ...}`, taken inside `guarded_release`.
 
     Each file, in the order of its relative path's bytes (POSIX separators, the names as
     the filesystem holds them), contributes the 8-byte big-endian length of that path, the
     path, the 8-byte big-endian length of its content, and the content. Directories count
-    only through the files under them. No timestamp, mode or owner is read into the digest,
-    so a copy or a move gives the same value.
-
-    Refused, by name, rather than digested in part: a release with no regular
-    `manifest.json`; any symbolic link (a link's bytes are another file's, and its target's
-    name is not content); any entry that is neither a regular file nor a directory; anything
-    that cannot be listed or read; and a release that changes while it is read, seen as a
-    file whose identity, size or times differ from its listing, or a second listing that
-    differs from the first. Memory is one chunk and the listing, whatever the files' size.
+    only through the files under them. Stamps are compared, never hashed, so a copy or a
+    move gives the same value. Memory is one chunk and the inventory, whatever the files'
+    size.
     """
-    root = os.fsencode(Path(release))
-    manifest = os.path.join(root, b"manifest.json")
+    with guarded_release(release) as inventory:
+        digest = digest_of(inventory)
+    return digest
+
+
+@contextmanager
+def guarded_release(release: str | Path) -> Iterator[ReleaseInventory]:
+    """Hold everything read inside the block to one observation of `release`.
+
+    The inventory is taken first, before any reader opens a file, and refuses, by name: a
+    release path that is a link or not a directory; any symbolic link or special file under
+    it (a FIFO's reader would block); anything it cannot list; and a release with no regular
+    `manifest.json`. Taken again when the block ends, it must equal the first, stamp for
+    stamp, every directory included, so an entry added, removed, renamed, swapped or rewritten
+    meanwhile is refused even when it was put back. An error inside the block is reported as
+    that change when the release changed. It detects what the stamps show; it does not make
+    the filesystem hold still.
+    """
+    inventory = take_inventory(release)
     try:
-        mode = os.lstat(manifest).st_mode
+        yield inventory
+    except FingerprintError:
+        raise
+    except Exception as exc:
+        if _changed_since(inventory):
+            raise _release_changed(inventory.root) from exc
+        raise
+    if _changed_since(inventory):
+        raise _release_changed(inventory.root)
+
+
+def take_inventory(release: str | Path) -> ReleaseInventory:
+    """`ReleaseInventory` of `release`, each directory opened from its parent's descriptor
+    without following a link and held to the stamp its listing gave (`guarded_release`)."""
+    root = Path(release)
+    path = os.fsencode(root)
+    try:
+        status = os.lstat(path)
     except OSError as exc:
         raise FingerprintError(
-            f"{Path(release)}: no manifest.json; this is not a Store Release"
+            f"{root}: {exc.strerror or exc}; this is not a Store Release"
         ) from exc
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISDIR(status.st_mode):
+        raise _not_a_file(path, status.st_mode)
+    directories = {b"": file_stamp(status)}
+    files: list[tuple[bytes, FileStamp]] = []
+    fd = _open_directory(path, None, directories[b""], path)
+    try:
+        _walk(fd, b"", path, directories, files)
+    finally:
+        os.close(fd)
+    if not any(relative == _MANIFEST for relative, _ in files):
         raise FingerprintError(
-            f"{os.fsdecode(manifest)}: not a regular file; this is not a Store Release"
+            f"{root / 'manifest.json'}: absent or not a regular file; this is not a Store "
+            "Release"
         )
-    listing = _listing(root)
+    return ReleaseInventory(root, directories, tuple(sorted(files)), _enclosing(path))
+
+
+def _enclosing(path: bytes) -> tuple[tuple[bytes, FileStamp], ...]:
+    """A Dense Component's reader also reads its Hybrid's `manifest.json` (to know it is a
+    component) and `analyses.tsv` (its Analyses): where the parent directory holds a
+    manifest, the directory and those two are stamped, and refused if not regular."""
+    parent = os.path.dirname(os.path.abspath(path))
+    manifest = _regular_stamp(os.path.join(parent, _MANIFEST))
+    if manifest is None:
+        return ()
+    analyses = _regular_stamp(os.path.join(parent, b"analyses.tsv"))
+    return ((parent, file_stamp(os.lstat(parent))), manifest,
+            *(() if analyses is None else (analyses,)))
+
+
+def _regular_stamp(path: bytes) -> tuple[bytes, FileStamp] | None:
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _unread(os.fsdecode(path), exc) from exc
+    if not stat.S_ISREG(status.st_mode):
+        raise _not_a_file(path, status.st_mode)
+    return path, file_stamp(status)
+
+
+def digest_of(inventory: ReleaseInventory) -> dict[str, str]:
+    """`content_digest`'s value for the files `inventory` lists, each read once and held to
+    its stamp, its directories reopened from the release down and held to theirs."""
     digest = hashlib.sha256()
-    for relative, key in listing:
-        digest.update(len(relative).to_bytes(8, "big") + relative)
-        digest.update(key[2].to_bytes(8, "big"))
-        _stream(os.path.join(root, relative), key, digest)
-    if _listing(root) != listing:
-        raise FingerprintError(
-            f"{Path(release)}: the release changed while the digest was taken; nothing is "
-            "reported for a release that is being written"
-        )
+    with _Directories(inventory) as directories:
+        for relative, stamp in inventory.files:
+            digest.update(len(relative).to_bytes(8, "big") + relative)
+            digest.update(stamp.size.to_bytes(8, "big"))
+            parent, name = os.path.split(relative)
+            _stream(directories.fd(parent), name, directories.shown(relative), stamp, digest)
     return {"algorithm": CONTENT_ALGORITHM, "sha256": digest.hexdigest()}
 
 
-def _listing(root: bytes) -> list[tuple[bytes, _Key]]:
-    """Every regular file under `root`, by relative path bytes, with its `_key`; a link or
-    any other kind of entry is refused."""
-    found: list[tuple[bytes, _Key]] = []
-    pending = [b""]
-    while pending:
-        _scan(root, pending.pop(), pending, found)
-    return sorted(found)
+_MANIFEST = b"manifest.json"
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
-def _scan(root: bytes, relative_dir: bytes, pending: list[bytes],
-          found: list[tuple[bytes, _Key]]) -> None:
-    """List one directory: its files into `found`, its directories into `pending`."""
-    directory = os.path.join(root, relative_dir)
+def _walk(fd: int, relative: bytes, shown: bytes, directories: dict[bytes, FileStamp],
+          files: list[tuple[bytes, FileStamp]]) -> None:
+    """Record the directory open at `fd` and everything under it."""
+    for name, stamp in _entries(fd, relative, shown, files):
+        child, child_shown = _join(relative, name), os.path.join(shown, name)
+        directories[child] = stamp
+        child_fd = _open_directory(name, fd, stamp, child_shown)
+        try:
+            _walk(child_fd, child, child_shown, directories, files)
+        finally:
+            os.close(child_fd)
+
+
+def _entries(fd: int, relative: bytes, shown: bytes,
+             files: list[tuple[bytes, FileStamp]]) -> list[tuple[bytes, FileStamp]]:
+    """One directory's regular files, into `files`; its subdirectories, returned. Anything
+    else is refused."""
+    subdirectories: list[tuple[bytes, FileStamp]] = []
     try:
-        with os.scandir(directory) as entries:
+        with os.scandir(fd) as entries:
             for entry in entries:
-                relative = os.path.join(relative_dir, entry.name)
+                name = os.fsencode(entry.name)
                 status = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(status.st_mode):
-                    pending.append(relative)
+                    subdirectories.append((name, file_stamp(status)))
                 elif stat.S_ISREG(status.st_mode):
-                    found.append((relative, _key(status)))
+                    files.append((_join(relative, name), file_stamp(status)))
                 else:
-                    raise _not_a_file(entry.path, status.st_mode)
+                    raise _not_a_file(os.path.join(shown, name), status.st_mode)
     except OSError as exc:
-        raise _unread(exc.filename or os.fsdecode(directory), exc) from exc
+        raise _unread(os.fsdecode(shown), exc) from exc
+    return subdirectories
 
 
-def _key(status: os.stat_result) -> _Key:
-    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns,
-            status.st_ctime_ns)
+def _join(relative: bytes, name: bytes) -> bytes:
+    return name if not relative else relative + b"/" + name
+
+
+def _open_directory(name: bytes, dir_fd: int | None, stamp: FileStamp, shown: bytes) -> int:
+    try:
+        fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        raise _unread(os.fsdecode(shown), exc) from exc
+    if file_stamp(os.fstat(fd)) != stamp:
+        os.close(fd)
+        raise _file_changed(shown)
+    return fd
+
+
+class _Directories:
+    """The open directories from the release down to the one last asked for: files come
+    in path order, so siblings reuse their parents' descriptors and only the depth of the
+    tree is ever open."""
+
+    def __init__(self, inventory: ReleaseInventory) -> None:
+        self._inventory = inventory
+        self._root = os.fsencode(inventory.root)
+        self._open: list[tuple[bytes, int]] = []
+
+    def __enter__(self) -> _Directories:
+        root = _open_directory(self._root, None, self._inventory.directories[b""], self._root)
+        self._open.append((b"", root))
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        for _relative, fd in self._open:
+            os.close(fd)
+        self._open.clear()
+
+    def shown(self, relative: bytes) -> bytes:
+        return os.path.join(self._root, relative)
+
+    def fd(self, relative: bytes) -> int:
+        while not _within(relative, self._open[-1][0]):
+            os.close(self._open.pop()[1])
+        current, fd = self._open[-1]
+        rest = relative[len(current):].lstrip(b"/")
+        for name in rest.split(b"/") if rest else ():
+            current = _join(current, name)
+            fd = _open_directory(name, fd, self._inventory.directories[current],
+                                 self.shown(current))
+            self._open.append((current, fd))
+        return fd
+
+
+def _within(relative: bytes, directory: bytes) -> bool:
+    return not directory or relative == directory or relative.startswith(directory + b"/")
 
 
 def _not_a_file(path: bytes, mode: int) -> FingerprintError:
-    kind = "a symbolic link" if stat.S_ISLNK(mode) else "a special file"
+    kinds = {stat.S_ISLNK(mode): "a symbolic link", stat.S_ISREG(mode): "a file"}
+    kind = kinds.get(True, "a special file")
     return FingerprintError(
-        f"{os.fsdecode(path)}: {kind}, not a regular file or directory; a release's content "
-        "digest reads only the release's own files"
+        f"{os.fsdecode(path)}: {kind}, where a release's content digest reads only regular "
+        "files and directories"
     )
 
 
-def _stream(path: bytes, key: _Key, digest: Any) -> None:
-    """Add `path`'s bytes to `digest` a chunk at a time, refusing a file that is not the
+def _file_changed(shown: bytes) -> FingerprintError:
+    return FingerprintError(
+        f"{os.fsdecode(shown)}: changed while it was read; nothing is reported for a "
+        "release that is being written"
+    )
+
+
+def _release_changed(root: Path) -> FingerprintError:
+    return FingerprintError(
+        f"{root}: the release changed while the digest was taken; nothing is reported for "
+        "a release that is being written"
+    )
+
+
+def _changed_since(inventory: ReleaseInventory) -> bool:
+    try:
+        return take_inventory(inventory.root) != inventory
+    except FingerprintError:
+        return True
+
+
+def _stream(dir_fd: int, name: bytes, shown: bytes, stamp: FileStamp, digest: Any) -> None:
+    """Add the file's bytes to `digest` a chunk at a time, refusing a file that is not the
     one listed or that changes before it is read to its end."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
     except OSError as exc:
-        raise _unread(os.fsdecode(path), exc) from exc
+        raise _unread(os.fsdecode(shown), exc) from exc
     try:
-        unchanged = (_key(os.fstat(fd)) == key and _read_whole(fd, key[2], digest)
-                     and _key(os.fstat(fd)) == key)
+        unchanged = (file_stamp(os.fstat(fd)) == stamp and _read_whole(fd, stamp.size, digest)
+                     and file_stamp(os.fstat(fd)) == stamp)
     except OSError as exc:
-        raise _unread(os.fsdecode(path), exc) from exc
+        raise _unread(os.fsdecode(shown), exc) from exc
     finally:
         os.close(fd)
     if not unchanged:
-        raise FingerprintError(
-            f"{os.fsdecode(path)}: changed while it was read; nothing is reported for a "
-            "release that is being written"
-        )
+        raise _file_changed(shown)
 
 
 def _read_whole(fd: int, size: int, digest: Any) -> bool:
@@ -245,6 +404,6 @@ def _read_whole(fd: int, size: int, digest: Any) -> bool:
 
 
 __all__ = [
-    "ALGORITHM", "CONTENT_ALGORITHM", "FingerprintError", "content_digest",
-    "release_fingerprint",
+    "ALGORITHM", "CONTENT_ALGORITHM", "FingerprintError", "ReleaseInventory", "content_digest",
+    "digest_of", "guarded_release", "release_fingerprint", "take_inventory",
 ]

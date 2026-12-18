@@ -5284,32 +5284,60 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
 
   With `--content-digest` it adds `content_digest`, `{"algorithm":
   "opengwasdb-store-content-sha256-v1", "sha256": …}` (lowercase hex), a digest of every
-  path and every byte under the directory `info` was given (#579,
+  path and every byte under the directory `info` was given (#579, ADR 0119,
   opengwas/opengwasdb-stores#627; stores ADR 0023 has the registry read it through `info`).
   It is opt-in: it reads the whole release, so it costs what reading every file costs, and
-  without the flag nothing is read and no key is added. `--fingerprint` is unchanged and the
-  two may be given together. `--content-digest` without `--format json` is refused (exit 2)
-  rather than ignored. The `sha256` is computed as follows:
+  without the flag `info` reads what it read before and adds no key. `--fingerprint` is
+  unchanged and the two may be given together. `--content-digest` without `--format json`
+  is refused (exit 2) rather than ignored. The `sha256` is computed as follows:
 
   1. **List** every regular file under the directory, recursively, by its path relative to
      that directory: `/`-separated, each name the bytes the filesystem holds (not
-     re-encoded). Directories contribute only through the files in them. No timestamp,
-     mode or owner is read, so a copy or a move of the same files gives the same digest.
-     The directory itself may be named through a link; nothing under it may be one.
+     re-encoded). Directories contribute only through the files in them.
   2. **Sort** the files by the bytes of that relative path.
   3. **Hash**, with one sha256 over all files in that order, for each file: its path's
      length as an unsigned 64-bit big-endian integer, the path, its content's length as an
      unsigned 64-bit big-endian integer, and its content. Both lengths frame what follows,
      so no two different sets of names and bytes share an input.
 
-  Any of these is refused by name, exit 1, with nothing on `stdout`: a directory with no
-  regular `manifest.json`; a symbolic link anywhere, the manifest included (its target's
-  name is not content, and its target's bytes are another file's); an entry that is
-  neither a regular file nor a directory; a file or directory that cannot be read; a file
-  that changes while it is read (its device, inode, size, modification or change time
-  differ from its listing, or the bytes read differ from its size); and a release whose
-  listing, taken again after every file is read, differs from the first. Files are read a
-  chunk at a time, so memory does not grow with a file's size.
+  Nothing else enters the hash: no mode, owner, timestamp, device or inode, so a copy or a
+  move of the same files gives the same digest. Those are read, but only to check that the
+  release holds still (below).
+
+  **One observation.** With the flag, `info` takes an inventory of the release before
+  anything else opens it, the manifest included, and takes it again after it has read
+  everything it prints: the manifest, `analyses.tsv`, `regions.tsv`, the `--fingerprint`
+  and the content digest. The inventory records the device, inode, size, modification
+  time and change time of the release directory, of every directory under it and of every
+  regular file. Where the directory's parent holds a `manifest.json`, as a Dense
+  Component's Hybrid does (its reader also reads the Hybrid's `manifest.json` and
+  `analyses.tsv`), it also records that parent and those two files, which must be regular;
+  they are not digested. Each directory is opened from its parent without following a
+  link and held to its stamp. Each file is opened the same way and held to its stamp
+  before and after its bytes are read. The second inventory must equal the first. So the metadata
+  and the digests on `stdout` describe the same files, and a change made meanwhile is
+  refused, even if it was put back or left every byte equal (a directory swapped for a
+  copy of itself). This detects what those stamps show and does not make the filesystem
+  atomic: a writer that restores every stamp is not seen.
+
+  Any of these is refused by name, exit 1, with nothing on `stdout`. The first inventory
+  refuses a link, a special file, a directory it cannot list and a missing manifest
+  before any reader opens the release; a file it cannot read is refused when it is read:
+  - a release path that is a symbolic link or not a directory;
+  - a symbolic link anywhere under it, the manifest included: a link's target's name is
+    not content, and its target's bytes are another file's;
+  - an entry that is neither a regular file nor a directory, so a FIFO cannot block
+    `info`;
+  - a directory or file that cannot be read;
+  - no regular `manifest.json` in the inventory;
+  - a file or directory whose stamp changes while it is read, or whose bytes read differ
+    from its size;
+  - a second inventory that differs from the first. An error raised while the release was
+    changing is reported as that change.
+
+  Files are read a chunk at a time, and only one file's chain of directories is open at
+  once: beyond the inventory itself, memory and open descriptors do not grow with the
+  release.
 
   The Dense Component of a Hybrid, given as `<release>/dense`, answers `info` as a Store
   Release of its own, so `info <release>/dense --format json --content-digest` digests that

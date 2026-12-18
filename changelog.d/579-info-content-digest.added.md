@@ -5,7 +5,11 @@
   chunk with one byte flipped at the same size keeps the same fingerprint, and now changes
   the content digest. The algorithm (`opengwasdb-store-content-sha256-v1`) and a test vector
   are in the spec's `info` entry. It is opt-in and reads the whole release; without the flag
-  `info` reads and prints what it did before. It refuses, by name, a symbolic link, a
-  special file, anything unreadable and a release that changes while it is read, and the
-  flag is refused without `--format json` rather than ignored. A Hybrid's Dense Component
-  answers on its own as `info <release>/dense`.
+  `info` reads and prints what it did before. With it, everything `info` prints, the
+  manifest's identity included, comes from one observation of the release (ADR 0119): an
+  inventory taken before any reader opens it and again before anything is printed. It
+  refuses, by name and with nothing on stdout, a release path that is a link, any link or
+  special file under it (a FIFO manifest no longer blocks `info`), anything unreadable, and
+  a release that changes meanwhile, even if the change is put back. The flag is refused
+  without `--format json` rather than ignored. A Hybrid's Dense Component answers on its
+  own as `info <release>/dense`.
