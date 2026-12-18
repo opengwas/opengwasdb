@@ -1384,17 +1384,36 @@ def test_paired_measures_compare_targets_in_the_same_band_under_both_rules() -> 
     for rule, (x, y) in (("old", (high, mid)), ("corrected", (mid, high))):
         rows += [{"rule": rule, "row": 1, "code": x, "fill_z": 4.0, "z_obs": 4.0},
                  {"rule": rule, "row": 2, "code": y, "fill_z": 4.0, "z_obs": -4.0},
-                 {"rule": rule, "row": 3, "code": high, "fill_z": 4.0, "z_obs": 4.0}]
+                 {"rule": rule, "row": 3, "code": high, "fill_z": 4.0, "z_obs": 4.0},
+                 # The second review's repro: 0.571 -> 0.630 stays in the 0.5-0.7 band but
+                 # crosses T5's 0.6 edge. It was dropped from its band as if moved.
+                 {"rule": rule, "row": 4, "code": 145 if rule == "old" else 160,
+                  "fill_z": 2.0, "z_obs": 2.0}]
     out = paired_summary(_derived(_targets(rows)), Tolerances(), 0, np.random.default_rng(0))
     accuracy = out["cells"]["R/scattered/variable_n/full"]["accuracy"]
-    assert accuracy["targets"] == 3 and accuracy["moved"] == {"0.9->0.6": 1, "0.6->0.9": 1}
+    assert (145 / 254, 160 / 254) == pytest.approx((0.571, 0.630), abs=1e-3), "fixture"
+    assert accuracy["targets"] == 4 and accuracy["moved"] == {"0.9->0.5": 1, "0.5->0.9": 1}
+    assert accuracy["common"] == 2, "rows 3 and 4 keep their band"
     assert accuracy["measures"]["coverage_high"] == {
         "old": 1.0, "corrected": 1.0, "difference": 0.0}
     band = accuracy["bands"]["0.9"]
     assert band["targets"] == 1
     assert band["coverage"] == {"old": 1.0, "corrected": 1.0, "difference": 0.0}
     assert set(band) >= {"predicted", "achieved", "overstatement", "median_rho", "slope"}
-    assert accuracy["bands"]["0.5"]["targets"] == 0
+    assert accuracy["bands"]["0.5"]["targets"] == 1
+    assert accuracy["bands"]["0.5"]["predicted"]["old"] == pytest.approx(145 / 254)
+    assert accuracy["bands"]["0.5"]["predicted"]["corrected"] == pytest.approx(160 / 254)
+    # Each gate reads the targets in its own range under both rules: T5's mid part (0.6 to
+    # 0.8) holds row 4 under the corrected rule only, so it compares none; T3 (from 0.5)
+    # holds all four under both. Row 4's rho is 0.01 x 1 / (0.01 x sqrt(r2)), the others'
+    # alike, so the median moves only by the scores.
+    assert accuracy["measures"]["coverage_mid"] == {
+        "old": None, "corrected": None, "difference": None}
+    rho = {rule: float(np.median(np.sqrt(np.array(codes) / 254)))
+           for rule, codes in (("old", (high, mid, high, 145)),
+                               ("corrected", (mid, high, high, 160)))}
+    assert accuracy["measures"]["median_rho"]["old"] == pytest.approx(rho["old"])
+    assert accuracy["measures"]["median_rho"]["corrected"] == pytest.approx(rho["corrected"])
 
 
 def test_a_failure_is_uncertain_only_while_its_interval_reaches_the_threshold() -> None:

@@ -609,16 +609,27 @@ def _derived(t: np.ndarray) -> np.ndarray:
     return t
 
 
-def _values(c: np.ndarray, judged: Sequence[float]) -> dict[str, float | None]:
+def _ranges(r2: np.ndarray, judged: Sequence[float]) -> dict[str, np.ndarray]:
+    """Which of the scores ``r2`` each measure of `_values` reads: each judged band of T1
+    (``over_<lo>``, its `BINS` interval) and each predicted-r2 range of `GATE_RANGES`."""
+    out = {f"over_{lo}": (r2 >= lo) & (r2 < BINS[BINS.index(lo) + 1]) for lo in judged}
+    out.update({g: (r2 >= lo) & (r2 < hi) for g, (lo, hi) in GATE_RANGES.items()})
+    return out
+
+
+def _values(
+    c: np.ndarray, judged: Sequence[float], within: Mapping[str, np.ndarray] | None = None,
+) -> dict[str, float | None]:
     """The T measures of the filled, common targets ``c`` (`_derived`): each judged band's
     overstatement (``over_<lo>``), their weighted mean error, median rho, beta slope and both
-    interval coverages; None for each that does not exist."""
+    interval coverages; None for each that does not exist. Each reads the targets of its
+    band or range (``within``, by default `_ranges` of ``c``'s own scores)."""
     r2, imp = c["r2"], c["z_tilde_imp"]
+    within = _ranges(r2, judged) if within is None else within
     out: dict[str, float | None] = {}
     sizes = []
     for lo in judged:
-        hi = BINS[BINS.index(lo) + 1]
-        m = (r2 >= lo) & (r2 < hi)
+        m = within[f"over_{lo}"]
         predicted, achieved = band_r2(r2[m], imp[m], c["z_tilde_obs"][m]) if m.any() else (
             None, float("nan"))
         over = predicted - achieved if predicted is not None and np.isfinite(achieved) else None
@@ -627,7 +638,6 @@ def _values(c: np.ndarray, judged: Sequence[float]) -> dict[str, float | None]:
     out["error"] = weighted_error(sizes)
     rho = se_ratio(c["fill_se"], r2, c["se_obs"], c["n_obs"], c["n_ref"])
     beta_imp, beta_obs = c["beta_imp"], c["beta_obs"]
-    within = {g: (r2 >= lo) & (r2 < hi) for g, (lo, hi) in GATE_RANGES.items()}
     out["median_rho"] = float(np.median(rho[within["T3"]])) if within["T3"].any() else None
     out["slope"] = beta_summary(beta_imp[within["T4"]], beta_obs[within["T4"]])["slope"]
     for part, key in (("T5_high", "coverage_high"), ("T5_mid", "coverage_mid")):
@@ -910,14 +920,9 @@ def paired_summary(
     return {"moved": moved, "cells": cells}
 
 
-#: The edges of every band and gate range (`BINS`, `GATE_RANGES`): a target in the same
-#: interval of these under both rules is in the same band and the same gate ranges.
-_EDGES = sorted(set(BINS) | {lo for lo, _ in GATE_RANGES.values()})
-
-
-def _membership(r2: np.ndarray) -> np.ndarray:
-    """Each predicted r2's interval of `_EDGES`, by its lower edge."""
-    edges = np.asarray(_EDGES)
+def _band(r2: np.ndarray) -> np.ndarray:
+    """Each predicted r2's band of `BINS`, by its lower edge."""
+    edges = np.asarray(BINS)
     return edges[np.clip(np.searchsorted(edges, r2, side="right") - 1, 0, len(edges) - 2)]
 
 
@@ -941,32 +946,38 @@ def _paired_accuracy(
     old: np.ndarray, new: np.ndarray, tol: Tolerances, scheme: str, draws: int,
     rng: np.random.Generator,
 ) -> dict[str, Any]:
-    """The rules compared on the targets both filled, each measure on the targets in the
-    same band and gate ranges under both (`_membership`): a target whose score moves it is
-    counted (``moved``, by band) and compared in none, so a band's difference is never of
-    different targets. Band by band, every measure under each rule and their difference;
-    then the T measures over the bands from 0.5 with enough evidence (`gate_evidence`, the
-    same targets under both). With ``draws``, intervals of the T differences, the same
-    clusters drawn for both rules (the rows are aligned)."""
+    """The rules compared on the targets both filled, matched by identity (the rows are
+    aligned, `paired_rules`), each measure on the targets in its own band or range under
+    both rules: a band of `BINS` for the band-by-band comparison and T1, a range of
+    `GATE_RANGES` for T3, T4 and each part of T5, apart. A target whose score moves it to
+    another band is counted (``moved``, by band) and compared in neither band, so a band's
+    difference is never of different targets; crossing a gate's edge inside one band (0.571
+    to 0.630 crosses T5's 0.6) keeps it in its band and leaves it out of that gate alone.
+    Band by band, every measure under each rule and their difference; then the T measures
+    over the bands from 0.5 with enough evidence (`gate_evidence`, the same targets under
+    both). With ``draws``, intervals of the T differences, the same clusters drawn for both
+    rules."""
     both = (old["outcome"] == "filled") & (new["outcome"] == "filled")
-    was, now = _membership(old["r2"][both]), _membership(new["r2"][both])
-    keep = was == now
-    o, n = old[both][keep], new[both][keep]
+    o, n = old[both], new[both]
+    was, now = _band(o["r2"]), _band(n["r2"])
+    same = was == now
     moved: dict[str, int] = {}
-    for a, b in zip(was[~keep], now[~keep], strict=True):
+    for a, b in zip(was[~same], now[~same], strict=True):
         moved[f"{a}->{b}"] = moved.get(f"{a}->{b}", 0) + 1
     bands: dict[str, Any] = {}
     judged = []
     clusters = _clusters(n)
-    for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
-        m = (n["r2"] >= lo) & (n["r2"] < hi)
+    for lo in BINS[:-1]:
+        m = same & (now == lo)
         bands[str(lo)] = {"targets": int(m.sum()),
                           **_difference(_band_values(o[m]), _band_values(n[m]))}
         if lo >= 0.5 and gate_evidence(clusters[m], n["ai"][m], tol)["enough"]:
             judged.append(lo)
-    a, b = _values(o, judged), _values(n, judged)
+    x_in, y_in = _ranges(o["r2"], judged), _ranges(n["r2"], judged)
+    common = {k: x_in[k] & y_in[k] for k in x_in}
+    a, b = _values(o, judged, common), _values(n, judged, common)
     out: dict[str, Any] = {
-        "targets": int(both.sum()), "common": int(keep.sum()), "moved": moved,
+        "targets": int(both.sum()), "common": int(same.sum()), "moved": moved,
         "judged_bands": judged, "bands": bands,
         "measures": _difference({k: a[k] for k in PAIRED_MEASURES},
                                 {k: b[k] for k in PAIRED_MEASURES}),
@@ -975,7 +986,8 @@ def _paired_accuracy(
 
     def stat(p: np.ndarray) -> dict[str, float | None]:
         rows = index.rows(p)
-        x, y = _values(o[rows], judged), _values(n[rows], judged)
+        drawn = {k: v[rows] for k, v in common.items()}
+        x, y = _values(o[rows], judged, drawn), _values(n[rows], judged, drawn)
         return {k: _minus(y[k], x[k]) for k in PAIRED_MEASURES}
 
     out["intervals"] = (cluster_intervals(stat, PAIRED_MEASURES, index.size, draws, rng)
