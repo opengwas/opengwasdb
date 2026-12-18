@@ -12,6 +12,7 @@ import json
 import shutil as file_ops
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import plane_edits
@@ -938,6 +939,77 @@ def test_the_fold_writes_each_touched_shard_once_per_plane_from_one_partition_a_
     grid = np.full((_FOLD_SHAPE[0], 2), N_MISSING, dtype=np.uint32)
     grid[3, 0], grid[21, 1] = 18000, 15000
     assert np.array_equal(root["n"][...], grid)
+
+
+def _fold_without_grid(tmp_path: Path, n: np.ndarray, *, grid: bool) -> tuple[Any, Any]:
+    """The `_FOLDED` crossovers folded into a component with or without its narrow `n`
+    grid, each crossover's N ``n``: the fold's shard writes and the component."""
+    import dataclasses
+
+    from benchmarks import benchmark_hybrid_finalisation as bench
+    from opengwasdb.layouts.hybrid.complete import _fold_panel_crossovers
+    from opengwasdb.store.arrays import open_group_for_write
+    from opengwasdb.store_reader.encoding.plan import (
+        N_GRID_ARRAY,
+        EafEncoding,
+        EncodingMeasurements,
+        NGridEncoding,
+        StoreEncoding,
+    )
+
+    encoding = dataclasses.replace(
+        StoreEncoding.decide(EncodingMeasurements(n_analyses=_FOLD_SHAPE[1])),
+        eaf=EafEncoding("float32"), n_grid=NGridEncoding(_FOLD_N_COLUMNS) if grid else None)
+    dense_dir = tmp_path / "dense"
+    root = _sharded_fold_component(dense_dir, _FOLD_SHARD)
+    if not grid:
+        del root[N_GRID_ARRAY]
+    root = open_group_for_write(dense_dir / "data.zarr", "a")
+    assert (N_GRID_ARRAY in root) == grid, "fixture: the grid is there or not"
+    rows, cols, z, se, eaf, _ = (np.array(column) for column in zip(*_FOLDED, strict=True))
+    alids = np.array([f"1:{r}:A:G" for r in rows], dtype=object)
+    offsets = np.array([0, 1, 2, 2, 2, 4, 5])
+    flat = [values.astype(np.float32) for values in (z, se, eaf)]
+    _, ledger = bench.measure(lambda: _fold_panel_crossovers(
+        dense_dir, {f"1:{r}:A:G": int(r) for r in rows}, offsets, *flat, alids,
+        np.ones(len(rows), dtype=bool), dense_encoding=encoding, src_n=n))
+    return bench.shard_writes_by_category(ledger["shard_writes_by_path"]), root
+
+
+def test_a_fold_without_an_n_grid_and_no_crossover_n_writes_none(tmp_path: Path) -> None:
+    """A Dense Component with no `n` grid and crossovers holding no N: the fold writes its
+    planes and nothing for N, and is no error (#592 review: an IndexError on base)."""
+    written, root = _fold_without_grid(tmp_path, np.full(len(_FOLDED), np.nan), grid=False)
+    assert set(written["plane_writes"]) >= {"z", "se", "eaf", "r2_pred"}
+    assert written.get("n_grid", {}) == {}
+    assert "n" not in root
+
+
+@pytest.mark.parametrize(("grid", "n_at", "analysis"), [
+    # No grid at all, and the first crossover (Analysis 0) holds an N.
+    (False, 0, 0),
+    # A grid of Analyses 1 and 4; Analysis 5's crossover holds an N it has no column for.
+    (True, 4, 5),
+])
+def test_a_crossover_n_with_no_grid_column_is_refused_by_name_before_any_write(
+    tmp_path: Path, grid: bool, n_at: int, analysis: int,
+) -> None:
+    """A crossover holding an N where the Dense Component keeps no column for its Analysis
+    would lose it: a HybridCompletionError naming the Analysis, raised before any plane or
+    grid shard is written (#592 review: the planes were written first, and without a grid
+    an IndexError came instead)."""
+    from opengwasdb.layouts.hybrid.complete import HybridCompletionError
+    from opengwasdb.store_reader.encoding.plan import N_MISSING
+
+    n = np.full(len(_FOLDED), np.nan)
+    n[n_at] = 12_000.0
+    with pytest.raises(HybridCompletionError, match=f"analysis_index {analysis} holds an N"):
+        _fold_without_grid(tmp_path, n, grid=grid)
+    root = zarr.open_group(str(tmp_path / "dense" / "data.zarr"), mode="r")
+    for name, value in _PRIOR.items():
+        assert (np.asarray(root[name][...]) == np.asarray(value, root[name].dtype)).all(), name
+    if grid:
+        assert (np.asarray(root["n"][...]) == N_MISSING).all()
 
 
 def test_a_partition_of_other_cells_is_refused_before_a_plane_is_written(

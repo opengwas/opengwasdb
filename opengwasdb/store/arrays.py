@@ -418,7 +418,7 @@ def write_shard_groups(array: Any, groups: ShardGroups, values: Any) -> None:
     hold one value per cell; either refused before any shard is written. A 1-D or
     unsharded array is written directly, which is what the element-capped and
     whole-array policies expect. Working memory is one shard's band and one group's
-    indices at a time.
+    indices at a time: each is released before the next shard is read.
     """
     values = np.asarray(values)
     if values.shape != (groups.n_cells,):
@@ -436,6 +436,8 @@ def write_shard_groups(array: Any, groups: ShardGroups, values: Any) -> None:
         band = np.asarray(array[group.region])
         band[group.local_rows, group.local_cols] = values[group.positions]
         array[group.region] = band
+        # Released before the next shard is read: one band and one group at a time.
+        del band, group
 
 
 def array_key_of_store_key(key: str) -> str | None:

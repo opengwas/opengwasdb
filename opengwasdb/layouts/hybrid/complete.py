@@ -1353,41 +1353,59 @@ def _fold_panel_crossovers(
     )
     col_idx = assoc_ai[crossover_idx].astype(np.int64)
     values = _Crossed(*(src[crossover_idx].astype(np.float32) for src in (src_z, src_se, src_eaf)))
+    # Judged before any plane is written: an N with nowhere to go stops the fold first.
+    sizes = None if src_n is None else _crossover_sample_sizes(
+        dense_encoding, row_idx, col_idx, src_n[crossover_idx])
     encoded_se = _write_crossover_cells(dense_dir, dense_encoding, row_idx, col_idx, values)
-    if src_n is not None:
-        _fold_sample_sizes(dense_dir, dense_encoding, row_idx, col_idx, src_n[crossover_idx])
+    if sizes is not None:
+        _fold_sample_sizes(dense_dir, sizes)
     return _fold_se_counts(encoded_se, col_idx, n_analyses, dense_encoding)
 
 
-def _fold_sample_sizes(
-    dense_dir: Path, dense_encoding: StoreEncoding, rows: np.ndarray, cols: np.ndarray,
-    n: np.ndarray,
-) -> None:
-    """Each crossover's stored N, written into the completed Dense Component's `n` grid at
-    its cell where its Analysis has a column there; the cell held the missing code, as a
-    fill or a cell completion never reached does. An Analysis without a column keeps no N,
-    so its Overflow rows hold none either, and one that does is refused: dropping it would
-    lose the N the source kept."""
+class _GridCells(NamedTuple):
+    """Crossover Ns bound for the `n` grid: each one's row, grid column and N."""
+
+    rows: np.ndarray
+    columns: np.ndarray
+    n: np.ndarray
+
+
+def _crossover_sample_sizes(
+    dense_encoding: StoreEncoding, rows: np.ndarray, cols: np.ndarray, n: np.ndarray,
+) -> _GridCells | None:
+    """The crossovers' stored Ns at their `n` grid cells, column `at` of the grid's column
+    map; None when none holds an N. An Analysis without a column keeps no N, so its
+    Overflow rows hold none either; one that does is refused, by Analysis, whether the
+    Dense Component has a narrow grid or none: dropping it would lose the N the source
+    kept."""
+    held = np.isfinite(n)
     grid = dense_encoding.n_grid
     columns = np.array([] if grid is None else grid.analysis_index, dtype=np.int64)
     at = np.searchsorted(columns, cols)
-    flagged = (at < len(columns)) & (columns[np.minimum(at, len(columns) - 1)] == cols)
-    held = np.isfinite(n)
+    flagged = np.zeros(len(cols), dtype=bool)
+    inside = at < len(columns)
+    flagged[inside] = columns[at[inside]] == cols[inside]
     if (held & ~flagged).any():
         k = int(np.flatnonzero(held & ~flagged)[0])
         raise HybridCompletionError(
             f"a crossover of analysis_index {int(cols[k])} holds an N, but the Dense "
             "Component's n grid has no column for it (ADR 0117)"
         )
-    if not (held & flagged).any():
-        return
+    if not held.any():
+        return None
+    return _GridCells(rows[held], at[held], n[held])
+
+
+def _fold_sample_sizes(dense_dir: Path, sizes: _GridCells) -> None:
+    """Each crossover's stored N, written into the completed Dense Component's `n` grid at
+    its cell; the cell held the missing code, as a fill or a cell completion never reached
+    does."""
     root = open_group_for_write(dense_dir / "data.zarr", "a")
-    keep = held & flagged
     # The grid's cells are its own coordinates, column `at` of the column map, so they
     # are partitioned for its placement on their own (#592).
-    grid_cells = CellPartitions(rows[keep], at[keep])
+    grid_cells = CellPartitions(sizes.rows, sizes.columns)
     write_shard_groups(
-        root[N_GRID_ARRAY], grid_cells.of(root[N_GRID_ARRAY]), encode_sample_sizes(n[keep])
+        root[N_GRID_ARRAY], grid_cells.of(root[N_GRID_ARRAY]), encode_sample_sizes(sizes.n)
     )
 
 
