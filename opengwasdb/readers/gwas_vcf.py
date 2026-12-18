@@ -29,6 +29,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from collections.abc import Generator, Iterable, Iterator, KeysView, Sequence
 from dataclasses import dataclass
@@ -252,6 +253,17 @@ def _require_bcftools() -> str:
     return path
 
 
+def _is_ordinary_gzip(path: str | Path) -> bool:
+    """Whether the source is gzip but not BGZF, judged by its first bytes as htslib judges
+    them (`hts_detect_format`): gzip's magic, and no ``BC`` extra field in the first
+    member's header. Never by its name: either is spelt ``.vcf.gz``."""
+    with open(path, "rb") as source:
+        head = source.read(18)
+    if head[:2] != b"\x1f\x8b":
+        return False
+    return not (len(head) == 18 and head[3] & 4 and head[12:16] == b"BC\x02\x00")
+
+
 def _header_lines(path: str | Path) -> list[str]:
     """The source's header, as bcftools reads it."""
     bcftools = _require_bcftools()
@@ -372,10 +384,12 @@ def _bounded_wait(proc: subprocess.Popen[Any]) -> tuple[int, bool]:
         raise OSError("bcftools query could not be reaped after kill") from exc
 
 
-def _raise_query_failure(path: str | Path, returncode: int, errors: TextIO) -> None:
+def _raise_query_failure(
+    path: str | Path, returncode: int, errors: TextIO, stage: str = "bcftools record query"
+) -> None:
     errors.seek(0)
     message = errors.read().strip() or "no diagnostic"
-    raise OSError(f"{path}: bcftools record query failed ({returncode}): {message}")
+    raise OSError(f"{path}: {stage} failed ({returncode}): {message}")
 
 
 def _finish_query(
@@ -405,8 +419,8 @@ def _query(
     raises rather than yield a short stream (issue #278). ``restriction`` is
     bcftools' ``-r`` or ``-R`` argument pair, for a site extraction. ``as_text`` names a
     FORMAT tag read as the source wrote it: the query then reads the source through
-    ``bcftools reheader`` (`_header_as_text`), in the same single pass, and both
-    processes are exit-checked; no restriction applies to such a read.
+    ``bcftools reheader`` (`_header_as_text`, `_start_feeds`), in the same single pass,
+    and every process is exit-checked; no restriction applies to such a read.
     """
     if as_text is not None and restriction:
         raise ValueError("a restricted query reads an indexed file, not a reheadered stream")
@@ -414,36 +428,103 @@ def _query(
     completed = False
     with contextlib.ExitStack() as stack:
         errors = stack.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
-        feed = None
-        if as_text is not None:
-            header = stack.enter_context(_header_as_text(path, as_text))
-            feed = subprocess.Popen(
-                [bcftools, "reheader", "-h", header, str(path)],
-                stdout=subprocess.PIPE, stderr=errors,
+        feeds: list[tuple[str, subprocess.Popen[bytes]]] = []
+        try:
+            if as_text is not None:
+                header = stack.enter_context(_header_as_text(path, as_text))
+                _start_feeds(bcftools, path, header, errors, feeds)
+            proc = _start_query(
+                [bcftools, "query", "-f", query_format, *restriction,
+                 "-" if feeds else str(path)],
+                errors, feeds[-1][1] if feeds else None,
             )
-        proc = _start_query(
-            [bcftools, "query", "-f", query_format, *restriction,
-             str(path) if feed is None else "-"],
-            errors, feed,
-        )
+        except BaseException:
+            _abandon(feeds)  # the start's own error is the one raised
+            raise
         try:
             assert proc.stdout is not None
             yield from _validated_cells(proc.stdout, n_fields)
             completed = True
         finally:
-            _finish_queries(proc, feed, errors, completed, path)
+            _finish_queries(proc, feeds, errors, completed, path)
+
+
+#: The interpreter's own gzip command line (``python -m gzip -d``), reading stdin and
+#: writing stdout a bounded block at a time. SIGPIPE is restored to its default, as a C
+#: tool has it, so a reader that stops ends it by that signal rather than by an error
+#: exit no different from a corrupt file's; ``-I`` keeps the working directory,
+#: ``PYTHONPATH`` and user site-packages off its module path.
+_GUNZIP = (
+    "import runpy, signal; signal.signal(signal.SIGPIPE, signal.SIG_DFL); "
+    "runpy.run_module('gzip', run_name='__main__', alter_sys=True)"
+)
+
+
+def _gunzip_argv() -> list[str]:
+    if not sys.executable:
+        raise RuntimeError("no Python interpreter path to decompress an ordinary gzip source")
+    return [sys.executable, "-I", "-c", _GUNZIP, "-d"]
+
+
+def _start_feeds(
+    bcftools: str, path: str | Path, header: str, errors: TextIO,
+    feeds: list[tuple[str, subprocess.Popen[bytes]]],
+) -> None:
+    """Start the processes the query reads through, upstream first, into ``feeds``:
+    ``bcftools reheader``, which rewrites a BGZF source's header in place and streams a
+    plain one, and, for an ordinary gzip source it cannot rewrite, the interpreter's gzip
+    (`_GUNZIP`) streaming the text into it from the opened file. Nothing is buffered
+    whole or written to disk, and no tool but bcftools is needed."""
+    source = str(path)
+    if _is_ordinary_gzip(path):
+        with open(path, "rb") as compressed:
+            feeds.append(("gzip -d", subprocess.Popen(
+                _gunzip_argv(), stdin=compressed, stdout=subprocess.PIPE, stderr=errors
+            )))
+        source = "-"
+    argv = [bcftools, "reheader", "-h", header, source]
+    if not feeds:
+        feeds.append(("bcftools reheader", subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=errors
+        )))
+        return
+    upstream = feeds[-1][1]
+    feeds.append(("bcftools reheader", subprocess.Popen(
+        argv, stdin=upstream.stdout, stdout=subprocess.PIPE, stderr=errors
+    )))
+    if upstream.stdout is not None:
+        upstream.stdout.close()  # reheader holds the pipe: a reheader that stops, stops it
+
+
+def _abandon(feeds: list[tuple[str, subprocess.Popen[bytes]]]) -> None:
+    """Stop and reap every process started for a read that could not start, downstream
+    first; their exits are not the read's failure, which is already being raised."""
+    for _stage, feed in reversed(feeds):
+        if feed.poll() is None:
+            feed.terminate()
+        if feed.stdout is not None:
+            feed.stdout.close()
+        _bounded_wait(feed)
 
 
 def _finish_queries(
-    proc: subprocess.Popen[str], feed: subprocess.Popen[bytes] | None,
+    proc: subprocess.Popen[str], feeds: list[tuple[str, subprocess.Popen[bytes]]],
     errors: TextIO, completed: bool, path: str | Path,
 ) -> None:
-    """Reap the query, then the ``bcftools reheader`` feeding it, if one does."""
+    """Reap the query, then each process feeding it, downstream first. Every one is
+    reaped even when another fails, and the first failure is raised."""
+    failure: BaseException | None = None
     try:
         _finish_query(proc, errors, completed, path)
-    finally:
-        if feed is not None:
-            _finish_feed(feed, errors, completed, path)
+    except BaseException as exc:  # reaped; the feeds still are
+        failure = exc
+    for stage, feed in reversed(feeds):
+        try:
+            _finish_feed(feed, stage, errors, completed, path)
+        except BaseException as exc:
+            failure = failure or exc
+    if failure is not None:
+        raise failure
 
 
 def _start_query(
@@ -461,18 +542,21 @@ def _start_query(
 
 
 def _finish_feed(
-    feed: subprocess.Popen[bytes], errors: TextIO, completed: bool, path: str | Path
+    feed: subprocess.Popen[bytes], stage: str, errors: TextIO, completed: bool,
+    path: str | Path,
 ) -> None:
-    """Reap the ``bcftools reheader`` a query read through. A read that stopped early may
+    """Reap a process a query read through (`_start_feeds`). A read that stopped early may
     have ended it, by SIGPIPE or by its own SIGTERM; otherwise it exits 0, or the read
-    fails as a failed query does."""
+    fails naming it."""
     returncode = feed.poll()
     if not completed and returncode is None:
         feed.terminate()
+    if feed.stdout is not None:
+        feed.stdout.close()
     returncode, killed = _bounded_wait(feed)
     stopped = {-signal.SIGTERM, -signal.SIGPIPE} | ({-signal.SIGKILL} if killed else set())
     if returncode != 0 and (completed or returncode not in stopped):
-        _raise_query_failure(path, returncode, errors)
+        _raise_query_failure(path, returncode, errors, f"{stage} feeding the record query")
 
 
 #: A one-base allele in either case, which nearly every record holds.

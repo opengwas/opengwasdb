@@ -35,6 +35,7 @@ from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.validation import validate_store
 from opengwasdb.variants.axis import VariantAxis
 from opengwasdb.variants.reference import read_variant_reference, write_variant_reference
+from tests.dbsnp_writer_fixtures import genome as genome
 
 # hg19 positions used in fixtures and their expected hg38 positions
 HG19_POS_1 = 100_000   # → hg38 100000  REF=A ALT=G  (ALT>REF → flip, stored z = -z)
@@ -597,6 +598,47 @@ def test_cli_invalid_options_fail_at_parse_time_dense(tmp_path):
     clean_ass_output = normalize_cli_output(res_ass.output)
     assert "unknown genome build 'unknown_build'" in clean_ass_output.lower()
     assert "use hg19/hg38 or aliases grch37/grch38" in clean_ass_output.lower()
+
+
+def test_build_dense_vcf_cli_keeps_an_ordinary_gzip_source_s_ss_as_spelt(genome, tmp_path):
+    """A source compressed by gzip rather than bgzip, as most arrive (#585): the CLI reads
+    each row's `SS` as the file spells it, so two Ns a Float's six digits would print
+    alike are a varying N, flagged and stored row by row."""
+    import gzip
+    import subprocess
+
+    import zarr
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+    from tests.cpra_stores import analyses_column, axis_cpras
+    from tests.dbsnp_writer_fixtures import study_dbsnp
+    from tests.pass2_fixtures import write_vcf
+
+    rows = [("1", 100_001, "G", "A", 0.2, 0.1, 0.3), ("1", 100_002, "A", "C", 0.2, 0.1, 0.3)]
+    plain = write_vcf(tmp_path / "vary.vcf", rows, sample_sizes=["1000001", "1000002"])
+    source = tmp_path / "vary.vcf.gz"
+    source.write_bytes(gzip.compress(plain.read_bytes()))
+    kind = subprocess.run(["htsfile", str(source)], check=True, capture_output=True, text=True)
+    assert " gzip-compressed" in kind.stdout, kind.stdout
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        f"\tsource_assembly\nvary\t{source}\tvary\t10000\tsd\tdeclared_standardised\thg38\n",
+        encoding="utf-8",
+    )
+    store = tmp_path / "gzip.opengwasdb"
+    result = CliRunner().invoke(app, [
+        "build-dense-vcf", str(manifest), str(store), "--store-id", "s", "--release-id", "r",
+        "--admission-record", str(tmp_path / "admission"), "--byte-genome", str(genome),
+        "--dbsnp", str(study_dbsnp(genome)),
+    ])
+    assert result.exit_code == 0, (normalize_cli_output(result.output), result.exception)
+    grid = zarr.open_group(store / "data.zarr", mode="r")["n"][:, 0].tolist()
+    assert dict(zip(axis_cpras(store), grid, strict=True)) == {
+        "1:100001:G:A": 1_000_001, "1:100002:A:C": 1_000_002,
+    }
+    assert analyses_column(store, "sample_size_scope") == {"vary": "variant_level"}
 
 
 def test_direct_api_empty_source_assembly_fails_loudly(tmp_path):
