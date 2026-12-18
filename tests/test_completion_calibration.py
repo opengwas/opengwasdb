@@ -1701,6 +1701,7 @@ def test_the_protocol_pins_the_approved_selection_and_model() -> None:
     assert dict(afr.allocation) == {"A": (2, 1, 0, 2), "B": 3, "C": 6}
     assert {(s.min_cor, s.thresh) for s in p.stores.values()} == {(0.7, 0.9)}
     assert p.tolerances.approval["approved"] and p.tolerances.bootstrap_draws == 1000
+    assert p.store_hours == 3.0, "protocol §10: 3 h per Store, then a partial record"
     paths = {"root": "r", "ld_dir": "l", "byte_genome": "g"}
     named = _store_input("EUR", paths, eur).not_imputed
     assert sorted(named) == sorted(eur.exclude) and all("studies" in v for v in named.values())
@@ -2033,6 +2034,11 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
         assert set(outcomes["outcome"][outcomes["ai"] == flat]) == {"fit_none"}
         assert "fit_none" not in set(outcomes["outcome"][outcomes["ai"] != flat])
         monkeypatch.setattr(driver.impute, "elastic_net_impute", real_fit)
+        # Past its Store's deadline (protocol §10), the next block is not started.
+        harness.deadline = 0.0
+        with pytest.raises(driver.RunLimit, match="EUR"):
+            attempt()
+        harness.deadline = None
         monkeypatch.setattr(driver, "min_observed_points", lambda: 100)
         (run,) = attempt()
     assert run.held == []
@@ -2205,6 +2211,38 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     assert set(z["by_class"]["A"]) == {"1.0", "3.0"}
     assert z["by_class"]["A"]["1.0"]["flips_from_1"] == 0
     assert z["by_class"]["A"]["1.0"]["median_change_in_r"] == 0.0
+
+
+def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts() -> None:
+    """The spec review's repro: evaluation ran every Store before writing any record, so a
+    Store over the protocol's 3 hours (§10) lost every finished one. Each Store now runs
+    under its own deadline, the start plus `Protocol.store_hours`; a partial record, marked
+    incomplete, is written after each, and a Store reaching its limit writes the finished
+    ones and the aborted one by name, with no result of it, then stops the run."""
+    from benchmarks.benchmark_completion_calibration_variable_n import RunLimit, evaluate_stores
+
+    written: list[dict] = []
+    deadlines: list[float] = []
+
+    def run(entry: dict, deadline: float) -> dict:
+        deadlines.append(deadline)
+        if entry["label"] == "AFR":
+            raise RunLimit("AFR: past its limit")
+        return {"verdict": entry["label"]}
+
+    entries = [{"label": "EUR"}, {"label": "EAS"}, {"label": "AFR"}]
+    with pytest.raises(RunLimit, match="AFR"):
+        evaluate_stores(entries, run, 3.0, written.append, clock=lambda: 100.0)
+    assert deadlines == [100.0 + 3 * 3600] * 3
+    assert written[0] == {"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
+                          "pending": ["EAS", "AFR"]}
+    assert written[-1] == {"stores": {"EUR": {"verdict": "EUR"}, "EAS": {"verdict": "EAS"}},
+                           "complete": False, "pending": ["AFR"],
+                           "aborted": {"store": "AFR", "reason": "AFR: past its limit"}}
+    written.clear()
+    done = evaluate_stores(entries[:2], run, 3.0, written.append, clock=lambda: 0.0)
+    assert done == {"stores": {"EUR": {"verdict": "EUR"}, "EAS": {"verdict": "EAS"}},
+                    "complete": True, "pending": []}
 
 
 def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -> None:

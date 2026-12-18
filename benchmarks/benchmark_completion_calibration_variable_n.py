@@ -28,6 +28,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -151,6 +152,11 @@ RULES = ("old", "corrected")
 MIN_ELIGIBLE = PROTOCOL_595.min_eligible
 
 
+class RunLimit(RuntimeError):
+    """A Store's evaluation reached its limit (`Protocol.store_hours`, protocol §10): its
+    result is not written, never a truncated one, and the run stops."""
+
+
 @dataclass(frozen=True)
 class StoreInput:
     """One Observed-Only release and the panel its production completion read."""
@@ -223,6 +229,8 @@ class Harness:
         self._index = {a.analysis_id: i for i, a in enumerate(analyses)}
         #: Pairs with fewer eligible rows are not held out (protocol §5); a plan may set it.
         self.min_eligible = MIN_ELIGIBLE
+        #: The `time.monotonic` past which no block is started (`RunLimit`); None, none.
+        self.deadline: float | None = None
         self._chromosomes: dict[str, tuple[dict[str, LDBlock], dict[str, frozenset[str]]]] = {}
         self._stored: dict[str, dict[int, np.ndarray] | None] = {}
 
@@ -276,6 +284,9 @@ class Harness:
                 "(ancestry filter): a holdout of them measures nothing production imputes"
             )
         for block_id in block_ids:
+            if self.deadline is not None and time.monotonic() > self.deadline:
+                raise RunLimit(f"{self.store.label}: past its limit before block {block_id} "
+                               "(protocol §10); its result is not written")
             blocks, ceded = self._chromosome(block_id.split("/", 1)[0])
             yield self._run(blocks[block_id], ceded.get(block_id, frozenset()), selected,
                             rule, scheme, z_scale)
@@ -1677,17 +1688,48 @@ def _store_no(protocol: Protocol, label: str) -> int:
     return list(protocol.stores).index(label) + 1
 
 
-def _evaluate(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+def evaluate_stores(
+    entries: Sequence[Mapping[str, Any]],
+    run: Callable[[Mapping[str, Any], float], dict[str, Any]], hours: float,
+    partial: Callable[[dict[str, Any]], None], *, clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Each Store of a plan run in turn (``run``, given its deadline, the start plus
+    ``hours``), its result kept and a record, marked incomplete with the Stores still to
+    come, handed to ``partial`` after each. A Store reaching its limit (`RunLimit`) hands
+    on the finished Stores and the aborted one by name, with no result of it, and stops
+    the run (protocol §10)."""
+    stores: dict[str, Any] = {}
+    labels = [str(e["label"]) for e in entries]
+    for k, entry in enumerate(entries):
+        try:
+            stores[labels[k]] = run(entry, clock() + hours * 3600)
+        except RunLimit as exc:
+            partial({"stores": dict(stores), "complete": False, "pending": labels[k:],
+                     "aborted": {"store": labels[k], "reason": str(exc)}})
+            raise
+        if k + 1 < len(entries):
+            partial({"stores": dict(stores), "complete": False, "pending": labels[k + 1:]})
+    return {"stores": stores, "complete": True, "pending": []}
+
+
+def _evaluate(
+    args: argparse.Namespace, protocol: Protocol, partial: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
     plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
     tol = protocol.tolerances
-    stores = {}
-    for entry in plan["stores"]:
+
+    def run(entry: Mapping[str, Any], deadline: float) -> dict[str, Any]:
         with _verified(entry, protocol) as harness:
-            stores[entry["label"]] = evaluate_store(
-                harness, entry, tol, seed=protocol.seed,
-                inputs_approved=True, extension_blocks=protocol.extension_blocks,
-            )
-    return {"stores": stores, "tolerances": tol.to_dict()}
+            harness.deadline = deadline
+            return evaluate_store(harness, entry, tol, seed=protocol.seed,
+                                  inputs_approved=True,
+                                  extension_blocks=protocol.extension_blocks)
+
+    def written(body: dict[str, Any]) -> None:
+        partial({**body, "tolerances": tol.to_dict()})
+
+    out = evaluate_stores(plan["stores"], run, protocol.store_hours, written)
+    return {**out, "tolerances": tol.to_dict()}
 
 
 def _zscale(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
@@ -1855,20 +1897,26 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
     if args.command == "replay-inputs" and args.probe and not (
             args.refit and args.reference_n and args.weight_n):
         ap.error("--probe needs --refit, --reference-n and --weight-n")
-    run = {"plan": _plan, "evaluate": _evaluate, "zscale": _zscale,
+
+    def write(body: dict[str, Any]) -> None:
+        record = {
+            "issue": "opengwas/opengwasdb#595", "command": args.command,
+            "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
+            "started": started.isoformat(timespec="seconds"),
+            "finished": datetime.now(UTC).isoformat(timespec="seconds"),
+            "engine_rev": engine_revision(), "plan_sha256": getattr(args, "plan_sha256", None),
+            "inputs_sha256": getattr(args, "inputs_sha256", None),
+            **body,
+        }
+        args.out.write_text(strict_json(record) + "\n")
+        print("wrote", args.out, file=sys.stderr)
+
+    if args.command == "evaluate":
+        write(_evaluate(args, protocol, write))
+        return
+    run = {"plan": _plan, "zscale": _zscale,
            "replay-inputs": _replay_inputs, "replay": _replay}[args.command]
-    body = run(args, protocol)
-    record = {
-        "issue": "opengwas/opengwasdb#595", "command": args.command,
-        "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
-        "started": started.isoformat(timespec="seconds"),
-        "finished": datetime.now(UTC).isoformat(timespec="seconds"),
-        "engine_rev": engine_revision(), "plan_sha256": getattr(args, "plan_sha256", None),
-        "inputs_sha256": getattr(args, "inputs_sha256", None),
-        **body,
-    }
-    args.out.write_text(strict_json(record) + "\n")
-    print("wrote", args.out, file=sys.stderr)
+    write(run(args, protocol))
 
 
 if __name__ == "__main__":

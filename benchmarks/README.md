@@ -1399,6 +1399,12 @@ the protocol, at a committed engine revision. It records:
   taken for its own membership. Binding the content hashes the whole release twice (plan
   and evaluation); its cost on the real Stores is not yet measured.
 
+Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10): past it no
+further block is started. A record marked `complete: false`, naming the Stores still to
+come, is written after each Store; a Store reaching its limit writes the finished Stores
+and the aborted one by name, with no result of it, and stops the run non-zero. Only a run
+that finishes writes `complete: true`.
+
 `replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the
 comparison inputs, apart from accuracy: it is labelled outcome-selected and gives no
 verdict. Given the Observed-Only input, the old- and corrected-rule releases completed from

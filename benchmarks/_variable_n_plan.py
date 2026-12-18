@@ -158,6 +158,9 @@ class Protocol:
     signal_blocks: int
     stores: Mapping[str, StoreProtocol]
     tolerances: Tolerances = field(default_factory=Tolerances)
+    #: Each Store's evaluation limit (protocol §10, "3 h per Store, then abort with a
+    #: partial record"): past it, no further block is started.
+    store_hours: float = 3.0
 
 
 #: The 15 study-count Analyses, GCST011071 to GCST011086 but GCST011079 (protocol §5).
