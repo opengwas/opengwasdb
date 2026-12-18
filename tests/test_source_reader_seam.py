@@ -368,21 +368,29 @@ def _vcf_with_ss(tmp_path: Path, cells: tuple[str, str, str] | None) -> Path:
     return path
 
 
+#: `SS` cells as a source spells them, and the N each is, written by hand.
+_SS_SPELLINGS: list[tuple[tuple[str, str, str], list[float]]] = [
+    (("1000001", "1000002", "1234567"), [1_000_001.0, 1_000_002.0, 1_234_567.0]),
+    (("0.9999999", ".", "+10000"), [0.9999999, np.nan, 10_000.0]),
+    (("10000.", "2000.5", "5"), [10_000.0, 2000.5, 5.0]),
+]
+
+
 def test_a_gwas_vcf_s_ss_is_read_as_the_source_wrote_it(tmp_path: Path) -> None:
-    """An `SS` reaches the build as its source spells it, plain or bgzipped: htslib keeps a
-    declared Float in 32 bits and prints six digits, so 1000001 and 1000002 would both read
-    1e+06, 1234567 1.23457e+06 and 0.9999999 1, and a varying N would go unflagged, be
-    stored more than 0.5 off, or slip past the N-below-1 refusal (ADR 0117, spec §8)."""
-    exact = _vcf_with_ss(tmp_path, ("1000001", "1000002", "1234567"))
-    for path in (exact, _bgzipped(exact)):
-        held = _held_n(list(GwasVcfReader(path).stream_batches(StreamTally())))
-        assert held == [1_000_001.0, 1_000_002.0, 1_234_567.0], path
-    below = tmp_path / "below"
-    below.mkdir()
-    held = _held_n(list(
-        GwasVcfReader(_vcf_with_ss(below, ("0.9999999", ".", "5"))).stream_batches(StreamTally())
-    ))
-    assert held is not None and held[0] == 0.9999999 and np.isnan(held[1]) and held[2] == 5.0
+    """An `SS` reaches the build as its source spells it, plain, BGZF or ordinary gzip:
+    htslib keeps a declared Float in 32 bits and prints six digits, so 1000001 and 1000002
+    would both read 1e+06, 1234567 1.23457e+06 and 0.9999999 1, and a varying N would go
+    unflagged, be stored more than 0.5 off, or slip past the N-below-1 refusal (ADR 0117,
+    spec §8). A header without `SS` holds no N in any of the three."""
+    for case, (cells, want) in enumerate(_SS_SPELLINGS):
+        (tmp_path / str(case)).mkdir()
+        for path in _compressions(_vcf_with_ss(tmp_path / str(case), cells)):
+            held = _held_n(list(GwasVcfReader(path).stream_batches(StreamTally())))
+            assert np.array_equal(held, want, equal_nan=True), (path, held)
+    for path in _compressions(_vcf_with_ss(tmp_path, None)):
+        reader = GwasVcfReader(path)
+        assert _held_n(list(reader.stream_batches(StreamTally()))) is None, path
+        assert reader.sample_size_column is None
 
 
 @pytest.mark.parametrize(
@@ -400,11 +408,14 @@ def test_a_gwas_vcf_ss_that_is_no_sample_size_stops_the_read_naming_its_row(
 ) -> None:
     """Only `.` is a missing `SS`: two values on a biallelic record, text, an infinite or a
     NaN is no sample size, and the read stops naming the record (ADR 0117). htslib prints
-    an empty cell as `.`, as it does a dropped trailing field, so that reads as missing."""
-    reader = GwasVcfReader(_vcf_with_ss(tmp_path, cells))
-    with pytest.raises(ValueError, match="SS") as refused:
-        list(reader.stream_batches(StreamTally()))
-    assert row in str(refused.value) and repr(cell) in str(refused.value)
+    an empty cell as `.`, as it does a dropped trailing field, so that reads as missing.
+    The text case is read from ordinary gzip too, the one compression whose `SS` passes
+    through another process first."""
+    plain = _vcf_with_ss(tmp_path, cells)
+    for path in (plain, _gzipped(plain)) if cell == "abc" else (plain,):
+        with pytest.raises(ValueError, match="SS") as refused:
+            list(GwasVcfReader(path).stream_batches(StreamTally()))
+        assert row in str(refused.value) and repr(cell) in str(refused.value), path
 
 
 def _bgzipped(vcf: Path) -> Path:
@@ -414,6 +425,24 @@ def _bgzipped(vcf: Path) -> Path:
     with out.open("wb") as compressed:
         run(["bgzip", "-c", str(vcf)], check=True, stdout=compressed)
     return out
+
+
+def _gzipped(vcf: Path) -> Path:
+    """The VCF as ordinary gzip, one deflate member as `gzip.open` writes it: not BGZF, so
+    neither indexable nor read by `bcftools reheader`, and named as a BGZF source is."""
+    out = vcf.with_suffix(".gzip.vcf.gz")
+    out.write_bytes(gzip.compress(vcf.read_bytes()))
+    return out
+
+
+def _compressions(vcf: Path) -> tuple[Path, Path, Path]:
+    """The VCF as plain text, BGZF and ordinary gzip, each as htsfile names it."""
+    forms = (vcf, _bgzipped(vcf), _gzipped(vcf))
+    seen = [run(["htsfile", str(p)], check=True, capture_output=True, text=True).stdout
+            for p in forms]
+    assert "variant calling text" in seen[0], seen
+    assert "BGZF-compressed" in seen[1] and " gzip-compressed" in seen[2], seen
+    return forms
 
 
 def _statistics(batches: list[Any]) -> list[tuple[float, float, float]]:
