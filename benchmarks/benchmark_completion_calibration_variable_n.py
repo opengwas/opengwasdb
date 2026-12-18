@@ -1061,12 +1061,22 @@ def _classes_of(harness: Harness, analyses: Mapping[str, Sequence[str]]) -> dict
     return {harness.analysis_index(a): klass for klass, ids in analyses.items() for a in ids}
 
 
-def _production_codes(runs: Iterable[BlockRun], selected: Collection[int]) -> np.ndarray:
-    """The codes of the fills production makes for ``selected`` with every tag."""
-    return np.concatenate([
-        r.result.fills["r2_code"][np.isin(r.result.fills["analysis_index"], list(selected))]
-        for r in runs
-    ] or [np.empty(0, dtype=np.uint8)])
+def _production_codes(
+    runs: Iterable[BlockRun], selected: Collection[int], signal: Mapping[int, Collection[str]],
+) -> np.ndarray:
+    """The codes of the fills production makes for ``selected`` with every tag, but for
+    each Analysis's fills in its own signal blocks (``signal``, by Analysis index): those
+    are signal-selected, S's alone, and never weigh a random-block band (an extension
+    block can be one, `without_signal`)."""
+    parts = []
+    for r in runs:
+        fills = r.result.fills
+        keep = np.isin(fills["analysis_index"], list(selected))
+        for ai, blocks in signal.items():
+            if r.block.block_id in blocks:
+                keep &= fills["analysis_index"] != ai
+        parts.append(fills["r2_code"][keep])
+    return np.concatenate(parts or [np.empty(0, dtype=np.uint8)])
 
 
 def _production_share(codes: np.ndarray) -> dict[str, Any]:
@@ -1153,7 +1163,8 @@ def collect_evidence(
     """``random_blocks`` held out for every selected Analysis under both rules and schemes;
     with ``signal``, each class-A Analysis's signal blocks S too. Without it (the
     extension), an Analysis's targets in one of its own signal blocks are left to S, which
-    holds them already (`without_signal`)."""
+    holds them already (`without_signal`), and so are its full-tag fills there, from the
+    production share a sparse band is weighed by (`_production_codes`)."""
     classes = _classes_of(harness, store["analyses"])
     ids = [a for klass in ("A", "B", "C") for a in store["analyses"][klass]]
     min_cor = harness.store.min_cor
@@ -1187,11 +1198,11 @@ def collect_evidence(
                         ineligible |= {(r.block.block_id, str(r.scheme), names[ai], n, why)
                                        for ai, n, why in r.ineligible}
         table = np.concatenate(parts)
-    else:
-        table, dropped = without_signal(table, {
-            harness.analysis_index(a): b for a, b in store["blocks"]["S"].items()})
+    signal_pairs = {harness.analysis_index(a): b for a, b in store["blocks"]["S"].items()}
+    if not signal:
+        table, dropped = without_signal(table, signal_pairs)
     production = _production_codes(
-        harness.complete(ids, random_blocks, "corrected", None), set(classes))
+        harness.complete(ids, random_blocks, "corrected", None), set(classes), signal_pairs)
     return Evidence(table, ineligible, compared, production, dropped)
 
 

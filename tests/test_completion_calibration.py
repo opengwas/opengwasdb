@@ -1201,6 +1201,28 @@ def test_a_signal_block_the_extension_also_drew_stays_signal_only() -> None:
     assert [(int(r["ai"]), str(r["block_id"])) for r in kept] == [(1, "3/d"), (0, "4/e")]
     assert dropped == 1
 
+    # The review's repro: the extension's full-tag fills, which weigh a sparse band
+    # (production's share), kept the signal pair's codes. Analysis 0's six fills in its own
+    # signal block 3/d, all in the 0.5 band, moved that band's share from 0 to 6% (made it
+    # material). They are S's too: the share is of the other 94 fills, the 0.5 band's 0.
+    from types import SimpleNamespace
+
+    from benchmarks.benchmark_completion_calibration_variable_n import (
+        _production_codes,
+        _production_share,
+    )
+
+    def run(block_id: str, codes: dict[int, list[int]]) -> SimpleNamespace:
+        fills = np.array([(ai, c) for ai, cs in codes.items() for c in cs],
+                         dtype=[("analysis_index", np.int64), ("r2_code", np.uint8)])
+        return SimpleNamespace(block=SimpleNamespace(block_id=block_id),
+                               result=SimpleNamespace(fills=fills))
+
+    runs = [run("3/d", {0: [140] * 6, 1: [254] * 44}), run("4/e", {0: [254] * 50})]
+    codes = _production_codes(runs, {0, 1}, {0: ["3/d"]})
+    assert sorted(codes.tolist()) == [254] * 94
+    assert _production_share(codes)["share"][0.5] == 0.0
+
 
 # ── The summary: populations, intervals, paired rules (protocol §6-§8) ───────────────────
 
