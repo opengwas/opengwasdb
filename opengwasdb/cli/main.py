@@ -59,7 +59,9 @@ if TYPE_CHECKING:
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.completion.options import CompletionOptions
     from opengwasdb.layouts.hybrid.build import HybridBuildResult
+    from opengwasdb.store.fingerprint import ReleaseInventory
     from opengwasdb.store.open import OpenGWASDBStore
+    from opengwasdb.store_reader.manifest import StoreManifest
     from opengwasdb.variants.routing import UnionOptions, VariantReferenceExtraction
 
 #: The one logging layout a step's stderr is written in. A benchmark that parses
@@ -507,6 +509,13 @@ _INFO_FINGERPRINT_OPTION = typer.Option(
     False, "--fingerprint",
     help="With --format json, also print the release's content fingerprint (ADR 0112 §9).",
 )
+_INFO_CONTENT_DIGEST_OPTION = typer.Option(
+    False, "--content-digest",
+    help=(
+        "With --format json, also print a sha256 over every file's path and every byte of "
+        "the release (spec, `info`). Reads the whole release; refused without --format json."
+    ),
+)
 
 
 @app.command()
@@ -514,29 +523,70 @@ def info(
     store_path: Path,
     output_format: ReportFormat = _REPORT_FORMAT_OPTION,
     fingerprint: bool = _INFO_FINGERPRINT_OPTION,
+    content_digest: bool = _INFO_CONTENT_DIGEST_OPTION,
 ) -> None:
     """Print basic manifest information for a local Store Release."""
+
+    if content_digest and output_format is not ReportFormat.json:
+        # Refused, not dropped: a caller asking for the digest must never get a page
+        # without it that it could mistake for an answer.
+        raise typer.BadParameter("--content-digest needs --format json")
+    if output_format is ReportFormat.json:
+        typer.echo(json.dumps(_info_json(store_path, fingerprint, content_digest),
+                              sort_keys=True))
+        return
+    _echo_info_text(open_store(store_path).manifest, _regions_summary(store_path))
+
+
+def _info_json(store_path: Path, fingerprint: bool, content_digest: bool) -> dict[str, Any]:
+    """`info`'s JSON object. With `--content-digest`, every read behind it, the manifest's
+    included, lies inside one guarded inventory of the release (`guarded_release`): the
+    metadata and both digests describe one observation, or a refusal is printed instead."""
+    if not content_digest:
+        return _info_payload(store_path, fingerprint, None)
+    from opengwasdb.store.fingerprint import FingerprintError, guarded_release
+
+    try:
+        with guarded_release(store_path) as inventory:
+            payload = _info_payload(store_path, fingerprint, inventory)
+    except FingerprintError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    except Exception as exc:
+        # A caller that asked for the digest reads stdout as an answer: an invalid Store
+        # (an unreadable or unsupported manifest, say) is a named refusal, never a traceback
+        # beside a half-written page. The release held still, or this would be that change.
+        typer.echo(f"error: {store_path}: {type(exc).__name__}: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    return payload
+
+
+def _info_payload(
+    store_path: Path, fingerprint: bool, inventory: "ReleaseInventory | None"
+) -> dict[str, Any]:
+    from opengwasdb.store.fingerprint import digest_of
 
     store = open_store(store_path)
     manifest = store.manifest
     regions = _regions_summary(store_path)
-    if output_format is ReportFormat.json:
-        payload = {
-            "store_id": manifest.store_id,
-            "release_id": manifest.release_id,
-            "format_version": manifest.format_version,
-            "primary_layout": manifest.primary_layout.value,
-            "association_coverage": manifest.association_coverage.value,
-            "completion_state": manifest.completion_state.value,
-            "reference_assembly": manifest.reference_assembly,
-            "encoding": manifest.encoding.to_manifest(),
-            "opengwasdb_version": __version__,
-            **({} if regions is None else {"regions": regions}),
-            **_info_provenance(store, fingerprint),
-        }
-        typer.echo(json.dumps(payload, sort_keys=True))
-        return
+    return {
+        "store_id": manifest.store_id,
+        "release_id": manifest.release_id,
+        "format_version": manifest.format_version,
+        "primary_layout": manifest.primary_layout.value,
+        "association_coverage": manifest.association_coverage.value,
+        "completion_state": manifest.completion_state.value,
+        "reference_assembly": manifest.reference_assembly,
+        "encoding": manifest.encoding.to_manifest(),
+        "opengwasdb_version": __version__,
+        **({} if regions is None else {"regions": regions}),
+        **_info_provenance(store, fingerprint),
+        **({} if inventory is None else {"content_digest": digest_of(inventory)}),
+    }
 
+
+def _echo_info_text(manifest: "StoreManifest", regions: dict[str, Any] | None) -> None:
+    """`info`'s text output: one `key: value` line each, as a walkthrough quotes them."""
     typer.echo(f"store_id: {manifest.store_id}")
     typer.echo(f"release_id: {manifest.release_id}")
     typer.echo(f"format_version: {manifest.format_version}")
