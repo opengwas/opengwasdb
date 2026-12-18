@@ -9,13 +9,13 @@ hg19 → hg38 anchors used (all A/G, ALT>REF → z negated on store):
 from __future__ import annotations
 
 import json
+import math
 import shutil as file_ops
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import plane_edits
 import pytest
 import zarr
 from completion_counts import declared_and_masked
@@ -363,30 +363,81 @@ def test_a_crossover_folds_its_observation_and_every_count_follows_it(tmp_path: 
     dense_arrays = open_store(dst).dense_component().arrays(mode="r")
     assert result.n_imputed == int(dense_arrays["imputed"][:].sum())
 
-    # #591: the ledger charged each second once and saw the fold's writes.
+    # #591: the ledger charged each second once.
     assert ledger["counters"]["crossovers_folded"] == 1
     charged = sum(phase["wall_s"] for phase in ledger["phases"].values())
     assert 0.9 * elapsed <= charged <= elapsed
     summary = bench.summarise(ledger["phases"])
-    for category in ("dense_pass.ld_blocks", "dense_pass.index", "prior_reads", "plane_writes",
-                     "indexing.dense_after_fold", "indexing.overflow", "overflow_rebuild"):
+    for category in ("dense_pass.ld_blocks", "dense_pass.index", "dense_pass.band_write",
+                     "prior_reads", "indexing.overflow", "overflow_rebuild"):
         assert summary[category]["wall_s"] > 0, category
+    # #593: the Dense pass's band write wrote the crossover, once, and nothing wrote over
+    # the Dense output after it: one Dense Top-Hit build, from the final cells, and every
+    # shard of every plane written once in the whole run.
     counters = ledger["counters"]
-    assert (counters["calls.dense_index_build_first"],
-            counters["calls.dense_index_build_after_fold"]) == (1, 1)
-    # This Dense Component holds no EAF or r2_pred plane, so the fold writes neither
-    # (`_write_crossover_cells` writes those only where they are).
+    planes = {"imputed", "se", "z"}
+    assert _whole_run_writes(ledger, planes) == {
+        plane: (_shard_count(dense_arrays[plane]),) * 2 for plane in planes}
+    assert counters["calls.dense_index_build_first"] == 1
+    assert "calls.dense_index_build_after_fold" not in counters
+    assert {"plane_writes", "n_grid", "indexing.dense_after_fold"}.isdisjoint(summary)
+    assert counters["crossovers_written"] == 1
+    # This Dense Component holds no EAF or r2_pred plane, so nothing writes either.
     assert {"eaf", "r2_pred"}.isdisjoint(set(dense_arrays))
-    fold = bench.shard_writes_by_category(ledger["shard_writes_by_path"])["plane_writes"]
-    assert {array: (e["writes"], e["shards"]) for array, e in fold.items()} == {
-        plane: (1, 1) for plane in ("imputed", "se", "z")}
-    # One partition of the crossover's cells serves the three planes, each written once
-    # per shard it touches (#592); this component keeps no `n` grid, so nothing else.
-    assert {k: v for k, v in counters.items() if k.startswith("partitions[")} == {
-        f"partitions[{bench.placement_key(_placement(dense_arrays['z']))}]": 1}
-    assert {k: v for k, v in counters.items() if k.startswith("shard_groups[")} == {
-        f"shard_groups[{plane}]": 1 for plane in ("imputed", "se", "z")}
+    assert not [k for k in counters if k.startswith(("partitions[", "shard_groups["))]
+    # Every tier holds exactly the brute-force answer of the final cells, the crossover's
+    # observation among them, and the root's counts are those tiers' (ADR 0107).
+    _tiers_are_the_final_cells(dst, OFF_PANEL_ALID)
 
+
+def _shard_count(array: Any) -> int:
+    """How many shards ``array`` has: the product of its grid of whole shards."""
+    shards = array.shards or array.chunks
+    return math.prod(-(-n // s) for n, s in zip(array.shape, shards, strict=True))
+
+
+def _whole_run_writes(ledger: dict[str, Any], arrays: set[str]) -> dict[str, tuple[int, int]]:
+    """Each Dense grid array's shard writes in the whole run, wherever they were made, and
+    the distinct shards they wrote: equal where no shard was written twice."""
+    keys = ledger["shard_keys_written"]
+    return {array: (keys[array]["writes"], keys[array]["distinct"]) for array in sorted(arrays)}
+
+
+def _tiers_are_the_final_cells(release: Path, crossover: str | int | None) -> None:
+    """Each stored tier of ``release`` answers exactly the rows a brute-force filter of
+    each Analysis's decoded associations gives, in genomic order, observed only or not;
+    the tier at 5e-4 holds ``crossover``'s observation (its ALID, or its Variant Index row on
+    a CPRA axis; None where it holds no hit); and every Analysis's recorded
+    Top-Hit Counts are the ones `recount_top_hits` derives from the tiers (#509, ADR 0107):
+    a count of the tiers before the crossovers would differ."""
+    from opengwasdb.store.top_hit_counts import recount_top_hits
+    from opengwasdb.store_reader.stats import z_critical
+
+    def keyed(result: Any) -> list[tuple[int, int, float, int]]:
+        return list(zip(result.analysis_index.tolist(), result.variant_index.tolist(),
+                        result.z.tolist(), result.status.tolist(), strict=True))
+
+    with query_store(release) as q:
+        ids = [row["analysis_id"] for _, row in sorted(q.analyses_table().items())]
+        crossover_index = crossover
+        if isinstance(crossover, str):
+            axis = q.store.variant_axis(aliases=False)
+            crossover_index = next(r.variant_index for r in axis.all() if r.alid == crossover)
+            axis.close()
+        for threshold in (5e-8, 5e-6, 5e-4):
+            for observed in (False, True):
+                every = [row for aid in ids
+                         for row in keyed(q.analysis(aid, observed_only=observed))]
+                cut = z_critical(threshold)
+                want = sorted((r for r in every if abs(r[2]) >= cut), key=lambda r: r[:2])
+                assert keyed(q.top_hits(threshold=threshold, observed_only=observed)) == want
+                if threshold == 5e-4 and crossover_index is not None:
+                    assert any(r[1] == crossover_index for r in want), "the crossover's hit"
+    before = read_analyses(release / "analyses.tsv").rows
+    copy = release.parent / f"{release.name}-recounted"
+    file_ops.copytree(release, copy)
+    recount_top_hits(copy)
+    assert read_analyses(copy / "analyses.tsv").rows == before
 
 
 def _placement(array: object) -> object:
@@ -762,63 +813,6 @@ def test_a_quality_row_beyond_the_attempts_the_crossover_accounts_for_fails(
 
 
 
-def test_fold_panel_crossovers_overwrites_an_already_imputed_cell(tmp_path):
-    """issue #99: the fold must correct a cell dense completion already
-    imputed (not merely fill an empty one) -- the failure mode the real
-    344,510/4,916,057-variant repro actually hit. Forcing a real ElasticNetCV
-    fit to succeed deterministically on a fixture this small isn't reliable
-    (test_dense_completion.py notes the same fragility for its own iid-random
-    LD blocks), so this exercises `_fold_panel_crossovers`'s overwrite of an imputed
-    cell directly against a synthetic completed-dense zarr array instead of
-    routing through a real completion run."""
-    from opengwasdb.encoding import StoreCodec
-    from opengwasdb.layouts.hybrid.complete import _fold_panel_crossovers
-    from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
-    from opengwasdb.store_reader.encoding.planes import DenseZPlane
-
-    encoding = StoreEncoding.decide(EncodingMeasurements(n_analyses=1))
-    codec = StoreCodec(encoding)
-    dense_dir = tmp_path / "dense"
-    root = zarr.open_group(str(dense_dir / "data.zarr"), mode="w", zarr_format=3)
-    root.create_array(
-        "z", shape=(2, 2), dtype=codec.z_dtype, fill_value=codec.z_fill_value
-    )
-    root.create_array("se", shape=(2, 2), dtype="float16", fill_value=np.nan)
-    root.create_array("imputed", shape=(2, 2), dtype="uint8", fill_value=0)
-
-    # Row 1 / analysis column 0: dense completion already wrote an LD-imputed
-    # guess here before the fold runs.
-    plane_edits.patch(root, encoding, DenseZPlane, np.array([1]), np.array([0]), np.array([1.23]))
-    root["se"][1, 0] = 0.5
-    root["imputed"][1, 0] = 1
-
-    dense_alid_to_row = {OFF_PANEL_ALID: 1}
-    offsets = np.array([0, 1])  # one analysis; one overflow association
-    src_z = np.array([-4.0], dtype=np.float32)
-    src_se = np.array([0.3], dtype=np.float32)
-    src_eaf = np.array([0.42], dtype=np.float32)
-    overflow_alids = np.array([OFF_PANEL_ALID], dtype=object)
-    is_crossover = np.array([True])
-
-    _fold_panel_crossovers(
-        dense_dir, dense_alid_to_row, offsets, src_z, src_se, src_eaf,
-        overflow_alids, is_crossover, dense_encoding=encoding,
-    )
-
-    written = zarr.open_group(str(dense_dir / "data.zarr"), mode="r")
-    assert int(written["imputed"][1, 0]) == 0  # the cell is observed now
-    assert float(DenseZPlane.open(written, encoding).points([1], [0])[0]) == pytest.approx(
-        -4.0, rel=1e-3
-    )
-    assert float(written["se"][1, 0]) == pytest.approx(0.3, rel=1e-3)
-    assert int(written["imputed"][1, 0]) == 0
-    # The crossed-over cell's EAF moves with its z/se (ADR 0036); this
-    # fixture's Dense Component has no eaf array, so the fold must leave it
-    # alone rather than fail trying to write one.
-    assert "eaf" not in written
-
-
-
 #: A Dense Component of 25 variants x 6 Analyses in 10 x 4 shards, so its last row and
 #: column of shards are clipped; Analyses 1 and 4 keep a per-variant N in a narrow grid
 #: of 2 columns in 10 x 2 shards (#592).
@@ -862,127 +856,108 @@ def _sharded_fold_component(dense_dir: Path, se_exact_shard: tuple[int, int]) ->
     return root
 
 
-@pytest.mark.parametrize(("se_exact_shard", "partitions"), [
-    # se_exact shares the planes' placement, so their one partition.
-    ((10, 4), {"partitions[25x6/10x4]": 1, "partitions[25x2/10x2]": 1}),
-    # se_exact in other shards is partitioned on its own, never handed the planes'.
-    ((5, 4), {"partitions[25x6/10x4]": 1, "partitions[25x6/5x4]": 1,
-              "partitions[25x2/10x2]": 1}),
-])
-def test_the_fold_writes_each_touched_shard_once_per_plane_from_one_partition_a_placement(
-    tmp_path: Path, se_exact_shard: tuple[int, int], partitions: dict[str, int],
+@pytest.fixture(scope="module")
+def tiny_world(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """The Hybrid finalisation benchmark's `tiny` world (#591): a 0.4.0 Observed-Only Hybrid
+    holding every crossover case, built in seconds by the package's own builders."""
+    from benchmarks._hybrid_world import WORKLOADS, build_world
+
+    return build_world(tmp_path_factory.mktemp("tiny") / "world", WORKLOADS["tiny"])
+
+
+def _small_dense_shards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Completed Dense planes in 64-row shards, one a band: several bands, so a two-worker
+    band write forks (`test_check_observed_view`'s patch, at this world's size)."""
+    from reader_constants import set_reader_constant
+
+    import opengwasdb.layouts.dense.complete as dense_complete
+    import opengwasdb.store_reader.layout as layout_module
+
+    set_reader_constant(monkeypatch, layout_module, "DENSE_SHARD_SHAPE", (64, 4))
+    set_reader_constant(monkeypatch, layout_module, "DENSE_CHUNK_SHAPE", (32, 2))
+    monkeypatch.setattr(dense_complete, "DEFAULT_CHUNK_SHAPE", (32, 2))
+    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 64)
+
+
+#: The completed Dense Component's planes, each of which a band writes whole.
+_PLANES = ("z", "se", "eaf", "r2_pred", "n")
+
+
+@pytest.mark.parametrize("n_workers", [1, 2])
+def test_every_crossover_is_written_once_in_the_dense_output(
+    tiny_world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_workers: int,
 ) -> None:
-    """Five crossovers over three of six shards, two of them clipped at the edge: each
-    plane, `se_exact` and the narrow `n` grid included, rewrites each shard it touches
-    once and whole, from one partition per placement (#592). Each cell gets its own
-    observation (z, an exception's exact z, SE, a missing EAF, its exact SE, its N through
-    the grid's column map, no score in place of the stale one); every other cell and
-    shard keeps what it held."""
+    """The `tiny` world's crossovers land on fills, on cells that failed to impute, on cells
+    skipped below the floor, and for an Analysis left Observed-Only by name (#591). Each
+    probe holds the literal answer worked from the world's formulas -- the observation's z,
+    SE, EAF and N, no score -- both validators pass, and the Dense records count what the
+    crossovers overwrote, each kind present (#362, #565). The Dense pass writes every
+    crossover in its band write, once (#593): every shard of every plane, the `n` grid's
+    included, is written once in the whole run, by the parent or a forked band worker, and
+    the Dense Top-Hit Index is built once, from the final cells."""
+    from benchmarks import benchmark_hybrid_finalisation as bench
+    from opengwasdb.store_reader.release import release_arrays
+
+    _small_dense_shards(monkeypatch)
+    dst = tmp_path / "completed"
+    report = bench.complete_once(tiny_world, dst, n_workers)
+    reference = bench.reference(tiny_world, dst)
+    assert bench.reference_problems(reference, "tiny") == []
+
+    completion = reference["manifests"]["dense"]["provenance"]["completion"]
+    overwritten = {key: sum(values) for key, values in completion["crossover_overwritten"].items()}
+    assert min(overwritten.values()) > 0, f"fixture: every kind is overwritten {overwritten}"
+    arrays = release_arrays(dst / "dense")
+    shards = {plane: _shard_count(arrays[plane]) for plane in _PLANES}
+    assert min(shards.values()) > 1, "fixture: several shards a plane"
+    written = report["shard_keys_written"]
+    assert {plane: (written[plane]["writes"], written[plane]["distinct"]) for plane in _PLANES} == {
+        plane: (count, count) for plane, count in shards.items()}
+    assert report["headline"]["dense_index_builds"] == 1
+    assert {"plane_writes", "n_grid", "indexing.dense_after_fold"}.isdisjoint(report["summary"])
+    counters = report["counters"]
+    assert counters["crossovers_written"] == counters["crossovers_folded"] == (
+        overwritten["n_imputed"] + overwritten["n_missing"])
+    # At two workers every band ran in a fork and recorded its writes there.
+    by_workers = report["worker_shard_writes"]
+    if n_workers == 1:
+        assert (report["worker_bands"], by_workers) == ([], {})
+    else:
+        z = arrays["z"]
+        assert report["worker_bands"] == list(range(-(-z.shape[0] // z.shards[0])))
+        assert report["unrecorded_bands"] == []
+        assert {plane: by_workers[plane]["writes"] for plane in _PLANES} == shards
+
+
+def _placed_crossovers_of(
+    n: np.ndarray, *, grid: bool,
+) -> tuple[Any, dict[str, int]]:
+    """A `_Crossovers` over five Overflow associations of six Analyses, each on the Dense
+    axis, its Ns ``n``; the Dense Component's `n` grid of Analyses 1 and 4, or none."""
     import dataclasses
 
-    from benchmarks import benchmark_hybrid_finalisation as bench
-    from opengwasdb.layouts.hybrid.complete import _fold_panel_crossovers
-    from opengwasdb.store.arrays import require_whole_shard_writes
+    from opengwasdb.layouts.hybrid.complete import _Crossovers, _SourceOverflow
     from opengwasdb.store_reader.encoding.plan import (
-        N_MISSING,
-        EafEncoding,
-        EncodingMeasurements,
-        NGridEncoding,
-        StoreEncoding,
-    )
-    from opengwasdb.store_reader.encoding.planes import DenseZPlane
-
-    encoding = dataclasses.replace(
-        StoreEncoding.decide(EncodingMeasurements(n_analyses=_FOLD_SHAPE[1])),
-        eaf=EafEncoding("float32"), n_grid=NGridEncoding(_FOLD_N_COLUMNS))
-    dense_dir = tmp_path / "dense"
-    _sharded_fold_component(dense_dir, se_exact_shard)
-    rows, cols, z, se, eaf, n = (np.array(column) for column in zip(*_FOLDED, strict=True))
-    # One Overflow row of Analysis 2 stays off the Dense axis: not a crossover.
-    alids = np.array([f"1:{r}:A:G" for r in rows[:2]] + ["1:999:A:G"]
-                     + [f"1:{r}:A:G" for r in rows[2:]], dtype=object)
-    crossover = alids != "1:999:A:G"
-    offsets = np.array([0, 1, 2, 3, 3, 5, 6])
-    flat = [np.insert(values.astype(np.float32), 2, np.float32(1.0)) for values in (z, se, eaf)]
-    with require_whole_shard_writes():
-        _, ledger = bench.measure(lambda: _fold_panel_crossovers(
-            dense_dir, {f"1:{r}:A:G": int(r) for r in rows}, offsets, *flat, alids, crossover,
-            dense_encoding=encoding, src_n=np.insert(n, 2, np.nan)))
-
-    written = bench.shard_writes_by_category(ledger["shard_writes_by_path"])
-    # se_exact touches 3 shards in either placement: (0, 0), (2, 1), (1, 1) of 10 x 4, and
-    # (0, 0), (4, 1), (2, 1) of 5 x 4.
-    assert {array: (e["writes"], e["shards"]) for array, e in written["plane_writes"].items()
-            if not array.startswith(("z_overflow",))} == {
-        "z": (3, 3), "se": (3, 3), "eaf": (3, 3), "r2_pred": (3, 3),
-        "se_exact": (3, 3)}
-    assert {array: (e["writes"], e["shards"]) for array, e in written["n_grid"].items()} == {
-        "n": (2, 2)}
-    assert {k: v for k, v in ledger["counters"].items() if k.startswith("partitions[")} == (
-        partitions)
-
-    root = zarr.open_group(str(dense_dir / "data.zarr"), mode="r")
-    decoded = DenseZPlane.open(root, encoding).points(rows, cols)
-    assert np.allclose(decoded[:4], [-4.0, 2.5, -1.0, 1.5], atol=1 / 2048)
-    assert decoded[4] == pytest.approx(150.0, rel=1e-6)
-    expected = {name: np.full(_FOLD_SHAPE, value, dtype=root[name].dtype)
-                for name, value in _PRIOR.items() if name != "z"}
-    for name, values in (("se", [0.3, 0.2, 0.1, 0.12, 0.05]),
-                         ("eaf", [0.42, 0.1, 0.6, 0.33, np.nan]),
-                         ("r2_pred", [255] * 5), ("se_exact", [0.3, 0.2, 0.1, 0.12, 0.05])):
-        expected[name][rows, cols] = values
-        assert np.array_equal(root[name][...], expected[name], equal_nan=True), name
-    z_codes = np.asarray(root["z"][...])
-    untouched = np.ones(_FOLD_SHAPE, dtype=bool)
-    untouched[rows, cols] = False
-    assert (z_codes[untouched] == 100).all()
-    grid = np.full((_FOLD_SHAPE[0], 2), N_MISSING, dtype=np.uint32)
-    grid[3, 0], grid[21, 1] = 18000, 15000
-    assert np.array_equal(root["n"][...], grid)
-
-
-def _fold_without_grid(tmp_path: Path, n: np.ndarray, *, grid: bool) -> tuple[Any, Any]:
-    """The `_FOLDED` crossovers folded into a component with or without its narrow `n`
-    grid, each crossover's N ``n``: the fold's shard writes and the component."""
-    import dataclasses
-
-    from benchmarks import benchmark_hybrid_finalisation as bench
-    from opengwasdb.layouts.hybrid.complete import _fold_panel_crossovers
-    from opengwasdb.store.arrays import open_group_for_write
-    from opengwasdb.store_reader.encoding.plan import (
-        N_GRID_ARRAY,
-        EafEncoding,
         EncodingMeasurements,
         NGridEncoding,
         StoreEncoding,
     )
 
     encoding = dataclasses.replace(
-        StoreEncoding.decide(EncodingMeasurements(n_analyses=_FOLD_SHAPE[1])),
-        eaf=EafEncoding("float32"), n_grid=NGridEncoding(_FOLD_N_COLUMNS) if grid else None)
-    dense_dir = tmp_path / "dense"
-    root = _sharded_fold_component(dense_dir, _FOLD_SHARD)
-    if not grid:
-        del root[N_GRID_ARRAY]
-    root = open_group_for_write(dense_dir / "data.zarr", "a")
-    assert (N_GRID_ARRAY in root) == grid, "fixture: the grid is there or not"
-    rows, cols, z, se, eaf, _ = (np.array(column) for column in zip(*_FOLDED, strict=True))
-    alids = np.array([f"1:{r}:A:G" for r in rows], dtype=object)
-    offsets = np.array([0, 1, 2, 2, 2, 4, 5])
-    flat = [values.astype(np.float32) for values in (z, se, eaf)]
-    _, ledger = bench.measure(lambda: _fold_panel_crossovers(
-        dense_dir, {f"1:{r}:A:G": int(r) for r in rows}, offsets, *flat, alids,
-        np.ones(len(rows), dtype=bool), dense_encoding=encoding, src_n=n))
-    return bench.shard_writes_by_category(ledger["shard_writes_by_path"]), root
-
-
-def test_a_fold_without_an_n_grid_and_no_crossover_n_writes_none(tmp_path: Path) -> None:
-    """A Dense Component with no `n` grid and crossovers holding no N: the fold writes its
-    planes and nothing for N, and is no error (#592 review: an IndexError on base)."""
-    written, root = _fold_without_grid(tmp_path, np.full(len(_FOLDED), np.nan), grid=False)
-    assert set(written["plane_writes"]) >= {"z", "se", "eaf", "r2_pred"}
-    assert written.get("n_grid", {}) == {}
-    assert "n" not in root
+        StoreEncoding.decide(EncodingMeasurements(n_analyses=6)),
+        n_grid=NGridEncoding((1, 4)) if grid else None)
+    rows = [2, 3, 21, 12, 24]
+    overflow = _SourceOverflow(
+        offsets=np.array([0, 1, 2, 2, 2, 4, 5]),
+        variant_index=np.arange(5, dtype=np.int32),
+        z=np.array([-4.0, 2.5, -1.0, 1.5, 150.0], dtype=np.float32),
+        se=np.array([0.3, 0.2, 0.1, 0.12, 0.05], dtype=np.float32),
+        eaf=np.array([0.42, 0.1, 0.6, 0.33, np.nan], dtype=np.float32),
+        n_analyses=6,
+        vi_to_key={k: f"1:{r}:A:G" for k, r in enumerate(rows)},
+        source_key_by_key={}, rsid_by_alid={}, n=n,
+    )
+    return _Crossovers(overflow, encoding), {f"1:{r}:A:G": r for r in rows}
 
 
 @pytest.mark.parametrize(("grid", "n_at", "analysis"), [
@@ -991,25 +966,145 @@ def test_a_fold_without_an_n_grid_and_no_crossover_n_writes_none(tmp_path: Path)
     # A grid of Analyses 1 and 4; Analysis 5's crossover holds an N it has no column for.
     (True, 4, 5),
 ])
-def test_a_crossover_n_with_no_grid_column_is_refused_by_name_before_any_write(
-    tmp_path: Path, grid: bool, n_at: int, analysis: int,
+def test_a_crossover_n_with_no_grid_column_is_refused_by_name_when_placed(
+    grid: bool, n_at: int, analysis: int,
 ) -> None:
     """A crossover holding an N where the Dense Component keeps no column for its Analysis
-    would lose it: a HybridCompletionError naming the Analysis, raised before any plane or
-    grid shard is written (#592 review: the planes were written first, and without a grid
-    an IndexError came instead)."""
+    would lose it: a HybridCompletionError naming the Analysis, raised as the crossovers are
+    placed, which the Dense pass does before any block runs or any plane is written (#592
+    review, #593). Each N the grid keeps goes to its own Analysis's column."""
     from opengwasdb.layouts.hybrid.complete import HybridCompletionError
-    from opengwasdb.store_reader.encoding.plan import N_MISSING
 
-    n = np.full(len(_FOLDED), np.nan)
+    n = np.full(5, np.nan)
     n[n_at] = 12_000.0
+    crossovers, row_of = _placed_crossovers_of(n, grid=grid)
     with pytest.raises(HybridCompletionError, match=f"analysis_index {analysis} holds an N"):
-        _fold_without_grid(tmp_path, n, grid=grid)
-    root = zarr.open_group(str(tmp_path / "dense" / "data.zarr"), mode="r")
-    for name, value in _PRIOR.items():
-        assert (np.asarray(root[name][...]) == np.asarray(value, root[name].dtype)).all(), name
-    if grid:
-        assert (np.asarray(root["n"][...]) == N_MISSING).all()
+        crossovers.place(row_of)
+    assert crossovers.selection is None
+
+    kept, row_of = _placed_crossovers_of(np.array([np.nan, 18_000.0, np.nan, 15_000.0, np.nan]),
+                                         grid=True)
+    cells = kept.place(row_of)
+    assert cells.rows.tolist() == [2, 3, 12, 21, 24]
+    assert cells.columns.tolist() == [0, 1, 4, 4, 5]
+    assert cells.n_columns.tolist() == [-1, 0, 1, -1, -1]
+    assert cells.n[1] == 18_000.0 and cells.n[2] == 15_000.0
+
+
+def test_a_crossover_n_is_refused_before_any_block_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal of an N with nowhere to go comes before the Dense pass runs a block: the
+    LD blocks are the expensive part, and a refusal after them wastes them (#593). The
+    fixture's Dense Component keeps no `n` grid; its crossover is given an N here."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from opengwasdb.layouts.hybrid.complete import HybridCompletionError
+
+    real = hybrid_complete._read_source_overflow
+
+    def with_n(*args: Any, **kwargs: Any) -> Any:
+        import dataclasses
+
+        overflow = real(*args, **kwargs)
+        assert overflow.n is None, "fixture: the Overflow keeps no N"
+        return dataclasses.replace(overflow, n=np.full(len(overflow.z), 20_000.0))
+
+    blocks: list[int] = []
+    run_block = dense_complete._run_block
+    monkeypatch.setattr(hybrid_complete, "_read_source_overflow", with_n)
+    monkeypatch.setattr(dense_complete, "_run_block",
+                        lambda *a, **k: blocks.append(1) or run_block(*a, **k))
+    source, panel = _build_source(tmp_path), _make_ld_panel_with_crossover(tmp_path)
+    with pytest.raises(HybridCompletionError, match="holds an N, but the Dense Component's n"):
+        complete_hybrid_store(source, tmp_path / "dst", PanelSource(panel),
+                              CompletionOptions(min_cor=0.0, thresh=0.9))
+    assert blocks == []
+    assert not (tmp_path / "dst").exists()
+
+
+def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
+    """Each crossover has one owner, written once (#593): two for one cell are refused as
+    they are placed; so is one on a row the source's Dense grid holds, whose cell is
+    observed already; a band write that wrote fewer or more than it was given, and a
+    completed axis that names a crossover's variant at another row than its band write
+    used, are refused before any record is written."""
+    import dataclasses
+    from types import SimpleNamespace
+
+    from opengwasdb.completion.crossover_cells import CrossoverCells, CrossoverError, Overwritten
+    from opengwasdb.layouts.dense.complete import (
+        _placed_crossovers,
+        _require_every_crossover_written,
+    )
+    from opengwasdb.layouts.hybrid.complete import (
+        HybridCompletionError,
+        _require_written,
+        _Selection,
+    )
+
+    def cells(rows: list[int], columns: list[int]) -> CrossoverCells:
+        k = len(rows)
+        return CrossoverCells.of(np.array(rows), np.array(columns), *(np.ones(k),) * 3,
+                                 np.full(k, -1), np.full(k, np.nan))
+
+    with pytest.raises(CrossoverError, match="two crossovers for Dense row 3, analysis_index 1"):
+        cells([3, 5, 3], [1, 0, 1])
+    two = cells([5, 3], [0, 1])
+    assert two.rows.tolist() == [3, 5]
+
+    axis = SimpleNamespace(n_variants=8, n_analyses=2, new_alid_to_idx={},
+                           out_to_src=np.array([0, 1, 2, -1, -1, 4, -1, -1]),
+                           merged_variants=[SimpleNamespace(alid=f"v{i}") for i in range(8)])
+    with pytest.raises(CrossoverError, match="row 5 \\(v5\\), which the source's Dense grid"):
+        _placed_crossovers(SimpleNamespace(place=lambda row_of: two), axis)
+    assert _placed_crossovers(SimpleNamespace(place=lambda row_of: cells([3, 6], [1, 0])),
+                              axis) is not None
+
+    record = dataclasses.replace(Overwritten.zeros(2, residual=False), n_cells=1)
+    plan = SimpleNamespace(crossovers=two)
+    for written in (record, dataclasses.replace(record, n_cells=3), None):
+        with pytest.raises(CrossoverError, match="wrote [0-9] of 2 crossovers"):
+            _require_every_crossover_written(plan, SimpleNamespace(overwritten=written))
+    _require_every_crossover_written(
+        plan, SimpleNamespace(overwritten=dataclasses.replace(record, n_cells=2)))
+
+    alids = np.array(["a", "b", "c"], dtype=object)
+    folded = np.array([True, False, True])
+    selection = _Selection(alids, folded, folded, np.zeros(2, dtype=np.int64),
+                           np.array([3, 6]))
+    dense = SimpleNamespace(overwritten=dataclasses.replace(record, n_cells=2),
+                            alid_to_row={"a": 3, "c": 7})
+    with pytest.raises(HybridCompletionError, match="at another row than its band write"):
+        _require_written(dense, selection)
+    dense.alid_to_row["c"] = 6
+    assert _require_written(dense, selection) is dense.overwritten
+    dense.overwritten = record
+    with pytest.raises(HybridCompletionError, match="wrote 1 crossover\\(s\\) of the 2"):
+        _require_written(dense, selection)
+
+
+def test_a_completion_without_crossovers_writes_none_and_indexes_once(tmp_path: Path) -> None:
+    """The no-crossover control: the LD panel adds no Overflow variant, so the Dense pass is
+    given crossovers and writes none; its records hold no `crossover_overwritten`; the
+    Dense Top-Hit Index is built once and every plane's shard written once (#593)."""
+    from benchmarks import benchmark_hybrid_finalisation as bench
+
+    dst = tmp_path / "dst.opengwasdb"
+    source, panel = _build_source(tmp_path), _make_ld_panel(tmp_path)
+    _, ledger = bench.measure(lambda: complete_hybrid_store(
+        source, dst, PanelSource(panel), CompletionOptions(min_cor=0.0, thresh=0.9)))
+    assert validate_store(dst).ok
+    arrays = open_store(dst).dense_component().arrays(mode="r")
+    planes = {"imputed", "se", "z"}
+    assert _whole_run_writes(ledger, planes) == {
+        plane: (_shard_count(arrays[plane]),) * 2 for plane in planes}
+    counters = ledger["counters"]
+    assert counters["calls.dense_index_build_first"] == 1
+    assert "calls.dense_index_build_after_fold" not in counters
+    completion = StoreManifest.load(dst / "dense").provenance["completion"]
+    assert "crossover_overwritten" not in completion
+    assert (counters["crossovers_folded"], counters["crossovers_written"]) == (0, 0)
 
 
 def test_a_partition_of_other_cells_is_refused_before_a_plane_is_written(
@@ -1055,8 +1150,6 @@ def test_a_residual_dense_component_without_se_coefficients_is_refused_by_name(t
     Mutation that makes this fail: read `se_coefficients` by indexing the group.
     """
     from types import SimpleNamespace
-
-    import zarr
 
     from opengwasdb.layouts.hybrid.complete import HybridCompletionError, _shared_se_coefficients
 

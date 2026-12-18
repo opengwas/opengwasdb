@@ -15,7 +15,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import zarr
 from ogquery.release import open_release
 from typer.testing import CliRunner, Result
 
@@ -622,7 +621,6 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     check = check_observed_view(src, dest, seed=2)
     assert check.passed, check.failures()
     _a_scored_crossover_is_named_end_to_end(src, dest, tmp_path, panel_keys.index("1:100011:C:T"))
-    _a_fold_replaces_a_fill_with_an_observation(dest, tmp_path, panel_keys.index("1:100016:A:G"))
     _every_query_agrees_on_the_score(dest)
     _the_reader_gives_each_fill_its_effective_n_and_se(src, dest)
     verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
@@ -884,9 +882,11 @@ def test_an_interrupted_hybrid_completion_resumes_to_the_uninterrupted_release(
     _a_dense_resume_refuses_a_hybrid_checkpoint(checkpoint, src, monkeypatch)
     _a_hybrid_resume_refuses_what_it_must_not_mix(checkpoint, src, panel)
     blocks = counting(monkeypatch, dense_complete, "_run_block")
+    written, builds = _counting_crossovers_and_builds(monkeypatch)
     summary = _resumed(checkpoint)
     assert blocks == [1], "the resume runs the block the kill left, and only it"
     _same_hybrid_release(straight, dst)
+    _each_crossover_written_once(dst, written, builds)
     assert summary["n_below_floor"] == json.loads(done.output.splitlines()[-1])["n_below_floor"]
     assert summary["n_below_floor"] > 0, "fixture: the floors skip targets"
     # Its arrays, tables and manifests are the uninterrupted run's, which other tests validate
@@ -939,9 +939,13 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     checkpoint = _killed(monkeypatch, args, hybrid_complete, "_write_shared_tables_and_overflow")
     assert len(list((checkpoint / "blocks").iterdir())) == 2, "fixture: both blocks"
     blocks = counting(monkeypatch, dense_complete, "_run_block")
+    written, builds = _counting_crossovers_and_builds(monkeypatch)
     _resumed(checkpoint)
     assert blocks == [], "the resume runs no block: the pass checkpointed each"
     _same_hybrid_release(straight, dst)
+    # The kill came after the Dense pass had written the crossovers, into a staged release
+    # the kill discarded: the resume writes each once more, into the one it publishes.
+    _each_crossover_written_once(dst, written, builds)
 
 
 def test_a_resumed_hybrid_completion_keeps_what_it_left_uncompleted_by_name(
@@ -978,6 +982,53 @@ def test_a_resumed_hybrid_completion_keeps_what_it_left_uncompleted_by_name(
             "completion"]
         assert completion["not_imputed"] == record
     _same_hybrid_release(straight, dst)
+
+
+def _counting_crossovers_and_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[int], list[int]]:
+    """The crossovers each band write wrote, and the Dense Top-Hit builds, while patched:
+    the Dense pass's, and one by the Hybrid under the name it imported the builder as
+    before #593 (`build_dense_top_hit_indexes`), so a second build is counted wherever it
+    is made. A crossover writer of another name writes none, as far as this counts."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    written: list[int] = []
+    real = getattr(dense_complete, "_write_crossovers", None)
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        assert real is not None
+        tables, record = real(*args, **kwargs)
+        written.append(0 if record is None else record.n_cells)
+        return tables, record
+
+    if real is not None:
+        monkeypatch.setattr(dense_complete, "_write_crossovers", counted)
+    builds: list[int] = []
+    for module, name in ((dense_complete, "build_top_hit_indexes"),
+                         (hybrid_complete, "build_dense_top_hit_indexes")):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, _counted(getattr(module, name), builds))
+    return written, builds
+
+
+def _counted(real: Any, calls: list[int]) -> Any:
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    return counted
+
+
+def _each_crossover_written_once(release: Path, written: list[int], builds: list[int]) -> None:
+    """A resumed completion writes each crossover once, the ones the published release's
+    records say it overwrote, and builds the Dense Top-Hit Index once (#593)."""
+    overwritten = json.loads((release / "dense" / "manifest.json").read_text())["provenance"][
+        "completion"]["crossover_overwritten"]
+    crossovers = sum(overwritten["n_imputed"]) + sum(overwritten["n_missing"])
+    assert crossovers > 0, "fixture: the completion has crossovers"
+    assert (sum(written), builds) == (crossovers, [1])
 
 
 def _a_second_invocation_keeps_the_first_s_checkpoint(
@@ -1219,21 +1270,6 @@ def _the_reader_gives_each_fill_its_effective_n_and_se(src: Path, dest: Path) ->
                 for k in answered)
     assert all(row["r2_pred"] == row["effective_n"] == "." for row in records
                if row["association_status"] != "imputed")
-
-
-def _a_fold_replaces_a_fill_with_an_observation(dest: Path, tmp_path: Path, row: int) -> None:
-    """The crossover fold writes over whatever completion held at the cell. Onto a cell that
-    held a fill (code 1-254) it leaves an observation: code 255, no score (spec §15.1)."""
-    from opengwasdb.layouts.hybrid.complete import _Crossed, _write_crossover_cells
-
-    folded = tmp_path / "folded"
-    shutil.copytree(dest / "dense", folded)
-    group = zarr.open_group(folded / "data.zarr", mode="r")
-    assert 1 <= int(group["r2_pred"][row, 0]) <= 254, "fixture: the cell holds a scored fill"
-    encoding = open_store(dest).dense_component().manifest.encoding
-    values = _Crossed(*(np.array([v], dtype=np.float32) for v in (1.5, 0.1, 0.3)))
-    _write_crossover_cells(folded, encoding, np.array([row]), np.array([0]), values)
-    assert int(zarr.open_group(folded / "data.zarr", mode="r")["r2_pred"][row, 0]) == 255
 
 
 def _a_scored_crossover_is_named_end_to_end(

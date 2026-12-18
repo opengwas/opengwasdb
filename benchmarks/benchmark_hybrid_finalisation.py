@@ -69,7 +69,10 @@ refuses a record that is not the frozen baseline, by the raw digest pinned here
 (`frozen_problems`); `check --fresh` holds a fresh run to it, answers and results object
 for object (`fresh_problems`). Neither approves performance. `compare` holds a candidate
 to it for #592 (`compare`): matched runs, the fold's writes per array and repetition, its
-partitions, regressions and costs; it approves no speedup either (``SCOPE``).
+partitions, regressions and costs; it approves no speedup either (``SCOPE``). `compare
+--ticket 593` holds it for #593 (`compare_593`): one Dense Top-Hit Index build, every
+Dense grid shard written once with the band workers' writes recorded, every crossover
+written, and the combined finalisation criterion per crossover world and worker count.
 """
 
 from __future__ import annotations
@@ -87,6 +90,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -180,6 +184,10 @@ class Ledger:
         self._seen = 0
         self._bytes = 0
         self.rss_samples = 0
+        #: Each forked Dense band worker's shard writes, by band (`_recording_bands`, #593).
+        self.worker_bands: dict[int, list[tuple[str, int]]] = {}
+        #: Band writers that ran in a fork with no recorder to read: evidence lost.
+        self.unrecorded_bands: list[int] = []
 
     def path(self) -> str:
         return "/".join(label for label, _, _ in self.stack) or "(outside)"
@@ -250,6 +258,37 @@ class Ledger:
                 }
         return out
 
+    def worker_writes(self) -> dict[str, dict[str, int]]:
+        """``array -> {writes, shards, bytes}`` of the forked band workers' shard writes,
+        which this process's recorder never sees (#593)."""
+        from opengwasdb.store.arrays import ShardWriteRecorder
+
+        recorder = ShardWriteRecorder()
+        recorder.writes = [w for band in sorted(self.worker_bands)
+                           for w in self.worker_bands[band]]
+        shards, sizes = recorder.chunk_writes(), recorder.bytes_written_by_array()
+        return {array: {"writes": sum(keys.values()), "shards": len(keys), "bytes": sizes[array]}
+                for array, keys in sorted(shards.items())}
+
+    def keys_written(self) -> dict[str, dict[str, int]]:
+        """``array -> {writes, distinct}`` of the grids' shards over the whole run, this
+        process's writes and the band workers' together: a shard written twice has more
+        writes than distinct keys, wherever each write was made (#593). Only a key of two
+        shard coordinates (``<array>/c/<row>/<column>``) is a grid's: the Overflow's
+        sequences share the planes' names (`z`, `se`, `eaf`, `n`) in the root's own store,
+        and their keys have one."""
+        from opengwasdb.store.arrays import array_key_of_store_key
+
+        writes: dict[str, int] = defaultdict(int)
+        keys: dict[str, set[str]] = defaultdict(set)
+        for key, _ in [*self.writes, *(w for band in self.worker_bands.values() for w in band)]:
+            array = array_key_of_store_key(key)
+            if array is not None and len(key.rsplit("/c/", 1)[-1].split("/")) == 2:
+                writes[array] += 1
+                keys[array].add(key)
+        return {array: {"writes": writes[array], "distinct": len(keys[array])}
+                for array in sorted(writes)}
+
     def report(self) -> dict[str, Any]:
         phases = {
             path: {
@@ -266,6 +305,10 @@ class Ledger:
             "rss_samples": self.rss_samples,
             "counters": dict(sorted(self.counters.items())),
             "shard_writes_by_path": self.writes_by_path(),
+            "worker_bands": sorted(self.worker_bands),
+            "unrecorded_bands": sorted(self.unrecorded_bands),
+            "worker_shard_writes": self.worker_writes(),
+            "shard_keys_written": self.keys_written(),
         }
 
 
@@ -291,24 +334,19 @@ WRAPPED: tuple[tuple[str, str, str, str], ...] = (
     (_DENSE, "write_analyses_tsv", "dense_analyses_tsv", "dense_pass.finalise"),
     (_HYBRID, "_read_source_overflow", "overflow_read", "prior_reads"),
     (_HYBRID, "_remap_shared_axis", "crossover", "mapping"),
+    # Since #593 the Dense pass places the crossovers on its axis and writes each in its
+    # band write: both are the Dense pass's, so charged to it, inside the combined figure.
+    (_HYBRID, "_Crossovers.place", "crossover_placement", "mapping"),
     (_HYBRID, "_stored_crossovers", "selection", "mapping"),
-    (_HYBRID, "_Overwritten.read", "prior_state_read", "prior_reads"),
-    (_HYBRID, "_fold_panel_crossovers", "fold", "mapping"),
-    (_HYBRID, "_write_crossover_cells", "write_cells", "plane_writes"),
+    (_DENSE, "_write_crossovers", "crossover_write", "dense_pass.band_write"),
+    (_HYBRID, "_require_written", "crossover_check", "records"),
     ("opengwasdb.encoding.association_codec", "AssociationCodec.encode", "encode", "encoding"),
     ("opengwasdb.encoding.planes", "write_dense_cells", "write_dense_cells", "plane_writes"),
     ("opengwasdb.encoding.planes", "_merged", "side_table_merge", "side_tables"),
     ("opengwasdb.encoding.planes", "write_exact_table", "side_table_write", "side_tables"),
     # The z overflow, EAF and SE exception tables share their one read.
     ("ogquery.encoding.codec", "SparseExactTable.read", "side_table_read", "side_tables"),
-    (_HYBRID, "_fold_exact_se", "se_exact", "plane_writes"),
-    (_HYBRID, "_fold_sample_sizes", "n_grid", "n_grid"),
     (_HYBRID, "_publish_crossover_records", "records", "records"),
-    # The Dense Top-Hit Index built again after the fold, and its counts (#593).
-    (_HYBRID, "build_dense_top_hit_indexes", "dense_index_build_after_fold",
-     "indexing.dense_after_fold"),
-    (_HYBRID, "_recount_dense_hits", "dense_hit_counts_after_fold",
-     "indexing.dense_after_fold"),
     (_HYBRID, "_write_shared_tables_and_overflow", "overflow_rebuild", "overflow_rebuild"),
     (_HYBRID, "write_variant_table", "variant_table", "shared_tables"),
     (_HYBRID, "_carry_collisions", "collisions", "shared_tables"),
@@ -327,8 +365,21 @@ WRAPPED: tuple[tuple[str, str, str, str], ...] = (
     (_HYBRID, "_drop_dense_copies", "drop_copies", "finalise"),
 )
 
-#: Each wrapped label's category.
-CATEGORY = {label: category for _, _, label, category in WRAPPED}
+#: The labels of the fold #593 removed, with their categories: the frozen baseline's runs
+#: (#591) and #592's carry them, and are summarised by them still; no current function has
+#: them, so none is wrapped.
+RETIRED: tuple[tuple[str, str], ...] = (
+    ("prior_state_read", "prior_reads"),
+    ("fold", "mapping"),
+    ("write_cells", "plane_writes"),
+    ("se_exact", "plane_writes"),
+    ("n_grid", "n_grid"),
+    ("dense_index_build_after_fold", "indexing.dense_after_fold"),
+    ("dense_hit_counts_after_fold", "indexing.dense_after_fold"),
+)
+
+#: Each wrapped label's category, and each retired one's.
+CATEGORY = {label: category for _, _, label, category in WRAPPED} | dict(RETIRED)
 #: Categories that own every phase they call: the Dense pass (its innermost Dense label)
 #: and the after-fold Dense index build, so work they call is charged to them once.
 _OWNING = ("dense_pass", "indexing.dense_after_fold")
@@ -396,6 +447,44 @@ def _counting_partitions(ledger: Ledger, original: Callable[..., Any]) -> Callab
     return wrapper
 
 
+def _recording_bands(
+    original: Callable[..., Any], parent: int, into: Path,
+) -> Callable[..., Any]:
+    """The Dense pass's band writer, which in a forked worker writes the shard writes its
+    band made to ``into`` (one file a band), since the parent's recorder sees only its own
+    process's (#593). In the parent (one worker) it is the writer itself."""
+
+    @functools.wraps(original)
+    def wrapper(plan: Any, band: int) -> Any:
+        if os.getpid() == parent:
+            return original(plan, band)
+        from opengwasdb.store import arrays as store_arrays
+
+        recorder = store_arrays._WRITE_RECORDER
+        start = None if recorder is None else len(recorder.writes)
+        result = original(plan, band)
+        writes = None if recorder is None or start is None else recorder.writes[start:]
+        record = {"band": band, "pid": os.getpid(), "writes": writes}
+        (into / f"band-{band}-{os.getpid()}.json").write_text(json.dumps(record))
+        return result
+
+    return wrapper
+
+
+def collect_worker_bands(ledger: Ledger, into: Path) -> None:
+    """The band workers' records into ``ledger``; a band recorded twice is refused, since a
+    worker writes each band once and a second record would count its writes twice."""
+    for path in sorted(into.glob("band-*.json")):
+        record = json.loads(path.read_text())
+        band = int(record["band"])
+        if band in ledger.worker_bands or band in ledger.unrecorded_bands:
+            raise RuntimeError(f"band {band} recorded by two workers")
+        if record["writes"] is None:
+            ledger.unrecorded_bands.append(band)
+        else:
+            ledger.worker_bands[band] = [(str(k), int(n)) for k, n in record["writes"]]
+
+
 def _wrapping(ledger: Ledger, label: str, original: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -405,18 +494,26 @@ def _wrapping(ledger: Ledger, label: str, original: Callable[..., Any]) -> Calla
         if label == "selection":
             ledger.counters["crossovers_folded"] += int(np.count_nonzero(result[0]))
             ledger.counters["crossovers_left_out"] += int(np.sum(result[1]))
+        if label == "crossover_check":
+            # The crossovers the Dense pass's bands wrote, every worker's included (#593).
+            ledger.counters["crossovers_written"] += 0 if result is None else result.n_cells
         return result
 
     return wrapper
 
 
 @contextmanager
-def instrumented(ledger: Ledger) -> Iterator[None]:
+def instrumented(ledger: Ledger, workers: Path | None = None) -> Iterator[None]:
     """Every `WRAPPED` function, `write_shard_groups` where the fold calls it and the
     partition of its cells, charged to ``ledger`` for the duration; each restored after,
-    whatever happens."""
+    whatever happens. With ``workers``, the Dense pass's band writer records each forked
+    worker's shard writes there (`_recording_bands`)."""
     restore: list[tuple[Any, str, Any]] = []
     try:
+        if workers is not None:
+            owner, name = _resolve(_DENSE, "_complete_band")
+            restore.append((owner, name, getattr(owner, name)))
+            setattr(owner, name, _recording_bands(getattr(owner, name), os.getpid(), workers))
         for module, attribute, label, _ in WRAPPED:
             owner, name = _resolve(module, attribute)
             original = owner.__dict__[name] if isinstance(owner, type) else getattr(owner, name)
@@ -426,7 +523,9 @@ def instrumented(ledger: Ledger) -> Iterator[None]:
             else:
                 wrapped = _wrapping(ledger, label, original)
             setattr(owner, name, wrapped)
-        for module in ("opengwasdb.encoding.planes", _HYBRID):
+        # The grouped writer where a write against a built grid calls it; since #593 the
+        # Hybrid writes no plane of its own.
+        for module in ("opengwasdb.encoding.planes",):
             owner, name = _resolve(module, _SHARD_WRITER)
             restore.append((owner, name, getattr(owner, name)))
             setattr(owner, name, _timing_shard_writes(ledger, getattr(owner, name)))
@@ -448,10 +547,13 @@ def measure(run: Callable[[], Any]) -> tuple[Any, dict[str, Any]]:
     and the ledger's report, the whole run as the one root phase ``complete_hybrid``."""
     from opengwasdb.store.arrays import count_shard_writes
 
-    with count_shard_writes() as recorder:
+    with count_shard_writes() as recorder, tempfile.TemporaryDirectory() as workers:
         ledger = Ledger(recorder.writes)
-        with ledger.sampling(), instrumented(ledger), ledger.phase("complete_hybrid"):
+        with ledger.sampling(), instrumented(ledger, Path(workers)), ledger.phase(
+            "complete_hybrid"
+        ):
             result = run()
+        collect_worker_bands(ledger, Path(workers))
     return result, ledger.report()
 
 
@@ -1932,6 +2034,178 @@ def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, An
     return report
 
 
+# ── #593: the crossovers written in the Dense output, held to the baseline ──────────
+
+#: The categories whose work #593 moved into the Dense pass's band write (the fold's
+#: plane, `n` grid and side-table writes, its encoding) or removed (the second Dense
+#: index build and the prior-state read): a #593 run may leave them untimed, and the
+#: combined finalisation still counts what moved, since the band write is inside it.
+MOVED_593 = ("plane_writes", "n_grid", "side_tables", "encoding", "indexing.dense_after_fold")
+#: The categories upstream of the combined finalisation (`_BEFORE_OUTPUT`): work moved
+#: into them would leave the combined figure and look like a gain.
+UPSTREAM = _BEFORE_OUTPUT
+COMPARISON_SCOPE_593 = (
+    "approves nothing by itself: it says whether a #593 candidate is comparable with the "
+    "frozen baseline and its answers the baseline's; whether every run built the Dense "
+    "Top-Hit Index once, wrote every Dense grid shard once (the band workers' writes "
+    "included), wrote every crossover the baseline folded and timed every category the "
+    "baseline timed but those #593 moved; whether each crossover world met #593's "
+    "combined-finalisation criterion at each worker count; and it lists regressions and "
+    "costs before and after. A criterion is met only on a comparison neither refused nor "
+    "inconclusive")
+
+
+def _grids(reference: dict[str, Any]) -> dict[str, int]:
+    """Each Dense grid (a 2-D array of ``dense/data.zarr`` with a row per variant, as `z`
+    has) and its shard count, from a verified reference's array record: the shards a
+    band write writes once each. `se_coefficients` (Analyses x 2) is no grid."""
+    arrays = reference["arrays"]
+    rows = (arrays.get("dense/data.zarr/z") or {}).get("shape", [None])[0]
+    out = {}
+    for path, entry in arrays.items():
+        parent, _, array = path.rpartition("/")
+        shape, shard = entry.get("shape") or [], entry.get("shard") or []
+        if parent == "dense/data.zarr" and len(shape) == len(shard) == 2 and shape[0] == rows:
+            out[array] = math.prod(-(-int(n) // int(k))
+                                   for n, k in zip(shape, shard, strict=True))
+    return out
+
+
+def _evidence_593(run_: dict[str, Any], where: str, grids: dict[str, int],
+                  crossovers: int) -> list[str]:
+    """One #593 run's evidence: one Dense Top-Hit Index build; every Dense grid's shards
+    written once each over the whole run, the band workers' included, as the reference's
+    shape and shard give them (an `n` grid missing is a write missing); at two or more
+    workers, every band recorded by the worker that wrote it, none unrecorded; and every
+    crossover the baseline folded written once, none left to a fold."""
+    complete = run_["complete"]
+    rep = f"{where}, repetition {run_['rep']}"
+    held = [k for k in ("shard_keys_written", "worker_bands", "unrecorded_bands",
+                        "worker_shard_writes") if k not in complete]
+    if held:
+        return [f"{rep}: lacks the worker evidence {held}"]
+    problems = []
+    builds = complete["headline"]["dense_index_builds"]
+    if builds != 1:
+        problems.append(f"{rep}: {builds!r} Dense Top-Hit Index builds, not one")
+    written = complete["shard_keys_written"]
+    found = {a: (written[a].get("writes"), written[a].get("distinct"))
+             for a in grids if a in written}
+    if found != {a: (n, n) for a, n in grids.items()}:
+        problems.append(f"{rep}: Dense grid shards written (writes, distinct) {found}, "
+                        f"expected each shard once: {grids}")
+    bands, unrecorded = complete["worker_bands"], complete["unrecorded_bands"]
+    if unrecorded:
+        problems.append(f"{rep}: bands {unrecorded} ran in a worker that recorded nothing")
+    if run_["n_workers"] >= 2 and not bands:
+        problems.append(f"{rep}: no band worker recorded its writes at "
+                        f"{run_['n_workers']} workers")
+    if run_["n_workers"] == 1 and bands:
+        problems.append(f"{rep}: band workers {bands} at one worker")
+    counters = complete["counters"]
+    if (counters.get("crossovers_written"), counters.get("crossovers_folded")) != (
+            crossovers, crossovers):
+        problems.append(
+            f"{rep}: wrote {counters.get('crossovers_written')!r} crossovers and selected "
+            f"{counters.get('crossovers_folded')!r}, the baseline folded {crossovers}")
+    return problems
+
+
+def _timing_problems_593(b_runs: list[dict[str, Any]], run_: dict[str, Any], rep: str,
+                         ) -> list[str]:
+    """`_timing_problems`, less the categories #593 moved (`MOVED_593`): every other
+    category the baseline timed is timed, at a positive time, and none is new."""
+    wanted = sorted({c for r in b_runs for c in r["complete"]["summary"]} - set(MOVED_593))
+    summary = {c: f for c, f in run_["complete"]["summary"].items() if c not in MOVED_593}
+    problems = []
+    missing, extra = sorted(set(wanted) - set(summary)), sorted(set(summary) - set(wanted))
+    if missing or extra:
+        problems.append(f"{rep}: timed categories lack {missing} and add {extra}")
+    empty = sorted(c for c in set(wanted) & set(summary)
+                   if not (_number(summary[c].get("wall_s")) and summary[c]["wall_s"] > 0))
+    if empty:
+        problems.append(f"{rep}: categories {empty} timed at no time")
+    return problems
+
+
+def _criterion_593(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
+                   where: str) -> dict[str, Any]:
+    """#593's criterion for one crossover world and worker count: the candidate's median
+    combined finalisation at least `improvement_fraction_593` below the baseline's. It is
+    not met where an upstream category (`UPSTREAM`) regressed, since work moved there
+    leaves the combined figure."""
+    def combined(runs: list[dict[str, Any]]) -> list[float]:
+        return [r["complete"]["headline"]["combined_finalisation_s"] for r in runs]
+
+    before, after = _median_of(combined(b_runs)), _median_of(combined(c_runs))
+    target = before * (1 - CRITERIA["improvement_fraction_593"])
+    shifted = [r for r in _regressions(b_runs, c_runs, where)
+               if any(f": {c} median" in r for c in UPSTREAM)]
+    return {
+        "baseline_median_s": round(before, 3), "candidate_median_s": round(after, 3),
+        "target_s": round(target, 3), "reduction": round(1 - after / before, 4),
+        "baseline_range_s": _spread(combined(b_runs)),
+        "candidate_range_s": _spread(combined(c_runs)),
+        "upstream_regressions": shifted, "met": after <= target and not shifted,
+    }
+
+
+def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """``candidate`` held to the frozen ``baseline`` for #593. ``refused``: the baseline is
+    not the frozen one, the candidate is no replay of it (`fresh_problems`) or not matched
+    (`_matched_problems`), or a run lacks #593's evidence (`_evidence_593`) or a timing
+    (`_timing_problems_593`). ``inconclusive``: loads apart (`LOAD_RATIO`). ``criteria``:
+    #593's per crossover world and worker count (`_criterion_593`); ``missed`` names each
+    not met; ``regressions`` lists every figure slower beyond the ruling's threshold."""
+    refused = [f"baseline: {p}" for p in frozen_problems(baseline)]
+    if refused:
+        return {"scope": COMPARISON_SCOPE_593, "refused": refused}
+    refused += [f"candidate: {p}" for p in fresh_problems(candidate, baseline)]
+    refused += _matched_problems(baseline, candidate)
+    report: dict[str, Any] = {"scope": COMPARISON_SCOPE_593, "refused": refused,
+                              "inconclusive": [], "regressions": [], "criteria": {},
+                              "missed": [], "worlds": {}}
+    if refused:
+        return report
+    for name, held in baseline["workloads"].items():
+        grids = _grids(held["reference"])
+        for workers in baseline["workers"]:
+            where = f"{name} at {workers} worker(s)"
+            b_runs = [r for r in held["runs"] if r["n_workers"] == workers]
+            c_runs = [r for r in candidate["workloads"][name]["runs"]
+                      if r["n_workers"] == workers]
+            folded = {r["complete"]["counters"].get("crossovers_folded") for r in b_runs}
+            if len(folded) != 1 or not _index(next(iter(folded))):
+                refused.append(f"{where}: the baseline's crossovers folded {folded}")
+                continue
+            crossovers = int(next(iter(folded)))
+            for run_ in c_runs:
+                refused += _evidence_593(run_, where, grids, crossovers)
+                refused += _timing_problems_593(b_runs, run_, f"{where}, repetition "
+                                                f"{run_['rep']}")
+            report["inconclusive"] += _load_problems(b_runs, c_runs, where)
+            report["regressions"] += _regressions(b_runs, c_runs, where)
+            if crossovers:
+                report["criteria"][where] = _criterion_593(b_runs, c_runs, where)
+            report["worlds"][where] = {
+                "before": _costs(b_runs), "after": _costs(c_runs),
+                "dense_index_builds": [r["complete"]["headline"]["dense_index_builds"]
+                                       for r in c_runs],
+                "grid_shards_expected": grids,
+                "grid_shards_written": {
+                    str(r["rep"]): {a: r["complete"].get("shard_keys_written", {}).get(a)
+                                    for a in grids} for r in c_runs},
+                "worker_bands": {str(r["rep"]): r["complete"].get("worker_bands")
+                                 for r in c_runs},
+            }
+    unsettled = bool(report["refused"] or report["inconclusive"])
+    for where, criterion in report["criteria"].items():
+        criterion["met"] = criterion["met"] and not unsettled
+        if not criterion["met"]:
+            report["missed"].append(where)
+    return report
+
+
 # ── the command line ───────────────────────────────────────────────────────────────
 
 
@@ -1953,9 +2227,13 @@ def _parser() -> argparse.ArgumentParser:
     held.add_argument("--fresh", action="store_true",
                       help="hold a fresh run's record to the verified frozen baseline")
     versus = steps.add_parser("compare", help="hold a candidate record to the frozen "
-                              "baseline for #592; approves no speedup")
+                              "baseline for #592 or #593; approves no speedup by itself")
     versus.add_argument("candidate", type=Path)
     versus.add_argument("--out", type=Path, required=True, help="the report; must not exist")
+    versus.add_argument("--ticket", choices=("592", "593"), default="592",
+                        help="whose criteria: #592's writes and partitions (the default) "
+                        "or #593's one index build, once-written shards and combined "
+                        "finalisation")
     one = steps.add_parser("child", help="one bounded invocation (run's own)")
     one.add_argument("step", choices=("setup", "complete", "reference"))
     one.add_argument("--workload", required=True)
@@ -1976,11 +2254,15 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "compare":
         if args.out.exists():
             raise SystemExit(f"{args.out} exists: a comparison writes a fresh report")
-        report = compare(json.loads(FROZEN.read_text()), json.loads(args.candidate.read_text()))
+        judge = compare_593 if args.ticket == "593" else compare
+        report = judge(json.loads(FROZEN.read_text()), json.loads(args.candidate.read_text()))
         write_artifact(args.out, report)
+        missed = (f", criterion missed at {report['missed']}"
+                  if args.ticket == "593" and "missed" in report else "")
         print(f"{args.out}: {len(report['refused'])} refused, "
               f"{len(report.get('inconclusive', []))} inconclusive, "
-              f"{len(report.get('regressions', []))} regression(s); it approves no speedup")
+              f"{len(report.get('regressions', []))} regression(s){missed}; it approves "
+              "no speedup by itself")
         if report["refused"]:
             raise SystemExit("\n".join(report["refused"][:40]))
     else:

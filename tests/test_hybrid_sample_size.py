@@ -35,6 +35,7 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 import zarr
+from ogquery.release import open_release
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
@@ -1049,12 +1050,14 @@ def test_a_splice_adds_an_increment_that_keeps_n(
 
     _project_on_the_first_eigenvector(monkeypatch)
     source = _completed(store, tmp_path, genome)
+    written, builds = _counting_crossovers_and_builds(monkeypatch)
     increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
                                    {"added": ADDED})
     added_grid, added_overflow = dense_n(increment)["added"], overflow_n(increment)["added"]
     assert [added_grid[c] for c in ("1:100001:G:A", "1:100002:A:C", "1:100003:T:C")] == [
         4000, 4500, 4700], "fixture: the Increment keeps N, its crossover's in the grid"
     assert added_overflow == {"1:100012:A:G": 4800}, "fixture: and in its Overflow"
+    _the_increment_s_crossover_is_written_once(increment, written, builds)
     result = _spliced(source, increment, record, genome, tmp_path)
     assert result.exit_code == 0, (result.output, result.exception)
     assert json.loads(result.stdout)["validate"]["ok"]
@@ -1063,6 +1066,39 @@ def test_a_splice_adds_an_increment_that_keeps_n(
     assert overflow_n(spliced) == {**overflow_n(source), "added": added_overflow}
     recorded = manifest_of(spliced)["provenance"]["sample_size"]["analyses"]
     assert [entry["analysis_id"] for entry in recorded] == [*FLAGGED, "added"]
+
+
+def _the_increment_s_crossover_is_written_once(
+    increment: Path, written: list[int], builds: list[int],
+) -> None:
+    """An Increment's completion writes its crossover in the Dense pass's band write, once,
+    and builds the Dense Top-Hit Index once, from the final cells (#593): the crossover is
+    an observation with no score, its exact SE and source N held; the records count the
+    one cell it overwrote; and every tier and Top-Hit Count is the final cells'."""
+    from tests.test_hybrid_completion import _tiers_are_the_final_cells
+
+    overwritten = manifest_of(dense_component_path(increment))["provenance"]["completion"][
+        "crossover_overwritten"]
+    assert sum(overwritten["n_imputed"]) + sum(overwritten["n_missing"]) == 1
+    assert (sum(written), builds) == (1, [1])
+    with open_release(increment).query() as query:
+        hits = query.lookup(["1:100003:T:C"], ["added"])
+        assert hits.count == 1
+        found = {key: hits[key][0] for key in ("association_status", "r2_pred", "se", "n")}
+    assert found["association_status"] == "observed"
+    assert found["r2_pred"] is None or np.isnan(found["r2_pred"]), "no imputation score"
+    assert float(found["se"]) == pytest.approx(0.1, rel=1e-3), "its exact SE"
+    assert int(found["n"]) == 4700, "its source N"
+    # z 2.5: the crossover is a hit at no tier, so the tiers are held to the brute force.
+    _tiers_are_the_final_cells(increment, None)
+
+
+def _counting_crossovers_and_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[int], list[int]]:
+    from tests.test_cpra_hybrid import _counting_crossovers_and_builds as counting
+
+    return counting(monkeypatch)
 
 
 #: The Analyses #579's targeted repair replaces (`cross`, completed with the fix) or leaves
