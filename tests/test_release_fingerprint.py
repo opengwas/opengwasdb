@@ -216,8 +216,10 @@ def test_info_prints_the_content_digest_only_when_asked_and_only_as_json(
     text = _info(str(splice_seed), "--content-digest")
     assert text.exit_code == 2 and text.stdout == ""
     # Rich colours, boxes and wraps the refusal by terminal; compare the words only.
-    assert "Invalid value: --content-digest needs --format json" in normalize_cli_output(
-        text.stderr
+    # The refusal is the last thing rendered, so it must end the output: a longer
+    # format name or a contradictory remedy after it fails too.
+    assert normalize_cli_output(text.stderr).endswith(
+        "Invalid value: --content-digest needs --format json"
     )
 
     copy = copied(splice_seed, tmp_path)
