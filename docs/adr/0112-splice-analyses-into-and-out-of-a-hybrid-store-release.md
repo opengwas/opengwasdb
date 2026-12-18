@@ -77,6 +77,30 @@ Where each decision comes from:
      Analyses' lines are carried, and an added Analysis, built with its N, holds none.
      `--plan` now refuses any per-Analysis provenance list splice does not know, before
      anything is staged; OGS-00011's first splice met it only at the tables phase.
+     *Clarified 17 Dec (#597, the owner's decisions of that day).* One schema check
+     (`splice_add.refuse_unsupported_provenance`), one traversal of every mapping and list,
+     holds both manifests of SOURCE (a drop's too) and of the Increment, in `--plan` and
+     again as the writer carries them. Lengths are read against each input's own
+     Analyses, never inferred from a list's length. Each record is held to its writer:
+     `se_out_of_range` by `LeftOut.from_provenance` (`observed` and `imputed`), and
+     `crossover_overwritten` on the Dense Component only, with its format's counts
+     (`completion.schema.crossover_parts`: `n_below_floor` from 0.4.0), each a non-negative
+     integer per Analysis; a missing, additional or null part, or a block on the way that
+     is not a mapping, is refused even where both inputs agree, and only an absent key
+     means absent. A known keyed list is a list of records, each naming by a text
+     `analysis_id` a distinct Analysis of its own input; held as anything else it is
+     refused, never rebuilt. An unknown keyed list is refused in an add, and in a drop
+     where a list holds it, so no filter reaches it. An `analysis_index` is refused
+     wherever it is, lineage and every record included. Numbers by position under
+     `completion`, through lists of mappings too, are refused outside the indexed
+     records; any other list, of any length, is ordinary metadata and is kept whole, and
+     the lineage's own records are history. `sample_size_repair` is held to its writer
+     (`store.sample_size_repair.record_faults`): the root manifest only, its keys,
+     command, engine version and inputs, each line read back as an `AnalysisRepair`
+     (an outcome's own counters only, `cells_unreached` always 0), text `flagged` ids
+     that are the lines whose outcome is `flagged`. Its lines and `flagged` are both
+     filtered to the kept, payloads unchanged; a replaced Analysis keeps no repair
+     evidence, and an Increment's repair record is refused, since it was built with its N.
   3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
      fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
      other side's keys, where before the add was refused. Only an absent key means that: a
