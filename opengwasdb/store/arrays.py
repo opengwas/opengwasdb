@@ -74,6 +74,7 @@ from zarr.storage import LocalStore
 # `open_group`'s read mode are its; `array_length` is re-exported because
 # opengwasdb-stores imports it from here.
 from opengwasdb.encoding.r2_pred import R2_NONE, imputed_from_codes
+from opengwasdb.store.shard_groups import Placement, ShardGroups
 from opengwasdb.store_reader import arrays as reader_arrays
 from opengwasdb.store_reader.arrays import array_length as array_length
 from opengwasdb.store_reader.arrays import inner_chunk_of
@@ -398,36 +399,45 @@ def write_shard_cells(array: Any, rows: Any, cols: Any, values: Any) -> None:
 
     Patching individual cells of a 2-D Dense plane through `vindex`/`oindex` is a
     read-modify-write of every shard they touch, and it is invisible to the
-    whole-shard guard (`require_whole_shard_write`).  The cells are grouped by
-    the shard they fall in; each touched shard's band is read once, patched in
-    memory and written back whole.  A 1-D or unsharded array falls back to the
-    direct write, which is what the element-capped and whole-array policies
-    expect.
+    whole-shard guard (`require_whole_shard_write`).  The cells are partitioned by
+    the shard they fall in (`shard_groups.ShardGroups`) and written by
+    `write_shard_groups`.  A caller writing the same cells to several planes of
+    one placement partitions them once (`shard_groups.CellPartitions`) and calls
+    `write_shard_groups` for each.
     """
-    rows = np.asarray(rows, dtype=np.int64)
-    cols = np.asarray(cols, dtype=np.int64)
+    if np.asarray(rows).size == 0:
+        return
+    write_shard_groups(array, ShardGroups.of(rows, cols, Placement.of(array)), values)
+
+
+def write_shard_groups(array: Any, groups: ShardGroups, values: Any) -> None:
+    """Write ``values[i]`` at cell ``i`` of ``groups``: each touched shard's band read
+    once, patched in memory and written back whole, in shard-key order.
+
+    ``groups`` must have been partitioned for this array's placement and ``values``
+    hold one value per cell; either refused before any shard is written. A 1-D or
+    unsharded array is written directly, which is what the element-capped and
+    whole-array policies expect. Working memory is one shard's band and one group's
+    indices at a time: each is released before the next shard is read.
+    """
     values = np.asarray(values)
-    if rows.size == 0:
+    if values.shape != (groups.n_cells,):
+        raise ValueError(
+            f"array {getattr(array, 'path', '?')!r}: {values.shape} values for "
+            f"{groups.n_cells} cells, not one per cell"
+        )
+    groups.require(array)
+    if groups.n_cells == 0:
         return
-    shards = getattr(array, "shards", None)
-    if shards is None or len(array.shape) != 2:
-        array[rows, cols] = values
+    if not groups.placement.grouped:
+        array[groups.rows, groups.cols] = values
         return
-    shard_rows = max(int(shards[0]), 1)
-    shard_cols = max(int(shards[1]), 1)
-    n_col_shards = -(-int(array.shape[1]) // shard_cols)
-    keys = (rows // shard_rows) * n_col_shards + (cols // shard_cols)
-    for key in np.unique(keys):
-        mask = keys == key
-        shard_row_idx = rows[mask]
-        shard_col_idx = cols[mask]
-        r0 = int(shard_row_idx[0]) // shard_rows * shard_rows
-        c0 = int(shard_col_idx[0]) // shard_cols * shard_cols
-        r1 = min(r0 + shard_rows, int(array.shape[0]))
-        c1 = min(c0 + shard_cols, int(array.shape[1]))
-        band = np.asarray(array[r0:r1, c0:c1])
-        band[shard_row_idx - r0, shard_col_idx - c0] = values[mask]
-        array[r0:r1, c0:c1] = band
+    for group in groups:
+        band = np.asarray(array[group.region])
+        band[group.local_rows, group.local_cols] = values[group.positions]
+        array[group.region] = band
+        # Released before the next shard is read: one band and one group at a time.
+        del band, group
 
 
 def array_key_of_store_key(key: str) -> str | None:
@@ -802,6 +812,8 @@ _DENSE_ROLES_BY_NAME: Mapping[str, ArrayRole] = MappingProxyType(
         "imputed": ArrayRole.DENSE_IMPUTED_MASK,
         R2_PRED: ArrayRole.DENSE_IMPUTED_MASK,
         "on_panel": ArrayRole.DENSE_ON_PANEL,
+        # The per-variant N of the Analyses `encoding.n_grid` names (ADR 0117).
+        "n": ArrayRole.DENSE_SAMPLE_SIZE_GRID,
         "eaf_baseline": ArrayRole.PER_VARIANT,
         "eaf_reference": ArrayRole.PER_VARIANT,
         SE_COEFFICIENTS: ArrayRole.SE_COEFFICIENTS,

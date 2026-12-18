@@ -18,6 +18,8 @@ from typing import Any, ClassVar, TypeVar, cast
 
 import numpy as np
 
+from opengwasdb.model.sample_size import WholeSampleSizes as WholeSampleSizes
+from opengwasdb.model.sample_size import whole_sample_sizes as whole_sample_sizes
 from opengwasdb.store.arrays import create_array
 from opengwasdb.store_reader.encoding.codec import (
     EafExceptionTable,

@@ -147,12 +147,15 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/layouts/dense/complete.py", "_dense_shard_rows"),
         ("opengwasdb/layouts/dense/rho.py", "_open_grid"),
         ("opengwasdb/layouts/hybrid/complete.py", "_Overwritten.read"),
+        ("opengwasdb/store/largest_sample_size.py", "grid_largest_sample_sizes"),
         ("opengwasdb/store/legacy_conversion.py", "_grid"),
         ("opengwasdb/store/legacy_conversion.py", "_rounded_se"),
         ("opengwasdb/store/legacy_conversion.py", "_refuse_other_planes"),
         ("opengwasdb/store/legacy_expected.py", "_ExpectedStoreQuery.__init__"),
         ("opengwasdb/store/legacy_quality.py", "_on_panel"),
         ("opengwasdb/store/observed_maf_floor.py", "grid_floors"),
+        ("opengwasdb/store/sample_size_repair.py", "DenseSink.stored"),
+        ("opengwasdb/store/sample_size_repair.py", "_grid_rows"),
         ("opengwasdb/validation/observed_view.py", "_Planes.__init__"),
         ("opengwasdb/validation/observed_view_hybrid.py", "_open_overflow"),
         ("opengwasdb/validation/observed_view_hybrid.py", "_DenseCodec.of"),
@@ -167,6 +170,10 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
 #: stored value it judges through the Store Reader's decoders and readers.
 RAW_GROUP_READERS = {
     "opengwasdb/validation/rules/associations.py": "the planes' shapes and lengths as stored",
+    "opengwasdb/validation/rules/dense_sample_size.py": (
+        "the Dense n grid's presence, dtype and shape against encoding.n_grid; its codes "
+        "come from the association scan's blocks"
+    ),
     "opengwasdb/validation/rules/encoding.py": (
         "the planes' and side tables' dtypes and shapes against the declared plan"
     ),

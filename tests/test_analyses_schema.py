@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import numpy as np
+import pytest
+
 from opengwasdb.model.analyses import (
     REQUIRED_COLUMNS,
     ColumnClass,
     classify_column,
+    sample_size_scope_of,
     to_json_schema,
     validate_analyses,
 )
+from opengwasdb.model.enums import SampleSizeScope
 from opengwasdb.store_reader.analyses import AnalysesTable
 
 _MINIMAL_ROW = {
@@ -105,3 +110,23 @@ def test_to_json_schema_encodes_the_superset_property():
     assert schema["required"] == list(REQUIRED_COLUMNS)
     assert "log_or" in schema["properties"]["stored_effect_scale"]["enum"]
     assert "sd" in schema["properties"]["stored_effect_scale"]["enum"]
+
+
+@pytest.mark.parametrize(
+    ("stored", "scope"),
+    [
+        (None, SampleSizeScope.ANALYSIS_LEVEL),
+        ([np.nan, np.nan], SampleSizeScope.ANALYSIS_LEVEL),
+        ([5000.0, 5000.0, 5000.0], SampleSizeScope.ANALYSIS_LEVEL),
+        ([5000.0, 5001.0], SampleSizeScope.VARIANT_LEVEL),
+        ([5000.0, np.nan, 5000.0], SampleSizeScope.VARIANT_LEVEL),
+    ],
+    ids=["no-n", "all-missing", "constant", "varies", "missing-among-present"],
+)
+def test_an_analysis_is_variant_level_exactly_when_its_stored_n_varies(
+    stored: list[float] | None, scope: SampleSizeScope
+) -> None:
+    """Any variation flags it, a missing N among present ones included: one N that does
+    not describe every row is not an Analysis-level N (ADR 0117, spec §8)."""
+    values = None if stored is None else np.array(stored)
+    assert sample_size_scope_of(values) is scope

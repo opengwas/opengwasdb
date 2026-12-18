@@ -99,6 +99,9 @@ class Placed:
     them when all agree on z and SE, and ``collapsed`` counts the rest. When
     they disagree none is kept: ``conflicting`` holds those indices, and
     ``dropped`` the index of every row dropped for them, in stream order.
+    ``n`` is each kept row's own sample size, NaN where it reports none, and None where
+    no row routed reports one (ADR 0117): a swap leaves it as it is, and an index whose
+    rows collapse keeps its first row's, as its frequency is kept.
     """
 
     index: np.ndarray
@@ -108,6 +111,7 @@ class Placed:
     conflicting: np.ndarray = field(default_factory=_empty_index)
     dropped: np.ndarray = field(default_factory=_empty_index)
     collapsed: int = 0
+    n: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -124,7 +128,9 @@ class Unmatched:
     forms a key only for a row it hashes or names (#318). `conflicting` names
     the keys more than one kept association reached with a different z or SE,
     by `collapse_duplicates`' rule, as `Placed.conflicting` names an axis's
-    indices; all their rows are still here.
+    indices; all their rows are still here. `n` is each row's own sample size, NaN where
+    it reports none, and None where no row reports one (ADR 0117): an off-reference row a
+    Hybrid fold places keeps it, as a placed row does (`Placed.n`).
     """
 
     z: np.ndarray
@@ -137,6 +143,7 @@ class Unmatched:
     #: Each row's declaration, where its batch said it (`AssociationBatch.declared`):
     #: what a 0.4.0 build counts a dropped row of a tuple routed per declaration by.
     declared: np.ndarray | None = None
+    n: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         # A row's statistics read against another row's coordinate would
@@ -203,6 +210,7 @@ class Unmatched:
             ref=[self.ref[row] for row in picked],
             alt=[self.alt[row] for row in picked],
             declared=None if self.declared is None else self.declared[rows],
+            n=None if self.n is None else self.n[rows],
         )
 
 
@@ -307,16 +315,46 @@ def _equal(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return same
 
 
-def _placed(index: np.ndarray, z: np.ndarray, se: np.ndarray, eaf: np.ndarray) -> Placed:
-    """One axis's rows with each index's duplicates resolved, and the conflicts named."""
+def _placed(
+    index: np.ndarray, z: np.ndarray, se: np.ndarray, eaf: np.ndarray, *,
+    n: np.ndarray | None = None,
+) -> Placed:
+    """One axis's rows with each index's duplicates resolved, and the conflicts named.
+    A row's N goes where the row goes (ADR 0117)."""
     if len(index) == 0:
-        return Placed(index, z, se, eaf)
+        return Placed(index, z, se, eaf, n=n)
     found = collapse_duplicates(index, z, se)
     keep = found.keep
     return Placed(
         index[keep], z[keep], se[keep], eaf[keep],
         found.conflicting, index[found.dropped], found.collapsed,
+        None if n is None else n[keep],
     )
+
+
+def _joined_sizes(parts: list[tuple[np.ndarray, ...]], sizes: list[np.ndarray | None]) -> (
+    np.ndarray | None
+):
+    """One axis's N across its parts, NaN for a part whose batch reported none; None where
+    no part's did, so a source with no N costs its route nothing (ADR 0117)."""
+    if all(size is None for size in sizes):
+        return None
+    return np.concatenate([
+        np.full(len(part[0]), np.nan) if size is None else size
+        for part, size in zip(parts, sizes, strict=True)
+    ])
+
+
+def _declared_rows(rows: list[AssociationBatch]) -> np.ndarray | None:
+    """``rows``' declarations, None unless every batch declares its rows."""
+    said = [batch.declared for batch in rows if batch.declared is not None]
+    return np.concatenate(said).astype(bool) if said and len(said) == len(rows) else None
+
+
+def _batch_sizes(rows: list[AssociationBatch]) -> np.ndarray | None:
+    """``rows``' N, NaN for a batch that reports none; None where none does."""
+    sizes = [None if batch.n is None else np.asarray(batch.n, np.float64) for batch in rows]
+    return _joined_sizes([(np.asarray(batch.z),) for batch in rows], sizes)
 
 
 class _Collected:
@@ -324,6 +362,8 @@ class _Collected:
 
     def __init__(self, n_axes: int, keep_unmatched: bool) -> None:
         self.parts: list[list[tuple[np.ndarray, ...]]] = [[] for _ in range(n_axes)]
+        #: Each part's rows' own N, None for a part whose batch reported none (ADR 0117).
+        self.sizes: list[list[np.ndarray | None]] = [[] for _ in range(n_axes)]
         self.keep_unmatched = keep_unmatched
         self.unmatched_rows: list[AssociationBatch] = []
         self.unmatched_parts: list[tuple[np.ndarray, ...]] = []
@@ -332,9 +372,12 @@ class _Collected:
         self.hm_unplaced: list[str] = []
         self.n_unplaced_verified = 0
 
-    def add_placed(self, axis: int, part: tuple[np.ndarray, ...]) -> None:
+    def add_placed(
+        self, axis: int, part: tuple[np.ndarray, ...], n: np.ndarray | None = None
+    ) -> None:
         if len(part[0]):
             self.parts[axis].append(part)
+            self.sizes[axis].append(n)
 
     def occupied(self) -> list[np.ndarray]:
         """Each axis's targets the rows placed so far reach, sorted and distinct."""
@@ -345,23 +388,26 @@ class _Collected:
             self.unmatched_rows.append(rows)
             self.unmatched_parts.append(part)
 
-    def column(self) -> RoutedColumn:
-        statistics = (_empty_stat(), _empty_stat(), _empty_stat())
-        placed = tuple(
-            _placed(*_joined(parts, (_empty_index(), *statistics))) for parts in self.parts
-        )
+    def _unmatched(self, statistics: tuple[np.ndarray, ...]) -> Unmatched:
+        """The rows no axis holds, with their coordinates, declarations and N."""
         z, se, eaf = _joined(self.unmatched_parts, statistics)
         rows = self.unmatched_rows
         chromosome, position, ref, alt = (
             _chained([getattr(batch, name) for batch in rows])
             for name in ("chromosome", "position", "ref", "alt")
         )
-        said = [batch.declared for batch in rows if batch.declared is not None]
-        declared = np.concatenate(said).astype(bool) if said and len(said) == len(rows) else None
-        unmatched = Unmatched(
+        return Unmatched(
             z, se, eaf, chromosome=chromosome, position=position, ref=ref, alt=alt,
-            declared=declared,
+            declared=_declared_rows(rows), n=_batch_sizes(rows),
         )
+
+    def column(self) -> RoutedColumn:
+        statistics = (_empty_stat(), _empty_stat(), _empty_stat())
+        placed = tuple(
+            _placed(*_joined(parts, (_empty_index(), *statistics)), n=_joined_sizes(parts, sizes))
+            for parts, sizes in zip(self.parts, self.sizes, strict=True)
+        )
+        unmatched = self._unmatched(statistics)
         return RoutedColumn(
             placed=placed, unmatched=unmatched, n_unmatched=self.n_unmatched,
             lift_reference_changed=self.n_reference_changed,
@@ -757,7 +803,8 @@ class RouteTable:
         se = batch.se.astype(np.float32)
         eaf = batch.eaf.astype(np.float32)
         matched_rows = (z[matched], se[matched], eaf[matched])
-        self._collect_matched(position, matched_rows, collected)
+        n = None if batch.n is None else np.asarray(batch.n, dtype=np.float64)[matched]
+        self._collect_matched(position, matched_rows, collected, n)
         unmatched = ~matched
         collected.n_unmatched += int(unmatched.sum())
         if self._keep_unmatched:
@@ -772,10 +819,12 @@ class RouteTable:
         position: np.ndarray,
         statistics: tuple[np.ndarray, np.ndarray, np.ndarray],
         collected: _Collected,
+        n: np.ndarray | None = None,
     ) -> None:
         """Re-orient the matched rows a lift swapped, then split them by axis.
 
-        A swap is signed by the Source Reader's own rule (`swap`, ADR 0076).
+        A swap is signed by the Source Reader's own rule (`swap`, ADR 0076); a row's N
+        (``n``) is the same for either allele, and goes with it unchanged (ADR 0117).
         """
         z, se, eaf = statistics
         swapped = self._swaps[position]
@@ -783,13 +832,14 @@ class RouteTable:
             z, eaf = orientation.swap(swapped, z, eaf)
         target = self._target[position].astype(np.int64)
         if self._axis is None:
-            collected.add_placed(0, (target, z, se, eaf))
+            collected.add_placed(0, (target, z, se, eaf), n)
             return
         axis = self._axis[position]
         for axis_id in range(self._n_axes):
             on_axis = axis == axis_id
             collected.add_placed(
-                axis_id, (target[on_axis], z[on_axis], se[on_axis], eaf[on_axis])
+                axis_id, (target[on_axis], z[on_axis], se[on_axis], eaf[on_axis]),
+                None if n is None else n[on_axis],
             )
 
 

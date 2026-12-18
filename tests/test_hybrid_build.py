@@ -1150,7 +1150,7 @@ def test_a_two_pass_build_refuses_an_off_reference_spill(tmp_path, monkeypatch):
         assert not len(spill[0]), "a two-pass Pass 2 spills nothing of its own"
         one = np.ones(1, dtype=np.float32)
         keys = encode_keys(["1:5:A:G"])
-        return keys.values, one, one, one, keys.hashed_index, []
+        return keys.values, one, one, one, keys.hashed_index, [], None
 
     monkeypatch.setattr(hybrid_build, "_off_reference_spill", _spill_a_row)
     with pytest.raises(RuntimeError, match=r"two-pass Hybrid build found \d+ off-reference"):

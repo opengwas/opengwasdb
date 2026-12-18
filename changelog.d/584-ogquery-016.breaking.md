@@ -1,0 +1,6 @@
+**`cpra_absent` no longer covers an absent position, and `query-top-hits` answers any threshold a stored tier covers** (#584, #583): opengwasdb now reads ogquery 0.16.
+
+- A 0.4.0 `query-phewas` or `query-lookup` miss carries the Store Reader's own reason, from `Associations.misses`. A SNV or substitution CPRA that names no row is `position_absent` where the release holds no variant at its chromosome and position, and `cpra_absent` only where it holds one there with other alleles (it was `cpra_absent` for both). A script that matched `cpra_absent` for every absent SNV must handle both. The CLI no longer asks the query facade a second time to find them.
+- `query-top-hits --threshold` on a Dense or Hybrid release reads the tightest stored tier at or above the threshold and cuts at it (ogquery #59). At ogquery 0.13 a threshold within rounding of a stored tier read that tier whole, and any other threshold that was not a stored tier was refused. Only a threshold looser than every stored tier is refused (spec §18).
+
+The converted-release proof (`ogdb rewrite-release --convert-legacy`) masks the tier ogquery now reads (`TopHitTiers.at_or_above`), so it again refuses a conversion that answers differently from the source.

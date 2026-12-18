@@ -97,6 +97,25 @@ class ReleaseIndex:
         ).fetchone()[0]
         return count
 
+    def completion_quality_audit_faults(self, methods: tuple[str, ...]) -> dict[str, int]:
+        """How many `completion_quality` rows break the audit columns' rules (#587): a
+        negative `n_observed`; a `r2_pred_scoring` none of ``methods``; a row with imputed
+        cells that names no scoring method; and one naming a method that imputed none
+        from fewer than one observed tag."""
+        marks = ", ".join("?" for _ in methods)
+        query = (
+            "SELECT "
+            "SUM(n_observed < 0), "
+            f"SUM(r2_pred_scoring IS NOT NULL AND r2_pred_scoring NOT IN ({marks})), "
+            "SUM(n_imputed > 0 AND r2_pred_scoring IS NULL), "
+            "SUM(r2_pred_scoring IS NOT NULL AND n_observed < 1) "
+            "FROM completion_quality"
+        )
+        row = self._connection.execute(query, methods).fetchone()
+        names = ("negative n_observed", "unknown r2_pred_scoring",
+                 "imputed cells with no r2_pred_scoring", "scored with no observed tag")
+        return {name: int(count or 0) for name, count in zip(names, row, strict=True)}
+
     def completion_quality(
         self, columns: tuple[str, ...] = QUALITY_COUNTS
     ) -> list[tuple[Any, ...]]:

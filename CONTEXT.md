@@ -145,8 +145,9 @@ How well an Imputed Association's value is predicted: the r² of the target from
 _Avoid_: INFO score, which a source reports for its own imputation; `imputed` mask, for a 0.4.0 release.
 
 **Effective N**:
-The sample size an Imputed Association's SE matches: the Analysis's recorded `sample_size` times its **r2_pred Score**, returned as `effective_n` by a query of a Reference-Completed 0.4.0 release, NaN on every row that is not imputed. It is derived, never stored, and not a participant count: an observed row keeps its own `n` (spec §12.2, §19).
-_Avoid_: N or sample size, unqualified; reference N, which is the Analysis's `sample_size` it is scaled from.
+The sample size an Imputed Association's SE matches: the Analysis's reference N times its **r2_pred Score**, returned as `effective_n` by a query of a Reference-Completed 0.4.0 release, NaN on every row that is not imputed. It is derived, never stored, and not a participant count: an observed row keeps its own `n` (spec §12.2, §19).
+The reference N is the largest N an Analysis that keeps per-variant N stores, else its `sample_size`, recorded as `completion_reference_n` (#587).
+_Avoid_: N or sample size, unqualified; reference N, which is what it is scaled from.
 
 **Observed MAF Floor**:
 The smallest minor allele frequency among an Analysis's observed associations that carry a usable frequency. A Reference-Completed 0.4.0 Store Release imputes no target whose panel minor allele frequency is below it: such a target is skipped, not filled and not counted missing, and `analyses.tsv` records the floor it applied (`completion_observed_maf_floor`) and the skips (`completion_n_below_floor_total`). It is recorded when a 0.4.0 Observed-Only release is built, in `observed_maf_floor`, derived from the frequencies the release stores, so its completion reads it rather than passing over every frequency; a completed release drops that column (spec §7a, #568). An Analysis with no usable frequency has none, recorded blank, and is refused where it would receive fills (spec §12.2, ADR 0116 decision 4, #565).
@@ -169,7 +170,7 @@ A query mode that excludes Imputed Associations and returns only source-observed
 A query that returns the associations whose p clears a threshold, in genomic order (`analysis_index`, then `variant_index`), not ranked by significance. Dense and Ragged, observed and imputed results have equal priority: the answer does not depend on storage component or association status.
 
 **Top-Hit Index**:
-A layout-specific acceleration structure that supports Top-Hit Queries using the Store's shared significance thresholds and result contract. Dense and Ragged components may encode the index differently but expose the same query semantics. A Dense or Hybrid release answers only at a threshold it stores a tier for and refuses any other, where a Ragged release scans (#483).
+A layout-specific acceleration structure that supports Top-Hit Queries using the Store's shared significance thresholds and result contract. Dense and Ragged components may encode the index differently but expose the same query semantics. A Dense or Hybrid release answers a threshold from the tightest tier it stores at or above it, cut at that threshold, and refuses only one looser than every tier; a Ragged release scans (#483; ogquery 0.15, #584).
 
 **Indexed Variant Subset**:
 An optional, named, rebuildable Dense-store query index containing every Analysis's full available association statistics over a declared subset of Store variants, chunked for rapid single-Analysis extraction. It is derived from and validated against the primary statistic planes, and adding or removing it does not change the Store Release's authoritative association data.

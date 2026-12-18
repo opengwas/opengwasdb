@@ -43,7 +43,7 @@ on the resulting CPRA axis, and records the Increment's content fingerprint in i
 lineage. When the splice keeps every SOURCE Analysis, both manifests carry the sum of
 the two builds' Admission totals.
 
-Dense 0.4.0 completion reuses format 7 block checkpoints after verifying the
+Dense 0.4.0 completion reuses format 9 block checkpoints after verifying the
 source identity, Byte Genome sequence digest and LD Reference Panel digest.
 Older CPRA checkpoints require a fresh completion, and the refusal names the
 format found. The 0.3 series uses format 4 block checkpoints. Both formats moved
@@ -54,8 +54,14 @@ fills were scored on the block's 95% eigensystem, not on the components the fit 
 and a release mixing the two would hold scores that mean different things. A 0.4.0
 completed release scored on the fit's components records
 `provenance.completion.r2_pred_basis: "fit_components"`; one without the key was
-scored on the 95% basis. Neither moves `format_version`: the array and its codes are
-read the same way.
+scored on the 95% basis. It moved to 8 with #587: a format-7 checkpoint's fills were
+fitted at `reference_n` for every tag, where a `variant_level` Analysis of a Dense release
+or Hybrid Dense Component is now fitted at each tag's N, and its rows record no
+`n_observed` or `r2_pred_scoring`. It moved to 9 with #587's follow-up (14 December): an
+Analysis that keeps per-variant N is now fitted, scored and scaled at the largest N it
+stores, where a format-8 checkpoint's fills of it are at its `sample_size`. None of these
+moves `format_version`: the array and
+its codes are read the same way, and a table without the two audit columns is still read.
 
 **Epic #556 replaces a 0.4.0 Reference-Completed component's `imputed` mask with
 `r2_pred`, and `format_version` stays 0.4.0** (owner ruling 6, 6 December 2026;
@@ -68,6 +74,36 @@ Reference-Completed component carrying `imputed`, or carrying no `r2_pred`, is r
 on opening, and no reader reads 0.4.0 both ways. 0.3-series releases keep `imputed`,
 read and written as before. An Observed-Only 0.4.0 release holds neither array and is
 unchanged.
+
+**#585 adds an optional per-variant sample-size grid to a 0.4.0 Dense component, and
+`format_version` stays 0.4.0** (owner ruling, 11 December 2026; ADR 0117; spec §6a, §8).
+`data.zarr/n` is `uint32`, one column per Analysis whose stored N vary, declared by
+`encoding.n_grid`; a component whose Analyses each have one N declares no `n_grid` and is
+unchanged, apart from `analyses.tsv`'s `sample_size_scope`, which a 0.4.0 `build-dense`
+or `build-dense-vcf` now writes (`analysis_level`) where it left it blank; a 0.3-series build writes it as
+before. A reader that does not know `n_grid`, such as ogquery at 0f60794 and v0.16.0
+(checked), opens such a release and reads every
+association as before, without the N. OGS-00009, OGS-00012 and OGS-00017 were published
+at 0.4.0 on 12 December 2026, before the grid: they carry no `n_grid` and no `n` array,
+and their `sample_size_scope` is the build manifest's `analysis_level` for every Analysis.
+They remain valid, since `dense_sample_size.scope` refuses only a `variant_level`
+Analysis without a column of a grid, and the other grid rules judge a grid that is there
+(OGS-00012 at head: `dense_sample_size.*` and `encoding.n` pass). Readers read them as
+before.
+
+**#586 lets a 0.4.0 Hybrid keep the same N, in both its components, and
+`format_version` stays 0.4.0** (ADR 0117; spec §6a, §8). Its Dense Component carries the
+`n_grid` above for its panel rows; its root, the Ragged Overflow, an `n` plane for its
+Overflow rows, declared by `encoding.n`, beside whatever SE plan the release measured
+(ADR 0067 §4's `float16` rule lifted). A Hybrid whose Analyses each have one N carries
+neither and is unchanged, apart from `analyses.tsv`'s `sample_size_scope`, which a 0.4.0
+`build-hybrid` now writes (`analysis_level`) where it left it blank. A reader before
+the lift (ogquery before opengwas/opengwasdb#586's 7658f09) refuses an `encoding` block
+that declares `n` beside `int8_residual` SE, so it refuses such a Hybrid rather than
+misreading it; one that knows the lift reads every association, and the Overflow's N.
+A 0.4.0 `build-ragged-ssf` release keeps the same N in its `n` plane, which every Ragged
+reader already knows; its `analyses.tsv` likewise reads `analysis_level` where it was
+blank.
 
 **#568 adds `observed_maf_floor` to a 0.4.0 Observed-Only release's `analyses.tsv`, and
 `format_version` stays 0.4.0** (spec §7a, §21.1). The column records each Analysis's

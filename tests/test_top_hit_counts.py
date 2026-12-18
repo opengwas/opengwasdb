@@ -2,10 +2,11 @@
 each layout (#53, #483), and `n_hits_*` against its tiers -- the rule
 `analyses.top_hit_counts` and the repair `opengwasdb recount-top-hits` (#509).
 
-The owner's decision (24 Nov): a Dense release answers at a stored tier only and never
-scans its grid (a scan on OGS-00016 is hours); a Hybrid answers at a stored tier only,
+The owner's decision (24 Nov): a Dense release answers from its stored tiers and never
+scans its grid (a scan on OGS-00016 is hours); a Hybrid answers from its stored tiers too,
 because its Dense Component cannot scan; a Ragged release scans an unstored threshold,
-which is cheap on sparse data.
+which is cheap on sparse data. Since #584 a Dense or Hybrid release answers any threshold
+at or below its loosest stored tier, from the tightest tier that covers it, cut there.
 
 The oracle is a brute-force filter of each Analysis's own associations, computed once
 per release: a stored tier, and a Ragged scan, must answer exactly its rows, in genomic

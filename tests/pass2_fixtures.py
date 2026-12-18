@@ -90,17 +90,24 @@ Spills = dict[int, dict[str, np.ndarray]]
 
 
 def write_vcf(
-    path: Path, rows: list[Row], ids: list[str] | None = None
+    path: Path, rows: list[Row], ids: list[str] | None = None,
+    *, sample_sizes: list[str] | None = None,
 ) -> Path:
     """A GWAS-VCF of ``rows``, each ``(chrom, position, REF, ALT, ES, SE, AF)``, each
-    record's ID ``ids[i]`` (``.``, none, where not given)."""
+    record's ID ``ids[i]`` (``.``, none, where not given). ``sample_sizes`` gives each
+    record's FORMAT `SS` as spelt (``.`` missing), its header then declaring the tag."""
     named = ["."] * len(rows) if ids is None else ids
-    assert len(named) == len(rows)
+    sizes = [None] * len(rows) if sample_sizes is None else sample_sizes
+    assert len(named) == len(rows) == len(sizes)
     body = "".join(
-        f"{chrom}\t{pos}\t{rsid}\t{ref}\t{alt}\t.\tPASS\t.\tES:SE:AF\t{es}:{se}:{af}\n"
-        for (chrom, pos, ref, alt, es, se, af), rsid in zip(rows, named, strict=True)
+        f"{chrom}\t{pos}\t{rsid}\t{ref}\t{alt}\t.\tPASS\t.\t"
+        + (f"ES:SE:AF\t{es}:{se}:{af}\n" if n is None else f"ES:SE:AF:SS\t{es}:{se}:{af}:{n}\n")
+        for (chrom, pos, ref, alt, es, se, af), rsid, n in zip(rows, named, sizes, strict=True)
     )
-    path.write_text(_HEADER + body, encoding="utf-8")
+    header = _HEADER if sample_sizes is None else _HEADER.replace(
+        "##SAMPLE", '##FORMAT=<ID=SS,Number=A,Type=Float,Description="Sample size">\n##SAMPLE'
+    )
+    path.write_text(header + body, encoding="utf-8")
     return path
 
 

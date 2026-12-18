@@ -59,7 +59,9 @@ if TYPE_CHECKING:
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.completion.options import CompletionOptions
     from opengwasdb.layouts.hybrid.build import HybridBuildResult
+    from opengwasdb.store.fingerprint import ReleaseInventory
     from opengwasdb.store.open import OpenGWASDBStore
+    from opengwasdb.store_reader.manifest import StoreManifest
     from opengwasdb.variants.routing import UnionOptions, VariantReferenceExtraction
 
 #: The one logging layout a step's stderr is written in. A benchmark that parses
@@ -507,6 +509,13 @@ _INFO_FINGERPRINT_OPTION = typer.Option(
     False, "--fingerprint",
     help="With --format json, also print the release's content fingerprint (ADR 0112 §9).",
 )
+_INFO_CONTENT_DIGEST_OPTION = typer.Option(
+    False, "--content-digest",
+    help=(
+        "With --format json, also print a sha256 over every file's path and every byte of "
+        "the release (spec, `info`). Reads the whole release; refused without --format json."
+    ),
+)
 
 
 @app.command()
@@ -514,29 +523,70 @@ def info(
     store_path: Path,
     output_format: ReportFormat = _REPORT_FORMAT_OPTION,
     fingerprint: bool = _INFO_FINGERPRINT_OPTION,
+    content_digest: bool = _INFO_CONTENT_DIGEST_OPTION,
 ) -> None:
     """Print basic manifest information for a local Store Release."""
+
+    if content_digest and output_format is not ReportFormat.json:
+        # Refused, not dropped: a caller asking for the digest must never get a page
+        # without it that it could mistake for an answer.
+        raise typer.BadParameter("--content-digest needs --format json")
+    if output_format is ReportFormat.json:
+        typer.echo(json.dumps(_info_json(store_path, fingerprint, content_digest),
+                              sort_keys=True))
+        return
+    _echo_info_text(open_store(store_path).manifest, _regions_summary(store_path))
+
+
+def _info_json(store_path: Path, fingerprint: bool, content_digest: bool) -> dict[str, Any]:
+    """`info`'s JSON object. With `--content-digest`, every read behind it, the manifest's
+    included, lies inside one guarded inventory of the release (`guarded_release`): the
+    metadata and both digests describe one observation, or a refusal is printed instead."""
+    if not content_digest:
+        return _info_payload(store_path, fingerprint, None)
+    from opengwasdb.store.fingerprint import FingerprintError, guarded_release
+
+    try:
+        with guarded_release(store_path) as inventory:
+            payload = _info_payload(store_path, fingerprint, inventory)
+    except FingerprintError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    except Exception as exc:
+        # A caller that asked for the digest reads stdout as an answer: an invalid Store
+        # (an unreadable or unsupported manifest, say) is a named refusal, never a traceback
+        # beside a half-written page. The release held still, or this would be that change.
+        typer.echo(f"error: {store_path}: {type(exc).__name__}: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    return payload
+
+
+def _info_payload(
+    store_path: Path, fingerprint: bool, inventory: "ReleaseInventory | None"
+) -> dict[str, Any]:
+    from opengwasdb.store.fingerprint import digest_of
 
     store = open_store(store_path)
     manifest = store.manifest
     regions = _regions_summary(store_path)
-    if output_format is ReportFormat.json:
-        payload = {
-            "store_id": manifest.store_id,
-            "release_id": manifest.release_id,
-            "format_version": manifest.format_version,
-            "primary_layout": manifest.primary_layout.value,
-            "association_coverage": manifest.association_coverage.value,
-            "completion_state": manifest.completion_state.value,
-            "reference_assembly": manifest.reference_assembly,
-            "encoding": manifest.encoding.to_manifest(),
-            "opengwasdb_version": __version__,
-            **({} if regions is None else {"regions": regions}),
-            **_info_provenance(store, fingerprint),
-        }
-        typer.echo(json.dumps(payload, sort_keys=True))
-        return
+    return {
+        "store_id": manifest.store_id,
+        "release_id": manifest.release_id,
+        "format_version": manifest.format_version,
+        "primary_layout": manifest.primary_layout.value,
+        "association_coverage": manifest.association_coverage.value,
+        "completion_state": manifest.completion_state.value,
+        "reference_assembly": manifest.reference_assembly,
+        "encoding": manifest.encoding.to_manifest(),
+        "opengwasdb_version": __version__,
+        **({} if regions is None else {"regions": regions}),
+        **_info_provenance(store, fingerprint),
+        **({} if inventory is None else {"content_digest": digest_of(inventory)}),
+    }
 
+
+def _echo_info_text(manifest: "StoreManifest", regions: dict[str, Any] | None) -> None:
+    """`info`'s text output: one `key: value` line each, as a walkthrough quotes them."""
     typer.echo(f"store_id: {manifest.store_id}")
     typer.echo(f"release_id: {manifest.release_id}")
     typer.echo(f"format_version: {manifest.format_version}")
@@ -1956,6 +2006,14 @@ def complete_hybrid_command(
         typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
     ] = None,
     increment_of: Path | None = _INCREMENT_OF_OPTION,
+    not_imputed: Annotated[
+        Path | None,
+        typer.Option(
+            "--not-imputed",
+            help="A JSON object of analysis_id to reason: Analyses the ancestry filter would "
+            "complete that are left Observed-Only, recorded in completion.not_imputed (#579).",
+        ),
+    ] = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component.
 
@@ -1963,8 +2021,13 @@ def complete_hybrid_command(
     .DEST_PATH.checkpoint beside DEST_PATH, which it keeps until the Hybrid is
     published: an interrupted run is resumed with complete-hybrid-resume, or
     discarded by running again with --overwrite."""
+    from opengwasdb.completion.not_imputed import NotImputedError, read_not_imputed
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 
+    try:
+        named = None if not_imputed is None else read_not_imputed(not_imputed)
+    except NotImputedError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--not-imputed") from exc
     with _hybrid_completion_errors("--increment-of", "--dbsnp"):
         result, elapsed = _timed(
             complete_hybrid_store, source_path, dest_path,
@@ -1976,6 +2039,7 @@ def complete_hybrid_command(
             byte_genome=byte_genome,
             dbsnp=dbsnp,
             increment_of=increment_of,
+            not_imputed=named,
         )
     _echo_hybrid_completion_result(result, elapsed)
 
@@ -2003,6 +2067,7 @@ def complete_hybrid_resume_command(
 @contextmanager
 def _hybrid_completion_errors(increment_hint: str, dbsnp_hint: str) -> Iterator[None]:
     """Present a Hybrid completion's Increment pin and dbSNP refusals as option errors."""
+    from opengwasdb.completion.not_imputed import NotImputedError
     from opengwasdb.layouts.hybrid.increment import PinError
     from opengwasdb.variants.dbsnp import DbsnpError
 
@@ -2012,6 +2077,8 @@ def _hybrid_completion_errors(increment_hint: str, dbsnp_hint: str) -> Iterator[
         raise typer.BadParameter(str(exc), param_hint=increment_hint) from exc
     except DbsnpError as exc:
         raise typer.BadParameter(str(exc), param_hint=dbsnp_hint) from exc
+    except NotImputedError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--not-imputed") from exc
 
 
 def _echo_hybrid_completion_result(result: Any, elapsed: float) -> None:
@@ -2706,6 +2773,15 @@ _SPLICE_PROVE_ONLY_OPTION = typer.Option(
 )
 
 
+_SPLICE_DEFER_PROOF_OPTION = typer.Option(
+    False,
+    "--defer-proof",
+    help=(
+        "Write the release without the splice proof and validate, each reported as "
+        "deferred and recorded in the lineage entry; prove it later with --prove-only "
+        "(#579: no full validation after a targeted repair)."
+    ),
+)
 _SPLICE_BYTE_GENOME_OPTION = typer.Option(
     None, "--byte-genome", help="SOURCE's verified Byte Genome, required to splice or prove 0.4.0.",
 )
@@ -2756,6 +2832,7 @@ def splice_release_command(
     n_workers: int = _VALIDATE_WORKERS_OPTION,
     byte_genome: Path | None = _SPLICE_BYTE_GENOME_OPTION,
     dbsnp: Path | None = _SPLICE_DBSNP_OPTION,
+    defer_proof: bool = _SPLICE_DEFER_PROOF_OPTION,
 ) -> None:
     """Write a new Store Release of SOURCE's Store at DESTINATION less the --drop Analyses
     and with the --add Increment's, renumbered and proven (ADR 0112). SOURCE is never
@@ -2778,8 +2855,16 @@ def splice_release_command(
         "byte_genome": byte_genome, "dbsnp": dbsnp,
     }
     _refuse_splice_modes(plan, prove_only, reason, source_record, adding=add is not None)
+    if defer_proof and (plan or prove_only):
+        raise typer.BadParameter(
+            "--defer-proof defers a splice's own proof; --plan writes nothing and "
+            "--prove-only is the proof, so neither takes it"
+        )
     try:
-        report = _splice_report(source, destination, inputs, reason, plan, prove_only, n_workers)
+        report = _splice_report(
+            source, destination, inputs, reason, plan, prove_only, n_workers,
+            defer_proof=defer_proof,
+        )
     except SpliceError as exc:
         for difference in exc.differences if isinstance(exc, SpliceProofError) else []:
             typer.echo(f"  differs: {difference}", err=True)
@@ -2812,7 +2897,7 @@ def _refuse_splice_modes(
 
 def _splice_report(
     source: Path, destination: Path, inputs: dict[str, Any], reason: str | None,
-    plan: bool, prove_only: bool, n_workers: int,
+    plan: bool, prove_only: bool, n_workers: int, *, defer_proof: bool = False,
 ) -> dict[str, Any]:
     """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
     or a splice's."""
@@ -2831,7 +2916,8 @@ def _splice_report(
             source, destination, SpliceRequest(**inputs), n_workers=n_workers
         ).report
     return splice_release(
-        source, destination, **inputs, reason=reason, n_workers=n_workers
+        source, destination, **inputs, reason=reason, n_workers=n_workers,
+        defer_proof=defer_proof,
     ).report
 
 
@@ -2858,6 +2944,81 @@ def recount_top_hits_command(store_path: Path) -> None:
     try:
         run = recount_top_hits(store_path)
     except RecountRefusal as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(run.as_dict(), sort_keys=True))
+
+
+_REPAIR_PATH = Annotated[Path, typer.Argument(help="The 0.4.0 Store Release to repair.")]
+_REPAIR_MANIFEST = Annotated[
+    Path, typer.Argument(help="The build manifest the release was built from.")
+]
+_REPAIR_BYTE_GENOME = Annotated[
+    Path, typer.Option("--byte-genome", help="The Byte Genome the release was built against.")
+]
+_REPAIR_DBSNP = Annotated[
+    Path, typer.Option("--dbsnp", help="The derived dbSNP table the release was named from.")
+]
+_REPAIR_VARIANT_REFERENCE = Annotated[
+    Path | None,
+    typer.Option("--variant-reference", help="The build's Variant Reference, where it took one."),
+]
+_REPAIR_INTO = Annotated[
+    Path | None,
+    typer.Option("--into", help="Write the repaired copy to this new path, and swap nothing."),
+]
+_REPAIR_ANALYSES = Annotated[
+    str | None,
+    typer.Option("--analyses", help="With --into only: a comma-separated subset of analysis_id."),
+]
+_REPAIR_PROVE_ONLY = Annotated[
+    bool,
+    typer.Option(
+        "--prove-only",
+        help="Read, route, prove and judge every Analysis; stage, write and swap nothing.",
+    ),
+]
+_REPAIR_WORKERS = Annotated[
+    int, typer.Option("--n-workers", min=1, help="How many Analyses are read at once.")
+]
+
+
+@app.command("repair-sample-sizes")
+def repair_sample_sizes_command(
+    store_path: _REPAIR_PATH,
+    manifest: _REPAIR_MANIFEST,
+    byte_genome: _REPAIR_BYTE_GENOME,
+    dbsnp: _REPAIR_DBSNP,
+    variant_reference: _REPAIR_VARIANT_REFERENCE = None,
+    chain_file: _CHAIN_FILE_OPTION = None,
+    source_reader_capability: _SOURCE_READER_CAPABILITY_OPTION = None,
+    source_assembly: _SOURCE_ASSEMBLY_OPTION = None,
+    into: _REPAIR_INTO = None,
+    analyses: _REPAIR_ANALYSES = None,
+    n_workers: _REPAIR_WORKERS = 1,
+    prove_only: _REPAIR_PROVE_ONLY = False,
+) -> None:
+    """Write per-variant N into a 0.4.0 release built without it, as the N-aware builder
+    would have (issue #588, spec §21.4): re-read the Analyses whose source N varies,
+    prove every matched row against its stored cell, write the grid into a staged copy,
+    validate it and swap it in. Prints, as JSON, what it found per Analysis."""
+    from opengwasdb.store.sample_size_repair import (
+        RepairInputs,
+        SampleSizeRepairRefusal,
+        repair_sample_sizes,
+    )
+
+    inputs = RepairInputs(
+        manifest, byte_genome, dbsnp, variant_reference, chain_file,
+        source_reader_capability=source_reader_capability, source_assembly=source_assembly,
+    )
+    subset = None if analyses is None else [a for a in analyses.split(",") if a]
+    try:
+        run = repair_sample_sizes(
+            store_path, inputs, into=into, analyses=subset, n_workers=n_workers,
+            prove_only=prove_only,
+        )
+    except SampleSizeRepairRefusal as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(run.as_dict(), sort_keys=True))
@@ -3157,12 +3318,16 @@ def _add_optional_json_keys(
     if names is not None:
         for row, (cpra, rsid) in zip(rows, names, strict=True):
             row["cpra"], row["rsid"] = cpra, rsid
-    # `n` only from a release with a per-association sample-size plane (ADR 0067), null
-    # where the build was given no N for the pair. `r2_pred` and `effective_n` only from a
-    # 0.4.0 Reference-Completed release (§15.1): the decoded score and the effective sample
-    # size the reader derives, `null` on a row that is not imputed.
+    # `n` only from a release that keeps per-association sample sizes: a Ragged `n` plane
+    # (ADR 0067), null where the build was given no N for the pair, or a Dense or Hybrid
+    # release's per-variant N (ADR 0117), whose rows add `n_basis` -- `stored`,
+    # `analysis_level` or `fallback` -- saying where each `n` came from (ogquery ADR 0006).
+    # `r2_pred` and `effective_n` only from a 0.4.0 Reference-Completed release (§15.1):
+    # the decoded score and the effective sample size the reader derives, `null` on a row
+    # that is not imputed.
     cells: tuple[tuple[str, Callable[[Any], object]], ...] = (
-        ("n", _json_n), ("r2_pred", _json_float), ("effective_n", _json_float),
+        ("n", _json_n), ("n_basis", str), ("r2_pred", _json_float),
+        ("effective_n", _json_float),
     )
     for key, cell in cells:
         if key in result:
@@ -3170,9 +3335,14 @@ def _add_optional_json_keys(
                 row[key] = cell(value)
 
 
-def _json_n(n: Any) -> int | None:
-    """One stored N as JSON: an integer, or `null` where the pair has none."""
-    return int(n) if math.isfinite(float(n)) else None
+def _json_n(n: Any) -> int | float | None:
+    """One N as JSON: an integer where it is a whole count, `null` where the pair has none,
+    and otherwise the float it is -- an Analysis's `sample_size`, which a `fallback` or
+    `analysis_level` row carries, need not be whole, and is never rounded."""
+    value = float(n)
+    if not math.isfinite(value):
+        return None
+    return int(value) if value.is_integer() else value
 
 
 def _json_float(value: Any) -> object:
@@ -3248,23 +3418,34 @@ _TSV_SCORE_COLUMNS = ("r2_pred", "effective_n")
 
 
 def _tsv_header(
-    include_variant_info: bool, cpra_keyed: bool, *, with_n: bool, scored: bool
+    include_variant_info: bool,
+    cpra_keyed: bool,
+    *,
+    with_n: bool,
+    scored: bool,
+    with_n_basis: bool = False,
 ) -> tuple[list[str], tuple[str, ...]]:
     """The TSV's header and the identity columns its rows print.
 
     A 0.4.0 release names each variant by its CPRA, REF and ALT, and the rsid is always a
     column: every statistic is for ALT, so there is no effect allele to name (spec §19).
-    One rule places every optional column: after eaf, in the order `n`, `r2_pred`,
-    `effective_n`, and before association_status, which is always the last column (#556).
-    `n` is a column only for a release carrying per-association sample sizes (ADR 0067);
-    `r2_pred` and `effective_n` only for a release whose answer carries them (a 0.4.0
-    Reference-Completed one, spec §19); every other release's output is unchanged."""
+    One rule places every optional column: after eaf, in the order `n`, `n_basis`,
+    `r2_pred`, `effective_n`, and before association_status, which is always the last
+    column (#556). `n` is a column only for a release carrying per-association sample
+    sizes: a Ragged `n` plane (ADR 0067) or a Dense or Hybrid release's per-variant N (ADR
+    0117), whose answer adds `n_basis` (ogquery ADR 0006); `r2_pred` and `effective_n`
+    only for a release whose answer carries them (a 0.4.0 Reference-Completed one, spec
+    §19); every other release's output is unchanged."""
     if cpra_keyed:
         header, identity = list(_TSV_COLUMNS_CPRA), _TSV_IDENTITY_CPRA
     else:
         header = list(_TSV_COLUMNS_WITH_VARIANT_INFO if include_variant_info else _TSV_COLUMNS)
         identity = _TSV_IDENTITY_ALID
-    optional = [*(["n"] if with_n else []), *(_TSV_SCORE_COLUMNS if scored else ())]
+    optional = [
+        *(["n"] if with_n else []),
+        *(["n_basis"] if with_n_basis else []),
+        *(_TSV_SCORE_COLUMNS if scored else ()),
+    ]
     header[-1:-1] = optional
     return header, identity
 
@@ -3294,16 +3475,17 @@ def _emit_tsv(
     # column now (issue #136) and never costs a new read.
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     scored = all(name in result for name in _TSV_SCORE_COLUMNS)
+    with_n, with_n_basis = "n" in result, "n_basis" in result
     header, identity = _tsv_header(
-        include_variant_info, cpra_keyed, with_n="n" in result, scored=scored
+        include_variant_info, cpra_keyed, with_n=with_n, scored=scored,
+        with_n_basis=with_n_basis,
     )
     include_variant_info = include_variant_info or cpra_keyed
-    with_n = "n" in result
     writer.writerow(header)
     for row in query.resolve(result, include_variant_info=include_variant_info):
         writer.writerow(_tsv_fields(
             row, identity, include_variant_info=include_variant_info, with_n=with_n,
-            scored=scored,
+            scored=scored, with_n_basis=with_n_basis,
         ))
 
 
@@ -3314,6 +3496,7 @@ def _tsv_fields(
     include_variant_info: bool,
     with_n: bool,
     scored: bool,
+    with_n_basis: bool = False,
 ) -> list[object]:
     """One resolved row's TSV fields, in `_tsv_header`'s order."""
     fields: list[object] = [
@@ -3331,6 +3514,8 @@ def _tsv_fields(
     fields.append(_format_eaf(row.get("eaf")))
     if with_n:
         fields.append(row["n"])
+    if with_n_basis:
+        fields.append(row["n_basis"])
     if scored:
         fields.extend(_format_score(row[name]) for name in _TSV_SCORE_COLUMNS)
     fields.append(row["association_status"])

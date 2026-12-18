@@ -140,6 +140,10 @@ class MappedSource:
     path: str | Path
     column_map: ColumnMap
     passthrough: tuple[str, ...] = ()
+    #: Fields the map declares that this read must not resolve: `sample_size` where the
+    #: manifest says the column is not one (ADR 0117, spec §7a). Their columns are
+    #: read as ignored, so neither a field named twice nor one missing stops the read.
+    unread: tuple[str, ...] = ()
 
     def __str__(self) -> str:
         return str(self.path)
@@ -159,11 +163,21 @@ class MappedSource:
         body = _translated_rows(raw, plan) if plan.needed else _chunks(raw)
         return io.BufferedReader(_ChunkStream(_prepend(header, body), raw.close), 1 << 20)
 
+    def column_of(self, field: str) -> str | None:
+        """The provider column the map reads ``field`` from, as the file spells it; None
+        where the file has none or this read does not resolve it (`unread`)."""
+        with open_binary(self.path) as raw:
+            header = raw.readline().rstrip(b"\r\n")
+        names = [cell.strip().decode("utf-8") for cell in _cells(header)]
+        index = _match_fields(names, self.column_map, str(self), self.unread).get(field)
+        return None if index is None else names[index]
+
     def _translate_header(self, header_line: bytes) -> tuple[bytes, _RowPlan]:
         cells = [cell.strip() for cell in _cells(header_line.rstrip(b"\r\n"))]
         names = [cell.decode("utf-8") for cell in cells]
-        matched = _match_fields(names, self.column_map, str(self))
-        _check_unmapped(names, matched, self.column_map, self.passthrough, str(self))
+        matched = _match_fields(names, self.column_map, str(self), self.unread)
+        ignored = (*self.passthrough, *_spellings(self.column_map, self.unread))
+        _check_unmapped(names, matched, self.column_map, ignored, str(self))
         presented = self._presented_names(names, matched)
         plan = self._row_plan(names, matched)
         return ("\t".join([*presented, *plan.names]) + "\n").encode("utf-8"), plan
@@ -219,8 +233,17 @@ def _derived_allele_indexes(
     return matched["effect_allele"], matched["ref"], matched["alt"]
 
 
-def _match_fields(names: list[str], column_map: ColumnMap, source: str) -> dict[str, int]:
-    """Each declared field's header index; a field named twice is refused.
+def _spellings(column_map: ColumnMap, fields: tuple[str, ...]) -> tuple[str, ...]:
+    """Every header spelling the map gives ``fields``."""
+    spellings = column_map.field_spellings()
+    return tuple(name for field in fields for name in spellings.get(field, ()))
+
+
+def _match_fields(
+    names: list[str], column_map: ColumnMap, source: str, unread: tuple[str, ...] = ()
+) -> dict[str, int]:
+    """Each declared field's header index; a field named twice is refused. A field in
+    ``unread`` is not resolved at all.
 
     Names are compared without surrounding whitespace, so a padded duplicate
     (`beta ` beside `beta`, the GCST006329 shape) is two columns named one
@@ -228,28 +251,40 @@ def _match_fields(names: list[str], column_map: ColumnMap, source: str) -> dict[
     """
     matched: dict[str, int] = {}
     for field, spellings in column_map.field_spellings().items():
-        hits = [index for index, name in enumerate(names) if name in spellings]
-        if len(hits) > 1:
-            found = ", ".join(repr(names[index]) for index in hits)
-            raise ColumnMapError(
-                f"{source}: field {field!r} is named {len(hits)} times ({found}); "
-                f"Column Map {column_map.name!r} cannot tell which to read"
-            )
-        if hits:
-            matched[field] = hits[0]
-        elif field in column_map.columns:
-            raise ColumnMapError(
-                f"{source}: Column Map {column_map.name!r} declares {field!r} as "
-                f"{' or '.join(map(repr, spellings))}, which the file does not carry"
-            )
+        if field in unread:
+            continue
+        index = _field_index(names, field, spellings, column_map, source)
+        if index is not None:
+            matched[field] = index
     return matched
+
+
+def _field_index(
+    names: list[str], field: str, spellings: tuple[str, ...], column_map: ColumnMap, source: str
+) -> int | None:
+    """``field``'s one header index; None where the file does not carry an optional one."""
+    hits = [index for index, name in enumerate(names) if name in spellings]
+    if len(hits) > 1:
+        found = ", ".join(repr(names[index]) for index in hits)
+        raise ColumnMapError(
+            f"{source}: field {field!r} is named {len(hits)} times ({found}); "
+            f"Column Map {column_map.name!r} cannot tell which to read"
+        )
+    if hits:
+        return hits[0]
+    if field in column_map.columns:
+        raise ColumnMapError(
+            f"{source}: Column Map {column_map.name!r} declares {field!r} as "
+            f"{' or '.join(map(repr, spellings))}, which the file does not carry"
+        )
+    return None
 
 
 def _check_unmapped(
     names: list[str],
     matched: dict[str, int],
     column_map: ColumnMap,
-    passthrough: tuple[str, ...],
+    ignored: tuple[str, ...],
     source: str,
 ) -> None:
     if column_map.conventions.unmapped_columns is not UnmappedColumns.REFUSE:
@@ -259,7 +294,7 @@ def _check_unmapped(
         name
         for index, name in enumerate(names)
         if index not in known and name not in column_map.ignored_columns
-        and name not in passthrough
+        and name not in ignored
     ]
     if unmapped:
         raise ColumnMapError(
@@ -459,11 +494,14 @@ class ColumnMapReader:
     stored_effect_scale: StoredEffectScale = StoredEffectScale.SD
     chunk_rows: int = DEFAULT_CHUNK_ROWS
     imputation_score_declaration: ImputationScoreDeclaration | None = None
+    #: Whether each row's N is read (`GwasSsfReader.sample_size`, ADR 0117).
+    sample_size: bool = True
 
     def _source(self) -> MappedSource:
         declaration = self.imputation_score_declaration
         passthrough = () if declaration is None else (declaration.column_name,)
-        return MappedSource(self.path, self.column_map, passthrough)
+        unread = () if self.sample_size else ("sample_size",)
+        return MappedSource(self.path, self.column_map, passthrough, unread)
 
     @cached_property
     def _delegate(self) -> GwasSsfReader:
@@ -473,7 +511,17 @@ class ColumnMapReader:
             self.stored_effect_scale,
             self.chunk_rows,
             self.imputation_score_declaration,
+            sample_size=self.sample_size,
         )
+
+    @property
+    def sample_size_column(self) -> str | None:
+        """The provider column the map reads each row's N from, as the file spells it
+        (`SourceReader.sample_size_column`); None where the translated file is read with
+        none (`GwasSsfReader.sample_size_column`)."""
+        if self._delegate.sample_size_column is None:
+            return None
+        return self._source().column_of("sample_size")
 
     @property
     def effect_source(self) -> EffectSource | None:

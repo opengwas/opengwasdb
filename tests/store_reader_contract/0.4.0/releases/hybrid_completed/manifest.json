@@ -20,6 +20,9 @@
       "kind": "int8_residual",
       "residual_range": 0.5
     },
+    "n": {
+      "kind": "uint32"
+    },
     "se": {
       "kind": "int8_residual",
       "residual_range": 1.0
@@ -78,9 +81,9 @@
       "ancestry": "EUR",
       "component_completed": "dense",
       "ld_panel_ancestry_dir": "/store-reader-contract/build/inputs/panel/EUR",
-      "ld_panel_digest": "f72e9a8fbf33549717a855a28ecf6cb2ebe4ab91a3b81b56bf2b484426f45b68",
+      "ld_panel_digest": "ef63bb2d52c2b7d6bf25bfaf7d89c9b2813393f226202caebc179307df2e9ba9",
       "ld_panel_format": "cpra_native 1.0.0",
-      "ld_panel_id": "sha256:f72e9a8fbf335497",
+      "ld_panel_id": "sha256:ef63bb2d52c2b7d6",
       "ld_panel_id_source": "digest",
       "ld_panel_path": "/store-reader-contract/build/inputs/panel",
       "ld_panel_sequence_digest": "de4cc2da34ccd27c9d3f81f4b39df7439d5f88566d4ce49fc9bb9748d9b36032",
@@ -257,6 +260,21 @@
           "path": "tests/cpra_contract_world.py"
         }
       }
+    },
+    "sample_size": {
+      "analyses": [
+        {
+          "analysis_id": "b",
+          "column": "SS",
+          "declared_sample_size_scope": null,
+          "max_rounding": 0.0,
+          "n_missing": 15,
+          "n_rounded": 0,
+          "n_rows": 201,
+          "source_file": "/store-reader-contract/build/hybrid_observed.sources/b.vcf"
+        }
+      ],
+      "excluded": []
     },
     "source_release_id": "hybrid_observed",
     "variant_reference": "/store-reader-contract/build/hybrid_observed.sources/panel.variant-ref.tsv.gz"

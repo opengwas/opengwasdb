@@ -15,14 +15,10 @@ from typing import NamedTuple
 
 import numpy as np
 
-from opengwasdb.encoding import (
-    StoreCodec,
-)
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.store.open import OpenGWASDBStore, open_store, open_store_for_validation
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, DenseGridReader
-from opengwasdb.store_reader.associations import present as present_cells
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
     UnsupportedFormatVersion,
@@ -30,6 +26,7 @@ from opengwasdb.store_reader.format import (
 )
 from opengwasdb.store_reader.hybrid import dense_component_path
 from opengwasdb.store_reader.top_hits import threshold_key
+from opengwasdb.validation.fidelity import compare_cells
 from opengwasdb.validation.fidelity_chain import ChainRefused, FidelityChain, fidelity_chain
 from opengwasdb.validation.rule import (
     Check,
@@ -49,6 +46,7 @@ from opengwasdb.validation.rules import clumps as clump_rules
 from opengwasdb.validation.rules import completion as completion_rules
 from opengwasdb.validation.rules import cpra_manifest, cpra_reference, cpra_rsid, cpra_table
 from opengwasdb.validation.rules import csr as csr_rules
+from opengwasdb.validation.rules import dense_sample_size as dense_sample_size_rules
 from opengwasdb.validation.rules import encoding as encoding_rules
 from opengwasdb.validation.rules import floors as floor_rules
 from opengwasdb.validation.rules import hybrid as hybrid_rules
@@ -256,6 +254,7 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *hybrid_rules.COMPONENT_RULES,
     *encoding_rules.RULES,
     *sample_size_rules.CHECKS,
+    *dense_sample_size_rules.CHECKS,
     *by_variant_rules.CHECKS,
     *association_rules.CHECKS,
     *completion_rules.CHECKS,
@@ -272,6 +271,7 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *side_table_rules.RULES,
     *se_exact_rules.FOLDS,
     *sample_size_rules.RULES,
+    *dense_sample_size_rules.RULES,
     *top_hit_rules.STRUCTURE_RULES,
     *top_hit_rules.VALUE_RULES,
     *clump_rules.RULES,
@@ -340,10 +340,7 @@ def _load_manifest(
 _FIDELITY_MAX_FILES = 25
 _FIDELITY_SCAN_PER_FILE = 100_000
 # A sampled cell is compared against the source value put through the store's
-# own codec -- the same quantisation the store applied -- with a tolerance
-# loose enough for that rounding but far tighter than any sign/scale/column bug.
-_FIDELITY_RTOL = 1e-2
-_FIDELITY_ATOL = 1e-2
+# own codec, by `fidelity.compare_cells`.
 # One source association in canonical form as the build readers yield it:
 # (analysis_id, chrom, pos, a1, a2, z, se) -- and one sampled-and-matched store
 # cell carrying its source z (signed on the Store's A1) and se, plus the source ALID
@@ -754,44 +751,30 @@ def _fidelity_blocks(
 def _compare_fidelity_cells(
     store: OpenGWASDBStore, pairs: list[_FidelityCell]
 ) -> tuple[int, list[str]]:
-    """Comparison phase: compare each matched cell against its source value.
-
-    The reference is what the store's plan promises to hold. `z` is quantised by
-    the store's own codec. Under a residual `se` plan it is the source's own
-    `float32`: an exact exception is that value, and an ordinary cell is within
-    the coding's tolerance of it (spec §6a). Under a `float16` plan it is the
-    codec's rounding of the source, because, before 0.2.3, an SE of 65,520 or more is `+inf`
-    there (spec §15). A cell whose store value is missing is skipped, not
-    compared: a store holding *no* finite value at any matched cell is a
-    different failure (dropped associations), reported by the caller.
+    """Comparison phase: hold each matched cell to its source value by the one rule a
+    stored cell is proven by (`fidelity.compare_cells`). A cell whose store value is
+    missing is skipped, not compared: a store holding *no* finite value at any matched
+    cell is a different failure (dropped associations), reported by the caller.
     """
     z_blk, se_blk, ri, ci = _fidelity_blocks(store, pairs)
-    codec = StoreCodec(store.manifest.encoding)
-
-    n_compared = 0
-    mismatches: list[str] = []
-    for row, col, z_src, se_src, alid in pairs:
-        sz = z_blk[ri[row], ci[col]]
-        sse = se_blk[ri[row], ci[col]]
-        if not present_cells(np.array([sz]), np.array([sse]))[0]:
-            continue
-        n_compared += 1
-        z_ref = float(codec.quantise_z(np.array([z_src]))[0])
-        se_ref = (
-            float(np.float32(se_src))
-            if codec.encoding.se.is_residual
-            else float(codec.float16_se(np.array([se_src]))[0])
-        )
-        if not (
-            np.isclose(sz, z_ref, rtol=_FIDELITY_RTOL, atol=_FIDELITY_ATOL)
-            and np.isclose(sse, se_ref, rtol=_FIDELITY_RTOL, atol=_FIDELITY_ATOL)
-        ):
-            if len(mismatches) < 5:
-                mismatches.append(
-                    f"{alid}: store z={sz:.4f} se={sse:.4f} vs source "
-                    f"z={z_src:.4f} (on the stored A1) se={se_src:.4f}"
-                )
-    return n_compared, mismatches
+    at = (
+        np.array([ri[row] for row, *_ in pairs], dtype=np.int64),
+        np.array([ci[col] for _row, col, *_ in pairs], dtype=np.int64),
+    )
+    stored_z, stored_se = z_blk[at], se_blk[at]
+    compared = compare_cells(
+        store.manifest.encoding,
+        stored_z,
+        stored_se,
+        np.array([pair[2] for pair in pairs], dtype=np.float64),
+        np.array([pair[3] for pair in pairs], dtype=np.float64),
+    )
+    mismatches = [
+        f"{pairs[i][4]}: store z={stored_z[i]:.4f} se={stored_se[i]:.4f} vs source "
+        f"z={pairs[i][2]:.4f} (on the stored A1) se={pairs[i][3]:.4f}"
+        for i in compared.disagreeing[:5].tolist()
+    ]
+    return compared.n_compared, mismatches
 
 
 def _report_fidelity_disagreements(

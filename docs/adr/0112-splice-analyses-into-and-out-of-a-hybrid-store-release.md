@@ -57,6 +57,37 @@ Where each decision comes from:
     - D1's gates (§3);
     - the rsID asymmetry (§7).
 - **This ADR**, marked *(this ADR)*.
+- **Amended 14 December 2026** (#579, epic per-variant N; the owner's rulings of 12 and 14
+  Dec 2026), for the targeted repair that replaces OGS-00011's 435 affected Analyses by one
+  Increment instead of completing all 3,317 again. Four changes, each with its fixture:
+  1. *(§4, `analyses.tsv`)* An Increment completed under ADR 0116's amended decision 2
+     records `completion_reference_n`; a 0.4.0 SOURCE completed before it does not. The
+     splice no longer refuses that Increment: it writes the column for SOURCE's kept rows
+     from what SOURCE's completion applied, each kept completed row's `sample_size` and
+     blank otherwise (`splice_reference_n`), and the lineage entry records it
+     (`completion_reference_n`: `filled_from`, `analyses`, `why`). The answer proof holds
+     each filled value to the one SOURCE's row implies and permits nothing else. The
+     reverse, a SOURCE recording the column and an Increment that does not, which would
+     have left the added rows blank, is refused by name.
+  2. *(§4, provenance)* `completion.not_imputed`, the Analyses a completion left
+     Observed-Only by name (spec §12), is a sparse per-Analysis record like
+     `sample_size.analyses`: each side's entries are carried. So is
+     `sample_size_repair.analyses` (16 Dec), the line per Analysis `repair-sample-sizes`
+     writes into a release it repaired in place (OGS-00011's of 13 Dec): the kept
+     Analyses' lines are carried, and an added Analysis, built with its N, holds none.
+     `--plan` now refuses any per-Analysis provenance list splice does not know, before
+     anything is staged; OGS-00011's first splice met it only at the tables phase.
+  3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
+     fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
+     other side's keys, where before the add was refused. Only an absent key means that: a
+     record held as null, or one that is not a non-negative integer count per Analysis, is
+     a lost or damaged record and is refused (fix round 1). Any other indexed record one
+     side lacks is still refused.
+  4. *(§1, §8)* `--defer-proof` writes the release without the proof and `validate`, which
+     dominate a splice's time (§10: 248 of the rehearsal's 445 minutes, and 36 more): the
+     report gives both as `deferred`, the lineage entry records `proof: deferred`, and
+     `--prove-only`, unchanged, proves the release later. This applies the owner's ruling of
+     12 Dec that a targeted repair gets no full validation. The default is unchanged.
 
 **The rule for every equivalence gap.** Wherever a splice could differ from a union build,
 this ADR does one of three things, and says which:
@@ -434,6 +465,7 @@ new Analysis count. "Carried" means the kept bytes are copied without decoding.
 | `se_coefficients[n, 2]`, both components | Kept rows filtered, byte for byte; each added Analysis's row appended, fitted at the splice from its own cells (§5, ruling 10). Absent under `float16` |
 | `se` under `int8_residual`, and `se_exception_*` | Kept codes carried and kept keys re-keyed, as for every plane. An added cell is coded once, at the splice, from the Increment's exact SE, its `se_exact`, against the EAF the spliced release decodes there (its code under SOURCE's baseline and step, or on an imputed cell the panel's, `eaf_reference`) and its Analysis's new row; an out-of-range residual is an exact exception, merged into the table in key order. The Dense manifest's `completion.se_exceptions` record gains each added Analysis's entry, counted from those codes (ruling 10). On every splice, a drop's included, its `over_budget`, a list of ids, is taken again over the entries it keeps; a record whose `analyses` is not a list of entries is refused before anything is staged *(#522 fix round 4)* |
 | Overflow CSR `offsets`, `variant_index`, `z`, `se`, `eaf` (spec §11) | Segment surgery: kept segments in `A` order, with `variant_index` → `S(v)`; then the Increment's segments with `increment_shared_map`. Exception tables re-keyed by the new ordinals |
+| Per-variant N: the Dense `n` grid and the Overflow `n` plane (ADR 0117) *(#587)* | The grid holds a column for each `variant_level` Analysis only: a kept one's column is carried code for code, a stored shard of rows at a time, under `A(a)`, and an added one's appended after them, as the Increment holds it; `encoding.n_grid.analysis_index` is rewritten to match. The plane is written by its one writer (`write_sample_size_plane`) from the kept and added `variant_level` segments, every other segment holding the missing code. A release left with no `variant_level` Analysis declares neither (`encoding.n` and `n_grid`, both or neither). `provenance.sample_size`'s lists are filtered and appended as they are: a side without one holds no such Analysis. The cell proof compares each kept column and segment's N with SOURCE's; where every Analysis keeping N was dropped, the answer proof sets aside SOURCE's `n` and `n_basis` keys only after proving each row's was its Analysis's `sample_size` (`analysis_level`), which a release declaring no N does not answer as a key |
 | Overflow `eaf_baseline` | Moved onto the new axis through `S`, as `_remapped_overflow_baseline` does (`layouts/hybrid/complete.py:1047`). A row where SOURCE's is NaN, including every off-panel variant only the Increment observes, takes the baseline computed from the Increment's exact Overflow `eaf` there, which is what a union build computes. A row left with no Overflow association after a drop becomes NaN |
 | `ragged/by_variant/` (spec §11.1) | Rebuilt from the new CSR by its owner, `layouts/ragged/by_variant.py:480` `build_variant_index`. It is derived and variant-ordered, and a rebuild is simpler than a merge (13 m 29 s on OGS-00011's completion, measured, stderr 16:03:57 → 16:17:26) |
 | Shared axis: `variants.tsv.gz` and `.tbi`, ALID, position and `source_alid` sidecars, rsID index (ADR 0105) | Rewritten for the new axis (§2) by `variants/axis.py:118` `write_variant_axis`. Names merged by §7 |

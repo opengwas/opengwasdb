@@ -47,8 +47,10 @@ class FakeReader:
         metric_chunks: Iterable[MetricsChunk] = (),
         *,
         reference_declared: bool | None = None,
+        sample_size_column: str | None = None,
     ) -> None:
         self.reference_declared = reference_declared
+        self.sample_size_column = sample_size_column
         self._associations = list(associations)
         self._sites = dict(sites) if sites is not None else {}
         self._variants = (

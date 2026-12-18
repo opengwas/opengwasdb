@@ -51,6 +51,7 @@ from opengwasdb.completion.block import (
     ObservedRead,
     ScoringPlan,
     read_as_planned,
+    read_with_sample_sizes,
     run_block,
 )
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
@@ -85,6 +86,7 @@ from opengwasdb.completion.prepared_panel import (
     prepared_block_path,
     read_prepared_block,
 )
+from opengwasdb.completion.r2_score import ReferenceSampleSizes, reference_n_text
 from opengwasdb.completion.reference_eaf import (
     available_reference_eaf,
     completed_eaf_scope,
@@ -123,6 +125,7 @@ from opengwasdb.model.analyses import (
 from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
 from opengwasdb.model.regions import REGIONS_FILE, Region, RegionTable, read_store_regions
 from opengwasdb.store.arrays import R2_PRED, completed_mask_plane
+from opengwasdb.store.largest_sample_size import sequence_largest_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
     ObservedMafFloors,
     below_floor_note,
@@ -362,33 +365,14 @@ def _make_reader(task: _BlockTask):
             z_dense, se_dense = dense(observed.z_by_alid), dense(observed.se_by_alid)
             if task.scoring is None or observed.n_by_alid is None:
                 return z_dense, se_dense
-            if not task.scoring.reference_n.known(ai):
-                # Fitted only where it has fills to fit, and refused there (§12.2).
-                return z_dense, se_dense, dense(observed.n_by_alid)
-            reference_n = task.scoring.reference_n.of(ai)
-            sizes, substituted = _tag_sample_sizes(dense(observed.n_by_alid), z_dense, reference_n)
-            if substituted:
-                log.warning(
-                    "Analysis %d, LD block %s: %d observed tag(s) whose n holds the missing "
-                    "code given the Analysis's sample_size, %g, as their N while preparing the "
-                    "fit (the reference N; epic #556, ruling 3)",
-                    ai, block.block_id, substituted, reference_n,
-                )
-            return z_dense, se_dense, sizes
+            return read_with_sample_sizes(
+                ai, block.block_id, (z_dense, se_dense, dense(observed.n_by_alid)),
+                task.scoring.reference_n, log,
+            )
 
         return task.analysis_indices, read
 
     return make_reader
-
-
-def _tag_sample_sizes(
-    n_dense: np.ndarray, z_dense: np.ndarray, reference_n: float
-) -> tuple[np.ndarray, int]:
-    """Each block row's N for the reference-N fit: the source N at an observed tag, the
-    Analysis's ``reference_n`` at one whose N the `n` plane holds missing, NaN elsewhere;
-    and how many tags took the reference N."""
-    unknown = np.isfinite(z_dense) & np.isnan(n_dense)
-    return np.where(unknown, reference_n, n_dense), int(np.count_nonzero(unknown))
 
 
 def _outside(task: _BlockTask, analysis: int, positions: np.ndarray) -> np.ndarray:
@@ -1839,6 +1823,7 @@ def _write_top_hits_and_analyses(
     csr: _CompletedCsr,
     source_format_version: str,
     floors: ObservedMafFloors | None = None,
+    scoring: ScoringPlan | None = None,
 ) -> list[Analysis]:
     """Phase 5 metadata: top-hit indexes built with the completed encoding,
     and analyses.tsv -- rollup from index.sqlite (ADR 0030), `eaf_scope` from
@@ -1847,7 +1832,8 @@ def _write_top_hits_and_analyses(
     #338), and the source's pre-completion hit counts zeroed so add_hit_counts
     recomputes them; and the source's regions.tsv, carried unchanged
     (`_carry_regions`). A 0.4.0 completion (``floors``) records each completed Analysis's
-    observed MAF floor and its blocks' skips below it (#565, `with_floor_columns`)."""
+    observed MAF floor and its blocks' skips below it (#565, `with_floor_columns`), and the
+    reference N its fills were scaled to (#587, `reference_n_text`)."""
     ids = [a.analysis_id for a in state.src_analyses]
     log_se_out_of_range(left_out.total, ids, where="complete-ragged")
     carried = carried_counts(
@@ -1871,6 +1857,7 @@ def _write_top_hits_and_analyses(
                 a, i, quality_rollup[i], state.impute_mask is None or bool(state.impute_mask[i]),
                 ancestry=ancestry, carries_reference=carries_reference, floors=floors,
                 below=None if csr.below_by_analysis is None else int(csr.below_by_analysis[i]),
+                reference_n=None if scoring is None else scoring.reference_n,
             )
             for i, a in enumerate(state.src_analyses)
         ],
@@ -1886,6 +1873,7 @@ def _write_top_hits_and_analyses(
 def _completed_record(
     a: Analysis, i: int, rollup: Any, completed: bool, *, ancestry: str,
     carries_reference: bool, floors: ObservedMafFloors | None, below: int | None,
+    reference_n: ReferenceSampleSizes | None = None,
 ) -> Analysis:
     """Analysis ``a``'s completion columns, refreshed from its quality ``rollup``."""
     return with_floor_columns(replace(
@@ -1899,6 +1887,7 @@ def _completed_record(
         completion_median_pearson_r=rollup.median_pearson_r,
         completion_n_imputed_total=rollup.n_imputed_total,
         completion_n_missing_total=rollup.n_missing_total,
+        completion_reference_n=reference_n_text(reference_n, i, completed),
     ), floors, i, below, completed)
 
 
@@ -2051,8 +2040,8 @@ def _run_completion(
             )
         )
         written = _write_top_hits_and_analyses(
-            staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out,
-            csr=csr, source_format_version=source_format_version, floors=floors,
+            staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out, csr=csr,
+            source_format_version=source_format_version, floors=floors, scoring=plan.scoring,
         )
         return _completion_result(dst, state, axis, csr, plan, written)
 
@@ -2061,11 +2050,13 @@ def _scoring_plan(
     state: _SourceState, options: CompletionOptions, cpra: _CpraRun | None,
     panel: OpenedPanel | None,
 ) -> ScoringPlan | None:
-    """A 0.4.0 completion's `ScoringPlan` for the Analyses it completes."""
+    """A 0.4.0 completion's `ScoringPlan` for the Analyses it completes: each one's
+    reference N the largest N its `n` plane holds, where it holds any (#587)."""
     if cpra is None:
         return None
     return ScoringPlan.read(
-        _imputable_analyses(state), panel, cpra.floors
+        _imputable_analyses(state), panel, cpra.floors,
+        sequence_largest_sample_sizes(state.src),
     )
 
 

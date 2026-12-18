@@ -18,6 +18,8 @@ from functools import cache
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
 
+from opengwasdb.model.file_stamp import FileStamp, file_stamp
+
 #: The indel-reference table and its provenance, beside a panel's blocks in
 #: ``ld_dir/{ancestry}``: bgzipped and tabix-indexed, one row per panel indel
 #: (`scripts/build_panel_indel_reference.py`).
@@ -161,12 +163,11 @@ def changed_panel(path: Path) -> PanelInputChanged:
 
 
 def _stamp(stat: os.stat_result) -> tuple[int, ...]:
-    identity = (stat.st_dev, stat.st_ino)
     if S_ISDIR(stat.st_mode):
         # Directory times also change when an unrelated sibling is created.
         # Guard the directory's identity at traversal and the file at open.
-        return identity
-    return (*identity, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return (stat.st_dev, stat.st_ino)
+    return file_stamp(stat)
 
 
 @dataclass(frozen=True)
@@ -237,7 +238,7 @@ def panel_input_exists(path: Path) -> bool:
 
 def panel_input_size(path: Path) -> int:
     inputs = _BOUND_INPUTS.get()
-    return path.stat().st_size if inputs is None else inputs.files[path][2]
+    return path.stat().st_size if inputs is None else FileStamp(*inputs.files[path]).size
 
 
 def bound_panel_version() -> str | None:
@@ -316,7 +317,8 @@ def scan_panel_inputs(
     entries, resolved, legacy_entries = _versioned_entries((ld_dir, *directories, *files))
     version = hashlib.sha256()
     for path, stamp in entries.items():
-        version.update(f"{path}\n{stamp}\n".encode())
+        # A plain tuple's text, as every captured version was hashed (`tuple` drops the name).
+        version.update(f"{path}\n{tuple(stamp)}\n".encode())
     return PanelInputs(
         version.hexdigest(), tables,
         {path: entries[resolved[path]] for path in directories},
@@ -364,6 +366,5 @@ def _legacy_panel_version(ld_dir: Path, entries: dict[Path, os.stat_result]) -> 
     root_stat = ld_dir.stat()
     version = hashlib.sha256(f"{root_stat.st_dev}:{root_stat.st_ino}\n".encode())
     for path, stat in entries.items():
-        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        version.update(f"{path}\n{stamp}\n".encode())
+        version.update(f"{path}\n{tuple(file_stamp(stat))}\n".encode())
     return version.hexdigest()

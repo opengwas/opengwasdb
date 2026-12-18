@@ -38,10 +38,13 @@ from opengwasdb.layouts.hybrid.splice import (
     spliced_spaces,
 )
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_union_rows
+from opengwasdb.layouts.hybrid.splice_n import prove_grid
+from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
 from opengwasdb.store.arrays import SE_EXACT, mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
-from opengwasdb.store_reader.analyses import UnknownAnalysisError
+from opengwasdb.store_reader.analyses import UnknownAnalysisError, read_analyses
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.format import CPRA_FORMAT_VERSION, UnsupportedFormatVersion
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
@@ -210,8 +213,10 @@ def _answer_proof(
     reference = answer_reference(plan, identity)
     want = projected_arrays(plan.source, reference, query=query_store)
     got = projected_arrays(staged, reference, query=query_store)
+    dropped_n = _set_aside_dropped_n(plan, staged, want, got)
+    dropped_n += _set_aside_filled_reference_n(plan, want, got)
     differences = [d for d in array_differences(want, got) if not d.startswith("names/")]
-    differences += _name_differences(want, got, plan)
+    differences += dropped_n + _name_differences(want, got, plan)
     asked = sum(len(answers) for section, answers in want.items() if section != "names")
     counts: dict[str, Any] = {
         "questions": asked,
@@ -223,6 +228,93 @@ def _answer_proof(
         differences += added
         counts["differences"] = len(differences)
     return counts, differences
+
+
+def _set_aside_dropped_n(
+    plan: SplicePlan, staged: Path, want: dict[str, dict[str, Any]],
+    got: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    """Where SOURCE keeps per-variant N and the spliced release, every Analysis keeping it
+    dropped, keeps none (#587), the spliced answers have no `n`: a release declaring no N
+    has no such key (ADR 0117, ogquery's facade). Each SOURCE answer's `n` is then proved
+    to be its row's Analysis's `sample_size`, which `analyses.tsv` still holds, and set
+    aside with its `n_basis`, which must be `analysis_level`; a row answering any other N is
+    a difference. Anything else is left as it is."""
+    if not _dropped_every_n(plan, staged):
+        return []
+    sizes = np.array([_sample_size(row) for row in read_analyses(
+        plan.source / "analyses.tsv").rows], dtype=np.float64)
+    found = []
+    for section, answers in want.items():
+        for question, arrays in list(answers.items()):
+            if _answers_n_only_in_source(arrays, got.get(section, {}).get(question)):
+                found += _set_aside_n(answers, question, sizes, section)
+    return found
+
+
+def _set_aside_n(
+    answers: dict[str, Any], question: str, sizes: np.ndarray, section: str
+) -> list[str]:
+    arrays = answers[question]
+    answers[question] = {k: v for k, v in arrays.items() if k not in ("n", "n_basis")}
+    if _n_is_sample_size(arrays, sizes):
+        return []
+    return [f"{section}/{question}/n: SOURCE answers a stored N the spliced release, "
+            "keeping none, does not"]
+
+
+def _set_aside_filled_reference_n(
+    plan: SplicePlan, want: Mapping[str, Mapping[str, Any]],
+    got: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Where the splice filled `completion_reference_n` for a SOURCE that records none
+    (`splice_reference_n`, #579), SOURCE's kept rows answer no such column and the spliced
+    release's do: each is proved to be the value SOURCE's own row implies (`filled_value`:
+    its `sample_size` where it was completed, else blank) and set aside. Any other value is
+    a difference."""
+    if plan.reference_n_fill is None:
+        return []
+    theirs = want["tables"]["analyses_table"]
+    mine = got["tables"]["analyses_table"]
+    held = mine.pop(COMPLETION_REFERENCE_N, None)
+    if held is None:
+        return [f"tables/analyses_table/{COMPLETION_REFERENCE_N}: the splice filled none"]
+    return [
+        f"tables/analyses_table/{COMPLETION_REFERENCE_N}: analysis_index {int(i)} holds "
+        f"{value!r}, and SOURCE's row implies {filled_value(row)!r}"
+        for i, value, row in zip(theirs["analysis_index"], held, _fill_rows(theirs), strict=True)
+        if (value or "") != filled_value(row)
+    ]
+
+
+def _fill_rows(table: Mapping[str, Any]) -> list[dict[str, str]]:
+    """SOURCE's answered `analyses_table` as the rows `filled_value` reads."""
+    return [
+        {"completed_against": completed or "", "sample_size": "" if size is None else str(size)}
+        for completed, size in zip(table["completed_against"], table["sample_size"], strict=True)
+    ]
+
+
+def _dropped_every_n(plan: SplicePlan, staged: Path) -> bool:
+    return (open_store(plan.source).manifest.encoding.n is not None
+            and open_store(staged).manifest.encoding.n is None)
+
+
+def _answers_n_only_in_source(arrays: Any, theirs: Any) -> bool:
+    return (isinstance(arrays, Mapping) and isinstance(theirs, Mapping)
+            and "n" in arrays and "n" not in theirs)
+
+
+def _n_is_sample_size(arrays: Mapping[str, Any], sizes: np.ndarray) -> bool:
+    rows = np.asarray(arrays["analysis_index"], dtype=np.int64)
+    basis = np.asarray(arrays.get("n_basis", np.full(len(rows), "analysis_level")))
+    return np.array_equal(np.asarray(arrays["n"], dtype=np.float64), sizes[rows],
+                          equal_nan=True) and bool(np.all(basis == "analysis_level"))
+
+
+def _sample_size(row: Mapping[str, str]) -> float:
+    value = row.get("sample_size", "")
+    return float(value) if value not in ("", None) else float("nan")
 
 
 def _name_differences(
@@ -550,6 +642,7 @@ def _prove_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
             if not _same(want, got):
                 found.append(f"Dense {name}, rows {r0}-{r1}: {_first_cell(want, got, plan)}")
         cells += (r1 - r0) * len(kept)
+    found.extend(prove_grid(plan, staged))
     return cells
 
 
@@ -590,6 +683,18 @@ def _prove_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) -> Itera
         for name in ("z", "se", "eaf", "status"):
             if not _same(np.asarray(getattr(want, name)), np.asarray(getattr(got, name))):
                 yield f"Overflow {name} of {aid}: its segment differs from the source's"
+        if not _same_n(want, got):
+            yield f"Overflow n of {aid}: its segment's N differs from the source's"
+
+
+def _same_n(want: Any, got: Any) -> bool:
+    """A segment's N as read: the same, NaN where none is stored, a release without an `n`
+    plane holding none (#587)."""
+    def read(found: Any) -> np.ndarray:
+        n = getattr(found, "n", None)
+        return (np.full(len(np.asarray(found.z)), np.nan) if n is None
+                else np.asarray(n, dtype=np.float64))
+    return np.array_equal(read(want), read(got), equal_nan=True)
 
 
 def _overflow_reader(release: Path) -> Any:

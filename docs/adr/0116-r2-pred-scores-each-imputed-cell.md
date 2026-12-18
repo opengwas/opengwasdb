@@ -31,6 +31,48 @@ shared contract the later tickets build on.
   amendments were: the nine 0.4.0 releases completed before it say so by recording no
   `r2_pred_basis` (Consequences).
 
+- **Amended in place, 13 December 2026** (#587, epic #579): decision 3's `n` covers the
+  per-variant N a Dense release or a Hybrid's Dense Component keeps (ADR 0117), by the
+  same code path Ragged completion uses: the fit and the score weight each tag by
+  `a = min(1, n / reference_n)`, and an Analysis that keeps no N completes bit for bit as
+  before. The completed release keeps the N (spec §12.2). Each `completion_quality`
+  row records `n_observed`, the tags the fit was given, and `r2_pred_scoring`, the score's
+  method (`exact`, the only one; NULL where none was scored), so a block scored any other
+  way could be told apart. The CPRA checkpoint format moves from 7 to 8, and a format-7
+  checkpoint, fitted at `reference_n` and counting neither, is refused by name. Still
+  unreleased, so amended in place.
+
+- **Amended in place, 14 December 2026** (#587, epic #579, owner ruling): decision 2's
+  reference N, for an Analysis that keeps per-variant N (a Ragged `n` plane, a Dense or
+  Hybrid Dense Component `n` grid column), is **the largest N it stores**, over every
+  component, not its `sample_size`; for every other Analysis nothing changes. The fit's
+  `z̃ = z × sqrt(reference_n / n)` puts the imputed Z on the `reference_n` scale, which
+  assumed `sample_size` was about the Analysis's largest tag N. On real data it often is not:
+  OGS-00033's GCST90239668 records 99,432 and stores N of 1,286 to 29,612 (median 28,753), so
+  its imputed Z were inflated about 1.86-fold, its imputed hits at 5e-8 rose from 78 to 926,
+  and 491 of them lay more than 1 Mb from any observed hit. Of OGS-00011's 955 flagged
+  Analyses, 128 have their largest N under 0.9 × `sample_size` and 45 under 0.5; 11 have it
+  above 1.1 ×, where `a` was capped at 1 below the top tags. The largest N is read from the
+  stored codes at the completion's start (`store.largest_sample_size`; about 5 minutes on
+  OGS-00011), since no release records it. `effective_n = reference_n × r` follows, so the
+  completed release records each completed Analysis's reference N in a new `analyses.tsv`
+  column, `completion_reference_n`, which ogquery states `effective_n` from where it is
+  positive (it read `sample_size` before, and a release without the column still reads
+  so). The CPRA checkpoint format moves from 8 to 9.
+
+- **Amended in place, 14 December 2026** (#579, owner rulings): two consequences of the
+  amendment above, for the targeted repair of OGS-00011, which replaces its affected
+  Analyses by a splice instead of completing every Analysis again.
+  - A release completed before the ruling records no `completion_reference_n`, and its
+    reference N was each Analysis's `sample_size`. A splice adding an Increment completed
+    under the ruling writes the column for SOURCE's kept rows from exactly that: a kept
+    completed row's `sample_size`, blank otherwise. It computes nothing from the cells, and
+    its lineage entry names the rows. The reverse case is refused (ADR 0112, amended).
+  - An Analysis whose `n` column counts studies has no `sample_size` that describes it, so
+    it is not completed at all (owner, 14 Dec): `complete-hybrid --not-imputed` leaves
+    named Analyses Observed-Only, each with its reason in `provenance.completion.not_imputed`,
+    blank `completed_against` and `completion_reference_n` (spec §12).
+
 What this ADR changes in other documents:
 
 - `docs/spec/store-format.md`: §12.1's binding of the
@@ -64,8 +106,9 @@ without a version move.
    0.4.0 Hybrid splice.
 
 2. **Reference N is the Analysis's recorded `sample_size`** (owner), whatever its
-   `sample_size_kind` (total, case_control, effective or variant_level). There is no new
-   column, and the case-control scale cancels out of the SE. Completion refuses, by name, an
+   `sample_size_kind` (total, case_control, effective or variant_level), **or, for an
+   Analysis that keeps per-variant N, the largest N it stores** (amended 14 December 2026,
+   above). There is no new column, and the case-control scale cancels out of the SE. Completion refuses, by name, an
    Analysis that would receive fills while its `sample_size` is blank or not positive. All
    30,545 Analyses in the 14 0.4.0 Stores have one. For eQTLGen it equals the largest
    observed tag N in all 24 Analyses sampled.
@@ -75,7 +118,9 @@ without a version move.
    - the kernel fits on the reference-N scale: each tag enters as
      `z̃ = z × sqrt(reference_n / n)`, `s̃e = se × sqrt(n / reference_n)`, and the elastic net
      weights it by `a = min(1, n / reference_n)`. `n` is the tag's source N where a Ragged N
-     plane exists and `reference_n` otherwise, so without one the fit is today's. The rest of
+     plane exists, or a Dense or Hybrid Dense Component keeps the Analysis's column of its
+     `n` grid (#587, amended below), and `reference_n` otherwise, so without one the fit is
+     today's. The rest of
      the kernel (`poly_rescale`, the gate, the clamp and the region cap) is unchanged and
      runs on `z̃`;
    - `beta = z̃_imp × s / sqrt(h × reference_n)`, not divided by the score (dividing by r2

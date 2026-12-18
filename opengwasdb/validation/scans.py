@@ -52,7 +52,7 @@ from opengwasdb.store_reader.encoding.codec import (
     ZOverflowTable,
     positions_flat,
 )
-from opengwasdb.store_reader.encoding.plan import EafBaselineError
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, EafBaselineError
 from opengwasdb.store_reader.encoding.planes import (
     DenseEafPlane,
     DenseSePlane,
@@ -60,6 +60,7 @@ from opengwasdb.store_reader.encoding.planes import (
     RaggedEafPlane,
 )
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
+from opengwasdb.store_reader.stored import optional_array
 from opengwasdb.validation.rule import Kind, Scan, Split, Target, Unreadable, failed_words
 
 log = logging.getLogger(__name__)
@@ -246,7 +247,9 @@ class Block:
     the exception-table rule explains. `mask` is the stored `imputed` plane as
     read, whatever the Completion State; `imputed` is the cells the release flags
     imputed, which only a Reference-Completed component's mask does. `se`, `z`
-    and `n_codes` are read or decoded on first use.
+    and `n_codes` are read or decoded on first use: a sequence window's `n_codes` are its
+    cells', and a Dense band's its rows of the `n` grid, `rows x k` for the `k` Analyses
+    `encoding.n_grid` names (ADR 0117).
     """
 
     offset: int
@@ -270,7 +273,7 @@ class Block:
     #: Decode `z_codes` and `se_codes`; a block built from values holds them as codes.
     z_decoder: Callable[[np.ndarray], np.ndarray] | None = field(default=None, repr=False)
     se_decoder: Callable[[np.ndarray], np.ndarray] | None = field(default=None, repr=False)
-    #: Reads the block's `n` codes, when the component holds a sample-size plane.
+    #: Reads the block's `n` codes, when the component holds a sample-size plane or grid.
     read_n: Callable[[], np.ndarray] | None = field(default=None, repr=False)
     #: Reads the block's exact SEs, when the component carries `se_exact` (an
     #: Increment's, spec §2c).
@@ -494,6 +497,8 @@ class _Opened(NamedTuple):
     eaf_codec: StoreCodec
     se_codec: StoreCodec
     z_codec: StoreCodec
+    #: The per-variant N grid, where the plan declares one (ADR 0117).
+    n_grid: Any | None
 
     @classmethod
     def of(cls, group: Any, encoding: Any) -> _Opened:
@@ -508,6 +513,7 @@ class _Opened(NamedTuple):
             StoreCodec(encoding, eaf_exceptions=EafExceptionTable.open(group)),
             StoreCodec(encoding, se_exceptions=SeExceptionTable.open(group)),
             StoreCodec(encoding, z_overflow=ZOverflowTable.open(group)),
+            None if encoding.n_grid is None else optional_array(group, N_GRID_ARRAY),
         )
 
 
@@ -616,9 +622,16 @@ class _DenseGrid:
             z_decoder=partial(self._z, r0, r1),
             se_decoder=partial(_dense_band_se, self, eaf=eaf, eaf_failure=failure, r0=r0, r1=r1),
             read_se_exact=None if opened.se_exact is None else partial(self._se_exact, r0, r1),
+            read_n=None if opened.n_grid is None else partial(self._n_grid, r0, r1),
             eaf_span=span,
             eaf_taken=band.taken,
         )
+
+    def _n_grid(self, r0: int, r1: int) -> np.ndarray:
+        """One band's rows of the N grid, read in this process."""
+        grid = self.opened.n_grid
+        assert grid is not None
+        return np.asarray(grid[r0:r1])
 
     def _se_exact(self, r0: int, r1: int) -> np.ndarray:
         """One band's exact SEs, read in this process."""

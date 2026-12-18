@@ -18,7 +18,7 @@ storage-shape difference this module has no need to know about.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -31,6 +31,7 @@ from opengwasdb.build.phenotype_sd import usable_sample_sizes
 from opengwasdb.completion.checkpoint import (
     BLOCK_FILL_DTYPE,
     BLOCK_SKIP_DTYPE,
+    SCORING_METHODS,
     BlockCompletionResult,
     OwnedFrequencies,
     QualityRow,
@@ -106,6 +107,8 @@ class BlockAnalysisResult:
     fills: np.ndarray
     n_missing: int
     below_floor: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
+    #: Whether its fills were scored (`_scored_fills`), which `completion_quality` records.
+    scored: bool = False
 
 
 def _region_capped_array(
@@ -137,7 +140,8 @@ def _region_capped_array(
 @dataclass(frozen=True)
 class FillScoring:
     """What a 0.4.0 completion scores one Analysis's fills in one block with: the
-    Analysis's reference N (its recorded ``sample_size``, ruling 2), the block's
+    Analysis's reference N (its largest stored N, or its recorded ``sample_size`` where it
+    keeps none; ruling 2, #587), the block's
     score basis (`opengwasdb.completion.r2_score`), and the Analysis's observed MAF
     floor, below which a target gets no fill (`store.observed_maf_floor`, #565)."""
 
@@ -188,14 +192,16 @@ class ScoringPlan:
     @classmethod
     def read(
         cls, analyses: Iterable[tuple[int, Analysis]], panel: OpenedPanel | None,
-        floors: ObservedMafFloors,
+        floors: ObservedMafFloors, largest: Mapping[int, float],
     ) -> ScoringPlan:
         """``analyses`` are the ``(analysis_index, Analysis)`` that would receive fills;
         ``panel`` is the inventory the gate verified (None: a panel it holds none of);
-        ``floors`` every Analysis's, from its layout's observed frequencies."""
+        ``floors`` every Analysis's, from its layout's observed frequencies; ``largest``
+        the largest N each Analysis that keeps per-variant N stores, its reference N (#587),
+        over every component of the release."""
         to_complete = list(analyses)
         return cls(
-            reference_sample_sizes(to_complete), PanelSampleCounts.of_panel(panel),
+            reference_sample_sizes(to_complete, largest), PanelSampleCounts.of_panel(panel),
             floors.subset(index for index, _ in to_complete),
         )
 
@@ -423,7 +429,7 @@ def _scored_fills(
     fills["r2_code"] = codes[keep]
     return BlockAnalysisResult(
         pearson_r=float(corr), fills=fills, n_missing=len(candidates) - len(fills),
-        below_floor=observed.below_floor,
+        below_floor=observed.below_floor, scored=True,
     )
 
 
@@ -705,6 +711,44 @@ def _nothing_to_fit(
     )
 
 
+def read_with_sample_sizes(
+    ai: int, block_id: str, observed: tuple[np.ndarray, np.ndarray, np.ndarray],
+    reference_n: ReferenceSampleSizes, logger: logging.Logger,
+) -> ObservedRead:
+    """A reader's read of Analysis ``ai`` in a block whose source keeps its per-variant N:
+    its Z, SE and each row's stored N (NaN where none), with a tag whose N is missing
+    given the Analysis's reference N (`tag_sample_sizes`), and how many were logged per
+    (Analysis, block) while preparing the fit, so a stand-in N is never silent. That
+    counts substitutions, not fits: the kernel may still skip the block. An Analysis
+    without a reference N keeps its stored N: it is fitted only where it has fills to
+    fit, and refused there (§12.2)."""
+    z_dense, se_dense, n_dense = observed
+    if not reference_n.known(ai):
+        return z_dense, se_dense, n_dense
+    n_ref = reference_n.of(ai)
+    sizes, substituted = tag_sample_sizes(n_dense, z_dense, n_ref)
+    if substituted:
+        logger.warning(
+            "Analysis %d, LD block %s: %d observed tag(s) whose n holds the missing code "
+            "given the Analysis's reference N, %g, as their N while preparing the fit (its "
+            "largest stored N, or its sample_size where it stores none; epic #556, #587)",
+            ai, block_id, substituted, n_ref,
+        )
+    return z_dense, se_dense, sizes
+
+
+def tag_sample_sizes(
+    n_dense: np.ndarray, z_dense: np.ndarray, reference_n: float
+) -> tuple[np.ndarray, int]:
+    """Each block row's N for the reference-N fit: the source N at an observed tag, the
+    Analysis's ``reference_n`` at one whose stored N is missing, NaN elsewhere; and how
+    many tags took the reference N. A source without a per-variant N gives every tag the
+    reference N; a tag of one that keeps N but holds none at that row is given it too,
+    since the kernel refuses a tag with no N, and its reader logs how many it gave."""
+    unknown = np.isfinite(z_dense) & np.isnan(n_dense)
+    return np.where(unknown, reference_n, n_dense), int(np.count_nonzero(unknown))
+
+
 def _analysis_inputs(
     read: ObservedRead, fill_scoring: FillScoring | None
 ) -> tuple[np.ndarray, np.ndarray, FillScoring | None, np.ndarray | None]:
@@ -792,4 +836,9 @@ def _owned_rows(
     fills["z"] = prepared["z"]
     fills["se"] = prepared["se"]
     fills["r2_code"] = prepared["r2_code"]
-    return fills, QualityRow(ai, result.pearson_r, len(fills), n_missing, len(below)), below
+    quality = QualityRow(
+        ai, result.pearson_r, len(fills), n_missing, len(below),
+        n_observed=int(np.count_nonzero(~missing)),
+        r2_pred_scoring=SCORING_METHODS[1] if result.scored else None,
+    )
+    return fills, quality, below
