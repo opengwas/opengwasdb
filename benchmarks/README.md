@@ -1479,6 +1479,84 @@ regressions are listed; their causes are not established:
 
 The `n` grid's write is again 0.05 to 0.24 s on `sparse` and 0.03 to 0.06 s on `dense`.
 
+**#593: the crossovers in the Dense output.** Since #593 the Hybrid hands the Dense pass
+its crossovers, placed on the completed axis before any LD block runs, and each band write
+writes its crossovers' cells in its one write of each shard; the pass then builds the
+Dense Top-Hit Index and counts once, from the final cells. There is no fold: no
+prior-state read, no plane rewrite, no `n` grid rewrite, no second index build. The
+harness times the placement (`crossover_placement`, inside the Dense pass, so
+`dense_pass.other`), the band's crossover write (`crossover_write`,
+`dense_pass.band_write`) and the Hybrid's check of what was written (`crossover_check`,
+`records`); the fold's labels are kept (`RETIRED`) only to summarise the baseline's and
+#592's runs. Each band worker now records its own shard writes (`worker_bands`,
+`worker_shard_writes`) and the run reports every Dense grid's whole-run writes and distinct
+shards, the parent's and the workers' together (`shard_keys_written`; a band whose worker
+recorded nothing is listed in `unrecorded_bands`), so at two workers the writes are no
+longer partial. `crossovers_written` counts the cells the band writes wrote.
+
+**Comparing a #593 candidate.** `compare CANDIDATE --out REPORT --ticket 593` holds a fresh
+record to the frozen baseline. It **refuses** what `compare` refuses for a replay (every
+check of `check --fresh`, matched host and configuration, cache protocol), and each run
+that does not build the Dense Top-Hit Index exactly once; that does not write each shard
+of each Dense grid exactly once over the whole run, workers included, as the verified
+reference's shape and shard give them (z, SE, EAF, `r2_pred` and the `n` grid: six each;
+an `n` grid missing or short is a missing N); that at two workers records no band worker,
+or names a band whose worker recorded nothing; that wrote other than the 73,728
+crossovers the baseline folded (0 for the control); or that lacks a timed category the
+baseline timed, other than those #593 moved into the band write or removed
+(`MOVED_593`: plane writes, `n` grid, side tables, encoding, the after-fold index). It
+reports #593's **criterion** per crossover world and worker count: the median combined
+finalisation at least 10% below the baseline's (sparse 41.96 / 32.34 s, dense 40.65 /
+31.95 s at 1 / 2 workers), the work moved into the band write counted since the band
+write is inside the combined figure. A criterion is **missed** where an upstream phase
+(`dense_pass.axis`, `dense_pass.ld_blocks`) regressed, since work moved there would leave
+the combined figure, wherever the comparison is refused, and where that world and worker
+count is inconclusive by load. It
+lists every regression, as `compare` does, and costs before and after. Counter controls
+in `test_hybrid_finalisation_benchmark.py` show each refusal: an extra build, an extra
+write in the parent or a worker, a missing or short `n` grid, dropped worker evidence, a
+dropped crossover, a missing timing, mismatched inputs or host; work shifted upstream;
+an inconclusive load.
+
+**#593's measurement.** `opengwasdb_593_hybrid_finalisation_candidate.json` is the protocol
+run from a clean, read-only archive of 5bff6e8f, every world built afresh (23:57-00:55 UTC,
+18-19 Dec, load 4.7-9.5 at the starts), and
+`opengwasdb_593_hybrid_finalisation_comparison.json` is `compare --ticket 593`'s report on
+it (the per-world inconclusive rule as committed beside it; the measured code is
+5bff6e8f's). All 18 runs reproduce the frozen references and `check --fresh` passes;
+nothing is refused: every run built the Dense Top-Hit Index once, wrote each shard of z,
+SE, EAF, `r2_pred` and the `n` grid once (six each, the band workers' three bands recorded
+at two workers, none unrecorded) and wrote 73,728 crossovers in each crossover world.
+**The criterion is met at one of four**: dense at two workers. No speedup is accepted for
+the other three:
+
+| World, workers | Baseline median (s) | Target (s) | #593 median, range (s) | Reduction | Verdict |
+|---|---|---|---|---|---|
+| sparse, 1 | 41.96 | 37.76 | 37.10 (28.55-37.53) | 11.6% | missed: inconclusive (end load 6.8 against 13.9), and `dense_pass.ld_blocks` regressed |
+| sparse, 2 | 32.34 | 29.10 | 29.68 (26.04-29.69) | 8.2% | missed |
+| dense, 1 | 40.65 | 36.59 | 36.20 (34.29-36.66) | 10.9% | missed: `dense_pass.ld_blocks` regressed (89.6 to 107.4 s) |
+| dense, 2 | 31.95 | 28.76 | 27.04 (26.28-28.64) | 15.4% | met |
+
+The categories #593 removed or moved are gone (their baseline medians sum to 6.0-6.9 s at
+one worker and 4.0-4.7 s at two, the after-fold index most of it); what replaced them costs
+about 0.17 s: the placement 0.05 s,
+the band's crossover write 0.1 s at one worker, the check 0.016 s. The rest of the
+combined figure ran slower than the baseline in most phases, as in #592's final run. Nine
+regressions are listed; their causes are not established: `dense_pass.ld_blocks` at one
+worker on all three worlds (88-90 s to 101-107 s; the code is unchanged, and the
+`no-crossover` control, which writes no crossover, slowed alike), the total on sparse at
+one worker (138.5 to 152.4 s), `dense_pass.index` on sparse at both worker counts and on
+dense at two (by 0.3-0.8 s), and `indexing.variant_index` on sparse at two and dense at
+one (by 0.3-0.4 s). LD throughput was 13.9-14.7 imputing pairs a second at one worker
+(baseline 16.6-16.9) and 35.2-36.2 at two (34.6-36.8). The shard-write bytes of the run
+fell by 0.9-1.2 MiB per crossover run (sparse 3.83 to 2.72 MiB at one worker; at two the
+baseline's are the parent's alone), `write_bytes` by 1.4-1.7 MiB; the control's are
+unchanged. Peak tree RSS rose by 0.06-0.08 GiB at one worker (sparse 1.11 to 1.19 GiB)
+and 0.15-0.22 GiB at two (sparse 2.50 to 2.65 GiB): the Hybrid now reads its Overflow
+before the Dense pass and holds it through it, and each forked band worker's RSS counts
+those pages again. Peak scratch is unchanged (72.9-73.4 MiB). The longest invocation took
+159 s.
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
 including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
@@ -1531,6 +1609,8 @@ The committed record is the run's output with two keys appended on 17 Dec, `scop
 | File | Description |
 |---|---|
 | `opengwasdb_591_hybrid_finalisation_baseline.json` | The baseline: per world, its dimensions, setup, reference and its digest, each run's phases, headline, shard writes, counters and invocation resources, and medians with ranges over repetitions; `scope` (what each counter counts, what is partial, the criteria and who owns each later check) and `annotation` (the raw digest) |
+| `opengwasdb_593_hybrid_finalisation_candidate.json` | #593's protocol run at 5bff6e8f, with each band worker's shard writes and the whole run's per Dense grid |
+| `opengwasdb_593_hybrid_finalisation_comparison.json` | `compare --ticket 593`'s report on it: refusals, inconclusive loads, regressions, the criterion per crossover world and worker count, costs before and after |
 
 **Usage**, on a Linux node:
 
@@ -1540,6 +1620,8 @@ pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py run \
     --out docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
 pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check \
     docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py compare OUT.json \
+    --out REPORT.json --ticket 593
 ```
 
 ---

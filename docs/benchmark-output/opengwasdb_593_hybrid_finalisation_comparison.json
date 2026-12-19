@@ -1,0 +1,3365 @@
+{
+  "scope": "approves nothing by itself: it says whether a #593 candidate is comparable with the frozen baseline and its answers the baseline's; whether every run built the Dense Top-Hit Index once, wrote every Dense grid shard once (the band workers' writes included), wrote every crossover the baseline folded and timed every category the baseline timed but those #593 moved; whether each crossover world met #593's combined-finalisation criterion at each worker count; and it lists regressions and costs before and after. A criterion is met only where the comparison is not refused and its world and worker count are not inconclusive",
+  "refused": [],
+  "inconclusive": [
+    "sparse at 1 worker(s): median loadavg_end 6.83 against the baseline's 13.89, beyond 2.0x; rerun paired",
+    "no-crossover at 1 worker(s): median loadavg_start 5.69 against the baseline's 11.46, beyond 2.0x; rerun paired",
+    "no-crossover at 1 worker(s): median loadavg_end 6.31 against the baseline's 14.48, beyond 2.0x; rerun paired"
+  ],
+  "regressions": [
+    "sparse at 1 worker(s): (total) median 138.473 -> 152.446 s, slower by more than 13.847 s",
+    "sparse at 1 worker(s): dense_pass.index median 5.146 -> 5.928 s, slower by more than 0.515 s",
+    "sparse at 1 worker(s): dense_pass.ld_blocks median 89.655 -> 106.114 s, slower by more than 8.965 s",
+    "sparse at 2 worker(s): dense_pass.index median 3.303 -> 3.692 s, slower by more than 0.330 s",
+    "sparse at 2 worker(s): indexing.variant_index median 1.806 -> 2.217 s, slower by more than 0.300 s",
+    "dense at 1 worker(s): dense_pass.ld_blocks median 89.622 -> 107.395 s, slower by more than 8.962 s",
+    "dense at 1 worker(s): indexing.variant_index median 1.700 -> 2.028 s, slower by more than 0.300 s",
+    "dense at 2 worker(s): dense_pass.index median 3.065 -> 3.378 s, slower by more than 0.306 s",
+    "no-crossover at 1 worker(s): dense_pass.ld_blocks median 88.212 -> 101.294 s, slower by more than 8.821 s"
+  ],
+  "criteria": {
+    "sparse at 1 worker(s)": {
+      "baseline_median_s": 41.96,
+      "candidate_median_s": 37.105,
+      "target_s": 37.764,
+      "reduction": 0.1157,
+      "baseline_range_s": {
+        "min": 34.757,
+        "median": 41.96,
+        "max": 43.438,
+        "n": 3
+      },
+      "candidate_range_s": {
+        "min": 28.545,
+        "median": 37.105,
+        "max": 37.53,
+        "n": 3
+      },
+      "upstream_regressions": [
+        "sparse at 1 worker(s): dense_pass.ld_blocks median 89.655 -> 106.114 s, slower by more than 8.965 s"
+      ],
+      "met": false,
+      "inconclusive": [
+        "sparse at 1 worker(s): median loadavg_end 6.83 against the baseline's 13.89, beyond 2.0x; rerun paired"
+      ]
+    },
+    "sparse at 2 worker(s)": {
+      "baseline_median_s": 32.338,
+      "candidate_median_s": 29.681,
+      "target_s": 29.104,
+      "reduction": 0.0822,
+      "baseline_range_s": {
+        "min": 30.173,
+        "median": 32.338,
+        "max": 33.999,
+        "n": 3
+      },
+      "candidate_range_s": {
+        "min": 26.042,
+        "median": 29.681,
+        "max": 29.686,
+        "n": 3
+      },
+      "upstream_regressions": [],
+      "met": false,
+      "inconclusive": []
+    },
+    "dense at 1 worker(s)": {
+      "baseline_median_s": 40.652,
+      "candidate_median_s": 36.201,
+      "target_s": 36.587,
+      "reduction": 0.1095,
+      "baseline_range_s": {
+        "min": 38.019,
+        "median": 40.652,
+        "max": 42.061,
+        "n": 3
+      },
+      "candidate_range_s": {
+        "min": 34.293,
+        "median": 36.201,
+        "max": 36.66,
+        "n": 3
+      },
+      "upstream_regressions": [
+        "dense at 1 worker(s): dense_pass.ld_blocks median 89.622 -> 107.395 s, slower by more than 8.962 s"
+      ],
+      "met": false,
+      "inconclusive": []
+    },
+    "dense at 2 worker(s)": {
+      "baseline_median_s": 31.95,
+      "candidate_median_s": 27.044,
+      "target_s": 28.755,
+      "reduction": 0.1535,
+      "baseline_range_s": {
+        "min": 31.36,
+        "median": 31.95,
+        "max": 32.9,
+        "n": 3
+      },
+      "candidate_range_s": {
+        "min": 26.28,
+        "median": 27.044,
+        "max": 28.638,
+        "n": 3
+      },
+      "upstream_regressions": [],
+      "met": true,
+      "inconclusive": []
+    }
+  },
+  "missed": [
+    "sparse at 1 worker(s)",
+    "sparse at 2 worker(s)",
+    "dense at 1 worker(s)"
+  ],
+  "worlds": {
+    "sparse at 1 worker(s)": {
+      "before": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 34.757,
+            "median": 41.96,
+            "max": 43.438,
+            "n": 3
+          },
+          "(total)": {
+            "min": 133.389,
+            "median": 138.473,
+            "max": 142.084,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 8.578,
+            "median": 8.857,
+            "max": 8.991,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 10.81,
+            "median": 11.769,
+            "max": 12.117,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.054,
+            "median": 0.071,
+            "max": 0.073,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 3.221,
+            "median": 5.146,
+            "max": 5.474,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 87.657,
+            "median": 89.655,
+            "max": 90.054,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.778,
+            "median": 0.804,
+            "max": 0.83,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 4.151,
+            "median": 4.52,
+            "max": 4.87,
+            "n": 3
+          },
+          "encoding": {
+            "min": 0.016,
+            "median": 0.02,
+            "max": 0.02,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.066,
+            "median": 1.081,
+            "max": 1.094,
+            "n": 3
+          },
+          "indexing.dense_after_fold": {
+            "min": 3.516,
+            "median": 5.661,
+            "max": 5.833,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.039,
+            "median": 0.043,
+            "max": 0.048,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.475,
+            "median": 0.509,
+            "max": 0.514,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.728,
+            "median": 1.796,
+            "max": 1.853,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.12,
+            "median": 2.573,
+            "max": 2.686,
+            "n": 3
+          },
+          "n_grid": {
+            "min": 0.036,
+            "median": 0.047,
+            "max": 0.047,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.563,
+            "median": 0.696,
+            "max": 0.731,
+            "n": 3
+          },
+          "plane_writes": {
+            "min": 0.749,
+            "median": 0.913,
+            "max": 1.011,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 1.883,
+            "median": 2.671,
+            "max": 2.718,
+            "n": 3
+          },
+          "records": {
+            "min": 0.063,
+            "median": 0.1,
+            "max": 0.101,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.126,
+            "median": 0.143,
+            "max": 0.146,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.685,
+            "median": 2.766,
+            "max": 2.831,
+            "n": 3
+          },
+          "side_tables": {
+            "min": 0.162,
+            "median": 0.237,
+            "max": 0.244,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.366,
+            "median": 0.372,
+            "max": 0.373,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 89709433.0,
+            "median": 89733922.0,
+            "max": 89755489.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 78877145.0,
+            "median": 78877145.0,
+            "max": 78877145.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 81059840.0,
+            "median": 81063936.0,
+            "max": 81068032.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 4020370.0,
+            "median": 4020370.0,
+            "max": 4020370.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 1957368.0,
+            "median": 1960672.0,
+            "max": 1961613.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 1652322.0,
+            "median": 1652322.0,
+            "max": 1652322.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 1769472.0,
+            "median": 1769472.0,
+            "max": 1769472.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 1514017.0,
+            "median": 1514017.0,
+            "max": 1514017.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 1184395264,
+            "median": 1187766272.0,
+            "max": 1210490880,
+            "n": 3
+          },
+          "reference": {
+            "min": 995766272,
+            "median": 1000435712.0,
+            "max": 1006784512,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76972316,
+            "median": 76972316.0,
+            "max": 76972316,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "after": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 28.545,
+            "median": 37.105,
+            "max": 37.53,
+            "n": 3
+          },
+          "(total)": {
+            "min": 143.239,
+            "median": 152.446,
+            "max": 153.198,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 8.803,
+            "median": 8.86,
+            "max": 8.887,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 7.665,
+            "median": 12.015,
+            "max": 12.265,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.06,
+            "median": 0.068,
+            "max": 0.072,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 4.006,
+            "median": 5.928,
+            "max": 5.999,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 105.834,
+            "median": 106.114,
+            "max": 107.207,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.699,
+            "median": 0.89,
+            "max": 0.906,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 4.565,
+            "median": 4.896,
+            "max": 5.051,
+            "n": 3
+          },
+          "finalise": {
+            "min": 0.876,
+            "median": 1.196,
+            "max": 1.209,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.039,
+            "median": 0.047,
+            "max": 0.051,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.464,
+            "median": 0.55,
+            "max": 0.587,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.75,
+            "median": 2.023,
+            "max": 2.037,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.087,
+            "median": 2.608,
+            "max": 2.672,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.566,
+            "median": 0.771,
+            "max": 0.793,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.438,
+            "median": 2.469,
+            "max": 2.492,
+            "n": 3
+          },
+          "records": {
+            "min": 0.098,
+            "median": 0.116,
+            "max": 0.117,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.124,
+            "median": 0.146,
+            "max": 0.149,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.62,
+            "median": 2.815,
+            "max": 2.857,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.409,
+            "median": 0.452,
+            "max": 0.466,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 86625064.0,
+            "median": 86653319.0,
+            "max": 86655183.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 77649410.0,
+            "median": 77649412.0,
+            "max": 77649412.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 79294464.0,
+            "median": 79298560.0,
+            "max": 79302656.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 2850302.0,
+            "median": 2850302.0,
+            "max": 2850302.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 370245.0,
+            "median": 370248.0,
+            "max": 370518.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 138367.0,
+            "median": 138367.0,
+            "max": 138367.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 147456.0,
+            "median": 147456.0,
+            "max": 147456.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 1258450944,
+            "median": 1275215872.0,
+            "max": 1282977792,
+            "n": 3
+          },
+          "reference": {
+            "min": 998727680,
+            "median": 1006505984.0,
+            "max": 1015627776,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76972316,
+            "median": 76972316.0,
+            "max": 76972316,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "dense_index_builds": [
+        1,
+        1,
+        1
+      ],
+      "grid_shards_expected": {
+        "eaf": 6,
+        "n": 6,
+        "r2_pred": 6,
+        "se": 6,
+        "z": 6
+      },
+      "grid_shards_written": {
+        "0": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "1": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "2": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        }
+      },
+      "worker_bands": {
+        "0": [],
+        "1": [],
+        "2": []
+      }
+    },
+    "sparse at 2 worker(s)": {
+      "before": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 30.173,
+            "median": 32.338,
+            "max": 33.999,
+            "n": 3
+          },
+          "(total)": {
+            "min": 78.321,
+            "median": 82.145,
+            "max": 85.139,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 8.558,
+            "median": 9.339,
+            "max": 9.341,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 4.709,
+            "median": 6.775,
+            "max": 7.355,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.054,
+            "median": 0.058,
+            "max": 0.063,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 2.62,
+            "median": 3.303,
+            "max": 3.405,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 38.809,
+            "median": 40.465,
+            "max": 42.582,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.606,
+            "median": 0.787,
+            "max": 0.824,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 3.651,
+            "median": 4.705,
+            "max": 4.753,
+            "n": 3
+          },
+          "encoding": {
+            "min": 0.02,
+            "median": 0.021,
+            "max": 0.022,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.077,
+            "median": 1.124,
+            "max": 1.135,
+            "n": 3
+          },
+          "indexing.dense_after_fold": {
+            "min": 3.142,
+            "median": 3.456,
+            "max": 3.569,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.035,
+            "median": 0.042,
+            "max": 0.046,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.48,
+            "median": 0.505,
+            "max": 0.513,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.685,
+            "median": 1.806,
+            "max": 1.82,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.621,
+            "median": 2.666,
+            "max": 2.703,
+            "n": 3
+          },
+          "n_grid": {
+            "min": 0.045,
+            "median": 0.046,
+            "max": 0.047,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.713,
+            "median": 0.725,
+            "max": 0.732,
+            "n": 3
+          },
+          "plane_writes": {
+            "min": 0.917,
+            "median": 0.928,
+            "max": 0.987,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.624,
+            "median": 2.788,
+            "max": 2.96,
+            "n": 3
+          },
+          "records": {
+            "min": 0.096,
+            "median": 0.097,
+            "max": 0.101,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.065,
+            "median": 0.108,
+            "max": 0.138,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.785,
+            "median": 2.841,
+            "max": 2.856,
+            "n": 3
+          },
+          "side_tables": {
+            "min": 0.233,
+            "median": 0.236,
+            "max": 0.242,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.329,
+            "median": 0.332,
+            "max": 0.384,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 95970917.0,
+            "median": 96039827.0,
+            "max": 96071323.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 83355352.0,
+            "median": 83355354.0,
+            "max": 83355354.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 81055744.0,
+            "median": 81063936.0,
+            "max": 81068032.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 3465013.0,
+            "median": 3465013.0,
+            "max": 3465013.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 1960570.0,
+            "median": 1960645.0,
+            "max": 1961553.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 1652322.0,
+            "median": 1652322.0,
+            "max": 1652322.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 1765376.0,
+            "median": 1765376.0,
+            "max": 1765376.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 1514017.0,
+            "median": 1514017.0,
+            "max": 1514017.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 2639319040,
+            "median": 2688495616.0,
+            "max": 2698674176,
+            "n": 3
+          },
+          "reference": {
+            "min": 991928320,
+            "median": 1006854144.0,
+            "max": 1010094080,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76972316,
+            "median": 76972316.0,
+            "max": 76972316,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "after": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 26.042,
+            "median": 29.681,
+            "max": 29.686,
+            "n": 3
+          },
+          "(total)": {
+            "min": 77.164,
+            "median": 80.893,
+            "max": 81.211,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 8.765,
+            "median": 8.911,
+            "max": 8.927,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 6.646,
+            "median": 6.658,
+            "max": 6.854,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.068,
+            "median": 0.068,
+            "max": 0.069,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 3.536,
+            "median": 3.692,
+            "max": 3.716,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 42.212,
+            "median": 42.28,
+            "max": 42.765,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.852,
+            "median": 0.868,
+            "max": 0.892,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 4.791,
+            "median": 4.796,
+            "max": 4.825,
+            "n": 3
+          },
+          "finalise": {
+            "min": 0.546,
+            "median": 1.127,
+            "max": 1.143,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.026,
+            "median": 0.051,
+            "max": 0.051,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.368,
+            "median": 0.611,
+            "max": 0.615,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.304,
+            "median": 2.217,
+            "max": 2.255,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.546,
+            "median": 2.637,
+            "max": 2.641,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.563,
+            "median": 0.797,
+            "max": 0.805,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.369,
+            "median": 2.419,
+            "max": 2.524,
+            "n": 3
+          },
+          "records": {
+            "min": 0.116,
+            "median": 0.124,
+            "max": 0.128,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.127,
+            "median": 0.139,
+            "max": 0.147,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 1.644,
+            "median": 2.87,
+            "max": 2.895,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.342,
+            "median": 0.459,
+            "max": 0.474,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 92347346.0,
+            "median": 92349169.0,
+            "max": 92372211.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 81636338.0,
+            "median": 81636338.0,
+            "max": 81636338.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 4096.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 79314944.0,
+            "median": 79314944.0,
+            "max": 79319040.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 2232419.0,
+            "median": 2232419.0,
+            "max": 2232419.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 370396.0,
+            "median": 370419.0,
+            "max": 370553.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 138367.0,
+            "median": 138367.0,
+            "max": 138367.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 143360.0,
+            "median": 147456.0,
+            "max": 147456.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 2837929984,
+            "median": 2840522752.0,
+            "max": 2893123584,
+            "n": 3
+          },
+          "reference": {
+            "min": 999108608,
+            "median": 1008353280.0,
+            "max": 1010241536,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76973079,
+            "median": 76973079.0,
+            "max": 76973079,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "dense_index_builds": [
+        1,
+        1,
+        1
+      ],
+      "grid_shards_expected": {
+        "eaf": 6,
+        "n": 6,
+        "r2_pred": 6,
+        "se": 6,
+        "z": 6
+      },
+      "grid_shards_written": {
+        "0": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "1": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "2": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        }
+      },
+      "worker_bands": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    "dense at 1 worker(s)": {
+      "before": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 38.019,
+            "median": 40.652,
+            "max": 42.061,
+            "n": 3
+          },
+          "(total)": {
+            "min": 138.834,
+            "median": 138.943,
+            "max": 139.822,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 7.26,
+            "median": 8.788,
+            "max": 9.531,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 8.959,
+            "median": 11.259,
+            "max": 12.16,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.056,
+            "median": 0.061,
+            "max": 0.062,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 4.811,
+            "median": 5.473,
+            "max": 5.547,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 89.395,
+            "median": 89.622,
+            "max": 92.272,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.755,
+            "median": 0.759,
+            "max": 0.821,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 4.652,
+            "median": 4.673,
+            "max": 4.9,
+            "n": 3
+          },
+          "encoding": {
+            "min": 0.02,
+            "median": 0.021,
+            "max": 0.027,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.092,
+            "median": 1.096,
+            "max": 1.103,
+            "n": 3
+          },
+          "indexing.dense_after_fold": {
+            "min": 4.765,
+            "median": 5.531,
+            "max": 5.697,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.037,
+            "median": 0.041,
+            "max": 0.041,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.429,
+            "median": 0.463,
+            "max": 0.527,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.554,
+            "median": 1.7,
+            "max": 1.857,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.564,
+            "median": 2.66,
+            "max": 2.69,
+            "n": 3
+          },
+          "n_grid": {
+            "min": 0.023,
+            "median": 0.027,
+            "max": 0.028,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.686,
+            "median": 0.698,
+            "max": 0.721,
+            "n": 3
+          },
+          "plane_writes": {
+            "min": 0.284,
+            "median": 0.31,
+            "max": 0.323,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.686,
+            "median": 2.691,
+            "max": 2.862,
+            "n": 3
+          },
+          "records": {
+            "min": 0.091,
+            "median": 0.098,
+            "max": 0.15,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.119,
+            "median": 0.121,
+            "max": 0.122,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.763,
+            "median": 2.808,
+            "max": 2.818,
+            "n": 3
+          },
+          "side_tables": {
+            "min": 0.144,
+            "median": 0.146,
+            "max": 0.156,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.292,
+            "median": 0.339,
+            "max": 0.365,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 78357353.0,
+            "median": 78378176.0,
+            "max": 78405032.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 78412923.0,
+            "median": 78412929.0,
+            "max": 78412930.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 80519168.0,
+            "median": 80527360.0,
+            "max": 80531456.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 3634683.0,
+            "median": 3634683.0,
+            "max": 3634683.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 1403649.0,
+            "median": 1404105.0,
+            "max": 1404411.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 1407961.0,
+            "median": 1407961.0,
+            "max": 1407961.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 1495040.0,
+            "median": 1495040.0,
+            "max": 1495040.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 1269678.0,
+            "median": 1269678.0,
+            "max": 1269678.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 1114931200,
+            "median": 1123000320.0,
+            "max": 1138552832,
+            "n": 3
+          },
+          "reference": {
+            "min": 941846528,
+            "median": 958418944.0,
+            "max": 975314944,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76744625,
+            "median": 76744627.0,
+            "max": 76744627,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "after": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 34.293,
+            "median": 36.201,
+            "max": 36.66,
+            "n": 3
+          },
+          "(total)": {
+            "min": 143.762,
+            "median": 152.547,
+            "max": 153.722,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 6.47,
+            "median": 8.844,
+            "max": 8.951,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 11.522,
+            "median": 11.531,
+            "max": 11.596,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.068,
+            "median": 0.07,
+            "max": 0.085,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 5.885,
+            "median": 5.892,
+            "max": 5.947,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 102.999,
+            "median": 107.395,
+            "max": 108.218,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.87,
+            "median": 0.887,
+            "max": 0.904,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 3.569,
+            "median": 4.631,
+            "max": 4.985,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.12,
+            "median": 1.137,
+            "max": 1.148,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.045,
+            "median": 0.045,
+            "max": 0.05,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.564,
+            "median": 0.597,
+            "max": 0.628,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.972,
+            "median": 2.028,
+            "max": 2.059,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.548,
+            "median": 2.614,
+            "max": 2.616,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.759,
+            "median": 0.8,
+            "max": 0.803,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 1.734,
+            "median": 2.354,
+            "max": 2.465,
+            "n": 3
+          },
+          "records": {
+            "min": 0.109,
+            "median": 0.113,
+            "max": 0.121,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.052,
+            "median": 0.125,
+            "max": 0.139,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.858,
+            "median": 2.899,
+            "max": 3.013,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.304,
+            "median": 0.437,
+            "max": 0.458,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 75881426.0,
+            "median": 75885642.0,
+            "max": 75889658.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 77411899.0,
+            "median": 77411899.0,
+            "max": 77411899.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 79036416.0,
+            "median": 79036416.0,
+            "max": 79040512.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 2691307.0,
+            "median": 2691307.0,
+            "max": 2691307.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 369014.0,
+            "median": 369721.0,
+            "max": 369800.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 138345.0,
+            "median": 138345.0,
+            "max": 138345.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 147456.0,
+            "median": 147456.0,
+            "max": 147456.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 1194274816,
+            "median": 1196822528.0,
+            "max": 1201082368,
+            "n": 3
+          },
+          "reference": {
+            "min": 954351616,
+            "median": 959893504.0,
+            "max": 968077312,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76744627,
+            "median": 76744627.0,
+            "max": 76744627,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "dense_index_builds": [
+        1,
+        1,
+        1
+      ],
+      "grid_shards_expected": {
+        "eaf": 6,
+        "n": 6,
+        "r2_pred": 6,
+        "se": 6,
+        "z": 6
+      },
+      "grid_shards_written": {
+        "0": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "1": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "2": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        }
+      },
+      "worker_bands": {
+        "0": [],
+        "1": [],
+        "2": []
+      }
+    },
+    "dense at 2 worker(s)": {
+      "before": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 31.36,
+            "median": 31.95,
+            "max": 32.9,
+            "n": 3
+          },
+          "(total)": {
+            "min": 83.665,
+            "median": 84.031,
+            "max": 84.394,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 8.551,
+            "median": 8.683,
+            "max": 9.257,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 5.863,
+            "median": 6.02,
+            "max": 7.199,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.054,
+            "median": 0.063,
+            "max": 0.137,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 3.038,
+            "median": 3.065,
+            "max": 3.306,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 42.943,
+            "median": 43.048,
+            "max": 43.399,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.773,
+            "median": 0.794,
+            "max": 0.82,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 4.471,
+            "median": 4.725,
+            "max": 4.863,
+            "n": 3
+          },
+          "encoding": {
+            "min": 0.02,
+            "median": 0.021,
+            "max": 0.022,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.101,
+            "median": 1.124,
+            "max": 1.134,
+            "n": 3
+          },
+          "indexing.dense_after_fold": {
+            "min": 3.135,
+            "median": 3.463,
+            "max": 3.485,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.042,
+            "median": 0.044,
+            "max": 0.044,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.463,
+            "median": 0.516,
+            "max": 0.525,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.738,
+            "median": 1.763,
+            "max": 1.771,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.611,
+            "median": 2.767,
+            "max": 2.798,
+            "n": 3
+          },
+          "n_grid": {
+            "min": 0.025,
+            "median": 0.028,
+            "max": 0.029,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.672,
+            "median": 0.726,
+            "max": 0.823,
+            "n": 3
+          },
+          "plane_writes": {
+            "min": 0.315,
+            "median": 0.317,
+            "max": 0.352,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.656,
+            "median": 2.795,
+            "max": 2.796,
+            "n": 3
+          },
+          "records": {
+            "min": 0.084,
+            "median": 0.103,
+            "max": 0.108,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.114,
+            "median": 0.133,
+            "max": 0.135,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.841,
+            "median": 2.933,
+            "max": 2.935,
+            "n": 3
+          },
+          "side_tables": {
+            "min": 0.137,
+            "median": 0.141,
+            "max": 0.151,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.344,
+            "median": 0.357,
+            "max": 0.379,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 83443188.0,
+            "median": 83456859.0,
+            "max": 83471828.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 82875616.0,
+            "median": 82875616.0,
+            "max": 82875640.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 80515072.0,
+            "median": 80531456.0,
+            "max": 80539648.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 3124800.0,
+            "median": 3124800.0,
+            "max": 3124800.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 1403303.0,
+            "median": 1403860.0,
+            "max": 1404036.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 1407961.0,
+            "median": 1407961.0,
+            "max": 1407961.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 1490944.0,
+            "median": 1490944.0,
+            "max": 1490944.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 1269678.0,
+            "median": 1269678.0,
+            "max": 1269678.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 2400690176,
+            "median": 2425372672.0,
+            "max": 2430910464,
+            "n": 3
+          },
+          "reference": {
+            "min": 950808576,
+            "median": 957480960.0,
+            "max": 958504960,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76744625,
+            "median": 76744625.0,
+            "max": 76744627,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "after": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 26.28,
+            "median": 27.044,
+            "max": 28.638,
+            "n": 3
+          },
+          "(total)": {
+            "min": 61.209,
+            "median": 76.555,
+            "max": 80.347,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 6.997,
+            "median": 8.462,
+            "max": 8.803,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 5.656,
+            "median": 5.716,
+            "max": 6.077,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.062,
+            "median": 0.072,
+            "max": 0.075,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 3.141,
+            "median": 3.378,
+            "max": 3.559,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 27.932,
+            "median": 41.049,
+            "max": 42.906,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.646,
+            "median": 0.848,
+            "max": 0.87,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 3.346,
+            "median": 3.739,
+            "max": 4.972,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.132,
+            "median": 1.157,
+            "max": 1.182,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.047,
+            "median": 0.051,
+            "max": 0.052,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.574,
+            "median": 0.594,
+            "max": 0.631,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.892,
+            "median": 1.976,
+            "max": 2.256,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.552,
+            "median": 2.562,
+            "max": 2.6,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.715,
+            "median": 0.788,
+            "max": 0.833,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.418,
+            "median": 2.504,
+            "max": 2.668,
+            "n": 3
+          },
+          "records": {
+            "min": 0.104,
+            "median": 0.107,
+            "max": 0.116,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.124,
+            "median": 0.134,
+            "max": 0.141,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.837,
+            "median": 2.851,
+            "max": 2.883,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.42,
+            "median": 0.435,
+            "max": 0.469,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 80214357.0,
+            "median": 80362680.0,
+            "max": 80388712.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 81384936.0,
+            "median": 81384938.0,
+            "max": 81384938.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 79036416.0,
+            "median": 79040512.0,
+            "max": 79044608.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 2173647.0,
+            "median": 2173647.0,
+            "max": 2173647.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 369798.0,
+            "median": 369827.0,
+            "max": 369899.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 138345.0,
+            "median": 138345.0,
+            "max": 138345.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 143360.0,
+            "median": 143360.0,
+            "max": 147456.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 2606280704,
+            "median": 2661318656.0,
+            "max": 2681618432,
+            "n": 3
+          },
+          "reference": {
+            "min": 951742464,
+            "median": 955752448.0,
+            "max": 966500352,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76745374,
+            "median": 76745374.0,
+            "max": 76745374,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "dense_index_builds": [
+        1,
+        1,
+        1
+      ],
+      "grid_shards_expected": {
+        "eaf": 6,
+        "n": 6,
+        "r2_pred": 6,
+        "se": 6,
+        "z": 6
+      },
+      "grid_shards_written": {
+        "0": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "1": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "2": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        }
+      },
+      "worker_bands": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    "no-crossover at 1 worker(s)": {
+      "before": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 35.266,
+            "median": 36.18,
+            "max": 37.22,
+            "n": 3
+          },
+          "(total)": {
+            "min": 132.067,
+            "median": 132.933,
+            "max": 133.91,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 8.477,
+            "median": 8.59,
+            "max": 8.841,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 11.953,
+            "median": 12.389,
+            "max": 13.089,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.053,
+            "median": 0.058,
+            "max": 0.059,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 5.295,
+            "median": 5.397,
+            "max": 5.449,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 87.85,
+            "median": 88.212,
+            "max": 88.275,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.745,
+            "median": 0.778,
+            "max": 0.788,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 4.449,
+            "median": 4.68,
+            "max": 4.788,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.074,
+            "median": 1.092,
+            "max": 1.131,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.033,
+            "median": 0.047,
+            "max": 0.048,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.594,
+            "median": 0.647,
+            "max": 0.66,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.745,
+            "median": 1.888,
+            "max": 1.896,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.594,
+            "median": 2.728,
+            "max": 2.755,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.759,
+            "median": 0.772,
+            "max": 0.834,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.307,
+            "median": 2.403,
+            "max": 2.487,
+            "n": 3
+          },
+          "records": {
+            "min": 0.016,
+            "median": 0.02,
+            "max": 0.021,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.118,
+            "median": 0.138,
+            "max": 0.14,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.869,
+            "median": 2.888,
+            "max": 2.923,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.339,
+            "median": 0.364,
+            "max": 0.367,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 60495600.0,
+            "median": 60501589.0,
+            "max": 60516359.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 77682613.0,
+            "median": 77682614.0,
+            "max": 77682614.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 79306752.0,
+            "median": 79306752.0,
+            "max": 79314944.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 1874327.0,
+            "median": 1874327.0,
+            "max": 1874327.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 281971.0,
+            "median": 281992.0,
+            "max": 282108.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 56248.0,
+            "median": 56248.0,
+            "max": 56248.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 57344.0,
+            "median": 57344.0,
+            "max": 57344.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 1181405184,
+            "median": 1192509440.0,
+            "max": 1200099328,
+            "n": 3
+          },
+          "reference": {
+            "min": 997167104,
+            "median": 1006460928.0,
+            "max": 1007296512,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76404792,
+            "median": 76404793.0,
+            "max": 76480057,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "after": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 29.29,
+            "median": 35.277,
+            "max": 36.845,
+            "n": 3
+          },
+          "(total)": {
+            "min": 101.56,
+            "median": 145.296,
+            "max": 147.944,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 5.809,
+            "median": 8.726,
+            "max": 8.785,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 7.3,
+            "median": 12.051,
+            "max": 12.245,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.067,
+            "median": 0.071,
+            "max": 0.078,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 5.445,
+            "median": 5.468,
+            "max": 5.508,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 66.46,
+            "median": 101.294,
+            "max": 102.314,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.66,
+            "median": 0.874,
+            "max": 0.926,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 3.594,
+            "median": 4.86,
+            "max": 5.023,
+            "n": 3
+          },
+          "finalise": {
+            "min": 0.584,
+            "median": 1.133,
+            "max": 1.133,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.034,
+            "median": 0.052,
+            "max": 0.053,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.51,
+            "median": 0.692,
+            "max": 0.721,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.439,
+            "median": 2.115,
+            "max": 2.145,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.511,
+            "median": 2.608,
+            "max": 2.624,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.618,
+            "median": 0.79,
+            "max": 0.907,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 1.726,
+            "median": 2.418,
+            "max": 2.428,
+            "n": 3
+          },
+          "records": {
+            "min": 0.017,
+            "median": 0.023,
+            "max": 0.023,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.052,
+            "median": 0.137,
+            "max": 0.159,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.782,
+            "median": 2.858,
+            "max": 2.863,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.317,
+            "median": 0.318,
+            "max": 0.452,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 60185544.0,
+            "median": 60237131.0,
+            "max": 60241597.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 77682614.0,
+            "median": 77682616.0,
+            "max": 77682616.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 79306752.0,
+            "median": 79310848.0,
+            "max": 79319040.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 1874327.0,
+            "median": 1874327.0,
+            "max": 1874327.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 278393.0,
+            "median": 278861.0,
+            "max": 279070.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 56248.0,
+            "median": 56248.0,
+            "max": 56248.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 57344.0,
+            "median": 57344.0,
+            "max": 57344.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 1240662016,
+            "median": 1256210432.0,
+            "max": 1259790336,
+            "n": 3
+          },
+          "reference": {
+            "min": 1000296448,
+            "median": 1017573376.0,
+            "max": 1024360448,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76291898,
+            "median": 76404794.0,
+            "max": 76518016,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "dense_index_builds": [
+        1,
+        1,
+        1
+      ],
+      "grid_shards_expected": {
+        "eaf": 6,
+        "n": 6,
+        "r2_pred": 6,
+        "se": 6,
+        "z": 6
+      },
+      "grid_shards_written": {
+        "0": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "1": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "2": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        }
+      },
+      "worker_bands": {
+        "0": [],
+        "1": [],
+        "2": []
+      }
+    },
+    "no-crossover at 2 worker(s)": {
+      "before": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 28.334,
+            "median": 29.514,
+            "max": 29.809,
+            "n": 3
+          },
+          "(total)": {
+            "min": 78.338,
+            "median": 79.378,
+            "max": 80.214,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 8.576,
+            "median": 8.854,
+            "max": 8.929,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 6.335,
+            "median": 7.312,
+            "max": 7.663,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.057,
+            "median": 0.057,
+            "max": 0.061,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 3.239,
+            "median": 3.331,
+            "max": 3.349,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 41.01,
+            "median": 41.428,
+            "max": 41.476,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.809,
+            "median": 0.832,
+            "max": 0.846,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 4.694,
+            "median": 4.768,
+            "max": 4.959,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.078,
+            "median": 1.158,
+            "max": 1.202,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.036,
+            "median": 0.044,
+            "max": 0.047,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.643,
+            "median": 0.656,
+            "max": 0.671,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.823,
+            "median": 1.845,
+            "max": 1.888,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.648,
+            "median": 2.712,
+            "max": 2.754,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.749,
+            "median": 0.757,
+            "max": 0.773,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.497,
+            "median": 2.515,
+            "max": 2.532,
+            "n": 3
+          },
+          "records": {
+            "min": 0.019,
+            "median": 0.022,
+            "max": 0.028,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.119,
+            "median": 0.13,
+            "max": 0.141,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.883,
+            "median": 2.887,
+            "max": 2.89,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.344,
+            "median": 0.382,
+            "max": 0.473,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 63408780.0,
+            "median": 63419975.0,
+            "max": 63422232.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 79952259.0,
+            "median": 79952259.0,
+            "max": 79952259.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 79306752.0,
+            "median": 79306752.0,
+            "max": 79314944.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 1341281.0,
+            "median": 1341281.0,
+            "max": 1341281.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 282203.0,
+            "median": 282241.0,
+            "max": 282279.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 56248.0,
+            "median": 56248.0,
+            "max": 56248.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 57344.0,
+            "median": 57344.0,
+            "max": 57344.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 2434793472,
+            "median": 2643275776.0,
+            "max": 2644361216,
+            "n": 3
+          },
+          "reference": {
+            "min": 994275328,
+            "median": 1004490752.0,
+            "max": 1006313472,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76442425,
+            "median": 76480057.0,
+            "max": 76517689,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "after": {
+        "time_s": {
+          "(combined finalisation)": {
+            "min": 29.181,
+            "median": 29.27,
+            "max": 30.803,
+            "n": 3
+          },
+          "(total)": {
+            "min": 79.17,
+            "median": 79.805,
+            "max": 81.956,
+            "n": 3
+          },
+          "dense_pass.axis": {
+            "min": 8.903,
+            "median": 8.932,
+            "max": 8.936,
+            "n": 3
+          },
+          "dense_pass.band_write": {
+            "min": 6.383,
+            "median": 6.929,
+            "max": 7.318,
+            "n": 3
+          },
+          "dense_pass.finalise": {
+            "min": 0.075,
+            "median": 0.076,
+            "max": 0.081,
+            "n": 3
+          },
+          "dense_pass.index": {
+            "min": 3.333,
+            "median": 3.337,
+            "max": 3.551,
+            "n": 3
+          },
+          "dense_pass.ld_blocks": {
+            "min": 41.057,
+            "median": 41.632,
+            "max": 42.217,
+            "n": 3
+          },
+          "dense_pass.merge": {
+            "min": 0.854,
+            "median": 0.876,
+            "max": 0.882,
+            "n": 3
+          },
+          "dense_pass.other": {
+            "min": 4.702,
+            "median": 4.923,
+            "max": 4.956,
+            "n": 3
+          },
+          "finalise": {
+            "min": 1.112,
+            "median": 1.12,
+            "max": 1.222,
+            "n": 3
+          },
+          "indexing.hit_counts": {
+            "min": 0.041,
+            "median": 0.055,
+            "max": 0.055,
+            "n": 3
+          },
+          "indexing.overflow": {
+            "min": 0.709,
+            "median": 0.721,
+            "max": 0.802,
+            "n": 3
+          },
+          "indexing.variant_index": {
+            "min": 1.805,
+            "median": 2.022,
+            "max": 2.278,
+            "n": 3
+          },
+          "mapping": {
+            "min": 2.595,
+            "median": 2.633,
+            "max": 2.673,
+            "n": 3
+          },
+          "overflow_rebuild": {
+            "min": 0.849,
+            "median": 1.033,
+            "max": 1.057,
+            "n": 3
+          },
+          "prior_reads": {
+            "min": 2.442,
+            "median": 2.463,
+            "max": 2.735,
+            "n": 3
+          },
+          "records": {
+            "min": 0.018,
+            "median": 0.02,
+            "max": 0.021,
+            "n": 3
+          },
+          "setup": {
+            "min": 0.137,
+            "median": 0.141,
+            "max": 0.141,
+            "n": 3
+          },
+          "shared_tables": {
+            "min": 2.866,
+            "median": 2.9,
+            "max": 2.974,
+            "n": 3
+          },
+          "unattributed": {
+            "min": 0.391,
+            "median": 0.442,
+            "max": 0.501,
+            "n": 3
+          }
+        },
+        "io_bytes": {
+          "run.rchar": {
+            "min": 63057987.0,
+            "median": 63080978.0,
+            "max": 63081265.0,
+            "n": 3
+          },
+          "run.wchar": {
+            "min": 79963073.0,
+            "median": 79963073.0,
+            "max": 79963073.0,
+            "n": 3
+          },
+          "run.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "run.write_bytes": {
+            "min": 79327232.0,
+            "median": 79327232.0,
+            "max": 79327232.0,
+            "n": 3
+          },
+          "run.shard_write_bytes": {
+            "min": 1341281.0,
+            "median": 1341281.0,
+            "max": 1341281.0,
+            "n": 3
+          },
+          "fold.rchar": {
+            "min": 278894.0,
+            "median": 279105.0,
+            "max": 279203.0,
+            "n": 3
+          },
+          "fold.wchar": {
+            "min": 56248.0,
+            "median": 56248.0,
+            "max": 56248.0,
+            "n": 3
+          },
+          "fold.read_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          },
+          "fold.write_bytes": {
+            "min": 57344.0,
+            "median": 57344.0,
+            "max": 57344.0,
+            "n": 3
+          },
+          "fold.shard_write_bytes": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "n": 3
+          }
+        },
+        "peak_tree_rss_bytes": {
+          "complete": {
+            "min": 2821156864,
+            "median": 2830790656.0,
+            "max": 2862915584,
+            "n": 3
+          },
+          "reference": {
+            "min": 1005449216,
+            "median": 1006686208.0,
+            "max": 1008304128,
+            "n": 3
+          }
+        },
+        "peak_scratch_bytes": {
+          "complete": {
+            "min": 76405556,
+            "median": 76480820.0,
+            "max": 76480820,
+            "n": 3
+          },
+          "reference": {
+            "min": 0,
+            "median": 0.0,
+            "max": 0,
+            "n": 3
+          }
+        }
+      },
+      "dense_index_builds": [
+        1,
+        1,
+        1
+      ],
+      "grid_shards_expected": {
+        "eaf": 6,
+        "n": 6,
+        "r2_pred": 6,
+        "se": 6,
+        "z": 6
+      },
+      "grid_shards_written": {
+        "0": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "1": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        },
+        "2": {
+          "eaf": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "n": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "r2_pred": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "se": {
+            "writes": 6,
+            "distinct": 6
+          },
+          "z": {
+            "writes": 6,
+            "distinct": 6
+          }
+        }
+      },
+      "worker_bands": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      }
+    }
+  }
+}

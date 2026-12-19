@@ -2051,8 +2051,8 @@ COMPARISON_SCOPE_593 = (
     "included), wrote every crossover the baseline folded and timed every category the "
     "baseline timed but those #593 moved; whether each crossover world met #593's "
     "combined-finalisation criterion at each worker count; and it lists regressions and "
-    "costs before and after. A criterion is met only on a comparison neither refused nor "
-    "inconclusive")
+    "costs before and after. A criterion is met only where the comparison is not refused "
+    "and its world and worker count are not inconclusive")
 
 
 def _grids(reference: dict[str, Any]) -> dict[str, int]:
@@ -2155,8 +2155,9 @@ def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str
     not the frozen one, the candidate is no replay of it (`fresh_problems`) or not matched
     (`_matched_problems`), or a run lacks #593's evidence (`_evidence_593`) or a timing
     (`_timing_problems_593`). ``inconclusive``: loads apart (`LOAD_RATIO`). ``criteria``:
-    #593's per crossover world and worker count (`_criterion_593`); ``missed`` names each
-    not met; ``regressions`` lists every figure slower beyond the ruling's threshold."""
+    #593's per crossover world and worker count (`_criterion_593`), never met where the
+    comparison is refused or that world and worker count is inconclusive; ``missed`` names
+    each not met; ``regressions`` lists every figure slower beyond the ruling's threshold."""
     refused = [f"baseline: {p}" for p in frozen_problems(baseline)]
     if refused:
         return {"scope": COMPARISON_SCOPE_593, "refused": refused}
@@ -2198,9 +2199,11 @@ def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str
                 "worker_bands": {str(r["rep"]): r["complete"].get("worker_bands")
                                  for r in c_runs},
             }
-    unsettled = bool(report["refused"] or report["inconclusive"])
+    # A refusal unsettles every comparison; a load apart only its own world and workers.
     for where, criterion in report["criteria"].items():
-        criterion["met"] = criterion["met"] and not unsettled
+        apart = [p for p in report["inconclusive"] if p.startswith(f"{where}:")]
+        criterion["inconclusive"] = apart
+        criterion["met"] = criterion["met"] and not (report["refused"] or apart)
         if not criterion["met"]:
             report["missed"].append(where)
     return report

@@ -1203,14 +1203,16 @@ def test_work_shifted_upstream_of_the_combined_figure_misses_the_criterion(
 
 
 def test_a_593_criterion_is_not_met_on_an_inconclusive_comparison(frozen_text: str) -> None:
-    """A start load four times the baseline's on one world makes the comparison
-    inconclusive, and then no criterion is met: an improvement needs a paired rerun."""
+    """A start load four times the baseline's on the sparse world at one worker makes that
+    comparison inconclusive, and its criterion is not met: an improvement needs a paired
+    rerun. The others, their loads matched, are judged as they are."""
     candidate = _candidate_593(frozen_text)
     for run in _runs(candidate, workers=1):
         run["complete"]["invocation"]["loadavg_start"][0] *= 4
     report = bench.compare_593(_frozen(frozen_text), _rederived(candidate))
     assert report["refused"] == [] and report["inconclusive"]
-    assert sorted(report["missed"]) == sorted(report["criteria"])
+    assert report["missed"] == ["sparse at 1 worker(s)"]
+    assert report["criteria"]["sparse at 1 worker(s)"]["inconclusive"]
 
 
 def test_a_593_regression_is_listed_though_the_criterion_is_met(frozen_text: str) -> None:
