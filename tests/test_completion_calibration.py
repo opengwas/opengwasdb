@@ -1719,6 +1719,8 @@ def test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws() -> None:
     out = _summarize(_targets(rows), draws=1000)
     m = out["measures"]["corrected/scattered/variable_n/full"]
     assert m["coverage_mid"]["n"] == 200 and m["gates"]["T5_mid"]["enough"] is True, "fixture"
+    for s in SCHEMES_:
+        assert all(out["contribution"][s][k]["estimable"] for k in "AB"), "fixture: A and B"
     assert {t: m[t] for t in ("T1", "T2", "T3", "T4", "T5_high", "T5_mid", "T5")} == dict.fromkeys(
         ("T1", "T2", "T3", "T4", "T5_high", "T5_mid", "T5"), "pass")
     assert out["verdict"]["verdict"] == "PASS", out["verdict"]
@@ -1817,8 +1819,9 @@ def test_no_pass_without_class_b_s_judged_predictions_in_every_scheme() -> None:
     reference N or with a score in a band reported only (25/254). Its identity comparisons
     stand (the controls were shown identical), but B fed no judged gate of the verdict's
     full-N population: its requirement is unmet and the verdict never PASS, though every
-    pooled gate passes. With B's own judged fills in the pool, it is met and the verdict
-    passes."""
+    pooled gate passes; with 20 draws, not the approved 1,000, the tolerances are the only
+    other requirement unmet. With B's own judged fills in the pool (`_passing`'s Analysis
+    2) it is met: `test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws`."""
     rows = [{**r, "klass": "A"} for s in SCHEMES_ for rule in ("corrected", "old")
             for r in _passing(s, rule)]
     thin = [{"scheme": s, "rule": rule, "klass": "B", "ai": 8, "block_id": "1/b8",
@@ -1826,7 +1829,7 @@ def test_no_pass_without_class_b_s_judged_predictions_in_every_scheme() -> None:
              **extra}
             for s in SCHEMES_ for rule in ("corrected", "old") for k in range(5)
             for extra in ({"n_obs": 1_000.0}, {"code": 25, "row": 9_200 + k})]
-    out = _summarize(_targets([*rows, *thin]), draws=1000)
+    out = _summarize(_targets([*rows, *thin]), draws=20)
     for s in SCHEMES_:
         assert out["measures"][f"corrected/{s}/B/low"]["filled"] == 5, "fixture: B at N/10"
         assert out["measures"][f"corrected/{s}/B/full"]["filled"] == 5, "fixture: B at 0.098"
@@ -1836,12 +1839,8 @@ def test_no_pass_without_class_b_s_judged_predictions_in_every_scheme() -> None:
     assert {t: out["verdict"]["evidence"][t] for t in ("T1", "T2", "T3", "T4", "T5")} == (
         dict.fromkeys(("T1", "T2", "T3", "T4", "T5"), "pass"))
     assert out["verdict"]["controls_identical"] is True
-    assert out["verdict"]["unmet"] == ["class_b_informative"]
+    assert out["verdict"]["unmet"] == ["class_b_informative", "tolerances_approved"]
     assert out["verdict"]["verdict"] == "INCONCLUSIVE"
-
-    mixed = [r for s in SCHEMES_ for rule in ("corrected", "old") for r in _passing(s, rule)]
-    out = _summarize(_targets(mixed), draws=1000)
-    assert out["verdict"]["unmet"] == [] and out["verdict"]["verdict"] == "PASS"
 
 
 def test_an_interval_with_an_undefined_or_nonfinite_draw_is_incomplete() -> None:
