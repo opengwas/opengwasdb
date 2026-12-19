@@ -1084,6 +1084,34 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
         _require_written(dense, selection)
 
 
+@pytest.mark.parametrize(("scored", "observed_code"), [(True, 255), (False, 0)])
+def test_a_crossover_over_an_observed_cell_is_refused(scored: bool, observed_code: int) -> None:
+    """A band's crossover meeting a cell its band holds observed -- no fill in its mask
+    (no score in a 0.4.0 `r2_pred`, flag 0 in a 0.3 `imputed`) and a value -- is refused
+    by row: a crossover never has a second owner (#593). Over a fill or a missing cell it
+    counts what it replaced, per Analysis, and those skipped below the floor."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion.crossover_cells import CrossoverError
+    from opengwasdb.layouts.dense.complete import _replaced
+
+    mask = "r2_pred" if scored else "imputed"
+    fill = 40 if scored else 1
+    codec = SimpleNamespace(plan=SimpleNamespace(se=SimpleNamespace(is_residual=False)))
+    skips = SimpleNamespace(skipped=lambda rows, cols: rows == 12)
+    plan = SimpleNamespace(scored=scored, mask=mask, skips=skips, codec=codec, n_analyses=3)
+    z = np.array([[np.nan, 1.5, np.nan], [2.0, np.nan, np.nan]], dtype=np.float32)
+    codes = {mask: np.array([[observed_code, fill, observed_code],
+                             [observed_code, observed_code, observed_code]], dtype=np.uint8)}
+    rows, local = np.array([10, 11, 12]), np.array([0, 1, 1])
+    record = _replaced(plan, z, codes, rows, local, np.array([1, 1, 2]))
+    assert [record.imputed.tolist(), record.missing.tolist(), record.skipped.tolist()] == [
+        [0, 1, 0], [0, 1, 1], [0, 0, 1]]
+    assert record.n_cells == 3 and record.written_se is None
+    with pytest.raises(CrossoverError, match="row 11 meets an observed cell"):
+        _replaced(plan, z, codes, np.array([10, 11]), np.array([0, 1]), np.array([1, 0]))
+
+
 def test_a_completion_without_crossovers_writes_none_and_indexes_once(tmp_path: Path) -> None:
     """The no-crossover control: the LD panel adds no Overflow variant, so the Dense pass is
     given crossovers and writes none; its records hold no `crossover_overwritten`; the

@@ -1914,11 +1914,12 @@ def _partition_problems(run_: dict[str, Any], found: dict[str, int],
 
 
 def _timing_problems(b_runs: list[dict[str, Any]], run_: dict[str, Any], rep: str,
-                     ) -> list[str]:
+                     moved: tuple[str, ...] = ()) -> list[str]:
     """Every category the baseline's runs timed, timed in this run at a positive time,
-    and none the baseline has not: a timing missing or empty is an evidence gap."""
-    wanted = sorted({c for r in b_runs for c in r["complete"]["summary"]})
-    summary = run_["complete"]["summary"]
+    and none the baseline has not: a timing missing or empty is an evidence gap. The
+    ``moved`` categories (#593's `MOVED_593`) may be absent, and are not judged."""
+    wanted = sorted({c for r in b_runs for c in r["complete"]["summary"]} - set(moved))
+    summary = {c: f for c, f in run_["complete"]["summary"].items() if c not in moved}
     problems = []
     missing, extra = sorted(set(wanted) - set(summary)), sorted(set(summary) - set(wanted))
     if missing or extra:
@@ -2111,23 +2112,6 @@ def _evidence_593(run_: dict[str, Any], where: str, grids: dict[str, int],
     return problems
 
 
-def _timing_problems_593(b_runs: list[dict[str, Any]], run_: dict[str, Any], rep: str,
-                         ) -> list[str]:
-    """`_timing_problems`, less the categories #593 moved (`MOVED_593`): every other
-    category the baseline timed is timed, at a positive time, and none is new."""
-    wanted = sorted({c for r in b_runs for c in r["complete"]["summary"]} - set(MOVED_593))
-    summary = {c: f for c, f in run_["complete"]["summary"].items() if c not in MOVED_593}
-    problems = []
-    missing, extra = sorted(set(wanted) - set(summary)), sorted(set(summary) - set(wanted))
-    if missing or extra:
-        problems.append(f"{rep}: timed categories lack {missing} and add {extra}")
-    empty = sorted(c for c in set(wanted) & set(summary)
-                   if not (_number(summary[c].get("wall_s")) and summary[c]["wall_s"] > 0))
-    if empty:
-        problems.append(f"{rep}: categories {empty} timed at no time")
-    return problems
-
-
 def _criterion_593(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
                    where: str) -> dict[str, Any]:
     """#593's criterion for one crossover world and worker count: the candidate's median
@@ -2154,10 +2138,11 @@ def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str
     """``candidate`` held to the frozen ``baseline`` for #593. ``refused``: the baseline is
     not the frozen one, the candidate is no replay of it (`fresh_problems`) or not matched
     (`_matched_problems`), or a run lacks #593's evidence (`_evidence_593`) or a timing
-    (`_timing_problems_593`). ``inconclusive``: loads apart (`LOAD_RATIO`). ``criteria``:
-    #593's per crossover world and worker count (`_criterion_593`), never met where the
-    comparison is refused or that world and worker count is inconclusive; ``missed`` names
-    each not met; ``regressions`` lists every figure slower beyond the ruling's threshold."""
+    (`_timing_problems`, less `MOVED_593`). ``inconclusive``: loads apart (`LOAD_RATIO`).
+    ``criteria``: #593's per crossover world and worker count (`_criterion_593`), never
+    met where the comparison is refused or that world and worker count is inconclusive;
+    ``missed`` names each not met; ``regressions`` lists every figure slower beyond the
+    ruling's threshold."""
     refused = [f"baseline: {p}" for p in frozen_problems(baseline)]
     if refused:
         return {"scope": COMPARISON_SCOPE_593, "refused": refused}
@@ -2182,8 +2167,8 @@ def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str
             crossovers = int(next(iter(folded)))
             for run_ in c_runs:
                 refused += _evidence_593(run_, where, grids, crossovers)
-                refused += _timing_problems_593(b_runs, run_, f"{where}, repetition "
-                                                f"{run_['rep']}")
+                refused += _timing_problems(b_runs, run_, f"{where}, repetition "
+                                            f"{run_['rep']}", MOVED_593)
             report["inconclusive"] += _load_problems(b_runs, c_runs, where)
             report["regressions"] += _regressions(b_runs, c_runs, where)
             if crossovers:

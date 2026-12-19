@@ -144,7 +144,12 @@ from opengwasdb.encoding import (
     write_eaf_baseline,
     write_eaf_reference,
 )
-from opengwasdb.encoding.association_codec import CellValues, Placement, log_se_out_of_range
+from opengwasdb.encoding.association_codec import (
+    CellValues,
+    Encoded,
+    Placement,
+    log_se_out_of_range,
+)
 from opengwasdb.encoding.codec import (
     SideTables,
     encode_sample_sizes,
@@ -507,7 +512,7 @@ def start_dense_completion(
     also_stored: Mapping[int, float] | None = None,
     crossovers: CrossoverSource | None = None,
 ) -> CompletionResult:
-    """Run the Dense writer with verified references shared by its Hybrid caller.
+    """Run the Dense writer with verified references and crossovers its Hybrid caller shares.
 
     ``checkpoint_params`` are what the caller adds to the checkpoint's `build_params.json`:
     the dbSNP files it pins, and a Hybrid's own record (`HYBRID_COMPLETION_KEY`).
@@ -522,10 +527,6 @@ def start_dense_completion(
     grid, a Hybrid's Overflow: an Analysis's floor is of everything it observes (#565).
     ``also_stored`` is, likewise, the largest N each Analysis stores there: its reference N
     is the largest it stores anywhere (#587).
-
-    ``crossovers`` places a Hybrid's crossovers on the completed axis once it is built; the
-    band write writes each over what the fills left, before any plane is written, so the
-    Top-Hit Index is built once, from the final cells (#593).
 
     Standalone runs pin the named table for resume, and so does a Hybrid's.
     """
@@ -2344,23 +2345,40 @@ def _write_crossovers(
     plane of the band is written (#593), and return the band's side tables with them and
     what they replaced; None for a pass given no crossovers.
 
-    What each replaced is read from the codes, as the band would have written them: imputed
-    where its mask holds a fill, else missing (``z``, the band's values, is NaN there), and
-    of those the cells skipped below the floor; with their SE codes, for a residual plane. A
-    cell holding an observation is refused: a crossover never has a second owner. Each
-    crossover is then coded as an observation decoded from the source (`carried`) under the
-    band's own codec, its EAF with it, its score code 255 (or flag 0), its exact SE beside
-    an Increment's plane and its N in the `n` grid, and each side table's entry for the cell
-    becomes its own."""
+    What each replaced is read from the codes, as the band would have written them
+    (`_replaced`). Each crossover is then coded as an observation decoded from the source
+    under the band's own codec (`_coded_crossovers`), and its codes, its exact SE, its N
+    and each side table's entry for its cell become its own (`_patch_codes`)."""
     crossovers = plan.crossovers
     if crossovers is None:
         return tables, None
-    residual = plan.codec.plan.se.is_residual
     at = crossovers.within(r0, r1)
     if at.start == at.stop:
-        return tables, Overwritten.zeros(plan.n_analyses, residual=residual)
+        return tables, Overwritten.zeros(plan.n_analyses, residual=plan.codec.plan.se.is_residual)
     rows, cols = crossovers.rows[at], crossovers.columns[at]
     local = rows - r0
+    replaced = _replaced(plan, z, codes, rows, local, cols)
+    encoded = _coded_crossovers(plan, crossovers, at)
+    _patch_codes(plan, codes, crossovers, at, local, encoded)
+    written_se = None
+    if plan.codec.plan.se.is_residual:
+        written_se = SeExceptionCounts.zeros(plan.n_analyses)
+        written_se.add(encoded.se, cols, np.zeros(len(rows), dtype=np.uint8))
+    return (
+        with_cells_replaced(tables, rows, cols, plan.n_analyses, encoded.tables),
+        replace(replaced, written_se=written_se),
+    )
+
+
+def _replaced(
+    plan: _BandPlan, z: np.ndarray, codes: dict[str, np.ndarray], rows: np.ndarray,
+    local: np.ndarray, cols: np.ndarray,
+) -> Overwritten:
+    """Per Analysis, the cells the crossovers at ``(rows, cols)`` (``local`` in the band)
+    replace: imputed where the band's mask holds a fill, else missing (``z``, the band's
+    values, is NaN there), and of those the cells skipped below the floor; with their SE
+    codes, for a residual plane. A cell holding an observation is refused: a crossover never
+    has a second owner. What the crossovers write is not yet counted (``written_se``)."""
     no_fill = R2_NONE if plan.scored else 0
     imputed = codes[plan.mask][local, cols] != no_fill
     missing = ~imputed & np.isnan(z[local, cols])
@@ -2371,10 +2389,23 @@ def _write_crossovers(
         missing & plan.skips.skipped(rows, cols) if plan.skips is not None
         else np.zeros(len(rows), dtype=bool)
     )
-    replaced_se = written_se = None
-    if residual:
+    replaced_se = None
+    if plan.codec.plan.se.is_residual:
         replaced_se = SeExceptionCounts.zeros(plan.n_analyses)
         replaced_se.add(codes["se"][local, cols], cols, imputed.astype(np.uint8))
+
+    def per_analysis(mask: np.ndarray) -> np.ndarray:
+        return np.bincount(cols[mask], minlength=plan.n_analyses).astype(np.int64)
+
+    return Overwritten(per_analysis(imputed), per_analysis(missing), per_analysis(skipped),
+                       replaced_se, None, len(rows))
+
+
+def _coded_crossovers(plan: _BandPlan, crossovers: CrossoverCells, at: slice) -> Encoded:
+    """The band's crossovers ``at``, coded under its codec as observations decoded from the
+    Ragged source (`carried`: exact under this plan too, #390), their EAF with them where the
+    band carries one; refused unless the band can store every one."""
+    rows, cols = crossovers.rows[at], crossovers.columns[at]
     n = len(rows)
     encoded = plan.codec.encode(
         CellValues(
@@ -2384,7 +2415,6 @@ def _write_crossovers(
         ),
         Placement.pairs(rows, cols, plan.n_analyses),
         where="complete-hybrid, a crossover",
-        # Observations decoded from the Ragged source: exact under this plan too (#390).
         carried=np.ones(n, dtype=bool),
     )
     if not np.all(encoded.storable.stored):
@@ -2392,12 +2422,22 @@ def _write_crossovers(
             f"{int((~encoded.storable.stored).sum()):,} crossover(s) the band cannot store: "
             "the Hybrid judges each before it places it"
         )
+    return encoded
+
+
+def _patch_codes(
+    plan: _BandPlan, codes: dict[str, np.ndarray], crossovers: CrossoverCells, at: slice,
+    local: np.ndarray, encoded: Encoded,
+) -> None:
+    """The band's codes at its crossovers' cells made theirs: z, SE and EAF codes, no score
+    (code 255, §15.1) and no 0.3 flag, the exact SE beside an Increment's plane, and each N
+    the `n` grid keeps in its own Analysis's column."""
+    cols = crossovers.columns[at]
     codes["z"][local, cols] = encoded.z
     codes["se"][local, cols] = encoded.se
     if "eaf" in codes:
         codes["eaf"][local, cols] = encoded.eaf
-    # An observation holds no score (code 255, §15.1) and no 0.3 flag.
-    codes[plan.mask][local, cols] = no_fill
+    codes[plan.mask][local, cols] = R2_NONE if plan.scored else 0
     if SE_EXACT in codes:
         codes[SE_EXACT][local, cols] = crossovers.se[at]
     grid_columns = crossovers.n_columns[at]
@@ -2406,17 +2446,6 @@ def _write_crossovers(
         codes[N_GRID_ARRAY][local[held], grid_columns[held]] = encode_sample_sizes(
             crossovers.n[at][held]
         )
-    if residual:
-        written_se = SeExceptionCounts.zeros(plan.n_analyses)
-        written_se.add(encoded.se, cols, np.zeros(n, dtype=np.uint8))
-    def per_analysis(mask: np.ndarray) -> np.ndarray:
-        return np.bincount(cols[mask], minlength=plan.n_analyses).astype(np.int64)
-
-    return (
-        with_cells_replaced(tables, rows, cols, plan.n_analyses, encoded.tables),
-        Overwritten(per_analysis(imputed), per_analysis(missing), per_analysis(skipped),
-                    replaced_se, written_se, n),
-    )
 
 
 def _require_crossover_sizes(plan: _BandPlan) -> None:
@@ -2590,8 +2619,7 @@ def _write_completed_bands(
     name_row: Callable[[int], str] = str,
     n_workers: int = 1,
     mask: str = "imputed",
-    skips: FloorSkips | None = None,
-    crossovers: CrossoverCells | None = None,
+    skips: FloorSkips | None = None, crossovers: CrossoverCells | None = None,
 ) -> _BandTallies:
     """Write every row band of the completed planes, across the write pool, and
     then the side tables and per-variant arrays the bands' codes need.
@@ -2609,8 +2637,6 @@ def _write_completed_bands(
     here, so that ``completion_quality`` and the arrays are filtered by the
     same act; the band write only checks that the shards it reads honour it.
 
-    ``crossovers`` are a Hybrid's: each band writes its own over the cells its fills left,
-    and every one is written, once (#593).
     """
     root = staged.arrays(mode="a")
     carries_eaf = "eaf" in root and "eaf" in src_root
@@ -2632,13 +2658,10 @@ def _write_completed_bands(
         impute_mask=impute_mask,
         band_rows=completion_band_rows(_dense_shard_rows(staged, effective_chunks)),
         n_variants=n_variants, n_analyses=n_analyses, carries_eaf=carries_eaf,
-        exact=exact, mask=mask, skips=skips,
+        exact=exact, mask=mask, skips=skips, crossovers=crossovers,
         sample_sizes=_carried_sample_sizes(root, src_root, source_encoding),
-        crossovers=crossovers,
     )
-    _require_crossover_sizes(plan)
     tallies, tables = _run_bands(plan, n_workers, name_row)
-    _require_every_crossover_written(plan, tallies)
     _write_side_arrays(root, tables, baseline, coefficients)
     return tallies
 
@@ -2660,7 +2683,10 @@ def _run_bands(
 ) -> tuple[_BandTallies, _BandTables]:
     """Every band across the write pool, its outcome taken in band order: the
     counts added, the side-table entries kept, and the fills a band dropped
-    logged by their variant (D8)."""
+    logged by their variant (D8). A Hybrid's crossovers (``plan.crossovers``) are each
+    written by the band that holds its row, over the cells its fills left, and every one
+    is written, once (#593)."""
+    _require_crossover_sizes(plan)
     tallies = _BandTallies(
         n_missing_off_panel=np.zeros(plan.n_analyses, dtype=np.int64),
         se_out_of_range=np.zeros(plan.n_analyses, dtype=np.int64),
@@ -2687,6 +2713,7 @@ def _run_bands(
         if outcome.n_conflicted_cells:
             _log_conflicting_fills(outcome.dropped, outcome.n_conflicted_cells, name_row)
         log_progress(log, BAND_PHASE, band + 1, n_bands, started, every=max(1, n_bands // 20))
+    _require_every_crossover_written(plan, tallies)
     return tallies, tables
 
 

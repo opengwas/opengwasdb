@@ -547,15 +547,7 @@ def _complete_hybrid(
         # Phase 1: complete the Dense Component via the dense pipeline, its band
         # write writing the panel crossovers (#593).
         dense = _complete_dense_component(
-            src,
-            staged.path,
-            panel,
-            options,
-            genome,
-            naming,
-            gated,
-            dense_pass,
-            crossovers,
+            src, staged.path, panel, options, genome, naming, gated, dense_pass, crossovers
         )
         # Phase 2: the crossovers' records, and the shared union axis rebuilt.
         axis = _remap_shared_axis(dense, crossovers, src)
