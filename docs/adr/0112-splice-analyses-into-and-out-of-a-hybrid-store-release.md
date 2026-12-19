@@ -108,7 +108,13 @@ Where each decision comes from:
      where it does not), so an Increment without SOURCE's `eaf_orientation.analyses` is
      refused by `--plan` and before staging. The writer writes that planned join, once
      each input's manifest still holds what it was planned from, and refuses it
-     otherwise; it never joins a second time.
+     otherwise; it never joins a second time. The planned root evidence must also hold
+     a record for each kept and added Analysis that owes one, by the predicate
+     `validate` uses (`model.analyses.owes_orientation_record`: `eaf_scope=association`
+     with a recorded outcome), so one missing row is refused before staging too, and
+     not only after the surgery, or never under `--defer-proof`. A repair line's
+     `rows_matched` and `rows_unmatched` are both routed rows, as the repair's join
+     counts them, so their sum never exceeds `rows_routed` (`AnalysisRepair`).
   3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
      fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
      other side's keys, where before the add was refused. Only an absent key means that: a

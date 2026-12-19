@@ -150,6 +150,7 @@ from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
 from opengwasdb.model.analyses import (
     COMPLETION_N_BELOW_FLOOR_TOTAL,
     COMPLETION_REFERENCE_N,
+    owes_orientation_record,
     write_analyses,
 )
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
@@ -539,15 +540,19 @@ def plan_splice(
         **union,
     )
     plan = plan if side is None else replace(plan, added_se=_added_se(plan))
-    return replace(plan, provenance=_planned_provenance(plan))
+    return replace(plan, provenance=_planned_provenance(plan, table.rows))
 
 
-def _planned_provenance(plan: SplicePlan) -> dict[str, PlannedProvenance]:
+def _planned_provenance(
+    plan: SplicePlan, source_rows: Sequence[Mapping[str, str]]
+) -> dict[str, PlannedProvenance]:
     """Each manifest's provenance join, resolved against the kept, dropped and added ids
     while planning (#597), by the rules its writing would meet (`_kept_provenance`,
-    `appended_provenance`: the sparse lists, the reconstructed and the refused): a keyed
-    list one input lacks and nothing rebuilds is refused here, before anything is
-    staged, not hours into the surgery."""
+    `appended_provenance`: the sparse lists, the reconstructed and the refused), and the
+    root's orientation evidence held to the spliced Analyses that owe it
+    (`_refuse_unevidenced`): a keyed list one input lacks and nothing rebuilds, or a row
+    an Analysis owes, is refused here, before anything is staged, not hours into the
+    surgery, or never, under `--defer-proof`."""
     import copy
 
     planned = {}
@@ -560,7 +565,39 @@ def _planned_provenance(plan: SplicePlan) -> dict[str, PlannedProvenance]:
             spliced = _added_provenance(spliced, plan, Path(name), added)
         planned[name] = PlannedProvenance(
             held, None if added is None else added.get("provenance", {}), spliced)
+    _refuse_unevidenced(plan, source_rows, planned[ROOT_MANIFEST].spliced)
     return planned
+
+
+def _refuse_unevidenced(
+    plan: SplicePlan, source_rows: Sequence[Mapping[str, str]], spliced: Mapping[str, Any],
+) -> None:
+    """Refuse a joined root `eaf_orientation.analyses` without the record each kept and
+    each added Analysis owes (`owes_orientation_record`, the rule `validate` holds the
+    spliced release to, spec §9.1), naming the input whose record is missing."""
+    held = _evidenced(spliced)
+    kept = set(plan.kept_ids)
+    for side, rows in (("SOURCE", [r for r in source_rows if r["analysis_id"] in kept]),
+                       ("the Increment", [] if plan.add is None else plan.add.table.rows)):
+        if missing := [r["analysis_id"] for r in rows if _unevidenced(r, held)]:
+            raise SpliceError(
+                f"provenance eaf_orientation.analyses holds no record for {missing} of "
+                f"{side}, whose analyses.tsv records an eaf_orientation outcome for "
+                "per-association EAF: the spliced release owes each one (spec §9.1), and "
+                "it is refused before anything is staged, never written without it"
+            )
+
+
+def _evidenced(provenance: Mapping[str, Any]) -> set[str]:
+    """The ids the root's `eaf_orientation.analyses` records, as the schema check holds
+    it (a list of records keyed by `analysis_id`); none where it holds no list."""
+    evidence = provenance.get("eaf_orientation")
+    records = evidence.get("analyses") if isinstance(evidence, Mapping) else None
+    return {r["analysis_id"] for r in records} if isinstance(records, list) else set()
+
+
+def _unevidenced(row: Mapping[str, str], held: set[str]) -> bool:
+    return owes_orientation_record(row) and row["analysis_id"] not in held
 
 
 def _refuse_uncarried_records(root: OpenGWASDBStore, side: ProvenanceSide) -> None:

@@ -1050,6 +1050,9 @@ UNCARRIED: dict[str, tuple[str, str, Callable[[dict[str, Any]], None], str, bool
                               r"flagged \['b'\] is not .* \['b', 'd'\]", False),
     "repair flag not text": ("SOURCE", ROOT, _repair(lambda r: r["flagged"].__setitem__(0, [])),
                              r"flagged is \[\[\], 'd'\], not a list of analysis_ids", False),
+    # The producer's bound: matched and unmatched rows are each among those routed.
+    "repair matches beyond routed": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][1].update(
+        rows_routed=0)), r"'b': 45 matched and 2 unmatched rows exceed the 0 routed", False),
     "repair id twice": ("SOURCE", ROOT, _repair(lambda r: r["analyses"].append(
         dict(r["analyses"][0]))), r"analyses names \['a'\] more than once", False),
     "repair id not held": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][0].update(
@@ -1098,34 +1101,51 @@ def test_an_unknown_per_analysis_record_is_refused_by_name(
     assert not any(tmp_path.iterdir())
 
 
+#: An Increment's root orientation evidence, short: the whole list gone, which nothing says
+#: how to rebuild (ADR 0112 §4), or only the row of `f`, which owes one (spec §9.1).
+SHORT_EVIDENCE = {
+    "whole list": (lambda p: p["eaf_orientation"].pop("analyses"),
+                   "eaf_orientation.analyses holds per-Analysis records in one release and "
+                   "none in the Increment"),
+    "one required row": (lambda p: p["eaf_orientation"].update(analyses=[
+        r for r in p["eaf_orientation"]["analyses"] if r["analysis_id"] != "f"]),
+        "eaf_orientation.analyses holds no record for ['f'] of the Increment"),
+}
+
+
+@pytest.mark.parametrize("short", list(SHORT_EVIDENCE))
 @pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
 def test_a_keyed_list_one_input_lacks_is_refused_by_the_plan_before_staging(
     editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    mode: list[str],
+    mode: list[str], short: str,
 ) -> None:
-    """The join itself is planned (#597): an Increment without the
-    `eaf_orientation.analyses` records SOURCE holds, which nothing says how to rebuild
-    (ADR 0112 §4), is refused by `--plan` and by the write before anything is staged,
-    never found out after hours of surgery."""
+    """The join itself is planned (#597): an Increment without the orientation evidence
+    a spliced Analysis owes, the whole list or one row of it, is refused by `--plan` and
+    by the write before anything is staged, never found out after hours of surgery, or
+    never, under `--defer-proof`. The same command, unedited, plans."""
     from opengwasdb.store.open import OpenGWASDBStore
 
     increment = editable["the Increment"]
     assert _orientation(_manifest(editable["SOURCE"])["provenance"]), "fixture: SOURCE holds"
+    owes = {r["analysis_id"]: (r["eaf_scope"], r["eaf_orientation"])
+            for r in read_analyses(increment / "analyses.tsv").rows}
+    assert owes["f"] == ("association", "passed"), "fixture: f owes orientation evidence"
 
     def staged(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("staging began")
 
     monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
     destination = tmp_path / "out" / "spliced.opengwasdb"
-    with _edited_in_place(increment, ROOT, _in(lambda p: p["eaf_orientation"].pop("analyses"))):
-        result = CliRunner().invoke(app, [
-            "splice-release", str(editable["SOURCE"]), str(destination), "--drop", "a",
-            "--add", str(increment), "--ld-store", f"EUR={LD_STORE}",
-            *_subsets(editable["SOURCE"].parent), *mode,
-        ])
+    command = ["splice-release", str(editable["SOURCE"]), str(destination), "--drop", "a",
+               "--add", str(increment), "--ld-store", f"EUR={LD_STORE}",
+               *_subsets(editable["SOURCE"].parent)]
+    control = CliRunner().invoke(app, [*command, "--plan"])
+    assert control.exit_code == 0, control.output
+    edit, refusal = SHORT_EVIDENCE[short]
+    with _edited_in_place(increment, ROOT, _in(edit)):
+        result = CliRunner().invoke(app, [*command, *mode])
     assert result.exit_code == 1, result.output
-    assert ("eaf_orientation.analyses holds per-Analysis records in one release and none "
-            "in the Increment") in " ".join(result.stderr.split())
+    assert refusal in " ".join(result.stderr.split())
     assert not (tmp_path / "out").exists()
 
 

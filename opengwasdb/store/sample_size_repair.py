@@ -189,13 +189,21 @@ class AnalysisRepair:
 
     def __post_init__(self) -> None:
         """Only an outcome's own counters are set, each a non-negative integer
-        (`OUTCOME_COUNTERS`): a record that says otherwise is not what was found."""
+        (`OUTCOME_COUNTERS`), and no more rows matched and unmatched than were routed, as
+        the join counts them (`_Found`: the agreeing rows, one per cell, and the
+        disagreeing, are among those keyed): a record that says otherwise is not what was
+        found."""
         counted = _counted_by(self.analysis_id, self.outcome)
         wrong = [c for c in RECORD_COUNTERS if not _counts_as(getattr(self, c), c in counted)]
         if wrong:
             raise ValueError(f"{self.analysis_id!r}: {self.outcome} sets {wrong} as "
                              f"{[getattr(self, c) for c in wrong]}; it counts only "
                              f"{list(counted)}, each a non-negative integer")
+        if self.rows_matched + self.rows_unmatched > self.rows_routed:
+            raise ValueError(f"{self.analysis_id!r}: {self.rows_matched} matched and "
+                             f"{self.rows_unmatched} unmatched rows exceed the "
+                             f"{self.rows_routed} routed; each is a routed row that agreed "
+                             "with the cell it met or did not (`_Found`)")
 
     @classmethod
     def from_record(cls, line: Any) -> AnalysisRepair:
