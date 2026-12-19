@@ -1355,8 +1355,12 @@ Each result records its tolerances, its bootstrap draws (1,000) and whether they
 approved ones. Only a protocol sets them; the command line offers neither, and a test
 protocol's other values are recorded as not approved, so its verdict is never PASS.
 
-The verdict is PASS only on complete passing evidence, identical controls, class A's
-evidence in a judged gate in each scheme, approved inputs and approved tolerances. Any fail is FAIL, and anything else
+The verdict is PASS only on complete passing evidence, identical controls, approved
+inputs and approved tolerances, and, in each scheme, an estimable comparison of class A's
+own targets and of class B's own in a judged gate (`class_a_informative`,
+`class_b_informative`): an achieved r2 in a judged band or a beta slope in a judged T4
+range, which one target, or targets imputed alike, never give. B's identity checks stand
+apart from this. Any fail is FAIL, and anything else
 is INCONCLUSIVE, naming each requirement unmet (`unmet`). A FAIL names
 its uncertain measures (intervals reaching the pass region), and those the controls fail
 too (not N-specific). Results are strict JSON: an absent measure is null, never NaN. The verdict

@@ -1532,7 +1532,9 @@ def _passing(scheme: str, rule: str, n_high: int = 400, n_mid: int = 200) -> lis
     """Targets that meet every gate, over 5 blocks and 3 Analyses: ``n_high`` scored 1
     (code 254) whose truth is the fill plus noise of SD 0.3 (achieved about 0.99), and
     ``n_mid`` scored 0.7008 (code 178) achieving about 0.78. SE is the fill's on the
-    reference scale (rho 1), so beta's slope is about 1 and coverage high."""
+    reference scale (rho 1), so beta's slope is about 1 and coverage high. Analyses 0 and 1
+    are class A, whose reference N the correction changed, and Analysis 2 class B: both
+    classes of the verdict's pool feed it."""
     rng = np.random.default_rng([595, len(scheme), len(rule)])
     rows = []
     for k in range(n_high + n_mid):
@@ -1541,6 +1543,7 @@ def _passing(scheme: str, rule: str, n_high: int = 400, n_mid: int = 200) -> lis
         code, r2 = (178, 178 / 254) if mid else (254, 1.0)
         noise = rng.normal(0, 3 * np.sqrt(1 / 0.78 - 1)) if mid else rng.normal(0, 0.3)
         rows.append({"scheme": scheme, "rule": rule, "ai": k % 3, "block_id": f"1/b{k % 5}",
+                     "klass": "B" if k % 3 == 2 else "A",
                      "row": k, "code": code, "fill_z": x * np.sqrt(r2), "z_obs": x + noise,
                      "z_tilde_obs": x + noise, "fill_se": 0.01 / np.sqrt(r2)})
     return rows
@@ -1600,9 +1603,13 @@ def test_no_pass_without_class_a_s_predictions_in_every_scheme() -> None:
 
     The second review's repro: one class-A fill per scheme scored 25/254 (0.098), in a band
     reported only, beside B's 600. It is a prediction, but it enters no T1 band, T2, or the
-    range of T3, T4 or T5, so A still informs no gate: unmet. Moved into the judged 0.95
-    band, the same single fill feeds T1, T2, T3, T4 and T5's high part, and A is met. Each
-    class is also reported in its own cells (protocol §6), A and B apart from the pool."""
+    range of T3, T4 or T5, so A still informs no gate: unmet.
+
+    The third review's repro: the same single fill moved into the judged 0.95 band feeds T1,
+    T3, T4 and T5's high part, but one target has no correlation or slope of its own: A's
+    relationship is not estimable, so still unmet. Five A fills in that band, their z~ not
+    all equal, give A its own achieved r2 there and meet it. Each class is also reported in
+    its own cells (protocol §6), A and B apart from the pool."""
     rows = [{**r, "klass": "B"} for s in SCHEMES_ for rule in ("corrected", "old")
             for r in _passing(s, rule)]
     out = _summarize(_targets(rows), draws=20)
@@ -1610,6 +1617,7 @@ def test_no_pass_without_class_a_s_predictions_in_every_scheme() -> None:
     for s in SCHEMES_:
         assert out["contribution"][s]["A"]["any"] == 0
         assert out["contribution"][s]["B"]["any"] == 600
+        assert out["contribution"][s]["B"]["estimable"] is True
     assert "class_a_informative" in out["verdict"]["unmet"]
 
     lone = [{"scheme": s, "rule": rule, "klass": "A", "ai": 7, "block_id": "1/b9",
@@ -1626,7 +1634,15 @@ def test_no_pass_without_class_a_s_predictions_in_every_scheme() -> None:
     for s in SCHEMES_:
         a = out["contribution"][s]["A"]
         assert {g: a[g] for g in judged} == judged and a["T5_mid"] == 0 and a["any"] == 1
+        assert a["estimable"] is False
         assert out["measures"][f"corrected/{s}/B/full"]["common"] == 600
+    assert "class_a_informative" in out["verdict"]["unmet"]
+    several = [{**r, "row": 9_000 + k, "fill_z": 1.0 + k, "z_obs": 1.1 + k,
+                "z_tilde_obs": 1.1 + k + 0.1 * (k % 2)} for r in high for k in range(5)]
+    out = _summarize(_targets([*rows, *several]), draws=20)
+    for s in SCHEMES_:
+        a = out["contribution"][s]["A"]
+        assert a["T1"] == 5 and a["estimable"] is True
     assert "class_a_informative" not in out["verdict"]["unmet"]
 
     rows = [{**r, "klass": "A" if r["scheme"] == "scattered" else "B"} for r in rows]
@@ -1634,6 +1650,39 @@ def test_no_pass_without_class_a_s_predictions_in_every_scheme() -> None:
     assert out["contribution"]["scattered"]["A"]["any"] == 600
     assert out["contribution"]["scattered"]["B"]["any"] == 0
     assert "class_a_informative" in out["verdict"]["unmet"]
+
+
+def test_no_pass_without_class_b_s_judged_predictions_in_every_scheme() -> None:
+    """The standards review's repro: 600 judged class-A fills per scheme meet every gate,
+    and class B, whose reference N neither rule changed, predicts only at a tenth of its
+    reference N or with a score in a band reported only (25/254). Its identity comparisons
+    stand (the controls were shown identical), but B fed no judged gate of the verdict's
+    full-N population: its requirement is unmet and the verdict never PASS, though every
+    pooled gate passes. With B's own judged fills in the pool, it is met and the verdict
+    passes."""
+    rows = [{**r, "klass": "A"} for s in SCHEMES_ for rule in ("corrected", "old")
+            for r in _passing(s, rule)]
+    thin = [{"scheme": s, "rule": rule, "klass": "B", "ai": 8, "block_id": "1/b8",
+             "row": 9_100 + k, "fill_z": 1.0 + k, "z_obs": 1.0 + k, "z_tilde_obs": 1.2 + k,
+             **extra}
+            for s in SCHEMES_ for rule in ("corrected", "old") for k in range(5)
+            for extra in ({"n_obs": 1_000.0}, {"code": 25, "row": 9_200 + k})]
+    out = _summarize(_targets([*rows, *thin]), draws=1000)
+    for s in SCHEMES_:
+        assert out["measures"][f"corrected/{s}/B/low"]["filled"] == 5, "fixture: B at N/10"
+        assert out["measures"][f"corrected/{s}/B/full"]["filled"] == 5, "fixture: B at 0.098"
+        b = out["contribution"][s]["B"]
+        assert b["any"] == 0 and b["estimable"] is False
+        assert out["contribution"][s]["A"]["estimable"] is True
+    assert {t: out["verdict"]["evidence"][t] for t in ("T1", "T2", "T3", "T4", "T5")} == (
+        dict.fromkeys(("T1", "T2", "T3", "T4", "T5"), "pass"))
+    assert out["verdict"]["controls_identical"] is True
+    assert out["verdict"]["unmet"] == ["class_b_informative"]
+    assert out["verdict"]["verdict"] == "INCONCLUSIVE"
+
+    mixed = [r for s in SCHEMES_ for rule in ("corrected", "old") for r in _passing(s, rule)]
+    out = _summarize(_targets(mixed), draws=1000)
+    assert out["verdict"]["unmet"] == [] and out["verdict"]["verdict"] == "PASS"
 
 
 def test_an_interval_with_an_undefined_or_nonfinite_draw_is_incomplete() -> None:

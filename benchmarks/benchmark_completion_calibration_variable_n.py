@@ -39,7 +39,7 @@ from typing import Any
 import numpy as np
 
 from benchmarks._artifact import package_fingerprint
-from benchmarks._calibration_shared import BINS, band_r2, git_rev
+from benchmarks._calibration_shared import BINS, band_r2, git_rev, squared_correlation
 from benchmarks._variable_n_holdout import (
     OUTCOMES,
     SCHEMES,
@@ -732,21 +732,37 @@ def scheme_measures(
 
 def informative(
     c: np.ndarray, judged: Sequence[float], gates: Mapping[str, Mapping[str, Any]]
-) -> dict[str, dict[str, int]]:
+) -> dict[str, dict[str, Any]]:
     """By class, how many of the targets ``c`` (filled, from the MAF floor) feed each gate
     judged on them: T1 (and T2) through a band judged pass or fail (``judged``), and T3, T4
     and each part of T5 through a predicted-r2 range with enough evidence (``gates``);
     ``any``, those feeding at least one. A target in a band reported only, sparse or
     undefined, or in a range too thin to judge, feeds none: it is a prediction, not
-    evidence."""
-    r2 = c["r2"]
-    fed = {"T1": np.zeros(len(c), dtype=bool)}
-    for lo in judged:
-        fed["T1"] |= (r2 >= lo) & (r2 < BINS[BINS.index(lo) + 1])
+    evidence.
+
+    ``estimable``: whether the class's own targets in those gates relate imputed to true
+    values at all: an achieved r2 (`squared_correlation`) in some judged band, or a beta
+    slope (`beta_summary`) in T4's range when T4 is judged. Each exists by its own
+    definition alone (no threshold of its own): one target, or targets all imputed alike,
+    give neither, so a lone hit in a judged band feeds the pool but shows nothing of its
+    class."""
+    r2, klass = c["r2"], c["klass"]
+    band = {lo: (r2 >= lo) & (r2 < BINS[BINS.index(lo) + 1]) for lo in judged}
+    fed = {"T1": np.logical_or.reduce([np.zeros(len(c), dtype=bool), *band.values()])}
     for g, (lo, hi) in GATE_RANGES.items():
         fed[g] = (r2 >= lo) & (r2 < hi) & bool(gates[g]["enough"])
     fed["any"] = np.logical_or.reduce(list(fed.values()))
-    return {k: {g: int(np.sum(m & (c["klass"] == k))) for g, m in fed.items()}
+
+    def estimable(k: str) -> bool:
+        mine = klass == k
+        if any(np.isfinite(squared_correlation(c["z_tilde_imp"][m], c["z_tilde_obs"][m]))
+               for m in (mine & b for b in band.values())):
+            return True
+        m = mine & fed["T4"]
+        return beta_summary(c["beta_imp"][m], c["beta_obs"][m])["slope"] is not None
+
+    return {k: {**{g: int(np.sum(m & (klass == k))) for g, m in fed.items()},
+                "estimable": estimable(k)}
             for k in ("A", "B", "C")}
 
 
@@ -1022,8 +1038,9 @@ def summarize(
     - Old against corrected on the same targets (`paired_summary`), every cell.
     - Signal errors in every cell, and T6 (`SIGNAL_POPULATION`).
     - By scheme and class, the verdict population's targets feeding each judged gate
-      (``contribution``, `informative`): class A, whose reference N changed, must feed one
-      in every scheme, or the pooled gates say nothing of it.
+      (``contribution``, `informative`): class A, whose reference N changed, and class B,
+      whose did not, must each give an estimable comparison in a judged gate in every
+      scheme, or the pooled gates say nothing of that class.
     - The offered verdict, naming its uncertain failures and unmet requirements, and which
       failures the controls share (not N-specific). ``required_bands`` (by scheme) are the
       verdict's bands that called for the extension, required since."""
@@ -1057,8 +1074,8 @@ def summarize(
     offered = verdict(evidence, controls_identical=controls_identical,
                       inputs_approved=inputs_approved,
                       tolerances_approved=tol.approval["approved"], uncertain=unsure,
-                      requirements={"class_a_informative": all(
-                          c["A"]["any"] > 0 for c in contribution.values())})
+                      requirements={f"class_{k.lower()}_informative": all(
+                          c[k]["estimable"] for c in contribution.values()) for k in "AB"})
     controls_fail = {test for test in tests
                      if worst(measures[f"corrected/{s}/controls/full"][test]
                               for s in SCHEMES) == "fail"}
