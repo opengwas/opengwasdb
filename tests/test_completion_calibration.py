@@ -568,7 +568,9 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
       unfixed replay called identical codes. The study's
       panel has that one block, so there is no control block to show `lown`'s codes
       rising (`reproduced` holds that part): the quality agrees and the refits reproduce,
-      but the regression is not called reproduced on that incomplete evidence;
+      but the regression is not called reproduced on that incomplete evidence, nor
+      without an approved block inventory (``unverified``); `lown`'s block lost its fills,
+      so it is the loss population, Z3's;
     - the inputs are bound to the protocol's frozen regression (`FrozenRegression`): an
       Analysis, control or reference N other than the frozen ones is refused, unrecorded;
     - the rejected block's holdouts are reported by rule and scheme with fill coverage and
@@ -640,11 +642,20 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     result = replay()
     assert result["status"].startswith("sensitivity, outcome-selected")
     assert "verdict" not in json.dumps({k: v for k, v in result.items() if k != "status"})
-    assert result["probe"] == {"dumps": 2, "mismatched": [], "reproduced": True}
+    probe_out = result["probe"]
+    assert {k: probe_out[k] for k in ("dumps", "mismatched", "reproduced")} == {
+        "dumps": 2, "mismatched": [], "reproduced": True}
+    assert probe_out["reference_ns"] == [29_612.0, 99_432.0]
+    assert sorted(probe_out["refits"]) == ["dump0", "dump1"]
+    assert all(len(v) == 2 + 3 + 1 for v in probe_out["refits"].values())
     quality = result["quality"]
     lown = quality["releases"]["lown"]
     assert lown["blocks"]["rejected"] == quality["changed"], "fixture: the gate rejects it"
     assert lown["imputed"]["old"] > 0 and lown["imputed"]["corrected"] == 0
+    assert lown["lost"] == {"rejected": quality["changed"], "undefined_r": []}
+    assert lown["zero_loss"] == []
+    assert quality["reference_n"]["lown"] == {"old": 40_000.0, "corrected": 20_000.0}
+    assert set(quality["replayed"]["lown"]["old"]) == set(quality["changed"])
     assert quality["releases"]["even"]["imputed"]["difference"] == 0
     assert quality["blocks"] == quality["changed"] and quality["pairs"] == 2 * 2 * 1
     assert quality["missing"] == [] and quality["mismatched"] == [] and quality["agree"]
@@ -655,6 +666,7 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     checks = result["reproduction"]["checks"]
     assert checks["quality_agrees"] and checks["refits"] and checks["control_unchanged"]
     assert checks["control_blocks"] is False and result["reproduction"]["reproduced"] is False
+    assert checks["inventory"] is False and result["reproduction"]["unverified"]
     z3 = result["z3"]
     assert z3["undefined_r"] == {"blocks": 0}
     cells = z3["rejected"]["cells"]
@@ -684,6 +696,63 @@ def test_quality_is_reproduced_only_on_every_expected_pair() -> None:
         assert out["agree"] is False and [m["pair"] for m in out["mismatched"]] == [list(k1)]
 
 
+def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: list[str]
+                    ) -> dict:
+    """A replay's quality reconciliation (`quality_reconciliation`) that is the regression
+    ``frozen`` observed, on blocks ``lost`` (``undefined`` of them without r) and control
+    blocks ``controls``: every pair agrees, the Analysis lost exactly its cells there and
+    gained none, the control changed nothing, and on each control block the Analysis's
+    codes rose and the control's stayed. Its replayed r: 0.85 old and 0.6 corrected on a
+    rejected block, none corrected on an undefined one, 0.9 and 0.95 on a control block."""
+    a, c = frozen.analysis, frozen.control
+    rejected = [b for b in lost if b not in undefined]
+    replayed = {"old": {}, "corrected": {}}
+    for b in rejected:
+        replayed["old"][b], replayed["corrected"][b] = 0.85, 0.6
+    for b in undefined:
+        replayed["old"][b], replayed["corrected"][b] = 0.85, None
+    for b in controls:
+        replayed["old"][b], replayed["corrected"][b] = 0.9, 0.95
+    return {
+        "agree": True,
+        "releases": {
+            a: {"blocks": {"rejected": rejected, "undefined_r": list(undefined),
+                           "admitted": [], "unchanged": ["3/k", *controls]},
+                "lost": {"rejected": rejected, "undefined_r": list(undefined)},
+                "zero_loss": [],
+                "imputed": {"old": 25_000, "corrected": 25_000 - frozen.lost_cells,
+                            "difference": -frozen.lost_cells},
+                "count_changed": sorted(lost)},
+            c: {"blocks": {"rejected": [], "undefined_r": [], "admitted": [],
+                           "unchanged": lost},
+                "lost": {"rejected": [], "undefined_r": []}, "zero_loss": [],
+                "imputed": {"old": 900, "corrected": 900, "difference": 0},
+                "count_changed": []},
+        },
+        "control_outcomes": {b: {a: "rose", c: "identical"} for b in controls},
+        "replayed": {a: replayed},
+        "reference_n": {a: {"old": frozen.reference_ns[0], "corrected": frozen.reference_ns[1]}},
+    }
+
+
+def _frozen_probe(account: dict, frozen, dumps: dict[str, str]) -> dict:
+    """The probe's refits (`probe_refits`), reproduced, each dump in ``dumps`` (name: block)
+    refitting at each reference N to the r replayed on its block under the rule of that N,
+    rounded to 3 decimals as `refit.txt` is; none where the replay has none."""
+    replayed, ref_n = account["replayed"][frozen.analysis], account["reference_n"][
+        frozen.analysis]
+    rule_of = {n: rule for rule, n in ref_n.items()}
+
+    def r(block: str, n: float) -> float | None:
+        v = replayed[rule_of[n]][block]
+        return None if v is None else round(v, 3)
+
+    refits = {name: [*(r(b, n) for n in frozen.reference_ns), 0.5, 0.4, 0.3, 0.2]
+              for name, b in dumps.items()}
+    return {"dumps": len(dumps), "mismatched": [], "reproduced": True,
+            "reference_ns": list(frozen.reference_ns), "refits": refits}
+
+
 def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> None:
     """Reproduced is bound to what the AFR comparison observed (protocol §9, the issue):
     GCST90239668 lost 19,783 fills on 18 blocks, 3 without r, gained none, kept every other
@@ -691,59 +760,148 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     codes rose and the control's stayed; the 21 probe dumps refit to refit.txt; and every
     replayed pair agrees. The spec review's repro (one lost fill, one control block, no
     undefined block, no probe) was called reproduced on any change: now each departure
-    is named, and only the whole account is reproduced."""
-    import copy
+    is named, and only the whole account is reproduced.
 
-    from benchmarks._variable_n_plan import PROTOCOL_595
+    The round-1 reviews' repros: those counts held on any blocks the releases and the CLI
+    supplied, and on any dump/table pair. Each block's identity and role, and which dump
+    refits which block, are the owner-approved inventory's (`BlockInventory`); the
+    protocol has none approved, so a real replay matching every count is still not
+    reproduced: it says so (``unverified``), and no inventory is inferred from it. On a
+    synthetic inventory, the same account is reproduced only on its own blocks, and only
+    when each dump's refit equals the r replayed on its block under the rule of each
+    reference N."""
+    import copy
+    import dataclasses
+
+    from benchmarks._variable_n_plan import PROTOCOL_595, BlockInventory
     from benchmarks.benchmark_completion_calibration_variable_n import reproduced
 
-    frozen = PROTOCOL_595.regression
-    assert frozen is not None
-    a, c = frozen.analysis, frozen.control
+    real = PROTOCOL_595.regression
+    assert real is not None and real.inventory is None
+    a, c = real.analysis, real.control
     assert (a, c) == ("GCST90239668", "GCST90239674")
     lost = [f"1/r{k:02d}" for k in range(15)] + ["2/u0", "2/u1", "2/u2"]
-    account = {
-        a: {"blocks": {"rejected": lost[:15], "undefined_r": lost[15:], "admitted": [],
-                       "unchanged": ["3/k"]},
-            "imputed": {"old": 25_000, "corrected": 5_217, "difference": -19_783},
-            "count_changed": sorted(lost)},
-        c: {"blocks": {"rejected": [], "undefined_r": [], "admitted": [], "unchanged": lost},
-            "imputed": {"old": 900, "corrected": 900, "difference": 0}, "count_changed": []},
-    }
-    outcomes = {f"4/c{k}": {a: "rose", c: "identical"} for k in range(3)}
-    probe = {"dumps": 21, "mismatched": [], "reproduced": True}
-    good = reproduced(True, account, outcomes, probe, frozen)
-    assert good["reproduced"] is True and all(good["checks"].values())
+    controls = [f"4/c{k}" for k in range(3)]
+    account = _frozen_account(real, lost, lost[15:], controls)
+    dumps = {f"d{k:02d}": b for k, b in enumerate([*lost, *controls])}
+    probe = _frozen_probe(account, real, dumps)
+    unbound = reproduced(account, probe, real)
+    assert unbound["reproduced"] is False
+    assert {k for k, v in unbound["checks"].items() if not v} == {"inventory"}
+    (why,) = unbound["unverified"]
+    assert why.startswith("inventory: the protocol has no approved block inventory")
 
-    def departs(**change: object) -> dict:
-        args = {"agree": True, "account": copy.deepcopy(account),
-                "outcomes": copy.deepcopy(outcomes), "probe": probe, **change}
-        out = reproduced(args["agree"], args["account"], args["outcomes"], args["probe"],
-                         frozen)
+    frozen = dataclasses.replace(real, inventory=BlockInventory(
+        lost=tuple(lost), undefined=tuple(lost[15:]), controls=tuple(controls),
+        dumps=tuple(dumps.items())))
+    good = reproduced(account, probe, frozen)
+    assert good["reproduced"] is True and all(good["checks"].values()), good
+    assert good["unverified"] == []
+
+    def departs(quality: dict | None = None, probe_: dict | None = None) -> set[str]:
+        out = reproduced(quality or copy.deepcopy(account), probe_ or probe, frozen)
         assert out["reproduced"] is False
         return {k for k, v in out["checks"].items() if not v}
 
-    repro = copy.deepcopy(account)
-    repro[a]["blocks"].update(rejected=["1/r00"], undefined_r=[])
-    repro[a]["imputed"]["difference"], repro[a]["count_changed"] = -1, ["1/r00"]
-    assert departs(account=repro, outcomes={"4/c0": outcomes["4/c0"]}, probe=None) == {
+    def releases(change) -> dict:
+        q = copy.deepcopy(account)
+        change(q["releases"][a], q)
+        return q
+
+    repro = releases(lambda r, q: (
+        r["lost"].update(rejected=["1/r00"], undefined_r=[]),
+        r["imputed"].update(difference=-1), r.update(count_changed=["1/r00"]),
+        q.update(control_outcomes={"4/c0": q["control_outcomes"]["4/c0"]})))
+    assert departs(repro, {**probe, "reproduced": False}) >= {
         "refits", "lost_blocks", "undefined_blocks", "lost_cells", "control_blocks"}
-    assert departs(agree=False) == {"quality_agrees"}
-    assert departs(probe={**probe, "dumps": 20}) == {"refits"}
-    assert departs(probe={**probe, "reproduced": False}) == {"refits"}
-    other = copy.deepcopy(account)
-    other[a]["count_changed"] = sorted([*lost, "3/k"])
-    assert departs(account=other) == {"lost_blocks"}
-    gained = copy.deepcopy(account)
-    gained[a]["blocks"]["admitted"] = ["3/k"]
-    assert departs(account=gained) == {"none_admitted"}
+    assert departs({**account, "agree": False}) == {"quality_agrees"}
+    assert departs(probe_={**probe, "dumps": 20}) == {"refits"}
+    assert departs(probe_={**probe, "reproduced": False}) == {"refits"}
+    assert departs(releases(lambda r, q: r.update(
+        count_changed=sorted([*lost, "3/k"])))) == {"lost_blocks"}
+    assert departs(releases(lambda r, q: r["blocks"].update(admitted=["3/k"]))) == {
+        "none_admitted"}
     moved = copy.deepcopy(account)
-    moved[c]["count_changed"], moved[c]["imputed"]["difference"] = ["1/r00"], -4
-    assert departs(account=moved) == {"control_unchanged"}
+    moved["releases"][c]["count_changed"] = ["1/r00"]
+    moved["releases"][c]["imputed"]["difference"] = -4
+    assert departs(moved) == {"control_unchanged"}
     for by in ({a: "rose", c: "rose"}, {a: "identical", c: "identical"}, {a: "rose"}):
-        assert departs(outcomes={**outcomes, "4/c0": by}) == {"control_blocks"}
-    assert departs(outcomes={}) == {"control_blocks"}
-    assert departs(account={c: account[c]}) >= {"lost_blocks", "lost_cells"}
+        q = copy.deepcopy(account)
+        q["control_outcomes"]["4/c0"] = by
+        assert departs(q) == {"control_blocks"}
+
+    # 18 other blocks lost, with the same counts: not the comparison's.
+    other = [f"9/x{k:02d}" for k in range(18)]
+    swapped = _frozen_account(real, other, other[15:], controls)
+    assert departs(swapped, _frozen_probe(swapped, real, {
+        **{f"d{k:02d}": b for k, b in enumerate(other)},
+        **{f"d{18 + k:02d}": b for k, b in enumerate(controls)}})) >= {
+        "lost_blocks", "undefined_blocks", "refits_replayed"}
+    # Three other valid control blocks, the Analysis's codes rising, the control's not.
+    substitute = copy.deepcopy(account)
+    substitute["control_outcomes"] = {f"5/s{k}": {a: "rose", c: "identical"}
+                                      for k in range(3)}
+    assert departs(substitute) == {"control_blocks"}
+    # A different dump/table pair, reproduced against its own table: its refits are not
+    # the r replayed on the blocks the inventory binds the dumps to.
+    other_pair = copy.deepcopy(probe)
+    other_pair["refits"]["d00"][1] = 0.71
+    assert departs(probe_=other_pair) == {"refits_replayed"}
+    renamed = copy.deepcopy(probe)
+    renamed["refits"]["e00"] = renamed["refits"].pop("d00")
+    assert departs(probe_=renamed) == {"refits_replayed"}
+
+
+def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
+    """The round-1 reviews' repro: a block whose r fell under the gate (0.70647 to 0.69526)
+    with no fill under either rule, its sole candidate under the MAF floor, entered Z3 and
+    the loss tally on its r alone. The loss population (protocol §9, Z3) is the blocks whose
+    gate the corrected rule failed and on which the old rule's release imputed fills and
+    the corrected rule's none; a flip with nothing lost is reported apart (``zero_loss``)."""
+    from benchmarks.benchmark_completion_calibration_variable_n import loss_population
+
+    changes = {"rejected": ["1/a", "1/b"], "undefined_r": ["2/a", "2/b"], "admitted": [],
+               "unchanged": ["3/a"]}
+    old = {("x", "1/a"): (0.8, 12), ("x", "1/b"): (0.70647, 0), ("x", "2/a"): (0.9, 4),
+           ("x", "3/a"): (0.9, 7)}
+    new = {("x", "1/a"): (0.6, 0), ("x", "1/b"): (0.69526, 0), ("x", "2/a"): (None, 0),
+           ("x", "2/b"): (None, 0), ("x", "3/a"): (0.95, 9)}
+    out = loss_population(changes, old, new, "x")
+    assert out == {"lost": {"rejected": ["1/a"], "undefined_r": ["2/a"]},
+                   "zero_loss": ["1/b", "2/b"]}
+
+
+def test_the_inventory_binds_the_replay_s_blocks_and_must_agree_with_its_counts() -> None:
+    """An inventory must hold the frozen regression's counts (its lost, undefined and
+    control blocks and dumps, each dump on one of its blocks), or the protocol is refused;
+    with one, a replay's inputs naming other control blocks are refused, unrecorded."""
+    import dataclasses
+
+    from benchmarks._variable_n_plan import PROTOCOL_595, BlockInventory, PlanRefused, Protocol
+    from benchmarks.benchmark_completion_calibration_variable_n import require_frozen
+
+    real = PROTOCOL_595.regression
+    assert real is not None
+    lost = tuple(f"1/r{k:02d}" for k in range(18))
+    controls = ("4/c0", "4/c1", "4/c2")
+    dumps = tuple((f"d{k:02d}", b) for k, b in enumerate([*lost, *controls]))
+    inventory = BlockInventory(lost, lost[15:], controls, dumps)
+    frozen = dataclasses.replace(real, inventory=inventory)
+    for bad in (dataclasses.replace(inventory, lost=lost[:17]),
+                dataclasses.replace(inventory, undefined=("9/x", *lost[16:])),
+                dataclasses.replace(inventory, controls=controls[:2]),
+                dataclasses.replace(inventory, dumps=dumps[:20]),
+                dataclasses.replace(inventory, dumps=(("d00", "9/x"), *dumps[1:]))):
+        with pytest.raises(ValueError, match="inventory"):
+            dataclasses.replace(real, inventory=bad)
+    protocol = dataclasses.replace(PROTOCOL_595, regression=frozen)
+    record = {"analysis": real.analysis, "controls": [real.control],
+              "control_blocks": list(controls), "probe": "p", "refit": "r",
+              "reference_n": list(real.reference_ns), "scales": list(real.scales)}
+    assert require_frozen(record, protocol) is frozen
+    with pytest.raises(PlanRefused, match="control blocks"):
+        require_frozen({**record, "control_blocks": ["5/s0", "5/s1", "5/s2"]}, protocol)
+    assert isinstance(protocol, Protocol)
 
 
 def test_codes_are_compared_target_by_target() -> None:

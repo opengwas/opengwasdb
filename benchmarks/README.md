@@ -1419,23 +1419,32 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   r and imputed count block for block, on the blocks whose imputed count differs between
   the releases and the control blocks named (Z1, "18 + 3 blocks"; r moves on every block
   of a rescaled Analysis), every expected pair present or named missing;
-- the releases' own account per Analysis: blocks whose old-rule fills the corrected rule
-  rejected or left without r, admitted or unchanged (a block without r, or under the
-  gate, under both rules is unchanged), the blocks whose count changed, imputed cells under each rule, and whether each replayed
+- the releases' own account per Analysis: blocks whose gate the corrected rule failed
+  (r under the gate, or none), admitted or unchanged (a block without r, or under the
+  gate, under both rules is unchanged); of the failed, those that lost fills (`lost`: the
+  old release imputed some there, the corrected none) and, apart, those that lost nothing
+  (`zero_loss`); the blocks whose count changed, imputed cells under each rule, its
+  replayed r by rule and block beside its reference N under each rule, and whether each replayed
   pair's codes rose, fell, stayed, had no fills or filled other targets, compared target
   by target;
 - whether the regression is reproduced (`reproduction`), bound to what the comparison
   observed (`PROTOCOL_595.regression`), each part named: every expected pair agrees; the
-  21 dumps refit to the table; GCST90239668 lost exactly 19,783 fills on exactly the 18
-  blocks whose count changed, 3 of them without r, and gained none; GCST90239674 changed
-  no count; and on 3 control blocks the Analysis's codes rose and the control's stayed
-  identical (protocol §9). Any other change is never reproduced;
-- holdouts of the Analysis on its rejected and undefined-r blocks, apart, by rule and
-  scheme, with fill coverage and the accuracy of what was filled (Z3).
+  21 dumps refit to the table, each at both reference Ns to the r replayed on its own
+  block under the rule of that N; GCST90239668 lost exactly 19,783 fills on exactly the
+  18 blocks whose count changed, 3 of them without r, and gained none; GCST90239674
+  changed no count; and on 3 control blocks the Analysis's codes rose and the control's
+  stayed identical (protocol §9). Which blocks and dumps those are is an owner-approved
+  `BlockInventory`'s. None is approved yet, so a real replay matching every count is
+  reported `unverified` and never reproduced; no inventory is inferred from its inputs.
+  Any other change is never reproduced;
+- holdouts of the Analysis on the blocks that lost its fills, rejected and undefined-r
+  apart, by rule and scheme, with fill coverage and the accuracy of what was filled (Z3);
+  a gate change that lost no fill is not among them.
 
 `replay-inputs` records the inputs unapproved, at a committed revision, and refuses inputs
-other than the frozen regression's (its Analysis, control, 3 control blocks, reference Ns
-29,612 and 99,432, scales 1, 3 and 10): the paths, the Analysis, controls and control
+other than the frozen regression's (its Analysis, control, 3 control blocks, the
+inventory's once one is approved, reference Ns 29,612 and 99,432, scales 1, 3 and 10):
+the paths, the Analysis, controls and control
 blocks, and the content of the release, the byte genome,
 both completed releases, each probe dump and the refit table, with the panel's digest.
 `replay` reads that record only under its sha256, once the owner has marked it approved,

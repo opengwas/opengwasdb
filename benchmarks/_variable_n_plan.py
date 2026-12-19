@@ -144,6 +144,20 @@ class StoreProtocol:
 
 
 @dataclass(frozen=True)
+class BlockInventory:
+    """The AFR comparison's own blocks, by identity, as the owner approves them (protocol
+    §9's "18 + 3 blocks" and 21 probe dumps): the blocks whose fills the corrected rule lost
+    (``lost``), those of them without r (``undefined``), the control blocks (``controls``),
+    and the block each probe dump is the fit input of (``dumps``, by dump name). Only an
+    approved inventory names them: none is inferred from a replay's own inputs."""
+
+    lost: tuple[str, ...]
+    undefined: tuple[str, ...]
+    controls: tuple[str, ...]
+    dumps: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
 class FrozenRegression:
     """What the AFR comparison observed, which a replay must reproduce, not merely some
     change (protocol §9; #595's issue text): the Analysis lost ``lost_cells`` fills on
@@ -151,7 +165,10 @@ class FrozenRegression:
     them without r, and gained none; the control changed no block's count; on
     ``control_blocks`` control blocks the Analysis's codes rose and the control's stayed;
     and the ``probe_dumps`` dumped fit inputs refit, at ``reference_ns`` and each of
-    ``scales``, to the recorded table."""
+    ``scales``, to the recorded table, each at a reference N to the r replayed on its own
+    block. Which blocks and dumps those are is the approved ``inventory``'s; without one,
+    a replay can match every count but is never called reproduced. An inventory must hold
+    these counts, each dump on one of its blocks."""
 
     analysis: str
     control: str
@@ -162,6 +179,30 @@ class FrozenRegression:
     probe_dumps: int
     reference_ns: tuple[float, ...]
     scales: tuple[float, ...]
+    inventory: BlockInventory | None = None
+
+    def __post_init__(self) -> None:
+        inv = self.inventory
+        if inv is None:
+            return
+        names = [name for name, _ in inv.dumps]
+        problems = [
+            *([f"{len(set(inv.lost))} lost blocks, not {self.lost_blocks}"]
+              if len(set(inv.lost)) != len(inv.lost) or len(inv.lost) != self.lost_blocks
+              else []),
+            *([f"undefined blocks {inv.undefined} are not {self.undefined_blocks} of the "
+               "lost"] if len(set(inv.undefined)) != self.undefined_blocks
+              or not set(inv.undefined) <= set(inv.lost) else []),
+            *([f"{len(inv.controls)} control blocks, not {self.control_blocks}"]
+              if len(set(inv.controls)) != self.control_blocks
+              or set(inv.controls) & set(inv.lost) else []),
+            *([f"{len(set(names))} dumps, not {self.probe_dumps}"]
+              if len(set(names)) != len(names) or len(names) != self.probe_dumps else []),
+            *([f"dumps on no block of it: {sorted(b for _, b in inv.dumps)}"]
+              if not {b for _, b in inv.dumps} <= {*inv.lost, *inv.controls} else []),
+        ]
+        if problems:
+            raise ValueError(f"the inventory is not the frozen regression's: {problems}")
 
 
 @dataclass(frozen=True)
@@ -203,10 +244,12 @@ PROTOCOL_595 = Protocol(
         "AFR": StoreProtocol("AFR", None, {"A": (2, 1, 0, 2), "B": 3, "C": 6},
                              forced={"A": ("GCST90239668",), "B": ("GCST90239674",)}),
     },
+    # No block inventory has been approved: a real replay's reproduction stays unverified
+    # until the owner approves one (`BlockInventory`); none is inferred from its inputs.
     regression=FrozenRegression(
         "GCST90239668", "GCST90239674", lost_cells=19_783, lost_blocks=18,
         undefined_blocks=3, control_blocks=3, probe_dumps=21,
-        reference_ns=(29_612.0, 99_432.0), scales=(1.0, 3.0, 10.0),
+        reference_ns=(29_612.0, 99_432.0), scales=(1.0, 3.0, 10.0), inventory=None,
     ),
 )
 
