@@ -1880,12 +1880,18 @@ def evaluate_stores(
     ``hours``), its result kept and a record, marked incomplete with the Stores still to
     come, handed to ``partial`` after each. A Store reaching its limit (`RunLimit`) hands
     on the finished Stores and the aborted one by name, with no result of it, and stops
-    the run (protocol §10)."""
+    the run (protocol §10): before a block (the harness's check), or by the time ``run``
+    returns, its last fits and its summary included, read on ``clock``."""
     stores: dict[str, Any] = {}
     labels = [str(e["label"]) for e in entries]
     for k, entry in enumerate(entries):
         try:
-            stores[labels[k]] = run(entry, clock() + hours * 3600)
+            deadline = clock() + hours * 3600
+            result = run(entry, deadline)
+            if clock() > deadline:
+                raise RunLimit(f"{labels[k]}: finished past its limit (protocol §10); its "
+                               "result is not written")
+            stores[labels[k]] = result
         except RunLimit as exc:
             partial({"stores": dict(stores), "complete": False, "pending": labels[k:],
                      "aborted": {"store": labels[k], "reason": str(exc)}})

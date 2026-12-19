@@ -1404,7 +1404,8 @@ the protocol, at a committed engine revision. It records:
   and evaluation); its cost on the real Stores is not yet measured.
 
 Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10): past it no
-further block is started. A record marked `complete: false`, naming the Stores still to
+further block is started, and a Store whose verification, last fits or summary end past it
+is aborted as one reaching it in a block. A record marked `complete: false`, naming the Stores still to
 come, is written after each Store; a Store reaching its limit writes the finished Stores
 and the aborted one by name, with no result of it, and stops the run non-zero. Only a run
 that finishes writes `complete: true`.

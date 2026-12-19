@@ -2504,7 +2504,10 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
     Store over the protocol's 3 hours (§10) lost every finished one. Each Store now runs
     under its own deadline, the start plus `Protocol.store_hours`; a partial record, marked
     incomplete, is written after each, and a Store reaching its limit writes the finished
-    ones and the aborted one by name, with no result of it, then stops the run."""
+    ones and the aborted one by name, with no result of it, then stops the run: in a block,
+    or anywhere after its last block check, its fits and summary included."""
+    import json
+
     from benchmarks.benchmark_completion_calibration_variable_n import RunLimit, evaluate_stores
 
     written: list[dict] = []
@@ -2529,6 +2532,19 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
     done = evaluate_stores(entries[:2], run, 3.0, written.append, clock=lambda: 0.0)
     assert done == {"stores": {"EUR": {"verdict": "EUR"}, "EAS": {"verdict": "EAS"}},
                     "complete": True, "pending": []}
+
+    # The round-1 reviews' repro: the block check passed, but the last fit or the summary
+    # crossed the limit; the clock read 5 s past it when the Store returned, and it was
+    # complete. A Store finishing past its limit is aborted as one reaching it in a block:
+    # the finished Stores written, it named with no result, the run stopped.
+    now = iter([0.0, 3 * 3600 - 1.0, 3 * 3600 - 1.0, 2 * 3 * 3600 + 4.0])
+    written.clear()
+    with pytest.raises(RunLimit, match="EAS.*limit"):
+        evaluate_stores(entries[:2], run, 3.0, written.append, clock=lambda: next(now))
+    assert written[-1]["stores"] == {"EUR": {"verdict": "EUR"}}
+    assert written[-1]["complete"] is False and written[-1]["pending"] == ["EAS"]
+    assert written[-1]["aborted"]["store"] == "EAS"
+    assert "verdict" not in json.dumps(written[-1]["aborted"])
 
 
 def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -> None:
