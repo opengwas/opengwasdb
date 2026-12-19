@@ -1588,6 +1588,42 @@ before the Dense pass and holds it through it, and each forked band worker's RSS
 those pages again. Peak scratch is unchanged (72.9-73.4 MiB). The longest invocation took
 159 s.
 
+**#593's paired rerun.** `opengwasdb_593_hybrid_finalisation_paired.json` is `paired`'s
+report on a rerun of the #591 baseline's own code (a read-only archive of 9b4a1129, its
+package fingerprint the frozen record's) and of 6c92e17e, both under 6c92e17e's harness:
+three repetitions of each world at one and two workers, each slot's two runs adjacent, the
+side run first alternating (14:16-16:12 UTC, 19 Dec, load 5.1-70.2 at the starts, median
+10.7; every world built fresh by its first run). All 36 runs reproduce the frozen answers;
+nothing is refused. It is a timing diagnostic, not the frozen gate. Medians, ranges in
+brackets, seconds:
+
+| World, workers | Total: baseline / #593 | LD blocks: baseline / #593 | Combined finalisation: baseline / #593 | Reduction | Verdict |
+|---|---|---|---|---|---|
+| sparse, 1 | 160.5 (153.4-164.2) / 148.4 (144.5-156.9) | 108.1 (103.0-109.5) / 106.6 (105.0-110.1) | 43.06 (40.68-45.98) / 36.17 (28.19-38.19) | 16.0% | met |
+| sparse, 2 | 78.8 (62.1-85.9) / 78.3 (68.6-81.4) | 42.2 (29.5-42.6) / 41.6 (38.8-42.8) | 27.59 (26.38-35.84) / 28.40 (20.67-29.46) | -2.9% | missed; `dense_pass.axis` regressed |
+| dense, 1 | 151.6 (149.5-159.0) / 139.9 (95.9-149.9) | 108.8 (99.6-109.7) / 102.8 (66.4-104.4) | 40.14 (34.08-42.26) / 28.25 (22.11-36.23) | 29.6% | inconclusive: start load 20.5 against 8.9 |
+| dense, 2 | 77.8 (75.3-85.1) / 78.7 (78.4-79.6) | 40.0 (39.9-42.6) / 42.7 (40.0-42.8) | 31.69 (26.46-33.89) / 27.98 (26.67-29.26) | 11.7% | met |
+| no-crossover, 1 | 143.9 (133.5-146.8) / 146.4 (137.5-148.9) | 98.8 (98.4-101.4) / 101.4 (96.0-102.3) | 36.61 (25.46-37.58) / 36.48 (33.05-37.74) | control | |
+| no-crossover, 2 | 76.1 (55.5-79.5) / 72.1 (65.2-79.9) | 39.6 (26.1-42.4) / 37.8 (34.1-41.5) | 27.03 (22.37-28.10) / 28.20 (26.26-29.35) | control | |
+
+**Met at two of four, missed at one, one inconclusive**; no speedup is accepted from it.
+Eight regressions are listed, none of them in the LD blocks; their causes are not
+established: on sparse at two workers `dense_pass.axis` (7.44 to 9.15 s),
+`dense_pass.index` (2.43 to 3.11 s), `dense_pass.other` (3.87 to 4.64 s) and
+`indexing.variant_index` (1.04 to 2.14 s), which did not regress on dense at two; on
+the control `dense_pass.other` and `shared_tables` at one worker and
+`dense_pass.band_write` and `overflow_rebuild` at two. The one-worker LD regression of the
+unpaired run is not reproduced paired: the baseline's own code took 98.4-109.7 s here
+against the frozen record's 88-90 s, the paired LD differences are -1.5, -6.9 and +0.9 s at
+one worker, and imputing pairs a second were 13.6-15.1 (baseline) and 13.5-22.4 (#593).
+Each run built the Dense Top-Hit Index once (twice for the baseline's crossover worlds).
+Shard-write bytes, workers included: sparse 3.83 to 2.72 MiB and dense 3.47 to 2.57 MiB at
+both worker counts (at two, the baseline's workers 0.53 / 0.49 MiB, #593's 0.59 / 0.49);
+the control's are unchanged. Overlapping band-worker wall time, summed over bands, was
+9.0 s against 11.1 s (sparse), 9.7 against 9.9 (dense) and 9.7 against 7.2 (control). Peak
+tree RSS rose by 0.04-0.08 GiB at one worker and 0.04-0.22 GiB at two (largest 2.69 GiB);
+peak scratch at most 97 MiB; the longest invocation 169 s.
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
 including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
@@ -1642,6 +1678,7 @@ The committed record is the run's output with two keys appended on 17 Dec, `scop
 | `opengwasdb_591_hybrid_finalisation_baseline.json` | The baseline: per world, its dimensions, setup, reference and its digest, each run's phases, headline, shard writes, counters and invocation resources, and medians with ranges over repetitions; `scope` (what each counter counts, what is partial, the criteria and who owns each later check) and `annotation` (the raw digest) |
 | `opengwasdb_593_hybrid_finalisation_candidate.json` | #593's protocol run at 5bff6e8f, with each band worker's shard writes and the whole run's per Dense grid |
 | `opengwasdb_593_hybrid_finalisation_comparison.json` | `compare --ticket 593`'s report on it: refusals, inconclusive loads, regressions, the criterion per crossover world and worker count, costs before and after |
+| `opengwasdb_593_hybrid_finalisation_paired.json` | `paired`'s report on #593's paired rerun of 9b4a1129 and 6c92e17e: order, fingerprints, figures per world and worker count per side and paired, costs, regressions, inconclusive loads, the criterion against the paired baseline |
 
 **Usage**, on a Linux node:
 
