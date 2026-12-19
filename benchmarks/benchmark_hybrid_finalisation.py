@@ -73,6 +73,12 @@ partitions, regressions and costs; it approves no speedup either (``SCOPE``). `c
 --ticket 593` holds it for #593 (`compare_593`): one Dense Top-Hit Index build, every
 Dense grid shard written once with the band workers' writes recorded, every crossover
 written, and the combined finalisation criterion per crossover world and worker count.
+`paired MANIFEST` judges a paired rerun (`paired_report`): the #591 baseline's own code,
+wrapped as its harness wrapped it (`LEGACY_WRAPPED`), and a candidate's, run in turn slot
+by slot, the candidate's medians judged against the paired baseline's; the frozen record
+stays the frozen reference and gate. Every cost report gives the parent's and the band
+workers' shard write bytes apart, and the workers' own timers apart from elapsed time
+(`COST_SCOPE`).
 """
 
 from __future__ import annotations
@@ -188,6 +194,10 @@ class Ledger:
         self.worker_bands: dict[int, list[tuple[str, int]]] = {}
         #: Band writers that ran in a fork with no recorder to read: evidence lost.
         self.unrecorded_bands: list[int] = []
+        #: Each forked band worker's own timers, by band (`_recording_bands`): overlapping.
+        self.worker_timers: dict[int, dict[str, Any]] = {}
+        #: Which code `instrumented` wrapped (`instrumentation`): "593" or "591".
+        self.code = ""
 
     def path(self) -> str:
         return "/".join(label for label, _, _ in self.stack) or "(outside)"
@@ -270,6 +280,24 @@ class Ledger:
         return {array: {"writes": sum(keys.values()), "shards": len(keys), "bytes": sizes[array]}
                 for array, keys in sorted(shards.items())}
 
+    def worker_time(self) -> dict[str, Any]:
+        """The forked band workers' own timers, summed over bands: their wall and CPU time
+        and each wrapped phase's wall time by label (a path's last), with the bands they
+        cover. Overlapping, never elapsed: see `WORKER_TIMER_SCOPE`."""
+        phases: dict[str, dict[str, float]] = defaultdict(lambda: {"wall_s": 0.0, "calls": 0})
+        for timer in self.worker_timers.values():
+            for path, entry in timer["phases"].items():
+                label = path.rsplit("/", 1)[-1]
+                phases[label]["wall_s"] += entry["wall_s"]
+                phases[label]["calls"] += entry["calls"]
+        return {
+            "bands": sorted(self.worker_timers),
+            "wall_s": round(sum(t["wall_s"] for t in self.worker_timers.values()), 6),
+            "cpu_s": round(sum(t["cpu_s"] for t in self.worker_timers.values()), 6),
+            "phases": {k: {"wall_s": round(v["wall_s"], 6), "calls": int(v["calls"])}
+                       for k, v in sorted(phases.items())},
+        }
+
     def keys_written(self) -> dict[str, dict[str, int]]:
         """``array -> {writes, distinct}`` of the grids' shards over the whole run, this
         process's writes and the band workers' together: a shard written twice has more
@@ -309,6 +337,8 @@ class Ledger:
             "unrecorded_bands": sorted(self.unrecorded_bands),
             "worker_shard_writes": self.worker_writes(),
             "shard_keys_written": self.keys_written(),
+            "worker_time": self.worker_time(),
+            "instrumented_code": self.code,
         }
 
 
@@ -365,26 +395,37 @@ WRAPPED: tuple[tuple[str, str, str, str], ...] = (
     (_HYBRID, "_drop_dense_copies", "drop_copies", "finalise"),
 )
 
-#: The labels of the fold #593 removed, with their categories: the frozen baseline's runs
-#: (#591) and #592's carry them, and are summarised by them still; no current function has
-#: them, so none is wrapped.
-RETIRED: tuple[tuple[str, str], ...] = (
-    ("prior_state_read", "prior_reads"),
-    ("fold", "mapping"),
-    ("write_cells", "plane_writes"),
-    ("se_exact", "plane_writes"),
-    ("n_grid", "n_grid"),
-    ("dense_index_build_after_fold", "indexing.dense_after_fold"),
-    ("dense_hit_counts_after_fold", "indexing.dense_after_fold"),
+#: The #591 baseline's own fold (9b4a1129), which #593 removed: wrapped, with the labels
+#: and categories its harness gave them, where the package measured is that code (a paired
+#: rerun of the baseline, `instrumentation`), so both sides are charged alike.
+LEGACY_WRAPPED: tuple[tuple[str, str, str, str], ...] = (
+    (_HYBRID, "_Overwritten.read", "prior_state_read", "prior_reads"),
+    (_HYBRID, "_fold_panel_crossovers", "fold", "mapping"),
+    (_HYBRID, "_write_crossover_cells", "write_cells", "plane_writes"),
+    (_HYBRID, "_fold_exact_se", "se_exact", "plane_writes"),
+    (_HYBRID, "_fold_sample_sizes", "n_grid", "n_grid"),
+    (_HYBRID, "build_dense_top_hit_indexes", "dense_index_build_after_fold",
+     "indexing.dense_after_fold"),
+    (_HYBRID, "_recount_dense_hits", "dense_hit_counts_after_fold",
+     "indexing.dense_after_fold"),
 )
+#: The labels of the fold #593 removed, with their categories: the frozen baseline's runs
+#: (#591) and #592's carry them, and are summarised by them still.
+RETIRED: tuple[tuple[str, str], ...] = tuple((label, c) for _, _, label, c in LEGACY_WRAPPED)
+#: What only the code since #593 has: the crossovers placed, written in the band write and
+#: checked. The #591 baseline's code has none of them and every `LEGACY_WRAPPED`.
+SINCE_593 = ((_HYBRID, "_Crossovers.place"), (_DENSE, "_write_crossovers"),
+             (_HYBRID, "_require_written"))
 
 #: Each wrapped label's category, and each retired one's.
-CATEGORY = {label: category for _, _, label, category in WRAPPED} | dict(RETIRED)
+CATEGORY = {label: category for _, _, label, category in (*WRAPPED, *LEGACY_WRAPPED)}
 #: Categories that own every phase they call: the Dense pass (its innermost Dense label)
 #: and the after-fold Dense index build, so work they call is charged to them once.
 _OWNING = ("dense_pass", "indexing.dense_after_fold")
-#: The write path #592 changed, timed per plane: the grouped whole-shard writer.
+#: The write path #592 changed, timed per plane: the grouped whole-shard writer, and the
+#: #591 baseline's per-shard one it replaced (in the planes module and the Hybrid's).
 _SHARD_WRITER = "write_shard_groups"
+_LEGACY_SHARD_WRITER = "write_shard_cells"
 #: The partition of a batch of cells by shard (#592), timed and counted per placement.
 _PARTITION = "partition"
 #: Labels charged to the category of the phase that calls them: the plane writer and the
@@ -404,20 +445,49 @@ def _resolve(module: str, attribute: str) -> tuple[Any, str]:
     return owner, name
 
 
+def _resolves(module: str, attribute: str) -> bool:
+    try:
+        owner, name = _resolve(module, attribute)
+    except (ImportError, AttributeError):
+        return False
+    return hasattr(owner, name)
+
+
+def instrumentation() -> tuple[str, tuple[tuple[str, str, str, str], ...]]:
+    """Which code the imported package is, and what is wrapped in it: ``"593"`` (every
+    `SINCE_593` function and no `LEGACY_WRAPPED` one) wraps `WRAPPED`; ``"591"``, the
+    #591 baseline's fold (every `LEGACY_WRAPPED` and no `SINCE_593`), wraps those of
+    `WRAPPED` it has and `LEGACY_WRAPPED`. Anything else is refused: a phase half wrapped
+    would charge its time to another."""
+    since = [_resolves(m, a) for m, a in SINCE_593]
+    legacy = [_resolves(m, a) for m, a, _, _ in LEGACY_WRAPPED]
+    if all(since) and not any(legacy):
+        return "593", WRAPPED
+    if all(legacy) and not any(since):
+        return "591", (*(w for w in WRAPPED if w[:2] not in SINCE_593), *LEGACY_WRAPPED)
+    raise RuntimeError(
+        f"the package is neither #593's code nor the #591 baseline's: it has "
+        f"{sum(since)} of {len(since)} functions since #593 and {sum(legacy)} of "
+        f"{len(legacy)} of the baseline's fold")
+
+
 def _plane_name(array: Any) -> str:
     return str(getattr(array, "path", None) or getattr(array, "name", "?")).rsplit("/", 1)[-1]
 
 
-def _timing_shard_writes(ledger: Ledger, original: Callable[..., Any]) -> Callable[..., Any]:
-    """`write_shard_groups`, its time charged by plane and the shards its cells touch
-    counted (``shard_groups[<plane>]``); its writes are the recorder's."""
+def _timing_shard_writes(ledger: Ledger, original: Callable[..., Any],
+                         writer: str = _SHARD_WRITER) -> Callable[..., Any]:
+    """`write_shard_groups` (or the baseline's ``writer``, `write_shard_cells`), its time
+    charged by plane and the shards its cells touch counted (``shard_groups[<plane>]``,
+    for the grouped writer); its writes are the recorder's."""
 
     @functools.wraps(original)
     def wrapper(array: Any, groups: Any, *args: Any, **kwargs: Any) -> Any:
         plane = _plane_name(array)
-        ledger.counters[f"calls.{_SHARD_WRITER}[{plane}]"] += 1
-        ledger.counters[f"shard_groups[{plane}]"] += len(groups)
-        with ledger.phase(f"{_SHARD_WRITER}[{plane}]"):
+        ledger.counters[f"calls.{writer}[{plane}]"] += 1
+        if writer == _SHARD_WRITER:
+            ledger.counters[f"shard_groups[{plane}]"] += len(groups)
+        with ledger.phase(f"{writer}[{plane}]"):
             return original(array, groups, *args, **kwargs)
 
     return wrapper
@@ -448,11 +518,15 @@ def _counting_partitions(ledger: Ledger, original: Callable[..., Any]) -> Callab
 
 
 def _recording_bands(
-    original: Callable[..., Any], parent: int, into: Path,
+    original: Callable[..., Any], parent: int, into: Path, ledger: Ledger | None = None,
 ) -> Callable[..., Any]:
-    """The Dense pass's band writer, which in a forked worker writes the shard writes its
-    band made to ``into`` (one file a band), since the parent's recorder sees only its own
-    process's (#593). In the parent (one worker) it is the writer itself."""
+    """The Dense pass's band writer, which in a forked worker writes to ``into`` (one file
+    a band) the shard writes its band made, since the parent's recorder sees only its own
+    process's (#593), and the band's own timers: its wall and CPU time in the worker and,
+    with ``ledger`` (the worker's forked copy), the wrapped phases it ran there, each by its
+    path (a crossover write's). These run at once in every worker and inside the parent's
+    band write: never added to an elapsed time (`WORKER_TIMER_SCOPE`). In the parent (one
+    worker) it is the writer itself, charged to the parent's ledger as ever."""
 
     @functools.wraps(original)
     def wrapper(plan: Any, band: int) -> Any:
@@ -462,9 +536,20 @@ def _recording_bands(
 
         recorder = store_arrays._WRITE_RECORDER
         start = None if recorder is None else len(recorder.writes)
+        held = {} if ledger is None else {p: v.copy() for p, v in ledger.exclusive.items()}
+        calls = {} if ledger is None else dict(ledger.calls)
+        cpu, began = time.process_time(), time.perf_counter()
         result = original(plan, band)
+        wall, cpu = time.perf_counter() - began, time.process_time() - cpu
         writes = None if recorder is None or start is None else recorder.writes[start:]
-        record = {"band": band, "pid": os.getpid(), "writes": writes}
+        phases = {} if ledger is None else {
+            path: {"wall_s": round(float(v[0] - held.get(path, np.zeros(len(_FIELDS)))[0]), 6),
+                   "calls": ledger.calls[path] - calls.get(path, 0)}
+            for path, v in ledger.exclusive.items()
+            if ledger.calls[path] != calls.get(path, 0)
+        }
+        record = {"band": band, "pid": os.getpid(), "writes": writes,
+                  "wall_s": round(wall, 6), "cpu_s": round(cpu, 6), "phases": phases}
         (into / f"band-{band}-{os.getpid()}.json").write_text(json.dumps(record))
         return result
 
@@ -483,6 +568,10 @@ def collect_worker_bands(ledger: Ledger, into: Path) -> None:
             ledger.unrecorded_bands.append(band)
         else:
             ledger.worker_bands[band] = [(str(k), int(n)) for k, n in record["writes"]]
+        if "wall_s" in record:
+            ledger.worker_timers[band] = {
+                "wall_s": float(record["wall_s"]), "cpu_s": float(record["cpu_s"]),
+                "phases": {p: dict(v) for p, v in record["phases"].items()}}
 
 
 def _wrapping(ledger: Ledger, label: str, original: Callable[..., Any]) -> Callable[..., Any]:
@@ -504,17 +593,20 @@ def _wrapping(ledger: Ledger, label: str, original: Callable[..., Any]) -> Calla
 
 @contextmanager
 def instrumented(ledger: Ledger, workers: Path | None = None) -> Iterator[None]:
-    """Every `WRAPPED` function, `write_shard_groups` where the fold calls it and the
-    partition of its cells, charged to ``ledger`` for the duration; each restored after,
-    whatever happens. With ``workers``, the Dense pass's band writer records each forked
-    worker's shard writes there (`_recording_bands`)."""
+    """Every function `instrumentation` names for the code imported, its grouped shard
+    writer (or the #591 baseline's per-shard one) and the partition of its cells where it
+    has one, charged to ``ledger`` for the duration; each restored after, whatever happens.
+    ``ledger.code`` says which code it was. With ``workers``, the Dense pass's band writer
+    records each forked worker's shard writes and timers there (`_recording_bands`)."""
     restore: list[tuple[Any, str, Any]] = []
+    ledger.code, wrapped_here = instrumentation()
     try:
         if workers is not None:
             owner, name = _resolve(_DENSE, "_complete_band")
             restore.append((owner, name, getattr(owner, name)))
-            setattr(owner, name, _recording_bands(getattr(owner, name), os.getpid(), workers))
-        for module, attribute, label, _ in WRAPPED:
+            setattr(owner, name,
+                    _recording_bands(getattr(owner, name), os.getpid(), workers, ledger))
+        for module, attribute, label, _ in wrapped_here:
             owner, name = _resolve(module, attribute)
             original = owner.__dict__[name] if isinstance(owner, type) else getattr(owner, name)
             restore.append((owner, name, original))
@@ -524,15 +616,23 @@ def instrumented(ledger: Ledger, workers: Path | None = None) -> Iterator[None]:
                 wrapped = _wrapping(ledger, label, original)
             setattr(owner, name, wrapped)
         # The grouped writer where a write against a built grid calls it; since #593 the
-        # Hybrid writes no plane of its own.
-        for module in ("opengwasdb.encoding.planes",):
-            owner, name = _resolve(module, _SHARD_WRITER)
+        # Hybrid writes no plane of its own. The #591 baseline's fold called its per-shard
+        # writer from both modules, and partitioned nothing.
+        writers = [(module, writer) for module, writer in (
+            ("opengwasdb.encoding.planes", _SHARD_WRITER),
+            ("opengwasdb.encoding.planes", _LEGACY_SHARD_WRITER),
+            (_HYBRID, _LEGACY_SHARD_WRITER)) if _resolves(module, writer)]
+        if not writers:
+            raise RuntimeError("the package has no shard writer this harness knows")
+        for module, writer in writers:
+            owner, name = _resolve(module, writer)
             restore.append((owner, name, getattr(owner, name)))
-            setattr(owner, name, _timing_shard_writes(ledger, getattr(owner, name)))
-        owner, name = _resolve("opengwasdb.store.shard_groups", "ShardGroups.of")
-        original = owner.__dict__[name]
-        restore.append((owner, name, original))
-        setattr(owner, name, classmethod(_counting_partitions(ledger, original.__func__)))
+            setattr(owner, name, _timing_shard_writes(ledger, getattr(owner, name), writer))
+        if _resolves("opengwasdb.store.shard_groups", "ShardGroups.of"):
+            owner, name = _resolve("opengwasdb.store.shard_groups", "ShardGroups.of")
+            original = owner.__dict__[name]
+            restore.append((owner, name, original))
+            setattr(owner, name, classmethod(_counting_partitions(ledger, original.__func__)))
         yield
     finally:
         for owner, name, original in reversed(restore):
@@ -1973,22 +2073,91 @@ def _load_problems(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
     return out
 
 
+#: What a cost report's byte and worker figures count, and whose. A two-worker run's
+#: shard write bytes were once reported as the parent's alone, which leaves the band
+#: workers' out (#593 review): the parent's, the workers' and their total are now apart.
+WORKER_TIMER_SCOPE = (
+    "each forked band worker's own wall and CPU time for its band, and the wrapped phases "
+    "it ran there (its crossover write's): the workers run at once, inside the parent's "
+    "band write, so these overlap each other and the parent's elapsed time and are never "
+    "added to it; none at one worker, where the bands run in the parent and its phases "
+    "hold them; unavailable for a run that recorded none (the frozen #591 baseline's)")
+COST_SCOPE = {
+    "time_s": "the parent's elapsed time by category and in total: the workers' included "
+              "once, as the parent waited for them",
+    "io_bytes.<run|fold>.<rchar|wchar|read_bytes|write_bytes>":
+        "/proc/self/io: this process's and every reaped worker's (worker-inclusive)",
+    "io_bytes.<run|fold>.shard_write_bytes_parent":
+        "the shard writes this process's Store recorder saw: at two or more workers none of "
+        "the band workers'",
+    "io_bytes.run.shard_write_bytes_workers":
+        "the forked band workers' own recorded shard writes (`_recording_bands`): 0 at one "
+        "worker, where the bands run in this process; unavailable for a run whose workers "
+        "recorded none, as the frozen #591 baseline's did not",
+    "io_bytes.run.shard_write_bytes_total": "the parent's and the workers' together: the "
+                                            "whole run's; unavailable where the workers' are",
+    "worker_time_s": WORKER_TIMER_SCOPE,
+}
+
+
+def _worker_bytes(run_: dict[str, Any]) -> float | None:
+    """The band workers' recorded shard write bytes; None where they are not all
+    recorded (a record from before #593, or a band whose worker recorded nothing)."""
+    complete = run_["complete"]
+    if "worker_shard_writes" not in complete or complete.get("unrecorded_bands"):
+        return None
+    return float(sum(e["bytes"] for e in complete["worker_shard_writes"].values()))
+
+
+def _worker_timer(run_: dict[str, Any], figure: str) -> float | None:
+    """A band worker timer summed over bands (`WORKER_TIMER_SCOPE`): 0 at one worker, None
+    where the run recorded none at two or more."""
+    timers = run_["complete"].get("worker_time")
+    if run_["n_workers"] < 2:
+        return 0.0
+    if not timers or not timers.get("bands"):
+        return None
+    if figure in ("wall_s", "cpu_s"):
+        return float(timers[figure])
+    return float(timers["phases"].get(figure, {}).get("wall_s", 0.0))
+
+
+def _available(values: list[float | None]) -> dict[str, Any]:
+    if any(v is None for v in values):
+        return {"unavailable": f"{sum(v is None for v in values)} of {len(values)} runs "
+                               "recorded none"}
+    return _spread([float(v) for v in values if v is not None])
+
+
 def _costs(runs: list[dict[str, Any]]) -> dict[str, Any]:
     """Medians with ranges of what a run costs: time by category and in total, the
-    fold's and the whole run's I/O, and each invocation's peak RSS and scratch."""
+    fold's and the whole run's I/O, the shard write bytes of the parent and of the band
+    workers apart and together, the workers' own (overlapping) timers, and each
+    invocation's peak RSS and scratch (`COST_SCOPE`)."""
     def total(r: dict[str, Any], field: str, categories: tuple[str, ...] | None = None
               ) -> float:
         summary = r["complete"]["summary"]
         return sum(f[field] for c, f in summary.items() if categories is None or c in categories)
 
+    def whole(r: dict[str, Any]) -> float | None:
+        workers = _worker_bytes(r)
+        return None if workers is None else total(r, "shard_write_bytes") + workers
+
     fold = ("mapping", "prior_reads", "encoding", *FOLD_WRITES, "side_tables", "records")
+    io = {f"{scope}.{field}": _spread([total(r, field, cats) for r in runs])
+          for scope, cats in (("run", None), ("fold", fold))
+          for field in ("rchar", "wchar", "read_bytes", "write_bytes")}
+    io |= {f"{scope}.shard_write_bytes_parent":
+           _spread([total(r, "shard_write_bytes", cats) for r in runs])
+           for scope, cats in (("run", None), ("fold", fold))}
+    io["run.shard_write_bytes_workers"] = _available([_worker_bytes(r) for r in runs])
+    io["run.shard_write_bytes_total"] = _available([whole(r) for r in runs])
     return {
         "time_s": {n: _spread([_time_figures(r).get(n, 0.0) for r in runs])
                    for n in sorted({n for r in runs for n in _time_figures(r)})},
-        "io_bytes": {f"{scope}.{field}": _spread([total(r, field, cats) for r in runs])
-                     for scope, cats in (("run", None), ("fold", fold))
-                     for field in ("rchar", "wchar", "read_bytes", "write_bytes",
-                                   "shard_write_bytes")},
+        "io_bytes": io,
+        "worker_time_s": {f: _available([_worker_timer(r, f) for r in runs])
+                          for f in ("wall_s", "cpu_s", "crossover_write")},
         "peak_tree_rss_bytes": {step: _spread([r[step]["invocation"]["peak_tree_rss_bytes"]
                                                for r in runs])
                                 for step in ("complete", "reference")},
@@ -2011,8 +2180,9 @@ def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, An
         return {"scope": COMPARISON_SCOPE, "refused": refused}
     refused += [f"candidate: {p}" for p in fresh_problems(candidate, baseline)]
     refused += _matched_problems(baseline, candidate)
-    report: dict[str, Any] = {"scope": COMPARISON_SCOPE, "refused": refused,
-                              "inconclusive": [], "regressions": [], "worlds": {}}
+    report: dict[str, Any] = {"scope": COMPARISON_SCOPE, "cost_scope": COST_SCOPE,
+                              "refused": refused, "inconclusive": [], "regressions": [],
+                              "worlds": {}}
     if refused:
         return report
     for name, held in baseline["workloads"].items():
@@ -2134,6 +2304,40 @@ def _criterion_593(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
     }
 
 
+def _judged_593(report: dict[str, Any], b_runs: list[dict[str, Any]],
+                c_runs: list[dict[str, Any]], where: str, grids: dict[str, int]) -> bool:
+    """One world and worker count judged into ``report`` for #593: each candidate run's
+    evidence (`_evidence_593`) and timings refused where wanting, loads apart, regressions,
+    and the criterion where the baseline folded crossovers. False, and refused, where the
+    baseline's runs do not agree on how many they folded."""
+    folded = {r["complete"]["counters"].get("crossovers_folded") for r in b_runs}
+    if len(folded) != 1 or not _index(next(iter(folded))):
+        report["refused"].append(f"{where}: the baseline's crossovers folded {folded}")
+        return False
+    crossovers = int(next(iter(folded)))
+    for run_ in c_runs:
+        report["refused"] += _evidence_593(run_, where, grids, crossovers)
+        report["refused"] += _timing_problems(b_runs, run_, f"{where}, repetition "
+                                              f"{run_['rep']}", MOVED_593)
+    report["inconclusive"] += _load_problems(b_runs, c_runs, where)
+    report["regressions"] += _regressions(b_runs, c_runs, where)
+    if crossovers:
+        report["criteria"][where] = _criterion_593(b_runs, c_runs, where)
+    return True
+
+
+def _settled(report: dict[str, Any]) -> dict[str, Any]:
+    """Each criterion settled: a refusal unsettles every one, a load apart only its own
+    world and worker count; ``missed`` names each not met."""
+    for where, criterion in report["criteria"].items():
+        apart = [p for p in report["inconclusive"] if p.startswith(f"{where}:")]
+        criterion["inconclusive"] = apart
+        criterion["met"] = criterion["met"] and not (report["refused"] or apart)
+        if not criterion["met"]:
+            report["missed"].append(where)
+    return report
+
+
 def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
     """``candidate`` held to the frozen ``baseline`` for #593. ``refused``: the baseline is
     not the frozen one, the candidate is no replay of it (`fresh_problems`) or not matched
@@ -2148,9 +2352,9 @@ def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str
         return {"scope": COMPARISON_SCOPE_593, "refused": refused}
     refused += [f"candidate: {p}" for p in fresh_problems(candidate, baseline)]
     refused += _matched_problems(baseline, candidate)
-    report: dict[str, Any] = {"scope": COMPARISON_SCOPE_593, "refused": refused,
-                              "inconclusive": [], "regressions": [], "criteria": {},
-                              "missed": [], "worlds": {}}
+    report: dict[str, Any] = {"scope": COMPARISON_SCOPE_593, "cost_scope": COST_SCOPE,
+                              "refused": refused, "inconclusive": [], "regressions": [],
+                              "criteria": {}, "missed": [], "worlds": {}}
     if refused:
         return report
     for name, held in baseline["workloads"].items():
@@ -2160,19 +2364,8 @@ def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str
             b_runs = [r for r in held["runs"] if r["n_workers"] == workers]
             c_runs = [r for r in candidate["workloads"][name]["runs"]
                       if r["n_workers"] == workers]
-            folded = {r["complete"]["counters"].get("crossovers_folded") for r in b_runs}
-            if len(folded) != 1 or not _index(next(iter(folded))):
-                refused.append(f"{where}: the baseline's crossovers folded {folded}")
+            if not _judged_593(report, b_runs, c_runs, where, grids):
                 continue
-            crossovers = int(next(iter(folded)))
-            for run_ in c_runs:
-                refused += _evidence_593(run_, where, grids, crossovers)
-                refused += _timing_problems(b_runs, run_, f"{where}, repetition "
-                                            f"{run_['rep']}", MOVED_593)
-            report["inconclusive"] += _load_problems(b_runs, c_runs, where)
-            report["regressions"] += _regressions(b_runs, c_runs, where)
-            if crossovers:
-                report["criteria"][where] = _criterion_593(b_runs, c_runs, where)
             report["worlds"][where] = {
                 "before": _costs(b_runs), "after": _costs(c_runs),
                 "dense_index_builds": [r["complete"]["headline"]["dense_index_builds"]
@@ -2184,14 +2377,149 @@ def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str
                 "worker_bands": {str(r["rep"]): r["complete"].get("worker_bands")
                                  for r in c_runs},
             }
-    # A refusal unsettles every comparison; a load apart only its own world and workers.
-    for where, criterion in report["criteria"].items():
-        apart = [p for p in report["inconclusive"] if p.startswith(f"{where}:")]
-        criterion["inconclusive"] = apart
-        criterion["met"] = criterion["met"] and not (report["refused"] or apart)
-        if not criterion["met"]:
-            report["missed"].append(where)
-    return report
+    return _settled(report)
+
+
+# ── #593: a paired rerun, the baseline's code and the candidate's alternately ─────────
+
+#: The figures a paired rerun reports for every world and worker count, by headline key.
+PAIRED_FIGURES = ("total_s", "ld_blocks_s", "combined_finalisation_s")
+PAIRED_SCOPE = (
+    "a paired timing diagnostic, approving nothing by itself: the #591 baseline's code "
+    "(instrumented as its harness did, `LEGACY_WRAPPED`) and the candidate's, each run in "
+    "turn on one host, the same worlds, thread settings, budget and cache protocol, three "
+    "matched repetitions a world and worker count, the side run first alternating. Both "
+    "are held to the frozen baseline's answers; the candidate's medians are judged against "
+    "the paired baseline's, never against the frozen record's timings, which stay the "
+    "frozen reference and the frozen gate (`compare --ticket 593`). A criterion is met only "
+    "where nothing is refused and its world and worker count are not inconclusive")
+_SIDES = {"baseline": "591", "candidate": "593"}
+
+
+def _paired_record_problems(entry: dict[str, Any], record: dict[str, Any],
+                            trusted: dict[str, Any]) -> list[str]:
+    """One slot's `run` record: one world, worker count and repetition, the protocol's
+    thread settings, budget and sampling, the trusted world's inputs, its run judged as a
+    frozen run is (`_run_problems`, answer and result the trusted ones), and the code
+    instrumented the side's (`_SIDES`)."""
+    name, workers = entry["workload"], entry["workers"]
+    where = f"{entry['side']} {name} at {workers} worker(s), repetition {entry['rep']}"
+    worlds = record.get("workloads") or {}
+    if sorted(worlds) != [name] or record.get("workers") != [workers] or record.get(
+            "reps") != 1:
+        return [f"{where}: record holds {sorted(worlds)} at {record.get('workers')} x "
+                f"{record.get('reps')}, not this one slot"]
+    problems = [f"{where}: {key} {record.get(key)!r}, expected {wanted!r}"
+                for key, wanted in (("thread_env", THREAD_ENV), ("budget", BUDGET),
+                                    ("sampling", SAMPLING)) if record.get(key) != wanted]
+    problems += [f"{where}: NaN or Infinity at {path}" for path in _nonfinite(record)[:3]]
+    held, mine = trusted["workloads"][name], worlds[name]
+    if (mine.get("setup") or {}).get("inputs_sha256") != held["setup"]["inputs_sha256"]:
+        problems.append(f"{where}: other inputs than the frozen baseline's")
+    runs = mine.get("runs") or []
+    if len(runs) != 1:
+        return [*problems, f"{where}: {len(runs)} runs, not one"]
+    world = World(Path(), WORKLOADS[name], Path(), Path(), Path(), Path())
+    problems += [f"{where}: {p}" for p in _run_problems(runs[0], world, digest(held["reference"]))]
+    if runs[0]["complete"].get("result") != held["runs"][0]["complete"]["result"]:
+        problems.append(f"{where}: result differs from the frozen baseline's")
+    code = runs[0]["complete"].get("instrumented_code")
+    if code != _SIDES[entry["side"]]:
+        problems.append(f"{where}: instrumented code {code!r}, not the {entry['side']}'s "
+                        f"{_SIDES[entry['side']]!r}")
+    return problems
+
+
+def _pairing_problems(entries: list[dict[str, Any]]) -> list[str]:
+    """Each world, worker count and repetition run once on each side, the two in turn
+    (adjacent in the run order), every world and worker count with `PROTOCOL`'s
+    repetitions, and the side run first not the same in every repetition."""
+    problems, slots = [], defaultdict(list)
+    for position, entry in enumerate(entries):
+        slots[(entry["workload"], entry["workers"], entry["rep"])].append((position, entry))
+    wanted = {(n, w, r) for n in PROTOCOL["workloads"] for w in PROTOCOL["workers"]
+              for r in range(PROTOCOL["reps"])}
+    if set(slots) != wanted:
+        problems.append(f"slots {sorted(set(slots) ^ wanted)} missing or not the protocol's")
+    first: dict[tuple[str, int], set[str]] = defaultdict(set)
+    for key, held in sorted(slots.items()):
+        sides = sorted(e["side"] for _, e in held)
+        if sides != sorted(_SIDES):
+            problems.append(f"{key}: sides {sides}, not one of each")
+            continue
+        (a, one), (b, _) = held
+        if b != a + 1:
+            problems.append(f"{key}: its two runs are not in turn (positions {a} and {b})")
+        first[key[:2]].add(one["side"])
+    problems += [f"{key}: the {sorted(f)[0]} ran first in every repetition"
+                 for key, f in sorted(first.items()) if len(f) < 2]
+    return problems
+
+
+def _paired_figures(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
+                    ) -> dict[str, Any]:
+    """Each `PAIRED_FIGURES` figure: both sides' medians and ranges, and the candidate's
+    difference from its own repetition's baseline, as a median and range."""
+    out = {}
+    by_rep = {r["rep"]: r for r in b_runs}
+    for figure in PAIRED_FIGURES:
+        def values(runs: list[dict[str, Any]], key: str = figure) -> list[float]:
+            return [r["complete"]["headline"][key] for r in runs]
+
+        diffs = [r["complete"]["headline"][figure] - by_rep[r["rep"]]["complete"]["headline"][
+            figure] for r in c_runs]
+        out[figure] = {"baseline": _spread(values(b_runs)), "candidate": _spread(values(c_runs)),
+                       "paired_difference": _spread(diffs)}
+    return out
+
+
+def paired_report(entries: list[dict[str, Any]], records: list[dict[str, Any]],
+                  trusted: dict[str, Any]) -> dict[str, Any]:
+    """The paired rerun judged (`PAIRED_SCOPE`): ``entries`` in run order, each with its
+    side, world, worker count and repetition, and ``records`` their `run` records.
+    ``refused``: the frozen baseline is not the frozen one, a record is not its slot's
+    (`_paired_record_problems`), the slots are not paired (`_pairing_problems`), a side's
+    code changed between its runs, or a candidate run lacks #593's evidence
+    (`_evidence_593`) or a timing. ``inconclusive``, ``regressions``, ``criteria`` and
+    ``missed`` as `compare_593`'s, against the paired baseline; ``worlds`` each world and
+    worker count's figures (`_paired_figures`) and costs (`_costs`)."""
+    refused = [f"frozen baseline: {p}" for p in frozen_problems(trusted)]
+    if refused:
+        return {"scope": PAIRED_SCOPE, "refused": refused}
+    refused += _pairing_problems(entries)
+    for entry, record in zip(entries, records, strict=True):
+        refused += _paired_record_problems(entry, record, trusted)
+    trees = {side: {r.get("tree_fingerprint") for e, r in zip(entries, records, strict=True)
+                    if e["side"] == side} for side in _SIDES}
+    refused += [f"{side}: code changed between its runs: {sorted(map(str, t))}"
+                for side, t in trees.items() if len(t) != 1]
+    report: dict[str, Any] = {
+        "scope": PAIRED_SCOPE, "cost_scope": COST_SCOPE,
+        "order": [{k: e[k] for k in ("side", "workload", "workers", "rep")} for e in entries],
+        "tree_fingerprints": {side: sorted(map(str, t)) for side, t in trees.items()},
+        "refused": refused, "inconclusive": [], "regressions": [], "criteria": {},
+        "missed": [], "worlds": {}}
+    if refused:
+        return report
+    for name in PROTOCOL["workloads"]:
+        grids = _grids(trusted["workloads"][name]["reference"])
+        for workers in PROTOCOL["workers"]:
+            where = f"{name} at {workers} worker(s)"
+            side_runs = {side: [{**rec["workloads"][name]["runs"][0], "rep": e["rep"]}
+                                for e, rec in zip(entries, records, strict=True)
+                                if (e["side"], e["workload"], e["workers"]) == (
+                                    side, name, workers)] for side in _SIDES}
+            b_runs, c_runs = side_runs["baseline"], side_runs["candidate"]
+            if not _judged_593(report, b_runs, c_runs, where, grids):
+                continue
+            report["worlds"][where] = {
+                "figures": _paired_figures(b_runs, c_runs),
+                "before": _costs(b_runs), "after": _costs(c_runs),
+                "dense_index_builds": {side: [r["complete"]["headline"]["dense_index_builds"]
+                                              for r in runs]
+                                       for side, runs in side_runs.items()},
+            }
+    return _settled(report)
 
 
 # ── the command line ───────────────────────────────────────────────────────────────
@@ -2222,6 +2550,11 @@ def _parser() -> argparse.ArgumentParser:
                         help="whose criteria: #592's writes and partitions (the default) "
                         "or #593's one index build, once-written shards and combined "
                         "finalisation")
+    pair = steps.add_parser("paired", help="judge a paired rerun of the baseline's code and "
+                            "the candidate's (#593); approves no speedup by itself")
+    pair.add_argument("manifest", type=Path, help="JSON: the runs in order, each with side, "
+                      "workload, workers, rep and its `run` record's path")
+    pair.add_argument("--out", type=Path, required=True, help="the report; must not exist")
     one = steps.add_parser("child", help="one bounded invocation (run's own)")
     one.add_argument("step", choices=("setup", "complete", "reference"))
     one.add_argument("--workload", required=True)
@@ -2239,6 +2572,19 @@ def main(argv: list[str] | None = None) -> None:
         child(args)
     elif args.command == "run":
         run(args, given)
+    elif args.command == "paired":
+        if args.out.exists():
+            raise SystemExit(f"{args.out} exists: a paired report is written fresh")
+        entries = json.loads(args.manifest.read_text())["runs"]
+        records = [json.loads(Path(e["record"]).read_text()) for e in entries]
+        report = paired_report(entries, records, json.loads(FROZEN.read_text()))
+        write_artifact(args.out, report)
+        print(f"{args.out}: {len(report['refused'])} refused, "
+              f"{len(report.get('inconclusive', []))} inconclusive, "
+              f"{len(report.get('regressions', []))} regression(s), criterion missed at "
+              f"{report.get('missed')}; it approves no speedup by itself")
+        if report["refused"]:
+            raise SystemExit("\n".join(report["refused"][:40]))
     elif args.command == "compare":
         if args.out.exists():
             raise SystemExit(f"{args.out} exists: a comparison writes a fresh report")

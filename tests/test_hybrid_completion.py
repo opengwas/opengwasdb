@@ -918,15 +918,28 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     counters = report["counters"]
     assert counters["crossovers_written"] == counters["crossovers_folded"] == (
         overwritten["n_imputed"] + overwritten["n_missing"])
-    # At two workers every band ran in a fork and recorded its writes there.
-    by_workers = report["worker_shard_writes"]
+    # At two workers every band ran in a fork and recorded its writes and its own timers
+    # there: the workers' bytes beside the parent's, their clocks apart from its elapsed
+    # time; at one the parent ran every band and its own phases hold them.
+    assert report["instrumented_code"] == "593"
+    by_workers, timers = report["worker_shard_writes"], report["worker_time"]
+    run = {"n_workers": n_workers, "complete": report}
+    parent_writes = [p for p in report["phases"] if p.endswith("/crossover_write")]
     if n_workers == 1:
-        assert (report["worker_bands"], by_workers) == ([], {})
+        assert (report["worker_bands"], by_workers, timers["bands"]) == ([], {}, [])
+        assert (bench._worker_bytes(run), bench._worker_timer(run, "wall_s")) == (0.0, 0.0)
+        assert parent_writes != []
     else:
         z = arrays["z"]
         assert report["worker_bands"] == list(range(-(-z.shape[0] // z.shards[0])))
         assert report["unrecorded_bands"] == []
         assert {plane: by_workers[plane]["writes"] for plane in _PLANES} == shards
+        assert bench._worker_bytes(run) == sum(e["bytes"] for e in by_workers.values()) > 0
+        assert timers["bands"] == report["worker_bands"] and parent_writes == []
+        crossover_write = timers["phases"]["crossover_write"]
+        assert crossover_write["calls"] == len(report["worker_bands"])
+        assert 0 < crossover_write["wall_s"] < timers["wall_s"] and timers["cpu_s"] > 0
+        assert bench._worker_timer(run, "crossover_write") == crossover_write["wall_s"]
 
 
 def _placed_crossovers_of(
@@ -960,6 +973,86 @@ def _placed_crossovers_of(
     return _Crossovers(overflow, encoding), {f"1:{r}:A:G": r for r in rows}
 
 
+def _wide_overflow(
+    empty: tuple[int, ...], crossing: list[int],
+) -> tuple[Any, dict[str, int], np.ndarray]:
+    """A `_Crossovers` over 40 Analyses of 10,000 Overflow associations each but ``empty``,
+    which hold none (their offsets repeat), each Analysis over the same 10,000 variants; the
+    variants ``crossing`` on the completed Dense axis, at row 100,000 + the variant. Also
+    each association's Analysis, worked from the sizes."""
+    import dataclasses
+
+    from opengwasdb.layouts.hybrid.complete import _Crossovers, _SourceOverflow
+    from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
+
+    n_analyses, per = 40, 10_000
+    sizes = np.array([0 if a in empty else per for a in range(n_analyses)])
+    total = int(sizes.sum())
+    overflow = _SourceOverflow(
+        offsets=np.concatenate([[0], np.cumsum(sizes)]),
+        variant_index=np.tile(np.arange(per, dtype=np.int32), n_analyses - len(empty)),
+        z=np.full(total, 2.0, dtype=np.float32), se=np.full(total, 0.1, dtype=np.float32),
+        eaf=np.full(total, 0.3, dtype=np.float32), n_analyses=n_analyses,
+        vi_to_key={v: f"1:{v + 1}:A:G" for v in range(per)},
+        source_key_by_key={}, rsid_by_alid={}, n=None,
+    )
+    encoding = dataclasses.replace(
+        StoreEncoding.decide(EncodingMeasurements(n_analyses=n_analyses)), n_grid=None)
+    row_of = {f"1:{v + 1}:A:G": 100_000 + v for v in crossing}
+    return _Crossovers(overflow, encoding), row_of, np.repeat(np.arange(n_analyses), sizes)
+
+
+@pytest.mark.parametrize("crossing", [list(range(0, 10_000, 400)), []],
+                         ids=["crossovers", "none"])
+def test_placing_crossovers_holds_a_bit_an_association_and_no_observation_copy(
+    crossing: list[int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Placing a Hybrid's crossovers before the Dense pass's fit makes no array as long as
+    the Overflow -- an Analysis index or a key per association -- and keeps none through the
+    fit but the bit `is_crossover` needs (#593 review): an Overflow of a hundred million
+    associations would otherwise hold gigabytes through every LD block. The cells keep each
+    crossover's position, not a copy of its observation, which its band gathers when it
+    writes it. An Analysis with no association (a repeated offset) leaves every later
+    crossover in its own Analysis, one left out for its SE is counted in its own, and with
+    no crossover nothing is placed."""
+    import tracemalloc
+
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    monkeypatch.setattr(hybrid_complete, "_PLACEMENT_CHUNK", 4_096, raising=False)
+    empty = (0, 7, 8, 39)
+    crossovers, row_of, analysis_of = _wide_overflow(empty, crossing)
+    overflow = crossovers.overflow
+    total = len(overflow.variant_index)
+    expected = np.flatnonzero(np.isin(overflow.variant_index, crossing))
+    assert total == len(analysis_of) == 360_000 and len(expected) == 36 * len(crossing)
+    if crossing:  # one crossover of Analysis 9, after the two empty ones, unstorable
+        unstorable = int(overflow.offsets[9]) + crossing[1]
+        overflow.se[unstorable] = 1e5
+        expected = expected[expected != unstorable]
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        cells = crossovers.place(row_of)
+        retained, peak = (m - before for m in tracemalloc.get_traced_memory())
+    finally:
+        tracemalloc.stop()
+    order = np.lexsort((analysis_of[expected], overflow.variant_index[expected]))
+    assert cells.rows.tolist() == (100_000 + overflow.variant_index[expected][order]).tolist()
+    assert cells.columns.tolist() == analysis_of[expected][order].tolist()
+    selection = crossovers.selected()
+    assert selection.is_crossover.sum() == 36 * len(crossing)
+    assert selection.left_out.tolist() == [int(bool(crossing) and a == 9) for a in range(40)]
+    # A bit an association, and 24 bytes a crossover, kept; no index of the whole Overflow.
+    assert retained <= total + 32 * len(cells) + 64 * 1024, retained
+    assert peak <= 2 * total + 64 * len(overflow.vi_to_key) + 64 * len(cells) + 256 * 1024, peak
+    assert cells.observations.z is overflow.z and cells.observations.se is overflow.se
+    observed = cells.observed(slice(None))
+    assert observed.z.tolist() == [2.0] * len(cells)
+    assert np.isnan(observed.n).all()
+
+
 @pytest.mark.parametrize(("grid", "n_at", "analysis"), [
     # No grid at all, and the first crossover (Analysis 0) holds an N.
     (False, 0, 0),
@@ -988,7 +1081,9 @@ def test_a_crossover_n_with_no_grid_column_is_refused_by_name_when_placed(
     assert cells.rows.tolist() == [2, 3, 12, 21, 24]
     assert cells.columns.tolist() == [0, 1, 4, 4, 5]
     assert cells.n_columns.tolist() == [-1, 0, 1, -1, -1]
-    assert cells.n[1] == 18_000.0 and cells.n[2] == 15_000.0
+    observed = cells.observed(slice(None))
+    assert observed.n is not None and observed.n[1] == 18_000.0 and observed.n[2] == 15_000.0
+    assert observed.z.tolist() == pytest.approx([-4.0, 2.5, 1.5, -1.0, 150.0])
 
 
 def test_a_crossover_n_is_refused_before_any_block_runs(
@@ -1032,7 +1127,12 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
     import dataclasses
     from types import SimpleNamespace
 
-    from opengwasdb.completion.crossover_cells import CrossoverCells, CrossoverError, Overwritten
+    from opengwasdb.completion.crossover_cells import (
+        CrossoverCells,
+        CrossoverError,
+        Observations,
+        Overwritten,
+    )
     from opengwasdb.layouts.dense.complete import (
         _placed_crossovers,
         _require_every_crossover_written,
@@ -1045,8 +1145,9 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
 
     def cells(rows: list[int], columns: list[int]) -> CrossoverCells:
         k = len(rows)
-        return CrossoverCells.of(np.array(rows), np.array(columns), *(np.ones(k),) * 3,
-                                 np.full(k, -1), np.full(k, np.nan))
+        held = Observations(*(np.ones(k, dtype=np.float32),) * 3)
+        return CrossoverCells.of(np.array(rows), np.array(columns), np.full(k, -1),
+                                 np.arange(k), held)
 
     with pytest.raises(CrossoverError, match="two crossovers for Dense row 3, analysis_index 1"):
         cells([3, 5, 3], [1, 0, 1])
@@ -1069,19 +1170,23 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
     _require_every_crossover_written(
         plan, SimpleNamespace(overwritten=dataclasses.replace(record, n_cells=2)))
 
-    alids = np.array(["a", "b", "c"], dtype=object)
+    # Overflow associations of variants a, b, c; a and c placed, at rows 3 and 6.
+    overflow = SimpleNamespace(variant_index=np.array([10, 11, 12]),
+                               vi_to_key={10: "a", 11: "b", 12: "c"})
+    held = Observations(*(np.ones(3, dtype=np.float32),) * 3)
+    placed = CrossoverCells.of(np.array([6, 3]), np.array([0, 1]), np.full(2, -1),
+                               np.array([2, 0]), held)
     folded = np.array([True, False, True])
-    selection = _Selection(alids, folded, folded, np.zeros(2, dtype=np.int64),
-                           np.array([3, 6]))
+    selection = _Selection(folded, np.zeros(2, dtype=np.int64), placed)
     dense = SimpleNamespace(overwritten=dataclasses.replace(record, n_cells=2),
                             alid_to_row={"a": 3, "c": 7})
     with pytest.raises(HybridCompletionError, match="at another row than its band write"):
-        _require_written(dense, selection)
+        _require_written(dense, selection, overflow)
     dense.alid_to_row["c"] = 6
-    assert _require_written(dense, selection) is dense.overwritten
+    assert _require_written(dense, selection, overflow) is dense.overwritten
     dense.overwritten = record
     with pytest.raises(HybridCompletionError, match="wrote 1 crossover\\(s\\) of the 2"):
-        _require_written(dense, selection)
+        _require_written(dense, selection, overflow)
 
 
 @pytest.mark.parametrize(("scored", "observed_code"), [(True, 255), (False, 0)])

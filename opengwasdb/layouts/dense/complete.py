@@ -68,6 +68,7 @@ from opengwasdb.completion.crossover_cells import (
     CrossoverCells,
     CrossoverError,
     CrossoverSource,
+    Observations,
     Overwritten,
 )
 from opengwasdb.completion.fill_shards import (
@@ -2346,9 +2347,10 @@ def _write_crossovers(
     what they replaced; None for a pass given no crossovers.
 
     What each replaced is read from the codes, as the band would have written them
-    (`_replaced`). Each crossover is then coded as an observation decoded from the source
-    under the band's own codec (`_coded_crossovers`), and its codes, its exact SE, its N
-    and each side table's entry for its cell become its own (`_patch_codes`)."""
+    (`_replaced`). The band's observations are gathered then, and only then (`observed`):
+    each crossover is coded as an observation decoded from the source under the band's own
+    codec (`_coded_crossovers`), and its codes, its exact SE, its N and each side table's
+    entry for its cell become its own (`_patch_codes`)."""
     crossovers = plan.crossovers
     if crossovers is None:
         return tables, None
@@ -2358,8 +2360,9 @@ def _write_crossovers(
     rows, cols = crossovers.rows[at], crossovers.columns[at]
     local = rows - r0
     replaced = _replaced(plan, z, codes, rows, local, cols)
-    encoded = _coded_crossovers(plan, crossovers, at)
-    _patch_codes(plan, codes, crossovers, at, local, encoded)
+    observed = crossovers.observed(at)
+    encoded = _coded_crossovers(plan, rows, cols, observed)
+    _patch_codes(plan, codes, local, cols, crossovers.n_columns[at], observed, encoded)
     written_se = None
     if plan.codec.plan.se.is_residual:
         written_se = SeExceptionCounts.zeros(plan.n_analyses)
@@ -2401,16 +2404,17 @@ def _replaced(
                        replaced_se, None, len(rows))
 
 
-def _coded_crossovers(plan: _BandPlan, crossovers: CrossoverCells, at: slice) -> Encoded:
-    """The band's crossovers ``at``, coded under its codec as observations decoded from the
-    Ragged source (`carried`: exact under this plan too, #390), their EAF with them where the
-    band carries one; refused unless the band can store every one."""
-    rows, cols = crossovers.rows[at], crossovers.columns[at]
+def _coded_crossovers(
+    plan: _BandPlan, rows: np.ndarray, cols: np.ndarray, observed: Observations,
+) -> Encoded:
+    """The band's crossovers at ``(rows, cols)``, ``observed``, coded under its codec as
+    observations decoded from the Ragged source (`carried`: exact under this plan too,
+    #390), their EAF with them where the band carries one; refused unless the band can
+    store every one."""
     n = len(rows)
     encoded = plan.codec.encode(
         CellValues(
-            crossovers.z[at], crossovers.se[at],
-            crossovers.eaf[at] if plan.carries_eaf else None,
+            observed.z, observed.se, observed.eaf if plan.carries_eaf else None,
             imputed=np.zeros(n, dtype=np.uint8) if plan.mask == "imputed" else None,
         ),
         Placement.pairs(rows, cols, plan.n_analyses),
@@ -2426,25 +2430,25 @@ def _coded_crossovers(plan: _BandPlan, crossovers: CrossoverCells, at: slice) ->
 
 
 def _patch_codes(
-    plan: _BandPlan, codes: dict[str, np.ndarray], crossovers: CrossoverCells, at: slice,
-    local: np.ndarray, encoded: Encoded,
+    plan: _BandPlan, codes: dict[str, np.ndarray], local: np.ndarray, cols: np.ndarray,
+    grid_columns: np.ndarray, observed: Observations, encoded: Encoded,
 ) -> None:
-    """The band's codes at its crossovers' cells made theirs: z, SE and EAF codes, no score
-    (code 255, §15.1) and no 0.3 flag, the exact SE beside an Increment's plane, and each N
-    the `n` grid keeps in its own Analysis's column."""
-    cols = crossovers.columns[at]
+    """The band's codes at its crossovers' cells (``local`` rows, ``cols``) made theirs: z,
+    SE and EAF codes, no score (code 255, §15.1) and no 0.3 flag, the exact SE beside an
+    Increment's plane, and each N the `n` grid keeps in its own Analysis's column
+    (``grid_columns``, -1 for none)."""
     codes["z"][local, cols] = encoded.z
     codes["se"][local, cols] = encoded.se
     if "eaf" in codes:
         codes["eaf"][local, cols] = encoded.eaf
     codes[plan.mask][local, cols] = R2_NONE if plan.scored else 0
     if SE_EXACT in codes:
-        codes[SE_EXACT][local, cols] = crossovers.se[at]
-    grid_columns = crossovers.n_columns[at]
+        codes[SE_EXACT][local, cols] = observed.se
     held = grid_columns >= 0
     if held.any():
+        assert observed.n is not None, "an observation gathered for a band always has its N"
         codes[N_GRID_ARRAY][local[held], grid_columns[held]] = encode_sample_sizes(
-            crossovers.n[at][held]
+            observed.n[held]
         )
 
 

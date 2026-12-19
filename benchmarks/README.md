@@ -1518,6 +1518,31 @@ write in the parent or a worker, a missing or short `n` grid, dropped worker evi
 dropped crossover, a missing timing, mismatched inputs or host; work shifted upstream;
 an inconclusive load.
 
+**Whose bytes and whose clocks.** A cost report (`COST_SCOPE`) gives the shard write bytes
+of the parent (`shard_write_bytes_parent`: at two workers none of the band workers'), of the
+band workers (`shard_write_bytes_workers`, from each worker's own record; 0 at one worker)
+and their total apart. The frozen baseline's workers recorded nothing, so its two-worker
+workers' bytes and total are reported **unavailable**, never inferred. Each forked band
+worker also records its own wall and CPU time and the wrapped phases it ran (its
+`crossover_write`), reported as `worker_time_s`: the workers run at once, inside the
+parent's band write, so these overlap each other and the parent's elapsed time and are
+never added to it. The `/proc/self/io` counters (`rchar`, `wchar`, `read_bytes`,
+`write_bytes`) already include every reaped worker's.
+
+**A paired rerun.** `paired MANIFEST --out REPORT` judges a rerun of the #591 baseline's
+own code (9b4a1129) and a candidate's, run in turn: each world, worker count and repetition
+once on each side, adjacent, the side run first alternating. Where the package imported is
+the baseline's fold, the harness wraps it as the baseline's harness did, under the labels
+`RETIRED` keeps (`LEGACY_WRAPPED`, `instrumentation`), and records the band workers' writes
+and timers on both sides alike; a package with some of each code is refused. Each slot's
+`run` record must give the frozen answers and inputs, its code the side's
+(`instrumented_code` 591 or 593) and one package fingerprint a side. The report gives, per
+world and worker count, the medians and ranges of the total, the LD blocks and the combined
+finalisation on each side and the candidate's paired differences, costs, regressions,
+inconclusive loads and #593's criterion against the paired baseline. It is a timing
+diagnostic only: the frozen record stays the frozen reference and `compare --ticket 593`
+the frozen gate (`PAIRED_SCOPE`).
+
 **#593's measurement.** `opengwasdb_593_hybrid_finalisation_candidate.json` is the protocol
 run from a clean, read-only archive of 5bff6e8f, every world built afresh (23:57-00:55 UTC,
 18-19 Dec, load 4.7-9.5 at the starts), and
@@ -1548,9 +1573,15 @@ worker on all three worlds (88-90 s to 101-107 s; the code is unchanged, and the
 one worker (138.5 to 152.4 s), `dense_pass.index` on sparse at both worker counts and on
 dense at two (by 0.3-0.8 s), and `indexing.variant_index` on sparse at two and dense at
 one (by 0.3-0.4 s). LD throughput was 13.9-14.7 imputing pairs a second at one worker
-(baseline 16.6-16.9) and 35.2-36.2 at two (34.6-36.8). The shard-write bytes of the run
-fell by 0.9-1.2 MiB per crossover run (sparse 3.83 to 2.72 MiB at one worker; at two the
-baseline's are the parent's alone), `write_bytes` by 1.4-1.7 MiB; the control's are
+(baseline 16.6-16.9) and 35.2-36.2 at two (34.6-36.8). At one worker, where every shard
+write is the parent's, the run's shard-write bytes fell by 0.90-1.12 MiB (sparse 3.83 to
+2.72 MiB, dense 3.47 to 2.57 MiB). At two workers the candidate's run wrote 2.72 MiB
+(sparse) and 2.57 MiB (dense): the parent 2.13 / 2.07 MiB and the band workers 0.59 /
+0.49 MiB. The baseline's workers recorded nothing, so its two-worker total is
+unavailable and no two-worker reduction is claimed. An earlier version of this paragraph
+and of the comparison file compared parent-only bytes at two workers; the comparison
+file is now `compare --ticket 593` re-derived from the same archived runs, with the bytes
+apart. `write_bytes` (worker-inclusive) fell by 1.4-1.7 MiB; the control's are
 unchanged. Peak tree RSS rose by 0.06-0.08 GiB at one worker (sparse 1.11 to 1.19 GiB)
 and 0.15-0.22 GiB at two (sparse 2.50 to 2.65 GiB): the Hybrid now reads its Overflow
 before the Dense pass and holds it through it, and each forked band worker's RSS counts

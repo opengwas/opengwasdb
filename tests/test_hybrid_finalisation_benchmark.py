@@ -1080,8 +1080,14 @@ def _candidate_593(text: str) -> dict[str, Any]:
             complete["worker_bands"] = list(range(6)) if run["n_workers"] == 2 else []
             complete["unrecorded_bands"] = []
             complete["worker_shard_writes"] = (
-                {a: {"writes": n, "distinct": n} for a, n in _GRID_SHARDS.items()}
+                {a: {"writes": n, "shards": n, "bytes": 1_000 * n}
+                 for a, n in _GRID_SHARDS.items()}
                 if run["n_workers"] == 2 else {})
+            complete["worker_time"] = (
+                {"bands": list(range(6)), "wall_s": 6.0, "cpu_s": 5.0,
+                 "phases": {"crossover_write": {"wall_s": 0.6, "calls": 6}}}
+                if run["n_workers"] == 2 else
+                {"bands": [], "wall_s": 0.0, "cpu_s": 0.0, "phases": {}})
     _redigest(_rederived(record))
     return record
 
@@ -1228,6 +1234,180 @@ def test_a_593_regression_is_listed_though_the_criterion_is_met(frozen_text: str
 
 
 # ── the frozen worlds' variant reference, byte for byte (#592) ──────────────────────
+
+
+# ── #593: the baseline's code instrumented alike, and a paired rerun judged ──────────
+
+
+def test_the_591_baseline_s_code_is_wrapped_as_its_harness_wrapped_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A paired rerun measures the #591 baseline's own code (9b4a1129) beside the
+    candidate's: where the package has the baseline's fold and none of #593's functions,
+    the fold's phases are wrapped under the labels the baseline's harness gave them, and
+    #593's are not; the candidate's code is wrapped as ever; a package with some of each
+    is refused, since a phase half wrapped would charge its time to its caller."""
+    import opengwasdb.layouts.dense.complete as dense
+    import opengwasdb.layouts.hybrid.complete as hybrid
+
+    assert bench.instrumentation() == ("593", bench.WRAPPED)
+    monkeypatch.delattr(hybrid._Crossovers, "place")
+    with pytest.raises(RuntimeError, match="neither #593's code nor the #591 baseline's"):
+        bench.instrumentation()
+    monkeypatch.delattr(dense, "_write_crossovers")
+    monkeypatch.delattr(hybrid, "_require_written")
+
+    def fold(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    class Overwritten:
+        @classmethod
+        def read(cls) -> None:
+            return None
+
+    monkeypatch.setattr(hybrid, "_Overwritten", Overwritten, raising=False)
+    for _, attribute, _, _ in bench.LEGACY_WRAPPED[1:]:
+        monkeypatch.setattr(hybrid, attribute, fold, raising=False)
+    code, wrapped = bench.instrumentation()
+    labels = {label for _, _, label, _ in wrapped}
+    assert code == "591"
+    assert {label for label, _ in bench.RETIRED} <= labels
+    assert labels.isdisjoint({"crossover_placement", "crossover_write", "crossover_check"})
+    ledger = bench.Ledger()
+    with bench.instrumented(ledger):
+        hybrid._fold_panel_crossovers()
+        hybrid._Overwritten.read()
+    assert ledger.code == "591"
+    assert (ledger.calls["fold"], ledger.calls["prior_state_read"]) == (1, 1)
+    assert hybrid._fold_panel_crossovers is fold, "every wrapper is restored"
+
+
+def _slot_record(record: dict[str, Any], name: str, run: dict[str, Any], code: str,
+                 tree: str) -> dict[str, Any]:
+    """``run`` alone, as a `run` of one world, worker count and repetition writes it, the
+    code it measured ``code`` and its package's fingerprint ``tree``."""
+    held = record["workloads"][name]
+    complete = {**run["complete"], "instrumented_code": code}
+    return {**{k: record[k] for k in ("issue", "thread_env", "budget", "sampling",
+                                      "machine_before", "machine_after")},
+            "tree_fingerprint": tree, "workers": [run["n_workers"]], "reps": 1,
+            "workloads": {name: {"setup": held["setup"],
+                                 "runs": [{**run, "rep": 0, "complete": complete}]}}}
+
+
+def _paired(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """A paired rerun of the frozen runs (the baseline's side, code "591") and the #593
+    candidate's (`_candidate_593`, "593"): each slot's two in turn, the baseline first in
+    repetitions 0 and 2 and the candidate in 1."""
+    baseline, candidate = _fresh(text), _candidate_593(text)
+    entries, records = [], []
+    for name in bench.PROTOCOL["workloads"]:
+        for rep in range(3):
+            for workers in (1, 2):
+                for side in (("baseline", "candidate") if rep != 1 else
+                             ("candidate", "baseline")):
+                    source = baseline if side == "baseline" else candidate
+                    run = next(r for r in source["workloads"][name]["runs"]
+                               if (r["n_workers"], r["rep"]) == (workers, rep))
+                    entries.append({"side": side, "workload": name, "workers": workers,
+                                    "rep": rep})
+                    records.append(_slot_record(source, name, run, bench._SIDES[side],
+                                                side[0] * 64))
+    return entries, records
+
+
+def test_a_paired_rerun_is_judged_against_its_own_baseline_runs(frozen_text: str) -> None:
+    """A paired rerun of the baseline's code and the candidate's, slot by slot, is held to
+    the frozen answers and judged against its own baseline runs: nothing refused, each
+    crossover world meeting the criterion; each figure's medians, ranges and the paired
+    differences reported; the shard write bytes of the parent, of the band workers and
+    their total apart, the workers' unavailable where the baseline's code recorded none;
+    and the workers' own timers apart from elapsed time."""
+    entries, records = _paired(frozen_text)
+    report = bench.paired_report(entries, records, _frozen(frozen_text))
+    assert (report["refused"], report["inconclusive"], report["missed"]) == ([], [], [])
+    assert sorted(report["criteria"]) == [f"{w} at {n} worker(s)" for w in ("dense", "sparse")
+                                          for n in (1, 2)]
+    world = report["worlds"]["sparse at 2 worker(s)"]
+    assert set(world["figures"]) == set(bench.PAIRED_FIGURES)
+    combined = world["figures"]["combined_finalisation_s"]
+    assert combined["paired_difference"]["max"] < 0 < combined["baseline"]["min"]
+    assert world["dense_index_builds"] == {"baseline": [2, 2, 2], "candidate": [1, 1, 1]}
+    before, after = world["before"]["io_bytes"], world["after"]["io_bytes"]
+    assert before["run.shard_write_bytes_workers"] == {"unavailable": "3 of 3 runs recorded none"}
+    assert before["run.shard_write_bytes_total"] == before["run.shard_write_bytes_workers"]
+    workers = after["run.shard_write_bytes_workers"]
+    assert workers["min"] == workers["max"] == 1_000 * sum(_GRID_SHARDS.values())
+    assert after["run.shard_write_bytes_total"]["median"] == (
+        after["run.shard_write_bytes_parent"]["median"] + workers["median"])
+    timers = world["after"]["worker_time_s"]
+    assert (timers["wall_s"]["median"], timers["crossover_write"]["median"]) == (6.0, 0.6)
+    assert world["before"]["worker_time_s"]["wall_s"] == {
+        "unavailable": "3 of 3 runs recorded none"}
+    one = report["worlds"]["sparse at 1 worker(s)"]
+    assert one["after"]["io_bytes"]["run.shard_write_bytes_workers"]["max"] == 0
+    assert one["after"]["worker_time_s"]["wall_s"]["max"] == 0
+    assert report["scope"] == bench.PAIRED_SCOPE and "cost_scope" in report
+
+
+def _slot(entries: list[dict[str, Any]], records: list[dict[str, Any]], side: str,
+          name: str = "sparse", workers: int = 2, rep: int = 1) -> dict[str, Any]:
+    at = next(i for i, e in enumerate(entries)
+              if (e["side"], e["workload"], e["workers"], e["rep"]) == (side, name, workers, rep))
+    run: dict[str, Any] = records[at]["workloads"][name]["runs"][0]
+    return run
+
+
+def _reordered(entries: list[dict[str, Any]], records: list[dict[str, Any]]) -> None:
+    """Every slot's baseline run first."""
+    order = sorted(range(len(entries)), key=lambda i: (
+        entries[i]["workload"], entries[i]["rep"], entries[i]["workers"],
+        entries[i]["side"] != "baseline"))
+    entries[:], records[:] = [entries[i] for i in order], [records[i] for i in order]
+
+
+@pytest.mark.parametrize(("change", "refused"), [
+    # The baseline run first in every repetition: order not alternated.
+    (_reordered, "ran first in every repetition"),
+    # A slot's two runs apart: not run in turn.
+    (lambda e, r: (e.insert(3, e.pop(0)), r.insert(3, r.pop(0))), "not in turn"),
+    # A slot missing, or run twice on one side.
+    (lambda e, r: (e.pop(), r.pop(), e.pop(), r.pop()), "missing or not the protocol's"),
+    (lambda e, r: e[1].update(side="baseline"), "not one of each"),
+    # The baseline's runs measuring #593's code, or a candidate's code changing midway.
+    (lambda e, r: _slot(e, r, "baseline")["complete"].update(instrumented_code="593"),
+     "instrumented code '593'"),
+    (lambda e, r: r[5].update(tree_fingerprint="d" * 64), "code changed between its runs"),
+    # Another answer, other inputs, or a record of more than its slot.
+    (lambda e, r: _slot(e, r, "candidate").update(reference_sha256="0" * 64),
+     "another answer"),
+    (lambda e, r: r[0]["workloads"][e[0]["workload"]]["setup"].update(
+        inputs_sha256="0" * 64), "other inputs"),
+    (lambda e, r: r[0].update(workers=[1, 2]), "not this one slot"),
+    # Another thread setting.
+    (lambda e, r: r[2].update(thread_env={"OPENBLAS_NUM_THREADS": "4"}), "thread_env"),
+])
+def test_a_paired_rerun_that_is_not_paired_or_not_the_frozen_answer_is_refused(
+    frozen_text: str, change: Any, refused: str,
+) -> None:
+    entries, records = _paired(frozen_text)
+    change(entries, records)
+    report = bench.paired_report(entries, records, _frozen(frozen_text))
+    assert any(refused in p for p in report["refused"]), report["refused"]
+    assert report["criteria"] == {} or report["missed"] == sorted(report["criteria"])
+
+
+def test_a_load_apart_unsettles_only_its_own_paired_world(frozen_text: str) -> None:
+    """A load far from the paired baseline's at one world and worker count makes that one
+    inconclusive and its criterion unmet; the others stand."""
+    entries, records = _paired(frozen_text)
+    for rep in range(3):
+        _slot(entries, records, "candidate", "dense", 1, rep)["complete"]["invocation"][
+            "loadavg_start"][0] *= 4
+    report = bench.paired_report(entries, records, _frozen(frozen_text))
+    assert report["refused"] == []
+    assert report["missed"] == ["dense at 1 worker(s)"]
+    assert report["criteria"]["dense at 1 worker(s)"]["inconclusive"] != []
 
 
 def _member(text: bytes, mtime: int, name: str = "world.variant-ref.tsv") -> bytes:
