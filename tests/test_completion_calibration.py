@@ -702,17 +702,18 @@ def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: lis
     ``frozen`` observed, on blocks ``lost`` (``undefined`` of them without r) and control
     blocks ``controls``: every pair agrees, the Analysis lost exactly its cells there and
     gained none, the control changed nothing, and on each control block the Analysis's
-    codes rose and the control's stayed. Its replayed r: 0.85 old and 0.6 corrected on a
-    rejected block, none corrected on an undefined one, 0.9 and 0.95 on a control block."""
+    codes rose and the control's stayed. Its replayed r, at full precision: 0.85123 old and
+    0.60471 corrected on a rejected block, none corrected on an undefined one, 0.90118 and
+    0.95342 on a control block."""
     a, c = frozen.analysis, frozen.control
     rejected = [b for b in lost if b not in undefined]
     replayed = {"old": {}, "corrected": {}}
     for b in rejected:
-        replayed["old"][b], replayed["corrected"][b] = 0.85, 0.6
+        replayed["old"][b], replayed["corrected"][b] = 0.85123, 0.60471
     for b in undefined:
-        replayed["old"][b], replayed["corrected"][b] = 0.85, None
+        replayed["old"][b], replayed["corrected"][b] = 0.85123, None
     for b in controls:
-        replayed["old"][b], replayed["corrected"][b] = 0.9, 0.95
+        replayed["old"][b], replayed["corrected"][b] = 0.90118, 0.95342
     return {
         "agree": True,
         "releases": {
