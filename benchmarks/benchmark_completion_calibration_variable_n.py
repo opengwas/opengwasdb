@@ -1483,42 +1483,39 @@ def gate_changes(
 
 
 def loss_population(
-    changes: Mapping[str, Sequence[str]],
-    old: Mapping[tuple[str, str], tuple[float | None, int]],
-    new: Mapping[tuple[str, str], tuple[float | None, int]], analysis: str,
+    changes: Mapping[str, Sequence[str]], lost_cells: Mapping[str, int]
 ) -> dict[str, Any]:
-    """The blocks of ``analysis`` whose old-rule fills the corrected rule lost (protocol §9,
+    """The blocks of an Analysis whose old-rule fills the corrected rule lost (protocol §9,
     Z1's loss and Z3's population): its gate failed under the corrected rule (``changes``'
-    ``rejected`` and ``undefined_r``, `gate_changes`), the old rule's release (``old``)
-    imputed fills there and the corrected rule's (``new``) none. A gate change that lost
-    nothing (``zero_loss``: no old fill, the candidates under the MAF floor) is reported
-    apart, never in the loss."""
-    lost: dict[str, list[str]] = {"rejected": [], "undefined_r": []}
-    zero_loss = []
-    for kind, blocks in lost.items():
-        for b in changes[kind]:
-            if _count(old, analysis, b) > 0 and _count(new, analysis, b) == 0:
-                blocks.append(b)
-            else:
-                zero_loss.append(b)
-    return {"lost": lost, "zero_loss": sorted(zero_loss)}
+    ``rejected`` and ``undefined_r``, `gate_changes`) and stored fills of the old rule's
+    release that the corrected rule's does not hold were filled there (``lost_cells``, by
+    block, `stored_fills`' attribution), with those counts. A gate change that lost no
+    stored fill (``zero_loss``: no old fill, the candidates under the MAF floor, or only
+    attempts a crossover overwrote, spec §12) is reported apart, never in the loss; so is
+    a stored loss on a block whose gate did not fail (``lost_elsewhere``)."""
+    failed = {kind: list(changes[kind]) for kind in ("rejected", "undefined_r")}
+    counted = {b: int(n) for b, n in sorted(lost_cells.items()) if n > 0}
+    return {
+        "lost": {kind: [b for b in blocks if b in counted] for kind, blocks in failed.items()},
+        "lost_cells": counted,
+        "lost_elsewhere": sorted(b for b in counted
+                                 if not any(b in blocks for blocks in failed.values())),
+        "zero_loss": sorted(b for blocks in failed.values() for b in blocks if b not in counted),
+    }
 
 
 def gain_population(
-    changes: Mapping[str, Sequence[str]],
-    old: Mapping[tuple[str, str], tuple[float | None, int]],
-    new: Mapping[tuple[str, str], tuple[float | None, int]], analysis: str,
+    changes: Mapping[str, Sequence[str]], gained_cells: Mapping[str, int]
 ) -> dict[str, list[str]]:
-    """The blocks of ``analysis`` that gained fills (protocol §9: the regression "gained
-    none"): its gate opened under the corrected rule (``changes``' ``admitted``,
-    `gate_changes`) and the corrected rule's release (``new``) imputed more there than the
-    old rule's (``old``). An opening that gained nothing (``zero_gain``: the candidates
-    under the MAF floor) is reported apart, never a gain."""
-    gained: list[str] = []
-    zero_gain: list[str] = []
-    for b in changes["admitted"]:
-        (gained if _count(new, analysis, b) > _count(old, analysis, b) else zero_gain).append(b)
-    return {"gained": sorted(gained), "zero_gain": sorted(zero_gain)}
+    """The blocks of an Analysis that gained fills (protocol §9: the regression "gained
+    none"): those whose corrected-rule replay filled a stored fill of the corrected rule's
+    release that the old rule's does not hold (``gained_cells``, by block, `stored_fills`'
+    attribution), whatever their gate did. An opening that gained nothing (``changes``'
+    ``admitted``, `gate_changes`, with no such fill: the candidates under the MAF floor) is
+    reported apart (``zero_gain``), never a gain."""
+    gained = sorted(b for b, n in gained_cells.items() if n > 0)
+    return {"gained": gained,
+            "zero_gain": sorted(b for b in changes["admitted"] if b not in gained)}
 
 
 #: What the replayed Analysis's and the controls' codes do on the control blocks (protocol
@@ -1536,11 +1533,14 @@ def quality_reconciliation(
     are those whose imputed count differs between the two releases for any of them (the
     AFR comparison's 18; r moves on every block of a rescaled Analysis), and the
     ``control_blocks`` (protocol §9: "18 + 3 blocks"). Also the releases' own account:
-    each Analysis's blocks by gate change (`gate_changes`), those that lost fills
-    (`loss_population`) and those that gained them (`gain_population`), the blocks whose
-    count changed and its attempts under each rule (``attempted``: `completion_quality`'s
-    counts, which a crossover can overwrite, spec §12); each Analysis's stored fills under
-    both rules by variant identity (``stored``, `stored_fills`); on every block replayed whether
+    each Analysis's blocks by gate change (`gate_changes`), those that lost stored fills
+    (`loss_population`) and those that gained them (`gain_population`), each stored fill
+    lost or gained attributed by variant identity to the block whose replay filled it,
+    under the old rule or the corrected; the blocks whose count changed and its attempts
+    under each rule, by block and in all (``attempts``, ``attempted``: `completion_quality`'s
+    counts, a diagnostic, since a crossover can overwrite an attempt, spec §12); each
+    Analysis's stored fills under both rules by variant identity, with that attribution
+    (``stored``, `stored_fills`); on every block replayed whether
     each pair's codes rose, fell or stayed, target by target (`code_change`); by control
     block, each Analysis's codes; and each Analysis's replayed r by rule and block
     (``replayed``) beside its reference N under each rule.
@@ -1557,6 +1557,8 @@ def quality_reconciliation(
     blocks = sorted(set(changed) | set(control_blocks))
     ours: dict[tuple[str, str, str], tuple[float | None, int]] = {}
     fills: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+    replayed_keys: dict[str, dict[str, dict[str, np.ndarray]]] = {
+        name: {rule: {} for rule in RULES} for name in analysis_ids}
     for rule in RULES:
         for run in harness.complete(analysis_ids, blocks, rule, None):
             for q in run.result.quality_rows:
@@ -1564,12 +1566,15 @@ def quality_reconciliation(
                 ours[rule, name, run.block.block_id] = (_r_value(q.pearson_r), int(q.n_imputed))
                 mine = run.result.fills[run.result.fills["analysis_index"] == q.analysis_index]
                 fills.setdefault((name, run.block.block_id), {})[rule] = mine
+                if name in replayed_keys:
+                    replayed_keys[name][rule][run.block.block_id] = fill_keys(run.block, mine)
     theirs = {(rule, a, b): q for rule in RULES for (a, b), q in quality[rule].items()}
     expected = [(rule, a, b) for rule in RULES for a in analysis_ids for b in blocks]
     compared = compare_quality(ours, theirs, expected)
     codes = {f"{a}|{b}": code_change(f["old"], f["corrected"])
              for (a, b), f in sorted(fills.items())}
     outcomes = {b: {a: codes.get(f"{a}|{b}") for a in analysis_ids} for b in control_blocks}
+    stored = stored_fills(completed["old"], completed["corrected"], analysis_ids, replayed_keys)
     account = {}
     for name in analysis_ids:
         r = {rule: {b: q[0] for (a, b), q in quality[rule].items() if a == name}
@@ -1577,10 +1582,13 @@ def quality_reconciliation(
         attempted = {rule: sum(q[1] for (a, _), q in quality[rule].items() if a == name)
                      for rule in RULES}
         changes = gate_changes(r["old"], r["corrected"], harness.store.min_cor)
+        attributed = stored[name]["attribution"]
         account[name] = {
             "blocks": changes,
-            **loss_population(changes, quality["old"], quality["corrected"], name),
-            **gain_population(changes, quality["old"], quality["corrected"], name),
+            **loss_population(changes, attributed["lost"]["blocks"]),
+            **gain_population(changes, attributed["gained"]["blocks"]),
+            "attempts": {b: {rule: _count(quality[rule], name, b) for rule in RULES}
+                         for b in counted(name)},
             "attempted": {**attempted,
                           "difference": attempted["corrected"] - attempted["old"]},
             "count_changed": counted(name),
@@ -1591,7 +1599,6 @@ def quality_reconciliation(
     reference_n = {name: {rule: harness.plans[rule].reference_n.sizes.get(
                               harness.analysis_index(name)) for rule in RULES}
                    for name in analysis_ids}
-    stored = stored_fills(completed["old"], completed["corrected"], analysis_ids)
     return {"blocks": blocks, "changed": changed, **compared, "releases": account,
             "stored": stored, "codes": codes, "control_outcomes": outcomes, "replayed": replayed,
             "reference_n": reference_n}
@@ -1653,8 +1660,69 @@ def imputed_cells(
                np.asarray([str(k) for k in key], dtype="S"))
 
 
+def fill_keys(block: LDBlock, fills: np.ndarray) -> np.ndarray:
+    """The canonical identity (`LDBlock.alids`: the CPRA, the ALID before 0.4.0) of each of a
+    block's ``fills``, as bytes, the key `imputed_cells` gives a stored cell. A fill at a
+    row the panel names nothing is refused: it could be attributed to no stored cell."""
+    keys = [block.alids[int(i)] for i in fills["local_index"]]
+    if any(k is None for k in keys):
+        raise ValueError(f"LD block {block.block_id}: a fill at a row with no variant identity")
+    return np.asarray(keys, dtype="S") if keys else np.empty(0, dtype="S1")
+
+
+class _Replayed:
+    """One rule's replayed fills of one Analysis by canonical identity (`compare_fills`):
+    the block each key was filled in (-1 where two blocks filled it: ambiguous), and
+    whether that rule's release holds it imputed."""
+
+    def __init__(self, by_block: Mapping[str, np.ndarray]) -> None:
+        self.names = sorted(by_block)
+        self.by_block = {b: np.asarray(by_block[b], dtype="S") for b in self.names}
+        parts = [self.by_block[b] for b in self.names]
+        keys = np.concatenate(parts) if parts else np.empty(0, dtype="S1")
+        owner = np.repeat(np.arange(len(parts)), [len(k) for k in parts])
+        self.keys, first, count = np.unique(keys, return_index=True, return_counts=True)
+        self.owner = np.where(count == 1, owner[first], -1)
+        self.held = np.zeros(len(self.keys), dtype=bool)
+
+    def find(self, cells: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Each of ``cells``' place among the keys, and whether it is one."""
+        if not len(self.keys) or not len(cells):
+            return np.zeros(len(cells), dtype=np.int64), np.zeros(len(cells), dtype=bool)
+        common = np.promote_types(self.keys.dtype, cells.dtype)
+        at = np.minimum(np.searchsorted(self.keys.astype(common), cells.astype(common)),
+                        len(self.keys) - 1)
+        return at, self.keys[at] == cells
+
+    def attribute(self, record: dict[str, Any], cells: np.ndarray) -> None:
+        """Add ``cells`` to ``record``: each to the block that filled it, else counted
+        ``unassigned`` (no replayed block filled it) or ``ambiguous`` (two did), the first
+        `FILL_EXAMPLES` of those named."""
+        at, hit = self.find(cells)
+        owner = np.where(hit, self.owner[at], -2)
+        for k in np.unique(owner[owner >= 0]).tolist():
+            name = self.names[k]
+            record["blocks"][name] = record["blocks"].get(name, 0) + int(np.sum(owner == k))
+        record["unassigned"] += int(np.sum(owner == -2))
+        record["ambiguous"] += int(np.sum(owner == -1))
+        room = FILL_EXAMPLES - len(record["examples"])
+        record["examples"] += [c.decode() for c in cells[owner < 0][:room]]
+
+    def hold(self, cells: np.ndarray) -> None:
+        """Mark the replayed keys among ``cells``, a stretch the release holds imputed."""
+        at, hit = self.find(cells)
+        self.held[at[hit]] = True
+
+    def not_held(self) -> tuple[dict[str, int], np.ndarray]:
+        """By block, the replayed fills the release does not hold imputed, and those keys."""
+        missing = self.keys[~self.held]
+        counts = {b: int(np.isin(k, missing).sum()) for b, k in self.by_block.items()}
+        return {b: n for b, n in counts.items() if n}, missing
+
+
 def compare_fills(
     old: Iterable[tuple[np.ndarray, np.ndarray]], new: Iterable[tuple[np.ndarray, np.ndarray]],
+    replayed: Mapping[str, Mapping[str, np.ndarray]] | None = None,
 ) -> dict[str, Any]:
     """Two releases' stored imputed cells of one Analysis (each as `imputed_cells` streams
     them, in variant order, windows of its own) compared by canonical identity, never by
@@ -1662,13 +1730,25 @@ def compare_fills(
     (``retained``), those it lost and those it gained, with the first `FILL_EXAMPLES` of
     each. A cell is compared once both streams have passed its place, so only the cells
     between their fronts are held. Refused (`PlanRefused`): a stream out of variant order
-    or holding a key twice."""
+    or holding a key twice.
+
+    With ``replayed`` (by rule, each block's replayed fills as `fill_keys` gives them), the
+    difference is also attributed (``attribution``): each lost cell to the block whose
+    old-rule replay filled it and each gained cell to the corrected rule's, else counted
+    unassigned or ambiguous and named (`_Replayed.attribute`); and, by rule and block, the
+    replayed fills that rule's release does not hold imputed (``not_held``: overwritten by
+    a crossover's observation, or held missing, spec §12), the first `FILL_EXAMPLES` named.
+    Only the replayed keys are kept beside the stream."""
+    owners = None if replayed is None else {rule: _Replayed(replayed[rule]) for rule in RULES}
     streams = [iter(old), iter(new)]
     loc = [np.empty(0, dtype=np.int64)] * 2
     key = [np.empty(0, dtype="S1")] * 2
     front, live = [-1, -1], [True, True]
     out: dict[str, Any] = dict.fromkeys(("old", "corrected", "retained", "lost", "gained"), 0)
     out |= {"lost_examples": [], "gained_examples": []}
+    if owners is not None:
+        out["attribution"] = {side: {"blocks": {}, "unassigned": 0, "ambiguous": 0,
+                                     "examples": []} for side in ("lost", "gained")}
     end = np.iinfo(np.int64).max
     while any(live):
         k = min((i for i in (0, 1) if live[i]), key=lambda i: front[i])
@@ -1684,14 +1764,22 @@ def compare_fills(
         safe = min(front[i] if live[i] else end for i in (0, 1))
         cut = [int(np.searchsorted(loc[i], safe, side="left")) if safe < end else len(loc[i])
                for i in (0, 1)]
-        _tally_fills(out, key[0][:cut[0]], key[1][:cut[1]])
+        _tally_fills(out, key[0][:cut[0]], key[1][:cut[1]], owners)
         loc = [loc[i][cut[i]:] for i in (0, 1)]
         key = [key[i][cut[i]:] for i in (0, 1)]
+    if owners is not None:
+        not_held = {rule: owners[rule].not_held() for rule in RULES}
+        named = np.unique(np.concatenate([keys for _, keys in not_held.values()]))
+        out["attribution"]["not_held"] = {
+            **{rule: by_block for rule, (by_block, _) in not_held.items()},
+            "examples": [c.decode() for c in named[:FILL_EXAMPLES]]}
     return out
 
 
-def _tally_fills(out: dict[str, Any], old: np.ndarray, new: np.ndarray) -> None:
-    """Add one stretch of the variant order to `compare_fills`' tally."""
+def _tally_fills(out: dict[str, Any], old: np.ndarray, new: np.ndarray,
+                 owners: Mapping[str, _Replayed] | None = None) -> None:
+    """Add one stretch of the variant order to `compare_fills`' tally, attributed to the
+    replayed blocks where ``owners`` gives them."""
     for side in (old, new):
         if np.unique(side).size != side.size:
             raise PlanRefused("a release holds a stored fill's key twice")
@@ -1704,21 +1792,32 @@ def _tally_fills(out: dict[str, Any], old: np.ndarray, new: np.ndarray) -> None:
     for name, cells in (("lost_examples", lost), ("gained_examples", gained)):
         room = FILL_EXAMPLES - len(out[name])
         out[name] += [c.decode() for c in cells[:room]]
+    if owners is not None:
+        owners["old"].attribute(out["attribution"]["lost"], lost)
+        owners["corrected"].attribute(out["attribution"]["gained"], gained)
+        owners["old"].hold(old)
+        owners["corrected"].hold(new)
 
 
-def stored_fills(old: Path, new: Path, analyses: Sequence[str]) -> dict[str, dict[str, Any]]:
+def stored_fills(
+    old: Path, new: Path, analyses: Sequence[str],
+    replayed: Mapping[str, Mapping[str, Mapping[str, np.ndarray]]] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Each of ``analyses``' stored imputed cells in the old rule's completed release
     (``old``) against the corrected rule's (``new``), by canonical identity
     (`compare_fills`): what each release holds, which `completion_quality`'s attempt counts
-    do not say (spec §12: a crossover overwrites an attempt the row still counts). The two
-    releases' keys must be joinable (`require_joinable`); each is opened once."""
+    do not say (spec §12: a crossover overwrites an attempt the row still counts). With
+    ``replayed`` (by Analysis, then rule and block, the replayed fills' keys), each
+    difference is attributed to its blocks. The two releases' keys must be joinable
+    (`require_joinable`); each is opened once."""
     (a, cols_a), (b, cols_b) = (_completed_component(p, analyses) for p in (old, new))
     require_joinable(a, b)
     reads = [(DenseGridReader.open(s.arrays(mode="r"), s.manifest.encoding,
                                    source=f"the stored fills of {s.path}"),
               s.variant_axis(aliases=False)) for s in (a, b)]
     return {name: compare_fills(imputed_cells(*reads[0], cols_a[name]),
-                                imputed_cells(*reads[1], cols_b[name]))
+                                imputed_cells(*reads[1], cols_b[name]),
+                                None if replayed is None else replayed[name])
             for name in analyses}
 
 
@@ -1736,15 +1835,19 @@ def reproduced(
     - ``refits_replayed``: each dump the inventory's, and its refit at each reference N
       the r replayed on its own block under the rule of that N, to the table's 3 decimals
       (both none, or equal): the dumps are those blocks' fit inputs;
-    - ``lost_blocks``: the blocks that lost the Analysis's fills (`loss_population`) are
-      ``lost_blocks`` in number, exactly the blocks whose count changed, and the
-      inventory's;
+    - ``lost_blocks``: the blocks that lost the Analysis's stored fills, its gate failed
+      (`loss_population`), are ``lost_blocks`` in number and the inventory's, and no stored
+      fill was lost on a block whose gate did not fail; a block whose attempts a crossover
+      overwrote, so that it lost none, is not one of them, whatever its attempt counts;
     - ``undefined_blocks``: ``undefined_blocks`` of them have no r, the inventory's;
+    - ``fills_attributed``: every stored fill the Analysis lost or gained is attributed to
+      the one replayed block that filled it (`compare_fills`), none unassigned or
+      ambiguous, so the blocks account for the whole difference;
     - ``none_admitted``: no block gained fills (`gain_population`); a gate opening that
       imputed nothing more is reported (``zero_gain``), never a gain;
     - ``fills_lost``: of the cells the old release stores imputed, exactly ``lost_cells``
       are not imputed in the corrected one, by variant identity (`stored_fills`), so every
-      other is retained; attempts (``attempted``) never stand in for them;
+      other is retained; attempts (``attempted``, ``attempts``) never stand in for them;
     - ``no_fill_gained``: the corrected release stores no imputed cell the old does not;
     - ``control_unchanged``: the control changed no block's attempt count;
     - ``control_fills_kept``: the control's stored fills are the same cells under both;
@@ -1779,11 +1882,12 @@ def reproduced(
         undefined = a["lost"]["undefined_r"]
         lost = sorted([*a["lost"]["rejected"], *undefined])
         checks["lost_blocks"] = (len(lost) == frozen.lost_blocks
-                                 and list(a["count_changed"]) == lost
+                                 and not a["lost_elsewhere"]
                                  and same(lost, "lost"))
         checks["undefined_blocks"] = (len(undefined) == frozen.undefined_blocks
                                       and same(undefined, "undefined"))
         checks["none_admitted"] = not a["gained"]
+    checks["fills_attributed"] = fills_a is not None and _attributed(fills_a)
     checks["fills_lost"] = fills_a is not None and fills_a["lost"] == frozen.lost_cells
     checks["no_fill_gained"] = fills_a is not None and fills_a["gained"] == 0
     checks["control_fills_kept"] = (fills_c is not None and fills_c["lost"] == 0
@@ -1800,6 +1904,16 @@ def reproduced(
         "inventory: the protocol has no approved block inventory, so which blocks were lost "
         "and controlled, and which block each probe dump is of, are unchecked"]
     return {"checks": checks, "reproduced": all(checks.values()), "unverified": unverified}
+
+
+def _attributed(fills: Mapping[str, Any]) -> bool:
+    """Whether one Analysis's stored difference (`compare_fills`) is attributed whole: each
+    lost and each gained cell to one replayed block, none unassigned or ambiguous."""
+    attribution = fills.get("attribution")
+    return attribution is not None and all(
+        attribution[side]["unassigned"] == 0 and attribution[side]["ambiguous"] == 0
+        and sum(attribution[side]["blocks"].values()) == fills[side]
+        for side in ("lost", "gained"))
 
 
 def _refits_replayed(

@@ -1426,40 +1426,52 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   r and imputed count block for block, on the blocks whose imputed count differs between
   the releases and the control blocks named (Z1, "18 + 3 blocks"; r moves on every block
   of a rescaled Analysis), every expected pair present or named missing;
-- the releases' own account per Analysis: blocks whose gate the corrected rule failed
-  (r under the gate, or none), admitted or unchanged (a block without r, or under the
-  gate, under both rules is unchanged); of the failed, those that lost fills (`lost`: the
-  old release imputed some there, the corrected none) and, apart, those that lost nothing
-  (`zero_loss`); of the admitted, those that gained fills (`gained`: the corrected release
-  imputed more there) and, apart, openings that gained nothing (`zero_gain`); the blocks
-  whose count changed and the attempts under each rule (`attempted`: `completion_quality`
-  counts attempts, which a Hybrid crossover can overwrite with an observation, spec §12,
-  so they are never read as fills held); its replayed r by rule and block beside its
-  reference N under each rule, and whether each replayed pair's codes rose, fell, stayed,
-  had no fills or filled other targets, compared target by target;
 - each Analysis's stored fills (`stored`): the cells each completed release holds
   imputed, read a window at a time through the Association Reader and compared by
   canonical variant identity (CPRA), never by row or block, so a shifted axis or block
   changes nothing: how many each holds, how many the corrected retained, lost and gained,
   with the first 20 of each difference. A release not Reference-Completed, a layout other
   than Dense or Hybrid, an absent Analysis, unjoinable keys, a key held twice or cells out
-  of variant order are refused;
+  of variant order are refused. Each lost cell is attributed by its CPRA to the block
+  whose old-rule replay filled it, and each gained cell to the corrected rule's
+  (`attribution`); a cell no replayed block filled is `unassigned`, one two blocks filled
+  `ambiguous`, each counted and the first 20 named. Beside the stream only the replayed
+  blocks' fill keys are held. The replayed fills a release does not hold imputed are
+  counted by rule and block (`not_held`: overwritten by a crossover's observation, or held
+  missing, spec §12);
+- the releases' own account per Analysis: blocks whose gate the corrected rule failed
+  (r under the gate, or none), admitted or unchanged (a block without r, or under the
+  gate, under both rules is unchanged); of the failed, those to which stored losses are
+  attributed (`lost`, with `lost_cells` by block) and, apart, those that lost no stored
+  fill (`zero_loss`: no old fill, or only attempts a crossover overwrote); a stored loss
+  on a block whose gate did not fail (`lost_elsewhere`); the blocks to which stored gains
+  are attributed (`gained`) and, apart, openings that gained nothing (`zero_gain`); the
+  blocks whose count changed with the attempts there under each rule, and in all
+  (`attempts`, `attempted`: `completion_quality` counts attempts, which a Hybrid crossover
+  can overwrite with an observation, spec §12, so they are a diagnostic, never read as
+  fills held); its replayed r by rule and block beside its reference N under each rule,
+  and whether each replayed pair's codes rose, fell, stayed, had no fills or filled other
+  targets, compared target by target;
 - whether the regression is reproduced (`reproduction`), bound to what the comparison
   observed (`PROTOCOL_595.regression`), each part named: every expected pair agrees; the
   21 dumps refit to the table, each at both reference Ns to the r replayed on its own
-  block under the rule of that N; GCST90239668's attempts changed on exactly the 18
-  blocks that lost its fills, 3 of them without r, and gained fills on no block (a gate
-  opening without a fill is not a gain); its stored fills lost exactly 19,783 cells and
-  gained none, so every other is retained (`fills_lost`, `no_fill_gained`); GCST90239674
+  block under the rule of that N; GCST90239668's stored losses are attributed to exactly
+  18 blocks whose gate failed, 3 of them without r, none to another block, and every lost
+  or gained cell to one replayed block (`fills_attributed`: none unassigned or ambiguous);
+  it gained fills on no block (a gate opening without a fill is not a gain); its stored
+  fills lost exactly 19,783 cells and gained none, so every other is retained
+  (`fills_lost`, `no_fill_gained`). A block whose attempts changed only as a crossover
+  overwrote them is not a lost block, whatever its attempt counts; GCST90239674
   changed no attempt count and kept the same stored fills (`control_fills_kept`); and on
   3 control blocks the Analysis's codes rose and the control's
   stayed identical (protocol §9). Which blocks and dumps those are is an owner-approved
   `BlockInventory`'s. None is approved yet, so a real replay matching every count is
   reported `unverified` and never reproduced; no inventory is inferred from its inputs.
   Any other change is never reproduced;
-- holdouts of the Analysis on the blocks that lost its fills, rejected and undefined-r
-  apart, by rule and scheme, with fill coverage and the accuracy of what was filled (Z3);
-  a gate change that lost no fill is not among them.
+- holdouts of the Analysis on the blocks that lost its stored fills (`lost`), rejected and
+  undefined-r apart, by rule and scheme, with fill coverage and the accuracy of what was
+  filled (Z3); a gate change that lost no stored fill, a crossover-only block included, is
+  not among them.
 
 `replay-inputs` records the inputs unapproved, at a committed revision, and refuses inputs
 other than the frozen regression's (its Analysis, control, 3 control blocks, the
@@ -1470,9 +1482,12 @@ blocks, and the content of the release, the byte genome,
 both completed releases, each probe dump and the refit table, with the panel's digest.
 `replay` reads that record only under its sha256, once the owner has marked it approved,
 and refuses it if any input has changed since. It has run only on synthetic stand-ins (a
-fit whose r follows the scale of z~), whose one-block panel has no control block, so the
+fit whose r follows the scale of z~), whose two-block panel has no control block, so the
 synthetic round trip is never called reproduced; on the real AFR inputs it needs the
-owner's approval, as the evaluation does. Z2, the z-scale breadth on R, stays `zscale`.
+owner's approval, as the evaluation does. The synthetic panel's second block holds only a
+crossover target, so its one attempt is lost while no stored fill is: it is `zero_loss`,
+outside the undefined subset and Z3, and its attempt is `not_held`. Z2, the z-scale breadth
+on R, stays `zscale`.
 
 **Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
 `label`, `root`, `ld_dir` and `byte_genome`):

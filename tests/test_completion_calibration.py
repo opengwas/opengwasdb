@@ -214,7 +214,7 @@ def test_with_nothing_hidden_the_harness_completes_as_production_does(
 
 
 def _hybrid_study(
-    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch, *, crossover: bool = False
 ) -> tuple[Path, Path]:
     """An Observed-Only Hybrid of the two-cluster study, its Dense Component the panel's
     rows (`tests/test_hybrid_sample_size.build_study`):
@@ -223,7 +223,14 @@ def _hybrid_study(
       is in the Overflow alone. `lown`'s sample_size is 40,000, `even`'s 20,000.
     - `flat` (class C) observes the tags at a constant 10,000.
     - `wide` observes every panel row, so the cluster-B targets are on the axis.
-    Every row's panel frequency is 0.4, so each Analysis's Observed MAF Floor is too."""
+    Every row's panel frequency is 0.4, so each Analysis's Observed MAF Floor is too.
+
+    With ``crossover``, a second LD block, `_CROSSOVER_BLOCK`: five more Dense tags, which
+    `lown` and `even` observe at N 5,000 with beta 0.0185 (so z~ is 3.7 at reference N
+    40,000 and 2.62 at 20,000), and 1:100027:G:A, which they observe off the panel, in the
+    Overflow, at N 20,000. The LD block extends the Dense axis to it, so a completion
+    attempts it there and the fold overwrites the attempt with the observation: a crossover
+    (spec §12)."""
     import tests.test_hybrid_sample_size as hybrid
     from tests.cpra_stores import set_analyses_cells
     from tests.test_dense_sample_size import (
@@ -237,12 +244,18 @@ def _hybrid_study(
     tags = [*_CLUSTER_A, *_CLUSTER_B_TAGS]
     panel_rows = [(pos, alt, ref) for pos, alt, ref, _ in tags] + list(_CLUSTER_B_TARGETS)
 
-    def row(chrom: str, pos: int, ref: str, alt: str, n: float) -> tuple:
-        return (chrom, pos, ref, alt, 0.02, 0.01 * np.sqrt(_REFERENCE_N / n), 0.4)
+    def row(chrom: str, pos: int, ref: str, alt: str, n: float, beta: float = 0.02) -> tuple:
+        return (chrom, pos, ref, alt, beta, 0.01 * np.sqrt(_REFERENCE_N / n), 0.4)
 
     varying = [row("1", pos, ref, alt, n) for pos, alt, ref, n in tags]
     varying.append(row("3", 100_002, "A", "C", 20_000))
     sizes = [str(n) for *_, n in tags] + ["20000"]
+    if crossover:
+        second, (pos, alt, ref) = _CROSSOVER_BLOCK[:-1], _CROSSOVER_BLOCK[-1]
+        panel_rows += second
+        varying += [row("1", p, r, a, 5_000, 0.0185) for p, a, r in second]
+        varying.append(row("1", pos, ref, alt, 20_000))
+        sizes += ["5000"] * len(second) + ["20000"]
     study = {
         "lown": ("hg38", varying, sizes),
         "even": ("hg38", varying, sizes),
@@ -258,7 +271,19 @@ def _hybrid_study(
     source = hybrid.build_study(tmp, genome, manifest)
     set_analyses_cells(source, "sample_size", "40000", only="lown")
     set_analyses_cells(source, "sample_size", "20000", only="even")
-    return source, _two_cluster_panel(tmp / "panel")
+    panel = _two_cluster_panel(tmp / "panel")
+    if crossover:
+        from tests.test_cpra_completion import _write_panel_block
+
+        _write_panel_block(panel, "100022-100027", [
+            (f"1:{p}:{r}:{a}", p, a, 0.4, "") for p, a, r in _CROSSOVER_BLOCK])
+    return source, panel
+
+
+#: `_hybrid_study`'s second LD block with ``crossover``, (position, ALT, REF) on the fixture
+#: genome's chr1: five Dense tags, then the crossover, which the Dense Component lacks.
+_CROSSOVER_BLOCK = [(100_022, "T", "C"), (100_023, "A", "G"), (100_024, "C", "T"),
+                    (100_025, "G", "A"), (100_026, "A", "C"), (100_027, "A", "G")]
 
 
 def _z_dependent_fit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -479,7 +504,7 @@ def test_from_the_release_files_on_hidden_values_reach_no_fill_but_fixed_metadat
 
 def _scale_gated_fit(patch: pytest.MonkeyPatch) -> None:
     """The fit replaced by one whose r depends on the scale of z~ alone, as the AFR
-    regression's did (#587): the largest |z~| from 3.5 passes the gate (0.9), from 2.5 is
+    regression's did (#587): the largest |z~| from 3.5 passes the gate (0.9), from 2.7 is
     under it (0.6), below has no r (NaN). Its fills are the weighted mean of z~."""
     from opengwasdb.completion import block
 
@@ -489,7 +514,7 @@ def _scale_gated_fit(patch: pytest.MonkeyPatch) -> None:
     ) -> tuple[np.ndarray | None, float]:
         seen = np.isfinite(z)
         top = float(np.max(np.abs(z[seen])))
-        r = 0.9 if top >= 3.5 else 0.6 if top >= 2.5 else float("nan")
+        r = 0.9 if top >= 3.5 else 0.6 if top >= 2.7 else float("nan")
         if not r >= min_cor:
             return None, r
         w = np.ones(len(z)) if sample_weight is None else np.asarray(sample_weight)
@@ -499,19 +524,21 @@ def _scale_gated_fit(patch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(scope="module")
-def replay_releases(genome: Path, hybrid_case: tuple, tmp_path_factory: pytest.TempPathFactory
+def replay_releases(genome: Path, tmp_path_factory: pytest.TempPathFactory
                     ) -> dict[str, Path]:
-    """`hybrid_case`'s release completed by production under `_scale_gated_fit` twice: under
-    the corrected rule, and under the old one (production's largest-N reads returning none,
-    so every reference N is its sample_size), as the AFR comparison's two releases were."""
+    """`_hybrid_study` with its crossover block (``source``, ``panel``), completed by
+    production under `_scale_gated_fit` twice: under the corrected rule, and under the old
+    one (production's largest-N reads returning none, so every reference N is its
+    sample_size), as the AFR comparison's two releases were."""
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
     from tests.dbsnp_writer_fixtures import study_dbsnp
 
-    source, panel, _ = hybrid_case
     tmp = tmp_path_factory.mktemp("replay")
-    out = {}
+    with pytest.MonkeyPatch.context() as patch:
+        source, panel = _hybrid_study(tmp / "study", genome, patch, crossover=True)
+    out = {"source": source, "panel": panel}
     for rule in ("corrected", "old"):
         with pytest.MonkeyPatch.context() as patch:
             _scale_gated_fit(patch)
@@ -572,7 +599,7 @@ def _refit_table(probe: Path, reference_ns: tuple[float, float], scales: tuple[f
 
 
 def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
-    genome: Path, hybrid_case: tuple, replay_releases: dict[str, Path], tmp_path: Path,
+    genome: Path, replay_releases: dict[str, Path], tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Z1 and Z3 through the command line, on synthetic stand-ins for the AFR comparison:
@@ -581,14 +608,20 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     - two probe dumps refit as `refit.py` printed them: reproduced;
     - the public completion with nothing hidden gives each rule's completed release's r and
       imputed count, block for block, every expected pair present. `lown` (reference N
-      40,000 old, 20,000 corrected) has its block rejected by the corrected rule and loses
-      its fills; the control `even`, gated under both rules, has no fills, which the
-      unfixed replay called identical codes. The study's
-      panel has that one block, so there is no control block to show `lown`'s codes
-      rising (`reproduced` holds that part): the quality agrees and the refits reproduce,
-      but the regression is not called reproduced on that incomplete evidence, nor
-      without an approved block inventory (``unverified``); `lown`'s block lost its fills,
-      so it is the loss population, Z3's;
+      40,000 old, 20,000 corrected) has its two-cluster block rejected by the corrected
+      rule and loses its 3 stored fills there; the control `even`, gated under both rules,
+      has no fills, which the unfixed replay called identical codes;
+    - the crossover block (`_hybrid_study`'s): the corrected rule leaves `lown` no r there,
+      so its one attempt goes, but the old release stores that cell observed, the fold's
+      crossover. The reviews' repro: attempts put it in the loss population, the undefined
+      subset and Z3, though no stored fill was lost there. Each stored loss is now
+      attributed by CPRA to the block whose old-rule replay filled it: the loss is the
+      two-cluster block's alone, the crossover block lost nothing (``zero_loss``), and the
+      attempt it overwrote is reported apart (``not_held``), as are the attempts;
+    - the panel has no control block to show `lown`'s codes rising (`reproduced` holds
+      that part): the quality agrees and the refits reproduce, but the regression is not
+      called reproduced on that incomplete evidence, nor without an approved block
+      inventory (``unverified``);
     - the inputs are bound to the protocol's frozen regression (`FrozenRegression`): an
       Analysis, control or reference N other than the frozen ones is refused, unrecorded;
     - the rejected block's holdouts are reported by rule and scheme with fill coverage and
@@ -604,7 +637,7 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
         StoreProtocol,
     )
 
-    source, panel, _ = hybrid_case
+    source, panel = replay_releases["source"], replay_releases["panel"]
     _scale_gated_fit(monkeypatch)
     monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
     frozen = FrozenRegression("lown", "even", lost_cells=3, lost_blocks=1, undefined_blocks=0,
@@ -668,13 +701,36 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     assert all(len(v) == 2 + 3 + 1 for v in probe_out["refits"].values())
     quality = result["quality"]
     lown = quality["releases"]["lown"]
-    assert lown["blocks"]["rejected"] == quality["changed"], "fixture: the gate rejects it"
-    assert lown["attempted"]["old"] > 0 and lown["attempted"]["corrected"] == 0
-    assert lown["lost"] == {"rejected": quality["changed"], "undefined_r": []}
-    assert lown["zero_loss"] == [] and lown["gained"] == [] and lown["zero_gain"] == []
+    clusters, crossed = "1/100001-100021", "1/100022-100027"
+    assert lown["blocks"]["rejected"] == [clusters], "fixture: the gate rejects it"
+    assert lown["blocks"]["undefined_r"] == [crossed], "fixture: no r there, corrected"
+    assert lown["lost"] == {"rejected": [clusters], "undefined_r": []}
+    assert result["z3"]["undefined_r"] == {"blocks": 0}
+    # Attempts, a diagnostic: the old rule attempted the crossover too.
+    assert lown["attempts"] == {clusters: {"old": 3, "corrected": 0},
+                                crossed: {"old": 1, "corrected": 0}}
+    assert lown["attempted"] == {"old": 4, "corrected": 0, "difference": -4}
+    assert lown["lost_cells"] == {clusters: 3} and lown["lost_elsewhere"] == []
+    assert lown["zero_loss"] == [crossed]
+    assert lown["gained"] == [] and lown["zero_gain"] == []
     assert quality["reference_n"]["lown"] == {"old": 40_000.0, "corrected": 20_000.0}
-    assert set(quality["replayed"]["lown"]["old"]) == set(quality["changed"])
+    assert set(quality["replayed"]["lown"]["old"]) == {clusters, crossed}
     assert quality["releases"]["even"]["attempted"]["difference"] == 0
+    # The crossover, read through the query facade: observed in both releases.
+    from opengwasdb.query import query_store
+
+    crossover = "1:100027:G:A"
+    for rule in ("old", "corrected"):
+        with query_store(replay_releases[rule]) as query:
+            found = query.lookup([crossover], ["lown"])["association_status"].tolist()
+        assert found == ["observed"], (rule, "fixture: the fold's crossover")
+    attributed = quality["stored"]["lown"]["attribution"]
+    assert attributed["lost"] == {"blocks": {clusters: 3}, "unassigned": 0, "ambiguous": 0,
+                                  "examples": []}
+    assert attributed["gained"] == {"blocks": {}, "unassigned": 0, "ambiguous": 0,
+                                    "examples": []}
+    assert attributed["not_held"] == {"old": {crossed: 1}, "corrected": {},
+                                      "examples": [crossover]}
     # The stored fills, by CPRA, are each release's own: read here through the query facade
     # alone, independent of the windows `stored_fills` streams.
     held = {(rule, name): cpras for rule in ("old", "corrected")
@@ -688,16 +744,19 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
             "lost": len(old_ - new_), "gained": len(new_ - old_)}
         assert set(got["lost_examples"]) <= old_ - new_
         assert len(got["lost_examples"]) == min(len(old_ - new_), driver.FILL_EXAMPLES)
-    assert quality["blocks"] == quality["changed"] and quality["pairs"] == 2 * 2 * 1
+    assert quality["blocks"] == quality["changed"] == [clusters, crossed]
+    assert quality["pairs"] == 2 * 2 * 2
     assert quality["missing"] == [] and quality["mismatched"] == [] and quality["agree"]
-    (block,) = quality["changed"]
-    assert lown["count_changed"] == [block] and quality["releases"]["even"]["count_changed"] == []
-    assert quality["codes"] == {f"lown|{block}": "fills changed", f"even|{block}": "no fills"}
+    assert lown["count_changed"] == [clusters, crossed]
+    assert quality["releases"]["even"]["count_changed"] == []
+    assert quality["codes"] == {f"{a}|{b}": "fills changed" if a == "lown" else "no fills"
+                                for a in ("lown", "even") for b in (clusters, crossed)}
     assert quality["control_outcomes"] == {}
     checks = result["reproduction"]["checks"]
     assert checks["quality_agrees"] and checks["refits"] and checks["control_unchanged"]
     assert len(held["old", "lown"]) == 3, "fixture: the frozen loss is lown's 3 stored fills"
-    assert checks["fills_lost"] is True
+    assert checks["fills_lost"] is True and checks["fills_attributed"] is True
+    assert checks["lost_blocks"] is True and checks["undefined_blocks"] is True
     assert checks["no_fill_gained"] and checks["control_fills_kept"]
     assert checks["control_blocks"] is False and result["reproduction"]["reproduced"] is False
     assert checks["inventory"] is False and result["reproduction"]["unverified"]
@@ -730,12 +789,22 @@ def test_quality_is_reproduced_only_on_every_expected_pair() -> None:
         assert out["agree"] is False and [m["pair"] for m in out["mismatched"]] == [list(k1)]
 
 
-def _stored(old: int, lost: int, gained: int) -> dict:
+def _stored(old: int, lost: int, gained: int, blocks: Sequence[str] = ("1/r00",)) -> dict:
     """One Analysis's stored imputed cells under both rules (`stored_fills`): ``old`` held
     by the old rule's release, ``lost`` of them not by the corrected rule's, which holds
-    ``gained`` cells the old one did not."""
+    ``gained`` cells the old one did not. The loss is attributed to ``blocks``, as evenly
+    as it divides, the gain to block 3/k, none unassigned or ambiguous."""
+    share, extra = divmod(lost, len(blocks))
+    spread = {b: share + (k < extra) for k, b in enumerate(blocks)}
+
+    def side(by_block: dict[str, int]) -> dict:
+        return {"blocks": {b: n for b, n in by_block.items() if n}, "unassigned": 0,
+                "ambiguous": 0, "examples": []}
+
     return {"old": old, "corrected": old - lost + gained, "retained": old - lost,
-            "lost": lost, "gained": gained, "lost_examples": [], "gained_examples": []}
+            "lost": lost, "gained": gained, "lost_examples": [], "gained_examples": [],
+            "attribution": {"lost": side(spread), "gained": side({"3/k": gained}),
+                            "not_held": {"old": {}, "corrected": {}, "examples": []}}}
 
 
 def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: list[str]
@@ -743,13 +812,15 @@ def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: lis
     """A replay's quality reconciliation (`quality_reconciliation`) that is the regression
     ``frozen`` observed, on blocks ``lost`` (``undefined`` of them without r) and control
     blocks ``controls``: every pair agrees, the Analysis's attempts there fell by its cells
-    and its stored fills lost exactly them and gained none (its stored count below its
-    attempts, as crossovers leave it), the control changed nothing, and on each control
+    and its stored fills lost exactly them, each attributed to one of ``lost``, and gained
+    none (its stored count below its attempts, as crossovers leave it), the control changed
+    nothing, and on each control
     block the Analysis's codes rose and the control's stayed. Its replayed r, at full
     precision: 0.85123 old and 0.60471 corrected on a rejected block, none corrected on an
     undefined one, 0.90118 and 0.95342 on a control block."""
     a, c = frozen.analysis, frozen.control
     rejected = [b for b in lost if b not in undefined]
+    stored = _stored(24_000, frozen.lost_cells, 0, sorted(lost))
     replayed = {"old": {}, "corrected": {}}
     for b in rejected:
         replayed["old"][b], replayed["corrected"][b] = 0.85123, 0.60471
@@ -763,18 +834,21 @@ def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: lis
             a: {"blocks": {"rejected": rejected, "undefined_r": list(undefined),
                            "admitted": [], "unchanged": ["3/k", *controls]},
                 "lost": {"rejected": rejected, "undefined_r": list(undefined)},
+                "lost_cells": stored["attribution"]["lost"]["blocks"], "lost_elsewhere": [],
                 "zero_loss": [], "gained": [], "zero_gain": [],
+                "attempts": {b: {"old": 1_000, "corrected": 0} for b in sorted(lost)},
                 "attempted": {"old": 25_000, "corrected": 25_000 - frozen.lost_cells,
                               "difference": -frozen.lost_cells},
                 "count_changed": sorted(lost)},
             c: {"blocks": {"rejected": [], "undefined_r": [], "admitted": [],
                            "unchanged": lost},
-                "lost": {"rejected": [], "undefined_r": []}, "zero_loss": [],
-                "gained": [], "zero_gain": [],
+                "lost": {"rejected": [], "undefined_r": []}, "lost_cells": {},
+                "lost_elsewhere": [], "zero_loss": [], "gained": [], "zero_gain": [],
+                "attempts": {},
                 "attempted": {"old": 900, "corrected": 900, "difference": 0},
                 "count_changed": []},
         },
-        "stored": {a: _stored(24_000, frozen.lost_cells, 0), c: _stored(880, 0, 0)},
+        "stored": {a: stored, c: _stored(880, 0, 0)},
         "control_outcomes": {b: {a: "rose", c: "identical"} for b in controls},
         "replayed": {a: replayed},
         "reference_n": {a: {"old": frozen.reference_ns[0], "corrected": frozen.reference_ns[1]}},
@@ -867,8 +941,29 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     assert departs({**account, "agree": False}) == {"quality_agrees"}
     assert departs(probe_={**probe, "dumps": 20}) == {"refits"}
     assert departs(probe_={**probe, "reproduced": False}) == {"refits"}
-    assert departs(releases(lambda r, q: r.update(
-        count_changed=sorted([*lost, "3/k"])))) == {"lost_blocks"}
+    # The round-3 reviews' repro: a block whose attempts changed only as a crossover
+    # overwrote one (3/k: attempted under the old rule, no stored fill lost there) is no
+    # lost block, whatever the attempt counts say; a stored loss on a block whose gate did
+    # not fail is, and is not the regression; nor is a loss no replayed block filled, or
+    # one two of them did.
+    crossed = releases(lambda r, q: (r.update(count_changed=sorted([*lost, "3/k"]),
+                                              zero_loss=["3/k"]),
+                                     r["attempts"].update({"3/k": {"old": 1, "corrected": 0}}),
+                                     r["blocks"].update(undefined_r=[*lost[15:], "3/k"],
+                                                        unchanged=controls)))
+    assert reproduced(crossed, probe, frozen)["reproduced"] is True
+    assert departs(releases(lambda r, q: r.update(lost_elsewhere=["3/k"]))) == {"lost_blocks"}
+    for flaw in ("unassigned", "ambiguous"):
+        q = copy.deepcopy(account)
+        q["stored"][a]["attribution"]["lost"]["blocks"]["1/r00"] -= 1
+        q["stored"][a]["attribution"]["lost"][flaw] = 1
+        assert departs(q) == {"fills_attributed"}, flaw
+    short = copy.deepcopy(account)
+    short["stored"][a]["attribution"]["lost"]["blocks"]["1/r00"] -= 1
+    assert departs(short) == {"fills_attributed"}
+    unattributed = copy.deepcopy(account)
+    del unattributed["stored"][a]["attribution"]
+    assert departs(unattributed) == {"fills_attributed"}
     def opened(r: dict, gained: bool) -> None:
         r["blocks"].update(admitted=["3/k"], unchanged=controls)
         r.update(gained=["3/k"] if gained else [], zero_gain=[] if gained else ["3/k"])
@@ -881,12 +976,13 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     # attempts fell by exactly the frozen cells, but one of them is a crossover observed
     # in both releases: the stored fills lost one fewer, so the loss is not reproduced; and
     # the stored loss decides alone, whatever the attempts say.
-    def stored(analysis: str, old: int, lost_: int, gained_: int) -> dict:
+    def stored(analysis: str, old: int, lost_: int, gained_: int,
+               blocks: Sequence[str] = ("1/r00",)) -> dict:
         q = copy.deepcopy(account)
-        q["stored"][analysis] = _stored(old, lost_, gained_)
+        q["stored"][analysis] = _stored(old, lost_, gained_, blocks)
         return q
 
-    assert departs(stored(a, 24_000, real.lost_cells - 1, 0)) == {"fills_lost"}
+    assert departs(stored(a, 24_000, real.lost_cells - 1, 0, lost)) == {"fills_lost"}
     attempts_off = releases(lambda r, q: r["attempted"].update(difference=-real.lost_cells - 2))
     assert reproduced(attempts_off, probe, frozen)["reproduced"] is True
     # Same counts, other members: the corrected release holds the frozen loss and one cell
@@ -931,31 +1027,31 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
     """The round-1 reviews' repro: a block whose r fell under the gate (0.70647 to 0.69526)
     with no fill under either rule, its sole candidate under the MAF floor, entered Z3 and
     the loss tally on its r alone. The loss population (protocol §9, Z3) is the blocks whose
-    gate the corrected rule failed and on which the old rule's release imputed fills and
-    the corrected rule's none; a flip with nothing lost is reported apart (``zero_loss``)."""
+    gate the corrected rule failed and to which stored fills the corrected release lost are
+    attributed (`compare_fills`); a flip with nothing lost is reported apart
+    (``zero_loss``). The round-3 reviews' repro: a block whose only old attempt a crossover
+    overwrote (2/c: its attempts fell, no stored fill was lost) entered the loss and Z3 on
+    its attempts; it too is ``zero_loss``. A stored loss on a block whose gate did not fail
+    is named apart (``lost_elsewhere``), never in Z3."""
     from benchmarks.benchmark_completion_calibration_variable_n import (
         gain_population,
         loss_population,
     )
 
-    changes = {"rejected": ["1/a", "1/b"], "undefined_r": ["2/a", "2/b"], "admitted": [],
-               "unchanged": ["3/a"]}
-    old = {("x", "1/a"): (0.8, 12), ("x", "1/b"): (0.70647, 0), ("x", "2/a"): (0.9, 4),
-           ("x", "3/a"): (0.9, 7)}
-    new = {("x", "1/a"): (0.6, 0), ("x", "1/b"): (0.69526, 0), ("x", "2/a"): (None, 0),
-           ("x", "2/b"): (None, 0), ("x", "3/a"): (0.95, 9)}
-    out = loss_population(changes, old, new, "x")
+    changes = {"rejected": ["1/a", "1/b"], "undefined_r": ["2/a", "2/b", "2/c"],
+               "admitted": [], "unchanged": ["3/a"]}
+    out = loss_population(changes, {"1/a": 12, "2/a": 4, "2/c": 0})
     assert out == {"lost": {"rejected": ["1/a"], "undefined_r": ["2/a"]},
-                   "zero_loss": ["1/b", "2/b"]}
+                   "lost_cells": {"1/a": 12, "2/a": 4}, "lost_elsewhere": [],
+                   "zero_loss": ["1/b", "2/b", "2/c"]}
+    assert loss_population(changes, {"1/a": 12, "3/a": 2})["lost_elsewhere"] == ["3/a"]
 
     # The score review's repro, an opening: r 0.68526 -> 0.71508 with no fill under either
-    # rule. A gate the corrected rule opened gained fills only where its release imputed
-    # more there than the old rule's; an opening that gained none is apart (``zero_gain``).
+    # rule. A block gained fills only where stored fills the old release lacks are
+    # attributed to it; an opening that gained none is apart (``zero_gain``).
     opened = {**changes, "admitted": ["4/a", "4/b", "4/c"]}
-    old = {**old, ("x", "4/a"): (0.6, 0), ("x", "4/b"): (0.68526, 0)}
-    new = {**new, ("x", "4/a"): (0.8, 5), ("x", "4/b"): (0.71508, 0), ("x", "4/c"): (0.9, 0)}
-    assert gain_population(opened, old, new, "x") == {"gained": ["4/a"],
-                                                      "zero_gain": ["4/b", "4/c"]}
+    assert gain_population(opened, {"4/a": 5, "4/b": 0}) == {"gained": ["4/a"],
+                                                             "zero_gain": ["4/b", "4/c"]}
 
 
 def test_stored_fills_are_compared_by_identity_whatever_their_rows(
@@ -1012,6 +1108,24 @@ def test_stored_fills_are_compared_by_identity_whatever_their_rows(
     gone = compare_fills(chunks(cells, []), chunks(cells[1:4], [1]))
     assert (gone["lost"], gone["gained"], gone["lost_examples"]) == (
         2, 0, ["1:100:A:G", "X:9:T:C"])
+    assert "attribution" not in gone
+    # Attributed to the replayed blocks (each rule's, by key): 1:100:A:G only 1/a filled;
+    # X:9:T:C both 23/y and 23/z did, so it is ambiguous; the gained 1:300:G:C no
+    # corrected-rule block filled, so it is unassigned. 2/a's replay filled 2:60:T:C, which
+    # the old release does not hold imputed (a crossover's, say): not held.
+    moved = [cells[1], cells[2], (1, 300, "1:300:G:C"), cells[3]]
+    replayed = {"old": {"1/a": np.array([b"1:100:A:G", b"1:100:A:T"]),
+                        "23/y": np.array([b"X:9:T:C"]), "23/z": np.array([b"X:9:T:C"]),
+                        "2/a": np.array([b"2:50:G:A", b"2:60:T:C"])},
+                "corrected": {"1/c": np.array([b"1:205:C:T"])}}
+    out = compare_fills(chunks(cells, [2]), chunks(moved, [3]), replayed)
+    assert (out["lost"], out["gained"]) == (2, 1)
+    assert out["attribution"] == {
+        "lost": {"blocks": {"1/a": 1}, "unassigned": 0, "ambiguous": 1,
+                 "examples": ["X:9:T:C"]},
+        "gained": {"blocks": {}, "unassigned": 1, "ambiguous": 0,
+                   "examples": ["1:300:G:C"]},
+        "not_held": {"old": {"2/a": 1}, "corrected": {}, "examples": ["2:60:T:C"]}}
     with pytest.raises(PlanRefused, match="twice"):
         compare_fills(chunks([*cells[:2], cells[1]], []), chunks(cells, []))
     with pytest.raises(PlanRefused, match="variant order"):
