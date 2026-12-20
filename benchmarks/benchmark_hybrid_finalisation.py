@@ -1448,17 +1448,19 @@ def over_budget(seconds: float, rss_bytes: float, scratch_bytes: float) -> str |
 
 def invoke(
     argv: list[str], scratch: Path, log: Path, result: Path, *, also: tuple[Path, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run this script's ``argv`` in a fresh interpreter, inside the budget: its process
     tree's RSS and the bytes under ``scratch`` (and ``also``) sampled while it runs, its
     process group killed the moment either is over budget or it runs past its time, and
     the budget held again once it has exited, to the samplers' last readings and its
     whole wall time: a limit passed between the last check and the exit is refused too.
-    Returns what it wrote to ``result``, with the resources it used."""
+    Returns what it wrote to ``result``, with the resources it used. ``env`` is set in the
+    child's environment beside the thread settings (`prepass`'s frozen package)."""
     tmp = scratch / "tmp"
     tmp.mkdir(parents=True, exist_ok=False)
     command = [sys.executable, str(Path(__file__).resolve()), *argv, "--result", str(result)]
-    env = {**os.environ, **THREAD_ENV, "TMPDIR": str(tmp)}
+    env = {**os.environ, **THREAD_ENV, **(env or {}), "TMPDIR": str(tmp)}
     started, load = time.perf_counter(), list(os.getloadavg())
     breach = None
     with log.open("w") as stream:
@@ -1506,6 +1508,11 @@ def child(args: argparse.Namespace) -> None:
     w = WORKLOADS[args.workload]
     world_root = Path(args.world)
     result = Path(args.result)
+    if args.step == "prepass":
+        floors_of, largest_of = frozen_prepass_functions()
+        write_artifact(result, time_frozen_prepass(
+            world_root / "source.opengwasdb", args.reps, floors_of, largest_of))
+        return
     if args.step == "setup":
         started = time.perf_counter()
         reused = (world_root / "world.json").exists()
@@ -2646,6 +2653,126 @@ def paired_report(entries: list[dict[str, Any]], records: list[dict[str, Any]],
     return _settled(report)
 
 
+# ── #593: the Overflow pre-pass it eliminated, charged back ─────────────────────────
+
+#: The worlds #593's criterion judges: those whose crossovers the Dense output writes.
+CROSSOVER_WORLDS = ("sparse", "dense")
+
+
+def frozen_prepass_functions() -> tuple[Callable[[Path], Any], Callable[[Path], Any]]:
+    """The Overflow pre-pass of the frozen baseline's code, as 9b4a1129's
+    `_complete_dense_component` ran it before its Dense pass: the Overflow's floors
+    (`_overflow_floors`) and its largest stored N (`sequence_largest_sample_sizes`, a pass
+    over the `n` plane). Refused unless the `opengwasdb` imported is the frozen record's
+    (`tree_fingerprint`): the candidate's code has no such pass to time."""
+    import importlib
+
+    import opengwasdb
+
+    root = Path(opengwasdb.__file__).resolve().parents[1]
+    frozen = json.loads(FROZEN.read_text())
+    found = tree_fingerprint(root)
+    if found != frozen["tree_fingerprint"]:
+        raise SystemExit(
+            f"{root}: not the frozen baseline's code (package fingerprint {found[:12]}, the "
+            f"frozen record's {frozen['tree_fingerprint'][:12]}); give `prepass` a read-only "
+            f"archive of {frozen['commit']} as --frozen-tree")
+    complete = importlib.import_module("opengwasdb.layouts.hybrid.complete")
+    largest = importlib.import_module("opengwasdb.store.largest_sample_size")
+    return complete._overflow_floors, largest.sequence_largest_sample_sizes
+
+
+def time_frozen_prepass(source: Path, reps: int, floors_of: Callable[[Path], Any],
+                        largest_of: Callable[[Path], Any]) -> dict[str, Any]:
+    """The frozen pre-pass on ``source``, ``reps`` times in turn, each its floors then its
+    largest N, as the frozen code read them: each repetition's wall time, and the worst,
+    which `charged_593` charges back."""
+    if reps < 1:
+        raise SystemExit("the pre-pass is timed at least once")
+    times, largest = [], None
+    for _ in range(reps):
+        started = time.perf_counter()
+        floors_of(source)
+        largest = largest_of(source)
+        times.append(round(time.perf_counter() - started, 6))
+    return {"reps_s": times, "max_s": max(times), "median_s": round(float(np.median(times)), 6),
+            "n_largest": len(largest or {})}
+
+
+def prepass(args: argparse.Namespace, argv: list[str]) -> None:
+    """Time the frozen Overflow pre-pass on each crossover world a `run` generated under
+    ``--work``, each world in one bounded invocation of the frozen package (``--frozen-tree``,
+    a read-only archive of the frozen commit); the worlds are held to this generator's
+    records first, as `run` holds them. Writes the record `charged` reads."""
+    require_linux()
+    for path in (args.out, args.logs):
+        if path.exists():
+            raise SystemExit(f"{path} exists: a pre-pass record is written fresh")
+    package = args.frozen_tree / "opengwasdb"
+    if not (package / "__init__.py").is_file():
+        raise SystemExit(f"{args.frozen_tree}: no opengwasdb package to time")
+    # The child sees the frozen package alone: this harness's helpers stay its own.
+    alone = args.logs / "frozen-package"
+    alone.mkdir(parents=True)
+    (alone / "opengwasdb").symlink_to(package.resolve(), target_is_directory=True)
+    record: dict[str, Any] = {
+        "issue": 593, "kind": "frozen_prepass", "commit": commit(), "argv": argv,
+        "frozen": {key: json.loads(FROZEN.read_text())[key]
+                   for key in ("commit", "tree_fingerprint")},
+        "thread_env": THREAD_ENV, "budget": BUDGET, "reps": args.reps, "worlds": {},
+    }
+    for name in CROSSOVER_WORLDS:
+        root = args.work / "worlds" / name
+        verify_world(root, WORKLOADS[name])
+        record["worlds"][name] = invoke(
+            ["child", "prepass", "--workload", name, "--world", str(root),
+             "--reps", str(args.reps)],
+            args.logs / name, args.logs / f"{name}-prepass.log",
+            args.logs / f"{name}-prepass.json", env={"PYTHONPATH": str(alone)})
+        print(f"{name}: frozen pre-pass worst {record['worlds'][name]['max_s']:.3f} s of "
+              f"{args.reps}")
+    write_artifact(args.out, record)
+
+
+def charged_593(comparison: dict[str, Any], prepass: dict[str, Any]) -> dict[str, Any]:
+    """#593's criterion with the eliminated pre-pass charged back (#593 review): each
+    crossover world and worker count's candidate median plus the frozen pre-pass's worst
+    duration on that world, held to the comparison's own target. Met only where met with
+    the charge; a criterion met without it and missed with it is named in
+    ``met_only_on_prepass``; an inconclusive load stays inconclusive. A refused comparison,
+    a world or worker count it does not judge, or a world with no pre-pass measured is
+    refused, never judged on nothing."""
+    if comparison.get("refused"):
+        raise SystemExit(f"the comparison refused its candidate: {comparison['refused'][:3]}")
+    if prepass.get("issue") != 593 or prepass.get("kind") != "frozen_prepass":
+        raise SystemExit("not a `prepass` record")
+    report: dict[str, Any] = {"criteria": {}, "met": [], "missed": [], "inconclusive": [],
+                              "met_only_on_prepass": []}
+    for world in CROSSOVER_WORLDS:
+        if world not in prepass["worlds"]:
+            raise SystemExit(f"no frozen pre-pass measured for {world}")
+        for workers in PROTOCOL["workers"]:
+            where = f"{world} at {workers} worker(s)"
+            if where not in comparison["criteria"]:
+                raise SystemExit(f"the comparison judges no {where}")
+            criterion = comparison["criteria"][where]
+            charge = float(prepass["worlds"][world]["max_s"])
+            charged = round(float(criterion["candidate_median_s"]) + charge, 3)
+            met = bool(criterion["met"]) and charged <= float(criterion["target_s"])
+            report["criteria"][where] = {
+                "candidate_median_s": criterion["candidate_median_s"],
+                "prepass_charged_s": charge, "charged_s": charged,
+                "target_s": criterion["target_s"], "met_uncharged": criterion["met"],
+                "inconclusive": criterion["inconclusive"], "met": met,
+            }
+            report["met" if met else "missed"].append(where)
+            if criterion["inconclusive"]:
+                report["inconclusive"].append(where)
+            elif criterion["met"] and not met:
+                report["met_only_on_prepass"].append(where)
+    return report
+
+
 # ── the command line ───────────────────────────────────────────────────────────────
 
 
@@ -2679,12 +2806,26 @@ def _parser() -> argparse.ArgumentParser:
     pair.add_argument("manifest", type=Path, help="JSON: the runs in order, each with side, "
                       "workload, workers, rep and its `run` record's path")
     pair.add_argument("--out", type=Path, required=True, help="the report; must not exist")
+    pre = steps.add_parser("prepass", help="time the frozen code's Overflow pre-pass "
+                           "(#593 review) on the crossover worlds a `run` generated")
+    pre.add_argument("--work", type=Path, required=True, help="a `run`'s --work")
+    pre.add_argument("--frozen-tree", type=Path, required=True,
+                     help="a read-only archive of the frozen baseline's commit")
+    pre.add_argument("--out", type=Path, required=True, help="the record; must not exist")
+    pre.add_argument("--logs", type=Path, required=True, help="must not exist")
+    pre.add_argument("--reps", type=int, default=5)
+    charge = steps.add_parser("charged", help="#593's criterion with the eliminated "
+                              "pre-pass charged back; approves no speedup by itself")
+    charge.add_argument("comparison", type=Path, help="`compare --ticket 593`'s report")
+    charge.add_argument("--prepass", type=Path, required=True, help="`prepass`'s record")
+    charge.add_argument("--out", type=Path, required=True, help="the report; must not exist")
     one = steps.add_parser("child", help="one bounded invocation (run's own)")
-    one.add_argument("step", choices=("setup", "complete", "reference"))
+    one.add_argument("step", choices=("setup", "complete", "reference", "prepass"))
     one.add_argument("--workload", required=True)
     one.add_argument("--world", required=True)
     one.add_argument("--release")
     one.add_argument("--n-workers", type=int)
+    one.add_argument("--reps", type=int, default=1)
     one.add_argument("--result", required=True)
     return parser
 
@@ -2696,6 +2837,18 @@ def main(argv: list[str] | None = None) -> None:
         child(args)
     elif args.command == "run":
         run(args, given)
+    elif args.command == "prepass":
+        prepass(args, given)
+    elif args.command == "charged":
+        if args.out.exists():
+            raise SystemExit(f"{args.out} exists: a charged report is written fresh")
+        report = charged_593(json.loads(args.comparison.read_text()),
+                             json.loads(args.prepass.read_text()))
+        write_artifact(args.out, report)
+        print(f"{args.out}: met at {report['met']} with the pre-pass charged back; missed at "
+              f"{report['missed']} (inconclusive {report['inconclusive']}, met only on the "
+              f"pre-pass's credit {report['met_only_on_prepass']}); it approves no speedup "
+              "by itself")
     elif args.command == "paired":
         if args.out.exists():
             raise SystemExit(f"{args.out} exists: a paired report is written fresh")

@@ -1388,7 +1388,7 @@ def test_the_union_sort_keys_each_chromosome_spelling_once(
 
 
 def test_placing_and_checking_crossovers_leaves_no_scratch_page_resident(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Hybrid's decoded Overflow and placed crossovers are files in its staging (#593), and
     the Dense pass's fit starts with none of their pages resident (#593 review): placement
@@ -1397,10 +1397,16 @@ def test_placing_and_checking_crossovers_leaves_no_scratch_page_resident(
     touched stayed resident, file-backed memory the worker pool counts: 24 MiB for 1,048,576
     associations, a crossover every 400 variants faulting in every page of every column.
     The probe's instrument is checked first: one column mapped and read whole is resident,
-    nearly every page, and released with its mapping."""
+    nearly every page, and released with its mapping. While a band gathers, a mapping holds
+    at most a run of positions' pages at once, each run's released before the next: up to
+    64 KiB a position, as a fault on a mapped file maps its cached neighbours too (Linux
+    fault-around), against every page the band touched were none released."""
     import dataclasses
     import gc
+    import mmap
 
+    from opengwasdb.completion import crossover_cells
+    from opengwasdb.completion.crossover_cells import FileColumn
     from opengwasdb.layouts.hybrid.complete import _ColumnFiles, _Crossovers, _SourceOverflow
     from opengwasdb.store_reader.encoding.plan import (
         EncodingMeasurements,
@@ -1416,6 +1422,7 @@ def test_placing_and_checking_crossovers_leaves_no_scratch_page_resident(
         files.add(np.arange(per, dtype=np.int32), np.full(per, 2.0), np.full(per, 0.1),
                   np.full(per, 0.3), np.full(per, 1_000.0 + a))
     variant_index, z, se, eaf, n = files.columns()
+    assert isinstance(z, FileColumn) and n is not None, "fixture: the columns are files"
     total = n_analyses * per
     assert total == 1_048_576 and len(variant_index) == len(n) == total
     on_disk = sum(f.stat().st_size for f in (scratch / "overflow").iterdir())
@@ -1427,6 +1434,12 @@ def test_placing_and_checking_crossovers_leaves_no_scratch_page_resident(
     del whole
     gc.collect()
     assert _scratch_mappings(str(scratch))[1] <= 64 * 1024, "fixture: released with it"
+    # A file of other than its values' bytes is refused, and so is a view of a mapping
+    # kept past it, which would read a closed one.
+    with pytest.raises(crossover_cells.CrossoverError, match="holds 4,194,304 bytes"):
+        FileColumn(scratch / "overflow" / "z.bin", np.float32, total + 1)
+    with pytest.raises(BufferError):
+        z.with_mapping(lambda values, release: values[:3])
 
     overflow = _SourceOverflow(
         offsets=np.arange(n_analyses + 1) * per, variant_index=variant_index, z=z, se=se,
@@ -1447,12 +1460,32 @@ def test_placing_and_checking_crossovers_leaves_no_scratch_page_resident(
         assert (cells.rows[part] >= 100_000).all() and (columns < n_analyses).all()
         assert (cells.n_columns[part] == columns).all()
     assert _scratch_mappings(str(scratch))[1] <= 64 * 1024, _scratch_mappings(str(scratch))
-    # A band gathers its own crossovers' observations, and holds none of the files after.
+    # A band gathers its own crossovers' observations a run at a time, each run's pages
+    # released before the next, and holds none of the files after.
+    run = 16
+    monkeypatch.setattr(crossover_cells, "GATHER_POSITIONS", run)
+    held: list[int] = []
+    mapped_once = FileColumn.with_mapping
+
+    def watched(column: FileColumn, read: Any) -> Any:
+        def reading(values: np.ndarray, release: Any) -> Any:
+            def releasing(start: int, stop: int) -> None:
+                if column.path.name == "n.bin":  # the widest column, sampled alone
+                    held.append(_scratch_mappings(str(column.path))[1])
+                release(start, stop)
+
+            return read(values, releasing)
+
+        return mapped_once(column, reading)
+
+    monkeypatch.setattr(FileColumn, "with_mapping", watched)
     band = cells.within(100_000, 100_000 + per // 2)
     assert len(band) == n_analyses * len(range(0, per // 2, every))
     observed = cells.observed(band)
     assert observed.n.tolist() == (1_000.0 + cells.columns[band]).tolist()
     assert observed.z.tolist() == [2.0] * len(band)
+    assert len(band) > 64 * run and len(held) > 64, "fixture: the gathers run many runs"
+    assert max(held) <= run * 64 * 1024 + 2 * mmap.PAGESIZE, max(held)
     assert _scratch_mappings(str(scratch))[1] <= 64 * 1024, _scratch_mappings(str(scratch))
 
 

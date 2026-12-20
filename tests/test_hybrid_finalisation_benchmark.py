@@ -1502,3 +1502,77 @@ def test_the_frozen_variant_reference_table_is_the_frozen_baseline_s(frozen_text
         manifest = worlds[name]["reference"]["manifests"]["root"]
         assert manifest["provenance"]["build_inputs"]["variant_reference_sha256"] == sha, name
         assert len(mtimes) == 2 and all(isinstance(m, int) for m in mtimes)
+
+
+def _crossover_criteria(**rows: tuple[float, float, bool, list[str]]) -> dict[str, Any]:
+    """A `compare --ticket 593` report's criteria: per crossover world and worker count, its
+    candidate median, target, whether met and its inconclusive loads."""
+    return {"refused": [], "criteria": {
+        f"{world} at {workers} worker(s)": {
+            "baseline_median_s": round(target / 0.9, 3), "candidate_median_s": candidate,
+            "target_s": target, "met": met, "inconclusive": apart,
+        }
+        for key, (candidate, target, met, apart) in rows.items()
+        for world, workers in [key.rsplit("_", 1)]
+    }}
+
+
+def test_a_criterion_met_only_on_the_eliminated_pre_pass_is_not_met() -> None:
+    """#593 may take no credit for the Overflow N pre-pass it eliminated (#593 review): the
+    frozen code (9b4a1129) read the Overflow's `n` plane before its Dense pass, inside
+    `dense_pass.other`, which the combined finalisation counts. `charged_593` charges the
+    pre-pass's worst measured duration on the world back to the candidate's median and holds
+    it to the same target: met with room for it stays met, met only by it is not, and an
+    inconclusive load or a miss stays so. A world with no pre-pass measured is refused,
+    never charged nothing."""
+    comparison = _crossover_criteria(
+        sparse_1=(33.0, 36.0, True, []),
+        sparse_2=(34.0, 36.0, True, []),
+        dense_1=(35.0, 36.0, False, ["dense at 1 worker(s): median loadavg_end 6.8 against"]),
+        dense_2=(37.0, 36.0, False, []),
+    )
+    prepass = {"issue": 593, "kind": "frozen_prepass",
+               "worlds": {"sparse": {"max_s": 2.5}, "dense": {"max_s": 0.5}}}
+    report = bench.charged_593(comparison, prepass)
+    judged = report["criteria"]
+    assert judged["sparse at 1 worker(s)"]["charged_s"] == 35.5
+    assert judged["sparse at 1 worker(s)"]["met"] is True
+    assert judged["sparse at 2 worker(s)"]["charged_s"] == 36.5
+    assert judged["sparse at 2 worker(s)"]["met"] is False
+    assert judged["dense at 1 worker(s)"]["charged_s"] == 35.5
+    assert judged["dense at 1 worker(s)"]["met"] is False
+    assert report["met_only_on_prepass"] == ["sparse at 2 worker(s)"]
+    assert report["inconclusive"] == ["dense at 1 worker(s)"]
+    assert report["missed"] == [
+        "sparse at 2 worker(s)", "dense at 1 worker(s)", "dense at 2 worker(s)"]
+    assert report["met"] == ["sparse at 1 worker(s)"]
+    with pytest.raises(SystemExit, match="no frozen pre-pass measured for dense"):
+        bench.charged_593(comparison, {**prepass, "worlds": {"sparse": {"max_s": 2.5}}})
+    del comparison["criteria"]["dense at 2 worker(s)"]
+    with pytest.raises(SystemExit, match="judges no dense at 2 worker"):
+        bench.charged_593(comparison, prepass)
+    with pytest.raises(SystemExit, match="refused"):
+        bench.charged_593({**_crossover_criteria(), "refused": ["x"]}, prepass)
+
+
+def test_the_frozen_pre_pass_is_timed_as_the_frozen_code_ran_it() -> None:
+    """The pre-pass is timed as 9b4a1129's `_complete_dense_component` ran it: the Overflow's
+    floors, then its largest stored N, from the source, each repetition; charged at its
+    worst. Its code is the frozen baseline's own, refused by fingerprint otherwise: the
+    candidate's code has no such pass to time."""
+    calls: list[tuple[str, Path]] = []
+
+    def floors_of(source: Path) -> None:
+        calls.append(("floors", source))
+
+    def largest_of(source: Path) -> dict[int, float]:
+        calls.append(("largest", source))
+        return {0: 10.0, 3: 7.0}
+
+    timed = bench.time_frozen_prepass(Path("source.opengwasdb"), 3, floors_of, largest_of)
+    assert calls == [("floors", Path("source.opengwasdb")),
+                     ("largest", Path("source.opengwasdb"))] * 3
+    assert len(timed["reps_s"]) == 3 and timed["max_s"] == max(timed["reps_s"]) >= 0
+    assert timed["n_largest"] == 2
+    with pytest.raises(SystemExit, match="not the frozen baseline's code"):
+        bench.frozen_prepass_functions()

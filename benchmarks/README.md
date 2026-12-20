@@ -1646,6 +1646,21 @@ decode (`variant_index` twice inside the Store Reader's decode), the Overflow's 
 `eaf_baseline` once more for the shared tables, and the Dense `n` grid once for its largest
 N (5,990,688 cells). The 18-run comparison is left to a quiet slot.
 
+**The eliminated pre-pass, charged back** (#593 review). The frozen code (9b4a1129) read
+the Overflow's `n` plane, and its floors, before its Dense pass, inside `dense_pass.other`,
+which the combined finalisation counts; #593 eliminated that pass, and may take no credit
+for it. `prepass --work WORK --frozen-tree ARCHIVE --out PREPASS --logs LOGS` times the
+frozen code's own pre-pass (`_overflow_floors`, then `sequence_largest_sample_sizes`) on
+each crossover world a `run` generated under `WORK`, five times by default, each world in
+one bounded invocation that sees only the archive's `opengwasdb`, refused unless its
+fingerprint is the frozen record's. `charged COMPARISON --prepass PREPASS --out REPORT`
+adds each world's worst duration to the candidate's median and holds it to the
+comparison's own target, naming any criterion met only on the pre-pass's credit; it
+changes no workload, comparator or record, and approves no speedup by itself. On the
+diagnostic worlds (75,264 Overflow associations, 11 Analyses holding N) the worst was
+0.044 s (sparse) and 0.045 s (dense); charged back on the committed #593 comparison it
+changed no verdict (dense at two workers 27.04 + 0.05 s against 28.76 s).
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
 including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
