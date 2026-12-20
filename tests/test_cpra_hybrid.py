@@ -1488,6 +1488,7 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
         refused(FileExistsError, "Another complete-hybrid or complete-hybrid-resume")
     finally:
         holder.release()
+    _reads_its_checkpoint_only_under_its_lock(checkpoint, dst, monkeypatch)
     # The source's own change is refused before the record is touched, as before #594.
     before = _checkpoint_bytes(checkpoint)
     manifest = src / "manifest.json"
@@ -1508,6 +1509,60 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
         resume_hybrid_completion(checkpoint)
     _same_hybrid_release(straight, dst)
     assert list(dst.parent.glob(f".{dst.name}.tmp.*")) == []
+
+
+def _reads_its_checkpoint_only_under_its_lock(
+    checkpoint: Path, dst: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resume reads its checkpoint once, holding the destination (#594 review): an
+    `--overwrite` start that discards the checkpoint, claims one of its own with other
+    parameters and is interrupted, all before the resume takes the lock, leaves the resume
+    working the replacement it then finds -- here one naming another source, which it
+    refuses by name -- never the parameters it was started with. The destination is the
+    one the checkpoint is named for (`checkpoint_dir_for`): a record naming another is
+    refused, and so is a checkpoint not named for one; each is left as it was."""
+    from opengwasdb.completion import hybrid_checkpoint
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+    from tests.test_cpra_completion import _checkpoint_bytes
+
+    before = _checkpoint_bytes(checkpoint)
+    aside = checkpoint.with_name("discarded-by-the-overwrite")
+    original = (checkpoint / "build_params.json").read_bytes()
+    params = json.loads(original)
+    another = dst.parent / "another-source"
+    replacement = {**params, "hybrid_completion": {
+        **params["hybrid_completion"], "source_path": str(another)}}
+    real, raced = hybrid_checkpoint.RunLock.acquire, []
+
+    def overwritten_first(lock: Any) -> None:
+        if not raced:  # the overwrite runs, and is interrupted, before this lock is taken
+            raced.append(1)
+            checkpoint.rename(aside)
+            checkpoint.mkdir()
+            (checkpoint / "build_params.json").write_text(json.dumps(replacement))
+        real(lock)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(hybrid_checkpoint.RunLock, "acquire", overwritten_first)
+        with pytest.raises(Exception, match="another-source"):
+            resume_hybrid_completion(checkpoint)
+    assert raced and not dst.exists() and not another.exists()
+    shutil.rmtree(checkpoint)
+    aside.rename(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
+
+    elsewhere = {**params, "hybrid_completion": {
+        **params["hybrid_completion"], "dest_path": str(dst.parent / "elsewhere")}}
+    (checkpoint / "build_params.json").write_text(json.dumps(elsewhere))
+    with pytest.raises(ValueError, match="records the destination .*elsewhere"):
+        resume_hybrid_completion(checkpoint)
+    (checkpoint / "build_params.json").write_bytes(original)
+    renamed = checkpoint.with_name("renamed-checkpoint")
+    checkpoint.rename(renamed)
+    with pytest.raises(ValueError, match="is not named for a destination"):
+        resume_hybrid_completion(renamed)
+    renamed.rename(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before and not dst.exists()
 
 
 def _keeps_a_finished_release_its_commit_failed(

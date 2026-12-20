@@ -61,6 +61,7 @@ from opengwasdb.completion.checkpoint import (
     HYBRID_COMPLETION_KEY,
     SOURCE_IDENTITY_KEY,
     checkpoint_dir_for,
+    destination_of,
     checkpoint_options,
     read_checkpoint_params,
     require_fresh_destination,
@@ -359,19 +360,15 @@ def resume_hybrid_completion(
     Analyses' sample sizes and floors (the whole Analysis's, its Overflow's included), its
     and its panel."""
     checkpoint = Path(checkpoint_dir)
-    params = read_checkpoint_params(checkpoint)
-    record = params.get(HYBRID_COMPLETION_KEY)
-    if not isinstance(record, Mapping):
-        raise ValueError(
-            f"{checkpoint} records no Hybrid completion ({HYBRID_COMPLETION_KEY}): a Dense "
-            "completion's checkpoint is resumed with complete-dense-resume"
-        )
-    src, dst = Path(record["source_path"]), Path(record["dest_path"])
-    # One run works a destination at a time, from here until its checkpoint is removed once
-    # it publishes; the staged release an interrupted run left is adopted below (#594).
-    lock = RunLock(checkpoint_dir_for(dst))
+    # One run works a destination at a time, from before it reads the checkpoint until the
+    # checkpoint is removed once it publishes: the destination is the one the checkpoint is
+    # named for, so nothing is read before the lock that a run holding it could replace
+    # (#594). The staged release an interrupted run left is adopted below.
+    lock = RunLock(checkpoint_dir_for(destination_of(checkpoint)))
     try:
         lock.acquire()
+        params, record = _recorded_hybrid_completion(checkpoint)
+        src, dst = Path(record["source_path"]), Path(record["dest_path"])
         source = _open_observed_hybrid_source(src)
         src_manifest = source.manifest
         require_recorded(record, SOURCE_IDENTITY_KEY, source_identity(src, src_manifest))
@@ -393,6 +390,27 @@ def resume_hybrid_completion(
             )
     finally:
         lock.release()
+
+
+def _recorded_hybrid_completion(
+    checkpoint: Path,
+) -> tuple[dict[str, Any], Mapping[str, Any]]:
+    """The checkpoint's parameters and its Hybrid completion's record, read once, under the
+    lock on the destination it is named for, which the record must name too."""
+    params = read_checkpoint_params(checkpoint)
+    record = params.get(HYBRID_COMPLETION_KEY)
+    if not isinstance(record, Mapping):
+        raise ValueError(
+            f"{checkpoint} records no Hybrid completion ({HYBRID_COMPLETION_KEY}): a Dense "
+            "completion's checkpoint is resumed with complete-dense-resume"
+        )
+    named = destination_of(checkpoint)
+    if Path(record["dest_path"]).resolve() != named:
+        raise ValueError(
+            f"{checkpoint} records the destination {record['dest_path']}, not {named}, the "
+            "one it is named for: it was moved or edited, and is not resumed"
+        )
+    return params, record
 
 
 @dataclass(frozen=True)

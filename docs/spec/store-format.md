@@ -3627,7 +3627,10 @@ destination at a time: `complete-hybrid` and `complete-hybrid-resume` each take 
 exclusive, non-blocking lock on a file beside the checkpoint (`.<name>.checkpoint.lock`)
 before anything may discard a checkpoint (`--overwrite`), and hold it until their own
 checkpoint is removed once they publish; a second run for that destination, however its
-checkpoint is spelt, is refused at once. The lock goes with its holder's process and with
+checkpoint is spelt, is refused at once. A resume locks the destination its checkpoint is
+named for before it reads the checkpoint, and reads it once, under the lock: a checkpoint
+not named `.<name>.checkpoint`, or whose record names another destination, is refused. The
+lock goes with its holder's process and with
 the last of the forked workers that could still write; its holder removes the file as it
 lets go. A
 checkpoint whose release was published but not removed is refused as spent. The release is
