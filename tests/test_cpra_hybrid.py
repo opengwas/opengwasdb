@@ -1207,6 +1207,7 @@ def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
     finished = checkpoint / "staged" / "manifest.json"
     os.utime(finished, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     _refuses_a_finished_resume(checkpoint, dst, monkeypatch)
+    _survives_kills_as_it_adopts(checkpoint, dst, src)
 
     runs = counting(monkeypatch, dense_complete, "_run_completion")
     checks = counting(monkeypatch, hybrid_complete, "check_resumed_pass")
@@ -1215,7 +1216,7 @@ def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
     assert hybrid_checkpoint.LAST_LEDGER[0].reused[-1] == "hybrid"
     assert (runs, checks, blocks, sum(written), builds) == ([], [1], [], 0, [])
     assert decoded == [], "the source records its floors: no Overflow to decode for them"
-    assert not (dst.parent / record["work"]).exists()
+    assert list(dst.parent.glob(f".{dst.name}.tmp.*")) == [], "no staging directory left"
     _same_hybrid_release(straight, dst)
 
 
@@ -1251,6 +1252,64 @@ def _refuses_a_damaged_hybrid_replay(checkpoint: Path, dst: Path) -> None:
         assert not dst.exists() and (staged / "dense").is_dir()
         path.write_bytes(kept)
         os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+
+def _hard_killed(checkpoint: Path, module: Any, name: str) -> None:
+    """Resume ``checkpoint`` in a forked process killed by SIGKILL as soon as ``module.name``
+    returns: no handler runs, as when a job is killed (#594 review)."""
+    import multiprocessing
+    import signal
+
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+
+    def run() -> None:
+        real = getattr(module, name)
+
+        def then_killed(*a: Any, **k: Any) -> Any:
+            out = real(*a, **k)
+            os.kill(os.getpid(), signal.SIGKILL)
+            return out
+
+        setattr(module, name, then_killed)
+        resume_hybrid_completion(checkpoint)
+
+    child = multiprocessing.get_context("fork").Process(target=run)
+    child.start()
+    child.join(120)
+    assert child.exitcode == -signal.SIGKILL, child.exitcode
+
+
+def _survives_kills_as_it_adopts(checkpoint: Path, dst: Path, src: Path) -> None:
+    """A resume killed the moment it has recorded where the checkpoint's staged release is
+    going, then two killed the moment they have moved it there, leave a release the one after
+    adopts (#594 review): the record names where it is going before it goes, and an empty
+    staging directory a kill left before the move is removed. A record
+    naming anything but this destination's staging -- the source, the destination itself --
+    is refused by name, and nothing it names is moved."""
+    import opengwasdb.layouts.hybrid.complete as hybrid_complete
+    import opengwasdb.store.open as store_open
+    from opengwasdb.completion.hybrid_checkpoint import FinalisationRefused
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+
+    record_path = checkpoint / "finalisation" / "record.json"
+    _hard_killed(checkpoint, hybrid_complete, "adopting")
+    named = dst.parent / json.loads(record_path.read_text())["work"]
+    assert (checkpoint / "staged").is_dir() and named.is_dir() and not any(named.iterdir())
+    for _ in range(2):
+        _hard_killed(checkpoint, store_open, "_adopt_staging_work_dir")
+        assert not (checkpoint / "staged").exists() and not dst.exists()
+        record = json.loads(record_path.read_text())
+        assert (dst.parent / record["work"] / "manifest.json").is_file(), record
+    assert not named.exists()
+    record = record_path.read_bytes()
+    for name in (os.path.relpath(src, dst.parent), dst.name,
+                 f".{dst.name}.tmp.x/../{os.path.relpath(src, dst.parent)}"):
+        moved = json.loads(record)
+        record_path.write_text(json.dumps({**moved, "work": name}))
+        with pytest.raises(FinalisationRefused, match="is not this destination's staging"):
+            resume_hybrid_completion(checkpoint)
+        assert (src / "manifest.json").is_file() and not dst.exists()
+    record_path.write_bytes(record)
 
 
 def _refuses_a_finished_resume(

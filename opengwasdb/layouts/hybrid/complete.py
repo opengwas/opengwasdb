@@ -80,6 +80,7 @@ from opengwasdb.completion.hybrid_checkpoint import (
     DERIVED_BINDINGS,
     Finalisation,
     RunLock,
+    adopting,
     recover_staging,
 )
 from opengwasdb.completion.keys import source_keys, source_records
@@ -620,8 +621,10 @@ def _staged_hybrid(
     """The completion in its staged release, its record kept where it has one: on any
     failure the staged release is kept in the checkpoint once the record is begun
     (`Finalisation.retained`), and the record says what it is publishing before it does."""
-    with OpenGWASDBStore.staging(run.dst, overwrite=run.options.overwrite, adopt=adopt) as staged:
-        checkpoint = run.dense_pass.checkpoint
+    checkpoint = run.dense_pass.checkpoint
+    on_adopt = None if checkpoint is None else partial(adopting, checkpoint)
+    with OpenGWASDBStore.staging(run.dst, overwrite=run.options.overwrite, adopt=adopt,
+                                 on_adopt=on_adopt) as staged:
         fin = None if checkpoint is None or lock is None else (
             Finalisation(checkpoint, staged.path, lock))
         with nullcontext() if fin is None else fin.retained():

@@ -69,6 +69,7 @@ import numpy as np
 
 from opengwasdb.layouts.hybrid.checkpoint import load_npz, read_json, save_npz
 from opengwasdb.model.files import write_atomically
+from opengwasdb.store.open import staging_work_dir
 
 log = logging.getLogger(__name__)
 
@@ -230,15 +231,37 @@ def recover_staging(checkpoint: Path, dst: Path, lock: RunLock) -> Path | None:
         return None
     record = _read_record(checkpoint)
     _refuse_published(checkpoint, dst, record_dir)
+    work = _recorded_work(checkpoint, dst, record)
     if staged.exists():
+        # A run killed after naming its staging directory and before moving the staged
+        # release into it left that directory empty; it holds nothing to keep.
+        with suppress(FileNotFoundError):
+            work.rmdir()
         return staged
-    work = Path(dst).parent / str(record.get("work", ""))
-    if record.get("work") and work.is_dir():
+    if work.is_dir():
         log.info("Moving %s, which a killed run left, into %s", work, staged)
         work.rename(staged)
         return staged
     raise FinalisationRefused(
         checkpoint, f"its staged release is neither at {staged} nor at {work}")
+
+
+def _recorded_work(checkpoint: Path, dst: Path, record: Mapping[str, Any]) -> Path:
+    """Where the record says the run that last held it staged its release: a staging
+    directory of ``dst`` by the staging owner's own rule (`staging_work_dir`), or refused --
+    a record naming anything else never sends a move there."""
+    try:
+        return staging_work_dir(dst, str(record.get("work", "")))
+    except ValueError as exc:
+        raise FinalisationRefused(checkpoint, f"its record names {exc}") from exc
+
+
+def adopting(checkpoint: Path, work: Path) -> None:
+    """Record ``work`` as where the staged release is going, before it is moved there
+    (`OpenGWASDBStore.staging`'s ``on_adopt``): a kill on either side of the move leaves it
+    where the record says, or still in the checkpoint (`recover_staging`)."""
+    record = _read_record(checkpoint)
+    _write_json(finalisation_dir(checkpoint) / RECORD, {**record, "work": Path(work).name})
 
 
 def _read_record(checkpoint: Path) -> dict[str, Any]:
@@ -339,9 +362,9 @@ class Finalisation:
         self.lock.acquire()
 
     def _load(self) -> None:
-        """Read the record and its markers, refusing a torn sequence, and name this run's
-        staged release in it: the one it adopted."""
-        record = _read_record(self.checkpoint)
+        """Read the record and its markers, refusing a torn sequence. The record already
+        names this run's staged release, from before it was adopted (`adopting`)."""
+        _read_record(self.checkpoint)
         self._done = {}
         for stage in _NAMES:
             marker = self.dir / f"{stage}.json"
@@ -354,7 +377,6 @@ class Finalisation:
             raise FinalisationRefused(
                 self.checkpoint, f"its finalisation markers are torn: {later[0]} without "
                 f"{_NAMES[len(self._done)]}")
-        _write_json(self.dir / RECORD, {**record, "work": self.work.name})
 
     def begin(self, bindings: Mapping[str, Any], data: Mapping[str, Any],
               **arrays: np.ndarray) -> None:

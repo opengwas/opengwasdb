@@ -3597,7 +3597,10 @@ shards removed), the Dense Top-Hit Index and its counts, and the Hybrid's own ph
 unit (the crossover records, the shared Variant Axis and map, the rebuilt Overflow and its
 indexes, the root manifest and `analyses.tsv`, the Dense copies dropped). A resume adopts
 the staged release -- moved into the checkpoint, at `staged/`, when the run failed with an
-exception; left beside the destination, and moved there, when it was killed -- reuses each
+exception; left beside the destination, and moved there, when it was killed. The record
+names the staging directory a resume adopts into before the release moves there, so a kill
+on either side of that move leaves it where the record says; a record naming anything but a
+staging directory of this destination is refused, and nothing it names is moved. It reuses each
 recorded unit and band, checked by `stat` and never read back or written again, and replays
 only the unit it was interrupted in: what it created is removed, what it changed is put
 back from the copy taken before it ran, and what it set aside is moved back; then every

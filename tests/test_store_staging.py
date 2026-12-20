@@ -77,3 +77,30 @@ def test_a_failed_swap_restores_the_previous_release(
     assert _staging_siblings(dst) == []
 
 
+
+
+def test_an_adopted_release_is_announced_before_it_moves_and_named_by_the_owner_alone(
+    tmp_path: Path,
+) -> None:
+    """``on_adopt`` is told the work directory while the retained release is still where it
+    was, so a caller can record where it is going before a kill can strand it there (#594);
+    `staging_work_dir` accepts that name and no other: not the destination, another
+    release beside it, or a path out of its directory."""
+    from opengwasdb.store.open import staging_work_dir
+
+    dst = tmp_path / "dest.opengwasdb"
+    retained = tmp_path / "checkpoint" / "staged"
+    retained.mkdir(parents=True)
+    (retained / "which").write_bytes(b"retained")
+    seen: list[tuple[Path, bool]] = []
+    with OpenGWASDBStore.staging(
+        dst, adopt=retained, on_adopt=lambda work: seen.append((work, retained.exists())),
+    ) as staged:
+        assert seen == [(staged.path, True)], "announced before the move"
+        assert staging_work_dir(dst, staged.path.name) == staged.path
+    assert (dst / "which").read_bytes() == b"retained"
+    for name in (dst.name, f".{dst.name}.old", f".{dst.name}.tmp.", "checkpoint",
+                 f".{dst.name}.tmp.x/../checkpoint", f".other.tmp.{seen[0][0].name}"):
+        with pytest.raises(ValueError, match="is not this destination's staging"):
+            staging_work_dir(dst, name)
+    assert _staging_siblings(dst) == []
