@@ -1204,7 +1204,7 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
     changes are refused before anything is adopted, as #569's resume refuses them. The
     checkpoint then resumes to the uninterrupted release; a checkpoint whose release was
     published is refused as spent."""
-    import opengwasdb
+    import opengwasdb.version
     from opengwasdb.completion.hybrid_checkpoint import FinalisationRefused, RunLock
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
@@ -1227,7 +1227,7 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
         assert (checkpoint / "staged").is_dir() and not dst.exists()
 
     with monkeypatch.context() as other:
-        other.setattr(opengwasdb, "__version__", "0.0.0+another")
+        other.setattr(opengwasdb.version, "__version__", "0.0.0+another")
         refused(FinalisationRefused, r"recorded under other package \(")
     params_path = checkpoint / "build_params.json"
     params = params_path.read_bytes()

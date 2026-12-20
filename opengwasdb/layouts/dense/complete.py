@@ -1363,7 +1363,7 @@ class _Recorded:
     def of(
         cls, fin: Finalisation, checkpoint_dir: Path, crossovers: CrossoverCells | None,
     ) -> _Recorded:
-        from opengwasdb import __version__
+        from opengwasdb.version import __version__
 
         params = read_checkpoint_params(checkpoint_dir)
         values = {f"params.{key}": json.dumps(value, sort_keys=True)
