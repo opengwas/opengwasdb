@@ -467,6 +467,25 @@ def source_listing(source: Path) -> dict[str, list[int]]:
     return out
 
 
+def _first_change(
+    recorded: Mapping[str, list[int]], current: Mapping[str, list[int]], source: Path,
+) -> str | None:
+    """The first of the source's files, by name, that is not as ``recorded`` -- gone, new, or
+    another size or mtime -- said as a refusal says it; None where every one is."""
+    for name in sorted(set(recorded) | set(current)):
+        if name not in current:
+            why = f"is gone from {source}"
+        elif name not in recorded:
+            why = f"is new in {source}"
+        elif current[name] != recorded[name]:
+            why = f"is now {current[name][0]:,} bytes in {source} or was rewritten since"
+        else:
+            continue
+        held = f"{recorded[name][0]:,} bytes" if name in recorded else "no such file"
+        return f"{name}, which the source held at {held} when this record was begun, {why}"
+    return None
+
+
 class Finalisation:
     """The record of one Hybrid completion's finalisation, in its ``checkpoint``, for the
     staged release at ``work`` (#594), completing ``source``. Held by one run; see the
@@ -517,20 +536,9 @@ class Finalisation:
         current = source_listing(self.source)
         self.ledger.source_checked_files += len(current)
         self.ledger.source_checked_bytes += sum(size for size, _ in current.values())
-        for name in sorted(set(recorded) | set(current)):
-            if name not in current:
-                why = f"is gone from {self.source}"
-            elif name not in recorded:
-                why = f"is new in {self.source}"
-            elif current[name] != recorded[name]:
-                why = (f"is now {current[name][0]:,} bytes in {self.source} or was rewritten "
-                       "since")
-            else:
-                continue
-            held = f"{recorded[name][0]:,} bytes" if name in recorded else "no such file"
-            raise FinalisationRefused(
-                self.checkpoint,
-                f"{name}, which the source held at {held} when this record was begun, {why}")
+        changed = _first_change(recorded, current, self.source)
+        if changed is not None:
+            raise FinalisationRefused(self.checkpoint, changed)
 
     # ── the record ────────────────────────────────────────────────────────────
 
@@ -906,23 +914,33 @@ class BandRecords:
         if not self.directory.exists():
             return out
         for path in sorted(self.directory.glob("band-*.npz")):
-            try:
-                with np.load(path, allow_pickle=False) as data:
-                    names = [name for name in data.files if name not in unread
-                             or name in (self.BAND, self.FILES)]
-                    arrays = {name: data[name] for name in names}
-                    owner.ledger.reread_bytes += sum(
-                        data.zip.getinfo(f"{name}.npy").compress_size for name in names)
-                band = int(arrays[self.BAND][0])
-            except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
-                raise FinalisationRefused(
-                    owner.checkpoint, f"{path} cannot be read ({exc})") from exc
+            arrays = self._read(path, owner, unread)
+            band = int(arrays[self.BAND][0])
             if path != self.path(band) or band >= n_bands:
                 raise FinalisationRefused(
                     owner.checkpoint, f"{path} records band {band} of {n_bands}")
             owner.verify(_band_files(arrays))
             out[band] = arrays
         return out
+
+    def _read(
+        self, path: Path, owner: Finalisation, unread: Container[str],
+    ) -> dict[str, np.ndarray]:
+        """The record at ``path``'s fields but those ``unread`` names (its band and files are
+        always read), their stored bytes counted as read back; refused where it cannot be
+        read, or holds no band."""
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                names = [name for name in data.files
+                         if name not in unread or name in (self.BAND, self.FILES)]
+                arrays = {name: data[name] for name in names}
+                owner.ledger.reread_bytes += sum(
+                    data.zip.getinfo(f"{name}.npy").compress_size for name in names)
+            if arrays.get(self.BAND, np.empty(0)).shape != (1,):
+                raise ValueError("it records no band")
+        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
+            raise FinalisationRefused(owner.checkpoint, f"{path} cannot be read ({exc})") from exc
+        return arrays
 
 
 def band_shard_files(zarr_dir: Path, arrays: Iterable[Any], r0: int, r1: int) -> list[Path]:
