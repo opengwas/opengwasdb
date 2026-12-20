@@ -1444,7 +1444,10 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   of variant order are refused. Each lost cell is attributed by its CPRA to the block
   whose old-rule replay filled it, and each gained cell to the corrected rule's
   (`attribution`); a cell no replayed block filled is `unassigned`, one two blocks filled
-  `ambiguous`, each counted and the first 20 named. Beside the stream only the replayed
+  `ambiguous` (spec §12: agreeing fills of overlapping blocks are one stored cell), each
+  counted and the first 20 named, and each block an ambiguous cell could be owned by
+  counted among its `candidates`: no owner is chosen. A side whose replayed blocks filled
+  nothing leaves every cell of it unassigned. Beside the stream only the replayed
   blocks' fill keys are held. The replayed fills a release does not hold imputed are
   counted by rule and block (`not_held`: overwritten by a crossover's observation, or held
   missing, spec §12);
@@ -1452,9 +1455,12 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   (r under the gate, or none), admitted or unchanged (a block without r, or under the
   gate, under both rules is unchanged); of the failed, those to which stored losses are
   attributed (`lost`, with `lost_cells` by block) and, apart, those that lost no stored
-  fill (`zero_loss`: no old fill, or only attempts a crossover overwrote); a stored loss
-  on a block whose gate did not fail (`lost_elsewhere`); the blocks to which stored gains
-  are attributed (`gained`) and, apart, openings that gained nothing (`zero_gain`); the
+  fill (`zero_loss`: no old fill, or only attempts a crossover overwrote); the candidates
+  of an ambiguous loss (`unresolved`, never `zero_loss`); whether every loss is attributed
+  (`loss_complete`, with `unattributed`: the unassigned and ambiguous counts, candidates
+  and examples); a stored loss on a block whose gate did not fail (`lost_elsewhere`); the
+  blocks to which stored gains are attributed (`gained`) and, apart, openings that gained
+  nothing (`zero_gain`), with `gain_unresolved` and `gain_complete` likewise; the
   blocks whose count changed with the attempts there under each rule, and in all
   (`attempts`, `attempted`: `completion_quality` counts attempts, which a Hybrid crossover
   can overwrite with an observation, spec §12, so they are a diagnostic, never read as
@@ -1466,7 +1472,9 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   21 dumps refit to the table, each at both reference Ns to the r replayed on its own
   block under the rule of that N; GCST90239668's stored losses are attributed to exactly
   18 blocks whose gate failed, 3 of them without r, none to another block, and every lost
-  or gained cell to one replayed block (`fills_attributed`: none unassigned or ambiguous);
+  or gained cell to one replayed block (`fills_attributed`: none unassigned or ambiguous); with a loss unattributed neither
+  the block count nor its undefined subset is judged, and with a gain unattributed no
+  absence of gains is;
   it gained fills on no block (a gate opening without a fill is not a gain); its stored
   fills lost exactly 19,783 cells and gained none, so every other is retained
   (`fills_lost`, `no_fill_gained`). A block whose attempts changed only as a crossover
@@ -1480,7 +1488,9 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
 - holdouts of the Analysis on the blocks that lost its stored fills (`lost`), rejected and
   undefined-r apart, by rule and scheme, with fill coverage and the accuracy of what was
   filled (Z3); a gate change that lost no stored fill, a crossover-only block included, is
-  not among them.
+  not among them. Z3 runs only on a complete loss population: with a loss unassigned or
+  ambiguous it is withheld (`withheld`), no block read, and the unresolved blocks, counts,
+  candidates and examples are reported in its place.
 
 `replay-inputs` records the inputs unapproved, at a committed revision, and refuses inputs
 other than the frozen regression's (its Analysis, control, 3 control blocks, the

@@ -18,6 +18,7 @@ import select
 import time
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -754,10 +755,11 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
             found = query.lookup([crossover], ["lown"])["association_status"].tolist()
         assert found == ["observed"], (rule, "fixture: the fold's crossover")
     attributed = quality["stored"]["lown"]["attribution"]
-    assert attributed["lost"] == {"blocks": {clusters: 3}, "unassigned": 0, "ambiguous": 0,
-                                  "examples": []}
-    assert attributed["gained"] == {"blocks": {}, "unassigned": 0, "ambiguous": 0,
-                                    "examples": []}
+    assert attributed["lost"] == _side({clusters: 3})
+    assert attributed["gained"] == _side({})
+    # Complete, so Z3 runs (below) on the attributed blocks.
+    assert lown["loss_complete"] is True and lown["unresolved"] == []
+    assert lown["gain_complete"] is True and lown["gain_unresolved"] == []
     assert attributed["not_held"] == {"old": {crossed: 1}, "corrected": {},
                                       "examples": [crossover]}
     # The stored fills, by CPRA, are each release's own: read here through the query facade
@@ -827,8 +829,7 @@ def _stored(old: int, lost: int, gained: int, blocks: Sequence[str] = ("1/r00",)
     spread = {b: share + (k < extra) for k, b in enumerate(blocks)}
 
     def side(by_block: dict[str, int]) -> dict:
-        return {"blocks": {b: n for b, n in by_block.items() if n}, "unassigned": 0,
-                "ambiguous": 0, "examples": []}
+        return _side({b: n for b, n in by_block.items() if n})
 
     return {"old": old, "corrected": old - lost + gained, "retained": old - lost,
             "lost": lost, "gained": gained, "lost_examples": [], "gained_examples": [],
@@ -850,6 +851,10 @@ def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: lis
     a, c = frozen.analysis, frozen.control
     rejected = [b for b in lost if b not in undefined]
     stored = _stored(24_000, frozen.lost_cells, 0, sorted(lost))
+    complete = {"unresolved": [], "loss_complete": True, "gain_unresolved": [],
+                "gain_complete": True,
+                "unattributed": {"unassigned": 0, "ambiguous": 0, "candidates": {},
+                                 "examples": []}}
     replayed = {"old": {}, "corrected": {}}
     for b in rejected:
         replayed["old"][b], replayed["corrected"][b] = 0.85123, 0.60471
@@ -864,7 +869,7 @@ def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: lis
                            "admitted": [], "unchanged": ["3/k", *controls]},
                 "lost": {"rejected": rejected, "undefined_r": list(undefined)},
                 "lost_cells": stored["attribution"]["lost"]["blocks"], "lost_elsewhere": [],
-                "zero_loss": [], "gained": [], "zero_gain": [],
+                "zero_loss": [], "gained": [], "zero_gain": [], **complete,
                 "attempts": {b: {"old": 1_000, "corrected": 0} for b in sorted(lost)},
                 "attempted": {"old": 25_000, "corrected": 25_000 - frozen.lost_cells,
                               "difference": -frozen.lost_cells},
@@ -873,7 +878,7 @@ def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: lis
                            "unchanged": lost},
                 "lost": {"rejected": [], "undefined_r": []}, "lost_cells": {},
                 "lost_elsewhere": [], "zero_loss": [], "gained": [], "zero_gain": [],
-                "attempts": {},
+                **complete, "attempts": {},
                 "attempted": {"old": 900, "corrected": 900, "difference": 0},
                 "count_changed": []},
         },
@@ -993,6 +998,16 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     unattributed = copy.deepcopy(account)
     del unattributed["stored"][a]["attribution"]
     assert departs(unattributed) == {"fills_attributed"}
+    # The round-4 spec review's repro: a loss two overlapping blocks filled is ambiguous,
+    # its candidates unresolved. The population is incomplete, so neither its block count
+    # nor its undefined subset is judged, whatever they would say; nor gains, incomplete.
+    overlap = copy.deepcopy(account)
+    overlap["stored"][a]["attribution"]["lost"].update(
+        ambiguous=1, candidates={"1/r00": 1, "1/r01": 1})
+    overlap["stored"][a]["attribution"]["lost"]["blocks"]["1/r00"] -= 1
+    overlap["releases"][a].update(loss_complete=False, unresolved=["1/r00", "1/r01"])
+    assert departs(overlap) == {"lost_blocks", "undefined_blocks", "fills_attributed"}
+    assert departs(releases(lambda r, q: r.update(gain_complete=False))) == {"none_admitted"}
     def opened(r: dict, gained: bool) -> None:
         r["blocks"].update(admitted=["3/k"], unchanged=controls)
         r.update(gained=["3/k"] if gained else [], zero_gain=[] if gained else ["3/k"])
@@ -1052,6 +1067,14 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     assert departs(probe_=renamed) == {"refits_replayed"}
 
 
+def _side(blocks: dict[str, int], unassigned: int = 0, ambiguous: int = 0,
+          candidates: dict[str, int] | None = None, examples: Sequence[str] = ()) -> dict:
+    """One side of a stored difference's attribution (`compare_fills`): cells by block,
+    unassigned and ambiguous counts, the ambiguous cells' candidate blocks, examples."""
+    return {"blocks": blocks, "unassigned": unassigned, "ambiguous": ambiguous,
+            "candidates": candidates or {}, "examples": list(examples)}
+
+
 def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
     """The round-1 reviews' repro: a block whose r fell under the gate (0.70647 to 0.69526)
     with no fill under either rule, its sole candidate under the MAF floor, entered Z3 and
@@ -1061,26 +1084,76 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
     (``zero_loss``). The round-3 reviews' repro: a block whose only old attempt a crossover
     overwrote (2/c: its attempts fell, no stored fill was lost) entered the loss and Z3 on
     its attempts; it too is ``zero_loss``. A stored loss on a block whose gate did not fail
-    is named apart (``lost_elsewhere``), never in Z3."""
+    is named apart (``lost_elsewhere``), never in Z3.
+
+    The round-4 spec review's repro: two overlapping blocks filled one cell alike (spec §12:
+    one stored cell) and both lost it, beside a loss 1/a alone filled. Both candidates were
+    labelled ``zero_loss`` and Z3 ran on 1/a alone. Now the candidates are ``unresolved``,
+    the population incomplete (``loss_complete``) with the counts, candidates and examples
+    that say why, and Z3 withheld (`loss_holdouts`, which reads no block); so too where no
+    replayed block filled a lost cell (every owner empty). No owner is chosen for a cell
+    two blocks filled."""
+    from benchmarks._variable_n_holdout import Tolerances
     from benchmarks.benchmark_completion_calibration_variable_n import (
+        compare_fills,
         gain_population,
+        loss_holdouts,
         loss_population,
     )
 
     changes = {"rejected": ["1/a", "1/b"], "undefined_r": ["2/a", "2/b", "2/c"],
                "admitted": [], "unchanged": ["3/a"]}
-    out = loss_population(changes, {"1/a": 12, "2/a": 4, "2/c": 0})
+    out = loss_population(changes, _side({"1/a": 12, "2/a": 4, "2/c": 0}))
     assert out == {"lost": {"rejected": ["1/a"], "undefined_r": ["2/a"]},
                    "lost_cells": {"1/a": 12, "2/a": 4}, "lost_elsewhere": [],
-                   "zero_loss": ["1/b", "2/b", "2/c"]}
-    assert loss_population(changes, {"1/a": 12, "3/a": 2})["lost_elsewhere"] == ["3/a"]
+                   "zero_loss": ["1/b", "2/b", "2/c"], "unresolved": [], "loss_complete": True,
+                   "unattributed": {"unassigned": 0, "ambiguous": 0, "candidates": {},
+                                    "examples": []}}
+    assert loss_population(changes, _side({"1/a": 12, "3/a": 2}))["lost_elsewhere"] == ["3/a"]
+
+    # The overlap, from the streams: 1:200:C:T filled alike by 1/a and 1/b, one stored cell;
+    # 1:100:A:G by 1/a alone. Both lost; the corrected rule filled neither block.
+    stored = [(np.array([2**32 + 100, 2**32 + 200]), np.array([b"1:100:A:G", b"1:200:C:T"]))]
+    none = np.empty(0, dtype="S1")
+    replayed = {"old": {"1/a": np.array([b"1:100:A:G", b"1:200:C:T"]),
+                        "1/b": np.array([b"1:200:C:T"])},
+                "corrected": {"1/a": none, "1/b": none}}
+    lost = compare_fills(stored, [], replayed)["attribution"]["lost"]
+    assert lost == _side({"1/a": 1}, ambiguous=1, candidates={"1/a": 1, "1/b": 1},
+                         examples=["1:200:C:T"])
+    two = {"rejected": ["1/a", "1/b"], "undefined_r": ["2/u"], "admitted": [], "unchanged": []}
+    overlap = loss_population(two, lost)
+    assert overlap == {"lost": {"rejected": ["1/a"], "undefined_r": []},
+                       "lost_cells": {"1/a": 1}, "lost_elsewhere": [], "zero_loss": ["2/u"],
+                       "unresolved": ["1/a", "1/b"], "loss_complete": False,
+                       "unattributed": {"unassigned": 0, "ambiguous": 1,
+                                        "candidates": {"1/a": 1, "1/b": 1},
+                                        "examples": ["1:200:C:T"]}}
+    no_harness: Any = None  # an incomplete population reads no block
+    withheld = loss_holdouts(no_harness, "x", overlap, Tolerances())
+    assert withheld == {"withheld": withheld["withheld"], "unresolved": ["1/a", "1/b"],
+                        **overlap["unattributed"]}
+    assert "incomplete" in withheld["withheld"]
+    # Every owner empty: both lost cells unassigned; no block is a candidate.
+    orphaned = compare_fills(stored, [], {"old": {"1/a": none, "1/b": none},
+                                          "corrected": {}})["attribution"]["lost"]
+    empty_owner = loss_population(two, orphaned)
+    assert empty_owner["loss_complete"] is False and empty_owner["lost_cells"] == {}
+    assert empty_owner["unattributed"] == {"unassigned": 2, "ambiguous": 0, "candidates": {},
+                                           "examples": ["1:100:A:G", "1:200:C:T"]}
+    assert loss_holdouts(no_harness, "x", empty_owner, Tolerances())["unassigned"] == 2
 
     # The score review's repro, an opening: r 0.68526 -> 0.71508 with no fill under either
     # rule. A block gained fills only where stored fills the old release lacks are
-    # attributed to it; an opening that gained none is apart (``zero_gain``).
+    # attributed to it; an opening that gained none is apart (``zero_gain``), and one that
+    # is a candidate of an ambiguous gain is unresolved, the gains incomplete.
     opened = {**changes, "admitted": ["4/a", "4/b", "4/c"]}
-    assert gain_population(opened, {"4/a": 5, "4/b": 0}) == {"gained": ["4/a"],
-                                                             "zero_gain": ["4/b", "4/c"]}
+    assert gain_population(opened, _side({"4/a": 5, "4/b": 0})) == {
+        "gained": ["4/a"], "zero_gain": ["4/b", "4/c"], "gain_unresolved": [],
+        "gain_complete": True}
+    assert gain_population(opened, _side({}, ambiguous=1, candidates={"4/b": 1, "4/c": 1})) == {
+        "gained": [], "zero_gain": ["4/a"], "gain_unresolved": ["4/b", "4/c"],
+        "gain_complete": False}
 
 
 def test_stored_fills_are_compared_by_identity_whatever_their_rows(
@@ -1150,10 +1223,9 @@ def test_stored_fills_are_compared_by_identity_whatever_their_rows(
     out = compare_fills(chunks(cells, [2]), chunks(moved, [3]), replayed)
     assert (out["lost"], out["gained"]) == (2, 1)
     assert out["attribution"] == {
-        "lost": {"blocks": {"1/a": 1}, "unassigned": 0, "ambiguous": 1,
-                 "examples": ["X:9:T:C"]},
-        "gained": {"blocks": {}, "unassigned": 1, "ambiguous": 0,
-                   "examples": ["1:300:G:C"]},
+        "lost": _side({"1/a": 1}, ambiguous=1, candidates={"23/y": 1, "23/z": 1},
+                      examples=["X:9:T:C"]),
+        "gained": _side({}, unassigned=1, examples=["1:300:G:C"]),
         "not_held": {"old": {"2/a": 1}, "corrected": {}, "examples": ["2:60:T:C"]}}
     # The round-4 standards review's repro: every replayed block of a side empty (the
     # old-rule fit gated everywhere; no corrected-rule block at all). Each lost and gained
@@ -1164,10 +1236,9 @@ def test_stored_fills_are_compared_by_identity_whatever_their_rows(
 
     empty = {"old": {"1/a": np.empty(0, dtype="S1")}, "corrected": {}}
     out = compare_fills(chunks(cells, [2]), chunks(moved, [3]), empty)
-    assert out["attribution"]["lost"] == {"blocks": {}, "unassigned": 2, "ambiguous": 0,
-                                          "examples": ["1:100:A:G", "X:9:T:C"]}
-    assert out["attribution"]["gained"] == {"blocks": {}, "unassigned": 1, "ambiguous": 0,
-                                            "examples": ["1:300:G:C"]}
+    assert out["attribution"]["lost"] == _side({}, unassigned=2,
+                                               examples=["1:100:A:G", "X:9:T:C"])
+    assert out["attribution"]["gained"] == _side({}, unassigned=1, examples=["1:300:G:C"])
     assert out["attribution"]["not_held"] == {"old": {}, "corrected": {}, "examples": []}
     assert json.loads(strict_json(out))["attribution"] == out["attribution"]
     with pytest.raises(PlanRefused, match="twice"):

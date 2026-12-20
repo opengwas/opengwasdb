@@ -1489,40 +1489,80 @@ def gate_changes(
     return out
 
 
+def _complete(side: Mapping[str, Any]) -> bool:
+    """Whether one side of a stored difference (`compare_fills`' attribution) is attributed
+    whole: no cell unassigned and none ambiguous."""
+    return side["unassigned"] == 0 and side["ambiguous"] == 0
+
+
 def loss_population(
-    changes: Mapping[str, Sequence[str]], lost_cells: Mapping[str, int]
+    changes: Mapping[str, Sequence[str]], lost: Mapping[str, Any]
 ) -> dict[str, Any]:
     """The blocks of an Analysis whose old-rule fills the corrected rule lost (protocol §9,
     Z1's loss and Z3's population): its gate failed under the corrected rule (``changes``'
     ``rejected`` and ``undefined_r``, `gate_changes`) and stored fills of the old rule's
-    release that the corrected rule's does not hold were filled there (``lost_cells``, by
-    block, `stored_fills`' attribution), with those counts. A gate change that lost no
+    release that the corrected rule's does not hold were filled there (``lost``, the loss
+    side of `stored_fills`' attribution), with those counts. A gate change that lost no
     stored fill (``zero_loss``: no old fill, the candidates under the MAF floor, or only
     attempts a crossover overwrote, spec §12) is reported apart, never in the loss; so is
-    a stored loss on a block whose gate did not fail (``lost_elsewhere``)."""
+    a stored loss on a block whose gate did not fail (``lost_elsewhere``).
+
+    A lost cell two replayed blocks filled (spec §12: agreeing fills of overlapping blocks
+    are one stored cell) has no owner here: each candidate block is ``unresolved``, never
+    ``zero_loss``, and no owner is chosen. With such a cell, or one no replayed block
+    filled, the population is incomplete (``loss_complete`` false; ``unattributed`` says
+    why, with counts, candidates and examples), and nothing reads it as a result
+    (`loss_holdouts`, `reproduced`)."""
     failed = {kind: list(changes[kind]) for kind in ("rejected", "undefined_r")}
-    counted = {b: int(n) for b, n in sorted(lost_cells.items()) if n > 0}
+    counted = {b: int(n) for b, n in sorted(lost["blocks"].items()) if n > 0}
+    unresolved = sorted(b for b, n in lost["candidates"].items() if n > 0)
     return {
         "lost": {kind: [b for b in blocks if b in counted] for kind, blocks in failed.items()},
         "lost_cells": counted,
         "lost_elsewhere": sorted(b for b in counted
                                  if not any(b in blocks for blocks in failed.values())),
-        "zero_loss": sorted(b for blocks in failed.values() for b in blocks if b not in counted),
+        "zero_loss": sorted(b for blocks in failed.values() for b in blocks
+                            if b not in counted and b not in unresolved),
+        "unresolved": unresolved,
+        "loss_complete": _complete(lost),
+        "unattributed": {"unassigned": lost["unassigned"], "ambiguous": lost["ambiguous"],
+                         "candidates": dict(sorted(lost["candidates"].items())),
+                         "examples": list(lost["examples"])},
     }
 
 
 def gain_population(
-    changes: Mapping[str, Sequence[str]], gained_cells: Mapping[str, int]
-) -> dict[str, list[str]]:
+    changes: Mapping[str, Sequence[str]], gained: Mapping[str, Any]
+) -> dict[str, Any]:
     """The blocks of an Analysis that gained fills (protocol §9: the regression "gained
     none"): those whose corrected-rule replay filled a stored fill of the corrected rule's
-    release that the old rule's does not hold (``gained_cells``, by block, `stored_fills`'
+    release that the old rule's does not hold (``gained``, the gain side of `stored_fills`'
     attribution), whatever their gate did. An opening that gained nothing (``changes``'
     ``admitted``, `gate_changes`, with no such fill: the candidates under the MAF floor) is
-    reported apart (``zero_gain``), never a gain."""
-    gained = sorted(b for b, n in gained_cells.items() if n > 0)
-    return {"gained": gained,
-            "zero_gain": sorted(b for b in changes["admitted"] if b not in gained)}
+    reported apart (``zero_gain``), never a gain. The candidates of a gained cell two
+    blocks filled are ``gain_unresolved``; with such a cell, or one no block filled, the
+    gains are incomplete (``gain_complete`` false)."""
+    won = sorted(b for b, n in gained["blocks"].items() if n > 0)
+    unresolved = sorted(b for b, n in gained["candidates"].items() if n > 0)
+    return {"gained": won,
+            "zero_gain": sorted(b for b in changes["admitted"]
+                                if b not in won and b not in unresolved),
+            "gain_unresolved": unresolved, "gain_complete": _complete(gained)}
+
+
+def loss_holdouts(
+    harness: Harness, analysis_id: str, population: Mapping[str, Any], tol: Tolerances,
+) -> dict[str, Any]:
+    """Z3 on an Analysis's loss population (`loss_population`): its holdouts on the blocks
+    that lost stored fills (`rejected_block_holdouts`), only once that population is
+    complete. An incomplete one is withheld, no block read: what it lacks is reported in
+    its place (the unresolved blocks, unassigned and ambiguous counts, candidates and
+    examples), since holdouts on part of the population would understate it."""
+    if not population["loss_complete"]:
+        return {"withheld": "the loss population is incomplete: a stored loss is unassigned "
+                            "or ambiguous between blocks, so Z3 is not run",
+                "unresolved": list(population["unresolved"]), **population["unattributed"]}
+    return rejected_block_holdouts(harness, analysis_id, population["lost"], tol)
 
 
 #: What the replayed Analysis's and the controls' codes do on the control blocks (protocol
@@ -1592,8 +1632,8 @@ def quality_reconciliation(
         attributed = stored[name]["attribution"]
         account[name] = {
             "blocks": changes,
-            **loss_population(changes, attributed["lost"]["blocks"]),
-            **gain_population(changes, attributed["gained"]["blocks"]),
+            **loss_population(changes, attributed["lost"]),
+            **gain_population(changes, attributed["gained"]),
             "attempts": {b: {rule: _count(quality[rule], name, b) for rule in RULES}
                          for b in counted(name)},
             "attempted": {**attempted,
@@ -1703,8 +1743,9 @@ class _Replayed:
 
     def attribute(self, record: dict[str, Any], cells: np.ndarray) -> None:
         """Add ``cells`` to ``record``: each to the block that filled it, else counted
-        ``unassigned`` (no replayed block filled it) or ``ambiguous`` (two did), the first
-        `FILL_EXAMPLES` of those named."""
+        ``unassigned`` (no replayed block filled it) or ``ambiguous`` (two did, each then
+        counted among its ``candidates``, no owner chosen), the first `FILL_EXAMPLES` of
+        those named."""
         at, hit = self.find(cells)
         # Unassigned first: owners are read only at a match, so an empty side is never
         # indexed.
@@ -1715,6 +1756,11 @@ class _Replayed:
             record["blocks"][name] = record["blocks"].get(name, 0) + int(np.sum(owner == k))
         record["unassigned"] += int(np.sum(owner == -2))
         record["ambiguous"] += int(np.sum(owner == -1))
+        shared = cells[owner == -1]
+        for name, keys in self.by_block.items():
+            n = int(np.isin(shared, keys).sum()) if len(shared) else 0
+            if n:
+                record["candidates"][name] = record["candidates"].get(name, 0) + n
         room = FILL_EXAMPLES - len(record["examples"])
         record["examples"] += [c.decode() for c in cells[owner < 0][:room]]
 
@@ -1758,7 +1804,8 @@ def compare_fills(
     out |= {"lost_examples": [], "gained_examples": []}
     if owners is not None:
         out["attribution"] = {side: {"blocks": {}, "unassigned": 0, "ambiguous": 0,
-                                     "examples": []} for side in ("lost", "gained")}
+                                     "examples": [], "candidates": {}}
+                             for side in ("lost", "gained")}
     end = np.iinfo(np.int64).max
     while any(live):
         k = min((i for i in (0, 1) if live[i]), key=lambda i: front[i])
@@ -1847,14 +1894,17 @@ def reproduced(
       (both none, or equal): the dumps are those blocks' fit inputs;
     - ``lost_blocks``: the blocks that lost the Analysis's stored fills, its gate failed
       (`loss_population`), are ``lost_blocks`` in number and the inventory's, and no stored
-      fill was lost on a block whose gate did not fail; a block whose attempts a crossover
-      overwrote, so that it lost none, is not one of them, whatever its attempt counts;
+      fill was lost on a block whose gate did not fail, the population complete (no loss
+      unassigned or ambiguous; otherwise no block count is judged, nor the next); a block
+      whose attempts a crossover overwrote, so that it lost none, is not one of them,
+      whatever its attempt counts;
     - ``undefined_blocks``: ``undefined_blocks`` of them have no r, the inventory's;
     - ``fills_attributed``: every stored fill the Analysis lost or gained is attributed to
       the one replayed block that filled it (`compare_fills`), none unassigned or
       ambiguous, so the blocks account for the whole difference;
-    - ``none_admitted``: no block gained fills (`gain_population`); a gate opening that
-      imputed nothing more is reported (``zero_gain``), never a gain;
+    - ``none_admitted``: no block gained fills (`gain_population`), the gains attributed
+      whole; a gate opening that imputed nothing more is reported (``zero_gain``), never
+      a gain;
     - ``fills_lost``: of the cells the old release stores imputed, exactly ``lost_cells``
       are not imputed in the corrected one, by variant identity (`stored_fills`), so every
       other is retained; attempts (``attempted``, ``attempts``) never stand in for them;
@@ -1891,12 +1941,13 @@ def reproduced(
     else:
         undefined = a["lost"]["undefined_r"]
         lost = sorted([*a["lost"]["rejected"], *undefined])
-        checks["lost_blocks"] = (len(lost) == frozen.lost_blocks
+        complete = a["loss_complete"] is True
+        checks["lost_blocks"] = (complete and len(lost) == frozen.lost_blocks
                                  and not a["lost_elsewhere"]
                                  and same(lost, "lost"))
-        checks["undefined_blocks"] = (len(undefined) == frozen.undefined_blocks
+        checks["undefined_blocks"] = (complete and len(undefined) == frozen.undefined_blocks
                                       and same(undefined, "undefined"))
-        checks["none_admitted"] = not a["gained"]
+        checks["none_admitted"] = a["gain_complete"] is True and not a["gained"]
     checks["fills_attributed"] = fills_a is not None and _attributed(fills_a)
     checks["fills_lost"] = fills_a is not None and fills_a["lost"] == frozen.lost_cells
     checks["no_fill_gained"] = fills_a is not None and fills_a["gained"] == 0
@@ -2342,9 +2393,8 @@ def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
             {r: Path(p) for r, p in record["completed"].items()}, record["control_blocks"])
         out["quality"] = quality
         out["reproduction"] = reproduced(quality, out["probe"], frozen)
-        out["z3"] = rejected_block_holdouts(
-            harness, record["analysis"], quality["releases"][record["analysis"]]["lost"],
-            protocol.tolerances)
+        out["z3"] = loss_holdouts(harness, record["analysis"],
+                                  quality["releases"][record["analysis"]], protocol.tolerances)
     return out
 
 
