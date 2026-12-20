@@ -987,10 +987,11 @@ def test_stored_fills_are_compared_by_identity_whatever_their_rows(
     monkeypatch.setattr(driver, "open_store", lambda path: held[str(path)])
     monkeypatch.setattr(driver, "read_analysis_records",
                         lambda path: [SimpleNamespace(analysis_id="lown")])
-    for path, why in (("observed", "Reference-Completed"), ("ragged", "ragged"),
-                      ("dense", "no Analysis nowhere")):
+    for path, name, why in (("observed", "lown", "not Reference-Completed"),
+                            ("ragged", "lown", "a ragged release's stored fills"),
+                            ("dense", "nowhere", "holds no Analysis nowhere")):
         with pytest.raises(PlanRefused, match=why):
-            driver.stored_fills(Path(path), Path("dense"), ["nowhere"])
+            driver.stored_fills(Path(path), Path("dense"), [name])
 
     def chunks(cells: list[tuple[int, int, str]], cuts: list[int]) -> list[tuple]:
         loc = np.array([rank * 2**32 + pos for rank, pos, _ in cells], dtype=np.int64)
