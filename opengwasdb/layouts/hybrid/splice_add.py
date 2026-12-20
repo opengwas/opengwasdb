@@ -96,6 +96,27 @@ class AddRefused(ValueError):
 
 
 @dataclass(frozen=True)
+class HeldRelease(OpenGWASDBStore):
+    """An input as the splice first read its two manifests (`splice.InputManifests`,
+    #597): its `manifest` and its Dense Component's are those records, typed, never the
+    files read again, so every check of the plan -- the Increment's schema and its indexed
+    records beside SOURCE's, the pins, the planes, the names -- judges the release the join
+    is made from. Its arrays and tables are the release's own files. `require_as_read`
+    holds the input to those manifests, for a check of another owner's that reads the
+    release again (`IncrementTarget.open`)."""
+
+    held_dense: OpenGWASDBStore = field(kw_only=True, repr=False, compare=False)
+    as_read: Callable[[], None] = field(kw_only=True, repr=False, compare=False)
+
+    def dense_component(self) -> OpenGWASDBStore:
+        self._require_hybrid()
+        return self.held_dense
+
+    def require_as_read(self) -> None:
+        self.as_read()
+
+
+@dataclass(frozen=True)
 class AddSide:
     """What an add brings to a splice (`plan_add`, `union_maps`)."""
 
@@ -111,16 +132,17 @@ class AddSide:
 
 
 def plan_add(
-    source: OpenGWASDBStore,
+    source: HeldRelease,
     source_rows: Sequence[Mapping[str, str]],
-    increment: OpenGWASDBStore,
+    increment: HeldRelease,
     increment_table: AnalysesTable,
     drop: Sequence[str],
     record: Mapping[str, Any] | None,
 ) -> AddSide:
     """The add's refusals (§1, §3), in the order a request meets them; the Increment
     itself is already opened by `splice._refuse_increment` (the version gate, the scope,
-    the panel identity)."""
+    the panel identity). Each input is its manifests as the splice first read them
+    (`HeldRelease`)."""
     ids = tuple(row["analysis_id"] for row in increment_table.rows)
     held = {row["analysis_id"] for row in source_rows}
     _refuse_unnamed_replace(ids, held, drop)
@@ -145,7 +167,7 @@ def plan_add(
 
 
 def _refuse_uncarried_records(
-    source: OpenGWASDBStore, increment: OpenGWASDBStore, side: ProvenanceSide, n_source: int,
+    source: HeldRelease, increment: HeldRelease, side: ProvenanceSide, n_source: int,
 ) -> None:
     """The Increment's per-Analysis provenance, by the check its writing meets
     (`refuse_unsupported_provenance`), on both manifests, and each indexed record beside
@@ -162,7 +184,7 @@ def _refuse_uncarried_records(
 
 
 def _input_pins(
-    source: OpenGWASDBStore, increment: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    source: HeldRelease, increment: HeldRelease, record: Mapping[str, Any] | None,
     source_rows: Sequence[Mapping[str, str]], ids: Sequence[str], *, is_cpra: bool,
 ) -> tuple[SourcePins, list[str]]:
     """Check the build evidence each format's writer actually records."""
@@ -181,17 +203,21 @@ def _recorded_inputs(increment: OpenGWASDBStore, ids: Sequence[str]) -> list[str
 
 
 def _cpra_pins(
-    source: OpenGWASDBStore, increment: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    source: HeldRelease, increment: HeldRelease, record: Mapping[str, Any] | None,
 ) -> SourcePins:
-    """Use the same source attestation as Build and Completion before joining any CPRAs."""
+    """Use the same source attestation as Build and Completion before joining any CPRAs.
+    Build's owner reads SOURCE again (`IncrementTarget.open`), so SOURCE is held to the
+    manifests the splice read as soon as it has, before its pins judge the Increment."""
     if increment.manifest.store_id != source.manifest.store_id:
         raise AddRefused("the CPRA Increment's store_id differs from SOURCE")
     try:
         require_joinable(source, increment)
         require_joinable(source.dense_component(), increment.dense_component())
-        return IncrementTarget.open(source.path, record, cpra=True).pins
+        target = IncrementTarget.open(source.path, record, cpra=True)
     except (KeyError, ValueError) as exc:
         raise AddRefused(str(exc)) from exc
+    source.require_as_read()
+    return target.pins
 
 
 def _recorded_cpra_inputs(
@@ -260,7 +286,7 @@ def _refuse_unnamed_replace(ids: Sequence[str], held: set[str], drop: Sequence[s
 
 
 def _source_pins(
-    source: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    source: HeldRelease, record: Mapping[str, Any] | None,
     rows: Sequence[Mapping[str, str]],
 ) -> SourcePins:
     try:
@@ -271,7 +297,7 @@ def _source_pins(
 
 
 def _pins(
-    source: OpenGWASDBStore, increment: OpenGWASDBStore, pins: SourcePins, *, is_cpra: bool,
+    source: HeldRelease, increment: HeldRelease, pins: SourcePins, *, is_cpra: bool,
 ) -> list[str]:
     """§3's recorded pins: the build's (`pin_mismatches`), the panel's, the plan's and
     the release the Increment names as its own."""
@@ -331,7 +357,7 @@ def carries_exact_se(increment: Path) -> bool:
         increment)["ragged"]
 
 
-def _planes(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> list[str]:
+def _planes(source: HeldRelease, increment: HeldRelease) -> list[str]:
     """The plan (§3, §5): `z` SOURCE's, so its codes are carried; `eaf` exact in the
     Increment (`float32`) and `se` `float16`, so each is coded once, under SOURCE's plan;
     into an `int8_residual` `se`, from the Increment's exact SEs (`se_exact`, #355), with

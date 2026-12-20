@@ -406,6 +406,41 @@ def test_native_cpra_destination_inside_the_increment_is_refused_before_anything
     assert before == (release_fingerprint(source), release_fingerprint(increment))
 
 
+def test_native_cpra_source_amended_once_builds_owner_reopens_it_is_refused_at_once(
+    completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 0.4.0 add's pins are Build's (`IncrementTarget.open`), which reads SOURCE again: a
+    fact amended into SOURCE as it does is refused by `--plan` as soon as it has, naming the
+    change, before those pins judge the Increment's records (#597). Unamended, it plans."""
+    from opengwasdb.layouts.hybrid import splice_add
+    from opengwasdb.store.open import open_store
+
+    source, increment, record, references = completed_pair
+    command = ["splice-release", str(source), str(tmp_path / "plan" / "spliced"), *references,
+               "--drop", "base-1", "--add", str(increment), "--source-record", str(record),
+               "--plan"]
+    control = CliRunner().invoke(app, command)
+    assert control.exit_code == 0, control.output
+    real = splice_add.IncrementTarget.open
+
+    def amended_as_read(*args: Any, **kwargs: Any) -> Any:
+        target = real(*args, **kwargs)
+        open_store(source).amend_provenance({"catalogue": {"amended": "as Build read it"}})
+        return target
+
+    def judged(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the pins judged the Increment's records")
+
+    monkeypatch.setattr(splice_add.IncrementTarget, "open", amended_as_read)
+    monkeypatch.setattr(splice_add, "_recorded_cpra_inputs", judged)
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 1, result.output
+    assert "SOURCE's manifest.json changed after the splice first read it" in " ".join(
+        result.stderr.split())
+    assert not (tmp_path / "plan").exists()
+
+
 def test_native_cpra_splice_restates_admission_for_current_membership(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
 ) -> None:

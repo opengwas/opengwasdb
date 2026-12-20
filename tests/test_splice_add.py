@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -1284,11 +1284,20 @@ def test_a_keyed_list_one_input_lacks_is_refused_by_the_plan_before_staging(
     assert not (tmp_path / "out").exists()
 
 
+#: The fact `_amended` folds in, which no input holds until it does.
+AMENDMENT = {"catalogue": {"amended": "after planning"}}
+
+
 def _amended(release: Path) -> None:
     """A fact folded into ``release``'s root manifest by the supported in-place write."""
     from opengwasdb.store.open import open_store
 
-    open_store(release).amend_provenance({"catalogue": {"amended": "after planning"}})
+    open_store(release).amend_provenance(AMENDMENT)
+
+
+def _dense_amended(release: Path) -> None:
+    """`_amended`, to ``release``'s Dense Component's manifest."""
+    _amended(release / "dense")
 
 
 def _clumps_reinstated(release: Path) -> None:
@@ -1310,6 +1319,40 @@ def _gone(name: str) -> Callable[[Path], None]:
     return lambda release: (release / name).unlink()
 
 
+def _prove_case(editable: dict[str, Path], destination: Path, adds: bool) -> None:
+    """`--prove-only` of `_splice_case`'s request (`prove_staged`)."""
+    from opengwasdb.layouts.hybrid.splice import SpliceRequest, SubsetInput, prove_staged
+
+    source = editable["SOURCE"]
+    prove_staged(source, destination, SpliceRequest(
+        drop=["a"], add=editable["the Increment"] if adds else None, ld_stores=EUR,
+        indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")}))
+
+
+def _judged(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every provenance the add's checks judge while ``monkeypatch`` holds: the
+    Increment's schema and its indexed records beside SOURCE's
+    (`refuse_unsupported_provenance`, `_paired_indexed`) and SOURCE's pins
+    (`source_pins`)."""
+    seen: list[Any] = []
+
+    def judging(real: Callable[..., Any]) -> Callable[..., Any]:
+        def judged(*args: Any, **kwargs: Any) -> Any:
+            seen.extend(arg for arg in args if isinstance(arg, Mapping))
+            return real(*args, **kwargs)
+        return judged
+
+    for name in ("refuse_unsupported_provenance", "_paired_indexed", "source_pins"):
+        monkeypatch.setattr(splice_add, name, judging(getattr(splice_add, name)))
+    return seen
+
+
+def _began(what: str) -> Callable[..., Any]:
+    def began(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"{what} began")
+    return began
+
+
 #: How the splice refuses an input changed once it read it: the join, as it is written
 #: (`_unchanged_since_planned`), and the manifests it first read, while it plans and before
 #: it publishes (`_require_unchanged_inputs`).
@@ -1321,10 +1364,13 @@ GONE = "is gone since the splice first read it"
 #: A manifest changed after it was planned: malformed on each input, and well formed
 #: (a record the join would carry, changed), which no schema check would refuse; then a
 #: fact amended into either input's live manifest (`amend_provenance`) while the splice
-#: plans, once SOURCE is fingerprinted, once the Increment is first read and once the
-#: post steps' inputs are verified, a drop's as the reviewers' (#597), and once the staged
-#: copy no longer reads it, a deferred proof's splice and a proven one's; then SOURCE's
-#: manifests replaced with their own bytes, as the Clumps writer leaves them, and one gone.
+#: plans, once SOURCE is fingerprinted, once the Increment is first read, its root manifest
+#: and its Dense Component's, and once the post steps' inputs are verified, a drop's as the
+#: reviewers' (#597), SOURCE's once fingerprinted for an add too, and once the staged copy
+#: no longer reads it, a deferred proof's splice and a proven one's; then SOURCE's
+#: manifests replaced with their own bytes, as the Clumps writer leaves them, and one
+#: gone; last SOURCE amended while
+#: `--prove-only` proves a deferred splice written before it.
 #: Each case: the input, its manifest, the change, the step it follows (SOURCE's
 #: fingerprint, `release_fingerprint`; the Increment's first refusals, `_refuse_increment`;
 #: the Indexed Subsets' verification, `_pinned_subset_lists`; the plan, `preflight`;
@@ -1333,8 +1379,12 @@ GONE = "is gone since the splice first read it"
 WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]] = {
     "SOURCE amended once fingerprinted, deferred": ("SOURCE", ROOT, _amended,
                                                     "release_fingerprint", False, True, READ),
+    "SOURCE amended once fingerprinted, adding": ("SOURCE", ROOT, _amended,
+                                                  "release_fingerprint", True, True, READ),
     "Increment amended once first read": ("the Increment", ROOT, _amended, "_refuse_increment",
                                           True, True, READ),
+    "Increment Dense amended once first read": ("the Increment", DENSE, _dense_amended,
+                                                "_refuse_increment", True, True, READ),
     "SOURCE amended once its subsets were verified": ("SOURCE", ROOT, _amended,
                                                       "_pinned_subset_lists", False, True, READ),
     "SOURCE malformed": ("SOURCE", ROOT, lambda r: _rewrite(r / ROOT, UNCARRIED[
@@ -1354,11 +1404,25 @@ WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]
                                                           REPLACED),
     "SOURCE Dense manifest gone after the stamp, deferred": ("SOURCE", DENSE, _gone(DENSE),
                                                              "_post_steps", False, True, GONE),
+    "SOURCE amended once its subsets were verified, proving only": (
+        "SOURCE", ROOT, _amended, "_pinned_subset_lists", False, True, READ),
 }
 
 #: The steps of the public plan, `preflight`'s post-step inputs included: a change after
 #: one is refused before anything is staged, and by `--plan`.
 PLANNING = frozenset({"release_fingerprint", "_refuse_increment", "_pinned_subset_lists"})
+
+#: The step after which a change is found as the reader's checks open SOURCE again: refused
+#: then, before the add's checks judge anything.
+REOPENED = frozenset({"release_fingerprint"})
+
+#: The step after which a change finds the splice copied, not yet stamped: refused as it
+#: stamps the join, before the post steps rebuild anything or a proof begins.
+COPIED = frozenset({"copy_release"})
+
+#: The cases made while `--prove-only` proves a deferred splice written unchanged: refused
+#: as soon as its post steps' inputs are checked, before the proof begins, writing nothing.
+PROVING = frozenset({"SOURCE amended once its subsets were verified, proving only"})
 
 #: The changes that leave every byte of the manifests as it was: the splice holds the
 #: files, not only their bytes; each is a change it refuses mid-splice and one it does not
@@ -1405,7 +1469,10 @@ def test_the_writer_writes_only_the_join_it_planned(
     or not, never published without it (spec §20.1). They are held to the files, not only
     their bytes: a manifest replaced with the same bytes, as the Clumps writer leaves one,
     or gone, is refused, while the same replacement made before the splice reads changes
-    nothing."""
+    nothing. The add's checks judge the manifests the splice read, never one amended since;
+    a change once SOURCE is copied is refused as the join is stamped, before the post steps
+    rebuild anything or a proof begins; and `--prove-only` refuses one as soon as it has
+    checked its post steps' inputs, before its proof begins."""
     from opengwasdb.store.open import OpenGWASDBStore
 
     side, name, change, hook, adds, deferred, refusal = WRITTEN[case]
@@ -1429,21 +1496,36 @@ def test_the_writer_writes_only_the_join_it_planned(
         amended.append(hook)
         return done
 
-    def staged(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("staging began")
-
-    monkeypatch.setattr(splice, hook, changed_after_planning)
-    if hook in PLANNING:
-        monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
-        with _restored(editable[side]):
-            _plan_refused(editable, tmp_path, adds, rf"{side}'s {name} {refusal}")
     run = tmp_path / "run"
     run.mkdir()
+    if case in PROVING:
+        _splice_case(editable, run / "out.opengwasdb", adds, defer_proof=True)
+        written = {n: (run / "out.opengwasdb" / n).read_bytes() for n in (ROOT, DENSE)}
+    monkeypatch.setattr(splice, hook, changed_after_planning)
+    monkeypatch.setattr(splice_proof, "prove_splice", _began("the proof"))
+    if case in PROVING:
+        with _restored(editable[side]), \
+                pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal}"):
+            _prove_case(editable, run / "out.opengwasdb", adds)
+        assert amended, "the change was made"
+        assert written == {n: (run / "out.opengwasdb" / n).read_bytes() for n in (ROOT, DENSE)}
+        return
+    judged = _judged(monkeypatch)
+    if hook in PLANNING:
+        monkeypatch.setattr(OpenGWASDBStore, "staging", _began("staging"))
+        with _restored(editable[side]):
+            _plan_refused(editable, tmp_path, adds, rf"{side}'s {name} {refusal}")
+    if hook in COPIED:
+        monkeypatch.setattr(splice, "_post_steps", _began("the post steps"))
     with _restored(editable[side]), \
             pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal}"):
         _splice_case(editable, run / "out.opengwasdb", adds, defer_proof=deferred)
     assert amended, "the change was made"
     assert not any(run.iterdir()), "nothing published, nothing left staged"
+    assert not [p for p in judged if p.get("catalogue") == AMENDMENT["catalogue"]], \
+        "the add's checks judge the manifests the splice read, never one amended since"
+    if hook in REOPENED:
+        assert judged == [], "refused before the add's checks judge anything"
 
 
 def _drop_deferred(source: Path, destination: Path, drop: list[str]) -> None:

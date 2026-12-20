@@ -105,6 +105,7 @@ from opengwasdb.layouts.hybrid.splice_add import (
     AddRefused,
     AddSide,
     ExceptionShare,
+    HeldRelease,
     ProvenanceManifest,
     ProvenanceSide,
     UnionAxis,
@@ -190,6 +191,7 @@ from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole, shard_layout
 from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
+from opengwasdb.variants.legacy_table import open_legacy_variant_table
 from opengwasdb.version import __version__
 
 #: The base `format_version` splice supports (ADR 0112 §9, §11).
@@ -296,8 +298,9 @@ class InputManifests:
     before anything else of the input is, SOURCE's before its fingerprint, and their
     enclosing blocks refused by name before any planning read uses one
     (`refuse_malformed_blocks`). The plan's own reads of them, its checks and its join
-    read these, never the files again. Each input is held to them once its plan is made and
-    again before the splice publishes (`require_unchanged`), at every format, so the
+    read these, typed (`release`), never the files again. Each input is held to them once
+    its plan is made and again before the splice publishes (`require_unchanged`), at
+    every format, so the
     lineage's fingerprint, taken after them, is of the release they are: an amendment
     (`amend_provenance`, `set_manifest_entry`) landing while the splice reads is refused,
     never written under the fingerprint of the release before it. A file missing is None,
@@ -334,6 +337,19 @@ class InputManifests:
     def provenance(self, name: str) -> Mapping[str, Any]:
         provenance: Mapping[str, Any] = self.manifest(name).get("provenance", {})
         return provenance
+
+    def release(self) -> HeldRelease:
+        """The input as these manifests say, typed (`HeldRelease`): what the plan's
+        decisions read, its arrays and tables the release's own files."""
+        import copy
+
+        root, dense = (StoreManifest.from_dict(copy.deepcopy(dict(self.manifest(name))))
+                       for name in (ROOT_MANIFEST, DENSE_MANIFEST))
+        return HeldRelease(
+            self.path, root, legacy=open_legacy_variant_table,
+            held_dense=OpenGWASDBStore(self.path / "dense", dense,
+                                       legacy=open_legacy_variant_table),
+            as_read=self.require_unchanged)
 
     def completion(self) -> Mapping[str, Any]:
         """The Dense manifest's `completion` block: a mapping, or none held."""
@@ -583,16 +599,16 @@ def plan_splice(
     A drop builds nothing against SOURCE's Variant Reference, so it uses none of it."""
     path = Path(source).resolve()
     read, fingerprint = _read_then_fingerprinted(path)
-    root = _refuse_source(path)
+    root = _refuse_source(read)
     _refuse_malformed_se_exceptions(read)
     source_collisions = _as_refusal(recorded_collisions, root)
     table = _analyses_in_order(root)
     ids = tuple(row["analysis_id"] for row in table.rows)
     _refuse_uncarried_records(read, ProvenanceSide("SOURCE", ids, adding=add is not None))
-    inputs = _with_increment(read, add)
-    side = None if add is None else _added(root, table, inputs[-1], drop, source_record)
+    inputs, increment = _with_increment(read, add, root)
+    side = None if increment is None else _added(root, table, increment, drop, source_record)
     dropped = _refuse_drop(ids, drop, adding=side is not None)
-    admission = _plan_admission(root, ids, dropped, side)
+    admission = _plan_admission(root, ids, dropped, increment, side)
     keep = ~np.isin(np.array(ids, dtype=object), np.array(dropped, dtype=object))
     if side is None:
         _refuse_fallback_change(table.rows, keep)
@@ -600,7 +616,7 @@ def plan_splice(
         _as_refusal(refuse_fallback, table.rows, keep, side.table.rows)
     analysis_map = IndexMap.keeping(keep)
     shared_map, removed = _shared_map(root, analysis_map, None if side is None else side.path)
-    union = {} if side is None else _union(root, shared_map, side, source_collisions, inputs[-1])
+    union = _union(root, shared_map, side, source_collisions, increment)
     return _finished(SplicePlan(
         source=path,
         source_release_id=root.manifest.release_id,
@@ -639,12 +655,17 @@ def _read_then_fingerprinted(path: Path) -> tuple[InputManifests, dict[str, Any]
     return read, release_fingerprint(path)
 
 
-def _with_increment(read: InputManifests, add: str | Path | None) -> tuple[InputManifests, ...]:
+def _with_increment(
+    read: InputManifests, add: str | Path | None, root: HeldRelease,
+) -> tuple[tuple[InputManifests, ...], HeldRelease | None]:
     """SOURCE's manifests as read, then an add's Increment's, read before anything else of
-    it is (`InputManifests`)."""
+    it is (`InputManifests`); and the Increment as so read, once past the refusals any
+    input meets (`_refuse_increment`), None for a drop."""
     if add is None:
-        return (read,)
-    return read, InputManifests.read("the Increment", Path(add).resolve())
+        return (read,), None
+    increment = InputManifests.read("the Increment", Path(add).resolve())
+    return (read, increment), _refuse_increment(
+        increment, source_version=root.manifest.format_version)
 
 
 def _finished(plan: SplicePlan, source_rows: Sequence[Mapping[str, str]]) -> SplicePlan:
@@ -659,8 +680,10 @@ def _finished(plan: SplicePlan, source_rows: Sequence[Mapping[str, str]]) -> Spl
 
 def _require_inputs_as_read(plan: SplicePlan) -> None:
     """Each input's manifests as the splice first read them (`InputManifests`), at each
-    guard: the map-only plan's end (`_finished`), the public plan's, once `preflight` has
-    checked and read the post steps' inputs, which reopen SOURCE, and the last step
+    guard: once an input is opened by the reader's own checks (`_refuse_source`), the
+    map-only plan's end (`_finished`), the public plan's and `--prove-only`'s, once each
+    has checked and read the post steps' inputs, which reopen SOURCE (`preflight`,
+    `prove_staged`), as the write stamps the join (`_stamp_manifests`), and the last step
     before the splice publishes (`_require_unchanged_inputs`). It reads two manifests per
     input, never the release."""
     for held in plan.inputs:
@@ -749,21 +772,22 @@ def _reference_n_fill(
 
 
 def _plan_admission(
-    root: OpenGWASDBStore, ids: Sequence[str], dropped: Sequence[str], side: AddSide | None,
+    root: HeldRelease, ids: Sequence[str], dropped: Sequence[str],
+    increment: HeldRelease | None, side: AddSide | None,
 ) -> MembershipAdmission | None:
     if root.manifest.format_version != CPRA_FORMAT_VERSION:
         return None
     _require_current_rules(root)
-    if side is not None:
-        _require_current_rules(open_store(side.path))
+    if increment is not None:
+        _require_current_rules(increment)
     drop_ids = set(dropped)
     try:
         before = read_membership_counts(root, ids)
         kept = retain_membership(before, kept=[aid for aid in ids if aid not in drop_ids],
                                  removed=dropped)
-        if side is None:
+        if side is None or increment is None:
             return kept
-        return append_membership(kept, read_membership_counts(open_store(side.path), side.ids))
+        return append_membership(kept, read_membership_counts(increment, side.ids))
     except AdmissionMembershipError as exc:
         raise SpliceError(str(exc)) from exc
 
@@ -785,12 +809,13 @@ def _added_se(plan: SplicePlan) -> AddedSe | None:
     """Each added Analysis's fit and SE gates (`splice_se`), for an `int8_residual` SOURCE:
     taken against the EAF the surgery will store, before anything is staged; refused by
     name. None for a `float16` SOURCE, whose added SEs are carried exactly (ruling 10)."""
-    encoding = open_store(plan.source).manifest.encoding
+    source = plan.inputs[0].release()
+    encoding = source.manifest.encoding
     if plan.add is None or plan.increment_map is None or not encoding.se.is_residual:
         return None
     share = ExceptionShare.none(len(plan.added_ids))
     dense = AddedDense(plan.add.path, release_arrays(plan.source / "dense"),
-                       open_store(plan.source / "dense").manifest.encoding,
+                       source.dense_component().manifest.encoding,
                        plan.n_kept, plan.n_analyses_after, share)
     overflow = AddedOverflow(plan.add.path, encoding, plan.increment_map, plan.n_kept, share)
     baseline = _spliced_overflow_baseline(plan, release_arrays(plan.source)["ragged"], overflow)
@@ -808,24 +833,26 @@ def _as_refusal(check: Any, *args: Any) -> Any:
 
 
 def _added(
-    root: OpenGWASDBStore, table: AnalysesTable, increment: InputManifests,
+    root: HeldRelease, table: AnalysesTable, increment: HeldRelease,
     drop: Sequence[str], record: Mapping[str, Any] | None,
 ) -> AddSide:
-    """The Increment, after every refusal it meets before anything is staged: the version
-    gate and its panel identity (`_refuse_increment`), then the id rules and the pins
-    (`splice_add.plan_add`)."""
-    added = _refuse_increment(increment, source_version=root.manifest.format_version)
+    """The Increment, once past the version gate and its panel identity
+    (`_refuse_increment`), after every other refusal it meets before anything is staged:
+    the id rules and the pins (`splice_add.plan_add`), each judged on both inputs'
+    manifests as the splice first read them (`HeldRelease`)."""
     _refuse_unheld(tuple(row["analysis_id"] for row in table.rows), tuple(drop), adding=True)
-    side: AddSide = _as_refusal(plan_add, root, table.rows, added, _analyses_in_order(added),
-                                drop, record)
+    side: AddSide = _as_refusal(plan_add, root, table.rows, increment,
+                                _analyses_in_order(increment), drop, record)
     return side
 
 
-def _union(root: OpenGWASDBStore, shared_map: IndexMap, side: AddSide,
-           source_collisions: CollisionRecord | None, increment: InputManifests,
+def _union(root: HeldRelease, shared_map: IndexMap, side: AddSide | None,
+           source_collisions: CollisionRecord | None, increment: HeldRelease | None,
            ) -> dict[str, Any]:
     """The spliced axis after an add (§2), each side's map onto it, and the names at the
-    merge (§7), whose refusals are the plan's."""
+    merge (§7), whose refusals are the plan's; nothing for a drop."""
+    if side is None or increment is None:
+        return {}
     path = root.path
     union = union_axis(path, shared_map.old_to_new >= 0, side.path)
     result = {
@@ -836,7 +863,7 @@ def _union(root: OpenGWASDBStore, shared_map: IndexMap, side: AddSide,
     if root.manifest.format_version == CPRA_FORMAT_VERSION:
         result["name_changes"] = tuple(_cpra_union(path, side.path, union).changes)
         return result
-    return {**result, **_legacy_names(path, side, union, source_collisions)}
+    return {**result, **_legacy_names(root, increment, side, union, source_collisions)}
 
 
 def _cpra_union(source: Path, increment: Path, union: UnionAxis) -> CpraUnionRows:
@@ -850,15 +877,16 @@ def _cpra_union(source: Path, increment: Path, union: UnionAxis) -> CpraUnionRow
 
 
 def _legacy_names(
-    path: Path, side: AddSide, union: UnionAxis, source_collisions: CollisionRecord | None,
+    root: HeldRelease, increment: HeldRelease, side: AddSide, union: UnionAxis,
+    source_collisions: CollisionRecord | None,
 ) -> dict[str, Any]:
-    increment_collisions = _as_refusal(recorded_collisions, open_store(side.path))
+    increment_collisions = _as_refusal(recorded_collisions, increment)
     if increment_collisions is None or increment_collisions.partial:
         raise SpliceError(f"{side.path}: build_inputs records no whole source_alid_collisions")
     merged = _as_refusal(
         lambda: merge_axes(
-            path, side.path, union, disputed=recorded_disputes(open_store(side.path)),
-            source_disputed=source_disputes(open_store(path)),
+            root.path, side.path, union, disputed=recorded_disputes(increment),
+            source_disputed=source_disputes(root),
             refuse=side.pins.values["rsid_conflict_policy"] == "refuse",
             collisions=(source_collisions, increment_collisions),
         )
@@ -885,9 +913,9 @@ def _with_added(kept: int | None, side: AddSide | None, column: str) -> int | No
     return kept + _kept_total(side.path, rows, np.ones(len(rows), dtype=bool), column, column)
 
 
-def _increment_counts(increment: InputManifests) -> dict[str, int | None]:
+def _increment_counts(increment: HeldRelease) -> dict[str, int | None]:
     """The Increment's own `n_missing_imputation_failed`, which the spliced total adds."""
-    completion = increment.completion()
+    completion = increment.dense_component().manifest.provenance.get("completion", {})
     return {"n_missing_imputation_failed": completion.get("n_missing_imputation_failed")}
 
 
@@ -1070,15 +1098,19 @@ def preflight(
     return plan, inputs
 
 
-def _refuse_source(path: Path) -> OpenGWASDBStore:
-    """The source, opened, after refusing anything but a supported Reference-Completed
-    Hybrid (§1, §11)."""
+def _refuse_source(read: InputManifests) -> HeldRelease:
+    """The input as the splice first read its manifests (`InputManifests.release`), after
+    refusing anything but a supported Reference-Completed Hybrid (§1, §11). The reader's
+    own checks open the release again (`open_store`), so the input is held to those
+    manifests as soon as they have, before anything is judged on them (#597)."""
     from opengwasdb.layouts.hybrid.increment import PinError, require_splice_formats
 
-    if not (path / "manifest.json").is_file():
+    path = read.path
+    if read.manifests[ROOT_MANIFEST] is None:
         raise SpliceError(f"{path}: no manifest.json; this is not a Store Release")
-    root = open_store(path)
-    manifest = root.manifest
+    opened = open_store(path)
+    read.require_unchanged()
+    manifest = opened.manifest
     if manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
         raise SpliceError(
             f"{path} is a {manifest.primary_layout.value} release; splice takes a Hybrid "
@@ -1089,6 +1121,7 @@ def _refuse_source(path: Path) -> OpenGWASDBStore:
             f"{path} is {manifest.completion_state.value}; splice takes a Reference-Completed "
             "Hybrid only (ADR 0112 §1)"
         )
+    root = read.release()
     try:
         require_splice_formats(root, cpra_drop_plan=True)
     except PinError as exc:
@@ -1096,7 +1129,7 @@ def _refuse_source(path: Path) -> OpenGWASDBStore:
     return root
 
 
-def _refuse_increment(read: InputManifests, *, source_version: str) -> OpenGWASDBStore:
+def _refuse_increment(read: InputManifests, *, source_version: str) -> HeldRelease:
     """The Increment, opened, after the version gate and the refusals any SOURCE meets:
     a supported Reference-Completed Hybrid (§1, §11), whose completion
     records the panel it read (Consequences), each read from its manifests as the splice
@@ -1119,7 +1152,7 @@ def _refuse_increment(read: InputManifests, *, source_version: str) -> OpenGWASD
                 "whose statistics may be signed for other alleles, a silent sign "
                 "error (ADR 0112 §11, #517)"
             )
-    root = _refuse_source(path)
+    root = _refuse_source(read)
     for name in (ROOT_MANIFEST, DENSE_MANIFEST):
         if not read.provenance(name).get("completion", {}).get("ld_panel_digest"):
             raise SpliceError(
@@ -2213,7 +2246,11 @@ def _stamp_manifests(
 ) -> None:
     """Both manifests, by the rewrite's stamper (`stamp_manifests`): the new `release_id`
     and `created_at`, the counts recomputed, the per-Analysis provenance the plan joined
-    (`PlannedProvenance`), and the lineage entry appended (§4, §9)."""
+    (`PlannedProvenance`), and the lineage entry appended (§4, §9). Each manifest is
+    held to the join it was planned from as it is stamped (`_unchanged_since_planned`),
+    then each input to the manifests the splice first read (`_require_inputs_as_read`), so
+    one changed after SOURCE was copied, the same bytes rewritten included, is refused
+    here, before the post steps rebuild anything or a proof begins (#597)."""
     import copy
 
     admission_digest = (
@@ -2250,6 +2287,7 @@ def _stamp_manifests(
         stamp_sample_size_encodings(plan, data, root=path == staged / "manifest.json")
 
     stamp_manifests(staged, release_id, entry["at"], edit)
+    _require_inputs_as_read(plan)
 
 
 def _unchanged_since_planned(
@@ -2667,6 +2705,7 @@ def prove_staged(
     )
     inputs = _request_post_inputs(plan, request)
     _require_executable_plan(plan, inputs)
+    _require_inputs_as_read(plan)
     identity = _spliced_by(plan, destination_path, inputs.cpra)
     phases = _Phases(plan)
     with phases.phase("proof"):

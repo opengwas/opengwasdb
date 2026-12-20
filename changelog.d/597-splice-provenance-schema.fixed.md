@@ -36,6 +36,13 @@ before it, which `--prove-only` and the registry then refused. The check is repe
 `--plan`'s post-step inputs are verified, where an amendment still passed `--plan` and
 began a write, and it holds each manifest's file as well as its bytes: rebuilding the
 Clumps of an input during a splice leaves both manifests byte-identical but replaced, and
-published a release whose lineage `--prove-only` refused. A null Dense `completion`
+published a release whose lineage `--prove-only` refused. Every check of an add's plan now
+judges those manifests as first read, where the pins and the Increment's Dense records were
+read from the live files again and judged an amendment the join did not hold. An amendment
+is refused as soon as a check that reopens an input has run, before the add's checks; as
+the write stamps the join, where one made after the copy rebuilt every post step and, with
+the proof run, proved and validated a release before it was refused; and by `--prove-only`
+once its post-step inputs are checked, where it proved and validated the release first,
+hours on a real Store. A null Dense `completion`
 in either input is refused by name before planning reads it, where `--plan` raised a raw
 `TypeError` (SOURCE) or `AttributeError` (the Increment).
