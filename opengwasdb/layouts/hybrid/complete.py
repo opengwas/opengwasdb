@@ -73,7 +73,7 @@ from opengwasdb.completion.crossover_cells import (
     Overwritten,
 )
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
-from opengwasdb.completion.keys import source_records
+from opengwasdb.completion.keys import source_keys, source_records
 from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.naming import (
@@ -666,8 +666,10 @@ def _complete_dense_component(
     )
     _record_not_imputed(dense_dir, dense_pass.not_imputed)
     dense = open_store(dense_dir)
+    # Its keys alone: the rest of each row is the Dense Component's own axis files', which
+    # are dropped before publication (#593).
     with closing(dense.variant_axis(aliases=False)) as dense_axis:
-        dense_alids = [row.key for row in source_records(dense_axis, cpra=genome is not None)]
+        dense_alids = source_keys(dense_axis, cpra=genome is not None)
     return _CompletedDense(
         dir=dense_dir,
         alids=dense_alids,

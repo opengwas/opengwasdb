@@ -28,6 +28,7 @@ from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.associations import Cells, DenseGridReader, Status
+from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.dbsnp import PROVENANCE, SNV_RSID, DbsnpError, DbsnpRsids
 from opengwasdb.variants.reference import (
@@ -1436,3 +1437,86 @@ def test_a_sequence_s_floor_is_of_the_frequencies_of_cells_with_a_z() -> None:
     for floors in (whole.floors(), pieces.floors()):
         assert floors.floors == pytest.approx({0: 0.2, 1: 0.03})
         assert floors.without == {2: "c"}
+
+
+def test_the_completed_dense_axis_is_read_for_its_keys_alone(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After its Dense pass a Hybrid completion holds the completed Dense axis's keys, in
+    row order, to union with the Overflow's (#593). It reads them from the axis's own key
+    index, a window at a time: never every row's coordinates, alleles and source CPRA, which
+    it would discard, and which the Dense Component's own axis files, dropped before
+    publication, are the only record of. The keys are the ones every field of every row
+    names, in the same order, each at its own row."""
+    from ogquery.variant_axis import VariantAxis
+
+    from opengwasdb.completion.keys import source_records
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+
+    src = _build_hybrid(tmp_path, study)
+    panel = write_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    whole_rows: list[tuple[str, str]] = []
+    for method in ("identity_by_indices", "source_alids_by_indices", "records", "by_indices"):
+        real = getattr(VariantAxis, method)
+
+        def spied(self: Any, *args: Any, _real: Any = real, _method: str = method,
+                  **kwargs: Any) -> Any:
+            whole_rows.append((str(self.store_path), _method))
+            return _real(self, *args, **kwargs)
+
+        monkeypatch.setattr(VariantAxis, method, spied)
+    held: list[tuple[list[str], list[str], dict[str, int]]] = []
+    real_pass = hybrid_complete._complete_dense_component
+
+    def completed(*args: Any, **kwargs: Any) -> Any:
+        dense = real_pass(*args, **kwargs)
+        with closing(open_store(dense.dir).variant_axis(aliases=False)) as axis:
+            every_field = [row.key for row in source_records(axis, cpra=True)]
+        held.append((dense.alids, every_field, dense.alid_to_row))
+        return dense
+
+    monkeypatch.setattr(hybrid_complete, "_complete_dense_component", completed)
+    result = CliRunner().invoke(app, [
+        "complete-hybrid", str(src), str(tmp_path / "completed"), "--ld-panel", str(panel),
+        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+        "--release-id", "completed",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    [(alids, every_field, rows)] = held
+    assert len(every_field) > 1 and every_field == sorted(every_field, key=alid_sort_key)
+    assert alids == every_field
+    assert rows == {key: row for row, key in enumerate(every_field)}
+    # The spy saw the test's own read, of every field; the completion's is of keys alone.
+    staged_dense = [(path, m) for path, m in whole_rows
+                    if Path(path).name == "dense" and Path(path).parent != src]
+    assert staged_dense == [(staged_dense[0][0], "identity_by_indices"),
+                            (staged_dense[0][0], "source_alids_by_indices")], staged_dense
+
+
+def test_a_completed_axis_s_keys_are_refused_from_the_other_series_or_a_row_unnamed() -> None:
+    """The key read refuses an ALID-keyed axis where a 0.4.0 completion's is keyed by CPRA,
+    as reading every field did, and a row its key index leaves without a key, which a
+    0.4.0 axis never does: never a key skipped or invented."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion.keys import WrongSeriesAxis, source_keys
+
+    space = object()
+
+    def index(keys: list[str | None]) -> Any:
+        return SimpleNamespace(alids=lambda rows, expect_space: np.array(
+            [keys[r] for r in rows], dtype=object) if expect_space is space else None)
+
+    alid_keyed = SimpleNamespace(keys_are_cpra=False, store_path="alid.opengwasdb",
+                                 n_variants=1, index_space=space, alid_index=index(["1:5:A:G"]))
+    with pytest.raises(WrongSeriesAxis, match="keyed by ALID"):
+        source_keys(alid_keyed, cpra=True)
+    unnamed = SimpleNamespace(keys_are_cpra=True, store_path="cpra.opengwasdb", n_variants=3,
+                              index_space=space, alid_index=index(["1:5:A:G", None, "1:9:C:T"]))
+    with pytest.raises(ValueError, match="row 1 of cpra.opengwasdb has no key"):
+        source_keys(unnamed, cpra=True)
+    named = SimpleNamespace(keys_are_cpra=True, store_path="cpra.opengwasdb", n_variants=2,
+                            index_space=space, alid_index=index(["1:5:A:G", "1:9:C:T"]))
+    assert source_keys(named, cpra=True) == ["1:5:A:G", "1:9:C:T"]
