@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
+from multiprocessing import connection
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,11 @@ def evaluate_as_labelled(entry: dict[str, Any]) -> dict[str, Any]:
     so a reader sees end of file only once that process has gone, and records its pid at
     ``pidfile``; with ``hang``, it then blocks in one call that never returns, as an
     in-flight fit or bootstrap does at the limit; with ``raise``, it raises a ValueError of
-    that message; with ``exit``, its process ends there with that code, no result sent."""
+    that message; with ``exit``, its process ends there with that code, no result sent;
+    with ``stall``, its result is 900 rows (a summary's size, larger than a pipe frame's
+    single write) and its transfer pauses that many seconds once the frame's header is sent,
+    as a Store that starts sending its summary just before its limit does, writing
+    ``marker`` once the header is sent."""
     if "fifo" in entry:
         with open(entry["fifo"], "wb") as out:
             helper = subprocess.Popen(["sleep", "60"], stdout=out)
@@ -28,4 +34,16 @@ def evaluate_as_labelled(entry: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(entry["raise"])
     if "exit" in entry:
         os._exit(entry["exit"])
+    if "stall" in entry:
+        writes = "_send"  # the private method a frame's header and payload each go through
+        real = getattr(connection.Connection, writes)
+
+        def paused(self: connection.Connection, buf: bytes, *args: Any) -> None:
+            real(self, buf, *args)
+            setattr(connection.Connection, writes, real)
+            Path(entry["marker"]).write_text("header sent")
+            time.sleep(entry["stall"])  # the header is sent, its payload not yet
+
+        setattr(connection.Connection, writes, paused)
+        return {"verdict": entry["label"], "rows": [f"{k:0100d}" for k in range(900)]}
     return {"verdict": entry["label"]}

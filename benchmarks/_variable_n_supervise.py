@@ -1,16 +1,19 @@
-"""Each Store's evaluation of the #595 calibration in a process of its own, under a limit
-its parent enforces (protocol §10: "3 h per Store, then abort with a partial record, never
-a truncated result").
+"""Each Store's evaluation of the #595 calibration in a process of its own, under a limit its
+parent enforces (protocol §10: "3 h per Store, then abort with a partial record, never a
+truncated result").
 
 A limit checked between calls cannot stop a call already under way: a fit, an eigensystem
 load or the bootstrap runs on past it. So the Store runs in a child (`run_supervised`),
-its verification, fits and summary included, and the parent waits for its result no
-longer than the limit. At the limit, or on any failure, the parent kills the child's whole
-process group, so nothing the Store started outlives it, and raises: `RunLimit`, or the
-child's own exception with its traceback as a note, or `StoreFailed` for a child that ended
-without a result. The child is spawned, never forked: a fork would copy the parent's
-threads' locks (zarr's event loop, Blosc's pool) mid-use. Standard library only, so a child
-imports no more than its job needs.
+its verification, fits and summary included, and the parent waits for its result no longer
+than the limit: one absolute deadline for the whole result, every byte of it received (a
+reader thread takes it off the pipe; the parent waits on that thread), so a result that
+starts arriving before the limit and pauses midway is stopped at it too. At the limit, or
+on any failure, the parent kills the child's whole process group, so nothing the Store
+started outlives it, and raises: `RunLimit`, or the child's own exception with its
+traceback as a note, or `StoreFailed` for a child that ended without a result. The child
+is spawned, never forked: a fork would copy the parent's threads' locks (zarr's event
+loop, Blosc's pool) mid-use. Standard library only, so a child imports no more than its
+job needs.
 """
 
 from __future__ import annotations
@@ -46,25 +49,31 @@ def run_supervised(
     longer than ``seconds``. Past them the process and all it started are killed and
     `RunLimit` raised; an error in it is raised here as itself (or as `StoreFailed` where
     it cannot be sent), its traceback a note. ``job`` and ``args`` must pickle."""
+    deadline = time.monotonic() + max(0.0, seconds)
     context = multiprocessing.get_context("spawn")
     receive, send = context.Pipe(duplex=False)
     child = context.Process(target=_child, args=(send, os.getpid(), job, args),
                             name=f"#595 store {label}")
     child.start()
     send.close()
+    received: list[tuple[Any, ...]] = []
+    reader = threading.Thread(target=_receive, args=(receive, received), daemon=True,
+                              name=f"#595 result of {label}")
+    reader.start()
     try:
-        if not receive.poll(max(0.0, seconds)):
-            raise RunLimit(f"{label}: still running at its limit of {seconds:g} s (protocol "
-                           "§10); stopped there, its result not written")
-        try:
-            message = receive.recv()
-        except EOFError:
-            child.join()
-            raise StoreFailed(f"{label}: its process ended with exit code {child.exitcode} "
-                              "and no result") from None
+        reader.join(max(0.0, deadline - time.monotonic()))
+        if reader.is_alive():
+            raise RunLimit(f"{label}: its result was not all received at its limit of "
+                           f"{seconds:g} s (protocol §10); stopped there, not written")
     finally:
-        receive.close()
         _stop(child)
+    message = received[0]
+    if message[0] == "eof":
+        raise StoreFailed(f"{label}: its process ended with exit code {child.exitcode} "
+                          "and no result")
+    if message[0] == "unreadable":
+        raise StoreFailed(f"{label}: its result could not be read: {message[1]!r}"
+                          ) from message[1]
     if message[0] == "error":
         _, error, trace = message
         error.add_note(f"raised in the process of Store {label}:\n{trace}")
@@ -72,10 +81,26 @@ def run_supervised(
     return message[1]
 
 
+def _receive(receive: Connection, received: list[tuple[Any, ...]]) -> None:
+    """The child's whole message read from ``receive`` into ``received`` (``("eof",)`` if
+    it ended without one), the connection then closed: the parent waits on this, never on
+    the pipe, so a transfer that pauses midway cannot outlast the limit. A message that
+    cannot be read is kept as its error (``"unreadable"``). Once the child's
+    group is killed the pipe has no writer, so this ends too."""
+    with receive:
+        try:
+            received.append(receive.recv())
+        except EOFError:
+            received.append(("eof",))
+        except Exception as exc:  # a result the parent cannot rebuild: named, not lost
+            received.append(("unreadable", exc))
+
+
 def _stop(child: BaseProcess) -> None:
     """``child`` and every process in its group killed, then reaped. The group is killed
-    before the child is reaped, so its id cannot have been reused; a child that has not
-    yet made its group is killed alone."""
+    before the child is reaped, so its id cannot have been reused: nothing before this
+    reaps it (no join, ``exitcode`` or ``is_alive``). A child that has not yet made its
+    group is killed alone."""
     assert child.pid is not None
     try:
         os.killpg(child.pid, signal.SIGKILL)

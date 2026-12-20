@@ -2967,13 +2967,38 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
                            "pending": ["EAS", "AFR"]}
     assert aborted["store"] == "EAS" and aborted["limit_hours"] == limit
     assert "limit" in aborted["reason"] and "verdict" not in aborted
+    # The round-5 reviews' repro: a Store that starts sending its summary just before its
+    # limit, its transfer paused once the frame's header is sent, was accepted at 0.88 s on
+    # a 0.40 s limit, the parent's receive waiting with no deadline. One absolute deadline
+    # now covers the whole result: the pause outlasts it, so the Store is stopped there.
+    marker = tmp_path / "header.sent"
+    stalled = {"label": "AFR", "stall": 60, "marker": str(marker)}
+    written.clear()
+    began = time.monotonic()
+    with pytest.raises(RunLimit, match="AFR"):
+        evaluate_stores([{"label": "EUR"}, stalled], evaluate_as_labelled, limit,
+                        written.append)
+    took = time.monotonic() - began
+    assert marker.exists(), "fixture: the transfer began before the limit"
+    assert took < 20, f"the paused transfer ran on to {took:.1f} s"
+    aborted = written[-1].pop("aborted")
+    assert written[-1] == {"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
+                           "pending": ["AFR"]}
+    assert aborted["store"] == "AFR" and "verdict" not in aborted
+    # Fixture: the same pause inside the limit delivers the whole result.
+    done = evaluate_stores([{**stalled, "stall": 0.1}], evaluate_as_labelled, 30 / 3600,
+                           written.append)
+    assert len(done["stores"]["AFR"]["rows"]) == 900
 
 
-def test_a_store_that_fails_or_dies_is_named_with_its_error() -> None:
+def test_a_store_that_fails_or_dies_is_named_with_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A Store's error in its own process reaches the parent as itself, with the child's
     traceback as a note, and the partial record names the Store and the error; a process
-    that ends with no result is a `StoreFailed` naming its exit code. Stores that finish
-    are each the run's, complete."""
+    that ends with no result is a `StoreFailed` naming its exit code, its process group
+    killed before it is reaped (the round-5 survey: it was reaped first, so the kill could
+    reach a reused id). Stores that finish are each the run's, complete."""
     from benchmarks._variable_n_supervise import StoreFailed
     from benchmarks.benchmark_completion_calibration_variable_n import evaluate_stores
     from tests.supervised_jobs import evaluate_as_labelled
@@ -2986,9 +3011,21 @@ def test_a_store_that_fails_or_dies_is_named_with_its_error() -> None:
     assert written[-1] == {"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
                            "pending": ["EAS"],
                            "failed": {"store": "EAS", "error": "ValueError: no such column"}}
+    # The process group is killed before its leader is reaped, never after, when its id
+    # could name another process: here one that ended with no result.
+    killed: list[bool] = []
+    real_killpg = os.killpg
+
+    def killpg(pgid: int, sig: int) -> None:
+        killed.append(Path(f"/proc/{pgid}").exists())
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", killpg)
     with pytest.raises(StoreFailed, match="EUR.*exit code 3"):
         evaluate_stores([{"label": "EUR", "exit": 3}], evaluate_as_labelled, 1.0,
                         written.append)
+    assert killed == [True], "the group was signalled after its leader was reaped"
+    monkeypatch.undo()
     assert written[-1]["failed"]["store"] == "EUR"
     written.clear()
     done = evaluate_stores([{"label": "EUR"}, {"label": "EAS"}], evaluate_as_labelled, 1.0,
