@@ -1825,14 +1825,17 @@ class _Replayed:
         ``ambiguous`` (two did), ``unexamined`` (a plausible holder that was not replayed
         can fill it, whoever else did) or ``unassigned`` (no replayed block filled it). The
         blocks that filled an ambiguous or unexamined cell, and the unreplayed holders of
-        an unexamined one, are counted among its ``candidates``, no owner chosen; the
-        holders of an unassigned cell among its ``possible`` owners. The first
-        `FILL_EXAMPLES` of those cells are named."""
+        an unexamined one, are counted among its ``candidates``, no owner chosen. The
+        replayed holders of a cell no replay filled are counted among its ``possible``
+        owners, whether it is unassigned or, as an unreplayed block can also hold it,
+        unexamined: that it is unexamined never clears them. The first `FILL_EXAMPLES` of
+        those cells are named."""
         at, hit = self.find(cells)
         # Unassigned first: owners are read only at a match, so an empty side is never
         # indexed.
         owner = np.full(len(cells), -2, dtype=np.int64)
         owner[hit] = self.owner[at[hit]]
+        unmatched = owner == -2  # kept apart: an unexamined cell may also be unmatched
         within = {b: np.isin(cells, k) for b, k in self.holders.items()} if len(cells) else {}
         for name, inside in within.items():
             if name not in self.by_block:
@@ -1850,7 +1853,8 @@ class _Replayed:
         for name, inside in within.items():
             if name not in self.by_block:
                 tally["candidates"][name] = int(np.sum(inside & (owner == -3)))
-            tally["possible"][name] = int(np.sum(inside & (owner == -2)))
+            else:
+                tally["possible"][name] = int(np.sum(inside & unmatched))
         for part, counts in tally.items():
             for name, n in counts.items():
                 if n:

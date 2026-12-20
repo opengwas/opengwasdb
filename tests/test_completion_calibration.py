@@ -1129,7 +1129,8 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
     a lost cell's CPRA is now a plausible owner (`plausible_holders`); a cell one that was
     not replayed could fill is ``unexamined``, the population incomplete. And a gate-failed
     block that could hold a lost cell no replay filled was called ``zero_loss``: it is now
-    ``unresolved`` (``possible``), as is an opening that could hold an unassigned gain."""
+    ``unresolved`` (``possible``), as is an opening that could hold an unassigned gain;
+    so too where an unreplayed block also holds that cell (round 6), losses and gains."""
     from benchmarks._variable_n_holdout import Tolerances
     from benchmarks.benchmark_completion_calibration_variable_n import (
         compare_fills,
@@ -1231,6 +1232,38 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
     far = compare_fills([(np.array([2 * 2**32 + 5]), np.array([b"2:5:C:G"]))], [], only_a,
                         moved)["attribution"]["lost"]
     assert far == _side({}, unexamined=1, candidates={"2/e": 1}, examples=["2:5:C:G"])
+    # The round-6 standards review's repro: a lost cell no replay filled, which an
+    # unreplayed block can hold, became unexamined, and the replayed block that holds it
+    # (its replay filled another target, at the same count) dropped out of the possible
+    # owners, so it was a zero loss. Through the merger: 1/a filled X, 1/b W; the corrected
+    # rule gates 1/a. The replay of 1/a fills Y instead.
+    w, y, v = "1:250:T:C", "1:220:A:T", "1:280:C:A"
+    assert _merged({"1/a": {x: 1.0}, "1/b": {w: 3.0}}) == {x, w}, "fixture: X and W stored"
+    assert _merged({"1/b": {w: 3.0}}) == {w}, "fixture: X lost"
+    keys = {"1/a": [x, y, z, v], "1/b": [x, w, v], "1/c": [v]}
+    held = {b: np.array([k.encode() for k in ks]) for b, ks in keys.items()}
+    lost_x = [(np.array([2**32 + 200]), np.array([x.encode()]))]
+    elsewhere = {"old": {"1/a": np.array([y.encode()])}, "corrected": {"1/a": none}}
+    hidden = compare_fills(lost_x, [], elsewhere,
+                           {"1/a": held["1/a"], "1/b": held["1/b"]})["attribution"]["lost"]
+    assert hidden == _side({}, unexamined=1, candidates={"1/b": 1}, possible={"1/a": 1},
+                           examples=[x])
+    gated = loss_population({"rejected": ["1/a"], "undefined_r": [], "admitted": [],
+                             "unchanged": ["1/b"]}, hidden)
+    assert (gated["zero_loss"], gated["unresolved"], gated["lost_cells"]) == (
+        [], ["1/a", "1/b"], {})
+    assert gated["loss_complete"] is False
+    assert loss_holdouts(no_harness, "x", gated, Tolerances())["possible"] == {"1/a": 1}
+    # In one window, partial and multiple matches: X unmatched (1/a, 1/b hold it), Z 1/a's
+    # alone (no unreplayed holder), V filled by 1/a and 1/c and held by 1/b. Only Z is
+    # owned; only X's replayed holder is a possible owner; nothing is attributed twice.
+    mixed = {"old": {"1/a": np.array([y.encode(), z.encode(), v.encode()]),
+                     "1/c": np.array([v.encode()])}, "corrected": {"1/a": none, "1/c": none}}
+    window = [(np.array([2**32 + 200, 2**32 + 280, 2**32 + 300]),
+               np.array([x.encode(), v.encode(), z.encode()]))]
+    both = compare_fills(window, [], mixed, held)["attribution"]["lost"]
+    assert both == _side({"1/a": 1}, unexamined=2, examples=[x, v],
+                         candidates={"1/a": 1, "1/b": 2, "1/c": 1}, possible={"1/a": 1})
     # The unique-owner path stands: where 1/b and 1/c agree under the corrected rule, X is
     # kept, and Z, which neither can fill, is 1/a's alone, the population complete.
     kept = {"1/b": {x: 1.1}, "1/c": {x: 1.1}}
@@ -1257,6 +1290,18 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
         "gain_complete": False}
     assert gain_population(opened, _side({}, unexamined=1, candidates={"4/a": 1}))[
         "gain_complete"] is False
+    # The same on the gain side: G gained, which the corrected replay of the opened 4/a
+    # did not fill (it filled H) and the unreplayed 4/b can hold: 4/a is no zero gain.
+    g, h = b"4:10:A:C", b"4:20:G:T"
+    gained = compare_fills([], [(np.array([4 * 2**32 + 10]), np.array([g]))],
+                           {"old": {"4/a": none}, "corrected": {"4/a": np.array([h])}},
+                           {"4/a": np.array([g, h]), "4/b": np.array([g])})
+    side = gained["attribution"]["gained"]
+    assert side == _side({}, unexamined=1, candidates={"4/b": 1}, possible={"4/a": 1},
+                         examples=["4:10:A:C"])
+    assert gain_population({**changes, "admitted": ["4/a"]}, side) == {
+        "gained": [], "zero_gain": [], "gain_unresolved": ["4/a", "4/b"],
+        "gain_complete": False}
 
 
 def test_stored_fills_are_compared_by_identity_whatever_their_rows(

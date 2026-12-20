@@ -1457,8 +1457,9 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   `completion_quality` row with imputed attempts under either rule) that can fill a CPRA a
   replayed block can, by the panel's own keys less ceded endpoints, and each attempted
   block whose gate changed. Those not replayed are named (`unexamined_blocks`); they are
-  not replayed, so a cell they could fill is withheld from any owner. The blocks that can
-  hold an unassigned cell are its `possible` owners. A side whose replayed blocks filled
+  not replayed, so a cell they could fill is withheld from any owner. The replayed blocks
+  that can hold a cell no replay filled are its `possible` owners, whether the cell is
+  unassigned or, as an unreplayed block can also hold it, unexamined. A side whose replayed blocks filled
   nothing leaves every cell of it unassigned. Beside the stream only the replayed
   blocks' fill keys are held. The replayed fills a release does not hold imputed are
   counted by rule and block (`not_held`: overwritten by a crossover's observation, or held
