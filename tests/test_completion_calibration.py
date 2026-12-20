@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import select
+import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -2971,8 +2972,9 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
     # limit, its transfer paused once the frame's header is sent, was accepted at 0.88 s on
     # a 0.40 s limit, the parent's receive waiting with no deadline. One absolute deadline
     # now covers the whole result: the pause outlasts it, so the Store is stopped there.
-    marker = tmp_path / "header.sent"
-    stalled = {"label": "AFR", "stall": 60, "marker": str(marker)}
+    marker, gate = tmp_path / "header.sent", tmp_path / "transfer.fifo"
+    os.mkfifo(gate)
+    stalled = {"label": "AFR", "stall": str(gate), "marker": str(marker)}
     written.clear()
     began = time.monotonic()
     with pytest.raises(RunLimit, match="AFR"):
@@ -2985,9 +2987,18 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
     assert written[-1] == {"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
                            "pending": ["AFR"]}
     assert aborted["store"] == "AFR" and "verdict" not in aborted
-    # Fixture: the same pause inside the limit delivers the whole result.
-    done = evaluate_stores([{**stalled, "stall": 0.1}], evaluate_as_labelled, 30 / 3600,
-                           written.append)
+    # Fixture: the same pause, released inside the limit, delivers the whole result.
+    marker.unlink()
+
+    def release() -> None:
+        with open(gate, "wb") as w:  # opens once the paused Store opens it to read
+            w.write(b"x")
+
+    releasing = threading.Thread(target=release, daemon=True)
+    releasing.start()
+    done = evaluate_stores([stalled], evaluate_as_labelled, 30 / 3600, written.append)
+    releasing.join(10)
+    assert marker.exists() and not releasing.is_alive(), "fixture: paused, then released"
     assert len(done["stores"]["AFR"]["rows"]) == 900
 
 
