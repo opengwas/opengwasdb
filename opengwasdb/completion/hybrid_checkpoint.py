@@ -415,9 +415,13 @@ class Finalisation:
     def _restore_pending(self) -> None:
         """Put the staged release back for the first unit the record does not hold done, as
         soon as the run adopts it: before anything reads it, a unit's own file included. The
-        bands are put back when the band write starts (`enter_bands`)."""
+        bands are put back when the band write starts (`enter_bands`). With every unit done,
+        the staged release is held to the last marker before it is published."""
         pending = next((s for s in _NAMES if s not in self._done), None)
-        if pending is None or pending == "dense_bands":
+        if pending is None:
+            self.verify(self._done[_NAMES[-1]]["files"])
+            return
+        if pending == "dense_bands":
             return
         before = self._previous(pending)
         if before is not None:

@@ -3602,7 +3602,9 @@ recorded unit and band, checked by `stat` and never read back or written again, 
 only the unit it was interrupted in: what it created is removed, what it changed is put
 back from the copy taken before it ran, and what it set aside is moved back. A band in
 flight is written again whole, its crossovers with it, so every crossover is still written
-once into the release published, and the Dense Top-Hit Index built once. The resume runs
+once into the release published, and the Dense Top-Hit Index built once. A resume that
+finds every unit recorded publishes the staged release only once each of its files is as
+the last marker recorded it. The resume runs
 every check above first and holds the record to the inputs it was recorded under (every
 parameter in `build_params.json`, the package version, the record's format, the completed
 axis and Analyses, the number of crossovers): a change, a missing or changed file, a torn

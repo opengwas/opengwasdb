@@ -1172,6 +1172,17 @@ def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
     # A hard kill leaves the staged release where the run wrote it, beside the destination.
     record = json.loads((checkpoint / "finalisation" / "record.json").read_text())
     (checkpoint / "staged").rename(dst.parent / record["work"])
+    # A finished release is published only as its unit recorded it: a file rewritten since
+    # is refused by name, before anything is published (#594).
+    finished = dst.parent / record["work"] / "manifest.json"
+    stamp = finished.stat()
+    os.utime(finished, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+    with pytest.raises(hybrid_checkpoint.FinalisationRefused,
+                       match="manifest.json, which a finished unit wrote .* rewritten since"):
+        hybrid_complete.resume_hybrid_completion(checkpoint)
+    assert not dst.exists() and (checkpoint / "staged" / "manifest.json").is_file()
+    finished = checkpoint / "staged" / "manifest.json"
+    os.utime(finished, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
 
     runs = counting(monkeypatch, dense_complete, "_run_completion")
     checks = counting(monkeypatch, hybrid_complete, "check_resumed_pass")
