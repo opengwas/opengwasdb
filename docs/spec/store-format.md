@@ -2336,7 +2336,7 @@ completion_n_imputed_total
 completion_n_missing_total
 completion_observed_maf_floor    (0.4.0 Reference-Completed releases only, §12.2: the Analysis's observed MAF floor; blank where it has none or was not completed)
 completion_n_below_floor_total   (0.4.0 Reference-Completed releases only, §12.2: targets its LD blocks skipped below that floor)
-completion_reference_n   (0.4.0 Reference-Completed releases since #587 only, §12.2: the reference N the Analysis's fills were scaled to, a positive number, from which a reader states an imputed row's `effective_n`; blank where it was not completed; on every row or none. A splice adding an Increment that records it to a 0.4.0 SOURCE that does not, completed before #587's ruling, writes it for every row: each kept completed row's `sample_size`, the reference N that completion applied, and blank for a kept row not completed or with no positive `sample_size`; the lineage entry records it (§2b, #579). An Increment that does not record it is refused by a SOURCE that does)
+completion_reference_n   (0.4.0 Reference-Completed releases since #587 only, §12.2: the reference N the Analysis's fills were scaled to, a positive number, from which a reader states an imputed row's `effective_n`; blank where it was not completed; on every row or none. A splice adding an Increment that records it to a 0.4.0 SOURCE that does not, completed before #587's ruling, writes it for every row: each kept completed row's `sample_size`, the reference N under the rule before that ruling, recorded as a fill and not as evidence that the completion applied that rule (below), and blank for a kept row not completed or with no positive `sample_size`; the lineage entry records it (§2b, #579). An Increment that does not record it is refused by a SOURCE that does. Spelt as `spell_reference_n` spells it (§12.2): a whole count without a decimal point, as the largest stored N of an Analysis that keeps per-variant N always is, or the shortest round-tripping decimal of a fractional `analysis_level` `sample_size` as Python's `repr` writes it (`10000.5`; `1e-05` below 0.0001). The column's absence alone does not show that a SOURCE was completed before #587's ruling (#579): for a kept `analysis_level` Analysis the splice's fill is the reference N under either rule, but for a kept Analysis that keeps per-variant N it rests on that absence alone and is not evidence of the rule its completion applied: it is a recorded fill pending evidence of that rule validated independently (#596), which opengwasdb does not do yet. A reader refuses, naming the Analysis, an imputed row whose value is blank, cut short or otherwise spelt, and never states its `effective_n` from `sample_size` instead (§8, §19; #597))
 n_missing_se_out_of_range   (associations not stored for an SE above 65,504; required from format 0.2.3)
 eaf_orientation      (see §9.1; `passed`, `failed` or `unverified`; blank only on a store built before the check existed)
 eaf_orientation_r    (the observed correlation; blank when none was computed)
@@ -2595,9 +2595,26 @@ variant_level
 
 OpenGWASDB MUST NOT present sample size inferred from effect statistics as an observed participant count.
 A 0.4.0 Reference-Completed release's `effective_n` (§12.2, §19) is the Analysis's
-reference N scaled by an imputed cell's score: its `completion_reference_n` where the
-release records one that is positive (#587), and its recorded `sample_size` otherwise. It is returned under its own
-name, on imputed rows only, and never as `n`.
+reference N scaled by an imputed cell's score. The reference N is its `completion_reference_n`
+where the release records that column (#587). In a release that records none -- completed
+before that ruling, or stripped of the column, which its absence alone does not tell apart
+(#579) -- an Analysis's `sample_size` is the reference N only where both rules give it:
+where the release keeps no per-variant N at all, or where the Analysis is
+`analysis_level`, which stores none. So a reader refuses, naming the Analysis, an imputed
+row (#597):
+
+- whose `completion_reference_n` is blank, cut short, or not spelt as §12.2 spells it (a
+  fractional value for an Analysis that keeps per-variant N included), or whose
+  `effective_n` would overflow a `float64`;
+- of an Analysis that keeps per-variant N in a release without the column. Reusing a
+  reference N for one needs positive evidence of the rule its completion applied,
+  validated independently of the column's absence (#596). A splice's fill from
+  `sample_size` (§7a) is not that evidence, and opengwasdb does not check it yet.
+
+`effective_n` is returned under its own name, on imputed rows only, and never as `n`. A
+row's observed `n` that falls back to the Analysis's figure (a `variant_level` row with no
+stored N, an imputed row included) is its `sample_size`, never its `completion_reference_n`
+(§19).
 
 A Ragged release MAY store a sample size **per association**, in the `n` plane
 (§6a, §11, ADR 0067). It is a build input -- for a BESD build, a per-pair table
@@ -3615,11 +3632,20 @@ every component of the release (#587). A completion reads it from the stored cod
 any block runs, refusing a code that is no sample size (a Hybrid's Overflow's in the one
 windowed decode of its Overflow the completion makes anyway, whose reader refuses such a
 code, never in a pass of its own, #593), and records each completed
-Analysis's reference N as `completion_reference_n` (§7a), a whole count spelt without a
-decimal point: the largest stored N, or the `sample_size` read as a number. A completion
-from before this ruling recorded no `completion_reference_n`, and its reference N was each
-Analysis's `sample_size`; a reader falls back to that (§19), and a splice that adds rows
-recording the column states it for the kept ones (§7a, #579). Completion refuses, naming the Analysis, to give fills to an Analysis whose
+Analysis's reference N as `completion_reference_n` (§7a), spelt as
+`opengwasdb.model.analyses.spell_reference_n` spells it: the largest stored N, a whole
+count without a decimal point, or, for an Analysis that keeps none, its `sample_size`, a
+whole count likewise or, where it is fractional, its shortest round-tripping decimal as
+Python's `repr` writes it (`10000.5`, and `1e-05` below 0.0001, the one place that writes
+an exponent); never padding, a `.0`, a digit separator or an exponent the writer would not
+write. A completion from
+before this ruling recorded no `completion_reference_n`, and its reference N was each
+Analysis's `sample_size`; the column's absence alone does not show that a release is one of
+those (#579). Where a release records the column, a reader refuses an imputed row whose
+value is blank or otherwise spelt. Where it records none, a reader takes `sample_size` only
+where it is the reference N under either rule, and refuses an imputed row of an Analysis
+that keeps per-variant N (§8, #597). A splice
+that adds rows recording the column states it for the kept ones (§7a, #579). Completion refuses, naming the Analysis, to give fills to an Analysis whose
 `sample_size` is blank or not positive. It refuses when it reaches the first LD block where
 that Analysis has fills to fit (a missing row it owns, and the four observed tags the fit's
 polynomial rescale needs, `impute.min_observed_points`), so
@@ -4617,6 +4643,17 @@ read alike. A release without the plane never has the key. The CLI's resolved
 output prints an `n` column after `eaf` and before `association_status` (`.` where
 missing) only for such a release (ADR 0067); with the score columns below, it comes first.
 
+A 0.4.0 Dense or Hybrid release that keeps per-variant N (§6a, §8) adds `n` and `n_basis`
+to every query result, empty ones too (ogquery ADR 0006):
+
+- a `variant_level` Analysis's row has its stored N (`stored`), or, where none is stored
+  for it, an imputed row included, its Analysis's `sample_size` (`fallback`);
+- any other Analysis's row has its `sample_size` (`analysis_level`).
+
+That fallback is the recorded `sample_size`, never `completion_reference_n`: the reference
+N is `effective_n`'s alone (ogquery ADR 0006 §2, as applied to ogquery#66; #597; contract
+bundle 0.4.0 version 9).
+
 **A 0.4.0 Reference-Completed release adds `r2_pred` and `effective_n`** (epic #556,
 §15.1, §12.2) to its query results, Analysis, by-variant and top-hit alike. Both are
 `float64`:
@@ -4624,7 +4661,7 @@ missing) only for such a release (ADR 0067); with the score columns below, it co
 | Key | Imputed row | Any other row |
 |---|---|---|
 | `r2_pred` | the decoded score, `code / 254` | NaN |
-| `effective_n` | `reference_n × code / 254`, the Analysis's reference N (its `completion_reference_n` where positive, #587, else its recorded `sample_size`) times the code, then divided by 254, in `float64` | NaN |
+| `effective_n` | `reference_n × code / 254`, the Analysis's reference N (§8: its `completion_reference_n`, #587; in a release without that column, its `sample_size` only where both rules give it: the release keeps no per-variant N, or the Analysis is `analysis_level`; an imputed row whose reference N is blank, malformed or unrecorded is refused, #597) times the code, then divided by 254, in `float64` | NaN |
 
 `effective_n` is rounded once, multiplied and then divided, so every writer and reader
 gets the same bits; `sample_size × r2_pred` rounds twice and can differ in the last bit

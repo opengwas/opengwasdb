@@ -58,7 +58,9 @@ shared contract the later tickets build on.
   completed release records each completed Analysis's reference N in a new `analyses.tsv`
   column, `completion_reference_n`, which ogquery states `effective_n` from where it is
   positive (it read `sample_size` before, and a release without the column still reads
-  so). The CPRA checkpoint format moves from 8 to 9.
+  so). *Superseded in part, 17 December 2026 (below): a release without the column reads
+  `sample_size` as the reference N only where both rules give it.* The CPRA checkpoint
+  format moves from 8 to 9.
 
 - **Amended in place, 14 December 2026** (#579, owner rulings): two consequences of the
   amendment above, for the targeted repair of OGS-00011, which replaces its affected
@@ -68,10 +70,38 @@ shared contract the later tickets build on.
     under the ruling writes the column for SOURCE's kept rows from exactly that: a kept
     completed row's `sample_size`, blank otherwise. It computes nothing from the cells, and
     its lineage entry names the rows. The reverse case is refused (ADR 0112, amended).
+    *Superseded in part, 17 December 2026 (below):* the column's absence alone does not show
+    that a release was completed before the ruling (#579). For a kept `analysis_level`
+    Analysis the fill is the reference N under either rule. For a kept Analysis that keeps
+    per-variant N it rests on that absence alone, so it is not evidence of the rule its
+    completion applied: positive evidence must be validated independently (#596), and
+    opengwasdb does not check it yet.
   - An Analysis whose `n` column counts studies has no `sample_size` that describes it, so
     it is not completed at all (owner, 14 Dec): `complete-hybrid --not-imputed` leaves
     named Analyses Observed-Only, each with its reason in `provenance.completion.not_imputed`,
     blank `completed_against` and `completion_reference_n` (spec §12).
+
+- **Clarified, 17 December 2026** (#597, opengwas/ogquery#66, epic #579): how a reader uses
+  the recorded reference N. The fallback is ogquery ADR 0006 §2, as the orchestrator applied
+  it to ogquery#66; the refusal follows the owner's ruling of 17 December on the proof a
+  reference N's reuse requires.
+  - `completion_reference_n` is `effective_n`'s alone. A row's observed `n` that falls back to
+    the Analysis's figure is its `sample_size`, as ogquery ADR 0006 §2 says. Bundle 8's
+    expected answers had read the reference N there, because the reader that wrote them did.
+    Contract bundle 0.4.0 version 9 is regenerated with the corrected reader, and only `n`
+    moves (spec §19).
+  - A missing column alone is no evidence of which rule a completion applied (#579). So
+    without it a reader takes `sample_size` as the reference N only where both rules give
+    it: the release keeps no per-variant N, or the Analysis is `analysis_level`.
+  - An imputed row of an Analysis that keeps per-variant N in such a release is refused.
+    Reusing a reference N for one needs positive evidence of the rule its completion
+    applied, validated independently of the column's absence (#596); a splice's fill from
+    `sample_size` is not that evidence, and opengwasdb does not check it yet. So is an
+    imputed row whose recorded value is blank, cut short or not spelt as the writer spells
+    it (`spell_reference_n`: a whole count for an Analysis that keeps per-variant N, the
+    shortest round-tripping decimal of a fractional `analysis_level` `sample_size`, as `repr`
+    writes it, `1e-05` below 0.0001), or
+    whose `effective_n` would overflow (spec §7a, §8, §12.2).
 
 What this ADR changes in other documents:
 
