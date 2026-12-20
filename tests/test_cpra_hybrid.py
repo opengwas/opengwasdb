@@ -11,7 +11,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -1325,82 +1324,99 @@ def _band_held(plan: Any, band: int) -> Any:
 
 def _interrupted_as_it_takes_a_band(args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
     """The real CLI given ``args`` (two band workers) in a process of its own, sent SIGINT --
-    Ctrl-C -- while it takes band 0's outcome, both workers mid-band (#594 review). The run
-    lets go of its destination only once neither worker lives: at that moment the test sees
-    every worker gone, so none writes after another run takes the destination. The run
-    fails, publishing nothing, and leaves its checkpoint to resume."""
+    Ctrl-C -- while it takes band 0's outcome, both workers mid-band, and again as it waits
+    on them (#594 review). The second is held back while they finish their bands: the run
+    hands its staged release back to its checkpoint, and lets go of its destination, only
+    once neither worker lives -- at each, the test sees every worker gone -- so none writes
+    to a release handed back, or after another run takes the destination. The run exits,
+    publishing nothing, and leaves its checkpoint to resume."""
+    import concurrent.futures
+    import logging
     import multiprocessing
-    import select
     import signal
 
-    from opengwasdb.completion.hybrid_checkpoint import RunLock
+    from opengwasdb.completion import hybrid_checkpoint
     from opengwasdb.layouts.dense import complete as dense_complete
-    from tests.test_ordered_pool import _alive
+    from tests.test_ordered_pool import _alive, _Lines, stopped
 
     report_r, report_w = os.pipe()
     go_r, go_w = os.pipe()
-    real_progress, real_release = dense_complete.log_progress, RunLock.release
+    real_progress, real_release = dense_complete.log_progress, hybrid_checkpoint.RunLock.release
+    real_hand_back = hybrid_checkpoint.hand_back
+    real_shutdown = concurrent.futures.ProcessPoolExecutor.shutdown
+    taken: list[bool] = []
+
+    def say(*words: object) -> None:
+        os.write(report_w, " ".join(map(str, words)).encode() + b"\n")
 
     def taking(log: Any, phase: str, *a: Any, **k: Any) -> None:
         if phase == dense_complete.BAND_PHASE:
-            os.write(report_w, b"taking\n")
+            taken.append(True)
+            say("taking")
             signal.pause()
         real_progress(log, phase, *a, **k)
 
+    def joining(pool: Any, *a: Any, **k: Any) -> None:
+        if taken:
+            say("joining")
+        real_shutdown(pool, *a, **k)
+
+    def alive() -> list[int]:
+        return [p.pid for p in multiprocessing.active_children()]
+
+    def handing_back(checkpoint: Path, work: Path) -> bool:
+        say("handed back", *alive())
+        return real_hand_back(checkpoint, work)
+
     def releasing(lock: Any) -> None:
         if lock.fd is not None:
-            alive = [p.pid for p in multiprocessing.active_children()]
-            os.write(report_w, " ".join(["released", *map(str, alive)]).encode() + b"\n")
+            say("released", *alive())
         real_release(lock)
+
+    class Held(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            say("held")
 
     def run() -> None:
         _BAND_AT_WORK.update(real=dense_complete._complete_band, report=report_w, go=go_r)
         monkeypatch.setattr(dense_complete, "_complete_band", _band_held)  # here alone
         monkeypatch.setattr(dense_complete, "log_progress", taking)
-        monkeypatch.setattr(RunLock, "release", releasing)
+        monkeypatch.setattr(concurrent.futures.ProcessPoolExecutor, "shutdown", joining)
+        monkeypatch.setattr(hybrid_checkpoint, "hand_back", handing_back)
+        monkeypatch.setattr(hybrid_checkpoint.RunLock, "release", releasing)
+        logging.getLogger("opengwasdb.build.ordered_pool").addHandler(Held())
         app(args, prog_name="opengwasdb")
 
     child = multiprocessing.get_context("fork").Process(target=run)
     child.start()
     os.close(report_w)
-    lines: list[str] = []
+    lines = _Lines(report_r)
     workers: set[int] = set()
+
+    def said(*first: str) -> Callable[[list[str]], bool]:
+        return lambda seen: any(line.split(" ")[0] in first for line in seen)
+
     try:
-        data = b""
-        deadline = time.monotonic() + 120
-        while not ("taking" in lines and len(workers) == 2):
-            assert select.select([report_r], [], [], deadline - time.monotonic())[0], lines
-            data += os.read(report_r, 4096)
-            *done, rest = data.split(b"\n")
-            data = rest
-            for line in (d.decode() for d in done):
-                lines.append(line)
-                if line.isdigit():
-                    workers.add(int(line))
+        lines.until(lambda seen: "taking" in seen
+                    and len({line for line in seen if line.isdigit()}) >= 2, within=120)
+        workers = {int(line) for line in lines.seen if line.isdigit()}
         os.kill(child.pid, signal.SIGINT)
+        lines.until(said("joining"), within=120)
+        assert all(_alive(pid) for pid in workers), "fixture: both workers mid-band"
+        os.kill(child.pid, signal.SIGINT)
+        lines.until(said("held", "handed", "released"), within=120)
+        early = [line for line in lines.seen if line.startswith(("handed", "released"))]
+        assert not early, f"{early} as workers {sorted(workers)} were mid-band"
         os.write(go_w, b"go")
-        released = None
-        while released is None:
-            assert select.select([report_r], [], [], 120)[0], lines
-            chunk = os.read(report_r, 4096)
-            assert chunk, f"the run ended without letting go of its destination: {lines}"
-            data += chunk
-            released = next((line for line in data.decode().splitlines()
-                             if line.startswith("released")), None)
-        still = [pid for pid in workers if _alive(pid)]
-        assert not still and released == "released", (
-            f"the run let go of its destination with workers {still} alive ({released})")
+        lines.until(said("released"), within=120)
+        let_go = [line for line in lines.seen if line.startswith(("handed", "released"))]
+        assert let_go == ["handed back", "released"], (
+            f"let go with workers alive: {let_go}; workers {sorted(workers)}")
+        assert not [pid for pid in workers if _alive(pid)]
         child.join(120)
         assert child.exitcode not in (0, None), child.exitcode
     finally:
-        for pid in workers:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
-        if child.is_alive():
-            child.kill()
-            child.join(30)
-        for fd in (report_r, go_r, go_w):
-            os.close(fd)
+        stopped(child, workers, (report_r, go_r, go_w))
     assert not Path(args[2]).exists()
 
 

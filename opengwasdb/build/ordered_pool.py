@@ -30,11 +30,18 @@ open, its workers writing, for as long as the traceback keeps the generator.
 closed as the scope exits, each pool's work cancelled and its workers joined, before
 whatever encloses the scope -- a run's hand-back of its staged release, its lock --
 lets go (#594).
+
+That settling is not itself cut short: Ctrl-C while a pool joins its workers -- a second
+one as a run waits on the workers its first left at work -- is held back until they have
+exited, then raised as the caller's handler raises it (`interrupts_held`). A worker cannot
+be stopped mid-write and the parent let go of what it writes; one is waited for, and a
+process killed outright (SIGTERM, SIGKILL) takes its workers with it (`fork_pool`).
 """
 
 from __future__ import annotations
 
 import ctypes
+import logging
 import multiprocessing
 import os
 import signal
@@ -53,6 +60,8 @@ from threadpoolctl import threadpool_limits  # type: ignore[import-untyped]
 T = TypeVar("T")
 R = TypeVar("R")
 S = TypeVar("S")
+
+log = logging.getLogger(__name__)
 
 # The value a shared call hands its workers. Set in the parent before the pool
 # forks and cleared when it closes, so a worker reads what the parent held.
@@ -89,9 +98,9 @@ def fork_pool(n_workers: int) -> ProcessPoolExecutor:
     """
     fork_ctx = multiprocessing.get_context("fork")
     if not sys.platform.startswith("linux"):
-        return ProcessPoolExecutor(max_workers=n_workers, mp_context=fork_ctx)
+        return _SettlingPool(max_workers=n_workers, mp_context=fork_ctx)
     _prctl()
-    pool = ProcessPoolExecutor(
+    pool = _SettlingPool(
         max_workers=n_workers, mp_context=fork_ctx,
         initializer=_exit_with_parent, initargs=(os.getpid(),),
     )
@@ -102,6 +111,61 @@ def fork_pool(n_workers: int) -> ProcessPoolExecutor:
         pool.shutdown(wait=True, cancel_futures=True)
         raise
     return pool
+
+
+class _SettlingPool(ProcessPoolExecutor):
+    """A pool whose join of its workers Ctrl-C does not cut short (`interrupts_held`): it
+    returns, however it was reached -- a ``with`` block left, a map's generator closed --
+    only once every worker has finished the work it is at and exited (#594 review)."""
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        if not wait:
+            super().shutdown(wait=False, cancel_futures=cancel_futures)
+            return
+        with interrupts_held():
+            super().shutdown(wait=True, cancel_futures=cancel_futures)
+
+
+#: Whether this process's main thread holds Ctrl-C back now (`interrupts_held`).
+_holding = False
+
+
+@contextmanager
+def interrupts_held() -> Iterator[None]:
+    """Hold Ctrl-C back for the scope: SIGINT received in it is raised as the scope exits,
+    once, through the handler the caller had, which is put back -- a KeyboardInterrupt, or
+    whatever a handler of the caller's own does. For what must finish once begun: a pool's
+    join of its workers, whose writes a run's hand-back of its staged release must not race
+    (#594 review). Each interrupt held is logged, and a process can still be stopped at once
+    by SIGTERM or SIGKILL, which takes its workers with it.
+
+    Only the main thread receives SIGINT, so elsewhere the scope changes nothing -- a
+    caller's thread is never interrupted -- and nor where SIGINT is ignored or left to the
+    system; nested in another, a scope leaves the holding to the outermost."""
+    global _holding
+    previous = signal.getsignal(signal.SIGINT)
+    if _holding or not callable(previous) or (
+            threading.current_thread() is not threading.main_thread()):
+        yield
+        return
+    held: list[int] = []
+
+    def hold(signum: int, frame: Any) -> None:
+        held.append(signum)
+        log.warning("Interrupted: held back until this run's workers finish the work they "
+                    "are at and exit, so none writes to what it lets go of. To stop at once, "
+                    "kill the process (SIGTERM): its workers go with it, and a checkpointed "
+                    "run resumes")
+
+    signal.signal(signal.SIGINT, hold)
+    _holding = True
+    try:
+        yield
+    finally:
+        _holding = False
+        signal.signal(signal.SIGINT, previous)
+        if held:
+            signal.raise_signal(signal.SIGINT)
 
 
 #: `prctl(2)`'s option that signals a process when the thread that forked it exits.
@@ -197,7 +261,8 @@ def owned_pools() -> Iterator[None]:
     the work its workers are at finished, the workers joined -- so no worker of it outlives
     the scope (#594). A map its consumer finished or dropped is already closed; one a
     consumer abandoned by raising, held open by the traceback, is closed here, before the
-    exception leaves the scope. Maps on other threads, and pools used through `fork_pool`
+    exception leaves the scope, and Ctrl-C as it is does not cut that short
+    (`interrupts_held`). Maps on other threads, and pools used through `fork_pool`
     in a ``with`` block, which settles them itself, are not the scope's."""
     held: _Owned = weakref.WeakSet()
     stack = _owner_stack()
@@ -205,8 +270,11 @@ def owned_pools() -> Iterator[None]:
     try:
         yield
     finally:
-        stack.remove(held)
-        _close_all(list(held))
+        # Held through every close: Ctrl-C between one map's pool and the next is no gap.
+        with interrupts_held():
+            # This scope, by identity: sets of maps compare by what they hold.
+            del stack[next(i for i in reversed(range(len(stack))) if stack[i] is held)]
+            _close_all(list(held))
 
 
 def _owner_stack() -> list[_Owned]:
