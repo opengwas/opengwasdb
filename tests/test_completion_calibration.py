@@ -781,11 +781,12 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     GCST90239668 lost 19,783 fills on 18 blocks, 3 without r, gained none, kept every other
     block's count; GCST90239674 changed no count; on the 3 control blocks the Analysis's
     codes rose and the control's stayed; the 21 probe dumps refit to refit.txt; and every
-    replayed pair agrees. The score review's repro: a gate the corrected rule opened on a
-    block with no fill under either rule (its candidate under the MAF floor) vetoed
-    reproduction as a gain; only a block that gained fills does (`gain_population`). The spec review's repro (one lost fill, one control block, no
+    replayed pair agrees. The spec review's repro (one lost fill, one control block, no
     undefined block, no probe) was called reproduced on any change: now each departure
-    is named, and only the whole account is reproduced.
+    is named, and only the whole account is reproduced. The score review's repro: a gate
+    the corrected rule opened on a block with no fill under either rule (its candidate
+    under the MAF floor) vetoed reproduction as a gain; only a block that gained fills
+    does (`gain_population`).
 
     The round-1 reviews' repros: those counts held on any blocks the releases and the CLI
     supplied, and on any dump/table pair. Each block's identity and role, and which dump

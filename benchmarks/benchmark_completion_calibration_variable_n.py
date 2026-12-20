@@ -745,10 +745,10 @@ def informative(
     ``estimable``: whether the class's own targets in those gates relate imputed to true
     values at all: an achieved r2 (`squared_correlation`, finite only where every value
     is) in some judged band on at least `MIN_REGRESSION_TARGETS` targets there, or a beta
-    slope (`beta_summary`, the same floor) in T4's range when T4 is judged. No threshold of its own: a relationship
-    with no residual degree of freedom shows nothing. One target, two (whose r2 is 1
-    whatever their signs), or targets all imputed alike give neither, so they feed the
-    pool but show nothing of their class."""
+    slope (`beta_summary`, the same floor) in T4's range when T4 is judged. No threshold
+    of its own: a relationship with no residual degree of freedom shows nothing. One
+    target, two (whose r2 is 1 whatever their signs), or targets all imputed alike give
+    neither, so they feed the pool but show nothing of their class."""
     r2, klass = c["r2"], c["klass"]
     band = {lo: (r2 >= lo) & (r2 < BINS[BINS.index(lo) + 1]) for lo in judged}
     fed = {"T1": np.logical_or.reduce([np.zeros(len(c), dtype=bool), *band.values()])}
@@ -1511,10 +1511,11 @@ def quality_reconciliation(
     AFR comparison's 18; r moves on every block of a rescaled Analysis), and the
     ``control_blocks`` (protocol §9: "18 + 3 blocks"). Also the releases' own account:
     each Analysis's blocks by gate change (`gate_changes`), those that lost fills
-    (`loss_population`) and those that gained them (`gain_population`), the blocks whose count changed and its imputed cells under each
-    rule; on every block replayed whether each pair's codes rose, fell or stayed, target by
-    target (`code_change`); by control block, each Analysis's codes; and each Analysis's
-    replayed r by rule and block (``replayed``) beside its reference N under each rule.
+    (`loss_population`) and those that gained them (`gain_population`), the blocks whose
+    count changed and its imputed cells under each rule; on every block replayed whether
+    each pair's codes rose, fell or stayed, target by target (`code_change`); by control
+    block, each Analysis's codes; and each Analysis's replayed r by rule and block
+    (``replayed``) beside its reference N under each rule.
     Whether that is the regression observed is `reproduced`'s."""
     analysis_ids = [analysis, *controls]
     quality = {rule: production_quality(completed[rule]) for rule in RULES}
