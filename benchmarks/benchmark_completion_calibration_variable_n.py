@@ -142,8 +142,11 @@ from opengwasdb.store.observed_maf_floor import (
 )
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.associations import Cells, DenseGridReader, Status
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
+from opengwasdb.store_reader.format import require_joinable
 from opengwasdb.store_reader.hybrid import dense_component_path
+from opengwasdb.store_reader.identity import chromosome_rank
 from opengwasdb.store_reader.stats import association_statistics
 
 #: The two reference-N rules compared on identical holdouts: ``old``, every Analysis at its
@@ -1510,7 +1513,8 @@ def gain_population(
     `gate_changes`) and the corrected rule's release (``new``) imputed more there than the
     old rule's (``old``). An opening that gained nothing (``zero_gain``: the candidates
     under the MAF floor) is reported apart, never a gain."""
-    gained, zero_gain = [], []
+    gained: list[str] = []
+    zero_gain: list[str] = []
     for b in changes["admitted"]:
         (gained if _count(new, analysis, b) > _count(old, analysis, b) else zero_gain).append(b)
     return {"gained": sorted(gained), "zero_gain": sorted(zero_gain)}
@@ -1533,7 +1537,9 @@ def quality_reconciliation(
     ``control_blocks`` (protocol §9: "18 + 3 blocks"). Also the releases' own account:
     each Analysis's blocks by gate change (`gate_changes`), those that lost fills
     (`loss_population`) and those that gained them (`gain_population`), the blocks whose
-    count changed and its imputed cells under each rule; on every block replayed whether
+    count changed and its attempts under each rule (``attempted``: `completion_quality`'s
+    counts, which a crossover can overwrite, spec §12); each Analysis's stored fills under
+    both rules by variant identity (``stored``, `stored_fills`); on every block replayed whether
     each pair's codes rose, fell or stayed, target by target (`code_change`); by control
     block, each Analysis's codes; and each Analysis's replayed r by rule and block
     (``replayed``) beside its reference N under each rule.
@@ -1567,14 +1573,15 @@ def quality_reconciliation(
     for name in analysis_ids:
         r = {rule: {b: q[0] for (a, b), q in quality[rule].items() if a == name}
              for rule in RULES}
-        imputed = {rule: sum(q[1] for (a, _), q in quality[rule].items() if a == name)
-                   for rule in RULES}
+        attempted = {rule: sum(q[1] for (a, _), q in quality[rule].items() if a == name)
+                     for rule in RULES}
         changes = gate_changes(r["old"], r["corrected"], harness.store.min_cor)
         account[name] = {
             "blocks": changes,
             **loss_population(changes, quality["old"], quality["corrected"], name),
             **gain_population(changes, quality["old"], quality["corrected"], name),
-            "imputed": {**imputed, "difference": imputed["corrected"] - imputed["old"]},
+            "attempted": {**attempted,
+                          "difference": attempted["corrected"] - attempted["old"]},
             "count_changed": counted(name),
         }
     replayed = {name: {rule: {b: ours[rule, name, b][0] for b in blocks
@@ -1583,8 +1590,10 @@ def quality_reconciliation(
     reference_n = {name: {rule: harness.plans[rule].reference_n.sizes.get(
                               harness.analysis_index(name)) for rule in RULES}
                    for name in analysis_ids}
+    stored = {name: stored_fills(completed["old"], completed["corrected"], name)
+              for name in analysis_ids}
     return {"blocks": blocks, "changed": changed, **compared, "releases": account,
-            "codes": codes, "control_outcomes": outcomes, "replayed": replayed,
+            "stored": stored, "codes": codes, "control_outcomes": outcomes, "replayed": replayed,
             "reference_n": reference_n}
 
 
@@ -1592,6 +1601,118 @@ def _count(quality: Mapping[tuple[str, str], tuple[float | None, int]], analysis
            block: str) -> int:
     """A release's imputed count of one pair; a pair it records no row of imputed none."""
     return quality.get((analysis, block), (None, 0))[1]
+
+
+#: How many cells of each side of a stored-fill difference a record names, beside its count.
+FILL_EXAMPLES = 20
+#: A cell's place in the variant order: its chromosome's rank (`chromosome_rank`) times
+#: this, plus its position, which every assembly keeps below it.
+_RANK_STRIDE = 2**32
+
+
+def _completed_component(path: Path, analysis: str) -> tuple[OpenGWASDBStore, int]:
+    """The component of the release at ``path`` holding its imputed cells, and
+    ``analysis``'s column there: a Dense release itself, or a Hybrid's Dense Component (its
+    Overflow is observed by construction, ADR 0026, and a crossover is an observation).
+    Refused (`PlanRefused`): a release not Reference-Completed, any other layout, or one
+    without ``analysis``, never read as holding no fills."""
+    store = open_store(path)
+    if store.manifest.completion_state is not CompletionState.REFERENCE_COMPLETED:
+        raise PlanRefused(f"{path}: not Reference-Completed, so it holds no stored fills")
+    layout = store.manifest.primary_layout
+    if layout is PrimaryStorageLayout.HYBRID:
+        store = store.dense_component()
+    elif layout is not PrimaryStorageLayout.DENSE:
+        raise PlanRefused(f"{path}: a {layout.value} release's stored fills are not read here")
+    ids = [a.analysis_id for a in read_analysis_records(store.analyses_path)]
+    if analysis not in ids:
+        raise PlanRefused(f"{path}: holds no Analysis {analysis}")
+    return store, ids.index(analysis)
+
+
+def imputed_cells(store: OpenGWASDBStore, column: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """The cells ``store`` (`_completed_component`) holds imputed in Analysis ``column``,
+    a window of the Association Reader at a time (`DenseGridReader.windows`): per window,
+    each cell's place in the variant order (`_RANK_STRIDE`) and its canonical identity as
+    bytes, the CPRA (the ALID before 0.4.0), named by the release's own Variant Axis.
+    Only a window is held at once."""
+    reader = DenseGridReader.open(store.arrays(mode="r"), store.manifest.encoding,
+                                  source=f"the stored fills of {store.path}")
+    axis = store.variant_axis(aliases=False)
+    for window in reader.windows(Cells.analysis(column), expect_spaces=reader.spaces):
+        found = reader.read(window, expect_spaces=reader.spaces)
+        rows = np.asarray(found.variant_index, dtype=np.int64)[found.status == Status.IMPUTED]
+        if not len(rows):
+            continue
+        ident = axis.identity_by_indices(rows, expect_space=reader.spaces.variant)
+        key = ident["cpra"] if "cpra" in ident else ident["alid"]
+        rank = np.array([chromosome_rank(str(c)) for c in ident["chromosome"]], dtype=np.int64)
+        yield (rank * _RANK_STRIDE + np.asarray(ident["position"], dtype=np.int64),
+               np.asarray([str(k) for k in key], dtype="S"))
+
+
+def compare_fills(
+    old: Iterable[tuple[np.ndarray, np.ndarray]], new: Iterable[tuple[np.ndarray, np.ndarray]],
+) -> dict[str, Any]:
+    """Two releases' stored imputed cells of one Analysis (each as `imputed_cells` streams
+    them, in variant order, windows of its own) compared by canonical identity, never by
+    row or block: how many each holds, the old ones the corrected still holds
+    (``retained``), those it lost and those it gained, with the first `FILL_EXAMPLES` of
+    each. A cell is compared once both streams have passed its place, so only the cells
+    between their fronts are held. Refused (`PlanRefused`): a stream out of variant order
+    or holding a key twice."""
+    streams = [iter(old), iter(new)]
+    loc = [np.empty(0, dtype=np.int64)] * 2
+    key = [np.empty(0, dtype="S1")] * 2
+    front, live = [-1, -1], [True, True]
+    out: dict[str, Any] = dict.fromkeys(("old", "corrected", "retained", "lost", "gained"), 0)
+    out |= {"lost_examples": [], "gained_examples": []}
+    end = np.iinfo(np.int64).max
+    while any(live):
+        k = min((i for i in (0, 1) if live[i]), key=lambda i: front[i])
+        chunk = next(streams[k], None)
+        if chunk is None:
+            live[k] = False
+        elif len(chunk[0]):
+            at, keys = chunk
+            if at[0] < front[k] or np.any(np.diff(at) < 0):
+                raise PlanRefused("a release's stored fills are not in variant order")
+            front[k] = int(at[-1])
+            loc[k], key[k] = np.concatenate([loc[k], at]), np.concatenate([key[k], keys])
+        safe = min(front[i] if live[i] else end for i in (0, 1))
+        cut = [int(np.searchsorted(loc[i], safe, side="left")) if safe < end else len(loc[i])
+               for i in (0, 1)]
+        _tally_fills(out, key[0][:cut[0]], key[1][:cut[1]])
+        loc = [loc[i][cut[i]:] for i in (0, 1)]
+        key = [key[i][cut[i]:] for i in (0, 1)]
+    return out
+
+
+def _tally_fills(out: dict[str, Any], old: np.ndarray, new: np.ndarray) -> None:
+    """Add one stretch of the variant order to `compare_fills`' tally."""
+    for side in (old, new):
+        if np.unique(side).size != side.size:
+            raise PlanRefused("a release holds a stored fill's key twice")
+    lost, gained = np.setdiff1d(old, new), np.setdiff1d(new, old)
+    out["old"] += int(old.size)
+    out["corrected"] += int(new.size)
+    out["retained"] += int(old.size - lost.size)
+    out["lost"] += int(lost.size)
+    out["gained"] += int(gained.size)
+    for name, cells in (("lost_examples", lost), ("gained_examples", gained)):
+        room = FILL_EXAMPLES - len(out[name])
+        out[name] += [c.decode() for c in cells[:room]]
+
+
+def stored_fills(old: Path, new: Path, analysis: str) -> dict[str, Any]:
+    """``analysis``'s stored imputed cells in the old rule's completed release (``old``)
+    against the corrected rule's (``new``), by canonical identity (`compare_fills`): what
+    each release holds, which `completion_quality`'s attempt counts do not say (spec §12: a
+    crossover overwrites an attempt the row still counts). The two releases' keys must be
+    joinable (`require_joinable`)."""
+    (a, ca), (b, cb) = _completed_component(old, analysis), _completed_component(new, analysis)
+    require_joinable(a, b)
+    return compare_fills(imputed_cells(a, ca), imputed_cells(b, cb))
 
 
 def reproduced(
@@ -1614,12 +1735,18 @@ def reproduced(
     - ``undefined_blocks``: ``undefined_blocks`` of them have no r, the inventory's;
     - ``none_admitted``: no block gained fills (`gain_population`); a gate opening that
       imputed nothing more is reported (``zero_gain``), never a gain;
-    - ``lost_cells``: it imputed ``lost_cells`` fewer cells;
-    - ``control_unchanged``: the control changed no block's count;
+    - ``fills_lost``: of the cells the old release stores imputed, exactly ``lost_cells``
+      are not imputed in the corrected one, by variant identity (`stored_fills`), so every
+      other is retained; attempts (``attempted``) never stand in for them;
+    - ``no_fill_gained``: the corrected release stores no imputed cell the old does not;
+    - ``control_unchanged``: the control changed no block's attempt count;
+    - ``control_fills_kept``: the control's stored fills are the same cells under both;
     - ``control_blocks``: the inventory's ``control_blocks`` control blocks, at least one,
       on each of which the Analysis's codes rose and every control's stayed
       (`CONTROL_EXPECTED`)."""
     account, outcomes = quality.get("releases", {}), quality.get("control_outcomes", {})
+    stored = quality.get("stored", {})
+    fills_a, fills_c = stored.get(frozen.analysis), stored.get(frozen.control)
     inv = frozen.inventory
     a, c = account.get(frozen.analysis), account.get(frozen.control)
 
@@ -1639,8 +1766,8 @@ def reproduced(
         "refits_replayed": inv is None or _refits_replayed(quality, probe, frozen, inv),
     }
     if a is None:
-        checks.update(dict.fromkeys(("lost_blocks", "undefined_blocks", "none_admitted",
-                                     "lost_cells"), False))
+        checks.update(dict.fromkeys(("lost_blocks", "undefined_blocks", "none_admitted"),
+                                    False))
     else:
         undefined = a["lost"]["undefined_r"]
         lost = sorted([*a["lost"]["rejected"], *undefined])
@@ -1650,9 +1777,12 @@ def reproduced(
         checks["undefined_blocks"] = (len(undefined) == frozen.undefined_blocks
                                       and same(undefined, "undefined"))
         checks["none_admitted"] = not a["gained"]
-        checks["lost_cells"] = a["imputed"]["difference"] == -frozen.lost_cells
+    checks["fills_lost"] = fills_a is not None and fills_a["lost"] == frozen.lost_cells
+    checks["no_fill_gained"] = fills_a is not None and fills_a["gained"] == 0
+    checks["control_fills_kept"] = (fills_c is not None and fills_c["lost"] == 0
+                                    and fills_c["gained"] == 0)
     checks["control_unchanged"] = (c is not None and not c["count_changed"]
-                                   and c["imputed"]["difference"] == 0)
+                                   and c["attempted"]["difference"] == 0)
     checks["control_blocks"] = (
         0 < len(outcomes) == frozen.control_blocks
         and same(outcomes, "controls")

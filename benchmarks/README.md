@@ -1431,17 +1431,28 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   gate, under both rules is unchanged); of the failed, those that lost fills (`lost`: the
   old release imputed some there, the corrected none) and, apart, those that lost nothing
   (`zero_loss`); of the admitted, those that gained fills (`gained`: the corrected release
-  imputed more there) and, apart, openings that gained nothing (`zero_gain`); the blocks whose count changed, imputed cells under each rule, its
-  replayed r by rule and block beside its reference N under each rule, and whether each replayed
-  pair's codes rose, fell, stayed, had no fills or filled other targets, compared target
-  by target;
+  imputed more there) and, apart, openings that gained nothing (`zero_gain`); the blocks
+  whose count changed and the attempts under each rule (`attempted`: `completion_quality`
+  counts attempts, which a Hybrid crossover can overwrite with an observation, spec §12,
+  so they are never read as fills held); its replayed r by rule and block beside its
+  reference N under each rule, and whether each replayed pair's codes rose, fell, stayed,
+  had no fills or filled other targets, compared target by target;
+- each Analysis's stored fills (`stored`): the cells each completed release holds
+  imputed, read a window at a time through the Association Reader and compared by
+  canonical variant identity (CPRA), never by row or block, so a shifted axis or block
+  changes nothing: how many each holds, how many the corrected retained, lost and gained,
+  with the first 20 of each difference. A release not Reference-Completed, a layout other
+  than Dense or Hybrid, an absent Analysis, unjoinable keys, a key held twice or cells out
+  of variant order are refused;
 - whether the regression is reproduced (`reproduction`), bound to what the comparison
   observed (`PROTOCOL_595.regression`), each part named: every expected pair agrees; the
   21 dumps refit to the table, each at both reference Ns to the r replayed on its own
-  block under the rule of that N; GCST90239668 lost exactly 19,783 fills on exactly the
-  18 blocks whose count changed, 3 of them without r, and gained fills on none (a gate
-  opening without a fill is not a gain); GCST90239674
-  changed no count; and on 3 control blocks the Analysis's codes rose and the control's
+  block under the rule of that N; GCST90239668's attempts changed on exactly the 18
+  blocks that lost its fills, 3 of them without r, and gained fills on no block (a gate
+  opening without a fill is not a gain); its stored fills lost exactly 19,783 cells and
+  gained none, so every other is retained (`fills_lost`, `no_fill_gained`); GCST90239674
+  changed no attempt count and kept the same stored fills (`control_fills_kept`); and on
+  3 control blocks the Analysis's codes rose and the control's
   stayed identical (protocol §9). Which blocks and dumps those are is an owner-approved
   `BlockInventory`'s. None is approved yet, so a real replay matching every count is
   reported `unverified` and never reproduced; no inventory is inferred from its inputs.

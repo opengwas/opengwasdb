@@ -526,6 +526,20 @@ def replay_releases(genome: Path, hybrid_case: tuple, tmp_path_factory: pytest.T
     return out
 
 
+def _imputed_cpras(path: Path, name: str) -> set[str]:
+    """The CPRAs of the cells the release at ``path`` holds imputed for Analysis ``name``,
+    by the query facade's whole-Analysis read and its status labels."""
+    from ogquery.release import open_release
+
+    release = open_release(path)
+    axis = release.variant_axis(aliases=False)
+    with release.query() as q:
+        found = q.analysis(name)
+    rows = np.asarray(found["variant_index"], dtype=np.int64)[
+        np.asarray(found["association_status"]) == "imputed"]
+    return {str(c) for c in axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"]}
+
+
 def _refit_table(probe: Path, reference_ns: tuple[float, float], scales: tuple[float, ...]
                  ) -> str:
     """The table `$O/dryrun/587-refn/refit.py` prints, transcribed: z~ and the weights by
@@ -589,7 +603,7 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     source, panel, _ = hybrid_case
     _scale_gated_fit(monkeypatch)
     monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
-    frozen = FrozenRegression("lown", "even", lost_cells=7, lost_blocks=1, undefined_blocks=0,
+    frozen = FrozenRegression("lown", "even", lost_cells=3, lost_blocks=1, undefined_blocks=0,
                               control_blocks=0, probe_dumps=2,
                               reference_ns=(29_612.0, 99_432.0), scales=(1.0, 3.0, 10.0))
     protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 1, 1,
@@ -651,12 +665,25 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     quality = result["quality"]
     lown = quality["releases"]["lown"]
     assert lown["blocks"]["rejected"] == quality["changed"], "fixture: the gate rejects it"
-    assert lown["imputed"]["old"] > 0 and lown["imputed"]["corrected"] == 0
+    assert lown["attempted"]["old"] > 0 and lown["attempted"]["corrected"] == 0
     assert lown["lost"] == {"rejected": quality["changed"], "undefined_r": []}
     assert lown["zero_loss"] == [] and lown["gained"] == [] and lown["zero_gain"] == []
     assert quality["reference_n"]["lown"] == {"old": 40_000.0, "corrected": 20_000.0}
     assert set(quality["replayed"]["lown"]["old"]) == set(quality["changed"])
-    assert quality["releases"]["even"]["imputed"]["difference"] == 0
+    assert quality["releases"]["even"]["attempted"]["difference"] == 0
+    # The stored fills, by CPRA, are each release's own: read here through the query facade
+    # alone, independent of the windows `stored_fills` streams.
+    held = {(rule, name): _imputed_cpras(replay_releases[rule], name)
+            for rule in ("old", "corrected") for name in ("lown", "even")}
+    assert held["old", "lown"] and not held["corrected", "lown"], "fixture: lown loses all"
+    for name in ("lown", "even"):
+        old_, new_ = held["old", name], held["corrected", name]
+        got = quality["stored"][name]
+        assert {k: got[k] for k in ("old", "corrected", "retained", "lost", "gained")} == {
+            "old": len(old_), "corrected": len(new_), "retained": len(old_ & new_),
+            "lost": len(old_ - new_), "gained": len(new_ - old_)}
+        assert set(got["lost_examples"]) <= old_ - new_
+        assert len(got["lost_examples"]) == min(len(old_ - new_), driver.FILL_EXAMPLES)
     assert quality["blocks"] == quality["changed"] and quality["pairs"] == 2 * 2 * 1
     assert quality["missing"] == [] and quality["mismatched"] == [] and quality["agree"]
     (block,) = quality["changed"]
@@ -665,6 +692,15 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     assert quality["control_outcomes"] == {}
     checks = result["reproduction"]["checks"]
     assert checks["quality_agrees"] and checks["refits"] and checks["control_unchanged"]
+    assert len(held["old", "lown"]) == 3, "fixture: the frozen loss is lown's 3 stored fills"
+    assert checks["fills_lost"] is True
+    assert checks["no_fill_gained"] and checks["control_fills_kept"]
+    # A release that is not Reference-Completed, or an Analysis it does not hold, is
+    # refused, never read as holding no fills.
+    with pytest.raises(PlanRefused, match="Reference-Completed"):
+        driver.stored_fills(source, replay_releases["corrected"], "lown")
+    with pytest.raises(PlanRefused, match="nowhere"):
+        driver.stored_fills(replay_releases["old"], replay_releases["corrected"], "nowhere")
     assert checks["control_blocks"] is False and result["reproduction"]["reproduced"] is False
     assert checks["inventory"] is False and result["reproduction"]["unverified"]
     z3 = result["z3"]
@@ -696,15 +732,24 @@ def test_quality_is_reproduced_only_on_every_expected_pair() -> None:
         assert out["agree"] is False and [m["pair"] for m in out["mismatched"]] == [list(k1)]
 
 
+def _stored(old: int, lost: int, gained: int) -> dict:
+    """One Analysis's stored imputed cells under both rules (`stored_fills`): ``old`` held
+    by the old rule's release, ``lost`` of them not by the corrected rule's, which holds
+    ``gained`` cells the old one did not."""
+    return {"old": old, "corrected": old - lost + gained, "retained": old - lost,
+            "lost": lost, "gained": gained, "lost_examples": [], "gained_examples": []}
+
+
 def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: list[str]
                     ) -> dict:
     """A replay's quality reconciliation (`quality_reconciliation`) that is the regression
     ``frozen`` observed, on blocks ``lost`` (``undefined`` of them without r) and control
-    blocks ``controls``: every pair agrees, the Analysis lost exactly its cells there and
-    gained none, the control changed nothing, and on each control block the Analysis's
-    codes rose and the control's stayed. Its replayed r, at full precision: 0.85123 old and
-    0.60471 corrected on a rejected block, none corrected on an undefined one, 0.90118 and
-    0.95342 on a control block."""
+    blocks ``controls``: every pair agrees, the Analysis's attempts there fell by its cells
+    and its stored fills lost exactly them and gained none (its stored count below its
+    attempts, as crossovers leave it), the control changed nothing, and on each control
+    block the Analysis's codes rose and the control's stayed. Its replayed r, at full
+    precision: 0.85123 old and 0.60471 corrected on a rejected block, none corrected on an
+    undefined one, 0.90118 and 0.95342 on a control block."""
     a, c = frozen.analysis, frozen.control
     rejected = [b for b in lost if b not in undefined]
     replayed = {"old": {}, "corrected": {}}
@@ -721,16 +766,17 @@ def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: lis
                            "admitted": [], "unchanged": ["3/k", *controls]},
                 "lost": {"rejected": rejected, "undefined_r": list(undefined)},
                 "zero_loss": [], "gained": [], "zero_gain": [],
-                "imputed": {"old": 25_000, "corrected": 25_000 - frozen.lost_cells,
-                            "difference": -frozen.lost_cells},
+                "attempted": {"old": 25_000, "corrected": 25_000 - frozen.lost_cells,
+                              "difference": -frozen.lost_cells},
                 "count_changed": sorted(lost)},
             c: {"blocks": {"rejected": [], "undefined_r": [], "admitted": [],
                            "unchanged": lost},
                 "lost": {"rejected": [], "undefined_r": []}, "zero_loss": [],
                 "gained": [], "zero_gain": [],
-                "imputed": {"old": 900, "corrected": 900, "difference": 0},
+                "attempted": {"old": 900, "corrected": 900, "difference": 0},
                 "count_changed": []},
         },
+        "stored": {a: _stored(24_000, frozen.lost_cells, 0), c: _stored(880, 0, 0)},
         "control_outcomes": {b: {a: "rose", c: "identical"} for b in controls},
         "replayed": {a: replayed},
         "reference_n": {a: {"old": frozen.reference_ns[0], "corrected": frozen.reference_ns[1]}},
@@ -757,15 +803,15 @@ def _frozen_probe(account: dict, frozen, dumps: dict[str, str]) -> dict:
 
 def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> None:
     """Reproduced is bound to what the AFR comparison observed (protocol §9, the issue):
-    GCST90239668 lost 19,783 fills on 18 blocks, 3 without r, gained none, kept every other
-    block's count; GCST90239674 changed no count; on the 3 control blocks the Analysis's
-    codes rose and the control's stayed; the 21 probe dumps refit to refit.txt; and every
-    replayed pair agrees. The spec review's repro (one lost fill, one control block, no
-    undefined block, no probe) was called reproduced on any change: now each departure
-    is named, and only the whole account is reproduced. The score review's repro: a gate
-    the corrected rule opened on a block with no fill under either rule (its candidate
-    under the MAF floor) vetoed reproduction as a gain; only a block that gained fills
-    does (`gain_population`).
+    GCST90239668 lost 19,783 stored fills, by variant identity, on 18 blocks, 3 without r,
+    gained none, kept every other block's count; GCST90239674 changed no count; on the 3
+    control blocks the Analysis's codes rose and the control's stayed; the 21 probe dumps
+    refit to refit.txt; and every replayed pair agrees. The spec review's repro (one lost
+    fill, one control block, no undefined block, no probe) was called reproduced on any
+    change: now each departure is named, and only the whole account is reproduced. The
+    score review's repro: a gate the corrected rule opened on a block with no fill under
+    either rule (its candidate under the MAF floor) vetoed reproduction as a gain; only a
+    block that gained fills does (`gain_population`).
 
     The round-1 reviews' repros: those counts held on any blocks the releases and the CLI
     supplied, and on any dump/table pair. Each block's identity and role, and which dump
@@ -815,10 +861,11 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
 
     repro = releases(lambda r, q: (
         r["lost"].update(rejected=["1/r00"], undefined_r=[]),
-        r["imputed"].update(difference=-1), r.update(count_changed=["1/r00"]),
+        r["attempted"].update(difference=-1), r.update(count_changed=["1/r00"]),
+        q["stored"].update({a: _stored(24_000, 1, 0)}),
         q.update(control_outcomes={"4/c0": q["control_outcomes"]["4/c0"]})))
     assert departs(repro, {**probe, "reproduced": False}) >= {
-        "refits", "lost_blocks", "undefined_blocks", "lost_cells", "control_blocks"}
+        "refits", "lost_blocks", "undefined_blocks", "fills_lost", "control_blocks"}
     assert departs({**account, "agree": False}) == {"quality_agrees"}
     assert departs(probe_={**probe, "dumps": 20}) == {"refits"}
     assert departs(probe_={**probe, "reproduced": False}) == {"refits"}
@@ -831,9 +878,29 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     assert departs(releases(lambda r, q: opened(r, gained=True))) == {"none_admitted"}
     zero_fill = reproduced(releases(lambda r, q: opened(r, gained=False)), probe, frozen)
     assert zero_fill["reproduced"] is True, zero_fill
+    # The spec review's repro: a completion_quality row counts attempts, which a Hybrid
+    # crossover overwrites with an observation the old row still counts (spec §12). The
+    # attempts fell by exactly the frozen cells, but one of them is a crossover observed
+    # in both releases: the stored fills lost one fewer, so the loss is not reproduced; and
+    # the stored loss decides alone, whatever the attempts say.
+    def stored(analysis: str, old: int, lost_: int, gained_: int) -> dict:
+        q = copy.deepcopy(account)
+        q["stored"][analysis] = _stored(old, lost_, gained_)
+        return q
+
+    assert departs(stored(a, 24_000, real.lost_cells - 1, 0)) == {"fills_lost"}
+    attempts_off = releases(lambda r, q: r["attempted"].update(difference=-real.lost_cells - 2))
+    assert reproduced(attempts_off, probe, frozen)["reproduced"] is True
+    # Same counts, other members: the corrected release holds the frozen loss and one cell
+    # the old did not, or the control traded one fill for another. Neither is the regression.
+    assert departs(stored(a, 24_000, real.lost_cells, 1)) == {"no_fill_gained"}
+    assert departs(stored(c, 880, 1, 1)) == {"control_fills_kept"}
+    unread = copy.deepcopy(account)
+    del unread["stored"][c]
+    assert departs(unread) == {"control_fills_kept"}
     moved = copy.deepcopy(account)
     moved["releases"][c]["count_changed"] = ["1/r00"]
-    moved["releases"][c]["imputed"]["difference"] = -4
+    moved["releases"][c]["attempted"]["difference"] = -4
     assert departs(moved) == {"control_unchanged"}
     for by in ({a: "rose", c: "rose"}, {a: "identical", c: "identical"}, {a: "rose"}):
         q = copy.deepcopy(account)
@@ -891,6 +958,41 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
     new = {**new, ("x", "4/a"): (0.8, 5), ("x", "4/b"): (0.71508, 0), ("x", "4/c"): (0.9, 0)}
     assert gain_population(opened, old, new, "x") == {"gained": ["4/a"],
                                                       "zero_gain": ["4/b", "4/c"]}
+
+
+def test_stored_fills_are_compared_by_identity_whatever_their_rows() -> None:
+    """Two releases' stored imputed cells of one Analysis, streamed in variant order in
+    windows of their own (`compare_fills`), are compared by canonical identity: the same
+    cells cut at other rows, or shifted by a row each, are retained; a cell held only by
+    the old release is lost and one held only by the corrected gained, so two releases
+    holding the same count of other cells differ, never agree. A key held twice, or a
+    stream out of variant order, is refused."""
+    from benchmarks._variable_n_plan import PlanRefused
+    from benchmarks.benchmark_completion_calibration_variable_n import compare_fills
+
+    def chunks(cells: list[tuple[int, int, str]], cuts: list[int]) -> list[tuple]:
+        loc = np.array([rank * 2**32 + pos for rank, pos, _ in cells], dtype=np.int64)
+        key = np.array([k.encode() for _, _, k in cells])
+        edges = [0, *cuts, len(cells)]
+        return [(loc[a:b], key[a:b]) for a, b in zip(edges[:-1], edges[1:], strict=True)]
+
+    cells = [(1, 100, "1:100:A:G"), (1, 100, "1:100:A:T"), (1, 205, "1:205:C:T"),
+             (2, 50, "2:50:G:A"), (23, 9, "X:9:T:C")]
+    same = compare_fills(chunks(cells, [1, 3]), chunks(cells, [2]))
+    assert {k: same[k] for k in ("old", "corrected", "retained", "lost", "gained")} == {
+        "old": 5, "corrected": 5, "retained": 5, "lost": 0, "gained": 0}
+    traded = [*cells[:2], (1, 300, "1:300:G:C"), *cells[3:]]
+    out = compare_fills(chunks(cells, [4]), chunks(traded, [1, 2, 3]))
+    assert (out["old"], out["corrected"], out["retained"], out["lost"], out["gained"]) == (
+        5, 5, 4, 1, 1)
+    assert out["lost_examples"] == ["1:205:C:T"] and out["gained_examples"] == ["1:300:G:C"]
+    gone = compare_fills(chunks(cells, []), chunks(cells[1:4], [1]))
+    assert (gone["lost"], gone["gained"], gone["lost_examples"]) == (
+        2, 0, ["1:100:A:G", "X:9:T:C"])
+    with pytest.raises(PlanRefused, match="twice"):
+        compare_fills(chunks([*cells[:2], cells[1]], []), chunks(cells, []))
+    with pytest.raises(PlanRefused, match="variant order"):
+        compare_fills(chunks(cells, [3]), chunks([cells[3], *cells[:3]], [1]))
 
 
 def test_the_inventory_binds_the_replay_s_blocks_and_must_agree_with_its_counts() -> None:

@@ -160,9 +160,10 @@ class BlockInventory:
 @dataclass(frozen=True)
 class FrozenRegression:
     """What the AFR comparison observed, which a replay must reproduce, not merely some
-    change (protocol §9; #595's issue text): the Analysis lost ``lost_cells`` fills on
-    ``lost_blocks`` blocks whose gate the corrected rule failed, ``undefined_blocks`` of
-    them without r, and gained none; the control changed no block's count; on
+    change (protocol §9; #595's issue text): the Analysis lost ``lost_cells`` stored fills,
+    by variant identity, from ``lost_blocks`` blocks whose gate the corrected rule failed,
+    ``undefined_blocks`` of them without r, and gained none; the control changed no
+    block's count and no stored fill; on
     ``control_blocks`` control blocks the Analysis's codes rose and the control's stayed;
     and the ``probe_dumps`` dumped fit inputs refit, at ``reference_ns`` and each of
     ``scales``, to the recorded table, each at a reference N to the r replayed on its own
