@@ -3,9 +3,11 @@
   opengwas/opengwasdb-stores#626).** It lets the registry check public ids against physical
   Analysis positions, a renumbering splice's included, without reading `analyses.tsv`
   itself. The order is the physical one whatever the table's row order; ids are printed as
-  written, indices as integers. It reads the table `n_analyses` already counts and nothing
-  more. A table whose `analysis_index` values are not exactly `0..n-1`, or whose
-  `analysis_id`s repeat or are blank, whose header names either column twice, or that holds
-  no Analysis, is refused by name, exit 1,
-  nothing on stdout, with or without `--content-digest`. The flag is opt-in and refused
-  without `--format json`; `info` without it is unchanged.
+  written, indices as integers. It reads the table `n_analyses` already counts and opens no
+  file `info` does not already open. A table is refused by name, exit 1, nothing on stdout,
+  with or without `--content-digest`, when its `analysis_index` values are not exactly
+  `0..n-1`; its `analysis_id`s repeat or are blank; its header names either column twice;
+  a record is cut short (fewer cells than the header, as a copy interrupted inside the
+  last id leaves); it holds no Analysis; or, on a spliced release, it holds other than the
+  `n_analyses_after` its last lineage entry records. The flag is opt-in and refused without
+  `--format json`; `info` without it is unchanged.

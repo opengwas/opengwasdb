@@ -311,6 +311,17 @@ def test_info_prints_the_analysis_map_only_when_asked_in_physical_order(
     ]
 
 
+def _cut_within_the_last_id(release: Path) -> None:
+    """A copy that stopped part way through the last row's id: `trait_b` read as `trait`,
+    every cell after it missing, which a dict reader gives as None, not blank (#596)."""
+    _rewrite_analyses(release, [(b"0", b"a"), (b"1", b"b"), (b"2", b"c"), (b"3", b"d"),
+                                (b"4", b"trait_b")])
+    data = (release / "analyses.tsv").read_bytes()
+    cut = data.rindex(b"\n4\ttrait_b\t") + len(b"\n4\ttrait")
+    assert data[cut:cut + 3] == b"_b\t", "fixture: the cut falls inside the last id"
+    (release / "analyses.tsv").write_bytes(data[:cut])
+
+
 def _column_appended(name: bytes, values: list[bytes]) -> Any:
     """A second column of `name` at the end of `analyses.tsv`, which a dict reader of the
     table would take in place of the first (#596)."""
@@ -333,7 +344,7 @@ def _column_appended(name: bytes, values: list[bytes]) -> Any:
     ([(b"", b"a")], None, "non-integer analysis_index ''"),
     ([(b"0", b"a"), (b"1", b"a")], None, "more than one row for analysis_id 'a'"),
     ([(b"0", b"")], None, "analysis_index 0 has no analysis_id"),
-    ([(b"0",)], None, "analysis_index 0 has no analysis_id"),
+    ([(b"0",)], None, "row 1 stops before analysis_id"),
     (None, {b"analysis_id": b"analysis_name"}, "has no analysis_id column"),
     (None, {b"analysis_index": b"index"}, "has no analysis_index column"),
     ([], None, "holds no Analysis"),
@@ -343,9 +354,10 @@ def _column_appended(name: bytes, values: list[bytes]) -> Any:
      "names analysis_index 2 times"),
     ([(b"a",)], {b"analysis_index": b"analysis_id", b"analysis_id": b"analysis_index"},
      "stops before analysis_index"),
+    (_cut_within_the_last_id, None, "row 5 stops before analysis_label"),
 ], ids=["index-twice", "index-gap", "index-negative", "index-not-integer", "index-blank",
         "id-twice", "id-blank", "id-cut-short", "no-id-column", "no-index-column", "no-rows",
-        "id-column-twice", "index-column-twice", "index-cut-short"])
+        "id-column-twice", "index-column-twice", "index-cut-short", "cut-within-last-id"])
 def test_info_refuses_an_analysis_map_it_cannot_state_and_prints_nothing(
     splice_seed: Path, tmp_path: Path, rows: Any, header: Any, named: str
 ) -> None:
@@ -371,6 +383,91 @@ def test_info_refuses_an_analysis_map_it_cannot_state_and_prints_nothing(
             assert isinstance(result.exception, SystemExit), result.exception
             assert str(copy / "analyses.tsv") in result.stderr and named in result.stderr
             assert "Traceback" not in result.output
+
+
+def _stamp_a_splice(release: Path, n_after: int) -> None:
+    """Record a last `provenance.lineage` entry (spec §2b) in both manifests, as a drop of
+    one Analysis `z` that leaves `n_after`: a spliced release whose table the lineage
+    counts (#596)."""
+    entry = {
+        "source_release_id": "before", "source_fingerprint": None,
+        "increment_release_id": None, "added": [], "dropped": ["z"],
+        "n_analyses_before": n_after + 1, "n_analyses_after": n_after, "source_record": None,
+        "reason": "erratum: test", "at": "2026-12-20T00:00:00Z", "tool": "test",
+        "opengwasdb_version": "test", "opengwasdb_git_hash": "test",
+    }
+    for name in ("manifest.json", "dense/manifest.json"):
+        manifest = json.loads((release / name).read_text())
+        manifest["provenance"]["lineage"] = [entry]
+        (release / name).write_text(json.dumps(manifest))
+
+
+def test_info_refuses_a_spliced_analysis_map_its_lineage_does_not_count(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """#596: a spliced release states how many Analyses it holds (`n_analyses_after`, spec
+    §2b). A table cut at a row boundary still numbers its rows 0..n-1, so only that count
+    tells it is short: the map is refused at the Hybrid and its Dense Component, digest or
+    not, and an intact splice maps as any release does."""
+    copy = copied(splice_seed, tmp_path)
+    _stamp_a_splice(copy, len(SEED_MAP))
+    for part in ("", "dense"):
+        intact = _info(str(copy / part), "--format", "json", "--analysis-map")
+        assert intact.exit_code == 0, intact.output
+        assert json.loads(intact.stdout)["analysis_map"] == SEED_MAP
+    lines = (copy / "analyses.tsv").read_bytes().splitlines(keepends=True)
+    assert len(lines) == len(SEED_MAP) + 1, "fixture: a header and one row per Analysis"
+    (copy / "analyses.tsv").write_bytes(b"".join(lines[:-1]))
+    for part in ("", "dense"):
+        assert _info(str(copy / part), "--format", "json").exit_code == 0, "fixture"
+        for extra in ((), ("--content-digest",)):
+            result = _info(str(copy / part), "--format", "json", "--analysis-map", *extra)
+            assert result.exit_code == 1 and result.stdout == "", result.output
+            assert isinstance(result.exception, SystemExit), result.exception
+            assert str(copy / "analyses.tsv") in result.stderr
+            assert "n_analyses_after 5, but analyses.tsv holds 4" in result.stderr
+
+
+#: Run in a fresh interpreter: every file `info` opens, by name, through an audit hook,
+#: which a test process cannot remove again.
+_COUNT_OPENS = """
+import collections, json, sys
+from typer.testing import CliRunner
+from opengwasdb.cli.main import app
+opened = collections.Counter()
+def hook(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes)) or (
+            event == "open" and hasattr(args[0], "__fspath__")):
+        name = str(args[0])
+        if name.endswith(("manifest.json", "analyses.tsv")):
+            opened[name] += 1
+sys.addaudithook(hook)
+counts = {}
+for path in sys.argv[1:]:
+    for flags in ((), ("--analysis-map",)):
+        opened.clear()
+        result = CliRunner().invoke(app, ["info", path, "--format", "json", *flags])
+        assert result.exit_code == 0, result.output
+        counts[" ".join((path, *flags))] = dict(opened)
+print(json.dumps(counts))
+"""
+
+
+def test_the_analysis_map_opens_nothing_info_does_not(splice_seed: Path) -> None:
+    """#596: the map is made from the manifest and table `info` already reads, at the
+    Hybrid and its Dense Component: the same files, each opened as often."""
+    import subprocess
+    import sys
+
+    paths = [str(splice_seed), str(splice_seed / "dense")]
+    done = subprocess.run([sys.executable, "-c", _COUNT_OPENS, *paths],
+                          capture_output=True, text=True, check=True)
+    counts = json.loads(done.stdout)
+    for path in paths:
+        plain, mapped = counts[path], counts[f"{path} --analysis-map"]
+        assert str(splice_seed / "analyses.tsv") in plain, "fixture: the table is counted"
+        assert str(splice_seed / "manifest.json") in plain, "fixture: the manifest is counted"
+        assert mapped == plain
 
 
 def _symlink_to_file(release: Path) -> Path:

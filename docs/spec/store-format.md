@@ -5349,12 +5349,17 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   it), with `analysis_id` the string the table holds and `analysis_index` an integer (#596,
   opengwas/opengwasdb-stores#626; stores ADR 0023 has the registry read it through `info`).
   It comes from the same read of the same `analyses.tsv` that `n_analyses` counts, the
-  Hybrid's for `<release>/dense`, and nothing else is read: no plane is opened. The map is
+  Hybrid's for `<release>/dense`, and nothing else is read: no plane is opened, and the flag
+  opens no file `info` without it does not. The map is
   stated only for a table that numbers its Analyses: a header that names `analysis_index`
   and `analysis_id` exactly once each (a reader keyed by column name would silently take
-  the last of two), no row that stops before `analysis_index`, at least one row, the
-  findings of `analyses.analysis_index` and `analyses.analysis_id` (§20.0, the same parse
-  and messages), and no row whose `analysis_id` is blank or missing. Otherwise `info` prints nothing on `stdout` and exits
+  the last of two), no row with fewer cells than the header (a blank cell is a value; a
+  missing one means the record was cut short, perhaps within its `analysis_id`), at least
+  one row, the findings of `analyses.analysis_index` and `analyses.analysis_id` (§20.0, the
+  same parse and messages), no row whose `analysis_id` is blank, and, on a spliced release,
+  none of `manifest.lineage`'s findings against that table (§2b: its last entry's
+  `n_analyses_after` is the table's row count), judged on the manifest `info` already
+  holds, since a table cut at a row boundary still numbers its rows `0..n-1`. Otherwise `info` prints nothing on `stdout` and exits
   1 with `error: <path>: AnalysisMapError: <analyses.tsv path>: <findings>`, naming the
   first ten findings and counting the rest; never a partial map. With `--content-digest`
   the map is read inside the same observation and refused the same way. Without the flag

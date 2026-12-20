@@ -648,12 +648,14 @@ def _info_provenance(
     from opengwasdb.store_reader.format import carries_cpra
 
     manifest = store.manifest
-    table = read_analyses(store.analyses_path)
+    # Resolved once: each `analyses_path` re-reads the release's scope, manifests and all.
+    path = store.analyses_path
+    table = read_analyses(path)
     payload: dict[str, Any] = {"provenance": manifest.provenance, "n_analyses": len(table.rows)}
     if analysis_map:
-        # The table `n_analyses` counts, read once: a map and a count of two reads could
-        # describe two tables.
-        payload["analysis_map"] = _analysis_map(table, store.analyses_path)
+        # The table `n_analyses` counts, read once, and the manifest already parsed: a map
+        # and a count of two reads could describe two tables.
+        payload["analysis_map"] = _analysis_map(table, path, manifest.provenance)
     if carries_cpra(manifest.format_version):
         payload["cpra_normal_form"] = manifest.cpra_normal_form_entry
     if fingerprint:
@@ -670,18 +672,26 @@ class AnalysisMapError(ValueError):
 _NAMED_MAP_FINDINGS = 10
 
 
-def _analysis_map(table: "AnalysesTable", source: Path) -> list[dict[str, str | int]]:
+def _analysis_map(
+    table: "AnalysesTable", source: Path, provenance: Any
+) -> list[dict[str, str | int]]:
     """Each Analysis's `analysis_id` and `analysis_index`, in `analysis_index` order: the
     physical order of the Analysis axis, whatever the table's row order (spec §7a, as
     `splice-release` reads it), for opengwas/opengwasdb-stores#626 (#596).
 
     Only a table that numbers its Analyses has one: `validate`'s `analyses.analysis_index`
     and `analyses.analysis_id` findings, the same parse and messages, plus an id that is
-    blank or missing and a table of no Analysis, which no map can state. Any of them refuses
-    the whole map: a partial one would read as the release. An id is the string written;
-    nothing is read but the table.
+    blank or missing and a table of no Analysis, which no map can state. A spliced release's
+    table must also hold what its last `provenance.lineage` entry counts
+    (`manifest.lineage`): a copy cut at a row boundary still numbers its rows 0..n-1. Any
+    of them refuses the whole map: a partial one would read as the release. An id is the
+    string written; nothing is read but the table and the manifest `info` already holds.
     """
     findings = _analysis_map_findings(table, source)
+    if not findings and isinstance(provenance, dict) and "lineage" in provenance:
+        from opengwasdb.validation.rules.release import lineage_faults
+
+        findings = lineage_faults(provenance["lineage"], lambda: table.rows)
     if findings:
         more = len(findings) - _NAMED_MAP_FINDINGS
         rest = [f"and {more} more"] if more > 0 else []
@@ -711,8 +721,10 @@ def _analysis_map_findings(table: "AnalysesTable", source: Path) -> list[str]:
 
 
 def _refuse_ambiguous_map_keys(table: "AnalysesTable", source: Path) -> None:
-    """Refuse a key column the header names other than once, and a row cut short before
-    `analysis_index`, which `validate`'s rules do not read as a finding."""
+    """Refuse a key column the header names other than once, and a record cut short: one
+    with fewer cells than the header, which a dict reader fills with None. A cell left
+    blank is a value; a missing one says the record ended early, in its id perhaps, so no
+    cell of it is taken as written. `validate`'s rules read neither as a finding."""
     for column in ("analysis_index", "analysis_id"):
         n = table.fieldnames.count(column)
         if n == 0:
@@ -722,12 +734,18 @@ def _refuse_ambiguous_map_keys(table: "AnalysesTable", source: Path) -> None:
                 f"{source}: the header names {column} {n} times, so which column holds it "
                 "is not stated"
             )
-    short = [line for line, row in enumerate(table.rows, start=2)
-             if row.get("analysis_index") is None]
+    _refuse_records_cut_short(table, source)
+
+
+def _refuse_records_cut_short(table: "AnalysesTable", source: Path) -> None:
+    """Refuse a record with fewer cells than the header (`_refuse_ambiguous_map_keys`)."""
+    short = [(number, missing[0]) for number, row in enumerate(table.rows, start=1)
+             if (missing := [name for name in table.fieldnames if row.get(name) is None])]
     if short:
+        number, column = short[0]
         raise AnalysisMapError(
-            f"{source}: line {short[0]} stops before analysis_index "
-            f"({len(short)} such row(s))"
+            f"{source}: analyses.tsv row {number} stops before {column} ({len(short)} row(s) "
+            "cut short): a record cut short is not read as an Analysis"
         )
 
 
