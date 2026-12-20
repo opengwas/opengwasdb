@@ -2003,9 +2003,9 @@ equal the uninterrupted one's, or the run stops. Each resume records the record'
 - `reread_bytes`: the record's own files the record reads back -- markers, band records,
   the merge's arrays, the copies a replay puts back. It is a lower bound on the record's
   bytes read: `record.json`, read again at each bindings check, is not counted, nor are
-  the staged files a unit copies before it runs; `floors594`'s strace
-  (resume-20/floors594-logs, Table 2) measured 104,126 B of record files read where the
-  ledger said 73,446.
+  the staged files a unit copies before it runs. A system-call trace of a resume through
+  the Hybrid's unit, at 16462112 on the tests' study, counted 104,126 B of record files
+  read where the ledger said 73,446.
 - `/proc/self/io` (`rchar`, `read_bytes`): everything else the process read, which the
   ledger does not see -- the input checks (source manifests hashed, the panel, the genome
   mapped), the axis made again, the Overflow decode, the Hybrid unit's reads of the Dense
@@ -2020,11 +2020,14 @@ merge was recorded) resumes from its blocks, every unit after them run again (`-
 It approves no speedup; the 1- and 2-worker acceptance gate stays `run` and
 `compare --ticket 593`, unchanged.
 
-**Scaling (prepared, not run).** `SCALING_WORKERS` is 1, 2, 4, 8, 16 and 32. `restart`
-refuses more than two workers: the points past two need a budget of their own (owner, 594
-decision) and are pending until one is given. Run them as
-`restart --workers 4 8 16 32 ...` once `_RESTART_MAX_WORKERS` is raised by that decision;
-the record's `scaling` names the measured and the pending points.
+**Restart is not the scaling experiment.** `restart` measures what an interruption costs, at
+one and two workers, and refuses more. Its record's `scaling` names the worker counts
+`SCALING_WORKERS` declares (1, 2, 4, 8, 16, 32): 1 and 2 measured, 4–32 pending. Worker scaling
+is measured from `run`'s records by its own protocol, [Hybrid finalisation worker
+scaling](hybrid-worker-scaling.md). That protocol has evidence at 1 and 2 workers (#594's
+fresh-path gate, above). The 4–32 points stay pending until a resource budget is approved; a
+larger point may exceed the 4 GiB invocation budget, and the bounded worlds' 3 bands cap the
+band write and top-hit scan at three workers.
 
 ```bash
 pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py restart \
@@ -2117,8 +2120,11 @@ counters, so its times only identify repeated work):
   and tables).
 - **The finished resume, pre-#568 source:** one decode and the 40-cell `grid_floors` pass, which
   its floors need.
-- **Before 7005818e** the same resume checked no staged file and decoded the Overflow for both
-  sources.
+- **The same resume at earlier revisions.** At 16462112 it checked no staged file before
+  publishing, and decoded the Overflow for both sources; the same trace counted that. b0a325dc
+  added the `stat` check of every staged file against the last marker, which the matrix above
+  records (208 files). 7005818e also holds the record's bindings and decodes the Overflow only
+  where the floors need it.
 - **Ledger limits.** `reread_bytes` is a lower bound: `record.json` is re-read at each bindings
   check and not counted.
 
