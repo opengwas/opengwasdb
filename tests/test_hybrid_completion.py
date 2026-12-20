@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 import shutil as file_ops
 import time
 from pathlib import Path
@@ -883,6 +885,23 @@ def _small_dense_shards(monkeypatch: pytest.MonkeyPatch) -> None:
 _PLANES = ("z", "se", "eaf", "r2_pred", "n")
 
 
+def _scratch_mappings(where: str) -> tuple[int, int]:
+    """How many of this process's mappings are of files whose path holds ``where``, and how
+    many of their bytes are resident, as Linux reports them (`/proc/self/smaps`):
+    file-backed pages, which count toward the resident memory a worker pool is sized by,
+    and which `tracemalloc` never sees."""
+    count = resident = 0
+    inside = False
+    for line in Path("/proc/self/smaps").read_text().splitlines():
+        fields = line.split()
+        if fields and re.fullmatch(r"[0-9a-f]+-[0-9a-f]+", fields[0]):
+            inside = len(fields) >= 6 and where in " ".join(fields[5:])
+            count += inside
+        elif inside and fields[:1] == ["Rss:"]:
+            resident += int(fields[1]) * 1024
+    return count, resident
+
+
 @pytest.mark.parametrize("n_workers", [1, 2])
 def test_every_crossover_is_written_once_in_the_dense_output(
     tiny_world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_workers: int,
@@ -895,17 +914,27 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     crossover in its band write, once (#593): every shard of every plane, the `n` grid's
     included, is written once in the whole run, by the parent or a forked band worker, and
     the Dense Top-Hit Index is built once, from the final cells."""
+    import opengwasdb.layouts.dense.complete as dense_complete
     from benchmarks import benchmark_hybrid_finalisation as bench
     from opengwasdb.store_reader.release import release_arrays
 
     _small_dense_shards(monkeypatch)
+    at_fit: list[tuple[int, int]] = []
+    fit = dense_complete._complete_pending_blocks
+
+    def entering_the_fit(*args: Any, **kwargs: Any) -> Any:
+        at_fit.append(_scratch_mappings("/.overflow-scratch/"))
+        return fit(*args, **kwargs)
+
+    monkeypatch.setattr(dense_complete, "_complete_pending_blocks", entering_the_fit)
     dst = tmp_path / "completed"
     report = bench.complete_once(tiny_world, dst, n_workers)
     reference = bench.reference(tiny_world, dst)
     assert bench.reference_problems(reference, "tiny") == []
     # The decoded Overflow and the placed crossovers were files in the staging, never
-    # published.
+    # published, and none of them is mapped as the fit starts (#593 review).
     assert not any(p.name == ".overflow-scratch" for p in dst.rglob("*"))
+    assert at_fit == [(0, 0)], at_fit
 
     completion = reference["manifests"]["dense"]["provenance"]["completion"]
     overwritten = {key: sum(values) for key, values in completion["crossover_overwritten"].items()}
@@ -1022,6 +1051,7 @@ def test_placing_crossovers_holds_nothing_one_an_association_or_a_crossover(
     counted in its own, and with no crossover nothing is placed."""
     import tracemalloc
 
+    from opengwasdb.completion.crossover_cells import FileColumn
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
 
     monkeypatch.setattr(hybrid_complete, "_PLACEMENT_CHUNK", 4_096, raising=False)
@@ -1044,9 +1074,9 @@ def test_placing_crossovers_holds_nothing_one_an_association_or_a_crossover(
     finally:
         tracemalloc.stop()
     # By Analysis, and within one by row, as the Overflow holds them.
-    assert cells.positions.tolist() == expected.tolist()
-    assert cells.rows.tolist() == (100_000 + overflow.variant_index[expected]).tolist()
-    assert cells.columns.tolist() == analysis_of[expected].tolist()
+    assert cells.positions[:].tolist() == expected.tolist()
+    assert cells.rows[:].tolist() == (100_000 + overflow.variant_index[expected]).tolist()
+    assert cells.columns[:].tolist() == analysis_of[expected].tolist()
     selection = crossovers.selected()
     assert selection.n_crossing == 36 * len(crossing)
     assert selection.left_out.tolist() == [int(bool(crossing) and a == 9) for a in range(40)]
@@ -1056,7 +1086,7 @@ def test_placing_crossovers_holds_nothing_one_an_association_or_a_crossover(
     per_variant = 16 * len(overflow.vi_to_key) + 64 * 1024
     assert retained <= per_variant, retained
     assert peak <= 2 * per_variant + 64 * 4_096 + 64 * 1024, peak
-    assert (cells.positions.size == 0 or isinstance(cells.positions, np.memmap)), "a file's"
+    assert isinstance(cells.positions, FileColumn), "a file's, read a window at a time"
     assert cells.observations.z is overflow.z and cells.observations.se is overflow.se
     observed = cells.observed(np.arange(len(cells)))
     assert observed.z.tolist() == [2.0] * len(cells)
@@ -1065,7 +1095,7 @@ def test_placing_crossovers_holds_nothing_one_an_association_or_a_crossover(
     if crossing:
         r0, r1 = 100_000 + crossing[3], 100_000 + crossing[6]
         band = cells.within(r0, r1)
-        want = [(r, a) for r, a in sorted(zip(cells.rows.tolist(), cells.columns.tolist(),
+        want = [(r, a) for r, a in sorted(zip(cells.rows[:].tolist(), cells.columns[:].tolist(),
                                                strict=True)) if r0 <= r < r1]
         assert list(zip(cells.rows[band].tolist(), cells.columns[band].tolist(),
                         strict=True)) == want
@@ -1100,9 +1130,9 @@ def test_a_crossover_n_with_no_grid_column_is_refused_by_name_when_placed(
     held = np.array([np.nan, 18_000.0, np.nan, 15_000.0, np.nan])
     kept, row_of = _placed_crossovers_of(held, grid=True, scratch=tmp_path / "kept")
     cells = kept.place(row_of)
-    assert cells.rows.tolist() == [2, 3, 12, 21, 24]
-    assert cells.columns.tolist() == [0, 1, 4, 4, 5]
-    assert cells.n_columns.tolist() == [-1, 0, -1, 1, -1]
+    assert cells.rows[:].tolist() == [2, 3, 12, 21, 24]
+    assert cells.columns[:].tolist() == [0, 1, 4, 4, 5]
+    assert cells.n_columns[:].tolist() == [-1, 0, -1, 1, -1]
     observed = cells.observed(np.arange(len(cells)))
     assert observed.n is not None and observed.n[1] == 18_000.0 and observed.n[3] == 15_000.0
     assert observed.z.tolist() == pytest.approx([-4.0, 2.5, -1.0, 1.5, 150.0])
@@ -1354,3 +1384,117 @@ def test_the_union_sort_keys_each_chromosome_spelling_once(
     assert sorted(calls) == sorted(set(spellings)), "one normalisation a spelling"
     with pytest.raises(UnsupportedChromosome):
         axis.sorted_alids(["1:5:A:G", "99:5:A:G"])
+
+
+
+def test_placing_and_checking_crossovers_leaves_no_scratch_page_resident(
+    tmp_path: Path,
+) -> None:
+    """A Hybrid's decoded Overflow and placed crossovers are files in its staging (#593), and
+    the Dense pass's fit starts with none of their pages resident (#593 review): placement
+    and the checks of every cell read them a window at a time, and a band gathers its own
+    crossovers' observations and releases them. Mapped once instead, every page placement
+    touched stayed resident, file-backed memory the worker pool counts: 24 MiB for 1,048,576
+    associations, a crossover every 400 variants faulting in every page of every column.
+    The probe's instrument is checked first: one column mapped and read whole is resident,
+    nearly every page, and released with its mapping."""
+    import dataclasses
+    import gc
+
+    from opengwasdb.layouts.hybrid.complete import _ColumnFiles, _Crossovers, _SourceOverflow
+    from opengwasdb.store_reader.encoding.plan import (
+        EncodingMeasurements,
+        NGridEncoding,
+        StoreEncoding,
+    )
+
+    n_analyses, per, every = 64, 16_384, 400
+    scratch = tmp_path / ".overflow-scratch"
+    scratch.mkdir()
+    files = _ColumnFiles(scratch / "overflow", carries_n=True)
+    for a in range(n_analyses):
+        files.add(np.arange(per, dtype=np.int32), np.full(per, 2.0), np.full(per, 0.1),
+                  np.full(per, 0.3), np.full(per, 1_000.0 + a))
+    variant_index, z, se, eaf, n = files.columns()
+    total = n_analyses * per
+    assert total == 1_048_576 and len(variant_index) == len(n) == total
+    on_disk = sum(f.stat().st_size for f in (scratch / "overflow").iterdir())
+    assert on_disk == 24 * total, "fixture: 24 bytes an association"
+    # The instrument: a column mapped and read whole is resident, then released with it.
+    whole = np.memmap(scratch / "overflow" / "n.bin", dtype=np.float64, mode="r")
+    assert float(whole.sum()) > 0
+    assert _scratch_mappings(str(scratch))[1] >= 0.9 * 8 * total, "fixture: smaps sees it"
+    del whole
+    gc.collect()
+    assert _scratch_mappings(str(scratch))[1] <= 64 * 1024, "fixture: released with it"
+
+    overflow = _SourceOverflow(
+        offsets=np.arange(n_analyses + 1) * per, variant_index=variant_index, z=z, se=se,
+        eaf=eaf, n_analyses=n_analyses, vi_to_key={v: f"1:{v + 1}:A:G" for v in range(per)},
+        source_key_by_key={}, rsid_by_alid={}, n=n,
+    )
+    encoding = dataclasses.replace(
+        StoreEncoding.decide(EncodingMeasurements(n_analyses=n_analyses)),
+        n_grid=NGridEncoding(tuple(range(n_analyses))))
+    crossing = range(0, per, every)
+    cells = _Crossovers(overflow, encoding, scratch).place(
+        {f"1:{v + 1}:A:G": 100_000 + v for v in crossing})
+    assert len(cells) == n_analyses * len(crossing)
+    # The Dense pass's checks of every cell before its fit (`_placed_crossovers`,
+    # `_require_crossover_sizes`), then the fit's entry: nothing of the scratch resident.
+    for part in cells.chunks():
+        columns = cells.columns[part]
+        assert (cells.rows[part] >= 100_000).all() and (columns < n_analyses).all()
+        assert (cells.n_columns[part] == columns).all()
+    assert _scratch_mappings(str(scratch))[1] <= 64 * 1024, _scratch_mappings(str(scratch))
+    # A band gathers its own crossovers' observations, and holds none of the files after.
+    band = cells.within(100_000, 100_000 + per // 2)
+    assert len(band) == n_analyses * len(range(0, per // 2, every))
+    observed = cells.observed(band)
+    assert observed.n.tolist() == (1_000.0 + cells.columns[band]).tolist()
+    assert observed.z.tolist() == [2.0] * len(band)
+    assert _scratch_mappings(str(scratch))[1] <= 64 * 1024, _scratch_mappings(str(scratch))
+
+
+@pytest.mark.parametrize("aborted", [False, True], ids=["completed", "aborted"])
+def test_a_scratch_file_that_cannot_be_removed_is_never_published(
+    tiny_world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aborted: bool,
+) -> None:
+    """A Hybrid completion publishes only once its scratch -- the decoded Overflow and the
+    placed crossovers -- is removed from its staging (#593 review): a file that cannot be
+    removed fails the completion, and nothing is published, never a release carrying a
+    decoded column. Work that failed already keeps its own error: the cleanup's is not
+    raised over it."""
+    import errno
+
+    from benchmarks._hybrid_world import not_imputed
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    unlink = os.unlink
+    refused: list[str] = []
+
+    def failing_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(os.fspath(path)).name == "z.bin":
+            refused.append(os.fspath(path))
+            raise OSError(errno.EIO, "injected", os.fspath(path))
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", failing_unlink)
+    if aborted:
+        def failed(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("the work failed")
+
+        monkeypatch.setattr(hybrid_complete, "_write_shared_tables_and_overflow", failed)
+    dst = tmp_path / "completed"
+    with pytest.raises(RuntimeError if aborted else OSError) as raised:
+        hybrid_complete.complete_hybrid_store(
+            tiny_world.source, dst, PanelSource(tiny_world.panel), CompletionOptions(),
+            byte_genome=tiny_world.genome, dbsnp=tiny_world.dbsnp,
+            not_imputed=not_imputed(tiny_world.workload),
+        )
+    assert refused, "fixture: the scratch's z.bin was to be removed"
+    assert ("the work failed" in str(raised.value)) is aborted
+    assert not dst.exists()
+

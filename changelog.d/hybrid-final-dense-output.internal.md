@@ -8,8 +8,10 @@ refused before any LD block runs. During the LD fit, memory no longer grows with
 number of Overflow associations or crossovers: the decoded Overflow and the placed
 crossovers are written to files in the staged release (about 24 bytes per association
 plus 24 bytes per crossover; for example, about 66 GB for 2.7 billion associations), and
-removed before it is published. Each band finds its own crossovers by Analysis and row,
-and gathers their observations when it writes them.
+removed before it is published. These files are read a window at a time, never kept
+mapped, so none of their pages is resident when the fit starts. If they cannot be removed,
+the completion fails and publishes nothing. Each band finds its own crossovers by Analysis
+and row, and gathers their observations when it writes them.
 `benchmark_hybrid_finalisation.py compare --ticket 593` holds a candidate to the frozen
 baseline on #593's criteria, with the parent's and the band workers' shard write bytes
 apart, and `paired` judges a rerun of the baseline's own code and a candidate's in turn.

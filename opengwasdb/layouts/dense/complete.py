@@ -68,7 +68,7 @@ from opengwasdb.completion.crossover_cells import (
     CrossoverCells,
     CrossoverError,
     CrossoverSource,
-    Observations,
+    Gathered,
     Overwritten,
 )
 from opengwasdb.completion.fill_shards import (
@@ -2408,7 +2408,7 @@ def _replaced(
 
 
 def _coded_crossovers(
-    plan: _BandPlan, rows: np.ndarray, cols: np.ndarray, observed: Observations,
+    plan: _BandPlan, rows: np.ndarray, cols: np.ndarray, observed: Gathered,
 ) -> Encoded:
     """The band's crossovers at ``(rows, cols)``, ``observed``, coded under its codec as
     observations decoded from the Ragged source (`carried`: exact under this plan too,
@@ -2434,7 +2434,7 @@ def _coded_crossovers(
 
 def _patch_codes(
     plan: _BandPlan, codes: dict[str, np.ndarray], local: np.ndarray, cols: np.ndarray,
-    grid_columns: np.ndarray, observed: Observations, encoded: Encoded,
+    grid_columns: np.ndarray, observed: Gathered, encoded: Encoded,
 ) -> None:
     """The band's codes at its crossovers' cells (``local`` rows, ``cols``) made theirs: z,
     SE and EAF codes, no score (code 255, §15.1) and no 0.3 flag, the exact SE beside an

@@ -17,10 +17,11 @@ band's own codes before they were written, and the SEs they wrote, for the Hybri
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+import mmap
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 import numpy as np
 
@@ -31,6 +32,108 @@ class CrossoverError(RuntimeError):
     """The crossovers cannot be written as one observation per cell, once."""
 
 
+_T = TypeVar("_T")
+
+#: How many positions a gather from a `FileColumn` reads before it releases the pages it
+#: touched: what it holds resident of the file is at most this many pages a column.
+GATHER_POSITIONS = 1 << 12
+
+#: What a `FileColumn` read hands its ``read``: ``release(start, stop)``, which drops the
+#: pages of values ``[start, stop)`` from this process's resident memory.
+Release = Callable[[int, int], None]
+
+
+class FileColumn:
+    """``n`` values of ``dtype`` in the file at ``path``, which a Hybrid completion wrote to
+    its staging (#593), read a window at a time and never held mapped (#593 review). A
+    slice is read from the file into memory of its own. Positions are gathered through a
+    mapping that lives only for the gather, in sorted runs of `GATHER_POSITIONS`, each run's
+    pages released before the next: a mapping kept instead would keep every page it touched
+    resident, file-backed memory a worker pool counts, until the fit was over. Every value
+    returned is a copy, so none outlives the mapping it was read through."""
+
+    def __init__(self, path: Path, dtype: type | np.dtype, n: int) -> None:
+        self.path, self.dtype, self.n = Path(path), np.dtype(dtype), int(n)
+        size = self.path.stat().st_size
+        if size != self.n * self.dtype.itemsize:
+            raise CrossoverError(
+                f"{self.path} holds {size:,} bytes, not the {self.n * self.dtype.itemsize:,} "
+                f"its {self.n:,} values take")
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, key: slice | np.ndarray) -> np.ndarray:
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.n)
+            if step != 1:
+                raise TypeError(f"{self.path}: a window is read whole, not every {step}th")
+            return self._read(start, max(start, stop))
+        return self._gather(np.asarray(key))
+
+    def _read(self, start: int, stop: int) -> np.ndarray:
+        if stop == start:
+            return np.zeros(0, dtype=self.dtype)
+        with open(self.path, "rb") as handle:
+            values = np.fromfile(handle, dtype=self.dtype, count=stop - start,
+                                 offset=start * self.dtype.itemsize)
+        if len(values) != stop - start:
+            raise CrossoverError(f"{self.path}: values [{start:,}, {stop:,}) read short")
+        return values
+
+    def _gather(self, positions: np.ndarray) -> np.ndarray:
+        if positions.dtype.kind not in "iu":
+            raise TypeError(f"{self.path}: positions of {positions.dtype}, not integers")
+        flat = positions.astype(np.int64).reshape(-1)
+        out = np.empty(flat.size, dtype=self.dtype)
+        if not flat.size:
+            return out.reshape(positions.shape)
+        if flat.min() < 0 or flat.max() >= self.n:
+            outside = int(flat[(flat < 0) | (flat >= self.n)][0])
+            raise IndexError(f"position {outside:,} is outside {self.path}'s {self.n:,} values")
+        order = np.argsort(flat, kind="stable")
+
+        def gathered(values: np.ndarray, release: Release) -> None:
+            for start in range(0, flat.size, GATHER_POSITIONS):
+                run = order[start:start + GATHER_POSITIONS]
+                out[run] = values[flat[run]]
+                release(int(flat[run[0]]), int(flat[run[-1]]) + 1)
+
+        self.with_mapping(gathered)
+        return out.reshape(positions.shape)
+
+    def with_mapping(self, read: Callable[[np.ndarray, Release], _T]) -> _T:
+        """``read`` of the column mapped, with a `Release` for the pages it is done with;
+        the mapping is closed when ``read`` returns, every page it touched released with
+        it. A value ``read`` keeps a view of, which would read a closed mapping, is refused
+        (`BufferError`)."""
+        if not self.n:
+            return read(np.zeros(0, dtype=self.dtype), lambda start, stop: None)
+        with open(self.path, "rb") as handle:
+            mapping = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+        itemsize, page = self.dtype.itemsize, mmap.PAGESIZE
+
+        def release(start: int, stop: int) -> None:
+            first = start * itemsize // page * page
+            last = min(len(mapping), -(-stop * itemsize // page) * page)
+            if last > first:
+                mapping.madvise(mmap.MADV_DONTNEED, first, last - first)
+
+        values = np.frombuffer(mapping, dtype=self.dtype, count=self.n)
+        try:
+            result = read(values, release)
+        except BaseException:
+            del values
+            raise
+        del values
+        mapping.close()
+        return result
+
+
+#: A column a crossover's cell or observation is read from: in memory, or a `FileColumn`.
+Column = np.ndarray | FileColumn
+
+
 @dataclass(frozen=True)
 class Observations:
     """Observations held in arrays a crossover names by position: ``z``, ``se`` and ``eaf``
@@ -38,22 +141,34 @@ class Observations:
     no N is kept). A Hybrid's are its decoded Overflow's own columns, files it reads for the
     Overflow rebuild anyway: nothing is copied until a band gathers its own (`at`)."""
 
-    z: np.ndarray
-    se: np.ndarray
-    eaf: np.ndarray
-    n: np.ndarray | None = None
+    z: Column
+    se: Column
+    eaf: Column
+    n: Column | None = None
 
     def __len__(self) -> int:
         return len(self.z)
 
-    def at(self, positions: np.ndarray) -> Observations:
+    def at(self, positions: np.ndarray) -> Gathered:
         """The observations at ``positions``, gathered: a band's, when it writes them."""
-        def gathered(values: np.ndarray) -> np.ndarray:
+        def gathered(values: Column) -> np.ndarray:
             return np.asarray(values[positions], dtype=np.float32)
 
         n = (np.full(len(positions), np.nan) if self.n is None
              else np.asarray(self.n[positions], dtype=np.float64))
-        return Observations(gathered(self.z), gathered(self.se), gathered(self.eaf), n)
+        return Gathered(gathered(self.z), gathered(self.se), gathered(self.eaf), n)
+
+
+@dataclass(frozen=True)
+class Gathered:
+    """One band's crossovers' observations, gathered into memory (`Observations.at`):
+    ``z``, ``se`` and ``eaf`` as ``float32`` and ``n`` as ``float64``, NaN where one holds
+    none."""
+
+    z: np.ndarray
+    se: np.ndarray
+    eaf: np.ndarray
+    n: np.ndarray
 
 
 #: How many cells a whole-set check of `CrossoverCells` takes at once (`chunks`).
@@ -72,10 +187,10 @@ class CrossoverCells:
     may be files' (`CrossoverSpill`): a band reads only its own (`within`), and the
     observations are gathered a band at a time, as the band writes them (`observed`)."""
 
-    rows: np.ndarray
-    columns: np.ndarray
-    n_columns: np.ndarray
-    positions: np.ndarray
+    rows: Column
+    columns: Column
+    n_columns: Column
+    positions: Column
     observations: Observations
     #: ``(analysis, start, stop)`` per Analysis holding a crossover, ``int64`` by 3.
     spans: np.ndarray
@@ -109,18 +224,25 @@ class CrossoverCells:
     def within(self, r0: int, r1: int) -> np.ndarray:
         """The indexes of the cells of rows ``[r0, r1)``, one band's, in row order and, in
         a row, Analysis order: found in each Analysis's run by its rows, which ascend."""
-        found = []
-        for _, start, stop in self.spans:
-            run = self.rows[start:stop]
-            lo, hi = (int(start) + int(np.searchsorted(run, r, side="left")) for r in (r0, r1))
-            if hi > lo:
-                found.append(np.arange(lo, hi, dtype=np.int64))
+        def bounds(rows: np.ndarray, release: Release) -> list[np.ndarray]:
+            found = []
+            for _, start, stop in self.spans.tolist():
+                run = rows[start:stop]
+                lo, hi = (start + int(np.searchsorted(run, r, side="left")) for r in (r0, r1))
+                del run
+                release(start, stop)
+                if hi > lo:
+                    found.append(np.arange(lo, hi, dtype=np.int64))
+            return found
+
+        found = (self.rows.with_mapping(bounds) if isinstance(self.rows, FileColumn)
+                 else bounds(self.rows, lambda start, stop: None))
         if not found:
             return np.zeros(0, dtype=np.int64)
         at = np.concatenate(found)
         return at[np.lexsort((self.columns[at], self.rows[at]))]
 
-    def observed(self, at: np.ndarray) -> Observations:
+    def observed(self, at: np.ndarray) -> Gathered:
         """The observations of the cells ``at`` (one band's), gathered now."""
         return self.observations.at(self.positions[at])
 
@@ -202,8 +324,9 @@ class CrossoverSpill:
         self._last = (int(columns[-1]), int(rows[-1]))
 
     def cells(self) -> CrossoverCells:
-        """The cells written, read back from their files, never into memory whole."""
-        arrays = {name: _mapped(self.directory / f"{name}.bin", dtype, self._n)
+        """The cells written, read back from their files a window at a time, never into
+        memory whole nor held mapped (`FileColumn`)."""
+        arrays = {name: FileColumn(self.directory / f"{name}.bin", dtype, self._n)
                   for name, dtype in self._FIELDS}
         stops = np.cumsum([self._counts[a] for a in sorted(self._counts)], dtype=np.int64)
         spans = np.stack([np.array(sorted(self._counts), dtype=np.int64),
@@ -211,14 +334,6 @@ class CrossoverSpill:
                          axis=1) if self._counts else np.zeros((0, 3), dtype=np.int64)
         return CrossoverCells(arrays["rows"], arrays["columns"], arrays["n_columns"],
                               arrays["positions"], self.observations, spans.astype(np.int64))
-
-
-def _mapped(path: Path, dtype: type, n: int) -> np.ndarray:
-    """``n`` values of ``dtype`` in the file at ``path``, mapped read-only (none for none: an
-    empty file cannot be mapped)."""
-    if n == 0:
-        return np.zeros(0, dtype=dtype)
-    return np.memmap(path, dtype=dtype, mode="r", shape=(n,))
 
 
 def _require_one_a_cell(rows: np.ndarray, columns: np.ndarray) -> None:
@@ -288,6 +403,7 @@ def _summed(
 
 
 __all__ = [
-    "CELL_CHUNK", "CrossoverCells", "CrossoverError", "CrossoverSource", "CrossoverSpill",
-    "Observations", "Overwritten",
+    "CELL_CHUNK", "GATHER_POSITIONS", "Column", "CrossoverCells", "CrossoverError",
+    "CrossoverSource", "CrossoverSpill", "FileColumn", "Gathered", "Observations", "Overwritten",
+    "Release",
 ]

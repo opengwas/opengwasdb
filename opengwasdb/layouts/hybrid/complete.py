@@ -67,8 +67,10 @@ from opengwasdb.completion.checkpoint import (
     source_identity,
 )
 from opengwasdb.completion.crossover_cells import (
+    Column,
     CrossoverCells,
     CrossoverSpill,
+    FileColumn,
     Observations,
     Overwritten,
 )
@@ -215,17 +217,17 @@ class _SourceOverflow:
     """
 
     offsets: np.ndarray
-    variant_index: np.ndarray
-    z: np.ndarray
-    se: np.ndarray
-    eaf: np.ndarray
+    variant_index: Column
+    z: Column
+    se: Column
+    eaf: Column
     n_analyses: int
     vi_to_key: dict[int, str]
     source_key_by_key: dict[str, str | None]
     rsid_by_alid: dict[str, str]
     #: Each association's stored N (NaN where it holds none), or None where the source's
     #: Overflow keeps no `n` plane (ADR 0117): carried through the rebuild and the fold.
-    n: np.ndarray | None = None
+    n: Column | None = None
     #: What the Dense pass reads of these associations, taken in the one decode (#593).
     record: _OverflowRecord = field(default_factory=lambda: _OverflowRecord(None, None))
 
@@ -604,15 +606,21 @@ _OVERFLOW_SCRATCH = ".overflow-scratch"
 def _overflow_scratch(staged: Path) -> Iterator[Path]:
     """A directory in the staged release for the files the Overflow's decode and the
     crossovers' placement write, so that nothing one an association or a crossover is held
-    in memory through the Dense pass's fit; removed, whatever happens, once the Overflow is
-    rebuilt. A resume decodes the source again into its own staging: nothing here outlives
-    the run that wrote it, and nothing in a checkpoint names it."""
+    in memory through the Dense pass's fit; removed once the Overflow is rebuilt. Its files
+    are read a window at a time and never held mapped (`FileColumn`), so nothing is open
+    when it is removed. A file that cannot be removed fails the completion before anything
+    is published, never a release carrying a decoded column (#593 review); work that failed
+    already keeps its own error, the staging discarded whole. A resume decodes the source
+    again into its own staging: nothing here outlives the run that wrote it, and nothing in
+    a checkpoint names it."""
     scratch = staged / _OVERFLOW_SCRATCH
     scratch.mkdir()
     try:
         yield scratch
-    finally:
+    except BaseException:
         shutil.rmtree(scratch, ignore_errors=True)
+        raise
+    shutil.rmtree(scratch)
 
 
 def _carry_admission_counts(source: Path, staged: Path) -> None:
@@ -749,11 +757,11 @@ class _OverflowColumns:
     reads of them (`record`), all from one windowed decode."""
 
     offsets: np.ndarray
-    variant_index: np.ndarray
-    z: np.ndarray
-    se: np.ndarray
-    eaf: np.ndarray
-    n: np.ndarray | None
+    variant_index: Column
+    z: Column
+    se: Column
+    eaf: Column
+    n: Column | None
     used: set[int]
     record: _OverflowRecord
 
@@ -794,8 +802,7 @@ def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _Ove
     if columns.n_rows != total:
         raise HybridCompletionError(
             f"{src}: the Overflow's windows read {columns.n_rows:,} associations of {total:,}")
-    variant_index, z, se, eaf, n = columns.mapped()
-    return _OverflowColumns(offsets, variant_index, z, se, eaf, n, used, summary.record())
+    return _OverflowColumns(offsets, *columns.columns(), used, summary.record())
 
 
 class _OverflowSummary:
@@ -850,13 +857,11 @@ class _ColumnFiles:
                 column.tofile(handle)
         self.n_rows += len(variant_index)
 
-    def mapped(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-        arrays = {
-            name: (np.memmap(self.directory / f"{name}.bin", dtype=dtype, mode="r",
-                             shape=(self.n_rows,))
-                   if self.n_rows else np.zeros(0, dtype=dtype))
-            for name, dtype in self.dtypes.items()
-        }
+    def columns(self) -> tuple[Column, Column, Column, Column, Column | None]:
+        """The columns written, each read back a window at a time (`FileColumn`): none held
+        mapped, so none of their pages stays resident through the fit (#593 review)."""
+        arrays = {name: FileColumn(self.directory / f"{name}.bin", dtype, self.n_rows)
+                  for name, dtype in self.dtypes.items()}
         return (arrays["variant_index"], arrays["z"], arrays["se"], arrays["eaf"],
                 arrays.get("n"))
 

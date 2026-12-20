@@ -1628,8 +1628,13 @@ peak scratch at most 97 MiB; the longest invocation 169 s.
 once, in windows: the largest stored N, and a legacy source's (no recorded floors)
 Overflow MAF floors, are taken in that decode, and the decoded columns and placed
 crossovers go to files under the staged release (`.overflow-scratch`, about 24 bytes an
-association and 24 a crossover, removed before publication and by a resume's fresh
-staging) rather than staying in memory through the LD fit. `counting_source_reads(source)`
+association and 24 a crossover) rather than staying in memory through the LD fit. The files
+are read a window at a time and never held mapped (`FileColumn`; #593 review): a gather maps
+a file only for itself and releases its pages a run of 4,096 positions at a time, so none
+of their pages is resident as the fit starts, where a mapping kept would have left all of
+them (24 MiB for 1,048,576 associations, 96 MiB for 4,194,304). The scratch must be removed
+before the staging is published: a file that cannot be removed fails the completion, and a
+completion that already failed keeps its own error. `counting_source_reads(source)`
 counts a source's cells read by component (`overflow`, `dense`, root), plane and phase
 (`READ_PHASES`); the tests hold a modern and a legacy source to one Overflow decode, and
 the Dense grid floor pass to legacy sources only. A diagnostic run of 6f43c7e1 (one

@@ -3465,7 +3465,10 @@ with no `n` grid column, or a crossover on a row the source's Dense grid holds, 
 before the fit), and each band write writes its crossovers' cells in the one write of its
 shards; the pass then builds the Dense Top-Hit Index and counts once, from the final
 cells. Before #593 the Hybrid folded them in afterwards, rewriting each touched shard
-and building the index a second time; the release is the same.
+and building the index a second time; the release is the same. The decoded Overflow and the
+placed crossovers are kept as files in the staging, outside the release, read a window at a
+time; the staging is published only once they are removed, and a completion that cannot
+remove them fails, publishing nothing.
 
 The one exception is an association whose SE is above 65,504 (§15, issue #338),
 which only a source before format 0.2.3 holds. Completion does not carry it: a
