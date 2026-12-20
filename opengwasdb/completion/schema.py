@@ -18,6 +18,18 @@ COMPLETION_QUALITY_COLUMNS = frozenset(
 #: table has none, so a 0.3 completion's `index.sqlite` is unchanged.
 N_BELOW_FLOOR = "n_below_floor"
 
+#: A Hybrid Dense Component's `provenance.completion.crossover_overwritten` (spec §12): per
+#: Analysis, the attempts its crossover overwrote, as `hybrid.complete` writes them, and
+#: written nowhere else. A scored (0.4.0) completion adds `N_BELOW_FLOOR` (#565).
+CROSSOVER_OVERWRITTEN = "crossover_overwritten"
+CROSSOVER_PARTS = ("n_imputed", "n_missing")
+
+
+def crossover_parts(*, scored: bool) -> tuple[str, ...]:
+    """The counts a crossover record holds: `CROSSOVER_PARTS`, and `N_BELOW_FLOOR` where
+    the completion scored its fills (`r2_pred`, 0.4.0)."""
+    return (*CROSSOVER_PARTS, N_BELOW_FLOOR) if scored else CROSSOVER_PARTS
+
 
 @dataclass(frozen=True)
 class CompletionQualityRollup:

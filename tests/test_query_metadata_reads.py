@@ -24,14 +24,21 @@ from typing import Any
 
 import numpy as np
 import pytest
-from test_hybrid_build import HG19_POS_1, HG19_POS_2, HG19_POS_3, _panel, make_manifest, make_vcf
+from test_hybrid_build import (
+    HG19_POS_1,
+    HG19_POS_2,
+    HG19_POS_3,
+    HG38_ALID_2,
+    _panel,
+    make_manifest,
+    make_vcf,
+)
 from test_ragged_build_ssf import _make_fixture
 from zarr.storage import LocalStore
 
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.query import query_store
-from opengwasdb.store_reader.facade import _ragged_top_hits
 from tests.ssf_builds import build_ragged_from_ssf
 
 #: Store keys that hold Zarr metadata rather than chunk bytes, v2 and v3.
@@ -148,17 +155,13 @@ def test_a_repeated_query_reads_no_metadata(
         assert empty == [], f"every shape must return rows for this to mean anything: {empty}"
         assert len(warm["top_hits"]["z"]) >= 2, "fixture must have several top hits"
         if layout == "hybrid":
-            overflow = _ragged_top_hits(
-                query._top_hits,
-                query._overflow,
-                query._csr,
-                _THRESHOLD,
-                None,
-                observed_only=False,
-                with_n=False,
-                source="the Overflow",
-            )
-            assert len(overflow["z"]) > 0, "hybrid fixture must have overflow hits too"
+            # The Overflow holds what is off the Dense panel, so a hit on a variant the
+            # build's panel leaves out is an Overflow hit -- read from the public answer.
+            panel = set((tmp_path / "panel.txt").read_text(encoding="utf-8").split())
+            assert HG38_ALID_2 not in panel, "the off-panel variant must be off the panel"
+            variants = query.variants_table()
+            hit_alids = {variants[int(i)]["alid"] for i in warm["top_hits"]["variant_index"]}
+            assert hit_alids - panel == {HG38_ALID_2}, "hybrid fixture must have overflow hits too"
         with _metadata_reads(monkeypatch) as reads:
             again = {name: call() for name, call in calls.items()}
         assert reads == []
