@@ -423,7 +423,7 @@ def test_nothing_is_recorded_once_the_package_is_not_the_code_this_process_loade
     to another revision -- a finalisation is neither opened, begun, nor any unit of it
     recorded, nor its release published: what the process wrote is not what its files say,
     nor what a record bound to their digest would claim (#594 review). Put back as it was,
-    the run goes on."""
+    the run goes on. Nor is the code's digest read from them."""
     from opengwasdb.completion import hybrid_checkpoint as hc
 
     package = tmp_path / "package"
@@ -456,7 +456,11 @@ def test_nothing_is_recorded_once_the_package_is_not_the_code_this_process_loade
     first = Finalisation(other, work, RunLock(other))
     with pytest.raises(hc.ImplementationChanged, match=switched):
         first.begin({"package": "x"}, {})
-    assert not (first.dir / hc.RECORD).exists() and not (first.dir / "dense_merge.json").exists()
+    assert not first.dir.exists()
+    # Nor is the code's digest taken from files that are not the code running.
+    monkeypatch.setattr(hc, "implementation", hc.implementation.__wrapped__)
+    with pytest.raises(hc.ImplementationChanged, match=switched):
+        hc.implementation()
     resumed = Finalisation(fin.checkpoint, work, RunLock(fin.checkpoint))
     resumed.claimed()
     with pytest.raises(hc.ImplementationChanged, match=switched), resumed.retained():

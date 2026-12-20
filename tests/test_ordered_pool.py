@@ -276,7 +276,8 @@ def test_a_pool_s_workers_live_as_long_as_the_thread_that_made_it() -> None:
     """The kernel kills a worker when the *thread* that forked it exits (#594 review), so a
     pool forks its workers as it is made, on the making thread, not at the first submit
     wherever that falls: a first submit from a thread that has since exited leaves the
-    pool working for the thread that made it and holds it."""
+    pool working for the thread that made it and holds it. One a thread makes and closes
+    leaves the process's SIGINT handler alone."""
     import threading
 
     from opengwasdb.build.ordered_pool import fork_pool
@@ -289,6 +290,22 @@ def test_a_pool_s_workers_live_as_long_as_the_thread_that_made_it() -> None:
         assert first and first[0] != os.getpid(), "fixture: the helper's submit ran"
         # Each worker still answers, after the helper that first submitted has exited.
         assert len({pool.submit(os.getpid).result() for _ in range(8)} - {os.getpid()}) >= 1
+    # A pool made and closed on a thread of its own is that thread's alone: the process's
+    # Ctrl-C, which only its main thread takes, is left as it was (#594 review).
+    handler = signal.getsignal(signal.SIGINT)
+    failures: list[BaseException] = []
+
+    def on_a_thread() -> None:
+        try:
+            with fork_pool(2) as own:
+                own.submit(int).result()
+        except BaseException as exc:
+            failures.append(exc)
+
+    thread = threading.Thread(target=on_a_thread)
+    thread.start()
+    thread.join()
+    assert failures == [] and signal.getsignal(signal.SIGINT) is handler
 
 
 def stopped(child: Any, workers: Iterable[int], fds: Iterable[int]) -> None:
