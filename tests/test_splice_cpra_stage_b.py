@@ -334,6 +334,46 @@ def test_a_deferred_proof_splices_without_proving_and_prove_only_proves_it_later
                     assert reason not in refused.output, "the raw form is split or styled"
 
 
+def test_a_source_amended_as_the_last_fingerprint_walk_ends_is_refused(
+    completed_hybrid: Path, study: tuple[Path, ...], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The last check before a 0.4.0 splice publishes, or `--prove-only` passes, is each
+    input's manifests as the splice first read them, after every fingerprint walk (#597):
+    a fact amended into SOURCE as the last walk ends, once that walk has read its
+    manifest, refuses both, and the deferred write publishes nothing, never a release
+    whose lineage names the fingerprint of the release before it."""
+    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.store.open import open_store
+
+    source = completed_hybrid.resolve()
+    written = tmp_path / "written"
+    args = ["splice-release", str(completed_hybrid), "--drop", "extra",
+            "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table")]
+    ordinary = CliRunner().invoke(app, [*args[:2], str(written), *args[2:], "--defer-proof"])
+    assert ordinary.exit_code == 0, (ordinary.output, ordinary.exception)
+    real = splice.release_fingerprint
+    for mode, destination in (("--prove-only", written), ("--defer-proof", tmp_path / "out")):
+        walks: list[str] = []
+
+        def amended_as_it_ends(path: Any, _mode: str = mode, _walks: list[str] = walks) -> Any:
+            walked = real(path)
+            if Path(path).resolve() == source:
+                _walks.append(str(path))
+                if len(_walks) == 2:  # the plan's, then the last one's
+                    open_store(source).amend_provenance({"catalogue": {"amended": _mode}})
+            return walked
+
+        with monkeypatch.context() as patched:
+            patched.setattr(splice, "release_fingerprint", amended_as_it_ends)
+            result = CliRunner().invoke(app, [*args[:2], str(destination), *args[2:], mode])
+        assert len(walks) == 2, "SOURCE was amended as the last walk ended"
+        assert result.exit_code == 1, (mode, result.output)
+        assert "SOURCE's manifest.json changed after the splice first read it" in " ".join(
+            result.stderr.split()), (mode, result.stderr)
+    assert not (tmp_path / "out").exists(), "nothing published"
+
+
 def test_dropping_an_analysis_with_a_fill_left_out_for_its_se_keeps_the_failures_right(
     study: tuple[Path, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

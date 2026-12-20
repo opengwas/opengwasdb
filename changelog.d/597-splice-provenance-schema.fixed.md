@@ -43,6 +43,13 @@ is refused as soon as a check that reopens an input has run, before the add's ch
 the write stamps the join, where one made after the copy rebuilt every post step and, with
 the proof run, proved and validated a release before it was refused; and by `--prove-only`
 once its post-step inputs are checked, where it proved and validated the release first,
-hours on a real Store. A null Dense `completion`
+hours on a real Store. At 0.4.0 the manifest check is also the very last step, after the
+fingerprint walks: an amendment made once the last walk had read SOURCE's manifest
+published the release under the fingerprint before it. A legacy add's dispute records,
+in the planned join, the merged axis and a drop's stated record, are read from the
+manifests as first read, not reopened; and a 0.4.0 add's pins are judged by the
+Increment build's own attestation check on those manifests and the splice's
+fingerprint, where it reopened SOURCE and inventoried it a second time. A null Dense
+`completion`
 in either input is refused by name before planning reads it, where `--plan` raised a raw
 `TypeError` (SOURCE) or `AttributeError` (the Increment).

@@ -5445,15 +5445,20 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   it. The plan's checks, the join and the lineage's `source_fingerprint` are of those
   manifests: every planning decision reads them, typed, never the files again (an
   Increment's schema and indexed records beside SOURCE's, the pins, the planes, the
-  names, the Admission rules). A manifest of either input changed since they were read is
-  refused as soon as a check of another owner's has read that input again (the reader's
-  own, as it opens each input; for a 0.4.0 add, the Increment build's reading of SOURCE
-  for its pins), before anything is judged on it; as the plan ends and again once the post
-  steps' inputs are checked, before anything is staged (`--plan` included); as the write
-  stamps the join, once each manifest's join is held to the staged copy and before the
-  post steps rebuild anything or a proof begins; by `--prove-only` once its post steps'
-  inputs are checked, before its proof begins; and again as the last step before it
-  publishes, at every format and whether or not its proof is deferred. A manifest counts
+  names and the dispute records the join and the merge carry, the Admission rules). A
+  0.4.0 add's pins are the Increment build's own check of SOURCE and its attestation
+  (`IncrementTarget`), judged on those manifests and on the fingerprint the splice took
+  after reading them, so SOURCE is not read or inventoried a second time for them. A
+  manifest of either input changed since they were read is refused as soon as the
+  reader's own checks have opened that input again, before anything is judged on it; as
+  the plan ends and again once the post steps' inputs are checked, before anything is
+  staged (`--plan` included); as the write stamps the join, once each manifest's join is
+  held to the staged copy and before the post steps rebuild anything or a proof begins;
+  by `--prove-only` once its post steps' inputs are checked, before its proof begins; and
+  at the end, at every format and whether or not its proof is deferred, before the splice
+  publishes or `--prove-only` passes, and at 0.4.0 again as the very last check, after
+  the reference files and both fingerprint walks, so a fact recorded once a walk has read
+  the manifest it changes is refused too. A manifest counts
   as changed when its bytes differ, when it is gone, or when its file is not the one read
   (its device, inode, size, mtime or ctime differ): an in-place writer that writes the
   same bytes back, as rebuilding the Clumps does (§18.1), still replaces the file. So a

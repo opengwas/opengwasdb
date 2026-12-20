@@ -101,19 +101,14 @@ class HeldRelease(OpenGWASDBStore):
     #597): its `manifest` and its Dense Component's are those records, typed, never the
     files read again, so every check of the plan -- the Increment's schema and its indexed
     records beside SOURCE's, the pins, the planes, the names -- judges the release the join
-    is made from. Its arrays and tables are the release's own files. `require_as_read`
-    holds the input to those manifests, for a check of another owner's that reads the
-    release again (`IncrementTarget.open`)."""
+    is made from. Its arrays and tables are the release's own files. Build's owner judges
+    SOURCE's pins on it too (`IncrementTarget.of`), never on a second reading."""
 
     held_dense: OpenGWASDBStore = field(kw_only=True, repr=False, compare=False)
-    as_read: Callable[[], None] = field(kw_only=True, repr=False, compare=False)
 
     def dense_component(self) -> OpenGWASDBStore:
         self._require_hybrid()
         return self.held_dense
-
-    def require_as_read(self) -> None:
-        self.as_read()
 
 
 @dataclass(frozen=True)
@@ -138,18 +133,20 @@ def plan_add(
     increment_table: AnalysesTable,
     drop: Sequence[str],
     record: Mapping[str, Any] | None,
+    source_fingerprint: Mapping[str, Any],
 ) -> AddSide:
     """The add's refusals (§1, §3), in the order a request meets them; the Increment
     itself is already opened by `splice._refuse_increment` (the version gate, the scope,
     the panel identity). Each input is its manifests as the splice first read them
-    (`HeldRelease`)."""
+    (`HeldRelease`), and ``source_fingerprint`` SOURCE's as the splice took it."""
     ids = tuple(row["analysis_id"] for row in increment_table.rows)
     held = {row["analysis_id"] for row in source_rows}
     _refuse_unnamed_replace(ids, held, drop)
     _refuse_uncarried_records(source, increment, ProvenanceSide(INCREMENT, ids, adding=True),
                               len(source_rows))
     is_cpra = source.manifest.format_version == CPRA_FORMAT_VERSION
-    pins, found = _input_pins(source, increment, record, source_rows, ids, is_cpra=is_cpra)
+    pins, found = _input_pins(source, increment, record, source_rows, ids,
+                              source_fingerprint, is_cpra=is_cpra)
     if not found:
         found.extend(_pins(source, increment, pins, is_cpra=is_cpra))
         found.extend(_planes(source, increment))
@@ -185,11 +182,12 @@ def _refuse_uncarried_records(
 
 def _input_pins(
     source: HeldRelease, increment: HeldRelease, record: Mapping[str, Any] | None,
-    source_rows: Sequence[Mapping[str, str]], ids: Sequence[str], *, is_cpra: bool,
+    source_rows: Sequence[Mapping[str, str]], ids: Sequence[str],
+    source_fingerprint: Mapping[str, Any], *, is_cpra: bool,
 ) -> tuple[SourcePins, list[str]]:
     """Check the build evidence each format's writer actually records."""
     if is_cpra:
-        pins = _cpra_pins(source, increment, record)
+        pins = _cpra_pins(source, increment, record, source_fingerprint)
         return pins, _recorded_cpra_inputs(increment, pins, ids, source.manifest.reference_assembly)
     return _source_pins(source, record, source_rows), _recorded_inputs(increment, ids)
 
@@ -204,20 +202,20 @@ def _recorded_inputs(increment: OpenGWASDBStore, ids: Sequence[str]) -> list[str
 
 def _cpra_pins(
     source: HeldRelease, increment: HeldRelease, record: Mapping[str, Any] | None,
+    fingerprint: Mapping[str, Any],
 ) -> SourcePins:
-    """Use the same source attestation as Build and Completion before joining any CPRAs.
-    Build's owner reads SOURCE again (`IncrementTarget.open`), so SOURCE is held to the
-    manifests the splice read as soon as it has, before its pins judge the Increment."""
+    """Use the same source attestation as Build and Completion before joining any CPRAs,
+    through Build's own owner (`IncrementTarget.of`), judged on SOURCE's manifests as the
+    splice first read them and the fingerprint it took then: never on a second reading,
+    nor a second inventory, of SOURCE (#597)."""
     if increment.manifest.store_id != source.manifest.store_id:
         raise AddRefused("the CPRA Increment's store_id differs from SOURCE")
     try:
         require_joinable(source, increment)
         require_joinable(source.dense_component(), increment.dense_component())
-        target = IncrementTarget.open(source.path, record, cpra=True)
+        return IncrementTarget.of(source, record, cpra=True, fingerprint=fingerprint).pins
     except (KeyError, ValueError) as exc:
         raise AddRefused(str(exc)) from exc
-    source.require_as_read()
-    return target.pins
 
 
 def _recorded_cpra_inputs(

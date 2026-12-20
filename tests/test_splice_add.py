@@ -1330,20 +1330,29 @@ def _prove_case(editable: dict[str, Path], destination: Path, adds: bool) -> Non
 
 
 def _judged(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-    """Every provenance the add's checks judge while ``monkeypatch`` holds: the
-    Increment's schema and its indexed records beside SOURCE's
-    (`refuse_unsupported_provenance`, `_paired_indexed`) and SOURCE's pins
-    (`source_pins`)."""
+    """Every provenance the add's checks and the names' dispute records read while
+    ``monkeypatch`` holds: the Increment's schema and its indexed records beside SOURCE's
+    (`refuse_unsupported_provenance`, `_paired_indexed`), SOURCE's pins (`source_pins`),
+    and each input's `rsid_disputes` as the merge and the joined record read them
+    (`SourceDisputes.of`, `recorded_disputes`), given a release, its manifest's."""
     seen: list[Any] = []
 
     def judging(real: Callable[..., Any]) -> Callable[..., Any]:
         def judged(*args: Any, **kwargs: Any) -> Any:
-            seen.extend(arg for arg in args if isinstance(arg, Mapping))
+            for arg in args:
+                held = getattr(getattr(arg, "manifest", None), "provenance", arg)
+                if isinstance(held, Mapping):
+                    seen.append(held)
             return real(*args, **kwargs)
         return judged
 
     for name in ("refuse_unsupported_provenance", "_paired_indexed", "source_pins"):
         monkeypatch.setattr(splice_add, name, judging(getattr(splice_add, name)))
+    for owner in (splice, splice_add):
+        monkeypatch.setattr(owner, "recorded_disputes", judging(owner.recorded_disputes))
+    real_of = splice_add.SourceDisputes.of
+    monkeypatch.setattr(splice_add.SourceDisputes, "of",
+                        classmethod(lambda _cls, source: judging(real_of)(source)))
     return seen
 
 
@@ -1366,16 +1375,16 @@ GONE = "is gone since the splice first read it"
 #: fact amended into either input's live manifest (`amend_provenance`) while the splice
 #: plans, once SOURCE is fingerprinted, once the Increment is first read, its root manifest
 #: and its Dense Component's, and once the post steps' inputs are verified, a drop's as the
-#: reviewers' (#597), SOURCE's once fingerprinted for an add too, and once the staged copy
-#: no longer reads it, a deferred proof's splice and a proven one's; then SOURCE's
-#: manifests replaced with their own bytes, as the Clumps writer leaves them, and one
-#: gone; last SOURCE amended while
-#: `--prove-only` proves a deferred splice written before it.
+#: reviewers' (#597), SOURCE's once fingerprinted for an add too and once an add's names
+#: are planned, before the join reads its dispute record, and once the staged copy no
+#: longer reads it, a deferred proof's splice and a proven one's; then SOURCE's manifests
+#: replaced with their own bytes, as the Clumps writer leaves them, and one gone; last
+#: SOURCE amended while `--prove-only` proves a deferred splice written before it.
 #: Each case: the input, its manifest, the change, the step it follows (SOURCE's
 #: fingerprint, `release_fingerprint`; the Increment's first refusals, `_refuse_increment`;
-#: the Indexed Subsets' verification, `_pinned_subset_lists`; the plan, `preflight`;
-#: SOURCE's copy, `copy_release`; the stamped manifests' post steps, `_post_steps`),
-#: whether the splice adds, whether it defers its proof, and the refusal.
+#: the Indexed Subsets' verification, `_pinned_subset_lists`; the names, `_union`; the
+#: plan, `preflight`; SOURCE's copy, `copy_release`; the stamped manifests' post steps,
+#: `_post_steps`), whether the splice adds, whether it defers its proof, and the refusal.
 WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]] = {
     "SOURCE amended once fingerprinted, deferred": ("SOURCE", ROOT, _amended,
                                                     "release_fingerprint", False, True, READ),
@@ -1387,6 +1396,8 @@ WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]
                                                 "_refuse_increment", True, True, READ),
     "SOURCE amended once its subsets were verified": ("SOURCE", ROOT, _amended,
                                                       "_pinned_subset_lists", False, True, READ),
+    "SOURCE amended once its names were planned": ("SOURCE", ROOT, _amended, "_union", True,
+                                                   True, READ),
     "SOURCE malformed": ("SOURCE", ROOT, lambda r: _rewrite(r / ROOT, UNCARRIED[
         "keyed id not text"][2]), "preflight", True, False, JOINED),
     "Increment malformed": ("the Increment", DENSE, lambda r: _rewrite(r / DENSE, UNCARRIED[
@@ -1410,7 +1421,8 @@ WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]
 
 #: The steps of the public plan, `preflight`'s post-step inputs included: a change after
 #: one is refused before anything is staged, and by `--plan`.
-PLANNING = frozenset({"release_fingerprint", "_refuse_increment", "_pinned_subset_lists"})
+PLANNING = frozenset({"release_fingerprint", "_refuse_increment", "_pinned_subset_lists",
+                      "_union"})
 
 #: The step after which a change is found as the reader's checks open SOURCE again: refused
 #: then, before the add's checks judge anything.
@@ -1523,7 +1535,8 @@ def test_the_writer_writes_only_the_join_it_planned(
     assert amended, "the change was made"
     assert not any(run.iterdir()), "nothing published, nothing left staged"
     assert not [p for p in judged if p.get("catalogue") == AMENDMENT["catalogue"]], \
-        "the add's checks judge the manifests the splice read, never one amended since"
+        "the add's checks and its names judge the manifests the splice read, never one " \
+        "amended since"
     if hook in REOPENED:
         assert judged == [], "refused before the add's checks judge anything"
 
