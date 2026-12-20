@@ -699,6 +699,10 @@ def _wrapping(ledger: Ledger, label: str, original: Callable[..., Any]) -> Calla
         ledger.counters[f"calls.{label}"] += 1
         with ledger.phase(label):
             result = original(*args, **kwargs)
+        if label == "crossover_placement":
+            # Placement judges no crossover where no variant crosses (#593): none folded.
+            ledger.counters["crossovers_folded"] += 0
+            ledger.counters["crossovers_left_out"] += 0
         if label == "selection":
             ledger.counters["crossovers_folded"] += int(np.count_nonzero(result[0]))
             ledger.counters["crossovers_left_out"] += int(np.sum(result[1]))

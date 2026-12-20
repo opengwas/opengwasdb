@@ -903,6 +903,9 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     report = bench.complete_once(tiny_world, dst, n_workers)
     reference = bench.reference(tiny_world, dst)
     assert bench.reference_problems(reference, "tiny") == []
+    # The decoded Overflow and the placed crossovers were files in the staging, never
+    # published.
+    assert not any(p.name == ".overflow-scratch" for p in dst.rglob("*"))
 
     completion = reference["manifests"]["dense"]["provenance"]["completion"]
     overwritten = {key: sum(values) for key, values in completion["crossover_overwritten"].items()}
@@ -943,10 +946,12 @@ def test_every_crossover_is_written_once_in_the_dense_output(
 
 
 def _placed_crossovers_of(
-    n: np.ndarray, *, grid: bool,
+    n: np.ndarray, *, grid: bool, scratch: Path, rows: tuple[int, ...] = (2, 3, 12, 21, 24),
 ) -> tuple[Any, dict[str, int]]:
     """A `_Crossovers` over five Overflow associations of six Analyses, each on the Dense
-    axis, its Ns ``n``; the Dense Component's `n` grid of Analyses 1 and 4, or none."""
+    axis at ``rows``, its Ns ``n``, placing into ``scratch``; the Dense Component's `n` grid
+    of Analyses 1 and 4, or none. The rows ascend as the variants do, as both axes keep one
+    order."""
     import dataclasses
 
     from opengwasdb.layouts.hybrid.complete import _Crossovers, _SourceOverflow
@@ -959,7 +964,6 @@ def _placed_crossovers_of(
     encoding = dataclasses.replace(
         StoreEncoding.decide(EncodingMeasurements(n_analyses=6)),
         n_grid=NGridEncoding((1, 4)) if grid else None)
-    rows = [2, 3, 21, 12, 24]
     overflow = _SourceOverflow(
         offsets=np.array([0, 1, 2, 2, 2, 4, 5]),
         variant_index=np.arange(5, dtype=np.int32),
@@ -970,11 +974,11 @@ def _placed_crossovers_of(
         vi_to_key={k: f"1:{r}:A:G" for k, r in enumerate(rows)},
         source_key_by_key={}, rsid_by_alid={}, n=n,
     )
-    return _Crossovers(overflow, encoding), {f"1:{r}:A:G": r for r in rows}
+    return _Crossovers(overflow, encoding, scratch), {f"1:{r}:A:G": r for r in rows}
 
 
 def _wide_overflow(
-    empty: tuple[int, ...], crossing: list[int],
+    empty: tuple[int, ...], crossing: list[int], scratch: Path,
 ) -> tuple[Any, dict[str, int], np.ndarray]:
     """A `_Crossovers` over 40 Analyses of 10,000 Overflow associations each but ``empty``,
     which hold none (their offsets repeat), each Analysis over the same 10,000 variants; the
@@ -999,29 +1003,30 @@ def _wide_overflow(
     encoding = dataclasses.replace(
         StoreEncoding.decide(EncodingMeasurements(n_analyses=n_analyses)), n_grid=None)
     row_of = {f"1:{v + 1}:A:G": 100_000 + v for v in crossing}
-    return _Crossovers(overflow, encoding), row_of, np.repeat(np.arange(n_analyses), sizes)
+    return _Crossovers(overflow, encoding, scratch), row_of, np.repeat(np.arange(n_analyses), sizes)
 
 
 @pytest.mark.parametrize("crossing", [list(range(0, 10_000, 400)), []],
                          ids=["crossovers", "none"])
-def test_placing_crossovers_holds_a_bit_an_association_and_no_observation_copy(
-    crossing: list[int], monkeypatch: pytest.MonkeyPatch,
+def test_placing_crossovers_holds_nothing_one_an_association_or_a_crossover(
+    crossing: list[int], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """Placing a Hybrid's crossovers before the Dense pass's fit makes no array as long as
-    the Overflow -- an Analysis index or a key per association -- and keeps none through the
-    fit but the bit `is_crossover` needs (#593 review): an Overflow of a hundred million
-    associations would otherwise hold gigabytes through every LD block. The cells keep each
-    crossover's position, not a copy of its observation, which its band gathers when it
-    writes it. An Analysis with no association (a repeated offset) leaves every later
-    crossover in its own Analysis, one left out for its SE is counted in its own, and with
-    no crossover nothing is placed."""
+    the Overflow -- an Analysis index, a key or a mask one an association -- and keeps
+    nothing one a crossover in memory through the fit (#593 review): the cells are written
+    to files a chunk at a time, by Analysis and row, and each band finds its own. An
+    Overflow of 2.7 billion associations would otherwise hold tens of gigabytes through
+    every LD block. The cells keep each crossover's position, not a copy of its observation,
+    which its band gathers when it writes it. An Analysis with no association (a repeated
+    offset) leaves every later crossover in its own Analysis, one left out for its SE is
+    counted in its own, and with no crossover nothing is placed."""
     import tracemalloc
 
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
 
     monkeypatch.setattr(hybrid_complete, "_PLACEMENT_CHUNK", 4_096, raising=False)
     empty = (0, 7, 8, 39)
-    crossovers, row_of, analysis_of = _wide_overflow(empty, crossing)
+    crossovers, row_of, analysis_of = _wide_overflow(empty, crossing, tmp_path / "scratch")
     overflow = crossovers.overflow
     total = len(overflow.variant_index)
     expected = np.flatnonzero(np.isin(overflow.variant_index, crossing))
@@ -1038,19 +1043,33 @@ def test_placing_crossovers_holds_a_bit_an_association_and_no_observation_copy(
         retained, peak = (m - before for m in tracemalloc.get_traced_memory())
     finally:
         tracemalloc.stop()
-    order = np.lexsort((analysis_of[expected], overflow.variant_index[expected]))
-    assert cells.rows.tolist() == (100_000 + overflow.variant_index[expected][order]).tolist()
-    assert cells.columns.tolist() == analysis_of[expected][order].tolist()
+    # By Analysis, and within one by row, as the Overflow holds them.
+    assert cells.positions.tolist() == expected.tolist()
+    assert cells.rows.tolist() == (100_000 + overflow.variant_index[expected]).tolist()
+    assert cells.columns.tolist() == analysis_of[expected].tolist()
     selection = crossovers.selected()
-    assert selection.is_crossover.sum() == 36 * len(crossing)
+    assert selection.n_crossing == 36 * len(crossing)
     assert selection.left_out.tolist() == [int(bool(crossing) and a == 9) for a in range(40)]
-    # A bit an association, and 24 bytes a crossover, kept; no index of the whole Overflow.
-    assert retained <= total + 32 * len(cells) + 64 * 1024, retained
-    assert peak <= 2 * total + 64 * len(overflow.vi_to_key) + 64 * len(cells) + 256 * 1024, peak
+    # Nothing one an association or one a crossover kept, nor made but a chunk's: what is
+    # kept is each Overflow variant's completed row (16 bytes) and one an Analysis. A mask
+    # one an association alone would be 360,000 bytes.
+    per_variant = 16 * len(overflow.vi_to_key) + 64 * 1024
+    assert retained <= per_variant, retained
+    assert peak <= 2 * per_variant + 64 * 4_096 + 64 * 1024, peak
+    assert (cells.positions.size == 0 or isinstance(cells.positions, np.memmap)), "a file's"
     assert cells.observations.z is overflow.z and cells.observations.se is overflow.se
-    observed = cells.observed(slice(None))
+    observed = cells.observed(np.arange(len(cells)))
     assert observed.z.tolist() == [2.0] * len(cells)
     assert np.isnan(observed.n).all()
+    # A band finds its own cells, in row order and in a row by Analysis, and no other.
+    if crossing:
+        r0, r1 = 100_000 + crossing[3], 100_000 + crossing[6]
+        band = cells.within(r0, r1)
+        want = [(r, a) for r, a in sorted(zip(cells.rows.tolist(), cells.columns.tolist(),
+                                               strict=True)) if r0 <= r < r1]
+        assert list(zip(cells.rows[band].tolist(), cells.columns[band].tolist(),
+                        strict=True)) == want
+        assert len(want) == 3 * 36
 
 
 @pytest.mark.parametrize(("grid", "n_at", "analysis"), [
@@ -1060,30 +1079,38 @@ def test_placing_crossovers_holds_a_bit_an_association_and_no_observation_copy(
     (True, 4, 5),
 ])
 def test_a_crossover_n_with_no_grid_column_is_refused_by_name_when_placed(
-    grid: bool, n_at: int, analysis: int,
+    grid: bool, n_at: int, analysis: int, tmp_path: Path,
 ) -> None:
     """A crossover holding an N where the Dense Component keeps no column for its Analysis
     would lose it: a HybridCompletionError naming the Analysis, raised as the crossovers are
     placed, which the Dense pass does before any block runs or any plane is written (#592
-    review, #593). Each N the grid keeps goes to its own Analysis's column."""
+    review, #593). Each N the grid keeps goes to its own Analysis's column. Two crossovers of
+    one Analysis whose rows do not ascend as its variants do -- two axes out of one order,
+    which a band's search would miss -- are refused as they are placed."""
+    from opengwasdb.completion.crossover_cells import CrossoverError
     from opengwasdb.layouts.hybrid.complete import HybridCompletionError
 
     n = np.full(5, np.nan)
     n[n_at] = 12_000.0
-    crossovers, row_of = _placed_crossovers_of(n, grid=grid)
+    crossovers, row_of = _placed_crossovers_of(n, grid=grid, scratch=tmp_path / "refused")
     with pytest.raises(HybridCompletionError, match=f"analysis_index {analysis} holds an N"):
         crossovers.place(row_of)
     assert crossovers.selection is None
 
-    kept, row_of = _placed_crossovers_of(np.array([np.nan, 18_000.0, np.nan, 15_000.0, np.nan]),
-                                         grid=True)
+    held = np.array([np.nan, 18_000.0, np.nan, 15_000.0, np.nan])
+    kept, row_of = _placed_crossovers_of(held, grid=True, scratch=tmp_path / "kept")
     cells = kept.place(row_of)
     assert cells.rows.tolist() == [2, 3, 12, 21, 24]
     assert cells.columns.tolist() == [0, 1, 4, 4, 5]
-    assert cells.n_columns.tolist() == [-1, 0, 1, -1, -1]
-    observed = cells.observed(slice(None))
-    assert observed.n is not None and observed.n[1] == 18_000.0 and observed.n[2] == 15_000.0
-    assert observed.z.tolist() == pytest.approx([-4.0, 2.5, 1.5, -1.0, 150.0])
+    assert cells.n_columns.tolist() == [-1, 0, -1, 1, -1]
+    observed = cells.observed(np.arange(len(cells)))
+    assert observed.n is not None and observed.n[1] == 18_000.0 and observed.n[3] == 15_000.0
+    assert observed.z.tolist() == pytest.approx([-4.0, 2.5, -1.0, 1.5, 150.0])
+
+    swapped, row_of = _placed_crossovers_of(
+        held, grid=True, scratch=tmp_path / "swapped", rows=(2, 3, 21, 12, 24))
+    with pytest.raises(CrossoverError, match="Dense row 12, analysis_index 4, or one out of"):
+        swapped.place(row_of)
 
 
 def test_a_crossover_n_is_refused_before_any_block_runs(
@@ -1152,7 +1179,8 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
     with pytest.raises(CrossoverError, match="two crossovers for Dense row 3, analysis_index 1"):
         cells([3, 5, 3], [1, 0, 1])
     two = cells([5, 3], [0, 1])
-    assert two.rows.tolist() == [3, 5]
+    assert (two.rows.tolist(), two.columns.tolist()) == ([5, 3], [0, 1]), "by Analysis"
+    assert two.within(0, 8).tolist() == [1, 0], "a band's in row order"
 
     axis = SimpleNamespace(n_variants=8, n_analyses=2, new_alid_to_idx={},
                            out_to_src=np.array([0, 1, 2, -1, -1, 4, -1, -1]),
@@ -1176,8 +1204,7 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
     held = Observations(*(np.ones(3, dtype=np.float32),) * 3)
     placed = CrossoverCells.of(np.array([6, 3]), np.array([0, 1]), np.full(2, -1),
                                np.array([2, 0]), held)
-    folded = np.array([True, False, True])
-    selection = _Selection(folded, np.zeros(2, dtype=np.int64), placed)
+    selection = _Selection(SimpleNamespace(), 2, np.zeros(2, dtype=np.int64), placed)
     dense = SimpleNamespace(overwritten=dataclasses.replace(record, n_cells=2),
                             alid_to_row={"a": 3, "c": 7})
     with pytest.raises(HybridCompletionError, match="at another row than its band write"):

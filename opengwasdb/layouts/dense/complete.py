@@ -1080,19 +1080,22 @@ def _placed_crossovers(
     if crossovers is None:
         return None
     placed = crossovers.place(axis.new_alid_to_idx)
-    if not len(placed):
-        return placed
-    outside = (placed.rows < 0) | (placed.rows >= axis.n_variants)
-    outside |= (placed.columns < 0) | (placed.columns >= axis.n_analyses)
-    if outside.any():
-        raise CrossoverError(f"{int(outside.sum()):,} crossover(s) placed off the completed grid")
-    sourced = axis.out_to_src[placed.rows] >= 0
-    if sourced.any():
-        row = int(placed.rows[np.flatnonzero(sourced)[0]])
-        raise CrossoverError(
-            f"a crossover falls on completed row {row:,} ({axis.merged_variants[row].alid}), "
-            "which the source's Dense grid holds: the cell would have two owners"
-        )
+    outside = 0
+    for part in placed.chunks():
+        rows, columns = placed.rows[part], placed.columns[part]
+        off = (rows < 0) | (rows >= axis.n_variants) | (columns < 0)
+        outside += int((off | (columns >= axis.n_analyses)).sum())
+    if outside:
+        raise CrossoverError(f"{outside:,} crossover(s) placed off the completed grid")
+    for part in placed.chunks():
+        rows = placed.rows[part]
+        sourced = axis.out_to_src[rows] >= 0
+        if sourced.any():
+            row = int(rows[np.flatnonzero(sourced)[0]])
+            raise CrossoverError(
+                f"a crossover falls on completed row {row:,} ({axis.merged_variants[row].alid}), "
+                "which the source's Dense grid holds: the cell would have two owners"
+            )
     return placed
 
 
@@ -2355,7 +2358,7 @@ def _write_crossovers(
     if crossovers is None:
         return tables, None
     at = crossovers.within(r0, r1)
-    if at.start == at.stop:
+    if not len(at):
         return tables, Overwritten.zeros(plan.n_analyses, residual=plan.codec.plan.se.is_residual)
     rows, cols = crossovers.rows[at], crossovers.columns[at]
     local = rows - r0
@@ -2456,18 +2459,21 @@ def _require_crossover_sizes(plan: _BandPlan) -> None:
     """Each crossover N bound for a column of the `n` grid the bands write, and that column
     its own Analysis's: a column given by another grid would write the N to another
     Analysis, and an N with no grid would be lost."""
-    if plan.crossovers is None:
+    crossovers = plan.crossovers
+    if crossovers is None:
         return
-    held = plan.crossovers.n_columns >= 0
-    if not held.any():
-        return
-    if plan.sample_sizes is None:
-        raise CrossoverError("crossovers hold an N, but the completed grid keeps no n grid")
-    columns = _grid_columns(plan)
-    at = plan.crossovers.n_columns[held]
-    if (at >= len(columns)).any() or (columns[np.minimum(at, len(columns) - 1)]
-                                      != plan.crossovers.columns[held]).any():
-        raise CrossoverError("a crossover's n grid column is not its Analysis's")
+    columns: np.ndarray | None = None
+    for part in crossovers.chunks():
+        held = crossovers.n_columns[part] >= 0
+        if not held.any():
+            continue
+        if plan.sample_sizes is None:
+            raise CrossoverError("crossovers hold an N, but the completed grid keeps no n grid")
+        columns = _grid_columns(plan) if columns is None else columns
+        at = crossovers.n_columns[part][held]
+        if (at >= len(columns)).any() or (columns[np.minimum(at, len(columns) - 1)]
+                                          != crossovers.columns[part][held]).any():
+            raise CrossoverError("a crossover's n grid column is not its Analysis's")
 
 
 def _require_every_crossover_written(plan: _BandPlan, tallies: _BandTallies) -> None:
