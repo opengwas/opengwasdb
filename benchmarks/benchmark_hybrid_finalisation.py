@@ -169,6 +169,125 @@ FIELD_SCOPE = {
 }
 
 
+#: The phases a source read is charged to (`counting_source_reads`): the innermost of these
+#: functions on the reading call's stack, ``other`` for none. The Overflow's one decode and
+#: the summaries it carries (#593), the pre-passes a source before #568 needs, and every
+#: later phase that could read the source again.
+READ_PHASES: tuple[str, ...] = (
+    "_read_source_overflow", "_overflow_floors", "sequence_largest_sample_sizes",
+    "grid_floors", "grid_largest_sample_sizes", "_carry_admission_counts", "_build_union_axis",
+    "_complete_pending_blocks", "_write_completed_bands", "_finalise_release",
+    "_remap_shared_axis", "_write_shared_tables_and_overflow", "_finalize_completed_hybrid",
+)
+
+
+@dataclass
+class SourceReads:
+    """What this process read of the source release at ``source`` (#593): per component
+    (``overflow``, the root's `data.zarr/ragged`; ``dense``, the Dense Component's grid;
+    ``root``, anything else), plane and phase (`READ_PHASES`), the cells selected and the
+    reads made. A forked band worker's reads are its own process's, never counted here."""
+
+    source: Path
+    cells: dict[tuple[str, str, str], int]
+    calls: dict[tuple[str, str, str], int]
+
+    def by_plane(self, component: str) -> dict[str, int]:
+        """The cells read of each plane of ``component``, every phase summed."""
+        out: dict[str, int] = defaultdict(int)
+        for (where, plane, _), cells in self.cells.items():
+            if where == component:
+                out[plane] += cells
+        return dict(out)
+
+    def phases(self, component: str) -> set[str]:
+        """The phases that read ``component``."""
+        return {phase for where, _, phase in self.cells if where == component}
+
+    def report(self) -> dict[str, dict[str, dict[str, dict[str, int]]]]:
+        """``component -> plane -> phase -> {cells, calls}``."""
+        out: dict[str, Any] = {}
+        for key in sorted(self.cells):
+            component, plane, phase = key
+            out.setdefault(component, {}).setdefault(plane, {})[phase] = {
+                "cells": self.cells[key], "calls": self.calls[key]}
+        return out
+
+
+def _store_root(store: Any) -> Path | None:
+    """The directory a zarr store reads from, through any wrapper; None for another kind."""
+    while store is not None:
+        root = getattr(store, "root", None)
+        if root is not None:
+            return Path(root)
+        store = getattr(store, "_store", None)
+    return None
+
+
+def _source_array(source: Path, store_path: Any) -> tuple[str, str] | None:
+    """``(component, plane)`` of the array ``store_path`` names, None outside ``source``."""
+    root = _store_root(getattr(store_path, "store", None))
+    if root is None:
+        return None
+    path = (root / str(getattr(store_path, "path", ""))).resolve()
+    if not path.is_relative_to(source):
+        return None
+    parts = path.relative_to(source).parts
+    if parts[:2] == ("data.zarr", "ragged"):
+        return "overflow", "/".join(parts[2:])
+    if parts[:2] == ("dense", "data.zarr"):
+        return "dense", "/".join(parts[2:])
+    return "root", "/".join(parts)
+
+
+def _read_phase() -> str:
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_name in READ_PHASES:
+            return frame.f_code.co_name
+        frame = frame.f_back  # type: ignore[assignment]
+    return "other"
+
+
+#: The zarr `Array` methods every read goes through, in the reading thread: `__getitem__`
+#: and `oindex` reach these, and the async sink below them runs on zarr's own loop thread,
+#: where the reader's stack is not.
+_SELECTIONS = ("get_basic_selection", "get_orthogonal_selection", "get_coordinate_selection",
+               "get_mask_selection", "get_block_selection")
+
+
+@contextmanager
+def counting_source_reads(source: Path) -> Iterator[SourceReads]:
+    """Count every zarr read of ``source`` this process makes inside the block, at the
+    `zarr.Array` selection methods (`_SELECTIONS`), by component, plane and phase: the cells
+    each returns. For a test or a diagnostic run: the stack walk per read is not free, so
+    the timed protocol runs never count."""
+    import zarr
+
+    reads = SourceReads(Path(source).resolve(), defaultdict(int), defaultdict(int))
+    originals = {name: getattr(zarr.Array, name) for name in _SELECTIONS}
+
+    def recording(real: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(real)
+        def recorded(self: Any, *args: Any, **kwargs: Any) -> Any:
+            found = real(self, *args, **kwargs)
+            where = _source_array(reads.source, self.store_path)
+            if where is not None:
+                key = (*where, _read_phase())
+                reads.cells[key] += int(np.size(found))
+                reads.calls[key] += 1
+            return found
+        return recorded
+
+    for name, real in originals.items():
+        setattr(zarr.Array, name, recording(real))
+    try:
+        yield reads
+    finally:
+        for name, real in originals.items():
+            setattr(zarr.Array, name, real)
+
+
 class Ledger:
     """Exclusive charges per call path, counters, per-path RSS peaks, and each recorded
     shard write's phase. ``writes`` is the Store recorder's list of ``(key, bytes)``,

@@ -3565,7 +3565,8 @@ an interrupted completion discards, and keeps it until the Hybrid is published. 
 SHA-256), the destination, `overwrite` and any `--increment-of`. The floors it binds are the
 whole Analysis's, its Overflow's observations included (§12.2): the source's recorded
 `observed_maf_floor` where it records one (#568), else derived over both components as at
-the start. `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
+the start: the Dense Component's by a pass over its grid, the Overflow's in the Overflow's
+one decode (#593). `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
 checkpoint records, refuses by name a changed Hybrid source, dbSNP file or Increment pin,
 then resumes the Dense pass by the Dense resume's own checks (its component, its Analyses'
 sample sizes and floors, its panel) and from its checkpointed blocks, and
@@ -3598,7 +3599,9 @@ from its `r2_pred` score (§15.1). A 0.3-series completion holds `imputed` and n
 Analysis that keeps per-variant N (§8: a Ragged `n` plane, or a column of a Dense or
 Hybrid Dense Component's `n` grid), whose reference N is the largest N it stores, over
 every component of the release (#587). A completion reads it from the stored codes before
-any block runs, refusing a code that is no sample size, and records each completed
+any block runs, refusing a code that is no sample size (a Hybrid's Overflow's in the one
+windowed decode of its Overflow the completion makes anyway, whose reader refuses such a
+code, never in a pass of its own, #593), and records each completed
 Analysis's reference N as `completion_reference_n` (§7a), a whole count spelt without a
 decimal point: the largest stored N, or the `sample_size` read as a number. A completion
 from before this ruling recorded no `completion_reference_n`, and its reference N was each

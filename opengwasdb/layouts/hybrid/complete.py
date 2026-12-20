@@ -120,13 +120,13 @@ from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.collisions import CollisionRecord, recorded
-from opengwasdb.store.largest_sample_size import sequence_largest_sample_sizes
+from opengwasdb.store.largest_sample_size import LargestSampleSizes
 from opengwasdb.store.observed_maf_floor import (
+    FloorReader,
     ObservedMafFloors,
     below_floor_note,
     below_floor_total,
     recorded_floors,
-    sequence_floors,
 )
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
@@ -221,6 +221,8 @@ class _SourceOverflow:
     #: Each association's stored N (NaN where it holds none), or None where the source's
     #: Overflow keeps no `n` plane (ADR 0117): carried through the rebuild and the fold.
     n: np.ndarray | None = None
+    #: What the Dense pass reads of these associations, taken in the one decode (#593).
+    record: _OverflowRecord = field(default_factory=lambda: _OverflowRecord(None, None))
 
 
 @dataclass(frozen=True)
@@ -542,7 +544,9 @@ def _complete_hybrid(
         if genome is not None:
             _carry_admission_counts(src, staged.path)
         # Read the source overflow once: the crossovers the Dense pass writes are its.
-        overflow = _read_source_overflow(src, cpras=genome is not None)
+        overflow = _read_source_overflow(
+            src, cpras=genome is not None, summarise=genome is not None
+        )
         crossovers = _Crossovers.of(overflow, src)
         # Phase 1: complete the Dense Component via the dense pipeline, its band
         # write writing the panel crossovers (#593).
@@ -615,11 +619,9 @@ def _complete_dense_component(
     """
     log.info("Completing Dense Component via the dense reference-completion pipeline")
     dense_dir = dense_component_path(staged_path)
-    # Each Analysis's reference N is the largest N it stores in either component (#587).
-    overflow = _OverflowRecord(
-        None if genome is None else _overflow_floors(src),
-        None if genome is None else sequence_largest_sample_sizes(src),
-    )
+    # Each Analysis's reference N is the largest N it stores in either component (#587),
+    # and its floor of both (#565): the Overflow's, taken in its one decode (#593).
+    overflow = crossovers.overflow.record
     dense_result = dense_pass.run(
         open_store(dense_component_path(src)),
         dense_dir,
@@ -692,19 +694,16 @@ def _record_not_imputed(dense_dir: Path, not_imputed: _NotImputed) -> None:
     StagedRelease(dense_dir).write_manifest(replace(store.manifest, provenance=provenance))
 
 
-def _overflow_floors(src: Path) -> ObservedMafFloors | None:
-    """The observed MAF floors of the source's Ragged Overflow (#565): an Analysis's floor
-    is of every association it observes, its Overflow's with its Dense Component's, which
-    the Dense pipeline takes the lower of (`start_dense_completion`'s ``also_observed``).
-    None where the source's `analyses.tsv` records the floors (#568): a Hybrid build records
-    each over both components, and the Dense pipeline reads them from it."""
+def _floors_to_derive(src: Path) -> list[str] | None:
+    """The Analyses' ids, in ``analysis_index`` order, where the source's `analyses.tsv`
+    records no observed MAF floors (built before #568), whose Overflow floors (#565) the
+    Overflow's decode derives; None where it records them, as a Hybrid build records each
+    over both components, which the Dense pipeline reads (`start_dense_completion`'s
+    ``also_observed``, the lower of the two)."""
     analyses = read_analysis_records(src / "analyses.tsv")
     if recorded_floors(analyses) is not None:
         return None
-    reader = CsrReader.open(
-        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
-    )
-    return sequence_floors(reader, [a.analysis_id for a in analyses])
+    return [a.analysis_id for a in analyses]
 
 
 # ── Phase 2: crossover records + shared-axis rebuild ────────────────────────
@@ -712,25 +711,46 @@ def _overflow_floors(src: Path) -> ObservedMafFloors | None:
 # phase checks what it wrote, corrects the records once and rebuilds the shared axis.
 
 
-def _read_overflow_columns(
-    src: Path,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-    """The source's Ragged Overflow as `offsets` and whole flat `variant_index`,
-    `z`, `se` and `eaf` columns, and `n` where it keeps an `n` plane (ADR 0117; None
-    otherwise), read through the Association Reader a window at a time.
+@dataclass(frozen=True)
+class _OverflowColumns:
+    """The source's Ragged Overflow as `offsets` and whole flat columns (`variant_index`,
+    `z`, `se`, `eaf`, and `n` where it keeps an `n` plane, None otherwise), and what the
+    Dense pass reads of them (`record`), all from one windowed decode."""
+
+    offsets: np.ndarray
+    variant_index: np.ndarray
+    z: np.ndarray
+    se: np.ndarray
+    eaf: np.ndarray
+    n: np.ndarray | None
+    record: _OverflowRecord
+
+
+def _read_overflow_columns(src: Path, *, summarise: bool) -> _OverflowColumns:
+    """The source's Ragged Overflow, read through the Association Reader a window at a time,
+    once: the columns, and, for a 0.4.0 completion (``summarise``), each Analysis's largest
+    stored N (#587) and, where `analyses.tsv` records none, its Overflow's observed MAF floor
+    (#565), taken from the windows the decode reads (#593), never in a pass of their own.
 
     D1: the Overflow is carried across, so the reader refuses a cell the
     presence rule calls invalid, as the Dense Component's completion refuses
-    one of its own. The Overflow is observed by construction (ADR 0026), so it
+    one of its own; the decode refuses an N code that is no sample size, which the largest
+    N is never read from. The Overflow is observed by construction (ADR 0026), so it
     owes no imputed mask.
     """
     reader = CsrReader.open(
         src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
     )
     total = reader.structure.sequence_length
+    offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
     variant_index = np.empty(total, dtype=np.int32)
     z, se, eaf = (np.empty(total, dtype=np.float32) for _ in range(3))
     n = np.empty(total, dtype=np.float64) if reader.carries_n else None
+    if n is not None:
+        _require_n_cells(src, total)
+    ids = _floors_to_derive(src) if summarise else None
+    floors = None if ids is None else FloorReader(ids)
+    largest = LargestSampleSizes(len(offsets) - 1)
     for window in reader.windows():
         assert window.pos is not None
         rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
@@ -738,12 +758,32 @@ def _read_overflow_columns(
         variant_index[rows], z[rows], se[rows], eaf[rows] = (
             found.variant_index, found.z, found.se, found.eaf
         )
+        analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
+        if floors is not None:
+            # An association's frequency counts toward its floor where it has a Z, as
+            # `sequence_floors` judges a sequence's rows.
+            floors.add_cells(analysis, np.where(np.isnan(found.z), np.nan, found.eaf))
         if n is not None:
             assert found.n is not None, "a reader that carries n reads it with every window"
             n[rows] = found.n
+            largest.add(analysis, found.n)
     exact = _exact_overflow_se(src, se)
-    offsets = reader.structure.offsets
-    return offsets, variant_index, z, se if exact is None else exact, eaf, n
+    record = _OverflowRecord(
+        None if floors is None else floors.floors(), largest.sizes() if summarise else None
+    )
+    return _OverflowColumns(
+        offsets, variant_index, z, se if exact is None else exact, eaf, n, record
+    )
+
+
+def _require_n_cells(src: Path, total: int) -> None:
+    """Refuse an `n` plane of other than one cell an association, as the Overflow's offsets
+    count them, before a window is read."""
+    cells = int(sequence_arrays(src)["n"].shape[0])
+    if cells != total:
+        raise ValueError(
+            f"{src}: data.zarr/ragged/n has {cells} cells but offsets imply {total}"
+        )
 
 
 def _exact_overflow_se(src: Path, se: np.ndarray) -> np.ndarray | None:
@@ -761,11 +801,12 @@ def _exact_overflow_se(src: Path, se: np.ndarray) -> np.ndarray | None:
     return exact
 
 
-def _read_source_overflow(src: Path, *, cpras: bool) -> _SourceOverflow:
+def _read_source_overflow(src: Path, *, cpras: bool, summarise: bool) -> _SourceOverflow:
     """Read the observed source's Ragged Overflow Component and shared axis
-    once: the crossovers and the overflow rebuild share these arrays."""
-    offsets, variant_index, z, se, eaf, n = _read_overflow_columns(src)
-    used = set(np.unique(variant_index).tolist())
+    once: the crossovers and the overflow rebuild share these arrays, and the Dense pass
+    the summaries a 0.4.0 completion (``summarise``) takes in the same decode."""
+    columns = _read_overflow_columns(src, summarise=summarise)
+    used = set(np.unique(columns.variant_index).tolist())
     vi_to_key: dict[int, str] = {}
     source_keys: dict[str, str | None] = {}
     rsids: dict[str, str] = {}
@@ -777,16 +818,17 @@ def _read_source_overflow(src: Path, *, cpras: bool) -> _SourceOverflow:
             if row.rsid:
                 rsids[row.key] = row.rsid
     return _SourceOverflow(
-        offsets=offsets,
-        variant_index=variant_index,
-        z=z,
-        se=se,
-        eaf=eaf,
-        n_analyses=len(offsets) - 1,
+        offsets=columns.offsets,
+        variant_index=columns.variant_index,
+        z=columns.z,
+        se=columns.se,
+        eaf=columns.eaf,
+        n_analyses=len(columns.offsets) - 1,
         vi_to_key=vi_to_key,
         source_key_by_key=source_keys,
         rsid_by_alid=rsids,
-        n=n,
+        n=columns.n,
+        record=columns.record,
     )
 
 

@@ -673,17 +673,57 @@ def test_a_hybrid_build_records_each_analysis_s_floor_over_both_components(
         assert f"analysis {analysis!r} records observed_maf_floor={floor}, but" in finding
 
 
+def _one_overflow_decode(source: Path) -> dict[str, int]:
+    """The cells of each Overflow plane one windowed decode of the whole Overflow reads, by
+    the Store Reader alone: what a completion that reads it once reads (#593)."""
+    from benchmarks.benchmark_hybrid_finalisation import counting_source_reads
+    from opengwasdb.store_reader.associations import CsrReader
+
+    with counting_source_reads(source) as reads:
+        reader = CsrReader.open(source, source="one decode", requires_mask=False)
+        for window in reader.windows():
+            reader.read(window, expect_spaces=reader.spaces)
+    planes = reads.by_plane("overflow")
+    total = int(reader.structure.sequence_length)
+    assert total > 0 and planes["z"] == planes["se"] == planes["eaf"] == total, (
+        "fixture: the Overflow holds associations, and one decode reads each once", planes)
+    return planes
+
+
+#: The Overflow's planes of one entry an association, which only a pass over the
+#: associations reads (`offsets` is one an Analysis, `eaf_baseline` one a variant).
+_ASSOCIATION_PLANES = frozenset({"variant_index", "z", "se", "eaf", "n", "se_exact"})
+
+
+def _require_one_overflow_pass(reads: Any, source: Path, name: str) -> None:
+    """A completion's reads of its source's Overflow (`counting_source_reads`) make one pass
+    over its associations (#593): its decode reads what one windowed decode by the Store
+    Reader reads, plane for plane, and no other phase reads a plane of an association."""
+    report = json.dumps(reads.report()["overflow"])
+    decode = {plane: cells for (component, plane, phase), cells in reads.cells.items()
+              if component == "overflow" and phase == "_read_source_overflow"}
+    assert decode == _one_overflow_decode(source), (name, report)
+    again = {(plane, phase) for (component, plane, phase) in reads.cells
+             if component == "overflow" and phase != "_read_source_overflow"
+             and plane in _ASSOCIATION_PLANES}
+    assert again == set(), (name, report)
+
+
 def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_passes(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`complete-hybrid` of a source recording its floors (#568) runs neither pre-pass, the
     Dense Component's or the Overflow's; a copy without the column, as built before #568,
-    runs both and takes the lower. Both complete to the same records, skips, quality rows
-    and arrays, `extra`'s
-    floor its Overflow's 0.3 in each, recorded as the completion's: a completed release
-    drops `observed_maf_floor`, an Observed-Only release's record."""
+    derives the Overflow's in the one decode of the Overflow the completion makes anyway
+    (#593) and the Dense Component's by its own pass over the grid (`grid_floors`), and
+    takes the lower. Every source read is counted by component, plane and phase: the
+    Overflow is read once, every plane of it, by that decode, from either source; only the
+    older one's Dense fallback reads the grid before the pass. Both complete to the same
+    records, skips, quality rows and arrays, `extra`'s floor its Overflow's 0.3 in each,
+    recorded as the completion's: a completed release drops `observed_maf_floor`, an
+    Observed-Only release's record."""
+    from benchmarks.benchmark_hybrid_finalisation import counting_source_reads
     from opengwasdb.layouts.dense import complete as dense_complete
-    from opengwasdb.layouts.hybrid import complete as hybrid_complete
     from tests.test_cpra_completion import (
         _project_on_the_first_eigenvector,
         analyses_rows,
@@ -697,15 +737,18 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
     panel = write_panel(tmp_path / "ld-panel")
     _project_on_the_first_eigenvector(monkeypatch)
     grid = counting(monkeypatch, dense_complete, "grid_floors")
-    sequence = counting(monkeypatch, hybrid_complete, "sequence_floors")
     for name, source in (("recorded", src), ("derived", older)):
-        result = CliRunner().invoke(app, [
-            "complete-hybrid", str(source), str(tmp_path / name), "--ld-panel", str(panel),
-            "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
-            "--release-id", "completed",
-        ])
+        with counting_source_reads(source) as reads:
+            result = CliRunner().invoke(app, [
+                "complete-hybrid", str(source), str(tmp_path / name), "--ld-panel", str(panel),
+                "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+                "--release-id", "completed",
+            ])
         assert result.exit_code == 0, (name, result.output, result.exception)
-        assert (grid, sequence) == (([], []) if name == "recorded" else ([1], [1])), name
+        assert grid == ([] if name == "recorded" else [1]), name
+        _require_one_overflow_pass(reads, source, name)
+        # The Dense fallback, apart: only the older source's floors read the grid first.
+        assert ("grid_floors" in reads.phases("dense")) is (name == "derived"), reads.report()
 
     recorded, derived = analyses_rows(tmp_path / "recorded"), analyses_rows(tmp_path / "derived")
     assert recorded == derived
@@ -902,7 +945,7 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A source recording no floor (built before #568): its completion derives each
-    Analysis's floor over both components, the Overflow's `sequence_floors` among them, and
+    Analysis's floor over both components, the Overflow's in its one decode (#593), and
     the resume derives them again by the same owner, refusing by name an Overflow that now
     gives `extra` another floor. Killed after a block, or after its whole Dense pass, in the
     Hybrid's own phases (the checkpoint outlives the pass), it resumes to the uninterrupted
@@ -917,22 +960,32 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     dst = tmp_path / "completed"
     args = _complete_hybrid_args(src, dst, panel, study)
     checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
-    real = hybrid_complete.sequence_floors
+    real = hybrid_complete._read_source_overflow
 
     def lowered(*a: Any, **k: Any) -> Any:
-        floors = real(*a, **k)
-        return replace(floors, floors={**floors.floors, 2: floors.floors[2] / 2})
+        overflow = real(*a, **k)
+        floors = overflow.record.floors
+        lower = replace(floors, floors={**floors.floors, 2: floors.floors[2] / 2})
+        return replace(overflow, record=replace(overflow.record, floors=lower))
 
     before = _checkpoint_bytes(checkpoint)
     with monkeypatch.context() as patched:
-        patched.setattr(hybrid_complete, "sequence_floors", lowered)
+        patched.setattr(hybrid_complete, "_read_source_overflow", lowered)
         with pytest.raises(ValueError, match=r"observed MAF floor of Analysis extra \(.*\) chan"):
             hybrid_complete.resume_hybrid_completion(checkpoint)
     assert _checkpoint_bytes(checkpoint) == before
     grid = counting(monkeypatch, dense_complete, "grid_floors")
-    sequence = counting(monkeypatch, hybrid_complete, "sequence_floors")
+    decodes: list[Any] = []
+
+    def kept(*a: Any, **k: Any) -> Any:
+        decodes.append(real(*a, **k))
+        return decodes[-1]
+
+    monkeypatch.setattr(hybrid_complete, "_read_source_overflow", kept)
     _resumed(checkpoint)
-    assert (grid, sequence) == ([1], [1]), "one derivation of each, as the start made"
+    assert grid == [1], "one derivation of the Dense Component's, as the start made"
+    assert [d.record.floors is not None for d in decodes] == [True], (
+        "one decode of the Overflow, deriving its floors, as the start made")
     _same_hybrid_release(straight, dst)
 
     shutil.rmtree(dst)
@@ -1042,7 +1095,7 @@ def _a_second_invocation_keeps_the_first_s_checkpoint(
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
 
     checkpoint = checkpoint_dir_for(Path(args[2]))
-    real = hybrid_complete._overflow_floors
+    real = hybrid_complete._read_source_overflow
 
     def claimed_meanwhile(*a: Any, **k: Any) -> Any:
         checkpoint.mkdir()
@@ -1050,7 +1103,7 @@ def _a_second_invocation_keeps_the_first_s_checkpoint(
         return real(*a, **k)
 
     with monkeypatch.context() as patched:
-        patched.setattr(hybrid_complete, "_overflow_floors", claimed_meanwhile)
+        patched.setattr(hybrid_complete, "_read_source_overflow", claimed_meanwhile)
         refused = CliRunner().invoke(app, args)
     assert isinstance(refused.exception, FileExistsError), refused.output
     assert str(checkpoint) in str(refused.exception)

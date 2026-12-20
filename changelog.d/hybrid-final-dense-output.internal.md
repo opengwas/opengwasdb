@@ -10,3 +10,7 @@ fit: each observation stays in the Overflow's own arrays until its band writes i
 `benchmark_hybrid_finalisation.py compare --ticket 593` holds a candidate to the frozen
 baseline on #593's criteria, with the parent's and the band workers' shard write bytes
 apart, and `paired` judges a rerun of the baseline's own code and a candidate's in turn.
+`complete-hybrid` reads its source's Overflow once: each Analysis's largest stored N and,
+for a source recording no observed MAF floors (built before #568), its Overflow's floor are
+taken in the decode the completion makes anyway, not in passes of their own over the `n`
+plane and every frequency. The answers are the same; a damaged N code is refused as before.

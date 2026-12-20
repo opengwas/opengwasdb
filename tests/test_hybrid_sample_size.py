@@ -29,6 +29,7 @@ import gzip
 import json
 import mmap
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Literal
 
@@ -48,6 +49,7 @@ from opengwasdb.layouts.hybrid.checkpoint import (
     checkpoint_dir_for,
 )
 from opengwasdb.layouts.hybrid.sample_size import write_dense_grid
+from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.encoding.plan import N_MISSING
@@ -1332,6 +1334,57 @@ def test_complete_hybrid_completes_both_components_with_n(
         assert overflow[analysis] == cells, analysis
     assert overflow["const"] == {}, "const's Overflow row crossed over too"
     assert validate_store(out).errors == []
+
+
+def test_complete_hybrid_reads_the_overflow_once_for_its_largest_n(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each Analysis's reference N is the largest N it stores in either component (#587),
+    and the Overflow's is taken in the completion's one decode of the Overflow, never in a
+    pass of its own (#593): every source read is counted by component, plane and phase, and
+    no phase but the decode reads a plane of the Overflow's associations, its `n` among
+    them. `cross`'s largest is its Overflow's 6,000, above its Dense Component's 5,000, and
+    is the N it is completed at; `vary`'s, the Dense Component's 3,000, is read from the
+    grid; and an N code no count spells, in the Overflow, is refused before any block runs,
+    as the decode refuses it."""
+    from benchmarks.benchmark_hybrid_finalisation import counting_source_reads
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+    from tests.test_cpra_hybrid import _require_one_overflow_pass
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    plans: list[Any] = []
+    real = dense_complete._scoring_plan
+
+    def kept(*args: Any, **kwargs: Any) -> Any:
+        plans.append(real(*args, **kwargs))
+        return plans[-1]
+
+    monkeypatch.setattr(dense_complete, "_scoring_plan", kept)
+    with counting_source_reads(store) as reads:
+        out = _completed(store, tmp_path, genome)
+    assert "n" in reads.by_plane("overflow"), "fixture: the Overflow keeps N"
+    _require_one_overflow_pass(reads, store, "n")
+    [plan] = plans
+    ids = [a.analysis_id for a in read_analysis_records(store / "analyses.tsv")]
+    reference = {ids[i]: n for i, n in plan.reference_n.sizes.items()}
+    assert (reference["cross"], reference["vary"]) == (6000.0, 3000.0), reference
+    recorded = {a.analysis_id: a.completion_reference_n
+                for a in read_analysis_records(out / "analyses.tsv")}
+    assert recorded["cross"] == "6000", recorded
+
+    damaged = Path(shutil.copytree(store, tmp_path / "damaged.opengwasdb"))
+    plane = zarr.open_array(damaged / "data.zarr" / "ragged" / "n", mode="r+")
+    codes = np.asarray(plane[:])
+    codes[0] = 0
+    plane[:] = codes
+    blocks: list[int] = []
+    run_block = dense_complete._run_block
+    monkeypatch.setattr(dense_complete, "_run_block",
+                        lambda *a, **k: blocks.append(1) or run_block(*a, **k))
+    with pytest.raises(ValueError, match="n code 0, which is no sample size"):
+        _completed(damaged, tmp_path / "again", genome)
+    assert blocks == []
 
 
 #: Why the owner left an Analysis uncompleted (14 Dec): its `n` column counts studies.
