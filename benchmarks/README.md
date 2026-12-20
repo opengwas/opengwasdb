@@ -1964,6 +1964,8 @@ The committed record is the run's output with two keys appended on 17 Dec, `scop
 | `opengwasdb_594_hybrid_finalisation_comparison.json` | `compare --ticket 593`'s report on it |
 | `opengwasdb_594_hybrid_finalisation_prepass.json` | `prepass`'s timing of the frozen code's Overflow pre-pass on the same run's worlds |
 | `opengwasdb_594_hybrid_finalisation_charged.json` | `charged`'s report: the comparison's criterion with that pre-pass charged back |
+| `opengwasdb_594_hybrid_restart_matrix.json` | `restart`'s record of b0a325dc at every boundary and `--legacy`, 1 and 2 workers: interrupted, resumed and fresh times, ledger, `/proc/self/io`, checkpoint bytes, invocation resources |
+| `opengwasdb_594_hybrid_restart_publish.json` | `restart`'s record of 7005818e at the publish boundary alone, 1 and 2 workers |
 | `opengwasdb_594_hybrid_finalisation_scaling.json` | `hybrid_worker_scaling.py`'s report on the run and its logs: throughput, phase timing, configured capacity, what is unavailable, and the pending 4–32 worker plan |
 
 **Usage**, on a Linux node:
@@ -2029,6 +2031,96 @@ pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py restart \
     --work /path/to/scratch/594 --workloads sparse --workers 1 2 --legacy \
     --out RESTART.json --logs RESTART_LOGS
 ```
+
+**#594's restart evidence** (20 Dec). There are two records, measured separately. In both, the
+run directory reads `<run>`.
+
+- **`opengwasdb_594_hybrid_restart_matrix.json`** covers every boundary, `--legacy` included, on
+  the sparse world at one and two workers. It ran **b0a325dc**: package fingerprint `e8ff56f8…`,
+  from a frozen copy, so its `commit` is empty. At this revision a resume that finds the Hybrid
+  finished checks every staged file by `stat`. It does not yet hold the record's bindings, and
+  it decodes the Overflow. 7005818e corrects both.
+- **`opengwasdb_594_hybrid_restart_publish.json`** covers the publish boundary alone, at
+  **7005818e** (`0fd658d8…`), from a clean checkout.
+
+Every resumed release is the uninterrupted one's (`same_release`).
+
+These are **restart costs**: one repetition each, on a shared host at load 11–29. They are not
+performance figures; the fresh-path timing is the gate above. The times are:
+
+- **Interrupted:** the killed attempt's own time, which is sunk.
+- **Resumed:** the resume's time inside its process, with the whole invocation's time
+  (interpreter and imports included) in brackets.
+- **Fresh:** the same completion uninterrupted, in the same record.
+
+An interruption costs the two together; the restart saves fresh minus resumed. "Bytes checked"
+are the staged files' sizes, held to their markers by `stat` and never read. "Reread" are the
+record's own files read back (`hybrid_checkpoint.Ledger`). Everything else read is in each run's
+`io`.
+
+| Interrupted at | 1 worker: interrupted / resumed / fresh s | 2 workers: interrupted / resumed / fresh s | Reused → replayed | Bands reused / written (1, 2 workers) | Staged files checked (MB) | Record reread (MB) |
+|---|---|---|---|---|---|---|
+| after an LD block | 16.4 / 117.1 (121.5) / 109.7 | 15.4 / 60.1 (64.2) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+| before the merge | 86.4 / 46.1 (50.5) / 109.7 | 55.3 / 36.0 (40.6) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+| after a band | 94.0 / 34.6 (39.0) / 109.7 | 60.9 / 28.8 (33.2) / 50.6 | merge → bands | 1 / 2, 2 / 1 | 316–326 (144.4–144.7) | 2.53–2.88 |
+| before the side tables | 103.3 / 26.8 (31.0) / 109.7 | 64.1 / 25.0 (29.5) / 50.6 | merge → bands | 3 / 0, 3 / 0 | 336 (144.8) | 3.14 |
+| in the Dense records | 102.0 / 26.4 (30.8) / 109.7 | 60.6 / 16.5 (20.6) / 50.6 | merge, bands → records | 0 / 0 | 302 (109.6) | 3.15 |
+| before the Dense index | 94.3 / 28.3 (32.7) / 109.7 | 64.0 / 24.8 (29.5) / 50.6 | merge, bands, records → – | 0 / 0 | 228 (73.7) | 3.16 |
+| in the Hybrid's unit | 109.9 / 21.5 (26.1) / 109.7 | 68.6 / 13.5 (17.1) / 50.6 | the four Dense units → hybrid | 0 / 0 | 153 (37.7) | 3.25 |
+| finished, unpublished | 75.2 / 1.9 (5.4) / 109.7 | 77.5 / 2.7 (7.2) / 50.6 | hybrid → – | 0 / 0 | 208 (39.4) | 0.05 |
+| `--legacy`: no record, from the blocks | 85.1 / 34.8 (37.9) / 109.7 | 58.1 / 25.6 (29.7) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+
+**The finished boundary at 7005818e** (`…_restart_publish.json`, fresh 118.5 s at one worker and
+71.0 s at two):
+
+- The resume took 0.2 s (3.4) and 0.3 s (4.7), against 1.9 s and 2.7 s at b0a325dc.
+- It checked the same 208 files (39.4 MB) by `stat`, held every binding to the record, and read
+  47,389 B of record.
+- The source's floors are recorded, so it decoded nothing and wrote no scratch.
+
+**Reading the matrix:**
+
+- **Before the merge is recorded,** a resume has nothing past the blocks to reuse. Its work is
+  the old checkpoint's resume (`--legacy`), though it took 46.1 / 36.0 s here against 34.8 /
+  25.6 s, in one repetition each. A kill after the first block resumes slower than a fresh run,
+  because its LD pass also restarts the work it lost.
+- **Once the merge is recorded,** a resume writes only the bands not recorded and replays only
+  the unit it was in.
+- **The fresh time** differs between the two records (109.7 and 118.5 s at one worker) and from
+  the gate's medians. That spread is the host's.
+- **The checkpoint** held 41–46 MB of staged release from the merge onward, against 0.6–3.3 MB of
+  blocks before it.
+
+**What it does not cover.** Each kill raises an exception inside the process, at a declared
+function. The record's own files are fsynced; shards and band records are not. A host crash can
+therefore leave a recorded file torn. A stale or torn file is refused by name (the interruption
+tests cover each case), and the recovery is to remove the checkpoint's `finalisation/` and
+`staged/`, which resumes from its blocks, or to use `--overwrite`. The same recovery applies to a
+record from another package version or record format. A checkpoint from before #594 has no
+record and resumes from its blocks, as `--legacy` measures.
+
+**An independent tiny probe at 7005818e** (not archived; it ran under `strace` and call
+counters, so its times only identify repeated work):
+
+- **Design.** It completed the tests' study from two sources, one recording its observed MAF
+  floors and one built before #568. Each was killed twice and resumed twice along two chains:
+  - in a band, then entering the Hybrid's unit, then published;
+  - entering the Hybrid's unit, then at publication, then published.
+- **Answers.** All seven comparisons give the same release, and every resume checks the
+  source's identity, sample sizes, floors and panel again.
+- **Writes.** No Dense plane shard was written by two invocations: 13 + 60 shards across a
+  chain, the fresh run's 73. The only files written more than once are the Hybrid unit's three
+  declared Dense files, `record.json`, `panel-read-version` and the Overflow scratch, which is
+  never recorded.
+- **The finished resume, recorded floors:** no Overflow decode and no Dense cell read. It checked
+  146 staged files by `stat` and read 34,492 B of record and 66,521 B of source (its manifests
+  and tables).
+- **The finished resume, pre-#568 source:** one decode and the 40-cell `grid_floors` pass, which
+  its floors need.
+- **Before 7005818e** the same resume checked no staged file and decoded the Overflow for both
+  sources.
+- **Ledger limits.** `reread_bytes` is a lower bound: `record.json` is re-read at each bindings
+  check and not counted.
 
 ---
 
