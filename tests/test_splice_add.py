@@ -1115,6 +1115,13 @@ UNCARRIED: dict[str, tuple[str, str, Callable[[dict[str, Any]], None], str, bool
         "se_out_of_range")), r"se_out_of_range: SOURCE and the Increment do not hold", True),
     "enclosing block not a mapping": ("the Increment", ROOT, _in(lambda p: p.update(maf=[])),
                                       r"provenance maf is \[\], not the block that holds", True),
+    # Checked before any planning read uses the block, at either input (#597).
+    "completion null": ("SOURCE", DENSE, _in(lambda p: p.update(completion=None)),
+                        r"SOURCE's dense/manifest\.json: provenance completion is None, not the "
+                        "block that holds", False),
+    "added completion null": ("the Increment", DENSE, _in(lambda p: p.update(completion=None)),
+                              r"the Increment's dense/manifest\.json: provenance completion is "
+                              "None, not the block that holds", True),
     # Known keyed lists: a list of records, each a distinct Analysis of its own input.
     "unkeyed list at a known path": ("SOURCE", ROOT, _in(lambda p: p.update(sample_size={
         "excluded": ["a"]})), r"sample_size/excluded: items \[0\] are not records", False),
@@ -1283,28 +1290,43 @@ def _amended(release: Path) -> None:
     open_store(release).amend_provenance({"catalogue": {"amended": "after planning"}})
 
 
+#: How the splice refuses an input changed once it read it: the join, as it is written
+#: (`_unchanged_since_planned`), and the manifests it first read, while it plans and before
+#: it publishes (`_require_unchanged_inputs`).
+JOINED = "provenance changed after the splice was planned"
+READ = "changed after the splice first read it"
+
 #: A manifest changed after it was planned: malformed on each input, and well formed
 #: (a record the join would carry, changed), which no schema check would refuse; then a
-#: fact amended into either input's live manifest (`amend_provenance`) once the staged
-#: copy no longer reads it, a deferred proof's splice and a proven one's. Each case: the
-#: input, its manifest, the change, the step it follows (the plan, `preflight`; SOURCE's
-#: copy, `copy_release`; the stamped manifests' post steps, `_post_steps`), whether the
-#: splice adds, whether it defers its proof, and the refusal.
+#: fact amended into either input's live manifest (`amend_provenance`) while the splice
+#: plans, once SOURCE is fingerprinted and once the Increment is first read, a drop's as
+#: the reviewer's (#597), and once the staged copy no longer reads it, a deferred proof's
+#: splice and a proven one's. Each case: the input, its manifest, the change, the step it
+#: follows (SOURCE's fingerprint, `release_fingerprint`; the Increment's first refusals,
+#: `_refuse_increment`; the plan, `preflight`; SOURCE's copy, `copy_release`; the stamped
+#: manifests' post steps, `_post_steps`), whether the splice adds, whether it defers its
+#: proof, and the refusal.
 WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]] = {
+    "SOURCE amended once fingerprinted, deferred": ("SOURCE", ROOT, _amended,
+                                                    "release_fingerprint", False, True, READ),
+    "Increment amended once first read": ("the Increment", ROOT, _amended, "_refuse_increment",
+                                          True, True, READ),
     "SOURCE malformed": ("SOURCE", ROOT, lambda r: _rewrite(r / ROOT, UNCARRIED[
-        "keyed id not text"][2]), "preflight", True, False, "provenance changed"),
+        "keyed id not text"][2]), "preflight", True, False, JOINED),
     "Increment malformed": ("the Increment", DENSE, lambda r: _rewrite(r / DENSE, UNCARRIED[
-        "short added counts"][2]), "preflight", True, False, "provenance changed"),
+        "short added counts"][2]), "preflight", True, False, JOINED),
     "Increment well formed": ("the Increment", ROOT, lambda r: _rewrite(r / ROOT, _in(
-        lambda p: _orientation(p)[0].update(n_overlap=1))), "preflight", True, False,
-        "provenance changed"),
+        lambda p: _orientation(p)[0].update(n_overlap=1))), "preflight", True, False, JOINED),
     "SOURCE amended after the copy, deferred": ("SOURCE", ROOT, _amended, "copy_release",
-                                                False, True, "changed"),
+                                                False, True, READ),
     "SOURCE amended after the copy, proven": ("SOURCE", ROOT, _amended, "copy_release", True,
-                                              False, "changed"),
+                                              False, READ),
     "Increment amended after the stamp, deferred": ("the Increment", ROOT, _amended,
-                                                    "_post_steps", True, True, "changed"),
+                                                    "_post_steps", True, True, READ),
 }
+
+#: The steps inside the plan: a change after one is refused before anything is staged.
+PLANNING = frozenset({"release_fingerprint", "_refuse_increment"})
 
 
 @pytest.mark.parametrize("case", list(WRITTEN))
@@ -1314,23 +1336,34 @@ def test_the_writer_writes_only_the_join_it_planned(
     """The plan makes the join and the writer writes it (#597): a manifest changed after
     it was planned, on either input, is refused as it is written, and nothing is
     published: never joined again by a second reading, short or stale. A legacy release's
-    inputs are held to the manifests planned too, at the last step before publishing,
-    though nothing reads them again: a fact amended into one once it was copied is
-    refused, with its proof deferred or not, never published without it (spec §20.1)."""
+    inputs are held to the manifests the splice first read, each before its first planning
+    read, SOURCE's before its fingerprint: a fact amended into one while it plans is
+    refused before anything is staged, never written under the fingerprint of the release
+    before it, and one amended once it was copied, at the last step before publishing,
+    with its proof deferred or not, never published without it (spec §20.1)."""
+    from opengwasdb.store.open import OpenGWASDBStore
+
     side, name, change, hook, adds, deferred, refusal = WRITTEN[case]
     assert _manifest(editable["SOURCE"])["format_version"].startswith("0.3"), "fixture: legacy"
     real = getattr(splice, hook)
+    amended = []
 
     def changed_after_planning(*args: Any, **kwargs: Any) -> Any:
         done = real(*args, **kwargs)
         change(editable[side])
+        amended.append(hook)
         return done
 
+    def staged(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("staging began")
+
     monkeypatch.setattr(splice, hook, changed_after_planning)
+    if hook in PLANNING:
+        monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
     with _edited_in_place(editable[side], name, lambda manifest: None), \
-            pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal} after the "
-                          "splice was planned"):
+            pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal}"):
         _splice_case(editable, tmp_path / "out.opengwasdb", adds, defer_proof=deferred)
+    assert amended, "the change was made"
     assert not any(tmp_path.iterdir()), "nothing published, nothing left staged"
 
 

@@ -27,6 +27,11 @@ block of entries holding only an id and `legacy_absent` was written and validate
 kept or added entry must be the whole entry its build writes, and `--plan` refuses one
 whose state its threshold does not allow, or whose counts are not counts.
 A legacy (0.3.x) splice now holds SOURCE's and the Increment's manifests to the ones it
-planned as the last step before publishing, as a 0.4.0 splice's fingerprint check did: a
-fact amended into either input after SOURCE was copied published a release without it,
-with the proof deferred or run.
+first read, read before anything else of each input and SOURCE's before its fingerprint:
+as the plan ends, before anything is staged, and as the last step before publishing, as a
+0.4.0 splice's fingerprint check did. A fact amended into either input after SOURCE was
+copied published a release without it, with the proof deferred or run; one amended while
+the splice planned published the amended provenance under the fingerprint of the release
+before it, which `--prove-only` and the registry then refused. A null Dense `completion`
+in either input is refused by name before planning reads it, where `--plan` raised a raw
+`TypeError` (SOURCE) or `AttributeError` (the Increment).

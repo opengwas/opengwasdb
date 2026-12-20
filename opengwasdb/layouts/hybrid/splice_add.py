@@ -1234,9 +1234,22 @@ def refuse_unsupported_provenance(
     by one traversal of every mapping and list (`_walk`). Lengths are read against
     ``side``'s own Analyses, never inferred from a list's length."""
     check = _Check(side, manifest, frozenset(side.ids))
-    faults = [*_enclosing_faults(provenance), *_walk(provenance, _At(), check)]
+    _refuse_faults(side.name, manifest.where,
+                   [*_enclosing_faults(provenance), *_walk(provenance, _At(), check)])
+
+
+def refuse_malformed_blocks(provenance: Mapping[str, Any], side: str, where: str) -> None:
+    """Refuse, naming ``side`` and its manifest ``where``, a block on the way to a
+    registered path that is held but is not a mapping (`_enclosing_faults`): the part of
+    `refuse_unsupported_provenance` a splice applies as it first reads an input, before any
+    planning read uses the block, so a null `completion` is refused by name, never met as
+    a raw TypeError (#597)."""
+    _refuse_faults(side, where, list(_enclosing_faults(provenance)))
+
+
+def _refuse_faults(side: str, where: str, faults: list[str]) -> None:
     if faults:
-        raise AddRefused(f"{side.name}'s {manifest.where}: " + "; ".join(faults)
+        raise AddRefused(f"{side}'s {where}: " + "; ".join(faults)
                          + "; it is refused rather than carried stale or short (ADR 0112 §4)")
 
 
