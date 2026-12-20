@@ -3088,7 +3088,7 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
     load, the bootstrap) run on past it, and the partial record waited for it. Each Store
     now runs in a process of its own (`run_supervised`), verification, fits and summary
     included, and the parent stops it at its limit, wherever it is: here one call that
-    never returns, and a process it started, under a limit of 3 s. A partial record,
+    runs far past it, and a process it started, under a limit of 3 s. A partial record,
     marked incomplete, is written after each Store; the one reaching its limit is named with
     no result of it, and the run stops."""
     from benchmarks.benchmark_completion_calibration_variable_n import RunLimit, evaluate_stores
@@ -3097,8 +3097,10 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
     pidfile, fifo = tmp_path / "helper.pid", tmp_path / "helper.fifo"
     os.mkfifo(fifo)
     reading = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    # The call ends by itself past the 20 s bound below (its escape), so a supervisor that
+    # waits for it fails that bound rather than hang the suite.
     entries = [{"label": "EUR"},
-               {"label": "EAS", "fifo": str(fifo), "pidfile": str(pidfile), "hang": True},
+               {"label": "EAS", "fifo": str(fifo), "pidfile": str(pidfile), "hang": 25.0},
                {"label": "AFR"}]
     written: list[dict] = []
     limit = 3 / 3600
@@ -3123,9 +3125,13 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
     # limit, its transfer paused once the frame's header is sent, was accepted at 0.88 s on
     # a 0.40 s limit, the parent's receive waiting with no deadline. One absolute deadline
     # now covers the whole result: the pause outlasts it, so the Store is stopped there.
+    # The pause ends by itself past the 20 s bound below (the escape), so a supervisor that
+    # waits through it fails that bound, or accepts the result and fails to raise: neither
+    # hangs the suite.
     marker, gate = tmp_path / "header.sent", tmp_path / "transfer.fifo"
     os.mkfifo(gate)
-    stalled = {"label": "AFR", "stall": str(gate), "marker": str(marker)}
+    stalled = {"label": "AFR", "stall": str(gate), "marker": str(marker),
+               "release_after": 25.0}
     written.clear()
     began = time.monotonic()
     with pytest.raises(RunLimit, match="AFR"):
@@ -3267,7 +3273,7 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     from benchmarks._variable_n_plan import PROTOCOL_595
     from tests.supervised_jobs import evaluate_as_labelled
 
-    second = {"aborted": {"label": "EAS", "hang": True},
+    second = {"aborted": {"label": "EAS", "hang": 25.0},
               "failed": {"label": "EAS", "raise": "no such column"},
               "complete": {"label": "EAS"}}[ending]
     protocol = dataclasses.replace(PROTOCOL_595, store_hours=1 / 3600)
