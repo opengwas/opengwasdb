@@ -1323,3 +1323,34 @@ def test_a_residual_dense_component_without_se_coefficients_is_refused_by_name(t
         _shared_se_coefficients(dense, residual)
     plain = SimpleNamespace(se=SimpleNamespace(is_residual=False))
     assert _shared_se_coefficients(dense, plain) is None
+
+
+def test_the_union_sort_keys_each_chromosome_spelling_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The completed Hybrid's shared axis is sorted by `sorted_alids` (`_remap_shared_axis`),
+    whose order is `alid_sort_key`'s, exactly, whatever spelling a chromosome is given in.
+    Its key is the work of a row's chromosome, normalised and ranked: once a spelling, not
+    once a row, as #593's profile found it at most of the union's 2.3 s on the sparse world.
+    An unsupported chromosome is refused as before."""
+    from opengwasdb.store_reader.identity import UnsupportedChromosome
+    from opengwasdb.variants import axis
+
+    spellings = ["1", "chr1", "2", "10", "chr10", "X", "chrX", "23", "Y", "MT", "chrM",
+                 "GL000192.1", "22"]
+    rng = np.random.default_rng(593)
+    alids = [f"{spellings[int(c)]}:{int(p)}:{a}:{b}"
+             for c, p, a, b in zip(rng.integers(0, len(spellings), 4_000),
+                                   rng.integers(1, 250_000_000, 4_000),
+                                   rng.choice(list("ACGT"), 4_000),
+                                   rng.choice(["C", "G", "TA", "GAT"], 4_000), strict=True)]
+    alids += alids[:50]  # repeats, which the sort makes unique
+    expected = sorted(set(alids), key=axis.alid_sort_key)
+    calls: list[str] = []
+    real = axis.normalise_chromosome
+    monkeypatch.setattr(axis, "normalise_chromosome",
+                        lambda c: calls.append(c) or real(c))
+    assert axis.sorted_alids(alids) == expected
+    assert sorted(calls) == sorted(set(spellings)), "one normalisation a spelling"
+    with pytest.raises(UnsupportedChromosome):
+        axis.sorted_alids(["1:5:A:G", "99:5:A:G"])

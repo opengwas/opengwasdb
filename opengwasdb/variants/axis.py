@@ -117,6 +117,9 @@ def sorted_alids(alids: Iterable[str]) -> list[str]:
     appear in a chromosome, position or allele, so it terminates the variable-
     length fields and makes lexicographic byte order equal to the Python tuple
     order ``alid_sort_key`` produces.
+
+    A chromosome is normalised and ranked once a spelling, in this call (#593): both are
+    functions of the spelling alone, and a genome's rows share a few dozen.
     """
     unique = list(set(alids))
     if not unique:
@@ -129,14 +132,17 @@ def sorted_alids(alids: Iterable[str]) -> list[str]:
     a1s: list[str] = [""] * n
     a2s: list[str] = [""] * n
     pos_width = 1
+    spelt: dict[str, tuple[str, int]] = {}
     for i, alid in enumerate(unique):
         chrom, pos_str, a1, a2 = alid.split(":")
-        canonical_chrom = normalise_chromosome(chrom)
-        chroms[i] = canonical_chrom
+        known = spelt.get(chrom)
+        if known is None:
+            canonical_chrom = normalise_chromosome(chrom)
+            known = spelt[chrom] = (canonical_chrom, chromosome_sort_key(canonical_chrom)[0])
+        chroms[i], ranks[i] = known
         positions[i] = pos_str
         a1s[i] = a1
         a2s[i] = a2
-        ranks[i] = chromosome_sort_key(canonical_chrom)[0]
         if len(pos_str) > pos_width:
             pos_width = len(pos_str)
 
