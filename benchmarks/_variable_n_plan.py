@@ -222,7 +222,8 @@ class Protocol:
     stores: Mapping[str, StoreProtocol]
     tolerances: Tolerances = field(default_factory=Tolerances)
     #: Each Store's evaluation limit (protocol §10, "3 h per Store, then abort with a
-    #: partial record"): past it, no further block is started.
+    #: partial record"): past it, its process is stopped wherever it is
+    #: (`_variable_n_supervise.run_supervised`).
     store_hours: float = 3.0
     #: The AFR regression a replay reproduces (protocol §9); None, a protocol with none.
     regression: FrozenRegression | None = None

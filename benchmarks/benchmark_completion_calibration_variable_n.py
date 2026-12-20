@@ -24,11 +24,11 @@ approves the inputs (protocol §11), the harness is exercised only on synthetic 
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import subprocess
 import sys
-import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -86,6 +86,7 @@ from benchmarks._variable_n_plan import (
     require_coverage,
     require_redrawn,
 )
+from benchmarks._variable_n_supervise import RunLimit, run_supervised
 from opengwasdb.completion import impute
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
@@ -157,11 +158,6 @@ RULES = ("old", "corrected")
 #: A pair (Analysis, block) with fewer eligible observed rows is not held out, and counted;
 #: evaluation sets the protocol's (`Protocol.min_eligible`).
 MIN_ELIGIBLE = PROTOCOL_595.min_eligible
-
-
-class RunLimit(RuntimeError):
-    """A Store's evaluation reached its limit (`Protocol.store_hours`, protocol §10): its
-    result is not written, never a truncated one, and the run stops."""
 
 
 @dataclass(frozen=True)
@@ -236,8 +232,6 @@ class Harness:
         self._index = {a.analysis_id: i for i, a in enumerate(analyses)}
         #: Pairs with fewer eligible rows are not held out (protocol §5); a plan may set it.
         self.min_eligible = MIN_ELIGIBLE
-        #: The `time.monotonic` past which no block is started (`RunLimit`); None, none.
-        self.deadline: float | None = None
         self._chromosomes: dict[str, tuple[dict[str, LDBlock], dict[str, frozenset[str]]]] = {}
         self._stored: dict[str, dict[int, np.ndarray] | None] = {}
 
@@ -291,9 +285,6 @@ class Harness:
                 "(ancestry filter): a holdout of them measures nothing production imputes"
             )
         for block_id in block_ids:
-            if self.deadline is not None and time.monotonic() > self.deadline:
-                raise RunLimit(f"{self.store.label}: past its limit before block {block_id} "
-                               "(protocol §10); its result is not written")
             blocks, ceded = self._chromosome(block_id.split("/", 1)[0])
             yield self._run(blocks[block_id], ceded.get(block_id, frozenset()), selected,
                             rule, scheme, z_scale)
@@ -2176,33 +2167,42 @@ def _store_no(protocol: Protocol, label: str) -> int:
 
 
 def evaluate_stores(
-    entries: Sequence[Mapping[str, Any]],
-    run: Callable[[Mapping[str, Any], float], dict[str, Any]], hours: float,
-    partial: Callable[[dict[str, Any]], None], *, clock: Callable[[], float] = time.monotonic,
+    entries: Sequence[Mapping[str, Any]], job: Callable[[Mapping[str, Any]], dict[str, Any]],
+    hours: float, partial: Callable[[dict[str, Any]], None],
 ) -> dict[str, Any]:
-    """Each Store of a plan run in turn (``run``, given its deadline, the start plus
-    ``hours``), its result kept and a record, marked incomplete with the Stores still to
-    come, handed to ``partial`` after each. A Store reaching its limit (`RunLimit`) hands
-    on the finished Stores and the aborted one by name, with no result of it, and stops
-    the run (protocol §10): before a block (the harness's check), or by the time ``run``
-    returns, its last fits and its summary included, read on ``clock``."""
+    """Each Store of a plan run in turn, ``job(entry)`` in a process of its own under its
+    limit of ``hours`` (`run_supervised`, protocol §10), its result kept and a record,
+    marked incomplete with the Stores still to come, handed to ``partial`` after each. A
+    Store reaching its limit is stopped wherever it is, in its verification, a fit or its
+    summary, and nothing it started outlives it: the record hands on the finished Stores
+    and the aborted one by name (``aborted``), with no result of it, and the run stops
+    (`RunLimit`). A Store that fails is named with its error (``failed``) and its error
+    raised, the child's traceback a note."""
     stores: dict[str, Any] = {}
     labels = [str(e["label"]) for e in entries]
     for k, entry in enumerate(entries):
+        so_far = {"stores": dict(stores), "complete": False, "pending": labels[k:]}
         try:
-            deadline = clock() + hours * 3600
-            result = run(entry, deadline)
-            if clock() > deadline:
-                raise RunLimit(f"{labels[k]}: finished past its limit (protocol §10); its "
-                               "result is not written")
-            stores[labels[k]] = result
+            stores[labels[k]] = run_supervised(job, (entry,), hours * 3600, label=labels[k])
         except RunLimit as exc:
-            partial({"stores": dict(stores), "complete": False, "pending": labels[k:],
-                     "aborted": {"store": labels[k], "reason": str(exc)}})
+            partial({**so_far, "aborted": {"store": labels[k], "reason": str(exc),
+                                           "limit_hours": hours}})
+            raise
+        except Exception as exc:
+            partial({**so_far, "failed": {"store": labels[k],
+                                          "error": f"{type(exc).__name__}: {exc}"}})
             raise
         if k + 1 < len(entries):
             partial({"stores": dict(stores), "complete": False, "pending": labels[k + 1:]})
     return {"stores": stores, "complete": True, "pending": []}
+
+
+def evaluate_planned_store(entry: Mapping[str, Any], protocol: Protocol) -> dict[str, Any]:
+    """One Store of a plan, opened and verified against it (`_verified`) and evaluated
+    (`evaluate_store`): the job `evaluate_stores` runs in each Store's own process."""
+    with _verified(entry, protocol) as harness:
+        return evaluate_store(harness, entry, protocol.tolerances, seed=protocol.seed,
+                              inputs_approved=True, extension_blocks=protocol.extension_blocks)
 
 
 def _evaluate(
@@ -2211,17 +2211,11 @@ def _evaluate(
     plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
     tol = protocol.tolerances
 
-    def run(entry: Mapping[str, Any], deadline: float) -> dict[str, Any]:
-        with _verified(entry, protocol) as harness:
-            harness.deadline = deadline
-            return evaluate_store(harness, entry, tol, seed=protocol.seed,
-                                  inputs_approved=True,
-                                  extension_blocks=protocol.extension_blocks)
-
     def written(body: dict[str, Any]) -> None:
         partial({**body, "tolerances": tol.to_dict()})
 
-    out = evaluate_stores(plan["stores"], run, protocol.store_hours, written)
+    job = functools.partial(evaluate_planned_store, protocol=protocol)
+    out = evaluate_stores(plan["stores"], job, protocol.store_hours, written)
     return {**out, "tolerances": tol.to_dict()}
 
 

@@ -13,6 +13,9 @@ arrays and the tiny Dense Store of `tests/test_dense_sample_size.py`, never on s
 
 from __future__ import annotations
 
+import os
+import select
+import time
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
@@ -2630,11 +2633,6 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
         assert set(outcomes["outcome"][outcomes["ai"] == flat]) == {"fit_none"}
         assert "fit_none" not in set(outcomes["outcome"][outcomes["ai"] != flat])
         monkeypatch.setattr(driver.impute, "elastic_net_impute", real_fit)
-        # Past its Store's deadline (protocol §10), the next block is not started.
-        harness.deadline = 0.0
-        with pytest.raises(driver.RunLimit, match="EUR"):
-            attempt()
-        harness.deadline = None
         monkeypatch.setattr(driver, "min_observed_points", lambda: 100)
         (run,) = attempt()
     assert run.held == []
@@ -2809,52 +2807,84 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     assert z["by_class"]["A"]["1.0"]["median_change_in_r"] == 0.0
 
 
-def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts() -> None:
+def _writers_gone(fd: int) -> bool:
+    """Whether every writer of the FIFO open for reading at ``fd`` has gone, waited for (end
+    of file) for up to 10 s."""
+    os.set_blocking(fd, True)
+    readable, _, _ = select.select([fd], [], [], 10.0)
+    return bool(readable) and os.read(fd, 1) == b""
+
+
+def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
+    tmp_path: Path,
+) -> None:
     """The spec review's repro: evaluation ran every Store before writing any record, so a
-    Store over the protocol's 3 hours (§10) lost every finished one. Each Store now runs
-    under its own deadline, the start plus `Protocol.store_hours`; a partial record, marked
-    incomplete, is written after each, and a Store reaching its limit writes the finished
-    ones and the aborted one by name, with no result of it, then stops the run: in a block,
-    or anywhere after its last block check, its fits and summary included."""
-    import json
-
+    Store over the protocol's 3 hours (§10) lost every finished one. The round-3 reviews':
+    a limit checked between calls let one call already under way (a fit, an eigensystem
+    load, the bootstrap) run on past it, and the partial record waited for it. Each Store
+    now runs in a process of its own (`run_supervised`), verification, fits and summary
+    included, and the parent stops it at its limit, wherever it is: here one call that
+    never returns, and a process it started, under a limit of 3 s. A partial record,
+    marked incomplete, is written after each Store; the one reaching its limit is named with
+    no result of it, and the run stops."""
     from benchmarks.benchmark_completion_calibration_variable_n import RunLimit, evaluate_stores
+    from tests.supervised_jobs import evaluate_as_labelled
 
+    pidfile, fifo = tmp_path / "helper.pid", tmp_path / "helper.fifo"
+    os.mkfifo(fifo)
+    reading = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    entries = [{"label": "EUR"},
+               {"label": "EAS", "fifo": str(fifo), "pidfile": str(pidfile), "hang": True},
+               {"label": "AFR"}]
     written: list[dict] = []
-    deadlines: list[float] = []
-
-    def run(entry: dict, deadline: float) -> dict:
-        deadlines.append(deadline)
-        if entry["label"] == "AFR":
-            raise RunLimit("AFR: past its limit")
-        return {"verdict": entry["label"]}
-
-    entries = [{"label": "EUR"}, {"label": "EAS"}, {"label": "AFR"}]
-    with pytest.raises(RunLimit, match="AFR"):
-        evaluate_stores(entries, run, 3.0, written.append, clock=lambda: 100.0)
-    assert deadlines == [100.0 + 3 * 3600] * 3
+    limit = 3 / 3600
+    began = time.monotonic()
+    with pytest.raises(RunLimit, match="EAS"):
+        evaluate_stores(entries, evaluate_as_labelled, limit, written.append)
+    took = time.monotonic() - began
+    assert took < 20, f"the in-flight call ran on to {took:.1f} s"
+    assert pidfile.exists(), "fixture: the Store started its own process"
+    try:
+        assert _writers_gone(reading), "the Store's own process outlived the limit"
+    finally:
+        os.close(reading)
     assert written[0] == {"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
                           "pending": ["EAS", "AFR"]}
-    assert written[-1] == {"stores": {"EUR": {"verdict": "EUR"}, "EAS": {"verdict": "EAS"}},
-                           "complete": False, "pending": ["AFR"],
-                           "aborted": {"store": "AFR", "reason": "AFR: past its limit"}}
+    aborted = written[-1].pop("aborted")
+    assert written[-1] == {"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
+                           "pending": ["EAS", "AFR"]}
+    assert aborted["store"] == "EAS" and aborted["limit_hours"] == limit
+    assert "limit" in aborted["reason"] and "verdict" not in aborted
+
+
+def test_a_store_that_fails_or_dies_is_named_with_its_error() -> None:
+    """A Store's error in its own process reaches the parent as itself, with the child's
+    traceback as a note, and the partial record names the Store and the error; a process
+    that ends with no result is a `StoreFailed` naming its exit code. Stores that finish
+    are each the run's, complete."""
+    from benchmarks._variable_n_supervise import StoreFailed
+    from benchmarks.benchmark_completion_calibration_variable_n import evaluate_stores
+    from tests.supervised_jobs import evaluate_as_labelled
+
+    written: list[dict] = []
+    with pytest.raises(ValueError, match="no such column") as raised:
+        evaluate_stores([{"label": "EUR"}, {"label": "EAS", "raise": "no such column"}],
+                        evaluate_as_labelled, 1.0, written.append)
+    assert any("supervised_jobs.py" in note for note in raised.value.__notes__)
+    assert written[-1] == {"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
+                           "pending": ["EAS"],
+                           "failed": {"store": "EAS", "error": "ValueError: no such column"}}
+    with pytest.raises(StoreFailed, match="EUR.*exit code 3"):
+        evaluate_stores([{"label": "EUR", "exit": 3}], evaluate_as_labelled, 1.0,
+                        written.append)
+    assert written[-1]["failed"]["store"] == "EUR"
     written.clear()
-    done = evaluate_stores(entries[:2], run, 3.0, written.append, clock=lambda: 0.0)
+    done = evaluate_stores([{"label": "EUR"}, {"label": "EAS"}], evaluate_as_labelled, 1.0,
+                           written.append)
     assert done == {"stores": {"EUR": {"verdict": "EUR"}, "EAS": {"verdict": "EAS"}},
                     "complete": True, "pending": []}
-
-    # The round-1 reviews' repro: the block check passed, but the last fit or the summary
-    # crossed the limit; the clock read 5 s past it when the Store returned, and it was
-    # complete. A Store finishing past its limit is aborted as one reaching it in a block:
-    # the finished Stores written, it named with no result, the run stopped.
-    now = iter([0.0, 3 * 3600 - 1.0, 3 * 3600 - 1.0, 2 * 3 * 3600 + 4.0])
-    written.clear()
-    with pytest.raises(RunLimit, match="EAS.*limit"):
-        evaluate_stores(entries[:2], run, 3.0, written.append, clock=lambda: next(now))
-    assert written[-1]["stores"] == {"EUR": {"verdict": "EUR"}}
-    assert written[-1]["complete"] is False and written[-1]["pending"] == ["EAS"]
-    assert written[-1]["aborted"]["store"] == "EAS"
-    assert "verdict" not in json.dumps(written[-1]["aborted"])
+    assert written == [{"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
+                        "pending": ["EAS"]}]
 
 
 def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -> None:

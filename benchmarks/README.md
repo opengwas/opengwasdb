@@ -1407,12 +1407,19 @@ the protocol, at a committed engine revision. It records:
   taken for its own membership. Binding the content hashes the whole release twice (plan
   and evaluation); its cost on the real Stores is not yet measured.
 
-Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10): past it no
-further block is started, and a Store whose verification, last fits or summary end past it
-is aborted as one reaching it in a block. A record marked `complete: false`, naming the Stores still to
-come, is written after each Store; a Store reaching its limit writes the finished Stores
-and the aborted one by name, with no result of it, and stops the run non-zero. Only a run
-that finishes writes `complete: true`.
+Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10), in a
+spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
+fits, eigensystem loads and bootstrap summary all count, and the parent waits for its
+result no longer than the limit. A limit checked between calls could not stop a call
+already under way. At the limit the parent kills the Store's whole process group, wherever
+it is, so nothing it started outlives it; the child also kills its group if its parent
+dies. A record marked `complete: false`, naming the Stores still to come, is written after
+each Store; a Store reaching its limit writes the finished Stores and the aborted one by
+name (`aborted`, with its reason and the limit), with no result of it, and stops the run
+non-zero. A Store that fails is named with its error (`failed`) and the error raised in the
+parent as itself, the child's traceback a note; a process that ends with no result is a
+`StoreFailed` naming its exit code. Only a run that finishes writes `complete: true`. Each
+Store's process imports the harness afresh, a few seconds against an evaluation's hour.
 
 `replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the
 comparison inputs, apart from accuracy: it is labelled outcome-selected and gives no
