@@ -48,6 +48,7 @@ no surgery.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import uuid
@@ -155,6 +156,7 @@ from opengwasdb.model.analyses import (
     owes_orientation_record,
     write_analyses,
 )
+from opengwasdb.model.file_stamp import FileStamp, file_stamp
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
@@ -299,20 +301,29 @@ class InputManifests:
     lineage's fingerprint, taken after them, is of the release they are: an amendment
     (`amend_provenance`, `set_manifest_entry`) landing while the splice reads is refused,
     never written under the fingerprint of the release before it. A file missing is None,
-    for the input's own checks to refuse."""
+    for the input's own checks to refuse.
+
+    Each is held to its bytes and to its file (`stamps`): an in-place writer replaces a
+    manifest even where it writes the same bytes back, as the Clumps writer does when it
+    stops declaring the Clumps and declares them again (`clumps.write_clumps`), while the
+    groups it rewrote change the fingerprint. What this checks is the two manifest files
+    of each input at each guard; it is no lock, and a writer that never touches either
+    manifest, or one that changes the release after the last guard, is not seen here."""
 
     side: str
     path: Path
     manifests: Mapping[str, Mapping[str, Any] | None]
+    #: Each manifest's `FileStamp`, taken from the open file its bytes were read from.
+    stamps: Mapping[str, FileStamp | None] = field(default_factory=dict)
 
     @classmethod
     def read(cls, side: str, path: Path) -> InputManifests:
-        held = {name: _manifest(path / name) if (path / name).is_file() else None
-                for name in (ROOT_MANIFEST, DENSE_MANIFEST)}
-        for name, manifest in held.items():
+        read = {name: _stamped_manifest(path / name) for name in (ROOT_MANIFEST, DENSE_MANIFEST)}
+        for name, (manifest, _) in read.items():
             if manifest is not None:
                 _as_refusal(refuse_malformed_blocks, manifest.get("provenance", {}), side, name)
-        return cls(side, path, held)
+        return cls(side, path, {name: manifest for name, (manifest, _) in read.items()},
+                   {name: stamp for name, (_, stamp) in read.items()})
 
     def manifest(self, name: str) -> Mapping[str, Any]:
         held = self.manifests[name]
@@ -330,12 +341,33 @@ class InputManifests:
         return completion
 
     def require_unchanged(self) -> None:
+        """Each manifest still the file and the bytes first read, or refused, naming how:
+        gone, its bytes changed, or the file replaced by one of the same bytes."""
         for name, held in self.manifests.items():
-            path = self.path / name
-            if (_manifest(path) if path.is_file() else None) != held:
-                raise SpliceError(
-                    f"{self.side}'s {name} changed after the splice first read it: it publishes "
-                    "the release it read, under that release's fingerprint, or nothing (#597)")
+            live, stamp = _stamped_manifest(self.path / name)
+            if live is None and held is not None:
+                raise self._changed(name, "is gone since")
+            if live != held:
+                raise self._changed(name, "changed after")
+            if stamp != self.stamps.get(name):
+                raise self._changed(name, "was replaced, its bytes unchanged, after")
+
+    def _changed(self, name: str, how: str) -> SpliceError:
+        return SpliceError(
+            f"{self.side}'s {name} {how} the splice first read it: it publishes the release "
+            "it read, under that release's fingerprint, or nothing (#597)")
+
+
+def _stamped_manifest(path: Path) -> tuple[dict[str, Any] | None, FileStamp | None]:
+    """The manifest at ``path`` and the stamp of the file its bytes were read from, taken
+    first, so a write after it changes the stamp; (None, None) where there is no file."""
+    try:
+        with path.open("rb") as handle:
+            stamp = file_stamp(os.fstat(handle.fileno()))
+            data: dict[str, Any] = json.loads(handle.read().decode("utf-8"))
+    except FileNotFoundError:
+        return None, None
+    return data, stamp
 
 
 @dataclass(frozen=True)
@@ -621,9 +653,18 @@ def _finished(plan: SplicePlan, source_rows: Sequence[Mapping[str, str]]) -> Spl
     while the splice planned is refused here, before anything is staged (#597)."""
     plan = plan if plan.add is None else replace(plan, added_se=_added_se(plan))
     plan = replace(plan, provenance=_planned_provenance(plan, source_rows))
+    _require_inputs_as_read(plan)
+    return plan
+
+
+def _require_inputs_as_read(plan: SplicePlan) -> None:
+    """Each input's manifests as the splice first read them (`InputManifests`), at each
+    guard: the map-only plan's end (`_finished`), the public plan's, once `preflight` has
+    checked and read the post steps' inputs, which reopen SOURCE, and the last step
+    before the splice publishes (`_require_unchanged_inputs`). It reads two manifests per
+    input, never the release."""
     for held in plan.inputs:
         held.require_unchanged()
-    return plan
 
 
 def _planned_provenance(
@@ -1011,8 +1052,10 @@ def preflight(
 ) -> tuple[SplicePlan, PostInputs]:
     """Every refusal a splice meets, before anything is staged, and its plan (§1): a
     destination that is the source, lies in it or exists, then `plan_splice`, then the
-    post steps' inputs, a 0.4.0 SOURCE's reference pair among them in either direction.
-    `--plan` prints the plan and stops here; `plan_splice` alone is the map-only plan."""
+    post steps' inputs, a 0.4.0 SOURCE's reference pair among them in either direction,
+    and last each input's manifests as the plan first read them (`_require_inputs_as_read`,
+    #597). `--plan` prints the plan and stops here; `plan_splice` alone is the map-only
+    plan."""
     source_path, destination_path = Path(source).resolve(), Path(destination).resolve()
     refuse_destination(source_path, destination_path, error=SpliceError, named="DESTINATION")
     if request.add is not None:
@@ -1023,6 +1066,7 @@ def preflight(
     )
     inputs = _request_post_inputs(plan, request)
     _require_executable_plan(plan, inputs)
+    _require_inputs_as_read(plan)
     return plan, inputs
 
 
@@ -2509,8 +2553,7 @@ def _require_unchanged_inputs(plan: SplicePlan, cpra: CpraSpliceReferences | Non
     either once it was read (`amend_provenance`, `set_manifest_entry`), its proof deferred
     or not, refuses the splice, never publishes without it (#597); then, at 0.4.0, the
     reference files unchanged and each input's whole fingerprint."""
-    for held in plan.inputs:
-        held.require_unchanged()
+    _require_inputs_as_read(plan)
     if cpra is None:
         return
     try:

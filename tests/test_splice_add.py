@@ -15,6 +15,7 @@ ogquery 0.8's `array_differences(eaf_logit_tolerance=)`; the whole proof and `va
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -1290,27 +1291,52 @@ def _amended(release: Path) -> None:
     open_store(release).amend_provenance({"catalogue": {"amended": "after planning"}})
 
 
+def _clumps_reinstated(release: Path) -> None:
+    """What the in-place Clumps writer does to ``release``'s manifests
+    (`clumps.write_clumps`): each stops declaring the Clumps, then declares the same Clumps
+    again. The bytes are as they were; the files are new (#597)."""
+    from opengwasdb.clumps import MANIFEST_KEY
+    from opengwasdb.store.open import open_store
+
+    holders = [(open_store(release / "dense"), _manifest(release, DENSE)[MANIFEST_KEY]),
+               (open_store(release), _manifest(release)[MANIFEST_KEY])]
+    for holder, _ in holders:
+        holder.set_manifest_entry(MANIFEST_KEY, None)
+    for holder, entry in holders:
+        holder.set_manifest_entry(MANIFEST_KEY, entry)
+
+
+def _gone(name: str) -> Callable[[Path], None]:
+    return lambda release: (release / name).unlink()
+
+
 #: How the splice refuses an input changed once it read it: the join, as it is written
 #: (`_unchanged_since_planned`), and the manifests it first read, while it plans and before
 #: it publishes (`_require_unchanged_inputs`).
 JOINED = "provenance changed after the splice was planned"
 READ = "changed after the splice first read it"
+REPLACED = "was replaced, its bytes unchanged, after the splice first read it"
+GONE = "is gone since the splice first read it"
 
 #: A manifest changed after it was planned: malformed on each input, and well formed
 #: (a record the join would carry, changed), which no schema check would refuse; then a
 #: fact amended into either input's live manifest (`amend_provenance`) while the splice
-#: plans, once SOURCE is fingerprinted and once the Increment is first read, a drop's as
-#: the reviewer's (#597), and once the staged copy no longer reads it, a deferred proof's
-#: splice and a proven one's. Each case: the input, its manifest, the change, the step it
-#: follows (SOURCE's fingerprint, `release_fingerprint`; the Increment's first refusals,
-#: `_refuse_increment`; the plan, `preflight`; SOURCE's copy, `copy_release`; the stamped
-#: manifests' post steps, `_post_steps`), whether the splice adds, whether it defers its
-#: proof, and the refusal.
+#: plans, once SOURCE is fingerprinted, once the Increment is first read and once the
+#: post steps' inputs are verified, a drop's as the reviewers' (#597), and once the staged
+#: copy no longer reads it, a deferred proof's splice and a proven one's; then SOURCE's
+#: manifests replaced with their own bytes, as the Clumps writer leaves them, and one gone.
+#: Each case: the input, its manifest, the change, the step it follows (SOURCE's
+#: fingerprint, `release_fingerprint`; the Increment's first refusals, `_refuse_increment`;
+#: the Indexed Subsets' verification, `_pinned_subset_lists`; the plan, `preflight`;
+#: SOURCE's copy, `copy_release`; the stamped manifests' post steps, `_post_steps`),
+#: whether the splice adds, whether it defers its proof, and the refusal.
 WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]] = {
     "SOURCE amended once fingerprinted, deferred": ("SOURCE", ROOT, _amended,
                                                     "release_fingerprint", False, True, READ),
     "Increment amended once first read": ("the Increment", ROOT, _amended, "_refuse_increment",
                                           True, True, READ),
+    "SOURCE amended once its subsets were verified": ("SOURCE", ROOT, _amended,
+                                                      "_pinned_subset_lists", False, True, READ),
     "SOURCE malformed": ("SOURCE", ROOT, lambda r: _rewrite(r / ROOT, UNCARRIED[
         "keyed id not text"][2]), "preflight", True, False, JOINED),
     "Increment malformed": ("the Increment", DENSE, lambda r: _rewrite(r / DENSE, UNCARRIED[
@@ -1323,10 +1349,45 @@ WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]
                                               False, READ),
     "Increment amended after the stamp, deferred": ("the Increment", ROOT, _amended,
                                                     "_post_steps", True, True, READ),
+    "SOURCE Clumps reinstated after the copy, deferred": ("SOURCE", ROOT, _clumps_reinstated,
+                                                          "copy_release", False, True,
+                                                          REPLACED),
+    "SOURCE Dense manifest gone after the stamp, deferred": ("SOURCE", DENSE, _gone(DENSE),
+                                                             "_post_steps", False, True, GONE),
 }
 
-#: The steps inside the plan: a change after one is refused before anything is staged.
-PLANNING = frozenset({"release_fingerprint", "_refuse_increment"})
+#: The steps of the public plan, `preflight`'s post-step inputs included: a change after
+#: one is refused before anything is staged, and by `--plan`.
+PLANNING = frozenset({"release_fingerprint", "_refuse_increment", "_pinned_subset_lists"})
+
+#: The changes that leave every byte of the manifests as it was: the splice holds the
+#: files, not only their bytes; each is a change it refuses mid-splice and one it does not
+#: once made before the splice reads (the control).
+SAME_BYTES = frozenset({"SOURCE Clumps reinstated after the copy, deferred"})
+
+
+@contextmanager
+def _restored(release: Path) -> Iterator[None]:
+    """``release``'s manifests' bytes put back after the case, the files' themselves kept
+    as they are until then."""
+    held = {name: (release / name).read_bytes() for name in (ROOT, DENSE)}
+    try:
+        yield
+    finally:
+        for name, data in held.items():
+            (release / name).write_bytes(data)
+
+
+def _plan_refused(editable: dict[str, Path], tmp_path: Path, adds: bool, refusal: str) -> None:
+    """`splice-release --plan`, refused with ``refusal``, writing nothing."""
+    source = editable["SOURCE"]
+    command = ["splice-release", str(source), str(tmp_path / "plan" / "out.opengwasdb"),
+               "--drop", "a", "--ld-store", f"EUR={LD_STORE}", *_subsets(source.parent),
+               *(["--add", str(editable["the Increment"])] if adds else []), "--plan"]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 1, result.output
+    assert re.search(refusal, " ".join(result.stderr.split())), result.stderr
+    assert not (tmp_path / "plan").exists()
 
 
 @pytest.mark.parametrize("case", list(WRITTEN))
@@ -1338,13 +1399,27 @@ def test_the_writer_writes_only_the_join_it_planned(
     published: never joined again by a second reading, short or stale. A legacy release's
     inputs are held to the manifests the splice first read, each before its first planning
     read, SOURCE's before its fingerprint: a fact amended into one while it plans is
-    refused before anything is staged, never written under the fingerprint of the release
-    before it, and one amended once it was copied, at the last step before publishing,
-    with its proof deferred or not, never published without it (spec §20.1)."""
+    refused before anything is staged and by `--plan`, the post steps' inputs' checks
+    included, never written under the fingerprint of the release before it, and one
+    amended once it was copied, at the last step before publishing, with its proof deferred
+    or not, never published without it (spec §20.1). They are held to the files, not only
+    their bytes: a manifest replaced with the same bytes, as the Clumps writer leaves one,
+    or gone, is refused, while the same replacement made before the splice reads changes
+    nothing."""
     from opengwasdb.store.open import OpenGWASDBStore
 
     side, name, change, hook, adds, deferred, refusal = WRITTEN[case]
     assert _manifest(editable["SOURCE"])["format_version"].startswith("0.3"), "fixture: legacy"
+    if case in SAME_BYTES:
+        before = {n: (editable[side] / n).read_bytes() for n in (ROOT, DENSE)}
+        with _restored(editable[side]):
+            change(editable[side])
+            assert before == {n: (editable[side] / n).read_bytes() for n in (ROOT, DENSE)}, \
+                "fixture: the change keeps every byte"
+            control = tmp_path / "control" / "out.opengwasdb"
+            control.parent.mkdir()
+            _splice_case(editable, control, adds, defer_proof=deferred)
+        assert control.is_dir(), "a change made before the splice reads is no change to it"
     real = getattr(splice, hook)
     amended = []
 
@@ -1360,11 +1435,15 @@ def test_the_writer_writes_only_the_join_it_planned(
     monkeypatch.setattr(splice, hook, changed_after_planning)
     if hook in PLANNING:
         monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
-    with _edited_in_place(editable[side], name, lambda manifest: None), \
+        with _restored(editable[side]):
+            _plan_refused(editable, tmp_path, adds, rf"{side}'s {name} {refusal}")
+    run = tmp_path / "run"
+    run.mkdir()
+    with _restored(editable[side]), \
             pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal}"):
-        _splice_case(editable, tmp_path / "out.opengwasdb", adds, defer_proof=deferred)
+        _splice_case(editable, run / "out.opengwasdb", adds, defer_proof=deferred)
     assert amended, "the change was made"
-    assert not any(tmp_path.iterdir()), "nothing published, nothing left staged"
+    assert not any(run.iterdir()), "nothing published, nothing left staged"
 
 
 def _drop_deferred(source: Path, destination: Path, drop: list[str]) -> None:

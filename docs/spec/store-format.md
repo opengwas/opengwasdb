@@ -5444,12 +5444,19 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   but is not a mapping (a null Dense `completion` included) before any planning read uses
   it. The plan's checks, the join and the lineage's `source_fingerprint` are of those
   manifests: a manifest of either input changed since they were read is refused as the
-  plan ends, before anything is staged (`--plan` included); as the write stamps the join;
-  and again as the last step before it publishes, at every format and whether or not its
-  proof is deferred. So a fact recorded in place in either input's manifests
-  (`amend_provenance`, `set_manifest_entry`, §21.4) while the splice plans or once the
-  copy was taken refuses the splice and publishes nothing, never a release whose lineage
-  names the fingerprint of the release before it. With `--plan` it prints
+  plan ends and again once the post steps' inputs are checked, before anything is staged
+  (`--plan` included); as the write stamps the join; and again as the last step before it
+  publishes, at every format and whether or not its proof is deferred. A manifest counts
+  as changed when its bytes differ, when it is gone, or when its file is not the one read
+  (its device, inode, size, mtime or ctime differ): an in-place writer that writes the
+  same bytes back, as rebuilding the Clumps does (§18.1), still replaces the file. So a
+  fact recorded in place in either input's manifests (`amend_provenance`,
+  `set_manifest_entry`, §21.4) while the splice plans or once the copy was taken refuses
+  the splice and publishes nothing, never a release whose lineage names the fingerprint of
+  the release before it. These checks read the two manifests of each input at each of
+  those points, and nothing else: they are not a lock. A change that touches neither
+  manifest is left to the 0.4.0 fingerprint check and the registry's parent check, and
+  one made after the last check to the registry's (ADR 0112 §9). With `--plan` it prints
   one JSON object without writing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
   `n_before`, `n_after` and `n_removed`), the variants removed, and `phases`, each with
   its `name` and the `work` it will do. Otherwise stdout is one JSON object: the plan's

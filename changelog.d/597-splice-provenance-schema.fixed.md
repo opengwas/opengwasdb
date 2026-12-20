@@ -32,6 +32,10 @@ as the plan ends, before anything is staged, and as the last step before publish
 0.4.0 splice's fingerprint check did. A fact amended into either input after SOURCE was
 copied published a release without it, with the proof deferred or run; one amended while
 the splice planned published the amended provenance under the fingerprint of the release
-before it, which `--prove-only` and the registry then refused. A null Dense `completion`
+before it, which `--prove-only` and the registry then refused. The check is repeated once
+`--plan`'s post-step inputs are verified, where an amendment still passed `--plan` and
+began a write, and it holds each manifest's file as well as its bytes: rebuilding the
+Clumps of an input during a splice leaves both manifests byte-identical but replaced, and
+published a release whose lineage `--prove-only` refused. A null Dense `completion`
 in either input is refused by name before planning reads it, where `--plan` raised a raw
 `TypeError` (SOURCE) or `AttributeError` (the Increment).
