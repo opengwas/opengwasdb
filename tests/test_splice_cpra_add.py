@@ -406,6 +406,59 @@ def test_native_cpra_destination_inside_the_increment_is_refused_before_anything
     assert before == (release_fingerprint(source), release_fingerprint(increment))
 
 
+def test_native_cpra_add_pins_judge_source_as_the_splice_read_it(
+    completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 0.4.0 add's pins are Build's (`IncrementTarget`), judged on SOURCE as the splice
+    first read it and by the fingerprint the splice took: `--plan` inventories SOURCE once,
+    never again for the pins, and a fact amended into SOURCE while the add's checks run
+    never reaches the pins; the plan refuses it, naming the change (#597). Unamended, it
+    plans."""
+    from opengwasdb.layouts.hybrid import increment as increment_module
+    from opengwasdb.layouts.hybrid import splice, splice_add
+    from opengwasdb.store.open import open_store
+
+    source, increment, record, references = completed_pair
+    command = ["splice-release", str(source), str(tmp_path / "plan" / "spliced"), *references,
+               "--drop", "base-1", "--add", str(increment), "--source-record", str(record),
+               "--plan"]
+    walks: list[Path] = []
+    judged: list[Any] = []
+    for owner in (splice, increment_module):
+        def walked(path: Any, _real: Any = owner.release_fingerprint) -> Any:
+            walks.append(Path(path).resolve())
+            return _real(path)
+        monkeypatch.setattr(owner, "release_fingerprint", walked)
+    real_pins = increment_module._cpra_source_pins
+
+    def pinned(root: Any, *args: Any, **kwargs: Any) -> Any:
+        judged.append(root.manifest.provenance)
+        return real_pins(root, *args, **kwargs)
+
+    monkeypatch.setattr(increment_module, "_cpra_source_pins", pinned)
+    control = CliRunner().invoke(app, command)
+    assert control.exit_code == 0, control.output
+    assert walks.count(source.resolve()) == 1, "SOURCE is inventoried once"
+    assert judged, "the pins were judged"
+    real_records = splice_add._refuse_uncarried_records
+    amendment = {"amended": "as the add is checked"}
+
+    def amended_once_checked(*args: Any, **kwargs: Any) -> Any:
+        done = real_records(*args, **kwargs)
+        open_store(source).amend_provenance({"catalogue": amendment})
+        return done
+
+    monkeypatch.setattr(splice_add, "_refuse_uncarried_records", amended_once_checked)
+    judged.clear()
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 1, result.output
+    assert "SOURCE's manifest.json changed after the splice first read it" in " ".join(
+        result.stderr.split())
+    assert judged and not [p for p in judged if p.get("catalogue") == amendment]
+    assert not (tmp_path / "plan").exists()
+
+
 def test_native_cpra_splice_restates_admission_for_current_membership(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
 ) -> None:

@@ -15,8 +15,9 @@ ogquery 0.8's `array_differences(eaf_logit_tolerance=)`; the whole proof and `va
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
-from contextlib import closing
+import re
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -379,30 +380,72 @@ def _replace_all_args(source: Path, destination: Path, increment: Path) -> list[
     ]
 
 
-#: The MAF evidence `maf_increment` declares for each added Analysis, which SOURCE never
+#: The MAF evidence `declared_increment` declares for each added Analysis, which SOURCE never
 #: declared.
 DECLARED_MAF = [{"analysis_id": aid, "maf_state": "filtered", "maf_threshold": 0.01,
                  "associations_below_threshold": 3, "associations_missing": 1}
                 for aid in ADDED]
 
 
+def _info(aid: str, state: str, threshold: float | None, observed: int) -> dict[str, Any]:
+    """One Analysis's INFO record, every field its build writes (`_info_score_provenance`):
+    every row it observed scored where it declared a threshold, one below a positive one;
+    none scored where it declared none."""
+    below = 1 if state == "filtered" else 0
+    return {"analysis_id": aid, "info_score_state": state, "info_score_threshold": threshold,
+            "associations_observed": observed, "associations_retained": observed - below,
+            "associations_below_threshold": below, "associations_missing": 0,
+            "associations_malformed": 0, "associations_nonfinite": 0,
+            "associations_out_of_range": 0,
+            "associations_usable": 0 if threshold is None else observed}
+
+
+#: The INFO evidence `declared_increment` declares too: `f` filtered at 0.8, `g` declaring
+#: no policy, `a` its score unavailable.
+DECLARED_INFO = [_info("f", "filtered", 0.8, 40), _info("g", "legacy_absent", None, 31),
+                 _info("a", "unavailable", None, 29)]
+
+#: The evidence `declared_seed`'s build declares: `a` alone a policy of each filter (its
+#: INFO score unavailable, a `NaN` threshold; a MAF threshold), every other Analysis none.
+SOURCE_INFO = [_info(aid, "unavailable" if aid == "a" else "legacy_absent", None, 20 + i)
+               for i, aid in enumerate(IDS)]
+SOURCE_MAF = [{"analysis_id": aid, "maf_state": "filtered" if aid == "a" else "unavailable",
+               "maf_threshold": 0.05 if aid == "a" else None,
+               "associations_below_threshold": 2 if aid == "a" else 0,
+               "associations_missing": 0} for aid in IDS]
+
+
 @pytest.fixture(scope="module")
-def maf_increment(splice_increment: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The Increment with MAF evidence declared for its Analyses (`DECLARED_MAF`)."""
-    def maf(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["maf"] = {"analyses": DECLARED_MAF}
+def declared_increment(splice_increment: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The Increment with MAF and INFO evidence declared for its Analyses (`DECLARED_MAF`,
+    `DECLARED_INFO`)."""
+    def declared(manifest: dict[str, Any]) -> None:
+        manifest["provenance"].update(maf={"analyses": DECLARED_MAF},
+                                      info_score={"analyses": DECLARED_INFO})
 
-    return _edited_one(splice_increment, tmp_path_factory.mktemp("maf"), "manifest.json", maf)
+    return _edited_one(splice_increment, tmp_path_factory.mktemp("declared"), "manifest.json",
+                       declared)
 
 
 @pytest.fixture(scope="module")
-def replaced_all(
-    splice_seed: Path, maf_increment: Path, tmp_path_factory: pytest.TempPathFactory
-) -> Path:
-    """Every SOURCE Analysis dropped and `maf_increment`'s added, through the command
-    line, once for the module."""
-    destination = tmp_path_factory.mktemp("replace_all") / "spliced.opengwasdb"
-    result = CliRunner().invoke(app, _replace_all_args(splice_seed, destination, maf_increment))
+def declared_seed(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The seed with `a`'s INFO and MAF policies declared (`SOURCE_INFO`, `SOURCE_MAF`)."""
+    def declared(manifest: dict[str, Any]) -> None:
+        manifest["provenance"].update(maf={"analyses": SOURCE_MAF},
+                                      info_score={"analyses": SOURCE_INFO})
+
+    return _edited_one(splice_seed, tmp_path_factory.mktemp("declared_seed") / "seed.opengwasdb",
+                       "manifest.json", declared)
+
+
+def _replaced_all(source: Path, increment: Path, destination: Path) -> Path:
+    """Every Analysis of ``source`` dropped and ``increment``'s added, through the command
+    line: planned with `--plan`, then written, proven and validated."""
+    planned = CliRunner().invoke(app, [*_replace_all_args(source, destination, increment),
+                                       "--plan"])
+    assert planned.exit_code == 0, planned.output
+    assert not destination.exists(), "--plan writes nothing"
+    result = CliRunner().invoke(app, _replace_all_args(source, destination, increment))
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     assert report["proof"]["kept_analyses"] == 0
@@ -410,9 +453,29 @@ def replaced_all(
     return destination
 
 
+@pytest.fixture(scope="module")
+def replaced_all(
+    splice_seed: Path, declared_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Every SOURCE Analysis dropped and `declared_increment`'s added, once for the
+    module."""
+    return _replaced_all(splice_seed, declared_increment,
+                         tmp_path_factory.mktemp("replace_all") / "spliced.opengwasdb")
+
+
+@pytest.fixture(scope="module")
+def replaced_all_declared(
+    declared_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """The other way round: every Analysis of `declared_seed`, the only ones declaring a
+    policy, dropped, and the Increment's, which declare none, added."""
+    return _replaced_all(declared_seed, splice_increment,
+                         tmp_path_factory.mktemp("replace_declared") / "spliced.opengwasdb")
+
+
 @pytest.mark.parametrize("damaged", ["missing", "different list digest"])
 def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path, damaged: str,
+    splice_seed: Path, declared_increment: Path, replaced_all: Path, tmp_path: Path, damaged: str,
 ) -> None:
     destination = copied(replaced_all, tmp_path)
     subsets = zarr.open_group(str(destination / "dense/data.zarr/indexed_subsets"), mode="r+")
@@ -424,7 +487,7 @@ def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
         subsets[SUBSET].attrs["input_sha256"] = "0" * 64
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, declared_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -434,7 +497,7 @@ def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
 
 
 def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, declared_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
 
@@ -458,7 +521,7 @@ def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
     rebuilt.attrs["input_sha256"] = expected_digest
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, declared_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -467,7 +530,7 @@ def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
 
 
 def test_prove_only_refuses_a_differently_identified_increment_with_the_same_answers(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, declared_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     new_id = "same-answers-new-release"
 
@@ -475,12 +538,12 @@ def test_prove_only_refuses_a_differently_identified_increment_with_the_same_ans
         assert manifest["release_id"] != new_id
         manifest["release_id"] = new_id
 
-    other = _edited(maf_increment, tmp_path, restamp)
-    expected = _answer(maf_increment, "f")
+    other = _edited(declared_increment, tmp_path, restamp)
+    expected = _answer(declared_increment, "f")
     assert expected
     assert _answer(other, "f") == expected
     assert _manifest(replaced_all)["provenance"]["lineage"][-1]["increment_release_id"] == (
-        _manifest(maf_increment)["release_id"]
+        _manifest(declared_increment)["release_id"]
     )
 
     result = CliRunner().invoke(
@@ -493,7 +556,7 @@ def test_prove_only_refuses_a_differently_identified_increment_with_the_same_ans
 
 
 def test_prove_only_refuses_lineage_that_differs_between_destination_manifests(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, declared_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     destination = copied(replaced_all, tmp_path)
     dense_path = destination / "dense/manifest.json"
@@ -504,7 +567,7 @@ def test_prove_only_refuses_lineage_that_differs_between_destination_manifests(
     dense_path.write_text(json.dumps(dense))
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, declared_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -763,46 +826,109 @@ def _splice(source: Path, increment: Path, destination: Path, drop: list[str]) -
 
 
 def test_added_orientation_evidence_carries_its_own_method_and_reference(
-    replaced: dict[str, Any], splice_seed: Path
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path
 ) -> None:
     """D1: an added Analysis was verified against the release's baselines, never by
-    SOURCE's consensus; its record says so."""
-    records = {r["analysis_id"]: r for r in _manifest(replaced["path"])["provenance"][
-        "eaf_orientation"]["analyses"]}
+    SOURCE's consensus; its record says so. The planned join keeps each retained
+    Analysis's record exactly and the replacement's as the Increment wrote it (#597)."""
+    written = _manifest(replaced["path"])["provenance"]["eaf_orientation"]["analyses"]
+    records = {r["analysis_id"]: r for r in written}
     for aid in ADDED:
         assert (records[aid]["method"], records[aid]["reference_id"]) == (
             "reference_panel", f"release:{_manifest(splice_seed)['release_id']}")
     assert "method" not in records["b"]
+    held = {r["analysis_id"]: r for r in _orientation(_manifest(splice_seed)["provenance"])}
+    built = _manifest(splice_increment)["provenance"]["eaf_orientation"]
+    added = {r["analysis_id"]: r for r in built["analyses"]}
+    assert held["a"] != added["a"], "fixture: the replacement's record differs from SOURCE's"
+    assert written == [*(held[aid] for aid in ("b", "c", "d", "e")), *(
+        {**added[aid], "method": built["method"], "reference_id": built["reference_id"]}
+        for aid in ADDED)]
 
 
+@pytest.mark.parametrize("declared_by", ["the Increment", "SOURCE"])
 def test_replacing_every_analysis_keeps_both_sides_evidence_and_validates(
-    replaced_all: Path,
+    request: pytest.FixtureRequest, declared_by: str,
 ) -> None:
     """Every SOURCE Analysis dropped, the Increment's added, in one splice that passes full
     validation (the splice runs it): SOURCE's per-Analysis lists, emptied by the filter,
-    still take the Increment's entries; and the Increment's MAF evidence, which SOURCE
-    never declared, survives with the added records."""
-    provenance = _manifest(replaced_all)["provenance"]
+    still take the Increment's entries. A filter's block is the policies that survive
+    (#597): the Increment's MAF and INFO evidence, which SOURCE never declared, survives
+    with the added records, exactly; SOURCE's, all dropped, leaves no block where the
+    Increment declares none, as a build declaring none writes none (spec §7a), never
+    a block of reconstructed records with nothing declared."""
+    by_increment = declared_by == "the Increment"
+    source, increment = (("splice_seed", "declared_increment") if by_increment
+                         else ("declared_seed", "splice_increment"))
+    held = {side: _manifest(request.getfixturevalue(name))["provenance"]
+            for side, name in (("SOURCE", source), ("the Increment", increment))}
+    assert {name: name in held[declared_by] for name in ("maf", "info_score")} == {
+        "maf": True, "info_score": True}, "fixture: one input declares both filters"
+    assert not any(name in held[other] for name in ("maf", "info_score")
+                   for other in held if other != declared_by), "fixture: the other none"
+    replaced = request.getfixturevalue("replaced_all" if by_increment
+                                       else "replaced_all_declared")
+    provenance = _manifest(replaced)["provenance"]
     assert [r["analysis_id"] for r in provenance["eaf_orientation"]["analyses"]] == ADDED
     assert [r["analysis_id"] for r in provenance["build_inputs"]["source_assembly"]] == ADDED
     assert len(provenance["completion"]["se_out_of_range"]["imputed"]) == len(ADDED)
-    assert provenance["maf"]["analyses"] == DECLARED_MAF
+    if by_increment:
+        assert provenance["maf"]["analyses"] == DECLARED_MAF
+        assert provenance["info_score"]["analyses"] == DECLARED_INFO
+    else:
+        dense = _manifest(replaced, DENSE)["provenance"]
+        assert not {"maf", "info_score"} & {*provenance, *dense}
 
 
-def test_increment_only_maf_evidence_is_rebuilt_for_the_kept() -> None:
-    """Each kept Analysis's record, where SOURCE declared no MAF policy, is rebuilt from
-    what the absent block means (`unavailable`, no threshold), its counts unknown,
-    never 0; the Increment's own records stay as they are."""
+@pytest.mark.parametrize("drop", ["a", "b"])
+def test_a_drop_plans_a_filters_block_only_where_a_kept_policy_survives(
+    declared_seed: Path, drop: str,
+) -> None:
+    """A drop's join keeps SOURCE's kept records exactly while one of them declares a
+    policy, and omits the block where none does (#597, spec §7a): dropping `a`, the only
+    Analysis declaring one, leaves no block, never one of `legacy_absent` records."""
+    planned = plan_splice(declared_seed, drop=[drop]).provenance
+    spliced = planned["manifest.json"].spliced
+    if drop == "a":
+        assert not {"maf", "info_score"} & set(spliced)
+    else:
+        assert spliced["info_score"]["analyses"] == [r for r in SOURCE_INFO
+                                                     if r["analysis_id"] != "b"]
+        assert spliced["maf"]["analyses"] == [r for r in SOURCE_MAF if r["analysis_id"] != "b"]
+
+
+#: The manifests the direct joins below stand for: a 0.4.0 Dense Component, whose crossover
+#: record counts `n_below_floor` too, and a 0.3.1 root.
+SCORED_DENSE = splice_add.ProvenanceManifest("dense/manifest.json", "0.4.0")
+UNSCORED_ROOT = splice_add.ProvenanceManifest("manifest.json", "0.3.1")
+
+
+#: Each filter's record of an Analysis whose release wrote no block: no policy declared,
+#: no threshold, every count unknown (#522), every field its build writes.
+REBUILT = {
+    "maf": {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
+            "associations_below_threshold": None, "associations_missing": None},
+    "info_score": {"analysis_id": "b", "info_score_state": "legacy_absent",
+                   "info_score_threshold": None, "associations_observed": None,
+                   "associations_retained": None, "associations_below_threshold": None,
+                   "associations_missing": None, "associations_malformed": None,
+                   "associations_nonfinite": None, "associations_out_of_range": None,
+                   "associations_usable": None},
+}
+
+
+@pytest.mark.parametrize("block", list(REBUILT))
+def test_increment_only_maf_evidence_is_rebuilt_for_the_kept(block: str) -> None:
+    """Each kept Analysis's record, where SOURCE declared no MAF or INFO policy, is
+    rebuilt from what the absent block means (`unavailable`, `legacy_absent`, no
+    threshold), its counts unknown, never 0, as the whole record its build writes; the
+    Increment's own records stay as they are."""
     from opengwasdb.layouts.hybrid.splice_add import Membership, appended_provenance
 
-    declared = [{"analysis_id": "f", "maf_state": "filtered", "maf_threshold": 0.01,
-                 "associations_below_threshold": 3, "associations_missing": 1}]
-    out = appended_provenance({}, {"maf": {"analyses": declared}}, Membership(("b",), ("f",)))
-    assert out["maf"]["analyses"] == [
-        {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
-         "associations_below_threshold": None, "associations_missing": None},
-        *declared,
-    ]
+    declared = {"maf": DECLARED_MAF, "info_score": DECLARED_INFO}[block][:1]
+    out = appended_provenance({}, {block: {"analyses": declared}}, Membership(("b",), ("f",)),
+                              manifest=UNSCORED_ROOT)
+    assert out[block]["analyses"] == [REBUILT[block], *declared]
 
 
 @pytest.mark.parametrize("absent_on", ["SOURCE", "the Increment"])
@@ -822,14 +948,16 @@ def test_an_absent_crossover_record_is_one_of_zeros(absent_on: str) -> None:
            else Membership(("a",), ("f", "g")))
     record = {"completion": {"crossover_overwritten": held}}
     kept, increment = ({}, record) if absent_on == "SOURCE" else (record, {})
-    out = appended_provenance(kept, increment, ids)["completion"]["crossover_overwritten"]
+    out = appended_provenance(kept, increment, ids, manifest=SCORED_DENSE)["completion"][
+        "crossover_overwritten"]
     if absent_on == "SOURCE":
         assert out == {"n_imputed": [0, 0, 1], "n_missing": [0, 0, 2], "n_below_floor": [0, 0, 1]}
     else:
         assert out == {"n_imputed": [1, 0, 0], "n_missing": [2, 0, 0], "n_below_floor": [1, 0, 0]}
-    left_out = {"completion": {"se_out_of_range": {"imputed": [0], "observed": [0]}}}
-    with pytest.raises(AddRefused, match="se_out_of_range"):
-        appended_provenance({}, left_out, ids)
+    counts = [0] * len(ids.added)
+    left_out = {"completion": {"se_out_of_range": {"imputed": counts, "observed": counts}}}
+    with pytest.raises(AddRefused, match="se_out_of_range: SOURCE and the Increment do not"):
+        appended_provenance({}, left_out, ids, manifest=SCORED_DENSE)
 
 
 @pytest.mark.parametrize("held", [
@@ -859,18 +987,565 @@ def test_a_crossover_record_held_but_malformed_is_refused(held: Any, on: str) ->
     for other in (intact, absent):
         kept, increment = (damaged, other) if on == "SOURCE" else (other, damaged)
         with pytest.raises(AddRefused, match="crossover_overwritten"):
-            appended_provenance(json.loads(json.dumps(kept)), increment, ids)
+            appended_provenance(json.loads(json.dumps(kept)), increment, ids,
+                                manifest=SCORED_DENSE)
 
 
+# ── provenance a splice cannot carry, refused before anything is staged (#597) ──
+
+
+#: The writer's outcome for each seed Analysis (`AnalysisRepair`): `b` and `d` flagged, `e`
+#: excluded, so it has no line; the counters each outcome sets, and no others.
+REPAIRED = (("a", "raw_constant", {"rows_read": 41}),
+            ("b", "flagged", {"rows_read": 50, "rows_routed": 47, "rows_matched": 45,
+                              "rows_unmatched": 2}),
+            ("c", "no_n_column", {}),
+            ("d", "flagged", {"rows_read": 30, "rows_routed": 30, "rows_matched": 30}),
+            ("e", "excluded", {}))
+
+
+def _repair_record() -> dict[str, Any]:
+    """SOURCE's `provenance.sample_size_repair` as `repair-sample-sizes` writes it."""
+    from opengwasdb.store.sample_size_repair import AnalysisRepair, RepairInputs, _repair_record
+
+    outcomes = [AnalysisRepair(aid, i, outcome, **counts)
+                for i, (aid, outcome, counts) in enumerate(REPAIRED)]
+    record = _repair_record(outcomes, RepairInputs(Path("m.tsv"), Path("g.2bit"), Path("d")),
+                            "2026-12-13T00:00:00+00:00")
+    assert record["flagged"] == ["b", "d"], "fixture: two flagged, one excluded"
+    assert [line["analysis_id"] for line in record["analyses"]] == ["a", "b", "c", "d"]
+    return record
+
+
+DENSE = "dense/manifest.json"
+ROOT = "manifest.json"
+
+
+@pytest.fixture(scope="module")
+def editable(
+    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
+    """Private copies of the seed and the Increment, whose manifests a case edits and
+    restores (`_edited_in_place`); each plans as it is, so a case's refusal is its edit's.
+    The records the cases change one field of are there to change."""
+    root = tmp_path_factory.mktemp("editable")
+    copies = {"SOURCE": copied(splice_seed, root / "source"),
+              "the Increment": copied(splice_increment, root / "increment")}
+    for release in copies.values():
+        completion = _manifest(release, DENSE)["provenance"]["completion"]
+        assert {"se_out_of_range", "crossover_overwritten"} <= set(completion), "fixture"
+        assert _manifest(release, DENSE)["format_version"].startswith("0.3"), "unscored"
+    plan_splice(copies["SOURCE"], drop=["a"])
+    plan_splice(copies["SOURCE"], add=copies["the Increment"], drop=["a"])
+    return copies
+
+
+@contextmanager
+def _edited_in_place(release: Path, name: str, edit: Callable[[dict[str, Any]], None]
+                     ) -> Iterator[None]:
+    path = release / name
+    held = path.read_bytes()
+    _rewrite(path, edit)
+    try:
+        yield
+    finally:
+        path.write_bytes(held)
+
+
+def _rewrite(path: Path, edit: Callable[[dict[str, Any]], None]) -> None:
+    manifest = json.loads(path.read_bytes())
+    edit(manifest)
+    path.write_text(json.dumps(manifest))
+
+
+Change = Callable[[dict[str, Any]], Any]
+
+
+def _in(change: Change) -> Callable[[dict[str, Any]], None]:
+    """An edit applying ``change`` to a manifest's `provenance`."""
+    def edit(manifest: dict[str, Any]) -> None:
+        change(manifest["provenance"])
+    return edit
+
+
+def _repair(change: Change) -> Callable[[dict[str, Any]], None]:
+    """An edit giving a manifest the writer's repair record, then ``change`` to it alone."""
+    def edit(manifest: dict[str, Any]) -> None:
+        record = _repair_record()
+        change(record)
+        manifest["provenance"]["sample_size_repair"] = record
+    return edit
+
+
+def _completion(p: dict[str, Any]) -> dict[str, Any]:
+    completion: dict[str, Any] = p["completion"]
+    return completion
+
+
+def _orientation(p: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = p["eaf_orientation"]["analyses"]
+    return rows
+
+
+#: Each case: the input and manifest changed, one field of a valid record changed, the
+#: refusal it meets, and whether the splice replaces `a` (an add) or only drops it. Every
+#: one is planned, the drop-only plan where SOURCE's is enough.
+UNCARRIED: dict[str, tuple[str, str, Callable[[dict[str, Any]], None], str, bool]] = {
+    # The one that began the class (#522): an add cannot append an unknown keyed list.
+    "unknown keyed": ("the Increment", ROOT, _in(lambda p: p.update(mystery={"analyses": [
+        {"analysis_id": "f", "x": 1}]})), r"mystery/analyses holds per-Analysis records", True),
+    # Indexed records, by their writers (LeftOut, the crossover's counts).
+    "short counts": ("SOURCE", DENSE, _in(lambda p: _completion(p)["crossover_overwritten"]
+                     .update(n_imputed=[6])), r"crossover_overwritten is .* each of its 5 ",
+                     False),
+    "short added counts": ("the Increment", DENSE, _in(lambda p: _completion(p)[
+        "se_out_of_range"].update(observed=[0])), r"se_out_of_range does not hold one integer"
+        r" per Analysis for each of its 3 ", True),
+    "count part missing": ("SOURCE", ROOT, _in(lambda p: _completion(p)["se_out_of_range"]
+                           .pop("imputed")), r"not the observed and imputed counts", False),
+    # A 0.3 crossover counts no skips: a drop has no other side to disagree with.
+    "count part added": ("SOURCE", DENSE, _in(lambda p: _completion(p)[
+        "crossover_overwritten"].update(n_below_floor=[0] * 5)),
+        r"not \['n_imputed', 'n_missing'\]", False),
+    "counts null": ("SOURCE", DENSE, _in(lambda p: _completion(p).update(
+        crossover_overwritten=None)), r"crossover_overwritten is None", False),
+    "counts on the root": ("SOURCE", ROOT, _in(lambda p: _completion(p).update(
+        crossover_overwritten={"n_imputed": [0] * 5, "n_missing": [0] * 5})),
+        r"crossover_overwritten is written on the Dense Component only", False),
+    "counts one side lacks": ("the Increment", DENSE, _in(lambda p: _completion(p).pop(
+        "se_out_of_range")), r"se_out_of_range: SOURCE and the Increment do not hold", True),
+    "enclosing block not a mapping": ("the Increment", ROOT, _in(lambda p: p.update(maf=[])),
+                                      r"provenance maf is \[\], not the block that holds", True),
+    # Checked before any planning read uses the block, at either input (#597).
+    "completion null": ("SOURCE", DENSE, _in(lambda p: p.update(completion=None)),
+                        r"SOURCE's dense/manifest\.json: provenance completion is None, not the "
+                        "block that holds", False),
+    "added completion null": ("the Increment", DENSE, _in(lambda p: p.update(completion=None)),
+                              r"the Increment's dense/manifest\.json: provenance completion is "
+                              "None, not the block that holds", True),
+    # Known keyed lists: a list of records, each a distinct Analysis of its own input.
+    "unkeyed list at a known path": ("SOURCE", ROOT, _in(lambda p: p.update(sample_size={
+        "excluded": ["a"]})), r"sample_size/excluded: items \[0\] are not records", False),
+    "keyed path not a list": ("the Increment", ROOT, _in(lambda p: p.update(sample_size={
+        "excluded": {}})), r"sample_size/excluded is \{\}, not a list", True),
+    "keyed row of another input": ("the Increment", ROOT, _in(lambda p: p.update(maf={
+        "analyses": [{**DECLARED_MAF[0], "analysis_id": "b"}]})),
+        r"maf/analyses names \['b'\], none of the Increment's Analyses", True),
+    # A filter's record, as its build writes it: whole, its counts counts (#597).
+    "policy record short": ("the Increment", ROOT, _in(lambda p: p.update(info_score={
+        "analyses": [{k: v for k, v in DECLARED_INFO[0].items() if k != "associations_usable"}
+                     ]})), r"info_score/analyses: 'f' holds .*, not exactly", True),
+    "policy count not a count": ("SOURCE", ROOT, _in(lambda p: p.update(maf={"analyses": [
+        {**SOURCE_MAF[1], "associations_missing": -1}]})),
+        r"maf/analyses: 'b': \['associations_missing'\] are neither null nor", False),
+    "keyed id not text": ("SOURCE", ROOT, _in(lambda p: _orientation(p)[0].update(
+        analysis_id=["a"])), r"eaf_orientation/analyses names \[\['a'\]\], which are not", False),
+    "keyed id twice": ("SOURCE", ROOT, _in(lambda p: _orientation(p).append(
+        dict(_orientation(p)[0]))), r"names \['a'\] more than once: one analyses record", False),
+    "keyed list in a list": ("SOURCE", ROOT, _in(lambda p: p.update(extension=[{"analyses": [
+        {"analysis_id": "a"}]}])), r"extension/\[0\]/analyses holds per-Analysis records "
+        r"splice does not know how to carry for a drop", False),
+    # Positional counts under `completion`, and indices, wherever they are.
+    "positional counts": ("the Increment", DENSE, _in(lambda p: _completion(p).update(
+        extra_counts=[2, 5, 7])), r"completion/extra_counts holds counts by position", True),
+    "nested positional counts": ("SOURCE", DENSE, _in(lambda p: _completion(p).update(
+        extensions=[{"extra_counts": [8, 11, 1, 1, 1]}])),
+        r"completion/extensions/\[0\]/extra_counts holds counts by position", False),
+    "nested index": ("SOURCE", ROOT, _in(lambda p: p.update(extension=[
+        {"detail": {"analysis_index": 1, "count": 7}}])),
+        r"SOURCE's manifest\.json: provenance extension/\[0\]/detail names an analysis_index",
+        False),
+    "explicit index": ("the Increment", ROOT, _in(lambda p: p.update(mystery=[
+        {"analysis_index": 0}])), r"the Increment's manifest\.json: provenance mystery/\[0\] "
+        "names", True),
+    "index in a keyed row": ("SOURCE", ROOT, _in(lambda p: _orientation(p)[1].update(
+        analysis_index=1)), r"eaf_orientation/analyses/\[1\] names an analysis_index", False),
+    # The repair writer's record (`record_faults`), its lines sparse.
+    "repair outcome": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][0].update(
+        outcome=None)), r"analyses\[0\]: 'a': outcome None is none of", False),
+    "repair counter of another outcome": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][
+        2].update(rows_read=5)), r"'c': no_n_column sets \['rows_read'\]", False),
+    "repair cells unreached": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][1].update(
+        cells_unreached=2)), r"'b': flagged sets \['cells_unreached'\]", False),
+    "repair counter text": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][1].update(
+        rows_matched="45")), r"'b': flagged sets \['rows_matched'\]", False),
+    "repair line key missing": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][3].pop(
+        "rows_unmatched")), r"analyses\[3\]: .* does not hold exactly", False),
+    "repair flags disagree": ("SOURCE", ROOT, _repair(lambda r: r.update(flagged=["b"])),
+                              r"flagged \['b'\] is not .* \['b', 'd'\]", False),
+    "repair flag not text": ("SOURCE", ROOT, _repair(lambda r: r["flagged"].__setitem__(0, [])),
+                             r"flagged is \[\[\], 'd'\], not a list of analysis_ids", False),
+    # The producer's bound: matched and unmatched rows are each among those routed.
+    "repair matches beyond routed": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][1].update(
+        rows_routed=0)), r"'b': 45 matched and 2 unmatched rows exceed the 0 routed", False),
+    "repair id twice": ("SOURCE", ROOT, _repair(lambda r: r["analyses"].append(
+        dict(r["analyses"][0]))), r"analyses names \['a'\] more than once", False),
+    "repair id not held": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][0].update(
+        analysis_id="z")), r"analyses names \['z'\], none of SOURCE's Analyses", False),
+    "repair without flagged": ("SOURCE", ROOT, _repair(lambda r: r.pop("flagged")),
+                               r"sample_size_repair is .*not a record holding exactly", False),
+    "repair command": ("SOURCE", ROOT, _repair(lambda r: r.update(command="opengwasdb x")),
+                       r"sample_size_repair command is 'opengwasdb x'", False),
+    "repair version": ("SOURCE", ROOT, _repair(lambda r: r.update(opengwasdb_version=None)),
+                       r"sample_size_repair opengwasdb_version is None", False),
+    "repair inputs": ("SOURCE", ROOT, _repair(lambda r: r["inputs"].pop("dbsnp")),
+                      r"sample_size_repair inputs is .*not the RepairInputs", False),
+    "repair on the Dense Component": ("SOURCE", DENSE, _repair(lambda r: None),
+                                      r"sample_size_repair is written on the root", False),
+    "added repair": ("the Increment", ROOT, _repair(lambda r: None),
+                     r"an Increment is built with its N", True),
+}
+
+
+def _splice_case(editable: dict[str, Path], destination: Path, adds: bool,
+                 *, defer_proof: bool = False) -> None:
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    source = editable["SOURCE"]
+    splice_release(source, destination, drop=["a"], ld_stores=EUR,
+                   add=editable["the Increment"] if adds else None, defer_proof=defer_proof,
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
+
+
+@pytest.mark.parametrize("case", list(UNCARRIED))
 def test_an_unknown_per_analysis_record_is_refused_by_name(
-    splice_seed: Path, splice_increment: Path, tmp_path: Path
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    def unknown(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["mystery"] = {"analyses": [{"analysis_id": "f", "x": 1}]}
+    """A per-Analysis provenance record a splice cannot carry, filtered, renumbered and
+    appended, is refused by the plan, before anything is staged, naming the input, its
+    manifest and the path (ADR 0112 §4, #597): never carried stale or short."""
+    from opengwasdb.store.open import OpenGWASDBStore
 
-    increment = _edited_one(splice_increment, tmp_path, "manifest.json", unknown)
-    with pytest.raises(SpliceError, match=r"mystery/analyses holds per-Analysis records"):
-        _splice(splice_seed, increment, tmp_path / "out.opengwasdb", ["a"])
+    side, name, edit, refusal, adds = UNCARRIED[case]
+
+    def staged(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("staging began")
+
+    monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
+    with _edited_in_place(editable[side], name, edit), pytest.raises(SpliceError, match=refusal):
+        _splice_case(editable, tmp_path / "out.opengwasdb", adds)
+    assert not any(tmp_path.iterdir())
+
+
+#: An input's root provenance the join cannot carry, by side: the Increment's orientation
+#: evidence short, the whole list gone, which nothing says how to rebuild (ADR 0112 §4), or
+#: only the row of `f`, which owes one (spec §9.1); SOURCE's INFO evidence with its kept
+#: `b`'s policy one no build writes, `filtered` at no threshold, which read as declared
+#: would keep a block for a policy nothing declared (#597).
+SHORT_EVIDENCE = {
+    "whole list": ("the Increment", lambda p: p["eaf_orientation"].pop("analyses"),
+                   "eaf_orientation.analyses holds per-Analysis records in one release and "
+                   "none in the Increment"),
+    "one required row": ("the Increment", lambda p: p["eaf_orientation"].update(analyses=[
+        r for r in p["eaf_orientation"]["analyses"] if r["analysis_id"] != "f"]),
+        "eaf_orientation.analyses holds no record for ['f'] of the Increment"),
+    "invalid retained policy": ("SOURCE", lambda p: p.update(info_score={"analyses": [
+        {**r, "info_score_state": "filtered"} if r["analysis_id"] == "b" else r
+        for r in SOURCE_INFO]}),
+        "info_score/analyses: 'b': info_score_state 'filtered' with info_score_threshold "
+        "None, which allows ['legacy_absent', 'unavailable']"),
+}
+
+
+@pytest.mark.parametrize("short", list(SHORT_EVIDENCE))
+@pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
+def test_a_keyed_list_one_input_lacks_is_refused_by_the_plan_before_staging(
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    mode: list[str], short: str,
+) -> None:
+    """The join itself is planned (#597): an Increment without the orientation evidence
+    a spliced Analysis owes, the whole list or one row of it, or a kept Analysis's filter
+    policy that its build would not write, is refused by `--plan` and by the write before
+    anything is staged, never found out after hours of surgery, or never, under
+    `--defer-proof`. The same command, unedited, plans."""
+    from opengwasdb.store.open import OpenGWASDBStore
+
+    increment = editable["the Increment"]
+    assert _orientation(_manifest(editable["SOURCE"])["provenance"]), "fixture: SOURCE holds"
+    owes = {r["analysis_id"]: (r["eaf_scope"], r["eaf_orientation"])
+            for r in read_analyses(increment / "analyses.tsv").rows}
+    assert owes["f"] == ("association", "passed"), "fixture: f owes orientation evidence"
+
+    def staged(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("staging began")
+
+    monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
+    destination = tmp_path / "out" / "spliced.opengwasdb"
+    command = ["splice-release", str(editable["SOURCE"]), str(destination), "--drop", "a",
+               "--add", str(increment), "--ld-store", f"EUR={LD_STORE}",
+               *_subsets(editable["SOURCE"].parent)]
+    control = CliRunner().invoke(app, [*command, "--plan"])
+    assert control.exit_code == 0, control.output
+    side, edit, refusal = SHORT_EVIDENCE[short]
+    with _edited_in_place(editable[side], ROOT, _in(edit)):
+        result = CliRunner().invoke(app, [*command, *mode])
+    assert result.exit_code == 1, result.output
+    assert refusal in " ".join(result.stderr.split())
+    assert not (tmp_path / "out").exists()
+
+
+#: The fact `_amended` folds in, which no input holds until it does.
+AMENDMENT = {"catalogue": {"amended": "after planning"}}
+
+
+def _amended(release: Path) -> None:
+    """A fact folded into ``release``'s root manifest by the supported in-place write."""
+    from opengwasdb.store.open import open_store
+
+    open_store(release).amend_provenance(AMENDMENT)
+
+
+def _dense_amended(release: Path) -> None:
+    """`_amended`, to ``release``'s Dense Component's manifest."""
+    _amended(release / "dense")
+
+
+def _clumps_reinstated(release: Path) -> None:
+    """What the in-place Clumps writer does to ``release``'s manifests
+    (`clumps.write_clumps`): each stops declaring the Clumps, then declares the same Clumps
+    again. The bytes are as they were; the files are new (#597)."""
+    from opengwasdb.clumps import MANIFEST_KEY
+    from opengwasdb.store.open import open_store
+
+    holders = [(open_store(release / "dense"), _manifest(release, DENSE)[MANIFEST_KEY]),
+               (open_store(release), _manifest(release)[MANIFEST_KEY])]
+    for holder, _ in holders:
+        holder.set_manifest_entry(MANIFEST_KEY, None)
+    for holder, entry in holders:
+        holder.set_manifest_entry(MANIFEST_KEY, entry)
+
+
+def _gone(name: str) -> Callable[[Path], None]:
+    return lambda release: (release / name).unlink()
+
+
+def _prove_case(editable: dict[str, Path], destination: Path, adds: bool) -> None:
+    """`--prove-only` of `_splice_case`'s request (`prove_staged`)."""
+    from opengwasdb.layouts.hybrid.splice import SpliceRequest, SubsetInput, prove_staged
+
+    source = editable["SOURCE"]
+    prove_staged(source, destination, SpliceRequest(
+        drop=["a"], add=editable["the Increment"] if adds else None, ld_stores=EUR,
+        indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")}))
+
+
+def _judged(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every provenance the add's checks and the names' dispute records read while
+    ``monkeypatch`` holds: the Increment's schema and its indexed records beside SOURCE's
+    (`refuse_unsupported_provenance`, `_paired_indexed`), SOURCE's pins (`source_pins`),
+    and each input's `rsid_disputes` as the merge and the joined record read them
+    (`SourceDisputes.of`, `recorded_disputes`), given a release, its manifest's."""
+    seen: list[Any] = []
+
+    def judging(real: Callable[..., Any]) -> Callable[..., Any]:
+        def judged(*args: Any, **kwargs: Any) -> Any:
+            for arg in args:
+                held = getattr(getattr(arg, "manifest", None), "provenance", arg)
+                if isinstance(held, Mapping):
+                    seen.append(held)
+            return real(*args, **kwargs)
+        return judged
+
+    for name in ("refuse_unsupported_provenance", "_paired_indexed", "source_pins"):
+        monkeypatch.setattr(splice_add, name, judging(getattr(splice_add, name)))
+    for owner in (splice, splice_add):
+        monkeypatch.setattr(owner, "recorded_disputes", judging(owner.recorded_disputes))
+    real_of = splice_add.SourceDisputes.of
+    monkeypatch.setattr(splice_add.SourceDisputes, "of",
+                        classmethod(lambda _cls, source: judging(real_of)(source)))
+    return seen
+
+
+def _began(what: str) -> Callable[..., Any]:
+    def began(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"{what} began")
+    return began
+
+
+#: How the splice refuses an input changed once it read it: the join, as it is written
+#: (`_unchanged_since_planned`), and the manifests it first read, while it plans and before
+#: it publishes (`_require_unchanged_inputs`).
+JOINED = "provenance changed after the splice was planned"
+READ = "changed after the splice first read it"
+REPLACED = "was replaced, its bytes unchanged, after the splice first read it"
+GONE = "is gone since the splice first read it"
+
+#: A manifest changed after it was planned: malformed on each input, and well formed
+#: (a record the join would carry, changed), which no schema check would refuse; then a
+#: fact amended into either input's live manifest (`amend_provenance`) while the splice
+#: plans, once SOURCE is fingerprinted, once the Increment is first read, its root manifest
+#: and its Dense Component's, and once the post steps' inputs are verified, a drop's as the
+#: reviewers' (#597), SOURCE's once fingerprinted for an add too and once an add's names
+#: are planned, before the join reads its dispute record, and once the staged copy no
+#: longer reads it, a deferred proof's splice and a proven one's; then SOURCE's manifests
+#: replaced with their own bytes, as the Clumps writer leaves them, and one gone; last
+#: SOURCE amended while `--prove-only` proves a deferred splice written before it.
+#: Each case: the input, its manifest, the change, the step it follows (SOURCE's
+#: fingerprint, `release_fingerprint`; the Increment's first refusals, `_refuse_increment`;
+#: the Indexed Subsets' verification, `_pinned_subset_lists`; the names, `_union`; the
+#: plan, `preflight`; SOURCE's copy, `copy_release`; the stamped manifests' post steps,
+#: `_post_steps`), whether the splice adds, whether it defers its proof, and the refusal.
+WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]] = {
+    "SOURCE amended once fingerprinted, deferred": ("SOURCE", ROOT, _amended,
+                                                    "release_fingerprint", False, True, READ),
+    "SOURCE amended once fingerprinted, adding": ("SOURCE", ROOT, _amended,
+                                                  "release_fingerprint", True, True, READ),
+    "Increment amended once first read": ("the Increment", ROOT, _amended, "_refuse_increment",
+                                          True, True, READ),
+    "Increment Dense amended once first read": ("the Increment", DENSE, _dense_amended,
+                                                "_refuse_increment", True, True, READ),
+    "SOURCE amended once its subsets were verified": ("SOURCE", ROOT, _amended,
+                                                      "_pinned_subset_lists", False, True, READ),
+    "SOURCE amended once its names were planned": ("SOURCE", ROOT, _amended, "_union", True,
+                                                   True, READ),
+    "SOURCE malformed": ("SOURCE", ROOT, lambda r: _rewrite(r / ROOT, UNCARRIED[
+        "keyed id not text"][2]), "preflight", True, False, JOINED),
+    "Increment malformed": ("the Increment", DENSE, lambda r: _rewrite(r / DENSE, UNCARRIED[
+        "short added counts"][2]), "preflight", True, False, JOINED),
+    "Increment well formed": ("the Increment", ROOT, lambda r: _rewrite(r / ROOT, _in(
+        lambda p: _orientation(p)[0].update(n_overlap=1))), "preflight", True, False, JOINED),
+    "SOURCE amended after the copy, deferred": ("SOURCE", ROOT, _amended, "copy_release",
+                                                False, True, READ),
+    "SOURCE amended after the copy, proven": ("SOURCE", ROOT, _amended, "copy_release", True,
+                                              False, READ),
+    "Increment amended after the stamp, deferred": ("the Increment", ROOT, _amended,
+                                                    "_post_steps", True, True, READ),
+    "SOURCE Clumps reinstated after the copy, deferred": ("SOURCE", ROOT, _clumps_reinstated,
+                                                          "copy_release", False, True,
+                                                          REPLACED),
+    "SOURCE Dense manifest gone after the stamp, deferred": ("SOURCE", DENSE, _gone(DENSE),
+                                                             "_post_steps", False, True, GONE),
+    "SOURCE amended once its subsets were verified, proving only": (
+        "SOURCE", ROOT, _amended, "_pinned_subset_lists", False, True, READ),
+}
+
+#: The steps of the public plan, `preflight`'s post-step inputs included: a change after
+#: one is refused before anything is staged, and by `--plan`.
+PLANNING = frozenset({"release_fingerprint", "_refuse_increment", "_pinned_subset_lists",
+                      "_union"})
+
+#: The step after which a change is found as the reader's checks open SOURCE again: refused
+#: then, before the add's checks judge anything.
+REOPENED = frozenset({"release_fingerprint"})
+
+#: The step after which a change finds the splice copied, not yet stamped: refused as it
+#: stamps the join, before the post steps rebuild anything or a proof begins.
+COPIED = frozenset({"copy_release"})
+
+#: The cases made while `--prove-only` proves a deferred splice written unchanged: refused
+#: as soon as its post steps' inputs are checked, before the proof begins, writing nothing.
+PROVING = frozenset({"SOURCE amended once its subsets were verified, proving only"})
+
+#: The changes that leave every byte of the manifests as it was: the splice holds the
+#: files, not only their bytes; each is a change it refuses mid-splice and one it does not
+#: once made before the splice reads (the control).
+SAME_BYTES = frozenset({"SOURCE Clumps reinstated after the copy, deferred"})
+
+
+@contextmanager
+def _restored(release: Path) -> Iterator[None]:
+    """``release``'s manifests' bytes put back after the case, the files' themselves kept
+    as they are until then."""
+    held = {name: (release / name).read_bytes() for name in (ROOT, DENSE)}
+    try:
+        yield
+    finally:
+        for name, data in held.items():
+            (release / name).write_bytes(data)
+
+
+def _plan_refused(editable: dict[str, Path], tmp_path: Path, adds: bool, refusal: str) -> None:
+    """`splice-release --plan`, refused with ``refusal``, writing nothing."""
+    source = editable["SOURCE"]
+    command = ["splice-release", str(source), str(tmp_path / "plan" / "out.opengwasdb"),
+               "--drop", "a", "--ld-store", f"EUR={LD_STORE}", *_subsets(source.parent),
+               *(["--add", str(editable["the Increment"])] if adds else []), "--plan"]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 1, result.output
+    assert re.search(refusal, " ".join(result.stderr.split())), result.stderr
+    assert not (tmp_path / "plan").exists()
+
+
+@pytest.mark.parametrize("case", list(WRITTEN))
+def test_the_writer_writes_only_the_join_it_planned(
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """The plan makes the join and the writer writes it (#597): a manifest changed after
+    it was planned, on either input, is refused as it is written, and nothing is
+    published: never joined again by a second reading, short or stale. A legacy release's
+    inputs are held to the manifests the splice first read, each before its first planning
+    read, SOURCE's before its fingerprint: a fact amended into one while it plans is
+    refused before anything is staged and by `--plan`, the post steps' inputs' checks
+    included, never written under the fingerprint of the release before it, and one
+    amended once it was copied, at the last step before publishing, with its proof deferred
+    or not, never published without it (spec §20.1). They are held to the files, not only
+    their bytes: a manifest replaced with the same bytes, as the Clumps writer leaves one,
+    or gone, is refused, while the same replacement made before the splice reads changes
+    nothing. The add's checks judge the manifests the splice read, never one amended since;
+    a change once SOURCE is copied is refused as the join is stamped, before the post steps
+    rebuild anything or a proof begins; and `--prove-only` refuses one as soon as it has
+    checked its post steps' inputs, before its proof begins."""
+    from opengwasdb.store.open import OpenGWASDBStore
+
+    side, name, change, hook, adds, deferred, refusal = WRITTEN[case]
+    assert _manifest(editable["SOURCE"])["format_version"].startswith("0.3"), "fixture: legacy"
+    if case in SAME_BYTES:
+        before = {n: (editable[side] / n).read_bytes() for n in (ROOT, DENSE)}
+        with _restored(editable[side]):
+            change(editable[side])
+            assert before == {n: (editable[side] / n).read_bytes() for n in (ROOT, DENSE)}, \
+                "fixture: the change keeps every byte"
+            control = tmp_path / "control" / "out.opengwasdb"
+            control.parent.mkdir()
+            _splice_case(editable, control, adds, defer_proof=deferred)
+        assert control.is_dir(), "a change made before the splice reads is no change to it"
+    real = getattr(splice, hook)
+    amended = []
+
+    def changed_after_planning(*args: Any, **kwargs: Any) -> Any:
+        done = real(*args, **kwargs)
+        change(editable[side])
+        amended.append(hook)
+        return done
+
+    run = tmp_path / "run"
+    run.mkdir()
+    if case in PROVING:
+        _splice_case(editable, run / "out.opengwasdb", adds, defer_proof=True)
+        written = {n: (run / "out.opengwasdb" / n).read_bytes() for n in (ROOT, DENSE)}
+    monkeypatch.setattr(splice, hook, changed_after_planning)
+    monkeypatch.setattr(splice_proof, "prove_splice", _began("the proof"))
+    if case in PROVING:
+        with _restored(editable[side]), \
+                pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal}"):
+            _prove_case(editable, run / "out.opengwasdb", adds)
+        assert amended, "the change was made"
+        assert written == {n: (run / "out.opengwasdb" / n).read_bytes() for n in (ROOT, DENSE)}
+        return
+    judged = _judged(monkeypatch)
+    if hook in PLANNING:
+        monkeypatch.setattr(OpenGWASDBStore, "staging", _began("staging"))
+        with _restored(editable[side]):
+            _plan_refused(editable, tmp_path, adds, rf"{side}'s {name} {refusal}")
+    if hook in COPIED:
+        monkeypatch.setattr(splice, "_post_steps", _began("the post steps"))
+    with _restored(editable[side]), \
+            pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal}"):
+        _splice_case(editable, run / "out.opengwasdb", adds, defer_proof=deferred)
+    assert amended, "the change was made"
+    assert not any(run.iterdir()), "nothing published, nothing left staged"
+    assert not [p for p in judged if p.get("catalogue") == AMENDMENT["catalogue"]], \
+        "the add's checks and its names judge the manifests the splice read, never one " \
+        "amended since"
+    if hook in REOPENED:
+        assert judged == [], "refused before the add's checks judge anything"
+
+
+def _drop_deferred(source: Path, destination: Path, drop: list[str]) -> None:
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    splice_release(source, destination, drop=drop, ld_stores=EUR, defer_proof=True,
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
 
 
 # ── §8b proves §7's names, and Rho under SOURCE's settings (#522 fix 5) ──────
@@ -1484,7 +2159,7 @@ def test_a_literal_dotted_key_is_an_unknown_record() -> None:
 
     dotted = {"build_inputs.source_assembly": [{"analysis_id": "f", "source_assembly": "hg38"}]}
     with pytest.raises(AddRefused, match=r"provenance build_inputs\.source_assembly holds"):
-        appended_provenance({}, dotted, Membership(("b",), ("f",)))
+        appended_provenance({}, dotted, Membership(("b",), ("f",)), manifest=UNSCORED_ROOT)
 
 
 # ── observation readers past their first band (#522 fix round 9, 4) ──────────

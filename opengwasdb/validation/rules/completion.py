@@ -30,6 +30,7 @@ from opengwasdb.completion.not_imputed import (
 )
 from opengwasdb.completion.schema import (
     COMPLETION_QUALITY_COLUMNS,
+    CROSSOVER_PARTS,
     N_BELOW_FLOOR,
     N_OBSERVED,
     R2_PRED_SCORING,
@@ -760,7 +761,7 @@ def _crossover_record(target: Target, n_analyses: int) -> tuple[np.ndarray, list
     record = target.store.manifest.provenance.get("completion", {}).get("crossover_overwritten")
     if not target.is_component or record is None:
         return none, []
-    columns = [_counts_column(record, key, n_analyses) for key in ("n_imputed", "n_missing")]
+    columns = [_counts_column(record, key, n_analyses) for key in CROSSOVER_PARTS]
     if any(column is None for column in columns):
         return none, [
             "provenance.completion.crossover_overwritten is not two lists "

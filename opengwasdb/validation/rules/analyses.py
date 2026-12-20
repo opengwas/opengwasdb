@@ -32,6 +32,7 @@ from opengwasdb.model.analyses import (
     NON_NEGATIVE_INTEGER_OR_BLANK,
     RETIRED_ANALYSIS_COLUMNS,
     TOP_HIT_COUNT_COLUMNS,
+    owes_orientation_record,
 )
 from opengwasdb.model.enums import (
     SD_RESCALING_METHODS,
@@ -504,13 +505,13 @@ def orientation_evidence(target: Target) -> Iterator[str]:
                 "stored effect allele"
             )
         entry = by_id.get(analysis_id)
-        if entry is None:
+        if entry is None and owes_orientation_record(row):
             yield (
                 f"analysis {analysis_id!r} records eaf_orientation={outcome!r} in "
                 "analyses.tsv, but manifest.json's provenance has no orientation "
                 "evidence for it -- the two must agree on what was checked"
             )
-        elif str(entry.get("outcome", "")) != outcome:
+        elif entry is not None and str(entry.get("outcome", "")) != outcome:
             yield (
                 f"analysis {analysis_id!r} records eaf_orientation={outcome!r} in "
                 f"analyses.tsv but {entry.get('outcome')!r} in manifest.json provenance"

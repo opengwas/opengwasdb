@@ -48,6 +48,7 @@ from opengwasdb.store.collisions import COLLISIONS, CollisionRecordError, entry_
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
+    OpenGWASDBStore,
     check_hybrid_component_format,
     check_release_format_stamp,
     open_store,
@@ -484,8 +485,21 @@ class IncrementTarget:
     ) -> IncrementTarget:
         """SOURCE, after refusing anything but a supported Reference-Completed Hybrid
         or a pin neither its manifest nor `record` anchors. For CPRA, the
-        attested LD panel must agree with both SOURCE manifests."""
-        root = open_store(Path(path).resolve())
+        attested LD panel must agree with both SOURCE manifests. Opened here, and
+        fingerprinted once those checks pass (`of`)."""
+        return cls.of(open_store(Path(path).resolve()), record, cpra=cpra)
+
+    @classmethod
+    def of(
+        cls, root: OpenGWASDBStore, record: Mapping[str, Any] | None = None, *,
+        cpra: bool | None = None, fingerprint: Mapping[str, Any] | None = None,
+    ) -> IncrementTarget:
+        """SOURCE as ``root`` holds it, after every refusal `open` makes, judged on
+        ``root``'s manifests. ``fingerprint`` is SOURCE's as a caller took it once it had
+        read the manifests ``root`` holds, and holds SOURCE to them (a splice,
+        `splice.InputManifests`, #597): the same attestation is judged against it, and
+        SOURCE is not inventoried again. Without one it is taken here, once the checks
+        pass."""
         manifest = root.manifest
         if (manifest.primary_layout.value, manifest.completion_state.value) != (
             "hybrid", "reference_completed"
@@ -503,7 +517,7 @@ class IncrementTarget:
             )
         require_splice_formats(root, cpra_drop_plan=is_cpra)
         provenance = manifest.provenance
-        fingerprint = release_fingerprint(root.path)
+        fingerprint = release_fingerprint(root.path) if fingerprint is None else dict(fingerprint)
         if is_cpra:
             pins = _cpra_source_pins(root, record, fingerprint)
         else:
