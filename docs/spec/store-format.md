@@ -3631,8 +3631,9 @@ checkpoint is spelt, is refused at once. A resume locks the destination its chec
 named for before it reads the checkpoint, and reads it once, under the lock: a checkpoint
 not named `.<name>.checkpoint`, or whose record names another destination, is refused. The
 lock goes with its holder's process and with
-the last of the forked workers that could still write; its holder removes the file as it
-lets go. A
+the last of the forked workers that could still write, and on Linux those workers are killed
+with their parent (`PR_SET_PDEATHSIG`), so a run killed outright, SIGKILL included, frees
+its destination at once; its holder removes the file as it lets go. A
 checkpoint whose release was published but not removed is refused as spent. The release is
 published only by the staging commit, whole, and holds nothing of the record. Once the record
 is begun, a failure anywhere -- the commit's included, as when another release was

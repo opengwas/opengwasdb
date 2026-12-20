@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -1200,6 +1201,73 @@ def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_ban
     assert blocks == [] and builds == [1] and sum(written) == 0
     _same_hybrid_release(straight, dst)
     _published_unrewritten(dst, first)
+
+
+#: `_band_at_work`'s: the real band write, and the file its workers record their pids in.
+_BAND_AT_WORK: dict[str, Any] = {}
+
+
+def _band_at_work(plan: Any, band: int) -> Any:
+    """Band 0 written; every later band's worker records its pid and works on until killed,
+    as one mid-band does. Module-level, so the band pool can send it to its workers."""
+    if band == 0:
+        return _BAND_AT_WORK["real"](plan, band)
+    with open(_BAND_AT_WORK["pids"], "a") as handle:
+        handle.write(f"{os.getpid()}\n")
+    while True:
+        time.sleep(0.05)
+
+
+def test_a_hybrid_completion_killed_outright_takes_its_band_workers_with_it(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A completion with two band workers, its own process killed by SIGKILL while both are
+    mid-band, leaves no worker writing or holding its destination (#594 review): both exit
+    with it, a resume started at once is not refused, reuses the band recorded before the
+    kill and publishes the uninterrupted run's release. Every process the test started is
+    killed at the end whatever happens."""
+    import multiprocessing
+    import signal
+
+    from opengwasdb.completion import hybrid_checkpoint
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_ordered_pool import _alive, _within
+
+    src = _build_hybrid(tmp_path, study)
+    _tiny_dense_shards(monkeypatch)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    dst = tmp_path / "completed"
+    checkpoint = Path(str(dst.parent / f".{dst.name}.checkpoint"))
+    args = [*_complete_hybrid_args(src, dst, panel, study), "--n-workers", "2"]
+    pids = tmp_path / "band-pids"
+
+    def run() -> None:
+        _BAND_AT_WORK.update(real=dense_complete._complete_band, pids=str(pids))
+        dense_complete._complete_band = _band_at_work  # type: ignore[assignment]
+        CliRunner().invoke(app, args)
+
+    proc = multiprocessing.get_context("fork").Process(target=run)
+    proc.start()
+    workers: list[int] = []
+    try:
+        assert _within(120, lambda: pids.exists() and len(set(pids.read_text().split())) == 2)
+        workers = sorted({int(pid) for pid in pids.read_text().split()})
+        assert all(_alive(pid) for pid in workers), "fixture: two band workers mid-band"
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.join(30)
+        assert proc.exitcode == -signal.SIGKILL
+        assert _within(10, lambda: not any(_alive(pid) for pid in workers)), workers
+    finally:
+        for pid in workers:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(30)
+    assert not dst.exists() and (checkpoint / "finalisation" / "record.json").is_file()
+    _resumed(checkpoint)
+    assert hybrid_checkpoint.LAST_LEDGER[0].bands_reused >= 1, "band 0, recorded before"
+    _same_hybrid_release(straight, dst)
 
 
 def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(

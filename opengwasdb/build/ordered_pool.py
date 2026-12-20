@@ -26,12 +26,17 @@ handed to every call. Forked workers inherit it, so it is never pickled.
 
 from __future__ import annotations
 
+import ctypes
 import multiprocessing
+import os
+import signal
+import sys
+import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
-from functools import partial
+from functools import cache, partial
 from typing import Any, TypeVar, overload
 
 from threadpoolctl import threadpool_limits  # type: ignore[import-untyped]
@@ -63,9 +68,59 @@ def fork_pool(n_workers: int) -> ProcessPoolExecutor:
     Its workers inherit the parent's read-only state, numpy lookup arrays among
     them, without re-pickling it per task. Only correct on platforms with fork
     (Linux).
+
+    On Linux each worker dies with its parent (`_exit_with_parent`): a parent killed
+    outright, SIGKILL included, would otherwise leave its workers at work, writing and
+    holding what they inherited -- a run's lock among it -- for a result no process will
+    collect (#594). The signal is the forking *thread*'s, so it is asked for only where
+    the pool is made on the main thread, which also submits to it: the fork start method
+    launches every worker at the first submit.
     """
     fork_ctx = multiprocessing.get_context("fork")
+    if _dies_with_parent():
+        return ProcessPoolExecutor(
+            max_workers=n_workers, mp_context=fork_ctx,
+            initializer=_exit_with_parent, initargs=(os.getpid(),),
+        )
     return ProcessPoolExecutor(max_workers=n_workers, mp_context=fork_ctx)
+
+
+#: `prctl(2)`'s option that signals a process when the thread that forked it exits.
+_PR_SET_PDEATHSIG = 1
+
+
+def _dies_with_parent() -> bool:
+    """Whether this pool's workers can be bound to its parent's life: Linux, a pool made
+    on the main thread, and ``prctl`` found, here in the parent (`_prctl`)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    _prctl()
+    return True
+
+
+@cache
+def _prctl() -> Any:
+    """libc's ``prctl``, looked up in the parent: a forked worker never walks the dynamic
+    loader (`single_threaded_fork_pool` says why)."""
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+                      ctypes.c_ulong]
+    prctl.restype = ctypes.c_int
+    return prctl
+
+
+def _exit_with_parent(parent: int) -> None:
+    """A forked worker's first act: SIGKILL when ``parent`` dies, then -- the race the
+    signal leaves, a parent dead before it was asked for -- SIGKILL now if its parent is
+    no longer ``parent``. A worker killed so writes nothing more; what it was writing is
+    what a kill of the whole run leaves, which a resume discards and writes again."""
+    if _prctl()(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, f"prctl(PR_SET_PDEATHSIG) failed: {os.strerror(errno)}")
+    if os.getppid() != parent:
+        os.kill(os.getpid(), signal.SIGKILL)
 
 
 @contextmanager

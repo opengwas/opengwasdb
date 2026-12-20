@@ -20,5 +20,15 @@ parameters, a recorded file is gone or changed, or a record is torn; and where a
 holds the checkpoint, or its release was already published; these checks hold too for a
 resume killed after the Hybrid finished, with only its publication left, which decodes the
 Overflow only where a source built before #568 needs its floors. A checkpoint from before this
-version resumes from its blocks as it did. An interrupted completion's checkpoint now holds
+version resumes from its blocks as it did.
+
+One run works a destination at a time: `complete-hybrid` and `complete-hybrid-resume` hold
+a lock file beside the checkpoint (`.<name>.checkpoint.lock`) from before `--overwrite` may
+discard a checkpoint until their own is removed, so an overwrite can no longer delete a
+checkpoint a running completion or resume is writing; a second run is refused at once. A
+resume reads its checkpoint only under that lock, and refuses one not named for its
+destination. A staged release whose commit fails -- another release published at the
+destination meanwhile, say -- is kept in the checkpoint rather than discarded, and a kill as
+a resume adopts it no longer strands it. The fork pools' workers now die with their parent
+on Linux, so a completion killed outright leaves no worker writing or holding its lock. An interrupted completion's checkpoint now holds
 its staged release, as large as the release so far, until it is resumed or discarded.
