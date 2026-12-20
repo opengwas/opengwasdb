@@ -1443,17 +1443,18 @@ sha256), and again before each record replaces it. It is refused (`PlanRefused`)
 one of the inputs that document declares (the document itself, a byte genome, a refit
 table) or lies within one (a Store, a panel's `ld_dir`, a completed release, a probe's
 dumps): a report never replaces what the run reads (protocol §10), as `zscale --out
-plan.json` once replaced the approved plan. `--out`'s components are taken in filesystem
-order, as the kernel takes them: a link's target replaces the link where it is met, and
-`..` climbs from the directory actually reached, not from the text before it. The paths
-compared, each with each input resolved, are where `--out` ends, resolved, and its name
-through each link followed whose target it ends at or below: that link's own path joined
-to the rest. So `--out` is refused when the path it names enters a Store and leaves by a
-linked component (a release may hold linked directories), however a `..` or a link along
-the way leads it there, and when a linked parent leads into an input. Only `--out`'s own
-components are examined, never the input trees, so a file inside an input reached by a
-path that enters no input (the target of a Store's linked component, named directly, or
-by climbing out of the Store with `..`) is an ordinary output, as is any other output.
+plan.json` once replaced the approved plan. `--out`'s components are followed in
+filesystem order, as the kernel takes them: a link's target replaces the link where it is
+met, and `..` climbs from the directory actually reached, not from the text before it.
+`--out` is refused if it ends at an input file or within an input tree, resolved, or if
+any link it follows on the way lies within an input tree, wherever the path goes after
+it: a release may hold linked directories, and a path that follows one has entered the
+Store, so `<store>/data.zarr/z/c/0/0` is refused though `z` and `c` both link out of the
+Store. A linked parent that leads into an input is refused, as `--out` ends in it. Only `--out`'s
+own components are examined, never the input trees, so a path that follows no link
+inside an input and ends outside every input is an ordinary output: a report beside a
+Store, one reached by climbing out of a Store through its ordinary directories (`..`),
+and the target of a Store's linked directory named by its own path.
 More than 40 links along `--out` is refused (`ELOOP`). It is
 refused as well, before the first Store runs, if its directory cannot be opened, written
 and searched (`EACCES`), or an existing `--out` is one the user may not write (`EACCES`),

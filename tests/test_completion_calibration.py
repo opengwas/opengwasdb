@@ -3087,11 +3087,22 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     (deep / "entry").symlink_to(f"current/../{private.name}/data.zarr/z")
     assert (deep / "entry").resolve() == elsewhere.resolve(), "fixture: entry reaches z"
     assert not (deep / private.name).exists(), "fixture: textually, entry is not the Store"
+    # Two linked directories (the spec review at `5fb2e7d2`): the component's `c` links on
+    # to a shard directory outside both, and `<store>/data.zarr/z/c/0/0` replaced a shard.
+    # A link followed inside the Store is enough: where the path ends does not matter.
+    shards = tmp_path / "shards"
+    (shards / "0").mkdir(parents=True)
+    (shards / "0" / "0").write_bytes(b"a shard\n")
+    (elsewhere / "c").symlink_to(shards)
+    assert (component / "c" / "0" / "0").resolve() == (shards / "0" / "0").resolve(), (
+        "fixture: the shard is reached through two links, outside the component's target")
     refused_outputs(["plan", "--stores", str(linked)],
                     [component / "zarr.json", component / "result.json",
                      deep / "entry" / "zarr.json", component / "sub" / ".." / "zarr.json",
-                     deep / "current" / ".." / private.name / "data.zarr" / "z" / "zarr.json"],
-                    [linked, elsewhere / "zarr.json"])
+                     deep / "current" / ".." / private.name / "data.zarr" / "z" / "zarr.json",
+                     component / "c" / "0" / "0", component / "c" / "0" / "result.json"],
+                    [linked, elsewhere / "zarr.json", shards / "0" / "0"])
+    assert not (shards / "0" / "result.json").exists()
     assert not (elsewhere / "result.json").exists()
     # Beside the Store, named directly or by climbing out of it, an ordinary output.
     for beside in (elsewhere / "result.json", private / ".." / "elsewhere" / "result.json"):

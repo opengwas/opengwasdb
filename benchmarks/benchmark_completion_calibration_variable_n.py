@@ -2592,22 +2592,27 @@ def _replay_declared(document: Path, record: Mapping[str, Any]) -> DeclaredInput
 
 def check_destination(out: Path, inputs: DeclaredInputs) -> None:
     """Refuse ``out`` before any Store is opened, and again before each record replaces it:
-    `PlanRefused` if any path it is reached by (`_paths_reaching`) is, or lies within, one
-    of ``inputs``, resolved (a report never replaces what the run reads,
-    protocol §10); then as `replace_record` would refuse it, a directory it cannot open,
-    write and search or an existing ``out`` it may not replace (`_refuse_unwritable`).
-    So an ``out`` whose path enters a Store and leaves by a linked component is refused,
-    however a ``..`` or a link along it leads there, as is one reached through a linked
-    parent into an input; the same file reached by a path that enters no input is written.
-    The input trees are never listed."""
+    `PlanRefused` if, its path followed in filesystem order (`_resolve_in_order`), it ends
+    at one of ``inputs``' files or within one of its trees, or any link followed on the way
+    lies within one of its trees, wherever the path goes after it (a report never replaces
+    what the run reads, protocol §10; a Store may hold linked directories, and a path that
+    follows one has entered the Store); then as `replace_record` would refuse it, a
+    directory it cannot open, write and search or an existing ``out`` it may not replace
+    (`_refuse_unwritable`). A path that follows no link inside an input and ends outside
+    every input, beside a Store or climbing out of one through ordinary directories, is
+    written. The input trees are never listed."""
     files = {path.resolve() for path in inputs.files}
     trees = {tree.resolve() for tree in inputs.trees}
-    for target in _paths_reaching(out):
-        if target in files:
-            raise PlanRefused(f"--out {out} is an input of this run ({target})")
-        for tree in trees:
-            if target.is_relative_to(tree):
-                raise PlanRefused(f"--out {out} lies within an input of this run ({tree})")
+    end, followed = _resolve_in_order(out)
+    if end in files:
+        raise PlanRefused(f"--out {out} is an input of this run ({end})")
+    for tree in trees:
+        if end.is_relative_to(tree):
+            raise PlanRefused(f"--out {out} lies within an input of this run ({tree})")
+        for link in followed:
+            if link.is_relative_to(tree):
+                raise PlanRefused(f"--out {out} follows {link}, within an input of this run "
+                                  f"({tree})")
     os.close(os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY))
     if not os.access(out.parent, os.W_OK | os.X_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out.parent))
@@ -2618,46 +2623,31 @@ def check_destination(out: Path, inputs: DeclaredInputs) -> None:
 _MAX_LINKS = 40
 
 
-@dataclass(frozen=True)
-class _Arrived:
-    """Marks, in `_paths_reaching`'s walk, where the target of ``link`` has been reached."""
-
-    link: Path
-
-
-def _paths_reaching(out: Path) -> set[Path]:
-    """The paths ``out`` is reached by, its components taken in filesystem order as the
-    kernel takes them: a link's target replaces it where it is met (from the root, if
-    absolute) and ``..`` climbs from the directory actually reached, never from the text
-    before it. The paths are where ``out`` ends, resolved, and, for each link followed
-    whose target ``out`` ends at or below, ``out`` named through that link: the link's own
-    path (every directory before it resolved) joined to the rest below its target. So a
-    path entering a Store and leaving it by a linked component is named inside the Store.
-    Only ``out``'s own components are examined; more links than the kernel follows (40) is
-    ``ELOOP``, as opening it is."""
+def _resolve_in_order(out: Path) -> tuple[Path, list[Path]]:
+    """Where ``out`` ends, resolved, and the location of each link followed on the way,
+    its components taken in filesystem order as the kernel takes them: a link's target
+    replaces it where it is met (from the root, if absolute) and ``..`` climbs from the
+    directory actually reached, never from the text before it. A link's location is its own
+    path, every directory before it resolved. Only ``out``'s own components are examined;
+    more links than the kernel follows (40) is ``ELOOP``, as opening it is."""
     here = Path("/")
-    rest: list[str | _Arrived] = list((Path.cwd() / out).parts[1:])
-    arrived: list[tuple[Path, Path]] = []
-    links = 0
+    rest = list((Path.cwd() / out).parts[1:])
+    followed: list[Path] = []
     while rest:
         part = rest.pop(0)
-        if isinstance(part, _Arrived):
-            arrived.append((part.link, here))
-        elif part == "..":
+        if part == "..":
             here = here.parent
         elif (here / part).is_symlink():
-            links += 1
-            if links > _MAX_LINKS:
+            if len(followed) == _MAX_LINKS:
                 raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(out))
-            link = here / part
-            target = Path(os.readlink(link))
+            followed.append(here / part)
+            target = Path(os.readlink(here / part))
             if target.is_absolute():
                 here = Path("/")
-            rest[:0] = [*target.parts[1 if target.is_absolute() else 0:], _Arrived(link)]
+            rest[:0] = target.parts[1 if target.is_absolute() else 0:]
         else:
             here = here / part
-    return {here} | {link / here.relative_to(target) for link, target in arrived
-                     if here.is_relative_to(target)}
+    return here, followed
 
 
 def replace_record(out: Path, text: str) -> None:
