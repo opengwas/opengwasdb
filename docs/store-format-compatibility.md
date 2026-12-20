@@ -123,6 +123,16 @@ ogquery release carrying opengwas/ogquery#35, which reads `r2_pred`, answers
 carries `imputed` or no `r2_pred`. An earlier ogquery does not read `r2_pred`, so it
 is not a reader of such a release. An Observed-Only 0.4.0 release and every 0.3-series
 release read as before with either.
+From ogquery 0.18 (#597, opengwas/ogquery#66), an imputed row's `effective_n` scales
+`completion_reference_n`. A release completed before #587, or any release without that
+column, does not say which reference N its completion used: the Analysis's `sample_size`
+or, since 14 December 2026, its largest stored N. The reader uses `sample_size` only where
+the two rules agree. That is where the release keeps no per-variant N, or where the
+Analysis is `analysis_level`. A query that returns imputed rows of an Analysis that keeps
+per-variant N in such a release is refused with `MissingSampleSize`, naming the Analysis.
+The same query in Observed-Only Query mode (`observed_only`) still answers, as do imputed
+rows of the Analyses the two rules agree on. A recorded value that is blank, cut short or
+wrongly spelt is refused too (spec §8).
 
 The two `format_version` values in that table are different formats despite
 reading alike: `0.1` is the pre-release format 0.2.0 wrote, and `0.1.0` is the
