@@ -1372,9 +1372,10 @@ def probe_refits(
     """Z1's refits: each dumped fit input under ``probe`` (`refit_probe`) against the table
     `dryrun/587-refn/refit.py` printed (``expected``: per line the dump's name, its tags,
     its components, then r at each reference N, at each scale and unweighted), to its 3
-    decimals. A dump or a line missing from the other side is a mismatch. Each dump's own
-    refits (``refits``, None for no r), at ``reference_ns`` first, are what `reproduced`
-    reconciles with the r replayed on the dump's block."""
+    decimals. A dump or a line missing from the other side is a mismatch, recorded with
+    both sides, an undefined r (the table's nan) as None, so a failed comparison is
+    written too. Each dump's own refits (``refits``, None for no r), at ``reference_ns``
+    first, are what `reproduced` reconciles with the r replayed on the dump's block."""
     table = {}
     for line in Path(expected).read_text().splitlines():
         if line.strip():
@@ -1395,11 +1396,18 @@ def probe_refits(
         refits[name] = [_finite(v) for v in ours[2]]
         if not same:
             mismatched.append({"dump": name, "ours": [*ours[:2], refits[name]],
-                               "expected": theirs})
-    mismatched += [{"dump": name, "ours": None, "expected": row} for name, row in table.items()]
+                               "expected": _table_row(theirs)})
+    mismatched += [{"dump": name, "ours": None, "expected": _table_row(row)}
+                   for name, row in table.items()]
     return {"dumps": len(dumps), "mismatched": mismatched, "reproduced": bool(dumps)
             and not mismatched, "reference_ns": [float(v) for v in reference_ns],
             "refits": refits}
+
+
+def _table_row(row: tuple[int, int, list[float]] | None) -> list[Any] | None:
+    """A refit table's line (tags, components, each r) for a strict JSON record: an
+    undefined r (nan) is None."""
+    return None if row is None else [row[0], row[1], [_finite(v) for v in row[2]]]
 
 
 def production_quality(completed: Path) -> dict[tuple[str, str], tuple[float | None, int]]:
@@ -1667,7 +1675,8 @@ def require_frozen(record: Mapping[str, Any], protocol: Protocol) -> FrozenRegre
     """The protocol's frozen regression, refused (`PlanRefused`) unless a replay's inputs
     are of it: its Analysis and control, its count of control blocks (those of its
     inventory, where one is approved), a probe with its refit table, at its reference Ns
-    and scales."""
+    and scales in its order, which is the order of the table's columns: a reversed order
+    pairs each column with the other N or scale, so it is refused, never sorted away."""
     frozen = protocol.regression
     if frozen is None:
         raise PlanRefused(f"{protocol.name}: the protocol has no frozen regression to replay")
@@ -1685,10 +1694,11 @@ def require_frozen(record: Mapping[str, Any], protocol: Protocol) -> FrozenRegre
                         f"{list(frozen.inventory.controls)}")
     if record["probe"] is None or record["refit"] is None:
         problems.append("no probe and refit table")
-    if sorted(record["reference_n"] or []) != sorted(frozen.reference_ns):
-        problems.append(f"reference N {record['reference_n']}, not {frozen.reference_ns}")
-    if sorted(record["scales"]) != sorted(frozen.scales):
-        problems.append(f"scales {record['scales']}, not {frozen.scales}")
+    if list(record["reference_n"] or []) != list(frozen.reference_ns):
+        problems.append(f"reference N {record['reference_n']}, not {list(frozen.reference_ns)} "
+                        "in that order")
+    if list(record["scales"]) != list(frozen.scales):
+        problems.append(f"scales {record['scales']}, not {list(frozen.scales)} in that order")
     if problems:
         raise PlanRefused(f"the replay's inputs are not the frozen regression's: {problems}")
     return frozen

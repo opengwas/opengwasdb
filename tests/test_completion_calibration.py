@@ -619,7 +619,7 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
                      "--out", str(record)], protocol=protocol)
 
     for given in ({"analysis": "even", "control": "lown"}, {"control": "flat"},
-                  {"reference_n": "29612,50000"}):
+                  {"reference_n": "29612,50000"}, {"reference_n": "99432,29612"}):
         with pytest.raises(PlanRefused, match="frozen"):
             record_inputs(**given)
     assert not record.exists()
@@ -673,6 +673,27 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     # `lown` observes 7 Dense rows: ceil(0.2 x 7) = 2 targets, filled by the old rule only.
     assert cells["old/scattered"]["targets"] == 2 and cells["old/scattered"]["filled"] == 2
     assert cells["corrected/scattered"]["gate"] == 2
+
+    # The standards review's repro: a table recording an undefined r (nan) for a dump that
+    # refits otherwise, and a row of a dump not staged, are mismatches; strict JSON refused
+    # the nan and erased the report. Each is written, undefined as null.
+    lines = refit.read_text().splitlines()
+    name, tags, components, *values_ = lines[1].split()
+    refit.write_text("\n".join([lines[0], " ".join([name, tags, components, "nan",
+                                                     *values_[1:]]),
+                                 "ghost 3 2 nan nan 0.5 0.4 0.3 0.2"]) + "\n")
+    record_inputs()
+    drafted = json.loads(record.read_text())
+    drafted["replay_inputs"]["approved"] = True
+    record.write_text(json.dumps(drafted))
+    failed = replay()["probe"]
+    assert failed["reproduced"] is False
+    by_dump = {m["dump"]: m for m in failed["mismatched"]}
+    assert sorted(by_dump) == [name, "ghost"]
+    assert by_dump[name]["expected"][2][0] is None
+    assert by_dump[name]["expected"][2][1:] == [float(v) for v in values_[1:]]
+    assert by_dump["ghost"] == {"dump": "ghost", "ours": None,
+                                "expected": [3, 2, [None, None, 0.5, 0.4, 0.3, 0.2]]}
 
     np.savez(probe / "dump0.npz", z=z * 2, n=z, vectors=vectors, values=values)
     with pytest.raises(PlanRefused, match="probe"):
@@ -920,6 +941,11 @@ def test_the_inventory_binds_the_replay_s_blocks_and_must_agree_with_its_counts(
               "control_blocks": list(controls), "probe": "p", "refit": "r",
               "reference_n": list(real.reference_ns), "scales": list(real.scales)}
     assert require_frozen(record, protocol) is frozen
+    # The standards review's repro: the refit table's columns are in the frozen order, and
+    # its reverse passed a sorted comparison. Each is compared in the order declared.
+    for reverse in ("reference_n", "scales"):
+        with pytest.raises(PlanRefused, match="frozen"):
+            require_frozen({**record, reverse: record[reverse][::-1]}, protocol)
     with pytest.raises(PlanRefused, match="control blocks"):
         require_frozen({**record, "control_blocks": ["5/s0", "5/s1", "5/s2"]}, protocol)
     assert isinstance(protocol, Protocol)

@@ -1418,7 +1418,9 @@ comparison inputs, apart from accuracy: it is labelled outcome-selected and give
 verdict. Given the Observed-Only input, the old- and corrected-rule releases completed from
 it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed of them
 (required: the refits are part of the evidence), it reports:
-- the refit of every dump against that table, to its 3 decimals (Z1);
+- the refit of every dump against that table, to its 3 decimals (Z1); each mismatch, and
+  each dump or line missing from the other side, is written with both sides, an undefined
+  r as null, so a failed replay reports why;
 - the public completion with nothing hidden under each rule against that rule's release,
   r and imputed count block for block, on the blocks whose imputed count differs between
   the releases and the control blocks named (Z1, "18 + 3 blocks"; r moves on every block
@@ -1449,7 +1451,8 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
 
 `replay-inputs` records the inputs unapproved, at a committed revision, and refuses inputs
 other than the frozen regression's (its Analysis, control, 3 control blocks, the
-inventory's once one is approved, reference Ns 29,612 and 99,432, scales 1, 3 and 10):
+inventory's once one is approved, reference Ns 29,612 and 99,432, scales 1, 3 and 10,
+each in that order, the order of the refit table's columns):
 the paths, the Analysis, controls and control
 blocks, and the content of the release, the byte genome,
 both completed releases, each probe dump and the refit table, with the panel's digest.
