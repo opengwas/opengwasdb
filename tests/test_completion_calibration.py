@@ -13,7 +13,7 @@ arrays and the tiny Dense Store of `tests/test_dense_sample_size.py`, never on s
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -526,18 +526,22 @@ def replay_releases(genome: Path, hybrid_case: tuple, tmp_path_factory: pytest.T
     return out
 
 
-def _imputed_cpras(path: Path, name: str) -> set[str]:
-    """The CPRAs of the cells the release at ``path`` holds imputed for Analysis ``name``,
-    by the query facade's whole-Analysis read and its status labels."""
+def _imputed_cpras(path: Path, names: Sequence[str]) -> dict[str, set[str]]:
+    """By Analysis of ``names``, the CPRAs of the cells the release at ``path`` holds
+    imputed, by the query facade's whole-Analysis read and its status labels."""
     from ogquery.release import open_release
 
     release = open_release(path)
     axis = release.variant_axis(aliases=False)
+    out = {}
     with release.query() as q:
-        found = q.analysis(name)
-    rows = np.asarray(found["variant_index"], dtype=np.int64)[
-        np.asarray(found["association_status"]) == "imputed"]
-    return {str(c) for c in axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"]}
+        for name in names:
+            found = q.analysis(name)
+            rows = np.asarray(found["variant_index"], dtype=np.int64)[
+                np.asarray(found["association_status"]) == "imputed"]
+            out[name] = {str(c) for c in axis.identity_by_indices(
+                rows, expect_space=axis.index_space)["cpra"]}
+    return out
 
 
 def _refit_table(probe: Path, reference_ns: tuple[float, float], scales: tuple[float, ...]
@@ -673,8 +677,8 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     assert quality["releases"]["even"]["attempted"]["difference"] == 0
     # The stored fills, by CPRA, are each release's own: read here through the query facade
     # alone, independent of the windows `stored_fills` streams.
-    held = {(rule, name): _imputed_cpras(replay_releases[rule], name)
-            for rule in ("old", "corrected") for name in ("lown", "even")}
+    held = {(rule, name): cpras for rule in ("old", "corrected")
+            for name, cpras in _imputed_cpras(replay_releases[rule], ("lown", "even")).items()}
     assert held["old", "lown"] and not held["corrected", "lown"], "fixture: lown loses all"
     for name in ("lown", "even"):
         old_, new_ = held["old", name], held["corrected", name]
@@ -695,12 +699,6 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     assert len(held["old", "lown"]) == 3, "fixture: the frozen loss is lown's 3 stored fills"
     assert checks["fills_lost"] is True
     assert checks["no_fill_gained"] and checks["control_fills_kept"]
-    # A release that is not Reference-Completed, or an Analysis it does not hold, is
-    # refused, never read as holding no fills.
-    with pytest.raises(PlanRefused, match="Reference-Completed"):
-        driver.stored_fills(source, replay_releases["corrected"], "lown")
-    with pytest.raises(PlanRefused, match="nowhere"):
-        driver.stored_fills(replay_releases["old"], replay_releases["corrected"], "nowhere")
     assert checks["control_blocks"] is False and result["reproduction"]["reproduced"] is False
     assert checks["inventory"] is False and result["reproduction"]["unverified"]
     z3 = result["z3"]
@@ -960,15 +958,39 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
                                                       "zero_gain": ["4/b", "4/c"]}
 
 
-def test_stored_fills_are_compared_by_identity_whatever_their_rows() -> None:
+def test_stored_fills_are_compared_by_identity_whatever_their_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Two releases' stored imputed cells of one Analysis, streamed in variant order in
     windows of their own (`compare_fills`), are compared by canonical identity: the same
     cells cut at other rows, or shifted by a row each, are retained; a cell held only by
     the old release is lost and one held only by the corrected gained, so two releases
     holding the same count of other cells differ, never agree. A key held twice, or a
-    stream out of variant order, is refused."""
+    stream out of variant order, is refused. So is a release whose fills are not read here
+    (`stored_fills`): one not Reference-Completed, a Ragged one, or one without the
+    Analysis, never read as holding no fills."""
+    from types import SimpleNamespace
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
     from benchmarks._variable_n_plan import PlanRefused
     from benchmarks.benchmark_completion_calibration_variable_n import compare_fills
+    from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
+
+    def release(state: CompletionState, layout: PrimaryStorageLayout) -> SimpleNamespace:
+        return SimpleNamespace(analyses_path="analyses.tsv", manifest=SimpleNamespace(
+            completion_state=state, primary_layout=layout))
+
+    done = CompletionState.REFERENCE_COMPLETED
+    held = {"observed": release(CompletionState.OBSERVED_ONLY, PrimaryStorageLayout.DENSE),
+            "ragged": release(done, PrimaryStorageLayout.RAGGED),
+            "dense": release(done, PrimaryStorageLayout.DENSE)}
+    monkeypatch.setattr(driver, "open_store", lambda path: held[str(path)])
+    monkeypatch.setattr(driver, "read_analysis_records",
+                        lambda path: [SimpleNamespace(analysis_id="lown")])
+    for path, why in (("observed", "Reference-Completed"), ("ragged", "ragged"),
+                      ("dense", "no Analysis nowhere")):
+        with pytest.raises(PlanRefused, match=why):
+            driver.stored_fills(Path(path), Path("dense"), ["nowhere"])
 
     def chunks(cells: list[tuple[int, int, str]], cuts: list[int]) -> list[tuple]:
         loc = np.array([rank * 2**32 + pos for rank, pos, _ in cells], dtype=np.int64)

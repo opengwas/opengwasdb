@@ -586,7 +586,7 @@ def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
     # counted an attempt, three of them at the crossover, and the release stores one fill.
     from benchmarks.benchmark_completion_calibration_variable_n import stored_fills
 
-    held = stored_fills(completed, completed, "trait_a")
+    held = stored_fills(completed, completed, ["trait_a"])["trait_a"]
     assert sum(n for n, _ in quality_counts(completed / "dense").values()) == 4
     assert (held["old"], held["corrected"], held["lost"], held["gained"]) == (1, 1, 0, 0)
     # The Dense pass's own total (two fills before the fold) is not printed: the Hybrid's is.

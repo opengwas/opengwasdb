@@ -147,6 +147,7 @@ from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import require_joinable
 from opengwasdb.store_reader.hybrid import dense_component_path
 from opengwasdb.store_reader.identity import chromosome_rank
+from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.store_reader.stats import association_statistics
 
 #: The two reference-N rules compared on identical holdouts: ``old``, every Analysis at its
@@ -1590,8 +1591,7 @@ def quality_reconciliation(
     reference_n = {name: {rule: harness.plans[rule].reference_n.sizes.get(
                               harness.analysis_index(name)) for rule in RULES}
                    for name in analysis_ids}
-    stored = {name: stored_fills(completed["old"], completed["corrected"], name)
-              for name in analysis_ids}
+    stored = stored_fills(completed["old"], completed["corrected"], analysis_ids)
     return {"blocks": blocks, "changed": changed, **compared, "releases": account,
             "stored": stored, "codes": codes, "control_outcomes": outcomes, "replayed": replayed,
             "reference_n": reference_n}
@@ -1610,12 +1610,14 @@ FILL_EXAMPLES = 20
 _RANK_STRIDE = 2**32
 
 
-def _completed_component(path: Path, analysis: str) -> tuple[OpenGWASDBStore, int]:
-    """The component of the release at ``path`` holding its imputed cells, and
-    ``analysis``'s column there: a Dense release itself, or a Hybrid's Dense Component (its
+def _completed_component(
+    path: Path, analyses: Sequence[str]
+) -> tuple[OpenGWASDBStore, dict[str, int]]:
+    """The component of the release at ``path`` holding its imputed cells, and each of
+    ``analyses``' columns there: a Dense release itself, or a Hybrid's Dense Component (its
     Overflow is observed by construction, ADR 0026, and a crossover is an observation).
     Refused (`PlanRefused`): a release not Reference-Completed, any other layout, or one
-    without ``analysis``, never read as holding no fills."""
+    without one of ``analyses``, never read as holding no fills."""
     store = open_store(path)
     if store.manifest.completion_state is not CompletionState.REFERENCE_COMPLETED:
         raise PlanRefused(f"{path}: not Reference-Completed, so it holds no stored fills")
@@ -1625,20 +1627,20 @@ def _completed_component(path: Path, analysis: str) -> tuple[OpenGWASDBStore, in
     elif layout is not PrimaryStorageLayout.DENSE:
         raise PlanRefused(f"{path}: a {layout.value} release's stored fills are not read here")
     ids = [a.analysis_id for a in read_analysis_records(store.analyses_path)]
-    if analysis not in ids:
-        raise PlanRefused(f"{path}: holds no Analysis {analysis}")
-    return store, ids.index(analysis)
+    absent = [a for a in analyses if a not in ids]
+    if absent:
+        raise PlanRefused(f"{path}: holds no Analysis {', '.join(absent)}")
+    return store, {a: ids.index(a) for a in analyses}
 
 
-def imputed_cells(store: OpenGWASDBStore, column: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """The cells ``store`` (`_completed_component`) holds imputed in Analysis ``column``,
-    a window of the Association Reader at a time (`DenseGridReader.windows`): per window,
+def imputed_cells(
+    reader: DenseGridReader, axis: AnyVariantAxis, column: int
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """The cells a completed component holds imputed in Analysis ``column``, a window of
+    its Association Reader (``reader``) at a time (`DenseGridReader.windows`): per window,
     each cell's place in the variant order (`_RANK_STRIDE`) and its canonical identity as
-    bytes, the CPRA (the ALID before 0.4.0), named by the release's own Variant Axis.
-    Only a window is held at once."""
-    reader = DenseGridReader.open(store.arrays(mode="r"), store.manifest.encoding,
-                                  source=f"the stored fills of {store.path}")
-    axis = store.variant_axis(aliases=False)
+    bytes, the CPRA (the ALID before 0.4.0), named by the release's own Variant Axis
+    (``axis``). Only a window is held at once."""
     for window in reader.windows(Cells.analysis(column), expect_spaces=reader.spaces):
         found = reader.read(window, expect_spaces=reader.spaces)
         rows = np.asarray(found.variant_index, dtype=np.int64)[found.status == Status.IMPUTED]
@@ -1704,15 +1706,20 @@ def _tally_fills(out: dict[str, Any], old: np.ndarray, new: np.ndarray) -> None:
         out[name] += [c.decode() for c in cells[:room]]
 
 
-def stored_fills(old: Path, new: Path, analysis: str) -> dict[str, Any]:
-    """``analysis``'s stored imputed cells in the old rule's completed release (``old``)
-    against the corrected rule's (``new``), by canonical identity (`compare_fills`): what
-    each release holds, which `completion_quality`'s attempt counts do not say (spec §12: a
-    crossover overwrites an attempt the row still counts). The two releases' keys must be
-    joinable (`require_joinable`)."""
-    (a, ca), (b, cb) = _completed_component(old, analysis), _completed_component(new, analysis)
+def stored_fills(old: Path, new: Path, analyses: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Each of ``analyses``' stored imputed cells in the old rule's completed release
+    (``old``) against the corrected rule's (``new``), by canonical identity
+    (`compare_fills`): what each release holds, which `completion_quality`'s attempt counts
+    do not say (spec §12: a crossover overwrites an attempt the row still counts). The two
+    releases' keys must be joinable (`require_joinable`); each is opened once."""
+    (a, cols_a), (b, cols_b) = (_completed_component(p, analyses) for p in (old, new))
     require_joinable(a, b)
-    return compare_fills(imputed_cells(a, ca), imputed_cells(b, cb))
+    reads = [(DenseGridReader.open(s.arrays(mode="r"), s.manifest.encoding,
+                                   source=f"the stored fills of {s.path}"),
+              s.variant_axis(aliases=False)) for s in (a, b)]
+    return {name: compare_fills(imputed_cells(*reads[0], cols_a[name]),
+                                imputed_cells(*reads[1], cols_b[name]))
+            for name in analyses}
 
 
 def reproduced(
