@@ -1155,6 +1155,21 @@ def test_stored_fills_are_compared_by_identity_whatever_their_rows(
         "gained": {"blocks": {}, "unassigned": 1, "ambiguous": 0,
                    "examples": ["1:300:G:C"]},
         "not_held": {"old": {"2/a": 1}, "corrected": {}, "examples": ["2:60:T:C"]}}
+    # The round-4 standards review's repro: every replayed block of a side empty (the
+    # old-rule fit gated everywhere; no corrected-rule block at all). Each lost and gained
+    # cell is unassigned, named, and the record is strict JSON, never an IndexError.
+    import json
+
+    from benchmarks._variable_n_holdout import strict_json
+
+    empty = {"old": {"1/a": np.empty(0, dtype="S1")}, "corrected": {}}
+    out = compare_fills(chunks(cells, [2]), chunks(moved, [3]), empty)
+    assert out["attribution"]["lost"] == {"blocks": {}, "unassigned": 2, "ambiguous": 0,
+                                          "examples": ["1:100:A:G", "X:9:T:C"]}
+    assert out["attribution"]["gained"] == {"blocks": {}, "unassigned": 1, "ambiguous": 0,
+                                            "examples": ["1:300:G:C"]}
+    assert out["attribution"]["not_held"] == {"old": {}, "corrected": {}, "examples": []}
+    assert json.loads(strict_json(out))["attribution"] == out["attribution"]
     with pytest.raises(PlanRefused, match="twice"):
         compare_fills(chunks([*cells[:2], cells[1]], []), chunks(cells, []))
     with pytest.raises(PlanRefused, match="variant order"):

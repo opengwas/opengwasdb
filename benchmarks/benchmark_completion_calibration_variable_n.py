@@ -1706,7 +1706,10 @@ class _Replayed:
         ``unassigned`` (no replayed block filled it) or ``ambiguous`` (two did), the first
         `FILL_EXAMPLES` of those named."""
         at, hit = self.find(cells)
-        owner = np.where(hit, self.owner[at], -2)
+        # Unassigned first: owners are read only at a match, so an empty side is never
+        # indexed.
+        owner = np.full(len(cells), -2, dtype=np.int64)
+        owner[hit] = self.owner[at[hit]]
         for k in np.unique(owner[owner >= 0]).tolist():
             name = self.names[k]
             record["blocks"][name] = record["blocks"].get(name, 0) + int(np.sum(owner == k))
