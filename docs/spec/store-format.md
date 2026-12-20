@@ -2447,7 +2447,17 @@ added Analyses: the arithmetic above holds only among known counts, and an aggre
 over any unknown count is unknown, never the known counts summed. The whole block MUST be absent when no
 build-input row declared a policy — an absent block means the manifest declared
 none, never "nothing was dropped" — so a legacy manifest's release records
-exactly what it did before this filter existed. A policy may be `unavailable` or
+exactly what it did before this filter existed. A splice's block is the policies
+that survive it (#597): it is written where an entry it keeps or adds declares one
+(any state but `legacy_absent`), and omitted otherwise, so dropping or replacing every
+Analysis that declared one leaves no block, never one of reconstructed entries with
+nothing declared. Each entry it keeps or adds must be the whole entry a build writes:
+exactly the fields above, a state its threshold allows (none: `legacy_absent` or
+`unavailable`; zero: `disabled`; positive: `filtered`; any declared threshold:
+`no_usable_scores`), each count a non-negative integer or null; `--plan` refuses any
+other, naming the input, before anything is staged. `provenance.maf.analyses`
+(stores #176; `maf_state`, `maf_threshold`, `associations_below_threshold`,
+`associations_missing`, its undeclared state `unavailable`) follows the same rules. A policy may be `unavailable` or
 `disabled` for some Analyses of a table and `filtered` for others; every entry
 appears whenever the threshold column is present at all.
 

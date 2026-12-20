@@ -112,6 +112,7 @@ from opengwasdb.layouts.hybrid.splice_add import (
     kept_record,
     merge_axes,
     merged_entries,
+    omit_undeclared_policies,
     plan_add,
     recorded_collisions,
     recorded_disputes,
@@ -548,11 +549,12 @@ def _planned_provenance(
 ) -> dict[str, PlannedProvenance]:
     """Each manifest's provenance join, resolved against the kept, dropped and added ids
     while planning (#597), by the rules its writing would meet (`_kept_provenance`,
-    `appended_provenance`: the sparse lists, the reconstructed and the refused), and the
-    root's orientation evidence held to the spliced Analyses that owe it
-    (`_refuse_unevidenced`): a keyed list one input lacks and nothing rebuilds, or a row
-    an Analysis owes, is refused here, before anything is staged, not hours into the
-    surgery, or never, under `--defer-proof`."""
+    `appended_provenance`: the sparse lists, the reconstructed and the refused, and a
+    filter's block only where a record that survives declares a policy,
+    `omit_undeclared_policies`), and the root's orientation evidence held to the spliced
+    Analyses that owe it (`_refuse_unevidenced`): a keyed list one input lacks and nothing
+    rebuilds, or a row an Analysis owes, is refused here, before anything is staged, not
+    hours into the surgery, or never, under `--defer-proof`."""
     import copy
 
     planned = {}
@@ -563,6 +565,8 @@ def _planned_provenance(
         if plan.add is not None:
             added = copy.deepcopy(_manifest(plan.add.path / name))
             spliced = _added_provenance(spliced, plan, Path(name), added)
+        else:
+            omit_undeclared_policies(spliced)
         planned[name] = PlannedProvenance(
             held, None if added is None else added.get("provenance", {}), spliced)
     _refuse_unevidenced(plan, source_rows, planned[ROOT_MANIFEST].spliced)

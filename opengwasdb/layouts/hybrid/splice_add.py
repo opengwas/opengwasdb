@@ -32,6 +32,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,8 @@ from opengwasdb.layouts.hybrid.increment import (
 )
 from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_reference_n
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
+from opengwasdb.model.info_score_policy import InfoScoreState
+from opengwasdb.model.maf_policy import MafState
 from opengwasdb.store.arrays import (
     R2_PRED,
     SE_EXACT,
@@ -814,13 +817,95 @@ def recorded_disputes(increment: OpenGWASDBStore) -> frozenset[str]:
 # ── the manifests: SOURCE's lists filtered, the Increment's appended (§4) ─────
 
 
-#: The per-Analysis lists keyed by `analysis_id`, by path, and the state an Analysis's
-#: record takes where its release wrote no block (`build.py`'s `_maf_provenance` and
-#: `_info_score_provenance` write none when every Analysis is `unavailable` or
-#: `legacy_absent`); None where an absent record cannot be reconstructed.
-KEYED_RECORDS: Mapping[tuple[str, ...], tuple[str, str] | None] = {
-    ("maf", "analyses"): ("maf_state", "unavailable"),
-    ("info_score", "analyses"): ("info_score_state", "legacy_absent"),
+def _number(value: Any, top: float) -> bool:
+    return type(value) in (int, float) and isfinite(value) and 0 <= value <= top
+
+
+def _info_states(threshold: Any) -> frozenset[str]:
+    """The `info_score_state`s an INFO record's threshold allows (`InfoScorePolicy`, and
+    `declared_score_state`'s `no_usable_scores` for a declared score); none where the
+    threshold is neither null nor a number in [0, 1]."""
+    if threshold is None:
+        return frozenset({InfoScoreState.LEGACY_ABSENT, InfoScoreState.UNAVAILABLE})
+    if not _number(threshold, 1):
+        return frozenset()
+    numeric = InfoScoreState.DISABLED if threshold == 0 else InfoScoreState.FILTERED
+    return frozenset({numeric, InfoScoreState.NO_USABLE_SCORES})
+
+
+def _maf_states(threshold: Any) -> frozenset[str]:
+    """The `maf_state`s a MAF record's threshold allows (`MafPolicy`); none where the
+    threshold is neither null nor a number in [0, 0.5]."""
+    if threshold is None:
+        return frozenset({MafState.UNAVAILABLE})
+    if not _number(threshold, 0.5):
+        return frozenset()
+    return frozenset({MafState.DISABLED if threshold == 0 else MafState.FILTERED})
+
+
+@dataclass(frozen=True)
+class PolicyRecords:
+    """A filter's per-Analysis record, as its build writes it (`build.py`'s
+    `_info_score_provenance`, `_maf_provenance`): its state and threshold, its counts,
+    which a splice's reconstruction leaves null, unknown (#522), and the state of an
+    Analysis that declared no policy, which a build writes no block for where every
+    Analysis takes it (spec §7a)."""
+
+    state: str
+    threshold: str
+    undeclared: str
+    counts: tuple[str, ...]
+    states: Callable[[Any], frozenset[str]]
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        return ("analysis_id", self.state, self.threshold, *self.counts)
+
+    def absent(self, analysis_id: str) -> dict[str, Any]:
+        """The record an Analysis whose release wrote no block takes: no policy declared,
+        no threshold, every count unknown, never 0."""
+        return {**dict.fromkeys(self.fields), "analysis_id": analysis_id,
+                self.state: self.undeclared}
+
+    def declares(self, record: Mapping[str, Any]) -> bool:
+        return bool(record[self.state] != self.undeclared)
+
+    def faults(self, record: Mapping[str, Any]) -> Iterator[str]:
+        """What a record holds that its build does not write: other fields, a state its
+        threshold does not allow, a count that is neither null nor a non-negative
+        integer."""
+        aid = record["analysis_id"]
+        if set(record) != set(self.fields):
+            yield f"{aid!r} holds {sorted(record)}, not exactly {list(self.fields)}"
+            return
+        state, allowed = record[self.state], self.states(record[self.threshold])
+        if not isinstance(state, str) or state not in allowed:
+            yield (f"{aid!r}: {self.state} {state!r:.40} with {self.threshold} "
+                   f"{record[self.threshold]!r:.40}, which allows {sorted(map(str, allowed))}")
+        if odd := [key for key in self.counts if not _count(record[key])]:
+            yield f"{aid!r}: {odd} are neither null nor a non-negative integer"
+
+
+def _count(value: Any) -> bool:
+    """A filter's count: a non-negative integer, or null, unknown (#522)."""
+    return value is None or (type(value) is int and value >= 0)
+
+
+#: The INFO and MAF filters' records (stores #175, #176).
+INFO_RECORDS = PolicyRecords(
+    "info_score_state", "info_score_threshold", InfoScoreState.LEGACY_ABSENT,
+    ("associations_observed", "associations_retained", "associations_below_threshold",
+     "associations_missing", "associations_malformed", "associations_nonfinite",
+     "associations_out_of_range", "associations_usable"), _info_states)
+MAF_RECORDS = PolicyRecords("maf_state", "maf_threshold", MafState.UNAVAILABLE,
+                            ("associations_below_threshold", "associations_missing"),
+                            _maf_states)
+
+#: The per-Analysis lists keyed by `analysis_id`, by path, and the filter whose records
+#: they are, which an absent record is reconstructed by; None where it cannot be.
+KEYED_RECORDS: Mapping[tuple[str, ...], PolicyRecords | None] = {
+    ("maf", "analyses"): MAF_RECORDS,
+    ("info_score", "analyses"): INFO_RECORDS,
     ("eaf_orientation", "analyses"): None,
     (BUILD_INPUTS, "source_assembly"): None,
     # A residual `se`'s Dense exceptions, which a `float16` Increment never records: the
@@ -880,8 +965,8 @@ def appended_provenance(
     out = copy.deepcopy(kept)
     refuse_unsupported_provenance(increment, ProvenanceSide(INCREMENT, ids.added, adding=True),
                                   manifest)
-    for path, absent in KEYED_RECORDS.items():
-        joined = _joined_records(out, increment, path, absent, ids, attested_assembly)
+    for path, policy in KEYED_RECORDS.items():
+        joined = _joined_records(out, increment, path, policy, ids, attested_assembly)
         if joined is None:
             continue
         theirs, mine = joined
@@ -892,7 +977,24 @@ def appended_provenance(
         _join_sparse(out, increment, path, ids)
     for path in INDEXED_RECORDS:
         _join_indexed(out, increment, path, ids)
+    omit_undeclared_policies(out)
     return out
+
+
+def omit_undeclared_policies(provenance: dict[str, Any]) -> None:
+    """A filter's block omitted where none of the records a splice leaves declares a
+    policy, its SOURCE's dropped and its Increment's declaring none included: a build
+    writes none then, and an absent block means none was declared, never that a
+    filter dropped nothing (spec §7a, #597). Its presence is the surviving records'."""
+    for path, policy in KEYED_RECORDS.items():
+        records = _at(provenance, path)
+        if policy is None or not isinstance(records, list):
+            continue
+        if not any(policy.declares(record) for record in records):
+            block = _at(provenance, path[:-1])
+            del block[path[-1]]
+            if not block:
+                del provenance[path[0]]
 
 
 def _join_sparse(
@@ -922,7 +1024,7 @@ def _require_own(
 
 def _joined_records(
     out: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
-    absent: tuple[str, str] | None, ids: Membership, attested_assembly: str | None,
+    policy: PolicyRecords | None, ids: Membership, attested_assembly: str | None,
 ) -> tuple[list[Any], list[Any]] | None:
     """Each side's records at `path`, a side's missing list rebuilt or refused
     (`_reconstructed`); None where neither side holds one."""
@@ -932,8 +1034,8 @@ def _joined_records(
     if theirs is None and path == _ASSEMBLY and attested_assembly is not None:
         theirs = [{"analysis_id": aid, "source_assembly": attested_assembly, "attested": True}
                   for aid in ids.kept]
-    theirs = _reconstructed(theirs, mine, ids.kept, absent, path, "SOURCE")
-    return theirs, _reconstructed(mine, theirs, ids.added, absent, path, "the Increment")
+    return (_reconstructed(theirs, ids.kept, policy, path, "SOURCE"),
+            _reconstructed(mine, ids.added, policy, path, "the Increment"))
 
 
 def _at(value: Any, path: tuple[str, ...]) -> Any:
@@ -951,24 +1053,22 @@ def _put(value: dict[str, Any], path: tuple[str, ...], item: Any) -> None:
 
 
 def _reconstructed(
-    held: Any, other: Any, ids: Sequence[str], absent: tuple[str, str] | None,
-    path: tuple[str, ...], side: str,
+    held: Any, ids: Sequence[str], policy: PolicyRecords | None, path: tuple[str, ...],
+    side: str,
 ) -> list[Any]:
     """`held`, a side's list; where the side wrote none, its records rebuilt from what
-    the absence means (each state `absent`, no threshold, counts unknown: None, never
-    0), with the other side's fields; refused by name where nothing says what they are."""
+    the absence means, each its filter's whole record (`PolicyRecords.absent`), never
+    another record's fields; refused by name where nothing says what they are."""
     if isinstance(held, list):
         return held
-    if absent is None or not ids:
-        if not ids:
-            return []
+    if not ids:
+        return []
+    if policy is None:
         raise AddRefused(
             f"provenance {'.'.join(path)} holds per-Analysis records in one release and "
             f"none in {side}, and they cannot be reconstructed (ADR 0112 §4)"
         )
-    template = other[0] if other else {"analysis_id": None}
-    state, value = absent
-    return [{**{key: None for key in template}, "analysis_id": aid, state: value} for aid in ids]
+    return [policy.absent(aid) for aid in ids]
 
 
 def _join_indexed(
@@ -1232,6 +1332,19 @@ def _keyed_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
                           one_each=at.path[-1])
 
 
+def _policy_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """A filter's keyed list (`KEYED_RECORDS`): a known keyed list, each record the whole
+    record its build writes (`PolicyRecords.faults`), so that what a splice reads as
+    declared, keeps and reconstructs beside it is what the build meant (#597)."""
+    faults = list(_keyed_faults(value, at, check))
+    yield from faults
+    policy = KEYED_RECORDS[at.path]
+    if faults or policy is None:
+        return
+    for record in value:
+        yield from (f"provenance {at.named}: {fault}" for fault in policy.faults(record))
+
+
 def _id_list_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
     """A known list of `analysis_id`s (`ID_LISTS`): distinct ids of its own input."""
     if not isinstance(value, list):
@@ -1297,6 +1410,7 @@ def _repair_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
 #: What each registered path's writer writes, by its check.
 _REGISTERED: Mapping[tuple[str, ...], Callable[[Any, _At, _Check], Iterator[str]]] = {
     **{path: _keyed_faults for path in _KNOWN},
+    **{path: _policy_faults for path, policy in KEYED_RECORDS.items() if policy is not None},
     **{path: _id_list_faults for path in ID_LISTS},
     ("completion", SE_OUT_OF_RANGE): _left_out_faults,
     ("completion", CROSSOVER_OVERWRITTEN): _crossover_faults,

@@ -21,3 +21,8 @@ writes, header, inputs, outcomes and counters included, on the root manifest, an
 Increment may hold none. Each refusal names the input, manifest and path. The repair
 record's `flagged` ids are now filtered to the kept Analyses with its lines; they were
 carried whole, naming replaced and dropped Analyses.
+A spliced release's `info_score` and `maf` blocks are now the policies that survive the
+splice: replacing or dropping every Analysis that declared one omits the block, where a
+block of entries holding only an id and `legacy_absent` was written and validated; each
+kept or added entry must be the whole entry its build writes, and `--plan` refuses one
+whose state its threshold does not allow, or whose counts are not counts.

@@ -379,30 +379,72 @@ def _replace_all_args(source: Path, destination: Path, increment: Path) -> list[
     ]
 
 
-#: The MAF evidence `maf_increment` declares for each added Analysis, which SOURCE never
+#: The MAF evidence `declared_increment` declares for each added Analysis, which SOURCE never
 #: declared.
 DECLARED_MAF = [{"analysis_id": aid, "maf_state": "filtered", "maf_threshold": 0.01,
                  "associations_below_threshold": 3, "associations_missing": 1}
                 for aid in ADDED]
 
 
+def _info(aid: str, state: str, threshold: float | None, observed: int) -> dict[str, Any]:
+    """One Analysis's INFO record, every field its build writes (`_info_score_provenance`):
+    every row it observed scored where it declared a threshold, one below a positive one;
+    none scored where it declared none."""
+    below = 1 if state == "filtered" else 0
+    return {"analysis_id": aid, "info_score_state": state, "info_score_threshold": threshold,
+            "associations_observed": observed, "associations_retained": observed - below,
+            "associations_below_threshold": below, "associations_missing": 0,
+            "associations_malformed": 0, "associations_nonfinite": 0,
+            "associations_out_of_range": 0,
+            "associations_usable": 0 if threshold is None else observed}
+
+
+#: The INFO evidence `declared_increment` declares too: `f` filtered at 0.8, `g` declaring
+#: no policy, `a` its score unavailable.
+DECLARED_INFO = [_info("f", "filtered", 0.8, 40), _info("g", "legacy_absent", None, 31),
+                 _info("a", "unavailable", None, 29)]
+
+#: The evidence `declared_seed`'s build declares: `a` alone a policy of each filter (its
+#: INFO score unavailable, a `NaN` threshold; a MAF threshold), every other Analysis none.
+SOURCE_INFO = [_info(aid, "unavailable" if aid == "a" else "legacy_absent", None, 20 + i)
+               for i, aid in enumerate(IDS)]
+SOURCE_MAF = [{"analysis_id": aid, "maf_state": "filtered" if aid == "a" else "unavailable",
+               "maf_threshold": 0.05 if aid == "a" else None,
+               "associations_below_threshold": 2 if aid == "a" else 0,
+               "associations_missing": 0} for aid in IDS]
+
+
 @pytest.fixture(scope="module")
-def maf_increment(splice_increment: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The Increment with MAF evidence declared for its Analyses (`DECLARED_MAF`)."""
-    def maf(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["maf"] = {"analyses": DECLARED_MAF}
+def declared_increment(splice_increment: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The Increment with MAF and INFO evidence declared for its Analyses (`DECLARED_MAF`,
+    `DECLARED_INFO`)."""
+    def declared(manifest: dict[str, Any]) -> None:
+        manifest["provenance"].update(maf={"analyses": DECLARED_MAF},
+                                      info_score={"analyses": DECLARED_INFO})
 
-    return _edited_one(splice_increment, tmp_path_factory.mktemp("maf"), "manifest.json", maf)
+    return _edited_one(splice_increment, tmp_path_factory.mktemp("declared"), "manifest.json",
+                       declared)
 
 
 @pytest.fixture(scope="module")
-def replaced_all(
-    splice_seed: Path, maf_increment: Path, tmp_path_factory: pytest.TempPathFactory
-) -> Path:
-    """Every SOURCE Analysis dropped and `maf_increment`'s added, through the command
-    line, once for the module."""
-    destination = tmp_path_factory.mktemp("replace_all") / "spliced.opengwasdb"
-    result = CliRunner().invoke(app, _replace_all_args(splice_seed, destination, maf_increment))
+def declared_seed(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The seed with `a`'s INFO and MAF policies declared (`SOURCE_INFO`, `SOURCE_MAF`)."""
+    def declared(manifest: dict[str, Any]) -> None:
+        manifest["provenance"].update(maf={"analyses": SOURCE_MAF},
+                                      info_score={"analyses": SOURCE_INFO})
+
+    return _edited_one(splice_seed, tmp_path_factory.mktemp("declared_seed") / "seed.opengwasdb",
+                       "manifest.json", declared)
+
+
+def _replaced_all(source: Path, increment: Path, destination: Path) -> Path:
+    """Every Analysis of ``source`` dropped and ``increment``'s added, through the command
+    line: planned with `--plan`, then written, proven and validated."""
+    planned = CliRunner().invoke(app, [*_replace_all_args(source, destination, increment),
+                                       "--plan"])
+    assert planned.exit_code == 0, planned.output
+    assert not destination.exists(), "--plan writes nothing"
+    result = CliRunner().invoke(app, _replace_all_args(source, destination, increment))
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     assert report["proof"]["kept_analyses"] == 0
@@ -410,9 +452,29 @@ def replaced_all(
     return destination
 
 
+@pytest.fixture(scope="module")
+def replaced_all(
+    splice_seed: Path, declared_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Every SOURCE Analysis dropped and `declared_increment`'s added, once for the
+    module."""
+    return _replaced_all(splice_seed, declared_increment,
+                         tmp_path_factory.mktemp("replace_all") / "spliced.opengwasdb")
+
+
+@pytest.fixture(scope="module")
+def replaced_all_declared(
+    declared_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """The other way round: every Analysis of `declared_seed`, the only ones declaring a
+    policy, dropped, and the Increment's, which declare none, added."""
+    return _replaced_all(declared_seed, splice_increment,
+                         tmp_path_factory.mktemp("replace_declared") / "spliced.opengwasdb")
+
+
 @pytest.mark.parametrize("damaged", ["missing", "different list digest"])
 def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path, damaged: str,
+    splice_seed: Path, declared_increment: Path, replaced_all: Path, tmp_path: Path, damaged: str,
 ) -> None:
     destination = copied(replaced_all, tmp_path)
     subsets = zarr.open_group(str(destination / "dense/data.zarr/indexed_subsets"), mode="r+")
@@ -424,7 +486,7 @@ def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
         subsets[SUBSET].attrs["input_sha256"] = "0" * 64
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, declared_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -434,7 +496,7 @@ def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
 
 
 def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, declared_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
 
@@ -458,7 +520,7 @@ def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
     rebuilt.attrs["input_sha256"] = expected_digest
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, declared_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -467,7 +529,7 @@ def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
 
 
 def test_prove_only_refuses_a_differently_identified_increment_with_the_same_answers(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, declared_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     new_id = "same-answers-new-release"
 
@@ -475,12 +537,12 @@ def test_prove_only_refuses_a_differently_identified_increment_with_the_same_ans
         assert manifest["release_id"] != new_id
         manifest["release_id"] = new_id
 
-    other = _edited(maf_increment, tmp_path, restamp)
-    expected = _answer(maf_increment, "f")
+    other = _edited(declared_increment, tmp_path, restamp)
+    expected = _answer(declared_increment, "f")
     assert expected
     assert _answer(other, "f") == expected
     assert _manifest(replaced_all)["provenance"]["lineage"][-1]["increment_release_id"] == (
-        _manifest(maf_increment)["release_id"]
+        _manifest(declared_increment)["release_id"]
     )
 
     result = CliRunner().invoke(
@@ -493,7 +555,7 @@ def test_prove_only_refuses_a_differently_identified_increment_with_the_same_ans
 
 
 def test_prove_only_refuses_lineage_that_differs_between_destination_manifests(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, declared_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     destination = copied(replaced_all, tmp_path)
     dense_path = destination / "dense/manifest.json"
@@ -504,7 +566,7 @@ def test_prove_only_refuses_lineage_that_differs_between_destination_manifests(
     dense_path.write_text(json.dumps(dense))
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, declared_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -783,18 +845,55 @@ def test_added_orientation_evidence_carries_its_own_method_and_reference(
         for aid in ADDED)]
 
 
+@pytest.mark.parametrize("declared_by", ["the Increment", "SOURCE"])
 def test_replacing_every_analysis_keeps_both_sides_evidence_and_validates(
-    replaced_all: Path,
+    request: pytest.FixtureRequest, declared_by: str,
 ) -> None:
     """Every SOURCE Analysis dropped, the Increment's added, in one splice that passes full
     validation (the splice runs it): SOURCE's per-Analysis lists, emptied by the filter,
-    still take the Increment's entries; and the Increment's MAF evidence, which SOURCE
-    never declared, survives with the added records."""
-    provenance = _manifest(replaced_all)["provenance"]
+    still take the Increment's entries. A filter's block is the policies that survive
+    (#597): the Increment's MAF and INFO evidence, which SOURCE never declared, survives
+    with the added records, exactly; SOURCE's, all dropped, leaves no block where the
+    Increment declares none, as a build declaring none writes none (spec §7a), never
+    a block of reconstructed records with nothing declared."""
+    by_increment = declared_by == "the Increment"
+    source, increment = (("splice_seed", "declared_increment") if by_increment
+                         else ("declared_seed", "splice_increment"))
+    held = {side: _manifest(request.getfixturevalue(name))["provenance"]
+            for side, name in (("SOURCE", source), ("the Increment", increment))}
+    assert {name: name in held[declared_by] for name in ("maf", "info_score")} == {
+        "maf": True, "info_score": True}, "fixture: one input declares both filters"
+    assert not any(name in held[other] for name in ("maf", "info_score")
+                   for other in held if other != declared_by), "fixture: the other none"
+    replaced = request.getfixturevalue("replaced_all" if by_increment
+                                       else "replaced_all_declared")
+    provenance = _manifest(replaced)["provenance"]
     assert [r["analysis_id"] for r in provenance["eaf_orientation"]["analyses"]] == ADDED
     assert [r["analysis_id"] for r in provenance["build_inputs"]["source_assembly"]] == ADDED
     assert len(provenance["completion"]["se_out_of_range"]["imputed"]) == len(ADDED)
-    assert provenance["maf"]["analyses"] == DECLARED_MAF
+    if by_increment:
+        assert provenance["maf"]["analyses"] == DECLARED_MAF
+        assert provenance["info_score"]["analyses"] == DECLARED_INFO
+    else:
+        dense = _manifest(replaced, DENSE)["provenance"]
+        assert not {"maf", "info_score"} & {*provenance, *dense}
+
+
+@pytest.mark.parametrize("drop", ["a", "b"])
+def test_a_drop_plans_a_filters_block_only_where_a_kept_policy_survives(
+    declared_seed: Path, drop: str,
+) -> None:
+    """A drop's join keeps SOURCE's kept records exactly while one of them declares a
+    policy, and omits the block where none does (#597, spec §7a): dropping `a`, the only
+    Analysis declaring one, leaves no block, never one of `legacy_absent` records."""
+    planned = plan_splice(declared_seed, drop=[drop]).provenance
+    spliced = planned["manifest.json"].spliced
+    if drop == "a":
+        assert not {"maf", "info_score"} & set(spliced)
+    else:
+        assert spliced["info_score"]["analyses"] == [r for r in SOURCE_INFO
+                                                     if r["analysis_id"] != "b"]
+        assert spliced["maf"]["analyses"] == [r for r in SOURCE_MAF if r["analysis_id"] != "b"]
 
 
 #: The manifests the direct joins below stand for: a 0.4.0 Dense Component, whose crossover
@@ -803,21 +902,32 @@ SCORED_DENSE = splice_add.ProvenanceManifest("dense/manifest.json", "0.4.0")
 UNSCORED_ROOT = splice_add.ProvenanceManifest("manifest.json", "0.3.1")
 
 
-def test_increment_only_maf_evidence_is_rebuilt_for_the_kept() -> None:
-    """Each kept Analysis's record, where SOURCE declared no MAF policy, is rebuilt from
-    what the absent block means (`unavailable`, no threshold), its counts unknown,
-    never 0; the Increment's own records stay as they are."""
+#: Each filter's record of an Analysis whose release wrote no block: no policy declared,
+#: no threshold, every count unknown (#522), every field its build writes.
+REBUILT = {
+    "maf": {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
+            "associations_below_threshold": None, "associations_missing": None},
+    "info_score": {"analysis_id": "b", "info_score_state": "legacy_absent",
+                   "info_score_threshold": None, "associations_observed": None,
+                   "associations_retained": None, "associations_below_threshold": None,
+                   "associations_missing": None, "associations_malformed": None,
+                   "associations_nonfinite": None, "associations_out_of_range": None,
+                   "associations_usable": None},
+}
+
+
+@pytest.mark.parametrize("block", list(REBUILT))
+def test_increment_only_maf_evidence_is_rebuilt_for_the_kept(block: str) -> None:
+    """Each kept Analysis's record, where SOURCE declared no MAF or INFO policy, is
+    rebuilt from what the absent block means (`unavailable`, `legacy_absent`, no
+    threshold), its counts unknown, never 0, as the whole record its build writes; the
+    Increment's own records stay as they are."""
     from opengwasdb.layouts.hybrid.splice_add import Membership, appended_provenance
 
-    declared = [{"analysis_id": "f", "maf_state": "filtered", "maf_threshold": 0.01,
-                 "associations_below_threshold": 3, "associations_missing": 1}]
-    out = appended_provenance({}, {"maf": {"analyses": declared}}, Membership(("b",), ("f",)),
+    declared = {"maf": DECLARED_MAF, "info_score": DECLARED_INFO}[block][:1]
+    out = appended_provenance({}, {block: {"analyses": declared}}, Membership(("b",), ("f",)),
                               manifest=UNSCORED_ROOT)
-    assert out["maf"]["analyses"] == [
-        {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
-         "associations_below_threshold": None, "associations_missing": None},
-        *declared,
-    ]
+    assert out[block]["analyses"] == [REBUILT[block], *declared]
 
 
 @pytest.mark.parametrize("absent_on", ["SOURCE", "the Increment"])
@@ -1013,6 +1123,13 @@ UNCARRIED: dict[str, tuple[str, str, Callable[[dict[str, Any]], None], str, bool
     "keyed row of another input": ("the Increment", ROOT, _in(lambda p: p.update(maf={
         "analyses": [{**DECLARED_MAF[0], "analysis_id": "b"}]})),
         r"maf/analyses names \['b'\], none of the Increment's Analyses", True),
+    # A filter's record, as its build writes it: whole, its counts counts (#597).
+    "policy record short": ("the Increment", ROOT, _in(lambda p: p.update(info_score={
+        "analyses": [{k: v for k, v in DECLARED_INFO[0].items() if k != "associations_usable"}
+                     ]})), r"info_score/analyses: 'f' holds .*, not exactly", True),
+    "policy count not a count": ("SOURCE", ROOT, _in(lambda p: p.update(maf={"analyses": [
+        {**SOURCE_MAF[1], "associations_missing": -1}]})),
+        r"maf/analyses: 'b': \['associations_missing'\] are neither null nor", False),
     "keyed id not text": ("SOURCE", ROOT, _in(lambda p: _orientation(p)[0].update(
         analysis_id=["a"])), r"eaf_orientation/analyses names \[\['a'\]\], which are not", False),
     "keyed id twice": ("SOURCE", ROOT, _in(lambda p: _orientation(p).append(
@@ -1101,15 +1218,23 @@ def test_an_unknown_per_analysis_record_is_refused_by_name(
     assert not any(tmp_path.iterdir())
 
 
-#: An Increment's root orientation evidence, short: the whole list gone, which nothing says
-#: how to rebuild (ADR 0112 §4), or only the row of `f`, which owes one (spec §9.1).
+#: An input's root provenance the join cannot carry, by side: the Increment's orientation
+#: evidence short, the whole list gone, which nothing says how to rebuild (ADR 0112 §4), or
+#: only the row of `f`, which owes one (spec §9.1); SOURCE's INFO evidence with its kept
+#: `b`'s policy one no build writes, `filtered` at no threshold, which read as declared
+#: would keep a block for a policy nothing declared (#597).
 SHORT_EVIDENCE = {
-    "whole list": (lambda p: p["eaf_orientation"].pop("analyses"),
+    "whole list": ("the Increment", lambda p: p["eaf_orientation"].pop("analyses"),
                    "eaf_orientation.analyses holds per-Analysis records in one release and "
                    "none in the Increment"),
-    "one required row": (lambda p: p["eaf_orientation"].update(analyses=[
+    "one required row": ("the Increment", lambda p: p["eaf_orientation"].update(analyses=[
         r for r in p["eaf_orientation"]["analyses"] if r["analysis_id"] != "f"]),
         "eaf_orientation.analyses holds no record for ['f'] of the Increment"),
+    "invalid retained policy": ("SOURCE", lambda p: p.update(info_score={"analyses": [
+        {**r, "info_score_state": "filtered"} if r["analysis_id"] == "b" else r
+        for r in SOURCE_INFO]}),
+        "info_score/analyses: 'b': info_score_state 'filtered' with info_score_threshold "
+        "None, which allows ['legacy_absent', 'unavailable']"),
 }
 
 
@@ -1120,9 +1245,10 @@ def test_a_keyed_list_one_input_lacks_is_refused_by_the_plan_before_staging(
     mode: list[str], short: str,
 ) -> None:
     """The join itself is planned (#597): an Increment without the orientation evidence
-    a spliced Analysis owes, the whole list or one row of it, is refused by `--plan` and
-    by the write before anything is staged, never found out after hours of surgery, or
-    never, under `--defer-proof`. The same command, unedited, plans."""
+    a spliced Analysis owes, the whole list or one row of it, or a kept Analysis's filter
+    policy that its build would not write, is refused by `--plan` and by the write before
+    anything is staged, never found out after hours of surgery, or never, under
+    `--defer-proof`. The same command, unedited, plans."""
     from opengwasdb.store.open import OpenGWASDBStore
 
     increment = editable["the Increment"]
@@ -1141,8 +1267,8 @@ def test_a_keyed_list_one_input_lacks_is_refused_by_the_plan_before_staging(
                *_subsets(editable["SOURCE"].parent)]
     control = CliRunner().invoke(app, [*command, "--plan"])
     assert control.exit_code == 0, control.output
-    edit, refusal = SHORT_EVIDENCE[short]
-    with _edited_in_place(increment, ROOT, _in(edit)):
+    side, edit, refusal = SHORT_EVIDENCE[short]
+    with _edited_in_place(editable[side], ROOT, _in(edit)):
         result = CliRunner().invoke(app, [*command, *mode])
     assert result.exit_code == 1, result.output
     assert refusal in " ".join(result.stderr.split())
