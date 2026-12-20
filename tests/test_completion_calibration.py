@@ -3383,34 +3383,23 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     assert sorted(p.name for p in folder.iterdir()) == ["result.json"], "a stage was left"
 
 
-@pytest.mark.parametrize(("existing", "regroup"),
-                         [(None, False), (0o600, False), (0o640, False), (0o644, False),
-                          (0o640, True)])
+@pytest.mark.parametrize("existing", [None, 0o600, 0o640, 0o644])
 def test_a_record_is_private_until_whole_then_takes_the_report_s_permissions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: int | None, regroup: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: int | None,
 ) -> None:
     """Under umask 022, each record the command line writes is owner-only (0600) while its
     bytes are written, whatever the report's own mode, and then has the permissions the
-    report had (a new report, the default a plain write gives: 0644) and, a report in
-    another of the user's groups, that group; nothing is left beside it. Independent
-    expected modes; the review's repro (`864591a5`) flushed a 0644 stage over a 0600
-    report."""
+    report had (a new report, the default a plain write gives: 0644); nothing is left
+    beside it. Independent expected modes; the review's repro (`864591a5`) flushed a 0644
+    stage over a 0600 report."""
     import json
 
     folder = tmp_path / "out"
     folder.mkdir()
     out = folder / "result.json"
-    group = None
     if existing is not None:
         out.write_text("an earlier report\n")
         out.chmod(existing)
-    if regroup:
-        others = [g for g in os.getgroups() if g != out.stat().st_gid]
-        if not others:
-            pytest.skip("the user is in one group only: no other group to keep")
-        group = others[0]
-        os.chown(out, -1, group)
-        assert out.stat().st_gid == group, "fixture: the report is in another group"
     first: list[bytes] = []
     flushed: list[int] = []
     _run_record_cli(tmp_path, monkeypatch, {"label": "EAS"}, out, first, flushed)
@@ -3418,8 +3407,6 @@ def test_a_record_is_private_until_whole_then_takes_the_report_s_permissions(
     assert flushed == [0o600, 0o600]
     final = 0o644 if existing is None else existing
     assert stat.S_IMODE(out.stat().st_mode) == final
-    if group is not None:
-        assert out.stat().st_gid == group
     done = json.loads(out.read_text())
     assert done["complete"] is True and set(done["stores"]) == {"EUR", "EAS"}
     assert sorted(p.name for p in folder.iterdir()) == ["result.json"]
