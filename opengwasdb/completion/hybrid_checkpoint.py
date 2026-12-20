@@ -399,30 +399,77 @@ def _sha256(path: Path) -> str:
 _PACKAGE = Path(__file__).resolve().parents[1]
 
 
-@cache
-def implementation() -> str:
-    """A digest of the code this process completes with: every file of the `opengwasdb`
-    package (its modules and the data files they read; never compiled bytecode), by its path
-    in the package, its size and its bytes. The installed version cannot tell an editable
-    checkout switched to other code from the one a record was made under; this can (#594
-    review). Nothing about where the package is installed or how it got there -- git, a
-    wheel -- enters it, so a copy of the same code elsewhere gives the same digest.
-
-    Taken from the files once, at the first call in a process: a checkout switched while a
-    run is in flight is held to the code on disk then. Bounded by the package's size
-    (about 6 MB, 350 files, read once a process). Any change to the package refuses a
-    resume, as any other installed version does: a record is never reused across code it
-    cannot show is the code that made it."""
-    digest = hashlib.sha256()
+def _package_files() -> Iterator[tuple[str, Path]]:
+    """Every file of the package `implementation` reads, by its path there, in order: its
+    modules and the data files they read, never compiled bytecode."""
     for root, dirs, files in os.walk(_PACKAGE):
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         for name in sorted(files):
-            if name.endswith((".pyc", ".pyo")):
-                continue
-            data = (Path(root) / name).read_bytes()
-            relative = (Path(root) / name).relative_to(_PACKAGE).as_posix()
-            digest.update(f"{relative}\0{len(data)}\0".encode())
-            digest.update(data)
+            if not name.endswith((".pyc", ".pyo")):
+                path = Path(root) / name
+                yield path.relative_to(_PACKAGE).as_posix(), path
+
+
+def _package_listing() -> dict[str, list[int]]:
+    """Each of the package's files (`_package_files`) with its size and mtime."""
+    stats = ((name, path.stat()) for name, path in _package_files())
+    return {name: [stat.st_size, stat.st_mtime_ns] for name, stat in stats}
+
+
+#: The package's files as they were when this module was loaded, with the code that writes
+#: a finalisation (`layouts.dense.complete` imports it): the code this process runs is what
+#: they held then (#594 review).
+_LOADED = _package_listing()
+
+
+class ImplementationChanged(RuntimeError):
+    """The package's files are not what this process loaded its code from: a checkout
+    switched under it. Nothing it writes could be bound to the code that wrote it."""
+
+
+def require_loaded() -> None:
+    """Refuse to go on where the package's files are not as this process loaded them
+    (`_LOADED`) -- one gone, new, or of another size or mtime: an editable checkout switched
+    since, its version the same. The code running is then neither the code its files hold
+    nor one `implementation` can name, and work recorded under either would be reused by the
+    other (#594 review). A stat of each file, about 260 of them: checked as a finalisation
+    is opened, as each of its units is recorded and before it is published, never a band.
+    A file changed with its size and mtime put back is not seen; nor is a switch while
+    the package was still being imported, before this module."""
+    current = _package_listing()
+    for name in sorted(set(_LOADED) | set(current)):
+        if current.get(name) == _LOADED.get(name):
+            continue
+        why = ("is gone" if name not in current else "is new" if name not in _LOADED
+               else f"is now {current[name][0]:,} bytes, or was rewritten")
+        raise ImplementationChanged(
+            f"The opengwasdb package at {_PACKAGE} is not the code this process loaded: "
+            f"{name} {why} since. Run again in a fresh process, which runs the code its files "
+            "hold; a checkpoint this run made is kept, and resumes")
+
+
+@cache
+def implementation() -> str:
+    """A digest of the code this process completes with: every file of the `opengwasdb`
+    package (`_package_files`), by its path in the package, its size and its bytes. The
+    installed version cannot tell an editable checkout switched to other code from the one a
+    record was made under; this can (#594 review). Nothing about where the package is
+    installed or how it got there -- git, a wheel -- enters it, so a copy of the same code
+    elsewhere gives the same digest.
+
+    Read from the files once a process, at the first call, and only while they are as the
+    process loaded them (`require_loaded`, before and after): the digest names the code
+    running, not code switched in since. Bounded by the package's size (about 6 MB, read
+    once a process). Any change to the package refuses a resume, as any other installed
+    version does: a record is never reused across code it cannot show is the code that made
+    it."""
+    require_loaded()
+    digest = hashlib.sha256()
+    for relative, path in _package_files():
+        data = path.read_bytes()
+        digest.update(f"{relative}\0{len(data)}\0".encode())
+        digest.update(data)
+    require_loaded()
     return digest.hexdigest()
 
 
@@ -512,7 +559,9 @@ class Finalisation:
     def _open(self) -> None:
         """Adopt a recorded finalisation: its markers read, its source held to what the run
         that began it found (`_require_source`), the decoded Overflow an interrupted run left
-        removed, and the unit it was in put back (`_restore_pending`)."""
+        removed, and the unit it was in put back (`_restore_pending`). First, on any run, the
+        package's files are held to the code this process loaded (`require_loaded`)."""
+        require_loaded()
         if self.resumed:
             shutil.rmtree(self.work / SCRATCH, ignore_errors=True)
             self._load()
@@ -574,6 +623,7 @@ class Finalisation:
         arrays it keeps (`arrays`), its marker with ``data``, then the record, which is what
         makes the staged release one a resume adopts. An interruption before the record
         leaves none, and the resume removes the rest (`recover_staging`)."""
+        require_loaded()
         self.dir.mkdir(exist_ok=True)
         if arrays:
             save_npz(self.dir / "dense_merge.npz", **arrays)
@@ -683,6 +733,7 @@ class Finalisation:
         path.rename(target)
 
     def _mark(self, stage: str, data: Mapping[str, Any]) -> None:
+        require_loaded()
         marker = {"files": _listing(self.work), "data": dict(data)}
         _write_json(self.dir / f"{stage}.json", marker)
         self._done[stage] = marker
@@ -849,7 +900,9 @@ class Finalisation:
 
     def publishing(self) -> None:
         """Record the manifest of the release about to be published, so a resume after the
-        commit finds it published (`recover_staging`)."""
+        commit finds it published (`recover_staging`). Not where the package's files are no
+        longer the code that wrote it (`require_loaded`)."""
+        require_loaded()
         if self.started:
             _write_json(self.dir / _PUBLISHING,
                        {"manifest_sha256": _sha256(self.work / "manifest.json")})
@@ -962,7 +1015,7 @@ def band_shard_files(zarr_dir: Path, arrays: Iterable[Any], r0: int, r1: int) ->
 __all__ = [
     "FINALISATION_DIR", "FINALISATION_FORMAT", "LAST_LEDGER", "RECORD", "SCRATCH", "SOURCE",
     "STAGED_DIR",
-    "STAGES", "BandRecords", "Finalisation", "FinalisationRefused", "Ledger", "RunLock", "Stage",
-    "band_shard_files", "bindings_digest", "finalisation_dir", "implementation",
-    "recover_staging", "source_listing",
+    "STAGES", "BandRecords", "Finalisation", "FinalisationRefused", "ImplementationChanged",
+    "Ledger", "RunLock", "Stage", "band_shard_files", "bindings_digest", "finalisation_dir",
+    "implementation", "recover_staging", "require_loaded", "source_listing",
 ]

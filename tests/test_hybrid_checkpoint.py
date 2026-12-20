@@ -415,6 +415,56 @@ def test_a_resume_past_the_side_tables_reads_back_only_its_bands_counts(tmp_path
             again.enter_bands(1, unread={"table"})
     again.lock.release()
 
+def test_nothing_is_recorded_once_the_package_is_not_the_code_this_process_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process's code is what its package's files held as it loaded the finalisation's
+    writer. With one of them switched since -- its size the same, an editable checkout moved
+    to another revision -- a finalisation is neither opened, begun, nor any unit of it
+    recorded, nor its release published: what the process wrote is not what its files say,
+    nor what a record bound to their digest would claim (#594 review). Put back as it was,
+    the run goes on."""
+    from opengwasdb.completion import hybrid_checkpoint as hc
+
+    package = tmp_path / "package"
+    package.mkdir()
+    writer = package / "writer.py"
+    writer.write_text("A = 1\n")
+    monkeypatch.setattr(hc, "_PACKAGE", package)
+    monkeypatch.setattr(hc, "_LOADED", hc._package_listing())
+    assert list(hc._LOADED) == ["writer.py"], "fixture: the package loaded"
+    loaded = writer.stat()
+    fin, work = _begun(tmp_path)
+    fin.enter("dense_bands")
+    writer.write_text("A = 2\n")
+    switched = "is not the code this process loaded: writer.py is now 6 bytes"
+    with pytest.raises(hc.ImplementationChanged, match=switched):
+        fin.complete("dense_bands")
+    assert fin.done("dense_bands") is None and not (fin.dir / "dense_bands.json").exists()
+    with pytest.raises(hc.ImplementationChanged, match=switched):
+        fin.publishing()
+    assert not (fin.dir / hc._PUBLISHING).exists()
+    writer.write_text("A = 1\n")
+    os.utime(writer, ns=(loaded.st_atime_ns, loaded.st_mtime_ns))
+    fin.complete("dense_bands")
+    assert fin.done("dense_bands") == {}
+    fin.lock.release()
+
+    writer.write_text("A = 2\n")
+    other = tmp_path / "other"
+    other.mkdir()
+    first = Finalisation(other, work, RunLock(other))
+    with pytest.raises(hc.ImplementationChanged, match=switched):
+        first.begin({"package": "x"}, {})
+    assert not (first.dir / hc.RECORD).exists() and not (first.dir / "dense_merge.json").exists()
+    resumed = Finalisation(fin.checkpoint, work, RunLock(fin.checkpoint))
+    resumed.claimed()
+    with pytest.raises(hc.ImplementationChanged, match=switched), resumed.retained():
+        pass
+    assert (fin.checkpoint / hc.STAGED_DIR / "dense" / "shard").is_file(), "handed back"
+    resumed.lock.release()
+
+
 def test_a_checkpoint_without_a_begun_record_resumes_from_its_blocks(tmp_path: Path) -> None:
     """A run killed before its record was written leaves markers and a staged release no
     resume can trust: the resume removes both and starts the finalisation again; a #569

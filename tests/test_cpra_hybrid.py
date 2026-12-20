@@ -1616,6 +1616,97 @@ def _resumed_from_a_checkout(
     )
 
 
+#: `_run_switched`'s script: a Python process that imports the completion from the checkout
+#: it is run from, then sees that checkout switched to code differing by one byte, its size
+#: the same -- at once (``before``), as it imputes its first LD block (``in-ld``), or never
+#: (``fresh``) -- and runs the CLI given it, under this module's fixture's patches.
+_SWITCHED = """
+import sys
+from pathlib import Path
+
+import pytest
+
+tree, when, *args = sys.argv[1:]
+from opengwasdb.layouts.dense import complete as dense  # the band writer, loaded
+
+module = Path(dense.__file__)
+assert module.is_relative_to(tree), module
+from opengwasdb.cli.main import app
+from tests.test_cpra_completion import _project_on_the_first_eigenvector
+from tests.test_cpra_hybrid import _tiny_dense_shards
+
+patch = pytest.MonkeyPatch()
+_tiny_dense_shards(patch)
+_project_on_the_first_eigenvector(patch)
+
+
+def switch():
+    text = module.read_bytes()
+    assert text.startswith(b'\"\"\"Dense Reference Completion'), "fixture: the first line"
+    module.write_bytes(text.replace(b'\"\"\"Dense', b'\"\"\"dense', 1))
+
+
+if when == "before":
+    switch()
+elif when == "in-ld":
+    first = dense._run_block
+
+    def switching(*a, **k):
+        if dense._run_block is switching:
+            dense._run_block = first
+            switch()
+        return first(*a, **k)
+
+    patch.setattr(dense, "_run_block", switching)
+app(args, prog_name="opengwasdb")
+"""
+
+
+def _run_switched(tree: Path, when: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+    """``args`` run by `_SWITCHED`, from a copy of this package at ``tree``, the checkout of
+    an editable install (#594 review)."""
+    import opengwasdb
+
+    if not (tree / "opengwasdb").exists():
+        shutil.copytree(Path(opengwasdb.__file__).parent, tree / "opengwasdb",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    repo = Path(__file__).resolve().parents[1]
+    return subprocess.run(
+        [sys.executable, "-c", _SWITCHED, str(tree), when, *args], cwd=tree,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (tree, repo, repo / "tests")))},
+        capture_output=True, text=True, timeout=240, check=False,
+    )
+
+
+def _refuses_a_checkout_switched_under_a_loaded_writer(
+    src: Path, panel: Path, study: tuple[Path, ...], straight: Path, tmp_path: Path,
+) -> None:
+    """A process that has loaded the band writer from an editable checkout, which is then
+    switched to other code -- its installed version the same -- before the run begins, or
+    while it imputes its LD blocks, is refused before it records anything of its
+    finalisation: the code it runs is not the code its files now hold, so a record bound to
+    either would be bound wrongly, and a band it wrote would be reused by the other (#594
+    review). Retried in a fresh process, whose code is its files', it publishes the
+    uninterrupted release."""
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+
+    for when in ("before", "in-ld"):
+        tree, dst = tmp_path / f"switched-{when}", tmp_path / f"switched-{when}-release"
+        result = _run_switched(tree, when, _complete_hybrid_args(src, dst, panel, study))
+        error = " ".join(result.stderr.split())  # as the CLI wrapped it, unwrapped
+        assert result.returncode != 0, (when, result.stdout, error[-2000:])
+        assert "is not the code this process loaded: layouts/dense/complete.py" in error, error
+        checkpoint = checkpoint_dir_for(dst)
+        assert not dst.exists() and not (checkpoint / "finalisation").exists()
+        if when == "in-ld":
+            assert sorted((checkpoint / "blocks").glob("*.npz")), "fixture: blocks, then refused"
+        retry = (["complete-hybrid-resume", str(checkpoint)] if checkpoint.exists()
+                 else _complete_hybrid_args(src, dst, panel, study))
+        done = _run_switched(tree, "fresh", retry)
+        assert done.returncode == 0, (when, done.stdout, done.stderr[-3000:])
+        _same_hybrid_release(straight, dst)
+
+
 def _refused_from_a_checkout(
     checkpoint: Path, dst: Path, tree: Path, *, revised: bool, naming: str,
 ) -> str:
@@ -1756,6 +1847,7 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
                                      naming="params.hybrid_completion")
     assert "implementation" not in moved, moved
     params_path.write_bytes(params)
+    _refuses_a_checkout_switched_under_a_loaded_writer(src, panel, study, straight, tmp_path)
 
     shard = checkpoint / "staged" / band_file
     recorded = shard.stat()
