@@ -2596,9 +2596,10 @@ def check_destination(out: Path, inputs: DeclaredInputs) -> None:
     of ``inputs``, resolved (a report never replaces what the run reads,
     protocol §10); then as `replace_record` would refuse it, a directory it cannot open,
     write and search or an existing ``out`` it may not replace (`_refuse_unwritable`).
-    So an ``out`` in a Store is refused even where a component of the Store links out of
-    it, and one reached through a linked parent into an input; the same file reached by a
-    path that enters no input is written. The input trees are never listed."""
+    So an ``out`` whose path enters a Store and leaves by a linked component is refused,
+    however a ``..`` or a link along it leads there, as is one reached through a linked
+    parent into an input; the same file reached by a path that enters no input is written.
+    The input trees are never listed."""
     files = {path.resolve() for path in inputs.files}
     trees = {tree.resolve() for tree in inputs.trees}
     for target in _paths_reaching(out):
@@ -2617,28 +2618,46 @@ def check_destination(out: Path, inputs: DeclaredInputs) -> None:
 _MAX_LINKS = 40
 
 
+@dataclass(frozen=True)
+class _Arrived:
+    """Marks, in `_paths_reaching`'s walk, where the target of ``link`` has been reached."""
+
+    link: Path
+
+
 def _paths_reaching(out: Path) -> set[Path]:
-    """Every absolute path ``out`` is reached by: as given; each path it becomes as the
-    first link along it is followed one step, its target joined to the rest, until no
-    component is a link (a path met twice, a link loop, is followed once); its parent
-    resolved with its own name; and itself resolved. Only ``out``'s own components are
-    examined; more links than the kernel follows (40) is ``ELOOP``, as opening it is."""
-    seen: set[Path] = set()
-    pending = [Path(os.path.abspath(out))]
-    while pending:
-        path = pending.pop()
-        if path in seen:
-            continue
-        if len(seen) > _MAX_LINKS:
-            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(out))
-        seen.add(path)
-        for k in range(2, len(path.parts) + 1):
-            prefix = Path(*path.parts[:k])
-            if prefix.is_symlink():
-                step = Path(os.path.abspath(prefix.parent / os.readlink(prefix)))
-                pending.append(step.joinpath(*path.parts[k:]))
-                break
-    return seen | {out.parent.resolve() / out.name, out.resolve()}
+    """The paths ``out`` is reached by, its components taken in filesystem order as the
+    kernel takes them: a link's target replaces it where it is met (from the root, if
+    absolute) and ``..`` climbs from the directory actually reached, never from the text
+    before it. The paths are where ``out`` ends, resolved, and, for each link followed
+    whose target ``out`` ends at or below, ``out`` named through that link: the link's own
+    path (every directory before it resolved) joined to the rest below its target. So a
+    path entering a Store and leaving it by a linked component is named inside the Store.
+    Only ``out``'s own components are examined; more links than the kernel follows (40) is
+    ``ELOOP``, as opening it is."""
+    here = Path("/")
+    rest: list[str | _Arrived] = list((Path.cwd() / out).parts[1:])
+    arrived: list[tuple[Path, Path]] = []
+    links = 0
+    while rest:
+        part = rest.pop(0)
+        if isinstance(part, _Arrived):
+            arrived.append((part.link, here))
+        elif part == "..":
+            here = here.parent
+        elif (here / part).is_symlink():
+            links += 1
+            if links > _MAX_LINKS:
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(out))
+            link = here / part
+            target = Path(os.readlink(link))
+            if target.is_absolute():
+                here = Path("/")
+            rest[:0] = [*target.parts[1 if target.is_absolute() else 0:], _Arrived(link)]
+        else:
+            here = here / part
+    return {here} | {link / here.relative_to(target) for link, target in arrived
+                     if here.is_relative_to(target)}
 
 
 def replace_record(out: Path, text: str) -> None:

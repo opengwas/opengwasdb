@@ -3074,13 +3074,30 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     }]}))
     component = private / "data.zarr" / "z"
     assert component.resolve() == elsewhere.resolve(), "fixture: the component links out"
+    # Parent components in filesystem order (the spec review at `2abba777`): `entry` links
+    # to `current/../private-store/data.zarr/z`, and `current` to a directory beside the
+    # Store, so `..` after following it lands beside the Store and the path enters it; read
+    # textually, `current/..` vanished and the path never did. The same `current/..` in
+    # --out itself, and `..` inside the linked component, below its target, likewise.
+    (elsewhere / "sub").mkdir()
+    (tmp_path / "beside").mkdir()
+    deep = tmp_path / "deep"
+    deep.mkdir()
+    (deep / "current").symlink_to(tmp_path / "beside")
+    (deep / "entry").symlink_to(f"current/../{private.name}/data.zarr/z")
+    assert (deep / "entry").resolve() == elsewhere.resolve(), "fixture: entry reaches z"
+    assert not (deep / private.name).exists(), "fixture: textually, entry is not the Store"
     refused_outputs(["plan", "--stores", str(linked)],
-                    [component / "zarr.json", component / "result.json"],
+                    [component / "zarr.json", component / "result.json",
+                     deep / "entry" / "zarr.json", component / "sub" / ".." / "zarr.json",
+                     deep / "current" / ".." / private.name / "data.zarr" / "z" / "zarr.json"],
                     [linked, elsewhere / "zarr.json"])
     assert not (elsewhere / "result.json").exists()
-    with monkeypatch.context() as m, pytest.raises(AssertionError, match="Store work began"):
-        m.setattr(driver, "open_harness", unopened)  # checked and accepted, then opened
-        main(["plan", "--stores", str(linked), "--out", str(elsewhere / "result.json")])
+    # Beside the Store, named directly or by climbing out of it, an ordinary output.
+    for beside in (elsewhere / "result.json", private / ".." / "elsewhere" / "result.json"):
+        with monkeypatch.context() as m, pytest.raises(AssertionError, match="Store work"):
+            m.setattr(driver, "open_harness", unopened)  # checked and accepted, then opened
+            main(["plan", "--stores", str(linked), "--out", str(beside)])
     main(["plan", "--stores", str(stores), "--out", str(plan_path)])
     plan = json.loads(plan_path.read_text())
     assert plan["engine_rev"] == "abc" and plan["protocol"]["name"] == "synthetic"
