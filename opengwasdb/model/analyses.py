@@ -300,6 +300,17 @@ def sample_size_scope_of(stored: np.ndarray | None) -> SampleSizeScope:
     return SampleSizeScope.VARIANT_LEVEL if varies else SampleSizeScope.ANALYSIS_LEVEL
 
 
+def owes_orientation_record(row: Mapping[str, str]) -> bool:
+    """Whether an `analyses.tsv` row must be matched by its record in the manifest's
+    `provenance.eaf_orientation.analyses` (spec §9.1, issue #115): a row storing
+    per-association EAF (`eaf_scope=association`) that records an `eaf_orientation`
+    outcome, which only the evidence stamps (`build.eaf_orientation
+    .apply_orientation_evidence`). A row whose frequencies are absent or the panel's owes
+    none; a blank outcome is a fault of its own (`validation.rules.analyses`)."""
+    return (row.get("eaf_scope", "") == EafScope.ASSOCIATION.value
+            and bool(row.get("eaf_orientation", "")))
+
+
 def write_analyses(path: str | Path, table: AnalysesTable) -> Path:
     """Write `table` back to a TSV file, in its own column order."""
     out_path = Path(path)

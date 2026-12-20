@@ -45,7 +45,7 @@ import resource
 import shutil
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import MISSING, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatch
 from pathlib import Path
@@ -146,6 +146,30 @@ class RepairInputs:
     source_assembly: str | None = None
 
 
+#: The counts `AnalysisRepair.record` writes in each Analysis's line, each a non-negative
+#: integer (spec §21.4): what a reader of the record, a splice among them, holds it to.
+RECORD_COUNTERS = ("rows_read", "rows_routed", "rows_matched", "rows_unmatched", "cells_unreached")
+
+#: Each `AnalysisRepair.outcome` and the counters it may set (`_repair_analysis`, `_judged`);
+#: every other counter is 0, `cells_unreached` always (spec §21.4). `AnalysisRepair` holds
+#: itself to this, and so does a reader of the record (`record_faults`).
+OUTCOME_COUNTERS: Mapping[str, tuple[str, ...]] = {
+    "no_n_column": (),
+    "excluded": (),
+    "raw_constant": ("rows_read",),
+    "stored_constant": ("rows_read", "rows_routed", "rows_matched", "rows_unmatched"),
+    "flagged": ("rows_read", "rows_routed", "rows_matched", "rows_unmatched"),
+}
+
+#: The outcome `_repair_record` writes no line for: an Analysis whose manifest opts its N
+#: column out is not examined.
+UNRECORDED = "excluded"
+
+#: `provenance.sample_size_repair`'s command, and its keys as `_stamp` writes them.
+COMMAND = f"opengwasdb {OPERATION}"
+RECORD_KEYS = frozenset({"command", "opengwasdb_version", "inputs", "flagged", "analyses", "at"})
+
+
 @dataclass(frozen=True)
 class AnalysisRepair:
     """What the repair found for one Analysis (`RepairRun.analyses`)."""
@@ -163,6 +187,37 @@ class AnalysisRepair:
     #: The Analysis's `provenance.sample_size.analyses` entry, where it is flagged.
     entry: dict[str, Any] | None = None
 
+    def __post_init__(self) -> None:
+        """Only an outcome's own counters are set, each a non-negative integer
+        (`OUTCOME_COUNTERS`), and no more rows matched and unmatched than were routed, as
+        the join counts them (`_Found`: the agreeing rows, one per cell, and the
+        disagreeing, are among those keyed): a record that says otherwise is not what was
+        found."""
+        counted = _counted_by(self.analysis_id, self.outcome)
+        wrong = [c for c in RECORD_COUNTERS if not _counts_as(getattr(self, c), c in counted)]
+        if wrong:
+            raise ValueError(f"{self.analysis_id!r}: {self.outcome} sets {wrong} as "
+                             f"{[getattr(self, c) for c in wrong]}; it counts only "
+                             f"{list(counted)}, each a non-negative integer")
+        if self.rows_matched + self.rows_unmatched > self.rows_routed:
+            raise ValueError(f"{self.analysis_id!r}: {self.rows_matched} matched and "
+                             f"{self.rows_unmatched} unmatched rows exceed the "
+                             f"{self.rows_routed} routed; each is a routed row that agreed "
+                             "with the cell it met or did not (`_Found`)")
+
+    @classmethod
+    def from_record(cls, line: Any) -> AnalysisRepair:
+        """The finding a line of `provenance.sample_size_repair.analyses` records, held to
+        what `record` writes: its keys, a written outcome, its counters; else ValueError."""
+        keys = {"analysis_id", "outcome", *RECORD_COUNTERS}
+        if not isinstance(line, Mapping) or set(line) != keys:
+            raise ValueError(f"{line!r:.120} does not hold exactly {sorted(keys)}")
+        if not isinstance(line["analysis_id"], str) or line["outcome"] == UNRECORDED:
+            raise ValueError(f"{line!r:.120}: no line names an Analysis so, or is {UNRECORDED}")
+        # A line records no `analysis_index` (an index is valid only in its release).
+        return cls(line["analysis_id"], -1, line["outcome"],
+                   **{counter: line[counter] for counter in RECORD_COUNTERS})
+
     @property
     def flagged(self) -> bool:
         return self.outcome == "flagged"
@@ -172,12 +227,21 @@ class AnalysisRepair:
         return {
             "analysis_id": self.analysis_id,
             "outcome": self.outcome,
-            "rows_read": self.rows_read,
-            "rows_routed": self.rows_routed,
-            "rows_matched": self.rows_matched,
-            "rows_unmatched": self.rows_unmatched,
-            "cells_unreached": self.cells_unreached,
+            **{counter: getattr(self, counter) for counter in RECORD_COUNTERS},
         }
+
+
+def _counted_by(analysis_id: str, outcome: Any) -> tuple[str, ...]:
+    counted = OUTCOME_COUNTERS.get(outcome) if isinstance(outcome, str) else None
+    if counted is None:
+        raise ValueError(f"{analysis_id!r}: outcome {outcome!r} is none of "
+                         f"{sorted(OUTCOME_COUNTERS)}")
+    return counted
+
+
+def _counts_as(value: Any, counted: bool) -> bool:
+    """A counter holds a non-negative integer, 0 where its outcome does not count it."""
+    return type(value) is int and value >= 0 and (counted or value == 0)
 
 
 @dataclass(frozen=True)
@@ -1238,8 +1302,8 @@ def _stamp(
     _write_scopes(staged / "analyses.tsv", flagged, context.rows)
     sample_size = _sample_size_provenance(context, outcomes)
     lineage = _lineage_entry(release, outcomes)
-    record = _repair_record(outcomes, inputs)
     now = datetime.now(UTC).isoformat()
+    record = _repair_record(outcomes, inputs, now)
     release_id = f"{release.manifest.store_id}-n-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
 
     def edit(path: Path, data: dict[str, Any]) -> None:
@@ -1248,7 +1312,7 @@ def _stamp(
         if path.parent == staged:
             if sample_size is not None:
                 provenance["sample_size"] = sample_size
-            provenance["sample_size_repair"] = {**record, "at": now}
+            provenance["sample_size_repair"] = record
 
     stamp_manifests(staged, release_id, now, edit)
     refresh_overview_html(staged, read_analyses(staged / "analyses.tsv"))
@@ -1302,20 +1366,88 @@ def _lineage_entry(release: OpenGWASDBStore, outcomes: list[AnalysisRepair]) -> 
     }
 
 
-def _repair_record(outcomes: list[AnalysisRepair], inputs: RepairInputs) -> dict[str, Any]:
-    """`provenance.sample_size_repair`: the command, its engine, and per Analysis read
-    what it found (spec §21.4)."""
+def _repair_record(
+    outcomes: list[AnalysisRepair], inputs: RepairInputs, at: str
+) -> dict[str, Any]:
+    """`provenance.sample_size_repair`: the command, its engine, its inputs, per Analysis
+    read what it found, and when (spec §21.4); `record_faults` reads it back."""
     return {
-        "command": f"opengwasdb {OPERATION}",
+        "command": COMMAND,
         "opengwasdb_version": __version__,
         "inputs": {k: None if v is None else str(v) for k, v in vars(inputs).items()},
         "flagged": [o.analysis_id for o in outcomes if o.flagged],
-        "analyses": [o.record() for o in outcomes if o.outcome != "excluded"],
+        "analyses": [o.record() for o in outcomes if o.outcome != UNRECORDED],
+        "at": at,
     }
 
 
+def record_faults(record: Any) -> list[str]:
+    """What a stored `provenance.sample_size_repair` holds that `_repair_record` does not
+    write: its keys, command, engine version, inputs (`RepairInputs`), each line
+    (`AnalysisRepair.from_record`), and `flagged`, the lines whose outcome is `flagged`, in
+    their order. Which Analyses they name is the reader's to check."""
+    if not isinstance(record, Mapping) or set(record) != RECORD_KEYS:
+        return [f"is {record!r:.120}, not a record holding exactly {sorted(RECORD_KEYS)}"]
+    faults = [*_header_faults(record), *_inputs_faults(record["inputs"])]
+    lines, unread = _read_lines(record["analyses"])
+    faults += unread
+    return [*faults, *_flagged_faults(record["flagged"], lines, judged=not faults)]
+
+
+def _header_faults(record: Mapping[str, Any]) -> list[str]:
+    return [f"{key} is {record[key]!r:.80}" for key, ok in (
+        ("command", record["command"] == COMMAND),
+        ("opengwasdb_version", _named(record["opengwasdb_version"])),
+        ("at", _named(record["at"])),
+        ("analyses", isinstance(record["analyses"], list)),
+    ) if not ok]
+
+
+def _named(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _inputs_faults(inputs: Any) -> list[str]:
+    """`inputs` as `_repair_record` writes `RepairInputs`: each field, a path as text, an
+    optional one null where the run had none."""
+    required = {f.name: f.default is MISSING for f in fields(RepairInputs)}
+    if isinstance(inputs, Mapping) and set(inputs) == set(required) and all(
+            isinstance(inputs[k], str) or (inputs[k] is None and not needed)
+            for k, needed in required.items()):
+        return []
+    return [f"inputs is {inputs!r:.160}, not the RepairInputs it was run with"]
+
+
+def _read_lines(analyses: Any) -> tuple[list[AnalysisRepair], list[str]]:
+    lines: list[AnalysisRepair] = []
+    faults: list[str] = []
+    for i, line in enumerate(analyses if isinstance(analyses, list) else ()):
+        try:
+            lines.append(AnalysisRepair.from_record(line))
+        except ValueError as exc:
+            faults.append(f"analyses[{i}]: {exc}")
+    return lines, faults
+
+
+def _flagged_faults(flagged: Any, lines: list[AnalysisRepair], *, judged: bool) -> list[str]:
+    """`flagged`: text ids, and, where the lines were read whole (``judged``), those of the
+    lines whose outcome is `flagged`, in their order."""
+    if not isinstance(flagged, list) or not all(isinstance(aid, str) for aid in flagged):
+        return [f"flagged is {flagged!r:.120}, not a list of analysis_ids"]
+    expected = [line.analysis_id for line in lines if line.flagged]
+    if judged and flagged != expected:
+        return [f"flagged {flagged!r:.120} is not the lines whose outcome is flagged, "
+                f"{expected!r:.120}"]
+    return []
+
+
 __all__ = [
+    "COMMAND",
     "OPERATION",
+    "OUTCOME_COUNTERS",
+    "RECORD_COUNTERS",
+    "RECORD_KEYS",
+    "UNRECORDED",
     "AnalysisRepair",
     "DenseSink",
     "ReadOnce",
@@ -1325,6 +1457,7 @@ __all__ = [
     "SampleSizeSink",
     "StoredCells",
     "refuse_stale_beside",
+    "record_faults",
     "refuse_unrepairable",
     "repair_sample_sizes",
     "sink_for",

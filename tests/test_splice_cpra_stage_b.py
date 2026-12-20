@@ -28,6 +28,7 @@ from opengwasdb.layouts.hybrid.splice import (
 from opengwasdb.store.fingerprint import content_digest, release_fingerprint
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES
+from tests.cli_output import normalize_cli_output
 from tests.pass2_fixtures import write_vcf
 from tests.splice_releases import scores_of
 from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
@@ -314,9 +315,63 @@ def test_a_deferred_proof_splices_without_proving_and_prove_only_proves_it_later
     assert proved.exit_code == 0, (proved.output, proved.exception)
     assert json.loads(proved.stdout)["proof"]["answer_proof"]["differences"] == 0
     assert json.loads(proved.stdout)["validate"]["ok"]
-    for mode in ("--plan", "--prove-only"):
-        refused = CliRunner().invoke(app, [*args, "--defer-proof", mode])
-        assert refused.exit_code != 0 and "--defer-proof" in refused.output, refused.output
+    import typer.rich_utils as rich_utils
+
+    reason = ("--defer-proof defers a splice's own proof; --plan writes nothing and "
+              "--prove-only is the proof, so neither takes it")
+    for coloured in (False, True):
+        with monkeypatch.context() as terminal:
+            # Typer reads both at import: force Rich's coloured, narrow terminal, the form
+            # CI's runner takes, where the option name is split across lines (#597).
+            terminal.setattr(rich_utils, "FORCE_TERMINAL", coloured)
+            terminal.setattr(rich_utils, "MAX_WIDTH", 60)
+            for mode in ("--plan", "--prove-only"):
+                refused = CliRunner().invoke(app, [*args, "--defer-proof", mode])
+                assert refused.exit_code == 2, (mode, refused.output)
+                assert ("\x1b[" in refused.output) is coloured, repr(refused.output)
+                assert reason in normalize_cli_output(refused.output), (mode, refused.output)
+                if coloured:
+                    assert reason not in refused.output, "the raw form is split or styled"
+
+
+def test_a_source_amended_as_the_last_fingerprint_walk_ends_is_refused(
+    completed_hybrid: Path, study: tuple[Path, ...], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The last check before a 0.4.0 splice publishes, or `--prove-only` passes, is each
+    input's manifests as the splice first read them, after every fingerprint walk (#597):
+    a fact amended into SOURCE as the last walk ends, once that walk has read its
+    manifest, refuses both, and the deferred write publishes nothing, never a release
+    whose lineage names the fingerprint of the release before it."""
+    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.store.open import open_store
+
+    source = completed_hybrid.resolve()
+    written = tmp_path / "written"
+    args = ["splice-release", str(completed_hybrid), "--drop", "extra",
+            "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table")]
+    ordinary = CliRunner().invoke(app, [*args[:2], str(written), *args[2:], "--defer-proof"])
+    assert ordinary.exit_code == 0, (ordinary.output, ordinary.exception)
+    real = splice.release_fingerprint
+    for mode, destination in (("--prove-only", written), ("--defer-proof", tmp_path / "out")):
+        walks: list[str] = []
+
+        def amended_as_it_ends(path: Any, _mode: str = mode, _walks: list[str] = walks) -> Any:
+            walked = real(path)
+            if Path(path).resolve() == source:
+                _walks.append(str(path))
+                if len(_walks) == 2:  # the plan's, then the last one's
+                    open_store(source).amend_provenance({"catalogue": {"amended": _mode}})
+            return walked
+
+        with monkeypatch.context() as patched:
+            patched.setattr(splice, "release_fingerprint", amended_as_it_ends)
+            result = CliRunner().invoke(app, [*args[:2], str(destination), *args[2:], mode])
+        assert len(walks) == 2, "SOURCE was amended as the last walk ended"
+        assert result.exit_code == 1, (mode, result.output)
+        assert "SOURCE's manifest.json changed after the splice first read it" in " ".join(
+            result.stderr.split()), (mode, result.stderr)
+    assert not (tmp_path / "out").exists(), "nothing published"
 
 
 def test_dropping_an_analysis_with_a_fill_left_out_for_its_se_keeps_the_failures_right(
