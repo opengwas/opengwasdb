@@ -1573,16 +1573,19 @@ def _resumed_from_a_checkout(
     checkpoint: Path, tree: Path, *, revised: bool,
 ) -> subprocess.CompletedProcess[str]:
     """`complete-hybrid-resume` of ``checkpoint`` run by the package copied to ``tree`` --
-    an editable checkout moved, or (``revised``) switched to code differing by one comment --
-    its installed version, the distribution's metadata, the same (#594 review)."""
+    an editable checkout moved, or (``revised``) switched to code differing by one byte, its
+    size the same -- its installed version, the distribution's metadata, the same (#594
+    review)."""
     import opengwasdb
 
     if not tree.exists():
         shutil.copytree(Path(opengwasdb.__file__).parent, tree / "opengwasdb",
                         ignore=shutil.ignore_patterns("__pycache__"))
     module = tree / "opengwasdb" / "layouts" / "dense" / "complete.py"
-    original = module.read_bytes().split(b"\n# another revision\n")[0]
-    module.write_bytes(original + b"\n# another revision\n" if revised else original)
+    ours, theirs = b'"""Dense Reference Completion', b'"""dense Reference Completion'
+    text = module.read_bytes().replace(theirs, ours, 1)
+    assert text.startswith(ours), "fixture: the module's first line"
+    module.write_bytes(text.replace(ours, theirs, 1) if revised else text)
     run = (
         "import sys, opengwasdb, opengwasdb.version as v; "
         "assert opengwasdb.__file__.startswith(sys.argv[1]), opengwasdb.__file__; "
