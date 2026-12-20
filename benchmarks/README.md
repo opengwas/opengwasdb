@@ -1359,7 +1359,7 @@ The verdict is PASS only on complete passing evidence, identical controls, appro
 inputs and approved tolerances, and, in each scheme, an estimable comparison of class A's
 own targets and of class B's own in a judged gate (`class_a_informative`,
 `class_b_informative`): an achieved r2 in a judged band or a beta slope in a judged T4
-range, each on at least three of the class's finite targets there, the residual degree of
+range, each on at least three of the class's targets there, every value finite, the residual degree of
 freedom a regression needs (`MIN_REGRESSION_TARGETS`). One target, two (any two distinct
 pairs correlate perfectly, whatever their signs), or targets imputed alike never give
 one. B's identity checks stand

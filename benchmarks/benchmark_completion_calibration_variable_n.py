@@ -743,9 +743,9 @@ def informative(
     evidence.
 
     ``estimable``: whether the class's own targets in those gates relate imputed to true
-    values at all: an achieved r2 (`squared_correlation`) in some judged band, on at least
-    `MIN_REGRESSION_TARGETS` finite targets there, or a beta slope (`beta_summary`, the
-    same floor) in T4's range when T4 is judged. No threshold of its own: a relationship
+    values at all: an achieved r2 (`squared_correlation`, finite only where every value
+    is) in some judged band on at least `MIN_REGRESSION_TARGETS` targets there, or a beta
+    slope (`beta_summary`, the same floor) in T4's range when T4 is judged. No threshold of its own: a relationship
     with no residual degree of freedom shows nothing. One target, two (whose r2 is 1
     whatever their signs), or targets all imputed alike give neither, so they feed the
     pool but show nothing of their class."""
@@ -756,10 +756,8 @@ def informative(
         fed[g] = (r2 >= lo) & (r2 < hi) & bool(gates[g]["enough"])
     fed["any"] = np.logical_or.reduce(list(fed.values()))
 
-    finite = np.isfinite(c["z_tilde_imp"]) & np.isfinite(c["z_tilde_obs"])
-
     def estimable(k: str) -> bool:
-        mine = (klass == k) & finite
+        mine = klass == k
         if any(np.sum(m) >= MIN_REGRESSION_TARGETS
                and np.isfinite(squared_correlation(c["z_tilde_imp"][m], c["z_tilde_obs"][m]))
                for m in (mine & b for b in band.values())):
