@@ -15,6 +15,9 @@ and row, and gathers their observations when it writes them.
 `benchmark_hybrid_finalisation.py compare --ticket 593` holds a candidate to the frozen
 baseline on #593's criteria, with the parent's and the band workers' shard write bytes
 apart, and `paired` judges a rerun of the baseline's own code and a candidate's in turn.
+`prepass` times the frozen code's Overflow pre-pass on the generated worlds, and `charged`
+adds its worst duration back to the candidate before judging, so #593 takes no credit for
+the pass it removed.
 `complete-hybrid` reads its source's Overflow once: each Analysis's largest stored N and,
 for a source recording no observed MAF floors (built before #568), its Overflow's floor are
 taken in the decode the completion makes anyway, not in passes of their own over the `n`
