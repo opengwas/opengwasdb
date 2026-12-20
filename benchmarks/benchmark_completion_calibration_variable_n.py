@@ -236,6 +236,7 @@ class Harness:
         #: By block, each selected Analysis's rows with stored N of their own (None: no
         #: stored N to require), read once a holdout needs them (`_own_n`).
         self._own_n: dict[str, dict[int, np.ndarray | None]] = {}
+        self._fillable: dict[str, np.ndarray] = {}
 
     def analysis_index(self, analysis_id: str) -> int:
         return self._index[analysis_id]
@@ -266,6 +267,22 @@ class Harness:
                 {b.block_id: b for b in blocks}, dict(ceded_at_end(blocks))
             )
         return self._chromosomes[chrom]
+
+    def chromosome_block_ids(self, chrom: str) -> list[str]:
+        """Every block of one chromosome, as production keys them."""
+        return list(self._chromosome(chrom)[0])
+
+    def fillable(self, block_id: str) -> np.ndarray:
+        """The canonical identities (`fill_keys`' bytes) a block can fill for any Analysis:
+        each row naming a variant, less those it cedes to the next block (`ceded_at_end`).
+        A superset of what it fills: a floor, a gate or a region fills fewer."""
+        if block_id not in self._fillable:
+            blocks, ceded = self._chromosome(block_id.split("/", 1)[0])
+            gone = ceded.get(block_id, frozenset())
+            keys = [a for a in blocks[block_id].alids if a is not None and a not in gone]
+            self._fillable[block_id] = (np.asarray(keys, dtype="S") if keys
+                                        else np.empty(0, dtype="S1"))
+        return self._fillable[block_id]
 
     def complete(
         self, analysis_ids: Sequence[str], block_ids: Sequence[str], rule: str,
@@ -1491,8 +1508,26 @@ def gate_changes(
 
 def _complete(side: Mapping[str, Any]) -> bool:
     """Whether one side of a stored difference (`compare_fills`' attribution) is attributed
-    whole: no cell unassigned and none ambiguous."""
-    return side["unassigned"] == 0 and side["ambiguous"] == 0
+    whole: no cell unassigned, ambiguous or unexamined."""
+    return side["unassigned"] == 0 and side["ambiguous"] == 0 and side["unexamined"] == 0
+
+
+def _unresolved(side: Mapping[str, Any]) -> list[str]:
+    """The blocks one side of a stored difference cannot say are without a share of it:
+    the candidates of its ambiguous and unexamined cells, and the blocks that can hold an
+    unassigned one (``possible``)."""
+    return sorted({b for part in ("candidates", "possible")
+                   for b, n in side[part].items() if n > 0})
+
+
+def _unattributed(side: Mapping[str, Any]) -> dict[str, Any]:
+    """What one side of a stored difference leaves unattributed, as `loss_population` and
+    `loss_holdouts` report it: its counts, candidates, possible owners and examples."""
+    return {"unassigned": side["unassigned"], "ambiguous": side["ambiguous"],
+            "unexamined": side["unexamined"],
+            "candidates": dict(sorted(side["candidates"].items())),
+            "possible": dict(sorted(side["possible"].items())),
+            "examples": list(side["examples"])}
 
 
 def loss_population(
@@ -1508,14 +1543,16 @@ def loss_population(
     a stored loss on a block whose gate did not fail (``lost_elsewhere``).
 
     A lost cell two replayed blocks filled (spec §12: agreeing fills of overlapping blocks
-    are one stored cell) has no owner here: each candidate block is ``unresolved``, never
-    ``zero_loss``, and no owner is chosen. With such a cell, or one no replayed block
-    filled, the population is incomplete (``loss_complete`` false; ``unattributed`` says
-    why, with counts, candidates and examples), and nothing reads it as a result
-    (`loss_holdouts`, `reproduced`)."""
+    are one stored cell), or one an attempted block that was not replayed could have filled
+    (``unexamined``, `plausible_holders`), has no owner here: each candidate block is
+    ``unresolved``, never ``zero_loss``, and no owner is chosen. So is a block that can
+    hold a lost cell no replayed block filled (``possible``): its zero is not established.
+    With any such cell the population is incomplete (``loss_complete`` false;
+    ``unattributed`` says why, with counts, candidates and examples), and nothing reads it
+    as a result (`loss_holdouts`, `reproduced`)."""
     failed = {kind: list(changes[kind]) for kind in ("rejected", "undefined_r")}
     counted = {b: int(n) for b, n in sorted(lost["blocks"].items()) if n > 0}
-    unresolved = sorted(b for b, n in lost["candidates"].items() if n > 0)
+    unresolved = _unresolved(lost)
     return {
         "lost": {kind: [b for b in blocks if b in counted] for kind, blocks in failed.items()},
         "lost_cells": counted,
@@ -1525,9 +1562,7 @@ def loss_population(
                             if b not in counted and b not in unresolved),
         "unresolved": unresolved,
         "loss_complete": _complete(lost),
-        "unattributed": {"unassigned": lost["unassigned"], "ambiguous": lost["ambiguous"],
-                         "candidates": dict(sorted(lost["candidates"].items())),
-                         "examples": list(lost["examples"])},
+        "unattributed": _unattributed(lost),
     }
 
 
@@ -1540,10 +1575,11 @@ def gain_population(
     attribution), whatever their gate did. An opening that gained nothing (``changes``'
     ``admitted``, `gate_changes`, with no such fill: the candidates under the MAF floor) is
     reported apart (``zero_gain``), never a gain. The candidates of a gained cell two
-    blocks filled are ``gain_unresolved``; with such a cell, or one no block filled, the
-    gains are incomplete (``gain_complete`` false)."""
+    blocks filled, or an unreplayed block could have, and the blocks that can hold a gained
+    cell no block filled, are ``gain_unresolved``; with any such cell the gains are
+    incomplete (``gain_complete`` false)."""
     won = sorted(b for b, n in gained["blocks"].items() if n > 0)
-    unresolved = sorted(b for b, n in gained["candidates"].items() if n > 0)
+    unresolved = _unresolved(gained)
     return {"gained": won,
             "zero_gain": sorted(b for b in changes["admitted"]
                                 if b not in won and b not in unresolved),
@@ -1556,13 +1592,41 @@ def loss_holdouts(
     """Z3 on an Analysis's loss population (`loss_population`): its holdouts on the blocks
     that lost stored fills (`rejected_block_holdouts`), only once that population is
     complete. An incomplete one is withheld, no block read: what it lacks is reported in
-    its place (the unresolved blocks, unassigned and ambiguous counts, candidates and
-    examples), since holdouts on part of the population would understate it."""
+    its place (the unresolved blocks, unassigned, ambiguous and unexamined counts,
+    candidates, possible owners and examples), since holdouts on part of the population
+    would understate it."""
     if not population["loss_complete"]:
-        return {"withheld": "the loss population is incomplete: a stored loss is unassigned "
-                            "or ambiguous between blocks, so Z3 is not run",
+        return {"withheld": "the loss population is incomplete: a stored loss is unassigned, "
+                            "ambiguous between blocks or could be filled by a block not "
+                            "replayed, so Z3 is not run",
                 "unresolved": list(population["unresolved"]), **population["unattributed"]}
     return rejected_block_holdouts(harness, analysis_id, population["lost"], tol)
+
+
+def plausible_holders(
+    replayed: Collection[str], attempted: Collection[str], gate_changed: Iterable[str],
+    blocks_on: Callable[[str], Sequence[str]], fillable: Callable[[str], np.ndarray],
+) -> dict[str, np.ndarray]:
+    """Each block that could have filled a cell of one Analysis's stored difference, with
+    the keys it can fill (``fillable``, `Harness.fillable`), for `compare_fills`: the
+    ``replayed`` blocks the Analysis attempted (``attempted``: a `completion_quality` row
+    with imputed attempts under either rule); every other attempted block on their
+    chromosomes (``blocks_on``) that can fill a key a replayed block can, since an
+    overlapping block (spec §12) can have filled the same cell, or dropped it by
+    disagreeing, whatever its attempt count did; and the attempted blocks whose gate
+    changed (``gate_changed``). A block the Analysis attempted nothing in filled nothing, so
+    owns nothing. A cell held by none of them that a replay did not fill is unassigned."""
+    held = set(attempted)
+    out = {b: fillable(b) for b in sorted(replayed) if b in held}
+    for chrom in sorted({b.split("/", 1)[0] for b in replayed}):
+        mine = [fillable(b) for b in replayed if b.split("/", 1)[0] == chrom]
+        keys = np.concatenate(mine) if mine else np.empty(0, dtype="S1")
+        for block in blocks_on(chrom):
+            if block in held and block not in replayed and np.isin(fillable(block), keys).any():
+                out[block] = fillable(block)
+    for block in sorted(set(gate_changed) & held):
+        out.setdefault(block, fillable(block))
+    return dict(sorted(out.items()))
 
 
 #: What the replayed Analysis's and the controls' codes do on the control blocks (protocol
@@ -1577,21 +1641,23 @@ def quality_reconciliation(
     """Z1's second part: the public completion of ``analysis`` and ``controls`` with nothing
     hidden, under each rule, against that rule's completed release (``completed``), block
     for block: r and imputed count must be the release's (`compare_quality`). The blocks
-    are those whose imputed count differs between the two releases for any of them (the
-    AFR comparison's 18; r moves on every block of a rescaled Analysis), and the
-    ``control_blocks`` (protocol §9: "18 + 3 blocks"). Also the releases' own account:
-    each Analysis's blocks by gate change (`gate_changes`), those that lost stored fills
+    are those whose imputed count differs between the two releases for any of them (the AFR
+    comparison's 18; r moves on every block of a rescaled Analysis), and the
+    ``control_blocks`` (protocol §9: "18 + 3 blocks"). Also the releases' own account: each
+    Analysis's blocks by gate change (`gate_changes`), those that lost stored fills
     (`loss_population`) and those that gained them (`gain_population`), each stored fill
     lost or gained attributed by variant identity to the block whose replay filled it,
-    under the old rule or the corrected; the blocks whose count changed and its attempts
-    under each rule, by block and in all (``attempts``, ``attempted``: `completion_quality`'s
-    counts, a diagnostic, since a crossover can overwrite an attempt, spec §12); each
-    Analysis's stored fills under both rules by variant identity, with that attribution
-    (``stored``, `stored_fills`); on every block replayed whether
-    each pair's codes rose, fell or stayed, target by target (`code_change`); by control
-    block, each Analysis's codes; and each Analysis's replayed r by rule and block
-    (``replayed``) beside its reference N under each rule.
-    Whether that is the regression observed is `reproduced`'s."""
+    under the old rule or the corrected, and only where no attempted block that was not
+    replayed could have filled it (`plausible_holders`; those blocks are named,
+    ``unexamined_blocks``, and a cell they could fill is unexamined, never owned); the
+    blocks whose count changed and its attempts under each rule, by block and in all
+    (``attempts``, ``attempted``: `completion_quality`'s counts, a diagnostic, since a
+    crossover can overwrite an attempt, spec §12); each Analysis's stored fills under both
+    rules by variant identity, with that attribution (``stored``, `stored_fills`); on every
+    block replayed whether each pair's codes rose, fell or stayed, target by target
+    (`code_change`); by control block, each Analysis's codes; and each Analysis's replayed
+    r by rule and block (``replayed``) beside its reference N under each rule. Whether that
+    is the regression observed is `reproduced`'s."""
     analysis_ids = [analysis, *controls]
     quality = {rule: production_quality(completed[rule]) for rule in RULES}
 
@@ -1621,19 +1687,29 @@ def quality_reconciliation(
     codes = {f"{a}|{b}": code_change(f["old"], f["corrected"])
              for (a, b), f in sorted(fills.items())}
     outcomes = {b: {a: codes.get(f"{a}|{b}") for a in analysis_ids} for b in control_blocks}
-    stored = stored_fills(completed["old"], completed["corrected"], analysis_ids, replayed_keys)
-    account = {}
+    changes, holders = {}, {}
     for name in analysis_ids:
         r = {rule: {b: q[0] for (a, b), q in quality[rule].items() if a == name}
              for rule in RULES}
+        changes[name] = gate_changes(r["old"], r["corrected"], harness.store.min_cor)
+        tried = {b for rule in RULES for (a, b), q in quality[rule].items()
+                 if a == name and q[1] > 0}
+        moved = [b for kind in ("rejected", "undefined_r", "admitted")
+                 for b in changes[name][kind]]
+        holders[name] = plausible_holders(blocks, tried, moved, harness.chromosome_block_ids,
+                                          harness.fillable)
+    stored = stored_fills(completed["old"], completed["corrected"], analysis_ids, replayed_keys,
+                          holders)
+    account = {}
+    for name in analysis_ids:
         attempted = {rule: sum(q[1] for (a, _), q in quality[rule].items() if a == name)
                      for rule in RULES}
-        changes = gate_changes(r["old"], r["corrected"], harness.store.min_cor)
         attributed = stored[name]["attribution"]
         account[name] = {
-            "blocks": changes,
-            **loss_population(changes, attributed["lost"]),
-            **gain_population(changes, attributed["gained"]),
+            "blocks": changes[name],
+            **loss_population(changes[name], attributed["lost"]),
+            **gain_population(changes[name], attributed["gained"]),
+            "unexamined_blocks": sorted(set(holders[name]) - set(blocks)),
             "attempts": {b: {rule: _count(quality[rule], name, b) for rule in RULES}
                          for b in counted(name)},
             "attempted": {**attempted,
@@ -1720,9 +1796,12 @@ def fill_keys(block: LDBlock, fills: np.ndarray) -> np.ndarray:
 class _Replayed:
     """One rule's replayed fills of one Analysis by canonical identity (`compare_fills`):
     the block each key was filled in (-1 where two blocks filled it: ambiguous), and
-    whether that rule's release holds it imputed."""
+    whether that rule's release holds it imputed; beside them the blocks that could have
+    filled a cell (``holders``, `plausible_holders`), by the keys each can fill."""
 
-    def __init__(self, by_block: Mapping[str, np.ndarray]) -> None:
+    def __init__(self, by_block: Mapping[str, np.ndarray],
+                 holders: Mapping[str, np.ndarray]) -> None:
+        self.holders = {b: np.asarray(k, dtype="S") for b, k in sorted(holders.items())}
         self.names = sorted(by_block)
         self.by_block = {b: np.asarray(by_block[b], dtype="S") for b in self.names}
         parts = [self.by_block[b] for b in self.names]
@@ -1743,24 +1822,39 @@ class _Replayed:
 
     def attribute(self, record: dict[str, Any], cells: np.ndarray) -> None:
         """Add ``cells`` to ``record``: each to the block that filled it, else counted
-        ``unassigned`` (no replayed block filled it) or ``ambiguous`` (two did, each then
-        counted among its ``candidates``, no owner chosen), the first `FILL_EXAMPLES` of
-        those named."""
+        ``ambiguous`` (two did), ``unexamined`` (a plausible holder that was not replayed
+        can fill it, whoever else did) or ``unassigned`` (no replayed block filled it). The
+        blocks that filled an ambiguous or unexamined cell, and the unreplayed holders of
+        an unexamined one, are counted among its ``candidates``, no owner chosen; the
+        holders of an unassigned cell among its ``possible`` owners. The first
+        `FILL_EXAMPLES` of those cells are named."""
         at, hit = self.find(cells)
         # Unassigned first: owners are read only at a match, so an empty side is never
         # indexed.
         owner = np.full(len(cells), -2, dtype=np.int64)
         owner[hit] = self.owner[at[hit]]
+        within = {b: np.isin(cells, k) for b, k in self.holders.items()} if len(cells) else {}
+        for name, inside in within.items():
+            if name not in self.by_block:
+                owner[inside] = -3
         for k in np.unique(owner[owner >= 0]).tolist():
             name = self.names[k]
             record["blocks"][name] = record["blocks"].get(name, 0) + int(np.sum(owner == k))
         record["unassigned"] += int(np.sum(owner == -2))
         record["ambiguous"] += int(np.sum(owner == -1))
-        shared = cells[owner == -1]
-        for name, keys in self.by_block.items():
-            n = int(np.isin(shared, keys).sum()) if len(shared) else 0
-            if n:
-                record["candidates"][name] = record["candidates"].get(name, 0) + n
+        record["unexamined"] += int(np.sum(owner == -3))
+        open_ = (owner == -1) | (owner == -3)
+        tally = {"candidates": {b: int(np.isin(cells[open_], k).sum())
+                                for b, k in self.by_block.items()},
+                 "possible": {}}
+        for name, inside in within.items():
+            if name not in self.by_block:
+                tally["candidates"][name] = int(np.sum(inside & (owner == -3)))
+            tally["possible"][name] = int(np.sum(inside & (owner == -2)))
+        for part, counts in tally.items():
+            for name, n in counts.items():
+                if n:
+                    record[part][name] = record[part].get(name, 0) + n
         room = FILL_EXAMPLES - len(record["examples"])
         record["examples"] += [c.decode() for c in cells[owner < 0][:room]]
 
@@ -1779,6 +1873,7 @@ class _Replayed:
 def compare_fills(
     old: Iterable[tuple[np.ndarray, np.ndarray]], new: Iterable[tuple[np.ndarray, np.ndarray]],
     replayed: Mapping[str, Mapping[str, np.ndarray]] | None = None,
+    holders: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Two releases' stored imputed cells of one Analysis (each as `imputed_cells` streams
     them, in variant order, windows of its own) compared by canonical identity, never by
@@ -1788,14 +1883,21 @@ def compare_fills(
     between their fronts are held. Refused (`PlanRefused`): a stream out of variant order
     or holding a key twice.
 
-    With ``replayed`` (by rule, each block's replayed fills as `fill_keys` gives them), the
+    With ``replayed`` (by rule, each block's replayed fills as `fill_keys` gives them) and
+    ``holders`` (the blocks that could have filled a cell, `plausible_holders`; required
+    with it, since a replay alone cannot say no other block filled a cell), the
     difference is also attributed (``attribution``): each lost cell to the block whose
     old-rule replay filled it and each gained cell to the corrected rule's, else counted
-    unassigned or ambiguous and named (`_Replayed.attribute`); and, by rule and block, the
+    unassigned, ambiguous or unexamined and named (`_Replayed.attribute`); and, by rule
+    and block, the
     replayed fills that rule's release does not hold imputed (``not_held``: overwritten by
     a crossover's observation, or held missing, spec §12), the first `FILL_EXAMPLES` named.
     Only the replayed keys are kept beside the stream."""
-    owners = None if replayed is None else {rule: _Replayed(replayed[rule]) for rule in RULES}
+    if replayed is not None and holders is None:
+        raise ValueError("a replay's attribution needs the plausible owners of its cells "
+                         "(plausible_holders), never the replayed blocks alone")
+    owners = None if replayed is None or holders is None else {
+        rule: _Replayed(replayed[rule], holders) for rule in RULES}
     streams = [iter(old), iter(new)]
     loc = [np.empty(0, dtype=np.int64)] * 2
     key = [np.empty(0, dtype="S1")] * 2
@@ -1804,7 +1906,8 @@ def compare_fills(
     out |= {"lost_examples": [], "gained_examples": []}
     if owners is not None:
         out["attribution"] = {side: {"blocks": {}, "unassigned": 0, "ambiguous": 0,
-                                     "examples": [], "candidates": {}}
+                                     "unexamined": 0, "examples": [], "candidates": {},
+                                     "possible": {}}
                              for side in ("lost", "gained")}
     end = np.iinfo(np.int64).max
     while any(live):
@@ -1859,13 +1962,15 @@ def _tally_fills(out: dict[str, Any], old: np.ndarray, new: np.ndarray,
 def stored_fills(
     old: Path, new: Path, analyses: Sequence[str],
     replayed: Mapping[str, Mapping[str, Mapping[str, np.ndarray]]] | None = None,
+    holders: Mapping[str, Mapping[str, np.ndarray]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Each of ``analyses``' stored imputed cells in the old rule's completed release
     (``old``) against the corrected rule's (``new``), by canonical identity
     (`compare_fills`): what each release holds, which `completion_quality`'s attempt counts
     do not say (spec §12: a crossover overwrites an attempt the row still counts). With
-    ``replayed`` (by Analysis, then rule and block, the replayed fills' keys), each
-    difference is attributed to its blocks. The two releases' keys must be joinable
+    ``replayed`` (by Analysis, then rule and block, the replayed fills' keys) and
+    ``holders`` (by Analysis, `plausible_holders`), each difference is attributed to its
+    blocks. The two releases' keys must be joinable
     (`require_joinable`); each is opened once."""
     (a, cols_a), (b, cols_b) = (_completed_component(p, analyses) for p in (old, new))
     require_joinable(a, b)
@@ -1874,7 +1979,8 @@ def stored_fills(
               s.variant_axis(aliases=False)) for s in (a, b)]
     return {name: compare_fills(imputed_cells(*reads[0], cols_a[name]),
                                 imputed_cells(*reads[1], cols_b[name]),
-                                None if replayed is None else replayed[name])
+                                None if replayed is None else replayed[name],
+                                None if holders is None else holders[name])
             for name in analyses}
 
 
@@ -1900,8 +2006,9 @@ def reproduced(
       whatever its attempt counts;
     - ``undefined_blocks``: ``undefined_blocks`` of them have no r, the inventory's;
     - ``fills_attributed``: every stored fill the Analysis lost or gained is attributed to
-      the one replayed block that filled it (`compare_fills`), none unassigned or
-      ambiguous, so the blocks account for the whole difference;
+      the one replayed block that filled it (`compare_fills`), none unassigned, ambiguous
+      or unexamined (a block not replayed could have filled it), so the blocks account
+      for the whole difference;
     - ``none_admitted``: no block gained fills (`gain_population`), the gains attributed
       whole; a gate opening that imputed nothing more is reported (``zero_gain``), never
       a gain;
@@ -1969,10 +2076,11 @@ def reproduced(
 
 def _attributed(fills: Mapping[str, Any]) -> bool:
     """Whether one Analysis's stored difference (`compare_fills`) is attributed whole: each
-    lost and each gained cell to one replayed block, none unassigned or ambiguous."""
+    lost and each gained cell to one replayed block, none unassigned, ambiguous or
+    unexamined."""
     attribution = fills.get("attribution")
     return attribution is not None and all(
-        attribution[side]["unassigned"] == 0 and attribution[side]["ambiguous"] == 0
+        _complete(attribution[side])
         and sum(attribution[side]["blocks"].values()) == fills[side]
         for side in ("lost", "gained"))
 

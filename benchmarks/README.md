@@ -1448,9 +1448,17 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   of variant order are refused. Each lost cell is attributed by its CPRA to the block
   whose old-rule replay filled it, and each gained cell to the corrected rule's
   (`attribution`); a cell no replayed block filled is `unassigned`, one two blocks filled
-  `ambiguous` (spec §12: agreeing fills of overlapping blocks are one stored cell), each
-  counted and the first 20 named, and each block an ambiguous cell could be owned by
-  counted among its `candidates`: no owner is chosen. A side whose replayed blocks filled
+  `ambiguous` (spec §12: agreeing fills of overlapping blocks are one stored cell), and one
+  a block that was not replayed could have filled `unexamined`, each counted and the first
+  20 named, and each block an ambiguous or unexamined cell could be owned by counted among
+  its `candidates`: no owner is chosen. Replay picks blocks by changed attempt counts, and
+  an overlapping block can share a lost cell with an unchanged count, so every block that
+  could fill a changed cell is first found (`plausible_holders`): each attempted block (a
+  `completion_quality` row with imputed attempts under either rule) that can fill a CPRA a
+  replayed block can, by the panel's own keys less ceded endpoints, and each attempted
+  block whose gate changed. Those not replayed are named (`unexamined_blocks`); they are
+  not replayed, so a cell they could fill is withheld from any owner. The blocks that can
+  hold an unassigned cell are its `possible` owners. A side whose replayed blocks filled
   nothing leaves every cell of it unassigned. Beside the stream only the replayed
   blocks' fill keys are held. The replayed fills a release does not hold imputed are
   counted by rule and block (`not_held`: overwritten by a crossover's observation, or held
@@ -1459,10 +1467,11 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   (r under the gate, or none), admitted or unchanged (a block without r, or under the
   gate, under both rules is unchanged); of the failed, those to which stored losses are
   attributed (`lost`, with `lost_cells` by block) and, apart, those that lost no stored
-  fill (`zero_loss`: no old fill, or only attempts a crossover overwrote); the candidates
-  of an ambiguous loss (`unresolved`, never `zero_loss`); whether every loss is attributed
-  (`loss_complete`, with `unattributed`: the unassigned and ambiguous counts, candidates
-  and examples); a stored loss on a block whose gate did not fail (`lost_elsewhere`); the
+  fill (`zero_loss`: no old fill, or only attempts a crossover overwrote, and no unmatched
+  lost cell it could hold); the candidates of an ambiguous or unexamined loss and the
+  possible owners of an unassigned one (`unresolved`, never `zero_loss`); whether every
+  loss is attributed (`loss_complete`, with `unattributed`: the unassigned, ambiguous and
+  unexamined counts, candidates, possible owners and examples); a stored loss on a block whose gate did not fail (`lost_elsewhere`); the
   blocks to which stored gains are attributed (`gained`) and, apart, openings that gained
   nothing (`zero_gain`), with `gain_unresolved` and `gain_complete` likewise; the
   blocks whose count changed with the attempts there under each rule, and in all
@@ -1476,7 +1485,8 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   21 dumps refit to the table, each at both reference Ns to the r replayed on its own
   block under the rule of that N; GCST90239668's stored losses are attributed to exactly
   18 blocks whose gate failed, 3 of them without r, none to another block, and every lost
-  or gained cell to one replayed block (`fills_attributed`: none unassigned or ambiguous); with a loss unattributed neither
+  or gained cell to one replayed block (`fills_attributed`: none unassigned, ambiguous or
+  unexamined); with a loss unattributed neither
   the block count nor its undefined subset is judged, and with a gain unattributed no
   absence of gains is;
   it gained fills on no block (a gate opening without a fill is not a gain); its stored
@@ -1492,9 +1502,9 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
 - holdouts of the Analysis on the blocks that lost its stored fills (`lost`), rejected and
   undefined-r apart, by rule and scheme, with fill coverage and the accuracy of what was
   filled (Z3); a gate change that lost no stored fill, a crossover-only block included, is
-  not among them. Z3 runs only on a complete loss population: with a loss unassigned or
-  ambiguous it is withheld (`withheld`), no block read, and the unresolved blocks, counts,
-  candidates and examples are reported in its place.
+  not among them. Z3 runs only on a complete loss population: with a loss unassigned,
+  ambiguous or unexamined it is withheld (`withheld`), no block read, and the unresolved
+  blocks, counts, candidates, possible owners and examples are reported in its place.
 
 `replay-inputs` records the inputs unapproved, at a committed revision, and refuses inputs
 other than the frozen regression's (its Analysis, control, 3 control blocks, the
@@ -1509,7 +1519,9 @@ fit whose r follows the scale of z~), whose two-block panel has no control block
 synthetic round trip is never called reproduced; on the real AFR inputs it needs the
 owner's approval, as the evaluation does. The synthetic panel's second block holds only a
 crossover target, so its one attempt is lost while no stored fill is: it is `zero_loss`,
-outside the undefined subset and Z3, and its attempt is `not_held`. Z2, the z-scale breadth
+outside the undefined subset and Z3, and its attempt is `not_held`. Its two blocks share
+no fillable CPRA, so none is left unexamined and Z3 runs; overlapping blocks are tested
+on fills merged by production's own merger (`apply_fill_batch`). Z2, the z-scale breadth
 on R, stays `zscale`.
 
 **Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
