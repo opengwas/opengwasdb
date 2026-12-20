@@ -1885,9 +1885,24 @@ _BAND_FIXED_BYTES = 4 * 1024**3 - FORK_FLOOR_BYTES
 _BAND_BYTES_PER_CELL = 24
 
 
-def _band_bytes(n_analyses: int, band_rows: int) -> int:
-    """Bytes one band's worker holds, beside the fork's floor."""
-    return _BAND_FIXED_BYTES + _BAND_BYTES_PER_CELL * n_analyses * band_rows
+#: What one crossover a band writes holds beside the band's own cells, at the write's peak
+#: (#594, the #593 review): its index among the band's cells and their sort (16 bytes), its
+#: row, column and `n` grid column gathered (16), its position and observation, z, SE, EAF
+#: and N, gathered (28), each gather's sort and copy (about 24 a column), the codes, masks
+#: and float64 intermediates it is judged and coded by (about 48), and its side-table
+#: entries in the band's tables (36). 256 bytes, over five times the 48 its indices and
+#: observations alone take, so a band whose cells are mostly crossovers is not undercounted.
+_CROSSOVER_BYTES = 256
+
+#: What the parent holds of one band's crossovers until it takes the band: an entry in each
+#: of the three side tables at most, an `int64` index and a `float32` value.
+_CROSSOVER_RESULT_BYTES = 36
+
+
+def _band_bytes(n_analyses: int, band_rows: int, crossovers: int = 0) -> int:
+    """Bytes one band's worker holds, beside the fork's floor, writing ``crossovers``."""
+    return (_BAND_FIXED_BYTES + _BAND_BYTES_PER_CELL * n_analyses * band_rows
+            + _CROSSOVER_BYTES * crossovers)
 
 
 #: What the parent holds of one band's outcome until it takes it: four `int64`
@@ -1896,12 +1911,37 @@ def _band_bytes(n_analyses: int, band_rows: int) -> int:
 _BAND_RESULT_BYTES_PER_ANALYSIS = 32
 
 
-def _band_result_bytes(n_analyses: int, band_rows: int) -> int:
-    """Bytes the parent holds of one band's outcome."""
+def _band_result_bytes(n_analyses: int, band_rows: int, crossovers: int = 0) -> int:
+    """Bytes the parent holds of one band's outcome, ``crossovers`` written in it."""
     return (
         _BAND_RESULT_BYTES_PER_ANALYSIS * n_analyses
         + n_analyses * band_rows // EXCEPTION_CELLS_PER_RESULT_BYTE
+        + _CROSSOVER_RESULT_BYTES * crossovers
     )
+
+
+def _band_workers(
+    requested: int, n_analyses: int, band_rows: int, n_bands: int, busiest: int,
+) -> int:
+    """The band write's pool (`pool_workers`): each worker's unit is a band, sized as the
+    busiest band, with the ``busiest`` crossovers any one band holds (#594), and the parent
+    holds as many of their outcomes as `ordered_map` keeps."""
+    held = f", the busiest holding {busiest:,} crossovers" if busiest else ""
+    return pool_workers(
+        requested,
+        _band_bytes(n_analyses, band_rows, busiest),
+        what=BAND_PHASE,
+        unit=f"{band_rows:,}-row band of {n_analyses:,} Analyses{held}",
+        units=n_bands,
+        result_bytes=_band_result_bytes(n_analyses, band_rows, busiest),
+    )
+
+
+def _busiest_band(plan: _BandPlan, n_bands: int) -> int:
+    """The most crossovers any band of ``plan`` writes, from their placement alone."""
+    if plan.crossovers is None or not len(plan.crossovers):
+        return 0
+    return int(plan.crossovers.per_band(plan.band_rows, n_bands).max())
 
 
 def _band_source_rows(
@@ -2764,14 +2804,8 @@ def _run_bands(
     )
     tables = _BandTables()
     n_bands = -(-plan.n_variants // plan.band_rows)
-    workers = pool_workers(
-        n_workers,
-        _band_bytes(plan.n_analyses, plan.band_rows),
-        what=BAND_PHASE,
-        unit=f"{plan.band_rows:,}-row band of {plan.n_analyses:,} Analyses",
-        units=n_bands,
-        result_bytes=_band_result_bytes(plan.n_analyses, plan.band_rows),
-    )
+    workers = _band_workers(
+        n_workers, plan.n_analyses, plan.band_rows, n_bands, _busiest_band(plan, n_bands))
     started = time.monotonic()
     outcomes = ordered_map(_complete_band, range(n_bands), workers, shared=plan)
     for band, outcome in enumerate(outcomes):
