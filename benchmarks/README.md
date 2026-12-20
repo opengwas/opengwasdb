@@ -1430,16 +1430,29 @@ killed before its leader is reaped, so no signal reaches a reused process id. On
 record, of every command, replaces the last whole or not at all (`replace_record`), and is
 private to the user who ran the command, readable and writable by no one else, from its
 first byte on: an unpublished research record. It is staged beside `--out` in a file of a
-unique name created owner-only (0600) before its first byte, flushed, and renamed over
-`--out` with that mode; no mode, group or ACL is set after the write, so neither the umask
-nor a directory's inherited ACL widens it. A new `--out` is 0600, and so is an existing one
-once replaced, whatever its mode, group or ACL had been: to share a record, review it and
-share a copy. The directory is opened for its flush before anything is staged, so one the
-user may write but not read is refused before the record is replaced. An existing `--out`
-the user may not write is refused (`EACCES`), as are a directory (`EISDIR`) and a symbolic
-link, FIFO or device (`EINVAL`), which a rename would replace rather than write. A write
-that fails before the rename, on a full disk or a file-size limit, removes the stage and
-raises, the last whole record in place. Each
+unique name `mkstemp` creates, set to 0600 on its descriptor before its first byte (so a
+restrictive umask cannot leave the run unable to replace its own snapshot), flushed, and
+renamed over `--out` with that mode; no mode, group or ACL is set after the write, so
+neither the umask nor a directory's inherited ACL widens it. A new `--out` is 0600, and so
+is an existing one once replaced, whatever its mode, group or ACL had been: to share a
+record, review it and share a copy.
+
+`--out` is checked before any Store is opened or any input hashed, once the command's
+input document is read (and, for `evaluate`, `zscale` and `replay`, verified against its
+sha256), and again before each record replaces it. It is refused (`PlanRefused`) if it is
+one of the inputs that document declares (the document itself, a byte genome, a refit
+table) or lies within one (a Store, a panel's `ld_dir`, a completed release, a probe's
+dumps), compared with links resolved, through a linked parent as well as by its own path:
+a report never replaces what the run reads (protocol §10), as `zscale --out plan.json`
+once replaced the approved plan. An output anywhere else is written as before. It is
+refused as well, before the first Store runs, if its directory cannot be opened, written
+and searched (`EACCES`), or an existing `--out` is one the user may not write (`EACCES`),
+a directory (`EISDIR`) or a symbolic link, FIFO or device (`EINVAL`), which a rename would
+replace rather than write. A write that fails before the rename, on a full disk or a
+file-size limit, removes the stage and raises, the last whole record in place. The rename
+is the commit point: if the directory's flush fails after it, the error is raised and the
+new record is in place whole, but whether it survives a crash is uncertain; nothing is
+rolled back and no recovery copy is kept. Each
 Store's process imports the harness afresh, a few seconds against an evaluation's hour.
 
 `replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the

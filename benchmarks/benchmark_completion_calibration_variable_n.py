@@ -2393,8 +2393,10 @@ def evaluate_planned_store(entry: Mapping[str, Any], protocol: Protocol) -> dict
 
 def _evaluate(
     args: argparse.Namespace, protocol: Protocol, partial: Callable[[dict[str, Any]], None],
+    guard: Callable[[DeclaredInputs], None],
 ) -> dict[str, Any]:
     plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
+    guard(_plan_inputs(args.plan, plan["stores"]))
     tol = protocol.tolerances
 
     def written(body: dict[str, Any]) -> None:
@@ -2405,8 +2407,10 @@ def _evaluate(
     return {**out, "tolerances": tol.to_dict()}
 
 
-def _zscale(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+def _zscale(args: argparse.Namespace, protocol: Protocol,
+            guard: Callable[[DeclaredInputs], None]) -> dict[str, Any]:
     plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
+    guard(_plan_inputs(args.plan, plan["stores"]))
     scales = [float(c) for c in args.scales.split(",")]
     out: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result"}
     for entry in plan["stores"]:
@@ -2431,7 +2435,8 @@ def replay_digests(record: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _replay_inputs(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+def _replay_inputs(args: argparse.Namespace, protocol: Protocol,
+                   guard: Callable[[DeclaredInputs], None]) -> dict[str, Any]:
     """An **unapproved** record of a replay's inputs, drawn at a committed revision: the
     paths, the Analysis, controls and control blocks, the probe's reference Ns, and their
     content and panel digests. `replay` runs only once the owner approves it."""
@@ -2458,6 +2463,7 @@ def _replay_inputs(args: argparse.Namespace, protocol: Protocol) -> dict[str, An
         "scales": [float(v) for v in args.scales.split(",")],
     }
     require_frozen(record, protocol)
+    guard(_replay_declared(args.store, record))
     record["digests"] = replay_digests(record)
     with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
         record["panel_digest"] = harness.bound.opened.digest
@@ -2468,6 +2474,14 @@ def load_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str,
     """The approved replay inputs at ``path``, refused (`PlanRefused`) unless its sha256 is
     ``sha256``, it is approved, drawn at the running engine revision for a Store of the
     protocol, and every input still hashes to what it records."""
+    record = read_replay(path, sha256, protocol)
+    require_unchanged(path, record)
+    return record
+
+
+def read_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str, Any]:
+    """`load_replay` short of hashing the inputs: the record at ``path``, its own sha256,
+    approval, engine revision, Store and frozen regression checked."""
     data = Path(path).read_bytes()
     if not sha256 or hashlib.sha256(data).hexdigest() != sha256:
         raise PlanRefused(f"{path}: its sha256 is not the one given; replay the approved record")
@@ -2480,21 +2494,29 @@ def load_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str,
     if record["label"] not in protocol.stores:
         raise PlanRefused(f"{record['label']}: the protocol has no Store {record['label']}")
     require_frozen(record, protocol)
+    return record
+
+
+def require_unchanged(path: Path, record: Mapping[str, Any]) -> None:
+    """Refused (`PlanRefused`) unless every input of the replay record at ``path`` still
+    hashes to what it records."""
     now = replay_digests(record)
     changed = sorted(k for k in set(now) | set(record["digests"])
                      if now.get(k) != record["digests"].get(k))
     if changed:
         raise PlanRefused(f"{path}: inputs changed since approval: {changed}")
-    return record
 
 
-def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+def _replay(args: argparse.Namespace, protocol: Protocol,
+            guard: Callable[[DeclaredInputs], None]) -> dict[str, Any]:
     """Z1 and Z3 on the approved comparison inputs (protocol §9, `load_replay`): the probe
     refits, the quality reconciliation against both completed releases, whether they
     reproduce the frozen regression (`reproduced`), and holdouts on the blocks whose
     old-rule fills the corrected rule lost, rejected or left without r
     (`loss_population`)."""
-    record = load_replay(args.inputs, args.inputs_sha256, protocol)
+    record = read_replay(args.inputs, args.inputs_sha256, protocol)
+    guard(_replay_declared(args.inputs, record))
+    require_unchanged(args.inputs, record)
     frozen = require_frozen(record, protocol)
     out: dict[str, Any] = {"status": REPLAY_STATUS, "inputs": record["digests"]}
     out["probe"] = probe_refits(Path(record["probe"]), Path(record["refit"]),
@@ -2514,7 +2536,8 @@ def _replay(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     return out
 
 
-def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
+def _plan(args: argparse.Namespace, protocol: Protocol,
+          guard: Callable[[DeclaredInputs], None]) -> dict[str, Any]:
     """An unapproved plan of the Stores given (label, root, ld_dir, byte_genome each),
     drawn under ``protocol`` at a committed engine revision."""
     rev = engine_revision()
@@ -2522,6 +2545,7 @@ def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
         raise PlanRefused(f"engine revision {rev or 'unknown'}: draw a plan at a commit")
     given = json.loads(Path(args.stores).read_text())
     require_coverage([paths["label"] for paths in given["stores"]], protocol)
+    guard(_plan_inputs(args.stores, given["stores"]))
     stores = []
     for paths in given["stores"]:
         label = paths["label"]
@@ -2535,22 +2559,78 @@ def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class DeclaredInputs:
+    """What a command reads, as its input document declares it: files it reads (the
+    document itself, a byte genome, a refit table) and trees it reads within (a Store, a
+    panel, a completed release, a probe's dumps). Its report may be none of them."""
+
+    files: tuple[Path, ...]
+    trees: tuple[Path, ...]
+
+
+def _plan_inputs(document: Path, stores: Iterable[Mapping[str, Any]]) -> DeclaredInputs:
+    """A plan's (or ``--stores``') inputs: the document and each Store's paths."""
+    stores = list(stores)
+    return DeclaredInputs(
+        (Path(document), *(Path(e["byte_genome"]) for e in stores)),
+        tuple(Path(e[k]) for e in stores for k in ("root", "ld_dir")))
+
+
+def _replay_declared(document: Path, record: Mapping[str, Any]) -> DeclaredInputs:
+    """A replay's inputs: its document, the Store's paths, both completed releases and,
+    with a probe, its dumps and refit table."""
+    files = [Path(document), Path(record["byte_genome"])]
+    trees = [Path(record["root"]), Path(record["ld_dir"]),
+             *(Path(p) for p in record["completed"].values())]
+    if record.get("probe") is not None:
+        trees.append(Path(record["probe"]))
+    if record.get("refit") is not None:
+        files.append(Path(record["refit"]))
+    return DeclaredInputs(tuple(files), tuple(trees))
+
+
+def check_destination(out: Path, inputs: DeclaredInputs) -> None:
+    """Refuse ``out`` before any Store is opened, and again before each record replaces it:
+    `PlanRefused` if it is, or lies within, one of ``inputs`` (paths compared resolved, so
+    through linked parents as well as by its own path; a report never replaces what the
+    run reads, protocol §10); then as `replace_record` would refuse it, a directory it
+    cannot open, write and search or an existing ``out`` it may not replace
+    (`_refuse_unwritable`)."""
+    targets = {out.parent.resolve() / out.name, out.resolve()}
+    for target in targets:
+        for path in inputs.files:
+            if target == path.resolve():
+                raise PlanRefused(f"--out {out} is an input of this run ({path})")
+        for tree in inputs.trees:
+            if target.is_relative_to(tree.resolve()):
+                raise PlanRefused(f"--out {out} lies within an input of this run ({tree})")
+    os.close(os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY))
+    if not os.access(out.parent, os.W_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out.parent))
+    _refuse_unwritable(out)
+
+
 def replace_record(out: Path, text: str) -> None:
     """``out`` replaced by ``text`` whole or not at all, and readable by no one but its owner
     from its first byte on, new or replacing: an unpublished research record is its
     creator's, and an operator shares a reviewed copy. Staged beside ``out`` in a file of a
-    unique name `tempfile.mkstemp` creates owner-only (0600), flushed and renamed over
-    ``out`` with that mode; no mode, group or ACL is set after the write. The directory is
-    opened for its flush before anything is staged, and an existing ``out`` the user may not
-    write, or that is not a regular file, is refused as it stands; a write that fails before
-    the rename (a full disk, a file-size limit) removes the stage and raises, ``out`` and the
-    records in it as they were (protocol §10's partial record)."""
+    unique name `tempfile.mkstemp` creates, its mode set to 0600 on the descriptor before
+    its first byte (whatever the umask: a 0400 stage would refuse the next snapshot),
+    flushed and renamed over ``out`` with that mode; no mode, group or ACL is set after the
+    write. The directory is opened for its flush before anything is staged, and an existing
+    ``out`` the user may not write, or that is not a regular file, is refused as it stands;
+    a write that fails before the rename (a full disk, a file-size limit) removes the stage
+    and raises, ``out`` and the records in it as they were (protocol §10's partial record).
+    The rename is the commit point: a directory flush that fails after it raises, the new
+    record whole in place and its durability uncertain; nothing is rolled back."""
     directory = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         _refuse_unwritable(out)
         fd, name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".writing", dir=out.parent)
         staged = Path(name)
         try:
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                 handle.write(text)
                 handle.flush()
@@ -2620,7 +2700,17 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         ap.error("a replay reproduces the refits too: give --probe, --refit, --reference-n "
                  "and --weight-n")
 
+    declared: list[DeclaredInputs] = []
+
+    def guard(inputs: DeclaredInputs) -> None:
+        check_destination(args.out, inputs)
+        declared.append(inputs)
+
     def write(body: dict[str, Any]) -> None:
+        if not declared:
+            raise RuntimeError(f"{args.command}: --out was never checked against its inputs")
+        for inputs in declared:
+            check_destination(args.out, inputs)
         record = {
             "issue": "opengwas/opengwasdb#595", "command": args.command,
             "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
@@ -2634,11 +2724,11 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         print("wrote", args.out, file=sys.stderr)
 
     if args.command == "evaluate":
-        write(_evaluate(args, protocol, write))
+        write(_evaluate(args, protocol, write, guard))
         return
     run = {"plan": _plan, "zscale": _zscale,
            "replay-inputs": _replay_inputs, "replay": _replay}[args.command]
-    write(run(args, protocol))
+    write(run(args, protocol, guard))
 
 
 if __name__ == "__main__":

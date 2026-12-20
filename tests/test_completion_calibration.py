@@ -693,13 +693,35 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     record, out = tmp_path / "inputs.json", tmp_path / "replay.json"
 
     def record_inputs(analysis: str = "lown", control: str = "even",
-                      reference_n: str = "29612,99432") -> None:
+                      reference_n: str = "29612,99432", to: Path = record) -> None:
         driver.main(["replay-inputs", "--store", str(store), "--analysis", analysis,
                      "--control", control, "--completed", f"old={replay_releases['old']}",
                      "--completed", f"corrected={replay_releases['corrected']}",
                      "--probe", str(probe), "--refit", str(refit),
                      "--reference-n", reference_n, "--weight-n", "29612",
-                     "--out", str(record)], protocol=protocol)
+                     "--out", str(to)], protocol=protocol)
+
+    # An --out among the declared inputs, or in an input tree, is refused before any input
+    # is hashed or opened, the inputs untouched.
+    inside = [source / "x.json", panel / "x.json", probe / "x.json",
+              replay_releases["old"] / "x.json", replay_releases["corrected"] / "x.json"]
+    kept = [store, refit, genome, probe / "dump0.npz"]
+
+    def unread(*_: Any, **__: Any) -> Any:
+        raise AssertionError("inputs were read before --out was checked")
+
+    def refused(run: Callable[[Path], Any], outputs: list[Path]) -> None:
+        before = {k: k.read_bytes() for k in kept}
+        with monkeypatch.context() as m:
+            for name in ("replay_digests", "open_harness", "probe_refits"):
+                m.setattr(driver, name, unread)
+            for to in outputs:
+                with pytest.raises(PlanRefused, match="an input"):
+                    run(to)
+        assert {k: k.read_bytes() for k in kept} == before
+        assert not any(to.exists() for to in inside)
+
+    refused(lambda to: record_inputs(to=to), [store, refit, genome, *inside])
 
     for given in ({"analysis": "even", "control": "lown"}, {"control": "flat"},
                   {"reference_n": "29612,50000"}, {"reference_n": "99432,29612"}):
@@ -722,6 +744,11 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
         replay()
     inputs["approved"] = True
     record.write_text(json.dumps(drafted))
+    kept.append(record)
+    approved = hashlib.sha256(record.read_bytes()).hexdigest()
+    refused(lambda to: driver.main(["replay", "--inputs", str(record), "--inputs-sha256",
+                                    approved, "--out", str(to)], protocol=protocol),
+            [record, refit, genome, *inside])
     result = replay()
     assert result["status"].startswith("sensitivity, outcome-selected")
     assert "verdict" not in json.dumps({k: v for k, v in result.items() if k != "status"})
@@ -2976,7 +3003,12 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
       they are no evidence of identity.
     - Thin evidence gives INCONCLUSIVE under the approved tolerances, never PASS.
     - The same plan evaluates to the same numbers twice.
-    - The z-scale run counts every pair, by class."""
+    - The z-scale run counts every pair, by class.
+    - Each command refuses an ``--out`` that is one of its declared inputs or lies in an
+      input Store or panel, by its own path or through a linked parent, before any Store
+      is opened (the standards review at `3534c6fc`: ``zscale --out`` the plan replaced
+      the approved plan), the inputs untouched; and ``evaluate`` refuses a report it could
+      not write before the first Store runs (both reviews: an hour's Store was lost)."""
     import dataclasses
     import hashlib
     import json
@@ -3005,6 +3037,28 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     two = dataclasses.replace(protocol, stores={"EUR": rule, "AFR": rule})
     with pytest.raises(PlanRefused, match="ancestry"):
         main(["plan", "--stores", str(stores), "--out", str(plan_path)], two)
+    via = tmp_path / "via"
+    via.symlink_to(source)
+    assert (via / "manifest.json").is_file(), "fixture: a linked parent into the Store"
+    inside = [source / "result.json", panel / "result.json", via / "result.json",
+              source / "data.zarr" / "result.json"]
+
+    def unopened(*_: Any, **__: Any) -> Any:
+        raise AssertionError("Store work began before --out was checked")
+
+    def refused_outputs(argv: list[str], outputs: list[Path], kept: list[Path]) -> None:
+        before = {k: k.read_bytes() for k in kept}
+        with monkeypatch.context() as m:
+            for name in ("open_harness", "evaluate_stores"):
+                m.setattr(driver, name, unopened)
+            for to in outputs:
+                with pytest.raises(PlanRefused, match="an input"):
+                    main([*argv, "--out", str(to)])
+        assert {k: k.read_bytes() for k in kept} == before
+        assert not any(to.exists() for to in inside)
+
+    refused_outputs(["plan", "--stores", str(stores)], [stores, genome, *inside],
+                    [stores, genome])
     main(["plan", "--stores", str(stores), "--out", str(plan_path)])
     plan = json.loads(plan_path.read_text())
     assert plan["engine_rev"] == "abc" and plan["protocol"]["name"] == "synthetic"
@@ -3028,6 +3082,30 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
         evaluate()
     entry["approved"] = True
     plan_path.write_text(json.dumps({**plan, "stores": [entry]}))
+    approved = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    for command in ("evaluate", "zscale"):
+        refused_outputs([command, "--plan", str(plan_path), "--plan-sha256", approved],
+                        [plan_path, genome, *inside], [plan_path, genome])
+    held = tmp_path / "held"
+    held.mkdir()
+    report = held / "result.json"
+    report.write_text("an earlier report\n")
+    report.chmod(0o400)
+    with monkeypatch.context() as m:
+        m.setattr(driver, "evaluate_stores", unopened)
+        argv = ["evaluate", "--plan", str(plan_path), "--plan-sha256", approved,
+                "--out", str(report)]
+        with pytest.raises(PermissionError):
+            main(argv)
+        report.chmod(0o600)
+        held.chmod(0o300)
+        try:
+            assert not os.access(held, os.R_OK), "fixture: the directory is unreadable"
+            with pytest.raises(PermissionError):
+                main(argv)
+        finally:
+            held.chmod(0o700)
+    assert report.read_text() == "an earlier report\n"
     # The draws and tolerances are the protocol's alone: the command line takes neither.
     for extra in (("--bootstrap", "0"), ("--tolerances", str(stores))):
         with pytest.raises(SystemExit):
@@ -3302,8 +3380,10 @@ def _run_record_cli(
         return done
 
     monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
-    monkeypatch.setattr(driver, "load_plan",
-                        lambda *_: {"stores": [{"label": "EUR"}, second]})
+    declared = {"root": str(tmp_path / "store"), "ld_dir": str(tmp_path / "panel"),
+                "byte_genome": str(tmp_path / "genome.bytes")}
+    monkeypatch.setattr(driver, "load_plan", lambda *_: {
+        "stores": [{"label": "EUR", **declared}, {**second, **declared}]})
     monkeypatch.setattr(driver, "evaluate_stores", stores)
     monkeypatch.setattr(driver, "_evaluate", evaluate)
     monkeypatch.setattr(os, "fsync", fsync)
@@ -3318,7 +3398,7 @@ def _run_record_cli(
 
 
 @pytest.mark.parametrize("ending", ["aborted", "failed", "complete", "renamed", "unsyncable",
-                                    "read-only", "link"])
+                                    "read-only", "link", "unsynced"])
 def test_a_failed_record_write_keeps_the_last_record_and_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
 ) -> None:
@@ -3336,7 +3416,10 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     (0300), the record was renamed over the report and only then refused, at the directory's
     flush (``unsyncable``); refused now before anything is published. A report the user may
     not write (``read-only``), or that is not a regular file (``link``, a symbolic link a
-    rename would replace), is refused as an ordinary write refuses it, not replaced."""
+    rename would replace), is refused as an ordinary write refuses it, not replaced. The
+    rename is the commit point: a directory flush that fails after it (``unsynced``, an
+    I/O error) leaves the new record whole in place, its durability uncertain, and reports
+    the error; nothing is rolled back."""
     import contextlib
     import errno
     import json
@@ -3384,6 +3467,18 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
             finally:
                 out.chmod(0o600)
             return
+        if ending == "unsynced":
+            flush = os.fsync
+
+            def fsync(fd: int) -> None:
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "the directory's writeback failed")
+                flush(fd)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "fsync", fsync)
+                yield
+            return
         if ending == "link":
             kept = folder / "kept.json"
             out.rename(kept)
@@ -3404,21 +3499,27 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     with pytest.raises(OSError) as raised:
         _run_record_cli(tmp_path, monkeypatch, second, out, first, [], refused)
     expected = {"renamed": errno.EXDEV, "unsyncable": errno.EACCES, "read-only": errno.EACCES,
-                "link": errno.EINVAL}.get(ending, errno.EFBIG)
+                "link": errno.EINVAL, "unsynced": errno.EIO}.get(ending, errno.EFBIG)
     assert raised.value.errno == expected, "the write itself was refused, before publishing"
     if ending == "renamed":
         assert sized and sized[0] > out.stat().st_size, "fixture: refused whole, at the rename"
     assert first, "fixture: the first Store's record was written"
-    assert out.read_bytes() == first[0]
     kept = json.loads(out.read_text())
-    assert kept["stores"] == {"EUR": {"verdict": "EUR"}}
-    assert kept["complete"] is False and kept["pending"] == ["EAS"]
-    assert kept["command"] == "evaluate" and "aborted" not in kept and "failed" not in kept
+    if ending == "unsynced":
+        assert kept["complete"] is True and kept["pending"] == []
+        assert kept["stores"] == {"EUR": {"verdict": "EUR"}, "EAS": {"verdict": "EAS"}}
+    else:
+        assert out.read_bytes() == first[0]
+        assert kept["stores"] == {"EUR": {"verdict": "EUR"}}
+        assert kept["complete"] is False and kept["pending"] == ["EAS"]
+        assert "aborted" not in kept and "failed" not in kept
+    assert kept["command"] == "evaluate"
     assert stat.S_IMODE(out.stat().st_mode) == 0o600
     assert sorted(p.name for p in folder.iterdir()) == ["result.json"], "a stage was left"
 
 
-@pytest.mark.parametrize("umask", [0o022, 0o000], ids=["umask022", "umask000"])
+@pytest.mark.parametrize("umask", [0o022, 0o000, 0o277],
+                         ids=["umask022", "umask000", "umask277"])
 @pytest.mark.parametrize("existing", [None, 0o600, 0o640, 0o644],
                          ids=["new", "0600", "0640", "0644"])
 def test_a_record_is_owner_only_from_its_first_byte_new_or_replacing(
@@ -3426,7 +3527,9 @@ def test_a_record_is_owner_only_from_its_first_byte_new_or_replacing(
 ) -> None:
     """Each record the command line writes is owner-only (0600) while its bytes are
     written and after it is published, new or replacing a report of any mode, whatever the
-    umask: an unpublished research record is its creator's (the reviews at `0b1d39c8`: the
+    umask, so a restrictive one (0277) cannot make the run refuse its own next snapshot
+    (the spec review at `3534c6fc`: a 0400 first snapshot): an unpublished research record
+    is its creator's (the reviews at `0b1d39c8`: the
     mode set after writing, from the umask or the old report, let a directory's inherited
     ACL grant access). Nothing is left beside it. Independent expected modes; at
     `0b1d39c8` a new report under umask 022 ended 0644, and a 0640 or 0644 one kept its
