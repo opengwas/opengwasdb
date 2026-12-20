@@ -150,8 +150,8 @@ def single_threaded_fork_pool(n_workers: int) -> Iterator[ProcessPoolExecutor]:
     Without the cap, ``n_workers`` processes each start a thread per core in
     numpy's linear algebra and sklearn: about a thousand threads on 256 cores.
     The cap is set here, in the parent, for as long as the pool is open, and
-    every worker inherits it when it forks -- the fork start method launches
-    them all at the first submit. A worker never sets it itself: threadpoolctl
+    every worker inherits it when it forks -- `fork_pool` forks them all as the
+    pool is made, inside the cap. A worker never sets it itself: threadpoolctl
     finds the libraries by walking the dynamic loader's list of loaded objects
     (``dl_iterate_phdr``, through a ctypes callback), and a forked worker's
     copy of that state is whatever the parent's other threads left it. From a

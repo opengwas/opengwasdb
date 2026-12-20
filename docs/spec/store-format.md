@@ -3595,13 +3595,19 @@ rows, recorded by the worker that wrote it, with the band's counts and side-tabl
 entries), the band write (the side tables), the Dense records (the manifest; the fill
 shards removed), the Dense Top-Hit Index and its counts, and the Hybrid's own phases as one
 unit (the crossover records, the shared Variant Axis and map, the rebuilt Overflow and its
-indexes, the root manifest and `analyses.tsv`, the Dense copies dropped). A resume adopts
+indexes, the root manifest and `analyses.tsv`, the Dense copies dropped). The record
+(`finalisation/record.json`, format 2) also holds, in `finalisation/source.json`, what the run
+that began it found of its source before reading any of it: every file of the source release
+outside its Dense Component, but its manifest (held by its SHA-256), with its size and mtime.
+A format 1 record is refused, and resumes from its blocks once `finalisation/` and `staged/`
+are removed. A resume adopts
 the staged release -- moved into the checkpoint, at `staged/`, when the run failed with an
 exception; left beside the destination, and moved there, when it was killed. The record
 names the staging directory a resume adopts into before the release moves there, so a kill
 on either side of that move leaves it where the record says; a record naming anything but a
 staging directory of this destination is refused, and nothing it names is moved. It reuses each
-recorded unit and band, checked by `stat` and never read back or written again, and replays
+recorded unit and band, checked by `stat` and never read back or written again -- a band's
+record is read back for its counts alone once the side tables are written -- and replays
 only the unit it was interrupted in: what it created is removed, what it changed is put
 back from the copy taken before it ran, and what it set aside is moved back; then every
 file the last marker recorded must be there as recorded, the fill shards alone excepted when
@@ -3615,9 +3621,16 @@ the record was made under, and the record holds the bindings such a resume does 
 again (the completed axis, its Analyses and the crossovers' count, each made from the
 inputs it checks); it decodes the Overflow again only for a source built before #568,
 whose Overflow floors it must derive to check them. The resume runs
-every check above first and holds the record to the inputs it was recorded under (every
-parameter in `build_params.json`, the package version, the record's format, the completed
-axis and Analyses, the number of crossovers): a change, a missing or changed file, a torn
+every check above first, holds the source's files to `source.json` by `stat` -- the
+Overflow's shards among them, which a resume that publishes a finished release does not
+decode -- and holds the record to the inputs it was recorded under (every parameter in
+`build_params.json`, the package version, the code itself, the record's format, the
+completed axis and Analyses, the number of crossovers). The code is a SHA-256 of every file
+of the `opengwasdb` package by its path in the package, its size and its bytes (compiled
+bytecode excepted), taken once a process: an editable checkout switched to other code keeps
+its installed version, and is refused all the same, while the same code installed elsewhere
+is not; any change to the package refuses a resume, as another version does. A change, a
+source file gone, new, or of another size or mtime, a missing or changed staged file, a torn
 band record or a marker out of sequence is refused by name, naming the recovery -- remove
 the checkpoint's `finalisation/` and `staged/` to resume from its blocks, or restart with
 `--overwrite`. That is also the recovery after a host crash, since shards are not fsynced
@@ -3629,11 +3642,18 @@ before anything may discard a checkpoint (`--overwrite`), and hold it until thei
 checkpoint is removed once they publish; a second run for that destination, however its
 checkpoint is spelt, is refused at once. A resume locks the destination its checkpoint is
 named for before it reads the checkpoint, and reads it once, under the lock: a checkpoint
-not named `.<name>.checkpoint`, or whose record names another destination, is refused. The
-lock goes with its holder's process and with
-the last of the forked workers that could still write, and on Linux those workers are killed
-with their parent (`PR_SET_PDEATHSIG`), so a run killed outright, SIGKILL included, frees
-its destination at once; its holder removes the file as it lets go. A
+not named `.<name>.checkpoint`, or whose record names another destination, is refused; a
+checkpoint given through a symlink is resolved once, and the directory it resolves to is the
+one read, adopted and removed once the release is published (the link is left). Every worker
+a run forks is joined before it hands back its staged release or lets go of its destination,
+however the run ends -- an exception, Ctrl-C as it takes a band's result -- the work in
+flight finished first. The lock goes with its holder's process and with
+the last of the forked workers that could still write: on Linux those workers are killed
+with their parent (`PR_SET_PDEATHSIG`), forked as their pool is made, on the thread that
+makes it, whether a caller runs the completion on its main thread or another, so a run
+killed outright, SIGKILL included, frees its destination at once. Its holder removes the
+file as it lets go, unless a process it forked still holds the lock, in which case the file
+is kept and the destination held until that process exits. A
 checkpoint whose release was published but not removed is refused as spent. The release is
 published only by the staging commit, whole, and holds nothing of the record. Once the record
 is begun, a failure anywhere -- the commit's included, as when another release was

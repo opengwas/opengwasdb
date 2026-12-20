@@ -2001,11 +2001,17 @@ equal the uninterrupted one's, or the run stops. Each resume records the record'
   and the sum of their sizes; no byte of them is read. A file checked at two boundaries
   in one resume is counted twice, so the bytes can exceed the staged release's size.
 - `reread_bytes`: the record's own files the record reads back -- markers, band records,
-  the merge's arrays, the copies a replay puts back. It is a lower bound on the record's
-  bytes read: `record.json`, read again at each bindings check, is not counted, nor are
-  the staged files a unit copies before it runs. A system-call trace of a resume through
-  the Hybrid's unit, at 16462112 on the tests' study, counted 104,126 B of record files
-  read where the ledger said 73,446.
+  the merge's arrays, the source listing (`source.json`), the copies a replay puts back. A
+  band record counts the fields read, as stored in its archive, not the whole file: past
+  the side tables a resume reads its counts alone, not its side-table entries (since
+  941af2e6; before, every field, counted as the file's size). It is a lower bound on the
+  record's bytes read: `record.json`, read again at each bindings check, is not counted, nor
+  are the staged files a unit copies before it runs, nor a band archive's directory. A
+  system-call trace of a resume through the Hybrid's unit, at 16462112 on the tests' study,
+  counted 104,126 B of record files read where the ledger said 73,446.
+- `source_checked_files` / `source_checked_bytes`: the source's files outside its Dense
+  Component held to the record's `source.json` by `stat` alone, and their sizes (since
+  92b7e340); no byte of them is read for it.
 - `/proc/self/io` (`rchar`, `read_bytes`): everything else the process read, which the
   ledger does not see -- the input checks (source manifests hashed, the panel, the genome
   mapped), the axis made again, the Overflow decode, the Hybrid unit's reads of the Dense

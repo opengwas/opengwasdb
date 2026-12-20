@@ -30,5 +30,23 @@ resume reads its checkpoint only under that lock, and refuses one not named for 
 destination. A staged release whose commit fails -- another release published at the
 destination meanwhile, say -- is kept in the checkpoint rather than discarded, and a kill as
 a resume adopts it no longer strands it. The fork pools' workers now die with their parent
-on Linux, so a completion killed outright leaves no worker writing or holding its lock. An interrupted completion's checkpoint now holds
-its staged release, as large as the release so far, until it is resumed or discarded.
+on Linux, so a completion killed outright leaves no worker writing or holding its lock,
+whichever thread of the caller ran it. A completion interrupted any other way -- Ctrl-C as
+it takes a band's result, an error -- joins its workers, the work in flight finished, before
+it keeps its staged release or lets go of the destination, so no worker of it writes after
+another run takes the destination; a lock still held by a process the run forked is kept,
+and the destination refused, until that process exits. An interrupted completion's
+checkpoint now holds its staged release, as large as the release so far, until it is
+resumed or discarded.
+
+A resume holds the record to the code it runs, not only the installed version: an editable
+checkout switched to other code is refused by name (`implementation`), so bands written by
+one revision are never published beside another's; any change to the package refuses a
+resume, as an upgrade does. It also holds the source's files outside its Dense Component --
+the Overflow's shards among them -- by size and mtime to what the run that began the record
+found, before reusing anything, so a shard truncated or removed since is refused by name
+even where only the publication was left and nothing is decoded. A record made before this
+version (format 1) is refused; remove its `finalisation/` and `staged/` to resume from the
+blocks. Past the side tables a resume reads each band's record for its counts alone, not
+its side-table entries. A resume given its checkpoint through a symlink publishes and
+removes the checkpoint linked to, rather than failing after it published.
