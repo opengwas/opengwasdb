@@ -1919,6 +1919,37 @@ pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py charged REPOR
     --prepass PREPASS.json --out CHARGED.json
 ```
 
+#### Restart cost (#594): `restart`
+
+`restart` interrupts a completion at each boundary the finalisation record declares
+(`RESTART_BOUNDARIES`: after an LD block, before the merge, after a band, before the side
+tables, the Dense records, the Dense index, inside the Hybrid's own unit, and with the Hybrid
+finished but unpublished), by raising in the function the kill falls in, then resumes it
+with `complete-hybrid-resume`, each in its own bounded invocation (BLAS at one thread,
+300 s, 4 GiB tree RSS and 4 GiB scratch, as `run`'s). Beside them it runs the same
+completion uninterrupted and, with `--legacy`, #569's resume from the blocks alone (the
+record removed after a kill before the Dense index). Every resumed release's reference must
+equal the uninterrupted one's, or the run stops. Each resume records the record's ledger
+(`hybrid_checkpoint.Ledger`): units and bands reused and replayed, the bytes checked by
+`stat` and never read (`checked_bytes`), the bytes read back (`reread_bytes`: markers,
+band records, the merge's arrays, copies put back) and the files a replay discarded; and
+the process's `/proc/self/io`. The source summaries every resume repeats (the input checks,
+the Overflow decode, the axis and the crossovers' placement) are in its wall time, not the
+ledger. It approves no speedup; the 1- and 2-worker acceptance gate stays `run` and
+`compare --ticket 593`, unchanged.
+
+**Scaling (prepared, not run).** `SCALING_WORKERS` is 1, 2, 4, 8, 16 and 32. `restart`
+refuses more than two workers: the points past two need a budget of their own (owner, 594
+decision) and are pending until one is given. Run them as
+`restart --workers 4 8 16 32 ...` once `_RESTART_MAX_WORKERS` is raised by that decision;
+the record's `scaling` names the measured and the pending points.
+
+```bash
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py restart \
+    --work /path/to/scratch/594 --workloads sparse --workers 1 2 --legacy \
+    --out RESTART.json --logs RESTART_LOGS
+```
+
 ---
 
 ### `measure_pilot_releases.py`
