@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -1227,6 +1228,7 @@ def test_a_hybrid_completion_killed_outright_takes_its_band_workers_with_it(
     with it (`killed_with_its_workers`), and a resume started at once is not refused, reuses
     the band recorded before the kill and publishes the uninterrupted run's release."""
     from opengwasdb.completion import hybrid_checkpoint
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
     from opengwasdb.layouts.dense import complete as dense_complete
     from tests.test_ordered_pool import killed_with_its_workers
 
@@ -1247,6 +1249,130 @@ def test_a_hybrid_completion_killed_outright_takes_its_band_workers_with_it(
     _resumed(checkpoint)
     assert hybrid_checkpoint.LAST_LEDGER[0].bands_reused >= 1, "band 0, recorded before"
     _same_hybrid_release(straight, dst)
+
+    # A Python caller that runs the completion on a thread of its own, killed outright.
+    threaded = tmp_path / "threaded"
+
+    def on_a_thread(report: int) -> None:
+        import threading
+
+        from opengwasdb.completion.ld_panel import PanelSource
+        from opengwasdb.completion.options import CompletionOptions
+        from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+        _BAND_AT_WORK.update(real=dense_complete._complete_band, report=report)
+        monkeypatch.setattr(dense_complete, "_complete_band", _band_at_work)  # here alone
+        caller = threading.Thread(target=complete_hybrid_store, args=(
+            src, threaded, PanelSource(str(panel), "EUR", None),
+            CompletionOptions(release_id="completed", n_workers=2),
+        ), kwargs={"byte_genome": study[0], "dbsnp": tmp_path / "dbsnp" / "table"})
+        caller.start()
+        caller.join()
+
+    killed_with_its_workers(on_a_thread, 2, within=120)
+    _resumed(checkpoint_dir_for(threaded))
+    _same_hybrid_release(straight, threaded)
+
+    interrupted = tmp_path / "interrupted"
+    _interrupted_as_it_takes_a_band(
+        [*_complete_hybrid_args(src, interrupted, panel, study), "--n-workers", "2"],
+        monkeypatch)
+    _resumed(checkpoint_dir_for(interrupted))
+    _same_hybrid_release(straight, interrupted)
+
+
+def _band_held(plan: Any, band: int) -> Any:
+    """Band 0 written; every later band's worker reports its pid and waits for the test's
+    word before it writes its band, as one mid-band when the run is interrupted does."""
+    import select
+
+    from tests.test_ordered_pool import report_pid
+
+    if band:
+        report_pid(_BAND_AT_WORK["report"])
+        select.select([_BAND_AT_WORK["go"]], [], [])
+    return _BAND_AT_WORK["real"](plan, band)
+
+
+def _interrupted_as_it_takes_a_band(args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real CLI given ``args`` (two band workers) in a process of its own, sent SIGINT --
+    Ctrl-C -- while it takes band 0's outcome, both workers mid-band (#594 review). The run
+    lets go of its destination only once neither worker lives: at that moment the test sees
+    every worker gone, so none writes after another run takes the destination. The run
+    fails, publishing nothing, and leaves its checkpoint to resume."""
+    import multiprocessing
+    import select
+    import signal
+
+    from opengwasdb.completion.hybrid_checkpoint import RunLock
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_ordered_pool import _alive
+
+    report_r, report_w = os.pipe()
+    go_r, go_w = os.pipe()
+    real_progress, real_release = dense_complete.log_progress, RunLock.release
+
+    def taking(log: Any, phase: str, *a: Any, **k: Any) -> None:
+        if phase == dense_complete.BAND_PHASE:
+            os.write(report_w, b"taking\n")
+            signal.pause()
+        real_progress(log, phase, *a, **k)
+
+    def releasing(lock: Any) -> None:
+        if lock.fd is not None:
+            alive = [p.pid for p in multiprocessing.active_children()]
+            os.write(report_w, " ".join(["released", *map(str, alive)]).encode() + b"\n")
+        real_release(lock)
+
+    def run() -> None:
+        _BAND_AT_WORK.update(real=dense_complete._complete_band, report=report_w, go=go_r)
+        monkeypatch.setattr(dense_complete, "_complete_band", _band_held)  # here alone
+        monkeypatch.setattr(dense_complete, "log_progress", taking)
+        monkeypatch.setattr(RunLock, "release", releasing)
+        app(args, prog_name="opengwasdb")
+
+    child = multiprocessing.get_context("fork").Process(target=run)
+    child.start()
+    os.close(report_w)
+    lines: list[str] = []
+    workers: set[int] = set()
+    try:
+        data = b""
+        deadline = time.monotonic() + 120
+        while not ("taking" in lines and len(workers) == 2):
+            assert select.select([report_r], [], [], deadline - time.monotonic())[0], lines
+            data += os.read(report_r, 4096)
+            *done, rest = data.split(b"\n")
+            data = rest
+            for line in (d.decode() for d in done):
+                lines.append(line)
+                if line.isdigit():
+                    workers.add(int(line))
+        os.kill(child.pid, signal.SIGINT)
+        os.write(go_w, b"go")
+        released = None
+        while released is None:
+            assert select.select([report_r], [], [], 120)[0], lines
+            chunk = os.read(report_r, 4096)
+            assert chunk, f"the run ended without letting go of its destination: {lines}"
+            data += chunk
+            released = next((line for line in data.decode().splitlines()
+                             if line.startswith("released")), None)
+        still = [pid for pid in workers if _alive(pid)]
+        assert not still and released == "released", (
+            f"the run let go of its destination with workers {still} alive ({released})")
+        child.join(120)
+        assert child.exitcode not in (0, None), child.exitcode
+    finally:
+        for pid in workers:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        if child.is_alive():
+            child.kill()
+            child.join(30)
+        for fd in (report_r, go_r, go_w):
+            os.close(fd)
+    assert not Path(args[2]).exists()
 
 
 def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(

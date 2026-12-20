@@ -22,6 +22,14 @@ process, which is the serial path every caller keeps.
 ``fork_each`` is the per-Analysis form Pass 2 uses: results in completion
 order, and one ``shared`` value -- a routing table, a spill directory --
 handed to every call. Forked workers inherit it, so it is never pickled.
+
+Both are generators, so their pool lives as long as the generator does: a consumer
+that raises while one is suspended -- Ctrl-C as it takes a result -- leaves the pool
+open, its workers writing, for as long as the traceback keeps the generator.
+``owned_pools`` gives them an owner: every map begun in its scope, on its thread, is
+closed as the scope exits, each pool's work cancelled and its workers joined, before
+whatever encloses the scope -- a run's hand-back of its staged release, its lock --
+lets go (#594).
 """
 
 from __future__ import annotations
@@ -32,8 +40,9 @@ import os
 import signal
 import sys
 import threading
+import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from functools import cache, partial
@@ -72,32 +81,31 @@ def fork_pool(n_workers: int) -> ProcessPoolExecutor:
     On Linux each worker dies with its parent (`_exit_with_parent`): a parent killed
     outright, SIGKILL included, would otherwise leave its workers at work, writing and
     holding what they inherited -- a run's lock among it -- for a result no process will
-    collect (#594). The signal is the forking *thread*'s, so it is asked for only where
-    the pool is made on the main thread, which also submits to it: the fork start method
-    launches every worker at the first submit.
+    collect (#594). The kernel signals a worker when the *thread* that forked it exits, so
+    the pool forks every worker here, on the thread that makes it, whichever thread that is
+    -- a caller's background thread runs a completion as the main thread does (#594
+    review) -- rather than at its first submit, wherever that falls. That thread holds the
+    pool until it closes (a ``with`` block, `owned_pools`), so it outlives the workers.
     """
     fork_ctx = multiprocessing.get_context("fork")
-    if _dies_with_parent():
-        return ProcessPoolExecutor(
-            max_workers=n_workers, mp_context=fork_ctx,
-            initializer=_exit_with_parent, initargs=(os.getpid(),),
-        )
-    return ProcessPoolExecutor(max_workers=n_workers, mp_context=fork_ctx)
+    if not sys.platform.startswith("linux"):
+        return ProcessPoolExecutor(max_workers=n_workers, mp_context=fork_ctx)
+    _prctl()
+    pool = ProcessPoolExecutor(
+        max_workers=n_workers, mp_context=fork_ctx,
+        initializer=_exit_with_parent, initargs=(os.getpid(),),
+    )
+    try:
+        # The first submit forks them all (the fork start method); this one, on this thread.
+        pool.submit(int).result()
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    return pool
 
 
 #: `prctl(2)`'s option that signals a process when the thread that forked it exits.
 _PR_SET_PDEATHSIG = 1
-
-
-def _dies_with_parent() -> bool:
-    """Whether this pool's workers can be bound to its parent's life: Linux, a pool made
-    on the main thread, and ``prctl`` found, here in the parent (`_prctl`)."""
-    if not sys.platform.startswith("linux"):
-        return False
-    if threading.current_thread() is not threading.main_thread():
-        return False
-    _prctl()
-    return True
 
 
 @cache
@@ -177,12 +185,64 @@ def _sharing_value(value: Any) -> Iterator[None]:
         _shared, _sharing = None, False
 
 
+#: Per thread, the maps each enclosing `owned_pools` scope owns, innermost last.
+_owners = threading.local()
+_Owned = weakref.WeakSet[Generator[Any, None, None]]
+
+
+@contextmanager
+def owned_pools() -> Iterator[None]:
+    """Own every `ordered_map` and `fork_each` begun on this thread inside the scope: as it
+    exits, however it exits, each one still open is closed -- its unstarted work cancelled,
+    the work its workers are at finished, the workers joined -- so no worker of it outlives
+    the scope (#594). A map its consumer finished or dropped is already closed; one a
+    consumer abandoned by raising, held open by the traceback, is closed here, before the
+    exception leaves the scope. Maps on other threads, and pools used through `fork_pool`
+    in a ``with`` block, which settles them itself, are not the scope's."""
+    held: _Owned = weakref.WeakSet()
+    stack = _owner_stack()
+    stack.append(held)
+    try:
+        yield
+    finally:
+        stack.remove(held)
+        _close_all(list(held))
+
+
+def _owner_stack() -> list[_Owned]:
+    stack: list[_Owned] | None = getattr(_owners, "stack", None)
+    if stack is None:
+        stack = _owners.stack = []
+    return stack
+
+
+def _owned(gen: Generator[R, None, None]) -> Generator[R, None, None]:
+    """``gen``, a map's generator, owned by this thread's innermost `owned_pools`, if any."""
+    stack = _owner_stack()
+    if stack:
+        stack[-1].add(gen)
+    return gen
+
+
+def _close_all(maps: list[Generator[Any, None, None]]) -> None:
+    """Close every one of ``maps``, each pool settled, raising the first failure after all
+    were tried: one that cannot settle never leaves another's workers running."""
+    failure: BaseException | None = None
+    for gen in maps:
+        try:
+            gen.close()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below, once all are closed
+            failure = failure or exc
+    if failure is not None:
+        raise failure
+
+
 @overload
 def ordered_map(
     fn: Callable[[T], R],
     items: Iterable[T],
     n_workers: int,
-) -> Iterator[R]: ...
+) -> Generator[R, None, None]: ...
 
 
 @overload
@@ -192,7 +252,7 @@ def ordered_map(
     n_workers: int,
     *,
     shared: S,
-) -> Iterator[R]: ...
+) -> Generator[R, None, None]: ...
 
 
 def ordered_map(
@@ -201,7 +261,7 @@ def ordered_map(
     n_workers: int,
     *,
     shared: Any = _NO_SHARED,
-) -> Iterator[R]:
+) -> Generator[R, None, None]:
     """Yield ``fn(item)`` for each item, in input order.
 
     With ``shared``, each call is ``fn(shared, item)`` instead, and the value
@@ -213,8 +273,14 @@ def ordered_map(
     At most `RESULTS_HELD_PER_WORKER` items a worker are submitted but not yet
     yielded, which bounds the results the parent holds. An exception raised by
     ``fn`` propagates from the iteration at that item's position; remaining
-    submitted work is cancelled.
+    submitted work is cancelled. Inside `owned_pools`, the scope owns the map.
     """
+    return _owned(_ordered_map(fn, items, n_workers, shared))
+
+
+def _ordered_map(
+    fn: Callable[..., R], items: Iterable[T], n_workers: int, shared: Any,
+) -> Generator[R, None, None]:
     if n_workers <= 1:
         if shared is _NO_SHARED:
             for item in items:
@@ -259,15 +325,22 @@ def _in_input_order(
 
 def fork_each(
     fn: Callable[[S, T], R], shared: S, items: Iterable[T], n_workers: int
-) -> Iterator[R]:
+) -> Generator[R, None, None]:
     """Yield ``fn(shared, item)`` for each item, in completion order.
 
     Every item is submitted at once, so this suits a modest number of large
     tasks -- one per Analysis -- whose results are small. ``shared`` reaches
     each call without pickling: a forked worker inherits it, numpy arrays and
     all. With ``n_workers <= 1`` the calls run here, in input order. Not
-    re-entrant: a second shared call while one has a pool open is refused.
+    re-entrant: a second shared call while one has a pool open is refused. Inside
+    `owned_pools`, the scope owns the map.
     """
+    return _owned(_fork_each(fn, shared, items, n_workers))
+
+
+def _fork_each(
+    fn: Callable[[S, T], R], shared: S, items: Iterable[T], n_workers: int
+) -> Generator[R, None, None]:
     if n_workers <= 1:
         for item in items:
             yield fn(shared, item)

@@ -57,6 +57,7 @@ import numpy as np
 
 from opengwasdb import top_hits
 from opengwasdb.admission.membership import read_membership_counts
+from opengwasdb.build.ordered_pool import owned_pools
 from opengwasdb.completion.checkpoint import (
     HYBRID_COMPLETION_KEY,
     SOURCE_IDENTITY_KEY,
@@ -654,7 +655,8 @@ def _staged_hybrid(
     run: _HybridRun, adopt: Path | None, lock: RunLock | None,
 ) -> HybridCompletionResult:
     """The completion in its staged release, its record kept where it has one: the record
-    names where an adopted release goes before it moves (`adopting`); on any failure, its
+    names where an adopted release goes before it moves (`adopting`); every worker the run
+    forks is joined before anything else lets go (`owned_pools`); on any failure, its
     commit's included, the staged release is kept once the record is begun (`hand_back`);
     and the record says what it is publishing before it does."""
     checkpoint = run.dense_pass.checkpoint
@@ -664,7 +666,9 @@ def _staged_hybrid(
                                  on_adopt=on_adopt, hand_back=keep) as staged:
         fin = None if checkpoint is None or lock is None else (
             Finalisation(checkpoint, staged.path, lock))
-        with nullcontext() if fin is None else fin.retained():
+        # Every pool the run opens is settled, its workers joined, before the staged
+        # release is handed back or the destination let go, however the run ends (#594).
+        with nullcontext() if fin is None else fin.retained(), owned_pools():
             result = _completed_hybrid(run, staged, fin)
             if fin is not None:
                 fin.publishing()

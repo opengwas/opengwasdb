@@ -198,11 +198,23 @@ def _two_waiting_workers(report: int) -> None:
     list(ordered_map(partial(_record_and_wait, report), range(2), 2))
 
 
-def test_workers_exit_when_their_parent_is_killed_outright() -> None:
+def _two_waiting_workers_on_a_thread(report: int) -> None:
+    """`_two_waiting_workers` on a thread of its own, as a caller's background thread runs a
+    completion: the pool is that thread's, which forks its workers."""
+    import threading
+
+    worker = threading.Thread(target=_two_waiting_workers, args=(report,))
+    worker.start()
+    worker.join()
+
+
+@pytest.mark.parametrize("target", [_two_waiting_workers, _two_waiting_workers_on_a_thread])
+def test_workers_exit_when_their_parent_is_killed_outright(target: Callable[[int], Any]) -> None:
     """A pool's parent killed by SIGKILL takes its forked workers with it (#594 review):
     none is left working -- writing, holding what it inherited, the run's lock among it --
-    after the process that would have collected its result is gone."""
-    killed_with_its_workers(_two_waiting_workers, 2, within=30)
+    after the process that would have collected its result is gone; and so whatever thread
+    of it made the pool."""
+    killed_with_its_workers(target, 2, within=30)
 
 
 def test_a_worker_whose_parent_died_before_it_asked_to_die_with_it_exits() -> None:
@@ -218,3 +230,38 @@ def test_a_worker_whose_parent_died_before_it_asked_to_die_with_it_exits() -> No
     alive.start()
     alive.join(30)
     assert alive.exitcode == 0
+
+
+def _reported_then_held(report: int, go: int, i: int) -> int:
+    """Item 0 at once; every later item's worker reports its pid and waits for the word."""
+    if i:
+        report_pid(report)
+        select.select([go], [], [])
+    return i
+
+
+def test_a_scope_joins_the_workers_of_a_map_its_consumer_abandoned() -> None:
+    """A consumer that raises while its map is suspended -- Ctrl-C as it takes a result --
+    keeps the generator, and with it the pool and its workers, for as long as the traceback
+    lives. Inside `owned_pools` the map is the scope's: as the error leaves the scope, the
+    work in flight is finished and every worker joined (#594 review)."""
+    from opengwasdb.build.ordered_pool import owned_pools
+
+    pids_r, pids_w = os.pipe()
+    go_r, go_w = os.pipe()
+    workers: list[int] = []
+    try:
+        with pytest.raises(RuntimeError, match="consumer failed"), owned_pools():
+            results = ordered_map(partial(_reported_then_held, pids_w, go_r), range(6), 2)
+            assert next(results) == 0
+            workers = _reported(pids_r, 2, within=30)
+            assert all(_alive(pid) for pid in workers), "fixture: both workers mid-item"
+            os.write(go_w, b"go")
+            raise RuntimeError("consumer failed")
+        assert not [pid for pid in workers if _alive(pid)], workers
+    finally:
+        for pid in workers:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        for fd in (pids_r, pids_w, go_r, go_w):
+            os.close(fd)
