@@ -1427,13 +1427,19 @@ non-zero. A Store that fails is named with its error (`failed`) and the error ra
 parent as itself, the child's traceback a note; a process that ends with no result is a
 `StoreFailed` naming its exit code, as is a result the parent cannot read. The group is
 killed before its leader is reaped, so no signal reaches a reused process id. Only a run that finishes writes `complete: true`. Each
-record, of every command, replaces the last whole or not at all (`replace_record`): it is
-staged beside `--out` in a file of a unique name created owner-only (0600) before its first
-byte, flushed, given the mode and, where the user may set it, the group `--out` had (a new
-`--out`, the mode a plain write gives under the umask), and renamed over it. A write that
-fails before the rename, on a full disk or a file-size limit, removes the stage and
-raises, the last whole record in place, so no part of a record is ever readable by more
-than `--out` allows. Each
+record, of every command, replaces the last whole or not at all (`replace_record`), and is
+private to the user who ran the command, readable and writable by no one else, from its
+first byte on: an unpublished research record. It is staged beside `--out` in a file of a
+unique name created owner-only (0600) before its first byte, flushed, and renamed over
+`--out` with that mode; no mode, group or ACL is set after the write, so neither the umask
+nor a directory's inherited ACL widens it. A new `--out` is 0600, and so is an existing one
+once replaced, whatever its mode, group or ACL had been: to share a record, review it and
+share a copy. The directory is opened for its flush before anything is staged, so one the
+user may write but not read is refused before the record is replaced. An existing `--out`
+the user may not write is refused (`EACCES`), as are a directory (`EISDIR`) and a symbolic
+link, FIFO or device (`EINVAL`), which a rename would replace rather than write. A write
+that fails before the rename, on a full disk or a file-size limit, removes the stage and
+raises, the last whole record in place. Each
 Store's process imports the harness afresh, a few seconds against an evaluation's hour.
 
 `replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the

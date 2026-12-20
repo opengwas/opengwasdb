@@ -24,6 +24,7 @@ approves the inputs (protocol §11), the harness is exercised only on synthetic 
 from __future__ import annotations
 
 import argparse
+import errno
 import functools
 import hashlib
 import json
@@ -2536,41 +2537,48 @@ def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
 
 def replace_record(out: Path, text: str) -> None:
     """``out`` replaced by ``text`` whole or not at all, and readable by no one but its owner
-    until whole: staged in a file of a unique name beside it, created owner-only (0600,
-    `tempfile.mkstemp`) before its first byte, flushed, then given ``out``'s mode and, where
-    the process may set it, its group (a new report, the mode a plain write would give),
-    and renamed over it. A write that fails before the rename (a full disk, a file-size
-    limit) removes the stage and raises, ``out`` and the records in it as they were
-    (protocol §10's partial record)."""
-    old = out.stat() if out.exists() else None
-    fd, name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".writing", dir=out.parent)
-    staged = Path(name)
+    from its first byte on, new or replacing: an unpublished research record is its
+    creator's, and an operator shares a reviewed copy. Staged beside ``out`` in a file of a
+    unique name `tempfile.mkstemp` creates owner-only (0600), flushed and renamed over
+    ``out`` with that mode; no mode, group or ACL is set after the write. The directory is
+    opened for its flush before anything is staged, and an existing ``out`` the user may not
+    write, or that is not a regular file, is refused as it stands; a write that fails before
+    the rename (a full disk, a file-size limit) removes the stage and raises, ``out`` and the
+    records in it as they were (protocol §10's partial record)."""
+    directory = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if old is not None and old.st_gid != staged.stat().st_gid and (
-                os.geteuid() == 0 or old.st_gid in os.getgroups()):
-            os.chown(staged, -1, old.st_gid)
-        os.chmod(staged, _plain_mode() if old is None else stat.S_IMODE(old.st_mode))
-        os.replace(staged, out)
-    except BaseException:
-        staged.unlink(missing_ok=True)
-        raise
-    directory = os.open(out.parent, os.O_RDONLY)
-    try:
+        _refuse_unwritable(out)
+        fd, name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".writing", dir=out.parent)
+        staged = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(staged, out)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
         os.fsync(directory)
     finally:
         os.close(directory)
 
 
-def _plain_mode() -> int:
-    """The mode ``open(path, "w")`` gives a new file: 0666 less the process's umask (read by
-    setting it, the only way, and set back at once)."""
-    umask = os.umask(0o077)
-    os.umask(umask)
-    return 0o666 & ~umask
+def _refuse_unwritable(out: Path) -> None:
+    """An existing ``out`` a rename would replace though a plain write would not: a file
+    the user may not write (``EACCES``), and anything not a regular file, a directory
+    (``EISDIR``) or a symbolic link, FIFO or device (``EINVAL``), whose replacement would
+    put the record somewhere other than where the write would."""
+    try:
+        old = os.lstat(out)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(old.st_mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(out))
+    if not stat.S_ISREG(old.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file: a record replaces one", str(out))
+    if not os.access(out, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out))
 
 
 def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -> None:

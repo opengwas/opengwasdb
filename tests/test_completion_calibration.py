@@ -3257,9 +3257,10 @@ def test_a_store_that_fails_or_dies_is_named_with_its_error(
 def _run_record_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second: dict, out: Path,
     first: list[bytes], flushed: list[int], on_second: Callable[[], Any] | None = None,
+    umask: int = 0o022,
 ) -> None:
     """The command line's ``evaluate`` through its own record writer and `evaluate_stores`,
-    two spawned stand-in Stores, EUR then ``second``, writing ``out`` under umask 022;
+    two spawned stand-in Stores, EUR then ``second``, writing ``out`` under ``umask``;
     ``on_second``, if given, entered as a context around every write after the first. Kept
     in ``first``, the first record's bytes; in ``flushed``, the mode of each regular file
     flushed to disk, read once every byte of it was written (`os.fsync`)."""
@@ -3306,17 +3307,18 @@ def _run_record_cli(
     monkeypatch.setattr(driver, "evaluate_stores", stores)
     monkeypatch.setattr(driver, "_evaluate", evaluate)
     monkeypatch.setattr(os, "fsync", fsync)
-    umask = os.umask(0o022)
+    before = os.umask(umask)
     try:
         with contextlib.ExitStack() as stack:
             driver.main(["evaluate", "--plan", str(tmp_path / "plan.json"),
                          "--plan-sha256", "0" * 64, "--out", str(out)], protocol)
     finally:
-        left = os.umask(umask)
-    assert left == 0o022, "the writer left the process's umask changed"
+        left = os.umask(before)
+    assert left == umask, "the writer left the process's umask changed"
 
 
-@pytest.mark.parametrize("ending", ["aborted", "failed", "complete", "renamed"])
+@pytest.mark.parametrize("ending", ["aborted", "failed", "complete", "renamed", "unsyncable",
+                                    "read-only", "link"])
 def test_a_failed_record_write_keeps_the_last_record_and_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
 ) -> None:
@@ -3329,15 +3331,20 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     first record, or, whole, at its rename. The first record survives whole and still
     owner-only, the write's error reaches the caller, and nothing of the refused record is
     left beside it. The reviews at `864591a5`: the staged record was written world-readable
-    under umask 022 before the report's mode was applied, and left there on a failure."""
+    under umask 022 before the report's mode was applied, and left there on a failure. The
+    spec review at `0b1d39c8`: in a directory the user may write and search but not read
+    (0300), the record was renamed over the report and only then refused, at the directory's
+    flush (``unsyncable``); refused now before anything is published. A report the user may
+    not write (``read-only``), or that is not a regular file (``link``, a symbolic link a
+    rename would replace), is refused as an ordinary write refuses it, not replaced."""
     import contextlib
     import errno
     import json
     import resource
 
     second = {"aborted": {"label": "EAS", "hang": 25.0},
-              "failed": {"label": "EAS", "raise": "no such column"},
-              "complete": {"label": "EAS"}, "renamed": {"label": "EAS"}}[ending]
+              "failed": {"label": "EAS", "raise": "no such column"}}.get(ending,
+                                                                         {"label": "EAS"})
     folder = tmp_path / "out"
     folder.mkdir()
     out = folder / "result.json"
@@ -3360,6 +3367,33 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
                 yield
             assert os.replace is real
             return
+        if ending == "unsyncable":
+            folder.chmod(0o300)
+            try:
+                assert not os.access(folder, os.R_OK), "fixture: the directory is unreadable"
+                assert os.access(folder, os.W_OK | os.X_OK), "fixture: and writable"
+                yield
+            finally:
+                folder.chmod(0o700)
+            return
+        if ending == "read-only":
+            out.chmod(0o400)
+            try:
+                assert not os.access(out, os.W_OK), "fixture: the report is read-only"
+                yield
+            finally:
+                out.chmod(0o600)
+            return
+        if ending == "link":
+            kept = folder / "kept.json"
+            out.rename(kept)
+            out.symlink_to(kept.name)
+            try:
+                yield
+            finally:
+                out.unlink()
+                kept.rename(out)
+            return
         resource.setrlimit(resource.RLIMIT_FSIZE, (out.stat().st_size, hard))
         try:
             yield
@@ -3369,8 +3403,9 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     first: list[bytes] = []
     with pytest.raises(OSError) as raised:
         _run_record_cli(tmp_path, monkeypatch, second, out, first, [], refused)
-    expected = errno.EXDEV if ending == "renamed" else errno.EFBIG
-    assert raised.value.errno == expected, "fixture: the write itself was refused"
+    expected = {"renamed": errno.EXDEV, "unsyncable": errno.EACCES, "read-only": errno.EACCES,
+                "link": errno.EINVAL}.get(ending, errno.EFBIG)
+    assert raised.value.errno == expected, "the write itself was refused, before publishing"
     if ending == "renamed":
         assert sized and sized[0] > out.stat().st_size, "fixture: refused whole, at the rename"
     assert first, "fixture: the first Store's record was written"
@@ -3383,15 +3418,19 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     assert sorted(p.name for p in folder.iterdir()) == ["result.json"], "a stage was left"
 
 
-@pytest.mark.parametrize("existing", [None, 0o600, 0o640, 0o644])
-def test_a_record_is_private_until_whole_then_takes_the_report_s_permissions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: int | None,
+@pytest.mark.parametrize("umask", [0o022, 0o000], ids=["umask022", "umask000"])
+@pytest.mark.parametrize("existing", [None, 0o600, 0o640, 0o644],
+                         ids=["new", "0600", "0640", "0644"])
+def test_a_record_is_owner_only_from_its_first_byte_new_or_replacing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: int | None, umask: int,
 ) -> None:
-    """Under umask 022, each record the command line writes is owner-only (0600) while its
-    bytes are written, whatever the report's own mode, and then has the permissions the
-    report had (a new report, the default a plain write gives: 0644); nothing is left
-    beside it. Independent expected modes; the review's repro (`864591a5`) flushed a 0644
-    stage over a 0600 report."""
+    """Each record the command line writes is owner-only (0600) while its bytes are
+    written and after it is published, new or replacing a report of any mode, whatever the
+    umask: an unpublished research record is its creator's (the reviews at `0b1d39c8`: the
+    mode set after writing, from the umask or the old report, let a directory's inherited
+    ACL grant access). Nothing is left beside it. Independent expected modes; at
+    `0b1d39c8` a new report under umask 022 ended 0644, and a 0640 or 0644 one kept its
+    mode."""
     import json
 
     folder = tmp_path / "out"
@@ -3400,13 +3439,14 @@ def test_a_record_is_private_until_whole_then_takes_the_report_s_permissions(
     if existing is not None:
         out.write_text("an earlier report\n")
         out.chmod(existing)
+        assert stat.S_IMODE(out.stat().st_mode) == existing, "fixture: the report's mode"
     first: list[bytes] = []
     flushed: list[int] = []
-    _run_record_cli(tmp_path, monkeypatch, {"label": "EAS"}, out, first, flushed)
+    _run_record_cli(tmp_path, monkeypatch, {"label": "EAS"}, out, first, flushed,
+                    umask=umask)
     assert first and len(flushed) == 2, "fixture: the partial and the complete record"
     assert flushed == [0o600, 0o600]
-    final = 0o644 if existing is None else existing
-    assert stat.S_IMODE(out.stat().st_mode) == final
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
     done = json.loads(out.read_text())
     assert done["complete"] is True and set(done["stores"]) == {"EUR", "EAS"}
     assert sorted(p.name for p in folder.iterdir()) == ["result.json"]
