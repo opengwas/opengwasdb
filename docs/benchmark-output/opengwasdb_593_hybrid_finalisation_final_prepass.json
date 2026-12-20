@@ -1,0 +1,91 @@
+{
+  "issue": 593,
+  "kind": "frozen_prepass",
+  "commit": "ad66f9fc",
+  "argv": [
+    "prepass",
+    "--work",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-579/resume-20/gate593-ad66f9fc-trial2/scratch",
+    "--frozen-tree",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-579/resume-20/gate593-ad66f9fc-trial2/frozen",
+    "--out",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-579/resume-20/gate593-ad66f9fc-trial2/prepass.json",
+    "--logs",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-579/resume-20/gate593-ad66f9fc-trial2/prelogs"
+  ],
+  "frozen": {
+    "commit": "9b4a1129",
+    "tree_fingerprint": "1cc8760b008fcdb122ec66ed6033ef7fc4df026b055b80d911255c548d040d93"
+  },
+  "thread_env": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1"
+  },
+  "budget": {
+    "rss_gib": 4.0,
+    "scratch_gib": 4.0,
+    "seconds_per_invocation": 300
+  },
+  "reps": 5,
+  "worlds": {
+    "sparse": {
+      "reps_s": [
+        0.034304,
+        0.030365,
+        0.029287,
+        0.028019,
+        0.030211
+      ],
+      "max_s": 0.034304,
+      "median_s": 0.030211,
+      "n_largest": 11,
+      "invocation": {
+        "wall_s": 3.358,
+        "loadavg_start": [
+          10.92,
+          11.57,
+          12.72
+        ],
+        "loadavg_end": [
+          10.92,
+          11.57,
+          12.72
+        ],
+        "peak_tree_rss_bytes": 219230208,
+        "rss_samples": 474,
+        "peak_scratch_bytes": 0,
+        "scratch_samples": 9
+      }
+    },
+    "dense": {
+      "reps_s": [
+        0.026021,
+        0.01687,
+        0.016922,
+        0.016618,
+        0.017332
+      ],
+      "max_s": 0.026021,
+      "median_s": 0.016922,
+      "n_largest": 11,
+      "invocation": {
+        "wall_s": 2.513,
+        "loadavg_start": [
+          11.09,
+          11.59,
+          12.72
+        ],
+        "loadavg_end": [
+          11.09,
+          11.59,
+          12.72
+        ],
+        "peak_tree_rss_bytes": 207642624,
+        "rss_samples": 472,
+        "peak_scratch_bytes": 0,
+        "scratch_samples": 12
+      }
+    }
+  }
+}

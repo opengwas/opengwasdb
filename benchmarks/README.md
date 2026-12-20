@@ -1677,6 +1677,172 @@ diagnostic worlds (75,264 Overflow associations, 11 Analyses holding N) the wors
 0.044 s (sparse) and 0.045 s (dense); charged back on the committed #593 comparison it
 changed no verdict (dense at two workers 27.04 + 0.05 s against 28.76 s).
 
+**#593's final measurement** (20 Dec). `opengwasdb_593_hybrid_finalisation_final_candidate.json`
+is the protocol run of **ad66f9fc**, taken from a clean, read-only archive with every world built
+afresh (04:48–05:44 UTC; load 9.1–22.1 at the completion starts). Its package fingerprint
+(`52862118…`) is ad66f9fc's. Beside it are three reports:
+
+- `…_final_comparison.json`: `compare --ticket 593`'s report on the run.
+- `…_final_prepass.json`: the frozen code's pre-pass, timed on the same worlds five times each.
+  The worst time was 0.034 s on sparse and 0.026 s on dense.
+- `…_final_charged.json`: `charged`'s report, from the comparison and the pre-pass.
+
+The harness has not changed since ad66f9fc, and it re-derives both reports byte for byte from the
+archived record. The next commit, 243c102a, only moves the LD pass's task planning and inline
+opening into helpers. It was **not timed**, and its fingerprint differs.
+
+All 18 runs reproduce the frozen references, and `check --fresh` passes. Nothing is refused or
+inconclusive, and no upstream phase regressed. Every run did these things:
+
+- built the Dense Top-Hit Index exactly once;
+- wrote each shard of z, SE, EAF, `r2_pred` and the `n` grid once, six shards each (at two
+  workers, all three band workers' bands were recorded);
+- wrote 73,728 crossovers in each crossover world, and none in the control.
+
+**The criterion is met at all four**, and is still met with the pre-pass's worst time charged
+back:
+
+| World, workers | Baseline median (s) | Target (s) | ad66f9fc median, range (s) | Reduction | Pre-pass charged (s) |
+|---|---|---|---|---|---|
+| sparse, 1 | 41.960 | 37.764 | 30.159 (27.10–36.63) | 28.1% | 30.193 |
+| sparse, 2 | 32.338 | 29.104 | 27.561 (27.08–29.31) | 14.8% | 27.595 |
+| dense, 1 | 40.652 | 36.587 | 29.396 (25.00–30.70) | 27.7% | 29.422 |
+| dense, 2 | 31.950 | 28.755 | 24.994 (22.27–27.49) | 21.8% | 25.020 |
+
+**How much of the reduction the crossovers explain.** The control writes no crossovers, yet it
+also got faster. Its combined finalisation fell from 36.18 to 24.43 s at one worker and from
+29.51 to 26.76 s at two.
+
+- **At one worker,** the crossover worlds fell by 11.80 s (sparse) and 11.26 s (dense). The
+  control fell by 11.75 s. This comparison therefore cannot attribute the one-worker reduction
+  to the crossover work.
+- **At two workers,** the crossover worlds fell by 4.78 and 6.96 s, against the control's
+  2.76 s.
+
+Most of the control's one-worker fall is in two phases whose work it does as before: the band
+write (12.39 to 6.58 s) and the Dense index (5.40 to 3.29 s). At b17cdf14 the same two phases
+took 11.26 and 5.12 s. The cause is not established.
+
+What the record can attribute is the work itself:
+
+- The categories #593 removed had baseline medians of 6.88 / 4.69 s on sparse at one / two
+  workers, and 6.04 / 3.97 s on dense. These are the plane writes, side tables, `n` grid,
+  encoding and the after-fold index.
+- What replaced them took 0.08–0.11 s at the median: the placement (0.02 s), the band's
+  crossover write (0.04–0.05 s) and the check (0.02–0.04 s).
+
+**The one regression: one index build doing the second build's work.** It is
+`dense_pass.index` on sparse at one worker: 5.146 to 5.891 s median (5.45–6.32), above the
+0.515 s threshold. It stays listed.
+
+Comparing the same phase is not comparing the same work:
+
+- **The baseline's first build** indexed the cells before the fold: it read 1.09 MiB (logical)
+  and wrote 0.58 MiB.
+- **The baseline's after-fold build** indexed the final cells: 17.51 MiB read, 1.04 MiB written.
+- **#593's one build** reads 17.48 MiB and writes 1.04 MiB. That is the after-fold build's
+  work, with the crossover cells already present. Dense shows the same pattern: 1.02 and
+  7.23 MiB in the baseline's two builds, 7.20 MiB now.
+- **The control** reads 1.05 MiB in the baseline and 1.03 MiB now.
+- `read_bytes` is 0 throughout, so every read was served from the page cache.
+
+Compared like for like:
+
+- **Same work:** the after-fold build took 5.661 s against 5.891 s now, 0.23 s slower. That is
+  below the regression threshold.
+- **Both builds per run:** the baseline's two builds took 10.806 s at the median (6.74–11.31),
+  against 5.891 s for #593's one, 45.5% less. At the other three crossover worlds and worker
+  counts the saving is 45–57%.
+- **CPU:** 11.45 s for the baseline's two builds, against 7.58 s for the one.
+
+CPU exceeds wall time in every #593 index build, the control's included. This is consistent
+with the harness's process-tree sampler running in the same process: its CPU is charged to
+whichever phase is running (see the source-opening paragraph above). Phase CPU is therefore not comparable
+between the two harnesses.
+
+At b17cdf14 this phase took 5.247 s, under the threshold, and the Top-Hit code is the same in
+both commits. The difference between the two runs is host variability.
+
+**The whole path.** Medians, frozen baseline → ad66f9fc, with the range for ad66f9fc's totals:
+
+| World, workers | Total s | LD blocks s | LD pairs/s | Process CPU s (parent + workers) | Shard-write MiB | `write_bytes` MiB | Peak tree RSS GiB, complete (ad66f9fc reference) | Peak scratch MiB |
+|---|---|---|---|---|---|---|---|---|
+| sparse, 1 | 138.5 → 103.0 (97.4–142.2) | 89.7 → 64.0 | 16.6 → 23.3 | 146.3 → 121.7 | 3.83 → 2.72 | 77.3 → 79.0 | 1.13 → 1.17 (0.94) | 73.4 → 76.7 |
+| sparse, 2 | 82.1 → 78.0 (77.8–79.6) | 40.5 → 41.5 | 36.8 → 35.8 | 35.5 + 100.2 → 49.8 + 95.8 | n/a → 2.72 (workers 0.59) | 77.3 → 79.1 | 2.51 → 2.61 (0.94) | 73.4 → 76.7 |
+| dense, 1 | 138.9 → 129.8 (122.6–137.6) | 89.6 → 95.7 | 16.6 → 15.5 | 146.1 → 152.1 | 3.47 → 2.57 | 76.8 → 78.8 | 1.06 → 1.11 (0.90) | 73.2 → 76.5 |
+| dense, 2 | 84.0 → 75.1 (72.7–79.0) | 43.0 → 42.6 | 34.6 → 35.0 | 36.4 + 102.9 → 46.8 + 95.8 | n/a → 2.57 (workers 0.49) | 76.8 → 78.8 | 2.26 → 2.47 (0.91) | 73.2 → 76.5 |
+| no-crossover, 1 | 132.9 → 123.4 (120.3–124.0) | 88.2 → 90.3 | 16.9 → 16.5 | 141.6 → 143.9 | 1.79 → 1.79 | 75.6 → 77.4 | 1.12 → 1.17 (0.94) | 72.9 → 74.7 |
+| no-crossover, 2 | 79.4 → 76.3 (74.6–77.2) | 41.4 → 40.4 | 35.9 → 36.8 | 34.5 + 96.8 → 50.1 + 91.2 | n/a → 1.79 (workers 0.51) | 75.6 → 77.4 | 2.46 → 2.66 (0.94) | 73.0 → 74.7 |
+
+Notes on the columns:
+
+- **Total and LD.** Full completion, LD included, was 3.9–25.6% faster, but no speedup is
+  claimed from it.
+- **One-worker LD.** The LD code is identical in all three worlds, yet one-worker LD took 64.0 s
+  on sparse (two runs at 64 s, one at 96.5 s), 95.7 s on dense and 90.3 s on the control. The
+  frozen record had 88–90 s on all three. The source has been opened once per pass since
+  de5cdd99, which may explain sparse, but the spread is the host's. No LD speedup is claimed,
+  and the dense rise (+6.1 s) is under its 8.96 s threshold.
+- **CPU.** At two workers the parent's CPU rose by 10–16 s in every world, the control's
+  included. Of that, 12.5–13.5 s is charged to the LD phase while the parent waits on its
+  workers, alike in every world. That fits the sampler, not the crossovers. The workers' CPU fell by
+  4–7 s.
+- **Writes.** One-worker shard writes fell by 1.11 MiB (sparse) and 0.90 MiB (dense); the
+  control's did not change. The frozen record has no two-worker worker bytes, so no two-worker
+  reduction is claimed. `write_bytes` rose by 1.7–2.0 MiB in every world, the control's
+  included. That is about the size of the Overflow scratch: 24 bytes for each of 75,264
+  associations is 1.72 MiB. The record does not attribute it.
+- **Logical reads are matched.** `rchar` varies by at most 0.11% between repetitions of a world,
+  while totals vary by up to 43%. The reads are the same work each time; the time spread is the
+  host's.
+
+**Remaining serial costs** at two workers, all in the parent (ad66f9fc medians). Each is within
+the regression threshold of the baseline. This change adds no concurrency to any of them.
+
+| Phase | Seconds |
+|---|---|
+| Dense axis (upstream of the combined figure) | 8.75–9.10 |
+| `dense_pass.other` | 3.39–3.58 |
+| Dense index | 2.71–3.52 |
+| Shared tables | 2.88–2.94 |
+| Overflow decode (`prior_reads`) | 2.35–2.63 |
+| Mapping | 2.21–2.23 |
+| Variant Index | 1.94–2.07 |
+| Overflow rebuild and its index | 1.29–1.62 |
+| Finalise | 1.11–1.18 |
+
+**Crossover, control, exclusion and Increment.**
+
+- **Probes.** In every run, all 12 reference probes give the frozen answers, at each world's
+  pinned digest. The probes cover crossovers onto filled, failed and floor cells, one with a
+  stored N, one with an exception, and one of an Analysis excluded from completion (left
+  Observed-Only by name), whose target is absent. They also include an off-panel control.
+- **The control.** The same probes resolve to the Overflow, and no crossover is placed or
+  written.
+- **The Increment** is not one of the benchmark's worlds.
+  `test_a_splice_adds_an_increment_that_keeps_n` completes an Increment with a crossover. It
+  checks that the crossover is written once and that its tiers are the final cells. That test
+  passed at 243c102a, together with the benchmark's own unit tests.
+
+**Limits.**
+
+- This is one unpaired run, hours after the frozen record. At one worker, the control's fall
+  shows host and harness variability as large as the reduction itself.
+- Phase CPU includes the sampler's.
+- Peak RSS is sampled across the process tree every 5 ms, so a peak between readings can be
+  missed. Each forked worker's shared pages count again.
+- Physical I/O is not measured.
+- The 39 setup, completion and reference invocations stayed within budget: at most 147 s,
+  2.66 GiB of tree RSS and 99.3 MiB of scratch (at setup).
+
+**History.** The previous protocol run, of b17cdf14 (03:01–04:03 UTC), is not archived here. It
+met the criterion only at two workers. At one worker `dense_pass.ld_blocks` regressed (89.7 s
+to 106.0 s on sparse, 104.8 s on dense), which counts as upstream. That rise is the harness
+sampler's, as diagnosed above.
+
+**No production run and no speedup are approved by this.** The evidence review and #594's
+interruption checks remain.
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
 including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
@@ -1732,6 +1898,10 @@ The committed record is the run's output with two keys appended on 17 Dec, `scop
 | `opengwasdb_593_hybrid_finalisation_candidate.json` | #593's protocol run at 5bff6e8f, with each band worker's shard writes and the whole run's per Dense grid |
 | `opengwasdb_593_hybrid_finalisation_comparison.json` | `compare --ticket 593`'s report on it: refusals, inconclusive loads, regressions, the criterion per crossover world and worker count, costs before and after |
 | `opengwasdb_593_hybrid_finalisation_paired.json` | `paired`'s report on #593's paired rerun of 9b4a1129 and 6c92e17e: order, fingerprints, figures per world and worker count per side and paired, costs, regressions, inconclusive loads, the criterion against the paired baseline |
+| `opengwasdb_593_hybrid_finalisation_final_candidate.json` | #593's final protocol run, of ad66f9fc (20 Dec): the record `run` wrote, unedited |
+| `opengwasdb_593_hybrid_finalisation_final_comparison.json` | `compare --ticket 593`'s report on it |
+| `opengwasdb_593_hybrid_finalisation_final_prepass.json` | `prepass`'s timing of the frozen code's Overflow pre-pass on the same run's worlds |
+| `opengwasdb_593_hybrid_finalisation_final_charged.json` | `charged`'s report: the comparison's criterion with that pre-pass charged back |
 
 **Usage**, on a Linux node:
 
@@ -1743,6 +1913,10 @@ pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check \
     docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
 pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py compare OUT.json \
     --out REPORT.json --ticket 593
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py prepass --work WORK \
+    --frozen-tree FROZEN_ARCHIVE --out PREPASS.json --logs PREPASS_LOGS
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py charged REPORT.json \
+    --prepass PREPASS.json --out CHARGED.json
 ```
 
 ---
