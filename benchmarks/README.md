@@ -1843,6 +1843,64 @@ sampler's, as diagnosed above.
 **No production run and no speedup are approved by this.** The evidence review and #594's
 interruption checks remain.
 
+**#594's fresh-path gate** (20 Dec). `opengwasdb_594_hybrid_finalisation_candidate.json` is
+the protocol run of **94e4e993**, every world built afresh (07:18–08:15 UTC, load 12.0–14.5).
+Its package fingerprint (`da7c0760…`) is 94e4e993's. It measures the fresh path, which since
+#594 also writes the finalisation record: the merge's arrays, a record per band and a marker
+per unit. It does not measure a resume. The two later fixes (b0a325dc and 7005818e) change only
+the resume of a finished Hybrid and where the package version is imported. Beside it are four
+reports:
+
+- `…_comparison.json`: `compare --ticket 593`'s report.
+- `…_prepass.json`: the frozen pre-pass, timed five times. The worst time was 0.037 s on sparse
+  and 0.038 s on dense.
+- `…_charged.json`: `charged`'s report.
+- `…_scaling.json`: [`hybrid_worker_scaling.py`](hybrid-worker-scaling.md)'s report, made from
+  the record and its logs.
+
+All four re-derive byte for byte from the archived record and the run's logs. The run directory
+in the records' arguments reads `<run>`; nothing else changed.
+
+All 18 runs reproduce the frozen references, and `check --fresh` passes. Nothing is refused or
+inconclusive, and **no equivalent phase regressed**: #593's one regression, the one-worker sparse
+index, is 5.254 s here against the baseline's 5.146 s. Every run built the Dense Top-Hit Index
+once and wrote each of six shards of z, SE, EAF, `r2_pred` and the `n` grid once. At two
+workers, every band was written in a worker.
+
+**The criterion is met at all four**, and is still met with the pre-pass charged back. Both this
+run and #593's final run are held to the same frozen baseline, unpaired and hours apart. This
+table does not compare #594 with #593:
+
+| World, workers | Baseline median (s) | Target (s) | 94e4e993 median, range (s) | Reduction | Pre-pass charged (s) | #593 final, ad66f9fc (s) |
+|---|---|---|---|---|---|---|
+| sparse, 1 | 41.960 | 37.764 | 31.693 (25.39–32.44) | 24.5% | 31.730 | 30.159 |
+| sparse, 2 | 32.338 | 29.104 | 28.401 (26.93–28.57) | 12.2% | 28.438 | 27.561 |
+| dense, 1 | 40.652 | 36.587 | 32.029 (31.98–42.58) | 21.2% | 32.067 | 29.396 |
+| dense, 2 | 31.950 | 28.755 | 26.894 (25.29–29.47) | 15.8% | 26.932 | 24.994 |
+| no-crossover, 1 (control) | 36.180 | – | 33.183 | – | – | 24.433 |
+| no-crossover, 2 (control) | 29.514 | – | 26.545 | – | – | 26.758 |
+
+The one-worker control's 24.43 s at ad66f9fc is not repeated here (33.18 s). That fits the
+host variability #593's final run could not attribute. The one-worker band write is 9.8–10.8 s
+here against 6.6–8.7 s there, so no difference between the two commits is claimed. The largest
+of the 39 invocations took 149.7 s, 2.66 GiB of sampled tree RSS and 108.9 MiB of scratch.
+
+**Worker scaling, at the two measured counts** (`…_scaling.json`). Every pool reached the
+capacity requested: 2 at two workers, for the LD blocks, merge, band write and top-hit scan.
+"Worker CPU" is in core equivalents, with utilisation of that capacity in brackets:
+
+| World | Total median, 1 → 2 workers (s) | Speedup | LD blocks worker CPU | Band write worker CPU | Index worker CPU | Peak tree RSS at 2 (GiB) |
+|---|---|---|---|---|---|---|
+| sparse | 131.0 → 78.2 | 1.676× | 1.95 (0.98) | 1.45 (0.73) | 1.35 (0.68) | 2.66 |
+| dense | 139.7 → 79.0 | 1.767× | 1.92 (0.96) | 1.46 (0.73) | 1.34 (0.67) | 2.47 |
+| no-crossover | 128.7 → 76.0 | 1.694× | 1.96 (0.98) | 1.47 (0.73) | 1.34 (0.67) | 2.66 |
+
+The independent units are 48 LD blocks, 3 bands and 3 top-hit bands, so the band write and the
+scan cannot use more than three workers on these worlds. The merge's units are not counted.
+Neither are processes, threads, process limits, per-worker RSS or cache state: the report marks
+them unavailable. Two measured points give no knee, and nothing is extrapolated. The 4, 8, 16
+and 32 worker points are pending an approved budget, and need a world with at least 32 bands.
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
 including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
@@ -1902,6 +1960,11 @@ The committed record is the run's output with two keys appended on 17 Dec, `scop
 | `opengwasdb_593_hybrid_finalisation_final_comparison.json` | `compare --ticket 593`'s report on it |
 | `opengwasdb_593_hybrid_finalisation_final_prepass.json` | `prepass`'s timing of the frozen code's Overflow pre-pass on the same run's worlds |
 | `opengwasdb_593_hybrid_finalisation_final_charged.json` | `charged`'s report: the comparison's criterion with that pre-pass charged back |
+| `opengwasdb_594_hybrid_finalisation_candidate.json` | #594's protocol run, of 94e4e993 (20 Dec): the record `run` wrote, the run directory in its arguments read `<run>` |
+| `opengwasdb_594_hybrid_finalisation_comparison.json` | `compare --ticket 593`'s report on it |
+| `opengwasdb_594_hybrid_finalisation_prepass.json` | `prepass`'s timing of the frozen code's Overflow pre-pass on the same run's worlds |
+| `opengwasdb_594_hybrid_finalisation_charged.json` | `charged`'s report: the comparison's criterion with that pre-pass charged back |
+| `opengwasdb_594_hybrid_finalisation_scaling.json` | `hybrid_worker_scaling.py`'s report on the run and its logs: throughput, phase timing, configured capacity, what is unavailable, and the pending 4–32 worker plan |
 
 **Usage**, on a Linux node:
 
