@@ -65,7 +65,7 @@ import logging
 import os
 import shutil
 import zipfile
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Container, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cache
@@ -798,13 +798,17 @@ class Finalisation:
     def bands(self) -> BandRecords:
         return BandRecords(self.dir / _BANDS)
 
-    def enter_bands(self, n_bands: int) -> dict[int, dict[str, np.ndarray]]:
+    def enter_bands(
+        self, n_bands: int, unread: Container[str] = (),
+    ) -> dict[int, dict[str, np.ndarray]]:
         """The bands already written and recorded, each verified (`BandRecords.load`), and
         the staged release put back to the merge's record plus those bands' files: what a
-        band in flight wrote is removed, to be written again whole."""
-        recorded = self.bands().load(n_bands, self)
+        band in flight wrote is removed, to be written again whole. Once the band write is
+        done -- its side tables written -- each record's fields ``unread`` names, which only
+        those tables needed, are neither read nor kept (#594 review)."""
         if "dense_bands" in self._done:
-            return recorded
+            return self.bands().load(n_bands, self, unread=unread)
+        recorded = self.bands().load(n_bands, self)
         keep = dict(self._done["dense_merge"]["files"])
         for arrays in recorded.values():
             keep.update(_band_files(arrays))
@@ -891,17 +895,24 @@ class BandRecords:
             })
         tmp.replace(target)
 
-    def load(self, n_bands: int, owner: Finalisation) -> dict[int, dict[str, np.ndarray]]:
-        """Every recorded band below ``n_bands``, its files checked by `stat`; refused for a
-        record that cannot be read, of another band, or whose files are not as written."""
+    def load(
+        self, n_bands: int, owner: Finalisation, unread: Container[str] = (),
+    ) -> dict[int, dict[str, np.ndarray]]:
+        """Every recorded band below ``n_bands``, its files checked by `stat`, but for the
+        fields ``unread`` names, which are not read; refused for a record that cannot be
+        read, of another band, or whose files are not as written. The bytes read back
+        (`Ledger.reread_bytes`) are those of the fields read, as stored."""
         out: dict[int, dict[str, np.ndarray]] = {}
         if not self.directory.exists():
             return out
         for path in sorted(self.directory.glob("band-*.npz")):
-            owner.ledger.reread_bytes += path.stat().st_size
             try:
                 with np.load(path, allow_pickle=False) as data:
-                    arrays = {name: data[name] for name in data.files}
+                    names = [name for name in data.files if name not in unread
+                             or name in (self.BAND, self.FILES)]
+                    arrays = {name: data[name] for name in names}
+                    owner.ledger.reread_bytes += sum(
+                        data.zip.getinfo(f"{name}.npy").compress_size for name in names)
                 band = int(arrays[self.BAND][0])
             except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
                 raise FinalisationRefused(

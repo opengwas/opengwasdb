@@ -27,6 +27,7 @@ from test_hybrid_build import (
 
 from opengwasdb.completion.hybrid_checkpoint import (
     Finalisation,
+    FinalisationRefused,
     RunLock,
     recover_staging,
 )
@@ -375,6 +376,44 @@ def test_a_unit_that_changes_a_file_it_does_not_declare_is_refused(tmp_path: Pat
         fin.complete("dense_records")
     fin.lock.release()
 
+
+def test_a_resume_past_the_side_tables_reads_back_only_its_bands_counts(tmp_path: Path) -> None:
+    """Once the side tables are written (``dense_bands`` done), a resume needs of each band's
+    record only its counts: the fields it is told it has no use for -- the band's side-table
+    entries, megabytes a band at scale -- are neither read nor kept, and the bytes it reads
+    back count only what it read (#594 review). The band's files are still held to the
+    record: a shard truncated since is refused by name."""
+    import numpy as np
+
+    from opengwasdb.completion.hybrid_checkpoint import BandRecords
+
+    fin, work = _begun(tmp_path)
+    fin.enter("dense_bands")
+    entries = np.random.default_rng(0).random(1 << 17)  # 1 MiB of side-table entries
+    fin.bands().write(0, {"counts": np.arange(4), "table": entries},
+                      [work / "dense" / "shard"], work)
+    fin.complete("dense_bands")
+    fin.lock.release()
+    record = fin.bands().path(0)
+    assert record.stat().st_size > entries.nbytes, "fixture: the entries dominate the record"
+
+    resumed = Finalisation(fin.checkpoint, work, RunLock(fin.checkpoint))
+    resumed.claimed()
+    with resumed.retained():
+        recorded = resumed.enter_bands(1, unread={"table"})
+    assert sorted(recorded[0]) == sorted(["counts", BandRecords.FILES, BandRecords.BAND])
+    assert recorded[0]["counts"].tolist() == [0, 1, 2, 3]
+    markers = sum((fin.dir / f"{s}.json").stat().st_size for s in ("dense_merge", "dense_bands"))
+    assert resumed.ledger.reread_bytes - markers < entries.nbytes // 8
+    resumed.lock.release()
+
+    (work / "dense" / "shard").write_bytes(b"\0" * 4)
+    again = Finalisation(fin.checkpoint, work, RunLock(fin.checkpoint))
+    again.claimed()
+    with pytest.raises(FinalisationRefused, match="dense/shard, which a finished unit wrote"):
+        with again.retained():
+            again.enter_bands(1, unread={"table"})
+    again.lock.release()
 
 def test_a_checkpoint_without_a_begun_record_resumes_from_its_blocks(tmp_path: Path) -> None:
     """A run killed before its record was written leaves markers and a staged release no

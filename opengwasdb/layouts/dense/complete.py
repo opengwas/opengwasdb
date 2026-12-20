@@ -2867,15 +2867,34 @@ def _counts_of(arrays: Mapping[str, np.ndarray], key: str) -> SeExceptionCounts 
     return SeExceptionCounts(*(arrays[f"{key}.{name}"] for name in _SE_COUNTS))
 
 
-def _outcome_of(arrays: Mapping[str, np.ndarray], n_analyses: int) -> _BandOutcome:
-    """A recorded band's outcome (`_outcome_arrays`), as its worker returned it."""
-    band, n_imputed, n_failed, n_conflicted = (int(v) for v in arrays["ints"])
-    tables = SideTables(
-        ZOverflowTable(index=arrays["z_overflow.index"], value=arrays["z_overflow.value"]),
-        EafExceptionTable(
-            index=arrays["eaf_exceptions.index"], value=arrays["eaf_exceptions.value"]),
-        SeExceptionTable(index=arrays["se_exceptions.index"], value=arrays["se_exceptions.value"]),
-    )
+#: A band record's fields that only the side tables and the log of dropped fills read:
+#: once the side tables are written, a resume neither reads nor keeps them (#594 review).
+_TABLE_FIELDS = frozenset({
+    "dropped",
+    *(f"{table}.{part}" for table in ("z_overflow", "eaf_exceptions", "se_exceptions")
+      for part in ("index", "value")),
+})
+
+
+@dataclass(frozen=True)
+class _BandCounts:
+    """What a band's write counted (`_BandTallies.add`), as its record holds it."""
+
+    band: int
+    n_missing_off_panel: np.ndarray
+    se_out_of_range: np.ndarray
+    imputed_out_of_range: np.ndarray
+    n_imputed: int
+    imputed_by_analysis: np.ndarray
+    n_missing_imputation_failed: int
+    se_counts: SeExceptionCounts | None
+    skips: _BandSkips | None
+    overwritten: Overwritten | None
+
+
+def _recorded_counts(arrays: Mapping[str, np.ndarray], n_analyses: int) -> _BandCounts:
+    """A recorded band's counts (`_outcome_arrays`), its `_TABLE_FIELDS` not read."""
+    band, n_imputed, n_failed, _ = (int(v) for v in arrays["ints"])
     skips = (_BandSkips(arrays["skips.attempts"], arrays["skips.cells"])
              if "skips.attempts" in arrays else None)
     overwritten = None
@@ -2888,25 +2907,42 @@ def _outcome_of(arrays: Mapping[str, np.ndarray], n_analyses: int) -> _BandOutco
     if len(arrays["imputed_by_analysis"]) != n_analyses:
         raise ValueError(f"band {band}'s record counts {len(arrays['imputed_by_analysis'])} "
                          f"Analyses, where the completion has {n_analyses}")
-    return _BandOutcome(
+    return _BandCounts(
         band, arrays["n_missing_off_panel"], arrays["se_out_of_range"],
         arrays["imputed_out_of_range"], n_imputed, arrays["imputed_by_analysis"], n_failed,
-        tables, arrays["dropped"], n_conflicted, _counts_of(arrays, "se_counts"), skips,
-        overwritten,
+        _counts_of(arrays, "se_counts"), skips, overwritten,
+    )
+
+
+def _outcome_of(arrays: Mapping[str, np.ndarray], n_analyses: int) -> _BandOutcome:
+    """A recorded band's outcome (`_outcome_arrays`), as its worker returned it."""
+    counts = _recorded_counts(arrays, n_analyses)
+    tables = SideTables(
+        ZOverflowTable(index=arrays["z_overflow.index"], value=arrays["z_overflow.value"]),
+        EafExceptionTable(
+            index=arrays["eaf_exceptions.index"], value=arrays["eaf_exceptions.value"]),
+        SeExceptionTable(index=arrays["se_exceptions.index"], value=arrays["se_exceptions.value"]),
+    )
+    return _BandOutcome(
+        counts.band, counts.n_missing_off_panel, counts.se_out_of_range,
+        counts.imputed_out_of_range, counts.n_imputed, counts.imputed_by_analysis,
+        counts.n_missing_imputation_failed, tables, arrays["dropped"], int(arrays["ints"][3]),
+        counts.se_counts, counts.skips, counts.overwritten,
     )
 
 
 def _recorded_tallies(
     recorded: Mapping[int, Mapping[str, np.ndarray]], n_analyses: int, n_bands: int,
 ) -> _BandTallies:
-    """The band write's counts from its bands' records alone: a resume past ``dense_bands``."""
+    """The band write's counts from its bands' records alone: a resume past ``dense_bands``,
+    which reads none of their `_TABLE_FIELDS`."""
     if sorted(recorded) != list(range(n_bands)):
         raise ValueError(f"the band write is recorded done with {len(recorded)} of {n_bands} "
                          "bands recorded")
     zeros = [np.zeros(n_analyses, dtype=np.int64) for _ in range(4)]
     tallies = _BandTallies(zeros[0], zeros[1], zeros[2], zeros[3])
     for band in range(n_bands):
-        tallies.add(_outcome_of(recorded[band], n_analyses))
+        tallies.add(_recorded_counts(recorded[band], n_analyses))
     return tallies
 
 
@@ -2927,7 +2963,7 @@ class _BandTallies:
     #: What the bands' crossovers replaced, summed (#593); None without crossovers.
     overwritten: Overwritten | None = None
 
-    def add(self, outcome: _BandOutcome) -> None:
+    def add(self, outcome: _BandOutcome | _BandCounts) -> None:
         if outcome.overwritten is not None:
             self.overwritten = (
                 outcome.overwritten if self.overwritten is None
@@ -3056,7 +3092,7 @@ def _write_completed_bands(
     writes only those not recorded.
     """
     n_bands = -(-n_variants // completion_band_rows(_dense_shard_rows(staged, effective_chunks)))
-    recorded_bands = {} if fin is None else fin.enter_bands(n_bands)
+    recorded_bands = {} if fin is None else fin.enter_bands(n_bands, unread=_TABLE_FIELDS)
     if fin is not None and fin.reuse("dense_bands") is not None:
         return _recorded_tallies(recorded_bands, n_analyses, n_bands)
     root = staged.arrays(mode="a")

@@ -1200,6 +1200,9 @@ def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_ban
     assert (sum(written), builds) == (0, []), "every band reused: no crossover written"
 
     blocks = counting(monkeypatch, dense_complete, "_run_block")
+    # Past its side tables, a resume reads each band's counts alone (#594 review): a record
+    # whose side-table entries cannot be read still resumes to the same release.
+    _side_table_entries_unreadable(checkpoint)
     # Resumed through a symlink to it: the checkpoint it removes once it publishes is the
     # one linked to, and the link, which is not the checkpoint's, is left (#594 review).
     summary = _resumed(spelt)
@@ -1209,6 +1212,25 @@ def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_ban
     _same_hybrid_release(straight, dst)
     _published_unrewritten(dst, first)
 
+
+def _side_table_entries_unreadable(checkpoint: Path) -> None:
+    """Every band record's side-table entries and dropped fills -- what only the side tables
+    and the fills' log read -- replaced by bytes no array is read from, each record's other
+    fields, its counts and files, as they were."""
+    import zipfile
+
+    unread = {"dropped", *(f"{t}.{p}" for t in ("z_overflow", "eaf_exceptions", "se_exceptions")
+                           for p in ("index", "value"))}
+    records = sorted((checkpoint / "finalisation" / "bands").glob("band-*.npz"))
+    assert records, "fixture: recorded bands"
+    for record in records:
+        with zipfile.ZipFile(record) as old:
+            members = {info.filename: old.read(info) for info in old.infolist()}
+        assert unread <= {name.removesuffix(".npy") for name in members}, sorted(members)
+        with zipfile.ZipFile(record, "w") as new:
+            for name, data in members.items():
+                # The `.npy` magic, then nothing an array is read from: a read raises.
+                new.writestr(name, b"\x93NUMPY\x01\x00broken" if name[:-4] in unread else data)
 
 #: `_band_at_work`'s: the real band write, and the descriptor its workers report on.
 _BAND_AT_WORK: dict[str, Any] = {}
