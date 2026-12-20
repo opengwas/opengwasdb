@@ -76,7 +76,12 @@ from opengwasdb.completion.crossover_cells import (
     Overwritten,
 )
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
-from opengwasdb.completion.hybrid_checkpoint import Finalisation, RunLock, recover_staging
+from opengwasdb.completion.hybrid_checkpoint import (
+    DERIVED_BINDINGS,
+    Finalisation,
+    RunLock,
+    recover_staging,
+)
 from opengwasdb.completion.keys import source_keys, source_records
 from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
@@ -108,6 +113,7 @@ from opengwasdb.layouts.dense.complete import (
     CompletionResult,
     FloorSkips,
     check_resumed_pass,
+    finalisation_bindings,
     resume_dense_pass,
     start_dense_completion,
 )
@@ -629,9 +635,8 @@ def _completed_hybrid(
     run: _HybridRun, staged: StagedRelease, fin: Finalisation | None,
 ) -> HybridCompletionResult:
     """The completion's phases in ``staged``, each unit recorded in ``fin``."""
-    finished = None if fin is None else fin.reuse("hybrid")
-    if finished is not None:
-        return _finished_hybrid(run, staged, finished)
+    if fin is not None and (finished := fin.reuse("hybrid")) is not None:
+        return _finished_hybrid(run, staged, fin, finished)
     src, genome = run.src, run.genome
     if genome is not None and not (fin is not None and fin.started):
         _carry_admission_counts(src, staged.path)
@@ -703,24 +708,33 @@ def _say_done(result: HybridCompletionResult) -> None:
 
 
 def _finished_hybrid(
-    run: _HybridRun, staged: StagedRelease, finished: Mapping[str, Any],
+    run: _HybridRun, staged: StagedRelease, fin: Finalisation, finished: Mapping[str, Any],
 ) -> HybridCompletionResult:
     """A resume whose record holds the Hybrid finished, its publication all that is left
-    (#594): its inputs are held to the checkpoint as a resume that runs the Dense pass holds
-    them -- the Overflow decoded again for the floors it gives a source built before #568 --
-    and its result is the one recorded."""
-    if not isinstance(run.dense_pass, _ResumedPass):
+    (#594). Its staged files were held to the last marker as it was adopted
+    (`Finalisation`); its parameters, package and record format are held to the record
+    (`DERIVED_BINDINGS`: what it does not make again), and its inputs to the checkpoint as a
+    resume that runs the Dense pass holds them. Its result is the one recorded."""
+    dense_pass = run.dense_pass
+    if not isinstance(dense_pass, _ResumedPass):
         raise RuntimeError("a Hybrid completion from the start has no finished record")
-    with _overflow_scratch(staged.path) as scratch:
-        overflow = _read_source_overflow(
-            run.src, cpras=run.genome is not None, summarise=run.genome is not None,
-            scratch=scratch,
-        )
-        run.dense_pass.check(
-            open_store(dense_component_path(run.src)), run.genome, overflow.record)
+    fin.require_bindings(finalisation_bindings(dense_pass.checkpoint), derived=DERIVED_BINDINGS)
+    dense_pass.check(open_store(dense_component_path(run.src)), run.genome,
+                     _finished_floors(run, staged))
     result = HybridCompletionResult(output_path=run.dst, **finished["result"])
     _say_done(result)
     return result
+
+
+def _finished_floors(run: _HybridRun, staged: StagedRelease) -> _OverflowRecord:
+    """The Overflow's part of the floors a finished resume holds to the checkpoint: none to
+    read where the source's `analyses.tsv` records them (#568); for a source built before
+    #568, the Overflow decoded again, whole, as the run that recorded it decoded it."""
+    if run.genome is None or _floors_to_derive(run.src) is None:
+        return _OverflowRecord(None, None)
+    with _overflow_scratch(staged.path) as scratch:
+        return _read_source_overflow(
+            run.src, cpras=True, summarise=True, scratch=scratch).record
 
 
 #: Where a Hybrid completion keeps its decoded Overflow and its placed crossovers, in its

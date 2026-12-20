@@ -1930,12 +1930,29 @@ with `complete-hybrid-resume`, each in its own bounded invocation (BLAS at one t
 completion uninterrupted and, with `--legacy`, #569's resume from the blocks alone (the
 record removed after a kill before the Dense index). Every resumed release's reference must
 equal the uninterrupted one's, or the run stops. Each resume records the record's ledger
-(`hybrid_checkpoint.Ledger`): units and bands reused and replayed, the bytes checked by
-`stat` and never read (`checked_bytes`), the bytes read back (`reread_bytes`: markers,
-band records, the merge's arrays, copies put back) and the files a replay discarded; and
-the process's `/proc/self/io`. The source summaries every resume repeats (the input checks,
-the Overflow decode, the axis and the crossovers' placement) are in its wall time, not the
-ledger. It approves no speedup; the 1- and 2-worker acceptance gate stays `run` and
+(`hybrid_checkpoint.Ledger`) and the process's `/proc/self/io`. What each counts:
+
+- `checked_files` / `checked_bytes`: the staged files held to a marker by `stat` alone,
+  and the sum of their sizes; no byte of them is read. A file checked at two boundaries
+  in one resume is counted twice, so the bytes can exceed the staged release's size.
+- `reread_bytes`: the record's own files the record reads back -- markers, band records,
+  the merge's arrays, the copies a replay puts back. It is a lower bound on the record's
+  bytes read: `record.json`, read again at each bindings check, is not counted, nor are
+  the staged files a unit copies before it runs; `floors594`'s strace
+  (resume-20/floors594-logs, Table 2) measured 104,126 B of record files read where the
+  ledger said 73,446.
+- `/proc/self/io` (`rchar`, `read_bytes`): everything else the process read, which the
+  ledger does not see -- the input checks (source manifests hashed, the panel, the genome
+  mapped), the axis made again, the Overflow decode, the Hybrid unit's reads of the Dense
+  outputs, and Python's own imports.
+
+Two different fallbacks are easy to confuse. **Observed MAF floors**: a source whose
+`analyses.tsv` records them (#568) is read for none; one built before #568 has its floors
+derived again on every resume, the Dense grid's by `grid_floors` and the Overflow's from
+its decode -- including the resume that finds the Hybrid finished, which otherwise decodes
+nothing. **The old checkpoint**: one without `finalisation/` (#569, or killed before the
+merge was recorded) resumes from its blocks, every unit after them run again (`--legacy`).
+It approves no speedup; the 1- and 2-worker acceptance gate stays `run` and
 `compare --ticket 593`, unchanged.
 
 **Scaling (prepared, not run).** `SCALING_WORKERS` is 1, 2, 4, 8, 16 and 32. `restart`

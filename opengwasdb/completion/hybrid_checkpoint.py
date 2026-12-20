@@ -92,6 +92,13 @@ _SET_ASIDE = "set-aside"
 _PUBLISHING = "publishing.json"
 
 
+#: The bindings a resume whose record holds the Hybrid finished does not make again: the
+#: completed axis, its Analyses and the crossovers' count are made from the source, the
+#: panel and the parameters, which it holds to the checkpoint (`check_resumed_pass`) and to
+#: the record (every other binding); the record must hold them all the same.
+DERIVED_BINDINGS = ("axis", "analyses", "crossovers")
+
+
 class FinalisationRefused(ValueError):
     """A recorded finalisation cannot be resumed: say why, and how to recover."""
 
@@ -361,13 +368,20 @@ class Finalisation:
             "format": FINALISATION_FORMAT, "work": self.work.name, "bindings": dict(bindings),
         })
 
-    def require_bindings(self, bindings: Mapping[str, Any]) -> None:
+    def require_bindings(
+        self, bindings: Mapping[str, Any], *, derived: Iterable[str] = (),
+    ) -> None:
         """Refuse a resume whose inputs, as this run reads them, give other ``bindings`` than
         the record's -- another source, panel, reference N, observed MAF floor, exclusion,
-        axis, encoding, band layout, crossover set or package version -- naming each."""
+        axis, encoding, band layout, crossover set or package version -- naming each.
+        ``derived``: bindings the record must hold that this run does not make again, each
+        made from inputs it holds to the checkpoint itself (`DERIVED_BINDINGS`)."""
         recorded = _read_record(self.checkpoint).get("bindings", {})
+        derived = set(derived)
         differing = sorted(
-            key for key in set(recorded) | set(bindings) if recorded.get(key) != bindings.get(key)
+            key for key in set(recorded) | set(bindings) | derived
+            if key not in recorded
+            or (key not in derived and recorded.get(key) != bindings.get(key))
         )
         if differing:
             raise FinalisationRefused(

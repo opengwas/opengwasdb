@@ -3604,7 +3604,11 @@ back from the copy taken before it ran, and what it set aside is moved back. A b
 flight is written again whole, its crossovers with it, so every crossover is still written
 once into the release published, and the Dense Top-Hit Index built once. A resume that
 finds every unit recorded publishes the staged release only once each of its files is as
-the last marker recorded it. The resume runs
+the last marker recorded it, its parameters, package version and record format are those
+the record was made under, and the record holds the bindings such a resume does not make
+again (the completed axis, its Analyses and the crossovers' count, each made from the
+inputs it checks); it decodes the Overflow again only for a source built before #568,
+whose Overflow floors it must derive to check them. The resume runs
 every check above first and holds the record to the inputs it was recorded under (every
 parameter in `build_params.json`, the package version, the record's format, the completed
 axis and Analyses, the number of crossovers): a change, a missing or changed file, a torn

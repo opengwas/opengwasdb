@@ -1349,6 +1349,20 @@ class _MergedFills(NamedTuple):
     owned: OwnedRowFrequencies | None = None
 
 
+def finalisation_bindings(checkpoint_dir: Path) -> dict[str, str]:
+    """What binds a Hybrid's finalisation record (#594) before its axis is made: every
+    parameter ``checkpoint_dir`` records (the source's identity, sample sizes and floors,
+    the panel, the Analyses left Observed-Only), the package version and the record's
+    format, each as a digest. `_Recorded` adds the axis, the Analyses and the crossovers."""
+    from opengwasdb.version import __version__
+
+    values = {f"params.{key}": json.dumps(value, sort_keys=True)
+              for key, value in read_checkpoint_params(checkpoint_dir).items()}
+    values["package"] = __version__
+    values["finalisation_format"] = str(FINALISATION_FORMAT)
+    return {key: bindings_digest([value]) for key, value in values.items()}
+
+
 @dataclass(frozen=True)
 class _Recorded:
     """A Hybrid's Dense pass under its finalisation record (#594), and what binds the record
@@ -1363,15 +1377,9 @@ class _Recorded:
     def of(
         cls, fin: Finalisation, checkpoint_dir: Path, crossovers: CrossoverCells | None,
     ) -> _Recorded:
-        from opengwasdb.version import __version__
-
-        params = read_checkpoint_params(checkpoint_dir)
-        values = {f"params.{key}": json.dumps(value, sort_keys=True)
-                  for key, value in params.items()}
-        values["package"] = __version__
-        values["crossovers"] = str(0 if crossovers is None else len(crossovers))
-        values["finalisation_format"] = str(FINALISATION_FORMAT)
-        return cls(fin, {key: bindings_digest([value]) for key, value in values.items()})
+        count = str(0 if crossovers is None else len(crossovers))
+        return cls(fin, {**finalisation_bindings(checkpoint_dir),
+                         "crossovers": bindings_digest([count])})
 
     def _bound(self, axis: _UnionAxis) -> dict[str, str]:
         alids = hashlib.sha256()

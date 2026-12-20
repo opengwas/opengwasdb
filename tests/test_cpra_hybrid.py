@@ -953,6 +953,7 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     gives `extra` another floor. Killed after a block, or after its whole Dense pass, in the
     Hybrid's own phases (the checkpoint outlives the pass), it resumes to the uninterrupted
     run's release."""
+    from opengwasdb.completion import hybrid_checkpoint
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
     from tests.test_cpra_completion import _checkpoint_bytes, counting
@@ -1002,6 +1003,21 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     # The kill came after the Dense pass had written the crossovers, into the staged release
     # the checkpoint keeps (#594): the resume writes none again and builds no Dense index.
     assert (sum(written), builds) == (0, [])
+
+    # Killed with the Hybrid finished, its publication all that is left: the resume still
+    # derives the Overflow's floors, in one decode, and refuses one that changed (#594).
+    shutil.rmtree(dst)
+    checkpoint = _killed(monkeypatch, args, hybrid_checkpoint.Finalisation, "publishing")
+    with monkeypatch.context() as patched:
+        patched.setattr(hybrid_complete, "_read_source_overflow", lowered)
+        with pytest.raises(ValueError, match=r"observed MAF floor of Analysis extra \(.*\) chan"):
+            hybrid_complete.resume_hybrid_completion(checkpoint)
+    assert not dst.exists()
+    decodes.clear()
+    _resumed(checkpoint)
+    assert hybrid_checkpoint.LAST_LEDGER[0].reused[-1] == "hybrid"
+    assert [d.record.floors is not None for d in decodes] == [True]
+    _same_hybrid_release(straight, dst)
 
 
 def _tiny_dense_shards(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1183,14 +1199,70 @@ def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
     assert not dst.exists() and (checkpoint / "staged" / "manifest.json").is_file()
     finished = checkpoint / "staged" / "manifest.json"
     os.utime(finished, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    _refuses_a_finished_resume(checkpoint, dst, monkeypatch)
 
     runs = counting(monkeypatch, dense_complete, "_run_completion")
     checks = counting(monkeypatch, hybrid_complete, "check_resumed_pass")
+    decoded = counting(monkeypatch, hybrid_complete, "_read_source_overflow")
     _resumed(checkpoint)
     assert hybrid_checkpoint.LAST_LEDGER[0].reused[-1] == "hybrid"
     assert (runs, checks, blocks, sum(written), builds) == ([], [1], [], 0, [])
+    assert decoded == [], "the source records its floors: no Overflow to decode for them"
     assert not (dst.parent / record["work"]).exists()
     _same_hybrid_release(straight, dst)
+
+
+def _refuses_a_finished_resume(
+    checkpoint: Path, dst: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkpoint whose record holds the Hybrid finished, its publication all that is left,
+    is refused by name, each put back after, the destination untouched and the staged
+    release kept (#594): another package version; an Analysis left Observed-Only, or a
+    recorded sample size, unlike what the record was made under; a record without a binding
+    the resume does not make again (`DERIVED_BINDINGS`); a data file away from the manifest
+    truncated, or gone."""
+    import opengwasdb.version
+    from opengwasdb.completion.hybrid_checkpoint import FinalisationRefused
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    def refused(message: str) -> None:
+        with pytest.raises(FinalisationRefused, match=message):
+            hybrid_complete.resume_hybrid_completion(checkpoint)
+        assert not dst.exists() and (checkpoint / "staged" / "manifest.json").is_file()
+
+    with monkeypatch.context() as other:
+        other.setattr(opengwasdb.version, "__version__", "0.0.0+another")
+        refused(r"recorded under other package \(")
+    params_path = checkpoint / "build_params.json"
+    params = params_path.read_bytes()
+    for key, value in (
+        ("hybrid_completion", {**json.loads(params)["hybrid_completion"],
+                               "not_imputed": [{"analysis_id": "extra", "reason": "r"}]}),
+        ("analysis_sample_sizes", {"edited": 1}),
+    ):
+        params_path.write_text(json.dumps({**json.loads(params), key: value}))
+        refused(rf"params\.{key} \(")
+        params_path.write_bytes(params)
+    record_path = checkpoint / "finalisation" / "record.json"
+    record = record_path.read_bytes()
+    bindings = json.loads(record)["bindings"]
+    assert {"axis", "analyses", "crossovers"} <= set(bindings), "fixture: a whole record"
+    del bindings["axis"]
+    record_path.write_text(json.dumps({**json.loads(record), "bindings": bindings}))
+    refused(r"recorded under other axis \(None")
+    record_path.write_bytes(record)
+    staged = checkpoint / "staged"
+    data = sorted(p for p in (staged / "dense").rglob("*") if p.is_file() and "/z/c/" in str(p))
+    assert data, "fixture: the Dense z plane's shards"
+    kept = data[0].read_bytes()
+    stamp = data[0].stat()
+    data[0].write_bytes(kept[:-1])
+    os.utime(data[0], ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    refused(f"{data[0].relative_to(staged)}, which a finished unit wrote")
+    data[0].unlink()
+    refused(f"{data[0].relative_to(staged)}, which a finished unit wrote")
+    data[0].write_bytes(kept)
+    os.utime(data[0], ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
 
 
 def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(

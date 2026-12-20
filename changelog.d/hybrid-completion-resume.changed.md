@@ -17,6 +17,8 @@ run's. Before, everything after the blocks was redone. A resume is refused by na
 its recovery (remove `finalisation/` and `staged/` from the checkpoint to resume from the
 blocks, or `--overwrite`), where the record was made under another package version or
 parameters, a recorded file is gone or changed, or a record is torn; and where another run
-holds the checkpoint, or its release was already published. A checkpoint from before this
+holds the checkpoint, or its release was already published; these checks hold too for a
+resume killed after the Hybrid finished, with only its publication left, which decodes the
+Overflow only where a source built before #568 needs its floors. A checkpoint from before this
 version resumes from its blocks as it did. An interrupted completion's checkpoint now holds
 its staged release, as large as the release so far, until it is resumed or discarded.
