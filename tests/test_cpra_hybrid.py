@@ -9,6 +9,8 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
@@ -1544,6 +1546,46 @@ def _survives_kills_as_it_adopts(checkpoint: Path, dst: Path, src: Path) -> None
     record_path.write_bytes(record)
 
 
+def _resumed_from_a_checkout(
+    checkpoint: Path, tree: Path, *, revised: bool,
+) -> subprocess.CompletedProcess[str]:
+    """`complete-hybrid-resume` of ``checkpoint`` run by the package copied to ``tree`` --
+    an editable checkout moved, or (``revised``) switched to code differing by one comment --
+    its installed version, the distribution's metadata, the same (#594 review)."""
+    import opengwasdb
+
+    if not tree.exists():
+        shutil.copytree(Path(opengwasdb.__file__).parent, tree / "opengwasdb",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    module = tree / "opengwasdb" / "layouts" / "dense" / "complete.py"
+    original = module.read_bytes().split(b"\n# another revision\n")[0]
+    module.write_bytes(original + b"\n# another revision\n" if revised else original)
+    run = (
+        "import sys, opengwasdb, opengwasdb.version as v; "
+        "assert opengwasdb.__file__.startswith(sys.argv[1]), opengwasdb.__file__; "
+        "assert v.__version__ == sys.argv[2], v.__version__; "
+        "from opengwasdb.cli.main import app; app(sys.argv[3:], prog_name='opengwasdb')"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", run, str(tree), opengwasdb.version.__version__, _RESUME,
+         str(checkpoint)],
+        cwd=tree, env={**os.environ, "PYTHONPATH": str(tree)}, capture_output=True, text=True,
+        timeout=240, check=False,
+    )
+
+
+def _refused_from_a_checkout(
+    checkpoint: Path, dst: Path, tree: Path, *, revised: bool, naming: str,
+) -> str:
+    """`_resumed_from_a_checkout` refused, naming ``naming``, the checkpoint kept; its error."""
+    result = _resumed_from_a_checkout(checkpoint, tree, revised=revised)
+    error = " ".join(result.stderr.split())  # as the CLI wrapped it, unwrapped
+    assert result.returncode != 0 and "FinalisationRefused" in error, (result.stdout, error)
+    assert f"recorded under other {naming} (" in error, error
+    assert not dst.exists() and (checkpoint / "staged").is_dir()
+    return error
+
+
 def _refuses_a_finished_resume(
     checkpoint: Path, dst: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1565,6 +1607,9 @@ def _refuses_a_finished_resume(
     with monkeypatch.context() as other:
         other.setattr(opengwasdb.version, "__version__", "0.0.0+another")
         refused(r"recorded under other package \(")
+    # Its checkout switched to other code, the installed version unchanged (#594 review).
+    _refused_from_a_checkout(checkpoint, dst, checkpoint.parent / "checkout", revised=True,
+                             naming="implementation")
     params_path = checkpoint / "build_params.json"
     params = params_path.read_bytes()
     for key, value in (
@@ -1638,6 +1683,15 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
     edited["hybrid_completion"]["not_imputed"] = [{"analysis_id": "extra", "reason": "r"}]
     params_path.write_text(json.dumps(edited))
     refused(FinalisationRefused, r"params\.hybrid_completion \(")
+    # The record binds the code the run completes with, not where it is installed: an
+    # editable checkout switched to other code -- its installed version the same -- is
+    # refused, a copy of this code elsewhere is not (the exclusion edited above is refused
+    # alone).
+    tree = tmp_path / "checkout"
+    _refused_from_a_checkout(checkpoint, dst, tree, revised=True, naming="implementation")
+    moved = _refused_from_a_checkout(checkpoint, dst, tree, revised=False,
+                                     naming="params.hybrid_completion")
+    assert "implementation" not in moved, moved
     params_path.write_bytes(params)
 
     shard = checkpoint / "staged" / band_file

@@ -95,6 +95,7 @@ from opengwasdb.completion.hybrid_checkpoint import (
     Finalisation,
     band_shard_files,
     bindings_digest,
+    implementation,
 )
 from opengwasdb.completion.keys import SourceVariant, axis_series, source_records
 from opengwasdb.completion.ld_panel import (
@@ -1352,13 +1353,15 @@ class _MergedFills(NamedTuple):
 def finalisation_bindings(checkpoint_dir: Path) -> dict[str, str]:
     """What binds a Hybrid's finalisation record (#594) before its axis is made: every
     parameter ``checkpoint_dir`` records (the source's identity, sample sizes and floors,
-    the panel, the Analyses left Observed-Only), the package version and the record's
+    the panel, the Analyses left Observed-Only), the package version, the code itself
+    (`implementation`: an editable checkout switched keeps its version) and the record's
     format, each as a digest. `_Recorded` adds the axis, the Analyses and the crossovers."""
     from opengwasdb.version import __version__
 
     values = {f"params.{key}": json.dumps(value, sort_keys=True)
               for key, value in read_checkpoint_params(checkpoint_dir).items()}
     values["package"] = __version__
+    values["implementation"] = implementation()
     values["finalisation_format"] = str(FINALISATION_FORMAT)
     return {key: bindings_digest([value]) for key, value in values.items()}
 

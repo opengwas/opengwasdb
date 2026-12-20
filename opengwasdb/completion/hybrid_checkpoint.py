@@ -62,6 +62,7 @@ import zipfile
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -372,6 +373,37 @@ def _sha256(path: Path) -> str:
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
+    return digest.hexdigest()
+
+
+#: The package whose code a run completes with: `implementation`'s files.
+_PACKAGE = Path(__file__).resolve().parents[1]
+
+
+@cache
+def implementation() -> str:
+    """A digest of the code this process completes with: every file of the `opengwasdb`
+    package (its modules and the data files they read; never compiled bytecode), by its path
+    in the package, its size and its bytes. The installed version cannot tell an editable
+    checkout switched to other code from the one a record was made under; this can (#594
+    review). Nothing about where the package is installed or how it got there -- git, a
+    wheel -- enters it, so a copy of the same code elsewhere gives the same digest.
+
+    Taken from the files once, at the first call in a process: a checkout switched while a
+    run is in flight is held to the code on disk then. Bounded by the package's size
+    (about 6 MB, 350 files, read once a process). Any change to the package refuses a
+    resume, as any other installed version does: a record is never reused across code it
+    cannot show is the code that made it."""
+    digest = hashlib.sha256()
+    for root, dirs, files in os.walk(_PACKAGE):
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        for name in sorted(files):
+            if name.endswith((".pyc", ".pyo")):
+                continue
+            data = (Path(root) / name).read_bytes()
+            relative = (Path(root) / name).relative_to(_PACKAGE).as_posix()
+            digest.update(f"{relative}\0{len(data)}\0".encode())
+            digest.update(data)
     return digest.hexdigest()
 
 
@@ -822,5 +854,6 @@ def band_shard_files(zarr_dir: Path, arrays: Iterable[Any], r0: int, r1: int) ->
 __all__ = [
     "FINALISATION_DIR", "FINALISATION_FORMAT", "LAST_LEDGER", "RECORD", "SCRATCH", "STAGED_DIR",
     "STAGES", "BandRecords", "Finalisation", "FinalisationRefused", "Ledger", "RunLock", "Stage",
-    "band_shard_files", "bindings_digest", "finalisation_dir", "recover_staging",
+    "band_shard_files", "bindings_digest", "finalisation_dir", "implementation",
+    "recover_staging",
 ]
