@@ -129,6 +129,7 @@ from opengwasdb.layouts.dense.complete import (
 )
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
+from opengwasdb.model.files import write_atomically
 from opengwasdb.model.ld_panel_files import bound_panel_inputs
 from opengwasdb.store.largest_sample_size import (
     grid_largest_sample_sizes,
@@ -2580,7 +2581,9 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
             "inputs_sha256": getattr(args, "inputs_sha256", None),
             **body,
         }
-        args.out.write_text(strict_json(record) + "\n")
+        # Staged beside it and renamed over it: a write that fails part-way (a full disk,
+        # a file-size limit) leaves the last record whole and raises (protocol §10).
+        write_atomically(args.out, strict_json(record) + "\n")
         print("wrote", args.out, file=sys.stderr)
 
     if args.command == "evaluate":

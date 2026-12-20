@@ -3247,6 +3247,78 @@ def test_a_store_that_fails_or_dies_is_named_with_its_error(
                         "pending": ["EAS"]}]
 
 
+@pytest.mark.parametrize("ending", ["aborted", "failed", "complete"])
+def test_a_failed_record_write_keeps_the_last_record_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
+) -> None:
+    """The standards review's repro at `85b10d0c`: the command line rewrote its report in
+    place, so a write that failed part-way (there, a file-size limit hit by the abort
+    record) truncated the partial record before it and lost the finished Stores. Through
+    the command line's own writer and `evaluate_stores`, the first Store's record is
+    written; the next write (a Store over its limit, a Store's error, or the run's complete
+    record) is refused by a file-size limit no larger than the first record. The first
+    record survives whole and the write's error reaches the caller."""
+    import dataclasses
+    import errno
+    import json
+    import resource
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_plan import PROTOCOL_595
+    from tests.supervised_jobs import evaluate_as_labelled
+
+    second = {"aborted": {"label": "EAS", "hang": True},
+              "failed": {"label": "EAS", "raise": "no such column"},
+              "complete": {"label": "EAS"}}[ending]
+    protocol = dataclasses.replace(PROTOCOL_595, store_hours=1 / 3600)
+    out = tmp_path / "result.json"
+    first: list[bytes] = []
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+
+    def limited() -> None:  # only the write under test, never a Store's process
+        resource.setrlimit(resource.RLIMIT_FSIZE, (len(first[0]), hard))
+
+    real_stores, real_evaluate = driver.evaluate_stores, driver._evaluate
+
+    def stores(entries: Any, job: Any, hours: float, partial: Any) -> dict:
+        def write(body: dict) -> None:
+            if first:
+                limited()
+                try:
+                    partial(body)
+                finally:
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+                return
+            partial(body)
+            first.append(out.read_bytes())
+
+        return real_stores(entries, evaluate_as_labelled, hours, write)
+
+    def evaluate(*args: Any) -> dict:
+        done = real_evaluate(*args)
+        limited()  # the complete record's write, after every Store has finished
+        return done
+
+    monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
+    monkeypatch.setattr(driver, "load_plan",
+                        lambda *_: {"stores": [{"label": "EUR"}, second]})
+    monkeypatch.setattr(driver, "evaluate_stores", stores)
+    monkeypatch.setattr(driver, "_evaluate", evaluate)
+    try:
+        with pytest.raises(OSError) as raised:
+            driver.main(["evaluate", "--plan", str(tmp_path / "plan.json"),
+                         "--plan-sha256", "0" * 64, "--out", str(out)], protocol)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert raised.value.errno == errno.EFBIG, "fixture: the write itself was refused"
+    assert first, "fixture: the first Store's record was written"
+    assert out.read_bytes() == first[0]
+    kept = json.loads(out.read_text())
+    assert kept["stores"] == {"EUR": {"verdict": "EUR"}}
+    assert kept["complete"] is False and kept["pending"] == ["EAS"]
+    assert kept["command"] == "evaluate" and "aborted" not in kept and "failed" not in kept
+
+
 def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -> None:
     """Z1's refit of a dumped fit input, the synthetic block's Analysis at one N of 29,612.
     At reference N 29,612, z~ is z and every weight 1: the same fit as z at scale 1 with the
