@@ -13,6 +13,7 @@ serial-versus-parallel comparisons use.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -391,3 +392,53 @@ def test_a_checkpoint_without_a_begun_record_resumes_from_its_blocks(tmp_path: P
         RunLock(checkpoint).acquire()
     lock.release()
     assert recover_staging(checkpoint, tmp_path / "dst", RunLock(checkpoint)) is None
+
+
+def test_a_run_lock_outlives_its_checkpoint_and_is_the_file_beside_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock a run holds for its destination is a file beside the checkpoint (#594
+    review): removing the checkpoint does not let a second run in, its holder removes it as
+    it lets go, and a run that opened it just as its last holder removed it locks the file
+    there now -- gone, or made again by another run -- not the one removed."""
+    import fcntl
+
+    from opengwasdb.completion import hybrid_checkpoint
+
+    checkpoint = tmp_path / ".dst.checkpoint"
+    checkpoint.mkdir()
+    lock = RunLock(checkpoint)
+    lock.acquire()
+    shutil.rmtree(checkpoint)
+    with pytest.raises(FileExistsError, match="Another complete-hybrid"):
+        RunLock(checkpoint).acquire()
+    other = RunLock(tmp_path / ".other.checkpoint")  # another destination, not held
+    other.acquire()
+    other.release()
+    lock.release()
+    path = hybrid_checkpoint.lock_path(checkpoint)
+    assert not path.exists()
+
+    real = fcntl.flock
+    for made_again in (False, True):
+        replaced: list[int] = []
+
+        def let_go_meanwhile(
+            fd: int, op: int, replaced: list[int] = replaced, made_again: bool = made_again,
+        ) -> None:
+            if not replaced:
+                replaced.append(1)
+                path.unlink()  # its last holder lets go between this run's open and lock,
+                if made_again:  # and another run opens the path, making the file again
+                    path.touch()
+            real(fd, op)
+
+        monkeypatch.setattr(hybrid_checkpoint.fcntl, "flock", let_go_meanwhile)
+        late = RunLock(checkpoint)
+        late.acquire()
+        assert replaced and late.fd is not None
+        assert os.fstat(late.fd).st_ino == path.stat().st_ino, "the file there now"
+        monkeypatch.undo()
+        with pytest.raises(FileExistsError, match="Another complete-hybrid"):
+            RunLock(checkpoint).acquire()
+        late.release()

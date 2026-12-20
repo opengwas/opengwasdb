@@ -172,33 +172,64 @@ LAST_LEDGER: list[Ledger] = []
 
 
 class RunLock:
-    """An exclusive `flock` on the checkpoint directory's own inode for the whole run, taken
-    without waiting: a second invocation on the same checkpoint is refused, never queued, and
-    a dead holder's lock goes with its process (`store.open.directory_lock`'s primitive, held
-    for a run rather than for a commit)."""
+    """An exclusive `flock` held for a whole run on the destination a checkpoint is for,
+    taken without waiting: a second `complete-hybrid` or `complete-hybrid-resume` for it is
+    refused, never queued, and a dead holder's lock goes with its process -- and with the
+    last of its forked workers, which hold it while they can still write.
+
+    The lock is a file beside the checkpoint (`lock_path`), not the checkpoint directory:
+    a fresh run takes it before it may discard a checkpoint (``--overwrite``) and keeps it
+    while it removes its own once published, so the lock outlives the directory it guards,
+    and it is never inside a release. Its holder removes it as it lets go; a run that opened
+    the file as it went takes the one there now (`_holds`)."""
 
     def __init__(self, checkpoint: Path) -> None:
-        self.checkpoint = checkpoint
+        self.checkpoint = Path(checkpoint)
+        self.path = lock_path(self.checkpoint)
         self.fd: int | None = None
 
     def acquire(self) -> None:
         if self.fd is not None:
             return
-        fd = os.open(self.checkpoint, os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            raise FileExistsError(
-                f"Another complete-hybrid or complete-hybrid-resume is working the checkpoint "
-                f"at {self.checkpoint}: wait for it to finish, or stop it first"
-            ) from exc
-        self.fd = fd
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        while self.fd is None:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                os.close(fd)
+                raise FileExistsError(
+                    f"Another complete-hybrid or complete-hybrid-resume is working the "
+                    f"destination of the checkpoint at {self.checkpoint} ({self.path}): wait "
+                    "for it to finish, or stop it first"
+                ) from exc
+            if _holds(fd, self.path):
+                self.fd = fd
+            else:
+                os.close(fd)
 
     def release(self) -> None:
         if self.fd is not None:
+            with suppress(FileNotFoundError):
+                self.path.unlink()
             os.close(self.fd)
             self.fd = None
+
+
+def lock_path(checkpoint: Path) -> Path:
+    """The file `RunLock` holds for the destination ``checkpoint`` is for, beside it."""
+    return Path(checkpoint).with_name(f"{Path(checkpoint).name}.lock")
+
+
+def _holds(fd: int, path: Path) -> bool:
+    """Whether the file locked through ``fd`` is the one at ``path``: not one its last
+    holder removed as it let go, between this run opening it and locking it."""
+    try:
+        at = path.stat()
+    except FileNotFoundError:
+        return False
+    held = os.fstat(fd)
+    return (held.st_dev, held.st_ino) == (at.st_dev, at.st_ino)
 
 
 def finalisation_dir(checkpoint: Path) -> Path:

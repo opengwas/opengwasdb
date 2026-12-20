@@ -311,7 +311,10 @@ def complete_hybrid_store(
     dst = Path(dest_path)
     source = _open_observed_hybrid_source(src)
     src_manifest = source.manifest
-    with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
+    with (
+        completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome,
+        _held_destination(dst, genome) as lock,
+    ):
         naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
         dense_pass = _StartedPass.of(
             src, src_manifest, dst, options, genome, naming, increment_of,
@@ -322,8 +325,24 @@ def complete_hybrid_store(
         )
         return _complete_hybrid(
             src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
-            dense_pass,
+            dense_pass, lock=lock,
         )
+
+
+@contextmanager
+def _held_destination(dst: Path, genome: CompletionGenome | None) -> Iterator[RunLock | None]:
+    """A 0.4.0 completion's hold on its destination (`RunLock`), from before it may discard
+    a checkpoint there (``--overwrite``) until its own is removed once it publishes (#594);
+    a 0.3 one keeps no checkpoint, and stages as every release does."""
+    if genome is None:
+        yield None
+        return
+    lock = RunLock(checkpoint_dir_for(dst))
+    lock.acquire()
+    try:
+        yield lock
+    finally:
+        lock.release()
 
 
 def resume_hybrid_completion(
@@ -347,9 +366,9 @@ def resume_hybrid_completion(
             "completion's checkpoint is resumed with complete-dense-resume"
         )
     src, dst = Path(record["source_path"]), Path(record["dest_path"])
-    # One run works a checkpoint at a time; the staged release an interrupted run left is
-    # found first, and adopted below (#594).
-    lock = RunLock(checkpoint)
+    # One run works a destination at a time, from here until its checkpoint is removed once
+    # it publishes; the staged release an interrupted run left is adopted below (#594).
+    lock = RunLock(checkpoint_dir_for(dst))
     try:
         lock.acquire()
         source = _open_observed_hybrid_source(src)
@@ -601,16 +620,13 @@ def _complete_hybrid(
     """Complete the Hybrid in one staged release, published whole. A 0.4.0 completion
     records each unit after its LD blocks in its checkpoint as it finishes (#594,
     `completion.hybrid_checkpoint`); a resume adopts the staged release an interrupted
-    run left (``adopt``), reuses every unit recorded, and replays the one it was in."""
+    run left (``adopt``), reuses every unit recorded, and replays the one it was in. Its
+    caller holds the destination (``lock``) throughout, the checkpoint's removal included."""
     run = _HybridRun(src, dst, src_manifest, panel, options, genome, naming, collision_record,
                      gated, dense_pass)
-    if lock is None and dense_pass.checkpoint is not None:
-        lock = RunLock(dense_pass.checkpoint)
-    try:
-        result = _staged_hybrid(run, adopt, lock)
-    finally:
-        if lock is not None:
-            lock.release()
+    if dense_pass.checkpoint is not None and lock is None:
+        raise RuntimeError("a checkpointed Hybrid completion runs holding its destination")
+    result = _staged_hybrid(run, adopt, lock)
     dense_pass.published()
     return result
 

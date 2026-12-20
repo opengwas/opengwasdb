@@ -3623,7 +3623,13 @@ the checkpoint's `finalisation/` and `staged/` to resume from its blocks, or res
 `--overwrite`. That is also the recovery after a host crash, since shards are not fsynced
 (the record's own files are). A checkpoint without `finalisation/` (#569, or one killed
 before its merge was recorded) resumes from its blocks as before. One run works a
-checkpoint at a time (an exclusive, non-blocking lock on it); a second is refused. A
+destination at a time: `complete-hybrid` and `complete-hybrid-resume` each take an
+exclusive, non-blocking lock on a file beside the checkpoint (`.<name>.checkpoint.lock`)
+before anything may discard a checkpoint (`--overwrite`), and hold it until their own
+checkpoint is removed once they publish; a second run for that destination, however its
+checkpoint is spelt, is refused at once. The lock goes with its holder's process and with
+the last of the forked workers that could still write; its holder removes the file as it
+lets go. A
 checkpoint whose release was published but not removed is refused as spent. The release is
 published only by the staging commit, whole, and holds nothing of the record.
 `complete-hybrid` refuses to start

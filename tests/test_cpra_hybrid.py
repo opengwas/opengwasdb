@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -872,11 +873,52 @@ def _killed(
 
 
 def _resumed(checkpoint: Path) -> dict[str, Any]:
-    """`complete-hybrid-resume` of ``checkpoint``, which it removes once it publishes."""
+    """`complete-hybrid-resume` of ``checkpoint``, which it removes once it publishes, and
+    lets go of its destination."""
     resumed = CliRunner().invoke(app, ["complete-hybrid-resume", str(checkpoint)])
     assert resumed.exit_code == 0, (resumed.output, resumed.exception)
     assert not checkpoint.exists()
+    _let_go(checkpoint)
     return json.loads(resumed.output.splitlines()[-1])
+
+
+def _let_go(checkpoint: Path) -> None:
+    """No run holds the destination ``checkpoint`` is for, and its lock is gone with it."""
+    from opengwasdb.completion.hybrid_checkpoint import RunLock
+
+    assert not checkpoint.with_name(f"{checkpoint.name}.lock").exists()
+    lock = RunLock(checkpoint)
+    lock.acquire()
+    lock.release()
+
+
+@contextlib.contextmanager
+def _conflicting(
+    monkeypatch: pytest.MonkeyPatch, module: Any, name: str, attempts: list[list[str]],
+) -> Iterator[list[Any]]:
+    """The first time ``module.name`` runs, each of ``attempts`` -- another `complete-hybrid`
+    with ``--overwrite``, a `complete-hybrid-resume` -- is made for the same destination
+    while the run holds it (#594 review); their results, in order."""
+    results: list[Any] = []
+    real = getattr(module, name)
+
+    def contended(*a: Any, **k: Any) -> Any:
+        if not results:
+            results.extend(CliRunner().invoke(app, args) for args in attempts)
+        return real(*a, **k)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(module, name, contended)
+        yield results
+
+
+def _refused_as_held(results: list[Any], attempts: int) -> None:
+    """Each conflicting invocation refused as the destination being worked, at once."""
+    assert len(results) == attempts, "fixture: the conflicts were made"
+    for result in results:
+        assert isinstance(result.exception, FileExistsError), (result.output, result.exception)
+        assert "Another complete-hybrid or complete-hybrid-resume is working" in str(
+            result.exception)
 
 
 def _same_hybrid_release(straight: Path, resumed: Path) -> None:
@@ -1062,6 +1104,7 @@ def _interrupted(
                                                              interrupted.exception)
     assert f"killed in {name}" in str(interrupted.exception)
     assert not dst.exists()
+    _let_go(dst.parent / f".{dst.name}.checkpoint")
     return hybrid_checkpoint.LAST_LEDGER[0] if hybrid_checkpoint.LAST_LEDGER else None
 
 
@@ -1121,7 +1164,15 @@ def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_ban
     checkpoint = Path(str(dst.parent / f".{dst.name}.checkpoint"))
     resume = [_RESUME, str(checkpoint)]
 
-    ledger = _interrupted(monkeypatch, args, dst, dense_complete, "_complete_band", after=1)
+    # A conflicting overwrite or resume while the run holds its destination is refused at
+    # once, and the checkpoint it would have discarded is the run's (#594 review).
+    # The destination is what is held, however the checkpoint is spelt.
+    spelt = tmp_path / "spelt-otherwise"
+    spelt.symlink_to(checkpoint, target_is_directory=True)
+    conflicts = [[*args, "--overwrite"], resume, [_RESUME, str(spelt)]]
+    with _conflicting(monkeypatch, dense_complete, "_merge_checkpoint_fills", conflicts) as held:
+        ledger = _interrupted(monkeypatch, args, dst, dense_complete, "_complete_band", after=1)
+    _refused_as_held(held, 3)
     assert ledger.reused == [] and len(_recorded_band_files(checkpoint)) > 0
     first = _recorded_band_files(checkpoint)
 
@@ -1212,7 +1263,11 @@ def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
     runs = counting(monkeypatch, dense_complete, "_run_completion")
     checks = counting(monkeypatch, hybrid_complete, "check_resumed_pass")
     decoded = counting(monkeypatch, hybrid_complete, "_read_source_overflow")
-    _resumed(checkpoint)
+    # Held through its publication and the removal of its checkpoint (#594 review).
+    with _conflicting(monkeypatch, hybrid_complete._ResumedPass, "published",
+                      [[*args, "--overwrite"], resume]) as held:
+        _resumed(checkpoint)
+    _refused_as_held(held, 2)
     assert hybrid_checkpoint.LAST_LEDGER[0].reused[-1] == "hybrid"
     assert (runs, checks, blocks, sum(written), builds) == ([], [1], [], 0, [])
     assert decoded == [], "the source records its floors: no Overflow to decode for them"
