@@ -116,10 +116,8 @@ def sorted_alids(alids: Iterable[str]) -> list[str]:
     \\x00 a1 \\x00 a2``. ``\\x00`` is smaller than every character that can
     appear in a chromosome, position or allele, so it terminates the variable-
     length fields and makes lexicographic byte order equal to the Python tuple
-    order ``alid_sort_key`` produces.
-
-    A chromosome is normalised and ranked once a spelling, in this call (#593): both are
-    functions of the spelling alone, and a genome's rows share a few dozen.
+    order ``alid_sort_key`` produces. A chromosome is normalised and ranked once a
+    spelling in a call (#593): a genome's rows share a few dozen.
     """
     unique = list(set(alids))
     if not unique:

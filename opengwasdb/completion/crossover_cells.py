@@ -167,8 +167,8 @@ class CrossoverSpill:
         directory.mkdir(parents=True, exist_ok=False)
         self.directory = directory
         self.observations = observations
-        self._files = {name: open(directory / f"{name}.bin", "wb")  # noqa: SIM115
-                       for name, _ in self._FIELDS}
+        for name, _ in self._FIELDS:
+            (directory / f"{name}.bin").touch(exist_ok=False)
         self._n = 0
         self._last = (-1, -1)  # the last cell's (analysis, row)
         self._counts: dict[int, int] = {}
@@ -193,7 +193,8 @@ class CrossoverSpill:
         for name, dtype in self._FIELDS:
             values = {"rows": rows, "columns": columns, "n_columns": n_columns,
                       "positions": positions}[name]
-            np.asarray(values, dtype=dtype).tofile(self._files[name])
+            with open(self.directory / f"{name}.bin", "ab") as handle:
+                np.asarray(values, dtype=dtype).tofile(handle)
         analyses, counts = np.unique(columns, return_counts=True)
         for analysis, count in zip(analyses.tolist(), counts.tolist(), strict=True):
             self._counts[analysis] = self._counts.get(analysis, 0) + count
@@ -202,8 +203,6 @@ class CrossoverSpill:
 
     def cells(self) -> CrossoverCells:
         """The cells written, read back from their files, never into memory whole."""
-        for handle in self._files.values():
-            handle.close()
         arrays = {name: _mapped(self.directory / f"{name}.bin", dtype, self._n)
                   for name, dtype in self._FIELDS}
         stops = np.cumsum([self._counts[a] for a in sorted(self._counts)], dtype=np.int64)

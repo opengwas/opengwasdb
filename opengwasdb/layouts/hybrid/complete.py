@@ -145,7 +145,7 @@ from opengwasdb.store.open import (
     open_store,
 )
 from opengwasdb.store_reader.analyses import read_analyses
-from opengwasdb.store_reader.associations import CsrReader
+from opengwasdb.store_reader.associations import Associations, CsrReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import carries_cpra
@@ -778,9 +778,7 @@ def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _Ove
     if reader.carries_n:
         _require_n_cells(src, total)
     exact = _exact_plane(src, total)
-    ids = _floors_to_derive(src) if summarise else None
-    floors = None if ids is None else FloorReader(ids)
-    largest = LargestSampleSizes(len(offsets) - 1)
+    summary = _OverflowSummary(src, len(offsets) - 1, summarise=summarise)
     columns = _ColumnFiles(scratch / "overflow", carries_n=reader.carries_n)
     used: set[int] = set()
     for window in reader.windows():
@@ -790,19 +788,35 @@ def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _Ove
         se = found.se if exact is None else _exact_window(src, exact, rows, found.se)
         columns.add(found.variant_index, found.z, se, found.eaf, found.n)
         used.update(np.unique(found.variant_index).tolist())
-        analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
-        if floors is not None:
-            floors.add_observed(analysis, found.z, found.eaf)
-        if found.n is not None:
-            largest.add(analysis, found.n)
+        summary.add(np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1, found)
     if columns.n_rows != total:
         raise HybridCompletionError(
             f"{src}: the Overflow's windows read {columns.n_rows:,} associations of {total:,}")
-    record = _OverflowRecord(
-        None if floors is None else floors.floors(), largest.sizes() if summarise else None
-    )
     variant_index, z, se, eaf, n = columns.mapped()
-    return _OverflowColumns(offsets, variant_index, z, se, eaf, n, used, record)
+    return _OverflowColumns(offsets, variant_index, z, se, eaf, n, used, summary.record())
+
+
+class _OverflowSummary:
+    """What a completion takes from the Overflow's decoded windows besides its columns: each
+    Analysis's largest stored N, refused for a count no code spells whatever the
+    completion, and recorded for a 0.4.0 one (``summarise``); and, where `analyses.tsv`
+    records no floors, each one's observed MAF floor by `sequence_floors`'s rule."""
+
+    def __init__(self, src: Path, n_analyses: int, *, summarise: bool) -> None:
+        ids = _floors_to_derive(src) if summarise else None
+        self.floors = None if ids is None else FloorReader(ids)
+        self.largest = LargestSampleSizes(n_analyses)
+        self.summarise = summarise
+
+    def add(self, analysis: np.ndarray, found: Associations) -> None:
+        if self.floors is not None:
+            self.floors.add_observed(analysis, found.z, found.eaf)
+        if found.n is not None:
+            self.largest.add(analysis, found.n)
+
+    def record(self) -> _OverflowRecord:
+        floors = None if self.floors is None else self.floors.floors()
+        return _OverflowRecord(floors, self.largest.sizes() if self.summarise else None)
 
 
 class _ColumnFiles:
@@ -817,8 +831,8 @@ class _ColumnFiles:
             "variant_index": np.int32, "z": np.float32, "se": np.float32, "eaf": np.float32,
             **({"n": np.float64} if carries_n else {}),
         }
-        self._files = {name: open(directory / f"{name}.bin", "wb")  # noqa: SIM115
-                       for name in self.dtypes}
+        for name in self.dtypes:
+            (directory / f"{name}.bin").touch(exist_ok=False)
         self.n_rows = 0
 
     def add(self, variant_index: np.ndarray, z: np.ndarray, se: np.ndarray, eaf: np.ndarray,
@@ -830,12 +844,11 @@ class _ColumnFiles:
             column: np.ndarray = np.asarray(values[name], dtype=dtype)
             if len(column) != len(variant_index):
                 raise HybridCompletionError(f"a window of the Overflow's {name} of another length")
-            column.tofile(self._files[name])
+            with open(self.directory / f"{name}.bin", "ab") as handle:
+                column.tofile(handle)
         self.n_rows += len(variant_index)
 
     def mapped(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-        for handle in self._files.values():
-            handle.close()
         arrays = {
             name: (np.memmap(self.directory / f"{name}.bin", dtype=dtype, mode="r",
                              shape=(self.n_rows,))
