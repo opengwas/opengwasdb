@@ -34,7 +34,9 @@ on Linux, so a completion killed outright leaves no worker writing or holding it
 whichever thread of the caller ran it. A completion interrupted any other way -- Ctrl-C as
 it takes a band's result, an error -- joins its workers, the work in flight finished, before
 it keeps its staged release or lets go of the destination, so no worker of it writes after
-another run takes the destination; a lock still held by a process the run forked is kept,
+another run takes the destination. Ctrl-C while it waits for them -- a second press --
+is held back and logged until they have exited, so a staged release is never handed back
+under a worker still writing it; kill the process (SIGTERM) to stop at once. A lock still held by a process the run forked is kept,
 and the destination refused, until that process exits. An interrupted completion's
 checkpoint now holds its staged release, as large as the release so far, until it is
 resumed or discarded.
@@ -42,7 +44,9 @@ resumed or discarded.
 A resume holds the record to the code it runs, not only the installed version: an editable
 checkout switched to other code is refused by name (`implementation`), so bands written by
 one revision are never published beside another's; any change to the package refuses a
-resume, as an upgrade does. It also holds the source's files outside its Dense Component --
+resume, as an upgrade does. A process whose checkout is switched after it loaded the
+completion -- before its run, or during its LD blocks -- records and publishes nothing of its
+finalisation and is refused (`ImplementationChanged`): run it again in a fresh process. It also holds the source's files outside its Dense Component --
 the Overflow's shards among them -- by size and mtime to what the run that began the record
 found, before reusing anything, so a shard truncated or removed since is refused by name
 even where only the publication was left and nothing is decoded. A record made before this

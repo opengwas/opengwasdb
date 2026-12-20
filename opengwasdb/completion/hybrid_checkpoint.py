@@ -31,22 +31,27 @@ show is the work recorded.
 
 **What a resume always does again.** Every check of its inputs (the source, its Analyses'
 sample sizes and observed MAF floors, the panel, the Byte Genome, the dbSNP files), the
-Overflow's decode, which those checks read, the completed axis and the crossovers' placement,
-which are held in memory only: `Finalisation.require_bindings` holds what they give to what
-the record bound (`bindings`), so a resume against another source, panel, reference N,
-exclusion or algorithm is refused before any unit is reused. The algorithm is the code itself
-(`implementation`), not only the installed version, which an editable checkout keeps across
-a switch. A resume whose record holds the Hybrid finished decodes no Overflow unless its
-source records no floors (#568); every resume first holds the source's files outside its
-Dense Component -- the Overflow's shards among them -- by `stat` to what the run that began
-the record found of them before it read any (`SOURCE`), so a shard truncated, replaced or
-gone since is refused by name, the finished release's publication included.
+Overflow's decode, which those checks read, the completed axis and the crossovers'
+placement, which are held in memory only: `Finalisation.require_bindings` holds what they
+give to what the record bound (`bindings`), so a resume against another source, panel,
+reference N, exclusion or algorithm is refused before any unit is reused. The algorithm is
+the code itself (`implementation`), not only the installed version, which an editable
+checkout keeps across a switch -- the code this process loaded, not its files when first
+asked: a run whose package is no longer as it loaded it records and publishes nothing
+(`require_loaded`). A resume whose record holds the Hybrid finished decodes no Overflow
+unless its source records no floors (#568); every resume first holds the source's files
+outside its Dense Component -- the Overflow's shards among them -- by `stat` to what the
+run that began the record found of them before it read any (`SOURCE`), so a shard
+truncated, replaced or gone since is refused by name, the finished release's publication
+included.
 
-**Where the staged release is.** In a run, where `OpenGWASDBStore.staging` put it, beside the
-destination; the record names it (`work`). Interrupted by an exception, it is moved into the
-checkpoint (`STAGED_DIR`, `retained`); killed, it stays where it was, and the resume moves it
-there (`recover_staging`). Only one process works a checkpoint at a time (`RunLock`). The
-staged release is published only by the staging commit, whole, and never holds this record.
+**Where the staged release is.** In a run, where `OpenGWASDBStore.staging` put it, beside
+the destination; the record names it (`work`). Interrupted by an exception, it is moved
+into the checkpoint (`STAGED_DIR`, `retained`) once every worker the run forked has exited,
+Ctrl-C while they finish held back (`build.ordered_pool.interrupts_held`); killed, it stays
+where it was, and the resume moves it there (`recover_staging`). Only one process works a
+checkpoint at a time (`RunLock`). The staged release is published only by the staging
+commit, whole, and never holds this record.
 
 Durable against an interrupted process -- an exception, a signal, the OOM killer, a job
 limit -- on a host that stays up: the record and its markers are fsynced, the shards and a

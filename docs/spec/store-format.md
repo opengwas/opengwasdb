@@ -3629,7 +3629,18 @@ completed axis and Analyses, the number of crossovers). The code is a SHA-256 of
 of the `opengwasdb` package by its path in the package, its size and its bytes (compiled
 bytecode excepted), taken once a process: an editable checkout switched to other code keeps
 its installed version, and is refused all the same, while the same code installed elsewhere
-is not; any change to the package refuses a resume, as another version does. A change, a
+is not; any change to the package refuses a resume, as another version does. The digest is
+of the code the process runs, not of whatever its files hold when first asked: the package's
+files are listed by size and mtime as the finalisation's writer is loaded (with
+`completion.hybrid_checkpoint`, which nothing outside a completion imports), and the digest
+is read only while they are as listed. A finalisation is neither opened, begun, any unit of
+it recorded, nor its release published once they are not -- a checkout switched after the
+writer was loaded, before the run or as it imputes its blocks -- and the run is refused
+(`ImplementationChanged`): run it again in a fresh process, which resumes its checkpoint. That
+check is a `stat` of each file, about 260, made at those points and never per band; a file
+changed with its size and mtime put back is not seen, nor a switch while the package is still
+being imported, before that module. The LD blocks stay bound by the package version alone
+(#569). A change, a
 source file gone, new, or of another size or mtime, a missing or changed staged file, a torn
 band record or a marker out of sequence is refused by name, naming the recovery -- remove
 the checkpoint's `finalisation/` and `staged/` to resume from its blocks, or restart with
@@ -3647,7 +3658,11 @@ checkpoint given through a symlink is resolved once, and the directory it resolv
 one read, adopted and removed once the release is published (the link is left). Every worker
 a run forks is joined before it hands back its staged release or lets go of its destination,
 however the run ends -- an exception, Ctrl-C as it takes a band's result -- the work in
-flight finished first. The lock goes with its holder's process and with
+flight finished first; and that join is not cut short: Ctrl-C while a pool joins its workers,
+a second as a run waits on the workers its first left at work, is held back, logged, until
+they have exited, then raised through the handler the caller had (the main thread's alone; a
+handler of `SIG_IGN` or `SIG_DFL` is left as it is). SIGTERM or SIGKILL stops the run at once,
+its workers with it, and its staged release stays where its record names it. The lock goes with its holder's process and with
 the last of the forked workers that could still write: on Linux those workers are killed
 with their parent (`PR_SET_PDEATHSIG`), forked as their pool is made, on the thread that
 makes it, whether a caller runs the completion on its main thread or another, so a run
