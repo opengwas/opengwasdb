@@ -11,6 +11,7 @@ so the interleavings are exact and the suite stays fast.
 from __future__ import annotations
 
 import errno
+import shutil
 from pathlib import Path
 
 import pytest
@@ -103,4 +104,36 @@ def test_an_adopted_release_is_announced_before_it_moves_and_named_by_the_owner_
                  f".{dst.name}.tmp.x/../checkpoint", f".other.tmp.{seen[0][0].name}"):
         with pytest.raises(ValueError, match="is not this destination's staging"):
             staging_work_dir(dst, name)
+    assert _staging_siblings(dst) == []
+
+
+def test_a_failed_commit_is_offered_to_hand_back_before_it_is_discarded(
+    tmp_path: Path,
+) -> None:
+    """A commit refused because another release was published meanwhile offers the work
+    directory to ``hand_back`` first (#594): taken, it is never deleted; declined, or with
+    no ``hand_back`` at all, it is discarded as it always was."""
+    from opengwasdb.store.open import DestinationExistsError
+
+    dst = tmp_path / "dest.opengwasdb"
+    for takes in (True, False, None):
+        offered: list[Path] = []
+
+        def hand_back(work: Path, takes: bool | None = takes) -> bool:
+            offered.append(work)
+            return bool(takes)
+
+        with pytest.raises(DestinationExistsError, match="another process published"):
+            with OpenGWASDBStore.staging(
+                dst, hand_back=None if takes is None else hand_back,
+            ) as staged:
+                (staged.path / "finished").write_bytes(b"work")
+                dst.mkdir()
+        assert offered == ([] if takes is None else [staged.path])
+        assert staged.path.exists() is bool(takes)
+        assert not (dst / "finished").exists()
+        if takes:
+            assert (staged.path / "finished").read_bytes() == b"work"
+            shutil.rmtree(staged.path)
+        shutil.rmtree(dst)
     assert _staging_siblings(dst) == []

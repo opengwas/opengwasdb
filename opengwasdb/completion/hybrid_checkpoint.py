@@ -287,6 +287,27 @@ def _recorded_work(checkpoint: Path, dst: Path, record: Mapping[str, Any]) -> Pa
         raise FinalisationRefused(checkpoint, f"its record names {exc}") from exc
 
 
+def hand_back(checkpoint: Path, work: Path) -> bool:
+    """Keep the staged release at ``work``, which a failure left, once a run has begun the
+    record in ``checkpoint`` (`RECORD`): moved into the checkpoint (`STAGED_DIR`), or, where
+    that move fails, left where it is, which the record names (`adopting`) -- never deleted.
+    False before the record is begun: there is nothing a resume could reuse, and the staging
+    discards it as it always has (`OpenGWASDBStore.staging`'s ``retain_on_failure_to``
+    retains unconditionally, and would make a checkpoint of a run refused before it claimed
+    one); and False while the checkpoint still holds the staged release, an adoption having
+    failed before its move, when ``work`` is only the staging's own empty directory."""
+    target = Path(checkpoint) / STAGED_DIR
+    if not (finalisation_dir(checkpoint) / RECORD).exists() or target.exists():
+        return False
+    if Path(work).exists():
+        try:
+            Path(work).rename(target)
+        except OSError:
+            log.warning("Could not keep the staged release %s at %s; it is kept where it is, "
+                        "which the checkpoint's record names", work, target)
+    return True
+
+
 def adopting(checkpoint: Path, work: Path) -> None:
     """Record ``work`` as where the staged release is going, before it is moved there
     (`OpenGWASDBStore.staging`'s ``on_adopt``): a kill on either side of the move leaves it
@@ -669,24 +690,17 @@ class Finalisation:
 
     @contextmanager
     def retained(self) -> Iterator[None]:
-        """On any exception, keep the staged release in the checkpoint once the run has begun
-        its record (`STAGED_DIR`), and leave the staging context nothing to discard; before,
-        there is nothing a resume could reuse, and the staging discards it as it always has.
-        (`OpenGWASDBStore.staging`'s ``retain_on_failure_to`` retains unconditionally, and
-        would make a checkpoint of a run refused before it claimed one.) A resumed record is
-        adopted first (`_open`), so a refusal of it keeps the staged release too."""
+        """On any exception, keep the staged release once the run has begun its record
+        (`hand_back`), and leave the staging context nothing to discard; before, there is
+        nothing a resume could reuse, and the staging discards it as it always has. A resumed
+        record is adopted first (`_open`), so a refusal of it keeps the staged release too.
+        The staging hands back what fails after this, its commit (`OpenGWASDBStore.staging`'s
+        ``hand_back``)."""
         try:
             self._open()
             yield
         except BaseException:
-            if self.started and self.work.exists():
-                target = self.checkpoint / STAGED_DIR
-                try:
-                    if target.exists():
-                        shutil.rmtree(target)
-                    self.work.rename(target)
-                except OSError:
-                    log.warning("Could not keep the staged release %s at %s", self.work, target)
+            hand_back(self.checkpoint, self.work)
             raise
 
     def publishing(self) -> None:

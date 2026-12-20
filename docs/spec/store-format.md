@@ -3631,7 +3631,11 @@ checkpoint is spelt, is refused at once. The lock goes with its holder's process
 the last of the forked workers that could still write; its holder removes the file as it
 lets go. A
 checkpoint whose release was published but not removed is refused as spent. The release is
-published only by the staging commit, whole, and holds nothing of the record.
+published only by the staging commit, whole, and holds nothing of the record. Once the record
+is begun, a failure anywhere -- the commit's included, as when another release was
+published at the destination meanwhile -- keeps the staged release: moved into the
+checkpoint, or, where that move fails, left where the record names it; it is never
+deleted.
 `complete-hybrid` refuses to start
 where that checkpoint exists: resume it, or discard it with `--overwrite`. A completion
 claims its checkpoint by renaming a staged directory that already holds `build_params.json`

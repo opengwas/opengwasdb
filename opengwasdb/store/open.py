@@ -846,7 +846,8 @@ def _commit_staged_release(
 
 @contextmanager
 def _staged_directory(
-    dst: Path, *, overwrite: bool, retain_to: Path | None, what: str
+    dst: Path, *, overwrite: bool, retain_to: Path | None, what: str,
+    hand_back: Callable[[Path], bool] | None = None,
 ) -> Iterator[Path]:
     """The isolation/publication window both staging seams share (ADR 0043).
 
@@ -854,7 +855,8 @@ def _staged_directory(
     on a clean exit commits it under the parent-directory lock.  Any
     ``BaseException`` -- from the body or from the commit -- discards this
     invocation's work directory (moving it to `retain_to` when a checkpointed
-    build asked for that) and re-raises.
+    build asked for that) and re-raises; unless ``hand_back``, told the work
+    directory first, says it has taken it (`_discard_unless_handed_back`).
     """
     if dst.exists() and not overwrite:
         raise DestinationExistsError(f"output path already exists: {dst}")
@@ -863,15 +865,27 @@ def _staged_directory(
     try:
         yield work
     except BaseException:
-        _discard_staging_work_dir(work, retain_to)
+        _discard_unless_handed_back(work, retain_to, hand_back)
         raise
     try:
         _commit_staged_release(dst, work, overwrite=overwrite, what=what)
     except BaseException:
         # `work` is still there exactly when the swap did not complete; if it
         # did, it has been renamed to `dst` and this is a no-op.
-        _discard_staging_work_dir(work, retain_to)
+        _discard_unless_handed_back(work, retain_to, hand_back)
         raise
+
+
+def _discard_unless_handed_back(
+    work: Path, retain_to: Path | None, hand_back: Callable[[Path], bool] | None,
+) -> None:
+    """Discard (or retain) a failed invocation's ``work`` as `_discard_staging_work_dir`
+    does, unless ``hand_back`` takes it: a caller whose own record names the release it
+    holds keeps it there, or moves it, and the staging never deletes it. A hand-back that
+    raises leaves ``work`` where it is."""
+    if hand_back is not None and hand_back(work):
+        return
+    _discard_staging_work_dir(work, retain_to)
 
 
 @dataclass(frozen=True)
@@ -1006,6 +1020,7 @@ class OpenGWASDBStore(StoreRelease):
         adopt: Path | None = None,
         on_adopt: Callable[[Path], None] | None = None,
         retain_on_failure_to: Path | None = None,
+        hand_back: Callable[[Path], bool] | None = None,
     ) -> Iterator[StagedRelease]:
         """Construct a release atomically at ``dest_path``.
 
@@ -1035,11 +1050,14 @@ class OpenGWASDBStore(StoreRelease):
         instead of deleting it. Both are renames, so the path must be on this
         filesystem; each defaults to ``None``, preserving every existing
         caller's behaviour. ``on_adopt`` is told the work directory before ``adopt`` is
-        renamed into it (`_adopt_staging_work_dir`).
+        renamed into it (`_adopt_staging_work_dir`). ``hand_back`` is offered the work
+        directory on any failure, the commit's included, before it is discarded; it returns
+        True once it has taken it (`_discard_unless_handed_back`).
         """
         dst = Path(dest_path)
         with _staged_directory(
-            dst, overwrite=overwrite, retain_to=retain_on_failure_to, what="release"
+            dst, overwrite=overwrite, retain_to=retain_on_failure_to, what="release",
+            hand_back=hand_back,
         ) as work:
             if adopt is not None:
                 _adopt_staging_work_dir(work, Path(adopt), on_adopt)

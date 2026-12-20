@@ -1498,15 +1498,68 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
     manifest.write_bytes(kept)
     assert _checkpoint_bytes(checkpoint) == before
 
-    with monkeypatch.context() as spent:
-        spent.setattr(hybrid_complete._ResumedPass, "published",
-                      lambda self: (_ for _ in ()).throw(RuntimeError("killed in published")))
-        with pytest.raises(RuntimeError, match="killed in published"):
-            resume_hybrid_completion(checkpoint)
+    _keeps_a_finished_release_its_commit_failed(checkpoint, dst, monkeypatch)
+    # Killed the moment its commit has swapped the release in, before its checkpoint goes.
+    import opengwasdb.store.open as store_open
+
+    _hard_killed(checkpoint, store_open, "_commit_staged_release")
     _same_hybrid_release(straight, dst)
     assert (record_dir / "publishing.json").exists()
     with pytest.raises(FileExistsError, match="it was published, and the checkpoint is spent"):
         resume_hybrid_completion(checkpoint)
+    _same_hybrid_release(straight, dst)
+    assert list(dst.parent.glob(f".{dst.name}.tmp.*")) == []
+
+
+def _keeps_a_finished_release_its_commit_failed(
+    checkpoint: Path, dst: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resume whose adoption, or whose commit, fails keeps the staged release (#594
+    review): adopting it raising leaves it in the checkpoint; another release published at
+    the destination meanwhile refuses the commit, and an error in the commit before its swap,
+    each hand it back to the checkpoint, the destination as it was; a kill once the record
+    says what it is publishing leaves it beside the destination, where the record names it.
+    Each time the next resume finds it."""
+    import opengwasdb.store.open as store_open
+    from opengwasdb.completion import hybrid_checkpoint
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+
+    staged = checkpoint / "staged"
+
+    def failing(module: Any, name: str, error: BaseException) -> None:
+        def fails(*a: Any, **k: Any) -> Any:
+            raise error
+
+        with monkeypatch.context() as patched:
+            patched.setattr(module, name, fails)
+            with pytest.raises(type(error)):
+                resume_hybrid_completion(checkpoint)
+        assert (staged / "dense" / "manifest.json").is_file(), f"kept after {name}"
+        assert list(dst.parent.glob(f".{dst.name}.tmp.*")) == [] and not dst.exists()
+
+    failing(hybrid_complete, "adopting", OSError("adopting failed"))
+    failing(store_open, "_commit_staged_release", KeyboardInterrupt())
+    assert (staged / "manifest.json").is_file(), "the commit's: the Hybrid finished"
+    interloper = dst / "manifest.json"
+
+    real_commit = store_open._commit_staged_release
+
+    def lost_race(*a: Any, **k: Any) -> Any:
+        dst.mkdir()  # another release published at the destination while this one finished
+        interloper.write_text("{}")
+        return real_commit(*a, **k)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store_open, "_commit_staged_release", lost_race)
+        with pytest.raises(FileExistsError, match="another process published"):
+            resume_hybrid_completion(checkpoint)
+    assert (staged / "manifest.json").is_file() and interloper.read_text() == "{}"
+    shutil.rmtree(dst)
+    _hard_killed(checkpoint, hybrid_checkpoint.Finalisation, "publishing")
+    record = json.loads((checkpoint / "finalisation" / "record.json").read_text())
+    assert not staged.exists() and not dst.exists()
+    assert (dst.parent / record["work"] / "manifest.json").is_file()
 
 
 def test_a_resumed_hybrid_completion_keeps_what_it_left_uncompleted_by_name(
