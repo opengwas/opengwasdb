@@ -1624,6 +1624,23 @@ the control's are unchanged. Overlapping band-worker wall time, summed over band
 tree RSS rose by 0.04-0.08 GiB at one worker and 0.04-0.22 GiB at two (largest 2.69 GiB);
 peak scratch at most 97 MiB; the longest invocation 169 s.
 
+**#593's bounded Overflow pass** (20 Dec). A Hybrid completion now decodes its Overflow
+once, in windows: the largest stored N, and a legacy source's (no recorded floors)
+Overflow MAF floors, are taken in that decode, and the decoded columns and placed
+crossovers go to files under the staged release (`.overflow-scratch`, about 24 bytes an
+association and 24 a crossover, removed before publication and by a resume's fresh
+staging) rather than staying in memory through the LD fit. `counting_source_reads(source)`
+counts a source's cells read by component (`overflow`, `dense`, root), plane and phase
+(`READ_PHASES`); the tests hold a modern and a legacy source to one Overflow decode, and
+the Dense grid floor pass to legacy sources only. A diagnostic run of 6f43c7e1 (one
+repetition, every world at one and two workers, BLAS at one thread, load 14-43; not a
+protocol run and not compared) reproduced every frozen reference at both worker counts,
+peak tree RSS at most 2.65 GiB, scratch at most 77 MiB, the longest invocation 158 s.
+Its source reads on sparse at two workers: each Overflow association plane once in the
+decode (`variant_index` twice inside the Store Reader's decode), the Overflow's per-variant
+`eaf_baseline` once more for the shared tables, and the Dense `n` grid once for its largest
+N (5,990,688 cells). The 18-run comparison is left to a quiet slot.
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
 including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
