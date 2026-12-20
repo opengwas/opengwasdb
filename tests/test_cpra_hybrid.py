@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1436,7 +1437,7 @@ def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
     assert not dst.exists() and (checkpoint / "staged" / "manifest.json").is_file()
     finished = checkpoint / "staged" / "manifest.json"
     os.utime(finished, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-    _refuses_a_finished_resume(checkpoint, dst, monkeypatch)
+    _refuses_a_finished_resume(checkpoint, dst, src, monkeypatch)
     _survives_kills_as_it_adopts(checkpoint, dst, src)
 
     runs = counting(monkeypatch, dense_complete, "_run_completion")
@@ -1586,15 +1587,35 @@ def _refused_from_a_checkout(
     return error
 
 
+def _refuses_a_damaged_source_overflow(
+    src: Path, refused: Callable[[str], None],
+) -> None:
+    """The source's Overflow SE shard truncated to two bytes, its mtime kept, then gone: each
+    refused by name (``refused``, given the message) before anything recorded is reused,
+    as a fresh completion refuses the shard, then put back as it was (#594 review). The
+    record holds what the run that began it found of the source's files outside its Dense
+    Component; nothing is decoded to check it."""
+    shard = src / "data.zarr" / "ragged" / "se" / "c" / "0"
+    kept, stamp = shard.read_bytes(), shard.stat()
+    assert len(kept) > 2, "fixture: a shard to truncate"
+    shard.write_bytes(kept[:2])
+    os.utime(shard, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    refused("data.zarr/ragged/se/c/0, which the source held at")
+    shard.unlink()
+    refused("data.zarr/ragged/se/c/0, which the source held at")
+    shard.write_bytes(kept)
+    os.utime(shard, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+
 def _refuses_a_finished_resume(
-    checkpoint: Path, dst: Path, monkeypatch: pytest.MonkeyPatch,
+    checkpoint: Path, dst: Path, src: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A checkpoint whose record holds the Hybrid finished, its publication all that is left,
     is refused by name, each put back after, the destination untouched and the staged
     release kept (#594): another package version; an Analysis left Observed-Only, or a
     recorded sample size, unlike what the record was made under; a record without a binding
     the resume does not make again (`DERIVED_BINDINGS`); a data file away from the manifest
-    truncated, or gone."""
+    truncated, or gone; the source's Overflow damaged since the run read it."""
     import opengwasdb.version
     from opengwasdb.completion.hybrid_checkpoint import FinalisationRefused
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
@@ -1610,6 +1631,7 @@ def _refuses_a_finished_resume(
     # Its checkout switched to other code, the installed version unchanged (#594 review).
     _refused_from_a_checkout(checkpoint, dst, checkpoint.parent / "checkout", revised=True,
                              naming="implementation")
+    _refuses_a_damaged_source_overflow(src, refused)
     params_path = checkpoint / "build_params.json"
     params = params_path.read_bytes()
     for key, value in (
@@ -1711,7 +1733,7 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
     marker.write_bytes(kept)
     record = (record_dir / "record.json").read_bytes()
     (record_dir / "record.json").write_text(json.dumps({**json.loads(record), "format": 0}))
-    refused(FinalisationRefused, "record is format 0; this version reads 1")
+    refused(FinalisationRefused, "record is format 0; this version reads 2")
     (record_dir / "record.json").write_bytes(record)
     holder = RunLock(checkpoint)
     holder.acquire()
@@ -1728,6 +1750,7 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
     refused(ValueError, "records source_identity=")
     manifest.write_bytes(kept)
     assert _checkpoint_bytes(checkpoint) == before
+    _refuses_a_damaged_source_overflow(src, partial(refused, FinalisationRefused))
 
     _keeps_a_finished_release_its_commit_failed(checkpoint, dst, monkeypatch)
     # Killed the moment its commit has swapped the release in, before its checkpoint goes.

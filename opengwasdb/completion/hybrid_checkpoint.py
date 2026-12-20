@@ -34,7 +34,13 @@ sample sizes and observed MAF floors, the panel, the Byte Genome, the dbSNP file
 Overflow's decode, which those checks read, the completed axis and the crossovers' placement,
 which are held in memory only: `Finalisation.require_bindings` holds what they give to what
 the record bound (`bindings`), so a resume against another source, panel, reference N,
-exclusion or algorithm is refused before any unit is reused.
+exclusion or algorithm is refused before any unit is reused. The algorithm is the code itself
+(`implementation`), not only the installed version, which an editable checkout keeps across
+a switch. A resume whose record holds the Hybrid finished decodes no Overflow unless its
+source records no floors (#568); every resume first holds the source's files outside its
+Dense Component -- the Overflow's shards among them -- by `stat` to what the run that began
+the record found of them before it read any (`SOURCE`), so a shard truncated, replaced or
+gone since is refused by name, the finished release's publication included.
 
 **Where the staged release is.** In a run, where `OpenGWASDBStore.staging` put it, beside the
 destination; the record names it (`work`). Interrupted by an exception, it is moved into the
@@ -75,8 +81,11 @@ from opengwasdb.store.open import staging_work_dir
 log = logging.getLogger(__name__)
 
 #: The record's own format. A resume refuses a record of another format, or one written by
-#: another package version (`require_bindings`), before anything in it is reused.
-FINALISATION_FORMAT = 1
+#: another package version or other code (`require_bindings`), before anything in it is
+#: reused. 2: the record holds what it found of its source (`SOURCE`) and binds the code
+#: (`implementation`); a format 1 record is refused, and resumes from its LD blocks once
+#: its `finalisation/` and `staged/` are removed.
+FINALISATION_FORMAT = 2
 
 #: Where the record is, in the checkpoint.
 FINALISATION_DIR = "finalisation"
@@ -87,6 +96,13 @@ RECORD = "record.json"
 #: The Overflow's decoded columns, which every run writes afresh in its staged release
 #: (`hybrid.complete._overflow_scratch`): never recorded, never reused.
 SCRATCH = ".overflow-scratch"
+#: The record's file of what the run that began it found of its source (`source_listing`).
+SOURCE = "source.json"
+#: The source's Dense Component, which the Dense pass's own checks hold (#569), not `SOURCE`.
+_SOURCE_DENSE = "dense"
+#: The source's manifest, which a checkpoint holds by its SHA-256 (`source_identity`), so a
+#: byte-identical rewrite of it is the same source: not `SOURCE`'s.
+_SOURCE_MANIFEST = "manifest.json"
 
 _BANDS = "bands"
 _BEFORE = "before"
@@ -159,6 +175,9 @@ class Ledger:
     bands_written: int = 0
     checked_files: int = 0
     checked_bytes: int = 0
+    #: The source's files a resume held to the record (`SOURCE`) by `stat`, and their bytes.
+    source_checked_files: int = 0
+    source_checked_bytes: int = 0
     reread_bytes: int = 0
     discarded_files: int = 0
     discarded_bytes: int = 0
@@ -430,14 +449,35 @@ def _listing(work: Path) -> dict[str, list[int]]:
     return out
 
 
+def source_listing(source: Path) -> dict[str, list[int]]:
+    """Every file of the source release at ``source`` outside its Dense Component -- its
+    Ragged Overflow and the shared axis, which a Hybrid completion decodes -- but its
+    manifest, held by its digest, by its path there, with its size and mtime: what a record
+    holds of its source (`SOURCE`), and a resume checks by `stat`, decoding nothing (#594
+    review)."""
+    out: dict[str, list[int]] = {}
+    for root, dirs, files in os.walk(source):
+        if Path(root) == Path(source):
+            dirs[:] = [d for d in dirs if d != _SOURCE_DENSE]
+            files = [f for f in files if f != _SOURCE_MANIFEST]
+        for name in files:
+            info = (Path(root) / name).stat()
+            out[(Path(root) / name).relative_to(source).as_posix()] = [
+                info.st_size, info.st_mtime_ns]
+    return out
+
+
 class Finalisation:
     """The record of one Hybrid completion's finalisation, in its ``checkpoint``, for the
-    staged release at ``work`` (#594). Held by one run; see the module's account."""
+    staged release at ``work`` (#594), completing ``source``. Held by one run; see the
+    module's account."""
 
-    def __init__(self, checkpoint: Path, work: Path, lock: RunLock) -> None:
+    def __init__(self, checkpoint: Path, work: Path, lock: RunLock,
+                 source: Path | None = None) -> None:
         self.checkpoint = Path(checkpoint)
         self.work = Path(work)
         self.lock = lock
+        self.source = source
         self.dir = finalisation_dir(self.checkpoint)
         self.ledger = Ledger()
         LAST_LEDGER[:] = [self.ledger]
@@ -446,14 +486,51 @@ class Finalisation:
         #: replays; a first run's units have nothing to put back.
         self.resumed = self.started
         self._restored: str | None = None
+        #: What a first run finds of its source, before it reads any of it, which its
+        #: record holds once begun (`begin`).
+        self._source = None if source is None or self.resumed else source_listing(source)
 
     def _open(self) -> None:
-        """Adopt a recorded finalisation: its markers read, the decoded Overflow an
-        interrupted run left removed, and the unit it was in put back (`_restore_pending`)."""
+        """Adopt a recorded finalisation: its markers read, its source held to what the run
+        that began it found (`_require_source`), the decoded Overflow an interrupted run left
+        removed, and the unit it was in put back (`_restore_pending`)."""
         if self.resumed:
             shutil.rmtree(self.work / SCRATCH, ignore_errors=True)
             self._load()
+            self._require_source()
             self._restore_pending()
+
+    def _require_source(self) -> None:
+        """Refuse a resume whose source is not as the run that began the record found it,
+        naming the first file that is gone, new, or another size or mtime -- a shard
+        truncated or replaced since -- before anything recorded is reused, a finished
+        release's publication included: the Overflow a finished record holds was decoded
+        from those files, and a resume that publishes decodes none of them (#594 review)."""
+        if self.source is None:
+            return
+        path = self.dir / SOURCE
+        try:
+            recorded: dict[str, list[int]] = read_json(path)
+        except (OSError, ValueError) as exc:
+            raise FinalisationRefused(self.checkpoint, f"{path} cannot be read ({exc})") from exc
+        self.ledger.reread_bytes += path.stat().st_size
+        current = source_listing(self.source)
+        self.ledger.source_checked_files += len(current)
+        self.ledger.source_checked_bytes += sum(size for size, _ in current.values())
+        for name in sorted(set(recorded) | set(current)):
+            if name not in current:
+                why = f"is gone from {self.source}"
+            elif name not in recorded:
+                why = f"is new in {self.source}"
+            elif current[name] != recorded[name]:
+                why = (f"is now {current[name][0]:,} bytes in {self.source} or was rewritten "
+                       "since")
+            else:
+                continue
+            held = f"{recorded[name][0]:,} bytes" if name in recorded else "no such file"
+            raise FinalisationRefused(
+                self.checkpoint,
+                f"{name}, which the source held at {held} when this record was begun, {why}")
 
     # ── the record ────────────────────────────────────────────────────────────
 
@@ -492,6 +569,8 @@ class Finalisation:
         self.dir.mkdir(exist_ok=True)
         if arrays:
             save_npz(self.dir / "dense_merge.npz", **arrays)
+        if self._source is not None:
+            _write_json(self.dir / SOURCE, self._source)
         self._mark("dense_merge", data)
         _write_json(self.dir / RECORD, {
             "format": FINALISATION_FORMAT, "work": self.work.name, "bindings": dict(bindings),
@@ -852,8 +931,9 @@ def band_shard_files(zarr_dir: Path, arrays: Iterable[Any], r0: int, r1: int) ->
 
 
 __all__ = [
-    "FINALISATION_DIR", "FINALISATION_FORMAT", "LAST_LEDGER", "RECORD", "SCRATCH", "STAGED_DIR",
+    "FINALISATION_DIR", "FINALISATION_FORMAT", "LAST_LEDGER", "RECORD", "SCRATCH", "SOURCE",
+    "STAGED_DIR",
     "STAGES", "BandRecords", "Finalisation", "FinalisationRefused", "Ledger", "RunLock", "Stage",
     "band_shard_files", "bindings_digest", "finalisation_dir", "implementation",
-    "recover_staging",
+    "recover_staging", "source_listing",
 ]

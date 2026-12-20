@@ -667,7 +667,7 @@ def _staged_hybrid(
     with OpenGWASDBStore.staging(run.dst, overwrite=run.options.overwrite, adopt=adopt,
                                  on_adopt=on_adopt, hand_back=keep) as staged:
         fin = None if checkpoint is None or lock is None else (
-            Finalisation(checkpoint, staged.path, lock))
+            Finalisation(checkpoint, staged.path, lock, source=run.src))
         # Every pool the run opens is settled, its workers joined, before the staged
         # release is handed back or the destination let go, however the run ends (#594).
         with nullcontext() if fin is None else fin.retained(), owned_pools():
