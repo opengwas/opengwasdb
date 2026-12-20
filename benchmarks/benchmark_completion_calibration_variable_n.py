@@ -27,8 +27,11 @@ import argparse
 import functools
 import hashlib
 import json
+import os
+import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -129,7 +132,6 @@ from opengwasdb.layouts.dense.complete import (
 )
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
-from opengwasdb.model.files import write_atomically
 from opengwasdb.model.ld_panel_files import bound_panel_inputs
 from opengwasdb.store.largest_sample_size import (
     grid_largest_sample_sizes,
@@ -2532,6 +2534,45 @@ def _plan(args: argparse.Namespace, protocol: Protocol) -> dict[str, Any]:
     }
 
 
+def replace_record(out: Path, text: str) -> None:
+    """``out`` replaced by ``text`` whole or not at all, and readable by no one but its owner
+    until whole: staged in a file of a unique name beside it, created owner-only (0600,
+    `tempfile.mkstemp`) before its first byte, flushed, then given ``out``'s mode and, where
+    the process may set it, its group (a new report, the mode a plain write would give),
+    and renamed over it. A write that fails before the rename (a full disk, a file-size
+    limit) removes the stage and raises, ``out`` and the records in it as they were
+    (protocol §10's partial record)."""
+    old = out.stat() if out.exists() else None
+    fd, name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".writing", dir=out.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if old is not None and old.st_gid != staged.stat().st_gid and (
+                os.geteuid() == 0 or old.st_gid in os.getgroups()):
+            os.chown(staged, -1, old.st_gid)
+        os.chmod(staged, _plain_mode() if old is None else stat.S_IMODE(old.st_mode))
+        os.replace(staged, out)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    directory = os.open(out.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _plain_mode() -> int:
+    """The mode ``open(path, "w")`` gives a new file: 0666 less the process's umask (read by
+    setting it, the only way, and set back at once)."""
+    umask = os.umask(0o077)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
 def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -> None:
     """The command line. ``protocol`` is `PROTOCOL_595`, with its tolerances and bootstrap
     draws; only a test passes another, and none of them is offered on the command line."""
@@ -2581,9 +2622,7 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
             "inputs_sha256": getattr(args, "inputs_sha256", None),
             **body,
         }
-        # Staged beside it and renamed over it: a write that fails part-way (a full disk,
-        # a file-size limit) leaves the last record whole and raises (protocol §10).
-        write_atomically(args.out, strict_json(record) + "\n")
+        replace_record(args.out, strict_json(record) + "\n")
         print("wrote", args.out, file=sys.stderr)
 
     if args.command == "evaluate":

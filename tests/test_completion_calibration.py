@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import os
 import select
+import stat
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -3253,47 +3254,41 @@ def test_a_store_that_fails_or_dies_is_named_with_its_error(
                         "pending": ["EAS"]}]
 
 
-@pytest.mark.parametrize("ending", ["aborted", "failed", "complete"])
-def test_a_failed_record_write_keeps_the_last_record_and_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
+def _run_record_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second: dict, out: Path,
+    first: list[bytes], flushed: list[int], on_second: Callable[[], Any] | None = None,
 ) -> None:
-    """The standards review's repro at `85b10d0c`: the command line rewrote its report in
-    place, so a write that failed part-way (there, a file-size limit hit by the abort
-    record) truncated the partial record before it and lost the finished Stores. Through
-    the command line's own writer and `evaluate_stores`, the first Store's record is
-    written; the next write (a Store over its limit, a Store's error, or the run's complete
-    record) is refused by a file-size limit no larger than the first record. The first
-    record survives whole and the write's error reaches the caller."""
+    """The command line's ``evaluate`` through its own record writer and `evaluate_stores`,
+    two spawned stand-in Stores, EUR then ``second``, writing ``out`` under umask 022;
+    ``on_second``, if given, entered as a context around every write after the first. Kept
+    in ``first``, the first record's bytes; in ``flushed``, the mode of each regular file
+    flushed to disk, read once every byte of it was written (`os.fsync`)."""
+    import contextlib
     import dataclasses
-    import errno
-    import json
-    import resource
 
     from benchmarks import benchmark_completion_calibration_variable_n as driver
     from benchmarks._variable_n_plan import PROTOCOL_595
     from tests.supervised_jobs import evaluate_as_labelled
 
-    second = {"aborted": {"label": "EAS", "hang": 25.0},
-              "failed": {"label": "EAS", "raise": "no such column"},
-              "complete": {"label": "EAS"}}[ending]
     protocol = dataclasses.replace(PROTOCOL_595, store_hours=1 / 3600)
-    out = tmp_path / "result.json"
-    first: list[bytes] = []
-    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    real_fsync = os.fsync
 
-    def limited() -> None:  # only the write under test, never a Store's process
-        resource.setrlimit(resource.RLIMIT_FSIZE, (len(first[0]), hard))
+    def fsync(fd: int) -> None:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISREG(mode):
+            flushed.append(stat.S_IMODE(mode))
+        real_fsync(fd)
+
+    def later() -> Any:
+        return on_second() if on_second else contextlib.nullcontext()
 
     real_stores, real_evaluate = driver.evaluate_stores, driver._evaluate
 
     def stores(entries: Any, job: Any, hours: float, partial: Any) -> dict:
         def write(body: dict) -> None:
             if first:
-                limited()
-                try:
+                with later():
                     partial(body)
-                finally:
-                    resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
                 return
             partial(body)
             first.append(out.read_bytes())
@@ -3302,7 +3297,7 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
 
     def evaluate(*args: Any) -> dict:
         done = real_evaluate(*args)
-        limited()  # the complete record's write, after every Store has finished
+        stack.enter_context(later())  # the complete record's write, every Store finished
         return done
 
     monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
@@ -3310,19 +3305,124 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
                         lambda *_: {"stores": [{"label": "EUR"}, second]})
     monkeypatch.setattr(driver, "evaluate_stores", stores)
     monkeypatch.setattr(driver, "_evaluate", evaluate)
+    monkeypatch.setattr(os, "fsync", fsync)
+    umask = os.umask(0o022)
     try:
-        with pytest.raises(OSError) as raised:
+        with contextlib.ExitStack() as stack:
             driver.main(["evaluate", "--plan", str(tmp_path / "plan.json"),
                          "--plan-sha256", "0" * 64, "--out", str(out)], protocol)
     finally:
-        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
-    assert raised.value.errno == errno.EFBIG, "fixture: the write itself was refused"
+        left = os.umask(umask)
+    assert left == 0o022, "the writer left the process's umask changed"
+
+
+@pytest.mark.parametrize("ending", ["aborted", "failed", "complete", "renamed"])
+def test_a_failed_record_write_keeps_the_last_record_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
+) -> None:
+    """The standards review's repro at `85b10d0c`: the command line rewrote its report in
+    place, so a write that failed part-way (there, a file-size limit hit by the abort
+    record) truncated the partial record before it and lost the finished Stores. Through
+    the command line's own writer and `evaluate_stores`, the first Store's record replaces
+    an owner-only report; the next write (a Store over its limit, a Store's error, or the
+    run's complete record) is refused part-way by a file-size limit no larger than the
+    first record, or, whole, at its rename. The first record survives whole and still
+    owner-only, the write's error reaches the caller, and nothing of the refused record is
+    left beside it. The reviews at `864591a5`: the staged record was written world-readable
+    under umask 022 before the report's mode was applied, and left there on a failure."""
+    import contextlib
+    import errno
+    import json
+    import resource
+
+    second = {"aborted": {"label": "EAS", "hang": 25.0},
+              "failed": {"label": "EAS", "raise": "no such column"},
+              "complete": {"label": "EAS"}, "renamed": {"label": "EAS"}}[ending]
+    folder = tmp_path / "out"
+    folder.mkdir()
+    out = folder / "result.json"
+    out.write_text("an earlier, private report\n")
+    out.chmod(0o600)
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    sized: list[int] = []
+
+    @contextlib.contextmanager
+    def refused() -> Iterator[None]:  # only the write under test, never a Store's process
+        if ending == "renamed":
+            real = os.replace
+
+            def replace(src: Any, dst: Any) -> None:
+                sized.append(os.stat(src).st_size)
+                raise OSError(errno.EXDEV, "refused at the rename", str(dst))
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "replace", replace)
+                yield
+            assert os.replace is real
+            return
+        resource.setrlimit(resource.RLIMIT_FSIZE, (out.stat().st_size, hard))
+        try:
+            yield
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+    first: list[bytes] = []
+    with pytest.raises(OSError) as raised:
+        _run_record_cli(tmp_path, monkeypatch, second, out, first, [], refused)
+    expected = errno.EXDEV if ending == "renamed" else errno.EFBIG
+    assert raised.value.errno == expected, "fixture: the write itself was refused"
+    if ending == "renamed":
+        assert sized and sized[0] > out.stat().st_size, "fixture: refused whole, at the rename"
     assert first, "fixture: the first Store's record was written"
     assert out.read_bytes() == first[0]
     kept = json.loads(out.read_text())
     assert kept["stores"] == {"EUR": {"verdict": "EUR"}}
     assert kept["complete"] is False and kept["pending"] == ["EAS"]
     assert kept["command"] == "evaluate" and "aborted" not in kept and "failed" not in kept
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert sorted(p.name for p in folder.iterdir()) == ["result.json"], "a stage was left"
+
+
+@pytest.mark.parametrize(("existing", "regroup"),
+                         [(None, False), (0o600, False), (0o640, False), (0o644, False),
+                          (0o640, True)])
+def test_a_record_is_private_until_whole_then_takes_the_report_s_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: int | None, regroup: bool,
+) -> None:
+    """Under umask 022, each record the command line writes is owner-only (0600) while its
+    bytes are written, whatever the report's own mode, and then has the permissions the
+    report had (a new report, the default a plain write gives: 0644) and, a report in
+    another of the user's groups, that group; nothing is left beside it. Independent
+    expected modes; the review's repro (`864591a5`) flushed a 0644 stage over a 0600
+    report."""
+    import json
+
+    folder = tmp_path / "out"
+    folder.mkdir()
+    out = folder / "result.json"
+    group = None
+    if existing is not None:
+        out.write_text("an earlier report\n")
+        out.chmod(existing)
+    if regroup:
+        others = [g for g in os.getgroups() if g != out.stat().st_gid]
+        if not others:
+            pytest.skip("the user is in one group only: no other group to keep")
+        group = others[0]
+        os.chown(out, -1, group)
+        assert out.stat().st_gid == group, "fixture: the report is in another group"
+    first: list[bytes] = []
+    flushed: list[int] = []
+    _run_record_cli(tmp_path, monkeypatch, {"label": "EAS"}, out, first, flushed)
+    assert first and len(flushed) == 2, "fixture: the partial and the complete record"
+    assert flushed == [0o600, 0o600]
+    final = 0o644 if existing is None else existing
+    assert stat.S_IMODE(out.stat().st_mode) == final
+    if group is not None:
+        assert out.stat().st_gid == group
+    done = json.loads(out.read_text())
+    assert done["complete"] is True and set(done["stores"]) == {"EUR", "EAS"}
+    assert sorted(p.name for p in folder.iterdir()) == ["result.json"]
 
 
 def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -> None:

@@ -1427,10 +1427,13 @@ non-zero. A Store that fails is named with its error (`failed`) and the error ra
 parent as itself, the child's traceback a note; a process that ends with no result is a
 `StoreFailed` naming its exit code, as is a result the parent cannot read. The group is
 killed before its leader is reaped, so no signal reaches a reused process id. Only a run that finishes writes `complete: true`. Each
-record replaces the last atomically (`opengwasdb.model.files.write_atomically`: staged as
-`.<out>.writing` beside `--out`, flushed, then renamed over it), so a write that fails
-part-way, on a full disk or a file-size limit, leaves the last whole record in place and
-raises; what it leaves staged is never a record and the next write replaces it. Each
+record, of every command, replaces the last whole or not at all (`replace_record`): it is
+staged beside `--out` in a file of a unique name created owner-only (0600) before its first
+byte, flushed, given the mode and, where the user may set it, the group `--out` had (a new
+`--out`, the mode a plain write gives under the umask), and renamed over it. A write that
+fails before the rename, on a full disk or a file-size limit, removes the stage and
+raises, the last whole record in place, so no part of a record is ever readable by more
+than `--out` allows. Each
 Store's process imports the harness afresh, a few seconds against an evaluation's hour.
 
 `replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the
