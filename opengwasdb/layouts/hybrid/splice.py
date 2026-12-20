@@ -292,11 +292,15 @@ class PlannedProvenance:
     """One manifest's provenance join, planned (#597): what SOURCE's manifest and the
     Increment's held when it was planned, and the provenance the splice writes from them,
     its per-Analysis lists filtered to the kept and the added appended (§4). The writer
-    writes this, and only while both inputs still hold what it was planned from."""
+    writes this, and only while both inputs still hold what it was planned from: their
+    whole manifests as planned (`source_manifest`, `increment_manifest`), which the splice
+    holds them to again before it publishes (`_require_unchanged_inputs`)."""
 
     source: Mapping[str, Any]
     increment: Mapping[str, Any] | None
     spliced: Mapping[str, Any]
+    source_manifest: Mapping[str, Any]
+    increment_manifest: Mapping[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -559,16 +563,19 @@ def _planned_provenance(
 
     planned = {}
     for name in (ROOT_MANIFEST, DENSE_MANIFEST):
-        held = copy.deepcopy(_manifest(plan.source / name).get("provenance", {}))
+        source_manifest = _manifest(plan.source / name)
+        held = copy.deepcopy(source_manifest.get("provenance", {}))
         spliced = _kept_provenance(held, plan, set(plan.kept_ids))
-        added = None
+        added = increment_manifest = None
         if plan.add is not None:
-            added = copy.deepcopy(_manifest(plan.add.path / name))
+            increment_manifest = _manifest(plan.add.path / name)
+            added = copy.deepcopy(increment_manifest)
             spliced = _added_provenance(spliced, plan, Path(name), added)
         else:
             omit_undeclared_policies(spliced)
         planned[name] = PlannedProvenance(
-            held, None if added is None else added.get("provenance", {}), spliced)
+            held, None if added is None else added.get("provenance", {}), spliced,
+            source_manifest, increment_manifest)
     _refuse_unevidenced(plan, source_rows, planned[ROOT_MANIFEST].spliced)
     return planned
 
@@ -2422,7 +2429,13 @@ def _require_executable_plan(plan: SplicePlan, inputs: PostInputs) -> None:
         raise SpliceError(f"{plan.source}: format 0.4.0 splice requires --byte-genome and --dbsnp")
 
 
-def _require_unchanged_cpra_inputs(plan: SplicePlan, cpra: CpraSpliceReferences | None) -> None:
+def _require_unchanged_inputs(plan: SplicePlan, cpra: CpraSpliceReferences | None) -> None:
+    """The last check before the splice publishes, at every format: each input's manifests
+    still the manifests it was planned from (`PlannedProvenance`), so a fact recorded in
+    either once it was read (`amend_provenance`, `set_manifest_entry`), its proof deferred
+    or not, refuses the splice, never publishes without it (#597); then, at 0.4.0, the
+    reference files unchanged and each input's whole fingerprint."""
+    _require_planned_manifests(plan)
     if cpra is None:
         return
     try:
@@ -2433,6 +2446,20 @@ def _require_unchanged_cpra_inputs(plan: SplicePlan, cpra: CpraSpliceReferences 
         raise SpliceError(f"{plan.source}: SOURCE's fingerprint changed during the splice")
     if plan.add is not None and release_fingerprint(plan.add.path) != plan.add.fingerprint:
         raise SpliceError(f"{plan.add.path}: the Increment's fingerprint changed during the splice")
+
+
+def _require_planned_manifests(plan: SplicePlan) -> None:
+    """Each input's manifests as they were planned (`PlannedProvenance`), or refused."""
+    for name, planned in plan.provenance.items():
+        if _manifest(plan.source / name) != planned.source_manifest:
+            raise _changed_input("SOURCE", name)
+        if plan.add is not None and _manifest(plan.add.path / name) != planned.increment_manifest:
+            raise _changed_input("the Increment", name)
+
+
+def _changed_input(side: str, name: str) -> SpliceError:
+    return SpliceError(f"{side}'s {name} changed after the splice was planned: it publishes "
+                       "the release it planned, or nothing (#597)")
 
 
 def _cpra_lineage(plan: SplicePlan, references: CpraSpliceReferences) -> dict[str, Any]:
@@ -2491,7 +2518,7 @@ def splice_release(
             plan, staged.path, destination_path, ReleaseIdentity(plan.store_id, release_id),
             inputs, n_workers, phases,
         )
-        _require_unchanged_cpra_inputs(plan, inputs.cpra)
+        _require_unchanged_inputs(plan, inputs.cpra)
     report = {
         **plan.as_dict(), "release_id": release_id, "destination": str(destination_path),
         "added_analyses": added, "proof": proof, "validate": verdict, "post_steps": post,
@@ -2543,7 +2570,7 @@ def prove_staged(
         proof = prove_splice(plan, destination_path, identity)
     with phases.phase("validate"):
         verdict = _validated(destination_path, inputs, n_workers)
-    _require_unchanged_cpra_inputs(plan, inputs.cpra)
+    _require_unchanged_inputs(plan, inputs.cpra)
     report = {
         **plan.as_dict(), "release_id": identity.release_id,
         "destination": str(destination_path), "proof": proof, "validate": verdict,

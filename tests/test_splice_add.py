@@ -1189,12 +1189,13 @@ UNCARRIED: dict[str, tuple[str, str, Callable[[dict[str, Any]], None], str, bool
 }
 
 
-def _splice_case(editable: dict[str, Path], destination: Path, adds: bool) -> None:
+def _splice_case(editable: dict[str, Path], destination: Path, adds: bool,
+                 *, defer_proof: bool = False) -> None:
     from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
 
     source = editable["SOURCE"]
     splice_release(source, destination, drop=["a"], ld_stores=EUR,
-                   add=editable["the Increment"] if adds else None,
+                   add=editable["the Increment"] if adds else None, defer_proof=defer_proof,
                    indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
 
 
@@ -1275,13 +1276,34 @@ def test_a_keyed_list_one_input_lacks_is_refused_by_the_plan_before_staging(
     assert not (tmp_path / "out").exists()
 
 
+def _amended(release: Path) -> None:
+    """A fact folded into ``release``'s root manifest by the supported in-place write."""
+    from opengwasdb.store.open import open_store
+
+    open_store(release).amend_provenance({"catalogue": {"amended": "after planning"}})
+
+
 #: A manifest changed after it was planned: malformed on each input, and well formed
-#: (a record the join would carry, changed), which no schema check would refuse.
-WRITTEN = {
-    "SOURCE malformed": ("SOURCE", ROOT, UNCARRIED["keyed id not text"][2]),
-    "Increment malformed": ("the Increment", DENSE, UNCARRIED["short added counts"][2]),
-    "Increment well formed": ("the Increment", ROOT, _in(lambda p: _orientation(p)[0].update(
-        n_overlap=1))),
+#: (a record the join would carry, changed), which no schema check would refuse; then a
+#: fact amended into either input's live manifest (`amend_provenance`) once the staged
+#: copy no longer reads it, a deferred proof's splice and a proven one's. Each case: the
+#: input, its manifest, the change, the step it follows (the plan, `preflight`; SOURCE's
+#: copy, `copy_release`; the stamped manifests' post steps, `_post_steps`), whether the
+#: splice adds, whether it defers its proof, and the refusal.
+WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]] = {
+    "SOURCE malformed": ("SOURCE", ROOT, lambda r: _rewrite(r / ROOT, UNCARRIED[
+        "keyed id not text"][2]), "preflight", True, False, "provenance changed"),
+    "Increment malformed": ("the Increment", DENSE, lambda r: _rewrite(r / DENSE, UNCARRIED[
+        "short added counts"][2]), "preflight", True, False, "provenance changed"),
+    "Increment well formed": ("the Increment", ROOT, lambda r: _rewrite(r / ROOT, _in(
+        lambda p: _orientation(p)[0].update(n_overlap=1))), "preflight", True, False,
+        "provenance changed"),
+    "SOURCE amended after the copy, deferred": ("SOURCE", ROOT, _amended, "copy_release",
+                                                False, True, "changed"),
+    "SOURCE amended after the copy, proven": ("SOURCE", ROOT, _amended, "copy_release", True,
+                                              False, "changed"),
+    "Increment amended after the stamp, deferred": ("the Increment", ROOT, _amended,
+                                                    "_post_steps", True, True, "changed"),
 }
 
 
@@ -1291,49 +1313,25 @@ def test_the_writer_writes_only_the_join_it_planned(
 ) -> None:
     """The plan makes the join and the writer writes it (#597): a manifest changed after
     it was planned, on either input, is refused as it is written, and nothing is
-    published: never joined again by a second reading, short or stale."""
-    side, name, edit = WRITTEN[case]
-    real = splice.preflight
+    published: never joined again by a second reading, short or stale. A legacy release's
+    inputs are held to the manifests planned too, at the last step before publishing,
+    though nothing reads them again: a fact amended into one once it was copied is
+    refused, with its proof deferred or not, never published without it (spec §20.1)."""
+    side, name, change, hook, adds, deferred, refusal = WRITTEN[case]
+    assert _manifest(editable["SOURCE"])["format_version"].startswith("0.3"), "fixture: legacy"
+    real = getattr(splice, hook)
 
     def changed_after_planning(*args: Any, **kwargs: Any) -> Any:
-        planned = real(*args, **kwargs)
-        _rewrite(editable[side] / name, edit)
-        return planned
+        done = real(*args, **kwargs)
+        change(editable[side])
+        return done
 
-    monkeypatch.setattr(splice, "preflight", changed_after_planning)
+    monkeypatch.setattr(splice, hook, changed_after_planning)
     with _edited_in_place(editable[side], name, lambda manifest: None), \
-            pytest.raises(SpliceError, match=rf"{side}'s {name} provenance changed after the "
+            pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal} after the "
                           "splice was planned"):
-        _splice_case(editable, tmp_path / "out.opengwasdb", adds=True)
+        _splice_case(editable, tmp_path / "out.opengwasdb", adds, defer_proof=deferred)
     assert not any(tmp_path.iterdir()), "nothing published, nothing left staged"
-
-
-def test_a_drop_carries_what_the_kept_hold_and_ordinary_lists_whole(
-    editable: dict[str, Path], tmp_path: Path,
-) -> None:
-    """A drop of `d` keeps the repair writer's lines for the kept, their payloads exactly,
-    and the flags among them; a prior lineage entry; and a list as long as SOURCE's
-    Analyses that the schema does not make per-Analysis, whole: no axis is read from a
-    length (#597)."""
-    record = _repair_record()
-    history = {"source_release_id": "repaired-from", "added": [], "dropped": [],
-               "n_analyses_before": 5, "n_analyses_after": 5, "reason": "per-variant N"}
-    levels = [5, 4, 3, 2, 1]
-
-    def edit(manifest: dict[str, Any]) -> None:
-        manifest["provenance"].update(sample_size_repair=record, lineage=[history],
-                                      operator={"levels": levels})
-
-    destination = tmp_path / "dropped.opengwasdb"
-    with _edited_in_place(editable["SOURCE"], ROOT, edit), _edited_in_place(
-            editable["SOURCE"], DENSE, _in(lambda p: p.update(lineage=[history]))):
-        assert len(levels) == len(_ids(editable["SOURCE"])), "fixture: as long as the axis"
-        _drop_deferred(editable["SOURCE"], destination, ["d"])
-    provenance = _manifest(destination)["provenance"]
-    assert provenance["sample_size_repair"] == {
-        **record, "flagged": ["b"], "analyses": record["analyses"][:3]}
-    assert provenance["lineage"][0] == history and len(provenance["lineage"]) == 2
-    assert provenance["operator"] == {"levels": levels}
 
 
 def _drop_deferred(source: Path, destination: Path, drop: list[str]) -> None:

@@ -5439,7 +5439,11 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   `eaf_orientation.analyses` must hold a record for every kept and added Analysis that
   owes one, as `validate` requires (§9.1: `eaf_scope=association` with a recorded
   outcome), or the plan is refused naming the input. The write writes that join, and
-  refuses a manifest of either input changed since it was planned. It prints
+  refuses a manifest of either input changed since it was planned: as it stamps the
+  join, and again as the last step before it publishes, at every format and whether or
+  not its proof is deferred, so a fact recorded in place in either input's manifests
+  (`amend_provenance`, `set_manifest_entry`, §21.4) once the copy was taken refuses the
+  splice and publishes nothing. With `--plan` it prints
   one JSON object without writing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
   `n_before`, `n_after` and `n_removed`), the variants removed, and `phases`, each with
   its `name` and the `work` it will do. Otherwise stdout is one JSON object: the plan's

@@ -26,3 +26,7 @@ splice: replacing or dropping every Analysis that declared one omits the block, 
 block of entries holding only an id and `legacy_absent` was written and validated; each
 kept or added entry must be the whole entry its build writes, and `--plan` refuses one
 whose state its threshold does not allow, or whose counts are not counts.
+A legacy (0.3.x) splice now holds SOURCE's and the Increment's manifests to the ones it
+planned as the last step before publishing, as a 0.4.0 splice's fingerprint check did: a
+fact amended into either input after SOURCE was copied published a release without it,
+with the proof deferred or run.
