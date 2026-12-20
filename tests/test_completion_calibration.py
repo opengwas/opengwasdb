@@ -3059,6 +3059,28 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
 
     refused_outputs(["plan", "--stores", str(stores)], [stores, genome, *inside],
                     [stores, genome])
+    # A private Store whose component links out of it, as a release may (the spec review
+    # at `da8df5e6`: `--out <store>/data.zarr/z/zarr.json` resolved outside the Store and
+    # replaced the array's metadata): refused as given, the linked file untouched. The
+    # same directory reached by its own path, beside the Store, is an ordinary output.
+    private, elsewhere = tmp_path / "private-store", tmp_path / "elsewhere"
+    (private / "data.zarr").mkdir(parents=True)
+    elsewhere.mkdir()
+    (elsewhere / "zarr.json").write_text("{}\n")
+    (private / "data.zarr" / "z").symlink_to(elsewhere)
+    linked = tmp_path / "linked-stores.json"
+    linked.write_text(json.dumps({"stores": [{
+        "label": "EUR", "root": str(private), "ld_dir": str(panel), "byte_genome": str(genome),
+    }]}))
+    component = private / "data.zarr" / "z"
+    assert component.resolve() == elsewhere.resolve(), "fixture: the component links out"
+    refused_outputs(["plan", "--stores", str(linked)],
+                    [component / "zarr.json", component / "result.json"],
+                    [linked, elsewhere / "zarr.json"])
+    assert not (elsewhere / "result.json").exists()
+    with monkeypatch.context() as m, pytest.raises(AssertionError, match="Store work began"):
+        m.setattr(driver, "open_harness", unopened)  # checked and accepted, then opened
+        main(["plan", "--stores", str(linked), "--out", str(elsewhere / "result.json")])
     main(["plan", "--stores", str(stores), "--out", str(plan_path)])
     plan = json.loads(plan_path.read_text())
     assert plan["engine_rev"] == "abc" and plan["protocol"]["name"] == "synthetic"
@@ -3398,7 +3420,8 @@ def _run_record_cli(
 
 
 @pytest.mark.parametrize("ending", ["aborted", "failed", "complete", "renamed", "unsyncable",
-                                    "read-only", "link", "unsynced", "aliased"])
+                                    "read-only", "link", "unsynced", "aliased",
+                                    "linked-component"])
 def test_a_failed_record_write_keeps_the_last_record_and_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
 ) -> None:
@@ -3421,7 +3444,9 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     I/O error) leaves the new record whole in place, its durability uncertain, and reports
     the error; nothing is rolled back. ``--out`` is checked against the run's inputs again
     before each record: a report whose directory is relinked into the plan's Store during
-    the run (``aliased``) is refused there."""
+    the run (``aliased``) is refused there, as is one whose directory is relinked to a
+    Store component that itself links out of the Store (``linked-component``: the spec
+    review at `da8df5e6`), though the path resolves outside it."""
     import contextlib
     import errno
     import json
@@ -3482,6 +3507,20 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
                 folder.unlink()
                 store.rename(folder)
             return
+        if ending == "linked-component":
+            store, elsewhere = tmp_path / "store", tmp_path / "elsewhere"
+            (store / "data.zarr").mkdir(parents=True)
+            folder.rename(elsewhere)
+            (store / "data.zarr" / "z").symlink_to(elsewhere)
+            folder.symlink_to(store / "data.zarr" / "z")
+            try:
+                assert out.resolve() == (elsewhere / "result.json").resolve(), (
+                    "fixture: --out resolves outside the Store")
+                yield
+            finally:
+                folder.unlink()
+                elsewhere.rename(folder)
+            return
         if ending == "unsynced":
             flush = os.fsync
 
@@ -3513,7 +3552,7 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     first: list[bytes] = []
     with pytest.raises((OSError, PlanRefused)) as raised:
         _run_record_cli(tmp_path, monkeypatch, second, out, first, [], refused)
-    if ending == "aliased":
+    if ending in ("aliased", "linked-component"):
         assert isinstance(raised.value, PlanRefused) and "within an input" in str(raised.value)
     else:
         expected = {"renamed": errno.EXDEV, "unsyncable": errno.EACCES,
@@ -3558,6 +3597,11 @@ def test_a_record_is_owner_only_from_its_first_byte_new_or_replacing(
     folder = tmp_path / "out"
     folder.mkdir()
     out = folder / "result.json"
+    # The plan's Store (`_run_record_cli`) has a component linking to the report's
+    # directory: reached by its own path, beside the Store, the report is written at
+    # every check.
+    (tmp_path / "store" / "data.zarr").mkdir(parents=True)
+    (tmp_path / "store" / "data.zarr" / "z").symlink_to(folder)
     if existing is not None:
         out.write_text("an earlier report\n")
         out.chmod(existing)
@@ -3572,6 +3616,8 @@ def test_a_record_is_owner_only_from_its_first_byte_new_or_replacing(
     done = json.loads(out.read_text())
     assert done["complete"] is True and set(done["stores"]) == {"EUR", "EAS"}
     assert sorted(p.name for p in folder.iterdir()) == ["result.json"]
+    assert (tmp_path / "store" / "data.zarr" / "z" / "result.json").read_bytes() == \
+        out.read_bytes(), "fixture: the Store's component links to the report's directory"
 
 
 def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -> None:

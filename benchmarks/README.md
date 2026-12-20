@@ -1442,9 +1442,16 @@ input document is read (and, for `evaluate`, `zscale` and `replay`, verified aga
 sha256), and again before each record replaces it. It is refused (`PlanRefused`) if it is
 one of the inputs that document declares (the document itself, a byte genome, a refit
 table) or lies within one (a Store, a panel's `ld_dir`, a completed release, a probe's
-dumps), compared with links resolved, through a linked parent as well as by its own path:
-a report never replaces what the run reads (protocol §10), as `zscale --out plan.json`
-once replaced the approved plan. An output anywhere else is written as before. It is
+dumps): a report never replaces what the run reads (protocol §10), as `zscale --out
+plan.json` once replaced the approved plan. The paths compared are every path `--out` is
+reached by: as given; each path it becomes as the links along it are followed one at a
+time; and resolved. Each is compared with each input resolved. So `--out`
+is refused when it names a path in a Store even where a component of the Store links out
+of it (a release may hold linked directories), and when a linked parent leads into an
+input. Only `--out`'s own components are examined, never the input trees, so a file
+inside an input reached by a path that enters no input (the target of a Store's linked
+component, named directly) is an ordinary output, as is any other output. More than 40
+links along `--out` is refused (`ELOOP`). It is
 refused as well, before the first Store runs, if its directory cannot be opened, written
 and searched (`EACCES`), or an existing `--out` is one the user may not write (`EACCES`),
 a directory (`EISDIR`) or a symbolic link, FIFO or device (`EINVAL`), which a rename would

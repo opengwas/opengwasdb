@@ -2592,23 +2592,53 @@ def _replay_declared(document: Path, record: Mapping[str, Any]) -> DeclaredInput
 
 def check_destination(out: Path, inputs: DeclaredInputs) -> None:
     """Refuse ``out`` before any Store is opened, and again before each record replaces it:
-    `PlanRefused` if it is, or lies within, one of ``inputs`` (paths compared resolved, so
-    through linked parents as well as by its own path; a report never replaces what the
-    run reads, protocol §10); then as `replace_record` would refuse it, a directory it
-    cannot open, write and search or an existing ``out`` it may not replace
-    (`_refuse_unwritable`)."""
-    targets = {out.parent.resolve() / out.name, out.resolve()}
-    for target in targets:
-        for path in inputs.files:
-            if target == path.resolve():
-                raise PlanRefused(f"--out {out} is an input of this run ({path})")
-        for tree in inputs.trees:
-            if target.is_relative_to(tree.resolve()):
+    `PlanRefused` if any path it is reached by (`_paths_reaching`) is, or lies within, one
+    of ``inputs``, resolved (a report never replaces what the run reads,
+    protocol §10); then as `replace_record` would refuse it, a directory it cannot open,
+    write and search or an existing ``out`` it may not replace (`_refuse_unwritable`).
+    So an ``out`` in a Store is refused even where a component of the Store links out of
+    it, and one reached through a linked parent into an input; the same file reached by a
+    path that enters no input is written. The input trees are never listed."""
+    files = {path.resolve() for path in inputs.files}
+    trees = {tree.resolve() for tree in inputs.trees}
+    for target in _paths_reaching(out):
+        if target in files:
+            raise PlanRefused(f"--out {out} is an input of this run ({target})")
+        for tree in trees:
+            if target.is_relative_to(tree):
                 raise PlanRefused(f"--out {out} lies within an input of this run ({tree})")
     os.close(os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY))
     if not os.access(out.parent, os.W_OK | os.X_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out.parent))
     _refuse_unwritable(out)
+
+
+#: The links one path resolution follows before ``ELOOP`` (Linux's ``MAXSYMLINKS``).
+_MAX_LINKS = 40
+
+
+def _paths_reaching(out: Path) -> set[Path]:
+    """Every absolute path ``out`` is reached by: as given; each path it becomes as the
+    first link along it is followed one step, its target joined to the rest, until no
+    component is a link (a path met twice, a link loop, is followed once); its parent
+    resolved with its own name; and itself resolved. Only ``out``'s own components are
+    examined; more links than the kernel follows (40) is ``ELOOP``, as opening it is."""
+    seen: set[Path] = set()
+    pending = [Path(os.path.abspath(out))]
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        if len(seen) > _MAX_LINKS:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(out))
+        seen.add(path)
+        for k in range(2, len(path.parts) + 1):
+            prefix = Path(*path.parts[:k])
+            if prefix.is_symlink():
+                step = Path(os.path.abspath(prefix.parent / os.readlink(prefix)))
+                pending.append(step.joinpath(*path.parts[k:]))
+                break
+    return seen | {out.parent.resolve() / out.name, out.resolve()}
 
 
 def replace_record(out: Path, text: str) -> None:
