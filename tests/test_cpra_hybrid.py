@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import zarr
 from ogquery.release import open_release
 from typer.testing import CliRunner, Result
 
@@ -997,9 +999,276 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     _resumed(checkpoint)
     assert blocks == [], "the resume runs no block: the pass checkpointed each"
     _same_hybrid_release(straight, dst)
-    # The kill came after the Dense pass had written the crossovers, into a staged release
-    # the kill discarded: the resume writes each once more, into the one it publishes.
-    _each_crossover_written_once(dst, written, builds)
+    # The kill came after the Dense pass had written the crossovers, into the staged release
+    # the checkpoint keeps (#594): the resume writes none again and builds no Dense index.
+    assert (sum(written), builds) == (0, [])
+
+
+def _tiny_dense_shards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Completed Dense planes in two-row shards, one a band: this study's axis in several
+    bands, so a completion can be killed between bands and inside one (#594)."""
+    from reader_constants import set_reader_constant
+
+    import opengwasdb.layouts.dense.complete as dense_complete
+    import opengwasdb.store_reader.layout as layout_module
+
+    set_reader_constant(monkeypatch, layout_module, "DENSE_SHARD_SHAPE", (2, 4))
+    set_reader_constant(monkeypatch, layout_module, "DENSE_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "DEFAULT_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 2)
+
+
+def _interrupted(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], dst: Path, module: Any, name: str,
+    *, after: int = 0, partial: Callable[..., Any] | None = None,
+) -> Any:
+    """Run ``args`` (`complete-hybrid` or `complete-hybrid-resume`) with ``module.name``
+    raising once it has run ``after`` times, as a kill there would -- after ``partial``'s
+    share of its work, where given (a partly written group) -- and return the run's ledger.
+    Nothing is published."""
+    from opengwasdb.completion import hybrid_checkpoint
+
+    real, calls = getattr(module, name), []
+
+    def killed(*a: Any, **k: Any) -> Any:
+        calls.append(1)
+        if len(calls) > after:
+            if partial is not None:
+                partial(real, *a, **k)
+            raise RuntimeError(f"killed in {name}")
+        return real(*a, **k)
+
+    hybrid_checkpoint.LAST_LEDGER.clear()
+    with monkeypatch.context() as kill:
+        kill.setattr(module, name, killed)
+        interrupted = CliRunner().invoke(app, args)
+    assert isinstance(interrupted.exception, RuntimeError), (interrupted.output,
+                                                             interrupted.exception)
+    assert f"killed in {name}" in str(interrupted.exception)
+    assert not dst.exists()
+    return hybrid_checkpoint.LAST_LEDGER[0] if hybrid_checkpoint.LAST_LEDGER else None
+
+
+def _first_plane_only(real: Any, plan: Any, codes: dict[str, Any], r0: int, r1: int) -> None:
+    """A band killed after one plane of its rows is written: a partly written group."""
+    name = sorted(codes)[0]
+    real(plan, {name: codes[name]}, r0, r1)
+
+
+def _first_removal_only(real: Any, owner: Any, stage: str, path: Path) -> None:
+    """The Hybrid's unit killed as it sets a Dense copy aside, the copy moved."""
+    real(owner, stage, path)
+
+
+def _recorded_band_files(checkpoint: Path) -> dict[str, list[int]]:
+    """Every recorded band's files, by path in the staged release, with size and mtime."""
+    files: dict[str, list[int]] = {}
+    for record in sorted((checkpoint / "finalisation" / "bands").glob("band-*.npz")):
+        with np.load(record) as data:
+            files.update(json.loads(str(data["__files__"])))
+    return files
+
+
+def _published_unrewritten(dst: Path, files: dict[str, list[int]]) -> None:
+    """Each of ``files`` is in the published release as it was recorded: a band verified
+    once is never written again (its mtime is the first write's)."""
+    assert files, "fixture: bands were recorded"
+    for name, (size, mtime) in files.items():
+        info = (dst / name).stat()
+        assert (info.st_size, info.st_mtime_ns) == (size, mtime), name
+
+
+_RESUME = "complete-hybrid-resume"
+
+
+def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_band(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Killed between bands, then inside one after a plane of it was written, then before
+    the side tables and before the Dense Top-Hit Index, and resumed each time (#594): every
+    band recorded is reused, verified by size and mtime and never written again; the band a
+    kill fell in is discarded and written whole; each crossover is written by the run that
+    writes its band; and the release is the uninterrupted run's, cell for cell and record for
+    record, its Dense Top-Hit Index built once, by the run that publishes."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_cpra_completion import counting
+
+    src = _build_hybrid(tmp_path, study)
+    _tiny_dense_shards(monkeypatch)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    z = zarr.open_group(str(straight / "dense" / "data.zarr"), mode="r")["z"]
+    n_bands = -(-z.shape[0] // z.shards[0])
+    assert n_bands >= 4, "fixture: several bands"
+    dst = tmp_path / "completed"
+    args = _complete_hybrid_args(src, dst, panel, study)
+    checkpoint = Path(str(dst.parent / f".{dst.name}.checkpoint"))
+    resume = [_RESUME, str(checkpoint)]
+
+    ledger = _interrupted(monkeypatch, args, dst, dense_complete, "_complete_band", after=1)
+    assert ledger.reused == [] and len(_recorded_band_files(checkpoint)) > 0
+    first = _recorded_band_files(checkpoint)
+
+    ledger = _interrupted(monkeypatch, resume, dst, dense_complete, "_write_band", after=1,
+                          partial=_first_plane_only)
+    assert ledger.reused == ["dense_merge"] and ledger.bands_reused == 1
+    ledger = _interrupted(monkeypatch, resume, dst, dense_complete, "_write_side_arrays")
+    # The band killed with one plane written: its shard discarded, the band written whole.
+    assert ledger.bands_reused == 2 and ledger.discarded_files >= 1
+    assert ledger.bands_written == 0, "killed before the band write's record"
+    assert "dense_bands" in ledger.replayed
+    written, builds = _counting_crossovers_and_builds(monkeypatch)
+    ledger = _interrupted(monkeypatch, resume, dst, dense_complete, "_finalise_release")
+    assert ledger.reused == ["dense_merge"] and ledger.bands_reused == n_bands
+    assert (sum(written), builds) == (0, []), "every band reused: no crossover written"
+
+    blocks = counting(monkeypatch, dense_complete, "_run_block")
+    summary = _resumed(checkpoint)
+    assert summary["n_imputed"] > 0
+    assert blocks == [] and builds == [1] and sum(written) == 0
+    _same_hybrid_release(straight, dst)
+    _published_unrewritten(dst, first)
+
+
+def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Killed before the merge (nothing recorded but blocks), then in the Hybrid's own phases,
+    then after it had set three Dense copies aside, then with the Hybrid finished and unpublished,
+    whose staged release a hard kill leaves beside the destination (#594): each resume reuses
+    the whole Dense pass once it is recorded -- no block, band, crossover or Dense Top-Hit
+    Index again -- puts back what the Hybrid's unit changed, replays it whole, and publishes
+    the uninterrupted run's release; one whose record holds the Hybrid finished checks its
+    inputs, as every resume does, and publishes it as it is."""
+    from opengwasdb.completion import hybrid_checkpoint
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import counting
+
+    src = _build_hybrid(tmp_path, study)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    dst = tmp_path / "completed"
+    args = _complete_hybrid_args(src, dst, panel, study)
+    checkpoint = Path(str(dst.parent / f".{dst.name}.checkpoint"))
+    resume = [_RESUME, str(checkpoint)]
+
+    _interrupted(monkeypatch, args, dst, dense_complete, "_merge_checkpoint_fills")
+    assert not (checkpoint / "finalisation").exists() and not (checkpoint / "staged").exists()
+    assert len(list((checkpoint / "blocks").iterdir())) == 2, "fixture: both blocks"
+
+    ledger = _interrupted(monkeypatch, resume, dst, hybrid_complete, "_remap_shared_axis")
+    assert ledger.reused == [] and (checkpoint / "staged").is_dir()
+    blocks = counting(monkeypatch, dense_complete, "_run_block")
+    written, builds = _counting_crossovers_and_builds(monkeypatch)
+    # Killed setting aside its third Dense copy, the first not also kept as a copy: a
+    # variant axis file (`analyses.tsv` and `overview.html` go first, `_drop_dense_copies`).
+    ledger = _interrupted(monkeypatch, resume, dst, hybrid_checkpoint.Finalisation, "set_aside",
+                          after=2, partial=_first_removal_only)
+    assert ledger.reused == ["dense_merge", "dense_bands", "dense_records", "dense_index"]
+    assert (blocks, sum(written), builds, ledger.bands_written) == ([], 0, [], 0)
+    assert ledger.replayed == [], "killed before the Hybrid's unit changed a file"
+
+    ledger = _interrupted(monkeypatch, resume, dst, hybrid_checkpoint.Finalisation, "publishing")
+    assert "hybrid" in ledger.replayed and ledger.restored_files >= 1, "the copy set aside"
+    # A hard kill leaves the staged release where the run wrote it, beside the destination.
+    record = json.loads((checkpoint / "finalisation" / "record.json").read_text())
+    (checkpoint / "staged").rename(dst.parent / record["work"])
+
+    runs = counting(monkeypatch, dense_complete, "_run_completion")
+    checks = counting(monkeypatch, hybrid_complete, "check_resumed_pass")
+    _resumed(checkpoint)
+    assert hybrid_checkpoint.LAST_LEDGER[0].reused[-1] == "hybrid"
+    assert (runs, checks, blocks, sum(written), builds) == ([], [1], [], 0, [])
+    assert not (dst.parent / record["work"]).exists()
+    _same_hybrid_release(straight, dst)
+
+
+def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recorded finalisation is reused only as it was recorded, under the inputs it was
+    recorded under (#594). Refused by name, each restored after, the staged release kept:
+    another package version (the algorithm); an Analysis left Observed-Only that was not
+    (an exclusion); a band's shard rewritten since; a band's record torn; markers out of
+    sequence; a record of another format; a second run on the checkpoint. The source's own
+    changes are refused before anything is adopted, as #569's resume refuses them. The
+    checkpoint then resumes to the uninterrupted release; a checkpoint whose release was
+    published is refused as spent."""
+    import opengwasdb
+    from opengwasdb.completion.hybrid_checkpoint import FinalisationRefused, RunLock
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+    from tests.test_cpra_completion import _checkpoint_bytes
+
+    src = _build_hybrid(tmp_path, study)
+    _tiny_dense_shards(monkeypatch)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    dst = tmp_path / "completed"
+    args = _complete_hybrid_args(src, dst, panel, study)
+    checkpoint = Path(str(dst.parent / f".{dst.name}.checkpoint"))
+    _interrupted(monkeypatch, args, dst, dense_complete, "_finalise_release")
+    record_dir = checkpoint / "finalisation"
+    band_file = sorted(_recorded_band_files(checkpoint))[0]
+
+    def refused(error: type[Exception], message: str) -> None:
+        with pytest.raises(error, match=message):
+            resume_hybrid_completion(checkpoint)
+        assert (checkpoint / "staged").is_dir() and not dst.exists()
+
+    with monkeypatch.context() as other:
+        other.setattr(opengwasdb, "__version__", "0.0.0+another")
+        refused(FinalisationRefused, r"recorded under other package \(")
+    params_path = checkpoint / "build_params.json"
+    params = params_path.read_bytes()
+    edited = json.loads(params)
+    edited["hybrid_completion"]["not_imputed"] = [{"analysis_id": "extra", "reason": "r"}]
+    params_path.write_text(json.dumps(edited))
+    refused(FinalisationRefused, r"params\.hybrid_completion \(")
+    params_path.write_bytes(params)
+
+    shard = checkpoint / "staged" / band_file
+    recorded = shard.stat()
+    os.utime(shard, ns=(recorded.st_atime_ns, recorded.st_mtime_ns + 10**9))
+    refused(FinalisationRefused, f"{band_file}, which a finished unit wrote .* rewritten since")
+    os.utime(shard, ns=(recorded.st_atime_ns, recorded.st_mtime_ns))
+    band_record = sorted((record_dir / "bands").glob("band-*.npz"))[-1]
+    original = band_record.read_bytes()
+    band_record.write_bytes(original[: len(original) // 2])
+    refused(FinalisationRefused, f"{band_record} cannot be read")
+    band_record.write_bytes(original)
+    marker = record_dir / "dense_bands.json"
+    kept = marker.read_bytes()
+    marker.unlink()
+    refused(FinalisationRefused, "markers are torn: dense_records without dense_bands")
+    marker.write_bytes(kept)
+    record = (record_dir / "record.json").read_bytes()
+    (record_dir / "record.json").write_text(json.dumps({**json.loads(record), "format": 0}))
+    refused(FinalisationRefused, "record is format 0; this version reads 1")
+    (record_dir / "record.json").write_bytes(record)
+    holder = RunLock(checkpoint)
+    holder.acquire()
+    try:
+        refused(FileExistsError, "Another complete-hybrid or complete-hybrid-resume")
+    finally:
+        holder.release()
+    # The source's own change is refused before the record is touched, as before #594.
+    before = _checkpoint_bytes(checkpoint)
+    manifest = src / "manifest.json"
+    kept = manifest.read_bytes()
+    manifest.write_bytes(kept + b"\n")
+    refused(ValueError, "records source_identity=")
+    manifest.write_bytes(kept)
+    assert _checkpoint_bytes(checkpoint) == before
+
+    with monkeypatch.context() as spent:
+        spent.setattr(hybrid_complete._ResumedPass, "published",
+                      lambda self: (_ for _ in ()).throw(RuntimeError("killed in published")))
+        with pytest.raises(RuntimeError, match="killed in published"):
+            resume_hybrid_completion(checkpoint)
+    _same_hybrid_release(straight, dst)
+    assert (record_dir / "publishing.json").exists()
+    with pytest.raises(FileExistsError, match="it was published, and the checkpoint is spent"):
+        resume_hybrid_completion(checkpoint)
 
 
 def test_a_resumed_hybrid_completion_keeps_what_it_left_uncompleted_by_name(
@@ -1031,6 +1300,18 @@ def test_a_resumed_hybrid_completion_keeps_what_it_left_uncompleted_by_name(
     assert analyses_column(dst, "completed_against")["extra"] == ""
     assert analyses_column(dst, "completed_against")["vcf"] != "", "fixture: the others are"
     record = [{"analysis_id": "extra", "reason": reason}]
+    for component in (dst, dst / "dense"):
+        completion = json.loads((component / "manifest.json").read_text())["provenance"][
+            "completion"]
+        assert completion["not_imputed"] == record
+    _same_hybrid_release(straight, dst)
+    # Killed in the Hybrid's own unit, after it recorded the names and rewrote the Dense
+    # records for the crossovers (#594): the resume puts both back and writes them once.
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    shutil.rmtree(dst)
+    checkpoint = _killed(monkeypatch, args, hybrid_complete, "_write_shared_tables_and_overflow")
+    _resumed(checkpoint)
     for component in (dst, dst / "dense"):
         completion = json.loads((component / "manifest.json").read_text())["provenance"][
             "completion"]

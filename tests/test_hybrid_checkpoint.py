@@ -24,6 +24,11 @@ from test_hybrid_build import (
     _write_reference_artifact,
 )
 
+from opengwasdb.completion.hybrid_checkpoint import (
+    Finalisation,
+    RunLock,
+    recover_staging,
+)
 from opengwasdb.layouts.hybrid import build as hybrid_build
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest, resume_hybrid_build
 from opengwasdb.layouts.hybrid.checkpoint import (
@@ -332,3 +337,57 @@ class TestRefusals:
 
         assert _build(manifest, reference, store, overwrite=True).n_overflow == 1
         assert not checkpoint_dir_for(store).exists()
+
+
+# ── The Hybrid completion's finalisation record (#594, `completion.hybrid_checkpoint`) ──
+# Its rules on files alone; the completion's interruptions are `test_cpra_hybrid`'s. The
+# Hybrid build's checkpoint above and the completion's record are separate contracts.
+
+
+def _begun(tmp_path: Path) -> tuple[Finalisation, Path]:
+    """A record begun over a staged release holding a Dense manifest and a band shard."""
+    checkpoint, work = tmp_path / "checkpoint", tmp_path / ".dst.tmp.1"
+    checkpoint.mkdir()
+    (work / "dense").mkdir(parents=True)
+    (work / "dense" / "manifest.json").write_text("{}")
+    (work / "dense" / "shard").write_bytes(b"\0" * 8)
+    fin = Finalisation(checkpoint, work, RunLock(checkpoint))
+    fin.claimed()
+    fin.begin({"package": "x"}, {})
+    return fin, work
+
+
+def test_a_unit_that_changes_a_file_it_does_not_declare_is_refused(tmp_path: Path) -> None:
+    """A unit may change only the files it declares (`Stage.modifies`) and remove only under
+    its prefixes (`Stage.removes`): its replay could put nothing else back. Changing another,
+    or removing one, fails the run before the unit is recorded done."""
+    fin, work = _begun(tmp_path)
+    fin.enter("dense_bands")
+    fin.complete("dense_bands")
+    fin.enter("dense_records")
+    (work / "dense" / "shard").write_bytes(b"\1" * 9)
+    with pytest.raises(RuntimeError, match="dense_records rewrote dense/shard undeclared"):
+        fin.complete("dense_records")
+    assert fin.done("dense_records") is None
+    (work / "dense" / "shard").unlink()
+    with pytest.raises(RuntimeError, match="dense_records removed dense/shard undeclared"):
+        fin.complete("dense_records")
+    fin.lock.release()
+
+
+def test_a_checkpoint_without_a_begun_record_resumes_from_its_blocks(tmp_path: Path) -> None:
+    """A run killed before its record was written leaves markers and a staged release no
+    resume can trust: the resume removes both and starts the finalisation again; a #569
+    checkpoint, which holds neither, resumes from its blocks as it did. A second run on a
+    checkpoint is refused while the first holds it."""
+    checkpoint = tmp_path / "checkpoint"
+    (checkpoint / "finalisation").mkdir(parents=True)
+    (checkpoint / "finalisation" / "dense_merge.json").write_text("{}")
+    (checkpoint / "staged").mkdir()
+    lock = RunLock(checkpoint)
+    assert recover_staging(checkpoint, tmp_path / "dst", lock) is None
+    assert sorted(p.name for p in checkpoint.iterdir()) == []
+    with pytest.raises(FileExistsError, match="Another complete-hybrid"):
+        RunLock(checkpoint).acquire()
+    lock.release()
+    assert recover_staging(checkpoint, tmp_path / "dst", RunLock(checkpoint)) is None

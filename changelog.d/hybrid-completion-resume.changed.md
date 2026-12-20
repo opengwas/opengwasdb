@@ -6,3 +6,17 @@ placed cells' rows alone. A 200,000-row band of 2,514 Analyses holding 200 milli
 crossovers was budgeted at 16.36 GB a worker, under the 18.65 GB its values, codes and
 crossover arrays take; it is now budgeted at 67.6 GB, so a host that fits two
 crossover-free bands runs it alone. Each shard is still written once.
+
+`complete-hybrid-resume` now resumes past the LD blocks (#594). The checkpoint records each
+unit of the work after them as it finishes -- the Dense merge, each Dense band, the side
+tables, the Dense records, the Dense Top-Hit Index, and the Hybrid's own phases -- and keeps
+the staged release they were written into. A resume reuses every recorded unit and band,
+checked by size and mtime and never written again, and replays only the unit it was
+interrupted in, a band in flight written again whole; the release is the uninterrupted
+run's. Before, everything after the blocks was redone. A resume is refused by name, with
+its recovery (remove `finalisation/` and `staged/` from the checkpoint to resume from the
+blocks, or `--overwrite`), where the record was made under another package version or
+parameters, a recorded file is gone or changed, or a record is torn; and where another run
+holds the checkpoint, or its release was already published. A checkpoint from before this
+version resumes from its blocks as it did. An interrupted completion's checkpoint now holds
+its staged release, as large as the release so far, until it is resumed or discarded.

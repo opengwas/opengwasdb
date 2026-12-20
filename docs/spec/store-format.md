@@ -3584,9 +3584,37 @@ checkpoint records, refuses by name a changed Hybrid source, dbSNP file or Incre
 then resumes the Dense pass by the Dense resume's own checks (its component, its Analyses'
 sample sizes and floors, its panel) and from its checkpointed blocks, and
 runs the Hybrid's own phases, the crossover records and the Overflow carry-through, as the
-uninterrupted completion runs them, to the same release. The checkpoint holds blocks, not
-bands, so a resume writes every band again, each crossover with it, once, into the release
-it publishes (#593). `complete-hybrid` refuses to start
+uninterrupted completion runs them, to the same release.
+
+**Resuming past the blocks** (#594). The checkpoint also records the work after the blocks,
+in `finalisation/`, and keeps the staged release it was written into. A unit is recorded
+once everything it wrote is on disk, as a marker naming every file of the staged release
+with its size and mtime; the units, in order, are the Dense merge (its axis files, empty
+planes, fill shards and quality rows), each Dense band (every plane's whole shards of its
+rows, recorded by the worker that wrote it, with the band's counts and side-table
+entries), the band write (the side tables), the Dense records (the manifest; the fill
+shards removed), the Dense Top-Hit Index and its counts, and the Hybrid's own phases as one
+unit (the crossover records, the shared Variant Axis and map, the rebuilt Overflow and its
+indexes, the root manifest and `analyses.tsv`, the Dense copies dropped). A resume adopts
+the staged release -- moved into the checkpoint, at `staged/`, when the run failed with an
+exception; left beside the destination, and moved there, when it was killed -- reuses each
+recorded unit and band, checked by `stat` and never read back or written again, and replays
+only the unit it was interrupted in: what it created is removed, what it changed is put
+back from the copy taken before it ran, and what it set aside is moved back. A band in
+flight is written again whole, its crossovers with it, so every crossover is still written
+once into the release published, and the Dense Top-Hit Index built once. The resume runs
+every check above first and holds the record to the inputs it was recorded under (every
+parameter in `build_params.json`, the package version, the record's format, the completed
+axis and Analyses, the number of crossovers): a change, a missing or changed file, a torn
+band record or a marker out of sequence is refused by name, naming the recovery -- remove
+the checkpoint's `finalisation/` and `staged/` to resume from its blocks, or restart with
+`--overwrite`. That is also the recovery after a host crash, since shards are not fsynced
+(the record's own files are). A checkpoint without `finalisation/` (#569, or one killed
+before its merge was recorded) resumes from its blocks as before. One run works a
+checkpoint at a time (an exclusive, non-blocking lock on it); a second is refused. A
+checkpoint whose release was published but not removed is refused as spent. The release is
+published only by the staging commit, whole, and holds nothing of the record.
+`complete-hybrid` refuses to start
 where that checkpoint exists: resume it, or discard it with `--overwrite`. A completion
 claims its checkpoint by renaming a staged directory that already holds `build_params.json`
 into place, so a second invocation that finds the checkpoint claimed after its own check is

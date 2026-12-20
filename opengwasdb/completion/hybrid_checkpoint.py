@@ -1,0 +1,714 @@
+"""Durable Hybrid finalisation: an interrupted `complete-hybrid` resumes past its LD blocks (#594).
+
+A 0.4.0 Hybrid completion checkpoints its Dense pass's LD blocks beside its destination
+(#569, `completion.checkpoint`). This module is the record of the work after them: the
+staged release the Hybrid writes, kept in the checkpoint between runs, and what each unit of
+it left there, so that `complete-hybrid-resume` reuses what an interrupted run finished,
+verified, and replays only the unit it did not.
+
+**The units.** In the order a completion runs them (`STAGES`):
+
+- ``dense_merge``: the Dense Component's axis files, empty planes, fill shards and quality rows;
+- each Dense band: every plane's whole shards of its rows (`BandRecords`);
+- ``dense_bands``: the side tables, once every band is written;
+- ``dense_records``: the Dense manifest, the fill shards removed;
+- ``dense_index``: the Dense Top-Hit Index and its counts in `analyses.tsv`;
+- ``hybrid``: the crossovers' records, the shared Variant Axis and map, the rebuilt Overflow
+  and its indexes, the root manifest and `analyses.tsv`, and the Dense copies dropped.
+
+A unit is durable once its marker is written (`complete`), after everything it wrote; a
+band once its record is (`BandRecords.write`), which the worker that wrote it writes, so a
+band never waits for an earlier one to be taken before it counts. The marker records every
+file of the staged release with its size and mtime; a resume checks them by `stat`, reading
+none back (`Ledger.checked_bytes`).
+
+**What a resume replays.** The unit an interruption fell in, from the state the last marker
+recorded: whatever the unit created is removed and whatever it may change (`Stage.modifies`)
+is restored from the copy taken before it ran (`enter`). A Dense band in flight is written
+again whole, its shards replaced, never patched. A file a finished unit wrote that is gone,
+another size or rewritten since is refused, by name: a resume never publishes work it cannot
+show is the work recorded.
+
+**What a resume always does again.** Every check of its inputs (the source, its Analyses'
+sample sizes and observed MAF floors, the panel, the Byte Genome, the dbSNP files), the
+Overflow's decode, which those checks read, the completed axis and the crossovers' placement,
+which are held in memory only: `Finalisation.require_bindings` holds what they give to what
+the record bound (`bindings`), so a resume against another source, panel, reference N,
+exclusion or algorithm is refused before any unit is reused.
+
+**Where the staged release is.** In a run, where `OpenGWASDBStore.staging` put it, beside the
+destination; the record names it (`work`). Interrupted by an exception, it is moved into the
+checkpoint (`STAGED_DIR`, `retained`); killed, it stays where it was, and the resume moves it
+there (`recover_staging`). Only one process works a checkpoint at a time (`RunLock`). The
+staged release is published only by the staging commit, whole, and never holds this record.
+
+Durable against an interrupted process -- an exception, a signal, the OOM killer, a job
+limit -- on a host that stays up: the record and its markers are fsynced, the shards and a
+band's record are not (one sync a key would be the churn #593's write avoided), so after a
+host crash a size and mtime check is not proof of a shard's content. Recover then as from
+any refusal here: remove the checkpoint's `finalisation/` and `staged/` to resume from its
+LD blocks, or start again with `--overwrite`.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import shutil
+import zipfile
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from opengwasdb.layouts.hybrid.checkpoint import load_npz, read_json, save_npz
+from opengwasdb.model.files import write_atomically
+
+log = logging.getLogger(__name__)
+
+#: The record's own format. A resume refuses a record of another format, or one written by
+#: another package version (`require_bindings`), before anything in it is reused.
+FINALISATION_FORMAT = 1
+
+#: Where the record is, in the checkpoint.
+FINALISATION_DIR = "finalisation"
+#: Where an interrupted run's staged release is kept, in the checkpoint.
+STAGED_DIR = "staged"
+#: The record's file: its format, what it was bound to, and where the staged release is.
+RECORD = "record.json"
+#: The Overflow's decoded columns, which every run writes afresh in its staged release
+#: (`hybrid.complete._overflow_scratch`): never recorded, never reused.
+SCRATCH = ".overflow-scratch"
+
+_BANDS = "bands"
+_BEFORE = "before"
+_SET_ASIDE = "set-aside"
+_PUBLISHING = "publishing.json"
+
+
+class FinalisationRefused(ValueError):
+    """A recorded finalisation cannot be resumed: say why, and how to recover."""
+
+    def __init__(self, checkpoint: Path, why: str) -> None:
+        super().__init__(
+            f"{why}. The checkpoint at {checkpoint} cannot resume its finalisation: remove "
+            f"{checkpoint / FINALISATION_DIR} and {checkpoint / STAGED_DIR} to resume from its "
+            "LD blocks, or restart the completion with --overwrite"
+        )
+
+
+@dataclass(frozen=True)
+class Stage:
+    """One unit of the finalisation: its name, the files it may change that a unit before it
+    wrote (``modifies``, by their path in the staged release), and those it may remove
+    (``removes``, by path prefix). A file a unit changes or removes without saying so is
+    refused when it completes: its replay could not put the file back."""
+
+    name: str
+    modifies: tuple[str, ...] = ()
+    removes: tuple[str, ...] = ()
+
+    def may_remove(self, name: str) -> bool:
+        return any(name.startswith(prefix) for prefix in self.removes)
+
+
+#: The units, in the order a completion runs them. ``dense_bands`` also stands for each band.
+STAGES: tuple[Stage, ...] = (
+    Stage("dense_merge"),
+    Stage("dense_bands"),
+    Stage("dense_records", removes=("dense/fill_shards/",)),
+    # `overview.html` is rendered again wherever the manifest or `analyses.tsv` is written.
+    Stage("dense_index", modifies=("dense/analyses.tsv", "dense/overview.html")),
+    # The Hybrid's own phases after its Dense pass, one unit: the crossovers' records, the
+    # shared axis, the Overflow rebuilt on it, the root manifest and Top-Hit Index, and the
+    # Dense Component's copies dropped. Each reads what the one before it holds in memory
+    # only, so the unit is replayed whole, from the files the Dense pass left.
+    Stage("hybrid", modifies=("dense/manifest.json", "dense/analyses.tsv", "dense/overview.html"),
+          removes=("dense/",)),
+)
+_NAMES = tuple(stage.name for stage in STAGES)
+_BY_NAME = {stage.name: stage for stage in STAGES}
+
+
+@dataclass
+class Ledger:
+    """What a run did with the record, for its report and the benchmark (#594): units and
+    bands reused and replayed, the bytes it checked by `stat` and those it read back, and
+    the files a replay removed or restored."""
+
+    reused: list[str] = field(default_factory=list)
+    replayed: list[str] = field(default_factory=list)
+    bands_reused: int = 0
+    bands_written: int = 0
+    checked_files: int = 0
+    checked_bytes: int = 0
+    reread_bytes: int = 0
+    discarded_files: int = 0
+    discarded_bytes: int = 0
+    restored_files: int = 0
+
+    def summary(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+#: The last run's ledger in this process, for the benchmark and tests: None before one.
+LAST_LEDGER: list[Ledger] = []
+
+
+class RunLock:
+    """An exclusive `flock` on the checkpoint directory's own inode for the whole run, taken
+    without waiting: a second invocation on the same checkpoint is refused, never queued, and
+    a dead holder's lock goes with its process (`store.open.directory_lock`'s primitive, held
+    for a run rather than for a commit)."""
+
+    def __init__(self, checkpoint: Path) -> None:
+        self.checkpoint = checkpoint
+        self.fd: int | None = None
+
+    def acquire(self) -> None:
+        if self.fd is not None:
+            return
+        fd = os.open(self.checkpoint, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise FileExistsError(
+                f"Another complete-hybrid or complete-hybrid-resume is working the checkpoint "
+                f"at {self.checkpoint}: wait for it to finish, or stop it first"
+            ) from exc
+        self.fd = fd
+
+    def release(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+def finalisation_dir(checkpoint: Path) -> Path:
+    return Path(checkpoint) / FINALISATION_DIR
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """One file of the record, staged, flushed and renamed (`write_atomically`)."""
+    write_atomically(path, json.dumps(dict(payload), indent=2, sort_keys=True) + "\n")
+
+
+def recover_staging(checkpoint: Path, dst: Path, lock: RunLock) -> Path | None:
+    """The staged release a resume adopts, in the checkpoint (`STAGED_DIR`), or None where
+    the checkpoint records no finalisation and the resume starts one from its LD blocks.
+
+    Taken under ``lock``. Refused, by name: a record of another format; a checkpoint whose
+    release was published (its destination holds the release the record was publishing);
+    a record whose staged release is in neither place it can be. A record its run never
+    finished writing (no `RECORD`) is removed, with any staged release beside it: it
+    records nothing a resume could reuse.
+    """
+    lock.acquire()
+    record_dir = finalisation_dir(checkpoint)
+    staged = Path(checkpoint) / STAGED_DIR
+    if not (record_dir / RECORD).exists():
+        for unfinished in (record_dir, staged):
+            if unfinished.exists():
+                log.info("Removing %s: its finalisation record was never begun", unfinished)
+                shutil.rmtree(unfinished)
+        return None
+    record = _read_record(checkpoint)
+    _refuse_published(checkpoint, dst, record_dir)
+    if staged.exists():
+        return staged
+    work = Path(dst).parent / str(record.get("work", ""))
+    if record.get("work") and work.is_dir():
+        log.info("Moving %s, which a killed run left, into %s", work, staged)
+        work.rename(staged)
+        return staged
+    raise FinalisationRefused(
+        checkpoint, f"its staged release is neither at {staged} nor at {work}")
+
+
+def _read_record(checkpoint: Path) -> dict[str, Any]:
+    path = finalisation_dir(checkpoint) / RECORD
+    try:
+        record: dict[str, Any] = read_json(path)
+    except (OSError, ValueError) as exc:
+        raise FinalisationRefused(checkpoint, f"{path} cannot be read ({exc})") from exc
+    if record.get("format") != FINALISATION_FORMAT:
+        raise FinalisationRefused(
+            checkpoint,
+            f"its finalisation record is format {record.get('format')!r}; this version reads "
+            f"{FINALISATION_FORMAT}",
+        )
+    return record
+
+
+def _refuse_published(checkpoint: Path, dst: Path, record_dir: Path) -> None:
+    """Refuse a checkpoint whose release the destination already holds: it is spent, and a
+    resume would take a published release for one to finish."""
+    marker = record_dir / _PUBLISHING
+    if not marker.exists():
+        return
+    manifest = Path(dst) / "manifest.json"
+    published = read_json(marker)["manifest_sha256"]
+    if manifest.exists() and _sha256(manifest) == published:
+        raise FileExistsError(
+            f"The release at {dst} is the one the checkpoint at {checkpoint} was publishing: "
+            f"it was published, and the checkpoint is spent. Remove {checkpoint}"
+        )
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def bindings_digest(values: Iterable[str]) -> str:
+    """A SHA-256 of ``values`` in order, one a line: how a record binds an axis's keys."""
+    digest = hashlib.sha256()
+    for value in values:
+        digest.update(value.encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _listing(work: Path) -> dict[str, list[int]]:
+    """Every file of the staged release at ``work`` but the Overflow's scratch, by its path
+    there, with its size and mtime: what a unit's marker records and a resume checks."""
+    out: dict[str, list[int]] = {}
+    for root, dirs, files in os.walk(work):
+        if Path(root) == work and SCRATCH in dirs:
+            dirs.remove(SCRATCH)
+        for name in files:
+            path = Path(root) / name
+            info = path.stat()
+            out[str(path.relative_to(work))] = [info.st_size, info.st_mtime_ns]
+    return out
+
+
+class Finalisation:
+    """The record of one Hybrid completion's finalisation, in its ``checkpoint``, for the
+    staged release at ``work`` (#594). Held by one run; see the module's account."""
+
+    def __init__(self, checkpoint: Path, work: Path, lock: RunLock) -> None:
+        self.checkpoint = Path(checkpoint)
+        self.work = Path(work)
+        self.lock = lock
+        self.dir = finalisation_dir(self.checkpoint)
+        self.ledger = Ledger()
+        LAST_LEDGER[:] = [self.ledger]
+        self._done: dict[str, dict[str, Any]] = {}
+        #: Whether this run adopted a recorded finalisation, whose interrupted unit it
+        #: replays; a first run's units have nothing to put back.
+        self.resumed = self.started
+        self._restored: str | None = None
+
+    def _open(self) -> None:
+        """Adopt a recorded finalisation: its markers read, the decoded Overflow an
+        interrupted run left removed, and the unit it was in put back (`_restore_pending`)."""
+        if self.resumed:
+            shutil.rmtree(self.work / SCRATCH, ignore_errors=True)
+            self._load()
+            self._restore_pending()
+
+    # ── the record ────────────────────────────────────────────────────────────
+
+    @property
+    def started(self) -> bool:
+        """Whether a run recorded its finalisation here (`begin`)."""
+        return (self.dir / RECORD).exists()
+
+    def claimed(self) -> None:
+        """The run's checkpoint is claimed: hold it for the run (`RunLock`)."""
+        self.lock.acquire()
+
+    def _load(self) -> None:
+        """Read the record and its markers, refusing a torn sequence, and name this run's
+        staged release in it: the one it adopted."""
+        record = _read_record(self.checkpoint)
+        self._done = {}
+        for stage in _NAMES:
+            marker = self.dir / f"{stage}.json"
+            if not marker.exists():
+                break
+            self.ledger.reread_bytes += marker.stat().st_size
+            self._done[stage] = read_json(marker)
+        later = [s for s in _NAMES[len(self._done):] if (self.dir / f"{s}.json").exists()]
+        if later:
+            raise FinalisationRefused(
+                self.checkpoint, f"its finalisation markers are torn: {later[0]} without "
+                f"{_NAMES[len(self._done)]}")
+        _write_json(self.dir / RECORD, {**record, "work": self.work.name})
+
+    def begin(self, bindings: Mapping[str, Any], data: Mapping[str, Any],
+              **arrays: np.ndarray) -> None:
+        """Record the finalisation once its first unit, ``dense_merge``, is on disk: the
+        arrays it keeps (`arrays`), its marker with ``data``, then the record, which is what
+        makes the staged release one a resume adopts. An interruption before the record
+        leaves none, and the resume removes the rest (`recover_staging`)."""
+        self.dir.mkdir(exist_ok=True)
+        if arrays:
+            save_npz(self.dir / "dense_merge.npz", **arrays)
+        self._mark("dense_merge", data)
+        _write_json(self.dir / RECORD, {
+            "format": FINALISATION_FORMAT, "work": self.work.name, "bindings": dict(bindings),
+        })
+
+    def require_bindings(self, bindings: Mapping[str, Any]) -> None:
+        """Refuse a resume whose inputs, as this run reads them, give other ``bindings`` than
+        the record's -- another source, panel, reference N, observed MAF floor, exclusion,
+        axis, encoding, band layout, crossover set or package version -- naming each."""
+        recorded = _read_record(self.checkpoint).get("bindings", {})
+        differing = sorted(
+            key for key in set(recorded) | set(bindings) if recorded.get(key) != bindings.get(key)
+        )
+        if differing:
+            raise FinalisationRefused(
+                self.checkpoint,
+                "its finalisation was recorded under other "
+                + ", ".join(f"{key} ({recorded.get(key)!r} -> {bindings.get(key)!r})"
+                            for key in differing),
+            )
+
+    def arrays(self, stage: str) -> dict[str, np.ndarray] | None:
+        """The arrays ``stage`` kept (`begin`), read back; None where it kept none."""
+        path = self.dir / f"{stage}.npz"
+        if not path.exists():
+            return None
+        self.ledger.reread_bytes += path.stat().st_size
+        return load_npz(path)
+
+    def done(self, stage: str) -> dict[str, Any] | None:
+        """What ``stage``'s marker recorded (`complete`'s ``data``), None until it is
+        written."""
+        marker = self._done.get(stage)
+        return None if marker is None else dict(marker["data"])
+
+    def reuse(self, stage: str) -> dict[str, Any] | None:
+        """``stage``'s data where it is done, counted as reused; None where it must run."""
+        data = self.done(stage)
+        if data is not None:
+            self.ledger.reused.append(stage)
+        return data
+
+    # ── a unit's run ──────────────────────────────────────────────────────────
+
+    def enter(self, stage: str) -> None:
+        """Make the staged release what the last marker recorded before ``stage`` runs: on a
+        first run a no-op but for the copies of what it may change; on a replay, what the
+        interrupted attempt created removed, what it changed or set aside put back."""
+        before = self._previous(stage)
+        unit = _BY_NAME[stage]
+        copies = self.dir / _BEFORE / stage
+        if before is not None and self.resumed and self._restored != stage:
+            self._replay(stage, before)
+        if not copies.exists():
+            self._copy_before(unit, copies)
+
+    def _restore_pending(self) -> None:
+        """Put the staged release back for the first unit the record does not hold done, as
+        soon as the run adopts it: before anything reads it, a unit's own file included. The
+        bands are put back when the band write starts (`enter_bands`)."""
+        pending = next((s for s in _NAMES if s not in self._done), None)
+        if pending is None or pending == "dense_bands":
+            return
+        before = self._previous(pending)
+        if before is not None:
+            self._replay(pending, before)
+
+    def _replay(self, stage: str, before: Mapping[str, Any]) -> None:
+        unit = _BY_NAME[stage]
+        if self._restore(unit, before["files"], self.dir / _BEFORE / stage):
+            self.ledger.replayed.append(stage)
+        self._restored = stage
+
+    def complete(self, stage: str, data: Mapping[str, Any] | None = None) -> None:
+        """``stage`` is on disk: hold its changes to what the units before it wrote to what it
+        declares, then write its marker, and drop the copies and set-aside files it no
+        longer needs."""
+        before = self._previous(stage)
+        if before is not None:
+            self._require_declared(_BY_NAME[stage], before["files"])
+        self._mark(stage, data or {})
+        shutil.rmtree(self.dir / _BEFORE / stage, ignore_errors=True)
+        shutil.rmtree(self.dir / _SET_ASIDE / stage, ignore_errors=True)
+
+    def set_aside(self, stage: str, path: Path) -> None:
+        """Remove ``path`` from the staged release for ``stage`` by moving it into the record,
+        so a replay of the unit can put it back; dropped once the unit completes."""
+        relative = path.relative_to(self.work)
+        target = self.dir / _SET_ASIDE / stage / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        path.rename(target)
+
+    def _mark(self, stage: str, data: Mapping[str, Any]) -> None:
+        marker = {"files": _listing(self.work), "data": dict(data)}
+        _write_json(self.dir / f"{stage}.json", marker)
+        self._done[stage] = marker
+
+    def _previous(self, stage: str) -> dict[str, Any] | None:
+        index = _NAMES.index(stage)
+        if index == 0:
+            return None
+        prior = _NAMES[index - 1]
+        if prior not in self._done:
+            raise RuntimeError(f"finalisation unit {stage} entered before {prior} completed")
+        return self._done[prior]
+
+    def _copy_before(self, unit: Stage, copies: Path) -> None:
+        """Copy what ``unit`` may change, before it runs: its replay's way back."""
+        staging = copies.with_name(copies.name + ".tmp")
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True)
+        absent = []
+        for name in unit.modifies:
+            source = self.work / name
+            if source.exists():
+                (staging / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, staging / name)
+            else:
+                absent.append(name)
+        (staging / ".absent.json").write_text(json.dumps(absent), encoding="utf-8")
+        staging.rename(copies)
+
+    def _restore(self, unit: Stage, recorded: Mapping[str, list[int]], copies: Path) -> bool:
+        """Put the staged release back as ``recorded``; whether anything had to be: what
+        ``unit`` set aside moved back, what it created removed, what it changed copied back
+        from ``copies``, then every recorded file verified. A recorded file the unit may
+        remove and has removed stays removed: its replay removes it again."""
+        changed = self._put_back_set_aside(unit)
+        current = _listing(self.work)
+        for name in sorted(set(current) - set(recorded)):
+            self._discard(self.work / name, current[name][0])
+            changed = True
+        removed = {name for name in set(recorded) - set(current) if unit.may_remove(name)}
+        kept = {k: v for k, v in recorded.items() if k not in removed}
+        changed |= bool(removed) | self._copy_back(unit, kept, current, copies)
+        self.verify(kept, allow=unit)
+        _remove_empty_dirs(self.work, kept)
+        return changed
+
+    def _put_back_set_aside(self, unit: Stage) -> bool:
+        set_aside = self.dir / _SET_ASIDE / unit.name
+        if not set_aside.exists():
+            return False
+        for path in sorted(p for p in set_aside.rglob("*") if p.is_file()):
+            target = self.work / path.relative_to(set_aside)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(target)
+        shutil.rmtree(set_aside)
+        return True
+
+    def _copy_back(
+        self, unit: Stage, recorded: Mapping[str, list[int]], current: Mapping[str, list[int]],
+        copies: Path,
+    ) -> bool:
+        """Each file ``unit`` may change that differs from ``recorded``, copied back with its
+        mtime from the copy taken before it ran."""
+        changed = False
+        for name in unit.modifies:
+            copy = copies / name
+            if not copy.exists() or current.get(name) == recorded.get(name):
+                continue
+            (self.work / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(copy, self.work / name)
+            self.ledger.restored_files += 1
+            self.ledger.reread_bytes += copy.stat().st_size
+            changed = True
+        return changed
+
+    def _discard(self, path: Path, size: int) -> None:
+        path.unlink()
+        self.ledger.discarded_files += 1
+        self.ledger.discarded_bytes += size
+
+    def verify(self, recorded: Mapping[str, list[int]], *, allow: Stage | None = None) -> None:
+        """Refuse unless every file ``recorded`` is in the staged release at its size and
+        mtime; ``allow``'s restored files at their size only, the copy's mtime being new."""
+        modifies = set() if allow is None else set(allow.modifies)
+        for name, (size, mtime) in sorted(recorded.items()):
+            path = self.work / name
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                raise FinalisationRefused(
+                    self.checkpoint, f"{name}, which a finished unit wrote, is gone") from None
+            self.ledger.checked_files += 1
+            self.ledger.checked_bytes += info.st_size
+            if info.st_size != size or (name not in modifies and info.st_mtime_ns != mtime):
+                raise FinalisationRefused(
+                    self.checkpoint,
+                    f"{name}, which a finished unit wrote at {size:,} bytes, is now "
+                    f"{info.st_size:,} bytes or was rewritten since",
+                )
+
+    def _require_declared(self, unit: Stage, recorded: Mapping[str, list[int]]) -> None:
+        """Refuse a unit that changed or removed a file an earlier unit wrote and does not say
+        it may: a replay of it would not put that file back (a guard on this code)."""
+        current = _listing(self.work)
+        for name, entry in sorted(recorded.items()):
+            if name in unit.modifies:
+                continue
+            if name not in current:
+                if unit.may_remove(name):
+                    continue
+                raise RuntimeError(f"finalisation unit {unit.name} removed {name} undeclared")
+            if current[name] != entry:
+                raise RuntimeError(f"finalisation unit {unit.name} rewrote {name} undeclared")
+
+    # ── the bands ─────────────────────────────────────────────────────────────
+
+    def bands(self) -> BandRecords:
+        return BandRecords(self.dir / _BANDS)
+
+    def enter_bands(self, n_bands: int) -> dict[int, dict[str, np.ndarray]]:
+        """The bands already written and recorded, each verified (`BandRecords.load`), and
+        the staged release put back to the merge's record plus those bands' files: what a
+        band in flight wrote is removed, to be written again whole."""
+        recorded = self.bands().load(n_bands, self)
+        if "dense_bands" in self._done:
+            return recorded
+        keep = dict(self._done["dense_merge"]["files"])
+        for arrays in recorded.values():
+            keep.update(_band_files(arrays))
+        current = _listing(self.work)
+        stray = sorted(set(current) - set(keep))
+        for name in stray:
+            self._discard(self.work / name, current[name][0])
+        self.verify(self._done["dense_merge"]["files"])
+        self.ledger.bands_reused = len(recorded)
+        if recorded or stray:
+            self.ledger.replayed.append("dense_bands")
+        return recorded
+
+    # ── the run's end ─────────────────────────────────────────────────────────
+
+    @contextmanager
+    def retained(self) -> Iterator[None]:
+        """On any exception, keep the staged release in the checkpoint once the run has begun
+        its record (`STAGED_DIR`), and leave the staging context nothing to discard; before,
+        there is nothing a resume could reuse, and the staging discards it as it always has.
+        (`OpenGWASDBStore.staging`'s ``retain_on_failure_to`` retains unconditionally, and
+        would make a checkpoint of a run refused before it claimed one.) A resumed record is
+        adopted first (`_open`), so a refusal of it keeps the staged release too."""
+        try:
+            self._open()
+            yield
+        except BaseException:
+            if self.started and self.work.exists():
+                target = self.checkpoint / STAGED_DIR
+                try:
+                    if target.exists():
+                        shutil.rmtree(target)
+                    self.work.rename(target)
+                except OSError:
+                    log.warning("Could not keep the staged release %s at %s", self.work, target)
+            raise
+
+    def publishing(self) -> None:
+        """Record the manifest of the release about to be published, so a resume after the
+        commit finds it published (`recover_staging`)."""
+        if self.started:
+            _write_json(self.dir / _PUBLISHING,
+                       {"manifest_sha256": _sha256(self.work / "manifest.json")})
+        log.info("Hybrid finalisation: %s", json.dumps(self.ledger.summary()))
+
+
+def _band_files(arrays: Mapping[str, np.ndarray]) -> dict[str, list[int]]:
+    files: dict[str, list[int]] = json.loads(str(arrays[BandRecords.FILES]))
+    return files
+
+
+def _remove_empty_dirs(work: Path, recorded: Mapping[str, Any]) -> None:
+    """Remove the directories a replay emptied that no recorded file is under, deepest
+    first; the staged release's own and the scratch's stay."""
+    keep = {Path(".")} | {parent for name in recorded for parent in Path(name).parents}
+    for root, _, _ in os.walk(work, topdown=False):
+        relative = Path(root).relative_to(work)
+        if relative not in keep and not str(relative).startswith(SCRATCH):
+            with suppress(OSError):  # not empty: it holds a file no unit recorded yet
+                Path(root).rmdir()
+
+
+@dataclass(frozen=True)
+class BandRecords:
+    """Each Dense band's record, written by the worker that wrote the band, once its every
+    plane's shards are on disk: its outcome's arrays and the files it wrote, by their path in
+    the staged release, with their sizes and mtimes. Picklable: a band worker inherits it."""
+
+    directory: Path
+    FILES = "__files__"
+    BAND = "__band__"
+
+    def path(self, band: int) -> Path:
+        return self.directory / f"band-{band:06d}.npz"
+
+    def write(
+        self, band: int, arrays: Mapping[str, np.ndarray], files: Iterable[Path], work: Path,
+    ) -> None:
+        """Record ``band`` (atomically: a torn record is no record)."""
+        listing = {}
+        for path in files:
+            info = path.stat()
+            listing[str(path.relative_to(work))] = [info.st_size, info.st_mtime_ns]
+        self.directory.mkdir(parents=True, exist_ok=True)
+        target = self.path(band)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        with open(tmp, "wb") as handle:
+            np.savez(handle, allow_pickle=False, **{
+                **arrays, self.BAND: np.array([band], dtype=np.int64),
+                self.FILES: np.array(json.dumps(listing, sort_keys=True)),
+            })
+        tmp.replace(target)
+
+    def load(self, n_bands: int, owner: Finalisation) -> dict[int, dict[str, np.ndarray]]:
+        """Every recorded band below ``n_bands``, its files checked by `stat`; refused for a
+        record that cannot be read, of another band, or whose files are not as written."""
+        out: dict[int, dict[str, np.ndarray]] = {}
+        if not self.directory.exists():
+            return out
+        for path in sorted(self.directory.glob("band-*.npz")):
+            owner.ledger.reread_bytes += path.stat().st_size
+            try:
+                with np.load(path, allow_pickle=False) as data:
+                    arrays = {name: data[name] for name in data.files}
+                band = int(arrays[self.BAND][0])
+            except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
+                raise FinalisationRefused(
+                    owner.checkpoint, f"{path} cannot be read ({exc})") from exc
+            if path != self.path(band) or band >= n_bands:
+                raise FinalisationRefused(
+                    owner.checkpoint, f"{path} records band {band} of {n_bands}")
+            owner.verify(_band_files(arrays))
+            out[band] = arrays
+        return out
+
+
+def band_shard_files(zarr_dir: Path, arrays: Iterable[Any], r0: int, r1: int) -> list[Path]:
+    """The shard files of rows ``[r0, r1)`` of each of ``arrays`` (zarr arrays under
+    ``zarr_dir``) that are on disk: a shard of fill values alone is never written."""
+    files = []
+    for array in arrays:
+        shards = array.shards or array.chunks
+        rows, cols = int(shards[0]), int(shards[1])
+        for i in range(r0 // rows, -(-r1 // rows)):
+            for j in range(-(-int(array.shape[1]) // cols)):
+                key = array.metadata.chunk_key_encoding.encode_chunk_key((i, j))
+                path = Path(zarr_dir) / array.path / key
+                if path.exists():
+                    files.append(path)
+    return files
+
+
+__all__ = [
+    "FINALISATION_DIR", "FINALISATION_FORMAT", "LAST_LEDGER", "RECORD", "SCRATCH", "STAGED_DIR",
+    "STAGES", "BandRecords", "Finalisation", "FinalisationRefused", "Ledger", "RunLock", "Stage",
+    "band_shard_files", "bindings_digest", "finalisation_dir", "recover_staging",
+]
