@@ -404,20 +404,22 @@ def _sha256(path: Path) -> str:
 _PACKAGE = Path(__file__).resolve().parents[1]
 
 
-def _package_files() -> Iterator[tuple[str, Path]]:
-    """Every file of the package `implementation` reads, by its path there, in order: its
-    modules and the data files they read, never compiled bytecode."""
-    for root, dirs, files in os.walk(_PACKAGE):
+def _package_files() -> Iterator[tuple[str, str]]:
+    """Every file of the package `implementation` reads, by its path there and its path, in
+    order: its modules and the data files they read, never compiled bytecode. Plain strings:
+    a `Path` a file made the walk ten times slower, and it runs at each `require_loaded`."""
+    base = str(_PACKAGE)
+    for root, dirs, files in os.walk(base):
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        under = os.path.relpath(root, base).replace(os.sep, "/")
         for name in sorted(files):
             if not name.endswith((".pyc", ".pyo")):
-                path = Path(root) / name
-                yield path.relative_to(_PACKAGE).as_posix(), path
+                yield (name if under == "." else f"{under}/{name}"), os.path.join(root, name)
 
 
 def _package_listing() -> dict[str, list[int]]:
     """Each of the package's files (`_package_files`) with its size and mtime."""
-    stats = ((name, path.stat()) for name, path in _package_files())
+    stats = ((name, os.stat(path)) for name, path in _package_files())
     return {name: [stat.st_size, stat.st_mtime_ns] for name, stat in stats}
 
 
@@ -437,7 +439,7 @@ def require_loaded() -> None:
     (`_LOADED`) -- one gone, new, or of another size or mtime: an editable checkout switched
     since, its version the same. The code running is then neither the code its files hold
     nor one `implementation` can name, and work recorded under either would be reused by the
-    other (#594 review). A stat of each file, about 260 of them: checked as a finalisation
+    other (#594 review). A stat of each file, about 350 of them (2.5 ms): checked as a finalisation
     is opened, as each of its units is recorded and before it is published, never a band.
     A file changed with its size and mtime put back is not seen; nor is a switch while
     the package was still being imported, before this module."""
@@ -471,7 +473,7 @@ def implementation() -> str:
     require_loaded()
     digest = hashlib.sha256()
     for relative, path in _package_files():
-        data = path.read_bytes()
+        data = Path(path).read_bytes()
         digest.update(f"{relative}\0{len(data)}\0".encode())
         digest.update(data)
     require_loaded()

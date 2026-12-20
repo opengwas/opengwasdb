@@ -3637,7 +3637,7 @@ is read only while they are as listed. A finalisation is neither opened, begun, 
 it recorded, nor its release published once they are not -- a checkout switched after the
 writer was loaded, before the run or as it imputes its blocks -- and the run is refused
 (`ImplementationChanged`): run it again in a fresh process, which resumes its checkpoint. That
-check is a `stat` of each file, about 260, made at those points and never per band; a file
+check is a `stat` of each file, about 350 (2.5 ms), made at those points and never per band; a file
 changed with its size and mtime put back is not seen, nor a switch while the package is still
 being imported, before that module. The LD blocks stay bound by the package version alone
 (#569). A change, a
