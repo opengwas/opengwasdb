@@ -246,6 +246,109 @@ def test_info_prints_the_content_digest_only_when_asked_and_only_as_json(
     assert changed != dense["content_digest"]
 
 
+#: `splice_seed`'s Analyses as its builder numbers them: `a` to `e` in order (#521).
+SEED_MAP = [{"analysis_id": aid, "analysis_index": i} for i, aid in enumerate("abcde")]
+
+
+def _rewrite_analyses(release: Path, rows: list[tuple[bytes, ...]] | None,
+                      header: dict[bytes, bytes] | None = None) -> None:
+    """Rewrite the `(analysis_index, analysis_id)` cells of `analyses.tsv`'s leading rows,
+    in file order, keeping every other byte (its `\\r\\n` included); a row given as one
+    cell stops after `analysis_index`. `rows=None` rewrites none, and `header` renames
+    columns."""
+    lines = (release / "analyses.tsv").read_bytes().splitlines(keepends=True)
+    names = lines[0].rstrip(b"\r\n").split(b"\t")
+    assert names[:2] == [b"analysis_index", b"analysis_id"], "fixture: the leading columns"
+    given = rows or []
+    assert len(given) <= len(lines) - 1, "fixture: a rewritten row exists"
+    body = [
+        b"\t".join(cells) + (b"\t" + line.split(b"\t", 2)[2] if len(cells) == 2 else b"\r\n")
+        for cells, line in zip(given, lines[1:], strict=False)
+    ] + lines[1 + len(given):]
+    head = b"\t".join((header or {}).get(name, name) for name in names) + b"\r\n"
+    (release / "analyses.tsv").write_bytes(head + b"".join(body))
+
+
+def test_info_prints_the_analysis_map_only_when_asked_in_physical_order(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """#596: `--analysis-map` adds each Analysis's `analysis_id` and `analysis_index`, in
+    `analysis_index` order whatever the table's row order (spec §7a), from the table
+    `n_analyses` counts; a Dense Component answers with its Hybrid's. Without the flag the
+    page is as it was; in text it is refused; beside the digests it changes neither."""
+    plain = json.loads(_info(str(splice_seed), "--format", "json").stdout)
+    assert "analysis_map" not in plain
+    mapped = _info(str(splice_seed), "--format", "json", "--analysis-map")
+    assert mapped.exit_code == 0, mapped.output
+    assert json.loads(mapped.stdout) == {**plain, "analysis_map": SEED_MAP}
+    assert plain["n_analyses"] == len(SEED_MAP)
+    dense = _info(str(splice_seed / "dense"), "--format", "json", "--analysis-map")
+    assert dense.exit_code == 0 and json.loads(dense.stdout)["analysis_map"] == SEED_MAP
+
+    text = _info(str(splice_seed), "--analysis-map")
+    assert text.exit_code == 2 and text.stdout == ""
+    assert normalize_cli_output(text.stderr).endswith(
+        "Invalid value: --analysis-map needs --format json"
+    )
+
+    digests = ("--format", "json", "--fingerprint", "--content-digest")
+    both = json.loads(_info(str(splice_seed), *digests).stdout)
+    with_map = _info(str(splice_seed), *digests, "--analysis-map")
+    assert with_map.exit_code == 0, with_map.output
+    assert json.loads(with_map.stdout) == {**both, "analysis_map": SEED_MAP}
+
+    # Renumbered, rows left in file order: a, b, 007 (was c), d, e. An id that reads as a
+    # number stays the string it is.
+    copy = copied(splice_seed, tmp_path)
+    _rewrite_analyses(copy, [(b"3", b"a"), (b"0", b"b"), (b"4", b"007"), (b"1", b"d"),
+                             (b"2", b"e")])
+    moved = _info(str(copy), "--format", "json", "--analysis-map", "--content-digest")
+    assert moved.exit_code == 0, moved.output
+    assert json.loads(moved.stdout)["analysis_map"] == [
+        {"analysis_id": "b", "analysis_index": 0}, {"analysis_id": "d", "analysis_index": 1},
+        {"analysis_id": "e", "analysis_index": 2}, {"analysis_id": "a", "analysis_index": 3},
+        {"analysis_id": "007", "analysis_index": 4},
+    ]
+
+
+@pytest.mark.parametrize(("rows", "header", "named"), [
+    ([(b"0", b"a"), (b"0", b"b")], None, "more than one row for analysis_index 0"),
+    ([(b"0", b"a"), (b"1", b"b"), (b"2", b"c"), (b"3", b"d"), (b"5", b"e")], None,
+     "not exactly the range 0..4"),
+    ([(b"-1", b"a")], None, "not exactly the range 0..4"),
+    ([(b"0", b"a"), (b"1.0", b"b")], None, "non-integer analysis_index '1.0'"),
+    ([(b"", b"a")], None, "non-integer analysis_index ''"),
+    ([(b"0", b"a"), (b"1", b"a")], None, "more than one row for analysis_id 'a'"),
+    ([(b"0", b"")], None, "analysis_index 0 has no analysis_id"),
+    ([(b"0",)], None, "analysis_index 0 has no analysis_id"),
+    (None, {b"analysis_id": b"analysis_name"}, "has no analysis_id column"),
+    (None, {b"analysis_index": b"index"}, "has no analysis_index column"),
+    ([], None, "holds no Analysis"),
+], ids=["index-twice", "index-gap", "index-negative", "index-not-integer", "index-blank",
+        "id-twice", "id-blank", "id-cut-short", "no-id-column", "no-index-column", "no-rows"])
+def test_info_refuses_an_analysis_map_it_cannot_state_and_prints_nothing(
+    splice_seed: Path, tmp_path: Path, rows: Any, header: Any, named: str
+) -> None:
+    """#596: a table whose indices are not exactly 0..n-1, or whose ids are missing or
+    named twice, is refused by name, exit 1, nothing on stdout, with or without the digest:
+    never a partial or coerced map. `info` without the flag reports on it as before."""
+    copy = copied(splice_seed, tmp_path)
+    if rows == []:
+        (copy / "analyses.tsv").write_bytes(
+            (copy / "analyses.tsv").read_bytes().splitlines(keepends=True)[0])
+    else:
+        _rewrite_analyses(copy, rows, header)
+    for part in ("", "dense"):
+        plain = _info(str(copy / part), "--format", "json")
+        assert plain.exit_code == 0, f"fixture: info reports on {part or 'the Hybrid'}"
+        for extra in ((), ("--content-digest",)):
+            result = _info(str(copy / part), "--format", "json", "--analysis-map", *extra)
+            assert result.exit_code == 1 and result.stdout == "", result.output
+            assert isinstance(result.exception, SystemExit), result.exception
+            assert str(copy / "analyses.tsv") in result.stderr and named in result.stderr
+            assert "Traceback" not in result.output
+
+
 def _symlink_to_file(release: Path) -> Path:
     (release / "target").write_bytes(b"x")
     (release / "link").symlink_to(release / "target")

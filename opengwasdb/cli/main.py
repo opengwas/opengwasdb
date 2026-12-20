@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from opengwasdb.layouts.hybrid.build import HybridBuildResult
     from opengwasdb.store.fingerprint import ReleaseInventory
     from opengwasdb.store.open import OpenGWASDBStore
+    from opengwasdb.store_reader.analyses import AnalysesTable
     from opengwasdb.store_reader.manifest import StoreManifest
     from opengwasdb.variants.routing import UnionOptions, VariantReferenceExtraction
 
@@ -516,6 +517,15 @@ _INFO_CONTENT_DIGEST_OPTION = typer.Option(
         "the release (spec, `info`). Reads the whole release; refused without --format json."
     ),
 )
+_INFO_ANALYSIS_MAP_OPTION = typer.Option(
+    False, "--analysis-map",
+    help=(
+        "With --format json, also print analysis_map: each Analysis's analysis_id and "
+        "analysis_index, in analysis_index order (spec, `info`). A table whose indices are not "
+        "exactly 0..n-1, or whose ids are missing or repeated, is refused; refused without "
+        "--format json."
+    ),
+)
 
 
 @app.command()
@@ -524,31 +534,41 @@ def info(
     output_format: ReportFormat = _REPORT_FORMAT_OPTION,
     fingerprint: bool = _INFO_FINGERPRINT_OPTION,
     content_digest: bool = _INFO_CONTENT_DIGEST_OPTION,
+    analysis_map: bool = _INFO_ANALYSIS_MAP_OPTION,
 ) -> None:
     """Print basic manifest information for a local Store Release."""
 
-    if content_digest and output_format is not ReportFormat.json:
-        # Refused, not dropped: a caller asking for the digest must never get a page
-        # without it that it could mistake for an answer.
-        raise typer.BadParameter("--content-digest needs --format json")
+    for flag, given in (("--content-digest", content_digest), ("--analysis-map", analysis_map)):
+        if given and output_format is not ReportFormat.json:
+            # Refused, not dropped: a caller asking for the key must never get a page
+            # without it that it could mistake for an answer.
+            raise typer.BadParameter(f"{flag} needs --format json")
     if output_format is ReportFormat.json:
-        typer.echo(json.dumps(_info_json(store_path, fingerprint, content_digest),
-                              sort_keys=True))
+        typer.echo(json.dumps(
+            _info_json(store_path, fingerprint, content_digest, analysis_map), sort_keys=True
+        ))
         return
     _echo_info_text(open_store(store_path).manifest, _regions_summary(store_path))
 
 
-def _info_json(store_path: Path, fingerprint: bool, content_digest: bool) -> dict[str, Any]:
+def _info_json(
+    store_path: Path, fingerprint: bool, content_digest: bool, analysis_map: bool
+) -> dict[str, Any]:
     """`info`'s JSON object. With `--content-digest`, every read behind it, the manifest's
     included, lies inside one guarded inventory of the release (`guarded_release`): the
-    metadata and both digests describe one observation, or a refusal is printed instead."""
+    metadata and both digests describe one observation, or a refusal is printed instead.
+    A map the table cannot state is refused the same way, digest or not (#596)."""
     if not content_digest:
-        return _info_payload(store_path, fingerprint, None)
+        try:
+            return _info_payload(store_path, fingerprint, None, analysis_map)
+        except AnalysisMapError as exc:
+            typer.echo(f"error: {store_path}: {type(exc).__name__}: {exc}", err=True)
+            raise typer.Exit(1) from exc
     from opengwasdb.store.fingerprint import FingerprintError, guarded_release
 
     try:
         with guarded_release(store_path) as inventory:
-            payload = _info_payload(store_path, fingerprint, inventory)
+            payload = _info_payload(store_path, fingerprint, inventory, analysis_map)
     except FingerprintError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -562,7 +582,8 @@ def _info_json(store_path: Path, fingerprint: bool, content_digest: bool) -> dic
 
 
 def _info_payload(
-    store_path: Path, fingerprint: bool, inventory: "ReleaseInventory | None"
+    store_path: Path, fingerprint: bool, inventory: "ReleaseInventory | None",
+    analysis_map: bool = False,
 ) -> dict[str, Any]:
     from opengwasdb.store.fingerprint import digest_of
 
@@ -580,7 +601,7 @@ def _info_payload(
         "encoding": manifest.encoding.to_manifest(),
         "opengwasdb_version": __version__,
         **({} if regions is None else {"regions": regions}),
-        **_info_provenance(store, fingerprint),
+        **_info_provenance(store, fingerprint, analysis_map),
         **({} if inventory is None else {"content_digest": digest_of(inventory)}),
     }
 
@@ -619,21 +640,74 @@ def _echo_info_text(manifest: "StoreManifest", regions: dict[str, Any] | None) -
     typer.echo(f"opengwasdb_version: {__version__}")
 
 
-def _info_provenance(store: "OpenGWASDBStore", fingerprint: bool) -> dict[str, Any]:
+def _info_provenance(
+    store: "OpenGWASDBStore", fingerprint: bool, analysis_map: bool = False
+) -> dict[str, Any]:
     """The manifest and parent identity the Registry verifies before publication."""
     from opengwasdb.store.fingerprint import release_fingerprint
     from opengwasdb.store_reader.format import carries_cpra
 
     manifest = store.manifest
-    payload: dict[str, Any] = {
-        "provenance": manifest.provenance,
-        "n_analyses": len(read_analyses(store.analyses_path).rows),
-    }
+    table = read_analyses(store.analyses_path)
+    payload: dict[str, Any] = {"provenance": manifest.provenance, "n_analyses": len(table.rows)}
+    if analysis_map:
+        # The table `n_analyses` counts, read once: a map and a count of two reads could
+        # describe two tables.
+        payload["analysis_map"] = _analysis_map(table, store.analyses_path)
     if carries_cpra(manifest.format_version):
         payload["cpra_normal_form"] = manifest.cpra_normal_form_entry
     if fingerprint:
         payload["fingerprint"] = release_fingerprint(store.path)
     return payload
+
+
+class AnalysisMapError(ValueError):
+    """`analyses.tsv` does not number its Analyses, so `info --analysis-map` states no map
+    from it (#596)."""
+
+
+#: The findings an `AnalysisMapError` names before it counts the rest.
+_NAMED_MAP_FINDINGS = 10
+
+
+def _analysis_map(table: "AnalysesTable", source: Path) -> list[dict[str, str | int]]:
+    """Each Analysis's `analysis_id` and `analysis_index`, in `analysis_index` order: the
+    physical order of the Analysis axis, whatever the table's row order (spec §7a, as
+    `splice-release` reads it), for opengwas/opengwasdb-stores#626 (#596).
+
+    Only a table that numbers its Analyses has one: `validate`'s `analyses.analysis_index`
+    and `analyses.analysis_id` findings, the same parse and messages, plus an id that is
+    blank or missing and a table of no Analysis, which no map can state. Any of them refuses
+    the whole map: a partial one would read as the release. An id is the string written;
+    nothing is read but the table.
+    """
+    findings = _analysis_map_findings(table, source)
+    if findings:
+        more = len(findings) - _NAMED_MAP_FINDINGS
+        rest = [f"and {more} more"] if more > 0 else []
+        raise AnalysisMapError(f"{source}: " + "; ".join(findings[:_NAMED_MAP_FINDINGS] + rest))
+    by_index = {int(row["analysis_index"]): row["analysis_id"] for row in table.rows}
+    return [{"analysis_id": by_index[i], "analysis_index": i} for i in range(len(by_index))]
+
+
+def _analysis_map_findings(table: "AnalysesTable", source: Path) -> list[str]:
+    """Why `table` states no map (`_analysis_map`); a missing column is refused at once."""
+    from opengwasdb.validation.rules.analyses import (
+        analysis_id_findings,
+        analysis_index_findings,
+    )
+
+    absent = [c for c in ("analysis_index", "analysis_id") if c not in table.fieldnames]
+    if absent:
+        raise AnalysisMapError(f"{source} has no {' or '.join(absent)} column")
+    findings = [*analysis_index_findings(table), *analysis_id_findings(table)]
+    findings += [
+        f"analyses.tsv row with analysis_index {row.get('analysis_index')} has no analysis_id"
+        for row in table.rows if not (row.get("analysis_id") or "").strip()
+    ]
+    if not table.rows:
+        findings.append("analyses.tsv holds no Analysis")
+    return findings
 
 
 # Issue #315: validation's band pass. A module-level singleton, as above, so it adds
