@@ -9,6 +9,7 @@ hg19 → hg38 anchors used (all A/G, ALT>REF → z negated on store):
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -902,9 +903,43 @@ def _scratch_mappings(where: str) -> tuple[int, int]:
     return count, resident
 
 
-@pytest.mark.parametrize("n_workers", [1, 2])
+_MiB = 1024**2
+
+#: Hosts the band write is sized against, as `opengwasdb.encoding.memory` reads them:
+#: `MemAvailable` and the parent's resident set, in bytes. ``hosted`` is the GitHub runner
+#: of CI run 50589760066 on ec3991ef -- a 3,493 MiB budget beside a 459 MiB parent, under
+#: the 4,096 MiB a band worker is planned at -- and ``ample`` has room for two such workers.
+_BAND_WRITE_HOSTS = {
+    "ample": (4 * 16_384 * _MiB, 459 * _MiB),
+    "hosted": (4 * 3_493 * _MiB, 459 * _MiB),
+}
+
+
+def _band_write_host(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    """The memory readings `pool_workers` sizes the band write's pool from, fixed to
+    ``host``'s, so the route a two-worker request takes is the case's, not the machine's."""
+    import opengwasdb.encoding.memory as memory
+
+    available, parent = _BAND_WRITE_HOSTS[host]
+    monkeypatch.setattr(memory, "available_memory_bytes", lambda path=memory.MEMINFO: available)
+    monkeypatch.setattr(memory, "resident_bytes", lambda path=memory.SELF_STATUS: parent)
+
+
+def _band_write_pools(records: list[logging.LogRecord]) -> list[str]:
+    """What the band write's pool sizing said, its warnings and its count."""
+    from opengwasdb.layouts.dense.complete import BAND_PHASE
+
+    return [r.getMessage() for r in records if r.getMessage().startswith(f"{BAND_PHASE}: ")]
+
+
+@pytest.mark.parametrize(
+    ("n_workers", "host", "band_workers"),
+    [(1, None, 1), (2, "ample", 2), (2, "hosted", 1)],
+    ids=["one-worker", "two-workers", "two-workers-inline-within-hosted-budget"],
+)
 def test_every_crossover_is_written_once_in_the_dense_output(
-    tiny_world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_workers: int,
+    tiny_world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, n_workers: int, host: str | None, band_workers: int,
 ) -> None:
     """The `tiny` world's crossovers land on fills, on cells that failed to impute, on cells
     skipped below the floor, and for an Analysis left Observed-Only by name (#591). Each
@@ -913,12 +948,17 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     crossovers overwrote, each kind present (#362, #565). The Dense pass writes every
     crossover in its band write, once (#593): every shard of every plane, the `n` grid's
     included, is written once in the whole run, by the parent or a forked band worker, and
-    the Dense Top-Hit Index is built once, from the final cells."""
+    the Dense Top-Hit Index is built once, from the final cells. Two requested workers fork
+    every band where the host's budget holds two band workers, and run every band in the
+    parent where it holds none, as the hosted runner's did (#597)."""
     import opengwasdb.layouts.dense.complete as dense_complete
     from benchmarks import benchmark_hybrid_finalisation as bench
     from opengwasdb.store_reader.release import release_arrays
 
     _small_dense_shards(monkeypatch)
+    if host is not None:
+        _band_write_host(monkeypatch, host)
+    caplog.set_level(logging.INFO, logger="opengwasdb.encoding.memory")
     at_fit: list[tuple[int, int]] = []
     fit = dense_complete._complete_pending_blocks
 
@@ -929,6 +969,15 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     monkeypatch.setattr(dense_complete, "_complete_pending_blocks", entering_the_fit)
     dst = tmp_path / "completed"
     report = bench.complete_once(tiny_world, dst, n_workers)
+    # fixture: the band write's pool was sized for this case's host, to its band workers.
+    # One requested worker never reads the host; two say what they found.
+    pools = _band_write_pools(caplog.records)
+    if n_workers == 1:
+        assert pools == [], pools
+    else:
+        assert pools[-1].startswith(f"Band write: {band_workers} of 2 worker(s); "), pools
+        overruns = [m for m in pools if m.endswith("running on one worker, which will overrun it")]
+        assert len(overruns) == (band_workers == 1), pools
     reference = bench.reference(tiny_world, dst)
     assert bench.reference_problems(reference, "tiny") == []
     # The decoded Overflow and the placed crossovers were files in the staging, never
@@ -950,16 +999,19 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     counters = report["counters"]
     assert counters["crossovers_written"] == counters["crossovers_folded"] == (
         overwritten["n_imputed"] + overwritten["n_missing"])
-    # At two workers every band ran in a fork and recorded its writes and its own timers
-    # there: the workers' bytes beside the parent's, their clocks apart from its elapsed
-    # time; at one the parent ran every band and its own phases hold them.
+    # At two band workers every band ran in a fork and recorded its writes and its own
+    # timers there: the workers' bytes beside the parent's, their clocks apart from its
+    # elapsed time; at one the parent ran every band and its own phases hold them.
     assert report["instrumented_code"] == "593"
     by_workers, timers = report["worker_shard_writes"], report["worker_time"]
     run = {"n_workers": n_workers, "complete": report}
     parent_writes = [p for p in report["phases"] if p.endswith("/crossover_write")]
-    if n_workers == 1:
+    if band_workers == 1:
         assert (report["worker_bands"], by_workers, timers["bands"]) == ([], {}, [])
-        assert (bench._worker_bytes(run), bench._worker_timer(run, "wall_s")) == (0.0, 0.0)
+        assert report["unrecorded_bands"] == [] and bench._worker_bytes(run) == 0.0
+        # A two-worker request run inline records no worker clock, which the benchmark
+        # reports as missing rather than as a worker that took no time.
+        assert bench._worker_timer(run, "wall_s") == (0.0 if n_workers == 1 else None)
         assert parent_writes != []
     else:
         z = arrays["z"]
