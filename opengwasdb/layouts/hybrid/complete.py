@@ -360,12 +360,14 @@ def resume_hybrid_completion(
     files, a CPRA Increment's pins, and, by the Dense resume's own checks, its component, its
     Analyses' sample sizes and floors (the whole Analysis's, its Overflow's included), its
     and its panel."""
-    checkpoint = Path(checkpoint_dir)
+    # The checkpoint as it is, symlinks resolved, once: every read, the adoption and the
+    # removal once it publishes are of that directory, never of a link to it (#594 review).
+    checkpoint = checkpoint_dir_for(destination_of(checkpoint_dir))
     # One run works a destination at a time, from before it reads the checkpoint until the
     # checkpoint is removed once it publishes: the destination is the one the checkpoint is
     # named for, so nothing is read before the lock that a run holding it could replace
     # (#594). The staged release an interrupted run left is adopted below.
-    lock = RunLock(checkpoint_dir_for(destination_of(checkpoint)))
+    lock = RunLock(checkpoint)
     try:
         lock.acquire()
         params, record = _recorded_hybrid_completion(checkpoint)

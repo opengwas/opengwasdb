@@ -876,10 +876,11 @@ def _killed(
 def _resumed(checkpoint: Path) -> dict[str, Any]:
     """`complete-hybrid-resume` of ``checkpoint``, which it removes once it publishes, and
     lets go of its destination."""
+    real = checkpoint.resolve()
     resumed = CliRunner().invoke(app, ["complete-hybrid-resume", str(checkpoint)])
     assert resumed.exit_code == 0, (resumed.output, resumed.exception)
-    assert not checkpoint.exists()
-    _let_go(checkpoint)
+    assert not checkpoint.exists() and not real.exists()
+    _let_go(real)
     return json.loads(resumed.output.splitlines()[-1])
 
 
@@ -1196,7 +1197,10 @@ def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_ban
     assert (sum(written), builds) == (0, []), "every band reused: no crossover written"
 
     blocks = counting(monkeypatch, dense_complete, "_run_block")
-    summary = _resumed(checkpoint)
+    # Resumed through a symlink to it: the checkpoint it removes once it publishes is the
+    # one linked to, and the link, which is not the checkpoint's, is left (#594 review).
+    summary = _resumed(spelt)
+    assert not checkpoint.exists() and spelt.is_symlink()
     assert summary["n_imputed"] > 0
     assert blocks == [] and builds == [1] and sum(written) == 0
     _same_hybrid_release(straight, dst)
