@@ -141,7 +141,7 @@ WRITER_FUNCTIONS = {
 COMPLIANT_ARRAYS_CALLS = frozenset(
     {
         ("opengwasdb/clumps.py", "_tier_component"),
-        ("opengwasdb/layouts/dense/complete.py", "_make_reader.make_reader"),
+        ("opengwasdb/layouts/dense/complete.py", "_OpenedSource.open"),
         ("opengwasdb/layouts/dense/complete.py", "_record_effective_dense_chunk_shape"),
         ("opengwasdb/layouts/dense/complete.py", "_run_completion"),
         ("opengwasdb/layouts/dense/complete.py", "_dense_shard_rows"),
