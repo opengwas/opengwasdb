@@ -309,6 +309,43 @@ class _BlockTask:
     #: The inventory the gate verified, which a block read in the worker loads with; a
     #: prepared block was keyed with it in the planner.
     panel: OpenedPanel | None = None
+    #: The source as an inline pass opened it for all its blocks (`_OpenedSource`); None
+    #: for a block that opens its own, as each a pool's worker runs does.
+    source: _OpenedSource | None = field(default=None, compare=False, repr=False)
+
+
+@dataclass(frozen=True)
+class _OpenedSource:
+    """A Dense source opened to read its blocks' cells: its release, arrays and grid reader.
+
+    One process running every LD block in turn opens it once for them all
+    (`_complete_pending_blocks`): reopened a block at a time, it re-read the release's
+    metadata 48 times over a 48-block pass, 9 to 11 s of 84 (#593). It keeps no variant
+    axis: a block opens and closes its own (`_match_source_rows`), since an axis kept for
+    the pass would leave resident the pages of the key sidecars its searches touched,
+    nearly all of them by the pass's end (#593 measured 97 to 100%).
+    """
+
+    path: Path
+    store: OpenGWASDBStore
+    group: Any
+    reader: DenseGridReader
+
+    @classmethod
+    def open(cls, path: str | Path) -> _OpenedSource:
+        store = open_store(path)
+        group = store.arrays(mode="r")
+        reader = DenseGridReader.open(group, store.manifest.encoding, source=_SOURCE)
+        return cls(Path(path), store, group, reader)
+
+    def of(self, task: _BlockTask) -> _OpenedSource:
+        """This opening, for ``task``, which must read the source it was opened for."""
+        if Path(task.source_path) != self.path:
+            raise ValueError(
+                f"LD block {task.tsv_path} reads {task.source_path}, not the source this "
+                f"pass opened for its blocks, {self.path}"
+            )
+        return self
 
 
 def _source_row_for(src_axis: AnyVariantAxis, alid: str | None) -> int | None:
@@ -336,15 +373,16 @@ def _by_row(values: np.ndarray, n_analyses: int) -> np.ndarray:
 
 
 def _match_source_rows(
-    source_path: str | Path, canonical_alids: list[str | None]
+    source: OpenGWASDBStore, canonical_alids: list[str | None]
 ) -> tuple[list[int], list[int]]:
-    """Map each canonical ALID to its source row, keeping absence as absence.
+    """Map each canonical ALID to its row of the opened ``source``, keeping absence as
+    absence, through a variant axis opened and closed here (`_OpenedSource` says why).
 
     ``None``, an unparsable ALID, and an ALID the source does not carry must all
     stay unmatched: the rows they own keep their NaN fill below, and a source
     position is never fabricated from row 0 or another sentinel.
     """
-    src_axis = open_store(source_path).variant_axis(aliases=False)
+    src_axis = source.variant_axis(aliases=False)
     try:
         src_rows = (
             _source_rows_by_cpra(src_axis, canonical_alids)
@@ -374,12 +412,14 @@ def _make_reader(task: _BlockTask):
     """
 
     def make_reader(block, canonical_alids: list[str | None]):
-        src_store = open_store(task.source_path)
-        group = src_store.arrays(mode="r")
-        source = DenseGridReader.open(group, src_store.manifest.encoding, source=_SOURCE)
+        opened = (
+            _OpenedSource.open(task.source_path) if task.source is None
+            else task.source.of(task)
+        )
+        src_store, group, source = opened.store, opened.group, opened.reader
         n_analyses = source.n_analyses
 
-        matched_local, matched_src = _match_source_rows(task.source_path, canonical_alids)
+        matched_local, matched_src = _match_source_rows(src_store, canonical_alids)
 
         z_obs = np.full((len(canonical_alids), n_analyses), np.nan, dtype=np.float64)
         se_obs = np.full((len(canonical_alids), n_analyses), np.nan, dtype=np.float64)
@@ -1162,6 +1202,11 @@ def _complete_pending_blocks(
 
     if pending:
         print(f"  {n_existing:,} blocks already checkpointed, {len(pending):,} remaining")
+    if pending and options.n_workers <= 1:
+        # One process runs them all in turn, so it opens the source once for them, and
+        # drops it with the tasks; a pool's workers each open their own, as they always have.
+        opened = _OpenedSource.open(src)
+        pending = [replace(task, source=opened) for task in pending]
     run_block_tasks(pending, options.n_workers, _run_block)
     return blocks_dir
 

@@ -27,3 +27,6 @@ spelling once, not once a row (`sorted_alids`, the same order).
 After its Dense pass, the Hybrid reads the completed Dense axis's keys from its key index
 alone, not every row's coordinates, alleles and source CPRA (about 1.3 s less on a
 549,000-row axis).
+At one worker, Dense completion's LD pass opens its source once for all its blocks rather
+than twice a block; each block still opens and closes its own variant axis, so no index
+pages stay resident across the pass.

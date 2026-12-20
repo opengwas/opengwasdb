@@ -1646,6 +1646,22 @@ decode (`variant_index` twice inside the Store Reader's decode), the Overflow's 
 `eaf_baseline` once more for the shared tables, and the Dense `n` grid once for its largest
 N (5,990,688 cells). The 18-run comparison is left to a quiet slot.
 
+**One opening of the source per inline LD pass** (#593). At one worker a single process
+runs every LD block in turn, and each block used to open the source's release twice, its
+arrays and its Dense grid reader again, re-reading the release's metadata each time. The
+pass now opens them once for all its blocks (`_OpenedSource`); each block still opens and
+closes the variant axis it matches its rows on, since an axis kept for the pass left
+97–100% of its key sidecars' pages resident by the pass's end, a cost that grows with the
+source's variants. A pool's workers each open their own per block, as before. On the
+diagnostic sparse world (48 blocks, one worker, no sampler, two alternated runs each):
+block setup 15.3–15.5 s → 6.7 s, the LD step 84.0–85.2 s → 74.1–74.8 s, source openings 96
+→ 1 and grid readers 48 → 1, the pass's RSS growth unchanged (+3 to +14 MiB); under the
+harness's current phase sampler on both sides, 8 blocks took 17.4 and 19.3 s → 15.4 and
+15.7 s. The axis opening left (about 5 s over the 48 blocks, mostly the reader's
+release-level metadata checks) is the reader's and is not changed here. The one-worker
+LD rise against the frozen record is the harness's sampler, not the code; measured apart,
+it is unchanged by this.
+
 **The eliminated pre-pass, charged back** (#593 review). The frozen code (9b4a1129) read
 the Overflow's `n` plane, and its floors, before its Dense pass, inside `dense_pass.other`,
 which the combined finalisation counts; #593 eliminated that pass, and may take no credit

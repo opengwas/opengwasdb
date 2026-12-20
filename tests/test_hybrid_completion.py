@@ -1530,4 +1530,3 @@ def test_a_scratch_file_that_cannot_be_removed_is_never_published(
     assert refused, "fixture: the scratch's z.bin was to be removed"
     assert ("the work failed" in str(raised.value)) is aborted
     assert not dst.exists()
-
