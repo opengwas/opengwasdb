@@ -1174,6 +1174,18 @@ def _complete_pending_blocks(
     format_version = CHECKPOINT_FORMAT if axis.prepared_dir is None else CPRA_CHECKPOINT_FORMAT
     blocks_dir = checkpoint_blocks_dir(checkpoint_dir, format_version=format_version)
 
+    pending, n_existing = _pending_tasks(axis, src, blocks_dir, options, scoring)
+    if pending:
+        print(f"  {n_existing:,} blocks already checkpointed, {len(pending):,} remaining")
+    run_block_tasks(_opened_inline(pending, src, options.n_workers), options.n_workers, _run_block)
+    return blocks_dir
+
+
+def _pending_tasks(
+    axis: _UnionAxis, src: Path, blocks_dir: Path, options: CompletionOptions,
+    scoring: ScoringPlan | None,
+) -> tuple[list[_BlockTask], int]:
+    """Each block's task whose checkpoint is not yet in ``blocks_dir``, and how many are."""
     pending: list[_BlockTask] = []
     n_existing = 0
     for tsv_path in axis.tsv_paths:
@@ -1200,15 +1212,17 @@ def _complete_pending_blocks(
                 )
             )
 
-    if pending:
-        print(f"  {n_existing:,} blocks already checkpointed, {len(pending):,} remaining")
-    if pending and options.n_workers <= 1:
-        # One process runs them all in turn, so it opens the source once for them, and
-        # drops it with the tasks; a pool's workers each open their own, as they always have.
-        opened = _OpenedSource.open(src)
-        pending = [replace(task, source=opened) for task in pending]
-    run_block_tasks(pending, options.n_workers, _run_block)
-    return blocks_dir
+    return pending, n_existing
+
+
+def _opened_inline(pending: list[_BlockTask], src: Path, n_workers: int) -> list[_BlockTask]:
+    """``pending``, each carrying one opening of ``src`` where one process runs them all in
+    turn (`_OpenedSource`), dropped with the tasks; a pool's workers each open their own,
+    as they always have, and no pending block opens nothing."""
+    if not pending or n_workers > 1:
+        return pending
+    opened = _OpenedSource.open(src)
+    return [replace(task, source=opened) for task in pending]
 
 
 def _reference_eaf(axis: _UnionAxis, ld_dir: Path, ancestry: str) -> np.ndarray | None:
