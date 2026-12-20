@@ -653,7 +653,7 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     assert lown["blocks"]["rejected"] == quality["changed"], "fixture: the gate rejects it"
     assert lown["imputed"]["old"] > 0 and lown["imputed"]["corrected"] == 0
     assert lown["lost"] == {"rejected": quality["changed"], "undefined_r": []}
-    assert lown["zero_loss"] == []
+    assert lown["zero_loss"] == [] and lown["gained"] == [] and lown["zero_gain"] == []
     assert quality["reference_n"]["lown"] == {"old": 40_000.0, "corrected": 20_000.0}
     assert set(quality["replayed"]["lown"]["old"]) == set(quality["changed"])
     assert quality["releases"]["even"]["imputed"]["difference"] == 0
@@ -720,13 +720,14 @@ def _frozen_account(frozen, lost: list[str], undefined: list[str], controls: lis
             a: {"blocks": {"rejected": rejected, "undefined_r": list(undefined),
                            "admitted": [], "unchanged": ["3/k", *controls]},
                 "lost": {"rejected": rejected, "undefined_r": list(undefined)},
-                "zero_loss": [],
+                "zero_loss": [], "gained": [], "zero_gain": [],
                 "imputed": {"old": 25_000, "corrected": 25_000 - frozen.lost_cells,
                             "difference": -frozen.lost_cells},
                 "count_changed": sorted(lost)},
             c: {"blocks": {"rejected": [], "undefined_r": [], "admitted": [],
                            "unchanged": lost},
                 "lost": {"rejected": [], "undefined_r": []}, "zero_loss": [],
+                "gained": [], "zero_gain": [],
                 "imputed": {"old": 900, "corrected": 900, "difference": 0},
                 "count_changed": []},
         },
@@ -759,7 +760,9 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     GCST90239668 lost 19,783 fills on 18 blocks, 3 without r, gained none, kept every other
     block's count; GCST90239674 changed no count; on the 3 control blocks the Analysis's
     codes rose and the control's stayed; the 21 probe dumps refit to refit.txt; and every
-    replayed pair agrees. The spec review's repro (one lost fill, one control block, no
+    replayed pair agrees. The score review's repro: a gate the corrected rule opened on a
+    block with no fill under either rule (its candidate under the MAF floor) vetoed
+    reproduction as a gain; only a block that gained fills does (`gain_population`). The spec review's repro (one lost fill, one control block, no
     undefined block, no probe) was called reproduced on any change: now each departure
     is named, and only the whole account is reproduced.
 
@@ -820,8 +823,13 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     assert departs(probe_={**probe, "reproduced": False}) == {"refits"}
     assert departs(releases(lambda r, q: r.update(
         count_changed=sorted([*lost, "3/k"])))) == {"lost_blocks"}
-    assert departs(releases(lambda r, q: r["blocks"].update(admitted=["3/k"]))) == {
-        "none_admitted"}
+    def opened(r: dict, gained: bool) -> None:
+        r["blocks"].update(admitted=["3/k"], unchanged=controls)
+        r.update(gained=["3/k"] if gained else [], zero_gain=[] if gained else ["3/k"])
+
+    assert departs(releases(lambda r, q: opened(r, gained=True))) == {"none_admitted"}
+    zero_fill = reproduced(releases(lambda r, q: opened(r, gained=False)), probe, frozen)
+    assert zero_fill["reproduced"] is True, zero_fill
     moved = copy.deepcopy(account)
     moved["releases"][c]["count_changed"] = ["1/r00"]
     moved["releases"][c]["imputed"]["difference"] = -4
@@ -859,7 +867,10 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
     the loss tally on its r alone. The loss population (protocol §9, Z3) is the blocks whose
     gate the corrected rule failed and on which the old rule's release imputed fills and
     the corrected rule's none; a flip with nothing lost is reported apart (``zero_loss``)."""
-    from benchmarks.benchmark_completion_calibration_variable_n import loss_population
+    from benchmarks.benchmark_completion_calibration_variable_n import (
+        gain_population,
+        loss_population,
+    )
 
     changes = {"rejected": ["1/a", "1/b"], "undefined_r": ["2/a", "2/b"], "admitted": [],
                "unchanged": ["3/a"]}
@@ -870,6 +881,15 @@ def test_a_gate_flip_that_lost_no_fill_is_not_in_the_loss_population() -> None:
     out = loss_population(changes, old, new, "x")
     assert out == {"lost": {"rejected": ["1/a"], "undefined_r": ["2/a"]},
                    "zero_loss": ["1/b", "2/b"]}
+
+    # The score review's repro, an opening: r 0.68526 -> 0.71508 with no fill under either
+    # rule. A gate the corrected rule opened gained fills only where its release imputed
+    # more there than the old rule's; an opening that gained none is apart (``zero_gain``).
+    opened = {**changes, "admitted": ["4/a", "4/b", "4/c"]}
+    old = {**old, ("x", "4/a"): (0.6, 0), ("x", "4/b"): (0.68526, 0)}
+    new = {**new, ("x", "4/a"): (0.8, 5), ("x", "4/b"): (0.71508, 0), ("x", "4/c"): (0.9, 0)}
+    assert gain_population(opened, old, new, "x") == {"gained": ["4/a"],
+                                                      "zero_gain": ["4/b", "4/c"]}
 
 
 def test_the_inventory_binds_the_replay_s_blocks_and_must_agree_with_its_counts() -> None:

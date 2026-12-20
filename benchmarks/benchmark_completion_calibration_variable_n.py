@@ -1473,6 +1473,22 @@ def loss_population(
     return {"lost": lost, "zero_loss": sorted(zero_loss)}
 
 
+def gain_population(
+    changes: Mapping[str, Sequence[str]],
+    old: Mapping[tuple[str, str], tuple[float | None, int]],
+    new: Mapping[tuple[str, str], tuple[float | None, int]], analysis: str,
+) -> dict[str, list[str]]:
+    """The blocks of ``analysis`` that gained fills (protocol §9: the regression "gained
+    none"): its gate opened under the corrected rule (``changes``' ``admitted``,
+    `gate_changes`) and the corrected rule's release (``new``) imputed more there than the
+    old rule's (``old``). An opening that gained nothing (``zero_gain``: the candidates
+    under the MAF floor) is reported apart, never a gain."""
+    gained, zero_gain = [], []
+    for b in changes["admitted"]:
+        (gained if _count(new, analysis, b) > _count(old, analysis, b) else zero_gain).append(b)
+    return {"gained": sorted(gained), "zero_gain": sorted(zero_gain)}
+
+
 #: What the replayed Analysis's and the controls' codes do on the control blocks (protocol
 #: §9, Z1): "should rise for GCST90239668 and be identical for GCST90239674".
 CONTROL_EXPECTED = {"analysis": "rose", "control": "identical"}
@@ -1488,8 +1504,8 @@ def quality_reconciliation(
     are those whose imputed count differs between the two releases for any of them (the
     AFR comparison's 18; r moves on every block of a rescaled Analysis), and the
     ``control_blocks`` (protocol §9: "18 + 3 blocks"). Also the releases' own account:
-    each Analysis's blocks by gate change (`gate_changes`) and those that lost fills
-    (`loss_population`), the blocks whose count changed and its imputed cells under each
+    each Analysis's blocks by gate change (`gate_changes`), those that lost fills
+    (`loss_population`) and those that gained them (`gain_population`), the blocks whose count changed and its imputed cells under each
     rule; on every block replayed whether each pair's codes rose, fell or stayed, target by
     target (`code_change`); by control block, each Analysis's codes; and each Analysis's
     replayed r by rule and block (``replayed``) beside its reference N under each rule.
@@ -1529,6 +1545,7 @@ def quality_reconciliation(
         account[name] = {
             "blocks": changes,
             **loss_population(changes, quality["old"], quality["corrected"], name),
+            **gain_population(changes, quality["old"], quality["corrected"], name),
             "imputed": {**imputed, "difference": imputed["corrected"] - imputed["old"]},
             "count_changed": counted(name),
         }
@@ -1567,7 +1584,8 @@ def reproduced(
       ``lost_blocks`` in number, exactly the blocks whose count changed, and the
       inventory's;
     - ``undefined_blocks``: ``undefined_blocks`` of them have no r, the inventory's;
-    - ``none_admitted``: no block gained fills;
+    - ``none_admitted``: no block gained fills (`gain_population`); a gate opening that
+      imputed nothing more is reported (``zero_gain``), never a gain;
     - ``lost_cells``: it imputed ``lost_cells`` fewer cells;
     - ``control_unchanged``: the control changed no block's count;
     - ``control_blocks``: the inventory's ``control_blocks`` control blocks, at least one,
@@ -1603,7 +1621,7 @@ def reproduced(
                                  and same(lost, "lost"))
         checks["undefined_blocks"] = (len(undefined) == frozen.undefined_blocks
                                       and same(undefined, "undefined"))
-        checks["none_admitted"] = not a["blocks"]["admitted"]
+        checks["none_admitted"] = not a["gained"]
         checks["lost_cells"] = a["imputed"]["difference"] == -frozen.lost_cells
     checks["control_unchanged"] = (c is not None and not c["count_changed"]
                                    and c["imputed"]["difference"] == 0)

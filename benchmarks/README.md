@@ -1427,7 +1427,8 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   (r under the gate, or none), admitted or unchanged (a block without r, or under the
   gate, under both rules is unchanged); of the failed, those that lost fills (`lost`: the
   old release imputed some there, the corrected none) and, apart, those that lost nothing
-  (`zero_loss`); the blocks whose count changed, imputed cells under each rule, its
+  (`zero_loss`); of the admitted, those that gained fills (`gained`: the corrected release
+  imputed more there) and, apart, openings that gained nothing (`zero_gain`); the blocks whose count changed, imputed cells under each rule, its
   replayed r by rule and block beside its reference N under each rule, and whether each replayed
   pair's codes rose, fell, stayed, had no fills or filled other targets, compared target
   by target;
@@ -1435,7 +1436,8 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   observed (`PROTOCOL_595.regression`), each part named: every expected pair agrees; the
   21 dumps refit to the table, each at both reference Ns to the r replayed on its own
   block under the rule of that N; GCST90239668 lost exactly 19,783 fills on exactly the
-  18 blocks whose count changed, 3 of them without r, and gained none; GCST90239674
+  18 blocks whose count changed, 3 of them without r, and gained fills on none (a gate
+  opening without a fill is not a gain); GCST90239674
   changed no count; and on 3 control blocks the Analysis's codes rose and the control's
   stayed identical (protocol §9). Which blocks and dumps those are is an owner-approved
   `BlockInventory`'s. None is approved yet, so a real replay matching every count is
