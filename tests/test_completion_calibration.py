@@ -674,27 +674,6 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     assert cells["old/scattered"]["targets"] == 2 and cells["old/scattered"]["filled"] == 2
     assert cells["corrected/scattered"]["gate"] == 2
 
-    # The standards review's repro: a table recording an undefined r (nan) for a dump that
-    # refits otherwise, and a row of a dump not staged, are mismatches; strict JSON refused
-    # the nan and erased the report. Each is written, undefined as null.
-    lines = refit.read_text().splitlines()
-    name, tags, components, *values_ = lines[1].split()
-    refit.write_text("\n".join([lines[0], " ".join([name, tags, components, "nan",
-                                                     *values_[1:]]),
-                                 "ghost 3 2 nan nan 0.5 0.4 0.3 0.2"]) + "\n")
-    record_inputs()
-    drafted = json.loads(record.read_text())
-    drafted["replay_inputs"]["approved"] = True
-    record.write_text(json.dumps(drafted))
-    failed = replay()["probe"]
-    assert failed["reproduced"] is False
-    by_dump = {m["dump"]: m for m in failed["mismatched"]}
-    assert sorted(by_dump) == [name, "ghost"]
-    assert by_dump[name]["expected"][2][0] is None
-    assert by_dump[name]["expected"][2][1:] == [float(v) for v in values_[1:]]
-    assert by_dump["ghost"] == {"dump": "ghost", "ours": None,
-                                "expected": [3, 2, [None, None, 0.5, 0.4, 0.3, 0.2]]}
-
     np.savez(probe / "dump0.npz", z=z * 2, n=z, vectors=vectors, values=values)
     with pytest.raises(PlanRefused, match="probe"):
         replay()
@@ -2644,8 +2623,15 @@ def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -
     At reference N 29,612, z~ is z and every weight 1: the same fit as z at scale 1 with the
     weights fixed at 29,612, bit for bit. At 99,432, z~ is z x sqrt(99,432 / 29,612) with
     every weight 0.298: the elastic net renormalises equal weights (the #587 finding), so
-    its r is the scale-sqrt(3.36) refit's, to rounding."""
-    from benchmarks.benchmark_completion_calibration_variable_n import refit_probe
+    its r is the scale-sqrt(3.36) refit's, to rounding. Against a refit table, each
+    mismatch is a record of both sides in strict JSON (`probe_refits`)."""
+    import json
+
+    from benchmarks._variable_n_holdout import strict_json
+    from benchmarks.benchmark_completion_calibration_variable_n import (
+        probe_refits,
+        refit_probe,
+    )
 
     block, z, _, _ = _synthetic_block(tmp_path)
     values, vectors = load_ld_eigenvectors(block, 0.9)
@@ -2660,3 +2646,25 @@ def test_a_probe_refit_scales_z_tilde_by_the_reference_n_ratio(tmp_path: Path) -
     assert at_new == at_one
     assert at_base == pytest.approx(at_c, abs=1e-6)
     assert unweighted == pytest.approx(at_one, abs=1e-6)
+
+    # The standards review's repro: a table recording an undefined r (nan) for a dump that
+    # refits otherwise, and a row of a dump not staged, are mismatches; strict JSON refused
+    # the nan and erased the replay's report. Each is written, undefined as null.
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    path.rename(probe / "d0.npz")
+    refit = tmp_path / "refit.txt"
+    refit.write_text(_refit_table(probe, (29_612.0, 99_432.0), (1.0, 3.0, 10.0)))
+    name, tags, components, *values = refit.read_text().split()
+    refit.write_text(f"{name} {tags} {components} nan {' '.join(values[1:])}\n"
+                     "ghost 3 2 nan nan 0.5 0.4 0.3 0.2\n")
+    out = probe_refits(probe, refit, [29_612.0, 99_432.0], 29_612.0, [1.0, 3.0, 10.0])
+    written = json.loads(strict_json(out))
+    assert written["reproduced"] is False and written["dumps"] == 1
+    by_dump = {m["dump"]: m for m in written["mismatched"]}
+    assert sorted(by_dump) == ["d0", "ghost"]
+    assert by_dump["d0"]["expected"] == [int(tags), int(components),
+                                         [None, *(float(v) for v in values[1:])]]
+    assert by_dump["d0"]["ours"][2][0] == float(values[0]), "fixture: ours refit an r"
+    assert by_dump["ghost"] == {"dump": "ghost", "ours": None,
+                                "expected": [3, 2, [None, None, 0.5, 0.4, 0.3, 0.2]]}
