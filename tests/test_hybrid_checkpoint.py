@@ -442,3 +442,31 @@ def test_a_run_lock_outlives_its_checkpoint_and_is_the_file_beside_it(
         with pytest.raises(FileExistsError, match="Another complete-hybrid"):
             RunLock(checkpoint).acquire()
         late.release()
+
+    # A process forked while the lock was held -- a worker a run could not join, its second
+    # Ctrl-C cutting the wait short -- holds it too: its holder letting go leaves the file,
+    # so no run takes the destination while that process can still write; once it exits,
+    # the next run does, and removes the file as it lets go.
+    import multiprocessing
+
+    lock = RunLock(checkpoint)
+    lock.acquire()
+    done_r, done_w = os.pipe()
+    child = multiprocessing.get_context("fork").Process(
+        target=os.read, args=(done_r, 1))  # holds the inherited lock until told to go
+    child.start()
+    try:
+        lock.release()
+        assert path.exists(), "the file a living process holds is kept"
+        with pytest.raises(FileExistsError, match="Another complete-hybrid"):
+            RunLock(checkpoint).acquire()
+    finally:
+        os.write(done_w, b"x")
+        child.join(30)
+        os.close(done_r)
+        os.close(done_w)
+    assert child.exitcode == 0
+    after = RunLock(checkpoint)
+    after.acquire()
+    after.release()
+    assert not path.exists()

@@ -175,7 +175,8 @@ class RunLock:
     """An exclusive `flock` held for a whole run on the destination a checkpoint is for,
     taken without waiting: a second `complete-hybrid` or `complete-hybrid-resume` for it is
     refused, never queued, and a dead holder's lock goes with its process -- and with the
-    last of its forked workers, which hold it while they can still write.
+    last of its forked workers, which hold it while they can still write, even after the
+    run lets go (`release`).
 
     The lock is a file beside the checkpoint (`lock_path`), not the checkpoint directory:
     a fresh run takes it before it may discard a checkpoint (``--overwrite``) and keeps it
@@ -209,11 +210,31 @@ class RunLock:
                 os.close(fd)
 
     def release(self) -> None:
-        if self.fd is not None:
-            with suppress(FileNotFoundError):
+        """Let go, removing the file only once no process holds it: a process this run forked
+        while it held the lock shares it, so the file stays, and the destination held, while
+        any such process lives -- a run that took a file made again could not keep out a
+        writer of the last one (#594 review). The lock is tried again through a descriptor
+        of its own, opened before letting go: taken, nobody else held it."""
+        if self.fd is None:
+            return
+        held, self.fd = self.fd, None
+        try:
+            probe = os.open(self.path, os.O_RDWR)
+        except FileNotFoundError:
+            os.close(held)
+            return
+        try:
+            os.close(held)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log.warning("%s is still held by a process this run forked: it is kept, and "
+                            "its destination held, until that process exits", self.path)
+                return
+            if _holds(probe, self.path):
                 self.path.unlink()
-            os.close(self.fd)
-            self.fd = None
+        finally:
+            os.close(probe)
 
 
 def lock_path(checkpoint: Path) -> Path:
