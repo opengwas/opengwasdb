@@ -3398,7 +3398,7 @@ def _run_record_cli(
 
 
 @pytest.mark.parametrize("ending", ["aborted", "failed", "complete", "renamed", "unsyncable",
-                                    "read-only", "link", "unsynced"])
+                                    "read-only", "link", "unsynced", "aliased"])
 def test_a_failed_record_write_keeps_the_last_record_and_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
 ) -> None:
@@ -3419,11 +3419,15 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
     rename would replace), is refused as an ordinary write refuses it, not replaced. The
     rename is the commit point: a directory flush that fails after it (``unsynced``, an
     I/O error) leaves the new record whole in place, its durability uncertain, and reports
-    the error; nothing is rolled back."""
+    the error; nothing is rolled back. ``--out`` is checked against the run's inputs again
+    before each record: a report whose directory is relinked into the plan's Store during
+    the run (``aliased``) is refused there."""
     import contextlib
     import errno
     import json
     import resource
+
+    from benchmarks._variable_n_plan import PlanRefused
 
     second = {"aborted": {"label": "EAS", "hang": 25.0},
               "failed": {"label": "EAS", "raise": "no such column"}}.get(ending,
@@ -3467,6 +3471,17 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
             finally:
                 out.chmod(0o600)
             return
+        if ending == "aliased":
+            store = tmp_path / "store"  # the plan's Store root (`_run_record_cli`)
+            folder.rename(store)
+            folder.symlink_to(store.name)
+            try:
+                assert out.resolve().is_relative_to(store), "fixture: --out is in the Store"
+                yield
+            finally:
+                folder.unlink()
+                store.rename(folder)
+            return
         if ending == "unsynced":
             flush = os.fsync
 
@@ -3496,11 +3511,15 @@ def test_a_failed_record_write_keeps_the_last_record_and_raises(
             resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
 
     first: list[bytes] = []
-    with pytest.raises(OSError) as raised:
+    with pytest.raises((OSError, PlanRefused)) as raised:
         _run_record_cli(tmp_path, monkeypatch, second, out, first, [], refused)
-    expected = {"renamed": errno.EXDEV, "unsyncable": errno.EACCES, "read-only": errno.EACCES,
-                "link": errno.EINVAL, "unsynced": errno.EIO}.get(ending, errno.EFBIG)
-    assert raised.value.errno == expected, "the write itself was refused, before publishing"
+    if ending == "aliased":
+        assert isinstance(raised.value, PlanRefused) and "within an input" in str(raised.value)
+    else:
+        expected = {"renamed": errno.EXDEV, "unsyncable": errno.EACCES,
+                    "read-only": errno.EACCES, "link": errno.EINVAL,
+                    "unsynced": errno.EIO}.get(ending, errno.EFBIG)
+        assert isinstance(raised.value, OSError) and raised.value.errno == expected
     if ending == "renamed":
         assert sized and sized[0] > out.stat().st_size, "fixture: refused whole, at the rename"
     assert first, "fixture: the first Store's record was written"
