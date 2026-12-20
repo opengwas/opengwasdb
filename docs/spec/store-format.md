@@ -3600,7 +3600,10 @@ the staged release -- moved into the checkpoint, at `staged/`, when the run fail
 exception; left beside the destination, and moved there, when it was killed -- reuses each
 recorded unit and band, checked by `stat` and never read back or written again, and replays
 only the unit it was interrupted in: what it created is removed, what it changed is put
-back from the copy taken before it ran, and what it set aside is moved back. A band in
+back from the copy taken before it ran, and what it set aside is moved back; then every
+file the last marker recorded must be there as recorded, the fill shards alone excepted when
+the Dense records' unit is replayed (it deletes them, and nothing published holds them). The
+Hybrid's unit deletes nothing: the Dense copies it drops are set aside. A band in
 flight is written again whole, its crossovers with it, so every crossover is still written
 once into the release published, and the Dense Top-Hit Index built once. A resume that
 finds every unit recorded publishes the staged release only once each of its files is as

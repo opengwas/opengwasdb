@@ -1101,7 +1101,8 @@ def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_ban
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Killed between bands, then inside one after a plane of it was written, then before
-    the side tables and before the Dense Top-Hit Index, and resumed each time (#594): every
+    the side tables, in the Dense records and before the Dense Top-Hit Index, and resumed each
+    time (#594): every
     band recorded is reused, verified by size and mtime and never written again; the band a
     kill fell in is discarded and written whole; each crossover is written by the run that
     writes its band; and the release is the uninterrupted run's, cell for cell and record for
@@ -1132,9 +1133,14 @@ def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_ban
     assert ledger.bands_reused == 2 and ledger.discarded_files >= 1
     assert ledger.bands_written == 0, "killed before the band write's record"
     assert "dense_bands" in ledger.replayed
+    # Killed in the Dense records' unit, after it removed the fill shards: the one removal a
+    # unit makes for good, which its replay makes again (#594 review).
+    ledger = _interrupted(monkeypatch, resume, dst, dense_complete, "_write_completed_manifest")
+    assert ledger.reused == ["dense_merge"] and ledger.bands_reused == n_bands
+    assert not (checkpoint / "staged" / "dense" / "fill_shards").exists()
     written, builds = _counting_crossovers_and_builds(monkeypatch)
     ledger = _interrupted(monkeypatch, resume, dst, dense_complete, "_finalise_release")
-    assert ledger.reused == ["dense_merge"] and ledger.bands_reused == n_bands
+    assert ledger.reused == ["dense_merge", "dense_bands"] and "dense_records" in ledger.replayed
     assert (sum(written), builds) == (0, []), "every band reused: no crossover written"
 
     blocks = counting(monkeypatch, dense_complete, "_run_block")
@@ -1173,6 +1179,7 @@ def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
 
     ledger = _interrupted(monkeypatch, resume, dst, hybrid_complete, "_remap_shared_axis")
     assert ledger.reused == [] and (checkpoint / "staged").is_dir()
+    _refuses_a_damaged_hybrid_replay(checkpoint, dst)
     blocks = counting(monkeypatch, dense_complete, "_run_block")
     written, builds = _counting_crossovers_and_builds(monkeypatch)
     # Killed setting aside its third Dense copy, the first not also kept as a copy: a
@@ -1210,6 +1217,40 @@ def test_a_hybrid_completion_killed_in_its_hybrid_phases_reuses_its_dense_pass(
     assert decoded == [], "the source records its floors: no Overflow to decode for them"
     assert not (dst.parent / record["work"]).exists()
     _same_hybrid_release(straight, dst)
+
+
+def _refuses_a_damaged_hybrid_replay(checkpoint: Path, dst: Path) -> None:
+    """A Hybrid unit is replayed only from the Dense pass its markers recorded (#594 review):
+    a Dense file the pass wrote and the unit never removes -- the reference EAF and the EAF
+    baseline, which no band record lists, and a band's z shard, shrunk -- gone or another
+    size is refused by name, the destination untouched and the staged release kept. (The
+    copies the unit sets aside are put back, never taken for removed: the replay after the
+    kill in `set_aside` below.)"""
+    from opengwasdb.completion.hybrid_checkpoint import FinalisationRefused
+    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
+
+    staged = checkpoint / "staged"
+
+    def shard_of(plane: str) -> Path:
+        found = sorted(p for p in (staged / "dense").rglob("*")
+                       if p.is_file() and f"/{plane}/c/" in p.as_posix())
+        assert found, f"fixture: a recorded {plane} shard"
+        return found[0]
+
+    for path, shrink in ((shard_of("eaf_reference"), False), (shard_of("eaf_baseline"), False),
+                         (shard_of("z"), True)):
+        kept, stamp = path.read_bytes(), path.stat()
+        if shrink:
+            path.write_bytes(kept[:-1])
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        else:
+            path.unlink()
+        with pytest.raises(FinalisationRefused,
+                           match=f"{path.relative_to(staged)}, which a finished unit wrote"):
+            resume_hybrid_completion(checkpoint)
+        assert not dst.exists() and (staged / "dense").is_dir()
+        path.write_bytes(kept)
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
 
 
 def _refuses_a_finished_resume(

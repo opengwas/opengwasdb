@@ -113,9 +113,11 @@ class FinalisationRefused(ValueError):
 @dataclass(frozen=True)
 class Stage:
     """One unit of the finalisation: its name, the files it may change that a unit before it
-    wrote (``modifies``, by their path in the staged release), and those it may remove
-    (``removes``, by path prefix). A file a unit changes or removes without saying so is
-    refused when it completes: its replay could not put the file back."""
+    wrote (``modifies``, by their path in the staged release), and those it may delete
+    (``removes``, by path prefix): files no later unit reads and the release never holds. A
+    file a unit changes or removes without saying so is refused when it completes: its
+    replay could not put the file back. A file a unit takes out of the release for good is
+    set aside (`Finalisation.set_aside`), never deleted, so its replay can put it back."""
 
     name: str
     modifies: tuple[str, ...] = ()
@@ -135,9 +137,9 @@ STAGES: tuple[Stage, ...] = (
     # The Hybrid's own phases after its Dense pass, one unit: the crossovers' records, the
     # shared axis, the Overflow rebuilt on it, the root manifest and Top-Hit Index, and the
     # Dense Component's copies dropped. Each reads what the one before it holds in memory
-    # only, so the unit is replayed whole, from the files the Dense pass left.
-    Stage("hybrid", modifies=("dense/manifest.json", "dense/analyses.tsv", "dense/overview.html"),
-          removes=("dense/",)),
+    # only, so the unit is replayed whole, from the files the Dense pass left. It deletes
+    # nothing: the Dense copies it drops (`_drop_dense_copies`) are set aside.
+    Stage("hybrid", modifies=("dense/manifest.json", "dense/analyses.tsv", "dense/overview.html")),
 )
 _NAMES = tuple(stage.name for stage in STAGES)
 _BY_NAME = {stage.name: stage for stage in STAGES}
@@ -508,8 +510,9 @@ class Finalisation:
             changed = True
         removed = {name for name in set(recorded) - set(current) if unit.may_remove(name)}
         kept = {k: v for k, v in recorded.items() if k not in removed}
-        changed |= bool(removed) | self._copy_back(unit, kept, current, copies)
-        self.verify(kept, allow=unit)
+        restored = self._copy_back(unit, kept, current, copies)
+        changed |= bool(removed) | bool(restored)
+        self.verify(kept, restored=restored)
         _remove_empty_dirs(self.work, kept)
         return changed
 
@@ -527,10 +530,10 @@ class Finalisation:
     def _copy_back(
         self, unit: Stage, recorded: Mapping[str, list[int]], current: Mapping[str, list[int]],
         copies: Path,
-    ) -> bool:
-        """Each file ``unit`` may change that differs from ``recorded``, copied back with its
-        mtime from the copy taken before it ran."""
-        changed = False
+    ) -> set[str]:
+        """Each file ``unit`` may change that differs from ``recorded``, copied back from the
+        copy taken before it ran: the names copied."""
+        restored = set()
         for name in unit.modifies:
             copy = copies / name
             if not copy.exists() or current.get(name) == recorded.get(name):
@@ -539,18 +542,20 @@ class Finalisation:
             shutil.copy2(copy, self.work / name)
             self.ledger.restored_files += 1
             self.ledger.reread_bytes += copy.stat().st_size
-            changed = True
-        return changed
+            restored.add(name)
+        return restored
 
     def _discard(self, path: Path, size: int) -> None:
         path.unlink()
         self.ledger.discarded_files += 1
         self.ledger.discarded_bytes += size
 
-    def verify(self, recorded: Mapping[str, list[int]], *, allow: Stage | None = None) -> None:
+    def verify(
+        self, recorded: Mapping[str, list[int]], *, restored: Iterable[str] = (),
+    ) -> None:
         """Refuse unless every file ``recorded`` is in the staged release at its size and
-        mtime; ``allow``'s restored files at their size only, the copy's mtime being new."""
-        modifies = set() if allow is None else set(allow.modifies)
+        mtime; those a replay just copied back (``restored``) at their size only."""
+        modifies = set(restored)
         for name, (size, mtime) in sorted(recorded.items()):
             path = self.work / name
             try:
@@ -571,11 +576,12 @@ class Finalisation:
         """Refuse a unit that changed or removed a file an earlier unit wrote and does not say
         it may: a replay of it would not put that file back (a guard on this code)."""
         current = _listing(self.work)
+        aside = self.dir / _SET_ASIDE / unit.name
         for name, entry in sorted(recorded.items()):
             if name in unit.modifies:
                 continue
             if name not in current:
-                if unit.may_remove(name):
+                if unit.may_remove(name) or (aside / name).is_file():
                     continue
                 raise RuntimeError(f"finalisation unit {unit.name} removed {name} undeclared")
             if current[name] != entry:
