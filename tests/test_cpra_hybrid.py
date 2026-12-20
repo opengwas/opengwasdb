@@ -1415,3 +1415,24 @@ def test_hybrid_completion_requires_the_sources_dbsnp_table(
     assert (dest / "previous-release").read_bytes() == b"published"
     assert set(tmp_path.iterdir()) == before
     assert_values(values(src), _PANEL | _OVERFLOW)
+
+
+def test_a_sequence_s_floor_is_of_the_frequencies_of_cells_with_a_z() -> None:
+    """The Overflow's observed MAF floor of a source built before #568 is taken in its one
+    decode (#593) by the rule `sequence_floors` applies (`FloorReader.add_observed`): a
+    cell's frequency counts where it has a Z, so a missing cell, a valid read, floors
+    nothing whatever frequency it carries; nor does an unusable frequency; and an Analysis
+    with none has no floor, named. Pieces in any order give the same floors."""
+    from opengwasdb.store.observed_maf_floor import FloorReader
+
+    nan = np.nan
+    analysis = np.array([0, 0, 0, 1, 1, 2])
+    z = np.array([nan, 1.5, -2.0, 0.3, nan, nan])
+    eaf = np.array([0.001, 0.8, 0.25, 0.97, 0.002, 0.4])
+    whole, pieces = FloorReader(["a", "b", "c"]), FloorReader(["a", "b", "c"])
+    whole.add_observed(analysis, z, eaf)
+    for part in (slice(3, 6), slice(0, 2), slice(2, 3)):
+        pieces.add_observed(analysis[part], z[part], eaf[part])
+    for floors in (whole.floors(), pieces.floors()):
+        assert floors.floors == pytest.approx({0: 0.2, 1: 0.03})
+        assert floors.without == {2: "c"}

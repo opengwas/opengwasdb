@@ -1574,3 +1574,37 @@ def test_a_hybrid_keeping_n_keeps_its_residual_se_and_validates(tmp_path: Path) 
     n = RaggedCSRReader(CONTRACT_HYBRID).n_slice(0, 10**9)
     assert len(n) and np.isnan(n).all()  # `b` has no Overflow row, and only `b` keeps N
     assert _failed(_copy(CONTRACT_HYBRID, tmp_path)) == set()
+
+
+def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None:
+    """A Hybrid completion takes each Analysis's largest Overflow N from its decode (#593):
+    the counts the Store Reader decodes the codes to, exactly, in `float64`, NaN for the
+    missing code. Their maximum is the maximum `sequence_largest_sample_sizes` takes over
+    the codes, as `int64`, an Analysis holding none absent, whatever the pieces. A count no
+    code spells -- 0, a fraction, above `N_MAX` -- is refused by Analysis, never read as
+    one; the codes' own refusal is unchanged."""
+    from ogquery.encoding.codec import decode_sample_sizes
+
+    from opengwasdb.store.largest_sample_size import LargestSampleSizes
+    from opengwasdb.store_reader.encoding.plan import N_MAX
+
+    rng = np.random.default_rng(593)
+    analysis = np.sort(rng.integers(0, 7, 5_000))
+    codes = rng.integers(1, 3_000_000, 5_000).astype(np.uint32)
+    codes[rng.random(5_000) < 0.3] = N_MISSING
+    codes[analysis == 4] = N_MISSING  # one Analysis holding no N
+    codes[17] = N_MAX
+    by_codes, by_counts = LargestSampleSizes(7), LargestSampleSizes(7)
+    for part in np.array_split(np.arange(5_000), 9):
+        by_codes.add_codes(analysis[part], codes[part], "codes")
+        by_counts.add(analysis[part], decode_sample_sizes(codes[part], "uint32"))
+    want = {int(a): float(codes[(analysis == a) & (codes != N_MISSING)].astype(np.int64).max())
+            for a in range(7) if a != 4}
+    assert by_codes.sizes() == by_counts.sizes() == want
+    assert want[int(analysis[17])] == float(N_MAX)
+    for bad in (0.0, 2.5, float(N_MAX) + 1, -3.0):
+        counts = np.array([10.0, bad, np.nan])
+        with pytest.raises(ValueError, match=r"analysis_index 6 holds N .*no sample size"):
+            LargestSampleSizes(7).add(np.array([5, 6, 6]), counts)
+    with pytest.raises(ValueError, match="analysis_index 3 holds code 0"):
+        LargestSampleSizes(7).add_codes(np.array([3]), np.array([0], dtype=np.uint32), "x")

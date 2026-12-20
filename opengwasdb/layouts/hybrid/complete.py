@@ -792,9 +792,7 @@ def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _Ove
         used.update(np.unique(found.variant_index).tolist())
         analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
         if floors is not None:
-            # An association's frequency counts toward its floor where it has a Z, as
-            # `sequence_floors` judges a sequence's rows.
-            floors.add_cells(analysis, np.where(np.isnan(found.z), np.nan, found.eaf))
+            floors.add_observed(analysis, found.z, found.eaf)
         if found.n is not None:
             largest.add(analysis, found.n)
     if columns.n_rows != total:
