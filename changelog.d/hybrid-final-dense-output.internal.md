@@ -16,3 +16,5 @@ apart, and `paired` judges a rerun of the baseline's own code and a candidate's 
 for a source recording no observed MAF floors (built before #568), its Overflow's floor are
 taken in the decode the completion makes anyway, not in passes of their own over the `n`
 plane and every frequency. The answers are the same; a damaged N code is refused as before.
+The union of a Hybrid's Dense and Overflow axes normalises and ranks each chromosome
+spelling once, not once a row (`sorted_alids`, the same order).
