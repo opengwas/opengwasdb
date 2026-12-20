@@ -42,6 +42,12 @@ GATHER_POSITIONS = 1 << 12
 #: pages of values ``[start, stop)`` from this process's resident memory.
 Release = Callable[[int, int], None]
 
+#: The alignment a `Release` widens its range to. A fault on a mapped file maps the cached
+#: pages around it too, in an aligned window (Linux fault-around, 64 KiB by default), which
+#: can reach past a run's first and last values: released only to their pages, those would
+#: stay resident, run after run, until the mapping closed.
+RELEASE_ALIGNMENT = 1 << 21
+
 
 class FileColumn:
     """``n`` values of ``dtype`` in the file at ``path``, which a Hybrid completion wrote to
@@ -111,11 +117,11 @@ class FileColumn:
             return read(np.zeros(0, dtype=self.dtype), lambda start, stop: None)
         with open(self.path, "rb") as handle:
             mapping = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
-        itemsize, page = self.dtype.itemsize, mmap.PAGESIZE
+        itemsize, align = self.dtype.itemsize, max(RELEASE_ALIGNMENT, mmap.PAGESIZE)
 
         def release(start: int, stop: int) -> None:
-            first = start * itemsize // page * page
-            last = min(len(mapping), -(-stop * itemsize // page) * page)
+            first = start * itemsize // align * align
+            last = min(len(mapping), -(-stop * itemsize // align) * align)
             if last > first:
                 mapping.madvise(mmap.MADV_DONTNEED, first, last - first)
 
