@@ -1357,13 +1357,14 @@ protocol's other values are recorded as not approved, so its verdict is never PA
 
 The verdict is PASS only on complete passing evidence, identical controls, approved
 inputs and approved tolerances, and, in each scheme, an estimable comparison of class A's
-own targets and of class B's own in a judged gate (`class_a_informative`,
-`class_b_informative`): an achieved r2 in a judged band or a beta slope in a judged T4
-range, each on at least three of the class's targets there, every value finite, the residual degree of
-freedom a regression needs (`MIN_REGRESSION_TARGETS`). One target, two (any two distinct
-pairs correlate perfectly, whatever their signs), or targets imputed alike never give
-one. B's identity checks stand
-apart from this. Any fail is FAIL, and anything else
+own targets, of class B's own and of class C's own in a band or range the verdict judges
+(`class_a_informative`, `class_b_informative`, `class_c_informative`): an achieved r2 in
+a judged band or a beta slope in a judged T4 range, each on at least three of the
+class's targets there, every value finite, the residual degree of freedom a regression
+needs (`MIN_REGRESSION_TARGETS`). One target, two (any two distinct pairs correlate
+perfectly, whatever their signs), or targets imputed alike never give one. Class C is
+never pooled with A and B; its comparison is only checked for being estimable there
+(`control_contribution`). The identity checks of B and C stand apart from this. Any fail is FAIL, and anything else
 is INCONCLUSIVE, naming each requirement unmet (`unmet`). A FAIL names
 its uncertain measures (intervals reaching the pass region), and those the controls fail
 too (not N-specific). Results are strict JSON: an absent measure is null, never NaN. The verdict

@@ -770,6 +770,23 @@ def informative(
             for k in ("A", "B", "C")}
 
 
+def control_contribution(
+    t: np.ndarray, tol: Tolerances, scheme: str, full: np.ndarray, cell: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Class C's `informative` entry for one scheme: its own targets (the corrected rule's,
+    random blocks, full N ``full``, filled, from `Tolerances.maf_min`, as the verdict's
+    cell reads its own) against the bands and gate ranges the verdict's cell ``cell``
+    judges. C is never in that pool; this asks only whether its comparison is estimable
+    there, as A's and B's must be (at least `MIN_REGRESSION_TARGETS` targets), so one
+    matched control prediction shows nothing of its class. The identity check
+    (`control_evidence`) is apart."""
+    m = ((t["rule"] == "corrected") & (t["scheme"] == scheme) & (t["block_set"] == "R")
+         & (t["klass"] == "C") & full & (t["outcome"] == "filled")
+         & (t["maf"] >= tol.maf_min))
+    judged = [b["lo"] for b in cell["bands"] if b["status"] in ("pass", "fail")]
+    return informative(t[m], judged, cell["gates"])["C"]
+
+
 def _minus(a: float | None, b: float | None) -> float | None:
     """``a - b``, None where either is."""
     return None if a is None or b is None else a - b
@@ -1044,7 +1061,9 @@ def summarize(
     - By scheme and class, the verdict population's targets feeding each judged gate
       (``contribution``, `informative`): class A, whose reference N changed, and class B,
       whose did not, must each give an estimable comparison in a judged gate in every
-      scheme, or the pooled gates say nothing of that class.
+      scheme, or the pooled gates say nothing of that class; and class C, the constant-N
+      controls, outside the pool, by the same rule on the bands and ranges the verdict
+      judges (`control_contribution`), apart from its identity check.
     - The offered verdict, naming its uncertain failures and unmet requirements, and which
       failures the controls share (not N-specific). ``required_bands`` (by scheme) are the
       verdict's bands that called for the extension, required since."""
@@ -1073,13 +1092,15 @@ def summarize(
               for test in tests}
     labels["T6"] = [signal["T6"]["uncertain"]] if evidence["T6"] == "fail" else []
     unsure = [test for test, parts in labels.items() if parts and all(p is True for p in parts)]
-    contribution = {s: measures[f"corrected/{s}/variable_n/full"]["informative"]
+    contribution = {s: {**measures[f"corrected/{s}/variable_n/full"]["informative"],
+                        "C": control_contribution(t, tol, s, strata["full"],
+                                                  measures[f"corrected/{s}/variable_n/full"])}
                     for s in SCHEMES}
     offered = verdict(evidence, controls_identical=controls_identical,
                       inputs_approved=inputs_approved,
                       tolerances_approved=tol.approval["approved"], uncertain=unsure,
                       requirements={f"class_{k.lower()}_informative": all(
-                          c[k]["estimable"] for c in contribution.values()) for k in "AB"})
+                          c[k]["estimable"] for c in contribution.values()) for k in "ABC"})
     controls_fail = {test for test in tests
                      if worst(measures[f"corrected/{s}/controls/full"][test]
                               for s in SCHEMES) == "fail"}

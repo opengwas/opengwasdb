@@ -1755,6 +1755,18 @@ def _passing(scheme: str, rule: str, n_high: int = 400, n_mid: int = 200) -> lis
     return rows
 
 
+def _controls(scheme: str, rule: str, n: int = 30) -> list[dict]:
+    """``n`` class-C targets (Analysis 3, whose N is constant) scored 1 (code 254) whose
+    truth is the fill plus noise of SD 0.3, the same under both rules: an estimable control
+    comparison in the verdict's judged 0.95 band. Reported beside the pool, never in it."""
+    rng = np.random.default_rng([596, len(scheme)])
+    x = rng.normal(0, 3, n)
+    truth = x + rng.normal(0, 0.3, n)
+    return [{"scheme": scheme, "rule": rule, "ai": 3, "block_id": f"1/b{k % 5}",
+             "klass": "C", "row": 20_000 + k, "code": 254, "fill_z": x[k],
+             "z_obs": truth[k], "z_tilde_obs": truth[k]} for k in range(n)]
+
+
 def test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws() -> None:
     """Targets meeting every gate in both schemes, with 1,000 draws: PASS. The same with one
     T5 mid-band target, covered, in place of the 200: T5's mid band holds one target (the
@@ -1762,12 +1774,13 @@ def test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws() -> None:
     so is the verdict, though the target is perfect; T3, T4 and T5's high band are judged on
     their own populations. With 50 draws, not the approved 1,000, the same gates pass but
     the verdict is never PASS."""
-    rows = [r for s in SCHEMES_ for rule in ("corrected", "old") for r in _passing(s, rule)]
+    rows = [r for s in SCHEMES_ for rule in ("corrected", "old")
+            for r in (*_passing(s, rule), *_controls(s, rule))]
     out = _summarize(_targets(rows), draws=1000)
     m = out["measures"]["corrected/scattered/variable_n/full"]
     assert m["coverage_mid"]["n"] == 200 and m["gates"]["T5_mid"]["enough"] is True, "fixture"
     for s in SCHEMES_:
-        assert all(out["contribution"][s][k]["estimable"] for k in "AB"), "fixture: A and B"
+        assert all(out["contribution"][s][k]["estimable"] for k in "ABC"), "fixture: A, B, C"
     assert {t: m[t] for t in ("T1", "T2", "T3", "T4", "T5_high", "T5_mid", "T5")} == dict.fromkeys(
         ("T1", "T2", "T3", "T4", "T5_high", "T5_mid", "T5"), "pass")
     assert out["verdict"]["verdict"] == "PASS", out["verdict"]
@@ -1882,7 +1895,15 @@ def test_no_pass_without_class_b_s_judged_predictions_in_every_scheme() -> None:
     full-N population: its requirement is unmet and the verdict never PASS, though every
     pooled gate passes; with 20 draws, not the approved 1,000, the tolerances are the only
     other requirement unmet. With B's own judged fills in the pool (`_passing`'s Analysis
-    2) it is met: `test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws`."""
+    2) it is met: `test_a_pass_needs_every_gate_s_evidence_and_the_approved_draws`.
+
+    Class C, the constant-N controls, needs the same estimable comparison in each scheme,
+    apart from its identity check and outside the pool: its own targets, at least three, in
+    a band or range the verdict judges (`informative`). The standards review's repro: one
+    matched C fill per scheme, identical under both rules, showed the controls identical
+    and the verdict PASS with C's slope and correlation undefined. It is unmet; thirty C
+    fills in the judged 0.95 band meet it."""
+    controls = [r for s in SCHEMES_ for rule in ("corrected", "old") for r in _controls(s, rule)]
     rows = [{**r, "klass": "A"} for s in SCHEMES_ for rule in ("corrected", "old")
             for r in _passing(s, rule)]
     thin = [{"scheme": s, "rule": rule, "klass": "B", "ai": 8, "block_id": "1/b8",
@@ -1890,8 +1911,9 @@ def test_no_pass_without_class_b_s_judged_predictions_in_every_scheme() -> None:
              **extra}
             for s in SCHEMES_ for rule in ("corrected", "old") for k in range(5)
             for extra in ({"n_obs": 1_000.0}, {"code": 25, "row": 9_200 + k})]
-    out = _summarize(_targets([*rows, *thin]), draws=20)
+    out = _summarize(_targets([*rows, *thin, *controls]), draws=20)
     for s in SCHEMES_:
+        assert out["contribution"][s]["C"]["estimable"] is True, "fixture: C estimable"
         assert out["measures"][f"corrected/{s}/B/low"]["filled"] == 5, "fixture: B at N/10"
         assert out["measures"][f"corrected/{s}/B/full"]["filled"] == 5, "fixture: B at 0.098"
         b = out["contribution"][s]["B"]
@@ -1902,6 +1924,15 @@ def test_no_pass_without_class_b_s_judged_predictions_in_every_scheme() -> None:
     assert out["verdict"]["controls_identical"] is True
     assert out["verdict"]["unmet"] == ["class_b_informative", "tolerances_approved"]
     assert out["verdict"]["verdict"] == "INCONCLUSIVE"
+
+    lone = [r for r in controls if r["row"] == 20_000]
+    out = _summarize(_targets([*rows, *thin, *lone]), draws=20)
+    for s in SCHEMES_:
+        assert out["measures"][f"corrected/{s}/controls/full"]["filled"] == 1, "fixture"
+        c = out["contribution"][s]["C"]
+        assert c["T1"] == 1 and c["estimable"] is False
+    assert out["verdict"]["unmet"] == [
+        "class_b_informative", "class_c_informative", "tolerances_approved"]
 
 
 def test_an_interval_with_an_undefined_or_nonfinite_draw_is_incomplete() -> None:
