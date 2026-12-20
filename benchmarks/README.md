@@ -1413,9 +1413,11 @@ Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10)
 spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
 fits, eigensystem loads and bootstrap summary all count, and the parent waits for its
 result no longer than the limit: one absolute deadline until every byte of the result is
-received (a reader thread takes it off the pipe and the parent waits on that thread), so a
-result that starts arriving before the limit and pauses midway is stopped at the limit
-too, never accepted late. A limit checked between calls could not stop a call already
+received (a reader thread takes it off the pipe and records the monotonic time it had it
+all; the parent waits on that thread and accepts only an outcome received by the deadline,
+however late the parent itself wakes), so a result that starts arriving before the limit
+and pauses midway, or completes just after it, is stopped at the limit, never accepted
+late. A limit checked between calls could not stop a call already
 under way. At the limit the parent kills the Store's whole process group, wherever
 it is, so nothing it started outlives it; the child also kills its group if its parent
 dies. A record marked `complete: false`, naming the Stores still to come, is written after

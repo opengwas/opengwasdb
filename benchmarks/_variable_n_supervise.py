@@ -6,14 +6,15 @@ A limit checked between calls cannot stop a call already under way: a fit, an ei
 load or the bootstrap runs on past it. So the Store runs in a child (`run_supervised`),
 its verification, fits and summary included, and the parent waits for its result no longer
 than the limit: one absolute deadline for the whole result, every byte of it received (a
-reader thread takes it off the pipe; the parent waits on that thread), so a result that
-starts arriving before the limit and pauses midway is stopped at it too. At the limit, or
-on any failure, the parent kills the child's whole process group, so nothing the Store
-started outlives it, and raises: `RunLimit`, or the child's own exception with its
-traceback as a note, or `StoreFailed` for a child that ended without a result. The child
-is spawned, never forked: a fork would copy the parent's threads' locks (zarr's event
-loop, Blosc's pool) mid-use. Standard library only, so a child imports no more than its
-job needs.
+reader thread takes it off the pipe and records when it had it all; the parent waits on
+that thread and accepts only an outcome received by the deadline, however late it wakes),
+so a result that starts arriving before the limit and pauses midway is stopped at it too.
+At the limit, or on any failure, the parent kills the child's whole process group, so
+nothing the Store started outlives it, and raises: `RunLimit`, or the child's own
+exception with its traceback as a note, or `StoreFailed` for a child that ended without a
+result. The child is spawned, never forked: a fork would copy the parent's threads' locks
+(zarr's event loop, Blosc's pool) mid-use. Standard library only, so a child imports no
+more than its job needs.
 """
 
 from __future__ import annotations
@@ -56,18 +57,20 @@ def run_supervised(
                             name=f"#595 store {label}")
     child.start()
     send.close()
-    received: list[tuple[Any, ...]] = []
+    received: list[tuple[float, tuple[Any, ...]]] = []
     reader = threading.Thread(target=_receive, args=(receive, received), daemon=True,
                               name=f"#595 result of {label}")
     reader.start()
     try:
-        reader.join(max(0.0, deadline - time.monotonic()))
-        if reader.is_alive():
+        _wait(reader, deadline)
+        # Judged by when the reader had the whole outcome, never by when the parent woke:
+        # a parent descheduled past its wait would otherwise accept a late result.
+        if not received or received[0][0] > deadline:
             raise RunLimit(f"{label}: its result was not all received at its limit of "
                            f"{seconds:g} s (protocol §10); stopped there, not written")
     finally:
         _stop(child)
-    message = received[0]
+    message = received[0][1]
     if message[0] == "eof":
         raise StoreFailed(f"{label}: its process ended with exit code {child.exitcode} "
                           "and no result")
@@ -81,19 +84,26 @@ def run_supervised(
     return message[1]
 
 
-def _receive(receive: Connection, received: list[tuple[Any, ...]]) -> None:
+def _wait(reader: threading.Thread, deadline: float) -> None:
+    """Wait for ``reader`` no longer than the absolute monotonic ``deadline``."""
+    reader.join(max(0.0, deadline - time.monotonic()))
+
+
+def _receive(receive: Connection, received: list[tuple[float, tuple[Any, ...]]]) -> None:
     """The child's whole message read from ``receive`` into ``received`` (``("eof",)`` if
-    it ended without one), the connection then closed: the parent waits on this, never on
+    it ended without one) with the monotonic time it was all received, in one append, the
+    connection then closed: the parent waits on this, never on
     the pipe, so a transfer that pauses midway cannot outlast the limit. A message that
     cannot be read is kept as its error (``"unreadable"``). Once the child's
     group is killed the pipe has no writer, so this ends too."""
     with receive:
         try:
-            received.append(receive.recv())
+            message: tuple[Any, ...] = receive.recv()
         except EOFError:
-            received.append(("eof",))
+            message = ("eof",)
         except Exception as exc:  # a result the parent cannot rebuild: named, not lost
-            received.append(("unreadable", exc))
+            message = ("unreadable", exc)
+        received.append((time.monotonic(), message))
 
 
 def _stop(child: BaseProcess) -> None:

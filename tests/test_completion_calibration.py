@@ -3080,7 +3080,7 @@ def _writers_gone(fd: int) -> bool:
 
 
 def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The spec review's repro: evaluation ran every Store before writing any record, so a
     Store over the protocol's 3 hours (§10) lost every finished one. The round-3 reviews':
@@ -3151,6 +3151,55 @@ def test_each_store_is_written_as_it_finishes_and_a_store_over_its_limit_aborts(
     releasing.join(10)
     assert marker.exists() and not releasing.is_alive(), "fixture: paused, then released"
     assert len(done["stores"]["AFR"]["rows"]) == 900
+    # The round-6 reviews' repro: a parent that wakes after its timed wait expired found
+    # the reader finished, the payload released 0.1 s after the deadline, and accepted all
+    # 900 rows, complete. The reader now times the whole outcome's receipt, and only one
+    # received by the deadline is accepted, however late the parent wakes. On a clock the
+    # test sets, the parent wakes 5 s past each deadline; the paused Store's payload comes
+    # 0.5 s before its deadline, then 0.1 s after it.
+    from types import SimpleNamespace
+
+    from benchmarks import _variable_n_supervise as supervise
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(supervise, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    limit_s = 30.0
+
+    def wakes_late(reader: threading.Thread, deadline: float) -> None:
+        reader.join(20)  # the parent is away until the reader has the whole outcome
+        assert not reader.is_alive(), "fixture: the payload was released"
+        clock.now = deadline + 5.0
+
+    monkeypatch.setattr(supervise, "_wait", wakes_late)
+
+    def delivered_at(after_start: float) -> dict:
+        def release() -> None:
+            with open(gate, "wb") as w:  # once the paused Store opens it to read
+                # The clock has stood still since the paused Store started, so its
+                # deadline is now + limit_s.
+                clock.now += after_start
+                w.write(b"x")
+
+        marker.unlink(missing_ok=True)
+        written.clear()
+        clock.now = 0.0
+        releasing = threading.Thread(target=release, daemon=True)
+        releasing.start()
+        try:
+            return evaluate_stores([{"label": "EUR"}, stalled], evaluate_as_labelled,
+                                   limit_s / 3600, written.append)
+        finally:
+            releasing.join(10)
+            assert marker.exists() and not releasing.is_alive(), "fixture: paused, released"
+
+    on_time = delivered_at(limit_s - 0.5)
+    assert on_time["complete"] is True and len(on_time["stores"]["AFR"]["rows"]) == 900
+    with pytest.raises(RunLimit, match="AFR"):
+        delivered_at(limit_s + 0.1)
+    late = written[-1].pop("aborted")
+    assert written[-1] == {"stores": {"EUR": {"verdict": "EUR"}}, "complete": False,
+                           "pending": ["AFR"]}
+    assert late["store"] == "AFR" and "verdict" not in late
 
 
 def test_a_store_that_fails_or_dies_is_named_with_its_error(
