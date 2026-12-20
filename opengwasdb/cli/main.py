@@ -691,15 +691,15 @@ def _analysis_map(table: "AnalysesTable", source: Path) -> list[dict[str, str | 
 
 
 def _analysis_map_findings(table: "AnalysesTable", source: Path) -> list[str]:
-    """Why `table` states no map (`_analysis_map`); a missing column is refused at once."""
+    """Why `table` states no map (`_analysis_map`). A header without exactly one column of
+    each key, or a row that stops before its index, is refused at once: a dict reader keeps
+    the last of two same-named columns, so the rows would silently hold the other one."""
     from opengwasdb.validation.rules.analyses import (
         analysis_id_findings,
         analysis_index_findings,
     )
 
-    absent = [c for c in ("analysis_index", "analysis_id") if c not in table.fieldnames]
-    if absent:
-        raise AnalysisMapError(f"{source} has no {' or '.join(absent)} column")
+    _refuse_ambiguous_map_keys(table, source)
     findings = [*analysis_index_findings(table), *analysis_id_findings(table)]
     findings += [
         f"analyses.tsv row with analysis_index {row.get('analysis_index')} has no analysis_id"
@@ -708,6 +708,27 @@ def _analysis_map_findings(table: "AnalysesTable", source: Path) -> list[str]:
     if not table.rows:
         findings.append("analyses.tsv holds no Analysis")
     return findings
+
+
+def _refuse_ambiguous_map_keys(table: "AnalysesTable", source: Path) -> None:
+    """Refuse a key column the header names other than once, and a row cut short before
+    `analysis_index`, which `validate`'s rules do not read as a finding."""
+    for column in ("analysis_index", "analysis_id"):
+        n = table.fieldnames.count(column)
+        if n == 0:
+            raise AnalysisMapError(f"{source} has no {column} column")
+        if n > 1:
+            raise AnalysisMapError(
+                f"{source}: the header names {column} {n} times, so which column holds it "
+                "is not stated"
+            )
+    short = [line for line, row in enumerate(table.rows, start=2)
+             if row.get("analysis_index") is None]
+    if short:
+        raise AnalysisMapError(
+            f"{source}: line {short[0]} stops before analysis_index "
+            f"({len(short)} such row(s))"
+        )
 
 
 # Issue #315: validation's band pass. A module-level singleton, as above, so it adds

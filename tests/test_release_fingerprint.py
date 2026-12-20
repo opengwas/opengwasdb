@@ -311,6 +311,19 @@ def test_info_prints_the_analysis_map_only_when_asked_in_physical_order(
     ]
 
 
+def _column_appended(name: bytes, values: list[bytes]) -> Any:
+    """A second column of `name` at the end of `analyses.tsv`, which a dict reader of the
+    table would take in place of the first (#596)."""
+    def append(release: Path) -> None:
+        lines = (release / "analyses.tsv").read_bytes().splitlines()
+        assert len(lines) == len(values) + 1, "fixture: one value per Analysis"
+        cells = [name, *values]
+        (release / "analyses.tsv").write_bytes(
+            b"".join(line + b"\t" + cell + b"\r\n" for line, cell in zip(lines, cells,
+                                                                       strict=True)))
+    return append
+
+
 @pytest.mark.parametrize(("rows", "header", "named"), [
     ([(b"0", b"a"), (b"0", b"b")], None, "more than one row for analysis_index 0"),
     ([(b"0", b"a"), (b"1", b"b"), (b"2", b"c"), (b"3", b"d"), (b"5", b"e")], None,
@@ -324,16 +337,27 @@ def test_info_prints_the_analysis_map_only_when_asked_in_physical_order(
     (None, {b"analysis_id": b"analysis_name"}, "has no analysis_id column"),
     (None, {b"analysis_index": b"index"}, "has no analysis_index column"),
     ([], None, "holds no Analysis"),
+    (_column_appended(b"analysis_id", [b"one", b"two", b"three", b"four", b"five"]), None,
+     "names analysis_id 2 times"),
+    (_column_appended(b"analysis_index", [b"4", b"3", b"2", b"1", b"0"]), None,
+     "names analysis_index 2 times"),
+    ([(b"a",)], {b"analysis_index": b"analysis_id", b"analysis_id": b"analysis_index"},
+     "stops before analysis_index"),
 ], ids=["index-twice", "index-gap", "index-negative", "index-not-integer", "index-blank",
-        "id-twice", "id-blank", "id-cut-short", "no-id-column", "no-index-column", "no-rows"])
+        "id-twice", "id-blank", "id-cut-short", "no-id-column", "no-index-column", "no-rows",
+        "id-column-twice", "index-column-twice", "index-cut-short"])
 def test_info_refuses_an_analysis_map_it_cannot_state_and_prints_nothing(
     splice_seed: Path, tmp_path: Path, rows: Any, header: Any, named: str
 ) -> None:
     """#596: a table whose indices are not exactly 0..n-1, or whose ids are missing or
     named twice, is refused by name, exit 1, nothing on stdout, with or without the digest:
-    never a partial or coerced map. `info` without the flag reports on it as before."""
+    never a partial or coerced map. So is a header naming either column twice, whose last
+    column a dict reader would silently take, and a row that stops before its index. `info`
+    without the flag reports on it as before."""
     copy = copied(splice_seed, tmp_path)
-    if rows == []:
+    if callable(rows):
+        rows(copy)
+    elif rows == []:
         (copy / "analyses.tsv").write_bytes(
             (copy / "analyses.tsv").read_bytes().splitlines(keepends=True)[0])
     else:
