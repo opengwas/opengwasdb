@@ -352,18 +352,44 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_completes_as_it_does(
     reference N as production does: the corrected one is the Overflow's 20,000 (the Dense
     Component holds at most 10,000), the old one each sample_size. With nothing hidden its
     fills are `complete_hybrid_store`'s, variant for variant and code for code, Z and SE
-    within the codec step."""
+    within the codec step.
+
+    The review's finding: every block visited kept every variable-N Analysis's raw stored N,
+    unmasked runs included, which hold nothing out. An unmasked run reads no stored N; a
+    holdout still takes only rows with their own N, here once `lown`'s cluster-A rows have
+    none."""
     from benchmarks import benchmark_completion_calibration_variable_n as driver
 
     source, panel, production = hybrid_case
     _z_dependent_fit(monkeypatch)
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    real_sizes = driver._block_sample_sizes
+
+    def unread(*args: object) -> None:
+        raise AssertionError("an unmasked run read the stored N")
+
     with driver.open_harness(store) as harness:
         assert harness.hybrid
         index = {a: harness.analysis_index(a) for a in _HYBRID_IDS}
         reference = {r: {a: harness.plans[r].reference_n.of(i) for a, i in index.items()}
                      for r in driver.RULES}
+        monkeypatch.setattr(driver, "_block_sample_sizes", unread)
         (plain,) = harness.complete(_HYBRID_IDS, harness.block_ids(), "corrected", None)
+
+        def cluster_a_without_n(*args: object) -> dict:
+            sizes = real_sizes(*args)
+            assert sizes is not None and np.isfinite(sizes[index["lown"]][:7]).all(), (
+                "fixture: lown's seven tags carry N")
+            sizes[index["lown"]][:5] = np.nan
+            return sizes
+
+        monkeypatch.setattr(driver, "_block_sample_sizes", cluster_a_without_n)
+        harness.min_eligible = 2
+        (masked,) = harness.complete(_HYBRID_IDS, harness.block_ids(), "corrected",
+                                     "scattered")
+    held = {h.analysis_index: set(h.rows.tolist()) for h in masked.held}
+    assert held[index["lown"]] <= {5, 6} and len(held[index["lown"]]) == 1
+    assert len(held[index["even"]]) == 2, "fixture: ceil(0.2 x 7) of its own rows"
     assert reference == {"old": {"lown": 40000, "even": 20000, "flat": 10000},
                          "corrected": {"lown": 20000, "even": 20000, "flat": 10000}}
     for name in _HYBRID_IDS:

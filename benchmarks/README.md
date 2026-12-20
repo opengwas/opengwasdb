@@ -1296,7 +1296,9 @@ no regression or correlation: `constant` reads equality from the values, since r
 leaves 240 copies of 0.1 a std of 1.4e-17. A block that did not load, an
 empty result (its eigensystem did not load) or a selected Analysis without a completion
 row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
-are counted with their reason. Isolation is tested from the release files on: a copy of a
+are counted with their reason. A target of a variable-N Analysis needs stored N of its own;
+the harness keeps, per block, only that row mask of each Analysis a holdout selected, and a
+run that hides nothing (the replay, `zscale`, the production shares) reads no stored N. Isolation is tested from the release files on: a copy of a
 synthetic Hybrid whose stored Z, SE and N are rewritten at the hidden targets, opened
 afresh, gives the same frozen metadata and the same fills under both rules; only N above
 the largest, which is fixed metadata read over every row as production reads it, moves the

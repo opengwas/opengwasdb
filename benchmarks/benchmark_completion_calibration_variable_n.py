@@ -233,7 +233,9 @@ class Harness:
         #: Pairs with fewer eligible rows are not held out (protocol §5); a plan may set it.
         self.min_eligible = MIN_ELIGIBLE
         self._chromosomes: dict[str, tuple[dict[str, LDBlock], dict[str, frozenset[str]]]] = {}
-        self._stored: dict[str, dict[int, np.ndarray] | None] = {}
+        #: By block, each selected Analysis's rows with stored N of their own (None: no
+        #: stored N to require), read once a holdout needs them (`_own_n`).
+        self._own_n: dict[str, dict[int, np.ndarray | None]] = {}
 
     def analysis_index(self, analysis_id: str) -> int:
         return self._index[analysis_id]
@@ -338,9 +340,7 @@ class Harness:
             reference_n={i: scoring.reference_n.of(i) for i in selected},
             floors={i: self.floors.of(i) for i in selected},
         )
-        if block.block_id not in self._stored:
-            self._stored[block.block_id] = self._stored_n(block.alids)
-        stored = self._stored[block.block_id]
+        own_n = None if scheme is None else self._own_n_at(block, selected)
         eaf = block.eaf_for_a1()
         named = np.array([a is not None and a not in ceded for a in block.alids], dtype=bool)
 
@@ -352,8 +352,9 @@ class Harness:
             if scheme is None:
                 return np.empty(0, dtype=np.int64)
             ok = np.isfinite(read[0]) & np.isfinite(read[1]) & named & (eaf > 0) & (eaf < 1)
-            if stored is not None and ai in stored:
-                ok &= np.isfinite(stored[ai])
+            has_n = None if own_n is None else own_n[ai]
+            if has_n is not None:
+                ok &= has_n
             eligible = np.flatnonzero(ok)
             if len(eligible) < self.min_eligible:
                 run.ineligible.append((ai, len(eligible), "eligible rows"))
@@ -393,6 +394,21 @@ class Harness:
                 raise ValueError(f"LD block {block.block_id}: {unread} never reached the reader")
         run.result = result
         return run
+
+    def _own_n_at(self, block: LDBlock, selected: list[int]) -> dict[int, np.ndarray | None]:
+        """Each of ``selected``'s rows of ``block`` that hold stored N of the Analysis's own
+        (None for an Analysis the source keeps no N column of): a target needs its own N
+        (`_stored_n`). Only these masks are kept, by block, and only for the Analyses a
+        holdout selected; the stored N itself is read once per block for those not yet
+        kept, and dropped."""
+        masks = self._own_n.setdefault(block.block_id, {})
+        wanted = [ai for ai in selected if ai not in masks]
+        if wanted:
+            sizes = self._stored_n(block.alids)
+            for ai in wanted:
+                masks[ai] = (np.isfinite(sizes[ai]) if sizes is not None and ai in sizes
+                             else None)
+        return masks
 
     def _stored_n(self, alids: list[str | None]) -> dict[int, np.ndarray] | None:
         """Each `variant_level` Analysis's stored N at the block's rows, before production's
