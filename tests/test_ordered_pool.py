@@ -265,3 +265,22 @@ def test_a_scope_joins_the_workers_of_a_map_its_consumer_abandoned() -> None:
                 os.kill(pid, signal.SIGKILL)
         for fd in (pids_r, pids_w, go_r, go_w):
             os.close(fd)
+
+
+def test_a_pool_s_workers_live_as_long_as_the_thread_that_made_it() -> None:
+    """The kernel kills a worker when the *thread* that forked it exits (#594 review), so a
+    pool forks its workers as it is made, on the making thread, not at the first submit
+    wherever that falls: a first submit from a thread that has since exited leaves the
+    pool working for the thread that made it and holds it."""
+    import threading
+
+    from opengwasdb.build.ordered_pool import fork_pool
+
+    with fork_pool(2) as pool:
+        first: list[int] = []
+        helper = threading.Thread(target=lambda: first.append(pool.submit(os.getpid).result()))
+        helper.start()
+        helper.join()
+        assert first and first[0] != os.getpid(), "fixture: the helper's submit ran"
+        # Each worker still answers, after the helper that first submitted has exited.
+        assert len({pool.submit(os.getpid).result() for _ in range(8)} - {os.getpid()}) >= 1
