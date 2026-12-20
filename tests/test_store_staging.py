@@ -119,7 +119,9 @@ def test_a_failed_commit_is_offered_to_hand_back_before_it_is_discarded(
     for takes in (True, False, None):
         offered: list[Path] = []
 
-        def hand_back(work: Path, takes: bool | None = takes) -> bool:
+        def hand_back(
+            work: Path, takes: bool | None = takes, offered: list[Path] = offered,
+        ) -> bool:
             offered.append(work)
             return bool(takes)
 

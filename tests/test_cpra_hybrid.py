@@ -1434,7 +1434,6 @@ def test_a_finalisation_resume_refuses_stale_or_damaged_evidence_by_name(
     import opengwasdb.version
     from opengwasdb.completion.hybrid_checkpoint import FinalisationRefused, RunLock
     from opengwasdb.layouts.dense import complete as dense_complete
-    from opengwasdb.layouts.hybrid import complete as hybrid_complete
     from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
     from tests.test_cpra_completion import _checkpoint_bytes
 
