@@ -1359,7 +1359,10 @@ The verdict is PASS only on complete passing evidence, identical controls, appro
 inputs and approved tolerances, and, in each scheme, an estimable comparison of class A's
 own targets and of class B's own in a judged gate (`class_a_informative`,
 `class_b_informative`): an achieved r2 in a judged band or a beta slope in a judged T4
-range, which one target, or targets imputed alike, never give. B's identity checks stand
+range, each on at least three of the class's finite targets there, the residual degree of
+freedom a regression needs (`MIN_REGRESSION_TARGETS`). One target, two (any two distinct
+pairs correlate perfectly, whatever their signs), or targets imputed alike never give
+one. B's identity checks stand
 apart from this. Any fail is FAIL, and anything else
 is INCONCLUSIVE, naming each requirement unmet (`unmet`). A FAIL names
 its uncertain measures (intervals reaching the pass region), and those the controls fail

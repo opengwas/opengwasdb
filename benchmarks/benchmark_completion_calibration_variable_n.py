@@ -41,6 +41,7 @@ import numpy as np
 from benchmarks._artifact import package_fingerprint
 from benchmarks._calibration_shared import BINS, band_r2, git_rev, squared_correlation
 from benchmarks._variable_n_holdout import (
+    MIN_REGRESSION_TARGETS,
     OUTCOMES,
     SCHEMES,
     ClusterIndex,
@@ -742,11 +743,12 @@ def informative(
     evidence.
 
     ``estimable``: whether the class's own targets in those gates relate imputed to true
-    values at all: an achieved r2 (`squared_correlation`) in some judged band, or a beta
-    slope (`beta_summary`) in T4's range when T4 is judged. Each exists by its own
-    definition alone (no threshold of its own): one target, or targets all imputed alike,
-    give neither, so a lone hit in a judged band feeds the pool but shows nothing of its
-    class."""
+    values at all: an achieved r2 (`squared_correlation`) in some judged band, on at least
+    `MIN_REGRESSION_TARGETS` finite targets there, or a beta slope (`beta_summary`, the
+    same floor) in T4's range when T4 is judged. No threshold of its own: a relationship
+    with no residual degree of freedom shows nothing. One target, two (whose r2 is 1
+    whatever their signs), or targets all imputed alike give neither, so they feed the
+    pool but show nothing of their class."""
     r2, klass = c["r2"], c["klass"]
     band = {lo: (r2 >= lo) & (r2 < BINS[BINS.index(lo) + 1]) for lo in judged}
     fed = {"T1": np.logical_or.reduce([np.zeros(len(c), dtype=bool), *band.values()])}
@@ -754,9 +756,12 @@ def informative(
         fed[g] = (r2 >= lo) & (r2 < hi) & bool(gates[g]["enough"])
     fed["any"] = np.logical_or.reduce(list(fed.values()))
 
+    finite = np.isfinite(c["z_tilde_imp"]) & np.isfinite(c["z_tilde_obs"])
+
     def estimable(k: str) -> bool:
-        mine = klass == k
-        if any(np.isfinite(squared_correlation(c["z_tilde_imp"][m], c["z_tilde_obs"][m]))
+        mine = (klass == k) & finite
+        if any(np.sum(m) >= MIN_REGRESSION_TARGETS
+               and np.isfinite(squared_correlation(c["z_tilde_imp"][m], c["z_tilde_obs"][m]))
                for m in (mine & b for b in band.values())):
             return True
         m = mine & fed["T4"]

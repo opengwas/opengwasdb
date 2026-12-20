@@ -387,13 +387,19 @@ def se_ratio(
     )
 
 
+#: The fewest targets a regression of true on imputed values has a residual degree of
+#: freedom on: two points fit any line exactly, and any two distinct pairs have a squared
+#: correlation of 1, whatever their sign. Below it a slope or correlation shows nothing.
+MIN_REGRESSION_TARGETS = 3
+
+
 def beta_summary(beta_imp: np.ndarray, beta_obs: np.ndarray) -> dict[str, Any]:
     """The OLS slope of observed on imputed beta, their r2, and the relative RMSE; None for
-    each where the regression does not exist: fewer than three targets, or imputed betas
-    all equal (`constant`), which no slope is fitted through."""
+    each where the regression does not exist: fewer than `MIN_REGRESSION_TARGETS` targets,
+    or imputed betas all equal (`constant`), which no slope is fitted through."""
     n = int(len(beta_imp))
     none = {"n": n, "slope": None, "r2": None, "relative_rmse": None}
-    if n < 3 or constant(beta_imp):
+    if n < MIN_REGRESSION_TARGETS or constant(beta_imp):
         return none
     scale = np.sqrt(np.mean(beta_obs**2))
     return {

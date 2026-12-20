@@ -1768,9 +1768,14 @@ def test_no_pass_without_class_a_s_predictions_in_every_scheme() -> None:
 
     The third review's repro: the same single fill moved into the judged 0.95 band feeds T1,
     T3, T4 and T5's high part, but one target has no correlation or slope of its own: A's
-    relationship is not estimable, so still unmet. Five A fills in that band, their z~ not
-    all equal, give A its own achieved r2 there and meet it. Each class is also reported in
-    its own cells (protocol §6), A and B apart from the pool."""
+    relationship is not estimable, so still unmet.
+
+    The score review's repro: two A fills in that band, both predicting the wrong sign.
+    Any two distinct pairs have a squared correlation of 1, so it shows nothing of A: a
+    correlation is evidence only with a residual degree of freedom, three finite targets,
+    the floor beta's slope already has (`beta_summary`). Still unmet. Three A fills in that
+    band, their z~ not all equal, give A its own achieved r2 there and meet it. Each class
+    is also reported in its own cells (protocol §6), A and B apart from the pool."""
     rows = [{**r, "klass": "B"} for s in SCHEMES_ for rule in ("corrected", "old")
             for r in _passing(s, rule)]
     out = _summarize(_targets(rows), draws=20)
@@ -1798,12 +1803,21 @@ def test_no_pass_without_class_a_s_predictions_in_every_scheme() -> None:
         assert a["estimable"] is False
         assert out["measures"][f"corrected/{s}/B/full"]["common"] == 600
     assert "class_a_informative" in out["verdict"]["unmet"]
+    reversed_ = [{**r, "row": 9_000 + k, "fill_z": 1.0 + k, "z_obs": -1.0 - k,
+                  "z_tilde_obs": -1.0 - k} for r in high for k in range(2)]
+    assert np.corrcoef([1.0, 2.0], [-1.0, -2.0])[0, 1] ** 2 == pytest.approx(1.0), (
+        "fixture: two pairs correlate perfectly, whatever their sign")
+    out = _summarize(_targets([*rows, *reversed_]), draws=20)
+    for s in SCHEMES_:
+        a = out["contribution"][s]["A"]
+        assert a["T1"] == 2 and a["estimable"] is False
+    assert "class_a_informative" in out["verdict"]["unmet"]
     several = [{**r, "row": 9_000 + k, "fill_z": 1.0 + k, "z_obs": 1.1 + k,
-                "z_tilde_obs": 1.1 + k + 0.1 * (k % 2)} for r in high for k in range(5)]
+                "z_tilde_obs": 1.1 + k + 0.1 * (k % 2)} for r in high for k in range(3)]
     out = _summarize(_targets([*rows, *several]), draws=20)
     for s in SCHEMES_:
         a = out["contribution"][s]["A"]
-        assert a["T1"] == 5 and a["estimable"] is True
+        assert a["T1"] == 3 and a["estimable"] is True
     assert "class_a_informative" not in out["verdict"]["unmet"]
 
     rows = [{**r, "klass": "A" if r["scheme"] == "scattered" else "B"} for r in rows]
