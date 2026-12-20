@@ -95,6 +95,13 @@ def test_the_ledger_charges_each_second_and_shard_write_once_to_its_phase() -> N
     ("complete_hybrid/crossover/fold/n_grid/partition", "n_grid"),
     ("complete_hybrid/crossover/fold/n_grid/write_shard_groups[n]", "n_grid"),
     ("complete_hybrid/crossover/fold/prior_state_read", "prior_reads"),
+    # Since #593 the Dense pass places the crossovers and its band write writes them: both
+    # are the Dense pass's, inside the combined figure, never a category of their own.
+    ("complete_hybrid/dense_pass/crossover_placement/selection", "dense_pass.other"),
+    ("complete_hybrid/dense_pass/band_write/crossover_write/encode", "dense_pass.band_write"),
+    ("complete_hybrid/dense_pass/band_write/crossover_write/side_table_merge",
+     "dense_pass.band_write"),
+    ("complete_hybrid/crossover/crossover_check", "records"),
 ])
 def test_each_path_is_charged_to_one_category(path: str, category: str) -> None:
     assert bench.category_of(path) == category
@@ -132,11 +139,11 @@ def test_a_renamed_completion_function_stops_the_harness(monkeypatch: pytest.Mon
     ))
     import opengwasdb.layouts.hybrid.complete as complete
 
-    original = complete._fold_panel_crossovers
+    original = complete._remap_shared_axis
     with pytest.raises(AttributeError, match="_no_such_phase"):
         with bench.instrumented(bench.Ledger()):
             pass
-    assert complete._fold_panel_crossovers is original, "every wrapper is restored"
+    assert complete._remap_shared_axis is original, "every wrapper is restored"
 
 
 # ── the probes ─────────────────────────────────────────────────────────────────────
@@ -1044,7 +1051,363 @@ def test_regressions_and_load_are_reported_apart_from_refusals(frozen_text: str)
                                                          "loadavg_start")] != []
 
 
+# ── #593: the crossovers written in the Dense output, held to the baseline ──────────
+
+#: The labels of the fold #593 removed (`bench.RETIRED`): a #593 run has no such phase.
+_FOLD_LABELS = {label for label, _ in bench.RETIRED}
+#: The frozen worlds' Dense grids and their shards: 549,216 (546,912) rows in 100,000-row
+#: shards, every column in one: six shards each, the `n` grid's included.
+_GRID_SHARDS = {"eaf": 6, "n": 6, "r2_pred": 6, "se": 6, "z": 6}
+
+
+def _candidate_593(text: str) -> dict[str, Any]:
+    """The frozen runs as a #593 candidate would record them: no fold phase (its time
+    gone, not moved), one Dense index build, each Dense grid shard written once over the
+    whole run, every band recorded by its worker at two workers, and every crossover the
+    baseline folded written. Its derived figures are worked again from what is left."""
+    record = _fresh(text)
+    for world in record["workloads"].values():
+        for run in world["runs"]:
+            complete = run["complete"]
+            complete["phases"] = {p: v for p, v in complete["phases"].items()
+                                  if not _FOLD_LABELS & set(p.split("/"))}
+            counters = complete["counters"]
+            for key in [k for k in counters if k.removeprefix("calls.") in _FOLD_LABELS]:
+                counters.pop(key)
+            counters["crossovers_written"] = counters["crossovers_folded"]
+            complete["shard_keys_written"] = {
+                a: {"writes": n, "distinct": n} for a, n in _GRID_SHARDS.items()}
+            complete["worker_bands"] = list(range(6)) if run["n_workers"] == 2 else []
+            complete["unrecorded_bands"] = []
+            complete["worker_shard_writes"] = (
+                {a: {"writes": n, "shards": n, "bytes": 1_000 * n}
+                 for a, n in _GRID_SHARDS.items()}
+                if run["n_workers"] == 2 else {})
+            complete["worker_time"] = (
+                {"bands": list(range(6)), "wall_s": 6.0, "cpu_s": 5.0,
+                 "phases": {"crossover_write": {"wall_s": 0.6, "calls": 6}}}
+                if run["n_workers"] == 2 else
+                {"bands": [], "wall_s": 0.0, "cpu_s": 0.0, "phases": {}})
+    _redigest(_rederived(record))
+    return record
+
+
+def _runs(record: dict[str, Any], name: str = "sparse", workers: int | None = None,
+          ) -> list[dict[str, Any]]:
+    return [r for r in _at(record, "workloads", name, "runs")
+            if workers is None or r["n_workers"] == workers]
+
+
+def test_a_593_candidate_with_the_baseline_s_answers_meets_its_criterion(
+    frozen_text: str,
+) -> None:
+    """The baseline's runs less the fold's phases, with #593's evidence, are comparable
+    with it: nothing refused or inconclusive; each crossover world meets the criterion at
+    each worker count (sparse at one worker: the baseline's 41.96 s, a 37.764 s target),
+    and the control world has none to meet."""
+    report = bench.compare_593(_frozen(frozen_text), _candidate_593(frozen_text))
+    assert (report["refused"], report["inconclusive"], report["missed"]) == ([], [], [])
+    assert sorted(report["criteria"]) == [f"{w} at {n} worker(s)" for w in ("dense", "sparse")
+                                          for n in (1, 2)]
+    sparse = report["criteria"]["sparse at 1 worker(s)"]
+    assert (sparse["baseline_median_s"], sparse["target_s"]) == (41.96, 37.764)
+    assert sparse["met"] and sparse["candidate_median_s"] < sparse["target_s"]
+    world = report["worlds"]["no-crossover at 2 worker(s)"]
+    assert world["dense_index_builds"] == [1, 1, 1]
+    assert world["grid_shards_expected"] == _GRID_SHARDS
+    assert report["scope"].startswith("approves nothing")
+
+
+def test_the_baseline_s_own_runs_miss_the_593_criterion(frozen_text: str) -> None:
+    """The baseline's runs with #593's evidence but the fold's time kept miss the
+    criterion at every crossover world and worker count, and an extra Dense index build
+    in them is refused: a run that wrote its crossovers in the Dense output but kept the
+    second build is not #593's."""
+    record = _fresh(frozen_text)
+    for world in record["workloads"].values():
+        for run in world["runs"]:
+            complete = run["complete"]
+            complete["counters"]["crossovers_written"] = complete["counters"][
+                "crossovers_folded"]
+            complete |= {"shard_keys_written": {a: {"writes": n, "distinct": n}
+                                                for a, n in _GRID_SHARDS.items()},
+                         "worker_bands": list(range(6)) if run["n_workers"] == 2 else [],
+                         "unrecorded_bands": [], "worker_shard_writes": {}}
+    report = bench.compare_593(_frozen(frozen_text), record)
+    assert any("2 Dense Top-Hit Index builds" in p for p in report["refused"])
+    assert sorted(report["missed"]) == sorted(report["criteria"]) != []
+
+
+def _shard_keys(record: dict[str, Any], array: str, entry: dict[str, int] | None,
+                workers: int = 1) -> None:
+    run = _runs(record, workers=workers)[0]
+    if entry is None:
+        run["complete"]["shard_keys_written"].pop(array)
+    else:
+        run["complete"]["shard_keys_written"][array] = entry
+
+
+@pytest.mark.parametrize(("change", "refused"), [
+    # An extra Dense index build: the second one #593 removes.
+    (lambda r: _runs(r)[0]["complete"]["counters"].update(
+        {"calls.dense_index_build_after_fold": 1}), "2 Dense Top-Hit Index builds"),
+    # An extra write of one shard, in the parent or a worker: no sum across arrays hides it.
+    (lambda r: _shard_keys(r, "z", {"writes": 7, "distinct": 6}), "Dense grid shards"),
+    (lambda r: _shard_keys(r, "se", {"writes": 12, "distinct": 6}, workers=2),
+     "Dense grid shards"),
+    # A missing N: the `n` grid never written, or written short.
+    (lambda r: _shard_keys(r, "n", None), "Dense grid shards"),
+    (lambda r: _shard_keys(r, "n", {"writes": 5, "distinct": 5}), "Dense grid shards"),
+    # Dropped evidence: no worker records at two workers, a band whose worker recorded
+    # nothing, the whole-run table gone, workers claimed at one worker.
+    (lambda r: _runs(r, workers=2)[0]["complete"].update(worker_bands=[]),
+     "no band worker recorded"),
+    (lambda r: _runs(r, workers=2)[0]["complete"].update(unrecorded_bands=[3]),
+     "recorded nothing"),
+    (lambda r: _runs(r)[0]["complete"].pop("shard_keys_written"), "worker evidence"),
+    (lambda r: _runs(r)[0]["complete"].update(worker_bands=[0]), "at one worker"),
+    # A crossover dropped, or none written where the baseline folded 73,728.
+    (lambda r: _runs(r)[0]["complete"]["counters"].update(crossovers_written=73_727),
+     "wrote 73727 crossovers"),
+    (lambda r: _runs(r)[0]["complete"]["counters"].pop("crossovers_written"),
+     "wrote None crossovers"),
+    # A timing the baseline had, gone: the LD blocks' (upstream of the criterion).
+    (lambda r: _drop_phases(r, "dense_pass.ld_blocks"), "dense_pass.ld_blocks"),
+    # Mismatched inputs or setup: another world input, another host.
+    (lambda r: _at(r, *_SPARSE, "setup").update(inputs_sha256="0" * 64), "inputs"),
+    (lambda r: [r[m].update(host="elsewhere") for m in ("machine_before", "machine_after")],
+     "machine host"),
+])
+def test_a_593_candidate_with_an_extra_build_write_or_missing_evidence_is_refused(
+    frozen_text: str, change: Any, refused: str,
+) -> None:
+    candidate = _candidate_593(frozen_text)
+    change(candidate)
+    _redigest(_rederived(candidate))
+    report = bench.compare_593(_frozen(frozen_text), candidate)
+    assert any(refused in p for p in report["refused"]), report["refused"]
+    assert report.get("missed", list(report.get("criteria", {}))) == list(
+        report.get("criteria", {})), "a refused comparison meets no criterion"
+
+
+def test_work_shifted_upstream_of_the_combined_figure_misses_the_criterion(
+    frozen_text: str,
+) -> None:
+    """Moving 5 s of the band write into the Dense axis takes it out of the combined
+    figure, which then looks 5 s better; the axis's regression is listed and the
+    criterion is not met there, though nothing is refused."""
+    candidate = _candidate_593(frozen_text)
+    for run in _runs(candidate, workers=1):
+        phases = run["complete"]["phases"]
+        phases["complete_hybrid/dense_pass/band_write"]["wall_s"] -= 5.0
+        phases["complete_hybrid/dense_pass/axis"]["wall_s"] += 5.0
+    report = bench.compare_593(_frozen(frozen_text), _rederived(candidate))
+    assert report["refused"] == []
+    criterion = report["criteria"]["sparse at 1 worker(s)"]
+    assert criterion["upstream_regressions"] and not criterion["met"]
+    assert report["missed"] == ["sparse at 1 worker(s)"]
+
+
+def test_a_593_criterion_is_not_met_on_an_inconclusive_comparison(frozen_text: str) -> None:
+    """A start load four times the baseline's on the sparse world at one worker makes that
+    comparison inconclusive, and its criterion is not met: an improvement needs a paired
+    rerun. The others, their loads matched, are judged as they are."""
+    candidate = _candidate_593(frozen_text)
+    for run in _runs(candidate, workers=1):
+        run["complete"]["invocation"]["loadavg_start"][0] *= 4
+    report = bench.compare_593(_frozen(frozen_text), _rederived(candidate))
+    assert report["refused"] == [] and report["inconclusive"]
+    assert report["missed"] == ["sparse at 1 worker(s)"]
+    assert report["criteria"]["sparse at 1 worker(s)"]["inconclusive"]
+
+
+def test_a_593_regression_is_listed_though_the_criterion_is_met(frozen_text: str) -> None:
+    """A 2 s slower Overflow rebuild at one worker on the sparse world is listed as a
+    regression (0.70 -> 2.70 s, past 0.3 s), whatever the combined figure does."""
+    candidate = _candidate_593(frozen_text)
+    for run in _runs(candidate, workers=1):
+        run["complete"]["phases"]["complete_hybrid/overflow_rebuild"]["wall_s"] += 2.0
+    report = bench.compare_593(_frozen(frozen_text), _rederived(candidate))
+    assert report["refused"] == []
+    assert any(r.startswith("sparse at 1 worker(s): overflow_rebuild median")
+               for r in report["regressions"]), report["regressions"]
+
+
 # ── the frozen worlds' variant reference, byte for byte (#592) ──────────────────────
+
+
+# ── #593: the baseline's code instrumented alike, and a paired rerun judged ──────────
+
+
+def test_the_591_baseline_s_code_is_wrapped_as_its_harness_wrapped_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A paired rerun measures the #591 baseline's own code (9b4a1129) beside the
+    candidate's: where the package has the baseline's fold and none of #593's functions,
+    the fold's phases are wrapped under the labels the baseline's harness gave them, and
+    #593's are not; the candidate's code is wrapped as ever; a package with some of each
+    is refused, since a phase half wrapped would charge its time to its caller."""
+    import opengwasdb.layouts.dense.complete as dense
+    import opengwasdb.layouts.hybrid.complete as hybrid
+
+    assert bench.instrumentation() == ("593", bench.WRAPPED)
+    monkeypatch.delattr(hybrid._Crossovers, "place")
+    with pytest.raises(RuntimeError, match="neither #593's code nor the #591 baseline's"):
+        bench.instrumentation()
+    monkeypatch.delattr(dense, "_write_crossovers")
+    monkeypatch.delattr(hybrid, "_require_written")
+
+    def fold(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    class Overwritten:
+        @classmethod
+        def read(cls) -> None:
+            return None
+
+    monkeypatch.setattr(hybrid, "_Overwritten", Overwritten, raising=False)
+    for _, attribute, _, _ in bench.LEGACY_WRAPPED[1:]:
+        monkeypatch.setattr(hybrid, attribute, fold, raising=False)
+    code, wrapped = bench.instrumentation()
+    labels = {label for _, _, label, _ in wrapped}
+    assert code == "591"
+    assert {label for label, _ in bench.RETIRED} <= labels
+    assert labels.isdisjoint({"crossover_placement", "crossover_write", "crossover_check"})
+    ledger = bench.Ledger()
+    with bench.instrumented(ledger):
+        hybrid._fold_panel_crossovers()
+        hybrid._Overwritten.read()
+    assert ledger.code == "591"
+    assert (ledger.calls["fold"], ledger.calls["prior_state_read"]) == (1, 1)
+    assert hybrid._fold_panel_crossovers is fold, "every wrapper is restored"
+
+
+def _slot_record(record: dict[str, Any], name: str, run: dict[str, Any], code: str,
+                 tree: str) -> dict[str, Any]:
+    """``run`` alone, as a `run` of one world, worker count and repetition writes it, the
+    code it measured ``code`` and its package's fingerprint ``tree``."""
+    held = record["workloads"][name]
+    complete = {**run["complete"], "instrumented_code": code}
+    return {**{k: record[k] for k in ("issue", "thread_env", "budget", "sampling",
+                                      "machine_before", "machine_after")},
+            "tree_fingerprint": tree, "workers": [run["n_workers"]], "reps": 1,
+            "workloads": {name: {"setup": held["setup"],
+                                 "runs": [{**run, "rep": 0, "complete": complete}]}}}
+
+
+def _paired(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """A paired rerun of the frozen runs (the baseline's side, code "591") and the #593
+    candidate's (`_candidate_593`, "593"): each slot's two in turn, the baseline first in
+    repetitions 0 and 2 and the candidate in 1."""
+    baseline, candidate = _fresh(text), _candidate_593(text)
+    entries, records = [], []
+    for name in bench.PROTOCOL["workloads"]:
+        for rep in range(3):
+            for workers in (1, 2):
+                for side in (("baseline", "candidate") if rep != 1 else
+                             ("candidate", "baseline")):
+                    source = baseline if side == "baseline" else candidate
+                    run = next(r for r in source["workloads"][name]["runs"]
+                               if (r["n_workers"], r["rep"]) == (workers, rep))
+                    entries.append({"side": side, "workload": name, "workers": workers,
+                                    "rep": rep})
+                    records.append(_slot_record(source, name, run, bench._SIDES[side],
+                                                side[0] * 64))
+    return entries, records
+
+
+def test_a_paired_rerun_is_judged_against_its_own_baseline_runs(frozen_text: str) -> None:
+    """A paired rerun of the baseline's code and the candidate's, slot by slot, is held to
+    the frozen answers and judged against its own baseline runs: nothing refused, each
+    crossover world meeting the criterion; each figure's medians, ranges and the paired
+    differences reported; the shard write bytes of the parent, of the band workers and
+    their total apart, the workers' unavailable where the baseline's code recorded none;
+    and the workers' own timers apart from elapsed time."""
+    entries, records = _paired(frozen_text)
+    report = bench.paired_report(entries, records, _frozen(frozen_text))
+    assert (report["refused"], report["inconclusive"], report["missed"]) == ([], [], [])
+    assert sorted(report["criteria"]) == [f"{w} at {n} worker(s)" for w in ("dense", "sparse")
+                                          for n in (1, 2)]
+    world = report["worlds"]["sparse at 2 worker(s)"]
+    assert set(world["figures"]) == set(bench.PAIRED_FIGURES)
+    combined = world["figures"]["combined_finalisation_s"]
+    assert combined["paired_difference"]["max"] < 0 < combined["baseline"]["min"]
+    assert world["dense_index_builds"] == {"baseline": [2, 2, 2], "candidate": [1, 1, 1]}
+    before, after = world["before"]["io_bytes"], world["after"]["io_bytes"]
+    assert before["run.shard_write_bytes_workers"] == {"unavailable": "3 of 3 runs recorded none"}
+    assert before["run.shard_write_bytes_total"] == before["run.shard_write_bytes_workers"]
+    workers = after["run.shard_write_bytes_workers"]
+    assert workers["min"] == workers["max"] == 1_000 * sum(_GRID_SHARDS.values())
+    assert after["run.shard_write_bytes_total"]["median"] == (
+        after["run.shard_write_bytes_parent"]["median"] + workers["median"])
+    timers = world["after"]["worker_time_s"]
+    assert (timers["wall_s"]["median"], timers["crossover_write"]["median"]) == (6.0, 0.6)
+    assert world["before"]["worker_time_s"]["wall_s"] == {
+        "unavailable": "3 of 3 runs recorded none"}
+    one = report["worlds"]["sparse at 1 worker(s)"]
+    assert one["after"]["io_bytes"]["run.shard_write_bytes_workers"]["max"] == 0
+    assert one["after"]["worker_time_s"]["wall_s"]["max"] == 0
+    assert report["scope"] == bench.PAIRED_SCOPE and "cost_scope" in report
+
+
+def _slot(entries: list[dict[str, Any]], records: list[dict[str, Any]], side: str,
+          name: str = "sparse", workers: int = 2, rep: int = 1) -> dict[str, Any]:
+    at = next(i for i, e in enumerate(entries)
+              if (e["side"], e["workload"], e["workers"], e["rep"]) == (side, name, workers, rep))
+    run: dict[str, Any] = records[at]["workloads"][name]["runs"][0]
+    return run
+
+
+def _reordered(entries: list[dict[str, Any]], records: list[dict[str, Any]]) -> None:
+    """Every slot's baseline run first."""
+    order = sorted(range(len(entries)), key=lambda i: (
+        entries[i]["workload"], entries[i]["rep"], entries[i]["workers"],
+        entries[i]["side"] != "baseline"))
+    entries[:], records[:] = [entries[i] for i in order], [records[i] for i in order]
+
+
+@pytest.mark.parametrize(("change", "refused"), [
+    # The baseline run first in every repetition: order not alternated.
+    (_reordered, "ran first in every repetition"),
+    # A slot's two runs apart: not run in turn.
+    (lambda e, r: (e.insert(3, e.pop(0)), r.insert(3, r.pop(0))), "not in turn"),
+    # A slot missing, or run twice on one side.
+    (lambda e, r: (e.pop(), r.pop(), e.pop(), r.pop()), "missing or not the protocol's"),
+    (lambda e, r: e[1].update(side="baseline"), "not one of each"),
+    # The baseline's runs measuring #593's code, or a candidate's code changing midway.
+    (lambda e, r: _slot(e, r, "baseline")["complete"].update(instrumented_code="593"),
+     "instrumented code '593'"),
+    (lambda e, r: r[5].update(tree_fingerprint="d" * 64), "code changed between its runs"),
+    # Another answer, other inputs, or a record of more than its slot.
+    (lambda e, r: _slot(e, r, "candidate").update(reference_sha256="0" * 64),
+     "another answer"),
+    (lambda e, r: r[0]["workloads"][e[0]["workload"]]["setup"].update(
+        inputs_sha256="0" * 64), "other inputs"),
+    (lambda e, r: r[0].update(workers=[1, 2]), "not this one slot"),
+    # Another thread setting.
+    (lambda e, r: r[2].update(thread_env={"OPENBLAS_NUM_THREADS": "4"}), "thread_env"),
+])
+def test_a_paired_rerun_that_is_not_paired_or_not_the_frozen_answer_is_refused(
+    frozen_text: str, change: Any, refused: str,
+) -> None:
+    entries, records = _paired(frozen_text)
+    change(entries, records)
+    report = bench.paired_report(entries, records, _frozen(frozen_text))
+    assert any(refused in p for p in report["refused"]), report["refused"]
+    assert report["criteria"] == {} or report["missed"] == sorted(report["criteria"])
+
+
+def test_a_load_apart_unsettles_only_its_own_paired_world(frozen_text: str) -> None:
+    """A load far from the paired baseline's at one world and worker count makes that one
+    inconclusive and its criterion unmet; the others stand."""
+    entries, records = _paired(frozen_text)
+    for rep in range(3):
+        _slot(entries, records, "candidate", "dense", 1, rep)["complete"]["invocation"][
+            "loadavg_start"][0] *= 4
+    report = bench.paired_report(entries, records, _frozen(frozen_text))
+    assert report["refused"] == []
+    assert report["missed"] == ["dense at 1 worker(s)"]
+    assert report["criteria"]["dense at 1 worker(s)"]["inconclusive"] != []
 
 
 def _member(text: bytes, mtime: int, name: str = "world.variant-ref.tsv") -> bytes:
@@ -1139,3 +1502,77 @@ def test_the_frozen_variant_reference_table_is_the_frozen_baseline_s(frozen_text
         manifest = worlds[name]["reference"]["manifests"]["root"]
         assert manifest["provenance"]["build_inputs"]["variant_reference_sha256"] == sha, name
         assert len(mtimes) == 2 and all(isinstance(m, int) for m in mtimes)
+
+
+def _crossover_criteria(**rows: tuple[float, float, bool, list[str]]) -> dict[str, Any]:
+    """A `compare --ticket 593` report's criteria: per crossover world and worker count, its
+    candidate median, target, whether met and its inconclusive loads."""
+    return {"refused": [], "criteria": {
+        f"{world} at {workers} worker(s)": {
+            "baseline_median_s": round(target / 0.9, 3), "candidate_median_s": candidate,
+            "target_s": target, "met": met, "inconclusive": apart,
+        }
+        for key, (candidate, target, met, apart) in rows.items()
+        for world, workers in [key.rsplit("_", 1)]
+    }}
+
+
+def test_a_criterion_met_only_on_the_eliminated_pre_pass_is_not_met() -> None:
+    """#593 may take no credit for the Overflow N pre-pass it eliminated (#593 review): the
+    frozen code (9b4a1129) read the Overflow's `n` plane before its Dense pass, inside
+    `dense_pass.other`, which the combined finalisation counts. `charged_593` charges the
+    pre-pass's worst measured duration on the world back to the candidate's median and holds
+    it to the same target: met with room for it stays met, met only by it is not, and an
+    inconclusive load or a miss stays so. A world with no pre-pass measured is refused,
+    never charged nothing."""
+    comparison = _crossover_criteria(
+        sparse_1=(33.0, 36.0, True, []),
+        sparse_2=(34.0, 36.0, True, []),
+        dense_1=(35.0, 36.0, False, ["dense at 1 worker(s): median loadavg_end 6.8 against"]),
+        dense_2=(37.0, 36.0, False, []),
+    )
+    prepass = {"issue": 593, "kind": "frozen_prepass",
+               "worlds": {"sparse": {"max_s": 2.5}, "dense": {"max_s": 0.5}}}
+    report = bench.charged_593(comparison, prepass)
+    judged = report["criteria"]
+    assert judged["sparse at 1 worker(s)"]["charged_s"] == 35.5
+    assert judged["sparse at 1 worker(s)"]["met"] is True
+    assert judged["sparse at 2 worker(s)"]["charged_s"] == 36.5
+    assert judged["sparse at 2 worker(s)"]["met"] is False
+    assert judged["dense at 1 worker(s)"]["charged_s"] == 35.5
+    assert judged["dense at 1 worker(s)"]["met"] is False
+    assert report["met_only_on_prepass"] == ["sparse at 2 worker(s)"]
+    assert report["inconclusive"] == ["dense at 1 worker(s)"]
+    assert report["missed"] == [
+        "sparse at 2 worker(s)", "dense at 1 worker(s)", "dense at 2 worker(s)"]
+    assert report["met"] == ["sparse at 1 worker(s)"]
+    with pytest.raises(SystemExit, match="no frozen pre-pass measured for dense"):
+        bench.charged_593(comparison, {**prepass, "worlds": {"sparse": {"max_s": 2.5}}})
+    del comparison["criteria"]["dense at 2 worker(s)"]
+    with pytest.raises(SystemExit, match="judges no dense at 2 worker"):
+        bench.charged_593(comparison, prepass)
+    with pytest.raises(SystemExit, match="refused"):
+        bench.charged_593({**_crossover_criteria(), "refused": ["x"]}, prepass)
+
+
+def test_the_frozen_pre_pass_is_timed_as_the_frozen_code_ran_it() -> None:
+    """The pre-pass is timed as 9b4a1129's `_complete_dense_component` ran it: the Overflow's
+    floors, then its largest stored N, from the source, each repetition; charged at its
+    worst. Its code is the frozen baseline's own, refused by fingerprint otherwise: the
+    candidate's code has no such pass to time."""
+    calls: list[tuple[str, Path]] = []
+
+    def floors_of(source: Path) -> None:
+        calls.append(("floors", source))
+
+    def largest_of(source: Path) -> dict[int, float]:
+        calls.append(("largest", source))
+        return {0: 10.0, 3: 7.0}
+
+    timed = bench.time_frozen_prepass(Path("source.opengwasdb"), 3, floors_of, largest_of)
+    assert calls == [("floors", Path("source.opengwasdb")),
+                     ("largest", Path("source.opengwasdb"))] * 3
+    assert len(timed["reps_s"]) == 3 and timed["max_s"] == max(timed["reps_s"]) >= 0
+    assert timed["n_largest"] == 2
+    with pytest.raises(SystemExit, match="not the frozen baseline's code"):
+        bench.frozen_prepass_functions()

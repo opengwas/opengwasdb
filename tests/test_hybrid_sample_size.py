@@ -29,12 +29,14 @@ import gzip
 import json
 import mmap
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import pytest
 import zarr
+from ogquery.release import open_release
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
@@ -47,6 +49,7 @@ from opengwasdb.layouts.hybrid.checkpoint import (
     checkpoint_dir_for,
 )
 from opengwasdb.layouts.hybrid.sample_size import write_dense_grid
+from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.encoding.plan import N_MISSING
@@ -1049,12 +1052,14 @@ def test_a_splice_adds_an_increment_that_keeps_n(
 
     _project_on_the_first_eigenvector(monkeypatch)
     source = _completed(store, tmp_path, genome)
+    written, builds = _counting_crossovers_and_builds(monkeypatch)
     increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
                                    {"added": ADDED})
     added_grid, added_overflow = dense_n(increment)["added"], overflow_n(increment)["added"]
     assert [added_grid[c] for c in ("1:100001:G:A", "1:100002:A:C", "1:100003:T:C")] == [
         4000, 4500, 4700], "fixture: the Increment keeps N, its crossover's in the grid"
     assert added_overflow == {"1:100012:A:G": 4800}, "fixture: and in its Overflow"
+    _the_increment_s_crossover_is_written_once(increment, written, builds)
     result = _spliced(source, increment, record, genome, tmp_path)
     assert result.exit_code == 0, (result.output, result.exception)
     assert json.loads(result.stdout)["validate"]["ok"]
@@ -1063,6 +1068,39 @@ def test_a_splice_adds_an_increment_that_keeps_n(
     assert overflow_n(spliced) == {**overflow_n(source), "added": added_overflow}
     recorded = manifest_of(spliced)["provenance"]["sample_size"]["analyses"]
     assert [entry["analysis_id"] for entry in recorded] == [*FLAGGED, "added"]
+
+
+def _the_increment_s_crossover_is_written_once(
+    increment: Path, written: list[int], builds: list[int],
+) -> None:
+    """An Increment's completion writes its crossover in the Dense pass's band write, once,
+    and builds the Dense Top-Hit Index once, from the final cells (#593): the crossover is
+    an observation with no score, its exact SE and source N held; the records count the
+    one cell it overwrote; and every tier and Top-Hit Count is the final cells'."""
+    from tests.test_hybrid_completion import _tiers_are_the_final_cells
+
+    overwritten = manifest_of(dense_component_path(increment))["provenance"]["completion"][
+        "crossover_overwritten"]
+    assert sum(overwritten["n_imputed"]) + sum(overwritten["n_missing"]) == 1
+    assert (sum(written), builds) == (1, [1])
+    with open_release(increment).query() as query:
+        hits = query.lookup(["1:100003:T:C"], ["added"])
+        assert hits.count == 1
+        found = {key: hits[key][0] for key in ("association_status", "r2_pred", "se", "n")}
+    assert found["association_status"] == "observed"
+    assert found["r2_pred"] is None or np.isnan(found["r2_pred"]), "no imputation score"
+    assert float(found["se"]) == pytest.approx(0.1, rel=1e-3), "its exact SE"
+    assert int(found["n"]) == 4700, "its source N"
+    # z 2.5: the crossover is a hit at no tier, so the tiers are held to the brute force.
+    _tiers_are_the_final_cells(increment, None)
+
+
+def _counting_crossovers_and_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[int], list[int]]:
+    from tests.test_cpra_hybrid import _counting_crossovers_and_builds as counting
+
+    return counting(monkeypatch)
 
 
 #: The Analyses #579's targeted repair replaces (`cross`, completed with the fix) or leaves
@@ -1314,6 +1352,57 @@ def test_complete_hybrid_completes_both_components_with_n(
     assert validate_store(out).errors == []
 
 
+def test_complete_hybrid_reads_the_overflow_once_for_its_largest_n(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each Analysis's reference N is the largest N it stores in either component (#587),
+    and the Overflow's is taken in the completion's one decode of the Overflow, never in a
+    pass of its own (#593): every source read is counted by component, plane and phase, and
+    no phase but the decode reads a plane of the Overflow's associations, its `n` among
+    them. `cross`'s largest is its Overflow's 6,000, above its Dense Component's 5,000, and
+    is the N it is completed at; `vary`'s, the Dense Component's 3,000, is read from the
+    grid; and an N code no count spells, in the Overflow, is refused before any block runs,
+    as the decode refuses it."""
+    from benchmarks.benchmark_hybrid_finalisation import counting_source_reads
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+    from tests.test_cpra_hybrid import _require_one_overflow_pass
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    plans: list[Any] = []
+    real = dense_complete._scoring_plan
+
+    def kept(*args: Any, **kwargs: Any) -> Any:
+        plans.append(real(*args, **kwargs))
+        return plans[-1]
+
+    monkeypatch.setattr(dense_complete, "_scoring_plan", kept)
+    with counting_source_reads(store) as reads:
+        out = _completed(store, tmp_path, genome)
+    assert "n" in reads.by_plane("overflow"), "fixture: the Overflow keeps N"
+    _require_one_overflow_pass(reads, store, "n")
+    [plan] = plans
+    ids = [a.analysis_id for a in read_analysis_records(store / "analyses.tsv")]
+    reference = {ids[i]: n for i, n in plan.reference_n.sizes.items()}
+    assert (reference["cross"], reference["vary"]) == (6000.0, 3000.0), reference
+    recorded = {a.analysis_id: a.completion_reference_n
+                for a in read_analysis_records(out / "analyses.tsv")}
+    assert recorded["cross"] == "6000", recorded
+
+    damaged = Path(shutil.copytree(store, tmp_path / "damaged.opengwasdb"))
+    plane = zarr.open_array(damaged / "data.zarr" / "ragged" / "n", mode="r+")
+    codes = np.asarray(plane[:])
+    codes[0] = 0
+    plane[:] = codes
+    blocks: list[int] = []
+    run_block = dense_complete._run_block
+    monkeypatch.setattr(dense_complete, "_run_block",
+                        lambda *a, **k: blocks.append(1) or run_block(*a, **k))
+    with pytest.raises(ValueError, match="n code 0, which is no sample size"):
+        _completed(damaged, tmp_path / "again", genome)
+    assert blocks == []
+
+
 #: Why the owner left an Analysis uncompleted (14 Dec): its `n` column counts studies.
 STUDY_COUNTS = "n column holds study counts, not a sample size (owner, 14 Dec)"
 
@@ -1501,3 +1590,37 @@ def test_a_hybrid_keeping_n_keeps_its_residual_se_and_validates(tmp_path: Path) 
     n = RaggedCSRReader(CONTRACT_HYBRID).n_slice(0, 10**9)
     assert len(n) and np.isnan(n).all()  # `b` has no Overflow row, and only `b` keeps N
     assert _failed(_copy(CONTRACT_HYBRID, tmp_path)) == set()
+
+
+def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None:
+    """A Hybrid completion takes each Analysis's largest Overflow N from its decode (#593):
+    the counts the Store Reader decodes the codes to, exactly, in `float64`, NaN for the
+    missing code. Their maximum is the maximum `sequence_largest_sample_sizes` takes over
+    the codes, as `int64`, an Analysis holding none absent, whatever the pieces. A count no
+    code spells -- 0, a fraction, above `N_MAX` -- is refused by Analysis, never read as
+    one; the codes' own refusal is unchanged."""
+    from ogquery.encoding.codec import decode_sample_sizes
+
+    from opengwasdb.store.largest_sample_size import LargestSampleSizes
+    from opengwasdb.store_reader.encoding.plan import N_MAX
+
+    rng = np.random.default_rng(593)
+    analysis = np.sort(rng.integers(0, 7, 5_000))
+    codes = rng.integers(1, 3_000_000, 5_000).astype(np.uint32)
+    codes[rng.random(5_000) < 0.3] = N_MISSING
+    codes[analysis == 4] = N_MISSING  # one Analysis holding no N
+    codes[17] = N_MAX
+    by_codes, by_counts = LargestSampleSizes(7), LargestSampleSizes(7)
+    for part in np.array_split(np.arange(5_000), 9):
+        by_codes.add_codes(analysis[part], codes[part], "codes")
+        by_counts.add(analysis[part], decode_sample_sizes(codes[part], "uint32"))
+    want = {int(a): float(codes[(analysis == a) & (codes != N_MISSING)].astype(np.int64).max())
+            for a in range(7) if a != 4}
+    assert by_codes.sizes() == by_counts.sizes() == want
+    assert want[int(analysis[17])] == float(N_MAX)
+    for bad in (0.0, 2.5, float(N_MAX) + 1, -3.0):
+        counts = np.array([10.0, bad, np.nan])
+        with pytest.raises(ValueError, match=r"analysis_index 6 holds N .*no sample size"):
+            LargestSampleSizes(7).add(np.array([5, 6, 6]), counts)
+    with pytest.raises(ValueError, match="analysis_index 3 holds code 0"):
+        LargestSampleSizes(7).add_codes(np.array([3]), np.array([0], dtype=np.uint32), "x")

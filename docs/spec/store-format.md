@@ -2007,11 +2007,11 @@ an observed frequency whose code would decode, by the one EAF decoder, to a
 `float32` other than the source's is an exact exception in `eaf_exception_*`,
 and one already on a code's value keeps the code, so the exceptions a
 completion adds are the cells the source's own exceptions put off the grid. A
-Hybrid crossover fold is not like that: it codes the Ragged Overflow's observation
+Hybrid crossover is not like that: it codes the Ragged Overflow's observation
 against the Dense Component's baseline and model, not the Ragged source's, so a
 crossover that was an ordinary code under the source's is usually off the grid
-under the Component's, and most folded cells become exceptions. The fold carries
-them (the same rule), so each reads back as the source did, and so does the rebuilt
+under the Component's, and most crossover cells become exceptions. The Dense pass's
+band write carries them (the same rule, #593), so each reads back as the source did, and so does the rebuilt
 Ragged Overflow, which re-codes each observed cell against the shared model. An imputed
 cell is coded against the same model, and one
 whose residual falls outside the range is an exact exception, like any other. There
@@ -2025,7 +2025,7 @@ The 2% budget is the criterion a build uses to choose its range, and
 completion does not choose again. Imputed cells may take an Analysis past
 2%. Completion never brings it back under by refitting or by writing
 `float16`: either would change observed values that §12 says completion
-preserves. Instead a Ragged, Dense or Hybrid completion (Hybrid in its Dense Component's manifest, counting the release's final cells: the Dense pass less the cells the crossover fold overwrote, plus the fold's own; issue #390) records each Analysis's share in
+preserves. Instead a Ragged, Dense or Hybrid completion (Hybrid in its Dense Component's manifest, counting the release's final cells: the Dense pass's fills less the cells the crossovers overwrote, plus the crossovers' own; issue #390) records each Analysis's share in
 `manifest.json`'s `provenance.completion.se_exceptions` and logs a warning
 naming every Analysis above the budget. `validate` does not check the budget:
 it bounds side-table bytes, not accuracy. The block holds:
@@ -3468,13 +3468,22 @@ is read as it is: those releases record no audit.
 
 A Hybrid's
 crossover takes each cell it overwrites off the totals and the manifest's counts once,
-from one read of the cells' status before it writes, and derives `eaf_scope` again from
-what remains.
+from the cell's status as its band write coded it, before the crossover replaced it, and
+derives `eaf_scope` again from what remains. Since #593 the Hybrid gives the Dense pass
+its crossovers, placed on the completed axis before any LD block runs (so a crossover N
+with no `n` grid column, or a crossover on a row the source's Dense grid holds, is refused
+before the fit), and each band write writes its crossovers' cells in the one write of its
+shards; the pass then builds the Dense Top-Hit Index and counts once, from the final
+cells. Before #593 the Hybrid folded them in afterwards, rewriting each touched shard
+and building the index a second time; the release is the same. The decoded Overflow and the
+placed crossovers are kept as files in the staging, outside the release, read a window at a
+time; the staging is published only once they are removed, and a completion that cannot
+remove them fails, publishing nothing.
 
 The one exception is an association whose SE is above 65,504 (§15, issue #338),
 which only a source before format 0.2.3 holds. Completion does not carry it: a
 Dense cell is written missing and unflagged, a Ragged row is not written, and a
-Hybrid crossover is not folded, so its Dense cell keeps what Dense completion put
+Hybrid crossover is not written, so its Dense cell keeps what Dense completion put
 there, imputed or missing. A fill whose SE is above 65,504 is left missing where
 candidate fills become the release's, so its block's `completion_quality` row
 counts it missing, not imputed. Completion records both per Analysis
@@ -3569,12 +3578,15 @@ an interrupted completion discards, and keeps it until the Hybrid is published. 
 SHA-256), the destination, `overwrite` and any `--increment-of`. The floors it binds are the
 whole Analysis's, its Overflow's observations included (§12.2): the source's recorded
 `observed_maf_floor` where it records one (#568), else derived over both components as at
-the start. `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
+the start: the Dense Component's by a pass over its grid, the Overflow's in the Overflow's
+one decode (#593). `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
 checkpoint records, refuses by name a changed Hybrid source, dbSNP file or Increment pin,
 then resumes the Dense pass by the Dense resume's own checks (its component, its Analyses'
 sample sizes and floors, its panel) and from its checkpointed blocks, and
-runs the Hybrid's own phases, the crossover fold and the Overflow carry-through, as the
-uninterrupted completion runs them, to the same release. `complete-hybrid` refuses to start
+runs the Hybrid's own phases, the crossover records and the Overflow carry-through, as the
+uninterrupted completion runs them, to the same release. The checkpoint holds blocks, not
+bands, so a resume writes every band again, each crossover with it, once, into the release
+it publishes (#593). `complete-hybrid` refuses to start
 where that checkpoint exists: resume it, or discard it with `--overwrite`. A completion
 claims its checkpoint by renaming a staged directory that already holds `build_params.json`
 into place, so a second invocation that finds the checkpoint claimed after its own check is
@@ -3600,7 +3612,9 @@ from its `r2_pred` score (§15.1). A 0.3-series completion holds `imputed` and n
 Analysis that keeps per-variant N (§8: a Ragged `n` plane, or a column of a Dense or
 Hybrid Dense Component's `n` grid), whose reference N is the largest N it stores, over
 every component of the release (#587). A completion reads it from the stored codes before
-any block runs, refusing a code that is no sample size, and records each completed
+any block runs, refusing a code that is no sample size (a Hybrid's Overflow's in the one
+windowed decode of its Overflow the completion makes anyway, whose reader refuses such a
+code, never in a pass of its own, #593), and records each completed
 Analysis's reference N as `completion_reference_n` (§7a), a whole count spelt without a
 decimal point: the largest stored N, or the `sample_size` read as a number. A completion
 from before this ruling recorded no `completion_reference_n`, and its reference N was each

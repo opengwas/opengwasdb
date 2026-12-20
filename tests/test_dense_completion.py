@@ -548,6 +548,174 @@ def test_dense_retries_native_tabix_iterator_io(tmp_path, observed_store, ld_pan
     assert int(open_store(dst).arrays(mode="r")["imputed"][:].sum()) == 1
 
 
+
+class _Openings:
+    """What each LD pass of a completion opened of its source in this process (#593): its
+    releases (`open_store`), grid readers, variant axes and how many of those it closed,
+    and the blocks whose checkpoints it wrote here. A forked worker's are its own,
+    uncounted; the pool's `_run_block` is left alone, which it pickles by name."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.passes: list[dict] = []
+        self.active = False
+        pending, store, checkpoint = (complete_module._complete_pending_blocks,
+                                      complete_module.open_store,
+                                      complete_module.write_block_checkpoint)
+        reader_open = complete_module.DenseGridReader.open.__func__
+        real_axis = OpenGWASDBStore.variant_axis
+
+        def counted(key: str, value: object = 1) -> None:
+            if self.active:
+                current = self.passes[-1]
+                current[key] = current[key] + [value] if key == "readers" else current[key] + 1
+
+        def a_pass(*args, **kwargs):
+            self.passes.append({"stores": 0, "readers": [], "axes": 0, "closed": 0, "blocks": 0})
+            self.active = True
+            try:
+                return pending(*args, **kwargs)
+            finally:
+                self.active = False
+
+        def opening(*args, **kwargs):
+            counted("stores")
+            return store(*args, **kwargs)
+
+        def reader(cls, *args, **kwargs):
+            opened = reader_open(cls, *args, **kwargs)
+            counted("readers", opened)
+            return opened
+
+        def axis(release, *args, **kwargs):
+            opened = real_axis(release, *args, **kwargs)
+            if self.active:
+                counted("axes")
+                close = opened.close
+
+                def closing() -> None:
+                    counted("closed")
+                    close()
+
+                opened.close = closing
+            return opened
+
+        def block(*args, **kwargs):
+            counted("blocks")
+            return checkpoint(*args, **kwargs)
+
+        monkeypatch.setattr(complete_module, "_complete_pending_blocks", a_pass)
+        monkeypatch.setattr(complete_module, "open_store", opening)
+        monkeypatch.setattr(complete_module.DenseGridReader, "open", classmethod(reader))
+        monkeypatch.setattr(OpenGWASDBStore, "variant_axis", axis)
+        monkeypatch.setattr(complete_module, "write_block_checkpoint", block)
+
+    def counts(self) -> list[tuple[int, int, int, int, int]]:
+        """Each pass's (stores, readers, axes, axes closed, blocks)."""
+        return [(c["stores"], len(c["readers"]), c["axes"], c["closed"], c["blocks"])
+                for c in self.passes]
+
+
+def _complete(store: Path, dst: Path, panel: Path, n_workers: int = 1):
+    return complete_dense_store(
+        store, dst, PanelSource(panel, ancestry="EUR"),
+        CompletionOptions(min_cor=0.0, n_workers=n_workers),
+    )
+
+
+def test_an_inline_ld_pass_opens_its_source_once(observed_store, ld_panel, tmp_path, monkeypatch):
+    """One process running every LD block in turn opens the source's release, its arrays
+    and its grid reader once for them all (#593 measured the reopening at 9 to 11 s of 84 s
+    over 48 blocks); each block still opens and closes the variant axis it matches its rows
+    on, so the pages its search touches are released with it. Each pass opens its own, and
+    at two workers each forked block opens its own, as before: the parent opens nothing."""
+    openings = _Openings(monkeypatch)
+    one = _complete(observed_store, tmp_path / "one.opengwasdb", ld_panel)
+    _complete(observed_store, tmp_path / "again.opengwasdb", ld_panel)
+    two = _complete(observed_store, tmp_path / "two.opengwasdb", ld_panel, n_workers=2)
+    (stores, readers, axes, closed, blocks), second, forked = openings.counts()
+    assert blocks >= 2 and one.n_missing_imputation_failed > 0, "fixture: several blocks fit"
+    assert (stores, readers, axes, closed) == (1, 1, blocks, blocks)
+    assert second == (1, 1, blocks, blocks, blocks)
+    assert openings.passes[0]["readers"][0] is not openings.passes[1]["readers"][0]
+    assert forked == (0, 0, 0, 0, 0)
+    assert_same_release(tmp_path / "one.opengwasdb", tmp_path / "again.opengwasdb")
+    assert_same_release(tmp_path / "one.opengwasdb", tmp_path / "two.opengwasdb")
+    assert (one.n_imputed, one.n_missing_imputation_failed) == (
+        two.n_imputed, two.n_missing_imputation_failed)
+
+
+def test_a_cpra_hybrid_s_inline_ld_pass_opens_its_source_once(tmp_path, monkeypatch):
+    """The same of a 0.4.0 Hybrid's Dense Component, whose blocks read its per-variant N
+    (the benchmark's `tiny` world): its answers are the verified reference's."""
+    from benchmarks import benchmark_hybrid_finalisation as bench
+    from benchmarks._hybrid_world import WORKLOADS, build_world
+
+    world = build_world(tmp_path / "world", WORKLOADS["tiny"])
+    openings = _Openings(monkeypatch)
+    dst = tmp_path / "completed"
+    bench.complete_once(world, dst, 1)
+    [(stores, readers, axes, closed, blocks)] = openings.counts()
+    assert blocks >= 2, "fixture: several blocks"
+    assert (stores, readers, axes, closed) == (1, 1, blocks, blocks)
+    assert bench.reference_problems(bench.reference(world, dst), "tiny") == []
+
+
+def test_a_pass_with_no_pending_block_opens_nothing(
+    observed_store, ld_panel, tmp_path, monkeypatch
+):
+    """A resumed completion whose every block is checkpointed opens no source for them."""
+    dst = tmp_path / "resumed.opengwasdb"
+    stream = complete_module._stream_completed_arrays
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("after the LD pass")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(complete_module, "_stream_completed_arrays", crash)
+        with pytest.raises(RuntimeError, match="after the LD pass"):
+            _complete(observed_store, dst, ld_panel)
+    assert complete_module._stream_completed_arrays is stream
+    openings = _Openings(monkeypatch)
+    resume_dense_completion(checkpoint_dir_for(dst))
+    assert openings.counts() == [(0, 0, 0, 0, 0)]
+    assert_same_release(dst, _complete(observed_store, tmp_path / "whole.opengwasdb", ld_panel)
+                        .output_path)
+
+
+def test_a_block_s_error_leaves_its_pass_s_axes_closed(
+    observed_store, ld_panel, tmp_path, monkeypatch
+):
+    """A block whose read fails raises its own error, and leaves no axis open."""
+    openings = _Openings(monkeypatch)
+    inspect = complete_module.DenseGridReader.inspect
+    calls = [0]
+
+    def failing(reader, *args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise OSError(5, "the second block's read failed")
+        return inspect(reader, *args, **kwargs)
+
+    monkeypatch.setattr(complete_module.DenseGridReader, "inspect", failing)
+    with pytest.raises(OSError, match="the second block's read failed"):
+        _complete(observed_store, tmp_path / "failed.opengwasdb", ld_panel)
+    [(stores, readers, axes, closed, _)] = openings.counts()
+    # The failing block opened and closed its axis too.
+    assert (stores, readers, calls[0]) == (1, 1, 2) and axes == closed >= 2, (axes, closed)
+
+
+def test_a_task_of_another_source_is_refused(observed_store, tmp_path):
+    """A pass's opening reads its own source alone: a task naming another is refused."""
+    opened = complete_module._OpenedSource.open(observed_store)
+    task = complete_module._BlockTask(
+        tsv_path=tmp_path / "block.tsv", source_path=tmp_path / "other.opengwasdb",
+        min_cor=0.0, thresh=0.9, checkpoint_path=tmp_path / "block.npz", placement=None,
+        source=opened,
+    )
+    with pytest.raises(ValueError, match="other.opengwasdb.*opened for"):
+        complete_module._make_reader(task)(None, [])
+
+
 def _unseekable_tabix_handle(table: Path):
     from opengwasdb.completion import ld_panel as panel_module
 

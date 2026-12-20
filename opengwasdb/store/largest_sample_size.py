@@ -27,6 +27,7 @@ from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MAX, N_MISSING
 from opengwasdb.store_reader.stored import sequence_arrays
 
 __all__ = [
+    "LargestSampleSizes",
     "grid_largest_sample_sizes",
     "larger_sample_sizes",
     "sequence_largest_sample_sizes",
@@ -73,15 +74,53 @@ def sequence_largest_sample_sizes(path: str | Path) -> dict[int, float]:
         raise ValueError(
             f"{path}: data.zarr/ragged/n has {int(plane.shape[0])} cells but offsets imply {total}"
         )
-    largest = np.zeros(len(offsets) - 1, dtype=np.int64)
+    largest = LargestSampleSizes(len(offsets) - 1)
     for start in range(0, total, _SEQUENCE_STEP):
         stop = min(start + _SEQUENCE_STEP, total)
-        codes = np.asarray(plane[start:stop])
         # Each cell's Analysis: the last whose slice starts at or before it.
         analysis = np.searchsorted(offsets, np.arange(start, stop), side="right") - 1
-        _refuse_unreadable(codes, f"{path}: data.zarr/ragged/n, cells {start}-", analysis)
-        np.maximum.at(largest, analysis, _sizes(codes))
-    return {int(index): float(largest[index]) for index in np.flatnonzero(largest)}
+        largest.add_codes(
+            analysis, np.asarray(plane[start:stop]), f"{path}: data.zarr/ragged/n, cells {start}-"
+        )
+    return largest.sizes()
+
+
+class LargestSampleSizes:
+    """Accumulates each Analysis's largest stored N over a sequence read in any number of
+    pieces: as codes (`add_codes`, `sequence_largest_sample_sizes`), or as the counts a
+    decode of the sequence reads anyway (`add`, a Hybrid completion's one decode of its
+    Overflow, #593), each refused where it is no sample size, never read as one."""
+
+    def __init__(self, n_analyses: int) -> None:
+        self._largest = np.zeros(n_analyses, dtype=np.int64)
+
+    def add_codes(self, analysis: np.ndarray, codes: np.ndarray, where: str) -> None:
+        """Cells' `n` codes, and each one's ``analysis_index``."""
+        _refuse_unreadable(codes, where, analysis)
+        np.maximum.at(self._largest, analysis, _sizes(codes))
+
+    def add(self, analysis: np.ndarray, n: np.ndarray) -> None:
+        """Cells' decoded N (``float64``, NaN where a cell holds none: what the Store Reader
+        decodes a code to, exactly), and each one's ``analysis_index``. A count that is no
+        code's, 1 to `N_MAX` whole, is refused by Analysis as its code would be."""
+        counts = np.asarray(n, dtype=np.float64)
+        held = ~np.isnan(counts)
+        bad = held & ((counts < 1) | (counts > N_MAX) | (counts != np.floor(counts)))
+        if bad.any():
+            at = int(np.flatnonzero(bad)[0])
+            raise ValueError(
+                f"analysis_index {int(np.asarray(analysis)[at])} holds N {counts[at]!r}, which "
+                "is no sample size: validate the release before completing it"
+            )
+        np.maximum.at(
+            self._largest, np.asarray(analysis, dtype=np.int64),
+            np.where(held, counts, 0).astype(np.int64),
+        )
+
+    def sizes(self) -> dict[int, float]:
+        """Each Analysis's largest N by `analysis_index`; none for one that holds none."""
+        largest = self._largest
+        return {int(index): float(largest[index]) for index in np.flatnonzero(largest)}
 
 
 def larger_sample_sizes(

@@ -146,7 +146,6 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/layouts/dense/complete.py", "_run_completion"),
         ("opengwasdb/layouts/dense/complete.py", "_dense_shard_rows"),
         ("opengwasdb/layouts/dense/rho.py", "_open_grid"),
-        ("opengwasdb/layouts/hybrid/complete.py", "_Overwritten.read"),
         ("opengwasdb/store/largest_sample_size.py", "grid_largest_sample_sizes"),
         ("opengwasdb/store/legacy_conversion.py", "_grid"),
         ("opengwasdb/store/legacy_conversion.py", "_rounded_se"),

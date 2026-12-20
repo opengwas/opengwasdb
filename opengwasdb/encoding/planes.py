@@ -15,6 +15,7 @@ import numpy as np
 from opengwasdb.encoding.codec import (
     EafExceptionBuilder,
     SeExceptionBuilder,
+    SideTables,
     StoreCodec,
     ZOverflowBuilder,
     require_parallel,
@@ -323,6 +324,27 @@ def write_dense_cells(
         se_table = SeExceptionTable.read(group)
         merged = _merged(se_table, positions, tables.se_exceptions, SeExceptionBuilder())
         write_exact_table(merged, group, compressor=compressor())
+
+
+def with_cells_replaced(
+    tables: SideTables, rows: np.ndarray, cols: np.ndarray, n_analyses: int,
+    added: SideTables,
+) -> SideTables:
+    """A batch's side tables with the entries of cells ``(rows[i], cols[i])`` those of
+    ``added``, the same cells encoded again: what a Dense band holds once a Hybrid's
+    crossovers are written over its cells, before any plane is (#593). Each table is
+    merged as `write_dense_cells` merges a built grid's, so a cell leaves or enters a
+    table with its value; ``tables`` must be whole, as a band's are."""
+    positions = positions_pairs(
+        np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64), n_analyses
+    )
+    z = _merged(tables.z_overflow, positions, added.z_overflow, ZOverflowBuilder())
+    eaf = _merged(tables.eaf_exceptions, positions, added.eaf_exceptions, EafExceptionBuilder())
+    se = _merged(tables.se_exceptions, positions, added.se_exceptions, SeExceptionBuilder())
+    # Each builder builds its own table's kind.
+    assert isinstance(z, ZOverflowTable) and isinstance(eaf, EafExceptionTable)
+    assert isinstance(se, SeExceptionTable)
+    return SideTables(z, eaf, se)
 
 
 def _partitions_of(
