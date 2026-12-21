@@ -3656,7 +3656,11 @@ writer was loaded, before the run or as it imputes its blocks -- and the run is 
 (`ImplementationChanged`): run it again in a fresh process, which resumes its checkpoint. That
 check is a `stat` of each file, about 350 (2.5 ms), made at those points and never per band; a file
 changed with its size and mtime put back is not seen, nor a switch while the package is still
-being imported, before that module. The LD blocks stay bound by the package version alone
+being imported, before that module. A known, accepted limitation (owner, 21 Dec 2026):
+Python takes a module's cached bytecode as current while its source keeps its size and the
+whole second of its mtime, so a source file rewritten at the same size within the second its
+bytecode was cached runs as the old code under the new digest, and a resume can mix the two
+implementations. The LD blocks stay bound by the package version alone
 (#569). A change, a
 source file gone, new, or of another size or mtime, a missing or changed staged file, a torn
 band record or a marker out of sequence is refused by name, naming the recovery -- remove
@@ -3678,7 +3682,10 @@ however the run ends -- an exception, Ctrl-C as it takes a band's result -- the 
 flight finished first; and that join is not cut short: Ctrl-C while a pool joins its workers,
 a second as a run waits on the workers its first left at work, is held back, logged, until
 they have exited, then raised through the handler the caller had (the main thread's alone; a
-handler of `SIG_IGN` or `SIG_DFL` is left as it is). SIGTERM or SIGKILL stops the run at once,
+handler of `SIG_IGN` or `SIG_DFL` is left as it is). A known, accepted limitation
+(owner, 21 Dec 2026): a second Ctrl-C delivered in the instant before that hold is installed
+reaches the caller's handler, and the staged release can be handed back before a worker
+still at work has exited. SIGTERM or SIGKILL stops the run at once,
 its workers with it, and its staged release stays where its record names it. The lock goes with its holder's process and with
 the last of the forked workers that could still write: on Linux those workers are killed
 with their parent (`PR_SET_PDEATHSIG`), forked as their pool is made, on the thread that
