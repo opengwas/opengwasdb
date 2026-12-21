@@ -1006,7 +1006,7 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     from opengwasdb.completion import hybrid_checkpoint
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
-    from tests.test_cpra_completion import counting, floor_passes
+    from tests.test_cpra_completion import counting, derivations, floor_passes
 
     src = _build_hybrid(tmp_path, study)
     without_observed_floors(src)
@@ -1024,7 +1024,9 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
         return decodes[-1]
 
     monkeypatch.setattr(hybrid_complete, "_read_source_overflow", kept)
+    derived = derivations(monkeypatch)
     _resumed(checkpoint)
+    assert derived == [], "the resume derived a floor or a largest N again"
     assert grid == [], "the resume read the Dense Component's floors from its checkpoint"
     assert [(d.record.floors, d.record.largest) for d in decodes] == [(None, None)], (
         "one decode of the Overflow, for its columns alone")
@@ -1049,9 +1051,10 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     assert grid[-1:] == [True], "fixture: the start derived the floors in its one pass"
     decodes.clear()
     grid.clear()
+    derived.clear()
     _resumed(checkpoint)
     assert hybrid_checkpoint.LAST_LEDGER[0].reused[-1] == "hybrid"
-    assert (decodes, grid) == ([], [])
+    assert (decodes, grid, derived) == ([], [], [])
     _same_hybrid_release(straight, dst)
 
 

@@ -1637,7 +1637,11 @@ def test_one_banded_pass_reads_the_grids_floors_and_largest_n_as_a_serial_read(
     """A completion reads a Dense grid's observed MAF floors and the largest N of its `n`
     grid in one banded pass before its blocks (`grid_observations`, #599). Split a row a
     band across forked workers, it gives exactly what one whole serial read gives: the
-    lowest usable MAF of each Analysis's cells with a Z, and its column's largest N."""
+    lowest usable MAF of each Analysis's cells with a Z, and its column's largest N. One
+    Analysis's lowest-frequency cell is read with its EAF and no Z, a missing cell, so it
+    floors nothing: its floor is its next one, never that cell's."""
+    import dataclasses
+
     from opengwasdb.store import observed_maf_floor
     from opengwasdb.store.largest_sample_size import grid_largest_sample_sizes
     from opengwasdb.store.observed_maf_floor import FloorReader, grid_observations
@@ -1650,12 +1654,47 @@ def test_one_banded_pass_reads_the_grids_floors_and_largest_n_as_a_serial_read(
     whole = reader.inspect(
         Cells.variants(np.arange(reader.n_variants)), expect_spaces=reader.spaces
     ).associations("test")
+    z = whole.z.reshape(-1, len(ids)).copy()
     eaf = whole.eaf.reshape(-1, len(ids)).astype(np.float64)
-    eaf[np.isnan(whole.z.reshape(-1, len(ids)))] = np.nan
+    maf = np.where(np.isnan(z) | np.isnan(eaf), np.inf, np.minimum(eaf, 1 - eaf))
+    unique = [c for c in range(len(ids)) if np.isfinite(maf[:, c]).sum() > 1
+              and (maf[:, c] == maf[:, c].min()).sum() == 1]
+    assert unique, "fixture: an Analysis with one lowest-frequency cell and others"
+    hidden = (int(np.argmin(maf[:, unique[0]])), unique[0])
+    z[hidden] = np.nan  # its EAF stays: a missing cell, read with a frequency
+    eaf[np.isnan(z)] = np.nan
     serial = FloorReader(ids)
     serial.add_grid(eaf)
     largest = grid_largest_sample_sizes(dense)
     assert reader.n_variants > 2 and largest and serial.floors().floors, "fixture"
+    assert serial.floors().floors[hidden[1]] > maf[hidden], "fixture: the hidden cell floored"
+
+    class _Hiding:
+        """The grid's reader, its cell ``hidden`` read with its EAF and no Z."""
+
+        def __init__(self, real: Any) -> None:
+            self.real = real
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.real, name)
+
+        def inspect(self, cells: Any, **kwargs: Any) -> Any:
+            return _HiddenZ(self.real.inspect(cells, **kwargs), np.asarray(cells.vi),
+                            self.real.n_analyses)
+
+    class _HiddenZ:
+        def __init__(self, found: Any, rows: np.ndarray, width: int) -> None:
+            self.found, self.rows, self.width = found, rows, width
+
+        def associations(self, source: str) -> Any:
+            got = self.found.associations(source)
+            zz = np.array(got.z).reshape(-1, self.width)
+            zz[np.flatnonzero(self.rows == hidden[0]), hidden[1]] = np.nan
+            return dataclasses.replace(got, z=zz.reshape(-1))
+
+    real_open = observed_maf_floor.DenseGridReader.open
+    monkeypatch.setattr(observed_maf_floor.DenseGridReader, "open",
+                        lambda *a, **k: _Hiding(real_open(*a, **k)))
 
     rows = reader.n_variants
     monkeypatch.setattr(observed_maf_floor, "grid_bands",

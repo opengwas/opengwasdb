@@ -460,6 +460,30 @@ def counting(monkeypatch: pytest.MonkeyPatch, module: Any, name: str) -> list[in
     return calls
 
 
+def derivations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each call, by name, of the primitives every derivation of an observed MAF floor or a
+    largest N runs, whichever pass runs it, before #599 and since: a grid band's frequencies
+    (`FloorReader.add_grid`), a decoded sequence's (`FloorReader.add_observed`), and N codes
+    (`largest_sample_size._sizes`) or decoded counts (`LargestSampleSizes.add`). A resume
+    reads both from its checkpoint (#599), so it makes none of these calls; before #599 it
+    made them again. In-process calls only: a forked band worker's are its own."""
+    from opengwasdb.store import largest_sample_size, observed_maf_floor
+
+    calls: list[str] = []
+    for owner, name in ((observed_maf_floor.FloorReader, "add_grid"),
+                        (observed_maf_floor.FloorReader, "add_observed"),
+                        (largest_sample_size, "_sizes"),
+                        (largest_sample_size.LargestSampleSizes, "add")):
+        real = getattr(owner, name)
+
+        def spy(*args: Any, _real: Any = real, _name: str = name, **kwargs: Any) -> Any:
+            calls.append(_name)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, spy)
+    return calls
+
+
 def floor_passes(monkeypatch: pytest.MonkeyPatch, module: Any) -> list[bool]:
     """Each call of ``module.grid_observations``, which still runs, by whether it derived
     floors (#599): the one pass over a grid a 0.4.0 completion makes before its blocks."""
@@ -733,7 +757,9 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
     )
     with monkeypatch.context() as patched:  # #599: a resume derives neither again
         patched.setattr(complete_module, "grid_observations", _never_again)
+        derived = derivations(patched)
         resume_dense_completion(checkpoint.checkpoint_dir_for(dst))  # the table as it was
+    assert derived == [], "a resume derived a floor or a largest N again"
     cells = _cells(dst)
     assert {k for k, v in cells.items() if v[4]} == set(_IMPUTED)
     for cpra, (z, se, eaf) in _IMPUTED.items():
