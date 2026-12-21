@@ -2992,7 +2992,8 @@ def test_a_draw_leaves_out_an_unusable_sample_size_and_refuses_too_few_blocks() 
     harness = SimpleNamespace(
         analyses=analyses, plans={"corrected": SimpleNamespace(reference_n=reference)},
         block_ids=lambda: blocks, position=lambda b: (1, blocks.index(b)),
-        observed_peaks=lambda ids, bl: {a: {} for a in ids})
+        observed_peaks=lambda ids, bl: {a: {} for a in ids}, workers=1,
+        blocks=SimpleNamespace(prepare=lambda ids, workers: None))
     found = census_of(harness)
     assert found.analyses[0] == ("blank", "variant_level", None, None, True)
     drawn = draw_selection(found, StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1}),
@@ -3389,6 +3390,39 @@ def _split_panel(panel: Path, dest: Path) -> Path:
     return dest
 
 
+def _assert_chromosomes_prepared_in_workers(store: Any, tmp_path: Path) -> None:
+    """The panel's chromosomes are prepared across the workers, not in the parent (the
+    review: EUR's 1,459 tables parsed serially before any pool), and merged in panel order:
+    each block, its rows and what it cedes to the next are the one process's."""
+    import dataclasses
+    import functools
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    halves = _split_panel(store.ld_dir, tmp_path / "prepared-panel")
+    pids = tmp_path / "chromosome-workers"
+    pids.mkdir()
+
+    def prepared(workers: int) -> list[tuple[str, list[tuple[str, list]], list]]:
+        with driver.open_harness(dataclasses.replace(store, ld_dir=halves),
+                                 workers=workers) as harness:
+            driver.census(harness)
+            return [(chrom, [(b, block.alids) for b, block in blocks.items()],
+                     sorted((b, sorted(c)) for b, c in ceded.items()))
+                    for chrom, (blocks, ceded) in harness.blocks._chromosomes.items()]
+
+    alone = prepared(1)
+    assert alone and len(alone[0][1]) == 2, "fixture: a chromosome of two blocks"
+    jobs.REAL["prepared_chromosome"] = driver._prepared_chromosome
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(driver, "_prepared_chromosome", functools.partial(
+            jobs.record_pid, str(pids), "prepared_chromosome"))
+        assert prepared(2) == alone
+    seen = {int(p.name) for p in pids.iterdir()}
+    assert seen and os.getpid() not in seen, f"prepared in the parent: {seen}"
+
+
 def _assert_each_cell_read_once(
     store: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3482,6 +3516,7 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
     _assert_peaks_split_and_read_z_alone(store, rule, protocol, tmp_path, monkeypatch)
     _assert_each_cell_read_once(store, tmp_path, monkeypatch)
+    _assert_chromosomes_prepared_in_workers(store, tmp_path)
     with driver.open_harness(store) as harness:
         entry = driver.make_plan_store(harness, rule, protocol, 1)
         assert entry["frozen"]["lown"]["observed_maf_floor"] is not None, "fixture: a floor"

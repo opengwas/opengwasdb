@@ -1301,7 +1301,8 @@ are counted with their reason. A target of a variable-N Analysis needs stored N 
 counts, scales) and run them on one read of it: its verified eigensystem and its observed Z,
 SE, EAF and stored N at the selected Analyses' columns alone, shared by all its fits, the
 distinct blocks split over `--workers` forked processes (`Harness.fit_all`), the results the
-one process's, in its order. A block that is both an extension block (E) and a signal block
+one process's, in its order. The panel's chromosomes are prepared across the
+same workers, one a process, and kept in panel order (`PanelBlocks.prepare`). A block that is both an extension block (E) and a signal block
 (S) is kept as read through the extension decision, and the extension reads only the
 columns S did not. Isolation is tested from the release files on: a copy of a
 synthetic Hybrid whose stored Z, SE and N are rewritten at the hidden targets, opened

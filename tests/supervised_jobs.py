@@ -103,3 +103,10 @@ def split_across_workers(directory: str, name: str, *args: Any) -> Any:
             break
         select.select([], [], [], 0.1)
     return REAL[name](*args)
+
+
+def record_pid(directory: str, name: str, *args: Any) -> Any:
+    """``REAL[name](*args)``, this process's pid recorded in ``directory`` first: which
+    processes a pass ran its items in."""
+    Path(directory, str(os.getpid())).touch()
+    return REAL[name](*args)

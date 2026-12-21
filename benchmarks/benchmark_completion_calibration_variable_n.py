@@ -339,8 +339,8 @@ class Harness:
         by_block: dict[str, list[int]] = {}
         for k, fit in enumerate(fits):
             by_block.setdefault(fit.block_id, []).append(k)
-        for block_id in by_block:  # loaded here once, so no worker loads them again
-            self._chromosome(block_id.split("/", 1)[0])
+        # Prepared here once, across the workers, so no fit's worker prepares them again.
+        self.blocks.prepare(by_block, self.workers)
         jobs = [(block_id, [fits[k] for k in ks], self.retained.pop(block_id, None),
                  block_id in keep) for block_id, ks in by_block.items()]
         runs: list[BlockRun | None] = [None] * len(fits)
@@ -470,21 +470,41 @@ class PanelBlocks:
 
     def chromosome(self, chrom: str) -> tuple[dict[str, LDBlock], dict[str, frozenset[str]]]:
         """A chromosome's blocks keyed as production keys them, and the variants each cedes
-        to the next (`ceded_at_end`, over the whole chromosome as the planner does)."""
+        to the next (`load`), prepared once a process."""
         if chrom not in self._chromosomes:
-            ld = Path(self.store.ld_dir)
-            with open_panel_indel_reference(ld / self.store.ancestry) as indels:
-                blocks = list(cpra_blocks(
-                    None, ld, self.store.ancestry, chrom, self.genome.handle,
-                    indel_reference=indels, panel=self.bound.opened,
-                ))
-            self._chromosomes[chrom] = (
-                {b.block_id: b for b in blocks}, dict(ceded_at_end(blocks))
-            )
+            self._chromosomes[chrom] = self.load(chrom)
         return self._chromosomes[chrom]
+
+    def load(self, chrom: str) -> tuple[dict[str, LDBlock], dict[str, frozenset[str]]]:
+        """A chromosome's blocks as `cpra_blocks` prepares them, and the variants each cedes
+        to the next (`ceded_at_end`, over the whole chromosome as the planner does)."""
+        ld = Path(self.store.ld_dir)
+        with open_panel_indel_reference(ld / self.store.ancestry) as indels:
+            blocks = list(cpra_blocks(
+                None, ld, self.store.ancestry, chrom, self.genome.handle,
+                indel_reference=indels, panel=self.bound.opened,
+            ))
+        return {b.block_id: b for b in blocks}, dict(ceded_at_end(blocks))
+
+    def prepare(self, block_ids: Iterable[str], workers: int) -> None:
+        """The chromosomes of ``block_ids`` not yet prepared, prepared across ``workers``
+        forked processes, a chromosome each (`_prepared_chromosome`), and kept here in the
+        order the blocks name them: each chromosome's blocks and ceding are its own, so
+        they are the one process's."""
+        chroms = [c for c in dict.fromkeys(b.split("/", 1)[0] for b in block_ids)
+                  if c not in self._chromosomes]
+        for chrom, found in zip(chroms, ordered_map(_prepared_chromosome, chroms, workers,
+                                                    shared=self), strict=True):
+            self._chromosomes[chrom] = found
 
     def block(self, block_id: str) -> LDBlock:
         return self.chromosome(block_id.split("/", 1)[0])[0][block_id]
+
+
+def _prepared_chromosome(
+    blocks: PanelBlocks, chrom: str
+) -> tuple[dict[str, LDBlock], dict[str, frozenset[str]]]:
+    return blocks.load(chrom)
 
 
 @dataclass(frozen=True)
@@ -1155,8 +1175,7 @@ def block_rows(
 ) -> dict[str, np.ndarray]:
     """Each of ``block_ids``' grid rows (`_matched_rows`), its blocks split into contiguous
     runs across ``workers`` forked processes (`ordered_map`), loaded first in this one."""
-    for block_id in block_ids:  # loaded here once, so no worker loads them again
-        blocks.block(block_id)
+    blocks.prepare(block_ids, workers)  # here once, so no worker prepares them again
     runs = _contiguous_runs(list(block_ids), 4 * workers)
     return {b: rows for found in ordered_map(_matched_rows, runs, workers,
                                              shared=(blocks, dense))
@@ -2985,6 +3004,7 @@ def census(harness: Harness) -> Census:
         for ai, a in enumerate(harness.analyses)
     ]
     blocks = harness.block_ids()
+    harness.blocks.prepare(blocks, harness.workers)
     position = {b: harness.position(b) for b in blocks}
     return Census(rows, sorted(blocks, key=position.__getitem__), position,
                   harness.observed_peaks)
