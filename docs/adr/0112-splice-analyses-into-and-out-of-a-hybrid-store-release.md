@@ -899,7 +899,9 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
    builders' pool, ADR 0056). A band reads each plane of each release once and every
    comparison takes it from there: the kept planes, the added planes, the mask and the
    kept `n` grid columns. A difference is still named by the first cell of each plane in
-   each stored shard of rows. The `--n-workers` default is every usable CPU.
+   each stored shard of rows. The Overflow part reads spans of consecutive Analyses'
+   segments on the same pool, each span as one run of each plane, and compares them
+   Analysis by Analysis as before. The `--n-workers` default is every usable CPU.
 2. **The answer proof, by projection.** Questions are posed by `analysis_id` and ALID, never
    by index. Each answer is projected before anything is compared:
    - **Projection happens before any truncation.** A question with a limit, such as a global
