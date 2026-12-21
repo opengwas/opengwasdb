@@ -1401,12 +1401,20 @@ the protocol, at a committed engine revision. It records:
   lower of its Dense Component's grid floor and its Overflow's (`release_floors`, the rule
   and Analysis order `complete-hybrid` applies through `_floors_to_derive` and
   `also_observed`), a Dense release's its grid's. They are derived **once, in `plan`**,
-  over `--workers` spawned processes (row bands of the grid and windows of the Overflow,
-  each share by the owners' accumulators, `FloorReader` and `LargestSampleSizes`, joined
-  by `ObservedMafFloors.lower`); the Overflow's largest N comes from the same decode.
+  in the release's band pass (`release_values`) over `--workers` forked processes;
   `evaluate`, `zscale` and each Store's process read them back from the plan, bound by its
   sha256 and the release's content digests, and never derive them again; a plan without
-  derived floors for a release that records none is refused. Recorded floors are read from
+  derived floors for a release that records none is refused.
+- every Analysis's largest stored N over both components (`largest`: `source` `derived`,
+  each Analysis holding N with its largest, in `analysis_index` order): no build records
+  one, so it is always derived, in the same band pass as the floors, and read back the
+  same way. The pass reads each plane once: the grid in contiguous runs of whole-chunk
+  bands (z and eaf only where floors are derived, and the `n` codes at their declared
+  columns), the Overflow by decoded window where floors are derived, else its `n` plane
+  alone by chunk run. Each band's codes are reduced per Analysis to its least and largest
+  held code and given to the owner (`LargestSampleSizes.add_codes`), which refuses an
+  unreadable code as `grid_largest_sample_sizes` and `sequence_largest_sample_sizes` do;
+  the shares are joined by `larger_sample_sizes` and `ObservedMafFloors.lower`. Recorded floors are read from
   `analyses.tsv` and must equal the plan's. Never floored over a Hybrid's Dense Component
   alone. A replay derives the floors of its own input only if it records none (the AFR
   replay's does).
@@ -1429,8 +1437,13 @@ the protocol, at a committed engine revision. It records:
   (`inputs_engine_rev`) beside `inputs_sha256`;
 - drawn again from the open release, the plan is the same: content digests, panel digest,
   exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
-  taken for its own membership. Binding the content hashes the whole release twice (plan
-  and evaluation); its cost on the real Stores is not yet measured.
+  taken for its own membership. The signal stratum's peaks are read from the z plane alone,
+  at each block's matched rows and the selected Analyses' columns, the blocks split in
+  contiguous runs over `--workers`. Binding the content hashes the whole release twice
+  (plan and evaluation), file by file over `--workers` forked processes, the digest the
+  one process's. With the files in the page cache, OGS-00011 (149 GB) took 140 s in one
+  process and 18.5 s over 16 workers; OGS-00032 10.5 and 2.3 s; OGS-00033 15.1 and 2.8 s
+  (`resume-20/private595-logs/fix4-digest-*.log` in the #579 orchestration directory).
 
 Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10), in a
 spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
@@ -1612,8 +1625,8 @@ null where none was given).
 ```bash
 H=benchmarks/benchmark_completion_calibration_variable_n.py
 pixi run -e dev python $H plan --stores stores.json --workers 16 --out plan.json  # unapproved draft
-pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
-pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
+pixi run -e dev python $H evaluate --workers 16 --plan plan.json --plan-sha256 <sha256> --out result.json
+pixi run -e dev python $H zscale --workers 16 --plan plan.json --plan-sha256 <sha256> --out zscale.json
 pixi run -e dev python $H replay-inputs --store afr.json --analysis GCST90239668 \
   --control GCST90239674 --completed old=<base release> --completed corrected=<new release> \
   --block <control block> --probe <dumps> --refit refit.txt --reference-n 29612,99432 \
