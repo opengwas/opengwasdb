@@ -2429,8 +2429,8 @@ def test_a_sequence_s_floor_is_of_the_frequencies_of_cells_with_a_z() -> None:
     decode (#593) by the rule `sequence_floors` applies (`FloorReader.add_observed`): a
     cell's frequency counts where it has a Z, so a missing cell, a valid read, floors
     nothing whatever frequency it carries; nor does an unusable frequency; and an Analysis
-    with none has no floor, named. Pieces in any order give the same floors, each
-    Analysis's run reduced at once where a piece is in `analysis_index` order (#599)."""
+    with none has no floor, named. Pieces in any order give the same floors, as do cells
+    in any order within a piece."""
     from opengwasdb.store.observed_maf_floor import FloorReader
 
     nan = np.nan

@@ -1597,8 +1597,7 @@ def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None
     the counts the Store Reader decodes the codes to, exactly, in `float64`, NaN for the
     missing code. Their maximum is the maximum `sequence_largest_sample_sizes` takes over
     the codes, as `int64`, an Analysis holding none absent, whatever the pieces: in
-    `analysis_index` order, as a decode reads them, each Analysis's run reduced at once
-    (`reduce_by_analysis`, #599), or shuffled, a cell at a time. A count no code spells --
+    `analysis_index` order, as a decode reads them, or shuffled. A count no code spells --
     0, a fraction, above `N_MAX` -- is refused by Analysis, never read as one; the codes'
     own refusal is unchanged."""
     from ogquery.encoding.codec import decode_sample_sizes

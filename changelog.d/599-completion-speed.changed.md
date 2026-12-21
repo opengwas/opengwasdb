@@ -23,8 +23,7 @@
   checkpoint binds both (`analysis_observed_maf_floors`, the new
   `analysis_largest_sample_sizes`), and a resume reads them there, never deriving
   either again, and refuses by name a checkpoint without them or with them edited.
-- **The Overflow's decode reduces each Analysis's run of cells at once (#599).** Its
-  largest N and floors were taken a cell at a time (`np.maximum.at`, `np.minimum.at`),
-  and every variant it used was added to a Python set. They are now one `reduceat` per
-  run (the cells come in `analysis_index` order; any other order still reduces a cell at
-  a time, to the same values) and a byte a variant.
+- **The Overflow's decode records the variants it uses a byte each (#599),** not as a
+  Python set of every variant. Its per-cell reductions stay `np.maximum.at` and
+  `np.minimum.at`: with numpy 2, a `reduceat` per Analysis's run measured slower (17 s
+  against 9 s over 881 million cells, the same values).

@@ -46,7 +46,7 @@ from opengwasdb.admission.rules import minor_allele_frequencies, usable_frequenc
 from opengwasdb.encoding.banding import BYTES_PER_CELL
 from opengwasdb.model.analyses import OBSERVED_MAF_FLOOR, Analysis, read_analysis_records
 from opengwasdb.store.banded_pass import OpensOnce, banded_pass, grid_bands
-from opengwasdb.store.largest_sample_size import band_largest, grid_sizes, reduce_by_analysis
+from opengwasdb.store.largest_sample_size import band_largest, grid_sizes
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader
@@ -197,8 +197,8 @@ class FloorReader:
         f = np.asarray(eaf, dtype=np.float64)
         with np.errstate(invalid="ignore"):
             usable = usable_frequencies(f)
-        reduce_by_analysis(
-            np.minimum, self._floor, np.asarray(analysis, dtype=np.int64)[usable],
+        np.minimum.at(
+            self._floor, np.asarray(analysis, dtype=np.int64)[usable],
             minor_allele_frequencies(f[usable]),
         )
 
