@@ -505,11 +505,11 @@ def _assert_overflow_shares_read_each_plane_once(release: Path, ids: list[str]) 
     total, parts = int(group["z"].shape[0]), 2
     assert total >= parts and "eaf_baseline" in group and "n" in group, "fixture: an Overflow"
     built: list[int] = []
-    real = Cells.positions.__func__  # type: ignore[attr-defined]
+    real = Cells.positions
 
     def counted(cls: Any, pos: Any) -> Any:
         built.append(len(pos))
-        return real(cls, pos)
+        return real(pos)
 
     with pytest.MonkeyPatch.context() as m, element_reads(m) as counts:
         m.setattr(Cells, "positions", classmethod(counted))
