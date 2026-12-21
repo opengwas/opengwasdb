@@ -45,10 +45,11 @@ from __future__ import annotations
 
 import logging
 import shutil
-from collections.abc import Iterator, Mapping
-from contextlib import closing, contextmanager
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -56,11 +57,13 @@ import numpy as np
 
 from opengwasdb import top_hits
 from opengwasdb.admission.membership import read_membership_counts
+from opengwasdb.build.ordered_pool import owned_pools
 from opengwasdb.completion.checkpoint import (
     HYBRID_COMPLETION_KEY,
     SOURCE_IDENTITY_KEY,
     checkpoint_dir_for,
     checkpoint_options,
+    destination_of,
     read_checkpoint_params,
     require_fresh_destination,
     require_recorded,
@@ -75,6 +78,14 @@ from opengwasdb.completion.crossover_cells import (
     Overwritten,
 )
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
+from opengwasdb.completion.hybrid_checkpoint import (
+    DERIVED_BINDINGS,
+    Finalisation,
+    RunLock,
+    adopting,
+    hand_back,
+    recover_staging,
+)
 from opengwasdb.completion.keys import source_keys, source_records
 from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
@@ -105,6 +116,8 @@ from opengwasdb.layouts.dense.build import write_analyses_tsv
 from opengwasdb.layouts.dense.complete import (
     CompletionResult,
     FloorSkips,
+    check_resumed_pass,
+    finalisation_bindings,
     resume_dense_pass,
     start_dense_completion,
 )
@@ -301,7 +314,10 @@ def complete_hybrid_store(
     dst = Path(dest_path)
     source = _open_observed_hybrid_source(src)
     src_manifest = source.manifest
-    with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
+    with (
+        completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome,
+        _held_destination(dst, genome) as lock,
+    ):
         naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
         dense_pass = _StartedPass.of(
             src, src_manifest, dst, options, genome, naming, increment_of,
@@ -312,8 +328,24 @@ def complete_hybrid_store(
         )
         return _complete_hybrid(
             src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
-            dense_pass,
+            dense_pass, lock=lock,
         )
+
+
+@contextmanager
+def _held_destination(dst: Path, genome: CompletionGenome | None) -> Iterator[RunLock | None]:
+    """A 0.4.0 completion's hold on its destination (`RunLock`), from before it may discard
+    a checkpoint there (``--overwrite``) until its own is removed once it publishes (#594);
+    a 0.3 one keeps no checkpoint, and stages as every release does."""
+    if genome is None:
+        yield None
+        return
+    lock = RunLock(checkpoint_dir_for(dst))
+    lock.acquire()
+    try:
+        yield lock
+    finally:
+        lock.release()
 
 
 def resume_hybrid_completion(
@@ -328,7 +360,46 @@ def resume_hybrid_completion(
     files, a CPRA Increment's pins, and, by the Dense resume's own checks, its component, its
     Analyses' sample sizes and floors (the whole Analysis's, its Overflow's included), its
     and its panel."""
-    checkpoint = Path(checkpoint_dir)
+    # The checkpoint as it is, symlinks resolved, once: every read, the adoption and the
+    # removal once it publishes are of that directory, never of a link to it (#594 review).
+    checkpoint = checkpoint_dir_for(destination_of(checkpoint_dir))
+    # One run works a destination at a time, from before it reads the checkpoint until the
+    # checkpoint is removed once it publishes: the destination is the one the checkpoint is
+    # named for, so nothing is read before the lock that a run holding it could replace
+    # (#594). The staged release an interrupted run left is adopted below.
+    lock = RunLock(checkpoint)
+    try:
+        lock.acquire()
+        params, record = _recorded_hybrid_completion(checkpoint)
+        src, dst = Path(record["source_path"]), Path(record["dest_path"])
+        source = _open_observed_hybrid_source(src)
+        src_manifest = source.manifest
+        require_recorded(record, SOURCE_IDENTITY_KEY, source_identity(src, src_manifest))
+        panel = PanelSource(params["ld_dir"], params["ancestry"], params["ld_panel_id"])
+        options = replace(
+            checkpoint_options(params, n_workers), overwrite=bool(record["overwrite"]))
+        where = f"source release {src}"
+        with completion_genome(src_manifest, params.get("byte_genome"), source=where) as genome:
+            naming = resume_completion_dbsnp(src_manifest, genome, params, layout="Hybrid")
+            gated = _check_increment_completion(
+                src_manifest, dst, panel, options, genome, naming, record["increment_of"]
+            )
+            # Its inputs held to the record, the staged release an interrupted run left is
+            # found, to adopt (#594).
+            adopt = recover_staging(checkpoint, dst, lock)
+            return _complete_hybrid(
+                src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
+                _ResumedPass(checkpoint, params), adopt=adopt, lock=lock,
+            )
+    finally:
+        lock.release()
+
+
+def _recorded_hybrid_completion(
+    checkpoint: Path,
+) -> tuple[dict[str, Any], Mapping[str, Any]]:
+    """The checkpoint's parameters and its Hybrid completion's record, read once, under the
+    lock on the destination it is named for, which the record must name too."""
     params = read_checkpoint_params(checkpoint)
     record = params.get(HYBRID_COMPLETION_KEY)
     if not isinstance(record, Mapping):
@@ -336,22 +407,13 @@ def resume_hybrid_completion(
             f"{checkpoint} records no Hybrid completion ({HYBRID_COMPLETION_KEY}): a Dense "
             "completion's checkpoint is resumed with complete-dense-resume"
         )
-    src, dst = Path(record["source_path"]), Path(record["dest_path"])
-    source = _open_observed_hybrid_source(src)
-    src_manifest = source.manifest
-    require_recorded(record, SOURCE_IDENTITY_KEY, source_identity(src, src_manifest))
-    panel = PanelSource(params["ld_dir"], params["ancestry"], params["ld_panel_id"])
-    options = replace(checkpoint_options(params, n_workers), overwrite=bool(record["overwrite"]))
-    where = f"source release {src}"
-    with completion_genome(src_manifest, params.get("byte_genome"), source=where) as genome:
-        naming = resume_completion_dbsnp(src_manifest, genome, params, layout="Hybrid")
-        gated = _check_increment_completion(
-            src_manifest, dst, panel, options, genome, naming, record["increment_of"]
+    named = destination_of(checkpoint)
+    if Path(record["dest_path"]).resolve() != named:
+        raise ValueError(
+            f"{checkpoint} records the destination {record['dest_path']}, not {named}, the "
+            "one it is named for: it was moved or edited, and is not resumed"
         )
-        return _complete_hybrid(
-            src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
-            _ResumedPass(checkpoint, params),
-        )
+    return params, record
 
 
 @dataclass(frozen=True)
@@ -411,14 +473,15 @@ class _StartedPass:
     def run(
         self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
-        overflow: _OverflowRecord, crossovers: _Crossovers,
+        overflow: _OverflowRecord, crossovers: _Crossovers, finalisation: Finalisation | None,
     ) -> CompletionResult:
         """Complete ``source``, the Dense Component, to ``dst`` from the start, its band
-        write writing ``crossovers``."""
+        write writing ``crossovers`` and its units recorded in ``finalisation`` (#594)."""
         return start_dense_completion(
             source, dst, panel, options, self.not_imputed.impute, genome, naming=naming,
             checkpoint_params=self.params, gated=gated, also_observed=overflow.floors,
             checkpoint_dir=self.checkpoint, also_stored=overflow.largest, crossovers=crossovers,
+            finalisation=finalisation,
         )
 
     def published(self) -> None:
@@ -444,17 +507,26 @@ class _ResumedPass:
     def run(
         self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
-        overflow: _OverflowRecord, crossovers: _Crossovers,
+        overflow: _OverflowRecord, crossovers: _Crossovers, finalisation: Finalisation | None,
     ) -> CompletionResult:
         """Complete ``source``, the Dense Component, to ``dst`` from the checkpoint, its
-        band write writing ``crossovers`` as a fresh pass does: the checkpoint holds blocks,
-        never a band, so a crossover is written once whichever way the pass ran. The
-        resumed pass verifies the panel against the checkpoint itself, so ``panel`` and
-        ``gated`` are not read."""
+        band write writing ``crossovers`` as a fresh pass does, each band once: a band
+        recorded in ``finalisation`` (#594) is not written again, and one in flight when the
+        run was interrupted is written whole. The resumed pass verifies the panel against
+        the checkpoint itself, so ``panel`` and ``gated`` are not read."""
         return resume_dense_pass(
             self.checkpoint, self.params, source, genome, naming, options, dst=dst,
             also_observed=overflow.floors, also_stored=overflow.largest, crossovers=crossovers,
+            finalisation=finalisation,
         )
+
+    def check(
+        self, source: OpenGWASDBStore, genome: CompletionGenome | None,
+        overflow: _OverflowRecord,
+    ) -> None:
+        """The pass's inputs held to the checkpoint, as `run` holds them, where its record
+        holds the Hybrid finished and only its publication is left (#594)."""
+        check_resumed_pass(self.checkpoint, self.params, source, genome, overflow.floors)
 
     def published(self) -> None:
         """The Hybrid release is published: its checkpoint has nothing left to resume."""
@@ -536,6 +608,22 @@ def _check_increment_panel(
     return gated
 
 
+@dataclass(frozen=True)
+class _HybridRun:
+    """What one Hybrid completion is given, which each of its phases reads."""
+
+    src: Path
+    dst: Path
+    src_manifest: StoreManifest
+    panel: PanelSource
+    options: CompletionOptions
+    genome: CompletionGenome | None
+    naming: BuildDbsnp | None
+    collision_record: CollisionRecord | None
+    gated: BoundPanel | None
+    dense_pass: _DensePass
+
+
 def _complete_hybrid(
     src: Path,
     dst: Path,
@@ -547,54 +635,152 @@ def _complete_hybrid(
     collision_record: CollisionRecord | None,
     gated: BoundPanel | None,
     dense_pass: _DensePass,
+    *,
+    adopt: Path | None = None,
+    lock: RunLock | None = None,
 ) -> HybridCompletionResult:
-    with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:
-        if genome is not None:
-            _carry_admission_counts(src, staged.path)
-        with _overflow_scratch(staged.path) as scratch:
-            # Read the source overflow once, into the scratch: the crossovers the Dense pass
-            # writes are its.
-            overflow = _read_source_overflow(
-                src, cpras=genome is not None, summarise=genome is not None, scratch=scratch
-            )
-            crossovers = _Crossovers.of(overflow, src, scratch)
-            # Phase 1: complete the Dense Component via the dense pipeline, its band
-            # write writing the panel crossovers (#593).
-            dense = _complete_dense_component(
-                src, staged.path, panel, options, genome, naming, gated, dense_pass, crossovers
-            )
-            # Phase 2: the crossovers' records, and the shared union axis rebuilt.
-            axis = _remap_shared_axis(dense, crossovers, src)
-            # Phase 3: shared variant table/dense_to_shared map, then the
-            # overflow CSR rebuilt on the remapped indices.
-            analyses = _read_analyses(dense.dir)
-            written = _write_shared_tables_and_overflow(
-                staged, src, src_manifest, dense, axis, overflow, naming, collision_record
-            )
-        # Phase 4: manifest, overflow top hits and the shared rollups.
-        _finalize_completed_hybrid(
-            staged, src_manifest, options.release_id,
-            _root_analyses(src, analyses, written.left_out), axis, overflow, written,
-        )
+    """Complete the Hybrid in one staged release, published whole. A 0.4.0 completion
+    records each unit after its LD blocks in its checkpoint as it finishes (#594,
+    `completion.hybrid_checkpoint`); a resume adopts the staged release an interrupted
+    run left (``adopt``), reuses every unit recorded, and replays the one it was in. Its
+    caller holds the destination (``lock``) throughout, the checkpoint's removal included."""
+    run = _HybridRun(src, dst, src_manifest, panel, options, genome, naming, collision_record,
+                     gated, dense_pass)
+    if dense_pass.checkpoint is not None and lock is None:
+        raise RuntimeError("a checkpointed Hybrid completion runs holding its destination")
+    result = _staged_hybrid(run, adopt, lock)
     dense_pass.published()
+    return result
 
+
+def _staged_hybrid(
+    run: _HybridRun, adopt: Path | None, lock: RunLock | None,
+) -> HybridCompletionResult:
+    """The completion in its staged release, its record kept where it has one: the record
+    names where an adopted release goes before it moves (`adopting`); every worker the run
+    forks is joined before anything else lets go (`owned_pools`); on any failure, its
+    commit's included, the staged release is kept once the record is begun (`hand_back`);
+    and the record says what it is publishing before it does."""
+    checkpoint = run.dense_pass.checkpoint
+    on_adopt = None if checkpoint is None else partial(adopting, checkpoint)
+    keep = None if checkpoint is None else partial(hand_back, checkpoint)
+    with OpenGWASDBStore.staging(run.dst, overwrite=run.options.overwrite, adopt=adopt,
+                                 on_adopt=on_adopt, hand_back=keep) as staged:
+        fin = None if checkpoint is None or lock is None else (
+            Finalisation(checkpoint, staged.path, lock, source=run.src))
+        # Every pool the run opens is settled, its workers joined, before the staged
+        # release is handed back or the destination let go, however the run ends (#594).
+        with nullcontext() if fin is None else fin.retained(), owned_pools():
+            result = _completed_hybrid(run, staged, fin)
+            if fin is not None:
+                fin.publishing()
+    return result
+
+
+def _completed_hybrid(
+    run: _HybridRun, staged: StagedRelease, fin: Finalisation | None,
+) -> HybridCompletionResult:
+    """The completion's phases in ``staged``, each unit recorded in ``fin``."""
+    if fin is not None and (finished := fin.reuse("hybrid")) is not None:
+        return _finished_hybrid(run, staged, fin, finished)
+    src, genome = run.src, run.genome
+    if genome is not None and not (fin is not None and fin.started):
+        _carry_admission_counts(src, staged.path)
+    with _overflow_scratch(staged.path) as scratch:
+        # Read the source overflow once, into the scratch: the crossovers the Dense pass
+        # writes are its.
+        overflow = _read_source_overflow(
+            src, cpras=genome is not None, summarise=genome is not None, scratch=scratch
+        )
+        crossovers = _Crossovers.of(overflow, src, scratch)
+        # Phase 1: complete the Dense Component via the dense pipeline, its band
+        # write writing the panel crossovers (#593).
+        dense = _complete_dense_component(
+            src, staged.path, run.panel, run.options, genome, run.naming, run.gated,
+            run.dense_pass, crossovers, fin,
+        )
+        axis, analyses, written = _hybrid_phases(run, staged, fin, dense, crossovers, overflow)
+    # Phase 4: manifest, overflow top hits and the shared rollups.
+    _finalize_completed_hybrid(
+        staged, run.src_manifest, run.options.release_id,
+        _root_analyses(src, analyses, written.left_out), axis, overflow, written,
+        remove=Path.unlink if fin is None else partial(fin.set_aside, "hybrid"),
+    )
     # The skips the crossovers left: one over a skipped cell takes it off (`_unskipped`).
     n_below_floor = None if dense.n_below_floor is None else below_floor_total(analyses)
+    return _recorded_result(fin, HybridCompletionResult(
+        output_path=run.dst, n_variants=axis.n_shared, n_analyses=overflow.n_analyses,
+        n_panel=axis.n_panel, n_off_panel=axis.n_off_panel, n_overflow=written.n_associations,
+        n_imputed=axis.n_imputed, n_below_floor=n_below_floor,
+    ))
+
+
+def _recorded_result(
+    fin: Finalisation | None, result: HybridCompletionResult,
+) -> HybridCompletionResult:
+    """The Hybrid's unit recorded done with its result, which a resume past it reports."""
+    if fin is not None:
+        fin.complete("hybrid", {"result": {
+            k: v for k, v in asdict(result).items() if k != "output_path"}})
+    _say_done(result)
+    return result
+
+
+def _hybrid_phases(
+    run: _HybridRun, staged: StagedRelease, fin: Finalisation | None, dense: _CompletedDense,
+    crossovers: _Crossovers, overflow: _SourceOverflow,
+) -> tuple[_SharedAxis, list[Analysis], _OverflowWrite]:
+    """Phases 2 and 3, the first of the Hybrid's own unit after the Dense pass's (#594):
+    the Analyses left Observed-Only recorded, the crossovers' records and the shared union
+    axis rebuilt, then the shared variant table and map and the Overflow on them."""
+    if fin is not None:
+        fin.enter("hybrid")
+    _record_not_imputed(dense.dir, run.dense_pass.not_imputed)
+    axis = _remap_shared_axis(dense, crossovers, run.src)
+    analyses = _read_analyses(dense.dir)
+    written = _write_shared_tables_and_overflow(
+        staged, run.src, run.src_manifest, dense, axis, overflow, run.naming,
+        run.collision_record,
+    )
+    return axis, analyses, written
+
+
+def _say_done(result: HybridCompletionResult) -> None:
     print(
-        f"Hybrid completion done: {axis.n_imputed:,} imputed dense cells held after the "
-        f"Overflow fold, {written.n_associations:,} overflow associations"
-        f"{below_floor_note(n_below_floor)}"
+        f"Hybrid completion done: {result.n_imputed:,} imputed dense cells held after the "
+        f"Overflow fold, {result.n_overflow:,} overflow associations"
+        f"{below_floor_note(result.n_below_floor)}"
     )
-    return HybridCompletionResult(
-        output_path=dst,
-        n_variants=axis.n_shared,
-        n_analyses=overflow.n_analyses,
-        n_panel=axis.n_panel,
-        n_off_panel=axis.n_off_panel,
-        n_overflow=written.n_associations,
-        n_imputed=axis.n_imputed,
-        n_below_floor=n_below_floor,
-    )
+
+
+def _finished_hybrid(
+    run: _HybridRun, staged: StagedRelease, fin: Finalisation, finished: Mapping[str, Any],
+) -> HybridCompletionResult:
+    """A resume whose record holds the Hybrid finished, its publication all that is left
+    (#594). Its staged files were held to the last marker as it was adopted
+    (`Finalisation`); its parameters, package and record format are held to the record
+    (`DERIVED_BINDINGS`: what it does not make again), and its inputs to the checkpoint as a
+    resume that runs the Dense pass holds them. Its result is the one recorded."""
+    dense_pass = run.dense_pass
+    if not isinstance(dense_pass, _ResumedPass):
+        raise RuntimeError("a Hybrid completion from the start has no finished record")
+    fin.require_bindings(finalisation_bindings(dense_pass.checkpoint), derived=DERIVED_BINDINGS)
+    dense_pass.check(open_store(dense_component_path(run.src)), run.genome,
+                     _finished_floors(run, staged))
+    result = HybridCompletionResult(output_path=run.dst, **finished["result"])
+    _say_done(result)
+    return result
+
+
+def _finished_floors(run: _HybridRun, staged: StagedRelease) -> _OverflowRecord:
+    """The Overflow's part of the floors a finished resume holds to the checkpoint: none to
+    read where the source's `analyses.tsv` records them (#568); for a source built before
+    #568, the Overflow decoded again, whole, as the run that recorded it decoded it."""
+    if run.genome is None or _floors_to_derive(run.src) is None:
+        return _OverflowRecord(None, None)
+    with _overflow_scratch(staged.path) as scratch:
+        return _read_source_overflow(
+            run.src, cpras=True, summarise=True, scratch=scratch).record
 
 
 #: Where a Hybrid completion keeps its decoded Overflow and its placed crossovers, in its
@@ -644,6 +830,7 @@ def _complete_dense_component(
     gated: BoundPanel | None,
     dense_pass: _DensePass,
     crossovers: _Crossovers,
+    fin: Finalisation | None = None,
 ) -> _CompletedDense:
     """Run the dense reference-completion pipeline on the Dense Component, its band
     write writing ``crossovers`` (#593), then read back the completed axis and plan it
@@ -671,8 +858,8 @@ def _complete_dense_component(
         gated,
         overflow,
         crossovers,
+        fin,
     )
-    _record_not_imputed(dense_dir, dense_pass.not_imputed)
     dense = open_store(dense_dir)
     # Its keys alone: the rest of each row is the Dense Component's own axis files', which
     # are dropped before publication (#593).
@@ -1453,9 +1640,11 @@ def _finalize_completed_hybrid(
     axis: _SharedAxis,
     overflow: _SourceOverflow,
     written: _OverflowWrite,
+    remove: Callable[[Path], None] = Path.unlink,
 ) -> None:
     """Write the reference-completed Hybrid manifest, the overflow top-hit
-    index, and the shared analyses.tsv rollup over both components."""
+    index, and the shared analyses.tsv rollup over both components. The Dense copies are
+    taken away by ``remove`` (set aside under a finalisation record, #594)."""
     # The manifest precedes analyses.tsv: overview.html reads manifest.json
     # fresh from output_path for its header (ADR 0032).
     new_release = release_id or f"{src_manifest.release_id}-completed"
@@ -1488,7 +1677,7 @@ def _finalize_completed_hybrid(
     # root manifest was written above, so from here `shared_axis_root` reads the
     # component as one that shares the axis: the copies go next, and nothing between
     # opens it (the order `shared_axis_root` names).
-    _drop_dense_copies(staged.path, axis, manifest.format_version)
+    _drop_dense_copies(staged.path, axis, manifest.format_version, remove)
 
     log.info(
         "Hybrid completion complete: %d shared variants (%d panel + %d off-panel), "
@@ -1501,7 +1690,10 @@ def _finalize_completed_hybrid(
     )
 
 
-def _drop_dense_copies(staged_path: Path, axis: _SharedAxis, version: str) -> None:
+def _drop_dense_copies(
+    staged_path: Path, axis: _SharedAxis, version: str,
+    remove: Callable[[Path], None] = Path.unlink,
+) -> None:
     """Check the shared row map, then drop the Dense writer's standalone copies."""
     dense_dir = dense_component_path(staged_path)
     require_panel_mapped(
@@ -1512,7 +1704,7 @@ def _drop_dense_copies(staged_path: Path, axis: _SharedAxis, version: str) -> No
     standalone = envelope_at(layout, version, state, dense_component=False)
     component = envelope_at(layout, version, state, dense_component=True)
     for name in sorted(standalone - component):
-        (dense_dir / name).unlink()
+        remove(dense_dir / name)
     if carries_cpra(version):
         # Before embedding, the strict reader can open the temporary Dense
         # Store on its own. Only the shared Variant Axis owns dbSNP in the result.

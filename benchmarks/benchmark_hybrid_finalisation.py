@@ -1531,6 +1531,9 @@ def child(args: argparse.Namespace) -> None:
             raise SystemExit(f"{release} exists: a measured completion writes a fresh one")
         write_artifact(result, complete_once(world, release, args.n_workers))
         return
+    if args.step == "restart":
+        write_artifact(result, restart_child(args, world, release))
+        return
     started = time.perf_counter()
     ref = reference(world, release)
     write_artifact(result, {"reference": ref, "problems": reference_problems(ref, w.name),
@@ -2776,6 +2779,203 @@ def charged_593(comparison: dict[str, Any], prepass: dict[str, Any]) -> dict[str
 # ── the command line ───────────────────────────────────────────────────────────────
 
 
+# ── restart cost (#594) ────────────────────────────────────────────────────────────
+
+#: Where `restart` interrupts a completion (#594): one point at each boundary its
+#: finalisation record declares, by the function a kill there falls in, and how many calls
+#: of it run first. ``blocks`` is #569's boundary, the record's own begin after it.
+RESTART_BOUNDARIES: dict[str, str] = {
+    "blocks": "opengwasdb.layouts.dense.complete:_run_block@1",
+    "merge": "opengwasdb.layouts.dense.complete:_merge_checkpoint_fills@0",
+    "band": "opengwasdb.layouts.dense.complete:_complete_band@1",
+    "side_tables": "opengwasdb.layouts.dense.complete:_write_side_arrays@0",
+    "dense_records": "opengwasdb.layouts.dense.complete:_write_completed_manifest@0",
+    "dense_index": "opengwasdb.layouts.dense.complete:_finalise_release@0",
+    "hybrid": "opengwasdb.layouts.hybrid.complete:_write_shared_tables_and_overflow@0",
+    "publish": "opengwasdb.completion.hybrid_checkpoint:Finalisation.publishing@0",
+}
+#: The worker counts a scaling experiment would measure (#594). `restart` runs at most two
+#: (#591's budget); the rest need a budget of their own (owner, 594-decision), and stay
+#: pending until one is given.
+SCALING_WORKERS = (1, 2, 4, 8, 16, 32)
+_RESTART_MAX_WORKERS = 2
+
+
+class _Killed(RuntimeError):
+    """The interruption `restart` makes, raised where a kill would fall."""
+
+
+def _killing(spec: str) -> None:
+    """Make ``module:Attr.name@after``'s function raise `_Killed` once it has run
+    ``after`` times in this process (a forked worker counts its own)."""
+    import importlib
+
+    target, _, after = spec.partition("@")
+    module, _, attribute = target.partition(":")
+    owner: Any = importlib.import_module(module)
+    *path, name = attribute.split(".")
+    for part in path:
+        owner = getattr(owner, part)
+    real, calls = getattr(owner, name), [0]
+
+    @functools.wraps(real)
+    def killed(*args: Any, **kwargs: Any) -> Any:
+        calls[0] += 1
+        if calls[0] > int(after or 0):
+            raise _Killed(f"killed in {target}")
+        return real(*args, **kwargs)
+
+    setattr(owner, name, killed)
+
+
+def _finalisation_ledger() -> dict[str, Any] | None:
+    from opengwasdb.completion import hybrid_checkpoint
+
+    ledger = hybrid_checkpoint.LAST_LEDGER
+    return ledger[0].summary() if ledger else None
+
+
+def restart_child(args: argparse.Namespace, world: World, release: Path) -> dict[str, Any]:
+    """One `restart` invocation: a completion from the start, killed at ``--kill-at`` where
+    given, or a `complete-hybrid-resume` of ``release``'s checkpoint (``--resume``), from
+    its blocks alone where ``--legacy`` (the record removed first: #569's resume)."""
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+    from opengwasdb.completion.hybrid_checkpoint import FINALISATION_DIR, STAGED_DIR
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.hybrid.complete import (
+        complete_hybrid_store,
+        resume_hybrid_completion,
+    )
+
+    if args.kill_at:
+        _killing(args.kill_at)
+    checkpoint = checkpoint_dir_for(release)
+    io_before, started = _proc_io(), time.perf_counter()
+    killed = None
+    try:
+        if args.resume:
+            if args.legacy:
+                for leftover in (checkpoint / FINALISATION_DIR, checkpoint / STAGED_DIR):
+                    shutil.rmtree(leftover, ignore_errors=True)
+            resume_hybrid_completion(checkpoint, n_workers=args.n_workers)
+        else:
+            complete_hybrid_store(
+                world.source, release, PanelSource(world.panel),
+                CompletionOptions(n_workers=args.n_workers), byte_genome=world.genome,
+                dbsnp=world.dbsnp, not_imputed=not_imputed(world.workload),
+            )
+    except _Killed as kill:
+        killed = str(kill)
+    wall = time.perf_counter() - started
+    io_after = _proc_io()
+    if args.kill_at and killed is None:
+        raise SystemExit(f"{args.kill_at} was never reached: no interruption was made")
+    return {
+        "wall_s": round(wall, 3), "killed": killed, "published": release.exists(),
+        "io": {key: io_after[key] - io_before[key] for key in io_after},
+        "finalisation": _finalisation_ledger(),
+        "checkpoint_bytes": _dir_bytes(checkpoint) if checkpoint.exists() else 0,
+    }
+
+
+@dataclass(frozen=True)
+class _RestartCase:
+    """One workload at one worker count, as `restart` invokes it."""
+
+    workload: str
+    world: Path
+    workers: int
+    logs: Path
+
+    def step(self, tag: str, scratch: Path, extra: list[str]) -> dict[str, Any]:
+        """A bounded `child restart` writing the release under ``scratch``."""
+        common = ["--workload", self.workload, "--world", str(self.world), "--release",
+                  str(scratch / "completed.opengwasdb"), "--n-workers", str(self.workers)]
+        stem = self.logs / f"{self.workload}-w{self.workers}-{tag}"
+        return invoke(["child", "restart", *common, *extra], scratch / tag,
+                      stem.with_suffix(".log"), stem.with_suffix(".json"), also=(scratch,))
+
+    def held(self, scratch: Path, tag: str) -> str:
+        """The reference of the release under ``scratch``, which must pass, as a digest;
+        the release is removed once it is taken."""
+        release = scratch / "completed.opengwasdb"
+        stem = self.logs / f"{self.workload}-w{self.workers}-{tag}-reference"
+        ref = invoke(["child", "reference", "--workload", self.workload, "--world",
+                      str(self.world), "--release", str(release)],
+                     scratch / f"{tag}-reference", stem.with_suffix(".log"),
+                     stem.with_suffix(".json"))
+        if ref["problems"]:
+            raise SystemExit(f"{self.workload} w{self.workers} {tag}: {ref['problems']}")
+        shutil.rmtree(release)
+        return digest(ref["reference"])
+
+
+def restart(args: argparse.Namespace, argv: list[str]) -> None:
+    """Interrupt a completion at each boundary of ``--boundaries`` and resume it, beside an
+    uninterrupted completion and #569's resume from blocks, every release held to the
+    uninterrupted one's reference (#594). Each invocation is bounded as `run`'s are."""
+    require_linux()
+    if max(args.workers) > _RESTART_MAX_WORKERS:
+        raise SystemExit(
+            f"restart runs at most {_RESTART_MAX_WORKERS} workers (#591's budget); the "
+            f"scaling points {[w for w in SCALING_WORKERS if w > _RESTART_MAX_WORKERS]} need "
+            "a budget of their own (594-decision)")
+    for path in (args.out, args.logs):
+        if path.exists():
+            raise SystemExit(f"{path} exists: a run writes fresh output")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    runs_root = args.work / "restart" / stamp
+    runs_root.mkdir(parents=True)
+    args.logs.mkdir(parents=True)
+    record: dict[str, Any] = {
+        "issue": 594, "commit": commit(),
+        "tree_fingerprint": tree_fingerprint(Path(__file__).resolve().parents[1]),
+        "argv": argv, "thread_env": THREAD_ENV, "budget": BUDGET, "boundaries": {},
+        "machine_before": _machine(), "workloads": {},
+        "scaling": {"workers": list(SCALING_WORKERS), "measured": sorted(set(args.workers)),
+                    "pending": [w for w in SCALING_WORKERS if w > _RESTART_MAX_WORKERS]},
+    }
+    for name in args.workloads:
+        world_root = args.work / "worlds" / name
+        world_root.parent.mkdir(parents=True, exist_ok=True)
+        invoke(["child", "setup", "--workload", name, "--world", str(world_root)],
+               runs_root / f"{name}-setup", args.logs / f"{name}-setup.log",
+               args.logs / f"{name}-setup.json", also=(world_root,))
+        cases: dict[str, Any] = {}
+        for workers in args.workers:
+            case = _RestartCase(name, world_root, workers, args.logs)
+            fresh_dir = runs_root / f"{name}-w{workers}-fresh"
+            fresh = case.step("fresh", fresh_dir, [])
+            truth = case.held(fresh_dir, "fresh")
+            by_boundary: dict[str, Any] = {"fresh": fresh}
+            for boundary in [*args.boundaries, *(["legacy"] if args.legacy else [])]:
+                where = runs_root / f"{name}-w{workers}-{boundary}"
+                kill = RESTART_BOUNDARIES["dense_index" if boundary == "legacy" else boundary]
+                interrupted = case.step("interrupted", where, ["--kill-at", kill])
+                resumed = case.step(
+                    "resumed", where, ["--resume", *(["--legacy"] if boundary == "legacy" else [])])
+                same = case.held(where, boundary) == truth
+                if not same:
+                    raise SystemExit(f"{name} w{workers} {boundary}: the resumed release is "
+                                     "not the uninterrupted one's")
+                by_boundary[boundary] = {
+                    "kill_at": kill, "interrupted": interrupted, "resumed": resumed,
+                    "same_release": same,
+                    "resume_over_fresh": round(resumed["wall_s"] / fresh["wall_s"], 3),
+                    "overhead_s": round(interrupted["wall_s"] + resumed["wall_s"]
+                                        - fresh["wall_s"], 3),
+                }
+                print(f"{name} w{workers} {boundary}: interrupted {interrupted['wall_s']:.1f}"
+                      f" s, resumed {resumed['wall_s']:.1f} s, fresh {fresh['wall_s']:.1f} s",
+                      flush=True)
+            cases[f"w{workers}"] = by_boundary
+        record["workloads"][name] = cases
+    record["boundaries"] = {b: RESTART_BOUNDARIES[b] for b in args.boundaries}
+    record["machine_after"] = _machine()
+    write_artifact(args.out, record)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     steps = parser.add_subparsers(dest="command", required=True)
@@ -2819,13 +3019,27 @@ def _parser() -> argparse.ArgumentParser:
     charge.add_argument("comparison", type=Path, help="`compare --ticket 593`'s report")
     charge.add_argument("--prepass", type=Path, required=True, help="`prepass`'s record")
     charge.add_argument("--out", type=Path, required=True, help="the report; must not exist")
+    again = steps.add_parser("restart", help="interrupt a completion at each declared "
+                             "boundary and resume it, beside an uninterrupted one (#594)")
+    again.add_argument("--work", type=Path, required=True, help="scratch for worlds and runs")
+    again.add_argument("--out", type=Path, required=True, help="the record; must not exist")
+    again.add_argument("--logs", type=Path, required=True, help="must not exist")
+    again.add_argument("--workloads", nargs="+", default=["sparse"], choices=sorted(WORKLOADS))
+    again.add_argument("--workers", nargs="+", type=int, default=[1, 2])
+    again.add_argument("--boundaries", nargs="+", default=list(RESTART_BOUNDARIES),
+                       choices=sorted(RESTART_BOUNDARIES))
+    again.add_argument("--legacy", action="store_true",
+                       help="also resume from the blocks alone, #569's resume")
     one = steps.add_parser("child", help="one bounded invocation (run's own)")
-    one.add_argument("step", choices=("setup", "complete", "reference", "prepass"))
+    one.add_argument("step", choices=("setup", "complete", "reference", "prepass", "restart"))
     one.add_argument("--workload", required=True)
     one.add_argument("--world", required=True)
     one.add_argument("--release")
     one.add_argument("--n-workers", type=int)
     one.add_argument("--reps", type=int, default=1)
+    one.add_argument("--kill-at")
+    one.add_argument("--resume", action="store_true")
+    one.add_argument("--legacy", action="store_true")
     one.add_argument("--result", required=True)
     return parser
 
@@ -2839,6 +3053,8 @@ def main(argv: list[str] | None = None) -> None:
         run(args, given)
     elif args.command == "prepass":
         prepass(args, given)
+    elif args.command == "restart":
+        restart(args, given)
     elif args.command == "charged":
         if args.out.exists():
             raise SystemExit(f"{args.out} exists: a charged report is written fresh")

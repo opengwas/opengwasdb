@@ -279,6 +279,22 @@ def checkpoint_dir_for(dest_path: Path) -> Path:
     return dest_path.parent / f".{dest_path.name}.checkpoint"
 
 
+def destination_of(checkpoint_dir: str | Path) -> Path:
+    """The destination the checkpoint at ``checkpoint_dir`` is for, by its name alone, as
+    `checkpoint_dir_for` gives it (symlinks resolved): what a resume locks before it reads
+    the checkpoint. Raises ``ValueError`` for a directory not so named."""
+    path = Path(checkpoint_dir).resolve()
+    prefix, suffix = ".", ".checkpoint"
+    name = path.name
+    if not (name.startswith(prefix) and name.endswith(suffix)
+            and len(name) > len(prefix) + len(suffix)):
+        raise ValueError(
+            f"{checkpoint_dir} is not named for a destination: a completion's checkpoint is "
+            "the .<destination>.checkpoint beside its destination, where it was made"
+        )
+    return path.parent / name[len(prefix):-len(suffix)]
+
+
 def require_fresh_destination(
     dst: Path, checkpoint_dir: Path, overwrite: bool, resume: str
 ) -> None:

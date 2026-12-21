@@ -248,6 +248,25 @@ class CrossoverCells:
         at = np.concatenate(found)
         return at[np.lexsort((self.columns[at], self.rows[at]))]
 
+    def per_band(self, band_rows: int, n_bands: int) -> np.ndarray:
+        """How many cells each of ``n_bands`` bands of ``band_rows`` rows holds: each
+        Analysis's run of ascending rows searched for every band's first row, a run at a
+        time, its pages released after. No observation and no position is read (#594)."""
+        edges = np.arange(n_bands + 1, dtype=np.int64) * int(band_rows)
+
+        def counted(rows: np.ndarray, release: Release) -> np.ndarray:
+            counts = np.zeros(n_bands, dtype=np.int64)
+            for _, start, stop in self.spans.tolist():
+                run = rows[start:stop]
+                counts += np.diff(np.searchsorted(run, edges, side="left"))
+                del run
+                release(start, stop)
+            return counts
+
+        if isinstance(self.rows, FileColumn):
+            return self.rows.with_mapping(counted)
+        return counted(np.asarray(self.rows), lambda start, stop: None)
+
     def observed(self, at: np.ndarray) -> Gathered:
         """The observations of the cells ``at`` (one band's), gathered now."""
         return self.observations.at(self.positions[at])
