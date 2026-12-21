@@ -85,3 +85,21 @@ def at_tree_revision(tree: str, job: Callable[[dict[str, Any]], Any],
 
     vars(driver)["engine_revision"] = revision  # this process's module, as the parent's
     return job(entry)
+
+
+#: The real functions `split_across_workers` stands in front of, set by a test before it
+#: patches them in; forked workers inherit them.
+REAL: dict[str, Callable[..., Any]] = {}
+
+
+def split_across_workers(directory: str, name: str, *args: Any) -> Any:
+    """``REAL[name](*args)``, once this process's pid is recorded in ``directory`` and a
+    second process has recorded its own (or 30 s have passed): a barrier that makes a
+    two-worker pass give its items to both workers, so a test of the split never passes
+    on one process taking them all."""
+    Path(directory, str(os.getpid())).touch()
+    for _ in range(300):
+        if len(list(Path(directory).iterdir())) >= 2:
+            break
+        select.select([], [], [], 0.1)
+    return REAL[name](*args)

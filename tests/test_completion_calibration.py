@@ -3065,8 +3065,74 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
             pass
 
 
+def _completion_reader_peaks(
+    harness: Any, ids: Sequence[str], blocks: Sequence[str]
+) -> dict[str, dict[str, float]]:
+    """Each Analysis's peak |z| by block, read as the signal stratum first read it: one
+    process, through the completion's reader (`make_reader`, every plane)."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    index = {a: harness.analysis_index(a) for a in ids}
+    peaks: dict[str, dict[str, float]] = {a: {} for a in ids}
+    for block_id in blocks:
+        chromosome, ceded = harness._chromosome(block_id.split("/", 1)[0])
+        block = chromosome[block_id]
+        task = harness._task(block, ceded.get(block_id, frozenset()), list(index.values()),
+                             "corrected")
+        _, read = driver._make_reader(task)(block, block.alids)
+        for analysis_id, ai in index.items():
+            z = read(ai)[0]
+            if np.isfinite(z).any():
+                peaks[analysis_id][block_id] = float(np.nanmax(np.abs(z)))
+    return peaks
+
+
+def _assert_peaks_split_and_read_z_alone(
+    store: Any, rule: Any, protocol: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On ``store`` with its panel given a second block (`_CROSSOVER_BLOCK`'s), the signal
+    stratum's peaks, and the plan drawn from them, are the one-process completion reader's,
+    at one worker and split across two; neither reads through the completion's reader,
+    which decodes every plane, and two workers both take blocks."""
+    import dataclasses
+    import functools
+    import shutil
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from tests.test_cpra_completion import _write_panel_block
+
+    panel = Path(shutil.copytree(store.ld_dir, tmp_path / "two-block-panel"))
+    _write_panel_block(panel, "100022-100027", [
+        (f"1:{p}:{r}:{a}", p, a, 0.4, "") for p, a, r in _CROSSOVER_BLOCK])
+    pids = tmp_path / "peak-workers"
+    pids.mkdir()
+    jobs.REAL["block_peaks"] = driver._block_peaks
+
+    def every_plane(*args: object) -> None:
+        raise AssertionError("the peaks were read through the completion's reader")
+
+    with driver.open_harness(dataclasses.replace(store, ld_dir=panel)) as harness:
+        ids = sorted(harness._index)
+        blocks = harness.block_ids()
+        reference = _completion_reader_peaks(harness, ids, blocks)
+        assert len(blocks) == 2 and sum(map(len, reference.values())) >= 2, "fixture: peaks"
+        drawn = driver.make_plan_store(harness, rule, protocol, 1)
+        with monkeypatch.context() as patched:
+            patched.setattr(driver, "_make_reader", every_plane)
+            for workers in (1, 2):
+                if workers == 2:
+                    patched.setattr(driver, "_block_peaks", functools.partial(
+                        jobs.split_across_workers, str(pids), "block_peaks"))
+                harness.workers = workers
+                assert harness.observed_peaks(ids, blocks) == reference, workers
+                assert driver.make_plan_store(harness, rule, protocol, 1) == drawn, workers
+    split = {int(p.name) for p in pids.iterdir()}
+    assert len(split) >= 2 and os.getpid() not in split, split
+
+
 def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
-    genome: Path, tmp_path: Path
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A plan entry is drawn on the release (`make_plan_store`), then drawn again from the
     release as evaluation opens it (`verify_store`): accepted as drawn; refused when the
@@ -3085,6 +3151,7 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
     rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})
     protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 40, 1, {"EUR": rule})
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    _assert_peaks_split_and_read_z_alone(store, rule, protocol, tmp_path, monkeypatch)
     with driver.open_harness(store) as harness:
         entry = driver.make_plan_store(harness, rule, protocol, 1)
         assert entry["frozen"]["lown"]["observed_maf_floor"] is not None, "fixture: a floor"

@@ -93,6 +93,7 @@ from benchmarks._variable_n_plan import (
     require_redrawn,
 )
 from benchmarks._variable_n_supervise import RunLimit, run_supervised
+from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.completion import impute
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
@@ -233,9 +234,11 @@ class Harness:
     def __init__(
         self, store: StoreInput, dense: Path, genome: CompletionGenome, bound: BoundPanel,
         analyses: list[Analysis], plans: dict[str, ScoringPlan], floors: ObservedMafFloors,
-        floor_source: str,
+        floor_source: str, workers: int = 1,
     ) -> None:
         self.store, self.dense, self.genome, self.bound = store, dense, genome, bound
+        #: Processes a pass over the release splits across (`plan --workers`).
+        self.workers = workers
         self.hybrid = dense != Path(store.root)
         self.analyses, self.plans, self.floors = analyses, plans, floors
         #: Where the floors came from (`_floors`): ``recorded`` or ``derived``.
@@ -340,20 +343,18 @@ class Harness:
     def observed_peaks(
         self, analysis_ids: Sequence[str], block_ids: Sequence[str]
     ) -> dict[str, dict[str, float]]:
-        """Each Analysis's largest observed |z| in each block, read by the pinned reader, for
-        the signal stratum (protocol §5): one read of every block named, and no fit."""
+        """Each Analysis's largest observed |z| in each block, for the signal stratum
+        (protocol §5): one read of every block named, of the `z` plane alone at the
+        Analyses' columns (`_block_peaks`), and no fit. The blocks are split into contiguous
+        runs across the harness's workers (`ordered_map`'s forked pool), and the peaks
+        joined in block order, so the result is the one process's."""
         index = {a: self.analysis_index(a) for a in analysis_ids}
         peaks: dict[str, dict[str, float]] = {a: {} for a in analysis_ids}
-        for block_id in block_ids:
-            blocks, ceded = self._chromosome(block_id.split("/", 1)[0])
-            block = blocks[block_id]
-            task = self._task(block, ceded.get(block_id, frozenset()), list(index.values()),
-                              "corrected")
-            _, read = _make_reader(task)(block, block.alids)
-            for analysis_id, ai in index.items():
-                z = read(ai)[0]
-                if np.isfinite(z).any():
-                    peaks[analysis_id][block_id] = float(np.nanmax(np.abs(z)))
+        runs = _contiguous_runs(list(block_ids), 4 * self.workers)
+        for found in ordered_map(_block_peaks, runs, self.workers, shared=(self, index)):
+            for block_id, block_peaks in found:
+                for analysis_id, peak in block_peaks.items():
+                    peaks[analysis_id][block_id] = peak
         return peaks
 
     def _run(
@@ -651,7 +652,56 @@ def open_harness(
             "old": ScoringPlan.read(completed, bound.opened, found.floors, {}),
             "corrected": ScoringPlan.read(completed, bound.opened, found.floors, largest),
         }
-        yield Harness(store, dense, genome, bound, analyses, plans, found.floors, found.source)
+        yield Harness(store, dense, genome, bound, analyses, plans, found.floors, found.source,
+                      workers)
+
+
+def _contiguous_runs(items: Sequence[str], parts: int) -> list[tuple[str, ...]]:
+    """``items`` cut, in order, into at most ``parts`` contiguous runs of near-equal size:
+    a worker's blocks lie together in the genome, and so in the grid's rows."""
+    count = max(1, min(parts, len(items)))
+    return [tuple(items[len(items) * k // count:len(items) * (k + 1) // count])
+            for k in range(count)]
+
+
+#: Each process's own Dense reader, by its pid and the grid's path: a forked worker opens
+#: its own rather than use its parent's.
+_Z_READERS: dict[tuple[int, str], tuple[OpenGWASDBStore, DenseGridReader]] = {}
+
+
+def _z_reader(dense: Path) -> tuple[OpenGWASDBStore, DenseGridReader]:
+    key = (os.getpid(), str(dense))
+    if key not in _Z_READERS:
+        store = open_store(dense)
+        _Z_READERS[key] = store, DenseGridReader.open(
+            store.arrays(mode="r"), store.manifest.encoding,
+            source=f"the observed peaks of {store.path}")
+    return _Z_READERS[key]
+
+
+def _block_peaks(
+    shared: tuple[Harness, Mapping[str, int]], block_ids: Sequence[str]
+) -> list[tuple[str, dict[str, float]]]:
+    """Each block's peak |z| of each Analysis with an observed Z there: the block's rows
+    matched to the grid as the completion's reader matches them (`_match_source_rows`),
+    and the `z` plane alone read at those rows and the Analyses' columns
+    (`DenseGridReader.z`), where the completion's reader decodes every plane."""
+    harness, index = shared
+    store, reader = _z_reader(harness.dense)
+    columns = np.asarray(list(index.values()), dtype=np.int64)
+    out = []
+    for block_id in block_ids:
+        block = harness._chromosome(block_id.split("/", 1)[0])[0][block_id]
+        _, rows = _match_source_rows(store, block.alids)
+        found: dict[str, float] = {}
+        if rows:
+            z = np.abs(reader.z(Cells.cross(np.asarray(rows, dtype=np.int64), columns),
+                                expect_spaces=reader.spaces).reshape(len(columns), len(rows)))
+            for k, analysis_id in enumerate(index):
+                if np.isfinite(z[k]).any():
+                    found[analysis_id] = float(np.nanmax(z[k]))
+        out.append((block_id, found))
+    return out
 
 
 # ── Evaluation (protocol §6-§9) ──────────────────────────────────────────────────────────
