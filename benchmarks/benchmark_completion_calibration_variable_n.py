@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+from ogquery.associations.dense_n import DenseNGrid
 
 from benchmarks._artifact import package_fingerprint
 from benchmarks._calibration_shared import BINS, band_r2, git_rev, squared_correlation
@@ -100,9 +101,11 @@ from opengwasdb.completion.block import (
     ObservedRead,
     ObservedReader,
     ScoringPlan,
+    _capped_eigensystem,
+    _complete_loaded_block,
     _Observed,
     _ReferenceScale,
-    run_block,
+    read_with_sample_sizes,
 )
 from opengwasdb.completion.checkpoint import BlockCompletionResult
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
@@ -125,15 +128,16 @@ from opengwasdb.index.release_index import QUALITY_COUNTS, ReleaseIndex
 # The pinned production Dense reader and row matching (protocol §3, decision D5): private
 # to `layouts.dense.complete`, read here exactly as a completion reads them, and held to
 # production by the parity test.
-from opengwasdb.layouts.dense.complete import (
-    _block_sample_sizes,
-    _BlockTask,
-    _make_reader,
-    _match_source_rows,
-)
+from opengwasdb.layouts.dense.complete import _match_source_rows
+from opengwasdb.layouts.dense.complete import log as _dense_log
+from opengwasdb.ld.format.cpra_panel import CpraPanelError
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
-from opengwasdb.model.ld_panel_files import bound_panel_inputs
+from opengwasdb.model.ld_panel_files import (
+    PanelInputChanged,
+    PanelInputUnavailable,
+    bound_panel_inputs,
+)
 from opengwasdb.store.grid_step import step_rows
 from opengwasdb.store.largest_sample_size import LargestSampleSizes, larger_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
@@ -314,19 +318,38 @@ class Harness:
                 f"{self.store.label}: {not_completed} are not completed by production "
                 "(ancestry filter): a holdout of them measures nothing production imputes"
             )
-        for block_id in block_ids:
-            blocks, ceded = self._chromosome(block_id.split("/", 1)[0])
-            yield self._run(blocks[block_id], ceded.get(block_id, frozenset()), selected,
-                            rule, scheme, z_scale)
+        yield from self.fit_all([Fit(tuple(analysis_ids), b, rule, scheme, z_scale)
+                                 for b in block_ids])
 
-    def _task(self, block: LDBlock, ceded: frozenset[str], selected: list[int], rule: str
-              ) -> _BlockTask:
-        return _BlockTask(
-            tsv_path=block.tsv_path, source_path=self.dense, min_cor=self.store.min_cor,
-            thresh=self.store.thresh, checkpoint_path=Path("/nonexistent"), placement=None,
-            ceded=ceded, scoring=self.plans[rule].block(block.block_id, selected),
-            max_components=self.store.max_components, panel=self.bound.opened,
-        )
+    def fit_all(self, fits: Sequence[Fit]) -> list[BlockRun]:
+        """Each of ``fits`` run, in their order, as `complete` runs one. A block named by
+        several is read once for all of them (`_fit_block`): its eigensystem, and its
+        observed rows of every Analysis they name and no other; and the blocks are split
+        across the harness's workers (`ordered_map`'s forked pool)."""
+        for fit in fits:
+            if fit.rule not in RULES:
+                raise ValueError(f"reference-N rule {fit.rule!r} is not one of {RULES}")
+            plan = self.plans[fit.rule]
+            not_completed = [a for a in fit.analysis_ids
+                             if self.analysis_index(a) not in plan.reference_n]
+            if not_completed:
+                raise ValueError(
+                    f"{self.store.label}: {not_completed} are not completed by production "
+                    "(ancestry filter): a holdout of them measures nothing production imputes"
+                )
+        by_block: dict[str, list[int]] = {}
+        for k, fit in enumerate(fits):
+            by_block.setdefault(fit.block_id, []).append(k)
+        for block_id in by_block:  # loaded here once, so no worker loads them again
+            self._chromosome(block_id.split("/", 1)[0])
+        jobs = [(block_id, [fits[k] for k in ks]) for block_id, ks in by_block.items()]
+        runs: list[BlockRun | None] = [None] * len(fits)
+        for (_, ks), found in zip(by_block.items(),
+                                  ordered_map(_fit_block, jobs, self.workers, shared=self),
+                                  strict=True):
+            for k, run in zip(ks, found, strict=True):
+                runs[k] = run
+        return [r for r in runs if r is not None]
 
     def position(self, block_id: str) -> tuple[int, int, int]:
         """A block's place in the genome: its chromosome's rank in the panel, its start and
@@ -356,17 +379,15 @@ class Harness:
 
     def _run(
         self, block: LDBlock, ceded: frozenset[str], selected: list[int], rule: str,
-        scheme: str | None, z_scale: float = 1.0,
+        scheme: str | None, z_scale: float, loaded: _LoadedBlock,
     ) -> BlockRun:
-        task = self._task(block, ceded, selected, rule)
-        scoring = task.scoring
-        assert scoring is not None
+        scoring = self.plans[rule].block(block.block_id, selected)
         run = BlockRun(
             block, rule, scheme, BlockCompletionResult(block.block_id, []), [],
             reference_n={i: scoring.reference_n.of(i) for i in selected},
             floors={i: self.floors.of(i) for i in selected},
         )
-        own_n = None if scheme is None else self._own_n_at(block, selected)
+        own_n = None if scheme is None else {ai: loaded.observed.own_n(ai) for ai in selected}
         eaf = block.eaf_for_a1()
         named = np.array([a is not None and a not in ceded for a in block.alids], dtype=bool)
 
@@ -392,23 +413,21 @@ class Harness:
                 return np.empty(0, dtype=np.int64)
             return held
 
-        reader = _make_reader(task)
+        reader = _observed_reader(loaded.observed, block.block_id, scoring)
         if z_scale != 1.0:
             reader = _scaled(reader, z_scale)
         with fits_returning_none(lambda: run.fit_none.update(reading)):
-            result = run_block(
-                block.tsv_path, self.store.thresh, self.store.min_cor, REGION_CAP_BP,
-                masking_reader(reader, choose, run.held),
-                ceded=lambda _analysis: ceded, prepared=block, panel=self.bound.opened,
-                scoring=scoring, max_components=self.store.max_components,
+            # `run_block` on the block's eigensystem, loaded once for every fit of it.
+            result = _complete_loaded_block(
+                block, *loaded.eigensystem, self.store.min_cor, REGION_CAP_BP,
+                masking_reader(reader, choose, run.held), lambda _analysis: ceded, None,
+                scoring, "positions",
             )
-        if result is None:
-            raise ValueError(f"LD block {block.block_id} did not load (run_block gave None)")
         rows = {q.analysis_index for q in result.quality_rows}
         if not rows:
             raise ValueError(
-                f"LD block {block.block_id}: its eigensystem did not load (run_block's empty "
-                "result); its pairs would drop out of every denominator"
+                f"LD block {block.block_id}: no completion row (an empty result); its pairs "
+                "would drop out of every denominator"
             )
         missing = [self.analyses[ai].analysis_id for ai in selected if ai not in rows]
         if missing:
@@ -421,30 +440,129 @@ class Harness:
         run.result = result
         return run
 
-    def _own_n_at(self, block: LDBlock, selected: list[int]) -> dict[int, np.ndarray | None]:
-        """Each of ``selected``'s rows of ``block`` that hold stored N of the Analysis's own
-        (None for an Analysis the source keeps no N column of): a target needs its own N
-        (`_stored_n`). Only these masks are kept, by block, and only for the Analyses a
-        holdout selected; the stored N itself is read once per block for those not yet
-        kept, and dropped."""
-        masks = self._own_n.setdefault(block.block_id, {})
-        wanted = [ai for ai in selected if ai not in masks]
-        if wanted:
-            sizes = self._stored_n(block.alids)
-            for ai in wanted:
-                masks[ai] = (np.isfinite(sizes[ai]) if sizes is not None and ai in sizes
-                             else None)
-        return masks
 
-    def _stored_n(self, alids: list[str | None]) -> dict[int, np.ndarray] | None:
-        """Each `variant_level` Analysis's stored N at the block's rows, before production's
-        reader gives a tag missing N its reference N: a target needs its own."""
-        source = open_store(self.dense)
-        group = source.arrays(mode="r")
-        matched = _match_source_rows(source, alids)
-        return _block_sample_sizes(
-            group, source.manifest.encoding, int(group["z"].shape[0]), matched, len(alids)
-        )
+@dataclass(frozen=True)
+class Fit:
+    """One completion a command asks of a block: its Analyses, rule, holdout scheme (None:
+    nothing hidden) and z scale (`Harness.complete`)."""
+
+    analysis_ids: tuple[str, ...]
+    block_id: str
+    rule: str
+    scheme: str | None
+    z_scale: float = 1.0
+
+
+@dataclass(frozen=True)
+class _BlockObserved:
+    """A block's observed Z and SE, rows by ``columns`` (each Analysis's place), and each of
+    those Analyses' stored N where the source keeps it (None where it keeps no N): what
+    production's reader reads of them (`_make_reader`), read once for every fit."""
+
+    columns: dict[int, int]
+    z: np.ndarray
+    se: np.ndarray
+    n: dict[int, np.ndarray] | None
+
+    def own_n(self, ai: int) -> np.ndarray | None:
+        """The rows holding ``ai``'s own stored N (None: no stored N to require): a target
+        needs its own N (`_stored_n`)."""
+        return None if self.n is None or ai not in self.n else np.isfinite(self.n[ai])
+
+
+@dataclass(frozen=True)
+class _LoadedBlock:
+    eigensystem: tuple[np.ndarray, np.ndarray]
+    observed: _BlockObserved
+
+
+#: Each worker's opened Dense source, by process and path (`_source`).
+_SOURCES: dict[tuple[int, str], tuple[Any, DenseGridReader]] = {}
+
+
+def _source(dense: Path) -> tuple[Any, DenseGridReader]:
+    """The Dense source opened once a process, and its Association Reader."""
+    key = (os.getpid(), str(dense))
+    if key not in _SOURCES:
+        store = open_store(dense)
+        _SOURCES[key] = store, DenseGridReader.open(
+            store.arrays(mode="r"), store.manifest.encoding, source=f"calibration {dense}")
+    return _SOURCES[key]
+
+
+def _read_observed(dense: Path, alids: list[str | None], analyses: list[int]) -> _BlockObserved:
+    """``analyses``' observed Z and SE at a block's rows, read as production's reader reads
+    every Analysis's (`_make_reader`: the rows `_match_source_rows` matches, the cells
+    unjudged through `inspect`), and their stored N from the source's `n` grid as
+    `_block_sample_sizes` reads it, at their columns alone."""
+    store, reader = _source(dense)
+    local, matched = _match_source_rows(store, alids)
+    columns = np.asarray(analyses, dtype=np.int64)
+    z = np.full((len(alids), len(columns)), np.nan, dtype=np.float64)
+    se = np.full((len(alids), len(columns)), np.nan, dtype=np.float64)
+    if local and len(columns):
+        cells = reader.inspect(Cells.cross(np.asarray(matched, dtype=np.int64), columns),
+                               expect_spaces=reader.spaces)
+        # Cross reads come Analysis-major: each column's rows in turn.
+        z[local, :] = np.asarray(cells.z).reshape(len(columns), len(matched)).T
+        se[local, :] = np.asarray(cells.se).reshape(len(columns), len(matched)).T
+    encoding = store.manifest.encoding
+    n: dict[int, np.ndarray] | None = None
+    if encoding.n_grid is not None:
+        group = store.arrays(mode="r")
+        grid = DenseNGrid(group, encoding.n_grid, int(group["z"].shape[0]),
+                          source="the source")
+        held = [int(ai) for ai in grid.analysis_index.tolist() if int(ai) in set(analyses)]
+        sizes = np.full((len(alids), len(held)), np.nan, dtype=np.float64)
+        if local and held:
+            sizes[local, :] = grid.read(np.repeat(matched, len(held)),
+                                        np.tile(held, len(matched))).reshape(len(matched),
+                                                                             len(held))
+        n = {ai: sizes[:, j] for j, ai in enumerate(held)}
+    return _BlockObserved({int(ai): j for j, ai in enumerate(analyses)}, z, se, n)
+
+
+def _observed_reader(
+    observed: _BlockObserved, block_id: str, scoring: Any
+) -> BlockReaderFactory:
+    """Production's reader (`_make_reader`) over a block read once: the Analyses ``scoring``
+    completes, each its Z and SE, with its stored N where the source keeps it
+    (`read_with_sample_sizes`, which gives a tag missing N its reference N)."""
+
+    def read(ai: int) -> ObservedRead:
+        j = observed.columns[ai]
+        if observed.n is None or ai not in observed.n:
+            return observed.z[:, j], observed.se[:, j]
+        return read_with_sample_sizes(ai, block_id, (observed.z[:, j], observed.se[:, j],
+                                                     observed.n[ai]),
+                                      scoring.reference_n, _dense_log)
+
+    def factory(block: LDBlock, alids: list[str | None]) -> tuple[Iterable[int], ObservedReader]:
+        return sorted(scoring.reference_n), read
+
+    return factory
+
+
+def _fit_block(harness: Harness, job: tuple[str, list[Fit]]) -> list[BlockRun]:
+    """One block's fits, in order, on one read of it: its eigensystem (production's,
+    `_capped_eigensystem`) and its observed rows of every Analysis the fits name
+    (`_read_observed`)."""
+    block_id, fits = job
+    blocks, ceded = harness._chromosome(block_id.split("/", 1)[0])
+    block = blocks[block_id]
+    analyses = sorted({harness.analysis_index(a) for f in fits for a in f.analysis_ids})
+    try:
+        eigensystem = _capped_eigensystem(block, harness.store.thresh,
+                                          harness.store.max_components)
+    except (PanelInputChanged, PanelInputUnavailable, CpraPanelError):
+        raise
+    except Exception as exc:
+        raise ValueError(f"LD block {block_id}: its eigensystem did not load ({exc}); its "
+                         "pairs would drop out of every denominator") from exc
+    loaded = _LoadedBlock(eigensystem, _read_observed(harness.dense, block.alids, analyses))
+    gone = ceded.get(block_id, frozenset())
+    return [harness._run(block, gone, [harness.analysis_index(a) for a in f.analysis_ids],
+                         f.rule, f.scheme, f.z_scale, loaded) for f in fits]
 
 
 def _scaled(make_reader: BlockReaderFactory, c: float) -> BlockReaderFactory:
@@ -1571,10 +1689,24 @@ def collect_evidence(
     classes = _classes_of(harness, store["analyses"])
     ids = [a for klass in ("A", "B", "C") for a in store["analyses"][klass]]
     min_cor = harness.store.min_cor
+    # Every fit asked of these blocks, run at once so each block is read once for all.
+    fits: list[Fit] = []
+
+    def asked(analysis_ids: Sequence[str], blocks: Sequence[str], rule: str,
+              scheme: str | None) -> range:
+        start = len(fits)
+        fits.extend(Fit(tuple(analysis_ids), b, rule, scheme) for b in blocks)
+        return range(start, len(fits))
+
+    random_fits = {(rule, scheme): asked(ids, random_blocks, rule, scheme)
+                   for rule in RULES for scheme in SCHEMES}
+    signal_fits = [asked([analysis_id], blocks, rule, scheme)
+                   for analysis_id, blocks in store["blocks"]["S"].items() if signal
+                   for rule in RULES for scheme in SCHEMES]
+    production_fits = asked(ids, random_blocks, "corrected", None)
+    done = harness.fit_all(fits)
     runs: dict[tuple[str, str], list[BlockRun]] = {
-        (rule, scheme): list(harness.complete(ids, random_blocks, rule, scheme))
-        for rule in RULES for scheme in SCHEMES
-    }
+        key: [done[k] for k in ks] for key, ks in random_fits.items()}
     controls = {ai: klass for ai, klass in classes.items() if klass in ("B", "C")}
     compared: dict[str, dict[str, int]] = {}
     for scheme in SCHEMES:
@@ -1593,19 +1725,17 @@ def collect_evidence(
     dropped = 0
     if signal:
         parts = [table]
-        for analysis_id, blocks in store["blocks"]["S"].items():
-            for rule in RULES:
-                for scheme in SCHEMES:
-                    for r in harness.complete([analysis_id], blocks, rule, scheme):
-                        parts.append(target_rows(r, classes, "S", min_cor))
-                        ineligible |= {(r.block.block_id, str(r.scheme), names[ai], n, why)
-                                       for ai, n, why in r.ineligible}
+        for ks in signal_fits:
+            for r in (done[k] for k in ks):
+                parts.append(target_rows(r, classes, "S", min_cor))
+                ineligible |= {(r.block.block_id, str(r.scheme), names[ai], n, why)
+                               for ai, n, why in r.ineligible}
         table = np.concatenate(parts)
     signal_pairs = {harness.analysis_index(a): b for a, b in store["blocks"]["S"].items()}
     if not signal:
         table, dropped = without_signal(table, signal_pairs)
-    production = _production_codes(
-        harness.complete(ids, random_blocks, "corrected", None), set(classes), signal_pairs)
+    production = _production_codes((done[k] for k in production_fits), set(classes),
+                                   signal_pairs)
     return Evidence(table, ineligible, compared, production, dropped)
 
 
@@ -1648,11 +1778,14 @@ def gate_sensitivity(
         raise ValueError("the scales must include 1, the approved model")
     ids = [a for klass in ("A", "B", "C") for a in classes.get(klass, ())]
     klass_of = {harness.analysis_index(a): k for k, members in classes.items() for a in members}
+    # Every scale's fits at once, so each block is read once for all of them.
+    done = harness.fit_all([Fit(tuple(ids), b, "corrected", None, c)
+                            for c in scales for b in block_ids])
     r: dict[float, dict[tuple[str, int], float | None]] = {}
-    for c in scales:
+    for k, c in enumerate(scales):
         r[c] = {
             (run.block.block_id, q.analysis_index): q.pearson_r
-            for run in harness.complete(ids, block_ids, "corrected", None, z_scale=c)
+            for run in done[k * len(block_ids):(k + 1) * len(block_ids)]
             for q in run.result.quality_rows
         }
 

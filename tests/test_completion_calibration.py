@@ -372,18 +372,15 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_floors_and_completes_a
     not the Dense Component's 0.4.
 
     The review's finding: every block visited kept every variable-N Analysis's raw stored N,
-    unmasked runs included, which hold nothing out. An unmasked run reads no stored N; a
-    holdout still takes only rows with their own N, here once `lown`'s cluster-A rows have
-    none."""
+    unmasked runs included, which hold nothing out. A block's stored N is read once, with
+    its Z and SE, at the fitted Analyses' columns alone (`_read_observed`); a holdout takes
+    only rows with their own N, here once `lown`'s cluster-A rows have none."""
     from benchmarks import benchmark_completion_calibration_variable_n as driver
 
     source, panel, production = hybrid_case
     _z_dependent_fit(monkeypatch)
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
-    real_sizes = driver._block_sample_sizes
-
-    def unread(*args: object) -> None:
-        raise AssertionError("an unmasked run read the stored N")
+    real_read = driver._read_observed
 
     with driver.open_harness(store) as harness:
         assert harness.hybrid and harness.floor_source == "recorded"
@@ -391,17 +388,18 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_floors_and_completes_a
         index = {a: harness.analysis_index(a) for a in _HYBRID_IDS}
         reference = {r: {a: harness.plans[r].reference_n.of(i) for a, i in index.items()}
                      for r in driver.RULES}
-        monkeypatch.setattr(driver, "_block_sample_sizes", unread)
         (plain,) = harness.complete(_HYBRID_IDS, harness.block_ids(), "corrected", None)
 
-        def cluster_a_without_n(*args: object) -> dict:
-            sizes = real_sizes(*args)
+        def cluster_a_without_n(*args: Any) -> Any:
+            observed = real_read(*args)
+            assert set(observed.columns) == set(index.values()), "the fitted Analyses alone"
+            sizes = observed.n
             assert sizes is not None and np.isfinite(sizes[index["lown"]][:7]).all(), (
                 "fixture: lown's seven tags carry N")
             sizes[index["lown"]][:5] = np.nan
-            return sizes
+            return observed
 
-        monkeypatch.setattr(driver, "_block_sample_sizes", cluster_a_without_n)
+        monkeypatch.setattr(driver, "_read_observed", cluster_a_without_n)
         harness.min_eligible = 2
         (masked,) = harness.complete(_HYBRID_IDS, harness.block_ids(), "corrected",
                                      "scattered")
@@ -567,7 +565,7 @@ def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
     source, panel, _ = hybrid_case
     _z_dependent_fit(monkeypatch)
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
-    real_reader = driver._make_reader
+    real_reader = driver._observed_reader
     with driver.open_harness(store) as harness:
         harness.min_eligible = 4
         blocks = harness.block_ids()
@@ -579,8 +577,8 @@ def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
         assert len(hidden) == 3 and all(len(rows) == 2 for rows in hidden.values()), (
             "fixture: two of seven hidden each")
 
-        def absurd(task: object) -> BlockReaderFactory:
-            inner = real_reader(task)
+        def absurd(*task: Any) -> BlockReaderFactory:
+            inner = real_reader(*task)
 
             def factory(
                 blk: LDBlock, alids: list[str | None]
@@ -598,7 +596,7 @@ def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
 
             return factory
 
-        monkeypatch.setattr(driver, "_make_reader", absurd)
+        monkeypatch.setattr(driver, "_observed_reader", absurd)
         for rule, expected_n in (("old", 40000), ("corrected", 20000)):
             (a,), (b,) = honest[rule], harness.complete(_HYBRID_IDS, blocks, rule, "scattered")
             assert len(a.result.fills) > 0, "fixture: the masked fit fills"
@@ -3092,7 +3090,7 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
 
     source, panel = _study(tmp_path / "study", genome)
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
-    real_run, real_reader = driver.run_block, driver._make_reader
+    real_loaded, real_reader = driver._complete_loaded_block, driver._observed_reader
     with driver.open_harness(store) as harness:
         harness.min_eligible = 4
         blocks = harness.block_ids()
@@ -3100,19 +3098,20 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
         def attempt() -> list:
             return list(harness.complete(["lown", "flat"], blocks, "corrected", "scattered"))
 
-        monkeypatch.setattr(driver, "run_block", lambda *a, **k: None)
-        with pytest.raises(ValueError, match="did not load"):
-            attempt()
-        monkeypatch.setattr(driver, "run_block",
+        with monkeypatch.context() as unloaded:
+            unloaded.setattr(driver, "_capped_eigensystem", lambda *a: 1 / 0)
+            with pytest.raises(ValueError, match="eigensystem did not load"):
+                attempt()
+        monkeypatch.setattr(driver, "_complete_loaded_block",
                             lambda *a, **k: BlockCompletionResult(blocks[0], []))
-        with pytest.raises(ValueError, match="eigensystem"):
-            attempt()
-        monkeypatch.setattr(driver, "run_block", real_run)
-        monkeypatch.setattr(driver, "_make_reader", lambda task: (
-            lambda block, alids: ([0], real_reader(task)(block, alids)[1])))
         with pytest.raises(ValueError, match="no completion row"):
             attempt()
-        monkeypatch.setattr(driver, "_make_reader", real_reader)
+        monkeypatch.setattr(driver, "_complete_loaded_block", real_loaded)
+        monkeypatch.setattr(driver, "_observed_reader", lambda *task: (
+            lambda block, alids: ([0], real_reader(*task)(block, alids)[1])))
+        with pytest.raises(ValueError, match="no completion row"):
+            attempt()
+        monkeypatch.setattr(driver, "_observed_reader", real_reader)
         calls: list[int] = []
         real_fit = driver.impute.elastic_net_impute
 
@@ -3151,16 +3150,21 @@ def _completion_reader_peaks(
 ) -> dict[str, dict[str, float]]:
     """Each Analysis's peak |z| by block, read as the signal stratum first read it: one
     process, through the completion's reader (`make_reader`, every plane)."""
-    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.layouts.dense.complete import _BlockTask, _make_reader
 
     index = {a: harness.analysis_index(a) for a in ids}
     peaks: dict[str, dict[str, float]] = {a: {} for a in ids}
     for block_id in blocks:
         chromosome, ceded = harness._chromosome(block_id.split("/", 1)[0])
         block = chromosome[block_id]
-        task = harness._task(block, ceded.get(block_id, frozenset()), list(index.values()),
-                             "corrected")
-        _, read = driver._make_reader(task)(block, block.alids)
+        task = _BlockTask(
+            tsv_path=block.tsv_path, source_path=harness.dense, min_cor=harness.store.min_cor,
+            thresh=harness.store.thresh, checkpoint_path=Path("/nonexistent"), placement=None,
+            ceded=ceded.get(block_id, frozenset()),
+            scoring=harness.plans["corrected"].block(block_id, list(index.values())),
+            max_components=harness.store.max_components, panel=harness.bound.opened,
+        )
+        _, read = _make_reader(task)(block, block.alids)
         for analysis_id, ai in index.items():
             z = read(ai)[0]
             if np.isfinite(z).any():
@@ -3191,7 +3195,7 @@ def _assert_peaks_split_and_read_z_alone(
     jobs.REAL["block_peaks"] = driver._block_peaks
 
     def every_plane(*args: object) -> None:
-        raise AssertionError("the peaks were read through the completion's reader")
+        raise AssertionError("the peaks were read through the fits' reader")
 
     with driver.open_harness(dataclasses.replace(store, ld_dir=panel)) as harness:
         ids = sorted(harness._index)
@@ -3200,7 +3204,7 @@ def _assert_peaks_split_and_read_z_alone(
         assert len(blocks) == 2 and sum(map(len, reference.values())) >= 2, "fixture: peaks"
         drawn = driver.make_plan_store(harness, rule, protocol, 1)
         with monkeypatch.context() as patched:
-            patched.setattr(driver, "_make_reader", every_plane)
+            patched.setattr(driver, "_read_observed", every_plane)
             for workers in (1, 2):
                 if workers == 2:
                     patched.setattr(driver, "_block_peaks", functools.partial(
@@ -3210,6 +3214,54 @@ def _assert_peaks_split_and_read_z_alone(
                 assert driver.make_plan_store(harness, rule, protocol, 1) == drawn, workers
     split = {int(p.name) for p in pids.iterdir()}
     assert len(split) >= 2 and os.getpid() not in split, split
+
+
+def _assert_each_cell_read_once(
+    harness: Any, entry: dict, protocol: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`evaluate` and `zscale` each decode every block's Z, SE and EAF cells once, whatever
+    the rules, schemes, production counts and scales that fit it, and only at the Analyses
+    the plan selects: the reviews counted 5 and 4 decodes of the random block. Run over two
+    workers, each gives the one process's result."""
+    from collections import Counter
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.store_reader.associations import DenseGridReader
+
+    selected = {harness.analysis_index(a) for k in "ABC" for a in entry["analyses"][k]}
+    real = DenseGridReader.inspect
+    read: Counter[tuple[int, int]] = Counter()
+
+    def counting(self: Any, cells: Any, **kwargs: Any) -> Any:
+        columns = range(self.n_analyses) if cells.ai is None else cells.ai.tolist()
+        read.update((int(r), int(c)) for r in cells.vi.tolist() for c in columns)
+        return real(self, cells, **kwargs)
+
+    def evaluate() -> dict:
+        return driver.evaluate_store(harness, entry, protocol.tolerances, seed=protocol.seed,
+                                     inputs_approved=True,
+                                     extension_blocks=protocol.extension_blocks)
+
+    def zscale() -> dict:
+        return driver.gate_sensitivity(harness, entry["analyses"], entry["blocks"]["R"],
+                                       [0.5, 1.0, 1.83, 3.0])
+
+    once: dict[str, dict] = {}
+    for name, command in (("evaluate", evaluate), ("zscale", zscale)):
+        read.clear()
+        with monkeypatch.context() as patched:
+            patched.setattr(DenseGridReader, "inspect", counting)
+            once[name] = command()
+        assert read, f"fixture: {name} reads cells"
+        assert {c for _, c in read} <= selected, f"{name} read unselected Analyses"
+        twice = {cell: n for cell, n in read.items() if n > 1}
+        assert not twice, f"{name} read {len(twice)} cells more than once, up to " \
+                          f"{max(twice.values())} times"
+    harness.workers = 2
+    try:
+        assert evaluate() == once["evaluate"] and zscale() == once["zscale"], "over workers"
+    finally:
+        harness.workers = 1
 
 
 def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
@@ -3238,6 +3290,7 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
         assert entry["frozen"]["lown"]["observed_maf_floor"] is not None, "fixture: a floor"
         assert entry["analyses"] == {"A": ["lown"], "B": ["even"], "C": ["flat"]}
         driver.verify_store(harness, entry, rule, protocol, 1)
+        _assert_each_cell_read_once(harness, entry, protocol, monkeypatch)
 
         def swap(e: dict) -> None:
             e["analyses"].update(B=["flat"], C=["even"])
