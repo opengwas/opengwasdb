@@ -748,6 +748,13 @@ def open_harness(
         yield harness
 
 
+def _workers(args: argparse.Namespace) -> int:
+    """The command's ``--workers``, at least one process."""
+    if args.workers < 1:
+        raise PlanRefused(f"--workers {args.workers}: give at least one process")
+    return int(args.workers)
+
+
 def _contiguous_runs(items: Sequence[str], parts: int) -> list[tuple[str, ...]]:
     """``items`` cut, in order, into at most ``parts`` contiguous runs of near-equal size:
     a worker's blocks lie together in the genome, and so in the grid's rows."""
@@ -2569,7 +2576,7 @@ def make_plan_store(
         "ancestry": store.ancestry, "byte_genome": str(store.byte_genome),
         "max_components": store.max_components, "min_cor": store.min_cor,
         "thresh": store.thresh, "approved": False,
-        "inputs": input_digests(store.root, store.byte_genome),
+        "inputs": input_digests(store.root, store.byte_genome, harness.workers),
         "panel_digest": harness.bound.opened.digest,
         "floors": {"source": harness.floor_source,
                    "values": [list(pair) for pair in harness.floors.texts()]},
@@ -2625,12 +2632,15 @@ def _store_input(label: str, paths: Mapping[str, Any], rule: StoreProtocol) -> S
 
 
 @contextmanager
-def _verified(entry: Mapping[str, Any], protocol: Protocol) -> Iterator[Harness]:
-    """A plan's Store opened and verified against the plan (`verify_store`)."""
+def _verified(
+    entry: Mapping[str, Any], protocol: Protocol, workers: int = 1
+) -> Iterator[Harness]:
+    """A plan's Store opened and verified against the plan (`verify_store`), its passes
+    (the redrawn peaks, the content hashes) split over ``workers``."""
     label = entry["label"]
     rule = protocol.stores[label]
     with open_harness(_store_input(label, entry, rule), planned=entry,
-                      derive=False) as harness:
+                      derive=False, workers=workers) as harness:
         verify_store(harness, entry, rule, protocol, _store_no(protocol, label))
         harness.min_eligible = protocol.min_eligible
         yield harness
@@ -2672,7 +2682,7 @@ def evaluate_stores(
 
 
 def evaluate_planned_store(
-    entry: Mapping[str, Any], protocol: Protocol, engine_rev: str
+    entry: Mapping[str, Any], protocol: Protocol, engine_rev: str, workers: int = 1
 ) -> dict[str, Any]:
     """One Store of a plan, opened and verified against it (`_verified`) and evaluated
     (`evaluate_store`): the job `evaluate_stores` runs in each Store's own process. That
@@ -2684,7 +2694,7 @@ def evaluate_planned_store(
         raise PlanRefused(
             f"{entry['label']}: its process runs engine revision {running}, not the plan's "
             f"{engine_rev}: the checkout or environment changed after the run began")
-    with _verified(entry, protocol) as harness:
+    with _verified(entry, protocol, workers) as harness:
         return evaluate_store(harness, entry, protocol.tolerances, seed=protocol.seed,
                               inputs_approved=True, extension_blocks=protocol.extension_blocks)
 
@@ -2702,7 +2712,7 @@ def _evaluate(
         partial({**body, "tolerances": tol.to_dict(), **bound})
 
     job = functools.partial(evaluate_planned_store, protocol=protocol,
-                            engine_rev=plan["engine_rev"])
+                            engine_rev=plan["engine_rev"], workers=_workers(args))
     out = evaluate_stores(plan["stores"], job, protocol.store_hours, written)
     return {**out, "tolerances": tol.to_dict(), **bound}
 
@@ -2723,7 +2733,7 @@ def _zscale(args: argparse.Namespace, protocol: Protocol,
     out: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result",
                            **_approved(plan, "plan")}
     for entry in plan["stores"]:
-        with _verified(entry, protocol) as harness:
+        with _verified(entry, protocol, _workers(args)) as harness:
             out[entry["label"]] = gate_sensitivity(harness, entry["analyses"],
                                                    entry["blocks"]["R"], scales)
     return out
@@ -2855,8 +2865,6 @@ def _plan(args: argparse.Namespace, protocol: Protocol,
     drawn under ``protocol`` at a committed engine revision ``rev``."""
     if not rev or rev.endswith("-dirty"):
         raise PlanRefused(f"engine revision {rev or 'unknown'}: draw a plan at a commit")
-    if args.workers < 1:
-        raise PlanRefused(f"--workers {args.workers}: give at least one process")
     given = json.loads(Path(args.stores).read_text())
     require_coverage([paths["label"] for paths in given["stores"]], protocol)
     guard(_plan_inputs(args.stores, given["stores"]))
@@ -2864,7 +2872,7 @@ def _plan(args: argparse.Namespace, protocol: Protocol,
     for paths in given["stores"]:
         label = paths["label"]
         rule = protocol.stores[label]
-        with open_harness(_store_input(label, paths, rule), workers=args.workers) as harness:
+        with open_harness(_store_input(label, paths, rule), workers=_workers(args)) as harness:
             stores.append(make_plan_store(harness, rule, protocol, _store_no(protocol, label)))
     return {
         "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
@@ -3022,12 +3030,15 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
     plan = sub.add_parser("plan", help="draw an unapproved plan under the protocol")
     plan.add_argument("--stores", type=Path, required=True,
                       help="JSON: {stores: [{label, root, ld_dir, byte_genome}]}")
-    plan.add_argument("--workers", type=int, required=True,
-                      help="processes deriving the floors of a release that records none")
     for name in ("evaluate", "zscale"):
         p = sub.add_parser(name)
         p.add_argument("--plan", type=Path, required=True)
         p.add_argument("--plan-sha256", required=True)
+    for name in ("plan", "evaluate", "zscale"):
+        sub.choices[name].add_argument(
+            "--workers", type=int, required=True,
+            help="processes a pass over a release splits across: its band pass, peaks and "
+                 "content hashes")
     sub.choices["zscale"].add_argument("--scales", default="0.5,1,1.83,3")
     replay = sub.add_parser("replay-inputs",
                             help="record a replay's inputs, unapproved (protocol §9)")

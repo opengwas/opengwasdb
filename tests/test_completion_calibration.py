@@ -1646,11 +1646,18 @@ def test_engine_revision_names_the_package_actually_imported(
 
 
 def test_the_release_digest_binds_linked_directories_and_refuses_a_loop(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The review's repro: a linked `data.zarr` was skipped, so its content was unbound. It
-    is followed and bound; a link back into the release is refused, never walked."""
+    is followed and bound; a link back into the release is refused, never walked. Hashed
+    file by file across two workers, both of which take files, the digest is the one
+    process's, each file's path, size and sha256 as `files_sha256` binds them."""
+    import functools
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import _variable_n_plan as plan
     from benchmarks._variable_n_plan import PlanRefused, release_digest
+    from opengwasdb.model.digests import compute_file_sha256, files_sha256
 
     root, elsewhere = tmp_path / "release", tmp_path / "planes"
     root.mkdir()
@@ -1659,6 +1666,18 @@ def test_the_release_digest_binds_linked_directories_and_refuses_a_loop(
     (elsewhere / "z").write_bytes(b"1")
     (root / "data.zarr").symlink_to(elsewhere, target_is_directory=True)
     before = release_digest(root)
+    assert before == files_sha256(sorted(
+        (name, (root / name).stat().st_size, compute_file_sha256(root / name))
+        for name in ("manifest.json", "data.zarr/z")))
+    pids = tmp_path / "digest-workers"
+    pids.mkdir()
+    jobs.REAL["file_entry"] = plan._file_entry
+    with monkeypatch.context() as patched:
+        patched.setattr(plan, "_file_entry", functools.partial(
+            jobs.split_across_workers, str(pids), "file_entry"))
+        assert release_digest(root, workers=2) == before
+    split = {int(p.name) for p in pids.iterdir()}
+    assert len(split) == 2 and os.getpid() not in split, split
     (elsewhere / "z").write_bytes(b"2")
     assert release_digest(root) != before
     (elsewhere / "back").symlink_to(root, target_is_directory=True)
@@ -3361,7 +3380,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
 
     def evaluate(*extra: str) -> dict:
         digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
-        main(["evaluate", "--plan", str(plan_path), "--plan-sha256", digest,
+        main(["evaluate", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", digest,
               "--out", str(out), *extra])
         return json.loads(out.read_text())
 
@@ -3372,7 +3391,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     plan_path.write_text(json.dumps({**plan, "stores": [entry], "approval": approval}))
     approved = hashlib.sha256(plan_path.read_bytes()).hexdigest()
     for command in ("evaluate", "zscale"):
-        refused_outputs([command, "--plan", str(plan_path), "--plan-sha256", approved],
+        refused_outputs([command, "--workers", "1", "--plan", str(plan_path), "--plan-sha256", approved],
                         [plan_path, genome, *inside], [plan_path, genome])
     held = tmp_path / "held"
     held.mkdir()
@@ -3381,7 +3400,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     report.chmod(0o400)
     with monkeypatch.context() as m:
         m.setattr(driver, "evaluate_stores", unopened)
-        argv = ["evaluate", "--plan", str(plan_path), "--plan-sha256", approved,
+        argv = ["evaluate", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", approved,
                 "--out", str(report)]
         with pytest.raises(PermissionError):
             main(argv)
@@ -3452,7 +3471,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
 
     zout = tmp_path / "zscale.json"
     digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
-    main(["zscale", "--plan", str(plan_path), "--plan-sha256", digest, "--scales", "1,3",
+    main(["zscale", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", digest, "--scales", "1,3",
           "--out", str(zout)])
     z = json.loads(zout.read_text())["EUR"]
     assert z["pairs"] == 3 and set(z["by_class"]) == {"A", "B", "C"}
@@ -3701,7 +3720,7 @@ def _run_record_cli(
     before = os.umask(umask)
     try:
         with contextlib.ExitStack() as stack:
-            driver.main(["evaluate", "--plan", str(tmp_path / "plan.json"),
+            driver.main(["evaluate", "--workers", "2", "--plan", str(tmp_path / "plan.json"),
                          "--plan-sha256", "0" * 64, "--out", str(out)], protocol)
     finally:
         left = os.umask(before)
