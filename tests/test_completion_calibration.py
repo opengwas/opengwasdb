@@ -3391,7 +3391,8 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     plan_path.write_text(json.dumps({**plan, "stores": [entry], "approval": approval}))
     approved = hashlib.sha256(plan_path.read_bytes()).hexdigest()
     for command in ("evaluate", "zscale"):
-        refused_outputs([command, "--workers", "1", "--plan", str(plan_path), "--plan-sha256", approved],
+        refused_outputs([command, "--workers", "1", "--plan", str(plan_path),
+                         "--plan-sha256", approved],
                         [plan_path, genome, *inside], [plan_path, genome])
     held = tmp_path / "held"
     held.mkdir()
@@ -3471,7 +3472,8 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
 
     zout = tmp_path / "zscale.json"
     digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
-    main(["zscale", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", digest, "--scales", "1,3",
+    main(["zscale", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", digest,
+          "--scales", "1,3",
           "--out", str(zout)])
     z = json.loads(zout.read_text())["EUR"]
     assert z["pairs"] == 3 and set(z["by_class"]) == {"A", "B", "C"}
