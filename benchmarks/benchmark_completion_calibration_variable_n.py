@@ -436,7 +436,7 @@ class Harness:
         reader gives a tag missing N its reference N: a target needs its own."""
         source = open_store(self.dense)
         group = source.arrays(mode="r")
-        matched = _match_source_rows(self.dense, alids)
+        matched = _match_source_rows(source, alids)
         return _block_sample_sizes(
             group, source.manifest.encoding, int(group["z"].shape[0]), matched, len(alids)
         )

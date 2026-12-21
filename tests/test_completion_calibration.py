@@ -499,7 +499,8 @@ def test_from_the_release_files_on_hidden_values_reach_no_fill_but_fixed_metadat
     (run,) = honest["corrected"]
     hidden = {h.analysis_index: h.rows for h in run.held}
     assert len(hidden) == 3, "fixture: every Analysis has targets"
-    local, src = driver._match_source_rows(dense_component_path(source), run.block.alids)
+    local, src = driver._match_source_rows(open_store(dense_component_path(source)),
+                                           run.block.alids)
     to_source = dict(zip(local, src, strict=True))
 
     def rewritten(name: str, n_value: int) -> Path:
@@ -575,9 +576,10 @@ def replay_releases(genome: Path, tmp_path_factory: pytest.TempPathFactory
         with pytest.MonkeyPatch.context() as patch:
             _scale_gated_fit(patch)
             if rule == "old":
+                # No largest stored N in either component: the Dense grid's, and the
+                # Overflow's, taken in its one decode since #593.
                 patch.setattr(dense_complete, "grid_largest_sample_sizes", lambda *a, **k: {})
-                patch.setattr(hybrid_complete, "sequence_largest_sample_sizes",
-                              lambda *a, **k: {})
+                patch.setattr(hybrid_complete.LargestSampleSizes, "sizes", lambda self: {})
             out[rule] = tmp / f"{rule}.opengwasdb"
             hybrid_complete.complete_hybrid_store(
                 source, out[rule], PanelSource(str(panel), "EUR"), byte_genome=genome,
