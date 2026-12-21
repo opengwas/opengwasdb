@@ -2,8 +2,9 @@
 the product").
 
 A pass over a Store reads each plane once, a band of rows at a time, and hands each band to
-every consumer that needs it; its bands run across spawned workers (`spawned_map`, ADR
-0056), and a worker holds one band, never a plane. This module owns that shape:
+every consumer that needs it; its bands run across the builders' fork pool (`ordered_map`,
+ADR 0056: zarr's codec pipeline keeps one worker, so a forked child is safe), and a worker
+holds one band, never a plane. This module owns that shape:
 
 - `grid_bands` cuts a grid's rows into bands under the decoded-band budget
   (`encoding.banding.band_rows`, the budget validation and the Top-Hit scan read), at
@@ -15,8 +16,9 @@ every consumer that needs it; its bands run across spawned workers (`spawned_map
 - `banded_pass` runs a `BandWork`'s bands across the workers, sized against memory
   (`encoding.memory.pool_workers`), and yields each band's result in band order.
 
-A `BandWork` is picklable: each worker receives it once, opens what it reads for itself on
-its first band (`OpensOnce.opened`), and keeps that for every band it is given. Its consumers are
+A `BandWork` reaches the forked workers by inheritance (`ordered_map`'s ``shared``), never
+pickled; each process opens what it reads for itself on its first band
+(`OpensOnce.opened`), and keeps that for every band it is given. Its consumers are
 whatever its `band` computes from the one read; it returns what the parent folds, which
 should be small. The splice proof's cell comparison and its count of the dropped
 Analyses' imputation failures are the first passes on it (`layouts.hybrid.splice_cells`,
@@ -25,12 +27,13 @@ Analyses' imputation failures are the first passes on it (`layouts.hybrid.splice
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Protocol, TypeVar
 
 import numpy as np
 
-from opengwasdb.build.ordered_pool import spawned_map
+from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.encoding.banding import band_rows
 from opengwasdb.encoding.memory import pool_workers
 
@@ -105,30 +108,43 @@ def banded_pass(
     result_bytes: int = 0,
 ) -> Iterator[R]:
     """``work.band`` of each of ``bands``, in band order, across up to ``n_workers``
-    spawned workers: as many as memory holds at ``band_bytes`` a band in a worker and
+    forked workers: as many as memory holds at ``band_bytes`` a band in a worker and
     ``result_bytes`` a result in the parent (`pool_workers`), and never more than there are
     bands. One worker runs the bands here, in this process."""
     workers = pool_workers(
         n_workers, band_bytes, what=what, unit=f"band of {what}", units=len(bands),
         result_bytes=result_bytes,
     )
-    return spawned_map(_run_band, bands, workers, shared=work)
+    return ordered_map(_run_band, bands, workers, shared=work)
+
+
+#: zarr's gap between two byte ranges of a shard that it reads as one, in a band's reads: 0.
+#: A shard's inner chunks are stored in Morton order, so a band's chunks are not contiguous
+#: in its shard, and zarr's default (1 MiB) reads the other bands' chunks between them as
+#: well: a band of half a shard's rows read 1.5 times its bytes on the test grid, and each
+#: such chunk is read again by its own band (#599).
+BAND_COALESCE_GAP_BYTES = 0
 
 
 def _run_band(work: BandWork[R], band: tuple[int, int]) -> R:
-    return work.band(*band)
+    """One band, its reads (and its process's opens) cut to the chunks it holds."""
+    import zarr
+
+    with zarr.config.set({"array.sharding_coalesce_max_gap_bytes": BAND_COALESCE_GAP_BYTES}):
+        return work.band(*band)
 
 
 class OpensOnce:
     """A `BandWork`'s base: what it reads, opened once in each process that runs it
-    (`opened`) and never pickled, so a spawned worker opens its own."""
+    (`opened`). A forked worker opens its own, never reading through the handles of the
+    process it was forked from (ADR 0056; validation's band read does the same)."""
 
     def opened(self, open_: Callable[[], Any]) -> Any:
         """``open_()``, called on this process's first band and kept for the rest."""
-        held = self.__dict__.get("_opened")
-        if held is None:
+        pid, held = self.__dict__.get("_opened", (None, None))
+        if pid != os.getpid():
             held = open_()
-            object.__setattr__(self, "_opened", held)
+            object.__setattr__(self, "_opened", (os.getpid(), held))
         return held
 
     def __getstate__(self) -> dict[str, Any]:
