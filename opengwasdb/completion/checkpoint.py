@@ -77,7 +77,12 @@ def is_long(encoded: bytes) -> bool:
 #: **4** (#557): every fill carries its ``uint8`` r2_pred code (``f_r2``). A
 #: format-3 checkpoint holds none, and nothing in it says what a fill's code
 #: would have been, so it is refused rather than read with a made-up code.
-CHECKPOINT_FORMAT = 4
+#:
+#: **5** (#599): a record names its block row (``{prefix}_local``, ``int32``), and the
+#: block's ALIDs are held once (``b_alid``, `block_key_arrays`). Format 4 held a 64-byte
+#: ALID per fill: 77 bytes a fill, ~605 GB of checkpoints for OGS-00011, and a binary
+#: search of the axis's ALIDs per fill to merge them. A format-4 checkpoint is refused.
+CHECKPOINT_FORMAT = 5
 
 #: Format 5 stores the prepared CPRA keys separately from other block metadata.
 #: Format 4 could settle indels through a stale cached table and subtract rounded
@@ -98,7 +103,10 @@ CHECKPOINT_FORMAT = 4
 #: fitted, scored and scaled at the largest N it stores, not at its `sample_size`. A format-8
 #: checkpoint's fills of such an Analysis are at its `sample_size`, which its table still
 #: records, so nothing in the checkpoint tells them apart: it is refused.
-CPRA_CHECKPOINT_FORMAT = 9
+#: Format 10 (#599): records are keyed by block row and the block's keys are held once, as
+#: format 5 of a 0.3 checkpoint (`CHECKPOINT_FORMAT`); a format-9 checkpoint keys each fill
+#: by a 64-byte ALID, which this version no longer reads, so it is refused.
+CPRA_CHECKPOINT_FORMAT = 10
 
 #: Why a resume refuses each earlier CPRA checkpoint format, by the format found.
 _OLDER_CPRA_FORMATS = {
@@ -107,6 +115,8 @@ _OLDER_CPRA_FORMATS = {
     6: "its fills' r2_pred was scored on the 95% basis, not on the components the fit kept",
     7: "its fills were fitted without each tag's per-variant N, and its rows record no "
     "n_observed or scoring method",
+    8: "its fills of an Analysis that keeps per-variant N were fitted at its sample_size",
+    9: "it keys each fill by a 64-byte ALID, not by its block row",
 }
 PREPARED_PANEL_DIR = "cpra-panel"
 
@@ -642,7 +652,8 @@ def require_current_checkpoints(
         reason = (
             "an older package wrote them, before a variant two LD blocks share had one owner "
             "(ADR 0072), before an ALID over 64 bytes was kept whole (#361) or before every "
-            "fill carried its r2_pred code (#557)"
+            "fill carried its r2_pred code (#557), or before a fill was keyed by its block "
+            "row (#599)"
             if format_version == CHECKPOINT_FORMAT
             else "they lack the current CPRA checkpoint format"
         )
@@ -744,6 +755,7 @@ def write_block_checkpoint(
         "format": np.array([format_version], dtype=np.int32),
         "block_id": np.array([result.block_id]),
         **_quality_arrays(result.quality_rows, floored=result.floored),
+        **block_key_arrays(result.alids),
         **_fill_arrays(result),
         **_skip_arrays(result),
     }
@@ -830,9 +842,21 @@ def split_alids(alids: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarra
     return short, np.array(at, dtype=np.int64), long_
 
 
+#: A record's block row in a checkpoint: a block has far fewer rows than ``int32`` holds.
+LOCAL_DTYPE = np.int32
+
+
+def block_key_arrays(alids: list[str | None]) -> dict[str, np.ndarray]:
+    """The block's key at each of its rows, held once (``b_alid``, ``b_long_at``,
+    ``b_long_alid``, as `split_alids` splits them; an empty key where a row names none):
+    every record names its row of these (``{prefix}_local``), never a key of its own."""
+    short, long_at, long_ = split_alids(alid or "" for alid in alids)
+    return {"b_alid": short, "b_long_at": long_at, "b_long_alid": long_}
+
+
 def _fill_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
     return {
-        **_alid_arrays(result.alids, result.fills["local_index"], "f"),
+        "f_local": _local(result.fills["local_index"], result.alids),
         "f_ai": result.fills["analysis_index"],
         "f_z": result.fills["z"].astype(np.float32),
         "f_se": result.fills["se"].astype(np.float32),
@@ -845,37 +869,19 @@ def _skip_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
     each owned position's judged MAF (``p_``); nothing for a 0.3 result."""
     arrays: dict[str, np.ndarray] = {}
     if result.skips is not None:
-        arrays |= _alid_arrays(result.alids, result.skips["local_index"], "s")
+        arrays["s_local"] = _local(result.skips["local_index"], result.alids)
         arrays["s_ai"] = result.skips["analysis_index"]
     if result.owned is not None:
-        arrays |= _alid_arrays(result.alids, result.owned.local_index, "p")
+        arrays["p_local"] = _local(result.owned.local_index, result.alids)
         arrays["p_maf"] = result.owned.maf
     return arrays
 
 
-def _alid_arrays(
-    alids: list[str | None], local: np.ndarray, prefix: str
-) -> dict[str, np.ndarray]:
-    """The ALID of each of ``local`` (block positions), as ``{prefix}_alid``,
-    ``{prefix}_long_at`` and ``{prefix}_long_alid``."""
-    # Encode once per panel row. Gather by integer index for every fill, keeping
-    # long ALIDs out of the fixed-width array exactly as format 3 requires.
-    short, long_at, long_ = split_alids(alid or "" for alid in alids)
-    long_slot = np.full(len(short), -1, dtype=np.int64)
-    long_slot[long_at] = np.arange(len(long_at))
-    selected = long_slot[local]
-    fill_long_at = np.flatnonzero(selected >= 0)
-    long_indices = selected[fill_long_at]
-    # Determine the filled-only width before gathering: the block's longest
-    # ALID may be unfilled, and an intermediate at that width can be enormous.
-    lengths = np.char.str_len(long_)
-    width = int(lengths[long_indices].max()) if len(long_indices) else 1
-    # Narrow the small panel array first, not the per-fill array. Every selected
-    # ALID fits this width; only unselected scratch entries can be shortened.
-    # np.take(out=...) still allocates at its input dtype before the output cast.
-    fill_long = long_.astype(f"S{width}")[long_indices]
-    return {
-        f"{prefix}_alid": short[local],
-        f"{prefix}_long_at": fill_long_at,
-        f"{prefix}_long_alid": fill_long,
-    }
+def _local(local: np.ndarray, alids: list[str | None]) -> np.ndarray:
+    """Records' block rows as `LOCAL_DTYPE`, each a row of the block's keys."""
+    rows = np.asarray(local, dtype=np.int64)
+    if len(rows) and (rows.min() < 0 or rows.max() >= len(alids)):
+        raise AssertionError(
+            f"a record names block row {int(rows.max())} of a block of {len(alids)} rows"
+        )
+    return rows.astype(LOCAL_DTYPE)

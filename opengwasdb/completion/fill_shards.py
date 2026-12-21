@@ -1,7 +1,8 @@
 """Completion's fill shards and its duplicate rule, shared by Dense and Ragged.
 
-A block checkpoint records each fill by ALID, because the union variant axis is
-built by the parent. Phase 3 resolves those ALIDs to axis rows once and writes
+A block checkpoint records each fill by its block row, and its block's ALIDs once, because
+the union variant axis is built by the parent. Phase 3 resolves the block's ALIDs to axis
+rows once a block, gathers each fill's, and writes
 each fill as a compact ``(row, analysis, z, se, r2_code)`` record to a shard file on
 disk, so it never holds every fill of every block in memory (1954e5d; issue
 #424). The layouts differ only in the key a fill is sharded by, the unit each
@@ -110,11 +111,18 @@ class UnionMap(NamedTuple):
 
     def resolve(self, d: Any, prefix: str = "f") -> np.ndarray:
         """The union row of each fill of one checkpoint (or each of its records ``prefix``
-        names, `checkpoint._alid_arrays`), ``-1`` where no row has its ALID."""
-        short: np.ndarray = d[f"{prefix}_alid"]
-        rows = _lookup(self.alids, self.rows, short)
-        long_at: np.ndarray = d[f"{prefix}_long_at"]
-        rows[long_at] = _lookup(self.long_alids, self.long_rows, d[f"{prefix}_long_alid"])
+        names), ``-1`` where no row has its ALID: its block row (``{prefix}_local``) of the
+        block's keys, each resolved once (`block_rows`), never once a record (#599)."""
+        local: np.ndarray = d[f"{prefix}_local"]
+        rows: np.ndarray = self.block_rows(d)[local]
+        return rows
+
+    def block_rows(self, d: Any) -> np.ndarray:
+        """The union row of each row of one checkpoint's block (`checkpoint.block_key_arrays`),
+        ``-1`` where no row has its ALID (or the row names none)."""
+        rows = _lookup(self.alids, self.rows, d["b_alid"])
+        long_at: np.ndarray = d["b_long_at"]
+        rows[long_at] = _lookup(self.long_alids, self.long_rows, d["b_long_alid"])
         return rows
 
 
@@ -199,19 +207,17 @@ def insert_completion_quality_batch(db: Any, batch: list[_QualityRow]) -> None:
 
 
 #: What one checkpoint's resolution holds beside the fork's floor
-#: (`FORK_FLOOR_BYTES`, which `pool_workers` adds): per byte of checkpoint
-#: about 3.3 more. A fill is 77 bytes on disk (its 64-byte ALID, its
-#: Analysis, z, SE and r2_pred code), loaded whole; the lookup gathers an ALID
-#: and three `int64`s a fill (89 bytes), the resolved fills and their shard key
-#: take 41, and pickling them back to the parent 50. Rounded up to 4 (#321): on an
-#: 8-band slice of OGS-00009, whose largest checkpoint is 1.64 GB, the budget
-#: is 6.83 GB and its merge workers held at most 4.57 GB private.
-_RESOLVE_BYTES_PER_CHECKPOINT_BYTE = 4
+#: (`FORK_FLOOR_BYTES`, which `pool_workers` adds), per byte of checkpoint. A fill is
+#: 17 bytes on disk since #599 (its block row, Analysis, z, SE and r2_pred code), loaded
+#: whole; the gather of its row and the mask take 9, the resolved fills (rows narrowed
+#: to `int32`) and their shard key 25, and pickling them back to the parent 50: about
+#: 101 bytes a fill, under 6 per byte of checkpoint. Rounded up to 7.
+_RESOLVE_BYTES_PER_CHECKPOINT_BYTE = 7
 #: What the parent holds of one checkpoint's result until it appends it: 25
 #: bytes a fill of records and shard key, pickled and unpickled, against the
-#: 77 a fill takes in the checkpoint.
+#: 17 a fill takes in the checkpoint.
 _RESULT_BYTES_PER_FILL = 50
-_CHECKPOINT_BYTES_PER_FILL = 77
+_CHECKPOINT_BYTES_PER_FILL = 17
 
 
 def resolve_unit_bytes(largest_checkpoint: int) -> int:
@@ -265,7 +271,7 @@ def _require_r2_codes(d: Any, ckpt: Path) -> None:
     narrowed: 257 would read as 1."""
     if "f_r2" not in d.files:
         raise ValueError(f"{ckpt} holds no f_r2: its fills carry no r2_pred code")
-    codes, fills = d["f_r2"], d["f_alid"]
+    codes, fills = d["f_r2"], d["f_local"]
     if codes.dtype != np.uint8:
         raise ValueError(f"{ckpt}: f_r2 is {codes.dtype}, not uint8")
     if codes.shape != fills.shape:
@@ -470,8 +476,7 @@ def _resolved_fills(
 ) -> _Fills | None:
     """One checkpoint's fills as ``(rows, ai, z, se, r2_code)``: each ALID resolved to its
     union row, those no row names and the filtered-out Analyses' dropped."""
-    f_alid = d["f_alid"]
-    if not len(f_alid):
+    if not len(d["f_local"]):
         return None
 
     resolved = union.resolve(d)

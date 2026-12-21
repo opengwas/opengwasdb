@@ -812,12 +812,15 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
     """Format 4 settled indels through a stale table; format 5's fills carry no
     r2_code (#557); format 6's were scored on the 95% basis, not the components the fit
     kept (#579); format 7's were fitted without each tag's per-variant N and its rows
-    count no `n_observed` (#587). A resume refuses each, naming the format it found."""
+    count no `n_observed` (#587); format 8's were fitted at an Analysis's sample_size where
+    it keeps N (#587); format 9 keyed each fill by a 64-byte ALID (#599). A resume refuses
+    each, naming the format it found."""
     path = checkpoint / "build_params.json"
     original = path.read_bytes()
     for old, why in (
         (4, "stale cached table"), (5, "no r2_pred code"), (6, "95% basis"),
-        (7, "fitted without each tag's per-variant N"),
+        (7, "fitted without each tag's per-variant N"), (8, "fitted at its sample_size"),
+        (9, "64-byte ALID"),
     ):
         path.write_text(json.dumps({**params, "checkpoint_format": old}))
         before = _checkpoint_bytes(checkpoint)
