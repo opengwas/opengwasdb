@@ -133,28 +133,30 @@ def _segment(ragged: Any, offsets: np.ndarray, analysis: int) -> np.ndarray:
     return np.asarray(ragged["n"][int(offsets[analysis]):int(offsets[analysis + 1])])
 
 
-def prove_grid(plan: SplicePlan, staged: Path) -> list[str]:
-    """Every kept grid column holds SOURCE's codes, a stored shard of rows at a time, and
-    the spliced grid has a column for each kept and added Analysis keeping N and no other
-    (§8b's cell proof)."""
+@dataclass(frozen=True)
+class KeptGrid:
+    """What §8b's cell proof compares of the `n` grid (`kept_grid`): SOURCE's grid column of
+    each kept spliced column, in order, and the spliced grid's stored shard height, the
+    rows a difference is named by."""
+
+    columns: tuple[int, ...]
+    shard_rows: int
+
+
+def kept_grid(plan: SplicePlan, staged: Path) -> tuple[list[str], KeptGrid | None]:
+    """The spliced grid held to its columns (§8b's cell proof): a column for each kept and
+    added Analysis keeping N and no other, or the differences; and, where there are kept
+    columns to compare row by row, which (`splice_cells` compares them in its one pass)."""
     columns = spliced_columns(plan)
     held = release_arrays(staged / "dense")
     if N_GRID_ARRAY not in held:
-        return ["Dense n: the spliced release has no grid"] if columns else []
+        return (["Dense n: the spliced release has no grid"] if columns else []), None
     spliced = held[N_GRID_ARRAY]
     if int(spliced.shape[1]) != len(columns):
-        return [f"Dense n: {spliced.shape[1]} grid column(s), not {len(columns)}"]
-    return _kept_columns_differ(plan, [c for c in columns if c.side == SOURCE], spliced)
-
-
-def _kept_columns_differ(plan: SplicePlan, kept: list[SplicedColumn], spliced: Any) -> list[str]:
-    """The first band where a kept column's codes are not SOURCE's, if any."""
-    source = _grids(plan, kept)
-    for r0, r1 in _shard_rows(spliced, int(spliced.shape[0])) if kept else []:
-        if not np.array_equal(_band(source, kept, r0, r1),
-                              np.asarray(spliced[r0:r1])[:, : len(kept)]):
-            return [f"Dense n, rows {r0}-{r1}: a kept column's N differs from the source's"]
-    return []
+        return [f"Dense n: {spliced.shape[1]} grid column(s), not {len(columns)}"], None
+    kept = tuple(c.column for c in columns if c.side == SOURCE)
+    step = int(spliced.shards[0] if spliced.shards else spliced.chunks[0])
+    return [], KeptGrid(kept, step) if kept else None
 
 
 def stamp_sample_size_encodings(

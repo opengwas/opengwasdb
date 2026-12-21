@@ -85,7 +85,7 @@ from opengwasdb.clumps import (
     open_ld_stores,
 )
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
-from opengwasdb.encoding.codec import write_exact_table
+from opengwasdb.encoding.codec import StoreCodec, write_exact_table
 from opengwasdb.layouts.dense.indexed_subsets import (
     VariantList,
     flat_column,
@@ -160,6 +160,7 @@ from opengwasdb.model.analyses import (
 from opengwasdb.model.file_stamp import FileStamp, file_stamp
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store import arrays as store_arrays
+from opengwasdb.store.banded_pass import OpensOnce
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
 from opengwasdb.store.collisions import written as collisions_written
 from opengwasdb.store.convert import (
@@ -171,6 +172,7 @@ from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import INDEX_FILENAME, OpenGWASDBStore, format_version_for, open_store
 from opengwasdb.store.rewrite import copy_release, stamp_manifests, write_completion_quality
 from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.encoding.codec import (
     EafExceptionTable,
     SeExceptionTable,
@@ -438,6 +440,10 @@ class SplicePlan:
     #: Every row whose name or `source_alid` the merge changes, and every SOURCE blank it
     #: kept against an Increment name (§7, §12.3).
     name_changes: tuple[dict[str, Any], ...] = ()
+    #: A 0.4.0 add's union axis named (`splice_cpra.cpra_union_rows`): its CPRAs and
+    #: `source_cpra`s, taken once at planning, which the writer and the names proof reuse
+    #: (#599). Not part of the plan's identity: ``name_changes`` records what it decides.
+    cpra_union: CpraUnionRows | None = field(default=None, compare=False, repr=False)
     kept_blanks: tuple[dict[str, Any], ...] = ()
     #: How the merge told a collided `source_alid` from a panel-only none (§7): from both
     #: builds' records ("recorded"), for a SOURCE without one by observation
@@ -590,10 +596,12 @@ def plan_splice(
     add: str | Path | None = None,
     drop: Sequence[str] = (),
     source_record: Mapping[str, Any] | None = None,
+    n_workers: int = 1,
 ) -> SplicePlan:
     """Check every refusal a splice of `source` meets, and compute its maps (§1, §2, §3).
 
-    Writes nothing. `source_record` is the registry's attestation (§3, §12): an add's
+    Writes nothing. Its one pass over SOURCE's Dense grid (`_failed_dropped`) runs on
+    ``n_workers`` spawned workers. `source_record` is the registry's attestation (§3, §12): an add's
     pins use what SOURCE did not record, and its lineage entry records exactly that (§9).
     A drop builds nothing against SOURCE's Variant Reference, so it uses none of it."""
     path = Path(source).resolve()
@@ -631,7 +639,8 @@ def plan_splice(
                                         "completion_n_missing_total"),
         n_imputed_held=_with_added(_imputed_held(read, table.rows, keep), side,
                                    "completion_n_imputed_total"),
-        n_failed_dropped=_failed_dropped(read, ids, np.flatnonzero(~keep), table.rows),
+        n_failed_dropped=_failed_dropped(read, ids, np.flatnonzero(~keep), table.rows,
+                                         n_workers),
         rho_overflow_only=_carried_rho(path, analysis_map),
         clumped=_declares_clumping(root),
         subsets=tuple(sorted(_held_subsets(path))),
@@ -863,9 +872,22 @@ def _union(root: HeldRelease, shared_map: IndexMap, side: AddSide | None,
         "increment_counts": _increment_counts(increment),
     }
     if root.manifest.format_version == CPRA_FORMAT_VERSION:
-        result["name_changes"] = tuple(_cpra_union(path, side.path, union).changes)
+        merged = _cpra_union(path, side.path, union)
+        result["name_changes"] = tuple(merged.changes)
+        result["cpra_union"] = merged
         return result
     return {**result, **_legacy_names(root, increment, side, union, source_collisions)}
+
+
+def planned_cpra_union(plan: SplicePlan) -> CpraUnionRows:
+    """A 0.4.0 add's union axis named: the plan's (`SplicePlan.cpra_union`), or, for a plan
+    made without it, taken again."""
+    if plan.cpra_union is not None:
+        return plan.cpra_union
+    assert plan.add is not None and plan.increment_map is not None
+    union = UnionAxis(plan.shared_map.old_to_new, plan.increment_map, plan.n_variants_after,
+                      plan.added_alids)
+    return _cpra_union(plan.source, plan.add.path, union)
 
 
 def _cpra_union(source: Path, increment: Path, union: UnionAxis) -> CpraUnionRows:
@@ -957,7 +979,7 @@ def _imputed_held(
 
 def _failed_dropped(
     read: InputManifests, ids: Sequence[str], dropped: np.ndarray,
-    rows: Sequence[Mapping[str, str]],
+    rows: Sequence[Mapping[str, str]], n_workers: int = 1,
 ) -> int | None:
     """The imputation-failed cells the `dropped` Analyses hold: on-panel cells their own
     Dense columns hold missing, less the targets a 0.4.0 completion skipped below their
@@ -971,9 +993,12 @@ def _failed_dropped(
 
     A dropped Analysis with an *observed* cell left out is refused: such a cell is missing
     in the planes like an imputation-failed one, a crossover's may sit on a panel row, and
-    nothing records which, so the delta would be a guess."""
-    from ogquery.encoding.planes import DenseZPlane
+    nothing records which, so the delta would be a guess.
 
+    The dropped columns are read in one banded pass over the `z` plane, across
+    ``n_workers`` forked workers (`_DroppedFailures`, #599): never a column at a time,
+    which reads every chunk a dropped column shares once for each (OGS-00011's 435
+    columns read its 59 GB plane about 26 times)."""
     from opengwasdb.completion.se_out_of_range import LeftOut
 
     path, completion = read.path, read.completion()
@@ -991,12 +1016,45 @@ def _failed_dropped(
             "imputation-failed cells, and nothing records which are on a panel row, so "
             "n_missing_imputation_failed cannot be restated without them"
         )
-    group = release_arrays(path / "dense")
-    on_panel = np.asarray(group["on_panel"][:]) == 1
-    z = DenseZPlane.open(group, open_store(path / "dense").manifest.encoding)
-    return sum(
-        int(np.isnan(z.column(int(a))[on_panel]).sum()) for a in dropped
-    ) - _skipped_dropped(path, rows, dropped)
+    return _missing_on_panel(path / "dense", dropped, n_workers) - _skipped_dropped(
+        path, rows, dropped)
+
+
+def _missing_on_panel(dense: Path, columns: np.ndarray, n_workers: int) -> int:
+    """The cells of a Dense grid's ``columns`` its `z` plane holds missing on a panel row
+    (`on_panel`), in one banded pass across ``n_workers`` forked workers."""
+    from opengwasdb.encoding.banding import BYTES_PER_CELL
+    from opengwasdb.store.banded_pass import banded_pass, grid_bands
+
+    if not len(columns):
+        return 0
+    z = release_arrays(dense)["z"]
+    bands = grid_bands(int(z.shape[0]), len(columns), inner_chunk_of(z)[0])
+    work = _DroppedFailures(str(dense), tuple(int(c) for c in columns))
+    height = max((r1 - r0 for r0, r1 in bands), default=0)
+    return sum(banded_pass(work, bands, n_workers, what="the dropped Analyses' failures",
+                           band_bytes=BYTES_PER_CELL * height * len(columns)))
+
+
+@dataclass(frozen=True)
+class _DroppedFailures(OpensOnce):
+    """One band's count of `_missing_on_panel`: its rows of the dropped columns of `z`, read
+    once, missing where the plan's missing code is (`StoreCodec.missing_mask`, the cells
+    a decode reads as NaN), on a panel row."""
+
+    dense: str
+    columns: tuple[int, ...]
+
+    def band(self, r0: int, r1: int) -> int:
+        z, on_panel, codec = self.opened(self._open)
+        codes = np.asarray(z.get_orthogonal_selection((slice(r0, r1), list(self.columns))))
+        on = np.asarray(on_panel[r0:r1]) == 1
+        return int(codec.missing_mask(codes)[on].sum())
+
+    def _open(self) -> tuple[Any, Any, StoreCodec]:
+        group = release_arrays(Path(self.dense))
+        return (group["z"], group["on_panel"],
+                StoreCodec(open_store(Path(self.dense)).manifest.encoding))
 
 
 def _skipped_dropped(path: Path, rows: Sequence[Mapping[str, str]], dropped: np.ndarray) -> int:
@@ -1078,7 +1136,7 @@ class SpliceRequest:
 
 
 def preflight(
-    source: str | Path, destination: str | Path, request: SpliceRequest
+    source: str | Path, destination: str | Path, request: SpliceRequest, *, n_workers: int = 1
 ) -> tuple[SplicePlan, PostInputs]:
     """Every refusal a splice meets, before anything is staged, and its plan (§1): a
     destination that is the source, lies in it or exists, then `plan_splice`, then the
@@ -1092,7 +1150,8 @@ def preflight(
         refuse_destination(Path(request.add).resolve(), destination_path, error=SpliceError,
                            named="DESTINATION", source_named="Increment")
     plan = plan_splice(
-        source_path, add=request.add, drop=request.drop, source_record=request.source_record
+        source_path, add=request.add, drop=request.drop, source_record=request.source_record,
+        n_workers=n_workers,
     )
     inputs = _request_post_inputs(plan, request)
     _require_executable_plan(plan, inputs)
@@ -2022,9 +2081,7 @@ def _write_cpra_splice_axis(
         cpras, origins = _kept_cpra_rows(plan)
     else:
         assert plan.increment_map is not None
-        union = UnionAxis(plan.shared_map.old_to_new, plan.increment_map, plan.n_variants_after,
-                          plan.added_alids)
-        merged = _cpra_union(plan.source, plan.add.path, union)
+        merged = planned_cpra_union(plan)
         if tuple(merged.changes) != plan.name_changes:
             raise SpliceError("the source_cpra changes at the merge differ from the plan")
         cpras, origins = merged.keys, merged.origins
@@ -2652,7 +2709,7 @@ def splice_release(
         drop=drop, add=add, source_record=source_record, ld_stores=ld_stores,
         indexed_subsets=indexed_subsets, ld_stores_y=ld_stores_y, ld_stores_mt=ld_stores_mt,
         byte_genome=byte_genome, dbsnp=dbsnp,
-    ))
+    ), n_workers=n_workers)
     phases = _Phases(plan)
     with OpenGWASDBStore.staging(destination_path) as staged:
         release_id = str(uuid.uuid4())
@@ -2686,7 +2743,7 @@ def _proved(
     from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 
     with phases.phase("proof"):
-        proof = prove_splice(plan, staged, identity)
+        proof = prove_splice(plan, staged, identity, n_workers=n_workers)
     with phases.phase("validate"):
         verdict = require_valid_staged_release(
             staged, destination, error=SpliceError, what="spliced", n_workers=n_workers,
@@ -2710,7 +2767,8 @@ def prove_staged(
     started = time.perf_counter()
     destination_path = Path(destination).resolve()
     plan = plan_splice(
-        source, add=request.add, drop=request.drop, source_record=request.source_record
+        source, add=request.add, drop=request.drop, source_record=request.source_record,
+        n_workers=n_workers,
     )
     inputs = _request_post_inputs(plan, request)
     _require_executable_plan(plan, inputs)
@@ -2719,7 +2777,7 @@ def prove_staged(
     phases = _Phases(plan)
     with phases.phase("proof"):
         _require_destination_post_steps(destination_path, inputs)
-        proof = prove_splice(plan, destination_path, identity)
+        proof = prove_splice(plan, destination_path, identity, n_workers=n_workers)
     with phases.phase("validate"):
         verdict = _validated(destination_path, inputs, n_workers)
     _require_unchanged_inputs(plan, inputs.cpra)

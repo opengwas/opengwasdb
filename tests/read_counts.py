@@ -180,8 +180,10 @@ def rechunked(release: Path, shards: tuple[int, int], chunks: tuple[int, int],
         old = group[name]
         values = np.asarray(old[...])
         shape = tuple(int(n) for n in old.shape)
-        outer = tuple(min(s, n) for s, n in zip(shards, shape, strict=True))
-        inner = tuple(min(c, s) for c, s in zip(chunks, outer, strict=True))
+        inner = tuple(min(c, n) for c, n in zip(chunks, shape, strict=True))
+        # A shard holds whole chunks: the most of them within ``shards`` and the array.
+        outer = tuple(max(c, min(s, n) // c * c)
+                      for s, c, n in zip(shards, inner, shape, strict=True))
         settings = {"dtype": old.dtype, "compressors": old.compressors,
                     "fill_value": old.metadata.fill_value, "attributes": dict(old.attrs)}
         del group[name]

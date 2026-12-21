@@ -1,0 +1,375 @@
+"""Splice's Dense cell proof (ADR 0112 §8b) in one banded pass (#599): every kept column of
+every Dense plane decodes to SOURCE's, every added column holds the Increment's, and every
+kept `n` grid column holds SOURCE's codes, from one read of each plane of the three
+releases, a band of rows at a time, across the workers (`store.banded_pass`).
+
+A band reads each release's planes once, as codes, and decodes them from those codes
+(`RowWindow`): the `eaf` decode takes the band's imputed mask from the read the mask
+comparison holds, a residual `se` decode the band's decoded `eaf`, and the added
+comparison the spliced release's band the kept one read. Before #599 the kept and added
+comparisons each read the spliced planes, the mask was read twice, and both ran in one
+process (OGS-00011 projected 5 h; the audit's floor is 3 min).
+
+A difference is named as it was: the first cell of each plane in each stored shard of rows
+(`SOURCE`'s mask shard for a kept cell, by its row in the shard; the Increment's for an
+added one, by its row; the spliced `n` grid's for N, the first shard alone). A band never
+spans two shards (`grid_bands`' cuts), and the parent keeps each shard's first.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from opengwasdb.encoding.banding import BYTES_PER_CELL
+from opengwasdb.encoding.codec import StoreCodec, coded_cells_differ, decoded_se_differs
+from opengwasdb.layouts.hybrid.splice_n import KeptGrid, kept_grid
+from opengwasdb.store.arrays import SE_EXACT, mask_plane
+from opengwasdb.store.banded_pass import OpensOnce, RowWindow, banded_pass, grid_bands
+from opengwasdb.store.open import open_store
+from opengwasdb.store_reader.arrays import inner_chunk_of
+from opengwasdb.store_reader.encoding.codec import (
+    EafExceptionTable,
+    SeExceptionTable,
+    ZOverflowTable,
+)
+from opengwasdb.store_reader.encoding.plan import EAF_EXCEPTION, N_GRID_ARRAY
+from opengwasdb.store_reader.release import release_arrays
+
+if TYPE_CHECKING:
+    from opengwasdb.layouts.hybrid.splice import SplicePlan
+
+__all__ = ["CellProof", "bytes_differ", "cells_differ", "prove_cells"]
+
+
+@dataclass(frozen=True)
+class CellProof:
+    """The Dense cell proof's findings: the kept differences (each plane's, then N's), the
+    added ones, and the cells compared."""
+
+    kept: list[str]
+    added: list[str]
+    cells: int
+
+
+def prove_cells(plan: SplicePlan, staged: Path, n_workers: int = 1) -> CellProof:
+    """§8b's Dense cell proof of ``staged`` (module docstring), on ``n_workers``."""
+    grid_problems, grid = kept_grid(plan, staged)
+    rows = _rows(plan, staged)
+    if isinstance(rows, str):
+        return CellProof([rows, *grid_problems], [], 0)
+    work = _CellWork.of(plan, staged, grid, rows)
+    bands = grid_bands(rows, work.width, work.row_chunk, cuts=work.cuts)
+    height = max((r1 - r0 for r0, r1 in bands), default=0)
+    found = _Findings()
+    for band in banded_pass(work, bands, n_workers, what="the splice's Dense cell proof",
+                            band_bytes=BYTES_PER_CELL * height * work.width):
+        found.add(band)
+    n_added = len(plan.added_ids)
+    cells = rows * plan.n_kept + (rows * n_added if plan.add is not None else 0)
+    return CellProof([*found.kept(work), *grid_problems, *found.grid(work)],
+                     found.added(), cells)
+
+
+def _rows(plan: SplicePlan, staged: Path) -> int | str:
+    """The Dense rows every release holds (the build's axis, §2), or why they do not."""
+    held = {"SOURCE": plan.source, "the spliced release": staged}
+    if plan.add is not None:
+        held["the Increment"] = Path(plan.add.path)
+    rows = {name: int(release_arrays(path / "dense")["z"].shape[0])
+            for name, path in held.items()}
+    if len(set(rows.values())) != 1:
+        return f"Dense: the grids hold {rows} rows"
+    return rows["SOURCE"]
+
+
+class _Grid:
+    """One release's Dense grid as a process opened it: the arrays a band reads, and the
+    codecs it decodes them with."""
+
+    def __init__(self, path: str) -> None:
+        group = release_arrays(Path(path) / "dense")
+        encoding = open_store(Path(path) / "dense").manifest.encoding
+        self.group, self.encoding = group, encoding
+        self.mask = mask_plane(group)
+        self.shape = (int(group["z"].shape[0]), int(group["z"].shape[1]))
+        self.z_codec = StoreCodec(encoding, z_overflow=ZOverflowTable.open(group))
+        self.se_codec = StoreCodec(encoding, se_exceptions=SeExceptionTable.open(group))
+        self.eaf_table = EafExceptionTable.open(group)
+        self.eaf_codec = StoreCodec(encoding, eaf_exceptions=self.eaf_table)
+        self.coefficients = (np.asarray(group["se_coefficients"][:], dtype=np.float32)
+                             if encoding.se.is_residual else None)
+        names = ["z", "se", "eaf", self.mask, "eaf_baseline", "eaf_reference"]
+        self.arrays = {name: group[name] for name in names if name and name in group}
+        self._extra: dict[str, Any] = {}
+
+    def read(self, r0: int, r1: int, extra: Iterable[str] = ()) -> dict[str, np.ndarray]:
+        """Rows ``[r0, r1)``: each plane decoded as the query facade decodes it (`z`, `se`,
+        `eaf`) and the mask as stored, from one read of each, and the raw `eaf` codes and
+        any ``extra`` arrays as stored."""
+        from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
+
+        raw = {name: np.asarray(array[r0:r1]) for name, array in self.arrays.items()}
+        for name in extra:
+            array = self._extra.get(name)
+            if array is None:
+                array = self._extra[name] = self.group[name]
+            raw[name] = np.asarray(array[r0:r1])
+        held = {name: RowWindow(values, r0, self.shape if values.ndim == 2 else (self.shape[0],))
+                for name, values in raw.items()}
+        eaf = DenseEafPlane(
+            held.get("eaf"), self.eaf_codec, baseline=held.get("eaf_baseline"),
+            reference=held.get("eaf_reference"),
+            imputed=None if self.mask is None else held[self.mask], group=self.group,
+            scored=self.mask == "r2_pred",
+        ).band(r0, r1)
+        se = DenseSePlane(held["se"], self.se_codec, None, self.coefficients, self.group).band(
+            r0, r1, eaf=eaf if self.encoding.se.is_residual else None)
+        decoded = {"z": DenseZPlane(held["z"], self.z_codec).band(r0, r1), "se": se, "eaf": eaf}
+        if self.mask is not None:
+            decoded[self.mask] = raw[self.mask]
+        return {**{f"raw:{name}": values for name, values in raw.items()}, **decoded}
+
+    @property
+    def planes(self) -> list[str]:
+        """The planes compared, in the proof's order: `z`, `se`, `eaf`, then the mask."""
+        return ["z", "se", "eaf", *([self.mask] if self.mask else [])]
+
+
+@dataclass(frozen=True)
+class _CellWork(OpensOnce):
+    """One band of the cell proof, in whichever process runs it (`banded_pass`)."""
+
+    source: str
+    staged: str
+    increment: str | None
+    kept: np.ndarray
+    kept_ids: tuple[str, ...]
+    added_ids: tuple[str, ...]
+    #: The stored shard heights differences are named by: SOURCE's mask's, the
+    #: Increment's mask's.
+    kept_rows: int
+    added_rows: int
+    #: Half the release's `se` step in log, 0 for an exact plane (ruling 10).
+    half: float
+    grid: KeptGrid | None
+    n_rows: int
+    width: int
+    row_chunk: int
+    cuts: tuple[int, ...] = field(default=())
+
+    @classmethod
+    def of(cls, plan: SplicePlan, staged: Path, grid: KeptGrid | None, rows: int) -> _CellWork:
+        source = release_arrays(plan.source / "dense")
+        increment = None if plan.add is None else release_arrays(Path(plan.add.path) / "dense")
+        spliced = release_arrays(staged / "dense")
+        kept_rows = _shard_rows(source[mask_plane(source) or "imputed"])
+        added_rows = 1 if increment is None else _shard_rows(
+            increment[mask_plane(increment) or "imputed"])
+        se = open_store(plan.source).manifest.encoding.se
+        width = sum(int(g["z"].shape[1]) for g in (source, spliced, increment) if g is not None)
+        cuts = (kept_rows, *(() if increment is None else (added_rows,)),
+                *(() if grid is None else (grid.shard_rows,)))
+        return cls(
+            source=str(plan.source), staged=str(staged),
+            increment=None if plan.add is None else str(plan.add.path),
+            kept=np.asarray(plan.analysis_map.kept, dtype=np.int64),
+            kept_ids=tuple(plan.kept_ids), added_ids=tuple(plan.added_ids),
+            kept_rows=kept_rows, added_rows=added_rows,
+            half=float(se.step) / 2.0 if se.is_residual else 0.0, grid=grid, n_rows=rows,
+            width=width,
+            row_chunk=inner_chunk_of(spliced["z"])[0], cuts=cuts,
+        )
+
+    def _open(self) -> dict[str, Any]:
+        opened: dict[str, Any] = {"source": _Grid(self.source), "staged": _Grid(self.staged)}
+        if self.increment is not None:
+            opened["increment"] = _Grid(self.increment)
+            opened["exact"] = SE_EXACT if self.half else None
+            opened["encoding"] = open_store(Path(self.staged)).manifest.encoding
+        return opened
+
+    def band(self, r0: int, r1: int) -> list[tuple[str, int, str, str]]:
+        """This band's findings: (`kept`, `added` or `n`, the shard, the plane, the text)."""
+        grids = self.opened(self._open)
+        source, staged = grids["source"], grids["staged"]
+        n_grid = () if self.grid is None else (N_GRID_ARRAY,)
+        theirs = source.read(r0, r1, n_grid)
+        mine = staged.read(r0, r1, n_grid)
+        found = self._kept(source.planes, theirs, mine, r0, r1)
+        if self.grid is not None:
+            found += self._grid(theirs, mine, r0)
+        if self.increment is not None:
+            exact = () if grids["exact"] is None else (grids["exact"],)
+            added = grids["increment"].read(r0, r1, exact)
+            found += self._added(grids["increment"].planes, added, mine, grids, r0)
+        return found
+
+    def _kept(self, planes: list[str], theirs: Mapping[str, np.ndarray],
+              mine: Mapping[str, np.ndarray], r0: int, r1: int) -> list[tuple[str, int, str, str]]:
+        shard = r0 // self.kept_rows
+        s0 = shard * self.kept_rows
+        rows = min(s0 + self.kept_rows, self.n_rows) - s0
+        found = []
+        for name in planes:
+            want, got = theirs[name][:, self.kept], mine[name][:, : len(self.kept)]
+            if not _same(want, got):
+                found.append(("kept", shard, name, self._first(want, got, r0 - s0, rows)))
+        return found
+
+    def _first(self, want: np.ndarray, got: np.ndarray, offset: int, rows: int) -> str:
+        """The first cell whose stored bytes differ, named by its Analysis and its row in
+        the shard; or, where the shapes differ, the shapes of the shard's band."""
+        if want.shape != got.shape or want.dtype != got.dtype:
+            return (f"shape {(rows, *got.shape[1:])} {got.dtype}, the source's kept "
+                    f"{(rows, *want.shape[1:])} {want.dtype}")
+        bits = f"u{want.dtype.itemsize}"
+        row, col = (int(x) for x in np.argwhere(want.view(bits) != got.view(bits))[0])
+        return (f"{self.kept_ids[col]} at row {offset + row}: {got[row, col]!r}, the source's "
+                f"{want[row, col]!r}")
+
+    def _grid(self, theirs: Mapping[str, np.ndarray], mine: Mapping[str, np.ndarray],
+              r0: int) -> list[tuple[str, int, str, str]]:
+        assert self.grid is not None
+        want = theirs[f"raw:{N_GRID_ARRAY}"][:, list(self.grid.columns)]
+        got = mine[f"raw:{N_GRID_ARRAY}"][:, : len(self.grid.columns)]
+        if np.array_equal(want, got):
+            return []
+        return [("n", r0 // self.grid.shard_rows, N_GRID_ARRAY, "")]
+
+    def _added(self, planes: list[str], theirs: Mapping[str, np.ndarray],
+               mine: Mapping[str, np.ndarray], grids: Mapping[str, Any],
+               r0: int) -> list[tuple[str, int, str, str]]:
+        n_kept = len(self.kept)
+        found = []
+        for name in planes:
+            got = mine[name][:, n_kept:]
+            exact = grids["exact"]
+            want = theirs[f"raw:{exact}"] if name == "se" and exact else theirs[name]
+            bad = (self._eaf_differs(theirs, mine, grids, r0) if name == "eaf"
+                   else cells_differ(name, want, got, self.half))
+            if bad.any():
+                row, col = (int(x) for x in np.argwhere(bad)[0])
+                found.append(("added", r0 // self.added_rows, name,
+                              f"Dense {name} of added {self.added_ids[col]} at row {r0 + row}: "
+                              f"{got[row, col]!r}, the Increment's {want[row, col]!r}"))
+        return found
+
+    def _eaf_differs(self, theirs: Mapping[str, np.ndarray], mine: Mapping[str, np.ndarray],
+                     grids: Mapping[str, Any], r0: int) -> np.ndarray:
+        """The added cells whose stored `eaf` does not hold the Increment's exact value:
+        absent where it is not, an exception other than it, or a code more than 0.5 from
+        the coder's quotient (`codec.coded_cells_differ`, §8b)."""
+        n_kept, n_added = len(self.kept), len(self.added_ids)
+        rows = len(mine["z"])
+        values = (theirs["raw:eaf"].astype(np.float32) if "raw:eaf" in theirs
+                  else np.full((rows, n_added), np.nan, np.float32))
+        if "raw:eaf" not in mine:
+            return np.asarray(np.isfinite(values))
+        codes = mine["raw:eaf"][:, n_kept:]
+        encoding = grids["encoding"]
+        if not encoding.eaf.is_residual:
+            return bytes_differ(values, codes.astype(np.float32))
+        n_after = n_kept + n_added
+        keys = (np.arange(r0, r0 + rows, dtype=np.int64)[:, None] * n_after + n_kept
+                + np.arange(n_added, dtype=np.int64)[None, :])
+        baseline = mine["raw:eaf_baseline"].astype(np.float32)
+        return coded_cells_differ(
+            values, codes, np.broadcast_to(baseline[:, None], codes.shape),
+            float(encoding.eaf.step), _exceptions(grids["staged"].eaf_table, codes, keys),
+        )
+
+
+def _exceptions(table: Any, codes: np.ndarray, keys: np.ndarray) -> np.ndarray:
+    """The exact value the exception table holds at each excepted cell of ``codes``, NaN
+    elsewhere and where it holds none (then the cell differs)."""
+    out = np.full(codes.shape, np.nan, dtype=np.float32)
+    excepted = np.asarray(codes).astype(np.int64) == EAF_EXCEPTION
+    if excepted.any():
+        try:
+            out[excepted] = table.lookup(keys[excepted])
+        except ValueError:
+            pass
+    return out
+
+
+def _shard_rows(array: Any) -> int:
+    return int(array.shards[0] if array.shards else array.chunks[0])
+
+
+def _same(want: np.ndarray, got: np.ndarray) -> bool:
+    return want.shape == got.shape and want.tobytes() == got.tobytes()
+
+
+class _Findings:
+    """The bands' findings, kept as the serial proof named them: each plane's first in each
+    shard, kept and added, and the first shard whose N differs."""
+
+    def __init__(self) -> None:
+        self._kept: dict[tuple[int, str], str] = {}
+        self._added: dict[tuple[int, str], str] = {}
+        self._grid: list[int] = []
+
+    def add(self, band: list[tuple[str, int, str, str]]) -> None:
+        for side, shard, name, text in band:
+            if side == "n":
+                self._grid.append(shard)
+            else:
+                held = self._kept if side == "kept" else self._added
+                held.setdefault((shard, name), text)
+
+    def kept(self, work: _CellWork) -> list[str]:
+        """Each plane's first kept difference in each of SOURCE's shards, in shard order."""
+        out = []
+        for shard, name in sorted(self._kept, key=_plane_order):
+            s0 = shard * work.kept_rows
+            s1 = min(s0 + work.kept_rows, work.n_rows)
+            out.append(f"Dense {name}, rows {s0}-{s1}: {self._kept[(shard, name)]}")
+        return out
+
+    def added(self) -> list[str]:
+        """Each plane's first added difference in each of the Increment's shards."""
+        return [self._added[key] for key in sorted(self._added, key=_plane_order)]
+
+    def grid(self, work: _CellWork) -> list[str]:
+        """The first of the spliced grid's shards where a kept column's N differs."""
+        if not self._grid or work.grid is None:
+            return []
+        s0 = min(self._grid) * work.grid.shard_rows
+        return [f"Dense n, rows {s0}-{min(s0 + work.grid.shard_rows, work.n_rows)}: a kept "
+                "column's N differs from the source's"]
+
+
+#: The order the proof compares a band's planes in.
+_PLANES = ("z", "se", "eaf", "imputed", "r2_pred")
+
+
+def _plane_order(key: tuple[int, str]) -> tuple[int, int]:
+    return key[0], _PLANES.index(key[1])
+
+
+def cells_differ(name: str, want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
+    """Each added cell of plane `name` not holding the Increment's: `se` by `se_differs`,
+    every other plane by its bytes."""
+    return se_differs(want, got, half) if name == "se" else bytes_differ(want, got)
+
+
+def se_differs(want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
+    """Each added SE not holding the Increment's: its bytes, from an exact plane; from a
+    residual one, decoded within `half` a step in log (`codec.decoded_se_differs`)."""
+    if not half or want.shape != got.shape:
+        return bytes_differ(want, got)
+    return np.asarray(decoded_se_differs(want, got, half))
+
+
+def bytes_differ(want: np.ndarray, got: np.ndarray) -> np.ndarray:
+    """Each cell whose stored bytes differ; every cell, where the shapes do."""
+    if want.shape != got.shape or want.dtype != got.dtype:
+        return np.ones(np.broadcast_shapes(want.shape, got.shape) if want.ndim == got.ndim
+                       else want.shape, dtype=bool)
+    bits = f"u{want.dtype.itemsize}"
+    return np.asarray(want.view(bits) != got.view(bits))

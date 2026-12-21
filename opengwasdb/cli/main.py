@@ -797,6 +797,22 @@ _VALIDATE_WORKERS_OPTION = typer.Option(
 )
 
 
+# Issue #599: a splice's passes (planning, its proof, validate) run on every usable CPU
+# unless told otherwise: parallel by default (CONTRIBUTING, Performance is the product).
+_SPLICE_WORKERS_OPTION = typer.Option(
+    None,
+    "--n-workers",
+    "--workers",
+    min=1,
+    show_default="the CPUs this process may use",
+    help=(
+        "Fork process-pool size for the splice's banded passes (planning's dropped-failure "
+        "count, the proof's Dense cells) and validate's association scan, capped by a "
+        "quarter of available memory; the answer is the same at any size."
+    ),
+)
+
+
 # ADR 0106 §2: the Assigned Ancestry -> LD Store mapping the Clumps are written and
 # re-checked with. An input, never a default the engine holds.
 _LD_STORE_HELP = (
@@ -2975,7 +2991,7 @@ def splice_release_command(
     reason: str | None = _SPLICE_REASON_OPTION,
     plan: bool = _SPLICE_PLAN_OPTION,
     prove_only: bool = _SPLICE_PROVE_ONLY_OPTION,
-    n_workers: int = _VALIDATE_WORKERS_OPTION,
+    n_workers: int | None = _SPLICE_WORKERS_OPTION,
     byte_genome: Path | None = _SPLICE_BYTE_GENOME_OPTION,
     dbsnp: Path | None = _SPLICE_DBSNP_OPTION,
     defer_proof: bool = _SPLICE_DEFER_PROOF_OPTION,
@@ -3001,6 +3017,10 @@ def splice_release_command(
         "byte_genome": byte_genome, "dbsnp": dbsnp,
     }
     _refuse_splice_modes(plan, prove_only, reason, source_record, adding=add is not None)
+    if n_workers is None:
+        from opengwasdb.encoding.memory import usable_cpus
+
+        n_workers = usable_cpus()
     if defer_proof and (plan or prove_only):
         raise typer.BadParameter(
             "--defer-proof defers a splice's own proof; --plan writes nothing and "
@@ -3055,7 +3075,9 @@ def _splice_report(
     )
 
     if plan:
-        planned, _post_inputs = preflight(source, destination, SpliceRequest(**inputs))
+        planned, _post_inputs = preflight(
+            source, destination, SpliceRequest(**inputs), n_workers=n_workers
+        )
         return planned.as_dict()
     if prove_only:
         return prove_staged(

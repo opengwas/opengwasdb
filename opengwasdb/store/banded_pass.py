@@ -76,12 +76,16 @@ def grid_bands(
     n_rows: int, n_analyses: int, row_chunk: int, cuts: Iterable[int] = ()
 ) -> list[tuple[int, int]]:
     """Every band of a grid's ``n_rows``, in order: `band_rows` high (the decoded-band
-    budget over ``n_analyses`` columns, whole ``row_chunk`` inner chunks where it holds one),
+    budget over ``n_analyses`` columns) in whole ``row_chunk`` inner chunks, one at least,
     and cut again at each multiple of each of ``cuts``, so a band never spans two of a
     consumer's reporting units."""
     if n_rows <= 0:
         return []
+    # Never less than a whole inner chunk: a band cutting one would read it again with the
+    # next, however wide the grid (`band_rows` alone goes below a chunk for a wide one).
     height = band_rows(n_analyses, row_chunk)
+    if row_chunk > 0:
+        height = max(row_chunk, height // row_chunk * row_chunk)
     edges = set(range(0, n_rows, height))
     for step in cuts:
         if step > 0:

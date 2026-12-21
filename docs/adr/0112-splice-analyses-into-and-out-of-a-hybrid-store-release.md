@@ -310,7 +310,7 @@ opengwasdb splice-release SOURCE DESTINATION
     [--indexed-subset NAME=PATH,POLICY …]  one per subset SOURCE carries: its variant list and overflow policy (§4)
     [--reason TEXT]                   recorded in the lineage entry, e.g. "erratum: stores#532"
     [--plan]                          check every refusal and print the maps and the work; write nothing
-    [--n-workers N]
+    [--n-workers N]                  the forked workers of every banded pass; default every usable CPU (#599)
 ```
 
 ```python
@@ -893,6 +893,13 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
      Increment answer exists to compare it with.
 
    It is a banded read of both grids and both CSRs, plus a second estimate of the new pairs.
+
+   *21 Dec 2026 (#599):* the Dense part is one banded pass over SOURCE's, the Increment's
+   and the spliced grids, on the splice's forked workers (`store.banded_pass`, the
+   builders' pool, ADR 0056). A band reads each plane of each release once and every
+   comparison takes it from there: the kept planes, the added planes, the mask and the
+   kept `n` grid columns. A difference is still named by the first cell of each plane in
+   each stored shard of rows. The `--n-workers` default is every usable CPU.
 2. **The answer proof, by projection.** Questions are posed by `analysis_id` and ALID, never
    by index. Each answer is projected before anything is compared:
    - **Projection happens before any truncation.** A question with a limit, such as a global

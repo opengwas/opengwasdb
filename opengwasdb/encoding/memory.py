@@ -28,6 +28,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -132,6 +133,16 @@ def resident_bytes(path: Path = SELF_STATUS) -> int:
             "not a whole number of kB"
         )
     raise RuntimeError(f"cannot read this process's resident set from {path}: it has no VmRSS")
+
+
+def usable_cpus() -> int:
+    """The CPUs this process may run on (its affinity, which a scheduler's allocation and
+    ``systemd-run`` set), the workers a pass asks for when its caller names none; at least
+    one. `pool_workers` caps them by memory."""
+    try:
+        return max(len(os.sched_getaffinity(0)), 1)
+    except AttributeError:  # pragma: no cover - not Linux
+        return max(os.cpu_count() or 1, 1)
 
 
 def pool_workers(

@@ -22,10 +22,12 @@ import zarr
 from cli_output import normalize_cli_output
 from clump_stores import LD_STORE
 from ogquery.analyses import UnknownAnalysisError
+from read_counts import counted_reads, rechunked
 from splice_releases import E_ONLY, SUBSET, answer_proof_stood_down, copied, subset_list
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
+from opengwasdb.encoding import banding
 from opengwasdb.layouts.hybrid.splice import (
     SpliceError,
     SpliceProofError,
@@ -596,6 +598,89 @@ def test_imputation_failed_is_not_the_kept_quality_rows(
     assert _completion(out)["n_missing_imputation_failed"] == held
 
 
+#: The seed's Dense grid: 465 rows of five Analyses, stored as one chunk.
+DENSE_ROWS = 465
+
+
+def _sharded(release: Path, directory: Path) -> Path:
+    """A copy of ``release`` whose Dense planes are stored in three row shards of two
+    column shards, each of 100 x 2 chunks: a re-read of a band or of a column cannot hide
+    in one chunk (`read_counts`)."""
+    return rechunked(copied(release, directory), shards=(200, 4), chunks=(100, 2))
+
+
+def _bands_of(monkeypatch: pytest.MonkeyPatch, rows: int, columns: int = 5) -> None:
+    """Shrink the decoded-band budget to ``rows`` rows of ``columns`` Analyses, so a pass
+    over the seed's 465-row grid has several bands to split (`banding.band_rows`)."""
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", banding.BYTES_PER_CELL * columns * rows)
+
+
+def test_planning_counts_the_dropped_failures_in_one_pass_across_workers(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dropped Analyses' imputation failures are counted from one banded read of
+    SOURCE's `z` plane, split across the workers, never a read of each column; the count is
+    the serial one (#599, `_failed_dropped`)."""
+    source = _sharded(splice_seed, tmp_path / "source")
+    serial = plan_splice(source, drop=DROPPED).n_failed_dropped
+    assert serial == FAILED_HELD["a"] + FAILED_HELD["e"] > 0
+    _bands_of(monkeypatch, 100, columns=len(DROPPED))
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        plan = plan_splice(source, drop=DROPPED, n_workers=2)
+    assert plan.n_failed_dropped == serial
+    assert 0 < reads.times(source, "dense/data.zarr/z") <= 1.0
+    assert len(reads.processes(source, "dense/data.zarr/z")) == 2
+
+
+def test_the_cell_proof_reads_each_plane_once_across_workers(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every Dense plane of SOURCE and of the spliced release is read once, in bands, the
+    bands split across two workers; the eaf decode takes the band's imputed mask from the
+    one read, never reading it again (#599)."""
+    _without_the_answer_proof(monkeypatch)
+    source = _sharded(splice_seed, tmp_path / "source")
+    got = _sharded(spliced["path"], tmp_path / "got")
+    plan = plan_splice(source, drop=DROPPED)
+    _bands_of(monkeypatch, 100)
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        proof = prove_splice(plan, got, _identity(got), n_workers=2)
+    assert proof["dense_cells"] == DENSE_ROWS * len(KEPT)
+    planes = tuple(f"dense/data.zarr/{plane}" for plane in ("z", "se", "eaf", "imputed"))
+    for release in (source, got):
+        reads.assert_once(release, planes, tol=1.0)
+        assert len(reads.processes(release, "dense/data.zarr/z")) == 2, release
+
+
+def test_the_parallel_cell_proof_names_each_difference_the_serial_one_does(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kept `z` code moved in the third band and an `eaf` code in the fifth: two workers
+    name both, as one process does, by the Analysis and the row in the stored shard (§8b)."""
+    _without_the_answer_proof(monkeypatch)
+    got = copied(spliced["path"], tmp_path)
+    observed = np.flatnonzero(_observed_in_b(got))
+    codes = np.asarray(zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"))[:, 0])
+    z_row = int(observed[(observed >= 200) & (observed < 300)][0])
+    eaf_row = int(next(r for r in observed if r >= 400 and abs(int(codes[r])) < 100))
+    for name, row in (("z", z_row), ("eaf", eaf_row)):
+        plane = zarr.open_array(str(got / "dense" / "data.zarr" / name), mode="r+")
+        plane[row, 0] = int(plane[row, 0]) + 1
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    found = {}
+    for n_workers in (1, 2):
+        _bands_of(monkeypatch, 100)
+        with pytest.raises(SpliceProofError) as refused:
+            prove_splice(plan, got, _identity(got), n_workers=n_workers)
+        found[n_workers] = refused.value.differences
+    assert found[2] == found[1]
+    named = [d for d in found[2] if d.startswith("Dense")]
+    assert [d.split(":")[0] for d in named] == [
+        f"Dense z, rows 0-{DENSE_ROWS}", f"Dense eaf, rows 0-{DENSE_ROWS}"]
+    assert named[0].startswith(f"Dense z, rows 0-{DENSE_ROWS}: b at row {z_row}: ")
+    assert named[1].startswith(f"Dense eaf, rows 0-{DENSE_ROWS}: b at row {eaf_row}: ")
+
+
 def test_a_dropped_analysis_with_observed_cells_left_out_is_refused(
     splice_seed: Path, tmp_path: Path
 ) -> None:
@@ -936,8 +1021,10 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
 
     calls: dict[str, Any] = {}
 
-    def proof(plan: Any, destination: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+    def proof(plan: Any, destination: Path, identity: ReleaseIdentity, *,
+              n_workers: int) -> dict[str, Any]:
         calls["proof"] = (plan, destination, identity)
+        calls["proof_workers"] = n_workers
         return {"recorded": "proof"}
 
     def validated(release: Path, inputs: Any, n_workers: int) -> dict[str, Any]:
@@ -955,7 +1042,7 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     assert plan.source == splice_seed.resolve() and list(plan.dropped) == DROPPED
     assert destination == spliced["path"].resolve() == calls["validate"][0]
     assert identity == _identity(spliced["path"])
-    assert calls["validate"][1:] == (EUR, 3)
+    assert calls["validate"][1:] == (EUR, 3) and calls["proof_workers"] == 3
     assert report["proof"] == {"recorded": "proof"} and report["validate"] == {"ok": True}
     assert report["release_id"] == spliced["report"]["release_id"]
     assert [phase["name"] for phase in report["phases"]] == ["proof", "validate"]

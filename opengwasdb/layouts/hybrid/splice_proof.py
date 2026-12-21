@@ -12,7 +12,6 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +36,8 @@ from opengwasdb.layouts.hybrid.splice import (
     kept_pairs,
     spliced_spaces,
 )
-from opengwasdb.layouts.hybrid.splice_cpra import cpra_union_rows
-from opengwasdb.layouts.hybrid.splice_n import prove_grid
+from opengwasdb.layouts.hybrid.splice_cells import bytes_differ, cells_differ, prove_cells
+from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
 from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
 from opengwasdb.store.arrays import SE_EXACT, mask_plane, observed_cells
@@ -58,18 +57,22 @@ log = logging.getLogger(__name__)
 # ── the proof (§8b) ───────────────────────────────────────────────────────────
 
 
-def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+def prove_splice(
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, *, n_workers: int = 1
+) -> dict[str, Any]:
     """The splice proof (§8b): the spliced axis held to SOURCE's first (`_require_axis`),
     then the cell proof, the dropped-id and pruned-ALID probes, and the answer proof;
     raises `SpliceProofError` naming every difference of them all. `identity` is the
-    spliced release's, as splice minted it. Returns the counts."""
+    spliced release's, as splice minted it. The Dense cell proof is one banded pass over
+    the three releases' grids on ``n_workers`` (`splice_cells`, #599). Returns the counts."""
     _require_axis(plan, staged, identity)
     found = list(_prove_names(plan, staged))
     found.extend(_prove_admission(plan, staged))
-    cells = _prove_dense(plan, staged, found)
+    dense = prove_cells(plan, staged, n_workers)
+    found.extend(dense.kept)
     found.extend(_prove_overflow(plan, staged, spliced_spaces(identity)))
     if plan.add is not None:
-        cells += _prove_added_dense(plan, staged, found)
+        found.extend(dense.added)
         found.extend(_prove_added_overflow(plan, staged, spliced_spaces(identity)))
     found.extend(_prove_rho(plan, staged))
     found.extend(_probe_dropped_and_pruned(plan, staged))
@@ -79,7 +82,7 @@ def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> d
     return {
         "kept_analyses": plan.n_kept,
         "added_analyses": len(plan.added_ids),
-        "dense_cells": cells,
+        "dense_cells": dense.cells,
         "refused_ids": list(plan.dropped_only),
         "pruned_variants_absent": len(plan.removed_alids),
         "answer_proof": answers,
@@ -607,61 +610,8 @@ def prove_answers(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> 
     return answers
 
 
-def _decoded_planes(release: Path) -> dict[str, Any]:
-    from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
-
-    store = open_store(release / "dense")
-    group = release_arrays(release / "dense")
-    encoding = store.manifest.encoding
-    # `eaf` with or without a physical plane: an imputed cell reads the panel's EAF
-    # (`eaf_reference`) either way, and that is an answer the splice must keep (§8b).
-    mask = mask_plane(group) or "imputed"  # the stored mask: `r2_pred` from 0.4.0
-    return {
-        "z": DenseZPlane.open(group, encoding), "se": DenseSePlane.open(group, encoding),
-        "eaf": DenseEafPlane.open(group, encoding), mask: group[mask],
-    }
-
-
-def _stored_mask(planes: Mapping[str, Any]) -> Any:
-    """The stored imputed mask of `_decoded_planes`' planes: `imputed`, or `r2_pred`."""
-    return planes[mask_plane(planes) or "imputed"]
-
-
-def _prove_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
-    """Every kept column of every Dense plane decodes to the source's, band by band."""
-    source, spliced = _decoded_planes(plan.source), _decoded_planes(staged)
-    kept = plan.analysis_map.kept
-    mask = _stored_mask(source)
-    n_rows, rows = int(mask.shape[0]), int(mask.shards[0] or 1)
-    cells = 0
-    for r0 in range(0, n_rows, rows):
-        r1 = min(r0 + rows, n_rows)
-        for name in source:
-            want = _band(source[name], r0, r1)[:, kept]
-            got = _band(spliced[name], r0, r1)[:, : len(kept)]
-            if not _same(want, got):
-                found.append(f"Dense {name}, rows {r0}-{r1}: {_first_cell(want, got, plan)}")
-        cells += (r1 - r0) * len(kept)
-    found.extend(prove_grid(plan, staged))
-    return cells
-
-
-def _band(plane: Any, r0: int, r1: int) -> np.ndarray:
-    return np.asarray(plane.band(r0, r1) if hasattr(plane, "band") else plane[r0:r1])
-
-
 def _same(want: np.ndarray, got: np.ndarray) -> bool:
     return want.shape == got.shape and want.tobytes() == got.tobytes()
-
-
-def _first_cell(want: np.ndarray, got: np.ndarray, plan: SplicePlan) -> str:
-    """The first cell whose stored bytes differ, named by its Analysis and row."""
-    if want.shape != got.shape or want.dtype != got.dtype:
-        return f"shape {got.shape} {got.dtype}, the source's kept {want.shape} {want.dtype}"
-    as_bits = f"u{want.dtype.itemsize}"
-    row, col = (int(x) for x in np.argwhere(want.view(as_bits) != got.view(as_bits))[0])
-    return (f"{plan.kept_ids[col]} at row {row}: {got[row, col]!r}, the source's "
-            f"{want[row, col]!r}")
 
 
 def _prove_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) -> Iterator[str]:
@@ -757,17 +707,22 @@ def _prove_cpra_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
 def _prove_cpra_union_names(
     plan: SplicePlan, staged: Path, increment: Path, increment_map: npt.NDArray[np.int64],
 ) -> Iterator[str]:
-    merged = cpra_union_rows(plan.source, plan.shared_map.old_to_new, increment, increment_map,
-                            plan.n_variants_after)
-    with closing(open_store(staged).variant_axis(aliases=False)) as axis:
-        for record in axis.records():
-            expected = merged.origins[record.variant_index]
-            if record["source_cpra"] != expected:
-                yield (f"names: {record['cpra']} has source_cpra {record['source_cpra']!r}, "
-                       f"expected {expected!r}")
+    from opengwasdb.layouts.hybrid.splice import planned_cpra_union
+
+    expected = np.asarray(planned_cpra_union(plan).origins, dtype=object)
+    for rows, cpras, got in cpra_origins(staged):
+        want = expected[rows] if rows[-1] < len(expected) else np.full(rows.size, None, object)
+        for k in np.flatnonzero(_origins_differ(want, got)).tolist():
+            yield f"names: {cpras[k]} has source_cpra {got[k]!r}, expected {want[k]!r}"
     yield from _prove_cpra_rsids(plan.source, staged, plan.shared_map.old_to_new)
     yield from _prove_cpra_rsids(increment, staged, increment_map)
     yield from _prove_cpra_aliases((plan.source, increment), staged)
+
+
+def _origins_differ(want: np.ndarray, got: np.ndarray) -> np.ndarray:
+    """Each row whose `source_cpra` is not the one expected, None matching None alone."""
+    none_want, none_got = is_none(want), is_none(got)
+    return np.asarray((none_want != none_got) | (~none_want & ~none_got & (want != got)))
 
 
 def _prove_cpra_rsids(
@@ -1082,94 +1037,6 @@ def _prove_added_pairs(
             yield f"Rho {name}: an added Analysis's pairs are not the estimator's again"
 
 
-def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
-    """Every added column of every Dense plane holds the Increment's: `z` and `imputed`
-    exactly, `eaf` coded from the Increment's exact value, its code within 0.5 of the
-    coder's quotient in float64 (`codec.coded_cells_differ`), never compared as decoded
-    `float32` frequencies (§8b); `se` exactly, or, in an `int8_residual` release, decoded
-    within half its step in log of the Increment's exact value, its `se_exact`
-    (`codec.decoded_se_differs`, ruling 10, #355)."""
-    assert plan.add is not None
-    increment, spliced = _decoded_planes(plan.add.path), _decoded_planes(staged)
-    eaf, half = _AddedEaf.dense(plan, staged), _se_half_step(plan.source)
-    # Into a residual release, the Increment's exact SEs, which the splice coded (#355).
-    exact = release_arrays(plan.add.path / "dense")[SE_EXACT] if half else None
-    mask = _stored_mask(increment)
-    n_rows, rows = int(mask.shape[0]), int(mask.shards[0] or 1)
-    for r0 in range(0, n_rows, rows):
-        r1 = min(r0 + rows, n_rows)
-        for name in increment:
-            got = _band(spliced[name], r0, r1)[:, plan.n_kept :]
-            want = _added_want(name, increment, exact, r0, r1)
-            bad = eaf.differs(r0, r1) if name == "eaf" else _cells_differ(name, want, got, half)
-            if bad.any():
-                row, col = (int(x) for x in np.argwhere(bad)[0])
-                found.append(f"Dense {name} of added {plan.added_ids[col]} at row {r0 + row}: "
-                             f"{got[row, col]!r}, the Increment's {want[row, col]!r}")
-    return n_rows * len(plan.added_ids)
-
-
-def _added_want(name: str, increment: Mapping[str, Any], exact: Any, r0: int, r1: int
-                ) -> np.ndarray:
-    """Rows `[r0, r1)` of the Increment's plane `name`, and for `se`, where the Increment
-    carries them, its exact SEs, which the splice coded from (#355)."""
-    if name == "se" and exact is not None:
-        return np.asarray(exact[r0:r1])
-    return _band(increment[name], r0, r1)
-
-
-def _cells_differ(name: str, want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
-    """Each added cell of plane `name` not holding the Increment's: `se` by
-    `_se_differs`, every other plane by its bytes."""
-    return _se_differs(want, got, half) if name == "se" else _bytes_differ(want, got)
-
-
-@dataclass(frozen=True)
-class _AddedEaf:
-    """An added Analysis's `eaf` as the spliced release stores it, beside the exact
-    `float32` values the Increment holds (§5, §8b)."""
-
-    codes: Any
-    values: Any
-    baseline: np.ndarray | None
-    exceptions: tuple[np.ndarray, np.ndarray]
-    encoding: Any
-    n_kept: int
-    n_after: int
-
-    @classmethod
-    def dense(cls, plan: SplicePlan, staged: Path) -> _AddedEaf:
-        assert plan.add is not None
-        group, held = release_arrays(staged / "dense"), release_arrays(plan.add.path / "dense")
-        return cls(
-            codes=group["eaf"] if "eaf" in group else None,
-            values=held["eaf"] if "eaf" in held else None,
-            baseline=(np.asarray(group["eaf_baseline"][:], np.float32)
-                      if "eaf_baseline" in group else None),
-            exceptions=_table(group, "eaf_exception_index"),
-            encoding=open_store(staged).manifest.encoding, n_kept=plan.n_kept,
-            n_after=plan.n_analyses_after,
-        )
-
-    def differs(self, r0: int, r1: int) -> np.ndarray:
-        """The added cells of rows `[r0, r1)` that do not hold the Increment's value."""
-        n_added = self.n_after - self.n_kept
-        values = (np.asarray(self.values[r0:r1], np.float32) if self.values is not None
-                  else np.full((r1 - r0, n_added), np.nan, np.float32))
-        if self.codes is None:
-            return np.asarray(np.isfinite(values))
-        codes = np.asarray(self.codes[r0:r1, self.n_kept :])
-        if not self.encoding.eaf.is_residual:
-            return _bytes_differ(values, codes.astype(np.float32))
-        rows = np.arange(r0, r1, dtype=np.int64)[:, None]
-        keys = rows * self.n_after + self.n_kept + np.arange(n_added, dtype=np.int64)[None, :]
-        assert self.baseline is not None
-        return coded_cells_differ(
-            values, codes, np.broadcast_to(self.baseline[r0:r1, None], codes.shape),
-            float(self.encoding.eaf.step), exception_values(*self.exceptions, keys),
-        )
-
-
 def _table(group: Any, index_name: str) -> tuple[np.ndarray, np.ndarray]:
     """An exact-value table's index and values; empty where the group holds none."""
     if index_name not in group:
@@ -1210,7 +1077,7 @@ def _segment_differences(aid: str, want: Any, got: Any, exact: np.ndarray | None
         mine, theirs = np.asarray(getattr(want, name)), np.asarray(getattr(got, name))
         if name == "se" and exact is not None:
             mine = exact
-        if _cells_differ(name, mine, theirs, half).any():
+        if cells_differ(name, mine, theirs, half).any():
             yield f"Overflow {name} of added {aid}: its segment differs from the Increment's"
 
 
@@ -1229,7 +1096,7 @@ def _added_overflow_eaf(plan: SplicePlan, staged: Path) -> Iterator[str]:
     values = (np.asarray(held["eaf"][:], np.float32) if "eaf" in held
               else np.full(len(codes), np.nan, np.float32))
     if not encoding.eaf.is_residual:
-        bad = _bytes_differ(values, codes.astype(np.float32))
+        bad = bytes_differ(values, codes.astype(np.float32))
     else:
         variants = np.asarray(group["variant_index"][first:], np.int64)
         baseline = np.asarray(group["eaf_baseline"][:], np.float32)[variants]
@@ -1253,23 +1120,6 @@ def _se_half_step(source: Path) -> float:
     holds each added SE as the Increment does."""
     se = open_store(source).manifest.encoding.se
     return float(se.step) / 2.0 if se.is_residual else 0.0
-
-
-def _se_differs(want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
-    """Each added SE not holding the Increment's: its bytes, from an exact plane; from a
-    residual one, decoded within `half` a step in log (`codec.decoded_se_differs`)."""
-    if not half or want.shape != got.shape:
-        return _bytes_differ(want, got)
-    return np.asarray(decoded_se_differs(want, got, half))
-
-
-def _bytes_differ(want: np.ndarray, got: np.ndarray) -> np.ndarray:
-    """Each cell whose stored bytes differ; every cell, where the shapes do."""
-    if want.shape != got.shape or want.dtype != got.dtype:
-        return np.ones(np.broadcast_shapes(want.shape, got.shape) if want.ndim == got.ndim
-                       else want.shape, dtype=bool)
-    bits = f"u{want.dtype.itemsize}"
-    return np.asarray(want.view(bits) != got.view(bits))
 
 
 __all__ = ["PRUNED_ASKED", "answer_reference", "prove_answers", "prove_splice"]

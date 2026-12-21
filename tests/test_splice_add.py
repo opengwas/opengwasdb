@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 import zarr
 from clump_stores import LD_STORE, panel_rows
+from read_counts import counted_reads, rechunked
 from splice_increments import (
     FLIPPED,
     I_ONLY,
@@ -39,6 +40,7 @@ from typer.testing import CliRunner
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
 from opengwasdb.cli.main import app
+from opengwasdb.encoding import banding
 from opengwasdb.layouts.hybrid import splice, splice_add, splice_proof
 from opengwasdb.layouts.hybrid.increment import PINNED, PinError
 from opengwasdb.layouts.hybrid.splice import (
@@ -750,6 +752,41 @@ def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
     with pytest.raises(SpliceProofError) as refused:
         prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
     assert any(d.startswith("Dense z of added f at row 0") for d in refused.value.differences)
+
+
+def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kept columns held to SOURCE's and the added ones to the Increment's come from one
+    read of each spliced plane, never one read for each comparison; SOURCE's and the
+    Increment's planes are read once too, and the bands are split across two workers. Each
+    release is stored again in several row shards and column chunks, so a re-read cannot
+    hide in one chunk; the plan is taken of the releases as built and pointed at the copies.
+    The names proof and the Rho proof, which read observations and thinned rows of their
+    own, stand down (#599: they are the pass's next consumers, not yet on it)."""
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    copies = {name: rechunked(copied(release, tmp_path / name), (200, 4), (100, 2))
+              for name, release in (("source", splice_seed), ("increment", splice_increment),
+                                    ("spliced", replaced["path"]))}
+    assert plan.add is not None
+    plan = replace(plan, source=copies["source"],
+                   add=replace(plan.add, path=copies["increment"]))
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
+    monkeypatch.setattr(splice_proof, "_prove_names", lambda *_args: iter(()))
+    monkeypatch.setattr(splice_proof, "_prove_rho", lambda *_args: iter(()))
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", banding.BYTES_PER_CELL * 7 * 100)
+    manifest = _manifest(copies["spliced"])
+    identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        proof = prove_splice(plan, copies["spliced"], identity, n_workers=2)
+    rows = int(zarr.open_array(str(copies["spliced"] / "dense" / "data.zarr" / "z")).shape[0])
+    assert rows > 200, "the grid has several shards and bands to split"
+    assert proof["dense_cells"] == rows * len(SPLICED)
+    planes = tuple(f"dense/data.zarr/{plane}" for plane in ("z", "se", "eaf", "imputed"))
+    for release in copies.values():
+        reads.assert_once(release, planes, tol=1.0)
+        assert len(reads.processes(release, "dense/data.zarr/z")) == 2, release
 
 
 # ── a checkpointed Increment build pins a release, not a path (#522 fix 1) ────

@@ -108,6 +108,9 @@ def test_bands_follow_the_budget_whole_chunks_and_every_reporting_cut(
     assert grid_bands(40, COLS, 10, cuts=[25]) == [
         (0, 10), (10, 20), (20, 25), (25, 30), (30, 40)]
     assert grid_bands(0, COLS, 10) == []
+    # A budget below one chunk's height still reads whole chunks.
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", banding.BYTES_PER_CELL * COLS * 4)
+    assert grid_bands(40, COLS, 10)[:2] == [(0, 10), (10, 20)]
 
 
 def test_a_held_band_answers_only_its_own_rows() -> None:
