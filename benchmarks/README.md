@@ -1415,8 +1415,10 @@ the protocol, at a committed engine revision. It records:
   half-shard column blocks only where floors are derived, the `n` codes whole): a shard's
   chunks lie in Morton order, so a narrower band of rows fetches the gaps between its
   chunks too (one shard row of OGS-00011's z: 349.7 MB stored, 518.9 MB read by
-  5,000-row bands). The Overflow is read by the owner's decoded windows where floors are
-  derived, else its `n` plane alone, once, by chunk run. Each band's codes are reduced per Analysis to its least and largest
+  5,000-row bands). The Overflow is read by contiguous chunk run, each run's bounds
+  set before any cell is read: where floors are derived its `z`, `eaf` (through the owner's
+  plane, the EAF baseline read once for every share) and `n` once each, never its `se`;
+  else its `n` plane alone, once. Each band's codes are reduced per Analysis to its least and largest
   held code and given to the owner (`LargestSampleSizes.add_codes`), which refuses an
   unreadable code as `grid_largest_sample_sizes` and `sequence_largest_sample_sizes` do;
   the shares are joined by `larger_sample_sizes` and `ObservedMafFloors.lower`. Recorded floors are read from

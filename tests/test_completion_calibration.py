@@ -480,6 +480,52 @@ def _assert_peaks_came_from_the_floors_z(harness: Any, ids: list[str]) -> None:
     assert reads["z"] == [], "the peaks read z again after the floors' band pass"
 
 
+def _assert_overflow_shares_read_each_plane_once(release: Path, ids: list[str]) -> None:
+    """A Hybrid's Overflow floors and largest N, derived in shares, are the owners'
+    (`sequence_floors`, `sequence_largest_sample_sizes`), and read the planes they need
+    once between the shares: `z`, `eaf`, `n` and `variant_index` once each, `se` not at
+    all, the EAF baseline once a share; and no share builds another's positions. The review
+    found every share building every window's positions, and each window reading every
+    plane, `variant_index` twice, and gathering the baseline again."""
+    import functools
+
+    import zarr
+    from ogquery.associations.cells import Cells
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.store.largest_sample_size import (
+        larger_sample_sizes,
+        sequence_largest_sample_sizes,
+    )
+    from opengwasdb.store.observed_maf_floor import ObservedMafFloors, sequence_floors
+    from opengwasdb.store_reader.associations import CsrReader
+    from tests.store_reads import element_reads, times_read
+
+    group = zarr.open_group(str(release / "data.zarr" / "ragged"), mode="r")
+    total, parts = int(group["z"].shape[0]), 2
+    assert total >= parts and "eaf_baseline" in group and "n" in group, "fixture: an Overflow"
+    built: list[int] = []
+    real = Cells.positions.__func__  # type: ignore[attr-defined]
+
+    def counted(cls: Any, pos: Any) -> Any:
+        built.append(len(pos))
+        return real(cls, pos)
+
+    with pytest.MonkeyPatch.context() as m, element_reads(m) as counts:
+        m.setattr(Cells, "positions", classmethod(counted))
+        shares = [driver._overflow_share(str(release), tuple(ids), True, k, parts)
+                  for k in range(parts)]
+    for name in ("z", "eaf", "n", "variant_index"):
+        assert times_read(counts, group[name]) == 1, (name, times_read(counts, group[name]))
+    assert times_read(counts, group["se"]) == 0
+    assert times_read(counts, group["eaf_baseline"]) <= parts
+    assert sum(built) <= total, f"{sum(built)} positions built for {total} cells"
+    owner = sequence_floors(CsrReader.open(release, requires_mask=False), ids)
+    assert functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares]) == owner
+    largest = functools.reduce(larger_sample_sizes, [s.largest for s in shares])
+    assert largest == sequence_largest_sample_sizes(release) and largest, "fixture: N"
+
+
 def _assert_derives_production_s_floors(
     genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -535,6 +581,7 @@ def _assert_derives_production_s_floors(
             assert h.largest == _owners_largest(older), "by row of shards"
             _assert_peaks_came_from_the_floors_z(h, [a.analysis_id for a in h.analyses])
         _assert_grid_shares_are_grid_floors(tmp_path)
+    _assert_overflow_shares_read_each_plane_once(older, ids)
     assert entry["floors"]["source"] == "derived"
     assert dict(entry["floors"]["values"]) == applied
 

@@ -42,6 +42,8 @@ from typing import Any, TypeVar, cast
 
 import numpy as np
 from ogquery.associations.dense_n import DenseNGrid
+from ogquery.encoding.codec import EAF_BASELINE, EAF_REFERENCE, EafExceptionTable, StoreDecoder
+from ogquery.encoding.planes import RaggedEafPlane
 
 from benchmarks._artifact import package_fingerprint
 from benchmarks._calibration_shared import BINS, band_r2, git_rev, squared_correlation
@@ -748,29 +750,27 @@ def _grid_share(dense: str, ids: tuple[str, ...], floors_wanted: bool, shard: in
 
 
 def _overflow_share(
-    root: str, ids: tuple[str, ...], floors_wanted: bool, share: int, workers: int
+    root: str, ids: tuple[str, ...], floors_wanted: bool, share: int, workers: int,
+    baseline: np.ndarray | None = None,
 ) -> _Share:
-    """A Hybrid Overflow's share, read once. Where ``floors_wanted``, every ``workers``-th
-    window from ``share`` on, decoded: its floors (`sequence_floors`' rule,
+    """A Hybrid Overflow's share, read once: the ``share``-th of ``workers`` contiguous runs
+    of its chunks (`_chunk_run`). Where ``floors_wanted``, its cells decoded as the owner's
+    reader decodes them (`_OverflowBands`): their floors (`sequence_floors`' rule,
     `FloorReader.add_observed`) and largest N (`LargestSampleSizes.add`, as a completion's
-    one decode reads it, #593). Otherwise the `n` plane alone, as codes, over the
-    ``share``-th contiguous run of its chunks, each Analysis's least and largest held code
-    there given to `LargestSampleSizes` (`sequence_largest_sample_sizes`' answer)."""
+    one decode reads it, #593), ``baseline`` the EAF baseline read once for every share
+    (read here where not given). Otherwise the `n` plane alone, as codes, each Analysis's
+    least and largest held code there given to `LargestSampleSizes`
+    (`sequence_largest_sample_sizes`' answer)."""
     if floors_wanted:
-        reader = CsrReader.open(root, source=f"the band pass of {root}", requires_mask=False)
-        offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
+        bands = _OverflowBands(root, baseline)
         floors = FloorReader(ids)
-        largest = LargestSampleSizes(len(offsets) - 1)
-        for k, window in enumerate(reader.windows()):
-            if k % workers != share:
-                continue
-            found = reader.read(window, expect_spaces=reader.spaces)
-            assert window.pos is not None
-            analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
-            if found.n is not None:
-                largest.add(analysis, found.n)
-            if found.eaf is not None:
-                floors.add_observed(analysis, found.z, found.eaf)
+        largest = LargestSampleSizes(len(bands.offsets) - 1)
+        first, stop = _chunk_run(bands.total, bands.chunk, share, workers)
+        for start in range(first, stop, 8 * bands.chunk):
+            analysis, z, eaf, n = bands.read(start, min(start + 8 * bands.chunk, stop))
+            if n is not None:
+                largest.add(analysis, n)
+            floors.add_observed(analysis, z, eaf)
         return _Share(floors.floors(), largest.sizes())
     group = sequence_arrays(root)
     if "n" not in group:
@@ -783,9 +783,8 @@ def _overflow_share(
                          f"offsets imply {total}")
     largest = LargestSampleSizes(len(offsets) - 1)
     chunk = int(plane.chunks[0])
-    pieces = -(-total // chunk)
-    stop = min(pieces * (share + 1) // workers * chunk, total)
-    for start in range(pieces * share // workers * chunk, stop, 8 * chunk):
+    first, stop = _chunk_run(total, chunk, share, workers)
+    for start in range(first, stop, 8 * chunk):
         end = min(start + 8 * chunk, stop)
         codes = np.asarray(plane[start:end])
         first = int(np.searchsorted(offsets, start, side="right")) - 1
@@ -801,16 +800,89 @@ def _overflow_share(
     return _Share(None, largest.sizes())
 
 
+def _chunk_run(total: int, chunk: int, share: int, workers: int) -> tuple[int, int]:
+    """The ``share``-th of ``workers`` contiguous runs of a sequence's chunks of ``chunk``
+    cells, as ``[start, stop)`` cells: the runs tile the ``total`` cells, each from a chunk's
+    start, so no chunk is read by two shares."""
+    pieces = -(-total // chunk)
+    return (min(pieces * share // workers * chunk, total),
+            min(pieces * (share + 1) // workers * chunk, total))
+
+
+class _InMemory:
+    """An array read once and held, indexed as the owner's planes index a zarr array
+    (``[a:b]``, ``.oindex[rows]``): the EAF baseline every band gathers from."""
+
+    def __init__(self, values: np.ndarray) -> None:
+        self.values, self.oindex = values, values
+        self.shape, self.dtype = values.shape, values.dtype
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        return cast(np.ndarray, self.values[key])
+
+
+def overflow_baseline(root: str) -> np.ndarray | None:
+    """A Hybrid Overflow's EAF baseline, read whole, once (None: it has none)."""
+    group = sequence_arrays(root)
+    return np.asarray(group[EAF_BASELINE][...]) if EAF_BASELINE in group else None
+
+
+class _OverflowBands:
+    """A Hybrid Overflow's cells by run, decoded as its owner's reader decodes them
+    (`CsrReader.read`) from the planes a floor and a largest N need alone: `z` (the
+    reader's `z`, which refuses a non-canonical marker), `eaf` through the owner's plane
+    (`RaggedEafPlane`, the baseline held, not gathered again from the store) and `n`
+    (`n_slice`), each run read once. Its `se`, which neither reads, is not decoded."""
+
+    def __init__(self, root: str, baseline: np.ndarray | None) -> None:
+        self.reader = CsrReader.open(root, source=f"the band pass of {root}",
+                                     requires_mask=False)
+        if self.reader.mask_name is not None:
+            raise ValueError(f"{root}: its Overflow has an imputed mask ({self.reader.mask_name})"
+                             "; the harness reads Observed-Only releases only")
+        csr = self.reader.structure
+        self.offsets = np.asarray(csr.offsets, dtype=np.int64)
+        self.total = int(self.offsets[-1])
+        group = sequence_arrays(root)
+        self.chunk = int(group["z"].chunks[0])
+        if baseline is None and EAF_BASELINE in group:
+            baseline = overflow_baseline(root)
+        manifest = open_store(root).manifest
+        self.eaf = RaggedEafPlane(
+            group["eaf"] if "eaf" in group else None,
+            StoreDecoder(manifest.encoding, eaf_exceptions=EafExceptionTable.open(group)),
+            group["variant_index"],
+            baseline=None if baseline is None else _InMemory(baseline),
+            reference=group[EAF_REFERENCE] if EAF_REFERENCE in group else None,
+            group=group,
+        )
+        self.carries_n = self.reader.carries_n
+
+    def read(self, start: int, stop: int
+             ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """The cells ``[start, stop)``: each one's ``analysis_index``, Z, EAF and N (None
+        where the Overflow keeps no N)."""
+        first = int(np.searchsorted(self.offsets, start, side="right")) - 1
+        last = int(np.searchsorted(self.offsets, stop, side="left"))
+        counts = np.diff(np.clip(self.offsets[first:last + 1], start, stop)).astype(np.int64)
+        analysis = np.repeat(np.arange(first, first + len(counts), dtype=np.int64), counts)
+        z = self.reader.z(Cells.positions(np.arange(start, stop, dtype=np.int64)),
+                          expect_spaces=self.reader.spaces)
+        eaf = self.eaf.read_slice(start, stop).values
+        n = self.reader.structure.n_slice(start, stop) if self.carries_n else None
+        return analysis, z, eaf, n
+
+
 def _release_share(
     shared: tuple[str, str, tuple[str, ...], bool, int,
-                  Mapping[int, list[tuple[str, np.ndarray]]]],
+                  Mapping[int, list[tuple[str, np.ndarray]]], np.ndarray | None],
     item: tuple[str, int],
 ) -> _Share:
-    root, dense, ids, floors_wanted, parts, pieces = shared
+    root, dense, ids, floors_wanted, parts, pieces, baseline = shared
     part, share = item
     if part == "grid":
         return _grid_share(dense, ids, floors_wanted, share, pieces.get(share, ()))
-    return _overflow_share(root, ids, floors_wanted, share, parts)
+    return _overflow_share(root, ids, floors_wanted, share, parts, baseline)
 
 
 def release_values(
@@ -824,8 +896,8 @@ def release_values(
     before #568), its floor as production derives it (`release_floors`: a Hybrid's the lower
     of its grid's and its Overflow's, joined by `ObservedMafFloors.lower`). The grid's
     planes are read once, by row of shards in Morton-aligned bands (`_grid_share`); the
-    Overflow by the owner's windows where floors are derived, else its `n` plane once, by
-    chunk run (`_overflow_share`). Where floors are derived with ``block_rows``, each
+    Overflow by contiguous chunk run, its `z`, `eaf` and `n` once where floors are derived,
+    else its `n` plane alone (`_overflow_share`). Where floors are derived with ``block_rows``, each
     block's peaks of every Analysis come from the same read of `z` (`BlockPeaks`)."""
     grid = open_store(dense).arrays(mode="r")["z"]
     shards = -(-int(grid.shape[0]) // _shard_shape(grid)[0])
@@ -834,7 +906,9 @@ def release_values(
     # The Overflow's shares first, so the longest work starts first.
     parts = 4 * workers if hybrid else 0
     items = [("overflow", k) for k in range(parts)] + [("grid", k) for k in range(shards)]
-    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts, pieces)
+    # Read once here, so the forked shares hold the parent's and none reads it again.
+    baseline = overflow_baseline(str(root)) if hybrid and floors_wanted else None
+    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts, pieces, baseline)
     shares = list(ordered_map(_release_share, items, workers, shared=shared))
     floors = (functools.reduce(ObservedMafFloors.lower,
                                [s.floors for s in shares if s.floors is not None])
