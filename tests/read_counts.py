@@ -40,6 +40,8 @@ from zarr.abc.store import SuffixByteRequest
 
 #: The arrays of a Dense grid a pass reads.
 PLANES = ("z", "se", "eaf", "imputed", "r2_pred", "n", "se_exact")
+#: A Hybrid's Overflow planes, a row per association (`group_path` ``data.zarr/ragged``).
+OVERFLOW = ("variant_index", "z", "se", "eaf", "n", "se_exact")
 
 
 @dataclass(frozen=True)
@@ -168,12 +170,13 @@ def counted_reads(
         _recording.clear()
 
 
-def rechunked(release: Path, shards: tuple[int, int], chunks: tuple[int, int],
-              planes: tuple[str, ...] = PLANES) -> Path:
-    """``release`` with each of ``planes`` of its Dense grid stored again in ``shards`` of
-    ``chunks``, its values, codecs and attributes kept: a fixture with several row shards
-    and column chunks, where a re-read cannot hide in one chunk (module docstring)."""
-    group = zarr.open_group(str(release / "dense" / "data.zarr"), mode="a")
+def rechunked(release: Path, shards: tuple[int, ...], chunks: tuple[int, ...],
+              planes: tuple[str, ...] = PLANES, group_path: str = "dense/data.zarr") -> Path:
+    """``release`` with each of ``planes`` of its Dense grid (or of the group at
+    ``group_path``, such as a Hybrid's Overflow, ``data.zarr/ragged``) stored again in
+    ``shards`` of ``chunks``, its values, codecs and attributes kept: a fixture with several
+    shards and chunks, where a re-read cannot hide in one chunk (module docstring)."""
+    group = zarr.open_group(str(release / group_path), mode="a")
     for name in planes:
         if name not in group:
             continue

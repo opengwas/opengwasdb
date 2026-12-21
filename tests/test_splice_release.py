@@ -22,7 +22,7 @@ import zarr
 from cli_output import normalize_cli_output
 from clump_stores import LD_STORE
 from ogquery.analyses import UnknownAnalysisError
-from read_counts import counted_reads, rechunked
+from read_counts import OVERFLOW, counted_reads, rechunked
 from splice_releases import E_ONLY, SUBSET, answer_proof_stood_down, copied, subset_list
 from typer.testing import CliRunner
 
@@ -604,9 +604,21 @@ DENSE_ROWS = 465
 
 def _sharded(release: Path, directory: Path) -> Path:
     """A copy of ``release`` whose Dense planes are stored in three row shards of two
-    column shards, each of 100 x 2 chunks: a re-read of a band or of a column cannot hide
-    in one chunk (`read_counts`)."""
-    return rechunked(copied(release, directory), shards=(200, 4), chunks=(100, 2))
+    column shards, each of 100 x 2 chunks, and its Overflow planes in chunks of 8 rows: a
+    re-read of a band, a column or a segment cannot hide in one chunk (`read_counts`)."""
+    copy = rechunked(copied(release, directory), shards=(200, 4), chunks=(100, 2))
+    return rechunked(copy, shards=(32,), chunks=(8,), planes=OVERFLOW,
+                     group_path="data.zarr/ragged")
+
+
+def _spans_of(monkeypatch: pytest.MonkeyPatch, release: Path) -> None:
+    """Shrink the Overflow proof's spans to about a third of ``release``'s Overflow rows,
+    so its pass has several spans to split (`splice_overflow.SPAN_ROWS`)."""
+    from opengwasdb.layouts.hybrid import splice_overflow
+
+    rows = int(zarr.open_array(str(release / "data.zarr" / "ragged" / "z")).shape[0])
+    assert rows >= 3 * 8, "the Overflow spans several chunks"
+    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", rows // 3)
 
 
 def _bands_of(monkeypatch: pytest.MonkeyPatch, rows: int, columns: int = 5) -> None:
@@ -643,22 +655,35 @@ def test_the_cell_proof_reads_each_plane_once_across_workers(
     got = _sharded(spliced["path"], tmp_path / "got")
     plan = plan_splice(source, drop=DROPPED)
     _bands_of(monkeypatch, 100)
+    _spans_of(monkeypatch, source)
     with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
         proof = prove_splice(plan, got, _identity(got), n_workers=2)
     assert proof["dense_cells"] == DENSE_ROWS * len(KEPT)
     planes = tuple(f"dense/data.zarr/{plane}" for plane in ("z", "se", "eaf", "imputed"))
+    overflow = tuple(f"data.zarr/ragged/{plane}" for plane in ("z", "se", "eaf"))
     for release in (source, got):
         reads.assert_once(release, planes, tol=1.0)
         assert len(reads.processes(release, "dense/data.zarr/z")) == 2, release
+        # A span of segments ends inside a chunk the next span reads again: at most one
+        # chunk a span boundary, never one read of the plane an Analysis.
+        reads.assert_once(release, overflow, tol=1.5)
+        assert len(reads.processes(release, "data.zarr/ragged/z")) == 2, release
+        # ogquery's reader reads a span's `variant_index` twice: for its rows, and to
+        # gather `eaf_baseline` for its residual `eaf` (`EafPlane.read_slice`).
+        assert reads.times(release, "data.zarr/ragged/variant_index") <= 2 * 1.5, release
 
 
 def test_the_parallel_cell_proof_names_each_difference_the_serial_one_does(
     splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A kept `z` code moved in the third band and an `eaf` code in the fifth: two workers
-    name both, as one process does, by the Analysis and the row in the stored shard (§8b)."""
+    """A kept `z` code moved in the third band and an `eaf` code in the fifth, and a kept
+    Overflow `z` code in the last segment: two workers name each, as one process does, the
+    Dense ones by the Analysis and the row in the stored shard (§8b)."""
     _without_the_answer_proof(monkeypatch)
     got = copied(spliced["path"], tmp_path)
+    ragged = zarr.open_group(str(got / "data.zarr" / "ragged"), mode="r+")
+    last = int(np.asarray(ragged["offsets"][:])[-1]) - 1
+    ragged["z"][last] = ragged["z"][last] + 1
     observed = np.flatnonzero(_observed_in_b(got))
     codes = np.asarray(zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"))[:, 0])
     z_row = int(observed[(observed >= 200) & (observed < 300)][0])
@@ -670,6 +695,7 @@ def test_the_parallel_cell_proof_names_each_difference_the_serial_one_does(
     found = {}
     for n_workers in (1, 2):
         _bands_of(monkeypatch, 100)
+        _spans_of(monkeypatch, got)
         with pytest.raises(SpliceProofError) as refused:
             prove_splice(plan, got, _identity(got), n_workers=n_workers)
         found[n_workers] = refused.value.differences
@@ -679,6 +705,7 @@ def test_the_parallel_cell_proof_names_each_difference_the_serial_one_does(
         f"Dense z, rows 0-{DENSE_ROWS}", f"Dense eaf, rows 0-{DENSE_ROWS}"]
     assert named[0].startswith(f"Dense z, rows 0-{DENSE_ROWS}: b at row {z_row}: ")
     assert named[1].startswith(f"Dense eaf, rows 0-{DENSE_ROWS}: b at row {eaf_row}: ")
+    assert f"Overflow z of {KEPT[-1]}: its segment differs from the source's" in found[2]
 
 
 def test_a_dropped_analysis_with_observed_cells_left_out_is_refused(

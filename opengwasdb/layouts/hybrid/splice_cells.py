@@ -274,24 +274,29 @@ class _CellWork(OpensOnce):
         encoding = grids["encoding"]
         if not encoding.eaf.is_residual:
             return bytes_differ(values, codes.astype(np.float32))
-        n_after = n_kept + n_added
-        keys = (np.arange(r0, r0 + rows, dtype=np.int64)[:, None] * n_after + n_kept
-                + np.arange(n_added, dtype=np.int64)[None, :])
         baseline = mine["raw:eaf_baseline"].astype(np.float32)
+        exceptions = _exceptions(grids["staged"].eaf_table, mine["raw:eaf"], r0)[:, n_kept:]
         return coded_cells_differ(
             values, codes, np.broadcast_to(baseline[:, None], codes.shape),
-            float(encoding.eaf.step), _exceptions(grids["staged"].eaf_table, codes, keys),
+            float(encoding.eaf.step), exceptions,
         )
 
 
-def _exceptions(table: Any, codes: np.ndarray, keys: np.ndarray) -> np.ndarray:
-    """The exact value the exception table holds at each excepted cell of ``codes``, NaN
-    elsewhere and where it holds none (then the cell differs)."""
+def _exceptions(table: Any, codes: np.ndarray, r0: int) -> np.ndarray:
+    """The exact value the exception table holds at each excepted cell of a band of whole
+    rows from ``r0``, NaN elsewhere and where it holds none (then the cell differs).
+
+    Every excepted cell of the band is looked up, never the added columns' alone: the
+    band's entries are one run of the row-major table, which ogquery reads as one span
+    (`WindowedExactTable._lookup_span`), where a sparse subset of it is read a window of
+    `scan_window_entries` at a time, ~115 MB a band on OGS-00011 for ~1 MB of entries."""
     out = np.full(codes.shape, np.nan, dtype=np.float32)
     excepted = np.asarray(codes).astype(np.int64) == EAF_EXCEPTION
     if excepted.any():
+        rows, columns = np.nonzero(excepted)
+        keys = (r0 + rows.astype(np.int64)) * codes.shape[1] + columns
         try:
-            out[excepted] = table.lookup(keys[excepted])
+            out[rows, columns] = table.lookup(keys)
         except ValueError:
             pass
     return out

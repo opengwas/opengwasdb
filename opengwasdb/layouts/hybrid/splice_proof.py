@@ -36,17 +36,18 @@ from opengwasdb.layouts.hybrid.splice import (
     kept_pairs,
     spliced_spaces,
 )
-from opengwasdb.layouts.hybrid.splice_cells import bytes_differ, cells_differ, prove_cells
+from opengwasdb.layouts.hybrid.splice_cells import bytes_differ, prove_cells
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
+from opengwasdb.layouts.hybrid.splice_overflow import prove_overflow_cells
 from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
-from opengwasdb.store.arrays import SE_EXACT, mask_plane, observed_cells
+from opengwasdb.store.arrays import mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import UnknownAnalysisError, read_analyses
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.format import CPRA_FORMAT_VERSION, UnsupportedFormatVersion
-from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
+from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
@@ -63,17 +64,20 @@ def prove_splice(
     """The splice proof (§8b): the spliced axis held to SOURCE's first (`_require_axis`),
     then the cell proof, the dropped-id and pruned-ALID probes, and the answer proof;
     raises `SpliceProofError` naming every difference of them all. `identity` is the
-    spliced release's, as splice minted it. The Dense cell proof is one banded pass over
-    the three releases' grids on ``n_workers`` (`splice_cells`, #599). Returns the counts."""
+    spliced release's, as splice minted it. The cell proof's Dense part is one banded pass
+    over the three releases' grids, and its Overflow part one over spans of segments, each
+    on ``n_workers`` (`splice_cells`, `splice_overflow`, #599). Returns the counts."""
     _require_axis(plan, staged, identity)
     found = list(_prove_names(plan, staged))
     found.extend(_prove_admission(plan, staged))
     dense = prove_cells(plan, staged, n_workers)
+    overflow = prove_overflow_cells(plan, staged, spliced_spaces(identity), n_workers)
     found.extend(dense.kept)
-    found.extend(_prove_overflow(plan, staged, spliced_spaces(identity)))
+    found.extend(overflow.kept)
     if plan.add is not None:
         found.extend(dense.added)
-        found.extend(_prove_added_overflow(plan, staged, spliced_spaces(identity)))
+        found.extend(overflow.added)
+        found.extend(_added_overflow_eaf(plan, staged))
     found.extend(_prove_rho(plan, staged))
     found.extend(_probe_dropped_and_pruned(plan, staged))
     answers, differences = _answer_proof(plan, staged, identity)
@@ -614,50 +618,6 @@ def _same(want: np.ndarray, got: np.ndarray) -> bool:
     return want.shape == got.shape and want.tobytes() == got.tobytes()
 
 
-def _prove_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) -> Iterator[str]:
-    """Every kept Overflow segment reads as the source's, through the Store Reader's
-    association reader, its variants through `shared_map`. An old index is read in
-    SOURCE's spaces and its image in the spliced release's (`spaces`), so a reader of
-    the wrong release refuses rather than answers (ogquery#13)."""
-    from ogquery.associations.cells import Cells
-
-    source, spliced = _overflow_reader(plan.source), _overflow_reader(staged)
-    mapped = plan.shared_map.old_to_new
-    for new, old in enumerate(plan.analysis_map.kept):
-        want = source.read(Cells.analysis(int(old)), expect_spaces=plan.source_spaces)
-        got = spliced.read(Cells.analysis(new), expect_spaces=spaces)
-        aid = plan.analysis_ids[int(old)]
-        vi = mapped[np.asarray(want.variant_index)].astype(np.asarray(got.variant_index).dtype)
-        if not _same(vi, np.asarray(got.variant_index)):
-            yield f"Overflow variant_index of {aid}: its segment differs from the source's"
-        for name in ("z", "se", "eaf", "status"):
-            if not _same(np.asarray(getattr(want, name)), np.asarray(getattr(got, name))):
-                yield f"Overflow {name} of {aid}: its segment differs from the source's"
-        if not _same_n(want, got):
-            yield f"Overflow n of {aid}: its segment's N differs from the source's"
-
-
-def _same_n(want: Any, got: Any) -> bool:
-    """A segment's N as read: the same, NaN where none is stored, a release without an `n`
-    plane holding none (#587)."""
-    def read(found: Any) -> np.ndarray:
-        n = getattr(found, "n", None)
-        return (np.full(len(np.asarray(found.z)), np.nan) if n is None
-                else np.asarray(n, dtype=np.float64))
-    return np.array_equal(read(want), read(got), equal_nan=True)
-
-
-def _overflow_reader(release: Path) -> Any:
-    """A Hybrid's Overflow, read as the query facade reads it: observed by construction,
-    so with no imputed mask (ADR 0026)."""
-    from ogquery.associations.csr import CsrReader
-
-    return CsrReader.open(
-        release, open_store(release).manifest.encoding,
-        source=f"Ragged Overflow of {release}", requires_mask=False,
-    )
-
-
 _ProofInput = tuple[Path, np.ndarray, CollisionRecord | None]
 
 
@@ -1043,42 +1003,6 @@ def _table(group: Any, index_name: str) -> tuple[np.ndarray, np.ndarray]:
         return np.empty(0, np.int64), np.empty(0, np.float32)
     return (np.asarray(group[index_name][:], np.int64),
             np.asarray(group[index_name.replace("_index", "_value")][:], np.float32))
-
-
-def _prove_added_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) -> Iterator[str]:
-    """Every added Overflow segment reads as the Increment's, its variants through the
-    Increment's map: `z`, `se` and the status exactly, `eaf` coded from the Increment's
-    exact value (`codec.coded_cells_differ`, §8b)."""
-    from ogquery.associations.cells import Cells
-
-    assert plan.add is not None and plan.increment_map is not None
-    increment, spliced = _overflow_reader(plan.add.path), _overflow_reader(staged)
-    own, half = release_spaces(plan.add.path), _se_half_step(plan.source)
-    ragged = release_arrays(plan.add.path)["ragged"]
-    exact, offsets = ragged[SE_EXACT] if half else None, np.asarray(ragged["offsets"][:])
-    for j, aid in enumerate(plan.added_ids):
-        want = increment.read(Cells.analysis(j), expect_spaces=own)
-        got = spliced.read(Cells.analysis(plan.n_kept + j), expect_spaces=spaces)
-        vi = plan.increment_map[np.asarray(want.variant_index)]
-        held = np.asarray(got.variant_index)
-        if not _same(vi.astype(held.dtype), held):
-            yield f"Overflow variant_index of added {aid}: not the Increment's segment"
-            continue
-        held_exact = None if exact is None else np.asarray(exact[offsets[j] : offsets[j + 1]])
-        yield from _segment_differences(aid, want, got, held_exact, half)
-    yield from _added_overflow_eaf(plan, staged)
-
-
-def _segment_differences(aid: str, want: Any, got: Any, exact: np.ndarray | None,
-                         half: float) -> Iterator[str]:
-    """An added segment's `z`, `se` and status against the Increment's, its `se` against
-    its exact SEs where it carries them (#355)."""
-    for name in ("z", "se", "status"):
-        mine, theirs = np.asarray(getattr(want, name)), np.asarray(getattr(got, name))
-        if name == "se" and exact is not None:
-            mine = exact
-        if cells_differ(name, mine, theirs, half).any():
-            yield f"Overflow {name} of added {aid}: its segment differs from the Increment's"
 
 
 def _added_overflow_eaf(plan: SplicePlan, staged: Path) -> Iterator[str]:
