@@ -650,7 +650,7 @@ def _info_provenance(
     manifest = store.manifest
     # Resolved once: each `analyses_path` re-reads the release's scope, manifests and all.
     path = store.analyses_path
-    table = read_analyses(path)
+    table = _read_mapped_table(path) if analysis_map else read_analyses(path)
     payload: dict[str, Any] = {"provenance": manifest.provenance, "n_analyses": len(table.rows)}
     if analysis_map:
         # The table `n_analyses` counts, read once, and the manifest already parsed: a map
@@ -681,23 +681,56 @@ def _analysis_map(
 
     Only a table that numbers its Analyses has one: `validate`'s `analyses.analysis_index`
     and `analyses.analysis_id` findings, the same parse and messages, plus an id that is
-    blank or missing and a table of no Analysis, which no map can state. A spliced release's
-    table must also hold what its last `provenance.lineage` entry counts
-    (`manifest.lineage`): a copy cut at a row boundary still numbers its rows 0..n-1. Any
-    of them refuses the whole map: a partial one would read as the release. An id is the
-    string written; nothing is read but the table and the manifest `info` already holds.
+    blank or missing and a table of no Analysis, which no map can state. The table
+    must also hold the count the manifest records apart from it (`_recorded_count_faults`):
+    a copy cut at a row boundary still numbers its rows 0..n-1. Any of them refuses the
+    whole map: a partial one would read as the release. An id is the string written;
+    nothing is read but the table and the manifest `info` already holds.
     """
     findings = _analysis_map_findings(table, source)
-    if not findings and isinstance(provenance, dict) and "lineage" in provenance:
-        from opengwasdb.validation.rules.release import lineage_faults
-
-        findings = lineage_faults(provenance["lineage"], lambda: table.rows)
+    if not findings:
+        findings = _recorded_count_faults(table, provenance)
     if findings:
         more = len(findings) - _NAMED_MAP_FINDINGS
         rest = [f"and {more} more"] if more > 0 else []
         raise AnalysisMapError(f"{source}: " + "; ".join(findings[:_NAMED_MAP_FINDINGS] + rest))
     by_index = {int(row["analysis_index"]): row["analysis_id"] for row in table.rows}
     return [{"analysis_id": by_index[i], "analysis_index": i} for i in range(len(by_index))]
+
+
+def _read_mapped_table(path: Path) -> "AnalysesTable":
+    """`info`'s one read of `analyses.tsv`, for a map: a table that is not UTF-8 text, as a
+    copy cut inside a multi-byte id is, is refused by name rather than raised (#596)."""
+    try:
+        return read_analyses(path)
+    except UnicodeDecodeError as exc:
+        raise AnalysisMapError(
+            f"{path} is not UTF-8 text (byte {exc.object[exc.start:exc.end].hex()}: "
+            f"{exc.reason}), so no row of it is read as an Analysis"
+        ) from None
+
+
+def _recorded_count_faults(table: "AnalysesTable", provenance: Any) -> list[str]:
+    """Why `table` does not hold the Analyses the manifest counted apart from it: a
+    spliced release's last `provenance.lineage` entry (`manifest.lineage`, spec §2b), else
+    the builder's `provenance.n_analyses`, which every 0.4.0 builder records in the Hybrid's
+    manifest and its Dense Component's. A manifest with neither states no map: the rows
+    alone cannot show they are all of them (#596)."""
+    recorded = provenance if isinstance(provenance, dict) else {}
+    if "lineage" in recorded:
+        from opengwasdb.validation.rules.release import lineage_faults
+
+        return lineage_faults(recorded["lineage"], lambda: table.rows)
+    counted = recorded.get("n_analyses")
+    if counted is None:
+        return ["manifest.json records no Analysis count apart from analyses.tsv (neither "
+                "provenance.n_analyses nor a splice's provenance.lineage), so its rows "
+                "cannot be shown to be all of them"]
+    if isinstance(counted, bool) or not isinstance(counted, int):
+        return [f"provenance.n_analyses is {counted!r}, not an Analysis count"]
+    if counted != len(table.rows):
+        return [f"provenance.n_analyses is {counted}, but analyses.tsv holds {len(table.rows)}"]
+    return []
 
 
 def _analysis_map_findings(table: "AnalysesTable", source: Path) -> list[str]:

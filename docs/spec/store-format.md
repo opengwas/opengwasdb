@@ -5452,11 +5452,17 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   the last of two), no row with fewer cells than the header (a blank cell is a value; a
   missing one means the record was cut short, perhaps within its `analysis_id`), at least
   one row, the findings of `analyses.analysis_index` and `analyses.analysis_id` (§20.0, the
-  same parse and messages), no row whose `analysis_id` is blank, and, on a spliced release,
-  none of `manifest.lineage`'s findings against that table (§2b: its last entry's
-  `n_analyses_after` is the table's row count), judged on the manifest `info` already
-  holds, since a table cut at a row boundary still numbers its rows `0..n-1`. Otherwise `info` prints nothing on `stdout` and exits
-  1 with `error: <path>: AnalysisMapError: <analyses.tsv path>: <findings>`, naming the
+  same parse and messages), no row whose `analysis_id` is blank, and a row count the
+  manifest records apart from the table: on a spliced release none of `manifest.lineage`'s
+  findings against that table (§2b: its last entry's `n_analyses_after` is the table's row
+  count), otherwise the builder's `provenance.n_analyses`, an integer equal to the row
+  count. Both are judged on the manifest `info` already holds (the Dense Component's own,
+  for `<release>/dense`), since a table cut at a row boundary still numbers its rows
+  `0..n-1`; a manifest that records neither has no map, because its rows cannot show they
+  are all of them, and a content digest does not stand in for the count. A table that is
+  not UTF-8 text, as one cut inside a multi-byte `analysis_id` is, is refused the same way,
+  by name. Otherwise `info` prints nothing on `stdout` and exits
+  1 with `error: <path>: AnalysisMapError: <analyses.tsv path> <reason>`, naming the
   first ten findings and counting the rest; never a partial map. With `--content-digest`
   the map is read inside the same observation and refused the same way. Without the flag
   `info` reads and prints what it did before. `--analysis-map` without `--format json` is

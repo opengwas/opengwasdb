@@ -8,6 +8,8 @@
   with or without `--content-digest`, when its `analysis_index` values are not exactly
   `0..n-1`; its `analysis_id`s repeat or are blank; its header names either column twice;
   a record is cut short (fewer cells than the header, as a copy interrupted inside the
-  last id leaves); it holds no Analysis; or, on a spliced release, it holds other than the
-  `n_analyses_after` its last lineage entry records. The flag is opt-in and refused without
-  `--format json`; `info` without it is unchanged.
+  last id leaves); it holds no Analysis; it is not UTF-8 text (a copy cut inside a
+  multi-byte id); or it holds other than the count the manifest records apart from it: on
+  a spliced release the `n_analyses_after` its last lineage entry records, otherwise the
+  builder's `provenance.n_analyses`. A manifest that records neither has no map. The flag
+  is opt-in and refused without `--format json`; `info` without it is unchanged.
