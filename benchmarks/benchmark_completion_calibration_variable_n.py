@@ -3056,14 +3056,31 @@ def evaluate_planned_store(
     process imports the code afresh, so it is refused (`PlanRefused`), before the release
     is opened, unless it runs at the plan's ``engine_rev``: a checkout, commit or re-lock
     since the parent's check would otherwise evaluate it with other code."""
+    _require_revision(entry, engine_rev)
+    with _verified(entry, protocol, workers) as harness:
+        return evaluate_store(harness, entry, protocol.tolerances, seed=protocol.seed,
+                              inputs_approved=True, extension_blocks=protocol.extension_blocks)
+
+
+def zscale_planned_store(
+    entry: Mapping[str, Any], protocol: Protocol, engine_rev: str, scales: Sequence[float],
+    workers: int = 1,
+) -> dict[str, Any]:
+    """One Store of a plan, opened and verified against it (`_verified`), its z-scale
+    sensitivity at ``scales`` (`gate_sensitivity`): the job `evaluate_stores` runs in each
+    Store's own process for `zscale`, refused as `evaluate_planned_store` refuses one."""
+    _require_revision(entry, engine_rev)
+    with _verified(entry, protocol, workers) as harness:
+        return gate_sensitivity(harness, entry["analyses"], entry["blocks"]["R"], scales)
+
+
+def _require_revision(entry: Mapping[str, Any], engine_rev: str) -> None:
+    """Refuse (`PlanRefused`) a Store's process not running at the plan's revision."""
     running = engine_revision()
     if running != engine_rev:
         raise PlanRefused(
             f"{entry['label']}: its process runs engine revision {running}, not the plan's "
             f"{engine_rev}: the checkout or environment changed after the run began")
-    with _verified(entry, protocol, workers) as harness:
-        return evaluate_store(harness, entry, protocol.tolerances, seed=protocol.seed,
-                              inputs_approved=True, extension_blocks=protocol.extension_blocks)
 
 
 def _evaluate(
@@ -3092,18 +3109,25 @@ def _approved(record: Mapping[str, Any], side: str) -> dict[str, Any]:
             f"{side}_approval": record.get("approval")}
 
 
-def _zscale(args: argparse.Namespace, protocol: Protocol,
-            guard: Callable[[DeclaredInputs], None], rev: str) -> dict[str, Any]:
+def _zscale(
+    args: argparse.Namespace, protocol: Protocol, partial: Callable[[dict[str, Any]], None],
+    guard: Callable[[DeclaredInputs], None], rev: str,
+) -> dict[str, Any]:
+    """Each Store's z-scale sensitivity in a process of its own under its limit, the record
+    written as each finishes (`evaluate_stores`), as `evaluate` runs them."""
     plan = load_plan(args.plan, args.plan_sha256, protocol, rev)
     guard(_plan_inputs(args.plan, plan["stores"]))
     scales = [float(c) for c in args.scales.split(",")]
-    out: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result",
-                           **_approved(plan, "plan")}
-    for entry in plan["stores"]:
-        with _verified(entry, protocol, _workers(args)) as harness:
-            out[entry["label"]] = gate_sensitivity(harness, entry["analyses"],
-                                                   entry["blocks"]["R"], scales)
-    return out
+    head: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result",
+                            **_approved(plan, "plan")}
+
+    def written(body: dict[str, Any]) -> None:
+        partial({**head, **body})
+
+    job = functools.partial(zscale_planned_store, protocol=protocol,
+                            engine_rev=plan["engine_rev"], scales=scales,
+                            workers=_workers(args))
+    return {**head, **evaluate_stores(plan["stores"], job, protocol.store_hours, written)}
 
 
 def replay_digests(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -3467,11 +3491,11 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         replace_record(args.out, strict_json(record) + "\n")
         print("wrote", args.out, file=sys.stderr)
 
-    if args.command == "evaluate":
-        write(_evaluate(args, protocol, write, guard, rev))
+    if args.command in ("evaluate", "zscale"):
+        supervised = _evaluate if args.command == "evaluate" else _zscale
+        write(supervised(args, protocol, write, guard, rev))
         return
-    run = {"plan": _plan, "zscale": _zscale,
-           "replay-inputs": _replay_inputs, "replay": _replay}[args.command]
+    run = {"plan": _plan, "replay-inputs": _replay_inputs, "replay": _replay}[args.command]
     write(run(args, protocol, guard, rev))
 
 

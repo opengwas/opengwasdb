@@ -3652,10 +3652,24 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
 
     zout = tmp_path / "zscale.json"
     digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
-    main(["zscale", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", digest,
-          "--scales", "1,3",
-          "--out", str(zout)])
-    z = json.loads(zout.read_text())["EUR"]
+    # The review's finding: zscale ran every Store inline and wrote only once all finished,
+    # with no limit. Each Store now runs under its own (`evaluate_stores`), as evaluate's do.
+    supervised: list[tuple[list[str], float]] = []
+
+    def watched(entries: Any, job: Any, hours: float, partial: Any) -> Any:
+        supervised.append(([e["label"] for e in entries], hours))
+        return stores_at_tree(entries, job, hours, partial)
+
+    with monkeypatch.context() as m:
+        m.setattr(driver, "evaluate_stores", watched)
+        main(["zscale", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", digest,
+              "--scales", "1,3",
+              "--out", str(zout)])
+    assert supervised == [(["EUR"], protocol.store_hours)]
+    zrecord = json.loads(zout.read_text())
+    assert zrecord["complete"] is True and zrecord["pending"] == []
+    assert zrecord["status"].startswith("z-scale sensitivity")
+    z = zrecord["stores"]["EUR"]
     assert z["pairs"] == 3 and set(z["by_class"]) == {"A", "B", "C"}
     assert set(z["by_class"]["A"]) == {"1.0", "3.0"}
     assert z["by_class"]["A"]["1.0"]["flips_from_1"] == 0

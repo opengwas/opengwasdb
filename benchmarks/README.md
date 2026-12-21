@@ -1454,8 +1454,9 @@ the protocol, at a committed engine revision. It records:
   process and 18.5 s over 16 workers; OGS-00032 10.5 and 2.3 s; OGS-00033 15.1 and 2.8 s
   (`resume-20/private595-logs/fix4-digest-*.log` in the #579 orchestration directory).
 
-Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10), in a
-spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
+Each Store of `evaluate`, and of `zscale` (its record `stores` by label, `complete` and
+`pending`, as `evaluate`'s), runs under its own limit, `Protocol.store_hours` (3 h,
+protocol §10), in a spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
 fits, eigensystem loads and bootstrap summary all count, and the parent waits for its
 result no longer than the limit: one absolute deadline until every byte of the result is
 received (a reader thread takes it off the pipe and records the monotonic time it had it
