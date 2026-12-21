@@ -1394,15 +1394,22 @@ the protocol, at a committed engine revision. It records:
 - each selected Analysis's frozen metadata: scope, sample_size, reference N under each
   rule and Observed MAF Floor. These are fixed metadata, read over every row as production
   reads them, never training inputs;
-- where the floors came from (`floor_source`, drawn again on evaluation): `recorded`, as
-  the build recorded them in `analyses.tsv` (#568), or `derived`, for a release built
-  before #568 that records none (OGS-00011's 13 Dec release). A derived Hybrid's floors are
-  `observed_maf_floor.release_floors`', each the lower of its Dense Component's grid floor
-  and its Overflow's (`sequence_floors`), the rule and Analysis order `complete-hybrid`
-  applies (`_floors_to_derive`, `also_observed`); a derived Dense release's are its grid's
-  (`observed_maf_floor_of`). Never floored over a Hybrid's Dense Component alone. Deriving
-  them reads every stored frequency, in `plan` and again in each command that opens the
-  release.
+- every Analysis's Observed MAF Floor and where it came from (`floors`: `source` and
+  `values`, each floor's text in `analysis_index` order): `recorded`, as the build recorded
+  them in `analyses.tsv` (#568), or `derived`, for a release built before #568 that records
+  none (OGS-00011's 13 Dec release). Derived floors are production's: a Hybrid's each the
+  lower of its Dense Component's grid floor and its Overflow's (`release_floors`, the rule
+  and Analysis order `complete-hybrid` applies through `_floors_to_derive` and
+  `also_observed`), a Dense release's its grid's. They are derived **once, in `plan`**,
+  over `--workers` spawned processes (row bands of the grid and windows of the Overflow,
+  each share by the owners' accumulators, `FloorReader` and `LargestSampleSizes`, joined
+  by `ObservedMafFloors.lower`); the Overflow's largest N comes from the same decode.
+  `evaluate`, `zscale` and each Store's process read them back from the plan, bound by its
+  sha256 and the release's content digests, and never derive them again; a plan without
+  derived floors for a release that records none is refused. Recorded floors are read from
+  `analyses.tsv` and must equal the plan's. Never floored over a Hybrid's Dense Component
+  alone. A replay derives the floors of its own input only if it records none (the AFR
+  replay's does).
 
 `evaluate` and `zscale` read the plan once and stop unless all of these hold:
 - its sha256 is given and matches the bytes read;
@@ -1604,7 +1611,7 @@ null where none was given).
 
 ```bash
 H=benchmarks/benchmark_completion_calibration_variable_n.py
-pixi run -e dev python $H plan --stores stores.json --out plan.json  # unapproved draft
+pixi run -e dev python $H plan --stores stores.json --workers 16 --out plan.json  # unapproved draft
 pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
 pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
 pixi run -e dev python $H replay-inputs --store afr.json --analysis GCST90239668 \

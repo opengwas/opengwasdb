@@ -428,11 +428,18 @@ def _assert_derives_production_s_floors(
 ) -> None:
     """A Hybrid recording no floors, `lown`'s lowest MAF in its Overflow alone: the harness's
     floors are the ones `complete_hybrid_store` applies (`completion_observed_maf_floor`),
-    Analysis for Analysis, and `lown`'s is below its Dense Component's."""
+    Analysis for Analysis, the owner's (`release_floors`) however many processes derive
+    them, and `lown`'s is below its Dense Component's. They are derived once, in the plan,
+    which records them: a Store's evaluation reads them from the plan and never derives
+    them again, and a plan recording none for it is refused."""
+    import copy
+
     from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-    from opengwasdb.store.observed_maf_floor import floor_text, grid_floors
+    from opengwasdb.store import observed_maf_floor
+    from opengwasdb.store.observed_maf_floor import floor_text, grid_floors, release_floors
     from opengwasdb.store.open import open_store
     from opengwasdb.store_reader.hybrid import dense_component_path
     from tests.cpra_stores import analyses_column, without_observed_floors
@@ -445,14 +452,46 @@ def _assert_derives_production_s_floors(
                           byte_genome=genome, dbsnp=study_dbsnp(genome))
     applied = analyses_column(completed, "completion_observed_maf_floor")
     assert float(applied["lown"]) == pytest.approx(0.1, abs=1e-3), "fixture: Overflow's floor"
-    with driver.open_harness(driver.StoreInput("EUR", older, panel, "EUR", genome, None)) as h:
-        assert h.floor_source == "derived"
-        lown = h.analysis_index("lown")
-        ids = [a.analysis_id for a in h.analyses]
-        assert {a: floor_text(h.floors.get(i)) for i, a in enumerate(ids)} == applied
-        dense_only = grid_floors(open_store(dense_component_path(older)), ids)
-        assert dense_only.get(lown) == pytest.approx(0.4, abs=1e-3)
-        assert h.floors.of(lown) < dense_only.of(lown)
+    store = driver.StoreInput("EUR", older, panel, "EUR", genome, None)
+    rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})
+    protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 40, 1, {"EUR": rule})
+    for workers in (1, 2):
+        with driver.open_harness(store, workers=workers) as h:
+            assert h.floor_source == "derived"
+            lown = h.analysis_index("lown")
+            ids = [a.analysis_id for a in h.analyses]
+            assert {a: floor_text(h.floors.get(i)) for i, a in enumerate(ids)} == applied
+            assert h.floors == release_floors(older), workers
+            assert h.plans["corrected"].reference_n.of(lown) == 20_000, "the Overflow's N"
+            dense_only = grid_floors(open_store(dense_component_path(older)), ids)
+            assert dense_only.get(lown) == pytest.approx(0.4, abs=1e-3)
+            assert h.floors.of(lown) < dense_only.of(lown)
+            entry = {**driver.make_plan_store(h, rule, protocol, 1), "approved": True}
+    assert entry["floors"]["source"] == "derived"
+    assert dict(entry["floors"]["values"]) == applied
+
+    def derived_again(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the floors were derived again after the plan")
+
+    with monkeypatch.context() as patched:
+        for owner, name in ((observed_maf_floor, "release_floors"),
+                            (observed_maf_floor, "grid_floors"),
+                            (observed_maf_floor, "sequence_floors"),
+                            (driver, "derive_floors"), (driver, "_grid_floor_share"),
+                            (driver, "_overflow_floor_share")):
+            patched.setattr(owner, name, derived_again)
+        result = driver.evaluate_planned_store(entry, protocol, driver.engine_revision())
+        assert result, "fixture: the Store is evaluated"
+        for change, word in (
+            (lambda e: e.pop("floors"), "records no derived floors"),
+            (lambda e: e["floors"].update(source="recorded"), "records no derived floors"),
+            (lambda e: e["floors"].update(values=None), "records no derived floors"),
+            (lambda e: e["floors"]["values"].reverse(), "not its Analyses' in their order"),
+        ):
+            tampered = copy.deepcopy(entry)
+            change(tampered)
+            with pytest.raises(PlanRefused, match=word):
+                driver.evaluate_planned_store(tampered, protocol, driver.engine_revision())
 
 
 def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
@@ -2798,7 +2837,8 @@ def _fake_plan(tmp_path: Path) -> tuple[dict, object]:
             "byte_genome": str(tmp_path / "genome.bytes"), "max_components": None,
             "min_cor": 0.7, "thresh": 0.9, "approved": True,
             "inputs": input_digests(root, tmp_path / "genome.bytes"),
-            "panel_digest": "p", "floor_source": "recorded", "exclude": ["x1", "x2"],
+            "panel_digest": "p", "floors": {"source": "recorded", "values": []},
+            "exclude": ["x1", "x2"],
             "forced": {"A": ["lown"]},
             "excluded": {"x1": "excluded by the protocol", "gone": "not completed"},
             "analyses": {"A": ["lown"], "B": ["even"], "C": ["flat"]},
@@ -3057,7 +3097,8 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
 
         for change, word in (
             (lambda e: e.update(panel_digest="other"), "panel_digest"),
-            (lambda e: e.update(floor_source="derived"), "floor_source"),
+            (lambda e: e["floors"].update(source="derived"), "floors"),
+            (lambda e: e["floors"]["values"][0].__setitem__(1, "0.01"), "floors"),
             (lambda e: e["frozen"]["lown"].update(observed_maf_floor=0.5), "frozen"),
             (lambda e: e["frozen"]["even"]["reference_n"].update(corrected=1.0), "frozen"),
             (swap, "analyses"),
@@ -3140,7 +3181,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     plan_path = tmp_path / "plan.json"
     two = dataclasses.replace(protocol, stores={"EUR": rule, "AFR": rule})
     with pytest.raises(PlanRefused, match="ancestry"):
-        main(["plan", "--stores", str(stores), "--out", str(plan_path)], two)
+        main(["plan", "--workers", "1", "--stores", str(stores), "--out", str(plan_path)], two)
     via = tmp_path / "via"
     via.symlink_to(source)
     assert (via / "manifest.json").is_file(), "fixture: a linked parent into the Store"
@@ -3161,7 +3202,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
         assert {k: k.read_bytes() for k in kept} == before
         assert not any(to.exists() for to in inside)
 
-    refused_outputs(["plan", "--stores", str(stores)], [stores, genome, *inside],
+    refused_outputs(["plan", "--workers", "1", "--stores", str(stores)], [stores, genome, *inside],
                     [stores, genome])
     # A private Store whose component links out of it, as a release may (the spec review
     # at `da8df5e6`: `--out <store>/data.zarr/z/zarr.json` resolved outside the Store and
@@ -3200,7 +3241,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     (elsewhere / "c").symlink_to(shards)
     assert (component / "c" / "0" / "0").resolve() == (shards / "0" / "0").resolve(), (
         "fixture: the shard is reached through two links, outside the component's target")
-    refused_outputs(["plan", "--stores", str(linked)],
+    refused_outputs(["plan", "--workers", "1", "--stores", str(linked)],
                     [component / "zarr.json", component / "result.json",
                      deep / "entry" / "zarr.json", component / "sub" / ".." / "zarr.json",
                      deep / "current" / ".." / private.name / "data.zarr" / "z" / "zarr.json",
@@ -3212,8 +3253,8 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     for beside in (elsewhere / "result.json", private / ".." / "elsewhere" / "result.json"):
         with monkeypatch.context() as m, pytest.raises(AssertionError, match="Store work"):
             m.setattr(driver, "open_harness", unopened)  # checked and accepted, then opened
-            main(["plan", "--stores", str(linked), "--out", str(beside)])
-    main(["plan", "--stores", str(stores), "--out", str(plan_path)])
+            main(["plan", "--workers", "1", "--stores", str(linked), "--out", str(beside)])
+    main(["plan", "--workers", "1", "--stores", str(stores), "--out", str(plan_path)])
     plan = json.loads(plan_path.read_text())
     assert plan["engine_rev"] == "abc" and plan["protocol"]["name"] == "synthetic"
     (entry,) = plan["stores"]
