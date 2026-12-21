@@ -1536,8 +1536,16 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
   changed no attempt count and kept the same stored fills (`control_fills_kept`); and on
   3 control blocks the Analysis's codes rose and the control's
   stayed identical (protocol §9). Which blocks and dumps those are is an owner-approved
-  `BlockInventory`'s. None is approved yet, so a real replay matching every count is
-  reported `unverified` and never reproduced; no inventory is inferred from its inputs.
+  `BlockInventory`'s: `PROTOCOL_595`'s is `AFR_INVENTORY`, approved by the owner on
+  21 Dec 2026 (opengwas/opengwasdb#595, comment 7905813112). It was transcribed read-only
+  from `dryrun/587-refn`'s artefacts, not from its report: the 18 blocks whose imputed
+  count went from more than 0 to 0 in the two completed releases' `completion_quality`
+  (no other count changed), the 3 of them without r under the corrected rule
+  (`16/24344311-26119504`, `20/12037214-13707828`, `6/135614756-138017959`), the 3 control
+  blocks (`1/102190802-103548953`, `1/103548953-105886179`, `1/105886179-109703087`), and
+  the 21 dumps and rows of `refit.txt`, each named for its block. A protocol without an
+  inventory reports a replay matching every count `unverified`, never reproduced; none is
+  inferred from its inputs.
   Any other change is never reproduced;
 - holdouts of the Analysis on the blocks that lost its stored fills (`lost`), rejected and
   undefined-r apart, by rule and scheme, with fill coverage and the accuracy of what was
@@ -1548,7 +1556,7 @@ it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed 
 
 `replay-inputs` records the inputs unapproved, at a committed revision, and refuses inputs
 other than the frozen regression's (its Analysis, control, 3 control blocks, the
-inventory's once one is approved, reference Ns 29,612 and 99,432, scales 1, 3 and 10,
+inventory's, reference Ns 29,612 and 99,432, scales 1, 3 and 10,
 each in that order, the order of the refit table's columns):
 the paths, the Analysis, controls and control
 blocks, and the content of the release, the byte genome,

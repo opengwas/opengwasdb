@@ -232,6 +232,50 @@ class Protocol:
 #: The 15 study-count Analyses, GCST011071 to GCST011086 but GCST011079 (protocol §5).
 STUDY_COUNT = frozenset(f"GCST{n:06d}" for n in range(11071, 11087) if n != 11079)
 
+#: The AFR comparison's block inventory, approved by the owner on 21 Dec 2026
+#: (opengwas/opengwasdb#595, comment 7905813112), transcribed read-only from the artefacts
+#: of `dryrun/587-refn` of the #579 orchestration, not from its report:
+#: - ``lost``: the 18 blocks whose GCST90239668 imputed count went from more than 0 to 0
+#:   in the completed releases' `completion_quality` (base, then new), 19,783 cells in
+#:   all; no other block's count changed, either Analysis's;
+#: - ``undefined``: the 3 of them without r under the corrected rule;
+#: - ``controls``: the 3 other blocks dumped, where both Analyses impute under both rules;
+#: - ``dumps``: the 21 dumps of `probe/`, the rows of `refit.txt`, each named for its block
+#:   and its positions within it.
+#: It is committed before `plan` and `replay-inputs` are run, since both bind the engine
+#: revision.
+_AFR_LOST = (
+    "1/157303905-160499666",
+    "14/66863805-70186600",
+    "14/96096908-97646169",
+    "16/24344311-26119504",
+    "16/53043342-55682638",
+    "16/84696752-85853990",
+    "19/50549175-51460729",
+    "19/6613333-8667046",
+    "2/156072670-159347299",
+    "2/233792846-235613517",
+    "20/12037214-13707828",
+    "4/23769405-25733420",
+    "4/40199965-42214022",
+    "6/123592379-126347894",
+    "6/135614756-138017959",
+    "6/19453617-21684705",
+    "7/153804583-154760466",
+    "7/80259194-82392081",
+)
+_AFR_CONTROLS = (
+    "1/102190802-103548953",
+    "1/103548953-105886179",
+    "1/105886179-109703087",
+)
+AFR_INVENTORY = BlockInventory(
+    lost=_AFR_LOST,
+    undefined=("16/24344311-26119504", "20/12037214-13707828", "6/135614756-138017959"),
+    controls=_AFR_CONTROLS,
+    dumps=tuple((block.replace("/", "_"), block) for block in (*_AFR_LOST, *_AFR_CONTROLS)),
+)
+
 #: The approved protocol (`notes/595-protocol.md` of the #579 orchestration, its
 #: tolerances approved by the owner on 17 Dec 2026). Evaluation on real Stores uses this
 #: and nothing else.
@@ -246,12 +290,11 @@ PROTOCOL_595 = Protocol(
         "AFR": StoreProtocol("AFR", None, {"A": (2, 1, 0, 2), "B": 3, "C": 6},
                              forced={"A": ("GCST90239668",), "B": ("GCST90239674",)}),
     },
-    # No block inventory has been approved: a real replay's reproduction stays unverified
-    # until the owner approves one (`BlockInventory`); none is inferred from its inputs.
     regression=FrozenRegression(
         "GCST90239668", "GCST90239674", lost_cells=19_783, lost_blocks=18,
         undefined_blocks=3, control_blocks=3, probe_dumps=21,
-        reference_ns=(29_612.0, 99_432.0), scales=(1.0, 3.0, 10.0), inventory=None,
+        reference_ns=(29_612.0, 99_432.0), scales=(1.0, 3.0, 10.0),
+        inventory=AFR_INVENTORY,
     ),
 )
 

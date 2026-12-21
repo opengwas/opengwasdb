@@ -966,8 +966,9 @@ def test_the_regression_is_reproduced_only_as_the_frozen_observations_say() -> N
     from benchmarks._variable_n_plan import PROTOCOL_595, BlockInventory
     from benchmarks.benchmark_completion_calibration_variable_n import reproduced
 
-    real = PROTOCOL_595.regression
-    assert real is not None and real.inventory is None
+    approved = PROTOCOL_595.regression
+    assert approved is not None and approved.inventory is not None
+    real = dataclasses.replace(approved, inventory=None)  # the frozen counts, no inventory
     a, c = real.analysis, real.control
     assert (a, c) == ("GCST90239668", "GCST90239674")
     lost = [f"1/r{k:02d}" for k in range(15)] + ["2/u0", "2/u1", "2/u2"]
@@ -1430,7 +1431,8 @@ def test_stored_fills_are_compared_by_identity_whatever_their_rows(
 
 
 def test_the_inventory_binds_the_replay_s_blocks_and_must_agree_with_its_counts() -> None:
-    """An inventory must hold the frozen regression's counts (its lost, undefined and
+    """The approved inventory is `PROTOCOL_595`'s. An inventory must hold the frozen
+    regression's counts (its lost, undefined and
     control blocks and dumps, each dump on one of its blocks), or the protocol is refused;
     with one, a replay's inputs naming other control blocks are refused, unrecorded."""
     import dataclasses
@@ -1440,6 +1442,17 @@ def test_the_inventory_binds_the_replay_s_blocks_and_must_agree_with_its_counts(
 
     real = PROTOCOL_595.regression
     assert real is not None
+    # The inventory the owner approved on 21 Dec 2026 (opengwas/opengwasdb#595, comment
+    # 7905813112), transcribed from `dryrun/587-refn`'s completed releases and probe
+    # dumps; its counts are checked as the protocol is built.
+    approved = real.inventory
+    assert approved is not None, "the approved inventory is the protocol's"
+    assert approved.undefined == ("16/24344311-26119504", "20/12037214-13707828",
+                                  "6/135614756-138017959")
+    assert approved.controls == ("1/102190802-103548953", "1/103548953-105886179",
+                                 "1/105886179-109703087")
+    assert {b for _, b in approved.dumps} == {*approved.lost, *approved.controls}
+    assert all(name == block.replace("/", "_") for name, block in approved.dumps)
     lost = tuple(f"1/r{k:02d}" for k in range(18))
     controls = ("4/c0", "4/c1", "4/c2")
     dumps = tuple((f"d{k:02d}", b) for k, b in enumerate([*lost, *controls]))
