@@ -261,6 +261,8 @@ class _SharedAxis:
     index: dict[str, int]
     dense_alids: list[str]
     crossing: _VariantRows
+    #: Each Overflow variant's shared index, by its source shared-axis index (#599).
+    shared: _VariantRows
     n_shared: int
     n_panel: int
     n_off_panel: int
@@ -1199,54 +1201,61 @@ class _Crossovers:
         return self.selection
 
 
+#: What `_VariantRows.table` holds for a source variant no Overflow association uses.
+_UNUSED = -2
+
+
 @dataclass(frozen=True)
 class _VariantRows:
-    """Each Overflow variant (its source shared-axis index, in ``variants``, sorted) and its
-    completed Dense row, -1 where the completed axis does not hold it."""
+    """Each Overflow variant's row on another axis (``table``, by its source shared-axis
+    index: -1 where that axis does not hold it, `_UNUSED` for a variant no Overflow
+    association uses): the completed Dense row, or the completed shared index. Built a
+    variant at a time, once (`of`); asked an association at a time by indexing, never a
+    Python lookup one an association (#599): OGS-00011 asks 1.85 billion crossovers and
+    881 million associations."""
 
-    variants: np.ndarray
-    dense_rows: np.ndarray
+    table: np.ndarray
 
     @property
     def any_crossing(self) -> bool:
         """Whether the completed axis holds any Overflow variant: with none, no association
         crosses, and placement reads nothing one an association."""
-        return bool((self.dense_rows >= 0).any())
+        return bool((self.table >= 0).any())
 
     @classmethod
     def of(cls, vi_to_key: Mapping[int, str], row_of: Mapping[str, int]) -> _VariantRows:
         variants = np.fromiter(vi_to_key, dtype=np.int64, count=len(vi_to_key))
-        order = np.argsort(variants, kind="stable")
-        variants = variants[order]
-        dense_rows = np.fromiter((row_of.get(vi_to_key[int(v)], -1) for v in variants),
-                                 dtype=np.int64, count=len(variants))
-        return cls(variants, dense_rows)
+        rows = np.fromiter((row_of.get(key, -1) for key in vi_to_key.values()),
+                           dtype=np.int64, count=len(variants))
+        table = np.full(int(variants.max()) + 1 if len(variants) else 0, _UNUSED, np.int64)
+        table[variants] = rows
+        return cls(table)
 
     def _lookup(self, variant_index: np.ndarray) -> np.ndarray:
-        """Where each of ``variant_index`` is in ``variants``; refused for one the source's
-        shared axis does not name, whose association has no variant to place."""
-        k = np.searchsorted(self.variants, variant_index)
-        found = k < len(self.variants)
-        found[found] = self.variants[k[found]] == variant_index[found]
-        if not found.all():
-            v = int(variant_index[np.flatnonzero(~found)[0]])
+        """Each of ``variant_index``'s row; refused for one the source's shared axis does
+        not name, whose association has no variant to place."""
+        vi = np.asarray(variant_index, dtype=np.int64)
+        inside = (vi >= 0) & (vi < len(self.table))
+        rows = np.full(len(vi), _UNUSED, dtype=np.int64)
+        rows[inside] = self.table[vi[inside]]
+        if (rows == _UNUSED).any():
+            v = int(vi[np.flatnonzero(rows == _UNUSED)[0]])
             raise HybridCompletionError(
                 f"an Overflow association's variant_index {v} is not on the source's shared axis"
             )
-        return k
+        return rows
 
     def crossing(self, variant_index: np.ndarray) -> np.ndarray:
         """Whether the completed axis holds each association's variant."""
         out = np.empty(len(variant_index), dtype=bool)
         for start in range(0, len(variant_index), _PLACEMENT_CHUNK):
             chunk = variant_index[start:start + _PLACEMENT_CHUNK]
-            out[start:start + len(chunk)] = self.dense_rows[self._lookup(chunk)] >= 0
+            out[start:start + len(chunk)] = self._lookup(chunk) >= 0
         return out
 
     def rows(self, variant_index: np.ndarray) -> np.ndarray:
-        """The completed rows of variants the completed axis holds."""
-        rows: np.ndarray = self.dense_rows[self._lookup(variant_index)]
-        return rows
+        """The rows of ``variant_index`` (-1 for one the other axis does not hold)."""
+        return self._lookup(variant_index)
 
 
 def _remap_shared_axis(dense: _CompletedDense, crossovers: _Crossovers, src: Path) -> _SharedAxis:
@@ -1270,11 +1279,13 @@ def _remap_shared_axis(dense: _CompletedDense, crossovers: _Crossovers, src: Pat
 
     # Every Overflow association's variant: `vi_to_key` holds exactly the ones they use.
     union = sorted_alids(set(dense.alids) | set(crossovers.overflow.vi_to_key.values()))
+    index = {alid: i for i, alid in enumerate(union)}
     return _SharedAxis(
         alids=union,
-        index={alid: i for i, alid in enumerate(union)},
+        index=index,
         dense_alids=dense.alids,
         crossing=selection.variants,
+        shared=_VariantRows.of(crossovers.overflow.vi_to_key, index),
         n_shared=len(union),
         n_panel=len(dense.alids),
         n_off_panel=len(union) - len(dense.alids),
@@ -1294,12 +1305,11 @@ def _require_written(
         raise HybridCompletionError(
             f"the Dense pass wrote {written:,} crossover(s) of the {len(cells):,} selected"
         )
+    # The published axis's rows, looked up again from its own keys, not the placement's.
+    rows = _VariantRows.of(overflow.vi_to_key, dense.alid_to_row) if len(cells) else None
     for part in cells.chunks():
-        published = np.fromiter(
-            (dense.alid_to_row.get(overflow.vi_to_key[int(v)], -1)
-             for v in overflow.variant_index[cells.positions[part]]),
-            dtype=np.int64, count=part.stop - part.start,
-        )
+        assert rows is not None
+        published = rows.rows(overflow.variant_index[cells.positions[part]])
         if not np.array_equal(published, cells.rows[part]):
             raise HybridCompletionError(
                 "the completed Dense axis places a crossover at another row than its band "
@@ -1596,10 +1606,7 @@ def _remapped_analysis_arrays(
     keep = ~axis.crossing.crossing(variant_index)
     if not keep.any():
         return empty
-    new_vi = np.array(
-        [axis.index[overflow.vi_to_key[int(v)]] for v in variant_index[keep]],
-        dtype=np.int32,
-    )
+    new_vi = axis.shared.rows(variant_index[keep]).astype(np.int32)
     order = np.argsort(new_vi, kind="stable")
     z = overflow.z[s:e][keep].astype(np.float32)[order]
     se = overflow.se[s:e][keep].astype(np.float32)[order]

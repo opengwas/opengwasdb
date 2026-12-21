@@ -1318,8 +1318,21 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
                             alid_to_row={"a": 3, "c": 7})
     with pytest.raises(HybridCompletionError, match="at another row than its band write"):
         _require_written(dense, selection, overflow)
+    del dense.alid_to_row["c"]  # the published axis lost c: its row is none, not 6
+    with pytest.raises(HybridCompletionError, match="at another row than its band write"):
+        _require_written(dense, selection, overflow)
     dense.alid_to_row["c"] = 6
     assert _require_written(dense, selection, overflow) is dense.overwritten
+    # Looked up by table, one an association (#599): a variant no Overflow association
+    # uses, or past the source's axis, is refused, never read as a row.
+    from opengwasdb.layouts.hybrid.complete import _VariantRows
+
+    rows = _VariantRows.of({12: "c", 10: "a", 11: "b"}, {"a": 3, "c": 6})
+    assert rows.rows(np.array([12, 10, 11, 12])).tolist() == [6, 3, -1, 6]
+    assert rows.crossing(np.array([11, 10])).tolist() == [False, True]
+    for unknown in (9, 13, -1):
+        with pytest.raises(HybridCompletionError, match=f"variant_index {unknown} is not"):
+            rows.rows(np.array([10, unknown]))
     dense.overwritten = record
     with pytest.raises(HybridCompletionError, match="wrote 1 crossover\\(s\\) of the 2"):
         _require_written(dense, selection, overflow)

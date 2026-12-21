@@ -27,3 +27,9 @@
   Python set of every variant. Its per-cell reductions stay `np.maximum.at` and
   `np.minimum.at`: with numpy 2, a `reduceat` per Analysis's run measured slower (17 s
   against 9 s over 881 million cells, the same values).
+- **A Hybrid completion remaps the Overflow's associations by table (#599).** The check
+  that every crossover landed on its published row (1.85 billion for OGS-00011) and the
+  rebuild's move of every association onto the completed axis (881 million) looked each
+  one up in two Python dicts: 1,201 ns an association, about 55 minutes between them. Each
+  is now one array lookup, built once over the Overflow's variants: 23 ns, the same
+  indices, and still refusing a variant the source's axis does not name.
