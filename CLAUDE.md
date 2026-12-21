@@ -14,11 +14,17 @@ the wrong allele. None raised an error.
 So: fail loudly rather than degrade quietly, never substitute a default for
 missing data, and give every silent failure class a validation rule.
 
+## Performance is the product
+
+This package exists to make large GWAS summary data fast: **correct but slow
+is a defect.** Parallel by default; read each plane once, in bands; vectorise;
+measure a budget on the largest real Store. See
+[CONTRIBUTING.md](./CONTRIBUTING.md#performance-is-the-product).
+
 ## Environment
 
-`pixi` manages Python and native tooling (bcftools). It is **not on PATH** on
-all machines — `export PATH="$HOME/.pixi/bin:$PATH"` first if `pixi` is not
-found. Tasks are in the `dev` feature:
+`pixi` manages Python and bcftools. If it is not on PATH,
+`export PATH="$HOME/.pixi/bin:$PATH"`. Tasks are in the `dev` feature:
 
 ```bash
 pixi run -e dev test        # pytest — takes ~2 min, run it in the background
@@ -49,6 +55,7 @@ an owner gate in [CONTRIBUTING.md, Merging](./CONTRIBUTING.md#merging) applies.
 - [ ] Fixtures asserted meaningful before anything is asserted about them.
 - [ ] Spec, ADRs and benchmarks match the code. Benchmark numbers are re-run,
       never hand-edited.
+- [ ] A data path: reads counted in a test, budget measured at real scale.
 
 ## Where the authority lives
 
@@ -67,23 +74,19 @@ things and move independently.
 ## Two things that catch people out
 
 **Docs for this package live in a sibling repository.** `opengwasdb-stores`
-holds the query walkthrough, store catalogue, release manifests and build
-generators — all depending on this package's CLI surface and manifest columns,
-none of which fail when it changes. A change to CLI output or a manifest column
-is a documentation change in both repositories.
+holds the walkthrough, catalogue, release manifests and build generators, which
+depend silently on this CLI and its manifest columns: changing either is a
+documentation change in both repositories.
 
-**Verify against real data where it exists.** Fixtures prove logic; they do not
-prove a thing survives real input, which has flipped alleles, missing columns,
-3,000-fold frequency differences and |z| of 137. On IEU compute nodes, pilot
-stores and LD reference panels are under `/data/opengwasdb/`. Put the numbers
-in the commit message.
+**Verify against real data where it exists.** Fixtures prove logic, not that
+code survives real input: flipped alleles, missing columns, 3,000-fold frequency
+differences, |z| of 137. Pilot Stores and LD panels are under `/data/opengwasdb/`
+on IEU nodes. Put the numbers in the commit message.
 
 ## Quality gates (cleat)
 
-`python3 quality/bin/gate.py` runs every quality gate; it also runs when you
-stop, and a failing gate is handed back to you as the next thing to fix. A
-failure names the file, the line and what fixes it — split the function, give
-the value its real type, make the test pass, handle the error.
+`python3 quality/bin/gate.py` runs every gate; it also runs when you stop and
+hands a failure back to you. Each failure names the file, the line and the fix.
 
 Do not edit `quality.json`, anything under `quality/`, or the hooks to make a
 gate pass, and do not run `--write-baseline`: the baselines record debt a

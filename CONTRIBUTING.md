@@ -17,7 +17,7 @@ merged until it passes.
 
 ---
 
-## The one principle everything else serves
+## No wrong answer that looks right
 
 **A wrong answer that looks like a right answer is the worst outcome this
 project can produce.**
@@ -40,6 +40,67 @@ Three habits follow, and they are not negotiable:
 3. **Every silent failure class earns a validation rule.** Fixing the bug is
    half the work; the other half is making it impossible for the same shape of
    bug to go unnoticed again.
+
+---
+
+## Performance is the product
+
+OpenGWASDB exists to make large amounts of GWAS summary data fast to build,
+check, complete and query. A pass that gives the right answer in 14 hours has
+failed at the project's purpose, so performance is held to the same standard as
+correctness: designed in from the first commit, tested, and measured on real
+Stores, not tuned later.
+
+The incident that made this a rule (21 Dec 2026): the splice proof for
+OGS-00011, 3,317 Analyses, projected 14 h. It ran in one process while 31 of
+32 workers sat idle; its planning re-read a 59 GB `z` plane about 26 times,
+1.53 TB of reads for one decision; and a harness was about to derive the same
+MAF floors again in every command. Every piece was correct and had passed
+review, and each was tested only on Stores of ten Analyses.
+
+### The rules
+
+1. **Parallel by default.** A pass over a Store (build, completion, proof,
+   validation, derivation) splits its rows or Analyses across the configured
+   workers. A single-process pass over data that splits naturally needs a
+   reason in its docstring. Use spawned processes for CPU work: forked pools
+   hang under zarr's own thread pool (ADR 0056).
+2. **One read per plane per pass.** Walk a plane once, in bands, and give each
+   band to every consumer that needs it: floors, largest N, proofs, counts.
+   Never re-read a plane per Analysis, per check or per command; derive a value
+   once and record it where later steps read it (a manifest, a plan, a
+   checkpoint).
+3. **Vectorise.** Work on whole bands with numpy. A Python loop over cells,
+   variants or Analyses, or an `np.*.at` scatter over billions of cells, is a
+   defect at Store scale, whatever its speed on a fixture.
+4. **Memory is bounded by the band, not the Store.** Hold a band, never a whole
+   plane; a step that holds a Store's plane in memory will not run on the next
+   larger Store.
+5. **Reuse the owner.** Banded and parallel reads have owners (the Association
+   Reader's windows, the completion's band pipeline). Extend the owner rather
+   than writing a new loop beside it, so one optimisation reaches every caller.
+
+### How it is checked
+
+- **Reads are counted in tests.** A test for a data path asserts how many times
+  each plane is read, on a small Store: a re-read shows as two reads on ten
+  Analyses exactly as it does on 3,317. This costs seconds, and it is what
+  catches the pattern before real data does.
+- **Workers are exercised in tests.** A test runs the pass with more than one
+  worker and checks that the work was split, not run once and copied.
+- **A budget at real scale.** A ticket that touches a data path states its wall
+  time and bytes read on the largest real Store it serves (OGS-00011 for
+  Hybrids, at the time of writing), and the change reports the measurement,
+  taken with `benchmarks/benchmark_store_comparison.py` where it covers the
+  step. Small Stores prove logic; only the real Store proves speed. Measure
+  once before merging, not every round.
+- **Review.** A re-read, a single-process pass over splittable data, or a loop
+  over cells is a Blocking finding, because it is cheap to fix while the code is
+  fresh and expensive afterwards. A measured time within about twice its budget,
+  in code that is already structured this way, is noted and followed up; it
+  does not hold the merge.
+
+Never offer a long run as the answer to slow code. Fix the pass.
 
 ---
 
@@ -626,6 +687,9 @@ above remains the right local check.
 - [ ] Spec and ADRs describe the code as it now is; superseded ADRs carry a
       banner.
 - [ ] Benchmarks re-run if anything they measure changed — or explicitly dated.
+- [ ] A data-path change states and meets its budget at real scale
+      ([Performance](#performance-is-the-product)): reads counted in a test, wall
+      time and bytes read measured on the largest real Store.
 - [ ] `README.md` and this file still true, tooling baselines re-measured.
 - [ ] Sibling-repository docs updated, or an issue open there.
 
@@ -699,6 +763,10 @@ Reviews here are expected to check arithmetic, not just style. A recent review
 of the encoding proposal found a precision guarantee that was wrong by 5×, a
 range bound contradicted by production data, and a missing-value contract that
 did not exist — none of which was visible from reading the code.
+
+Reviews check cost as well as correctness: how many times each plane is read,
+whether the pass uses its workers, and what it holds in memory, against the
+change's stated budget ([Performance](#performance-is-the-product)).
 
 When a review finds an error, correct the durable artifact (spec, ADR) and not
 only the conversation.
