@@ -43,7 +43,8 @@ from opengwasdb.store_reader.release import release_arrays
 if TYPE_CHECKING:
     from opengwasdb.layouts.hybrid.splice import SplicePlan
 
-__all__ = ["CellProof", "bytes_differ", "cells_differ", "prove_cells"]
+__all__ = ["CellProof", "Run", "TableRuns", "bytes_differ", "cells_differ", "held_table",
+           "prove_cells"]
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,7 @@ def prove_cells(plan: SplicePlan, staged: Path, n_workers: int = 1) -> CellProof
     found = _Findings()
     for band in banded_pass(work, bands, n_workers, what="the splice's Dense cell proof",
                             band_bytes=BYTES_PER_CELL * height * work.width,
-                            attach=_TableRuns(work.paths()).take):
+                            attach=TableRuns(work.paths()).take):
         found.add(band)
     n_added = len(plan.added_ids)
     cells = rows * plan.n_kept + (rows * n_added if plan.add is not None else 0)
@@ -88,30 +89,38 @@ def _rows(plan: SplicePlan, staged: Path) -> int | str:
     return rows["SOURCE"]
 
 
-class _TableRuns:
-    """Each grid's EAF exception table, streamed once in the parent, in row order, by
+class TableRuns:
+    """Each release's EAF exception table, streamed once in the parent, in row order, by
     validation's `TablePages`: each band is handed the run of entries its rows can name,
     and no worker looks the table up (#599 fix round 1; a windowed lookup bisected the
     2.02e9-entry table on each band, 13 inner chunks, for the decode and again for the
-    added check, ~25 MB a band on OGS-00011)."""
+    added check, ~25 MB a band on OGS-00011). ``ragged`` streams the Overflow's tables,
+    whose positions are rows of the sequence, not cells of a grid."""
 
-    def __init__(self, paths: Mapping[str, str]) -> None:
+    def __init__(self, paths: Mapping[str, str], *, ragged: bool = False) -> None:
         from opengwasdb.validation.scans import TablePages
 
         self.pages: dict[str, tuple[Any, int]] = {}
         for name, path in paths.items():
-            group = release_arrays(Path(path) / "dense")
+            group = (release_arrays(Path(path))["ragged"] if ragged
+                     else release_arrays(Path(path) / "dense"))
             if EafExceptionTable.index_name in group and EafExceptionTable.value_name in group:
-                self.pages[name] = (TablePages(group, EafExceptionTable),
-                                    int(group["z"].shape[1]))
+                width = 1 if ragged else int(group["z"].shape[1])
+                self.pages[name] = (TablePages(group, EafExceptionTable), width)
 
-    def take(self, r0: int, r1: int) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]]]:
-        """The entries of each table at a cell of rows ``[r0, r1)``: those below the band's
-        end that no band before it took (bands are handed out in row order)."""
-        return ({name: pages.take(r1 * width) for name, (pages, width) in self.pages.items()},)
+    def take(self, r0: int, r1: int) -> tuple[dict[str, Run]]:
+        """The entries of each grid's table at a cell of rows ``[r0, r1)``: those below the
+        band's end that no band before it took (bands are handed out in row order)."""
+        return self.take_rows({name: r1 for name in self.pages})
+
+    def take_rows(self, untils: Mapping[str, int]) -> tuple[dict[str, Run]]:
+        """The entries of each named table below its row in ``untils`` that no band before
+        took."""
+        return ({name: pages.take(untils[name] * width)
+                 for name, (pages, width) in self.pages.items() if name in untils},)
 
 
-#: A band's run of an exact table: its positions and values (`_TableRuns.take`).
+#: A band's run of an exact table: its positions and values (`TableRuns.take`).
 Run = tuple[np.ndarray, np.ndarray]
 
 
@@ -125,8 +134,8 @@ class _Grid:
         self.group, self.encoding = group, encoding
         self.mask = mask_plane(group)
         self.shape = (int(group["z"].shape[0]), int(group["z"].shape[1]))
-        self.z_codec = StoreCodec(encoding, z_overflow=_table(ZOverflowTable, group))
-        self.se_codec = StoreCodec(encoding, se_exceptions=_table(SeExceptionTable, group))
+        self.z_codec = StoreCodec(encoding, z_overflow=held_table(ZOverflowTable, group))
+        self.se_codec = StoreCodec(encoding, se_exceptions=held_table(SeExceptionTable, group))
         self.windowed = EafExceptionTable.open(group)
         self.eaf_table: Any = self.windowed
         self.coefficients = (np.asarray(group["se_coefficients"][:], dtype=np.float32)
@@ -140,7 +149,7 @@ class _Grid:
         """Rows ``[r0, r1)``: each plane decoded as the query facade decodes it (`z`, `se`,
         `eaf`) and the mask as stored, from one read of each, and the raw `eaf` codes and
         any ``extra`` arrays as stored. With ``run``, the band's entries of the EAF
-        exception table (`_TableRuns`), the decode and `eaf_table` look them up there."""
+        exception table (`TableRuns`), the decode and `eaf_table` look them up there."""
         raw = self._raw(r0, r1, extra)
         held = {name: RowWindow(values, r0, self.shape if values.ndim == 2 else (self.shape[0],))
                 for name, values in raw.items()}
@@ -340,7 +349,7 @@ def _exceptions(table: Any, codes: np.ndarray, r0: int) -> np.ndarray:
     """The exact value the exception table holds at each excepted cell of a band of whole
     rows from ``r0``, NaN elsewhere and where it holds none (then the cell differs).
 
-    ``table`` is the band's run of the table, held (`_TableRuns`), so this lookup and the
+    ``table`` is the band's run of the table, held (`TableRuns`), so this lookup and the
     decode's read nothing; on a table the run could not hold, the table on disk, where every
     excepted cell is looked up as one span of it, never the added columns' alone (a sparse
     subset is read a window of `scan_window_entries` at a time, ~115 MB a band)."""
@@ -356,11 +365,11 @@ def _exceptions(table: Any, codes: np.ndarray, r0: int) -> np.ndarray:
     return out
 
 
-#: The most entries of an exact table a process holds whole (`_table`): ~48 MB.
+#: The most entries of an exact table a process holds whole (`held_table`): ~48 MB.
 HELD_TABLE_ENTRIES = 4_000_000
 
 
-def _table(kind: Any, group: Any) -> Any:
+def held_table(kind: Any, group: Any) -> Any:
     """A grid's exact table (`ZOverflowTable`, `SeExceptionTable`): held whole where it is
     at most `HELD_TABLE_ENTRIES`, else windowed (`SparseExactTable.open`). A windowed
     lookup reads at least one inner chunk of the table, 200,000 entries on OGS-00011,

@@ -754,6 +754,42 @@ def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
     assert any(d.startswith("Dense z of added f at row 0") for d in refused.value.differences)
 
 
+def test_the_cell_proof_names_an_added_overflow_eaf_not_coded_from_the_increment(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An added Overflow `eaf` code moved in the spliced release's last window: the proof
+    names its ordinal, the first not coded from the Increment's exact value, as it did when
+    it read every added row in one process (#599 fix round 1: the check runs in the
+    windows that read those rows, two workers splitting them)."""
+    import zarr
+
+    from opengwasdb.layouts.hybrid import splice_overflow
+
+    copy = copied(replaced["path"], tmp_path)
+    ragged = zarr.open_group(str(copy / "data.zarr" / "ragged"), mode="r+")
+    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
+    n_kept = len(SPLICED) - len(ADDED)
+    codes = np.asarray(ragged["eaf"][:])
+    rows = np.arange(int(offsets[n_kept]), int(offsets[-1]))
+    if codes.dtype.kind == "i":
+        rows = rows[(codes[rows] > -100) & (codes[rows] < 100)]
+    assert len(rows) > 1, "the added segments hold coded frequencies"
+    ordinal = int(rows[-1])
+    moved = codes[ordinal] + (np.int8(20) if codes.dtype.kind == "i" else np.float32(0.25))
+    ragged["eaf"][ordinal] = moved
+    aid = SPLICED[int(np.searchsorted(offsets, ordinal, side="right")) - 1]
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
+    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", max(8, len(codes) // 3))
+    manifest = _manifest(copy)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]),
+                     n_workers=2)
+    assert (f"Overflow eaf of added {aid} at ordinal {ordinal}: not coded from the "
+            "Increment's value") in refused.value.differences
+
+
 def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
     replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

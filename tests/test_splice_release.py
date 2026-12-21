@@ -607,18 +607,28 @@ def _sharded(release: Path, directory: Path) -> Path:
     column shards, each of 100 x 2 chunks, and its Overflow planes in chunks of 8 rows: a
     re-read of a band, a column or a segment cannot hide in one chunk (`read_counts`)."""
     copy = rechunked(copied(release, directory), shards=(200, 4), chunks=(100, 2))
-    return rechunked(copy, shards=(32,), chunks=(8,), planes=OVERFLOW,
+    return rechunked(copy, shards=(32,), chunks=(8,), planes=(*OVERFLOW, *_PER_VARIANT),
                      group_path="data.zarr/ragged")
 
 
-def _spans_of(monkeypatch: pytest.MonkeyPatch, release: Path) -> None:
-    """Shrink the Overflow proof's spans to about a third of ``release``'s Overflow rows,
-    so its pass has several spans to split (`splice_overflow.SPAN_ROWS`)."""
+#: The Overflow's arrays read beside its planes: the per-variant baseline its EAF decode
+#: gathers, and its EAF exception table.
+_PER_VARIANT = ("eaf_baseline", "eaf_exception_index", "eaf_exception_value")
+
+
+def _spans_of(monkeypatch: pytest.MonkeyPatch, release: Path) -> int:
+    """Shrink the Overflow proof's windows to about a third of ``release``'s Overflow rows,
+    in whole 8-row chunks, so its pass has several windows to split, and a long Analysis
+    is split across two (`splice_overflow.SPAN_ROWS`); the windows' count."""
     from opengwasdb.layouts.hybrid import splice_overflow
 
-    rows = int(zarr.open_array(str(release / "data.zarr" / "ragged" / "z")).shape[0])
-    assert rows >= 3 * 8, "the Overflow spans several chunks"
-    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", rows // 3)
+    ragged = zarr.open_group(str(release / "data.zarr" / "ragged"), mode="r")
+    rows = int(ragged["z"].shape[0])
+    step = rows // 3 // 8 * 8
+    assert step >= 2 * 8, "the Overflow spans several chunks a window"
+    assert int(np.diff(np.asarray(ragged["offsets"][:])).max()) > step, "a long Analysis"
+    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", step)
+    return -(-rows // step)
 
 
 def _bands_of(monkeypatch: pytest.MonkeyPatch, rows: int, columns: int = 5) -> None:
@@ -661,12 +671,13 @@ def test_the_cell_proof_reads_each_plane_once_across_workers(
     got = _sharded(spliced["path"], tmp_path / "got")
     plan = plan_splice(source, drop=DROPPED)
     _bands_of(monkeypatch, 100)
-    _spans_of(monkeypatch, source)
+    windows = _spans_of(monkeypatch, got)
     with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
         proof = prove_splice(plan, got, _identity(got), n_workers=2)
     assert proof["dense_cells"] == DENSE_ROWS * len(KEPT)
     planes = tuple(f"dense/data.zarr/{plane}" for plane in ("z", "se", "eaf", "imputed"))
-    overflow = tuple(f"data.zarr/ragged/{plane}" for plane in ("z", "se", "eaf"))
+    overflow = tuple(f"data.zarr/ragged/{plane}"
+                     for plane in ("variant_index", "z", "se", "eaf", "n"))
     for release in (source, got):
         reads.assert_once(release, planes, tol=1.0)
         assert len(reads.processes(release, "dense/data.zarr/z")) == 2, release
@@ -674,13 +685,19 @@ def test_the_cell_proof_reads_each_plane_once_across_workers(
         for table in ("z_overflow_index", "se_exception_index"):
             if (release / "dense" / "data.zarr" / table).exists():
                 assert reads.times(release, f"dense/data.zarr/{table}") <= 2.0, table
-        # A span of segments ends inside a chunk the next span reads again: at most one
-        # chunk a span boundary, never one read of the plane an Analysis.
-        reads.assert_once(release, overflow, tol=1.5)
         assert len(reads.processes(release, "data.zarr/ragged/z")) == 2, release
-        # ogquery's reader reads a span's `variant_index` twice: for its rows, and to
-        # gather `eaf_baseline` for its residual `eaf` (`EafPlane.read_slice`).
-        assert reads.times(release, "data.zarr/ragged/variant_index") <= 2 * 1.5, release
+        # The per-variant baseline and the exception table: each chunk once, for the pass.
+        for table in _PER_VARIANT:
+            counts = reads.chunk_reads(release, f"data.zarr/ragged/{table}")
+            assert set(counts.values()) == {1}, (release, table, counts)
+        # The windows are whole chunks of the spliced rows, so each of its chunks is read
+        # once; SOURCE's rows a window maps to may end inside a chunk the next window
+        # reads again: at most one chunk a boundary, of every plane (`variant_index` too).
+        for plane in (p for p in overflow if (release / p).exists()):
+            counts = reads.chunk_reads(release, plane)
+            again = [chunk for chunk, n in counts.items() if n > 1]
+            assert counts and max(counts.values()) <= 2, (release, plane, counts)
+            assert len(again) <= (0 if release == got else windows - 1), (release, plane)
 
 
 def test_the_parallel_cell_proof_names_each_difference_the_serial_one_does(

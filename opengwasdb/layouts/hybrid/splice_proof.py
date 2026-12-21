@@ -21,9 +21,7 @@ import numpy.typing as npt
 from opengwasdb.admission.membership import AdmissionMembershipError, read_membership_counts
 from opengwasdb.encoding.codec import (
     StoreCodec,
-    coded_cells_differ,
     decoded_se_differs,
-    exception_values,
     float16_se_spacing,
 )
 from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS, PinError, require_splice_formats
@@ -36,7 +34,7 @@ from opengwasdb.layouts.hybrid.splice import (
     kept_pairs,
     spliced_spaces,
 )
-from opengwasdb.layouts.hybrid.splice_cells import bytes_differ, prove_cells
+from opengwasdb.layouts.hybrid.splice_cells import prove_cells
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
 from opengwasdb.layouts.hybrid.splice_overflow import prove_overflow_cells
 from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
@@ -77,7 +75,7 @@ def prove_splice(
     if plan.add is not None:
         found.extend(dense.added)
         found.extend(overflow.added)
-        found.extend(_added_overflow_eaf(plan, staged))
+        found.extend(overflow.eaf)
     found.extend(_prove_rho(plan, staged))
     found.extend(_probe_dropped_and_pruned(plan, staged))
     answers, differences = _answer_proof(plan, staged, identity)
@@ -995,42 +993,6 @@ def _prove_added_pairs(
     for name, values in again.items():
         if not _same(values, held[name]):
             yield f"Rho {name}: an added Analysis's pairs are not the estimator's again"
-
-
-def _table(group: Any, index_name: str) -> tuple[np.ndarray, np.ndarray]:
-    """An exact-value table's index and values; empty where the group holds none."""
-    if index_name not in group:
-        return np.empty(0, np.int64), np.empty(0, np.float32)
-    return (np.asarray(group[index_name][:], np.int64),
-            np.asarray(group[index_name.replace("_index", "_value")][:], np.float32))
-
-
-def _added_overflow_eaf(plan: SplicePlan, staged: Path) -> Iterator[str]:
-    """Each added segment's stored `eaf` against the Increment's exact values."""
-    assert plan.add is not None
-    group, held = release_arrays(staged)["ragged"], release_arrays(plan.add.path)["ragged"]
-    encoding = open_store(staged).manifest.encoding
-    if "eaf" not in group:
-        if "eaf" in held and np.isfinite(np.asarray(held["eaf"][:], np.float32)).any():
-            yield "Overflow eaf: the Increment's frequencies are not held"
-        return
-    offsets = np.asarray(group["offsets"][:], np.int64)
-    first = int(offsets[plan.n_kept])
-    codes = np.asarray(group["eaf"][first:])
-    values = (np.asarray(held["eaf"][:], np.float32) if "eaf" in held
-              else np.full(len(codes), np.nan, np.float32))
-    if not encoding.eaf.is_residual:
-        bad = bytes_differ(values, codes.astype(np.float32))
-    else:
-        variants = np.asarray(group["variant_index"][first:], np.int64)
-        baseline = np.asarray(group["eaf_baseline"][:], np.float32)[variants]
-        exceptions = exception_values(*_table(group, "eaf_exception_index"),
-                                      first + np.arange(len(codes), dtype=np.int64))
-        bad = coded_cells_differ(values, codes, baseline, float(encoding.eaf.step), exceptions)
-    for ordinal in np.flatnonzero(bad)[:1]:
-        segment = int(np.searchsorted(offsets, first + ordinal, side="right") - 1)
-        yield (f"Overflow eaf of added {plan.added_ids[segment - plan.n_kept]} at ordinal "
-               f"{first + int(ordinal)}: not coded from the Increment's value")
 
 
 def _half_step(source: Path) -> float:
