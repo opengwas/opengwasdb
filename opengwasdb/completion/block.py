@@ -36,6 +36,7 @@ from opengwasdb.completion.checkpoint import (
     OwnedFrequencies,
     QualityRow,
 )
+from opengwasdb.completion.elastic_net import shared_fits
 from opengwasdb.completion.impute import impute_z_block, min_observed_points, scalar_n_se
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
@@ -588,17 +589,18 @@ def _complete_loaded_block(
         complete_block_for_analysis, eaf=eaf, positions=positions, eigenvectors=eigenvectors,
         eigenvalues=eigenvalues, min_cor=min_cor, region_cap_bp=region_cap_bp,
     )
-    for ai in analysis_indices:
-        read = read_observed(ai)
-        unowned = left_alone(ai)
-        block_result = _fit_analysis(fit, read, unowned, ai, scored, eaf)
-        analysis_fills, quality, below = _owned_rows(
-            ai, block_result, named, unowned, np.isnan(read[0])
-        )
-        fills.append(analysis_fills)
-        quality_rows.append(quality)
-        if skips == "cells":  # a Dense block records its owned positions instead
-            skipped.append(_skip_records(ai, below))
+    with shared_fits(eigenvectors):  # Analyses observed at the same rows share a design
+        for ai in analysis_indices:
+            read = read_observed(ai)
+            unowned = left_alone(ai)
+            block_result = _fit_analysis(fit, read, unowned, ai, scored, eaf)
+            analysis_fills, quality, below = _owned_rows(
+                ai, block_result, named, unowned, np.isnan(read[0])
+            )
+            fills.append(analysis_fills)
+            quality_rows.append(quality)
+            if skips == "cells":  # a Dense block records its owned positions instead
+                skipped.append(_skip_records(ai, below))
 
     skip_cells, owned = _recorded_skips(skips, skipped, lambda: _owned_frequencies(
         eaf, named, left_alone(_EVERY_ANALYSIS)

@@ -9,9 +9,9 @@ import logging
 
 import numpy as np
 import scipy.linalg
-from sklearn.linear_model import ElasticNetCV
 
 from opengwasdb.build.phenotype_sd import se_scale_constant
+from opengwasdb.completion.elastic_net import fit_settings, shared_path
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +60,11 @@ def elastic_net_impute(
     Fits on observed (non-NaN) rows; predicts for every row.
     Returns None when fitting is not possible (< 2 observed or all z identical).
 
+    The fit is ``ElasticNetCV(l1_ratio=0.5, fit_intercept=False, cv=min(5, max(2, n_obs -
+    1)), max_iter=2000)``, computed bit for bit by `elastic_net.ElasticNetPath` (#599);
+    inside `shared_fits` an Analysis shares its tag set's folds and Gram matrices with the
+    block's other Analyses observed at the same rows.
+
     ``sample_weight`` (one per position, read at the observed rows) weights each
     observed row's fit: a tag's precision relative to the reference N, ``min(1, n /
     reference_n)`` (epic #556, ruling 3). Without it the fit is called exactly as it
@@ -75,15 +80,11 @@ def elastic_net_impute(
     if len(np.unique(z_obs)) <= 1:
         return None
 
-    n_obs = int(mask_obs.sum())
-    cv = min(5, max(2, n_obs - 1))
     try:
-        model = ElasticNetCV(l1_ratio=0.5, fit_intercept=False, cv=cv, max_iter=2000)
-        if sample_weight is None:
-            model.fit(E[mask_obs], z_obs)
-        else:
-            model.fit(E[mask_obs], z_obs, sample_weight=sample_weight[mask_obs])
-        return model.predict(E).astype(np.float64)
+        path = shared_path(eigenvectors, E, mask_obs)
+        weights = None if sample_weight is None else sample_weight[mask_obs]
+        with fit_settings():
+            return path.predict(E, z_obs, weights).astype(np.float64)
     except Exception as exc:  # noqa: BLE001
         log.debug("elastic_net_impute failed: %s", exc)
         return None

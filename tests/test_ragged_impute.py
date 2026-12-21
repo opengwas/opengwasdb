@@ -29,6 +29,35 @@ def small_ld(rng):
     return _random_pd_ld(20, rng)
 
 
+def _elastic_net_cv(z: np.ndarray, E: np.ndarray, weights: np.ndarray | None) -> np.ndarray:
+    """The fit as `elastic_net_impute` called scikit-learn before #599: the reference."""
+    from sklearn.linear_model import ElasticNetCV
+
+    seen = np.isfinite(z)
+    model = ElasticNetCV(
+        l1_ratio=0.5, fit_intercept=False, cv=min(5, max(2, int(seen.sum()) - 1)),
+        max_iter=2000,
+    )
+    if weights is None:
+        model.fit(E[seen], z[seen])
+    else:
+        model.fit(E[seen], z[seen], sample_weight=weights[seen])
+    return model.predict(E).astype(np.float64)
+
+
+def _design(rng: np.random.Generator, rows: int, comps: int) -> np.ndarray:
+    return np.linalg.qr(rng.standard_normal((rows, comps)))[0]
+
+
+def _analysis(
+    rng: np.random.Generator, E: np.ndarray, seen: np.ndarray, weighted: bool
+) -> tuple[np.ndarray, np.ndarray | None]:
+    z = E @ rng.standard_normal(E.shape[1]) * 4 + rng.standard_normal(len(E))
+    z[~seen] = np.nan
+    weights = np.minimum(1.0, rng.uniform(0.2, 1.5, len(E))) if weighted else None
+    return z, weights
+
+
 class TestElasticNetImpute:
 
 
@@ -36,6 +65,69 @@ class TestElasticNetImpute:
         vals, vecs = ld_pca(small_ld, thresh=0.9)
         z = np.full(small_ld.shape[0], np.nan)
         assert elastic_net_impute(z, vecs, len(vals)) is None
+
+    @pytest.mark.parametrize("weighted", [False, True])
+    @pytest.mark.parametrize(
+        ("rows", "comps", "observed"),
+        [
+            (400, 30, 300),  # every fold has a Gram (more training rows than components)
+            (400, 60, 70),  # no fold has one: the kernel reads the design
+            (200, 40, 48),  # folds either side of the Gram's threshold
+            (60, 10, 3),  # three tags: two folds
+            (60, 10, 5),  # four folds
+        ],
+    )
+    def test_fits_bit_for_bit_as_elastic_net_cv(self, rows, comps, observed, weighted):
+        """#599: the fit is `ElasticNetCV`'s, computed without its per-alpha checks, and
+        every value it returns is the same float, weighted or not, with or without a Gram,
+        at every fold count. Under one BLAS thread, as a completion's workers fit."""
+        from opengwasdb.build.ordered_pool import single_threaded_blas
+
+        rng = np.random.default_rng(rows * comps + observed + weighted)
+        E = _design(rng, rows, comps)
+        seen = np.zeros(rows, dtype=bool)
+        seen[rng.choice(rows, observed, replace=False)] = True
+        z, weights = _analysis(rng, E, seen, weighted)
+        with single_threaded_blas():
+            got = elastic_net_impute(z, E, comps, weights)
+            want = _elastic_net_cv(z, E, weights)
+        assert got is not None
+        assert np.array_equal(got, want)
+
+    def test_a_block_shares_each_tag_set_and_changes_no_fit(self, monkeypatch):
+        """#599: inside one block's `shared_fits`, Analyses observed at the same rows share
+        one path (its folds and their Gram matrices), an Analysis alone in its tag set and a
+        weighted one get the fit they would alone, and every fit is `ElasticNetCV`'s."""
+        from opengwasdb.build.ordered_pool import single_threaded_blas
+        from opengwasdb.completion import elastic_net
+
+        made: list[int] = []
+        real = elastic_net.ElasticNetPath
+
+        def counted(X: np.ndarray) -> elastic_net.ElasticNetPath:
+            made.append(len(X))
+            return real(X)
+
+        monkeypatch.setattr(elastic_net, "ElasticNetPath", counted)
+        rng = np.random.default_rng(599)
+        E = _design(rng, 300, 25)
+        shared = np.zeros(300, dtype=bool)
+        shared[rng.choice(300, 200, replace=False)] = True
+        alone = np.zeros(300, dtype=bool)
+        alone[rng.choice(300, 150, replace=False)] = True
+        analyses = [
+            _analysis(rng, E, shared, False), _analysis(rng, E, alone, False),
+            _analysis(rng, E, shared, False), _analysis(rng, E, shared, True),
+            _analysis(rng, E, shared, False),
+        ]
+        with single_threaded_blas():
+            with elastic_net.shared_fits(E):
+                got = [elastic_net_impute(z, E, 25, w) for z, w in analyses]
+            want = [_elastic_net_cv(z, E, w) for z, w in analyses]
+        assert made == [200, 150], "three unweighted Analyses at one tag set share one path"
+        for g, w in zip(got, want, strict=True):
+            assert g is not None
+            assert np.array_equal(g, w)
 
 
 class TestPolyRescale:
