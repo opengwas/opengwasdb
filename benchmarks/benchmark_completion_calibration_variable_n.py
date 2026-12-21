@@ -42,7 +42,15 @@ from typing import Any, TypeVar, cast
 
 import numpy as np
 from ogquery.associations.dense_n import DenseNGrid
-from ogquery.encoding.codec import EAF_BASELINE, EAF_REFERENCE, EafExceptionTable, StoreDecoder
+from ogquery.associations.record import State
+from ogquery.associations.record import classify as classify_associations
+from ogquery.encoding.codec import (
+    EAF_BASELINE,
+    EAF_REFERENCE,
+    EafExceptionTable,
+    SparseExactTable,
+    StoreDecoder,
+)
 from ogquery.encoding.planes import RaggedEafPlane
 
 from benchmarks._artifact import package_fingerprint
@@ -94,6 +102,7 @@ from benchmarks._variable_n_plan import (
     require_redrawn,
 )
 from benchmarks._variable_n_supervise import RunLimit, run_supervised
+from opengwasdb.admission.rules import minor_allele_frequencies, usable_frequencies
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.completion import impute
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
@@ -751,53 +760,66 @@ def _grid_share(dense: str, ids: tuple[str, ...], floors_wanted: bool, shard: in
 
 def _overflow_share(
     root: str, ids: tuple[str, ...], floors_wanted: bool, share: int, workers: int,
-    baseline: np.ndarray | None = None,
+    baseline: np.ndarray | None = None, exceptions: SparseExactTable | None = None,
 ) -> _Share:
     """A Hybrid Overflow's share, read once: the ``share``-th of ``workers`` contiguous runs
-    of its chunks (`_chunk_run`). Where ``floors_wanted``, its cells decoded as the owner's
-    reader decodes them (`_OverflowBands`): their floors (`sequence_floors`' rule,
-    `FloorReader.add_observed`) and largest N (`LargestSampleSizes.add`, as a completion's
-    one decode reads it, #593), ``baseline`` the EAF baseline read once for every share
-    (read here where not given). Otherwise the `n` plane alone, as codes, each Analysis's
-    least and largest held code there given to `LargestSampleSizes`
-    (`sequence_largest_sample_sizes`' answer)."""
-    if floors_wanted:
-        bands = _OverflowBands(root, baseline)
-        floors = FloorReader(ids)
-        largest = LargestSampleSizes(len(bands.offsets) - 1)
-        first, stop = _chunk_run(bands.total, bands.chunk, share, workers)
-        for start in range(first, stop, 8 * bands.chunk):
-            analysis, z, eaf, n = bands.read(start, min(start + 8 * bands.chunk, stop))
-            if n is not None:
-                largest.add(analysis, n)
-            floors.add_observed(analysis, z, eaf)
-        return _Share(floors.floors(), largest.sizes())
+    of its chunks (`_chunk_run`), by band. Each band's `n` codes give each Analysis it holds
+    its least and largest code (`_add_codes`, `sequence_largest_sample_sizes`' answer).
+    Where ``floors_wanted``, its cells are decoded and judged as the owner's reader judges
+    them (`_OverflowBands`), and each Analysis's least usable MAF there given to the floors'
+    owner (`FloorReader.add_cells`, `sequence_floors`' rule): one value an Analysis a band,
+    never one a cell. ``baseline`` and ``exceptions``, the EAF baseline and exception
+    table, are read once for every share by the caller (here where not given)."""
     group = sequence_arrays(root)
-    if "n" not in group:
-        return _Share(None, {})
-    plane = group["n"]
     offsets = np.asarray(group["offsets"][...], dtype=np.int64)
     total = int(offsets[-1])
-    if int(plane.shape[0]) != total:
+    plane = group["n"] if "n" in group else None
+    if plane is None and not floors_wanted:
+        return _Share(None, {})
+    if plane is not None and int(plane.shape[0]) != total:
         raise ValueError(f"{root}: data.zarr/ragged/n has {int(plane.shape[0])} cells but "
                          f"offsets imply {total}")
     largest = LargestSampleSizes(len(offsets) - 1)
-    chunk = int(plane.chunks[0])
+    floors = FloorReader(ids) if floors_wanted else None
+    bands = _OverflowBands(root, baseline, exceptions) if floors_wanted else None
+    chunk = int((plane if plane is not None else group["z"]).chunks[0])
     first, stop = _chunk_run(total, chunk, share, workers)
     for start in range(first, stop, 8 * chunk):
         end = min(start + 8 * chunk, stop)
-        codes = np.asarray(plane[start:end])
-        first = int(np.searchsorted(offsets, start, side="right")) - 1
-        last = int(np.searchsorted(offsets, end - 1, side="right")) - 1
-        analyses = np.arange(first, last + 1, dtype=np.int64)
-        starts = np.maximum(offsets[analyses], start) - start
-        held = (np.minimum(offsets[analyses + 1], end) - start) > starts
-        analyses, starts = analyses[held], starts[held]
-        largest.add_codes(np.tile(analyses, 2), _codes_held(
-            np.minimum.reduceat(codes, starts),
-            np.maximum.reduceat(np.where(codes == N_MISSING, 0, codes), starts)),
-            f"{root}: data.zarr/ragged/n, cells {start}-")
-    return _Share(None, largest.sizes())
+        analyses, starts = _spans(offsets, start, end)
+        if plane is not None:
+            _add_codes(largest, np.asarray(plane[start:end]), analyses, starts,
+                       f"{root}: data.zarr/ragged/n, cells {start}-")
+        if bands is not None and floors is not None:
+            z, eaf = bands.read(start, end)
+            f = np.where(np.isnan(z), np.nan, np.asarray(eaf, dtype=np.float64))
+            with np.errstate(invalid="ignore"):
+                maf = np.where(usable_frequencies(f), minor_allele_frequencies(f), np.inf)
+            least = np.minimum.reduceat(maf, starts)
+            held = np.isfinite(least)
+            # A usable MAF is its own usable minor frequency: the owner floors it as given.
+            floors.add_cells(analyses[held], least[held])
+    return _Share(None if floors is None else floors.floors(), largest.sizes())
+
+
+def _spans(offsets: np.ndarray, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+    """The Analyses holding cells of ``[start, end)``, and where each one's run of them
+    starts in it: the spans a band's values are reduced over (`np.ufunc.reduceat`)."""
+    first = int(np.searchsorted(offsets, start, side="right")) - 1
+    last = int(np.searchsorted(offsets, end - 1, side="right")) - 1
+    analyses = np.arange(first, last + 1, dtype=np.int64)
+    starts = np.maximum(offsets[analyses], start) - start
+    held = (np.minimum(offsets[analyses + 1], end) - start) > starts
+    return analyses[held], starts[held]
+
+
+def _add_codes(largest: LargestSampleSizes, codes: np.ndarray, analyses: np.ndarray,
+               starts: np.ndarray, where: str) -> None:
+    """A band's `n` codes, each Analysis's least and largest held code given to the owner
+    (`LargestSampleSizes.add_codes`), which refuses an unreadable code."""
+    largest.add_codes(np.tile(analyses, 2), _codes_held(
+        np.minimum.reduceat(codes, starts),
+        np.maximum.reduceat(np.where(codes == N_MISSING, 0, codes), starts)), where)
 
 
 def _chunk_run(total: int, chunk: int, share: int, workers: int) -> tuple[int, int]:
@@ -828,61 +850,62 @@ def overflow_baseline(root: str) -> np.ndarray | None:
 
 
 class _OverflowBands:
-    """A Hybrid Overflow's cells by run, decoded as its owner's reader decodes them
-    (`CsrReader.read`) from the planes a floor and a largest N need alone: `z` (the
-    reader's `z`, which refuses a non-canonical marker), `eaf` through the owner's plane
-    (`RaggedEafPlane`, the baseline held, not gathered again from the store) and `n`
-    (`n_slice`), each run read once. Its `se`, which neither reads, is not decoded."""
+    """A Hybrid Overflow's cells by band, decoded and judged as its owner's reader decodes
+    and judges them (`CsrReader.read`, `sequence_floors`' read) from the planes a floor
+    needs: `z` and `se` (the owner's `classify`; a band holding any invalid cell, a partial
+    one among them, is refused by the owner, `Inspection.associations`), and `eaf` through
+    the owner's plane (`RaggedEafPlane`, its baseline and exception table held, not read
+    again from the store), each band read once."""
 
-    def __init__(self, root: str, baseline: np.ndarray | None) -> None:
+    def __init__(self, root: str, baseline: np.ndarray | None,
+                 exceptions: SparseExactTable | None) -> None:
         self.reader = CsrReader.open(root, source=f"the band pass of {root}",
                                      requires_mask=False)
         if self.reader.mask_name is not None:
             raise ValueError(f"{root}: its Overflow has an imputed mask ({self.reader.mask_name})"
                              "; the harness reads Observed-Only releases only")
-        csr = self.reader.structure
-        self.offsets = np.asarray(csr.offsets, dtype=np.int64)
-        self.total = int(self.offsets[-1])
+        self.root = root
         group = sequence_arrays(root)
-        self.chunk = int(group["z"].chunks[0])
         if baseline is None and EAF_BASELINE in group:
             baseline = overflow_baseline(root)
         manifest = open_store(root).manifest
         self.eaf = RaggedEafPlane(
             group["eaf"] if "eaf" in group else None,
-            StoreDecoder(manifest.encoding, eaf_exceptions=EafExceptionTable.open(group)),
+            StoreDecoder(manifest.encoding, eaf_exceptions=(
+                exceptions if exceptions is not None else EafExceptionTable.open(group))),
             group["variant_index"],
             baseline=None if baseline is None else _InMemory(baseline),
             reference=group[EAF_REFERENCE] if EAF_REFERENCE in group else None,
             group=group,
         )
-        self.carries_n = self.reader.carries_n
 
-    def read(self, start: int, stop: int
-             ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-        """The cells ``[start, stop)``: each one's ``analysis_index``, Z, EAF and N (None
-        where the Overflow keeps no N)."""
-        first = int(np.searchsorted(self.offsets, start, side="right")) - 1
-        last = int(np.searchsorted(self.offsets, stop, side="left"))
-        counts = np.diff(np.clip(self.offsets[first:last + 1], start, stop)).astype(np.int64)
-        analysis = np.repeat(np.arange(first, first + len(counts), dtype=np.int64), counts)
-        z = self.reader.z(Cells.positions(np.arange(start, stop, dtype=np.int64)),
-                          expect_spaces=self.reader.spaces)
+    def read(self, start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+        """The cells ``[start, stop)``'s Z and EAF, refused as the owner refuses an invalid
+        cell."""
+        csr = self.reader.structure
+        positions = Cells.positions(np.arange(start, stop, dtype=np.int64))
+        z = self.reader.z(positions, expect_spaces=self.reader.spaces)
         eaf = self.eaf.read_slice(start, stop).values
-        n = self.reader.structure.n_slice(start, stop) if self.carries_n else None
-        return analysis, z, eaf, n
+        se = csr.se_slice(start, stop, eaf=eaf)
+        if np.any(classify_associations(z, se) > State.IMPUTED):
+            # The owner's refusal, naming each invalid cell as `sequence_floors` does.
+            self.reader.inspect(positions, expect_spaces=self.reader.spaces).associations(
+                f"Ragged component {self.root}")
+            raise AssertionError("classify refused a band the owner's read accepts")
+        return z, eaf
 
 
 def _release_share(
     shared: tuple[str, str, tuple[str, ...], bool, int,
-                  Mapping[int, list[tuple[str, np.ndarray]]], np.ndarray | None],
+                  Mapping[int, list[tuple[str, np.ndarray]]], np.ndarray | None,
+                  SparseExactTable | None],
     item: tuple[str, int],
 ) -> _Share:
-    root, dense, ids, floors_wanted, parts, pieces, baseline = shared
+    root, dense, ids, floors_wanted, parts, pieces, baseline, exceptions = shared
     part, share = item
     if part == "grid":
         return _grid_share(dense, ids, floors_wanted, share, pieces.get(share, ()))
-    return _overflow_share(root, ids, floors_wanted, share, parts, baseline)
+    return _overflow_share(root, ids, floors_wanted, share, parts, baseline, exceptions)
 
 
 def release_values(
@@ -908,7 +931,10 @@ def release_values(
     items = [("overflow", k) for k in range(parts)] + [("grid", k) for k in range(shards)]
     # Read once here, so the forked shares hold the parent's and none reads it again.
     baseline = overflow_baseline(str(root)) if hybrid and floors_wanted else None
-    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts, pieces, baseline)
+    exceptions = (EafExceptionTable.read(sequence_arrays(str(root)))
+                  if hybrid and floors_wanted else None)
+    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts, pieces, baseline,
+              exceptions)
     shares = list(ordered_map(_release_share, items, workers, shared=shared))
     floors = (functools.reduce(ObservedMafFloors.lower,
                                [s.floors for s in shares if s.floors is not None])
