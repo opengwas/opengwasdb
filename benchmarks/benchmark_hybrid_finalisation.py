@@ -69,7 +69,16 @@ refuses a record that is not the frozen baseline, by the raw digest pinned here
 (`frozen_problems`); `check --fresh` holds a fresh run to it, answers and results object
 for object (`fresh_problems`). Neither approves performance. `compare` holds a candidate
 to it for #592 (`compare`): matched runs, the fold's writes per array and repetition, its
-partitions, regressions and costs; it approves no speedup either (``SCOPE``).
+partitions, regressions and costs; it approves no speedup either (``SCOPE``). `compare
+--ticket 593` holds it for #593 (`compare_593`): one Dense Top-Hit Index build, every
+Dense grid shard written once with the band workers' writes recorded, every crossover
+written, and the combined finalisation criterion per crossover world and worker count.
+`paired MANIFEST` judges a paired rerun (`paired_report`): the #591 baseline's own code,
+wrapped as its harness wrapped it (`LEGACY_WRAPPED`), and a candidate's, run in turn slot
+by slot, the candidate's medians judged against the paired baseline's; the frozen record
+stays the frozen reference and gate. Every cost report gives the parent's and the band
+workers' shard write bytes apart, and the workers' own timers apart from elapsed time
+(`COST_SCOPE`).
 """
 
 from __future__ import annotations
@@ -87,6 +96,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -94,6 +104,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import numpy as np
@@ -159,6 +170,125 @@ FIELD_SCOPE = {
 }
 
 
+#: The phases a source read is charged to (`counting_source_reads`): the innermost of these
+#: functions on the reading call's stack, ``other`` for none. The Overflow's one decode and
+#: the summaries it carries (#593), the pre-passes a source before #568 needs, and every
+#: later phase that could read the source again.
+READ_PHASES: tuple[str, ...] = (
+    "_read_source_overflow", "_overflow_floors", "sequence_largest_sample_sizes",
+    "grid_floors", "grid_largest_sample_sizes", "_carry_admission_counts", "_build_union_axis",
+    "_complete_pending_blocks", "_write_completed_bands", "_finalise_release",
+    "_remap_shared_axis", "_write_shared_tables_and_overflow", "_finalize_completed_hybrid",
+)
+
+
+@dataclass
+class SourceReads:
+    """What this process read of the source release at ``source`` (#593): per component
+    (``overflow``, the root's `data.zarr/ragged`; ``dense``, the Dense Component's grid;
+    ``root``, anything else), plane and phase (`READ_PHASES`), the cells selected and the
+    reads made. A forked band worker's reads are its own process's, never counted here."""
+
+    source: Path
+    cells: dict[tuple[str, str, str], int]
+    calls: dict[tuple[str, str, str], int]
+
+    def by_plane(self, component: str) -> dict[str, int]:
+        """The cells read of each plane of ``component``, every phase summed."""
+        out: dict[str, int] = defaultdict(int)
+        for (where, plane, _), cells in self.cells.items():
+            if where == component:
+                out[plane] += cells
+        return dict(out)
+
+    def phases(self, component: str) -> set[str]:
+        """The phases that read ``component``."""
+        return {phase for where, _, phase in self.cells if where == component}
+
+    def report(self) -> dict[str, dict[str, dict[str, dict[str, int]]]]:
+        """``component -> plane -> phase -> {cells, calls}``."""
+        out: dict[str, Any] = {}
+        for key in sorted(self.cells):
+            component, plane, phase = key
+            out.setdefault(component, {}).setdefault(plane, {})[phase] = {
+                "cells": self.cells[key], "calls": self.calls[key]}
+        return out
+
+
+def _store_root(store: Any) -> Path | None:
+    """The directory a zarr store reads from, through any wrapper; None for another kind."""
+    while store is not None:
+        root = getattr(store, "root", None)
+        if root is not None:
+            return Path(root)
+        store = getattr(store, "_store", None)
+    return None
+
+
+def _source_array(source: Path, store_path: Any) -> tuple[str, str] | None:
+    """``(component, plane)`` of the array ``store_path`` names, None outside ``source``."""
+    root = _store_root(getattr(store_path, "store", None))
+    if root is None:
+        return None
+    path = (root / str(getattr(store_path, "path", ""))).resolve()
+    if not path.is_relative_to(source):
+        return None
+    parts = path.relative_to(source).parts
+    if parts[:2] == ("data.zarr", "ragged"):
+        return "overflow", "/".join(parts[2:])
+    if parts[:2] == ("dense", "data.zarr"):
+        return "dense", "/".join(parts[2:])
+    return "root", "/".join(parts)
+
+
+def _read_phase() -> str:
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_name in READ_PHASES:
+            return frame.f_code.co_name
+        frame = frame.f_back
+    return "other"
+
+
+#: The zarr `Array` methods every read goes through, in the reading thread: `__getitem__`
+#: and `oindex` reach these, and the async sink below them runs on zarr's own loop thread,
+#: where the reader's stack is not.
+_SELECTIONS = ("get_basic_selection", "get_orthogonal_selection", "get_coordinate_selection",
+               "get_mask_selection", "get_block_selection")
+
+
+@contextmanager
+def counting_source_reads(source: Path) -> Iterator[SourceReads]:
+    """Count every zarr read of ``source`` this process makes inside the block, at the
+    `zarr.Array` selection methods (`_SELECTIONS`), by component, plane and phase: the cells
+    each returns. For a test or a diagnostic run: the stack walk per read is not free, so
+    the timed protocol runs never count."""
+    import zarr
+
+    reads = SourceReads(Path(source).resolve(), defaultdict(int), defaultdict(int))
+    originals = {name: getattr(zarr.Array, name) for name in _SELECTIONS}
+
+    def recording(real: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(real)
+        def recorded(self: Any, *args: Any, **kwargs: Any) -> Any:
+            found = real(self, *args, **kwargs)
+            where = _source_array(reads.source, self.store_path)
+            if where is not None:
+                key = (*where, _read_phase())
+                reads.cells[key] += int(np.size(found))
+                reads.calls[key] += 1
+            return found
+        return recorded
+
+    for name, real in originals.items():
+        setattr(zarr.Array, name, recording(real))
+    try:
+        yield reads
+    finally:
+        for name, real in originals.items():
+            setattr(zarr.Array, name, real)
+
+
 class Ledger:
     """Exclusive charges per call path, counters, per-path RSS peaks, and each recorded
     shard write's phase. ``writes`` is the Store recorder's list of ``(key, bytes)``,
@@ -180,6 +310,14 @@ class Ledger:
         self._seen = 0
         self._bytes = 0
         self.rss_samples = 0
+        #: Each forked Dense band worker's shard writes, by band (`_recording_bands`, #593).
+        self.worker_bands: dict[int, list[tuple[str, int]]] = {}
+        #: Band writers that ran in a fork with no recorder to read: evidence lost.
+        self.unrecorded_bands: list[int] = []
+        #: Each forked band worker's own timers, by band (`_recording_bands`): overlapping.
+        self.worker_timers: dict[int, dict[str, Any]] = {}
+        #: Which code `instrumented` wrapped (`instrumentation`): "593" or "591".
+        self.code = ""
 
     def path(self) -> str:
         return "/".join(label for label, _, _ in self.stack) or "(outside)"
@@ -250,6 +388,55 @@ class Ledger:
                 }
         return out
 
+    def worker_writes(self) -> dict[str, dict[str, int]]:
+        """``array -> {writes, shards, bytes}`` of the forked band workers' shard writes,
+        which this process's recorder never sees (#593)."""
+        from opengwasdb.store.arrays import ShardWriteRecorder
+
+        recorder = ShardWriteRecorder()
+        recorder.writes = [w for band in sorted(self.worker_bands)
+                           for w in self.worker_bands[band]]
+        shards, sizes = recorder.chunk_writes(), recorder.bytes_written_by_array()
+        return {array: {"writes": sum(keys.values()), "shards": len(keys), "bytes": sizes[array]}
+                for array, keys in sorted(shards.items())}
+
+    def worker_time(self) -> dict[str, Any]:
+        """The forked band workers' own timers, summed over bands: their wall and CPU time
+        and each wrapped phase's wall time by label (a path's last), with the bands they
+        cover. Overlapping, never elapsed: see `WORKER_TIMER_SCOPE`."""
+        phases: dict[str, dict[str, float]] = defaultdict(lambda: {"wall_s": 0.0, "calls": 0})
+        for timer in self.worker_timers.values():
+            for path, entry in timer["phases"].items():
+                label = path.rsplit("/", 1)[-1]
+                phases[label]["wall_s"] += entry["wall_s"]
+                phases[label]["calls"] += entry["calls"]
+        return {
+            "bands": sorted(self.worker_timers),
+            "wall_s": round(sum(t["wall_s"] for t in self.worker_timers.values()), 6),
+            "cpu_s": round(sum(t["cpu_s"] for t in self.worker_timers.values()), 6),
+            "phases": {k: {"wall_s": round(v["wall_s"], 6), "calls": int(v["calls"])}
+                       for k, v in sorted(phases.items())},
+        }
+
+    def keys_written(self) -> dict[str, dict[str, int]]:
+        """``array -> {writes, distinct}`` of the grids' shards over the whole run, this
+        process's writes and the band workers' together: a shard written twice has more
+        writes than distinct keys, wherever each write was made (#593). Only a key of two
+        shard coordinates (``<array>/c/<row>/<column>``) is a grid's: the Overflow's
+        sequences share the planes' names (`z`, `se`, `eaf`, `n`) in the root's own store,
+        and their keys have one."""
+        from opengwasdb.store.arrays import array_key_of_store_key
+
+        writes: dict[str, int] = defaultdict(int)
+        keys: dict[str, set[str]] = defaultdict(set)
+        for key, _ in [*self.writes, *(w for band in self.worker_bands.values() for w in band)]:
+            array = array_key_of_store_key(key)
+            if array is not None and len(key.rsplit("/c/", 1)[-1].split("/")) == 2:
+                writes[array] += 1
+                keys[array].add(key)
+        return {array: {"writes": writes[array], "distinct": len(keys[array])}
+                for array in sorted(writes)}
+
     def report(self) -> dict[str, Any]:
         phases = {
             path: {
@@ -266,6 +453,12 @@ class Ledger:
             "rss_samples": self.rss_samples,
             "counters": dict(sorted(self.counters.items())),
             "shard_writes_by_path": self.writes_by_path(),
+            "worker_bands": sorted(self.worker_bands),
+            "unrecorded_bands": sorted(self.unrecorded_bands),
+            "worker_shard_writes": self.worker_writes(),
+            "shard_keys_written": self.keys_written(),
+            "worker_time": self.worker_time(),
+            "instrumented_code": self.code,
         }
 
 
@@ -291,24 +484,19 @@ WRAPPED: tuple[tuple[str, str, str, str], ...] = (
     (_DENSE, "write_analyses_tsv", "dense_analyses_tsv", "dense_pass.finalise"),
     (_HYBRID, "_read_source_overflow", "overflow_read", "prior_reads"),
     (_HYBRID, "_remap_shared_axis", "crossover", "mapping"),
+    # Since #593 the Dense pass places the crossovers on its axis and writes each in its
+    # band write: both are the Dense pass's, so charged to it, inside the combined figure.
+    (_HYBRID, "_Crossovers.place", "crossover_placement", "mapping"),
     (_HYBRID, "_stored_crossovers", "selection", "mapping"),
-    (_HYBRID, "_Overwritten.read", "prior_state_read", "prior_reads"),
-    (_HYBRID, "_fold_panel_crossovers", "fold", "mapping"),
-    (_HYBRID, "_write_crossover_cells", "write_cells", "plane_writes"),
+    (_DENSE, "_write_crossovers", "crossover_write", "dense_pass.band_write"),
+    (_HYBRID, "_require_written", "crossover_check", "records"),
     ("opengwasdb.encoding.association_codec", "AssociationCodec.encode", "encode", "encoding"),
     ("opengwasdb.encoding.planes", "write_dense_cells", "write_dense_cells", "plane_writes"),
     ("opengwasdb.encoding.planes", "_merged", "side_table_merge", "side_tables"),
     ("opengwasdb.encoding.planes", "write_exact_table", "side_table_write", "side_tables"),
     # The z overflow, EAF and SE exception tables share their one read.
     ("ogquery.encoding.codec", "SparseExactTable.read", "side_table_read", "side_tables"),
-    (_HYBRID, "_fold_exact_se", "se_exact", "plane_writes"),
-    (_HYBRID, "_fold_sample_sizes", "n_grid", "n_grid"),
     (_HYBRID, "_publish_crossover_records", "records", "records"),
-    # The Dense Top-Hit Index built again after the fold, and its counts (#593).
-    (_HYBRID, "build_dense_top_hit_indexes", "dense_index_build_after_fold",
-     "indexing.dense_after_fold"),
-    (_HYBRID, "_recount_dense_hits", "dense_hit_counts_after_fold",
-     "indexing.dense_after_fold"),
     (_HYBRID, "_write_shared_tables_and_overflow", "overflow_rebuild", "overflow_rebuild"),
     (_HYBRID, "write_variant_table", "variant_table", "shared_tables"),
     (_HYBRID, "_carry_collisions", "collisions", "shared_tables"),
@@ -327,13 +515,37 @@ WRAPPED: tuple[tuple[str, str, str, str], ...] = (
     (_HYBRID, "_drop_dense_copies", "drop_copies", "finalise"),
 )
 
-#: Each wrapped label's category.
-CATEGORY = {label: category for _, _, label, category in WRAPPED}
+#: The #591 baseline's own fold (9b4a1129), which #593 removed: wrapped, with the labels
+#: and categories its harness gave them, where the package measured is that code (a paired
+#: rerun of the baseline, `instrumentation`), so both sides are charged alike.
+LEGACY_WRAPPED: tuple[tuple[str, str, str, str], ...] = (
+    (_HYBRID, "_Overwritten.read", "prior_state_read", "prior_reads"),
+    (_HYBRID, "_fold_panel_crossovers", "fold", "mapping"),
+    (_HYBRID, "_write_crossover_cells", "write_cells", "plane_writes"),
+    (_HYBRID, "_fold_exact_se", "se_exact", "plane_writes"),
+    (_HYBRID, "_fold_sample_sizes", "n_grid", "n_grid"),
+    (_HYBRID, "build_dense_top_hit_indexes", "dense_index_build_after_fold",
+     "indexing.dense_after_fold"),
+    (_HYBRID, "_recount_dense_hits", "dense_hit_counts_after_fold",
+     "indexing.dense_after_fold"),
+)
+#: The labels of the fold #593 removed, with their categories: the frozen baseline's runs
+#: (#591) and #592's carry them, and are summarised by them still.
+RETIRED: tuple[tuple[str, str], ...] = tuple((label, c) for _, _, label, c in LEGACY_WRAPPED)
+#: What only the code since #593 has: the crossovers placed, written in the band write and
+#: checked. The #591 baseline's code has none of them and every `LEGACY_WRAPPED`.
+SINCE_593 = ((_HYBRID, "_Crossovers.place"), (_DENSE, "_write_crossovers"),
+             (_HYBRID, "_require_written"))
+
+#: Each wrapped label's category, and each retired one's.
+CATEGORY = {label: category for _, _, label, category in (*WRAPPED, *LEGACY_WRAPPED)}
 #: Categories that own every phase they call: the Dense pass (its innermost Dense label)
 #: and the after-fold Dense index build, so work they call is charged to them once.
 _OWNING = ("dense_pass", "indexing.dense_after_fold")
-#: The write path #592 changed, timed per plane: the grouped whole-shard writer.
+#: The write path #592 changed, timed per plane: the grouped whole-shard writer, and the
+#: #591 baseline's per-shard one it replaced (in the planes module and the Hybrid's).
 _SHARD_WRITER = "write_shard_groups"
+_LEGACY_SHARD_WRITER = "write_shard_cells"
 #: The partition of a batch of cells by shard (#592), timed and counted per placement.
 _PARTITION = "partition"
 #: Labels charged to the category of the phase that calls them: the plane writer and the
@@ -353,20 +565,49 @@ def _resolve(module: str, attribute: str) -> tuple[Any, str]:
     return owner, name
 
 
+def _resolves(module: str, attribute: str) -> bool:
+    try:
+        owner, name = _resolve(module, attribute)
+    except (ImportError, AttributeError):
+        return False
+    return hasattr(owner, name)
+
+
+def instrumentation() -> tuple[str, tuple[tuple[str, str, str, str], ...]]:
+    """Which code the imported package is, and what is wrapped in it: ``"593"`` (every
+    `SINCE_593` function and no `LEGACY_WRAPPED` one) wraps `WRAPPED`; ``"591"``, the
+    #591 baseline's fold (every `LEGACY_WRAPPED` and no `SINCE_593`), wraps those of
+    `WRAPPED` it has and `LEGACY_WRAPPED`. Anything else is refused: a phase half wrapped
+    would charge its time to another."""
+    since = [_resolves(m, a) for m, a in SINCE_593]
+    legacy = [_resolves(m, a) for m, a, _, _ in LEGACY_WRAPPED]
+    if all(since) and not any(legacy):
+        return "593", WRAPPED
+    if all(legacy) and not any(since):
+        return "591", (*(w for w in WRAPPED if w[:2] not in SINCE_593), *LEGACY_WRAPPED)
+    raise RuntimeError(
+        f"the package is neither #593's code nor the #591 baseline's: it has "
+        f"{sum(since)} of {len(since)} functions since #593 and {sum(legacy)} of "
+        f"{len(legacy)} of the baseline's fold")
+
+
 def _plane_name(array: Any) -> str:
     return str(getattr(array, "path", None) or getattr(array, "name", "?")).rsplit("/", 1)[-1]
 
 
-def _timing_shard_writes(ledger: Ledger, original: Callable[..., Any]) -> Callable[..., Any]:
-    """`write_shard_groups`, its time charged by plane and the shards its cells touch
-    counted (``shard_groups[<plane>]``); its writes are the recorder's."""
+def _timing_shard_writes(ledger: Ledger, original: Callable[..., Any],
+                         writer: str = _SHARD_WRITER) -> Callable[..., Any]:
+    """`write_shard_groups` (or the baseline's ``writer``, `write_shard_cells`), its time
+    charged by plane and the shards its cells touch counted (``shard_groups[<plane>]``,
+    for the grouped writer); its writes are the recorder's."""
 
     @functools.wraps(original)
     def wrapper(array: Any, groups: Any, *args: Any, **kwargs: Any) -> Any:
         plane = _plane_name(array)
-        ledger.counters[f"calls.{_SHARD_WRITER}[{plane}]"] += 1
-        ledger.counters[f"shard_groups[{plane}]"] += len(groups)
-        with ledger.phase(f"{_SHARD_WRITER}[{plane}]"):
+        ledger.counters[f"calls.{writer}[{plane}]"] += 1
+        if writer == _SHARD_WRITER:
+            ledger.counters[f"shard_groups[{plane}]"] += len(groups)
+        with ledger.phase(f"{writer}[{plane}]"):
             return original(array, groups, *args, **kwargs)
 
     return wrapper
@@ -396,28 +637,100 @@ def _counting_partitions(ledger: Ledger, original: Callable[..., Any]) -> Callab
     return wrapper
 
 
+def _recording_bands(
+    original: Callable[..., Any], parent: int, into: Path, ledger: Ledger | None = None,
+) -> Callable[..., Any]:
+    """The Dense pass's band writer, which in a forked worker writes to ``into`` (one file
+    a band) the shard writes its band made, since the parent's recorder sees only its own
+    process's (#593), and the band's own timers: its wall and CPU time in the worker and,
+    with ``ledger`` (the worker's forked copy), the wrapped phases it ran there, each by its
+    path (a crossover write's). These run at once in every worker and inside the parent's
+    band write: never added to an elapsed time (`WORKER_TIMER_SCOPE`). In the parent (one
+    worker) it is the writer itself, charged to the parent's ledger as ever."""
+
+    @functools.wraps(original)
+    def wrapper(plan: Any, band: int) -> Any:
+        if os.getpid() == parent:
+            return original(plan, band)
+        from opengwasdb.store import arrays as store_arrays
+
+        recorder = store_arrays._WRITE_RECORDER
+        start = None if recorder is None else len(recorder.writes)
+        held = {} if ledger is None else {p: v.copy() for p, v in ledger.exclusive.items()}
+        calls = {} if ledger is None else dict(ledger.calls)
+        cpu, began = time.process_time(), time.perf_counter()
+        result = original(plan, band)
+        wall, cpu = time.perf_counter() - began, time.process_time() - cpu
+        writes = None if recorder is None or start is None else recorder.writes[start:]
+        phases = {} if ledger is None else {
+            path: {"wall_s": round(float(v[0] - held.get(path, np.zeros(len(_FIELDS)))[0]), 6),
+                   "calls": ledger.calls[path] - calls.get(path, 0)}
+            for path, v in ledger.exclusive.items()
+            if ledger.calls[path] != calls.get(path, 0)
+        }
+        record = {"band": band, "pid": os.getpid(), "writes": writes,
+                  "wall_s": round(wall, 6), "cpu_s": round(cpu, 6), "phases": phases}
+        (into / f"band-{band}-{os.getpid()}.json").write_text(json.dumps(record))
+        return result
+
+    return wrapper
+
+
+def collect_worker_bands(ledger: Ledger, into: Path) -> None:
+    """The band workers' records into ``ledger``; a band recorded twice is refused, since a
+    worker writes each band once and a second record would count its writes twice."""
+    for path in sorted(into.glob("band-*.json")):
+        record = json.loads(path.read_text())
+        band = int(record["band"])
+        if band in ledger.worker_bands or band in ledger.unrecorded_bands:
+            raise RuntimeError(f"band {band} recorded by two workers")
+        if record["writes"] is None:
+            ledger.unrecorded_bands.append(band)
+        else:
+            ledger.worker_bands[band] = [(str(k), int(n)) for k, n in record["writes"]]
+        if "wall_s" in record:
+            ledger.worker_timers[band] = {
+                "wall_s": float(record["wall_s"]), "cpu_s": float(record["cpu_s"]),
+                "phases": {p: dict(v) for p, v in record["phases"].items()}}
+
+
 def _wrapping(ledger: Ledger, label: str, original: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         ledger.counters[f"calls.{label}"] += 1
         with ledger.phase(label):
             result = original(*args, **kwargs)
+        if label == "crossover_placement":
+            # Placement judges no crossover where no variant crosses (#593): none folded.
+            ledger.counters["crossovers_folded"] += 0
+            ledger.counters["crossovers_left_out"] += 0
         if label == "selection":
             ledger.counters["crossovers_folded"] += int(np.count_nonzero(result[0]))
             ledger.counters["crossovers_left_out"] += int(np.sum(result[1]))
+        if label == "crossover_check":
+            # The crossovers the Dense pass's bands wrote, every worker's included (#593).
+            ledger.counters["crossovers_written"] += 0 if result is None else result.n_cells
         return result
 
     return wrapper
 
 
 @contextmanager
-def instrumented(ledger: Ledger) -> Iterator[None]:
-    """Every `WRAPPED` function, `write_shard_groups` where the fold calls it and the
-    partition of its cells, charged to ``ledger`` for the duration; each restored after,
-    whatever happens."""
+def instrumented(ledger: Ledger, workers: Path | None = None) -> Iterator[None]:
+    """Every function `instrumentation` names for the code imported, its grouped shard
+    writer (or the #591 baseline's per-shard one) and the partition of its cells where it
+    has one, charged to ``ledger`` for the duration; each restored after, whatever happens.
+    ``ledger.code`` says which code it was. With ``workers``, the Dense pass's band writer
+    records each forked worker's shard writes and timers there (`_recording_bands`)."""
     restore: list[tuple[Any, str, Any]] = []
+    ledger.code, wrapped_here = instrumentation()
     try:
-        for module, attribute, label, _ in WRAPPED:
+        if workers is not None:
+            owner, name = _resolve(_DENSE, "_complete_band")
+            restore.append((owner, name, getattr(owner, name)))
+            setattr(owner, name,
+                    _recording_bands(getattr(owner, name), os.getpid(), workers, ledger))
+        for module, attribute, label, _ in wrapped_here:
             owner, name = _resolve(module, attribute)
             original = owner.__dict__[name] if isinstance(owner, type) else getattr(owner, name)
             restore.append((owner, name, original))
@@ -426,14 +739,24 @@ def instrumented(ledger: Ledger) -> Iterator[None]:
             else:
                 wrapped = _wrapping(ledger, label, original)
             setattr(owner, name, wrapped)
-        for module in ("opengwasdb.encoding.planes", _HYBRID):
-            owner, name = _resolve(module, _SHARD_WRITER)
+        # The grouped writer where a write against a built grid calls it; since #593 the
+        # Hybrid writes no plane of its own. The #591 baseline's fold called its per-shard
+        # writer from both modules, and partitioned nothing.
+        writers = [(module, writer) for module, writer in (
+            ("opengwasdb.encoding.planes", _SHARD_WRITER),
+            ("opengwasdb.encoding.planes", _LEGACY_SHARD_WRITER),
+            (_HYBRID, _LEGACY_SHARD_WRITER)) if _resolves(module, writer)]
+        if not writers:
+            raise RuntimeError("the package has no shard writer this harness knows")
+        for module, writer in writers:
+            owner, name = _resolve(module, writer)
             restore.append((owner, name, getattr(owner, name)))
-            setattr(owner, name, _timing_shard_writes(ledger, getattr(owner, name)))
-        owner, name = _resolve("opengwasdb.store.shard_groups", "ShardGroups.of")
-        original = owner.__dict__[name]
-        restore.append((owner, name, original))
-        setattr(owner, name, classmethod(_counting_partitions(ledger, original.__func__)))
+            setattr(owner, name, _timing_shard_writes(ledger, getattr(owner, name), writer))
+        if _resolves("opengwasdb.store.shard_groups", "ShardGroups.of"):
+            owner, name = _resolve("opengwasdb.store.shard_groups", "ShardGroups.of")
+            original = owner.__dict__[name]
+            restore.append((owner, name, original))
+            setattr(owner, name, classmethod(_counting_partitions(ledger, original.__func__)))
         yield
     finally:
         for owner, name, original in reversed(restore):
@@ -448,10 +771,13 @@ def measure(run: Callable[[], Any]) -> tuple[Any, dict[str, Any]]:
     and the ledger's report, the whole run as the one root phase ``complete_hybrid``."""
     from opengwasdb.store.arrays import count_shard_writes
 
-    with count_shard_writes() as recorder:
+    with count_shard_writes() as recorder, tempfile.TemporaryDirectory() as workers:
         ledger = Ledger(recorder.writes)
-        with ledger.sampling(), instrumented(ledger), ledger.phase("complete_hybrid"):
+        with ledger.sampling(), instrumented(ledger, Path(workers)), ledger.phase(
+            "complete_hybrid"
+        ):
             result = run()
+        collect_worker_bands(ledger, Path(workers))
     return result, ledger.report()
 
 
@@ -1122,17 +1448,19 @@ def over_budget(seconds: float, rss_bytes: float, scratch_bytes: float) -> str |
 
 def invoke(
     argv: list[str], scratch: Path, log: Path, result: Path, *, also: tuple[Path, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run this script's ``argv`` in a fresh interpreter, inside the budget: its process
     tree's RSS and the bytes under ``scratch`` (and ``also``) sampled while it runs, its
     process group killed the moment either is over budget or it runs past its time, and
     the budget held again once it has exited, to the samplers' last readings and its
     whole wall time: a limit passed between the last check and the exit is refused too.
-    Returns what it wrote to ``result``, with the resources it used."""
+    Returns what it wrote to ``result``, with the resources it used. ``env`` is set in the
+    child's environment beside the thread settings (`prepass`'s frozen package)."""
     tmp = scratch / "tmp"
     tmp.mkdir(parents=True, exist_ok=False)
     command = [sys.executable, str(Path(__file__).resolve()), *argv, "--result", str(result)]
-    env = {**os.environ, **THREAD_ENV, "TMPDIR": str(tmp)}
+    env = {**os.environ, **THREAD_ENV, **(env or {}), "TMPDIR": str(tmp)}
     started, load = time.perf_counter(), list(os.getloadavg())
     breach = None
     with log.open("w") as stream:
@@ -1180,6 +1508,11 @@ def child(args: argparse.Namespace) -> None:
     w = WORKLOADS[args.workload]
     world_root = Path(args.world)
     result = Path(args.result)
+    if args.step == "prepass":
+        floors_of, largest_of = frozen_prepass_functions()
+        write_artifact(result, time_frozen_prepass(
+            world_root / "source.opengwasdb", args.reps, floors_of, largest_of))
+        return
     if args.step == "setup":
         started = time.perf_counter()
         reused = (world_root / "world.json").exists()
@@ -1197,6 +1530,9 @@ def child(args: argparse.Namespace) -> None:
         if release.exists():
             raise SystemExit(f"{release} exists: a measured completion writes a fresh one")
         write_artifact(result, complete_once(world, release, args.n_workers))
+        return
+    if args.step == "restart":
+        write_artifact(result, restart_child(args, world, release))
         return
     started = time.perf_counter()
     ref = reference(world, release)
@@ -1812,11 +2148,12 @@ def _partition_problems(run_: dict[str, Any], found: dict[str, int],
 
 
 def _timing_problems(b_runs: list[dict[str, Any]], run_: dict[str, Any], rep: str,
-                     ) -> list[str]:
+                     moved: tuple[str, ...] = ()) -> list[str]:
     """Every category the baseline's runs timed, timed in this run at a positive time,
-    and none the baseline has not: a timing missing or empty is an evidence gap."""
-    wanted = sorted({c for r in b_runs for c in r["complete"]["summary"]})
-    summary = run_["complete"]["summary"]
+    and none the baseline has not: a timing missing or empty is an evidence gap. The
+    ``moved`` categories (#593's `MOVED_593`) may be absent, and are not judged."""
+    wanted = sorted({c for r in b_runs for c in r["complete"]["summary"]} - set(moved))
+    summary = {c: f for c, f in run_["complete"]["summary"].items() if c not in moved}
     problems = []
     missing, extra = sorted(set(wanted) - set(summary)), sorted(set(summary) - set(wanted))
     if missing or extra:
@@ -1870,22 +2207,91 @@ def _load_problems(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
     return out
 
 
+#: What a cost report's byte and worker figures count, and whose. A two-worker run's
+#: shard write bytes were once reported as the parent's alone, which leaves the band
+#: workers' out (#593 review): the parent's, the workers' and their total are now apart.
+WORKER_TIMER_SCOPE = (
+    "each forked band worker's own wall and CPU time for its band, and the wrapped phases "
+    "it ran there (its crossover write's): the workers run at once, inside the parent's "
+    "band write, so these overlap each other and the parent's elapsed time and are never "
+    "added to it; none at one worker, where the bands run in the parent and its phases "
+    "hold them; unavailable for a run that recorded none (the frozen #591 baseline's)")
+COST_SCOPE = {
+    "time_s": "the parent's elapsed time by category and in total: the workers' included "
+              "once, as the parent waited for them",
+    "io_bytes.<run|fold>.<rchar|wchar|read_bytes|write_bytes>":
+        "/proc/self/io: this process's and every reaped worker's (worker-inclusive)",
+    "io_bytes.<run|fold>.shard_write_bytes_parent":
+        "the shard writes this process's Store recorder saw: at two or more workers none of "
+        "the band workers'",
+    "io_bytes.run.shard_write_bytes_workers":
+        "the forked band workers' own recorded shard writes (`_recording_bands`): 0 at one "
+        "worker, where the bands run in this process; unavailable for a run whose workers "
+        "recorded none, as the frozen #591 baseline's did not",
+    "io_bytes.run.shard_write_bytes_total": "the parent's and the workers' together: the "
+                                            "whole run's; unavailable where the workers' are",
+    "worker_time_s": WORKER_TIMER_SCOPE,
+}
+
+
+def _worker_bytes(run_: dict[str, Any]) -> float | None:
+    """The band workers' recorded shard write bytes; None where they are not all
+    recorded (a record from before #593, or a band whose worker recorded nothing)."""
+    complete = run_["complete"]
+    if "worker_shard_writes" not in complete or complete.get("unrecorded_bands"):
+        return None
+    return float(sum(e["bytes"] for e in complete["worker_shard_writes"].values()))
+
+
+def _worker_timer(run_: dict[str, Any], figure: str) -> float | None:
+    """A band worker timer summed over bands (`WORKER_TIMER_SCOPE`): 0 at one worker, None
+    where the run recorded none at two or more."""
+    timers = run_["complete"].get("worker_time")
+    if run_["n_workers"] < 2:
+        return 0.0
+    if not timers or not timers.get("bands"):
+        return None
+    if figure in ("wall_s", "cpu_s"):
+        return float(timers[figure])
+    return float(timers["phases"].get(figure, {}).get("wall_s", 0.0))
+
+
+def _available(values: list[float | None]) -> dict[str, Any]:
+    if any(v is None for v in values):
+        return {"unavailable": f"{sum(v is None for v in values)} of {len(values)} runs "
+                               "recorded none"}
+    return _spread([float(v) for v in values if v is not None])
+
+
 def _costs(runs: list[dict[str, Any]]) -> dict[str, Any]:
     """Medians with ranges of what a run costs: time by category and in total, the
-    fold's and the whole run's I/O, and each invocation's peak RSS and scratch."""
+    fold's and the whole run's I/O, the shard write bytes of the parent and of the band
+    workers apart and together, the workers' own (overlapping) timers, and each
+    invocation's peak RSS and scratch (`COST_SCOPE`)."""
     def total(r: dict[str, Any], field: str, categories: tuple[str, ...] | None = None
               ) -> float:
         summary = r["complete"]["summary"]
         return sum(f[field] for c, f in summary.items() if categories is None or c in categories)
 
+    def whole(r: dict[str, Any]) -> float | None:
+        workers = _worker_bytes(r)
+        return None if workers is None else total(r, "shard_write_bytes") + workers
+
     fold = ("mapping", "prior_reads", "encoding", *FOLD_WRITES, "side_tables", "records")
+    io = {f"{scope}.{field}": _spread([total(r, field, cats) for r in runs])
+          for scope, cats in (("run", None), ("fold", fold))
+          for field in ("rchar", "wchar", "read_bytes", "write_bytes")}
+    io |= {f"{scope}.shard_write_bytes_parent":
+           _spread([total(r, "shard_write_bytes", cats) for r in runs])
+           for scope, cats in (("run", None), ("fold", fold))}
+    io["run.shard_write_bytes_workers"] = _available([_worker_bytes(r) for r in runs])
+    io["run.shard_write_bytes_total"] = _available([whole(r) for r in runs])
     return {
         "time_s": {n: _spread([_time_figures(r).get(n, 0.0) for r in runs])
                    for n in sorted({n for r in runs for n in _time_figures(r)})},
-        "io_bytes": {f"{scope}.{field}": _spread([total(r, field, cats) for r in runs])
-                     for scope, cats in (("run", None), ("fold", fold))
-                     for field in ("rchar", "wchar", "read_bytes", "write_bytes",
-                                   "shard_write_bytes")},
+        "io_bytes": io,
+        "worker_time_s": {f: _available([_worker_timer(r, f) for r in runs])
+                          for f in ("wall_s", "cpu_s", "crossover_write")},
         "peak_tree_rss_bytes": {step: _spread([r[step]["invocation"]["peak_tree_rss_bytes"]
                                                for r in runs])
                                 for step in ("complete", "reference")},
@@ -1908,8 +2314,9 @@ def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, An
         return {"scope": COMPARISON_SCOPE, "refused": refused}
     refused += [f"candidate: {p}" for p in fresh_problems(candidate, baseline)]
     refused += _matched_problems(baseline, candidate)
-    report: dict[str, Any] = {"scope": COMPARISON_SCOPE, "refused": refused,
-                              "inconclusive": [], "regressions": [], "worlds": {}}
+    report: dict[str, Any] = {"scope": COMPARISON_SCOPE, "cost_scope": COST_SCOPE,
+                              "refused": refused, "inconclusive": [], "regressions": [],
+                              "worlds": {}}
     if refused:
         return report
     for name, held in baseline["workloads"].items():
@@ -1932,7 +2339,641 @@ def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, An
     return report
 
 
+# ── #593: the crossovers written in the Dense output, held to the baseline ──────────
+
+#: The categories whose work #593 moved into the Dense pass's band write (the fold's
+#: plane, `n` grid and side-table writes, its encoding) or removed (the second Dense
+#: index build and the prior-state read): a #593 run may leave them untimed, and the
+#: combined finalisation still counts what moved, since the band write is inside it.
+MOVED_593 = ("plane_writes", "n_grid", "side_tables", "encoding", "indexing.dense_after_fold")
+#: The categories upstream of the combined finalisation (`_BEFORE_OUTPUT`): work moved
+#: into them would leave the combined figure and look like a gain.
+UPSTREAM = _BEFORE_OUTPUT
+COMPARISON_SCOPE_593 = (
+    "approves nothing by itself: it says whether a #593 candidate is comparable with the "
+    "frozen baseline and its answers the baseline's; whether every run built the Dense "
+    "Top-Hit Index once, wrote every Dense grid shard once (the band workers' writes "
+    "included), wrote every crossover the baseline folded and timed every category the "
+    "baseline timed but those #593 moved; whether each crossover world met #593's "
+    "combined-finalisation criterion at each worker count; and it lists regressions and "
+    "costs before and after. A criterion is met only where the comparison is not refused "
+    "and its world and worker count are not inconclusive")
+
+
+def _grids(reference: dict[str, Any]) -> dict[str, int]:
+    """Each Dense grid (a 2-D array of ``dense/data.zarr`` with a row per variant, as `z`
+    has) and its shard count, from a verified reference's array record: the shards a
+    band write writes once each. `se_coefficients` (Analyses x 2) is no grid."""
+    arrays = reference["arrays"]
+    rows = (arrays.get("dense/data.zarr/z") or {}).get("shape", [None])[0]
+    out = {}
+    for path, entry in arrays.items():
+        parent, _, array = path.rpartition("/")
+        shape, shard = entry.get("shape") or [], entry.get("shard") or []
+        if parent == "dense/data.zarr" and len(shape) == len(shard) == 2 and shape[0] == rows:
+            out[array] = math.prod(-(-int(n) // int(k))
+                                   for n, k in zip(shape, shard, strict=True))
+    return out
+
+
+def _evidence_593(run_: dict[str, Any], where: str, grids: dict[str, int],
+                  crossovers: int) -> list[str]:
+    """One #593 run's evidence: one Dense Top-Hit Index build; every Dense grid's shards
+    written once each over the whole run, the band workers' included, as the reference's
+    shape and shard give them (an `n` grid missing is a write missing); at two or more
+    workers, every band recorded by the worker that wrote it, none unrecorded; and every
+    crossover the baseline folded written once, none left to a fold."""
+    complete = run_["complete"]
+    rep = f"{where}, repetition {run_['rep']}"
+    held = [k for k in ("shard_keys_written", "worker_bands", "unrecorded_bands",
+                        "worker_shard_writes") if k not in complete]
+    if held:
+        return [f"{rep}: lacks the worker evidence {held}"]
+    problems = []
+    builds = complete["headline"]["dense_index_builds"]
+    if builds != 1:
+        problems.append(f"{rep}: {builds!r} Dense Top-Hit Index builds, not one")
+    written = complete["shard_keys_written"]
+    found = {a: (written[a].get("writes"), written[a].get("distinct"))
+             for a in grids if a in written}
+    if found != {a: (n, n) for a, n in grids.items()}:
+        problems.append(f"{rep}: Dense grid shards written (writes, distinct) {found}, "
+                        f"expected each shard once: {grids}")
+    bands, unrecorded = complete["worker_bands"], complete["unrecorded_bands"]
+    if unrecorded:
+        problems.append(f"{rep}: bands {unrecorded} ran in a worker that recorded nothing")
+    if run_["n_workers"] >= 2 and not bands:
+        problems.append(f"{rep}: no band worker recorded its writes at "
+                        f"{run_['n_workers']} workers")
+    if run_["n_workers"] == 1 and bands:
+        problems.append(f"{rep}: band workers {bands} at one worker")
+    counters = complete["counters"]
+    if (counters.get("crossovers_written"), counters.get("crossovers_folded")) != (
+            crossovers, crossovers):
+        problems.append(
+            f"{rep}: wrote {counters.get('crossovers_written')!r} crossovers and selected "
+            f"{counters.get('crossovers_folded')!r}, the baseline folded {crossovers}")
+    return problems
+
+
+def _criterion_593(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
+                   where: str) -> dict[str, Any]:
+    """#593's criterion for one crossover world and worker count: the candidate's median
+    combined finalisation at least `improvement_fraction_593` below the baseline's. It is
+    not met where an upstream category (`UPSTREAM`) regressed, since work moved there
+    leaves the combined figure."""
+    def combined(runs: list[dict[str, Any]]) -> list[float]:
+        return [r["complete"]["headline"]["combined_finalisation_s"] for r in runs]
+
+    before, after = _median_of(combined(b_runs)), _median_of(combined(c_runs))
+    target = before * (1 - CRITERIA["improvement_fraction_593"])
+    shifted = [r for r in _regressions(b_runs, c_runs, where)
+               if any(f": {c} median" in r for c in UPSTREAM)]
+    return {
+        "baseline_median_s": round(before, 3), "candidate_median_s": round(after, 3),
+        "target_s": round(target, 3), "reduction": round(1 - after / before, 4),
+        "baseline_range_s": _spread(combined(b_runs)),
+        "candidate_range_s": _spread(combined(c_runs)),
+        "upstream_regressions": shifted, "met": after <= target and not shifted,
+    }
+
+
+def _judged_593(report: dict[str, Any], b_runs: list[dict[str, Any]],
+                c_runs: list[dict[str, Any]], where: str, grids: dict[str, int]) -> bool:
+    """One world and worker count judged into ``report`` for #593: each candidate run's
+    evidence (`_evidence_593`) and timings refused where wanting, loads apart, regressions,
+    and the criterion where the baseline folded crossovers. False, and refused, where the
+    baseline's runs do not agree on how many they folded."""
+    folded = {r["complete"]["counters"].get("crossovers_folded") for r in b_runs}
+    if len(folded) != 1 or not _index(next(iter(folded))):
+        report["refused"].append(f"{where}: the baseline's crossovers folded {folded}")
+        return False
+    crossovers = int(next(iter(folded)))
+    for run_ in c_runs:
+        report["refused"] += _evidence_593(run_, where, grids, crossovers)
+        report["refused"] += _timing_problems(b_runs, run_, f"{where}, repetition "
+                                              f"{run_['rep']}", MOVED_593)
+    report["inconclusive"] += _load_problems(b_runs, c_runs, where)
+    report["regressions"] += _regressions(b_runs, c_runs, where)
+    if crossovers:
+        report["criteria"][where] = _criterion_593(b_runs, c_runs, where)
+    return True
+
+
+def _settled(report: dict[str, Any]) -> dict[str, Any]:
+    """Each criterion settled: a refusal unsettles every one, a load apart only its own
+    world and worker count; ``missed`` names each not met."""
+    for where, criterion in report["criteria"].items():
+        apart = [p for p in report["inconclusive"] if p.startswith(f"{where}:")]
+        criterion["inconclusive"] = apart
+        criterion["met"] = criterion["met"] and not (report["refused"] or apart)
+        if not criterion["met"]:
+            report["missed"].append(where)
+    return report
+
+
+def compare_593(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """``candidate`` held to the frozen ``baseline`` for #593. ``refused``: the baseline is
+    not the frozen one, the candidate is no replay of it (`fresh_problems`) or not matched
+    (`_matched_problems`), or a run lacks #593's evidence (`_evidence_593`) or a timing
+    (`_timing_problems`, less `MOVED_593`). ``inconclusive``: loads apart (`LOAD_RATIO`).
+    ``criteria``: #593's per crossover world and worker count (`_criterion_593`), never
+    met where the comparison is refused or that world and worker count is inconclusive;
+    ``missed`` names each not met; ``regressions`` lists every figure slower beyond the
+    ruling's threshold."""
+    refused = [f"baseline: {p}" for p in frozen_problems(baseline)]
+    if refused:
+        return {"scope": COMPARISON_SCOPE_593, "refused": refused}
+    refused += [f"candidate: {p}" for p in fresh_problems(candidate, baseline)]
+    refused += _matched_problems(baseline, candidate)
+    report: dict[str, Any] = {"scope": COMPARISON_SCOPE_593, "cost_scope": COST_SCOPE,
+                              "refused": refused, "inconclusive": [], "regressions": [],
+                              "criteria": {}, "missed": [], "worlds": {}}
+    if refused:
+        return report
+    for name, held in baseline["workloads"].items():
+        grids = _grids(held["reference"])
+        for workers in baseline["workers"]:
+            where = f"{name} at {workers} worker(s)"
+            b_runs = [r for r in held["runs"] if r["n_workers"] == workers]
+            c_runs = [r for r in candidate["workloads"][name]["runs"]
+                      if r["n_workers"] == workers]
+            if not _judged_593(report, b_runs, c_runs, where, grids):
+                continue
+            report["worlds"][where] = {
+                "before": _costs(b_runs), "after": _costs(c_runs),
+                "dense_index_builds": [r["complete"]["headline"]["dense_index_builds"]
+                                       for r in c_runs],
+                "grid_shards_expected": grids,
+                "grid_shards_written": {
+                    str(r["rep"]): {a: r["complete"].get("shard_keys_written", {}).get(a)
+                                    for a in grids} for r in c_runs},
+                "worker_bands": {str(r["rep"]): r["complete"].get("worker_bands")
+                                 for r in c_runs},
+            }
+    return _settled(report)
+
+
+# ── #593: a paired rerun, the baseline's code and the candidate's alternately ─────────
+
+#: The figures a paired rerun reports for every world and worker count, by headline key.
+PAIRED_FIGURES = ("total_s", "ld_blocks_s", "combined_finalisation_s")
+PAIRED_SCOPE = (
+    "a paired timing diagnostic, approving nothing by itself: the #591 baseline's code "
+    "(instrumented as its harness did, `LEGACY_WRAPPED`) and the candidate's, each run in "
+    "turn on one host, the same worlds, thread settings, budget and cache protocol, three "
+    "matched repetitions a world and worker count, the side run first alternating. Both "
+    "are held to the frozen baseline's answers; the candidate's medians are judged against "
+    "the paired baseline's, never against the frozen record's timings, which stay the "
+    "frozen reference and the frozen gate (`compare --ticket 593`). A criterion is met only "
+    "where nothing is refused and its world and worker count are not inconclusive")
+_SIDES = {"baseline": "591", "candidate": "593"}
+
+
+def _paired_record_problems(entry: dict[str, Any], record: dict[str, Any],
+                            trusted: dict[str, Any]) -> list[str]:
+    """One slot's `run` record: one world, worker count and repetition, the protocol's
+    thread settings, budget and sampling, the trusted world's inputs, its run judged as a
+    frozen run is (`_run_problems`, answer and result the trusted ones), and the code
+    instrumented the side's (`_SIDES`)."""
+    name, workers = entry["workload"], entry["workers"]
+    where = f"{entry['side']} {name} at {workers} worker(s), repetition {entry['rep']}"
+    worlds = record.get("workloads") or {}
+    if sorted(worlds) != [name] or record.get("workers") != [workers] or record.get(
+            "reps") != 1:
+        return [f"{where}: record holds {sorted(worlds)} at {record.get('workers')} x "
+                f"{record.get('reps')}, not this one slot"]
+    problems = [f"{where}: {key} {record.get(key)!r}, expected {wanted!r}"
+                for key, wanted in (("thread_env", THREAD_ENV), ("budget", BUDGET),
+                                    ("sampling", SAMPLING)) if record.get(key) != wanted]
+    problems += [f"{where}: NaN or Infinity at {path}" for path in _nonfinite(record)[:3]]
+    held, mine = trusted["workloads"][name], worlds[name]
+    if (mine.get("setup") or {}).get("inputs_sha256") != held["setup"]["inputs_sha256"]:
+        problems.append(f"{where}: other inputs than the frozen baseline's")
+    runs = mine.get("runs") or []
+    if len(runs) != 1:
+        return [*problems, f"{where}: {len(runs)} runs, not one"]
+    world = World(Path(), WORKLOADS[name], Path(), Path(), Path(), Path())
+    problems += [f"{where}: {p}" for p in _run_problems(runs[0], world, digest(held["reference"]))]
+    if runs[0]["complete"].get("result") != held["runs"][0]["complete"]["result"]:
+        problems.append(f"{where}: result differs from the frozen baseline's")
+    code = runs[0]["complete"].get("instrumented_code")
+    if code != _SIDES[entry["side"]]:
+        problems.append(f"{where}: instrumented code {code!r}, not the {entry['side']}'s "
+                        f"{_SIDES[entry['side']]!r}")
+    return problems
+
+
+def _pairing_problems(entries: list[dict[str, Any]]) -> list[str]:
+    """Each world, worker count and repetition run once on each side, the two in turn
+    (adjacent in the run order), every world and worker count with `PROTOCOL`'s
+    repetitions, and the side run first not the same in every repetition."""
+    problems, slots = [], defaultdict(list)
+    for position, entry in enumerate(entries):
+        slots[(entry["workload"], entry["workers"], entry["rep"])].append((position, entry))
+    wanted = {(n, w, r) for n in PROTOCOL["workloads"] for w in PROTOCOL["workers"]
+              for r in range(PROTOCOL["reps"])}
+    if set(slots) != wanted:
+        problems.append(f"slots {sorted(set(slots) ^ wanted)} missing or not the protocol's")
+    first: dict[tuple[str, int], set[str]] = defaultdict(set)
+    for key, held in sorted(slots.items()):
+        sides = sorted(e["side"] for _, e in held)
+        if sides != sorted(_SIDES):
+            problems.append(f"{key}: sides {sides}, not one of each")
+            continue
+        (a, one), (b, _) = held
+        if b != a + 1:
+            problems.append(f"{key}: its two runs are not in turn (positions {a} and {b})")
+        first[key[:2]].add(one["side"])
+    problems += [f"{key}: the {sorted(f)[0]} ran first in every repetition"
+                 for key, f in sorted(first.items()) if len(f) < 2]
+    return problems
+
+
+def _paired_figures(b_runs: list[dict[str, Any]], c_runs: list[dict[str, Any]],
+                    ) -> dict[str, Any]:
+    """Each `PAIRED_FIGURES` figure: both sides' medians and ranges, and the candidate's
+    difference from its own repetition's baseline, as a median and range."""
+    out = {}
+    by_rep = {r["rep"]: r for r in b_runs}
+    for figure in PAIRED_FIGURES:
+        def values(runs: list[dict[str, Any]], key: str = figure) -> list[float]:
+            return [r["complete"]["headline"][key] for r in runs]
+
+        diffs = [r["complete"]["headline"][figure] - by_rep[r["rep"]]["complete"]["headline"][
+            figure] for r in c_runs]
+        out[figure] = {"baseline": _spread(values(b_runs)), "candidate": _spread(values(c_runs)),
+                       "paired_difference": _spread(diffs)}
+    return out
+
+
+def paired_report(entries: list[dict[str, Any]], records: list[dict[str, Any]],
+                  trusted: dict[str, Any]) -> dict[str, Any]:
+    """The paired rerun judged (`PAIRED_SCOPE`): ``entries`` in run order, each with its
+    side, world, worker count and repetition, and ``records`` their `run` records.
+    ``refused``: the frozen baseline is not the frozen one, a record is not its slot's
+    (`_paired_record_problems`), the slots are not paired (`_pairing_problems`), a side's
+    code changed between its runs, or a candidate run lacks #593's evidence
+    (`_evidence_593`) or a timing. ``inconclusive``, ``regressions``, ``criteria`` and
+    ``missed`` as `compare_593`'s, against the paired baseline; ``worlds`` each world and
+    worker count's figures (`_paired_figures`) and costs (`_costs`)."""
+    refused = [f"frozen baseline: {p}" for p in frozen_problems(trusted)]
+    if refused:
+        return {"scope": PAIRED_SCOPE, "refused": refused}
+    refused += _pairing_problems(entries)
+    for entry, record in zip(entries, records, strict=True):
+        refused += _paired_record_problems(entry, record, trusted)
+    trees = {side: {r.get("tree_fingerprint") for e, r in zip(entries, records, strict=True)
+                    if e["side"] == side} for side in _SIDES}
+    refused += [f"{side}: code changed between its runs: {sorted(map(str, t))}"
+                for side, t in trees.items() if len(t) != 1]
+    report: dict[str, Any] = {
+        "scope": PAIRED_SCOPE, "cost_scope": COST_SCOPE,
+        "order": [{k: e[k] for k in ("side", "workload", "workers", "rep")} for e in entries],
+        "tree_fingerprints": {side: sorted(map(str, t)) for side, t in trees.items()},
+        "refused": refused, "inconclusive": [], "regressions": [], "criteria": {},
+        "missed": [], "worlds": {}}
+    if refused:
+        return report
+    for name in PROTOCOL["workloads"]:
+        grids = _grids(trusted["workloads"][name]["reference"])
+        for workers in PROTOCOL["workers"]:
+            where = f"{name} at {workers} worker(s)"
+            side_runs = {side: [{**rec["workloads"][name]["runs"][0], "rep": e["rep"]}
+                                for e, rec in zip(entries, records, strict=True)
+                                if (e["side"], e["workload"], e["workers"]) == (
+                                    side, name, workers)] for side in _SIDES}
+            b_runs, c_runs = side_runs["baseline"], side_runs["candidate"]
+            if not _judged_593(report, b_runs, c_runs, where, grids):
+                continue
+            report["worlds"][where] = {
+                "figures": _paired_figures(b_runs, c_runs),
+                "before": _costs(b_runs), "after": _costs(c_runs),
+                "dense_index_builds": {side: [r["complete"]["headline"]["dense_index_builds"]
+                                              for r in runs]
+                                       for side, runs in side_runs.items()},
+            }
+    return _settled(report)
+
+
+# ── #593: the Overflow pre-pass it eliminated, charged back ─────────────────────────
+
+#: The worlds #593's criterion judges: those whose crossovers the Dense output writes.
+CROSSOVER_WORLDS = ("sparse", "dense")
+
+
+def frozen_prepass_functions() -> tuple[Callable[[Path], Any], Callable[[Path], Any]]:
+    """The Overflow pre-pass of the frozen baseline's code, as 9b4a1129's
+    `_complete_dense_component` ran it before its Dense pass: the Overflow's floors
+    (`_overflow_floors`) and its largest stored N (`sequence_largest_sample_sizes`, a pass
+    over the `n` plane). Refused unless the `opengwasdb` imported is the frozen record's
+    (`tree_fingerprint`): the candidate's code has no such pass to time."""
+    import importlib
+
+    import opengwasdb
+
+    root = Path(opengwasdb.__file__).resolve().parents[1]
+    frozen = json.loads(FROZEN.read_text())
+    found = tree_fingerprint(root)
+    if found != frozen["tree_fingerprint"]:
+        raise SystemExit(
+            f"{root}: not the frozen baseline's code (package fingerprint {found[:12]}, the "
+            f"frozen record's {frozen['tree_fingerprint'][:12]}); give `prepass` a read-only "
+            f"archive of {frozen['commit']} as --frozen-tree")
+    complete = importlib.import_module("opengwasdb.layouts.hybrid.complete")
+    largest = importlib.import_module("opengwasdb.store.largest_sample_size")
+    return complete._overflow_floors, largest.sequence_largest_sample_sizes
+
+
+def time_frozen_prepass(source: Path, reps: int, floors_of: Callable[[Path], Any],
+                        largest_of: Callable[[Path], Any]) -> dict[str, Any]:
+    """The frozen pre-pass on ``source``, ``reps`` times in turn, each its floors then its
+    largest N, as the frozen code read them: each repetition's wall time, and the worst,
+    which `charged_593` charges back."""
+    if reps < 1:
+        raise SystemExit("the pre-pass is timed at least once")
+    times, largest = [], None
+    for _ in range(reps):
+        started = time.perf_counter()
+        floors_of(source)
+        largest = largest_of(source)
+        times.append(round(time.perf_counter() - started, 6))
+    return {"reps_s": times, "max_s": max(times), "median_s": round(float(np.median(times)), 6),
+            "n_largest": len(largest or {})}
+
+
+def prepass(args: argparse.Namespace, argv: list[str]) -> None:
+    """Time the frozen Overflow pre-pass on each crossover world a `run` generated under
+    ``--work``, each world in one bounded invocation of the frozen package (``--frozen-tree``,
+    a read-only archive of the frozen commit); the worlds are held to this generator's
+    records first, as `run` holds them. Writes the record `charged` reads."""
+    require_linux()
+    for path in (args.out, args.logs):
+        if path.exists():
+            raise SystemExit(f"{path} exists: a pre-pass record is written fresh")
+    package = args.frozen_tree / "opengwasdb"
+    if not (package / "__init__.py").is_file():
+        raise SystemExit(f"{args.frozen_tree}: no opengwasdb package to time")
+    # The child sees the frozen package alone: this harness's helpers stay its own.
+    alone = args.logs / "frozen-package"
+    alone.mkdir(parents=True)
+    (alone / "opengwasdb").symlink_to(package.resolve(), target_is_directory=True)
+    record: dict[str, Any] = {
+        "issue": 593, "kind": "frozen_prepass", "commit": commit(), "argv": argv,
+        "frozen": {key: json.loads(FROZEN.read_text())[key]
+                   for key in ("commit", "tree_fingerprint")},
+        "thread_env": THREAD_ENV, "budget": BUDGET, "reps": args.reps, "worlds": {},
+    }
+    for name in CROSSOVER_WORLDS:
+        root = args.work / "worlds" / name
+        verify_world(root, WORKLOADS[name])
+        record["worlds"][name] = invoke(
+            ["child", "prepass", "--workload", name, "--world", str(root),
+             "--reps", str(args.reps)],
+            args.logs / name, args.logs / f"{name}-prepass.log",
+            args.logs / f"{name}-prepass.json", env={"PYTHONPATH": str(alone)})
+        print(f"{name}: frozen pre-pass worst {record['worlds'][name]['max_s']:.3f} s of "
+              f"{args.reps}")
+    write_artifact(args.out, record)
+
+
+def charged_593(comparison: dict[str, Any], prepass: dict[str, Any]) -> dict[str, Any]:
+    """#593's criterion with the eliminated pre-pass charged back (#593 review): each
+    crossover world and worker count's candidate median plus the frozen pre-pass's worst
+    duration on that world, held to the comparison's own target. Met only where met with
+    the charge; a criterion met without it and missed with it is named in
+    ``met_only_on_prepass``; an inconclusive load stays inconclusive. A refused comparison,
+    a world or worker count it does not judge, or a world with no pre-pass measured is
+    refused, never judged on nothing."""
+    if comparison.get("refused"):
+        raise SystemExit(f"the comparison refused its candidate: {comparison['refused'][:3]}")
+    if prepass.get("issue") != 593 or prepass.get("kind") != "frozen_prepass":
+        raise SystemExit("not a `prepass` record")
+    report: dict[str, Any] = {"criteria": {}, "met": [], "missed": [], "inconclusive": [],
+                              "met_only_on_prepass": []}
+    for world in CROSSOVER_WORLDS:
+        if world not in prepass["worlds"]:
+            raise SystemExit(f"no frozen pre-pass measured for {world}")
+        for workers in PROTOCOL["workers"]:
+            where = f"{world} at {workers} worker(s)"
+            if where not in comparison["criteria"]:
+                raise SystemExit(f"the comparison judges no {where}")
+            criterion = comparison["criteria"][where]
+            charge = float(prepass["worlds"][world]["max_s"])
+            charged = round(float(criterion["candidate_median_s"]) + charge, 3)
+            met = bool(criterion["met"]) and charged <= float(criterion["target_s"])
+            report["criteria"][where] = {
+                "candidate_median_s": criterion["candidate_median_s"],
+                "prepass_charged_s": charge, "charged_s": charged,
+                "target_s": criterion["target_s"], "met_uncharged": criterion["met"],
+                "inconclusive": criterion["inconclusive"], "met": met,
+            }
+            report["met" if met else "missed"].append(where)
+            if criterion["inconclusive"]:
+                report["inconclusive"].append(where)
+            elif criterion["met"] and not met:
+                report["met_only_on_prepass"].append(where)
+    return report
+
+
 # ── the command line ───────────────────────────────────────────────────────────────
+
+
+# ── restart cost (#594) ────────────────────────────────────────────────────────────
+
+#: Where `restart` interrupts a completion (#594): one point at each boundary its
+#: finalisation record declares, by the function a kill there falls in, and how many calls
+#: of it run first. ``blocks`` is #569's boundary, the record's own begin after it.
+RESTART_BOUNDARIES: dict[str, str] = {
+    "blocks": "opengwasdb.layouts.dense.complete:_run_block@1",
+    "merge": "opengwasdb.layouts.dense.complete:_merge_checkpoint_fills@0",
+    "band": "opengwasdb.layouts.dense.complete:_complete_band@1",
+    "side_tables": "opengwasdb.layouts.dense.complete:_write_side_arrays@0",
+    "dense_records": "opengwasdb.layouts.dense.complete:_write_completed_manifest@0",
+    "dense_index": "opengwasdb.layouts.dense.complete:_finalise_release@0",
+    "hybrid": "opengwasdb.layouts.hybrid.complete:_write_shared_tables_and_overflow@0",
+    "publish": "opengwasdb.completion.hybrid_checkpoint:Finalisation.publishing@0",
+}
+#: The worker counts a scaling experiment would measure (#594). `restart` runs at most two
+#: (#591's budget); the rest need a budget of their own (owner, 594-decision), and stay
+#: pending until one is given.
+SCALING_WORKERS = (1, 2, 4, 8, 16, 32)
+_RESTART_MAX_WORKERS = 2
+
+
+class _Killed(RuntimeError):
+    """The interruption `restart` makes, raised where a kill would fall."""
+
+
+def _killing(spec: str) -> None:
+    """Make ``module:Attr.name@after``'s function raise `_Killed` once it has run
+    ``after`` times in this process (a forked worker counts its own)."""
+    import importlib
+
+    target, _, after = spec.partition("@")
+    module, _, attribute = target.partition(":")
+    owner: Any = importlib.import_module(module)
+    *path, name = attribute.split(".")
+    for part in path:
+        owner = getattr(owner, part)
+    real, calls = getattr(owner, name), [0]
+
+    @functools.wraps(real)
+    def killed(*args: Any, **kwargs: Any) -> Any:
+        calls[0] += 1
+        if calls[0] > int(after or 0):
+            raise _Killed(f"killed in {target}")
+        return real(*args, **kwargs)
+
+    setattr(owner, name, killed)
+
+
+def _finalisation_ledger() -> dict[str, Any] | None:
+    from opengwasdb.completion import hybrid_checkpoint
+
+    ledger = hybrid_checkpoint.LAST_LEDGER
+    return ledger[0].summary() if ledger else None
+
+
+def restart_child(args: argparse.Namespace, world: World, release: Path) -> dict[str, Any]:
+    """One `restart` invocation: a completion from the start, killed at ``--kill-at`` where
+    given, or a `complete-hybrid-resume` of ``release``'s checkpoint (``--resume``), from
+    its blocks alone where ``--legacy`` (the record removed first: #569's resume)."""
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+    from opengwasdb.completion.hybrid_checkpoint import FINALISATION_DIR, STAGED_DIR
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.hybrid.complete import (
+        complete_hybrid_store,
+        resume_hybrid_completion,
+    )
+
+    if args.kill_at:
+        _killing(args.kill_at)
+    checkpoint = checkpoint_dir_for(release)
+    io_before, started = _proc_io(), time.perf_counter()
+    killed = None
+    try:
+        if args.resume:
+            if args.legacy:
+                for leftover in (checkpoint / FINALISATION_DIR, checkpoint / STAGED_DIR):
+                    shutil.rmtree(leftover, ignore_errors=True)
+            resume_hybrid_completion(checkpoint, n_workers=args.n_workers)
+        else:
+            complete_hybrid_store(
+                world.source, release, PanelSource(world.panel),
+                CompletionOptions(n_workers=args.n_workers), byte_genome=world.genome,
+                dbsnp=world.dbsnp, not_imputed=not_imputed(world.workload),
+            )
+    except _Killed as kill:
+        killed = str(kill)
+    wall = time.perf_counter() - started
+    io_after = _proc_io()
+    if args.kill_at and killed is None:
+        raise SystemExit(f"{args.kill_at} was never reached: no interruption was made")
+    return {
+        "wall_s": round(wall, 3), "killed": killed, "published": release.exists(),
+        "io": {key: io_after[key] - io_before[key] for key in io_after},
+        "finalisation": _finalisation_ledger(),
+        "checkpoint_bytes": _dir_bytes(checkpoint) if checkpoint.exists() else 0,
+    }
+
+
+@dataclass(frozen=True)
+class _RestartCase:
+    """One workload at one worker count, as `restart` invokes it."""
+
+    workload: str
+    world: Path
+    workers: int
+    logs: Path
+
+    def step(self, tag: str, scratch: Path, extra: list[str]) -> dict[str, Any]:
+        """A bounded `child restart` writing the release under ``scratch``."""
+        common = ["--workload", self.workload, "--world", str(self.world), "--release",
+                  str(scratch / "completed.opengwasdb"), "--n-workers", str(self.workers)]
+        stem = self.logs / f"{self.workload}-w{self.workers}-{tag}"
+        return invoke(["child", "restart", *common, *extra], scratch / tag,
+                      stem.with_suffix(".log"), stem.with_suffix(".json"), also=(scratch,))
+
+    def held(self, scratch: Path, tag: str) -> str:
+        """The reference of the release under ``scratch``, which must pass, as a digest;
+        the release is removed once it is taken."""
+        release = scratch / "completed.opengwasdb"
+        stem = self.logs / f"{self.workload}-w{self.workers}-{tag}-reference"
+        ref = invoke(["child", "reference", "--workload", self.workload, "--world",
+                      str(self.world), "--release", str(release)],
+                     scratch / f"{tag}-reference", stem.with_suffix(".log"),
+                     stem.with_suffix(".json"))
+        if ref["problems"]:
+            raise SystemExit(f"{self.workload} w{self.workers} {tag}: {ref['problems']}")
+        shutil.rmtree(release)
+        return digest(ref["reference"])
+
+
+def restart(args: argparse.Namespace, argv: list[str]) -> None:
+    """Interrupt a completion at each boundary of ``--boundaries`` and resume it, beside an
+    uninterrupted completion and #569's resume from blocks, every release held to the
+    uninterrupted one's reference (#594). Each invocation is bounded as `run`'s are."""
+    require_linux()
+    if max(args.workers) > _RESTART_MAX_WORKERS:
+        raise SystemExit(
+            f"restart runs at most {_RESTART_MAX_WORKERS} workers (#591's budget); the "
+            f"scaling points {[w for w in SCALING_WORKERS if w > _RESTART_MAX_WORKERS]} need "
+            "a budget of their own (594-decision)")
+    for path in (args.out, args.logs):
+        if path.exists():
+            raise SystemExit(f"{path} exists: a run writes fresh output")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    runs_root = args.work / "restart" / stamp
+    runs_root.mkdir(parents=True)
+    args.logs.mkdir(parents=True)
+    record: dict[str, Any] = {
+        "issue": 594, "commit": commit(),
+        "tree_fingerprint": tree_fingerprint(Path(__file__).resolve().parents[1]),
+        "argv": argv, "thread_env": THREAD_ENV, "budget": BUDGET, "boundaries": {},
+        "machine_before": _machine(), "workloads": {},
+        "scaling": {"workers": list(SCALING_WORKERS), "measured": sorted(set(args.workers)),
+                    "pending": [w for w in SCALING_WORKERS if w > _RESTART_MAX_WORKERS]},
+    }
+    for name in args.workloads:
+        world_root = args.work / "worlds" / name
+        world_root.parent.mkdir(parents=True, exist_ok=True)
+        invoke(["child", "setup", "--workload", name, "--world", str(world_root)],
+               runs_root / f"{name}-setup", args.logs / f"{name}-setup.log",
+               args.logs / f"{name}-setup.json", also=(world_root,))
+        cases: dict[str, Any] = {}
+        for workers in args.workers:
+            case = _RestartCase(name, world_root, workers, args.logs)
+            fresh_dir = runs_root / f"{name}-w{workers}-fresh"
+            fresh = case.step("fresh", fresh_dir, [])
+            truth = case.held(fresh_dir, "fresh")
+            by_boundary: dict[str, Any] = {"fresh": fresh}
+            for boundary in [*args.boundaries, *(["legacy"] if args.legacy else [])]:
+                where = runs_root / f"{name}-w{workers}-{boundary}"
+                kill = RESTART_BOUNDARIES["dense_index" if boundary == "legacy" else boundary]
+                interrupted = case.step("interrupted", where, ["--kill-at", kill])
+                resumed = case.step(
+                    "resumed", where, ["--resume", *(["--legacy"] if boundary == "legacy" else [])])
+                same = case.held(where, boundary) == truth
+                if not same:
+                    raise SystemExit(f"{name} w{workers} {boundary}: the resumed release is "
+                                     "not the uninterrupted one's")
+                by_boundary[boundary] = {
+                    "kill_at": kill, "interrupted": interrupted, "resumed": resumed,
+                    "same_release": same,
+                    "resume_over_fresh": round(resumed["wall_s"] / fresh["wall_s"], 3),
+                    "overhead_s": round(interrupted["wall_s"] + resumed["wall_s"]
+                                        - fresh["wall_s"], 3),
+                }
+                print(f"{name} w{workers} {boundary}: interrupted {interrupted['wall_s']:.1f}"
+                      f" s, resumed {resumed['wall_s']:.1f} s, fresh {fresh['wall_s']:.1f} s",
+                      flush=True)
+            cases[f"w{workers}"] = by_boundary
+        record["workloads"][name] = cases
+    record["boundaries"] = {b: RESTART_BOUNDARIES[b] for b in args.boundaries}
+    record["machine_after"] = _machine()
+    write_artifact(args.out, record)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1953,15 +2994,52 @@ def _parser() -> argparse.ArgumentParser:
     held.add_argument("--fresh", action="store_true",
                       help="hold a fresh run's record to the verified frozen baseline")
     versus = steps.add_parser("compare", help="hold a candidate record to the frozen "
-                              "baseline for #592; approves no speedup")
+                              "baseline for #592 or #593; approves no speedup by itself")
     versus.add_argument("candidate", type=Path)
     versus.add_argument("--out", type=Path, required=True, help="the report; must not exist")
+    versus.add_argument("--ticket", choices=("592", "593"), default="592",
+                        help="whose criteria: #592's writes and partitions (the default) "
+                        "or #593's one index build, once-written shards and combined "
+                        "finalisation")
+    pair = steps.add_parser("paired", help="judge a paired rerun of the baseline's code and "
+                            "the candidate's (#593); approves no speedup by itself")
+    pair.add_argument("manifest", type=Path, help="JSON: the runs in order, each with side, "
+                      "workload, workers, rep and its `run` record's path")
+    pair.add_argument("--out", type=Path, required=True, help="the report; must not exist")
+    pre = steps.add_parser("prepass", help="time the frozen code's Overflow pre-pass "
+                           "(#593 review) on the crossover worlds a `run` generated")
+    pre.add_argument("--work", type=Path, required=True, help="a `run`'s --work")
+    pre.add_argument("--frozen-tree", type=Path, required=True,
+                     help="a read-only archive of the frozen baseline's commit")
+    pre.add_argument("--out", type=Path, required=True, help="the record; must not exist")
+    pre.add_argument("--logs", type=Path, required=True, help="must not exist")
+    pre.add_argument("--reps", type=int, default=5)
+    charge = steps.add_parser("charged", help="#593's criterion with the eliminated "
+                              "pre-pass charged back; approves no speedup by itself")
+    charge.add_argument("comparison", type=Path, help="`compare --ticket 593`'s report")
+    charge.add_argument("--prepass", type=Path, required=True, help="`prepass`'s record")
+    charge.add_argument("--out", type=Path, required=True, help="the report; must not exist")
+    again = steps.add_parser("restart", help="interrupt a completion at each declared "
+                             "boundary and resume it, beside an uninterrupted one (#594)")
+    again.add_argument("--work", type=Path, required=True, help="scratch for worlds and runs")
+    again.add_argument("--out", type=Path, required=True, help="the record; must not exist")
+    again.add_argument("--logs", type=Path, required=True, help="must not exist")
+    again.add_argument("--workloads", nargs="+", default=["sparse"], choices=sorted(WORKLOADS))
+    again.add_argument("--workers", nargs="+", type=int, default=[1, 2])
+    again.add_argument("--boundaries", nargs="+", default=list(RESTART_BOUNDARIES),
+                       choices=sorted(RESTART_BOUNDARIES))
+    again.add_argument("--legacy", action="store_true",
+                       help="also resume from the blocks alone, #569's resume")
     one = steps.add_parser("child", help="one bounded invocation (run's own)")
-    one.add_argument("step", choices=("setup", "complete", "reference"))
+    one.add_argument("step", choices=("setup", "complete", "reference", "prepass", "restart"))
     one.add_argument("--workload", required=True)
     one.add_argument("--world", required=True)
     one.add_argument("--release")
     one.add_argument("--n-workers", type=int)
+    one.add_argument("--reps", type=int, default=1)
+    one.add_argument("--kill-at")
+    one.add_argument("--resume", action="store_true")
+    one.add_argument("--legacy", action="store_true")
     one.add_argument("--result", required=True)
     return parser
 
@@ -1973,14 +3051,45 @@ def main(argv: list[str] | None = None) -> None:
         child(args)
     elif args.command == "run":
         run(args, given)
-    elif args.command == "compare":
+    elif args.command == "prepass":
+        prepass(args, given)
+    elif args.command == "restart":
+        restart(args, given)
+    elif args.command == "charged":
         if args.out.exists():
-            raise SystemExit(f"{args.out} exists: a comparison writes a fresh report")
-        report = compare(json.loads(FROZEN.read_text()), json.loads(args.candidate.read_text()))
+            raise SystemExit(f"{args.out} exists: a charged report is written fresh")
+        report = charged_593(json.loads(args.comparison.read_text()),
+                             json.loads(args.prepass.read_text()))
+        write_artifact(args.out, report)
+        print(f"{args.out}: met at {report['met']} with the pre-pass charged back; missed at "
+              f"{report['missed']} (inconclusive {report['inconclusive']}, met only on the "
+              f"pre-pass's credit {report['met_only_on_prepass']}); it approves no speedup "
+              "by itself")
+    elif args.command == "paired":
+        if args.out.exists():
+            raise SystemExit(f"{args.out} exists: a paired report is written fresh")
+        entries = json.loads(args.manifest.read_text())["runs"]
+        records = [json.loads(Path(e["record"]).read_text()) for e in entries]
+        report = paired_report(entries, records, json.loads(FROZEN.read_text()))
         write_artifact(args.out, report)
         print(f"{args.out}: {len(report['refused'])} refused, "
               f"{len(report.get('inconclusive', []))} inconclusive, "
-              f"{len(report.get('regressions', []))} regression(s); it approves no speedup")
+              f"{len(report.get('regressions', []))} regression(s), criterion missed at "
+              f"{report.get('missed')}; it approves no speedup by itself")
+        if report["refused"]:
+            raise SystemExit("\n".join(report["refused"][:40]))
+    elif args.command == "compare":
+        if args.out.exists():
+            raise SystemExit(f"{args.out} exists: a comparison writes a fresh report")
+        judge = compare_593 if args.ticket == "593" else compare
+        report = judge(json.loads(FROZEN.read_text()), json.loads(args.candidate.read_text()))
+        write_artifact(args.out, report)
+        missed = (f", criterion missed at {report['missed']}"
+                  if args.ticket == "593" and "missed" in report else "")
+        print(f"{args.out}: {len(report['refused'])} refused, "
+              f"{len(report.get('inconclusive', []))} inconclusive, "
+              f"{len(report.get('regressions', []))} regression(s){missed}; it approves "
+              "no speedup by itself")
         if report["refused"]:
             raise SystemExit("\n".join(report["refused"][:40]))
     else:

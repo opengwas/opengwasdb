@@ -709,7 +709,9 @@ def destination_lock(dst: str | Path) -> Iterator[None]:
         yield
 
 
-def _adopt_staging_work_dir(work: Path, source: Path) -> None:
+def _adopt_staging_work_dir(
+    work: Path, source: Path, announce: Callable[[Path], None] | None = None,
+) -> None:
     """Replace this invocation's fresh work dir with a retained one.
 
     ``staging(adopt=...)`` is how a resumed build keeps writing the release a
@@ -719,9 +721,15 @@ def _adopt_staging_work_dir(work: Path, source: Path) -> None:
     exactly as it publishes any other release. The rename requires one
     filesystem, so the retained release must be a sibling of the destination --
     which is where a checkpoint lives.
+
+    ``announce`` is told ``work`` before the rename, so a caller can record where the
+    retained release is going before it goes: a kill between the rename and any record
+    made after it would leave the release under a name nothing recorded.
     """
     if not source.exists():
         raise FileNotFoundError(f"staging(adopt=...) was given {source}, which does not exist")
+    if announce is not None:
+        announce(work)
     shutil.rmtree(work)
     source.rename(work)
 
@@ -766,9 +774,25 @@ def _new_staging_work_dir(dst: Path) -> Path:
     ``mkdtemp``'s private 0700.
     """
     token = f"{os.getpid()}.{uuid.uuid4().hex[:12]}"
-    work = dst.with_name(f".{dst.name}.tmp.{token}")
+    work = dst.with_name(f"{_staging_prefix(dst)}{token}")
     work.mkdir()
     return work
+
+
+def _staging_prefix(dst: Path) -> str:
+    return f".{dst.name}.tmp."
+
+
+def staging_work_dir(dst: str | Path, name: str) -> Path:
+    """The staging directory ``name`` names beside ``dst``: one `_new_staging_work_dir`
+    could have made for it, and nothing else -- not ``dst``, another release or any path
+    out of its directory. Raises ``ValueError`` for any other name, so a record that names
+    where a staged release went cannot send a move anywhere else."""
+    dst = Path(dst)
+    prefix = _staging_prefix(dst)
+    if not name.startswith(prefix) or len(name) == len(prefix) or Path(name).name != name:
+        raise ValueError(f"{name!r} is not this destination's staging ({prefix}*)")
+    return dst.parent / name
 
 
 def _commit_staged_release(
@@ -822,7 +846,8 @@ def _commit_staged_release(
 
 @contextmanager
 def _staged_directory(
-    dst: Path, *, overwrite: bool, retain_to: Path | None, what: str
+    dst: Path, *, overwrite: bool, retain_to: Path | None, what: str,
+    hand_back: Callable[[Path], bool] | None = None,
 ) -> Iterator[Path]:
     """The isolation/publication window both staging seams share (ADR 0043).
 
@@ -830,7 +855,8 @@ def _staged_directory(
     on a clean exit commits it under the parent-directory lock.  Any
     ``BaseException`` -- from the body or from the commit -- discards this
     invocation's work directory (moving it to `retain_to` when a checkpointed
-    build asked for that) and re-raises.
+    build asked for that) and re-raises; unless ``hand_back``, told the work
+    directory first, says it has taken it (`_discard_unless_handed_back`).
     """
     if dst.exists() and not overwrite:
         raise DestinationExistsError(f"output path already exists: {dst}")
@@ -839,15 +865,27 @@ def _staged_directory(
     try:
         yield work
     except BaseException:
-        _discard_staging_work_dir(work, retain_to)
+        _discard_unless_handed_back(work, retain_to, hand_back)
         raise
     try:
         _commit_staged_release(dst, work, overwrite=overwrite, what=what)
     except BaseException:
         # `work` is still there exactly when the swap did not complete; if it
         # did, it has been renamed to `dst` and this is a no-op.
-        _discard_staging_work_dir(work, retain_to)
+        _discard_unless_handed_back(work, retain_to, hand_back)
         raise
+
+
+def _discard_unless_handed_back(
+    work: Path, retain_to: Path | None, hand_back: Callable[[Path], bool] | None,
+) -> None:
+    """Discard (or retain) a failed invocation's ``work`` as `_discard_staging_work_dir`
+    does, unless ``hand_back`` takes it: a caller whose own record names the release it
+    holds keeps it there, or moves it, and the staging never deletes it. A hand-back that
+    raises leaves ``work`` where it is."""
+    if hand_back is not None and hand_back(work):
+        return
+    _discard_staging_work_dir(work, retain_to)
 
 
 @dataclass(frozen=True)
@@ -980,7 +1018,9 @@ class OpenGWASDBStore(StoreRelease):
         *,
         overwrite: bool = False,
         adopt: Path | None = None,
+        on_adopt: Callable[[Path], None] | None = None,
         retain_on_failure_to: Path | None = None,
+        hand_back: Callable[[Path], bool] | None = None,
     ) -> Iterator[StagedRelease]:
         """Construct a release atomically at ``dest_path``.
 
@@ -1009,14 +1049,18 @@ class OpenGWASDBStore(StoreRelease):
         ``retain_on_failure_to`` is where a failure moves this invocation's own
         instead of deleting it. Both are renames, so the path must be on this
         filesystem; each defaults to ``None``, preserving every existing
-        caller's behaviour.
+        caller's behaviour. ``on_adopt`` is told the work directory before ``adopt`` is
+        renamed into it (`_adopt_staging_work_dir`). ``hand_back`` is offered the work
+        directory on any failure, the commit's included, before it is discarded; it returns
+        True once it has taken it (`_discard_unless_handed_back`).
         """
         dst = Path(dest_path)
         with _staged_directory(
-            dst, overwrite=overwrite, retain_to=retain_on_failure_to, what="release"
+            dst, overwrite=overwrite, retain_to=retain_on_failure_to, what="release",
+            hand_back=hand_back,
         ) as work:
             if adopt is not None:
-                _adopt_staging_work_dir(work, Path(adopt))
+                _adopt_staging_work_dir(work, Path(adopt), on_adopt)
             yield StagedRelease(work)
 
 

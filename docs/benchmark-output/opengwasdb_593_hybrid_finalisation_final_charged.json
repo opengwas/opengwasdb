@@ -1,0 +1,49 @@
+{
+  "criteria": {
+    "sparse at 1 worker(s)": {
+      "candidate_median_s": 30.159,
+      "prepass_charged_s": 0.034304,
+      "charged_s": 30.193,
+      "target_s": 37.764,
+      "met_uncharged": true,
+      "inconclusive": [],
+      "met": true
+    },
+    "sparse at 2 worker(s)": {
+      "candidate_median_s": 27.561,
+      "prepass_charged_s": 0.034304,
+      "charged_s": 27.595,
+      "target_s": 29.104,
+      "met_uncharged": true,
+      "inconclusive": [],
+      "met": true
+    },
+    "dense at 1 worker(s)": {
+      "candidate_median_s": 29.396,
+      "prepass_charged_s": 0.026021,
+      "charged_s": 29.422,
+      "target_s": 36.587,
+      "met_uncharged": true,
+      "inconclusive": [],
+      "met": true
+    },
+    "dense at 2 worker(s)": {
+      "candidate_median_s": 24.994,
+      "prepass_charged_s": 0.026021,
+      "charged_s": 25.02,
+      "target_s": 28.755,
+      "met_uncharged": true,
+      "inconclusive": [],
+      "met": true
+    }
+  },
+  "met": [
+    "sparse at 1 worker(s)",
+    "sparse at 2 worker(s)",
+    "dense at 1 worker(s)",
+    "dense at 2 worker(s)"
+  ],
+  "missed": [],
+  "inconclusive": [],
+  "met_only_on_prepass": []
+}

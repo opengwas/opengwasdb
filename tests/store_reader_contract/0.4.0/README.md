@@ -95,7 +95,10 @@ makes it:
   14 December 2026), and record it as `completion_reference_n`, which a reader states an
   imputed row's `effective_n` from (9,800 against a `sample_size` of 10,000); `a` records
   its `sample_size` there, as `ragged_completed`'s `a` and `b` do, and Unassigned `c`, which
-  is not completed, a blank.
+  is not completed, a blank. That reference N is `effective_n`'s alone. Where a row of `b`
+  holds no N, at every thirteenth site and at every imputed row, its observed `n` falls back
+  to its `sample_size`, 10,000, with basis `fallback` (bundle 9, #597, ogquery ADR 0006 §2;
+  bundle 8 answered 9,800 there).
   `ragged_observed`'s GWAS-SSFs report no N, so every Analysis is `analysis_level`.
 - **Clumps** (spec §18.1). Each release's 5e-8 tier is clumped against the Genotype Store
   (`opengwasdb clump` with it as EUR's LD resource, at the default 8,000 kb), so its MT
@@ -186,6 +189,13 @@ Each store's root record has its build's time, duration, memory and software ver
 re-stamped (`pin_build_record`: `2026-11-24T00:00:00Z`, `store-reader-contract`) before
 any release is clumped against it, so the hash the Clumps record is the committed
 record's. `opengwasdb ld validate` passes both, placed.
+
+The releases themselves are built as by software of version `store-reader-contract`
+(`../generate.py`, `pinned_version`): the completion panel's provenance names the software
+that generated it, and each completed release records the panel's digest over its files, so
+an installed version that names its commit would otherwise change four manifests'
+`ld_panel_digest` and `ld_panel_id`, and the Ragged releases' Clumps record. A fresh install
+at any commit regenerates the same bytes.
 
 The Genotype Store is read through ogquery's `genotype` extra (pgenlib, threadpoolctl),
 which has no Windows wheel, so the contract tests that read it are marked `genotype`, as

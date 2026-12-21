@@ -196,6 +196,14 @@ class FloorReader:
             minor_allele_frequencies(f[usable]),
         )
 
+    def add_observed(self, analysis: np.ndarray, z: np.ndarray, eaf: np.ndarray) -> None:
+        """A run of a sequence's cells as a reader decodes them: each one's
+        ``analysis_index``, Z and EAF. A cell's frequency counts where it has a Z, so a
+        missing cell (`Status.MISSING`) floors nothing, whatever frequency it carries:
+        `sequence_floors`'s rule, and a Hybrid completion's, which takes its Overflow's
+        floors in its one decode (#593)."""
+        self.add_cells(analysis, np.where(np.isnan(z), np.nan, eaf))
+
     def lowest(self) -> np.ndarray:
         """Each Analysis's smallest MAF so far, ``inf`` where it has none: what `validate`
         adds up a block at a time (`analyses.observed_maf_floor`)."""
@@ -248,8 +256,7 @@ def sequence_floors(reader: CsrReader, ids: Sequence[str]) -> ObservedMafFloors:
             break
         assert window.pos is not None
         analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
-        eaf = np.where(np.isnan(found.z), np.nan, found.eaf)
-        floors.add_cells(analysis, eaf)
+        floors.add_observed(analysis, found.z, found.eaf)
     return floors.floors()
 
 

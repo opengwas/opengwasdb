@@ -2007,11 +2007,11 @@ an observed frequency whose code would decode, by the one EAF decoder, to a
 `float32` other than the source's is an exact exception in `eaf_exception_*`,
 and one already on a code's value keeps the code, so the exceptions a
 completion adds are the cells the source's own exceptions put off the grid. A
-Hybrid crossover fold is not like that: it codes the Ragged Overflow's observation
+Hybrid crossover is not like that: it codes the Ragged Overflow's observation
 against the Dense Component's baseline and model, not the Ragged source's, so a
 crossover that was an ordinary code under the source's is usually off the grid
-under the Component's, and most folded cells become exceptions. The fold carries
-them (the same rule), so each reads back as the source did, and so does the rebuilt
+under the Component's, and most crossover cells become exceptions. The Dense pass's
+band write carries them (the same rule, #593), so each reads back as the source did, and so does the rebuilt
 Ragged Overflow, which re-codes each observed cell against the shared model. An imputed
 cell is coded against the same model, and one
 whose residual falls outside the range is an exact exception, like any other. There
@@ -2025,7 +2025,7 @@ The 2% budget is the criterion a build uses to choose its range, and
 completion does not choose again. Imputed cells may take an Analysis past
 2%. Completion never brings it back under by refitting or by writing
 `float16`: either would change observed values that §12 says completion
-preserves. Instead a Ragged, Dense or Hybrid completion (Hybrid in its Dense Component's manifest, counting the release's final cells: the Dense pass less the cells the crossover fold overwrote, plus the fold's own; issue #390) records each Analysis's share in
+preserves. Instead a Ragged, Dense or Hybrid completion (Hybrid in its Dense Component's manifest, counting the release's final cells: the Dense pass's fills less the cells the crossovers overwrote, plus the crossovers' own; issue #390) records each Analysis's share in
 `manifest.json`'s `provenance.completion.se_exceptions` and logs a warning
 naming every Analysis above the budget. `validate` does not check the budget:
 it bounds side-table bytes, not accuracy. The block holds:
@@ -2336,7 +2336,7 @@ completion_n_imputed_total
 completion_n_missing_total
 completion_observed_maf_floor    (0.4.0 Reference-Completed releases only, §12.2: the Analysis's observed MAF floor; blank where it has none or was not completed)
 completion_n_below_floor_total   (0.4.0 Reference-Completed releases only, §12.2: targets its LD blocks skipped below that floor)
-completion_reference_n   (0.4.0 Reference-Completed releases since #587 only, §12.2: the reference N the Analysis's fills were scaled to, a positive number, from which a reader states an imputed row's `effective_n`; blank where it was not completed; on every row or none. A splice adding an Increment that records it to a 0.4.0 SOURCE that does not, completed before #587's ruling, writes it for every row: each kept completed row's `sample_size`, the reference N that completion applied, and blank for a kept row not completed or with no positive `sample_size`; the lineage entry records it (§2b, #579). An Increment that does not record it is refused by a SOURCE that does)
+completion_reference_n   (0.4.0 Reference-Completed releases since #587 only, §12.2: the reference N the Analysis's fills were scaled to, a positive number, from which a reader states an imputed row's `effective_n`; blank where it was not completed; on every row or none. A splice adding an Increment that records it to a 0.4.0 SOURCE that does not, completed before #587's ruling, writes it for every row: each kept completed row's `sample_size`, the reference N under the rule before that ruling, recorded as a fill and not as evidence that the completion applied that rule (below), and blank for a kept row not completed or with no positive `sample_size`; the lineage entry records it (§2b, #579). An Increment that does not record it is refused by a SOURCE that does. Spelt as `spell_reference_n` spells it (§12.2): a whole count without a decimal point, as the largest stored N of an Analysis that keeps per-variant N always is, or the shortest round-tripping decimal of a fractional `analysis_level` `sample_size` as Python's `repr` writes it (`10000.5`; `1e-05` below 0.0001). The column's absence alone does not show that a SOURCE was completed before #587's ruling (#579): for a kept `analysis_level` Analysis the splice's fill is the reference N under either rule, but for a kept Analysis that keeps per-variant N it rests on that absence alone and is not evidence of the rule its completion applied: it is a recorded fill pending evidence of that rule validated independently (#596), which opengwasdb does not do yet. A reader refuses, naming the Analysis, an imputed row whose value is blank, cut short or otherwise spelt, and never states its `effective_n` from `sample_size` instead (§8, §19; #597))
 n_missing_se_out_of_range   (associations not stored for an SE above 65,504; required from format 0.2.3)
 eaf_orientation      (see §9.1; `passed`, `failed` or `unverified`; blank only on a store built before the check existed)
 eaf_orientation_r    (the observed correlation; blank when none was computed)
@@ -2595,9 +2595,26 @@ variant_level
 
 OpenGWASDB MUST NOT present sample size inferred from effect statistics as an observed participant count.
 A 0.4.0 Reference-Completed release's `effective_n` (§12.2, §19) is the Analysis's
-reference N scaled by an imputed cell's score: its `completion_reference_n` where the
-release records one that is positive (#587), and its recorded `sample_size` otherwise. It is returned under its own
-name, on imputed rows only, and never as `n`.
+reference N scaled by an imputed cell's score. The reference N is its `completion_reference_n`
+where the release records that column (#587). In a release that records none -- completed
+before that ruling, or stripped of the column, which its absence alone does not tell apart
+(#579) -- an Analysis's `sample_size` is the reference N only where both rules give it:
+where the release keeps no per-variant N at all, or where the Analysis is
+`analysis_level`, which stores none. So a reader refuses, naming the Analysis, an imputed
+row (#597):
+
+- whose `completion_reference_n` is blank, cut short, or not spelt as §12.2 spells it (a
+  fractional value for an Analysis that keeps per-variant N included), or whose
+  `effective_n` would overflow a `float64`;
+- of an Analysis that keeps per-variant N in a release without the column. Reusing a
+  reference N for one needs positive evidence of the rule its completion applied,
+  validated independently of the column's absence (#596). A splice's fill from
+  `sample_size` (§7a) is not that evidence, and opengwasdb does not check it yet.
+
+`effective_n` is returned under its own name, on imputed rows only, and never as `n`. A
+row's observed `n` that falls back to the Analysis's figure (a `variant_level` row with no
+stored N, an imputed row included) is its `sample_size`, never its `completion_reference_n`
+(§19).
 
 A Ragged release MAY store a sample size **per association**, in the `n` plane
 (§6a, §11, ADR 0067). It is a build input -- for a BESD build, a per-pair table
@@ -3468,13 +3485,22 @@ is read as it is: those releases record no audit.
 
 A Hybrid's
 crossover takes each cell it overwrites off the totals and the manifest's counts once,
-from one read of the cells' status before it writes, and derives `eaf_scope` again from
-what remains.
+from the cell's status as its band write coded it, before the crossover replaced it, and
+derives `eaf_scope` again from what remains. Since #593 the Hybrid gives the Dense pass
+its crossovers, placed on the completed axis before any LD block runs (so a crossover N
+with no `n` grid column, or a crossover on a row the source's Dense grid holds, is refused
+before the fit), and each band write writes its crossovers' cells in the one write of its
+shards; the pass then builds the Dense Top-Hit Index and counts once, from the final
+cells. Before #593 the Hybrid folded them in afterwards, rewriting each touched shard
+and building the index a second time; the release is the same. The decoded Overflow and the
+placed crossovers are kept as files in the staging, outside the release, read a window at a
+time; the staging is published only once they are removed, and a completion that cannot
+remove them fails, publishing nothing.
 
 The one exception is an association whose SE is above 65,504 (§15, issue #338),
 which only a source before format 0.2.3 holds. Completion does not carry it: a
 Dense cell is written missing and unflagged, a Ragged row is not written, and a
-Hybrid crossover is not folded, so its Dense cell keeps what Dense completion put
+Hybrid crossover is not written, so its Dense cell keeps what Dense completion put
 there, imputed or missing. A fill whose SE is above 65,504 is left missing where
 candidate fills become the release's, so its block's `completion_quality` row
 counts it missing, not imputed. Completion records both per Analysis
@@ -3569,12 +3595,111 @@ an interrupted completion discards, and keeps it until the Hybrid is published. 
 SHA-256), the destination, `overwrite` and any `--increment-of`. The floors it binds are the
 whole Analysis's, its Overflow's observations included (§12.2): the source's recorded
 `observed_maf_floor` where it records one (#568), else derived over both components as at
-the start. `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
+the start: the Dense Component's by a pass over its grid, the Overflow's in the Overflow's
+one decode (#593). `complete-hybrid-resume CHECKPOINT_DIR` resumes it: it reopens what the
 checkpoint records, refuses by name a changed Hybrid source, dbSNP file or Increment pin,
 then resumes the Dense pass by the Dense resume's own checks (its component, its Analyses'
 sample sizes and floors, its panel) and from its checkpointed blocks, and
-runs the Hybrid's own phases, the crossover fold and the Overflow carry-through, as the
-uninterrupted completion runs them, to the same release. `complete-hybrid` refuses to start
+runs the Hybrid's own phases, the crossover records and the Overflow carry-through, as the
+uninterrupted completion runs them, to the same release.
+
+**Resuming past the blocks** (#594). The checkpoint also records the work after the blocks,
+in `finalisation/`, and keeps the staged release it was written into. A unit is recorded
+once everything it wrote is on disk, as a marker naming every file of the staged release
+with its size and mtime; the units, in order, are the Dense merge (its axis files, empty
+planes, fill shards and quality rows), each Dense band (every plane's whole shards of its
+rows, recorded by the worker that wrote it, with the band's counts and side-table
+entries), the band write (the side tables), the Dense records (the manifest; the fill
+shards removed), the Dense Top-Hit Index and its counts, and the Hybrid's own phases as one
+unit (the crossover records, the shared Variant Axis and map, the rebuilt Overflow and its
+indexes, the root manifest and `analyses.tsv`, the Dense copies dropped). The record
+(`finalisation/record.json`, format 2) also holds, in `finalisation/source.json`, what the run
+that began it found of its source before reading any of it: every file of the source release
+outside its Dense Component, but its manifest (held by its SHA-256), with its size and mtime.
+A format 1 record is refused, and resumes from its blocks once `finalisation/` and `staged/`
+are removed. A resume adopts
+the staged release -- moved into the checkpoint, at `staged/`, when the run failed with an
+exception; left beside the destination, and moved there, when it was killed. The record
+names the staging directory a resume adopts into before the release moves there, so a kill
+on either side of that move leaves it where the record says; a record naming anything but a
+staging directory of this destination is refused, and nothing it names is moved. It reuses each
+recorded unit and band, checked by `stat` and never read back or written again -- a band's
+record is read back for its counts alone once the side tables are written -- and replays
+only the unit it was interrupted in: what it created is removed, what it changed is put
+back from the copy taken before it ran, and what it set aside is moved back; then every
+file the last marker recorded must be there as recorded, the fill shards alone excepted when
+the Dense records' unit is replayed (it deletes them, and nothing published holds them). The
+Hybrid's unit deletes nothing: the Dense copies it drops are set aside. A band in
+flight is written again whole, its crossovers with it, so every crossover is still written
+once into the release published, and the Dense Top-Hit Index built once. A resume that
+finds every unit recorded publishes the staged release only once each of its files is as
+the last marker recorded it, its parameters, package version and record format are those
+the record was made under, and the record holds the bindings such a resume does not make
+again (the completed axis, its Analyses and the crossovers' count, each made from the
+inputs it checks); it decodes the Overflow again only for a source built before #568,
+whose Overflow floors it must derive to check them. The resume runs
+every check above first, holds the source's files to `source.json` by `stat` -- the
+Overflow's shards among them, which a resume that publishes a finished release does not
+decode -- and holds the record to the inputs it was recorded under (every parameter in
+`build_params.json`, the package version, the code itself, the record's format, the
+completed axis and Analyses, the number of crossovers). The code is a SHA-256 of every file
+of the `opengwasdb` package by its path in the package, its size and its bytes (compiled
+bytecode excepted), taken once a process: an editable checkout switched to other code keeps
+its installed version, and is refused all the same, while the same code installed elsewhere
+is not; any change to the package refuses a resume, as another version does. The digest is
+of the code the process runs, not of whatever its files hold when first asked: the package's
+files are listed by size and mtime as the finalisation's writer is loaded (with
+`completion.hybrid_checkpoint`, which nothing outside a completion imports), and the digest
+is read only while they are as listed. A finalisation is neither opened, begun, any unit of
+it recorded, nor its release published once they are not -- a checkout switched after the
+writer was loaded, before the run or as it imputes its blocks -- and the run is refused
+(`ImplementationChanged`): run it again in a fresh process, which resumes its checkpoint. That
+check is a `stat` of each file, about 350 (2.5 ms), made at those points and never per band; a file
+changed with its size and mtime put back is not seen, nor a switch while the package is still
+being imported, before that module. A known, accepted limitation (owner, 21 Dec 2026):
+Python takes a module's cached bytecode as current while its source keeps its size and the
+whole second of its mtime, so a source file rewritten at the same size within the second its
+bytecode was cached runs as the old code under the new digest, and a resume can mix the two
+implementations. The LD blocks stay bound by the package version alone
+(#569). A change, a
+source file gone, new, or of another size or mtime, a missing or changed staged file, a torn
+band record or a marker out of sequence is refused by name, naming the recovery -- remove
+the checkpoint's `finalisation/` and `staged/` to resume from its blocks, or restart with
+`--overwrite`. That is also the recovery after a host crash, since shards are not fsynced
+(the record's own files are). A checkpoint without `finalisation/` (#569, or one killed
+before its merge was recorded) resumes from its blocks as before. One run works a
+destination at a time: `complete-hybrid` and `complete-hybrid-resume` each take an
+exclusive, non-blocking lock on a file beside the checkpoint (`.<name>.checkpoint.lock`)
+before anything may discard a checkpoint (`--overwrite`), and hold it until their own
+checkpoint is removed once they publish; a second run for that destination, however its
+checkpoint is spelt, is refused at once. A resume locks the destination its checkpoint is
+named for before it reads the checkpoint, and reads it once, under the lock: a checkpoint
+not named `.<name>.checkpoint`, or whose record names another destination, is refused; a
+checkpoint given through a symlink is resolved once, and the directory it resolves to is the
+one read, adopted and removed once the release is published (the link is left). Every worker
+a run forks is joined before it hands back its staged release or lets go of its destination,
+however the run ends -- an exception, Ctrl-C as it takes a band's result -- the work in
+flight finished first; and that join is not cut short: Ctrl-C while a pool joins its workers,
+a second as a run waits on the workers its first left at work, is held back, logged, until
+they have exited, then raised through the handler the caller had (the main thread's alone; a
+handler of `SIG_IGN` or `SIG_DFL` is left as it is). A known, accepted limitation
+(owner, 21 Dec 2026): a second Ctrl-C delivered in the instant before that hold is installed
+reaches the caller's handler, and the staged release can be handed back before a worker
+still at work has exited. SIGTERM or SIGKILL stops the run at once,
+its workers with it, and its staged release stays where its record names it. The lock goes with its holder's process and with
+the last of the forked workers that could still write: on Linux those workers are killed
+with their parent (`PR_SET_PDEATHSIG`), forked as their pool is made, on the thread that
+makes it, whether a caller runs the completion on its main thread or another, so a run
+killed outright, SIGKILL included, frees its destination at once. Its holder removes the
+file as it lets go, unless a process it forked still holds the lock, in which case the file
+is kept and the destination held until that process exits. A
+checkpoint whose release was published but not removed is refused as spent. The release is
+published only by the staging commit, whole, and holds nothing of the record. Once the record
+is begun, a failure anywhere -- the commit's included, as when another release was
+published at the destination meanwhile -- keeps the staged release: moved into the
+checkpoint, or, where that move fails, left where the record names it; it is never
+deleted.
+`complete-hybrid` refuses to start
 where that checkpoint exists: resume it, or discard it with `--overwrite`. A completion
 claims its checkpoint by renaming a staged directory that already holds `build_params.json`
 into place, so a second invocation that finds the checkpoint claimed after its own check is
@@ -3600,12 +3725,23 @@ from its `r2_pred` score (§15.1). A 0.3-series completion holds `imputed` and n
 Analysis that keeps per-variant N (§8: a Ragged `n` plane, or a column of a Dense or
 Hybrid Dense Component's `n` grid), whose reference N is the largest N it stores, over
 every component of the release (#587). A completion reads it from the stored codes before
-any block runs, refusing a code that is no sample size, and records each completed
-Analysis's reference N as `completion_reference_n` (§7a), a whole count spelt without a
-decimal point: the largest stored N, or the `sample_size` read as a number. A completion
-from before this ruling recorded no `completion_reference_n`, and its reference N was each
-Analysis's `sample_size`; a reader falls back to that (§19), and a splice that adds rows
-recording the column states it for the kept ones (§7a, #579). Completion refuses, naming the Analysis, to give fills to an Analysis whose
+any block runs, refusing a code that is no sample size (a Hybrid's Overflow's in the one
+windowed decode of its Overflow the completion makes anyway, whose reader refuses such a
+code, never in a pass of its own, #593), and records each completed
+Analysis's reference N as `completion_reference_n` (§7a), spelt as
+`opengwasdb.model.analyses.spell_reference_n` spells it: the largest stored N, a whole
+count without a decimal point, or, for an Analysis that keeps none, its `sample_size`, a
+whole count likewise or, where it is fractional, its shortest round-tripping decimal as
+Python's `repr` writes it (`10000.5`, and `1e-05` below 0.0001, the one place that writes
+an exponent); never padding, a `.0`, a digit separator or an exponent the writer would not
+write. A completion from
+before this ruling recorded no `completion_reference_n`, and its reference N was each
+Analysis's `sample_size`; the column's absence alone does not show that a release is one of
+those (#579). Where a release records the column, a reader refuses an imputed row whose
+value is blank or otherwise spelt. Where it records none, a reader takes `sample_size` only
+where it is the reference N under either rule, and refuses an imputed row of an Analysis
+that keeps per-variant N (§8, #597). A splice
+that adds rows recording the column states it for the kept ones (§7a, #579). Completion refuses, naming the Analysis, to give fills to an Analysis whose
 `sample_size` is blank or not positive. It refuses when it reaches the first LD block where
 that Analysis has fills to fit (a missing row it owns, and the four observed tags the fit's
 polynomial rescale needs, `impute.min_observed_points`), so
@@ -4603,6 +4739,17 @@ read alike. A release without the plane never has the key. The CLI's resolved
 output prints an `n` column after `eaf` and before `association_status` (`.` where
 missing) only for such a release (ADR 0067); with the score columns below, it comes first.
 
+A 0.4.0 Dense or Hybrid release that keeps per-variant N (§6a, §8) adds `n` and `n_basis`
+to every query result, empty ones too (ogquery ADR 0006):
+
+- a `variant_level` Analysis's row has its stored N (`stored`), or, where none is stored
+  for it, an imputed row included, its Analysis's `sample_size` (`fallback`);
+- any other Analysis's row has its `sample_size` (`analysis_level`).
+
+That fallback is the recorded `sample_size`, never `completion_reference_n`: the reference
+N is `effective_n`'s alone (ogquery ADR 0006 §2, as applied to ogquery#66; #597; contract
+bundle 0.4.0 version 9).
+
 **A 0.4.0 Reference-Completed release adds `r2_pred` and `effective_n`** (epic #556,
 §15.1, §12.2) to its query results, Analysis, by-variant and top-hit alike. Both are
 `float64`:
@@ -4610,7 +4757,7 @@ missing) only for such a release (ADR 0067); with the score columns below, it co
 | Key | Imputed row | Any other row |
 |---|---|---|
 | `r2_pred` | the decoded score, `code / 254` | NaN |
-| `effective_n` | `reference_n × code / 254`, the Analysis's reference N (its `completion_reference_n` where positive, #587, else its recorded `sample_size`) times the code, then divided by 254, in `float64` | NaN |
+| `effective_n` | `reference_n × code / 254`, the Analysis's reference N (§8: its `completion_reference_n`, #587; in a release without that column, its `sample_size` only where both rules give it: the release keeps no per-variant N, or the Analysis is `analysis_level`; an imputed row whose reference N is blank, malformed or unrecorded is refused, #597) times the code, then divided by 254, in `float64` | NaN |
 
 `effective_n` is rounded once, multiplied and then divided, so every writer and reader
 gets the same bits; `sample_size × r2_pred` rounds twice and can differ in the last bit
