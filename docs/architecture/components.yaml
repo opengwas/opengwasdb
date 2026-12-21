@@ -179,8 +179,10 @@ components:
     paths:
       - opengwasdb/layouts/hybrid/splice.py
       - opengwasdb/layouts/hybrid/splice_add.py
+      - opengwasdb/layouts/hybrid/splice_cells.py
       - opengwasdb/layouts/hybrid/splice_cpra.py
       - opengwasdb/layouts/hybrid/splice_n.py
+      - opengwasdb/layouts/hybrid/splice_overflow.py
       - opengwasdb/layouts/hybrid/splice_proof.py
       - opengwasdb/layouts/hybrid/splice_reference_n.py
       - opengwasdb/layouts/hybrid/splice_se.py

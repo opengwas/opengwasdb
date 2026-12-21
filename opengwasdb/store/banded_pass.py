@@ -36,6 +36,7 @@ import numpy as np
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.encoding.banding import band_rows
 from opengwasdb.encoding.memory import pool_workers
+from opengwasdb.store.arrays import banded_reads
 
 __all__ = ["BandWork", "OpensOnce", "RowWindow", "banded_pass", "grid_bands", "read_rows"]
 
@@ -122,19 +123,9 @@ def banded_pass(
     return ordered_map(_run_band, bands, workers, shared=work)
 
 
-#: zarr's gap between two byte ranges of a shard that it reads as one, in a band's reads: 0.
-#: A shard's inner chunks are stored in Morton order, so a band's chunks are not contiguous
-#: in its shard, and zarr's default (1 MiB) reads the other bands' chunks between them as
-#: well: a band of half a shard's rows read 1.5 times its bytes on the test grid, and each
-#: such chunk is read again by its own band (#599).
-BAND_COALESCE_GAP_BYTES = 0
-
-
 def _run_band(work: BandWork[R], band: tuple[int, int]) -> R:
     """One band, its reads (and its process's opens) cut to the chunks it holds."""
-    import zarr
-
-    with zarr.config.set({"array.sharding_coalesce_max_gap_bytes": BAND_COALESCE_GAP_BYTES}):
+    with banded_reads():
         return work.band(*band)
 
 
