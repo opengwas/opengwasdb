@@ -31,10 +31,13 @@ class CpraUnionRows:
     changes: list[dict[str, str | None]]
 
 
+#: None as a 0-d object array, for `np.equal` against an object array (`is_none`).
+_NONE = np.array(None, dtype=object)
+
+
 def is_none(values: np.ndarray) -> np.ndarray:
-    """Which cells of an object array hold None."""
-    return np.asarray([value is None for value in values.tolist()], dtype=bool).reshape(
-        values.shape)
+    """Which cells of an object array hold None, in numpy, never a Python list (#599)."""
+    return np.asarray(np.equal(values, _NONE), dtype=bool)
 
 
 #: Rows of an input axis named at a time (`_merge_cpra_rows`).

@@ -319,6 +319,22 @@ def test_the_union_names_each_row_once_and_refuses_what_the_record_loop_refused(
                       np.array(["1:2:A:G"], dtype=object), np.array(["1:21:A:G"], dtype=object))
 
 
+def test_the_union_s_none_masks_never_build_a_python_list() -> None:
+    """The masks over the 49.9M-row CPRA axis (`is_none`: the union's, the merge's and the
+    names proof's) are numpy, never a Python list of the axis (#599 fix round 1)."""
+    import numpy as np
+
+    from opengwasdb.layouts.hybrid.splice_cpra import is_none
+
+    class Unlisted(np.ndarray):
+        def tolist(self) -> Any:  # a Python list of the axis is the cost being refused
+            raise AssertionError("is_none built a Python list")
+
+    values = np.array([[None, "1:1:A:C"], ["1:2:A:G", None]], dtype=object).view(Unlisted)
+    assert np.asarray(is_none(values)).tolist() == [[True, False], [False, True]]
+    assert not is_none(np.array(["", "None", 0], dtype=object)).any()
+
+
 def _spied_unions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Each CPRA union merged (`splice_cpra.cpra_union_rows`), wherever it is called from."""
     from opengwasdb.layouts.hybrid import splice, splice_cpra, splice_proof
