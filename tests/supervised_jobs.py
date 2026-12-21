@@ -1,6 +1,7 @@
 """Stand-ins for one Store's evaluation, run by the #595 harness's supervisor in a process
 of its own (`benchmarks._variable_n_supervise`). Standard library only, so a spawned child
-imports nothing heavy: each behaves as its entry says."""
+imports nothing heavy: each behaves as its entry says. `at_tree_revision` alone imports
+the harness, to run its real job."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import os
 import select
 import subprocess
 import threading
+from collections.abc import Callable
 from multiprocessing import connection
 from pathlib import Path
 from typing import Any
@@ -68,3 +70,15 @@ def evaluate_as_labelled(entry: dict[str, Any]) -> dict[str, Any]:
         setattr(connection.Connection, writes, paused)
         return {"verdict": entry["label"], "rows": [f"{k:0100d}" for k in range(900)]}
     return {"verdict": entry["label"]}
+
+
+def at_tree_revision(tree: str, job: Callable[[dict[str, Any]], Any],
+                     entry: dict[str, Any]) -> Any:
+    """``job(entry)`` in a Store's spawned process, whose engine revision is read from the
+    file ``tree`` as the parent's is in the test: a stand-in checkout, so a test can change
+    it between the parent's check and the child's start. The one job here that imports the
+    harness, as the real one does."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    driver.engine_revision = Path(tree).read_text  # type: ignore[assignment]
+    return job(entry)

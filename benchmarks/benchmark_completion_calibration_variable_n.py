@@ -2383,9 +2383,19 @@ def evaluate_stores(
     return {"stores": stores, "complete": True, "pending": []}
 
 
-def evaluate_planned_store(entry: Mapping[str, Any], protocol: Protocol) -> dict[str, Any]:
+def evaluate_planned_store(
+    entry: Mapping[str, Any], protocol: Protocol, engine_rev: str
+) -> dict[str, Any]:
     """One Store of a plan, opened and verified against it (`_verified`) and evaluated
-    (`evaluate_store`): the job `evaluate_stores` runs in each Store's own process."""
+    (`evaluate_store`): the job `evaluate_stores` runs in each Store's own process. That
+    process imports the code afresh, so it is refused (`PlanRefused`), before the release
+    is opened, unless it runs at the plan's ``engine_rev``: a checkout, commit or re-lock
+    since the parent's check would otherwise evaluate it with other code."""
+    running = engine_revision()
+    if running != engine_rev:
+        raise PlanRefused(
+            f"{entry['label']}: its process runs engine revision {running}, not the plan's "
+            f"{engine_rev}: the checkout or environment changed after the run began")
     with _verified(entry, protocol) as harness:
         return evaluate_store(harness, entry, protocol.tolerances, seed=protocol.seed,
                               inputs_approved=True, extension_blocks=protocol.extension_blocks)
@@ -2393,26 +2403,37 @@ def evaluate_planned_store(entry: Mapping[str, Any], protocol: Protocol) -> dict
 
 def _evaluate(
     args: argparse.Namespace, protocol: Protocol, partial: Callable[[dict[str, Any]], None],
-    guard: Callable[[DeclaredInputs], None],
+    guard: Callable[[DeclaredInputs], None], rev: str,
 ) -> dict[str, Any]:
-    plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
+    plan = load_plan(args.plan, args.plan_sha256, protocol, rev)
     guard(_plan_inputs(args.plan, plan["stores"]))
     tol = protocol.tolerances
+    bound = _approved(plan, "plan")
 
     def written(body: dict[str, Any]) -> None:
-        partial({**body, "tolerances": tol.to_dict()})
+        partial({**body, "tolerances": tol.to_dict(), **bound})
 
-    job = functools.partial(evaluate_planned_store, protocol=protocol)
+    job = functools.partial(evaluate_planned_store, protocol=protocol,
+                            engine_rev=plan["engine_rev"])
     out = evaluate_stores(plan["stores"], job, protocol.store_hours, written)
-    return {**out, "tolerances": tol.to_dict()}
+    return {**out, "tolerances": tol.to_dict(), **bound}
+
+
+def _approved(record: Mapping[str, Any], side: str) -> dict[str, Any]:
+    """What a result records of the approved record it ran (a plan, or replay inputs),
+    beside its sha256: the engine revision it was drawn at and the reference to the owner's
+    approval given with its ``approved`` (None where none was given)."""
+    return {f"{side}_engine_rev": record["engine_rev"],
+            f"{side}_approval": record.get("approval")}
 
 
 def _zscale(args: argparse.Namespace, protocol: Protocol,
-            guard: Callable[[DeclaredInputs], None]) -> dict[str, Any]:
-    plan = load_plan(args.plan, args.plan_sha256, protocol, engine_revision())
+            guard: Callable[[DeclaredInputs], None], rev: str) -> dict[str, Any]:
+    plan = load_plan(args.plan, args.plan_sha256, protocol, rev)
     guard(_plan_inputs(args.plan, plan["stores"]))
     scales = [float(c) for c in args.scales.split(",")]
-    out: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result"}
+    out: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result",
+                           **_approved(plan, "plan")}
     for entry in plan["stores"]:
         with _verified(entry, protocol) as harness:
             out[entry["label"]] = gate_sensitivity(harness, entry["analyses"],
@@ -2436,11 +2457,10 @@ def replay_digests(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _replay_inputs(args: argparse.Namespace, protocol: Protocol,
-                   guard: Callable[[DeclaredInputs], None]) -> dict[str, Any]:
+                   guard: Callable[[DeclaredInputs], None], rev: str) -> dict[str, Any]:
     """An **unapproved** record of a replay's inputs, drawn at a committed revision: the
     paths, the Analysis, controls and control blocks, the probe's reference Ns, and their
     content and panel digests. `replay` runs only once the owner approves it."""
-    rev = engine_revision()
     if not rev or rev.endswith("-dirty"):
         raise PlanRefused(f"engine revision {rev or 'unknown'}: record inputs at a commit")
     given = json.loads(Path(args.store).read_text())
@@ -2470,16 +2490,20 @@ def _replay_inputs(args: argparse.Namespace, protocol: Protocol,
     return {"replay_inputs": record}
 
 
-def load_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str, Any]:
+def load_replay(
+    path: Path, sha256: str | None, protocol: Protocol, engine_rev: str
+) -> dict[str, Any]:
     """The approved replay inputs at ``path``, refused (`PlanRefused`) unless its sha256 is
-    ``sha256``, it is approved, drawn at the running engine revision for a Store of the
+    ``sha256``, it is approved, drawn at the running ``engine_rev`` for a Store of the
     protocol, and every input still hashes to what it records."""
-    record = read_replay(path, sha256, protocol)
+    record = read_replay(path, sha256, protocol, engine_rev)
     require_unchanged(path, record)
     return record
 
 
-def read_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str, Any]:
+def read_replay(
+    path: Path, sha256: str | None, protocol: Protocol, engine_rev: str
+) -> dict[str, Any]:
     """`load_replay` short of hashing the inputs: the record at ``path``, its own sha256,
     approval, engine revision, Store and frozen regression checked."""
     data = Path(path).read_bytes()
@@ -2488,9 +2512,9 @@ def read_replay(path: Path, sha256: str | None, protocol: Protocol) -> dict[str,
     record = json.loads(data)["replay_inputs"]
     if record.get("approved") is not True:
         raise PlanRefused(f"{path}: the replay inputs are not approved by the owner")
-    if record["engine_rev"] != engine_revision():
+    if record["engine_rev"] != engine_rev:
         raise PlanRefused(f"{path}: recorded at engine revision {record['engine_rev']}, not "
-                          "the running one")
+                          f"the running {engine_rev}")
     if record["label"] not in protocol.stores:
         raise PlanRefused(f"{record['label']}: the protocol has no Store {record['label']}")
     require_frozen(record, protocol)
@@ -2508,17 +2532,18 @@ def require_unchanged(path: Path, record: Mapping[str, Any]) -> None:
 
 
 def _replay(args: argparse.Namespace, protocol: Protocol,
-            guard: Callable[[DeclaredInputs], None]) -> dict[str, Any]:
+            guard: Callable[[DeclaredInputs], None], rev: str) -> dict[str, Any]:
     """Z1 and Z3 on the approved comparison inputs (protocol §9, `load_replay`): the probe
     refits, the quality reconciliation against both completed releases, whether they
     reproduce the frozen regression (`reproduced`), and holdouts on the blocks whose
     old-rule fills the corrected rule lost, rejected or left without r
     (`loss_population`)."""
-    record = read_replay(args.inputs, args.inputs_sha256, protocol)
+    record = read_replay(args.inputs, args.inputs_sha256, protocol, rev)
     guard(_replay_declared(args.inputs, record))
     require_unchanged(args.inputs, record)
     frozen = require_frozen(record, protocol)
-    out: dict[str, Any] = {"status": REPLAY_STATUS, "inputs": record["digests"]}
+    out: dict[str, Any] = {"status": REPLAY_STATUS, **_approved(record, "inputs"),
+                           "inputs": record["digests"]}
     out["probe"] = probe_refits(Path(record["probe"]), Path(record["refit"]),
                                 record["reference_n"], record["weight_n"], record["scales"])
     label = record["label"]
@@ -2537,10 +2562,9 @@ def _replay(args: argparse.Namespace, protocol: Protocol,
 
 
 def _plan(args: argparse.Namespace, protocol: Protocol,
-          guard: Callable[[DeclaredInputs], None]) -> dict[str, Any]:
+          guard: Callable[[DeclaredInputs], None], rev: str) -> dict[str, Any]:
     """An unapproved plan of the Stores given (label, root, ld_dir, byte_genome each),
-    drawn under ``protocol`` at a committed engine revision."""
-    rev = engine_revision()
+    drawn under ``protocol`` at a committed engine revision ``rev``."""
     if not rev or rev.endswith("-dirty"):
         raise PlanRefused(f"engine revision {rev or 'unknown'}: draw a plan at a commit")
     given = json.loads(Path(args.stores).read_text())
@@ -2734,6 +2758,9 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
         p.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     started = datetime.now(UTC)
+    # The revision the run is held to, fixed as it starts: the plan or inputs are checked
+    # against it, each Store's process (`evaluate_planned_store`) and every record too.
+    rev = engine_revision()
     if args.command == "replay-inputs" and not (
             args.probe and args.refit and args.reference_n and args.weight_n):
         ap.error("a replay reproduces the refits too: give --probe, --refit, --reference-n "
@@ -2750,24 +2777,32 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
             raise RuntimeError(f"{args.command}: --out was never checked against its inputs")
         for inputs in declared:
             check_destination(args.out, inputs)
+        now = engine_revision()
+        if now != rev:
+            raise PlanRefused(
+                f"{args.out}: not written: the engine revision changed during the run, from "
+                f"{rev} to {now}; its results may come from other code. Run it again")
         record = {
             "issue": "opengwas/opengwasdb#595", "command": args.command,
             "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
             "started": started.isoformat(timespec="seconds"),
             "finished": datetime.now(UTC).isoformat(timespec="seconds"),
-            "engine_rev": engine_revision(), "plan_sha256": getattr(args, "plan_sha256", None),
+            "engine_rev": rev,
+            "plan_sha256": getattr(args, "plan_sha256", None),
+            "plan_engine_rev": None, "plan_approval": None,
             "inputs_sha256": getattr(args, "inputs_sha256", None),
+            "inputs_engine_rev": None, "inputs_approval": None,
             **body,
         }
         replace_record(args.out, strict_json(record) + "\n")
         print("wrote", args.out, file=sys.stderr)
 
     if args.command == "evaluate":
-        write(_evaluate(args, protocol, write, guard))
+        write(_evaluate(args, protocol, write, guard, rev))
         return
     run = {"plan": _plan, "zscale": _zscale,
            "replay-inputs": _replay_inputs, "replay": _replay}[args.command]
-    write(run(args, protocol, guard))
+    write(run(args, protocol, guard, rev))
 
 
 if __name__ == "__main__":

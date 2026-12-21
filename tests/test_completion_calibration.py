@@ -659,7 +659,10 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     - the inputs are bound to the protocol's frozen regression (`FrozenRegression`): an
       Analysis, control or reference N other than the frozen ones is refused, unrecorded;
     - the rejected block's holdouts are reported by rule and scheme with fill coverage and
-      counts, labelled outcome-selected, with no verdict anywhere."""
+      counts, labelled outcome-selected, with no verdict anywhere;
+    - a replay whose checkout changes while it runs writes no record (the standards review
+      at `63ea6e05`), and the record names the inputs' revision and the owner's approval
+      beside their sha256."""
     import hashlib
     import json
 
@@ -673,7 +676,9 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
 
     source, panel = replay_releases["source"], replay_releases["panel"]
     _scale_gated_fit(monkeypatch)
-    monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
+    tree = tmp_path / "tree-revision"  # a stand-in checkout, its revision read at each call
+    tree.write_text("abc")
+    monkeypatch.setattr(driver, "engine_revision", tree.read_text)
     frozen = FrozenRegression("lown", "even", lost_cells=3, lost_blocks=1, undefined_blocks=0,
                               control_blocks=0, probe_dumps=2,
                               reference_ns=(29_612.0, 99_432.0), scales=(1.0, 3.0, 10.0))
@@ -745,13 +750,29 @@ def test_the_afr_replay_reconciles_quality_and_reports_rejected_blocks_apart(
     with pytest.raises(PlanRefused, match="approved"):
         replay()
     inputs["approved"] = True
+    approval = "synthetic: the owner's approval comment"
+    inputs["approval"] = approval
     record.write_text(json.dumps(drafted))
     kept.append(record)
     approved = hashlib.sha256(record.read_bytes()).hexdigest()
     refused(lambda to: driver.main(["replay", "--inputs", str(record), "--inputs-sha256",
                                     approved, "--out", str(to)], protocol=protocol),
             [record, refit, genome, *inside])
+    real_refits = driver.probe_refits
+
+    def refits_then_a_change(*args: Any) -> Any:
+        done = real_refits(*args)
+        tree.write_text("def")  # the checkout changes mid-run
+        return done
+
+    with monkeypatch.context() as m:
+        m.setattr(driver, "probe_refits", refits_then_a_change)
+        with pytest.raises(PlanRefused, match="revision changed"):
+            replay()
+    assert not out.exists()
+    tree.write_text("abc")
     result = replay()
+    assert (result["inputs_engine_rev"], result["inputs_approval"]) == ("abc", approval)
     assert result["status"].startswith("sensitivity, outcome-selected")
     assert "verdict" not in json.dumps({k: v for k, v in result.items() if k != "status"})
     probe_out = result["probe"]
@@ -3023,16 +3044,35 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
       input Store or panel, by its own path or through a linked parent, before any Store
       is opened (the standards review at `3534c6fc`: ``zscale --out`` the plan replaced
       the approved plan), the inputs untouched; and ``evaluate`` refuses a report it could
-      not write before the first Store runs (both reviews: an hour's Store was lost)."""
+      not write before the first Store runs (both reviews: an hour's Store was lost).
+    - Each Store's process runs at the plan's engine revision (the standards review at
+      `63ea6e05`: the revision was checked once, in the parent, and the record stamped
+      when written): the stand-in checkout changed between the parent's check and the
+      Store's start, the Store refuses by name before it opens its release, and no record is
+      written, the revision having moved since the run began; the record names the plan's
+      revision and the owner's approval beside its sha256."""
     import dataclasses
+    import functools
     import hashlib
     import json
+    import re
 
     from benchmarks import benchmark_completion_calibration_variable_n as driver
     from benchmarks._variable_n_holdout import Tolerances
     from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
+    from tests.supervised_jobs import at_tree_revision
 
-    monkeypatch.setattr(driver, "engine_revision", lambda: "abc")
+    # A stand-in checkout: its revision is what the parent and each Store's process read.
+    tree = tmp_path / "tree-revision"
+    tree.write_text("abc")
+    monkeypatch.setattr(driver, "engine_revision", tree.read_text)
+    real_stores = driver.evaluate_stores
+
+    def stores_at_tree(entries: Any, job: Any, hours: float, partial: Any) -> Any:
+        return real_stores(entries, functools.partial(at_tree_revision, str(tree), job),
+                           hours, partial)
+
+    monkeypatch.setattr(driver, "evaluate_stores", stores_at_tree)
     source, panel = _study(tmp_path / "study", genome, control_b=True)
     rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})
     protocol = Protocol(
@@ -3146,7 +3186,8 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     with pytest.raises(PlanRefused, match="approved"):
         evaluate()
     entry["approved"] = True
-    plan_path.write_text(json.dumps({**plan, "stores": [entry]}))
+    approval = "synthetic: the owner's approval comment"
+    plan_path.write_text(json.dumps({**plan, "stores": [entry], "approval": approval}))
     approved = hashlib.sha256(plan_path.read_bytes()).hexdigest()
     for command in ("evaluate", "zscale"):
         refused_outputs([command, "--plan", str(plan_path), "--plan-sha256", approved],
@@ -3175,7 +3216,30 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     for extra in (("--bootstrap", "0"), ("--tolerances", str(stores))):
         with pytest.raises(SystemExit):
             evaluate(*extra)
+    # The checkout changes after the parent's check, before the Store's process starts.
+    out.write_text("an earlier report\n")
+
+    def stores_after_a_change(*args: Any) -> Any:
+        tree.write_text("def")
+        return stores_at_tree(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(driver, "evaluate_stores", stores_after_a_change)
+        with pytest.raises(PlanRefused, match="revision changed") as refused:
+            evaluate()
+    started = refused.value.__context__
+    assert isinstance(started, PlanRefused), "the Store's own refusal, in its process"
+    assert re.search(r"EUR.*revision def.*plan's abc", str(started)), started
+    assert out.read_text() == "an earlier report\n"
+    tree.write_text("abc")
+    # The Store's check comes before its release is opened (here, in this process).
+    with monkeypatch.context() as m:
+        m.setattr(driver, "open_harness", unopened)
+        with pytest.raises(PlanRefused, match="EUR.*revision abc.*plan's def"):
+            driver.evaluate_planned_store(entry, protocol, "def")
     first, second = evaluate(), evaluate()
+    assert (first["plan_engine_rev"], first["plan_approval"]) == ("abc", approval)
+    assert first["engine_rev"] == "abc"
     result = first["stores"]["EUR"]
     assert result == second["stores"]["EUR"]
     assert first["tolerances"]["approval"]["differs"] == ["bootstrap_draws"]
@@ -3448,7 +3512,7 @@ def _run_record_cli(
     declared = {"root": str(tmp_path / "store"), "ld_dir": str(tmp_path / "panel"),
                 "byte_genome": str(tmp_path / "genome.bytes")}
     monkeypatch.setattr(driver, "load_plan", lambda *_: {
-        "stores": [{"label": "EUR", **declared}, {**second, **declared}]})
+        "engine_rev": "abc", "stores": [{"label": "EUR", **declared}, {**second, **declared}]})
     monkeypatch.setattr(driver, "evaluate_stores", stores)
     monkeypatch.setattr(driver, "_evaluate", evaluate)
     monkeypatch.setattr(os, "fsync", fsync)

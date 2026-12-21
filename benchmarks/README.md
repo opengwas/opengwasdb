@@ -1403,7 +1403,14 @@ the protocol, at a committed engine revision. It records:
   over its count;
 - every Store in it is marked approved;
 - the engine revision is the plan's (the commit and the fingerprint of the `opengwasdb`
-  actually imported), with no uncommitted change;
+  actually imported), with no uncommitted change. The run's revision is fixed as it
+  starts and holds the whole run: each Store's process, which imports the code afresh,
+  checks its own against the plan's before it opens the release, and refuses a mismatch
+  by name; and a record is not written once the revision has changed since the start (a
+  commit, checkout or re-lock mid-run), so Stores run on other code are never pooled
+  under one revision. Each record carries the run's revision (`engine_rev`) and the
+  plan's (`plan_engine_rev`) beside `plan_sha256`; a replay's, the inputs'
+  (`inputs_engine_rev`) beside `inputs_sha256`;
 - drawn again from the open release, the plan is the same: content digests, panel digest,
   exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
   taken for its own membership. Binding the content hashes the whole release twice (plan
@@ -1571,6 +1578,17 @@ outside the undefined subset and Z3, and its attempt is `not_held`. Its two bloc
 no fillable CPRA, so none is left unexamined and Z3 runs; overlapping blocks are tested
 on fills merged by production's own merger (`apply_fill_batch`). Z2, the z-scale breadth
 on R, stays `zscale`.
+
+**Order.** The inventory is part of the code, so it was committed before any `plan` or
+`replay-inputs` is run: both bind the engine revision, and a later commit makes every
+plan or inputs record drawn before it invalid (`load_plan`, `read_replay`).
+
+**Approval.** `approved` is set by hand, in a plan on each Store and in replay inputs on
+`replay_inputs`, and only together with an `approval` beside it naming the owner's
+approval comment (for example `opengwas/opengwasdb#595, comment <id>`): at a plan's top
+level, and in `replay_inputs`. The record's sha256 is then taken again. Each result
+records that reference beside the sha256 it ran under (`plan_approval`, `inputs_approval`;
+null where none was given).
 
 **Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
 `label`, `root`, `ld_dir` and `byte_genome`):
