@@ -146,6 +146,28 @@ def test_a_renamed_completion_function_stops_the_harness(monkeypatch: pytest.Mon
     assert complete._remap_shared_axis is original, "every wrapper is restored"
 
 
+def test_each_restart_boundary_names_a_function_and_scaling_beyond_two_is_refused(
+    tmp_path: Path,
+) -> None:
+    """`restart` (#594) kills a completion in a function at each boundary the finalisation
+    record declares: every one must resolve, or a rename would leave a boundary untested.
+    It runs at most two workers; the scaling points past two need a budget of their own and
+    are refused before anything runs."""
+    import importlib
+
+    for boundary, spec in bench.RESTART_BOUNDARIES.items():
+        target = spec.partition("@")[0]
+        module, _, attribute = target.partition(":")
+        owner: Any = importlib.import_module(module)
+        for part in attribute.split("."):
+            owner = getattr(owner, part)
+        assert callable(owner), boundary
+    with pytest.raises(SystemExit, match=r"at most 2 workers .* \[4, 8, 16, 32\]"):
+        bench.main(["restart", "--work", str(tmp_path), "--out", str(tmp_path / "o.json"),
+                    "--logs", str(tmp_path / "logs"), "--workers", "1", "4"])
+    assert not (tmp_path / "logs").exists()
+
+
 # ── the probes ─────────────────────────────────────────────────────────────────────
 
 

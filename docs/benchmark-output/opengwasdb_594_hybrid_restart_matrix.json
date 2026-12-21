@@ -1,0 +1,1808 @@
+{
+  "issue": 594,
+  "commit": "",
+  "tree_fingerprint": "e8ff56f8b7f55e14be7da7d5fe00f4c0b92ade676915cf5ac70653dd9c4151c5",
+  "argv": [
+    "restart",
+    "--work",
+    "<run>/work",
+    "--out",
+    "<run>/restart.json",
+    "--logs",
+    "<run>/logs",
+    "--workloads",
+    "sparse",
+    "--workers",
+    "1",
+    "2",
+    "--legacy"
+  ],
+  "thread_env": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1"
+  },
+  "budget": {
+    "rss_gib": 4.0,
+    "scratch_gib": 4.0,
+    "seconds_per_invocation": 300
+  },
+  "boundaries": {
+    "blocks": "opengwasdb.layouts.dense.complete:_run_block@1",
+    "merge": "opengwasdb.layouts.dense.complete:_merge_checkpoint_fills@0",
+    "band": "opengwasdb.layouts.dense.complete:_complete_band@1",
+    "side_tables": "opengwasdb.layouts.dense.complete:_write_side_arrays@0",
+    "dense_records": "opengwasdb.layouts.dense.complete:_write_completed_manifest@0",
+    "dense_index": "opengwasdb.layouts.dense.complete:_finalise_release@0",
+    "hybrid": "opengwasdb.layouts.hybrid.complete:_write_shared_tables_and_overflow@0",
+    "publish": "opengwasdb.completion.hybrid_checkpoint:Finalisation.publishing@0"
+  },
+  "machine_before": {
+    "host": "app-dc3-ogws-p0.services.bris.ac.uk",
+    "cpus": 224,
+    "mem_total": "1055762412 kB",
+    "mem_available": "826266436 kB",
+    "loadavg": [
+      16.79,
+      15.97,
+      15.59
+    ]
+  },
+  "workloads": {
+    "sparse": {
+      "w1": {
+        "fresh": {
+          "wall_s": 109.699,
+          "killed": null,
+          "published": true,
+          "io": {
+            "rchar": 84473562,
+            "wchar": 84503466,
+            "read_bytes": 0,
+            "write_bytes": 86188032
+          },
+          "finalisation": {
+            "reused": [],
+            "replayed": [],
+            "bands_reused": 0,
+            "bands_written": 3,
+            "checked_files": 31,
+            "checked_bytes": 34785770,
+            "reread_bytes": 0,
+            "discarded_files": 0,
+            "discarded_bytes": 0,
+            "restored_files": 0
+          },
+          "checkpoint_bytes": 0,
+          "invocation": {
+            "wall_s": 114.269,
+            "loadavg_start": [
+              14.24,
+              15.3,
+              15.38
+            ],
+            "loadavg_end": [
+              11.07,
+              14.02,
+              14.92
+            ],
+            "peak_tree_rss_bytes": 1263226880,
+            "rss_samples": 15635,
+            "peak_scratch_bytes": 114456798,
+            "scratch_samples": 450
+          }
+        },
+        "blocks": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_run_block@1",
+          "interrupted": {
+            "wall_s": 16.434,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_run_block",
+            "published": false,
+            "io": {
+              "rchar": 25053761,
+              "wchar": 38427084,
+              "read_bytes": 0,
+              "write_bytes": 38559744
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 0,
+              "checked_bytes": 0,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 636627,
+            "invocation": {
+              "wall_s": 20.82,
+              "loadavg_start": [
+                11.94,
+                13.7,
+                14.75
+              ],
+              "loadavg_end": [
+                12.52,
+                13.73,
+                14.74
+              ],
+              "peak_tree_rss_bytes": 752087040,
+              "rss_samples": 3100,
+              "peak_scratch_bytes": 38350258,
+              "scratch_samples": 84
+            }
+          },
+          "resumed": {
+            "wall_s": 117.051,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 84522767,
+              "wchar": 83843525,
+              "read_bytes": 0,
+              "write_bytes": 85495808
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 121.464,
+              "loadavg_start": [
+                12.52,
+                13.73,
+                14.74
+              ],
+              "loadavg_end": [
+                11.08,
+                13.08,
+                14.39
+              ],
+              "peak_tree_rss_bytes": 1261256704,
+              "rss_samples": 16359,
+              "peak_scratch_bytes": 83706589,
+              "scratch_samples": 478
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 1.067,
+          "overhead_s": 23.786
+        },
+        "merge": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_merge_checkpoint_fills@0",
+          "interrupted": {
+            "wall_s": 86.396,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_merge_checkpoint_fills",
+            "published": false,
+            "io": {
+              "rchar": 44735398,
+              "wchar": 41144134,
+              "read_bytes": 0,
+              "write_bytes": 41340928
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 0,
+              "checked_bytes": 0,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 3296298,
+            "invocation": {
+              "wall_s": 90.222,
+              "loadavg_start": [
+                10.14,
+                12.28,
+                14.02
+              ],
+              "loadavg_end": [
+                13.61,
+                12.74,
+                14.01
+              ],
+              "peak_tree_rss_bytes": 751570944,
+              "rss_samples": 12142,
+              "peak_scratch_bytes": 40998849,
+              "scratch_samples": 357
+            }
+          },
+          "resumed": {
+            "wall_s": 46.141,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 65141769,
+              "wchar": 81126642,
+              "read_bytes": 0,
+              "write_bytes": 82722816
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 50.55,
+              "loadavg_start": [
+                13.61,
+                12.74,
+                14.01
+              ],
+              "loadavg_end": [
+                12.65,
+                12.63,
+                13.91
+              ],
+              "peak_tree_rss_bytes": 1236942848,
+              "rss_samples": 7142,
+              "peak_scratch_bytes": 83707355,
+              "scratch_samples": 198
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.421,
+          "overhead_s": 22.838
+        },
+        "band": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_complete_band@1",
+          "interrupted": {
+            "wall_s": 93.955,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_complete_band",
+            "published": false,
+            "io": {
+              "rchar": 53454451,
+              "wchar": 44524777,
+              "read_bytes": 0,
+              "write_bytes": 44838912
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 40837456,
+            "invocation": {
+              "wall_s": 98.387,
+              "loadavg_start": [
+                10.95,
+                12.18,
+                13.63
+              ],
+              "loadavg_end": [
+                10.64,
+                11.79,
+                13.36
+              ],
+              "peak_tree_rss_bytes": 1212829696,
+              "rss_samples": 13124,
+              "peak_scratch_bytes": 44058496,
+              "scratch_samples": 389
+            }
+          },
+          "resumed": {
+            "wall_s": 34.597,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 55535112,
+              "wchar": 43558188,
+              "read_bytes": 0,
+              "write_bytes": 44949504
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge"
+              ],
+              "replayed": [
+                "dense_bands"
+              ],
+              "bands_reused": 1,
+              "bands_written": 2,
+              "checked_files": 316,
+              "checked_bytes": 144425657,
+              "reread_bytes": 2533839,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 38.986,
+              "loadavg_start": [
+                10.64,
+                11.79,
+                13.36
+              ],
+              "loadavg_end": [
+                13.62,
+                12.35,
+                13.48
+              ],
+              "peak_tree_rss_bytes": 1185144832,
+              "rss_samples": 5542,
+              "peak_scratch_bytes": 83710506,
+              "scratch_samples": 152
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.315,
+          "overhead_s": 18.853
+        },
+        "side_tables": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_write_side_arrays@0",
+          "interrupted": {
+            "wall_s": 103.315,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_write_side_arrays",
+            "published": false,
+            "io": {
+              "rchar": 54046945,
+              "wchar": 45538015,
+              "read_bytes": 0,
+              "write_bytes": 45875200
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 41845727,
+            "invocation": {
+              "wall_s": 107.651,
+              "loadavg_start": [
+                12.21,
+                12.22,
+                13.36
+              ],
+              "loadavg_end": [
+                13.26,
+                12.9,
+                13.5
+              ],
+              "peak_tree_rss_bytes": 1254699008,
+              "rss_samples": 14583,
+              "peak_scratch_bytes": 45114510,
+              "scratch_samples": 425
+            }
+          },
+          "resumed": {
+            "wall_s": 26.767,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 55556112,
+              "wchar": 42545179,
+              "read_bytes": 0,
+              "write_bytes": 43913216
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge"
+              ],
+              "replayed": [
+                "dense_bands"
+              ],
+              "bands_reused": 3,
+              "bands_written": 0,
+              "checked_files": 336,
+              "checked_bytes": 144824630,
+              "reread_bytes": 3143123,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 30.952,
+              "loadavg_start": [
+                13.26,
+                12.9,
+                13.5
+              ],
+              "loadavg_end": [
+                12.31,
+                12.7,
+                13.41
+              ],
+              "peak_tree_rss_bytes": 1044611072,
+              "rss_samples": 4524,
+              "peak_scratch_bytes": 83706599,
+              "scratch_samples": 121
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.244,
+          "overhead_s": 20.383
+        },
+        "dense_records": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_write_completed_manifest@0",
+          "interrupted": {
+            "wall_s": 101.964,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_write_completed_manifest",
+            "published": false,
+            "io": {
+              "rchar": 54191309,
+              "wchar": 46486468,
+              "read_bytes": 0,
+              "write_bytes": 46919680
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 42395849,
+            "invocation": {
+              "wall_s": 106.442,
+              "loadavg_start": [
+                11.28,
+                12.32,
+                13.24
+              ],
+              "loadavg_end": [
+                9.45,
+                11.43,
+                12.82
+              ],
+              "peak_tree_rss_bytes": 1264750592,
+              "rss_samples": 14132,
+              "peak_scratch_bytes": 46357994,
+              "scratch_samples": 420
+            }
+          },
+          "resumed": {
+            "wall_s": 26.358,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 54487475,
+              "wchar": 41596453,
+              "read_bytes": 0,
+              "write_bytes": 42881024
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge",
+                "dense_bands"
+              ],
+              "replayed": [
+                "dense_records"
+              ],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 302,
+              "checked_bytes": 109641060,
+              "reread_bytes": 3149759,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 30.808,
+              "loadavg_start": [
+                9.45,
+                11.43,
+                12.82
+              ],
+              "loadavg_end": [
+                14.62,
+                12.53,
+                13.15
+              ],
+              "peak_tree_rss_bytes": 1054048256,
+              "rss_samples": 4443,
+              "peak_scratch_bytes": 83705067,
+              "scratch_samples": 120
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.24,
+          "overhead_s": 18.623
+        },
+        "dense_index": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_finalise_release@0",
+          "interrupted": {
+            "wall_s": 94.283,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_finalise_release",
+            "published": false,
+            "io": {
+              "rchar": 54314749,
+              "wchar": 46516585,
+              "read_bytes": 0,
+              "write_bytes": 46952448
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 42425801,
+            "invocation": {
+              "wall_s": 97.036,
+              "loadavg_start": [
+                18.48,
+                13.53,
+                13.43
+              ],
+              "loadavg_end": [
+                13.63,
+                13.06,
+                13.26
+              ],
+              "peak_tree_rss_bytes": 1260253184,
+              "rss_samples": 13322,
+              "peak_scratch_bytes": 46062095,
+              "scratch_samples": 383
+            }
+          },
+          "resumed": {
+            "wall_s": 28.295,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 54486159,
+              "wchar": 41566496,
+              "read_bytes": 0,
+              "write_bytes": 42840064
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge",
+                "dense_bands",
+                "dense_records"
+              ],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 228,
+              "checked_bytes": 73693927,
+              "reread_bytes": 3156200,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 32.741,
+              "loadavg_start": [
+                13.63,
+                13.06,
+                13.26
+              ],
+              "loadavg_end": [
+                29.3,
+                16.4,
+                14.34
+              ],
+              "peak_tree_rss_bytes": 1065140224,
+              "rss_samples": 4594,
+              "peak_scratch_bytes": 83704295,
+              "scratch_samples": 127
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.258,
+          "overhead_s": 12.879
+        },
+        "hybrid": {
+          "kill_at": "opengwasdb.layouts.hybrid.complete:_write_shared_tables_and_overflow@0",
+          "interrupted": {
+            "wall_s": 109.94,
+            "killed": "killed in opengwasdb.layouts.hybrid.complete:_write_shared_tables_and_overflow",
+            "published": false,
+            "io": {
+              "rchar": 74442103,
+              "wchar": 47855495,
+              "read_bytes": 0,
+              "write_bytes": 48758784
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 43653812,
+            "invocation": {
+              "wall_s": 114.212,
+              "loadavg_start": [
+                21.49,
+                16.37,
+                14.45
+              ],
+              "loadavg_end": [
+                16.55,
+                16.38,
+                14.69
+              ],
+              "peak_tree_rss_bytes": 1266683904,
+              "rss_samples": 15182,
+              "peak_scratch_bytes": 47229620,
+              "scratch_samples": 450
+            }
+          },
+          "resumed": {
+            "wall_s": 21.53,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 36128227,
+              "wchar": 40413305,
+              "read_bytes": 0,
+              "write_bytes": 41242624
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge",
+                "dense_bands",
+                "dense_records",
+                "dense_index"
+              ],
+              "replayed": [
+                "hybrid"
+              ],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 153,
+              "checked_bytes": 37723322,
+              "reread_bytes": 3247259,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 3
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 26.097,
+              "loadavg_start": [
+                16.55,
+                16.38,
+                14.69
+              ],
+              "loadavg_end": [
+                16.77,
+                16.42,
+                14.75
+              ],
+              "peak_tree_rss_bytes": 642256896,
+              "rss_samples": 3767,
+              "peak_scratch_bytes": 83704285,
+              "scratch_samples": 101
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.196,
+          "overhead_s": 21.771
+        },
+        "publish": {
+          "kill_at": "opengwasdb.completion.hybrid_checkpoint:Finalisation.publishing@0",
+          "interrupted": {
+            "wall_s": 75.195,
+            "killed": "killed in opengwasdb.completion.hybrid_checkpoint:Finalisation.publishing",
+            "published": false,
+            "io": {
+              "rchar": 84452691,
+              "wchar": 84503086,
+              "read_bytes": 0,
+              "write_bytes": 86171648
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 45928657,
+            "invocation": {
+              "wall_s": 78.953,
+              "loadavg_start": [
+                15.37,
+                15.95,
+                14.7
+              ],
+              "loadavg_end": [
+                15.55,
+                15.79,
+                14.74
+              ],
+              "peak_tree_rss_bytes": 1254817792,
+              "rss_samples": 11063,
+              "peak_scratch_bytes": 83701983,
+              "scratch_samples": 312
+            }
+          },
+          "resumed": {
+            "wall_s": 1.878,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 14480768,
+              "wchar": 1809589,
+              "read_bytes": 0,
+              "write_bytes": 1826816
+            },
+            "finalisation": {
+              "reused": [
+                "hybrid"
+              ],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 208,
+              "checked_bytes": 39442839,
+              "reread_bytes": 47389,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 5.43,
+              "loadavg_start": [
+                15.55,
+                15.79,
+                14.74
+              ],
+              "loadavg_end": [
+                16.14,
+                15.91,
+                14.78
+              ],
+              "peak_tree_rss_bytes": 466296832,
+              "rss_samples": 974,
+              "peak_scratch_bytes": 47734993,
+              "scratch_samples": 22
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.017,
+          "overhead_s": -32.626
+        },
+        "legacy": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_finalise_release@0",
+          "interrupted": {
+            "wall_s": 85.122,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_finalise_release",
+            "published": false,
+            "io": {
+              "rchar": 54314693,
+              "wchar": 46516563,
+              "read_bytes": 0,
+              "write_bytes": 46952448
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 42425791,
+            "invocation": {
+              "wall_s": 89.513,
+              "loadavg_start": [
+                13.42,
+                15.1,
+                14.57
+              ],
+              "loadavg_end": [
+                12.65,
+                14.6,
+                14.45
+              ],
+              "peak_tree_rss_bytes": 1236533248,
+              "rss_samples": 12063,
+              "peak_scratch_bytes": 45163383,
+              "scratch_samples": 355
+            }
+          },
+          "resumed": {
+            "wall_s": 34.765,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 65141762,
+              "wchar": 81126642,
+              "read_bytes": 0,
+              "write_bytes": 82706432
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 37.857,
+              "loadavg_start": [
+                12.65,
+                14.6,
+                14.45
+              ],
+              "loadavg_end": [
+                11.82,
+                14.13,
+                14.3
+              ],
+              "peak_tree_rss_bytes": 1242578944,
+              "rss_samples": 5623,
+              "peak_scratch_bytes": 83701981,
+              "scratch_samples": 149
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.317,
+          "overhead_s": 10.188
+        }
+      },
+      "w2": {
+        "fresh": {
+          "wall_s": 50.552,
+          "killed": null,
+          "published": true,
+          "io": {
+            "rchar": 96532112,
+            "wchar": 88491585,
+            "read_bytes": 0,
+            "write_bytes": 86175744
+          },
+          "finalisation": {
+            "reused": [],
+            "replayed": [],
+            "bands_reused": 0,
+            "bands_written": 3,
+            "checked_files": 31,
+            "checked_bytes": 34785770,
+            "reread_bytes": 0,
+            "discarded_files": 0,
+            "discarded_bytes": 0,
+            "restored_files": 0
+          },
+          "checkpoint_bytes": 0,
+          "invocation": {
+            "wall_s": 54.702,
+            "loadavg_start": [
+              12.81,
+              13.89,
+              14.2
+            ],
+            "loadavg_end": [
+              12.34,
+              13.49,
+              14.04
+            ],
+            "peak_tree_rss_bytes": 2816012288,
+            "rss_samples": 7198,
+            "peak_scratch_bytes": 83707355,
+            "scratch_samples": 217
+          }
+        },
+        "blocks": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_run_block@1",
+          "interrupted": {
+            "wall_s": 15.396,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_run_block",
+            "published": false,
+            "io": {
+              "rchar": 26054364,
+              "wchar": 38684340,
+              "read_bytes": 0,
+              "write_bytes": 38612992
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 0,
+              "checked_bytes": 0,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 683314,
+            "invocation": {
+              "wall_s": 20.104,
+              "loadavg_start": [
+                12.26,
+                13.32,
+                13.95
+              ],
+              "loadavg_end": [
+                12.38,
+                13.26,
+                13.91
+              ],
+              "peak_tree_rss_bytes": 1669435392,
+              "rss_samples": 2934,
+              "peak_scratch_bytes": 38396945,
+              "scratch_samples": 81
+            }
+          },
+          "resumed": {
+            "wall_s": 60.081,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 95848815,
+              "wchar": 87779001,
+              "read_bytes": 0,
+              "write_bytes": 85434368
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 64.171,
+              "loadavg_start": [
+                12.38,
+                13.26,
+                13.91
+              ],
+              "loadavg_end": [
+                14.28,
+                13.67,
+                14.01
+              ],
+              "peak_tree_rss_bytes": 2710028288,
+              "rss_samples": 8569,
+              "peak_scratch_bytes": 83703517,
+              "scratch_samples": 253
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 1.188,
+          "overhead_s": 24.925
+        },
+        "merge": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_merge_checkpoint_fills@0",
+          "interrupted": {
+            "wall_s": 55.301,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_merge_checkpoint_fills",
+            "published": false,
+            "io": {
+              "rchar": 51793947,
+              "wchar": 41345906,
+              "read_bytes": 0,
+              "write_bytes": 41336832
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 0,
+              "checked_bytes": 0,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 3296298,
+            "invocation": {
+              "wall_s": 59.577,
+              "loadavg_start": [
+                11.98,
+                13.1,
+                13.79
+              ],
+              "loadavg_end": [
+                11.79,
+                12.99,
+                13.71
+              ],
+              "peak_tree_rss_bytes": 1664430080,
+              "rss_samples": 7503,
+              "peak_scratch_bytes": 41062160,
+              "scratch_samples": 236
+            }
+          },
+          "resumed": {
+            "wall_s": 35.97,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 70220816,
+              "wchar": 84998912,
+              "read_bytes": 0,
+              "write_bytes": 82722816
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 40.608,
+              "loadavg_start": [
+                11.79,
+                12.99,
+                13.71
+              ],
+              "loadavg_end": [
+                13.36,
+                13.17,
+                13.74
+              ],
+              "peak_tree_rss_bytes": 2769350656,
+              "rss_samples": 5590,
+              "peak_scratch_bytes": 83704283,
+              "scratch_samples": 159
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.712,
+          "overhead_s": 40.719
+        },
+        "band": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_complete_band@1",
+          "interrupted": {
+            "wall_s": 60.925,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_complete_band",
+            "published": false,
+            "io": {
+              "rchar": 62330495,
+              "wchar": 46554761,
+              "read_bytes": 0,
+              "write_bytes": 45432832
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 41415890,
+            "invocation": {
+              "wall_s": 65.257,
+              "loadavg_start": [
+                12.12,
+                12.85,
+                13.59
+              ],
+              "loadavg_end": [
+                11.4,
+                12.52,
+                13.42
+              ],
+              "peak_tree_rss_bytes": 2803601408,
+              "rss_samples": 8133,
+              "peak_scratch_bytes": 44980518,
+              "scratch_samples": 258
+            }
+          },
+          "resumed": {
+            "wall_s": 28.766,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 59130323,
+              "wchar": 45354063,
+              "read_bytes": 0,
+              "write_bytes": 44376064
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge"
+              ],
+              "replayed": [
+                "dense_bands"
+              ],
+              "bands_reused": 2,
+              "bands_written": 1,
+              "checked_files": 326,
+              "checked_bytes": 144653005,
+              "reread_bytes": 2884925,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 33.173,
+              "loadavg_start": [
+                11.4,
+                12.52,
+                13.42
+              ],
+              "loadavg_end": [
+                11.84,
+                12.53,
+                13.4
+              ],
+              "peak_tree_rss_bytes": 2606018560,
+              "rss_samples": 4652,
+              "peak_scratch_bytes": 83706585,
+              "scratch_samples": 129
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.569,
+          "overhead_s": 39.139
+        },
+        "side_tables": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_write_side_arrays@0",
+          "interrupted": {
+            "wall_s": 64.065,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_write_side_arrays",
+            "published": false,
+            "io": {
+              "rchar": 62629644,
+              "wchar": 47235933,
+              "read_bytes": 0,
+              "write_bytes": 45875200
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 41845727,
+            "invocation": {
+              "wall_s": 68.583,
+              "loadavg_start": [
+                11.85,
+                12.13,
+                13.17
+              ],
+              "loadavg_end": [
+                13.2,
+                12.59,
+                13.26
+              ],
+              "peak_tree_rss_bytes": 2835976192,
+              "rss_samples": 8748,
+              "peak_scratch_bytes": 45421591,
+              "scratch_samples": 271
+            }
+          },
+          "resumed": {
+            "wall_s": 24.987,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 59124888,
+              "wchar": 44921864,
+              "read_bytes": 0,
+              "write_bytes": 43929600
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge"
+              ],
+              "replayed": [
+                "dense_bands"
+              ],
+              "bands_reused": 3,
+              "bands_written": 0,
+              "checked_files": 336,
+              "checked_bytes": 144824630,
+              "reread_bytes": 3143123,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 29.499,
+              "loadavg_start": [
+                13.2,
+                12.59,
+                13.26
+              ],
+              "loadavg_end": [
+                13.29,
+                12.64,
+                13.26
+              ],
+              "peak_tree_rss_bytes": 2445799424,
+              "rss_samples": 4175,
+              "peak_scratch_bytes": 83708135,
+              "scratch_samples": 115
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.494,
+          "overhead_s": 38.5
+        },
+        "dense_records": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_write_completed_manifest@0",
+          "interrupted": {
+            "wall_s": 60.575,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_write_completed_manifest",
+            "published": false,
+            "io": {
+              "rchar": 62774184,
+              "wchar": 48184579,
+              "read_bytes": 0,
+              "write_bytes": 46919680
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 42395849,
+            "invocation": {
+              "wall_s": 64.766,
+              "loadavg_start": [
+                13.02,
+                12.76,
+                13.26
+              ],
+              "loadavg_end": [
+                12.48,
+                12.67,
+                13.2
+              ],
+              "peak_tree_rss_bytes": 2743578624,
+              "rss_samples": 8364,
+              "peak_scratch_bytes": 46362875,
+              "scratch_samples": 257
+            }
+          },
+          "resumed": {
+            "wall_s": 16.5,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 58056257,
+              "wchar": 43973137,
+              "read_bytes": 0,
+              "write_bytes": 42876928
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge",
+                "dense_bands"
+              ],
+              "replayed": [
+                "dense_records"
+              ],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 302,
+              "checked_bytes": 109641060,
+              "reread_bytes": 3149759,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 20.638,
+              "loadavg_start": [
+                12.48,
+                12.67,
+                13.2
+              ],
+              "loadavg_end": [
+                12.66,
+                12.69,
+                13.19
+              ],
+              "peak_tree_rss_bytes": 2453921792,
+              "rss_samples": 3068,
+              "peak_scratch_bytes": 83701995,
+              "scratch_samples": 81
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.326,
+          "overhead_s": 26.523
+        },
+        "dense_index": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_finalise_release@0",
+          "interrupted": {
+            "wall_s": 63.967,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_finalise_release",
+            "published": false,
+            "io": {
+              "rchar": 62897474,
+              "wchar": 48214504,
+              "read_bytes": 0,
+              "write_bytes": 46952448
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 42425801,
+            "invocation": {
+              "wall_s": 68.355,
+              "loadavg_start": [
+                11.79,
+                12.49,
+                13.09
+              ],
+              "loadavg_end": [
+                13.02,
+                12.69,
+                13.12
+              ],
+              "peak_tree_rss_bytes": 2618335232,
+              "rss_samples": 8666,
+              "peak_scratch_bytes": 46361384,
+              "scratch_samples": 271
+            }
+          },
+          "resumed": {
+            "wall_s": 24.77,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 58054970,
+              "wchar": 43943097,
+              "read_bytes": 0,
+              "write_bytes": 42848256
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge",
+                "dense_bands",
+                "dense_records"
+              ],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 228,
+              "checked_bytes": 73693927,
+              "reread_bytes": 3156200,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 29.466,
+              "loadavg_start": [
+                13.02,
+                12.69,
+                13.12
+              ],
+              "loadavg_end": [
+                12.38,
+                12.53,
+                13.05
+              ],
+              "peak_tree_rss_bytes": 2407157760,
+              "rss_samples": 4207,
+              "peak_scratch_bytes": 83705063,
+              "scratch_samples": 114
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.49,
+          "overhead_s": 38.185
+        },
+        "hybrid": {
+          "kill_at": "opengwasdb.layouts.hybrid.complete:_write_shared_tables_and_overflow@0",
+          "interrupted": {
+            "wall_s": 68.601,
+            "killed": "killed in opengwasdb.layouts.hybrid.complete:_write_shared_tables_and_overflow",
+            "published": false,
+            "io": {
+              "rchar": 86500791,
+              "wchar": 51843713,
+              "read_bytes": 0,
+              "write_bytes": 48746496
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 43653812,
+            "invocation": {
+              "wall_s": 72.777,
+              "loadavg_start": [
+                15.11,
+                13.28,
+                13.27
+              ],
+              "loadavg_end": [
+                12.12,
+                12.81,
+                13.11
+              ],
+              "peak_tree_rss_bytes": 2825367552,
+              "rss_samples": 9205,
+              "peak_scratch_bytes": 47229620,
+              "scratch_samples": 288
+            }
+          },
+          "resumed": {
+            "wall_s": 13.532,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 36216451,
+              "wchar": 40498802,
+              "read_bytes": 0,
+              "write_bytes": 41234432
+            },
+            "finalisation": {
+              "reused": [
+                "dense_merge",
+                "dense_bands",
+                "dense_records",
+                "dense_index"
+              ],
+              "replayed": [
+                "hybrid"
+              ],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 153,
+              "checked_bytes": 37723322,
+              "reread_bytes": 3247259,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 3
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 17.066,
+              "loadavg_start": [
+                12.12,
+                12.81,
+                13.11
+              ],
+              "loadavg_end": [
+                10.45,
+                12.39,
+                12.96
+              ],
+              "peak_tree_rss_bytes": 645287936,
+              "rss_samples": 2761,
+              "peak_scratch_bytes": 83703517,
+              "scratch_samples": 67
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.268,
+          "overhead_s": 31.581
+        },
+        "publish": {
+          "kill_at": "opengwasdb.completion.hybrid_checkpoint:Finalisation.publishing@0",
+          "interrupted": {
+            "wall_s": 77.484,
+            "killed": "killed in opengwasdb.completion.hybrid_checkpoint:Finalisation.publishing",
+            "published": false,
+            "io": {
+              "rchar": 96511584,
+              "wchar": 88491406,
+              "read_bytes": 0,
+              "write_bytes": 86183936
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 45928657,
+            "invocation": {
+              "wall_s": 81.908,
+              "loadavg_start": [
+                11.04,
+                12.31,
+                12.91
+              ],
+              "loadavg_end": [
+                11.99,
+                12.42,
+                12.9
+              ],
+              "peak_tree_rss_bytes": 2656354304,
+              "rss_samples": 10363,
+              "peak_scratch_bytes": 83705823,
+              "scratch_samples": 322
+            }
+          },
+          "resumed": {
+            "wall_s": 2.721,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 14480774,
+              "wchar": 1809589,
+              "read_bytes": 0,
+              "write_bytes": 1826816
+            },
+            "finalisation": {
+              "reused": [
+                "hybrid"
+              ],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 0,
+              "checked_files": 208,
+              "checked_bytes": 39442839,
+              "reread_bytes": 47389,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 7.157,
+              "loadavg_start": [
+                11.99,
+                12.42,
+                12.9
+              ],
+              "loadavg_end": [
+                10.97,
+                12.19,
+                12.82
+              ],
+              "peak_tree_rss_bytes": 466509824,
+              "rss_samples": 1185,
+              "peak_scratch_bytes": 47734993,
+              "scratch_samples": 29
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.054,
+          "overhead_s": 29.653
+        },
+        "legacy": {
+          "kill_at": "opengwasdb.layouts.dense.complete:_finalise_release@0",
+          "interrupted": {
+            "wall_s": 58.062,
+            "killed": "killed in opengwasdb.layouts.dense.complete:_finalise_release",
+            "published": false,
+            "io": {
+              "rchar": 62896962,
+              "wchar": 48214004,
+              "read_bytes": 0,
+              "write_bytes": 46956544
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 42425791,
+            "invocation": {
+              "wall_s": 61.944,
+              "loadavg_start": [
+                10.85,
+                11.75,
+                12.61
+              ],
+              "loadavg_end": [
+                11.93,
+                11.91,
+                12.61
+              ],
+              "peak_tree_rss_bytes": 2782531584,
+              "rss_samples": 8087,
+              "peak_scratch_bytes": 46361374,
+              "scratch_samples": 245
+            }
+          },
+          "resumed": {
+            "wall_s": 25.608,
+            "killed": null,
+            "published": true,
+            "io": {
+              "rchar": 70220814,
+              "wchar": 84998960,
+              "read_bytes": 0,
+              "write_bytes": 82706432
+            },
+            "finalisation": {
+              "reused": [],
+              "replayed": [],
+              "bands_reused": 0,
+              "bands_written": 3,
+              "checked_files": 31,
+              "checked_bytes": 34785770,
+              "reread_bytes": 0,
+              "discarded_files": 0,
+              "discarded_bytes": 0,
+              "restored_files": 0
+            },
+            "checkpoint_bytes": 0,
+            "invocation": {
+              "wall_s": 29.732,
+              "loadavg_start": [
+                11.93,
+                11.91,
+                12.61
+              ],
+              "loadavg_end": [
+                11.44,
+                11.78,
+                12.55
+              ],
+              "peak_tree_rss_bytes": 2826072064,
+              "rss_samples": 4210,
+              "peak_scratch_bytes": 83700445,
+              "scratch_samples": 117
+            }
+          },
+          "same_release": true,
+          "resume_over_fresh": 0.507,
+          "overhead_s": 33.118
+        }
+      }
+    }
+  },
+  "scaling": {
+    "workers": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "measured": [
+      1,
+      2
+    ],
+    "pending": [
+      4,
+      8,
+      16,
+      32
+    ]
+  },
+  "machine_after": {
+    "host": "app-dc3-ogws-p0.services.bris.ac.uk",
+    "cpus": 224,
+    "mem_total": "1055762412 kB",
+    "mem_available": "832804936 kB",
+    "loadavg": [
+      11.28,
+      11.59,
+      12.42
+    ]
+  }
+}

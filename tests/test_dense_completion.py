@@ -644,22 +644,6 @@ def test_an_inline_ld_pass_opens_its_source_once(observed_store, ld_panel, tmp_p
         two.n_imputed, two.n_missing_imputation_failed)
 
 
-def test_a_cpra_hybrid_s_inline_ld_pass_opens_its_source_once(tmp_path, monkeypatch):
-    """The same of a 0.4.0 Hybrid's Dense Component, whose blocks read its per-variant N
-    (the benchmark's `tiny` world): its answers are the verified reference's."""
-    from benchmarks import benchmark_hybrid_finalisation as bench
-    from benchmarks._hybrid_world import WORKLOADS, build_world
-
-    world = build_world(tmp_path / "world", WORKLOADS["tiny"])
-    openings = _Openings(monkeypatch)
-    dst = tmp_path / "completed"
-    bench.complete_once(world, dst, 1)
-    [(stores, readers, axes, closed, blocks)] = openings.counts()
-    assert blocks >= 2, "fixture: several blocks"
-    assert (stores, readers, axes, closed) == (1, 1, blocks, blocks)
-    assert bench.reference_problems(bench.reference(world, dst), "tiny") == []
-
-
 def test_a_pass_with_no_pending_block_opens_nothing(
     observed_store, ld_panel, tmp_path, monkeypatch
 ):

@@ -950,10 +950,13 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     included, is written once in the whole run, by the parent or a forked band worker, and
     the Dense Top-Hit Index is built once, from the final cells. Two requested workers fork
     every band where the host's budget holds two band workers, and run every band in the
-    parent where it holds none, as the hosted runner's did (#597)."""
+    parent where it holds none, as the hosted runner's did (#597). At one worker, its inline
+    LD pass opens the source's release and grid reader once for every block, and each block
+    its own variant axis, closed with it (#593; `test_an_inline_ld_pass_opens_its_source_once`)."""
     import opengwasdb.layouts.dense.complete as dense_complete
     from benchmarks import benchmark_hybrid_finalisation as bench
     from opengwasdb.store_reader.release import release_arrays
+    from tests.test_dense_completion import _Openings
 
     _small_dense_shards(monkeypatch)
     if host is not None:
@@ -967,6 +970,15 @@ def test_every_crossover_is_written_once_in_the_dense_output(
         return fit(*args, **kwargs)
 
     monkeypatch.setattr(dense_complete, "_complete_pending_blocks", entering_the_fit)
+    sized: list[tuple[int, int]] = []
+    sizes = dense_complete._band_workers
+
+    def sizing(requested: int, analyses: int, rows: int, bands: int, busiest: int) -> int:
+        sized.append((bands, busiest))
+        return sizes(requested, analyses, rows, bands, busiest)
+
+    monkeypatch.setattr(dense_complete, "_band_workers", sizing)
+    openings = _Openings(monkeypatch)
     dst = tmp_path / "completed"
     report = bench.complete_once(tiny_world, dst, n_workers)
     # fixture: the band write's pool was sized for this case's host, to its band workers.
@@ -978,6 +990,10 @@ def test_every_crossover_is_written_once_in_the_dense_output(
         assert pools[-1].startswith(f"Band write: {band_workers} of 2 worker(s); "), pools
         overruns = [m for m in pools if m.endswith("running on one worker, which will overrun it")]
         assert len(overruns) == (band_workers == 1), pools
+    if n_workers == 1:
+        [(stores, readers, axes, closed, blocks)] = openings.counts()
+        assert blocks >= 2, "fixture: several blocks"
+        assert (stores, readers, axes, closed) == (1, 1, blocks, blocks)
     reference = bench.reference(tiny_world, dst)
     assert bench.reference_problems(reference, "tiny") == []
     # The decoded Overflow and the placed crossovers were files in the staging, never
@@ -999,6 +1015,9 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     counters = report["counters"]
     assert counters["crossovers_written"] == counters["crossovers_folded"] == (
         overwritten["n_imputed"] + overwritten["n_missing"])
+    # The pool was sized for the band holding the most crossovers (#594): some, not all.
+    [(bands, busiest)] = sized
+    assert bands > 1 and 0 < busiest < counters["crossovers_written"], sized
     # At two band workers every band ran in a fork and recorded its writes and its own
     # timers there: the workers' bytes beside the parent's, their clocks apart from its
     # elapsed time; at one the parent ran every band and its own phases hold them.
@@ -1296,6 +1315,65 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
     dense.overwritten = record
     with pytest.raises(HybridCompletionError, match="wrote 1 crossover\\(s\\) of the 2"):
         _require_written(dense, selection, overflow)
+
+
+def test_each_band_s_crossovers_are_counted_from_their_placement(tmp_path: Path) -> None:
+    """How many crossovers each band holds, counted from the placed cells' rows alone, in
+    files as a Hybrid places them (#594): no observation is read, so sizing the band write's
+    pool rereads nothing of the source."""
+    from opengwasdb.completion.crossover_cells import CrossoverSpill, Observations
+
+    held = Observations(*(np.ones(6, dtype=np.float32),) * 3)
+    spill = CrossoverSpill(tmp_path / "crossovers", held)
+    # Analysis 0 at rows 1, 5 and 9; Analysis 2 at rows 4, 5 and 11; bands of 4 rows.
+    spill.add(np.array([1, 5, 9, 4, 5, 11]), np.array([0, 0, 0, 2, 2, 2]),
+              np.full(6, -1), np.arange(6))
+    cells = spill.cells()
+    observed = cells.observations
+    gathered: list[int] = []
+    real = observed.at
+
+    def counting(positions: np.ndarray) -> Any:
+        gathered.append(len(positions))
+        return real(positions)
+
+    object.__setattr__(observed, "at", counting)
+    assert cells.per_band(4, 3).tolist() == [1, 3, 2]
+    assert cells.per_band(4, 4).tolist() == [1, 3, 2, 0]
+    assert gathered == [], "no observation is read to count them"
+
+
+def test_a_band_write_pool_budgets_its_busiest_band_s_crossovers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The #593 review's case at full logical size, allocating none of it: a 200,000-row
+    band of ADR 0080's 2,514 Analyses holding 200 million crossovers. Its values, codes and
+    crossover arrays take at least 18.65 GB, over the 16.36 GB a band alone was budgeted, so
+    a worker's estimate counts the busiest band's crossovers and the parent's share of its
+    result (#594), and a host two crossover-free bands fit runs this one band at a time."""
+    import logging
+
+    import opengwasdb.encoding.memory as memory
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    rows, analyses, crossovers, bands = 200_000, 2_514, 200_000_000, 3
+    free = memory.worker_bytes(dense_complete._band_bytes(analyses, rows))
+    assert free == pytest.approx(16.36e9, rel=0.01), "fixture: the review's band estimate"
+    busy = memory.worker_bytes(dense_complete._band_bytes(analyses, rows, crossovers))
+    assert busy >= 18.65e9, busy
+    assert dense_complete._band_result_bytes(analyses, rows, crossovers) >= (
+        dense_complete._band_result_bytes(analyses, rows) + 36 * crossovers)
+
+    parent = 1 << 30
+    per_worker = free + memory.RESULTS_HELD_PER_WORKER * dense_complete._band_result_bytes(
+        analyses, rows)
+    available = memory.MEMORY_BUDGET_DIVISOR * (parent + 2 * per_worker)
+    monkeypatch.setattr(memory, "available_memory_bytes", lambda path=memory.MEMINFO: available)
+    monkeypatch.setattr(memory, "resident_bytes", lambda path=memory.SELF_STATUS: parent)
+    with caplog.at_level(logging.INFO, logger=memory.log.name):
+        assert dense_complete._band_workers(2, analyses, rows, bands, 0) == 2
+        assert dense_complete._band_workers(2, analyses, rows, bands, crossovers) == 1
+    assert any("200,000,000 crossovers" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize(("scored", "observed_code"), [(True, 255), (False, 0)])

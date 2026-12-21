@@ -1843,6 +1843,64 @@ sampler's, as diagnosed above.
 **No production run and no speedup are approved by this.** The evidence review and #594's
 interruption checks remain.
 
+**#594's fresh-path gate** (20 Dec). `opengwasdb_594_hybrid_finalisation_candidate.json` is
+the protocol run of **94e4e993**, every world built afresh (07:18–08:15 UTC, load 12.0–14.5).
+Its package fingerprint (`da7c0760…`) is 94e4e993's. It measures the fresh path, which since
+#594 also writes the finalisation record: the merge's arrays, a record per band and a marker
+per unit. It does not measure a resume. The two later fixes (b0a325dc and 7005818e) change only
+the resume of a finished Hybrid and where the package version is imported. Beside it are four
+reports:
+
+- `…_comparison.json`: `compare --ticket 593`'s report.
+- `…_prepass.json`: the frozen pre-pass, timed five times. The worst time was 0.037 s on sparse
+  and 0.038 s on dense.
+- `…_charged.json`: `charged`'s report.
+- `…_scaling.json`: [`hybrid_worker_scaling.py`](hybrid-worker-scaling.md)'s report, made from
+  the record and its logs.
+
+All four re-derive byte for byte from the archived record and the run's logs. The run directory
+in the records' arguments reads `<run>`; nothing else changed.
+
+All 18 runs reproduce the frozen references, and `check --fresh` passes. Nothing is refused or
+inconclusive, and **no equivalent phase regressed**: #593's one regression, the one-worker sparse
+index, is 5.254 s here against the baseline's 5.146 s. Every run built the Dense Top-Hit Index
+once and wrote each of six shards of z, SE, EAF, `r2_pred` and the `n` grid once. At two
+workers, every band was written in a worker.
+
+**The criterion is met at all four**, and is still met with the pre-pass charged back. Both this
+run and #593's final run are held to the same frozen baseline, unpaired and hours apart. This
+table does not compare #594 with #593:
+
+| World, workers | Baseline median (s) | Target (s) | 94e4e993 median, range (s) | Reduction | Pre-pass charged (s) | #593 final, ad66f9fc (s) |
+|---|---|---|---|---|---|---|
+| sparse, 1 | 41.960 | 37.764 | 31.693 (25.39–32.44) | 24.5% | 31.730 | 30.159 |
+| sparse, 2 | 32.338 | 29.104 | 28.401 (26.93–28.57) | 12.2% | 28.438 | 27.561 |
+| dense, 1 | 40.652 | 36.587 | 32.029 (31.98–42.58) | 21.2% | 32.067 | 29.396 |
+| dense, 2 | 31.950 | 28.755 | 26.894 (25.29–29.47) | 15.8% | 26.932 | 24.994 |
+| no-crossover, 1 (control) | 36.180 | – | 33.183 | – | – | 24.433 |
+| no-crossover, 2 (control) | 29.514 | – | 26.545 | – | – | 26.758 |
+
+The one-worker control's 24.43 s at ad66f9fc is not repeated here (33.18 s). That fits the
+host variability #593's final run could not attribute. The one-worker band write is 9.8–10.8 s
+here against 6.6–8.7 s there, so no difference between the two commits is claimed. The largest
+of the 39 invocations took 149.7 s, 2.66 GiB of sampled tree RSS and 108.9 MiB of scratch.
+
+**Worker scaling, at the two measured counts** (`…_scaling.json`). Every pool reached the
+capacity requested: 2 at two workers, for the LD blocks, merge, band write and top-hit scan.
+"Worker CPU" is in core equivalents, with utilisation of that capacity in brackets:
+
+| World | Total median, 1 → 2 workers (s) | Speedup | LD blocks worker CPU | Band write worker CPU | Index worker CPU | Peak tree RSS at 2 (GiB) |
+|---|---|---|---|---|---|---|
+| sparse | 131.0 → 78.2 | 1.676× | 1.95 (0.98) | 1.45 (0.73) | 1.35 (0.68) | 2.66 |
+| dense | 139.7 → 79.0 | 1.767× | 1.92 (0.96) | 1.46 (0.73) | 1.34 (0.67) | 2.47 |
+| no-crossover | 128.7 → 76.0 | 1.694× | 1.96 (0.98) | 1.47 (0.73) | 1.34 (0.67) | 2.66 |
+
+The independent units are 48 LD blocks, 3 bands and 3 top-hit bands, so the band write and the
+scan cannot use more than three workers on these worlds. The merge's units are not counted.
+Neither are processes, threads, process limits, per-worker RSS or cache state: the report marks
+them unavailable. Two measured points give no knee, and nothing is extrapolated. The 4, 8, 16
+and 32 worker points are pending an approved budget, and need a world with at least 32 bands.
+
 **What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
 #593 adds worker instrumentation: exactly one Dense index build per run, rewrites
 including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
@@ -1902,6 +1960,13 @@ The committed record is the run's output with two keys appended on 17 Dec, `scop
 | `opengwasdb_593_hybrid_finalisation_final_comparison.json` | `compare --ticket 593`'s report on it |
 | `opengwasdb_593_hybrid_finalisation_final_prepass.json` | `prepass`'s timing of the frozen code's Overflow pre-pass on the same run's worlds |
 | `opengwasdb_593_hybrid_finalisation_final_charged.json` | `charged`'s report: the comparison's criterion with that pre-pass charged back |
+| `opengwasdb_594_hybrid_finalisation_candidate.json` | #594's protocol run, of 94e4e993 (20 Dec): the record `run` wrote, the run directory in its arguments read `<run>` |
+| `opengwasdb_594_hybrid_finalisation_comparison.json` | `compare --ticket 593`'s report on it |
+| `opengwasdb_594_hybrid_finalisation_prepass.json` | `prepass`'s timing of the frozen code's Overflow pre-pass on the same run's worlds |
+| `opengwasdb_594_hybrid_finalisation_charged.json` | `charged`'s report: the comparison's criterion with that pre-pass charged back |
+| `opengwasdb_594_hybrid_restart_matrix.json` | `restart`'s record of b0a325dc at every boundary and `--legacy`, 1 and 2 workers: interrupted, resumed and fresh times, ledger, `/proc/self/io`, checkpoint bytes, invocation resources |
+| `opengwasdb_594_hybrid_restart_publish.json` | `restart`'s record of 7005818e at the publish boundary alone, 1 and 2 workers |
+| `opengwasdb_594_hybrid_finalisation_scaling.json` | `hybrid_worker_scaling.py`'s report on the run and its logs: throughput, phase timing, configured capacity, what is unavailable, and the pending 4–32 worker plan |
 
 **Usage**, on a Linux node:
 
@@ -1918,6 +1983,156 @@ pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py prepass --wor
 pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py charged REPORT.json \
     --prepass PREPASS.json --out CHARGED.json
 ```
+
+#### Restart cost (#594): `restart`
+
+`restart` interrupts a completion at each boundary the finalisation record declares
+(`RESTART_BOUNDARIES`: after an LD block, before the merge, after a band, before the side
+tables, the Dense records, the Dense index, inside the Hybrid's own unit, and with the Hybrid
+finished but unpublished), by raising in the function the kill falls in, then resumes it
+with `complete-hybrid-resume`, each in its own bounded invocation (BLAS at one thread,
+300 s, 4 GiB tree RSS and 4 GiB scratch, as `run`'s). Beside them it runs the same
+completion uninterrupted and, with `--legacy`, #569's resume from the blocks alone (the
+record removed after a kill before the Dense index). Every resumed release's reference must
+equal the uninterrupted one's, or the run stops. Each resume records the record's ledger
+(`hybrid_checkpoint.Ledger`) and the process's `/proc/self/io`. What each counts:
+
+- `checked_files` / `checked_bytes`: the staged files held to a marker by `stat` alone,
+  and the sum of their sizes; no byte of them is read. A file checked at two boundaries
+  in one resume is counted twice, so the bytes can exceed the staged release's size.
+- `reread_bytes`: the record's own files the record reads back -- markers, band records,
+  the merge's arrays, the source listing (`source.json`), the copies a replay puts back. A
+  band record counts the fields read, as stored in its archive, not the whole file: past
+  the side tables a resume reads its counts alone, not its side-table entries (since
+  941af2e6; before, every field, counted as the file's size). It is a lower bound on the
+  record's bytes read: `record.json`, read again at each bindings check, is not counted, nor
+  are the staged files a unit copies before it runs, nor a band archive's directory. A
+  system-call trace of a resume through the Hybrid's unit, at 16462112 on the tests' study,
+  counted 104,126 B of record files read where the ledger said 73,446.
+- `source_checked_files` / `source_checked_bytes`: the source's files outside its Dense
+  Component held to the record's `source.json` by `stat` alone, and their sizes (since
+  92b7e340); no byte of them is read for it.
+- `/proc/self/io` (`rchar`, `read_bytes`): everything else the process read, which the
+  ledger does not see -- the input checks (source manifests hashed, the panel, the genome
+  mapped), the axis made again, the Overflow decode, the Hybrid unit's reads of the Dense
+  outputs, and Python's own imports.
+
+Two different fallbacks are easy to confuse. **Observed MAF floors**: a source whose
+`analyses.tsv` records them (#568) is read for none; one built before #568 has its floors
+derived again on every resume, the Dense grid's by `grid_floors` and the Overflow's from
+its decode -- including the resume that finds the Hybrid finished, which otherwise decodes
+nothing. **The old checkpoint**: one without `finalisation/` (#569, or killed before the
+merge was recorded) resumes from its blocks, every unit after them run again (`--legacy`).
+It approves no speedup; the 1- and 2-worker acceptance gate stays `run` and
+`compare --ticket 593`, unchanged.
+
+**Restart is not the scaling experiment.** `restart` measures what an interruption costs, at
+one and two workers, and refuses more. Its record's `scaling` names the worker counts
+`SCALING_WORKERS` declares (1, 2, 4, 8, 16, 32): 1 and 2 measured, 4–32 pending. Worker scaling
+is measured from `run`'s records by its own protocol, [Hybrid finalisation worker
+scaling](hybrid-worker-scaling.md). That protocol has evidence at 1 and 2 workers (#594's
+fresh-path gate, above). The 4–32 points stay pending until a resource budget is approved; a
+larger point may exceed the 4 GiB invocation budget, and the bounded worlds' 3 bands cap the
+band write and top-hit scan at three workers.
+
+```bash
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py restart \
+    --work /path/to/scratch/594 --workloads sparse --workers 1 2 --legacy \
+    --out RESTART.json --logs RESTART_LOGS
+```
+
+**#594's restart evidence** (20 Dec). There are two records, measured separately. In both, the
+run directory reads `<run>`.
+
+- **`opengwasdb_594_hybrid_restart_matrix.json`** covers every boundary, `--legacy` included, on
+  the sparse world at one and two workers. It ran **b0a325dc**: package fingerprint `e8ff56f8…`,
+  from a frozen copy, so its `commit` is empty. At this revision a resume that finds the Hybrid
+  finished checks every staged file by `stat`. It does not yet hold the record's bindings, and
+  it decodes the Overflow. 7005818e corrects both.
+- **`opengwasdb_594_hybrid_restart_publish.json`** covers the publish boundary alone, at
+  **7005818e** (`0fd658d8…`), from a clean checkout.
+
+Every resumed release is the uninterrupted one's (`same_release`).
+
+These are **restart costs**: one repetition each, on a shared host at load 11–29. They are not
+performance figures; the fresh-path timing is the gate above. The times are:
+
+- **Interrupted:** the killed attempt's own time, which is sunk.
+- **Resumed:** the resume's time inside its process, with the whole invocation's time
+  (interpreter and imports included) in brackets.
+- **Fresh:** the same completion uninterrupted, in the same record.
+
+An interruption costs the two together; the restart saves fresh minus resumed. "Bytes checked"
+are the staged files' sizes, held to their markers by `stat` and never read. "Reread" are the
+record's own files read back (`hybrid_checkpoint.Ledger`). Everything else read is in each run's
+`io`.
+
+| Interrupted at | 1 worker: interrupted / resumed / fresh s | 2 workers: interrupted / resumed / fresh s | Reused → replayed | Bands reused / written (1, 2 workers) | Staged files checked (MB) | Record reread (MB) |
+|---|---|---|---|---|---|---|
+| after an LD block | 16.4 / 117.1 (121.5) / 109.7 | 15.4 / 60.1 (64.2) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+| before the merge | 86.4 / 46.1 (50.5) / 109.7 | 55.3 / 36.0 (40.6) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+| after a band | 94.0 / 34.6 (39.0) / 109.7 | 60.9 / 28.8 (33.2) / 50.6 | merge → bands | 1 / 2, 2 / 1 | 316–326 (144.4–144.7) | 2.53–2.88 |
+| before the side tables | 103.3 / 26.8 (31.0) / 109.7 | 64.1 / 25.0 (29.5) / 50.6 | merge → bands | 3 / 0, 3 / 0 | 336 (144.8) | 3.14 |
+| in the Dense records | 102.0 / 26.4 (30.8) / 109.7 | 60.6 / 16.5 (20.6) / 50.6 | merge, bands → records | 0 / 0 | 302 (109.6) | 3.15 |
+| before the Dense index | 94.3 / 28.3 (32.7) / 109.7 | 64.0 / 24.8 (29.5) / 50.6 | merge, bands, records → – | 0 / 0 | 228 (73.7) | 3.16 |
+| in the Hybrid's unit | 109.9 / 21.5 (26.1) / 109.7 | 68.6 / 13.5 (17.1) / 50.6 | the four Dense units → hybrid | 0 / 0 | 153 (37.7) | 3.25 |
+| finished, unpublished | 75.2 / 1.9 (5.4) / 109.7 | 77.5 / 2.7 (7.2) / 50.6 | hybrid → – | 0 / 0 | 208 (39.4) | 0.05 |
+| `--legacy`: no record, from the blocks | 85.1 / 34.8 (37.9) / 109.7 | 58.1 / 25.6 (29.7) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+
+**The finished boundary at 7005818e** (`…_restart_publish.json`, fresh 118.5 s at one worker and
+71.0 s at two):
+
+- The resume took 0.2 s (3.4) and 0.3 s (4.7), against 1.9 s and 2.7 s at b0a325dc.
+- It checked the same 208 files (39.4 MB) by `stat`, held every binding to the record, and read
+  47,389 B of record.
+- The source's floors are recorded, so it decoded nothing and wrote no scratch.
+
+**Reading the matrix:**
+
+- **Before the merge is recorded,** a resume has nothing past the blocks to reuse. Its work is
+  the old checkpoint's resume (`--legacy`), though it took 46.1 / 36.0 s here against 34.8 /
+  25.6 s, in one repetition each. A kill after the first block resumes slower than a fresh run,
+  because its LD pass also restarts the work it lost.
+- **Once the merge is recorded,** a resume writes only the bands not recorded and replays only
+  the unit it was in.
+- **The fresh time** differs between the two records (109.7 and 118.5 s at one worker) and from
+  the gate's medians. That spread is the host's.
+- **The checkpoint** held 41–46 MB of staged release from the merge onward, against 0.6–3.3 MB of
+  blocks before it.
+
+**What it does not cover.** Each kill raises an exception inside the process, at a declared
+function. The record's own files are fsynced; shards and band records are not. A host crash can
+therefore leave a recorded file torn. A stale or torn file is refused by name (the interruption
+tests cover each case), and the recovery is to remove the checkpoint's `finalisation/` and
+`staged/`, which resumes from its blocks, or to use `--overwrite`. The same recovery applies to a
+record from another package version or record format. A checkpoint from before #594 has no
+record and resumes from its blocks, as `--legacy` measures.
+
+**An independent tiny probe at 7005818e** (not archived; it ran under `strace` and call
+counters, so its times only identify repeated work):
+
+- **Design.** It completed the tests' study from two sources, one recording its observed MAF
+  floors and one built before #568. Each was killed twice and resumed twice along two chains:
+  - in a band, then entering the Hybrid's unit, then published;
+  - entering the Hybrid's unit, then at publication, then published.
+- **Answers.** All seven comparisons give the same release, and every resume checks the
+  source's identity, sample sizes, floors and panel again.
+- **Writes.** No Dense plane shard was written by two invocations: 13 + 60 shards across a
+  chain, the fresh run's 73. The only files written more than once are the Hybrid unit's three
+  declared Dense files, `record.json`, `panel-read-version` and the Overflow scratch, which is
+  never recorded.
+- **The finished resume, recorded floors:** no Overflow decode and no Dense cell read. It checked
+  146 staged files by `stat` and read 34,492 B of record and 66,521 B of source (its manifests
+  and tables).
+- **The finished resume, pre-#568 source:** one decode and the 40-cell `grid_floors` pass, which
+  its floors need.
+- **The same resume at earlier revisions.** At 16462112 it checked no staged file before
+  publishing, and decoded the Overflow for both sources; the same trace counted that. b0a325dc
+  added the `stat` check of every staged file against the last marker, which the matrix above
+  records (208 files). 7005818e also holds the record's bindings and decodes the Overflow only
+  where the floors need it.
+- **Ledger limits.** `reread_bytes` is a lower bound: `record.json` is re-read at each bindings
+  check and not counted.
 
 ---
 
