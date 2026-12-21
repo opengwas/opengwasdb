@@ -5599,10 +5599,11 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   reference maps.
   `--n-workers N` sizes every banded pass of the run, planning's count of the dropped
   Analyses' failures, the Dense cell proof's one pass over SOURCE's, the Increment's and
-  the spliced grids, the Overflow cell proof's spans of segments, and `validate`'s scan,
-  each capped by a quarter of available memory;
-  without it, a splice uses every CPU it may run on (#599). The answer is the same at any
-  size.
+  the spliced grids, the Overflow cell proof's windows of whole chunks of the spliced
+  rows, the answer proof's walks (each release asked its question set, two or four, each
+  in its own worker at once), and `validate`'s scan, each capped by a quarter of available
+  memory; without it, a splice uses every CPU it may run on (#599). The answer is the same
+  at any size.
   It prints one JSON object without writing to either release. `--plan` checks every
   refusal, by the one provenance check the writer also applies (ADR 0112, amendment 2,
   #597): on both manifests of SOURCE and of an Increment, each indexed record in its
