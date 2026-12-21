@@ -1545,17 +1545,9 @@ def _write_shared_tables_and_overflow(
     completed_against; writing it back at the shared root is the one place
     Analysis metadata is written, not a second provenance carry.
     """
-    source_by_alid = {a: overflow.source_key_by_key.get(a) for a in axis.alids}
-    dbsnp_provenance = write_variant_table(
-        staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid,
-        cpras=carries_cpra(src_manifest.format_version), dbsnp=naming,
+    dbsnp_provenance = _write_shared_tables(
+        staged, src, src_manifest, axis, overflow, naming, collision_record
     )
-    if naming is not None and dbsnp_provenance is None:
-        raise HybridCompletionError("the completed shared axis did not record dbSNP provenance")
-    _carry_collisions(src, staged.path, axis, collision_record)
-    dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
-    np.save(dense_to_shared_path(staged.path), dense_to_shared)
-
     # Every Overflow cell is an observation decoded from the source, so it keeps the
     # value it decodes to (#390): re-coded against the shared model, it is an exact
     # exception where no code reaches it.
@@ -1583,6 +1575,30 @@ def _write_shared_tables_and_overflow(
         )
     build_variant_index(staged.path, n_axis=axis.n_shared)
     return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
+
+
+def _write_shared_tables(
+    staged: StagedRelease,
+    src: Path,
+    src_manifest: StoreManifest,
+    axis: _SharedAxis,
+    overflow: _SourceOverflow,
+    naming: BuildDbsnp | None,
+    collision_record: CollisionRecord | None,
+) -> dict[str, Any] | None:
+    """The shared variant table, the carried collision record and the dense_to_shared
+    map on the completed axis; returns the table's dbSNP provenance."""
+    source_by_alid = {a: overflow.source_key_by_key.get(a) for a in axis.alids}
+    dbsnp_provenance = write_variant_table(
+        staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid,
+        cpras=carries_cpra(src_manifest.format_version), dbsnp=naming,
+    )
+    if naming is not None and dbsnp_provenance is None:
+        raise HybridCompletionError("the completed shared axis did not record dbSNP provenance")
+    _carry_collisions(src, staged.path, axis, collision_record)
+    dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
+    np.save(dense_to_shared_path(staged.path), dense_to_shared)
+    return dbsnp_provenance
 
 
 class _SpilledWriter(RaggedCSRWriter):
