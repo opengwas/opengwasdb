@@ -39,7 +39,7 @@ from opengwasdb.model.ld_panel_files import (
     panel_path_lost,
     scan_panel_inputs,
 )
-from opengwasdb.store.observed_maf_floor import FLOORS_KEY, ObservedMafFloors
+from opengwasdb.store.observed_maf_floor import FLOORS_KEY, ObservedMafFloors, floor_value
 from opengwasdb.store_reader.manifest import StoreManifest
 
 #: Most ALIDs are short (chr:pos:a1:a2), and a fixed-width byte string holds
@@ -128,6 +128,7 @@ SAMPLE_SIZES_KEY = "analysis_sample_sizes"
 def cpra_checkpoint_inputs(
     source_path: Path, manifest: StoreManifest, genome: CompletionGenome | None,
     analyses_path: Path, floors: ObservedMafFloors | None,
+    largest: Mapping[int, float] | None = None,
 ) -> dict[str, object]:
     """Identity of the immutable source release, the verified genome, what the fit reads
     of the source's Analysis table (`analysis_sample_sizes`), and each Analysis's observed
@@ -148,7 +149,78 @@ def cpra_checkpoint_inputs(
         SOURCE_IDENTITY_KEY: source_identity(source_path, manifest),
         SAMPLE_SIZES_KEY: analysis_sample_sizes(analyses_path),
         FLOORS_KEY: analysis_record(floors.texts()),
+        **({} if largest is None else {LARGEST_N_KEY: analysis_record(
+            (name, _size_text(largest.get(i))) for i, name in enumerate(floors.ids)
+        )}),
     }
+
+
+#: The `build_params.json` key binding a Dense pass's checkpoint to each Analysis's largest
+#: stored N (#587), its reference N where it keeps per-variant N: derived once, in the pass
+#: that derives the floors (`observed_maf_floor.grid_observations`), and read back by a
+#: resume, which derives neither again (#599).
+LARGEST_N_KEY = "analysis_largest_sample_sizes"
+
+
+def _size_text(n: float | None) -> str:
+    """A largest N as a checkpoint binds it: the shortest text that reads back as the same
+    float64, blank where the Analysis stores none."""
+    return "" if n is None else repr(float(n))
+
+
+def checkpointed_observations(
+    params: Mapping[str, Any], ids: list[str]
+) -> tuple[ObservedMafFloors, dict[int, float]]:
+    """The observed MAF floors and largest N a 0.4.0 Dense pass's checkpoint binds
+    (`FLOORS_KEY`, `LARGEST_N_KEY`), read back exactly, for a resume, which derives neither
+    again (#599): refused, by name, where the checkpoint binds either not at all or for
+    other Analyses than ``ids``, the source's, in ``analysis_index`` order. The source is the
+    one the checkpoint was started on (`SOURCE_IDENTITY_KEY`, held by its manifest's digest),
+    so what was derived from it then is what it holds now."""
+    floors = _bound_values(params, FLOORS_KEY, ids, "its fills were not floored by the "
+                           "observed MAF floor of each Analysis, so they cannot be resumed "
+                           "beside fills that are")
+    sizes = _bound_values(params, LARGEST_N_KEY, ids, "the largest N each Analysis stores, "
+                          "its reference N, was not recorded where it was read")
+    found: dict[int, float] = {}
+    without: dict[int, str] = {}
+    for index, (name, text) in enumerate(floors):
+        floor = floor_value(text)
+        if floor is None:
+            raise ValueError(f"This checkpoint records {FLOORS_KEY} {text!r} for {name}, "
+                             "which is no minor allele frequency; restart with --overwrite")
+        if np.isnan(floor):
+            without[index] = name
+        else:
+            found[index] = floor
+    largest = {index: float(text) for index, (_, text) in enumerate(sizes) if text}
+    return ObservedMafFloors(found, without, tuple(ids)), largest
+
+
+def _bound_values(
+    params: Mapping[str, Any], key: str, ids: list[str], why: str
+) -> list[list[str]]:
+    """The ``[id, value]`` pairs a checkpoint binds under ``key``, checked against its own
+    digest and against ``ids``; refused by name where missing, altered or of other Analyses."""
+    record = params.get(key)
+    if not isinstance(record, dict) or "analyses" not in record:
+        raise ValueError(
+            f"This checkpoint records no {key}: {why}. Restart the completion with --overwrite"
+        )
+    pairs = [[str(a), str(v)] for a, v in record["analyses"]]
+    if analysis_record((a, v) for a, v in pairs) != record:
+        raise ValueError(f"This checkpoint's {key} does not match its own digest: it was "
+                         "edited. Restart the completion with --overwrite")
+    named = [a for a, _ in pairs]
+    if named != list(ids):
+        first = next((k for k, (a, b) in enumerate(zip(named, ids, strict=False)) if a != b),
+                     min(len(named), len(ids)))
+        raise ValueError(
+            f"This checkpoint's {key} names {len(named):,} Analyses, the source's "
+            f"analyses.tsv {len(ids):,}, first differing at analysis_index {first}. "
+            "Restore the source, or restart with --overwrite"
+        )
+    return pairs
 
 
 #: The `build_params.json` key under which a Hybrid completion records itself in its Dense

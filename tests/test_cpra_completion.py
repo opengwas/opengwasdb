@@ -34,7 +34,6 @@ import shutil
 import threading
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +44,7 @@ from ogquery.release import open_release
 
 from opengwasdb.completion.checkpoint import (
     CPRA_CHECKPOINT_FORMAT,
+    LARGEST_N_KEY,
     PREPARED_PANEL_DIR,
     SAMPLE_SIZES_KEY,
     checkpoint_dir_for,
@@ -76,7 +76,6 @@ from opengwasdb.model.ld_panel_files import (
 from opengwasdb.store.observed_maf_floor import (
     FLOORS_KEY,
     ObservedMafFloorMissing,
-    ObservedMafFloors,
 )
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import read_analyses
@@ -461,6 +460,20 @@ def counting(monkeypatch: pytest.MonkeyPatch, module: Any, name: str) -> list[in
     return calls
 
 
+def floor_passes(monkeypatch: pytest.MonkeyPatch, module: Any) -> list[bool]:
+    """Each call of ``module.grid_observations``, which still runs, by whether it derived
+    floors (#599): the one pass over a grid a 0.4.0 completion makes before its blocks."""
+    calls: list[bool] = []
+    real = module.grid_observations
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(bool(kwargs["floors"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "grid_observations", counted)
+    return calls
+
+
 def test_a_recorded_floor_completes_as_a_derived_one_without_the_pre_pass(
     source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -477,11 +490,11 @@ def test_a_recorded_floor_completes_as_a_derived_one_without_the_pre_pass(
     without_observed_floors(older)
     assert set(analyses_column(source, "observed_maf_floor")) == {"a", "b"}, "fixture"
 
-    passes = counting(monkeypatch, complete_module, "grid_floors")
+    passes = floor_passes(monkeypatch, complete_module)
     recorded = _complete(source, tmp_path / "recorded.opengwasdb", panel, genome)
-    assert passes == [], "a completion of a source recording its floors read every frequency"
+    assert passes == [False], "a completion of a source recording its floors read every frequency"
     derived = _complete(older, tmp_path / "derived.opengwasdb", panel, genome)
-    assert passes == [1], "a source recording no floor is completed without one"
+    assert passes == [False, True], "a source recording no floor derives them in its one pass"
 
     assert (recorded.n_below_floor, derived.n_below_floor) == (6, 6), "fixture: it skips"
     assert analyses_rows(tmp_path / "recorded.opengwasdb") == analyses_rows(
@@ -718,11 +731,9 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
         lambda: resume_dense_completion(checkpoint.checkpoint_dir_for(dst)),
         checkpoint.checkpoint_dir_for(dst),
     )
-    assert_resume_refuses_changed_floors(
-        monkeypatch, lambda: resume_dense_completion(checkpoint.checkpoint_dir_for(dst)),
-        checkpoint.checkpoint_dir_for(dst),
-    )
-    resume_dense_completion(checkpoint.checkpoint_dir_for(dst))  # the table as it was
+    with monkeypatch.context() as patched:  # #599: a resume derives neither again
+        patched.setattr(complete_module, "grid_observations", _never_again)
+        resume_dense_completion(checkpoint.checkpoint_dir_for(dst))  # the table as it was
     cells = _cells(dst)
     assert {k for k, v in cells.items() if v[4]} == set(_IMPUTED)
     for cpra, (z, se, eaf) in _IMPUTED.items():
@@ -845,6 +856,21 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
     with pytest.raises(ValueError, match=f"records no {FLOORS_KEY}: its fills were not floored"):
         resume_dense_completion(checkpoint)
     assert _checkpoint_bytes(checkpoint) == before
+    # Nor one without the largest N each Analysis stores, which a resume reads, never derives
+    # again (#599), or with either edited.
+    assert LARGEST_N_KEY in params, "fixture: the start bound them"
+    edited = json.loads(json.dumps(params))
+    edited[LARGEST_N_KEY]["analyses"][0][1] = "1.0"
+    for damaged, refusal in (
+        ({k: v for k, v in params.items() if k != LARGEST_N_KEY},
+         f"records no {LARGEST_N_KEY}: the largest N"),
+        (edited, f"{LARGEST_N_KEY} does not match its own digest"),
+    ):
+        path.write_text(json.dumps(damaged))
+        before = _checkpoint_bytes(checkpoint)
+        with pytest.raises(ValueError, match=refusal):
+            resume_dense_completion(checkpoint)
+        assert _checkpoint_bytes(checkpoint) == before
     path.write_bytes(original)
 
 
@@ -865,27 +891,10 @@ def _assert_uncounted_block_refused(checkpoint: Path) -> None:
         block.write_bytes(saved)
 
 
-def assert_resume_refuses_changed_floors(
-    monkeypatch: pytest.MonkeyPatch, resume: Callable[[], object], checkpoint: Path
-) -> None:
-    """A resume whose source gives Analysis a another observed MAF floor than its checkpoint
-    recorded is refused by name, the checkpoint left as it was: its fills were floored by the
-    recorded one (#565, §12.1)."""
-    real = complete_module.observed_maf_floor_of
-
-    def lowered(source: Any) -> ObservedMafFloors:
-        floors = real(source)
-        return replace(floors, floors={**floors.floors, 0: floors.floors[0] / 2})
-
-    before = _checkpoint_bytes(checkpoint)
-    with monkeypatch.context() as patched:
-        patched.setattr(complete_module, "observed_maf_floor_of", lowered)
-        with pytest.raises(ValueError, match=(
-            r"observed MAF floor of Analysis a \('0\.1.*' -> '0\.05.*'\) changed"
-        )):
-            resume()
-    assert _checkpoint_bytes(checkpoint) == before
-
+def _never_again(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError(
+        "a resume derived the floors or largest N its checkpoint binds (#599)"
+    )
 
 def _without_sample_size(source: Path, copy: Path, analysis_id: str) -> Path:
     """A copy of ``source`` whose Analysis ``analysis_id`` records no ``sample_size``."""

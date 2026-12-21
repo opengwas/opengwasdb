@@ -28,7 +28,9 @@ from opengwasdb.store_reader.stored import sequence_arrays
 
 __all__ = [
     "LargestSampleSizes",
+    "band_largest",
     "grid_largest_sample_sizes",
+    "grid_sizes",
     "larger_sample_sizes",
     "sequence_largest_sample_sizes",
 ]
@@ -55,8 +57,24 @@ def grid_largest_sample_sizes(store: OpenGWASDBStore) -> dict[int, float]:
     step = int(grid.chunks[0])
     for start in range(0, int(grid.shape[0]), step):
         codes = np.asarray(grid[start:start + step])
-        _refuse_unreadable(codes, f"{store.path}: data.zarr/n, rows {start}-", columns)
-        np.maximum(largest, _sizes(codes).max(axis=0, initial=0), out=largest)
+        np.maximum(largest, band_largest(codes, f"{store.path}: data.zarr/n, rows {start}-",
+                                         columns), out=largest)
+    return grid_sizes(columns, largest)
+
+
+def band_largest(codes: np.ndarray, where: str, columns: object) -> np.ndarray:
+    """The largest N in each column of a band of a Dense grid's `n` codes (rows by the
+    grid's columns, ``columns`` their `analysis_index`), 0 where a column holds none; a code
+    that is no sample size is refused, by Analysis (``where`` names the band). What a
+    banded pass over the grid hands each band to (`observed_maf_floor.grid_observations`);
+    the parent takes the larger of each band's."""
+    _refuse_unreadable(codes, where, columns)
+    largest: np.ndarray = _sizes(codes).max(axis=0, initial=0)
+    return largest
+
+
+def grid_sizes(columns: list[int], largest: np.ndarray) -> dict[int, float]:
+    """Each grid column's largest N by `analysis_index`, none for a column holding none."""
     return {index: float(n) for index, n in zip(columns, largest.tolist(), strict=True) if n}
 
 

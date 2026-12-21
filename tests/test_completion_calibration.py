@@ -662,9 +662,10 @@ def replay_releases(genome: Path, tmp_path_factory: pytest.TempPathFactory
         with pytest.MonkeyPatch.context() as patch:
             _scale_gated_fit(patch)
             if rule == "old":
-                # No largest stored N in either component: the Dense grid's, and the
-                # Overflow's, taken in its one decode since #593.
-                patch.setattr(dense_complete, "grid_largest_sample_sizes", lambda *a, **k: {})
+                # No largest stored N in either component: the Dense grid's, read in the
+                # pass before the blocks since #599, joined with the Overflow's, taken in
+                # its one decode since #593.
+                patch.setattr(dense_complete, "larger_sample_sizes", lambda *a, **k: {})
                 patch.setattr(hybrid_complete.LargestSampleSizes, "sizes", lambda self: {})
             out[rule] = tmp / f"{rule}.opengwasdb"
             hybrid_complete.complete_hybrid_store(

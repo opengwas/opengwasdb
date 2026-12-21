@@ -1624,3 +1624,39 @@ def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None
             LargestSampleSizes(7).add(np.array([5, 6, 6]), counts)
     with pytest.raises(ValueError, match="analysis_index 3 holds code 0"):
         LargestSampleSizes(7).add_codes(np.array([3]), np.array([0], dtype=np.uint32), "x")
+
+
+def test_one_banded_pass_reads_the_grids_floors_and_largest_n_as_a_serial_read(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A completion reads a Dense grid's observed MAF floors and the largest N of its `n`
+    grid in one banded pass before its blocks (`grid_observations`, #599). Split a row a
+    band across forked workers, it gives exactly what one whole serial read gives: the
+    lowest usable MAF of each Analysis's cells with a Z, and its column's largest N."""
+    from opengwasdb.store import observed_maf_floor
+    from opengwasdb.store.largest_sample_size import grid_largest_sample_sizes
+    from opengwasdb.store.observed_maf_floor import FloorReader, grid_observations
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.associations import Cells, DenseGridReader
+
+    dense = open_store(dense_component_path(store))
+    ids = [a.analysis_id for a in read_analysis_records(store / "analyses.tsv")]
+    reader = DenseGridReader.open(dense.arrays(mode="r"), dense.manifest.encoding, source="test")
+    whole = reader.inspect(
+        Cells.variants(np.arange(reader.n_variants)), expect_spaces=reader.spaces
+    ).associations("test")
+    eaf = whole.eaf.reshape(-1, len(ids)).astype(np.float64)
+    eaf[np.isnan(whole.z.reshape(-1, len(ids)))] = np.nan
+    serial = FloorReader(ids)
+    serial.add_grid(eaf)
+    largest = grid_largest_sample_sizes(dense)
+    assert reader.n_variants > 2 and largest and serial.floors().floors, "fixture"
+
+    rows = reader.n_variants
+    monkeypatch.setattr(observed_maf_floor, "grid_bands",
+                        lambda *a, **k: [(r, r + 1) for r in range(rows)])
+    for workers in (1, 3):
+        found = grid_observations(dense, ids, floors=True, n_workers=workers)
+        assert found.floors == serial.floors(), workers
+        assert found.largest == largest, workers
+    assert grid_observations(dense, ids, floors=False, n_workers=3).floors is None

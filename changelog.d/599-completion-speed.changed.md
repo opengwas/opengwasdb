@@ -14,3 +14,12 @@
   once and the merge resolves once a block. The CPRA block checkpoint format moves to
   10 and the 0.3 one to 5; an older checkpoint is refused, naming its format, and the
   completion starts again.
+- **A completion reads each Analysis's observed MAF floor and largest N once, and a
+  resume reads them from its checkpoint (#599).** The floors a source built before #568
+  needs and the Dense grid's largest N were two serial passes, made again by every
+  resume (and the Overflow decoded again by a resume of a finished Hybrid). They are now
+  one banded pass across the completion's workers (`grid_observations`), whose bands'
+  lowest and largest are exactly the serial read's, before any block runs. The
+  checkpoint binds both (`analysis_observed_maf_floors`, the new
+  `analysis_largest_sample_sizes`), and a resume reads them there, never deriving
+  either again, and refuses by name a checkpoint without them or with them edited.

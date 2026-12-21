@@ -516,17 +516,14 @@ class _ResumedPass:
         the checkpoint itself, so ``panel`` and ``gated`` are not read."""
         return resume_dense_pass(
             self.checkpoint, self.params, source, genome, naming, options, dst=dst,
-            also_observed=overflow.floors, also_stored=overflow.largest, crossovers=crossovers,
-            finalisation=finalisation,
+            crossovers=crossovers, finalisation=finalisation,
         )
 
-    def check(
-        self, source: OpenGWASDBStore, genome: CompletionGenome | None,
-        overflow: _OverflowRecord,
-    ) -> None:
+    def check(self, source: OpenGWASDBStore, genome: CompletionGenome | None) -> None:
         """The pass's inputs held to the checkpoint, as `run` holds them, where its record
-        holds the Hybrid finished and only its publication is left (#594)."""
-        check_resumed_pass(self.checkpoint, self.params, source, genome, overflow.floors)
+        holds the Hybrid finished and only its publication is left (#594): the floors and
+        largest N are the checkpoint's, so nothing is decoded to check them (#599)."""
+        check_resumed_pass(self.checkpoint, self.params, source, genome)
 
     def published(self) -> None:
         """The Hybrid release is published: its checkpoint has nothing left to resume."""
@@ -690,7 +687,9 @@ def _completed_hybrid(
         # Read the source overflow once, into the scratch: the crossovers the Dense pass
         # writes are its.
         overflow = _read_source_overflow(
-            src, cpras=genome is not None, summarise=genome is not None, scratch=scratch
+            src, cpras=genome is not None, scratch=scratch,
+            # A resume reads the floors and largest N its checkpoint binds (#599).
+            summarise=genome is not None and isinstance(run.dense_pass, _StartedPass),
         )
         crossovers = _Crossovers.of(overflow, src, scratch)
         # Phase 1: complete the Dense Component via the dense pipeline, its band
@@ -765,22 +764,10 @@ def _finished_hybrid(
     if not isinstance(dense_pass, _ResumedPass):
         raise RuntimeError("a Hybrid completion from the start has no finished record")
     fin.require_bindings(finalisation_bindings(dense_pass.checkpoint), derived=DERIVED_BINDINGS)
-    dense_pass.check(open_store(dense_component_path(run.src)), run.genome,
-                     _finished_floors(run, staged))
+    dense_pass.check(open_store(dense_component_path(run.src)), run.genome)
     result = HybridCompletionResult(output_path=run.dst, **finished["result"])
     _say_done(result)
     return result
-
-
-def _finished_floors(run: _HybridRun, staged: StagedRelease) -> _OverflowRecord:
-    """The Overflow's part of the floors a finished resume holds to the checkpoint: none to
-    read where the source's `analyses.tsv` records them (#568); for a source built before
-    #568, the Overflow decoded again, whole, as the run that recorded it decoded it."""
-    if run.genome is None or _floors_to_derive(run.src) is None:
-        return _OverflowRecord(None, None)
-    with _overflow_scratch(staged.path) as scratch:
-        return _read_source_overflow(
-            run.src, cpras=True, summarise=True, scratch=scratch).record
 
 
 #: Where a Hybrid completion keeps its decoded Overflow and its placed crossovers, in its

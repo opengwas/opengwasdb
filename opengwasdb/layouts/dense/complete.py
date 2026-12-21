@@ -54,6 +54,7 @@ from opengwasdb.completion.checkpoint import (
     checkpoint_blocks_dir,
     checkpoint_dir_for,
     checkpoint_options,
+    checkpointed_observations,
     checkpointed_panel,
     cpra_checkpoint_inputs,
     protect_panel_reads,
@@ -200,15 +201,12 @@ from opengwasdb.store.arrays import (
     mask_fill_value,
 )
 from opengwasdb.store.grid_step import step_rows
-from opengwasdb.store.largest_sample_size import (
-    grid_largest_sample_sizes,
-    larger_sample_sizes,
-)
+from opengwasdb.store.largest_sample_size import larger_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
     ObservedMafFloors,
     below_floor_note,
     below_floor_total,
-    grid_floors,
+    grid_observations,
     recorded_floors,
     with_floor_columns,
 )
@@ -585,14 +583,18 @@ def start_dense_completion(
         impute_analysis_ids = _ancestry_matched(source, panel, gated)
     owned = checkpoint_dir is None
     checkpoint_dir = _pass_checkpoint(dst, checkpoint_dir, options.overwrite)
-    floors = _completion_floors(source, genome, also_observed)
+    floors, largest = _completion_observations(
+        source, genome, also_observed, also_stored, options.n_workers
+    )
     ld_dir, ancestry, panel_version = _panel_to_read(
         checkpoint_dir, panel, gated, cpra=genome is not None
     )
 
     build_params = {
         **_run_params(source, dst, ld_dir, ancestry, options, impute_analysis_ids),
-        **cpra_checkpoint_inputs(src, source.manifest, genome, source.analyses_path, floors),
+        **cpra_checkpoint_inputs(
+            src, source.manifest, genome, source.analyses_path, floors, largest
+        ),
         **(checkpoint_params or {}),
     }
     with bound_panel_inputs(panel_version):
@@ -605,7 +607,7 @@ def start_dense_completion(
             src, dst, ld_dir, ancestry=ancestry, panel_version=panel_version,
             opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
-            floors=floors, also_stored=also_stored, crossovers=crossovers,
+            floors=floors, largest=largest, crossovers=crossovers,
             finalisation=finalisation,
         )
     if owned:
@@ -654,28 +656,31 @@ def _run_params(
     }
 
 
-def _completion_floors(
+def _completion_observations(
     source: OpenGWASDBStore, genome: CompletionGenome | None,
-    also_observed: ObservedMafFloors | None = None,
-) -> ObservedMafFloors | None:
-    """A 0.4.0 completion's observed MAF floors (`observed_maf_floor_of`), the lower of the
-    grid's and ``also_observed``'s; None for a 0.3 completion, which has none."""
+    also_observed: ObservedMafFloors | None, also_stored: Mapping[int, float] | None,
+    n_workers: int,
+) -> tuple[ObservedMafFloors | None, dict[int, float] | None]:
+    """A 0.4.0 completion's observed MAF floors and each Analysis's largest stored N (its
+    reference N where it keeps per-variant N, #587), each the grid's joined with
+    ``also_observed``'s and ``also_stored``'s (a Hybrid's Overflow's): neither for a 0.3
+    completion. The floors are those the source's `analyses.tsv` records (#568), which a
+    Hybrid's records over both its components; a source built before #568 records none, and
+    its grid's are derived in the same banded pass over ``n_workers`` that reads the largest
+    N of its `n` grid (`grid_observations`, #599), so the grid is read once for both, before
+    any block runs. The checkpoint binds both, and a resume reads them there."""
     if genome is None:
-        return None
-    floors = observed_maf_floor_of(source)
-    return floors if also_observed is None else floors.lower(also_observed)
-
-
-def observed_maf_floor_of(source: OpenGWASDBStore) -> ObservedMafFloors:
-    """Each Analysis's observed MAF floor: the one its source's `analyses.tsv` records
-    (#568), which a Hybrid's records over both its components; or, for a source built before
-    #568, the one derived over the Dense grid's observed cells (`grid_floors`, #565), a pass
-    over every frequency before any block runs."""
+        return None, None
     analyses = read_analysis_records(source.analyses_path)
     recorded = recorded_floors(analyses)
-    if recorded is not None:
-        return recorded
-    return grid_floors(source, [a.analysis_id for a in analyses])
+    observed = grid_observations(
+        source, [a.analysis_id for a in analyses], floors=recorded is None, n_workers=n_workers
+    )
+    floors = recorded if recorded is not None else observed.floors
+    assert floors is not None
+    if also_observed is not None:
+        floors = floors.lower(also_observed)
+    return floors, larger_sample_sizes(observed.largest, also_stored)
 
 
 def _imputed(
@@ -736,50 +741,52 @@ def resume_dense_completion(
 def resume_dense_pass(
     checkpoint_dir: Path, params: dict[str, Any], source: OpenGWASDBStore,
     genome: CompletionGenome | None, naming: BuildDbsnp | None, options: CompletionOptions,
-    *, dst: Path, also_observed: ObservedMafFloors | None = None,
-    also_stored: Mapping[int, float] | None = None, crossovers: CrossoverSource | None = None,
+    *, dst: Path, crossovers: CrossoverSource | None = None,
     finalisation: Finalisation | None = None,
 ) -> CompletionResult:
     """Check the checkpoint at ``checkpoint_dir`` against what its fills depend on (its
     source, sample sizes and floors, its panel), then complete the pass from it to ``dst``:
     `resume_dense_completion`'s, and a Hybrid's Dense pass (`resume_hybrid_completion`),
-    whose ``also_observed`` are its Overflow's floors and ``crossovers`` its crossovers, as at
-    the start (#569, #593), and ``finalisation`` its record of the units after the blocks
-    (#594). The caller removes the checkpoint."""
+    whose ``crossovers`` are its crossovers, as at the start (#569, #593), and
+    ``finalisation`` its record of the units after the blocks (#594). The floors and largest
+    N are the checkpoint's, over every component, never derived again (#599). The caller
+    removes the checkpoint."""
     src = source.path
     ld_dir = Path(params["ld_dir"])
-    with _checked_resume(checkpoint_dir, params, source, genome, also_observed) as checked:
-        floors, panel_version, identity = checked
+    with _checked_resume(checkpoint_dir, params, source, genome) as checked:
+        (floors, largest), panel_version, identity = checked
         impute_ids = params.get("impute_analysis_ids")
         return _run_completion(
             src, dst, ld_dir, ancestry=params["ancestry"], panel_version=panel_version,
             opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
-            genome=genome, naming=naming, floors=floors, also_stored=also_stored,
+            genome=genome, naming=naming, floors=floors, largest=largest,
             crossovers=crossovers, finalisation=finalisation,
         )
 
 
 def check_resumed_pass(
     checkpoint_dir: Path, params: dict[str, Any], source: OpenGWASDBStore,
-    genome: CompletionGenome | None, also_observed: ObservedMafFloors | None = None,
+    genome: CompletionGenome | None,
 ) -> None:
     """`resume_dense_pass`'s checks of its inputs alone, for a resume whose Dense pass is
     recorded done and whose Dense Component was taken into the Hybrid (#594): each input
     is held to the checkpoint as a resume that runs the pass holds it."""
-    with _checked_resume(checkpoint_dir, params, source, genome, also_observed):
+    with _checked_resume(checkpoint_dir, params, source, genome):
         pass
 
 
 @contextmanager
 def _checked_resume(
     checkpoint_dir: Path, params: dict[str, Any], source: OpenGWASDBStore,
-    genome: CompletionGenome | None, also_observed: ObservedMafFloors | None,
-) -> Iterator[tuple[ObservedMafFloors | None, PanelInputs, Any]]:
-    """The checkpoint's source, sample sizes, floors and panel held to it, by name; inside,
-    the panel's inputs stay bound (`bound_panel_inputs`)."""
+    genome: CompletionGenome | None,
+) -> Iterator[tuple[_Observations, PanelInputs, Any]]:
+    """The checkpoint's source, sample sizes and panel held to it, by name, and the floors
+    and largest N it binds, read back (`checkpointed_observations`: derived once, at the
+    start, never again, #599); inside, the panel's inputs stay bound (`bound_panel_inputs`)."""
     with record_panel_changes(checkpoint_dir):
-        floors = _completion_floors(source, genome, also_observed)
+        observations = _checkpointed(params, source, genome)
+        floors = observations[0]
         require_same_cpra_inputs(
             params, source.path, source.manifest, genome, source.analyses_path, floors
         )
@@ -788,7 +795,24 @@ def _checked_resume(
             require_attestation=genome is not None and bool(params.get("ld_panel_digest")),
         )
         with bound_panel_inputs(panel_version):
-            yield floors, panel_version, require_same_panel(checkpoint_dir, params, genome=genome)
+            yield observations, panel_version, require_same_panel(
+                checkpoint_dir, params, genome=genome
+            )
+
+
+#: A 0.4.0 pass's observed MAF floors and largest N (`_completion_observations`).
+_Observations = tuple[ObservedMafFloors | None, dict[int, float] | None]
+
+
+def _checkpointed(
+    params: dict[str, Any], source: OpenGWASDBStore, genome: CompletionGenome | None
+) -> _Observations:
+    """What a 0.4.0 checkpoint binds of the floors and largest N, for the source's Analyses;
+    nothing for a 0.3 one, which has neither."""
+    if genome is None:
+        return None, None
+    ids = [a.analysis_id for a in read_analysis_records(source.analyses_path)]
+    return checkpointed_observations(params, ids)
 
 
 def _refuse_a_hybrid_pass(checkpoint_dir: Path, params: dict[str, Any]) -> None:
@@ -1182,16 +1206,15 @@ def _placed_crossovers(
 
 
 def _scoring_plan(
-    axis: _UnionAxis, source: OpenGWASDBStore, floors: ObservedMafFloors | None,
-    also_stored: Mapping[int, float] | None,
+    axis: _UnionAxis, floors: ObservedMafFloors | None, largest: Mapping[int, float] | None,
 ) -> ScoringPlan | None:
     """A 0.4.0 completion's `ScoringPlan` for the Analyses the release keeps fills of: each
-    one's reference N the largest N it stores, in the grid or ``also_stored`` (a Hybrid's
-    Overflow's), where it keeps per-variant N (#587)."""
+    one's reference N the largest N it stores, in any component, where it keeps per-variant
+    N (#587), as the pass derived it before its blocks (`_completion_observations`) or its
+    checkpoint binds it."""
     if axis.prepared_dir is None:
         return None
-    assert floors is not None, "a 0.4.0 completion floors its targets"
-    largest = larger_sample_sizes(grid_largest_sample_sizes(source), also_stored)
+    assert floors is not None and largest is not None, "a 0.4.0 completion floors its targets"
     return ScoringPlan.read(
         _imputed(axis.src_analyses, axis.impute_mask), axis.panel, floors, largest,
     )
@@ -1807,7 +1830,7 @@ def _run_completion(
     naming: BuildDbsnp | None = None,
     opened: OpenedPanel | None = None,
     floors: ObservedMafFloors | None = None,
-    also_stored: Mapping[int, float] | None = None,
+    largest: Mapping[int, float] | None = None,
     crossovers: CrossoverSource | None = None, finalisation: Finalisation | None = None,
 ) -> CompletionResult:
     """The Dense Reference Completion pipeline (ADR 0022, ADR 0023): a thin
@@ -1836,7 +1859,7 @@ def _run_completion(
             )
         placed = _placed_crossovers(crossovers, axis)
         src_root = source.arrays(mode="r")
-        scoring = _scoring_plan(axis, source, floors, also_stored)
+        scoring = _scoring_plan(axis, floors, largest)
         with _completion_phase(timer, BLOCK_PHASE):
             blocks_dir = _complete_pending_blocks(axis, src, checkpoint_dir, options, scoring)
         arrays = _stream_completed_arrays(

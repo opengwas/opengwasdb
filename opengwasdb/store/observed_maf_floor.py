@@ -38,21 +38,26 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from opengwasdb.admission.rules import minor_allele_frequencies, usable_frequencies
+from opengwasdb.encoding.banding import BYTES_PER_CELL
 from opengwasdb.model.analyses import OBSERVED_MAF_FLOOR, Analysis, read_analysis_records
-from opengwasdb.store.grid_step import step_rows
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass, grid_bands
+from opengwasdb.store.largest_sample_size import band_largest, grid_sizes
 from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader
-from opengwasdb.store_reader.encoding.plan import StoreEncoding
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, StoreEncoding
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.guard import ReleaseIdentity
 
 __all__ = [
     "FLOORS_KEY",
     "FloorReader",
+    "GridObservations",
     "ObservedMafFloorMissing",
     "ObservedMafFloors",
     "below_floor",
@@ -61,6 +66,7 @@ __all__ = [
     "floor_text",
     "floor_value",
     "grid_floors",
+    "grid_observations",
     "panel_maf",
     "recorded_floors",
     "release_floors",
@@ -204,6 +210,11 @@ class FloorReader:
         floors in its one decode (#593)."""
         self.add_cells(analysis, np.where(np.isnan(z), np.nan, eaf))
 
+    def add_lowest(self, lowest: np.ndarray) -> None:
+        """Each Analysis's smallest MAF from another reading (`lowest`, ``inf`` for none):
+        how a pass's parent takes its workers' bands."""
+        np.minimum(self._floor, np.asarray(lowest, dtype=np.float64), out=self._floor)
+
     def lowest(self) -> np.ndarray:
         """Each Analysis's smallest MAF so far, ``inf`` where it has none: what `validate`
         adds up a block at a time (`analyses.observed_maf_floor`)."""
@@ -218,29 +229,111 @@ class FloorReader:
         )
 
 
-def grid_floors(store: OpenGWASDBStore, ids: Sequence[str]) -> ObservedMafFloors:
+def grid_floors(
+    store: OpenGWASDBStore, ids: Sequence[str], n_workers: int = 1
+) -> ObservedMafFloors:
     """Each Analysis's observed MAF floor over a Dense grid's observed cells (a Dense
     release's, or a Hybrid's Dense Component's), read a band of rows at a time through the
     Association Reader: the smallest MAF of its cells with a usable frequency and a Z, none
-    for one with no such cell. ``ids`` are the Analyses' ids in ``analysis_index`` order."""
-    reader = DenseGridReader.open(
-        store.arrays(mode="r"), store.manifest.encoding,
-        source=f"the observed MAF floors of {store.path}",
-    )
-    floors = FloorReader(ids)
-    n = reader.n_analyses
-    step = step_rows(n)  # the Dense completion's step
-    for r0 in range(0, reader.n_variants, step):
-        rows = np.arange(r0, min(r0 + step, reader.n_variants), dtype=np.int64)
-        cells = reader.inspect(Cells.variants(rows), expect_spaces=reader.spaces).associations(
-            f"the observed MAF floors of {store.path}"
+    for one with no such cell. ``ids`` are the Analyses' ids in ``analysis_index`` order.
+    One banded pass across ``n_workers`` (`grid_observations`)."""
+    found = grid_observations(store, ids, floors=True, n_workers=n_workers).floors
+    assert found is not None
+    return found
+
+
+@dataclass(frozen=True)
+class GridObservations:
+    """What one pass over a Dense grid reads of each Analysis's observations: its observed
+    MAF floors (None where the pass was not asked for them: a release recording its own,
+    #568) and, by `analysis_index`, the largest N each `variant_level` column stores (#587)."""
+
+    floors: ObservedMafFloors | None
+    largest: dict[int, float]
+
+
+def grid_observations(
+    store: OpenGWASDBStore, ids: Sequence[str], *, floors: bool, n_workers: int = 1
+) -> GridObservations:
+    """A Dense grid's observed MAF floors (where ``floors``: the frequencies, by `FloorReader`'s
+    rule, of every cell with a Z) and its `n` columns' largest N (`largest_sample_size`), in
+    one banded pass across ``n_workers`` forked workers (`store.banded_pass`, #599): each band
+    reads the planes it needs once, `z`, `se` and `eaf` through the Association Reader where
+    floors are derived, and `n` as codes, and hands them to both consumers; the parent takes
+    the lowest and the largest of the bands' (both exact, whatever the bands' order). A
+    completion reads both before any block runs, and binds them in its checkpoint, so a
+    resume reads neither again (`completion.checkpoint`)."""
+    work = _GridBand(str(store.path), floors)
+    reader, n_grid, columns = work.opened(work.open)
+    n_rows, width = reader.n_variants, reader.n_analyses
+    bands = grid_bands(n_rows, width, inner_chunk_of(store.arrays(mode="r")["z"])[0])
+    height = max((r1 - r0 for r0, r1 in bands), default=0)
+    lowest = np.full(width, np.inf)
+    largest = np.zeros(len(columns), dtype=np.int64)
+    for band_lowest, band_large in banded_pass(
+        work, bands, n_workers, what="the observed MAF floors and largest N",
+        band_bytes=(BYTES_PER_CELL * width if floors else 0) * height
+        + 16 * height * len(columns),
+        result_bytes=8 * (width + len(columns)),
+    ):
+        if band_lowest is not None:
+            np.minimum(lowest, band_lowest, out=lowest)
+        if band_large is not None:
+            np.maximum(largest, band_large, out=largest)
+    found = None
+    if floors:
+        reading = FloorReader(ids)
+        reading.add_lowest(lowest)
+        found = reading.floors()
+    return GridObservations(found, grid_sizes(columns, largest) if n_grid is not None else {})
+
+
+@dataclass(frozen=True)
+class _GridBand(OpensOnce):
+    """One band of `grid_observations`, in whichever process runs it."""
+
+    path: str
+    floors: bool
+
+    def open(self) -> tuple[DenseGridReader, Any, list[int]]:
+        store = open_store(self.path)
+        group = store.arrays(mode="r")
+        reader = DenseGridReader.open(
+            group, store.manifest.encoding, source=f"the observed MAF floors of {self.path}"
         )
-        if cells.eaf is None:
-            break
-        eaf = cells.eaf.reshape(-1, n).astype(np.float64)
-        eaf[np.isnan(cells.z.reshape(-1, n))] = np.nan
-        floors.add_grid(eaf)
-    return floors.floors()
+        declared = store.manifest.encoding.n_grid
+        if declared is None:
+            return reader, None, []
+        grid = group[N_GRID_ARRAY]
+        columns = [int(c) for c in declared.analysis_index]
+        if tuple(grid.shape)[1:] != (len(columns),):
+            raise ValueError(
+                f"{self.path}: data.zarr/n has shape {tuple(grid.shape)}, not one column per "
+                f"Analysis encoding.n_grid names ({len(columns)})"
+            )
+        return reader, grid, columns
+
+    def band(self, r0: int, r1: int) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Rows ``[r0, r1)``: each Analysis's smallest usable MAF among its cells with a Z
+        (``inf`` for none; None where floors are not derived) and each `n` column's largest
+        N (None for a grid that keeps none)."""
+        reader, grid, columns = self.opened(self.open)
+        lowest = None
+        if self.floors:
+            n = reader.n_analyses
+            cells = reader.inspect(
+                Cells.variants(np.arange(r0, r1, dtype=np.int64)), expect_spaces=reader.spaces,
+            ).associations(f"the observed MAF floors of {self.path}")
+            reading = FloorReader(["" for _ in range(n)])
+            if cells.eaf is not None:  # a grid storing no frequency floors nothing
+                eaf = cells.eaf.reshape(-1, n).astype(np.float64)
+                eaf[np.isnan(cells.z.reshape(-1, n))] = np.nan
+                reading.add_grid(eaf)
+            lowest = reading.lowest()
+        largest = None if grid is None else band_largest(
+            np.asarray(grid[r0:r1]), f"{self.path}: data.zarr/n, rows {r0}-", columns
+        )
+        return lowest, largest
 
 
 def sequence_floors(reader: CsrReader, ids: Sequence[str]) -> ObservedMafFloors:
