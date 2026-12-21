@@ -735,6 +735,46 @@ def test_the_added_answer_proof_holds_the_increments_answers(
     assert any(d.endswith("/eaf") for d in differences), differences
 
 
+def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SOURCE, the Increment and the spliced release (twice) asked their question sets are
+    four walks of the Store Reader, each in its own forked worker at once: no walk waits on
+    another (#599 fix round 1: four ~64-minute walks, one after another, on OGS-00011). The
+    counts and the differences are the one process's, and a difference is still found."""
+    import os
+    import time
+
+    from opengwasdb.store import query_digests
+
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    manifest = _manifest(replaced["path"])
+    identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+    monkeypatch.setattr(splice_proof, "_half_step", lambda _source: 0.0)
+    serial = splice_proof._answer_proof(plan, replaced["path"], identity)
+    assert serial[1], "the stricter tolerance leaves a difference to find"
+    met = tmp_path / "met"
+    met.mkdir()
+    real = query_digests.projected_arrays
+
+    def walked(path: Any, reference: Any, **kwargs: Any) -> Any:
+        (met / f"{os.getpid()}-{Path(path).name}-{id(reference)}").touch()
+        deadline = time.monotonic() + 60
+        while len(list(met.iterdir())) < 4 and time.monotonic() < deadline:
+            os.sched_yield()
+        return real(path, reference, **kwargs)
+
+    monkeypatch.setattr(query_digests, "projected_arrays", walked)
+    # A fixture's walk is small: four fit whatever the host holds (`pool_workers`).
+    monkeypatch.setattr(splice_proof, "WALK_BYTES", 2**20)
+    monkeypatch.setattr(splice_proof, "WALK_RESULT_BYTES", 2**20)
+    assert splice_proof._answer_proof(plan, replaced["path"], identity, 4) == serial
+    walkers = {entry.name.split("-")[0] for entry in met.iterdir()}
+    assert len(list(met.iterdir())) == 4 and len(walkers) == 4, sorted(met.iterdir())
+    assert str(os.getpid()) not in walkers
+
+
 def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
     replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

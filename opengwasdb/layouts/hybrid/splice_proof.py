@@ -78,7 +78,7 @@ def prove_splice(
         found.extend(overflow.eaf)
     found.extend(_prove_rho(plan, staged))
     found.extend(_probe_dropped_and_pruned(plan, staged))
-    answers, differences = _answer_proof(plan, staged, identity)
+    answers, differences = _answer_proof(plan, staged, identity, n_workers)
     found.extend(differences)
     _refuse_differences(found)
     return {
@@ -202,7 +202,7 @@ def _spread_of(alids: list[str]) -> list[str]:
 
 
 def _answer_proof(
-    plan: SplicePlan, staged: Path, identity: ReleaseIdentity
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int = 1
 ) -> tuple[dict[str, Any], list[str]]:
     """The answer proof (§8b, part 2), on an axis `_require_axis` has held to SOURCE's:
     SOURCE and the spliced release asked SOURCE's question set, each answer projected
@@ -211,13 +211,16 @@ def _answer_proof(
     every kept code is carried byte for byte (ADR 0112 §13). Names apart: a kept variant's
     must be SOURCE's except at the rows the merge listed, in the state it listed (§7). The
     Clump counts are left to validation. An add's Analyses are asked the Increment's
-    questions (`_added_answer_proof`). Its counts, and every difference."""
-    from opengwasdb.query import query_store
-    from opengwasdb.store.query_digests import array_differences, projected_arrays
+    questions (`_added_answer_proof`). Its counts, and every difference. The walks, two
+    or four, run at once on ``n_workers`` (`_walked`)."""
+    from opengwasdb.store.query_digests import array_differences
 
     reference = answer_reference(plan, identity)
-    want = projected_arrays(plan.source, reference, query=query_store)
-    got = projected_arrays(staged, reference, query=query_store)
+    walks: list[tuple[Path, Any]] = [(plan.source, reference), (staged, reference)]
+    if plan.add is not None:
+        added_reference = _added_reference(plan, identity)
+        walks += [(Path(plan.add.path), added_reference), (staged, added_reference)]
+    want, got, *added_walks = _walked(walks, n_workers)
     dropped_n = _set_aside_dropped_n(plan, staged, want, got)
     dropped_n += _set_aside_filled_reference_n(plan, want, got)
     differences = [d for d in array_differences(want, got) if not d.startswith("names/")]
@@ -229,10 +232,80 @@ def _answer_proof(
         "pruned_alids_asked": len(set(reference.probed) & set(plan.removed_alids)),
     }
     if plan.add is not None:
-        counts["added"], added = _added_answer_proof(plan, staged, identity)
+        counts["added"], added = _added_answer_proof(plan, staged, identity, added_walks)
         differences += added
         counts["differences"] = len(differences)
     return counts, differences
+
+
+#: What one answer walk holds in its worker at its peak on OGS-00011: the Store Reader's
+#: variant table and the answers (`projected_arrays`; #599 audit, ~43 GB a walk).
+WALK_BYTES = 43 * 2**30
+#: What one walk's answers hold in the parent, back from its worker (OGS-00011).
+WALK_RESULT_BYTES = 4 * 2**30
+
+
+def _walked(walks: list[tuple[Path, Any]], n_workers: int) -> list[dict[str, dict[str, Any]]]:
+    """Each of ``walks``, a release asked a question set, as `projected_arrays` answers
+    it, in order: each in its own forked worker, at once, as many as memory holds at
+    `WALK_BYTES` a walk (`pool_workers`). Each walk is the Store Reader's own, whole: the
+    answer proof's walks are independent, and ran one after another before #599 fix
+    round 1 (~64 minutes each on OGS-00011)."""
+    from opengwasdb.build.ordered_pool import ordered_map
+    from opengwasdb.encoding.memory import pool_workers
+
+    workers = pool_workers(n_workers, WALK_BYTES, what="the splice's answer walks",
+                           unit="answer walk", units=len(walks),
+                           result_bytes=WALK_RESULT_BYTES)
+    return [_answers(found, _Refusal.restored)
+            for found in ordered_map(_walk, range(len(walks)), workers, shared=walks)]
+
+
+def _walk(walks: list[tuple[Path, Any]], k: int) -> dict[str, dict[str, Any]]:
+    """Walk ``k`` of ``walks`` (`_walked`), each refusal in it carried as a `_Refusal`."""
+    from opengwasdb.query import query_store
+    from opengwasdb.store.query_digests import projected_arrays
+
+    path, reference = walks[k]
+    started = time.monotonic()
+    found = projected_arrays(path, reference, query=query_store)
+    log.info("answer walk %d of %d, %s: %.1f s", k + 1, len(walks), path,
+             time.monotonic() - started)
+    return _answers(found, _Refusal.of)
+
+
+def _answers(found: dict[str, dict[str, Any]],
+             change: Callable[[Any], Any]) -> dict[str, dict[str, Any]]:
+    """``found`` with ``change`` made to each answer."""
+    return {section: {name: change(answer) for name, answer in answers.items()}
+            for section, answers in found.items()}
+
+
+class _Refusal:
+    """A refusal answer on its way from a walk's worker to the parent: its type, `args`
+    and attributes. A refusal is an answer, compared by its type and message, and some are
+    built with arguments their `args` do not hold (ogquery's `UnstoredThresholdError`), so
+    pickling them breaks the pool; the parent rebuilds the same exception, its `__init__`
+    not called."""
+
+    def __init__(self, kind: type[BaseException], args: tuple[Any, ...],
+                 state: dict[str, Any]) -> None:
+        self.kind, self.args, self.state = kind, args, state
+
+    @classmethod
+    def of(cls, answer: Any) -> Any:
+        if not isinstance(answer, BaseException):
+            return answer
+        return cls(type(answer), answer.args, dict(vars(answer)))
+
+    @staticmethod
+    def restored(answer: Any) -> Any:
+        if not isinstance(answer, _Refusal):
+            return answer
+        refused = answer.kind.__new__(answer.kind)
+        refused.args = answer.args
+        vars(refused).update(answer.state)
+        return refused
 
 
 def _set_aside_dropped_n(
@@ -364,7 +437,8 @@ def _comparable(alids: Any, values: Any, held: Any) -> bool:
 
 
 def _added_answer_proof(
-    plan: SplicePlan, staged: Path, identity: ReleaseIdentity
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+    walked: list[dict[str, dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The added and replaced Analyses asked the Increment's question set, every added id
     and a spread of the new variants among them, projected into the spliced numbering:
@@ -374,15 +448,14 @@ def _added_answer_proof(
     Increment's own answer holds (`_se_held`, ruling 10); never as SOURCE did. Names are
     judged by the merge (§7), not here. The `eaf` tolerance is
     ogquery 0.8's `eaf_logit_tolerance`, the Increment's `eaf` being exact; `eaf_tolerance`
-    is in frequency units, and is never given a logit bound (ADR 0112 §13)."""
-    from opengwasdb.query import query_store
-    from opengwasdb.store.query_digests import array_differences, projected_arrays
+    is in frequency units, and is never given a logit bound (ADR 0112 §13). ``walked``,
+    the Increment's and the spliced release's answers where `_answer_proof` walked them."""
+    from opengwasdb.store.query_digests import array_differences
 
     reference = _added_reference(plan, identity)
     assert plan.add is not None
-    want = projected_arrays(plan.add.path, reference, query=query_store)
-    got = _se_held(want, projected_arrays(staged, reference, query=query_store),
-                   _se_half_step(plan.source),
+    want, mine = walked or _walked([(Path(plan.add.path), reference), (staged, reference)], 1)
+    got = _se_held(want, mine, _se_half_step(plan.source),
                    StoreCodec(open_store(plan.add.path).manifest.encoding))
     delta, rho = _half_step(plan.source), max(_rounding(want), _rounding(got))
     differences = [
@@ -603,11 +676,12 @@ def _first_misnamed(
     return None if first is None else int(first[0])
 
 
-def prove_answers(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+def prove_answers(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+                  n_workers: int = 1) -> dict[str, Any]:
     """The answer proof alone (`_answer_proof`), on an axis held to SOURCE's first
     (`_require_axis`), refusing any difference."""
     _require_axis(plan, staged, identity)
-    answers, differences = _answer_proof(plan, staged, identity)
+    answers, differences = _answer_proof(plan, staged, identity, n_workers)
     _refuse_differences(differences)
     return answers
 
