@@ -425,8 +425,8 @@ def _require(record: Mapping[str, Any], keys: Iterable[str], where: str) -> None
 
 _PLAN_KEYS = ("protocol", "seed", "min_eligible", "engine_rev", "stores")
 #: What `require_redrawn` draws again from the release and compares.
-REDRAWN = ("inputs", "panel_digest", "floors", "excluded", "population", "analyses",
-           "shortfall", "frozen", "blocks")
+REDRAWN = ("inputs", "panel_digest", "floors", "largest", "excluded", "population",
+           "analyses", "shortfall", "frozen", "blocks")
 _STORE_KEYS = ("label", "root", "ld_dir", "ancestry", "byte_genome", "max_components",
                "min_cor", "thresh", "approved", "exclude", "forced", *REDRAWN)
 

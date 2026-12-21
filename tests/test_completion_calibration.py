@@ -387,6 +387,7 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_floors_and_completes_a
 
     with driver.open_harness(store) as harness:
         assert harness.hybrid and harness.floor_source == "recorded"
+        assert harness.largest == _owners_largest(source) and harness.largest
         index = {a: harness.analysis_index(a) for a in _HYBRID_IDS}
         reference = {r: {a: harness.plans[r].reference_n.of(i) for a, i in index.items()}
                      for r in driver.RULES}
@@ -420,7 +421,23 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_floors_and_completes_a
             assert r2 == pytest.approx(theirs[cpra][0], abs=1e-6), (name, cpra)
             assert z == pytest.approx(theirs[cpra][1], rel=5e-3), (name, cpra)
             assert se == pytest.approx(theirs[cpra][2], rel=5e-3), (name, cpra)
+    with driver.open_harness(store, workers=2) as two:
+        assert two.largest == _owners_largest(source), "the n plane alone, split"
     _assert_derives_production_s_floors(genome, tmp_path, monkeypatch)
+
+
+def _owners_largest(release: Path) -> dict[int, float]:
+    """Each Analysis's largest stored N over a Hybrid's both components, by their owners."""
+    from opengwasdb.store.largest_sample_size import (
+        grid_largest_sample_sizes,
+        larger_sample_sizes,
+        sequence_largest_sample_sizes,
+    )
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.hybrid import dense_component_path
+
+    return larger_sample_sizes(grid_largest_sample_sizes(open_store(dense_component_path(
+        release))), sequence_largest_sample_sizes(release))
 
 
 def _assert_derives_production_s_floors(
@@ -438,7 +455,7 @@ def _assert_derives_production_s_floors(
     from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-    from opengwasdb.store import observed_maf_floor
+    from opengwasdb.store import largest_sample_size, observed_maf_floor
     from opengwasdb.store.observed_maf_floor import floor_text, grid_floors, release_floors
     from opengwasdb.store.open import open_store
     from opengwasdb.store_reader.hybrid import dense_component_path
@@ -462,6 +479,7 @@ def _assert_derives_production_s_floors(
             ids = [a.analysis_id for a in h.analyses]
             assert {a: floor_text(h.floors.get(i)) for i, a in enumerate(ids)} == applied
             assert h.floors == release_floors(older), workers
+            assert h.largest == _owners_largest(older), workers
             assert h.plans["corrected"].reference_n.of(lown) == 20_000, "the Overflow's N"
             dense_only = grid_floors(open_store(dense_component_path(older)), ids)
             assert dense_only.get(lown) == pytest.approx(0.4, abs=1e-3)
@@ -477,9 +495,12 @@ def _assert_derives_production_s_floors(
         for owner, name in ((observed_maf_floor, "release_floors"),
                             (observed_maf_floor, "grid_floors"),
                             (observed_maf_floor, "sequence_floors"),
-                            (driver, "derive_floors"), (driver, "_grid_floor_share"),
-                            (driver, "_overflow_floor_share")):
-            patched.setattr(owner, name, derived_again)
+                            (largest_sample_size, "grid_largest_sample_sizes"),
+                            (largest_sample_size, "sequence_largest_sample_sizes"),
+                            (driver, "release_values"), (driver, "_release_share"),
+                            (driver, "_grid_share"), (driver, "_overflow_share")):
+            patched.setattr(owner, name, derived_again, raising=owner is not driver)
+            patched.setattr(driver, name, derived_again, raising=False)
         result = driver.evaluate_planned_store(entry, protocol, driver.engine_revision())
         assert result, "fixture: the Store is evaluated"
         for change, word in (
@@ -487,6 +508,8 @@ def _assert_derives_production_s_floors(
             (lambda e: e["floors"].update(source="recorded"), "records no derived floors"),
             (lambda e: e["floors"].update(values=None), "records no derived floors"),
             (lambda e: e["floors"]["values"].reverse(), "not its Analyses' in their order"),
+            (lambda e: e.pop("largest"), "records no largest stored N"),
+            (lambda e: e["largest"]["values"].reverse(), "largest N are not its Analyses'"),
         ):
             tampered = copy.deepcopy(entry)
             change(tampered)
@@ -2838,6 +2861,7 @@ def _fake_plan(tmp_path: Path) -> tuple[dict, object]:
             "min_cor": 0.7, "thresh": 0.9, "approved": True,
             "inputs": input_digests(root, tmp_path / "genome.bytes"),
             "panel_digest": "p", "floors": {"source": "recorded", "values": []},
+            "largest": {"source": "derived", "values": []},
             "exclude": ["x1", "x2"],
             "forced": {"A": ["lown"]},
             "excluded": {"x1": "excluded by the protocol", "gone": "not completed"},
@@ -3166,6 +3190,7 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
             (lambda e: e.update(panel_digest="other"), "panel_digest"),
             (lambda e: e["floors"].update(source="derived"), "floors"),
             (lambda e: e["floors"]["values"][0].__setitem__(1, "0.01"), "floors"),
+            (lambda e: e["largest"]["values"][0].__setitem__(1, 1.0), "largest"),
             (lambda e: e["frozen"]["lown"].update(observed_maf_floor=0.5), "frozen"),
             (lambda e: e["frozen"]["even"]["reference_n"].update(corrected=1.0), "frozen"),
             (swap, "analyses"),

@@ -28,14 +28,12 @@ import errno
 import functools
 import hashlib
 import json
-import multiprocessing
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -137,12 +135,7 @@ from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.ld_panel_files import bound_panel_inputs
 from opengwasdb.store.grid_step import step_rows
-from opengwasdb.store.largest_sample_size import (
-    LargestSampleSizes,
-    grid_largest_sample_sizes,
-    larger_sample_sizes,
-    sequence_largest_sample_sizes,
-)
+from opengwasdb.store.largest_sample_size import LargestSampleSizes, larger_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
     FloorReader,
     ObservedMafFloors,
@@ -153,12 +146,14 @@ from opengwasdb.store.observed_maf_floor import (
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MISSING
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import require_joinable
 from opengwasdb.store_reader.hybrid import dense_component_path
 from opengwasdb.store_reader.identity import chromosome_rank
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.store_reader.stats import association_statistics
+from opengwasdb.store_reader.stored import sequence_arrays
 
 #: The two reference-N rules compared on identical holdouts: ``old``, every Analysis at its
 #: ``sample_size``; ``corrected``, an Analysis that keeps per-variant N at its largest
@@ -239,6 +234,8 @@ class Harness:
         self.store, self.dense, self.genome, self.bound = store, dense, genome, bound
         #: Processes a pass over the release splits across (`plan --workers`).
         self.workers = workers
+        #: Each Analysis's largest stored N over both components, by ``analysis_index``.
+        self.largest: dict[int, float] = {}
         self.hybrid = dense != Path(store.root)
         self.analyses, self.plans, self.floors = analyses, plans, floors
         #: Where the floors came from (`_floors`): ``recorded`` or ``derived``.
@@ -470,91 +467,163 @@ def _scaled(make_reader: BlockReaderFactory, c: float) -> BlockReaderFactory:
 
 
 #: Where a Store's floors came from: its build's record in `analyses.tsv` (#568), or derived
-#: from its stored frequencies (a release built before #568).
+#: from its stored frequencies (a release built before #568). No build records a largest N,
+#: so a Store's is always derived (`release_values`).
 FLOOR_SOURCES = ("recorded", "derived")
 
 
-def _grid_floor_share(
-    dense: str, ids: tuple[str, ...], share: int, workers: int
-) -> ObservedMafFloors:
-    """A Dense grid's floors over the ``share``-th of ``workers`` contiguous runs of its
-    bands (the owner's band, `step_rows`), so each worker reads its own shards: each
-    Analysis's smallest MAF of its cells with a usable frequency and a Z (`grid_floors`'
-    rule; a frequency without a Z floors nothing), accumulated by `FloorReader`. The shares
-    joined by `ObservedMafFloors.lower` are `grid_floors`'."""
+@dataclass(frozen=True)
+class _Share:
+    """One worker's share of a release's band pass: floors where they are derived, and each
+    Analysis's largest stored N by ``analysis_index``."""
+
+    floors: ObservedMafFloors | None
+    largest: dict[int, float]
+
+
+def _codes_held(least: np.ndarray, held: np.ndarray) -> np.ndarray:
+    """Per Analysis, its least `n` code and its largest held code (the missing code where it
+    holds none), side by side: all `LargestSampleSizes.add_codes` needs of a band to refuse
+    an unreadable code and keep the largest N, so it sees two codes an Analysis, not one a
+    cell."""
+    return np.concatenate([least, np.where(held == 0, N_MISSING, held).astype(least.dtype)])
+
+
+def _band_step(arrays: Any, width: int) -> int:
+    """The grid's band: the owner's step (`step_rows`), cut to whole inner chunks of rows, so
+    no chunk is decoded by two bands."""
+    inner = int(arrays["z"].chunks[0])
+    return max(inner, step_rows(width) // inner * inner)
+
+
+def _grid_share(
+    dense: str, ids: tuple[str, ...], floors_wanted: bool, share: int, workers: int
+) -> _Share:
+    """The ``share``-th of ``workers`` contiguous runs of a Dense grid's bands, read once:
+    where ``floors_wanted``, each Analysis's smallest MAF of its cells with a usable
+    frequency and a Z (`grid_floors`' rule, accumulated by `FloorReader`); and the band's
+    `n` codes at their declared columns, each column's least and largest held code given
+    to `LargestSampleSizes` (`grid_largest_sample_sizes`' answer, its codes refused as it
+    refuses them). The shares joined are those owners' answers."""
     store = open_store(dense)
-    where = f"the observed MAF floors of {store.path}"
-    reader = DenseGridReader.open(store.arrays(mode="r"), store.manifest.encoding,
-                                  source=where)
+    where = f"the band pass of {store.path}"
+    arrays, encoding = store.arrays(mode="r"), store.manifest.encoding
+    reader = DenseGridReader.open(arrays, encoding, source=where)
     width, total = reader.n_analyses, reader.n_variants
-    step = step_rows(width)
+    step = _band_step(arrays, width)
     bands = -(-total // step)
-    first, stop = bands * share // workers, bands * (share + 1) // workers
-    floors = FloorReader(ids)
-    for band in range(first, stop):
-        found = reader.inspect(
-            Cells.variants(np.arange(band * step, min((band + 1) * step, total), dtype=np.int64)),
-            expect_spaces=reader.spaces,
-        ).associations(where)
-        if found.eaf is None:
-            break
-        z, eaf = (np.asarray(a, dtype=np.float64).reshape(-1, width) for a in (found.z,
-                                                                             found.eaf))
-        floors.add_grid(np.where(np.isnan(z), np.nan, eaf))
-    return floors.floors()
+    floors = FloorReader(ids) if floors_wanted else None
+    largest = LargestSampleSizes(width)
+    declared, plane = encoding.n_grid, None
+    columns = np.empty(0, dtype=np.int64)
+    if declared is not None:
+        columns, plane = np.asarray(declared.analysis_index, np.int64), arrays[N_GRID_ARRAY]
+        if tuple(plane.shape)[1:] != (len(columns),):
+            raise ValueError(f"{where}: data.zarr/n has shape {tuple(plane.shape)}, not one "
+                             f"column per Analysis encoding.n_grid names ({len(columns)})")
+    for band in range(bands * share // workers, bands * (share + 1) // workers):
+        r0, r1 = band * step, min((band + 1) * step, total)
+        if floors is not None:
+            found = reader.inspect(Cells.variants(np.arange(r0, r1, dtype=np.int64)),
+                                   expect_spaces=reader.spaces).associations(where)
+            if found.eaf is not None:
+                z, eaf = (np.asarray(a, dtype=np.float64).reshape(-1, width)
+                          for a in (found.z, found.eaf))
+                floors.add_grid(np.where(np.isnan(z), np.nan, eaf))
+        if plane is not None:
+            codes = np.asarray(plane[r0:r1])
+            largest.add_codes(np.tile(columns, 2), _codes_held(
+                codes.min(axis=0), np.where(codes == N_MISSING, 0, codes).max(axis=0)),
+                f"{where}: data.zarr/n, rows {r0}-")
+    return _Share(None if floors is None else floors.floors(), largest.sizes())
 
 
-def _overflow_floor_share(
-    root: str, ids: tuple[str, ...], share: int, workers: int
-) -> tuple[ObservedMafFloors, dict[int, float]]:
-    """A Hybrid Overflow's floors (`sequence_floors`' rule, `FloorReader.add_observed`) and
-    largest N (`LargestSampleSizes.add`, as a completion's one decode reads it, #593) over
-    every ``workers``-th of its windows from ``share`` on: one decode gives both."""
-    reader = CsrReader.open(root, source=f"the observed MAF floors of {root}",
-                            requires_mask=False)
-    offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
-    floors = FloorReader(ids)
+def _overflow_share(
+    root: str, ids: tuple[str, ...], floors_wanted: bool, share: int, workers: int
+) -> _Share:
+    """A Hybrid Overflow's share, read once. Where ``floors_wanted``, every ``workers``-th
+    window from ``share`` on, decoded: its floors (`sequence_floors`' rule,
+    `FloorReader.add_observed`) and largest N (`LargestSampleSizes.add`, as a completion's
+    one decode reads it, #593). Otherwise the `n` plane alone, as codes, over the
+    ``share``-th contiguous run of its chunks, each Analysis's least and largest held code
+    there given to `LargestSampleSizes` (`sequence_largest_sample_sizes`' answer)."""
+    if floors_wanted:
+        reader = CsrReader.open(root, source=f"the band pass of {root}", requires_mask=False)
+        offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
+        floors = FloorReader(ids)
+        largest = LargestSampleSizes(len(offsets) - 1)
+        for k, window in enumerate(reader.windows()):
+            if k % workers != share:
+                continue
+            found = reader.read(window, expect_spaces=reader.spaces)
+            assert window.pos is not None
+            analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
+            if found.n is not None:
+                largest.add(analysis, found.n)
+            if found.eaf is not None:
+                floors.add_observed(analysis, found.z, found.eaf)
+        return _Share(floors.floors(), largest.sizes())
+    group = sequence_arrays(root)
+    if "n" not in group:
+        return _Share(None, {})
+    plane = group["n"]
+    offsets = np.asarray(group["offsets"][...], dtype=np.int64)
+    total = int(offsets[-1])
+    if int(plane.shape[0]) != total:
+        raise ValueError(f"{root}: data.zarr/ragged/n has {int(plane.shape[0])} cells but "
+                         f"offsets imply {total}")
     largest = LargestSampleSizes(len(offsets) - 1)
-    for k, window in enumerate(reader.windows()):
-        if k % workers != share:
-            continue
-        found = reader.read(window, expect_spaces=reader.spaces)
-        assert window.pos is not None
-        analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
-        if found.n is not None:
-            largest.add(analysis, found.n)
-        if found.eaf is not None:
-            floors.add_observed(analysis, found.z, found.eaf)
-    return floors.floors(), largest.sizes()
+    chunk = int(plane.chunks[0])
+    pieces = -(-total // chunk)
+    stop = min(pieces * (share + 1) // workers * chunk, total)
+    for start in range(pieces * share // workers * chunk, stop, 8 * chunk):
+        end = min(start + 8 * chunk, stop)
+        codes = np.asarray(plane[start:end])
+        first = int(np.searchsorted(offsets, start, side="right")) - 1
+        last = int(np.searchsorted(offsets, end - 1, side="right")) - 1
+        analyses = np.arange(first, last + 1, dtype=np.int64)
+        starts = np.maximum(offsets[analyses], start) - start
+        held = (np.minimum(offsets[analyses + 1], end) - start) > starts
+        analyses, starts = analyses[held], starts[held]
+        largest.add_codes(np.tile(analyses, 2), _codes_held(
+            np.minimum.reduceat(codes, starts),
+            np.maximum.reduceat(np.where(codes == N_MISSING, 0, codes), starts)),
+            f"{root}: data.zarr/ragged/n, cells {start}-")
+    return _Share(None, largest.sizes())
 
 
-def derive_floors(
-    root: Path, dense: Path, ids: Sequence[str], hybrid: bool, workers: int
-) -> tuple[ObservedMafFloors, dict[int, float] | None]:
-    """The floors of a release recording none (built before #568), as production derives
-    them: a Hybrid's each the lower of its Dense Component's grid floor and its Overflow's
-    (`release_floors`, `complete-hybrid`'s `_floors_to_derive` and ``also_observed``), a
-    Dense release's its grid's (`observed_maf_floor_of`). Read once, split over ``workers``
-    spawned processes by row band and Overflow window, the shares joined by the owner's
-    `ObservedMafFloors.lower`; with a Hybrid, the Overflow's largest N from the same decode
-    (None for a Dense release)."""
-    names = tuple(ids)
-    grid = [(_grid_floor_share, str(dense), names, k, workers) for k in range(workers)]
-    over = [(_overflow_floor_share, str(root), names, k, workers)
-            for k in range(workers)] if hybrid else []
-    if workers == 1:
-        done = [f(*a) for f, *a in (*grid, *over)]
-    else:
-        context = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
-            done = [r.result() for r in [pool.submit(f, *a) for f, *a in (*grid, *over)]]
-    shares = [*done[:workers], *(f for f, _ in done[workers:])]
-    floors = functools.reduce(ObservedMafFloors.lower, shares)
-    if not hybrid:
-        return floors, None
+def _release_share(shared: tuple[str, str, tuple[str, ...], bool, int, bool],
+                   item: tuple[str, int]) -> _Share:
+    root, dense, ids, floors_wanted, workers, _ = shared
+    part, share = item
+    if part == "grid":
+        return _grid_share(dense, ids, floors_wanted, share, workers)
+    return _overflow_share(root, ids, floors_wanted, share, workers)
+
+
+def release_values(
+    root: Path, dense: Path, ids: Sequence[str], hybrid: bool, floors_wanted: bool,
+    workers: int,
+) -> tuple[ObservedMafFloors | None, dict[int, float]]:
+    """A release's derived values, in one band pass split over ``workers`` forked processes
+    (`ordered_map`): each Analysis's largest stored N over both components
+    (`grid_largest_sample_sizes`, `sequence_largest_sample_sizes`, joined by
+    `larger_sample_sizes`) and, where ``floors_wanted`` (a release recording none, built
+    before #568), its floor as production derives it (`release_floors`: a Hybrid's the lower
+    of its grid's and its Overflow's, joined by `ObservedMafFloors.lower`). Each plane is
+    read once: the grid by contiguous runs of whole-chunk bands, the Overflow by window or
+    chunk run."""
+    items = [("grid", k) for k in range(workers)]
+    if hybrid:
+        items += [("overflow", k) for k in range(workers)]
+    shared = (str(root), str(dense), tuple(ids), floors_wanted, workers, hybrid)
+    shares = list(ordered_map(_release_share, items, workers, shared=shared))
+    floors = (functools.reduce(ObservedMafFloors.lower,
+                               [s.floors for s in shares if s.floors is not None])
+              if floors_wanted else None)
     largest: dict[int, float] = {}
-    for _, sizes in done[workers:]:
-        largest = larger_sample_sizes(largest, sizes)
+    for s in shares:
+        largest = larger_sample_sizes(largest, s.largest)
     return floors, largest
 
 
@@ -580,43 +649,68 @@ def planned_floors(
                                                                           strict=True)]))
 
 
+def planned_largest(
+    planned: Mapping[str, Any] | None, analyses: Sequence[Analysis], root: Path
+) -> dict[int, float]:
+    """The largest stored N a plan derived (``largest``: ``source`` ``derived`` and each
+    Analysis holding N with its largest, in ``analysis_index`` order), by
+    ``analysis_index``. Refused (`PlanRefused`) where the plan records none, or names an
+    Analysis the release does not hold, out of its order: it is never derived again after
+    the plan."""
+    values = None if planned is None else planned.get("values")
+    if planned is None or planned.get("source") != "derived" or values is None:
+        raise PlanRefused(f"{root}: the plan records no largest stored N: draw the plan again")
+    index = {a.analysis_id: i for i, a in enumerate(analyses)}
+    order = [index.get(str(name), -1) for name, _ in values]
+    if -1 in order or order != sorted(set(order)):
+        raise PlanRefused(f"{root}: the plan's largest N are not its Analyses' in their order")
+    return {i: float(n) for i, (_, n) in zip(order, values, strict=True)}
+
+
 @dataclass(frozen=True)
-class _ReleaseFloors:
+class _ReleaseValues:
     floors: ObservedMafFloors
-    source: str
-    overflow_largest: dict[int, float] | None
+    floor_source: str
+    largest: dict[int, float]
 
 
-def _floors(
+def _release_values(
     root: Path, dense: Path, analyses: Sequence[Analysis], hybrid: bool,
     planned: Mapping[str, Any] | None, derive: bool, workers: int,
-) -> _ReleaseFloors:
-    """Production's floors and their source (`FLOOR_SOURCES`): those the build recorded
-    (#568; a Hybrid's over both components), or, for a release recording none, those the
-    plan derived (`planned_floors`), never derived again after it; derived (`derive_floors`)
-    only where ``derive`` (drawing a plan, or a replay's own inputs). Never floored over a
-    Hybrid's Dense Component alone."""
+) -> _ReleaseValues:
+    """Production's floors and their source (`FLOOR_SOURCES`), and each Analysis's largest
+    stored N. The floors the build recorded (#568) are read; otherwise, and for the largest
+    N, the values are derived in one band pass (`release_values`) only where ``derive``
+    (drawing a plan, or a replay's own inputs), else read from the plan (``planned``, its
+    Store entry: `planned_floors`, `planned_largest`), never derived again after it. Never
+    floored over a Hybrid's Dense Component alone."""
     recorded = recorded_floors(analyses)
-    if recorded is not None:
-        return _ReleaseFloors(recorded, "recorded", None)
     if not derive:
-        return _ReleaseFloors(planned_floors(planned, analyses, root), "derived", None)
-    floors, largest = derive_floors(root, dense, [a.analysis_id for a in analyses], hybrid,
-                                    workers)
-    return _ReleaseFloors(floors, "derived", largest)
+        floors = (recorded if recorded is not None else planned_floors(
+            None if planned is None else planned.get("floors"), analyses, root))
+        largest = planned_largest(None if planned is None else planned.get("largest"),
+                                  analyses, root)
+        return _ReleaseValues(floors, "recorded" if recorded is not None else "derived",
+                              largest)
+    derived, largest = release_values(root, dense, [a.analysis_id for a in analyses], hybrid,
+                                      recorded is None, workers)
+    if recorded is not None:
+        return _ReleaseValues(recorded, "recorded", largest)
+    return _ReleaseValues(cast(ObservedMafFloors, derived), "derived", largest)
 
 
 @contextmanager
 def open_harness(
-    store: StoreInput, *, planned_floors: Mapping[str, Any] | None = None,
+    store: StoreInput, *, planned: Mapping[str, Any] | None = None,
     derive: bool = True, workers: int = 1,
 ) -> Iterator[Harness]:
     """``store`` opened as its production completion opens it. The genome is verified
     against the release, the panel is gated under its bound inputs, and each rule's
     `ScoringPlan` is read for the Analyses production imputes: the ancestry filter's, less
-    those named not imputed (`impute_set`, which refuses a name it cannot honour). A
-    release recording no floors has them derived over ``workers`` processes where
-    ``derive``, else read from the plan's ``planned_floors`` (`_floors`)."""
+    those named not imputed (`impute_set`, which refuses a name it cannot honour). Floors a
+    release does not record, and every largest N, are derived over ``workers`` processes
+    where ``derive``, else read from the plan's Store entry ``planned``
+    (`_release_values`)."""
     root = Path(store.root)
     release = open_store(root)
     if release.manifest.completion_state is not CompletionState.OBSERVED_ONLY:
@@ -635,11 +729,7 @@ def open_harness(
               else derive_impute_analysis_ids(rows, store.ancestry))
     completed = [(i, a) for i, a in enumerate(analyses)
                  if impute is None or a.analysis_id in impute]
-    found = _floors(root, dense, analyses, hybrid, planned_floors, derive, workers)
-    overflow = found.overflow_largest
-    if hybrid and overflow is None:
-        overflow = sequence_largest_sample_sizes(root)
-    largest = larger_sample_sizes(grid_largest_sample_sizes(source), overflow)
+    found = _release_values(root, dense, analyses, hybrid, planned, derive, workers)
     with ExitStack() as stack:
         genome = stack.enter_context(
             completion_genome(source.manifest, store.byte_genome, source=f"calibration {root}")
@@ -650,10 +740,12 @@ def open_harness(
         stack.enter_context(bound_panel_inputs(bound.inputs))
         plans = {
             "old": ScoringPlan.read(completed, bound.opened, found.floors, {}),
-            "corrected": ScoringPlan.read(completed, bound.opened, found.floors, largest),
+            "corrected": ScoringPlan.read(completed, bound.opened, found.floors, found.largest),
         }
-        yield Harness(store, dense, genome, bound, analyses, plans, found.floors, found.source,
-                      workers)
+        harness = Harness(store, dense, genome, bound, analyses, plans, found.floors,
+                          found.floor_source, workers)
+        harness.largest = found.largest
+        yield harness
 
 
 def _contiguous_runs(items: Sequence[str], parts: int) -> list[tuple[str, ...]]:
@@ -2481,6 +2573,9 @@ def make_plan_store(
         "panel_digest": harness.bound.opened.digest,
         "floors": {"source": harness.floor_source,
                    "values": [list(pair) for pair in harness.floors.texts()]},
+        "largest": {"source": "derived",
+                    "values": [[harness.analyses[i].analysis_id, n]
+                               for i, n in sorted(harness.largest.items())]},
         "exclude": sorted(rule.exclude),
         "forced": {k: list(v) for k, v in rule.forced.items()},
         **drawn, "frozen": frozen_metadata(harness, drawn["analyses"]),
@@ -2534,7 +2629,7 @@ def _verified(entry: Mapping[str, Any], protocol: Protocol) -> Iterator[Harness]
     """A plan's Store opened and verified against the plan (`verify_store`)."""
     label = entry["label"]
     rule = protocol.stores[label]
-    with open_harness(_store_input(label, entry, rule), planned_floors=entry.get("floors"),
+    with open_harness(_store_input(label, entry, rule), planned=entry,
                       derive=False) as harness:
         verify_store(harness, entry, rule, protocol, _store_no(protocol, label))
         harness.min_eligible = protocol.min_eligible
