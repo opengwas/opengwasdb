@@ -68,7 +68,12 @@ Where each decision comes from:
      (`completion_reference_n`: `filled_from`, `analyses`, `why`). The answer proof holds
      each filled value to the one SOURCE's row implies and permits nothing else. The
      reverse, a SOURCE recording the column and an Increment that does not, which would
-     have left the added rows blank, is refused by name.
+     have left the added rows blank, is refused by name. *Superseded in part, 17 December
+     2026 (ADR 0116's clarification of that date, #597):* the column's absence alone does
+     not show which rule SOURCE's completion applied (#579). For a kept `analysis_level`
+     Analysis the fill is the reference N under either rule; for a kept Analysis that keeps
+     per-variant N it is a recorded fill, not evidence of the rule, pending positive
+     evidence validated independently (#596), which opengwasdb does not check yet.
   2. *(§4, provenance)* `completion.not_imputed`, the Analyses a completion left
      Observed-Only by name (spec §12), is a sparse per-Analysis record like
      `sample_size.analyses`: each side's entries are carried. So is
