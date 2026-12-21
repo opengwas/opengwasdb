@@ -134,7 +134,6 @@ from opengwasdb.layouts.dense.complete import (
 from opengwasdb.model.analyses import Analysis, read_analysis_records
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.ld_panel_files import bound_panel_inputs
-from opengwasdb.store.grid_step import step_rows
 from opengwasdb.store.largest_sample_size import LargestSampleSizes, larger_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
     FloorReader,
@@ -489,52 +488,65 @@ def _codes_held(least: np.ndarray, held: np.ndarray) -> np.ndarray:
     return np.concatenate([least, np.where(held == 0, N_MISSING, held).astype(least.dtype)])
 
 
-def _band_step(arrays: Any, width: int) -> int:
-    """The grid's band: the owner's step (`step_rows`), cut to whole inner chunks of rows, so
-    no chunk is decoded by two bands."""
-    inner = int(arrays["z"].chunks[0])
-    return max(inner, step_rows(width) // inner * inner)
+def _shard_shape(plane: Any) -> tuple[int, ...]:
+    """A plane's shard shape, its chunk shape where it is not sharded."""
+    return tuple(int(s) for s in (plane.shards or plane.chunks))
 
 
-def _grid_share(
-    dense: str, ids: tuple[str, ...], floors_wanted: bool, share: int, workers: int
-) -> _Share:
-    """The ``share``-th of ``workers`` contiguous runs of a Dense grid's bands, read once:
-    where ``floors_wanted``, each Analysis's smallest MAF of its cells with a usable
-    frequency and a Z (`grid_floors`' rule, accumulated by `FloorReader`); and the band's
-    `n` codes at their declared columns, each column's least and largest held code given
-    to `LargestSampleSizes` (`grid_largest_sample_sizes`' answer, its codes refused as it
-    refuses them). The shares joined are those owners' answers."""
+def _grid_columns(plane: Any) -> int:
+    """The columns a grid read takes at a time: half a shard's, where that is whole inner
+    chunks, else a shard's. Chunks lie in a shard in Morton order, so a read of a shard's
+    rows by such a column block fetches only its own chunks, each once (OGS-00011's z: a
+    shard row's 349.7 MB stored read as 349.9 MB; by 5,000-row bands of every column,
+    518.9 MB)."""
+    shard, inner = int(_shard_shape(plane)[1]), int(plane.chunks[1])
+    return shard // 2 if (shard // 2) % inner == 0 and shard >= 2 * inner else shard
+
+
+def _grid_share(dense: str, ids: tuple[str, ...], floors_wanted: bool, shard: int) -> _Share:
+    """A Dense grid's ``shard``-th row of shards, each plane's chunks read once: where
+    ``floors_wanted``, its z and eaf by column block (`_grid_columns`), each Analysis's
+    smallest MAF of its cells with a usable frequency and a Z (`grid_floors`' rule, by
+    `FloorReader.add_grid`); and its `n` codes whole, each declared column's least and
+    largest held code given to `LargestSampleSizes` (`grid_largest_sample_sizes`' answer,
+    its codes refused as it refuses them). A column block's floors join the share's by
+    `FloorReader.add_cells`, which keeps a MAF as it is. The shares joined are those
+    owners' answers."""
     store = open_store(dense)
     where = f"the band pass of {store.path}"
     arrays, encoding = store.arrays(mode="r"), store.manifest.encoding
     reader = DenseGridReader.open(arrays, encoding, source=where)
     width, total = reader.n_analyses, reader.n_variants
-    step = _band_step(arrays, width)
-    bands = -(-total // step)
+    rows_per = _shard_shape(arrays["z"])[0]
+    r0, r1 = shard * rows_per, min((shard + 1) * rows_per, total)
+    rows = np.arange(r0, r1, dtype=np.int64)
     floors = FloorReader(ids) if floors_wanted else None
+    step = _grid_columns(arrays["z"])
+    for c0 in range(0, width, step) if floors is not None else ():
+        columns = np.arange(c0, min(c0 + step, width), dtype=np.int64)
+        found = reader.inspect(Cells.cross(rows, columns),
+                               expect_spaces=reader.spaces).associations(where)
+        if found.eaf is None:
+            break
+        # Cross reads come Analysis-major: each column's rows in turn.
+        z, eaf = (np.asarray(a, dtype=np.float64).reshape(len(columns), len(rows)).T
+                  for a in (found.z, found.eaf))
+        block = FloorReader([ids[i] for i in columns])
+        block.add_grid(np.where(np.isnan(z), np.nan, eaf))
+        lowest = block.lowest()
+        held = np.isfinite(lowest)
+        cast(FloorReader, floors).add_cells(columns[held], lowest[held])
     largest = LargestSampleSizes(width)
-    declared, plane = encoding.n_grid, None
-    columns = np.empty(0, dtype=np.int64)
+    declared = encoding.n_grid
     if declared is not None:
-        columns, plane = np.asarray(declared.analysis_index, np.int64), arrays[N_GRID_ARRAY]
-        if tuple(plane.shape)[1:] != (len(columns),):
+        named, plane = np.asarray(declared.analysis_index, np.int64), arrays[N_GRID_ARRAY]
+        if tuple(plane.shape)[1:] != (len(named),):
             raise ValueError(f"{where}: data.zarr/n has shape {tuple(plane.shape)}, not one "
-                             f"column per Analysis encoding.n_grid names ({len(columns)})")
-    for band in range(bands * share // workers, bands * (share + 1) // workers):
-        r0, r1 = band * step, min((band + 1) * step, total)
-        if floors is not None:
-            found = reader.inspect(Cells.variants(np.arange(r0, r1, dtype=np.int64)),
-                                   expect_spaces=reader.spaces).associations(where)
-            if found.eaf is not None:
-                z, eaf = (np.asarray(a, dtype=np.float64).reshape(-1, width)
-                          for a in (found.z, found.eaf))
-                floors.add_grid(np.where(np.isnan(z), np.nan, eaf))
-        if plane is not None:
-            codes = np.asarray(plane[r0:r1])
-            largest.add_codes(np.tile(columns, 2), _codes_held(
-                codes.min(axis=0), np.where(codes == N_MISSING, 0, codes).max(axis=0)),
-                f"{where}: data.zarr/n, rows {r0}-")
+                             f"column per Analysis encoding.n_grid names ({len(named)})")
+        codes = np.asarray(plane[r0:r1])
+        largest.add_codes(np.tile(named, 2), _codes_held(
+            codes.min(axis=0), np.where(codes == N_MISSING, 0, codes).max(axis=0)),
+            f"{where}: data.zarr/n, rows {r0}-")
     return _Share(None if floors is None else floors.floors(), largest.sizes())
 
 
@@ -592,13 +604,13 @@ def _overflow_share(
     return _Share(None, largest.sizes())
 
 
-def _release_share(shared: tuple[str, str, tuple[str, ...], bool, int, bool],
+def _release_share(shared: tuple[str, str, tuple[str, ...], bool, int],
                    item: tuple[str, int]) -> _Share:
-    root, dense, ids, floors_wanted, workers, _ = shared
+    root, dense, ids, floors_wanted, parts = shared
     part, share = item
     if part == "grid":
-        return _grid_share(dense, ids, floors_wanted, share, workers)
-    return _overflow_share(root, ids, floors_wanted, share, workers)
+        return _grid_share(dense, ids, floors_wanted, share)
+    return _overflow_share(root, ids, floors_wanted, share, parts)
 
 
 def release_values(
@@ -610,13 +622,16 @@ def release_values(
     (`grid_largest_sample_sizes`, `sequence_largest_sample_sizes`, joined by
     `larger_sample_sizes`) and, where ``floors_wanted`` (a release recording none, built
     before #568), its floor as production derives it (`release_floors`: a Hybrid's the lower
-    of its grid's and its Overflow's, joined by `ObservedMafFloors.lower`). Each plane is
-    read once: the grid by contiguous runs of whole-chunk bands, the Overflow by window or
-    chunk run."""
-    items = [("grid", k) for k in range(workers)]
-    if hybrid:
-        items += [("overflow", k) for k in range(workers)]
-    shared = (str(root), str(dense), tuple(ids), floors_wanted, workers, hybrid)
+    of its grid's and its Overflow's, joined by `ObservedMafFloors.lower`). The grid's
+    planes are read once, by row of shards (`_grid_share`); the Overflow by the owner's
+    windows where floors are derived, else its `n` plane once, by chunk run
+    (`_overflow_share`)."""
+    grid = open_store(dense).arrays(mode="r")["z"]
+    shards = -(-int(grid.shape[0]) // _shard_shape(grid)[0])
+    # The Overflow's shares first, so the longest work starts first.
+    parts = 4 * workers if hybrid else 0
+    items = [("overflow", k) for k in range(parts)] + [("grid", k) for k in range(shards)]
+    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts)
     shares = list(ordered_map(_release_share, items, workers, shared=shared))
     floors = (functools.reduce(ObservedMafFloors.lower,
                                [s.floors for s in shares if s.floors is not None])

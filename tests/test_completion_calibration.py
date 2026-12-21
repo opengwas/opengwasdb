@@ -440,6 +440,36 @@ def _owners_largest(release: Path) -> dict[int, float]:
         release))), sequence_largest_sample_sizes(release))
 
 
+def _assert_grid_shares_are_grid_floors(tmp_path: Path) -> None:
+    """On a Dense grid whose every Analysis floors at its own row, with a frequency without
+    a Z, the band pass's grid shares (as cut by the caller) joined are `grid_floors`'."""
+    import functools
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.layouts.dense.build import NormalisedAssociation
+    from opengwasdb.store.observed_maf_floor import grid_floors
+    from opengwasdb.store.open import open_store
+    from opengwasdb.variants import CanonicalVariant
+    from tests.dense_sources import build_dense_from_records
+
+    rows, ids = 8, [f"a{k}" for k in range(5)]
+    records = [
+        NormalisedAssociation(analysis_id=a, variant=CanonicalVariant("1", r + 1, "A", "G"),
+                              z=1.0, se=0.2,
+                              eaf=0.02 * (k + 1) + 0.01 * r if r == (2 * k + 1) % rows
+                              else 0.45 - 0.01 * k)
+        for k, a in enumerate(ids) for r in range(rows) if (k, r) != (4, 0)
+    ]
+    path = build_dense_from_records(records, tmp_path / "floored.opengwasdb",
+                                    store_id="floored", release_id="floored-v1",
+                                    reference_assembly="GRCh38", chunk_shape=(2, 2)).output_path
+    owners = grid_floors(open_store(path), ids)
+    assert len(set(owners.texts())) == len(ids), f"fixture: floors {owners.texts()}"
+    shares = [driver._grid_share(str(path), tuple(ids), True, k) for k in range(-(-rows // 3))]
+    joined = functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares if s.floors])
+    assert joined == owners, (joined.texts(), owners.texts())
+
+
 def _assert_derives_production_s_floors(
     genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -485,6 +515,14 @@ def _assert_derives_production_s_floors(
             assert dense_only.get(lown) == pytest.approx(0.4, abs=1e-3)
             assert h.floors.of(lown) < dense_only.of(lown)
             entry = {**driver.make_plan_store(h, rule, protocol, 1), "approved": True}
+    with monkeypatch.context() as cut:
+        # Shards of 3 rows read 2 columns at a time: rows split, every block reshaped.
+        cut.setattr(driver, "_shard_shape", lambda plane: (3, 4))
+        cut.setattr(driver, "_grid_columns", lambda plane: 2)
+        with driver.open_harness(store, workers=2) as h:
+            assert h.floors == release_floors(older), "by row of shards and column block"
+            assert h.largest == _owners_largest(older), "by row of shards"
+        _assert_grid_shares_are_grid_floors(tmp_path)
     assert entry["floors"]["source"] == "derived"
     assert dict(entry["floors"]["values"]) == applied
 
