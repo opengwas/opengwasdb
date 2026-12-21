@@ -910,8 +910,12 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
    inherited, the exception tables are streamed as the Dense one is, and the exact-`eaf`
    check of the added rows runs in the windows that read them. Differences are gathered
    per Analysis and named as before, in the same order. The answer proof's walks (two, or
-   four for an add) each run whole in their own forked worker, at once, as many as memory
-   holds at 43 GB a walk. The `--n-workers` default is every usable CPU.
+   four for an add) are independent Store Reader walks, each building its own question set:
+   in forked workers at once where memory holds them, else one at a time in the process.
+   A walk is not banded: on OGS-00011 one held ~78 GB walking and 150 GB handing its
+   answers back, and its answers 47 GB in the parent, so under the 200 GB a run may hold
+   they go one at a time (45 min for the spliced release asked SOURCE's questions). The
+   `--n-workers` default is every usable CPU.
 2. **The answer proof, by projection.** Questions are posed by `analysis_id` and ALID, never
    by index. Each answer is projected before anything is compared:
    - **Projection happens before any truncation.** A question with a limit, such as a global
