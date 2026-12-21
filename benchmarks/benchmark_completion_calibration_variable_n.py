@@ -38,7 +38,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import numpy as np
 from ogquery.associations.dense_n import DenseNGrid
@@ -233,9 +233,13 @@ class Harness:
     def __init__(
         self, store: StoreInput, dense: Path, genome: CompletionGenome, bound: BoundPanel,
         analyses: list[Analysis], plans: dict[str, ScoringPlan], floors: ObservedMafFloors,
-        floor_source: str, workers: int = 1,
+        floor_source: str, workers: int = 1, blocks: PanelBlocks | None = None,
     ) -> None:
         self.store, self.dense, self.genome, self.bound = store, dense, genome, bound
+        self.blocks = blocks if blocks is not None else PanelBlocks(store, genome, bound)
+        #: By block, each Analysis's peak |z| there where the plan's floors were derived,
+        #: from the floors' own read of `z` (`release_values`): what `observed_peaks` gives.
+        self.peak_table: dict[str, BlockPeaks] | None = None
         #: Processes a pass over the release splits across (`plan --workers`).
         self.workers = workers
         #: Each Analysis's largest stored N over both components, by ``analysis_index``.
@@ -247,10 +251,6 @@ class Harness:
         self._index = {a.analysis_id: i for i, a in enumerate(analyses)}
         #: Pairs with fewer eligible rows are not held out (protocol §5); a plan may set it.
         self.min_eligible = MIN_ELIGIBLE
-        self._chromosomes: dict[str, tuple[dict[str, LDBlock], dict[str, frozenset[str]]]] = {}
-        #: By block, each selected Analysis's rows with stored N of their own (None: no
-        #: stored N to require), read once a holdout needs them (`_own_n`).
-        self._own_n: dict[str, dict[int, np.ndarray | None]] = {}
         self._fillable: dict[str, np.ndarray] = {}
 
     def analysis_index(self, analysis_id: str) -> int:
@@ -261,27 +261,10 @@ class Harness:
 
     def block_ids(self) -> list[str]:
         """Every block the gated panel declares, in chromosome order."""
-        ld, anc, opened = self.store.ld_dir, self.store.ancestry, self.bound.opened
-        return [
-            f"{chrom}/{table.stem}"
-            for chrom in panel_chromosomes(ld, anc, opened)
-            for table in panel_tables(ld, anc, chrom, opened)
-        ]
+        return self.blocks.block_ids()
 
     def _chromosome(self, chrom: str) -> tuple[dict[str, LDBlock], dict[str, frozenset[str]]]:
-        """A chromosome's blocks keyed as production keys them, and the variants each cedes
-        to the next (`ceded_at_end`, over the whole chromosome as the planner does)."""
-        if chrom not in self._chromosomes:
-            ld = Path(self.store.ld_dir)
-            with open_panel_indel_reference(ld / self.store.ancestry) as indels:
-                blocks = list(cpra_blocks(
-                    None, ld, self.store.ancestry, chrom, self.genome.handle,
-                    indel_reference=indels, panel=self.bound.opened,
-                ))
-            self._chromosomes[chrom] = (
-                {b.block_id: b for b in blocks}, dict(ceded_at_end(blocks))
-            )
-        return self._chromosomes[chrom]
+        return self.blocks.chromosome(chrom)
 
     def chromosome_block_ids(self, chrom: str) -> list[str]:
         """Every block of one chromosome, as production keys them."""
@@ -364,18 +347,27 @@ class Harness:
         self, analysis_ids: Sequence[str], block_ids: Sequence[str]
     ) -> dict[str, dict[str, float]]:
         """Each Analysis's largest observed |z| in each block, for the signal stratum
-        (protocol §5): one read of every block named, of the `z` plane alone at the
-        Analyses' columns (`_block_peaks`), and no fit. The blocks are split into contiguous
-        runs across the harness's workers (`ordered_map`'s forked pool), and the peaks
-        joined in block order, so the result is the one process's."""
+        (protocol §5), and no fit. Where the plan derived floors, from their own read of
+        `z` (`peak_table`); otherwise the `z` plane alone, at the Analyses' columns and the
+        blocks' rows grouped by source band (`read_peaks`), so a chunk blocks share is
+        fetched once. Joined in block order, the one process's result."""
         index = {a: self.analysis_index(a) for a in analysis_ids}
+        table = self.peak_table
+        if table is not None and all(b in table for b in block_ids):
+            found = {b: table[b].at(list(index.values())) for b in block_ids}
+        else:
+            found = read_peaks(self, list(block_ids),
+                               np.asarray(list(index.values()), dtype=np.int64))
         peaks: dict[str, dict[str, float]] = {a: {} for a in analysis_ids}
-        runs = _contiguous_runs(list(block_ids), 4 * self.workers)
-        for found in ordered_map(_block_peaks, runs, self.workers, shared=(self, index)):
-            for block_id, block_peaks in found:
-                for analysis_id, peak in block_peaks.items():
+        for block_id in block_ids:
+            for analysis_id, peak in zip(index, found[block_id].peaks(), strict=True):
+                if peak is not None:
                     peaks[analysis_id][block_id] = peak
         return peaks
+
+    def block_rows(self, block_ids: Sequence[str]) -> dict[str, np.ndarray]:
+        """Each block's grid rows, matched as the completion's reader matches them."""
+        return block_rows(self.blocks, self.dense, block_ids, self.workers)
 
     def _run(
         self, block: LDBlock, ceded: frozenset[str], selected: list[int], rule: str,
@@ -439,6 +431,81 @@ class Harness:
                 raise ValueError(f"LD block {block.block_id}: {unread} never reached the reader")
         run.result = result
         return run
+
+
+class PanelBlocks:
+    """The gated panel's blocks, each chromosome's loaded once a process (`chromosome`)."""
+
+    def __init__(self, store: StoreInput, genome: CompletionGenome, bound: BoundPanel) -> None:
+        self.store, self.genome, self.bound = store, genome, bound
+        self._chromosomes: dict[str, tuple[dict[str, LDBlock], dict[str, frozenset[str]]]] = {}
+
+    def block_ids(self) -> list[str]:
+        """Every block the gated panel declares, in chromosome order."""
+        ld, anc, opened = self.store.ld_dir, self.store.ancestry, self.bound.opened
+        return [
+            f"{chrom}/{table.stem}"
+            for chrom in panel_chromosomes(ld, anc, opened)
+            for table in panel_tables(ld, anc, chrom, opened)
+        ]
+
+    def chromosome(self, chrom: str) -> tuple[dict[str, LDBlock], dict[str, frozenset[str]]]:
+        """A chromosome's blocks keyed as production keys them, and the variants each cedes
+        to the next (`ceded_at_end`, over the whole chromosome as the planner does)."""
+        if chrom not in self._chromosomes:
+            ld = Path(self.store.ld_dir)
+            with open_panel_indel_reference(ld / self.store.ancestry) as indels:
+                blocks = list(cpra_blocks(
+                    None, ld, self.store.ancestry, chrom, self.genome.handle,
+                    indel_reference=indels, panel=self.bound.opened,
+                ))
+            self._chromosomes[chrom] = (
+                {b.block_id: b for b in blocks}, dict(ceded_at_end(blocks))
+            )
+        return self._chromosomes[chrom]
+
+    def block(self, block_id: str) -> LDBlock:
+        return self.chromosome(block_id.split("/", 1)[0])[0][block_id]
+
+
+@dataclass(frozen=True)
+class BlockPeaks:
+    """A block's peak |z| per Analysis column: whether any of its rows holds a finite Z,
+    and the largest |z| of them, NaN ignored (`np.fmax`)."""
+
+    finite: np.ndarray
+    largest: np.ndarray
+
+    @classmethod
+    def of(cls, z: np.ndarray, axis: int) -> BlockPeaks:
+        """Over ``axis`` of a read of |z|: a block's rows, or its rows in one band."""
+        return cls(np.isfinite(z).any(axis=axis), np.fmax.reduce(z, axis=axis))
+
+    @classmethod
+    def none(cls, width: int) -> BlockPeaks:
+        return cls(np.zeros(width, dtype=bool), np.full(width, np.nan))
+
+    def join(self, other: BlockPeaks) -> BlockPeaks:
+        """The peaks over both reads' rows: a block's bands joined."""
+        return BlockPeaks(self.finite | other.finite, np.fmax(self.largest, other.largest))
+
+    def at(self, columns: Sequence[int]) -> BlockPeaks:
+        return BlockPeaks(self.finite[columns], self.largest[columns])
+
+    def peaks(self) -> list[float | None]:
+        """Each column's peak, None where the block holds no finite Z of it: the largest
+        |z| over the block's rows, as `np.nanmax` of them gives it."""
+        return [float(v) if f else None for f, v in zip(self.finite, self.largest,
+                                                         strict=True)]
+
+
+def _joined(found: Iterable[Iterable[tuple[str, BlockPeaks]]]) -> dict[str, BlockPeaks]:
+    """Each block's band peaks joined (`BlockPeaks.join`)."""
+    out: dict[str, BlockPeaks] = {}
+    for part in found:
+        for block_id, peaks in part:
+            out[block_id] = out[block_id].join(peaks) if block_id in out else peaks
+    return out
 
 
 @dataclass(frozen=True)
@@ -597,6 +664,9 @@ class _Share:
 
     floors: ObservedMafFloors | None
     largest: dict[int, float]
+    #: Each block's peaks of every Analysis in the share's bands, where floors are derived
+    #: with the blocks' rows (`_grid_share`).
+    peaks: tuple[tuple[str, BlockPeaks], ...] = ()
 
 
 def _codes_held(least: np.ndarray, held: np.ndarray) -> np.ndarray:
@@ -624,13 +694,16 @@ def _band_rows(plane: Any, width: int) -> int:
     return int(min(shard, chunks * inner))
 
 
-def _grid_share(dense: str, ids: tuple[str, ...], floors_wanted: bool, shard: int) -> _Share:
+def _grid_share(dense: str, ids: tuple[str, ...], floors_wanted: bool, shard: int,
+                pieces: Sequence[tuple[str, np.ndarray]] = ()) -> _Share:
     """A Dense grid's ``shard``-th row of shards, read by band (`_band_rows`), each chunk
     once: where ``floors_wanted``, each Analysis's smallest MAF of its cells with a usable
     frequency and a Z (`grid_floors`' rule, by `FloorReader.add_grid`); and its `n` codes
     at their declared columns, each column's least and largest held code given to
     `LargestSampleSizes` (`grid_largest_sample_sizes`' answer, its codes refused as it
-    refuses them). The shares joined are those owners' answers."""
+    refuses them). The shares joined are those owners' answers. ``pieces``, each block's
+    rows in this row of shards, are given their peaks of every Analysis from the floors'
+    own read of `z` (`BlockPeaks`), which no peak pass reads again."""
     store = open_store(dense)
     where = f"the band pass of {store.path}"
     arrays, encoding = store.arrays(mode="r"), store.manifest.encoding
@@ -647,17 +720,23 @@ def _grid_share(dense: str, ids: tuple[str, ...], floors_wanted: bool, shard: in
         if tuple(plane.shape)[1:] != (len(named),):
             raise ValueError(f"{where}: data.zarr/n has shape {tuple(plane.shape)}, not one "
                              f"column per Analysis encoding.n_grid names ({len(named)})")
+    peaks: list[tuple[str, BlockPeaks]] = []
     if floors is not None:
         step = _band_rows(arrays["z"], width)
         for r0 in range(first, stop, step):
-            found = reader.inspect(
-                Cells.variants(np.arange(r0, min(r0 + step, stop), dtype=np.int64)),
-                expect_spaces=reader.spaces).associations(where)
-            if found.eaf is None:
+            r1 = min(r0 + step, stop)
+            found = reader.inspect(Cells.variants(np.arange(r0, r1, dtype=np.int64)),
+                                   expect_spaces=reader.spaces).associations(where)
+            z = np.asarray(found.z, dtype=np.float64).reshape(-1, width)
+            for block_id, rows in pieces:
+                held = rows[(rows >= r0) & (rows < r1)]
+                if len(held):
+                    peaks.append((block_id, BlockPeaks.of(np.abs(z[held - r0]), axis=0)))
+            if found.eaf is not None:
+                eaf = np.asarray(found.eaf, dtype=np.float64).reshape(-1, width)
+                floors.add_grid(np.where(np.isnan(z), np.nan, eaf))
+            elif not pieces:
                 break
-            z, eaf = (np.asarray(a, dtype=np.float64).reshape(-1, width)
-                      for a in (found.z, found.eaf))
-            floors.add_grid(np.where(np.isnan(z), np.nan, eaf))
     if plane is not None:
         step = _band_rows(plane, len(named))
         for r0 in range(first, stop, step):
@@ -665,7 +744,7 @@ def _grid_share(dense: str, ids: tuple[str, ...], floors_wanted: bool, shard: in
             largest.add_codes(np.tile(named, 2), _codes_held(
                 codes.min(axis=0), np.where(codes == N_MISSING, 0, codes).max(axis=0)),
                 f"{where}: data.zarr/n, rows {r0}-")
-    return _Share(None if floors is None else floors.floors(), largest.sizes())
+    return _Share(None if floors is None else floors.floors(), largest.sizes(), tuple(peaks))
 
 
 def _overflow_share(
@@ -722,19 +801,22 @@ def _overflow_share(
     return _Share(None, largest.sizes())
 
 
-def _release_share(shared: tuple[str, str, tuple[str, ...], bool, int],
-                   item: tuple[str, int]) -> _Share:
-    root, dense, ids, floors_wanted, parts = shared
+def _release_share(
+    shared: tuple[str, str, tuple[str, ...], bool, int,
+                  Mapping[int, list[tuple[str, np.ndarray]]]],
+    item: tuple[str, int],
+) -> _Share:
+    root, dense, ids, floors_wanted, parts, pieces = shared
     part, share = item
     if part == "grid":
-        return _grid_share(dense, ids, floors_wanted, share)
+        return _grid_share(dense, ids, floors_wanted, share, pieces.get(share, ()))
     return _overflow_share(root, ids, floors_wanted, share, parts)
 
 
 def release_values(
     root: Path, dense: Path, ids: Sequence[str], hybrid: bool, floors_wanted: bool,
-    workers: int,
-) -> tuple[ObservedMafFloors | None, dict[int, float]]:
+    workers: int, block_rows: Mapping[str, np.ndarray] | None = None,
+) -> tuple[ObservedMafFloors | None, dict[int, float], dict[str, BlockPeaks] | None]:
     """A release's derived values, in one band pass split over ``workers`` forked processes
     (`ordered_map`): each Analysis's largest stored N over both components
     (`grid_largest_sample_sizes`, `sequence_largest_sample_sizes`, joined by
@@ -743,13 +825,16 @@ def release_values(
     of its grid's and its Overflow's, joined by `ObservedMafFloors.lower`). The grid's
     planes are read once, by row of shards in Morton-aligned bands (`_grid_share`); the
     Overflow by the owner's windows where floors are derived, else its `n` plane once, by
-    chunk run (`_overflow_share`)."""
+    chunk run (`_overflow_share`). Where floors are derived with ``block_rows``, each
+    block's peaks of every Analysis come from the same read of `z` (`BlockPeaks`)."""
     grid = open_store(dense).arrays(mode="r")["z"]
     shards = -(-int(grid.shape[0]) // _shard_shape(grid)[0])
+    peaks_wanted = floors_wanted and block_rows is not None
+    pieces = by_band(block_rows, _shard_shape(grid)[0]) if peaks_wanted and block_rows else {}
     # The Overflow's shares first, so the longest work starts first.
     parts = 4 * workers if hybrid else 0
     items = [("overflow", k) for k in range(parts)] + [("grid", k) for k in range(shards)]
-    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts)
+    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts, pieces)
     shares = list(ordered_map(_release_share, items, workers, shared=shared))
     floors = (functools.reduce(ObservedMafFloors.lower,
                                [s.floors for s in shares if s.floors is not None])
@@ -757,7 +842,10 @@ def release_values(
     largest: dict[int, float] = {}
     for s in shares:
         largest = larger_sample_sizes(largest, s.largest)
-    return floors, largest
+    if not peaks_wanted or block_rows is None:
+        return floors, largest, None
+    found = _joined(s.peaks for s in shares)
+    return floors, largest, {b: found.get(b, BlockPeaks.none(len(ids))) for b in block_rows}
 
 
 def planned_floors(
@@ -805,18 +893,22 @@ class _ReleaseValues:
     floors: ObservedMafFloors
     floor_source: str
     largest: dict[int, float]
+    #: Each block's peaks, from the derived floors' read of `z` (`release_values`).
+    peaks: dict[str, BlockPeaks] | None = None
 
 
 def _release_values(
     root: Path, dense: Path, analyses: Sequence[Analysis], hybrid: bool,
     planned: Mapping[str, Any] | None, derive: bool, workers: int,
+    block_rows: Callable[[], Mapping[str, np.ndarray]] | None = None,
 ) -> _ReleaseValues:
     """Production's floors and their source (`FLOOR_SOURCES`), and each Analysis's largest
     stored N. The floors the build recorded (#568) are read; otherwise, and for the largest
     N, the values are derived in one band pass (`release_values`) only where ``derive``
     (drawing a plan, or a replay's own inputs), else read from the plan (``planned``, its
     Store entry: `planned_floors`, `planned_largest`), never derived again after it. Never
-    floored over a Hybrid's Dense Component alone."""
+    floored over a Hybrid's Dense Component alone. Floors derived take the blocks' peaks
+    from the same read of `z` (``block_rows``, asked for only then)."""
     recorded = recorded_floors(analyses)
     if not derive:
         floors = (recorded if recorded is not None else planned_floors(
@@ -825,11 +917,12 @@ def _release_values(
                                   analyses, root)
         return _ReleaseValues(floors, "recorded" if recorded is not None else "derived",
                               largest)
-    derived, largest = release_values(root, dense, [a.analysis_id for a in analyses], hybrid,
-                                      recorded is None, workers)
+    rows = block_rows() if recorded is None and block_rows is not None else None
+    derived, largest, peaks = release_values(root, dense, [a.analysis_id for a in analyses],
+                                             hybrid, recorded is None, workers, rows)
     if recorded is not None:
         return _ReleaseValues(recorded, "recorded", largest)
-    return _ReleaseValues(cast(ObservedMafFloors, derived), "derived", largest)
+    return _ReleaseValues(cast(ObservedMafFloors, derived), "derived", largest, peaks)
 
 
 @contextmanager
@@ -862,7 +955,6 @@ def open_harness(
               else derive_impute_analysis_ids(rows, store.ancestry))
     completed = [(i, a) for i, a in enumerate(analyses)
                  if impute is None or a.analysis_id in impute]
-    found = _release_values(root, dense, analyses, hybrid, planned, derive, workers)
     with ExitStack() as stack:
         genome = stack.enter_context(
             completion_genome(source.manifest, store.byte_genome, source=f"calibration {root}")
@@ -871,13 +963,18 @@ def open_harness(
             raise ValueError(f"{root}: the harness reads 0.4.0 releases only")
         bound = bound_cpra_panel(store.ld_dir, store.ancestry, genome.handle)
         stack.enter_context(bound_panel_inputs(bound.inputs))
+        blocks = PanelBlocks(store, genome, bound)
+        found = _release_values(
+            root, dense, analyses, hybrid, planned, derive, workers,
+            lambda: block_rows(blocks, dense, blocks.block_ids(), workers))
         plans = {
             "old": ScoringPlan.read(completed, bound.opened, found.floors, {}),
             "corrected": ScoringPlan.read(completed, bound.opened, found.floors, found.largest),
         }
         harness = Harness(store, dense, genome, bound, analyses, plans, found.floors,
-                          found.floor_source, workers)
+                          found.floor_source, workers, blocks)
         harness.largest = found.largest
+        harness.peak_table = found.peaks
         yield harness
 
 
@@ -888,7 +985,10 @@ def _workers(args: argparse.Namespace) -> int:
     return int(args.workers)
 
 
-def _contiguous_runs(items: Sequence[str], parts: int) -> list[tuple[str, ...]]:
+_T = TypeVar("_T")
+
+
+def _contiguous_runs(items: Sequence[_T], parts: int) -> list[tuple[_T, ...]]:
     """``items`` cut, in order, into at most ``parts`` contiguous runs of near-equal size:
     a worker's blocks lie together in the genome, and so in the grid's rows."""
     count = max(1, min(parts, len(items)))
@@ -911,28 +1011,73 @@ def _z_reader(dense: Path) -> tuple[OpenGWASDBStore, DenseGridReader]:
     return _Z_READERS[key]
 
 
-def _block_peaks(
-    shared: tuple[Harness, Mapping[str, int]], block_ids: Sequence[str]
-) -> list[tuple[str, dict[str, float]]]:
-    """Each block's peak |z| of each Analysis with an observed Z there: the block's rows
-    matched to the grid as the completion's reader matches them (`_match_source_rows`),
-    and the `z` plane alone read at those rows and the Analyses' columns
-    (`DenseGridReader.z`), where the completion's reader decodes every plane."""
-    harness, index = shared
-    store, reader = _z_reader(harness.dense)
-    columns = np.asarray(list(index.values()), dtype=np.int64)
+def _matched_rows(
+    shared: tuple[PanelBlocks, Path], block_ids: Sequence[str]
+) -> list[tuple[str, np.ndarray]]:
+    """Each block's grid rows, matched as the completion's reader matches them
+    (`_match_source_rows`)."""
+    blocks, dense = shared
+    store, _ = _z_reader(dense)
+    return [(b, np.asarray(_match_source_rows(store, blocks.block(b).alids)[1],
+                           dtype=np.int64)) for b in block_ids]
+
+
+def block_rows(
+    blocks: PanelBlocks, dense: Path, block_ids: Sequence[str], workers: int
+) -> dict[str, np.ndarray]:
+    """Each of ``block_ids``' grid rows (`_matched_rows`), its blocks split into contiguous
+    runs across ``workers`` forked processes (`ordered_map`), loaded first in this one."""
+    for block_id in block_ids:  # loaded here once, so no worker loads them again
+        blocks.block(block_id)
+    runs = _contiguous_runs(list(block_ids), 4 * workers)
+    return {b: rows for found in ordered_map(_matched_rows, runs, workers,
+                                             shared=(blocks, dense))
+            for b, rows in found}
+
+
+def by_band(
+    rows: Mapping[str, np.ndarray], band: int
+) -> dict[int, list[tuple[str, np.ndarray]]]:
+    """Each block's rows cut at the grid's bands of ``band`` rows, by band index: what a
+    read of one band gives each block."""
+    out: dict[int, list[tuple[str, np.ndarray]]] = {}
+    for block_id, found in rows.items():
+        bands = found // band
+        for k in np.unique(bands).tolist():
+            out.setdefault(int(k), []).append((block_id, found[bands == k]))
+    return out
+
+
+def read_peaks(
+    harness: Harness, block_ids: list[str], columns: np.ndarray
+) -> dict[str, BlockPeaks]:
+    """Each block's peaks at ``columns``: its rows grouped by the grid's shard rows
+    (`by_band`), each band's `z` read once at the rows any block takes of it
+    (`_band_peaks`), the bands split across the harness's workers in contiguous runs and
+    each block's bands joined. A block with no row has none."""
+    store, _ = _z_reader(harness.dense)
+    band = _shard_shape(store.arrays(mode="r")["z"])[0]
+    bands = sorted(by_band(harness.block_rows(block_ids), band).items())
+    runs = _contiguous_runs(bands, 4 * harness.workers)
+    found = _joined(ordered_map(_band_peaks, runs, harness.workers,
+                                shared=(harness.dense, columns)))
+    return {b: found.get(b, BlockPeaks.none(len(columns))) for b in block_ids}
+
+
+def _band_peaks(
+    shared: tuple[Path, np.ndarray],
+    bands: Sequence[tuple[int, list[tuple[str, np.ndarray]]]],
+) -> list[tuple[str, BlockPeaks]]:
+    """Each band's |z| read once, of the `z` plane alone (`DenseGridReader.z`) at the
+    ``columns`` and every row a block takes of the band, and each block's peaks there."""
+    dense, columns = shared
+    _, reader = _z_reader(dense)
     out = []
-    for block_id in block_ids:
-        block = harness._chromosome(block_id.split("/", 1)[0])[0][block_id]
-        _, rows = _match_source_rows(store, block.alids)
-        found: dict[str, float] = {}
-        if rows:
-            z = np.abs(reader.z(Cells.cross(np.asarray(rows, dtype=np.int64), columns),
-                                expect_spaces=reader.spaces).reshape(len(columns), len(rows)))
-            for k, analysis_id in enumerate(index):
-                if np.isfinite(z[k]).any():
-                    found[analysis_id] = float(np.nanmax(z[k]))
-        out.append((block_id, found))
+    for _, pieces in bands:
+        rows = np.unique(np.concatenate([r for _, r in pieces]))
+        z = np.abs(reader.z(Cells.cross(rows, columns), expect_spaces=reader.spaces)
+                   .reshape(len(columns), len(rows)))
+        out += [(b, BlockPeaks.of(z[:, np.searchsorted(rows, r)], axis=1)) for b, r in pieces]
     return out
 
 
@@ -1782,10 +1927,10 @@ def gate_sensitivity(
     done = harness.fit_all([Fit(tuple(ids), b, "corrected", None, c)
                             for c in scales for b in block_ids])
     r: dict[float, dict[tuple[str, int], float | None]] = {}
-    for k, c in enumerate(scales):
+    for j, c in enumerate(scales):
         r[c] = {
             (run.block.block_id, q.analysis_index): q.pearson_r
-            for run in done[k * len(block_ids):(k + 1) * len(block_ids)]
+            for run in done[j * len(block_ids):(j + 1) * len(block_ids)]
             for q in run.result.quality_rows
         }
 

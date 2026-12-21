@@ -1296,9 +1296,12 @@ no regression or correlation: `constant` reads equality from the values, since r
 leaves 240 copies of 0.1 a std of 1.4e-17. A block that did not load, an
 empty result (its eigensystem did not load) or a selected Analysis without a completion
 row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
-are counted with their reason. A target of a variable-N Analysis needs stored N of its own;
-the harness keeps, per block, only that row mask of each Analysis a holdout selected, and a
-run that hides nothing (the replay, `zscale`, the production shares) reads no stored N. Isolation is tested from the release files on: a copy of a
+are counted with their reason. A target of a variable-N Analysis needs stored N of its own.
+`evaluate` and `zscale` gather every fit they ask of a block (rules, schemes, production
+counts, scales) and run them on one read of it: its verified eigensystem and its observed Z,
+SE, EAF and stored N at the selected Analyses' columns alone, shared by all its fits, the
+distinct blocks split over `--workers` forked processes (`Harness.fit_all`), the results the
+one process's, in its order. Isolation is tested from the release files on: a copy of a
 synthetic Hybrid whose stored Z, SE and N are rewritten at the hidden targets, opened
 afresh, gives the same frozen metadata and the same fills under both rules; only N above
 the largest, which is fixed metadata read over every row as production reads it, moves the
@@ -1440,8 +1443,10 @@ the protocol, at a committed engine revision. It records:
 - drawn again from the open release, the plan is the same: content digests, panel digest,
   exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
   taken for its own membership. The signal stratum's peaks are read from the z plane alone,
-  at each block's matched rows and the selected Analyses' columns, the blocks split in
-  contiguous runs over `--workers`. Binding the content hashes the whole release twice
+  at the selected Analyses' columns and the blocks' matched rows grouped by row of shards,
+  each band read once for every block it holds, the bands split in contiguous runs over
+  `--workers`. Where `plan` derives floors, the peaks of every Analysis come from the
+  floors' own read of z in the band pass, and nothing reads z for them again. Binding the content hashes the whole release twice
   (plan and evaluation), file by file over `--workers` forked processes, the digest the
   one process's. With the files in the page cache, OGS-00011 (149 GB) took 140 s in one
   process and 18.5 s over 16 workers; OGS-00032 10.5 and 2.3 s; OGS-00033 15.1 and 2.8 s

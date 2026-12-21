@@ -39,6 +39,7 @@ from opengwasdb.encoding.r2_pred import decode_r2
 from opengwasdb.store.observed_maf_floor import ObservedMafFloors
 from tests.dbsnp_writer_fixtures import genome as genome
 from tests.ld_blocks import write_ld_block
+from tests.store_reads import chunk_reads, duplicate_chunk_keys
 
 # ── Seam 1: observed holdout membership ──────────────────────────────────────────────────
 
@@ -468,6 +469,17 @@ def _assert_grid_shares_are_grid_floors(tmp_path: Path) -> None:
     assert joined == owners, (joined.texts(), owners.texts())
 
 
+def _assert_peaks_came_from_the_floors_z(harness: Any, ids: list[str]) -> None:
+    """Where a plan derives floors, its peaks are the one-process completion reader's and
+    come from the floors' own read of `z` (the band pass): the peak pass reads no `z`."""
+    blocks = harness.block_ids()
+    reference = _completion_reader_peaks(harness, ids, blocks)
+    assert any(reference.values()), "fixture: an observed peak"
+    with pytest.MonkeyPatch.context() as counted, chunk_reads(counted, ("z",)) as reads:
+        assert harness.observed_peaks(ids, blocks) == reference
+    assert reads["z"] == [], "the peaks read z again after the floors' band pass"
+
+
 def _assert_derives_production_s_floors(
     genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -512,6 +524,7 @@ def _assert_derives_production_s_floors(
             dense_only = grid_floors(open_store(dense_component_path(older)), ids)
             assert dense_only.get(lown) == pytest.approx(0.4, abs=1e-3)
             assert h.floors.of(lown) < dense_only.of(lown)
+            _assert_peaks_came_from_the_floors_z(h, ids)
             entry = {**driver.make_plan_store(h, rule, protocol, 1), "approved": True}
     with monkeypatch.context() as cut:
         # Shards of 3 rows read in bands of 2: each shard's last band short.
@@ -520,6 +533,7 @@ def _assert_derives_production_s_floors(
         with driver.open_harness(store, workers=2) as h:
             assert h.floors == release_floors(older), "by row of shards and band"
             assert h.largest == _owners_largest(older), "by row of shards"
+            _assert_peaks_came_from_the_floors_z(h, [a.analysis_id for a in h.analyses])
         _assert_grid_shares_are_grid_floors(tmp_path)
     assert entry["floors"]["source"] == "derived"
     assert dict(entry["floors"]["values"]) == applied
@@ -3178,7 +3192,8 @@ def _assert_peaks_split_and_read_z_alone(
     """On ``store`` with its panel given a second block (`_CROSSOVER_BLOCK`'s), the signal
     stratum's peaks, and the plan drawn from them, are the one-process completion reader's,
     at one worker and split across two; neither reads through the completion's reader,
-    which decodes every plane, and two workers both take blocks."""
+    which decodes every plane, and two workers both take blocks. Their lookups are read by
+    source band: a `z` chunk the blocks share is fetched once."""
     import dataclasses
     import functools
     import shutil
@@ -3192,7 +3207,7 @@ def _assert_peaks_split_and_read_z_alone(
         (f"1:{p}:{r}:{a}", p, a, 0.4, "") for p, a, r in _CROSSOVER_BLOCK])
     pids = tmp_path / "peak-workers"
     pids.mkdir()
-    jobs.REAL["block_peaks"] = driver._block_peaks
+    jobs.REAL["matched_rows"] = driver._matched_rows
 
     def every_plane(*args: object) -> None:
         raise AssertionError("the peaks were read through the fits' reader")
@@ -3207,13 +3222,40 @@ def _assert_peaks_split_and_read_z_alone(
             patched.setattr(driver, "_read_observed", every_plane)
             for workers in (1, 2):
                 if workers == 2:
-                    patched.setattr(driver, "_block_peaks", functools.partial(
-                        jobs.split_across_workers, str(pids), "block_peaks"))
+                    patched.setattr(driver, "_matched_rows", functools.partial(
+                        jobs.split_across_workers, str(pids), "matched_rows"))
                 harness.workers = workers
                 assert harness.observed_peaks(ids, blocks) == reference, workers
                 assert driver.make_plan_store(harness, rule, protocol, 1) == drawn, workers
     split = {int(p.name) for p in pids.iterdir()}
     assert len(split) >= 2 and os.getpid() not in split, split
+    # The review's finding: each block read its own z, so a chunk two observed blocks share
+    # was fetched once a block. Read by source band, it is fetched once.
+    halves = _split_panel(store.ld_dir, tmp_path / "split-panel")
+    with driver.open_harness(dataclasses.replace(store, ld_dir=halves)) as harness:
+        blocks = harness.block_ids()
+        reference = _completion_reader_peaks(harness, ids, blocks)
+        assert len(blocks) == 2 and all(len(set(p)) == 2 for p in reference.values()), (
+            "fixture: every Analysis observed in both blocks")
+        with pytest.MonkeyPatch.context() as counted, chunk_reads(counted, ("z",)) as reads:
+            assert harness.observed_peaks(ids, blocks) == reference
+        assert reads["z"], "fixture: the peaks read z"
+        assert duplicate_chunk_keys(reads) == {}, reads
+
+
+def _split_panel(panel: Path, dest: Path) -> Path:
+    """``panel``'s one block of chromosome 1 cut into two at its 100,010 bp, each half its
+    own block with its own eigensystem: two blocks whose rows share the grid's chunks."""
+    from tests.test_cpra_completion import _write_panel_block
+
+    (table,) = (panel / "EUR" / "1").glob("*.tsv")
+    header, *lines = table.read_text(encoding="utf-8").splitlines()
+    rows = [dict(zip(header.split("\t"), line.split("\t"), strict=True)) for line in lines]
+    for name, part in (("100001-100010", [r for r in rows if int(r["BP"]) <= 100_010]),
+                       ("100011-100021", [r for r in rows if int(r["BP"]) > 100_010])):
+        _write_panel_block(dest, name, [(r["SNP"], int(r["BP"]), r["EA"], float(r["EAF"]),
+                                         r.get("REF", "")) for r in part])
+    return dest
 
 
 def _assert_each_cell_read_once(
