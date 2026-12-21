@@ -516,11 +516,11 @@ def _assert_derives_production_s_floors(
             assert h.floors.of(lown) < dense_only.of(lown)
             entry = {**driver.make_plan_store(h, rule, protocol, 1), "approved": True}
     with monkeypatch.context() as cut:
-        # Shards of 3 rows read 2 columns at a time: rows split, every block reshaped.
+        # Shards of 3 rows read in bands of 2: each shard's last band short.
         cut.setattr(driver, "_shard_shape", lambda plane: (3, 4))
-        cut.setattr(driver, "_grid_columns", lambda plane: 2)
+        cut.setattr(driver, "_band_rows", lambda plane, width: 2)
         with driver.open_harness(store, workers=2) as h:
-            assert h.floors == release_floors(older), "by row of shards and column block"
+            assert h.floors == release_floors(older), "by row of shards and band"
             assert h.largest == _owners_largest(older), "by row of shards"
         _assert_grid_shares_are_grid_floors(tmp_path)
     assert entry["floors"]["source"] == "derived"

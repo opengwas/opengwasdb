@@ -1408,10 +1408,12 @@ the protocol, at a committed engine revision. It records:
 - every Analysis's largest stored N over both components (`largest`: `source` `derived`,
   each Analysis holding N with its largest, in `analysis_index` order): no build records
   one, so it is always derived, in the same band pass as the floors, and read back the
-  same way. The pass reads each plane once: the grid in contiguous runs of whole-chunk
-  bands (z and eaf only where floors are derived, and the `n` codes at their declared
-  columns), the Overflow by decoded window where floors are derived, else its `n` plane
-  alone by chunk run. Each band's codes are reduced per Analysis to its least and largest
+  same way. The pass reads the grid's planes once, by row of shards (z and eaf in
+  half-shard column blocks only where floors are derived, the `n` codes whole): a shard's
+  chunks lie in Morton order, so a narrower band of rows fetches the gaps between its
+  chunks too (one shard row of OGS-00011's z: 349.7 MB stored, 518.9 MB read by
+  5,000-row bands). The Overflow is read by the owner's decoded windows where floors are
+  derived, else its `n` plane alone, once, by chunk run. Each band's codes are reduced per Analysis to its least and largest
   held code and given to the owner (`LargestSampleSizes.add_codes`), which refuses an
   unreadable code as `grid_largest_sample_sizes` and `sequence_largest_sample_sizes` do;
   the shares are joined by `larger_sample_sizes` and `ObservedMafFloors.lower`. Recorded floors are read from
