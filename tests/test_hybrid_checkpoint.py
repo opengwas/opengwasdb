@@ -433,6 +433,15 @@ def test_nothing_is_recorded_once_the_package_is_not_the_code_this_process_loade
     monkeypatch.setattr(hc, "_PACKAGE", package)
     monkeypatch.setattr(hc, "_LOADED", hc._package_listing())
     assert list(hc._LOADED) == ["writer.py"], "fixture: the package loaded"
+    # Bytecode a first run writes, as a fresh checkout's does (CI's), is not the code: the
+    # process is still the one that loaded it, and the digest a resume binds to is the same.
+    digest = hc.implementation.__wrapped__()
+    (package / "__pycache__").mkdir()
+    (package / "__pycache__" / "writer.cpython-312.pyc").write_bytes(b"\0" * 16)
+    (package / "__pycache__" / "writer.f-1.py312.nbi").write_bytes(b"\0" * 16)  # a JIT's
+    (package / "stray.pyc").write_bytes(b"\0" * 16)
+    hc.require_loaded()
+    assert hc.implementation.__wrapped__() == digest
     loaded = writer.stat()
     fin, work = _begun(tmp_path)
     fin.enter("dense_bands")
