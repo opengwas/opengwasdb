@@ -263,6 +263,9 @@ class Harness:
         #: Pairs with fewer eligible rows are not held out (protocol §5); a plan may set it.
         self.min_eligible = MIN_ELIGIBLE
         self._fillable: dict[str, np.ndarray] = {}
+        #: Blocks a later pass will fit again (`fit_all`'s ``keep``: E's blocks that are
+        #: also S's), each kept as it was read, so that pass reads only what it lacks.
+        self.retained: dict[str, _LoadedBlock] = {}
 
     def analysis_index(self, analysis_id: str) -> int:
         return self._index[analysis_id]
@@ -315,11 +318,13 @@ class Harness:
         yield from self.fit_all([Fit(tuple(analysis_ids), b, rule, scheme, z_scale)
                                  for b in block_ids])
 
-    def fit_all(self, fits: Sequence[Fit]) -> list[BlockRun]:
+    def fit_all(self, fits: Sequence[Fit], keep: Collection[str] = ()) -> list[BlockRun]:
         """Each of ``fits`` run, in their order, as `complete` runs one. A block named by
         several is read once for all of them (`_fit_block`): its eigensystem, and its
         observed rows of every Analysis they name and no other; and the blocks are split
-        across the harness's workers (`ordered_map`'s forked pool)."""
+        across the harness's workers (`ordered_map`'s forked pool). A block of ``keep`` is
+        kept as read (`retained`); a block kept by an earlier pass is not read again, only
+        its Analyses that pass did not read."""
         for fit in fits:
             if fit.rule not in RULES:
                 raise ValueError(f"reference-N rule {fit.rule!r} is not one of {RULES}")
@@ -336,11 +341,14 @@ class Harness:
             by_block.setdefault(fit.block_id, []).append(k)
         for block_id in by_block:  # loaded here once, so no worker loads them again
             self._chromosome(block_id.split("/", 1)[0])
-        jobs = [(block_id, [fits[k] for k in ks]) for block_id, ks in by_block.items()]
+        jobs = [(block_id, [fits[k] for k in ks], self.retained.pop(block_id, None),
+                 block_id in keep) for block_id, ks in by_block.items()]
         runs: list[BlockRun | None] = [None] * len(fits)
-        for (_, ks), found in zip(by_block.items(),
-                                  ordered_map(_fit_block, jobs, self.workers, shared=self),
-                                  strict=True):
+        for (block_id, ks), (found, loaded) in zip(
+                by_block.items(), ordered_map(_fit_block, jobs, self.workers, shared=self),
+                strict=True):
+            if loaded is not None:
+                self.retained[block_id] = loaded
             for k, run in zip(ks, found, strict=True):
                 runs[k] = run
         return [r for r in runs if r is not None]
@@ -542,6 +550,15 @@ class _BlockObserved:
     se: np.ndarray
     n: dict[int, np.ndarray] | None
 
+    def with_columns(self, other: _BlockObserved) -> _BlockObserved:
+        """These cells and ``other``'s, of Analyses these lack, read at the same rows."""
+        width = self.z.shape[1]
+        columns = {**self.columns, **{ai: width + j for ai, j in other.columns.items()}}
+        n = (None if self.n is None and other.n is None
+             else {**(self.n or {}), **(other.n or {})})
+        return _BlockObserved(columns, np.hstack([self.z, other.z]),
+                              np.hstack([self.se, other.se]), n)
+
     def own_n(self, ai: int) -> np.ndarray | None:
         """The rows holding ``ai``'s own stored N (None: no stored N to require): a target
         needs its own N (`_stored_n`)."""
@@ -621,26 +638,37 @@ def _observed_reader(
     return factory
 
 
-def _fit_block(harness: Harness, job: tuple[str, list[Fit]]) -> list[BlockRun]:
+def _fit_block(
+    harness: Harness, job: tuple[str, list[Fit], _LoadedBlock | None, bool]
+) -> tuple[list[BlockRun], _LoadedBlock | None]:
     """One block's fits, in order, on one read of it: its eigensystem (production's,
     `_capped_eigensystem`) and its observed rows of every Analysis the fits name
-    (`_read_observed`)."""
-    block_id, fits = job
+    (`_read_observed`), or what an earlier pass kept of it (``prior``) and the Analyses it
+    lacks. The read is handed back where it is to be kept."""
+    block_id, fits, prior, keep = job
     blocks, ceded = harness._chromosome(block_id.split("/", 1)[0])
     block = blocks[block_id]
     analyses = sorted({harness.analysis_index(a) for f in fits for a in f.analysis_ids})
-    try:
-        eigensystem = _capped_eigensystem(block, harness.store.thresh,
-                                          harness.store.max_components)
-    except (PanelInputChanged, PanelInputUnavailable, CpraPanelError):
-        raise
-    except Exception as exc:
-        raise ValueError(f"LD block {block_id}: its eigensystem did not load ({exc}); its "
-                         "pairs would drop out of every denominator") from exc
-    loaded = _LoadedBlock(eigensystem, _read_observed(harness.dense, block.alids, analyses))
+    if prior is None:
+        try:
+            eigensystem = _capped_eigensystem(block, harness.store.thresh,
+                                              harness.store.max_components)
+        except (PanelInputChanged, PanelInputUnavailable, CpraPanelError):
+            raise
+        except Exception as exc:
+            raise ValueError(f"LD block {block_id}: its eigensystem did not load ({exc}); "
+                             "its pairs would drop out of every denominator") from exc
+        loaded = _LoadedBlock(eigensystem,
+                              _read_observed(harness.dense, block.alids, analyses))
+    else:
+        lacking = [ai for ai in analyses if ai not in prior.observed.columns]
+        loaded = prior if not lacking else _LoadedBlock(
+            prior.eigensystem, prior.observed.with_columns(
+                _read_observed(harness.dense, block.alids, lacking)))
     gone = ceded.get(block_id, frozenset())
     return [harness._run(block, gone, [harness.analysis_index(a) for a in f.analysis_ids],
-                         f.rule, f.scheme, f.z_scale, loaded) for f in fits]
+                         f.rule, f.scheme, f.z_scale, loaded) for f in fits], (
+        loaded if keep else None)
 
 
 def _scaled(make_reader: BlockReaderFactory, c: float) -> BlockReaderFactory:
@@ -1885,15 +1913,21 @@ def evaluate_store(
     blocks = store["blocks"]
     if "E" not in blocks:
         raise ValueError(f"{harness.store.label}: the plan names no extension blocks (E)")
-    first = collect_evidence(harness, store, list(blocks["R"]), signal=True)
-    out = summarize_evidence(first, tol, seed=seed, inputs_approved=inputs_approved,
-                             required={})
-    needed = extension_needed(out)
-    planned = {"blocks": len(blocks["E"]), "planned": extension_blocks}
-    if not needed or len(blocks["E"]) != extension_blocks:
-        return {**out, "extension": {"needed": needed, "used": False, **planned}}
-    required = triggering_bands(out)
-    more = collect_evidence(harness, store, list(blocks["E"]), signal=False)
+    # E's blocks the signal pass reads too are kept as read, through the extension decision.
+    shared = set(blocks["E"]) & {b for bs in blocks["S"].values() for b in bs}
+    try:
+        first = collect_evidence(harness, store, list(blocks["R"]), signal=True,
+                                 keep=shared if len(blocks["E"]) == extension_blocks else ())
+        out = summarize_evidence(first, tol, seed=seed, inputs_approved=inputs_approved,
+                                 required={})
+        needed = extension_needed(out)
+        planned = {"blocks": len(blocks["E"]), "planned": extension_blocks}
+        if not needed or len(blocks["E"]) != extension_blocks:
+            return {**out, "extension": {"needed": needed, "used": False, **planned}}
+        required = triggering_bands(out)
+        more = collect_evidence(harness, store, list(blocks["E"]), signal=False)
+    finally:
+        harness.retained.clear()
     out = summarize_evidence(joined(first, more), tol, seed=seed,
                              inputs_approved=inputs_approved, required=required)
     return {**out, "extension": {"needed": True, "used": True, **planned,
@@ -1924,13 +1958,15 @@ def joined(a: Evidence, b: Evidence) -> Evidence:
 
 
 def collect_evidence(
-    harness: Harness, store: Mapping[str, Any], random_blocks: list[str], *, signal: bool
+    harness: Harness, store: Mapping[str, Any], random_blocks: list[str], *, signal: bool,
+    keep: Collection[str] = (),
 ) -> Evidence:
     """``random_blocks`` held out for every selected Analysis under both rules and schemes;
     with ``signal``, each class-A Analysis's signal blocks S too. Without it (the
     extension), an Analysis's targets in one of its own signal blocks are left to S, which
     holds them already (`without_signal`), and so are its full-tag fills there, from the
-    production share a sparse band is weighed by (`_production_codes`)."""
+    production share a sparse band is weighed by (`_production_codes`). The blocks of
+    ``keep`` are kept as read for the extension (`Harness.fit_all`)."""
     classes = _classes_of(harness, store["analyses"])
     ids = [a for klass in ("A", "B", "C") for a in store["analyses"][klass]]
     min_cor = harness.store.min_cor
@@ -1949,7 +1985,7 @@ def collect_evidence(
                    for analysis_id, blocks in store["blocks"]["S"].items() if signal
                    for rule in RULES for scheme in SCHEMES]
     production_fits = asked(ids, random_blocks, "corrected", None)
-    done = harness.fit_all(fits)
+    done = harness.fit_all(fits, keep)
     runs: dict[tuple[str, str], list[BlockRun]] = {
         key: [done[k] for k in ks] for key, ks in random_fits.items()}
     controls = {ai: klass for ai, klass in classes.items() if klass in ("B", "C")}

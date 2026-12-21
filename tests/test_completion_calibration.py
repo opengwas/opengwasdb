@@ -2275,7 +2275,8 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
     seen: list[tuple[list[str], bool]] = []
     summaries: list[tuple[list[str], dict]] = []
 
-    def collect(harness: object, store: object, blocks: list[str], *, signal: bool) -> list:
+    def collect(harness: object, store: object, blocks: list[str], *, signal: bool,
+                keep: object = ()) -> list:
         seen.append((list(blocks), signal))
         return list(blocks)
 
@@ -2292,7 +2293,7 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
     monkeypatch.setattr(driver, "summarize_evidence", summarize_evidence)
     monkeypatch.setattr(driver, "joined", lambda a, b: [*a, *b])
     store = {"blocks": {"R": ["1/a", "1/b"], "E": ["2/c"], "S": {}}}
-    harness = type("H", (), {"store": type("S", (), {"label": "EUR"})})()
+    harness = type("H", (), {"store": type("S", (), {"label": "EUR"}), "retained": {}})()
     out = driver.evaluate_store(harness, store, Tolerances(), seed=595, inputs_approved=True,
                                 extension_blocks=1)
     assert seen == [(["1/a", "1/b"], True), (["2/c"], False)]
@@ -3389,51 +3390,74 @@ def _split_panel(panel: Path, dest: Path) -> Path:
 
 
 def _assert_each_cell_read_once(
-    harness: Any, entry: dict, protocol: Any, monkeypatch: pytest.MonkeyPatch
+    store: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`evaluate` and `zscale` each decode every block's Z, SE and EAF cells once, whatever
-    the rules, schemes, production counts and scales that fit it, and only at the Analyses
-    the plan selects: the reviews counted 5 and 4 decodes of the random block. Run over two
-    workers, each gives the one process's result."""
+    """`evaluate` and `zscale` read each block's eigensystem once, and its Z, SE and EAF
+    cells once, at its matched rows and the Analyses its fits name, whatever the rules,
+    schemes, production counts and scales that fit it: the planes' elements are counted
+    as zarr returns them, against those cells. On ``store`` with its block split in two,
+    `flat` unselected, one random block R and the other both the extension E and `lown`'s
+    signal block S: the extension reads only the columns S did not. The reviews counted 5
+    and 4 reads of the random block; then E's block read again in the extension, and 21
+    extra Z cells read past the count of `inspect` calls. Over two workers, each command
+    gives the one process's result."""
+    import dataclasses
     from collections import Counter
 
+    import zarr
+
     from benchmarks import benchmark_completion_calibration_variable_n as driver
-    from opengwasdb.store_reader.associations import DenseGridReader
+    from benchmarks._variable_n_plan import Protocol, StoreProtocol
+    from opengwasdb.store.open import open_store
+    from tests.store_reads import array_key, element_reads
 
-    selected = {harness.analysis_index(a) for k in "ABC" for a in entry["analyses"][k]}
-    real = DenseGridReader.inspect
-    read: Counter[tuple[int, int]] = Counter()
+    rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 0})
+    protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 1, 1, {"EUR": rule})
+    halves = _split_panel(store.ld_dir, tmp_path / "read-once-panel")
+    grid = zarr.open_group(str(Path(store.root) / "data.zarr"), mode="r")
+    planes = {name: array_key(grid[name]) for name in ("z", "se", "eaf")}
+    with driver.open_harness(dataclasses.replace(store, ld_dir=halves)) as harness:
+        harness.min_eligible = protocol.min_eligible
+        entry = driver.make_plan_store(harness, rule, protocol, 1)
+        blocks = entry["blocks"]
+        assert entry["analyses"] == {"A": ["lown"], "B": ["even"], "C": []}, "fixture"
+        assert len(harness._index) > 2, "fixture: an unselected Analysis"
+        assert blocks["E"] == blocks["S"]["lown"] and blocks["E"] != blocks["R"], (
+            "fixture: E is lown's signal block", blocks)
+        source = open_store(harness.dense)
+        rows = {b: len(driver._match_source_rows(source, harness._chromosome("1")[0][b].alids)[1])
+                for b in harness.block_ids()}
+        assert all(rows.values()), f"fixture: both blocks observed {rows}"
+        loads: Counter[str] = Counter()
+        real_load = driver._capped_eigensystem
 
-    def counting(self: Any, cells: Any, **kwargs: Any) -> Any:
-        columns = range(self.n_analyses) if cells.ai is None else cells.ai.tolist()
-        read.update((int(r), int(c)) for r in cells.vi.tolist() for c in columns)
-        return real(self, cells, **kwargs)
+        def counted_load(block: Any, *args: Any) -> Any:
+            loads[block.block_id] += 1
+            return real_load(block, *args)
 
-    def evaluate() -> dict:
-        return driver.evaluate_store(harness, entry, protocol.tolerances, seed=protocol.seed,
-                                     inputs_approved=True,
-                                     extension_blocks=protocol.extension_blocks)
+        def evaluate() -> dict:
+            return driver.evaluate_store(harness, entry, protocol.tolerances,
+                                         seed=protocol.seed, inputs_approved=True,
+                                         extension_blocks=protocol.extension_blocks)
 
-    def zscale() -> dict:
-        return driver.gate_sensitivity(harness, entry["analyses"], entry["blocks"]["R"],
-                                       [0.5, 1.0, 1.83, 3.0])
+        def zscale() -> dict:
+            return driver.gate_sensitivity(harness, entry["analyses"], blocks["R"],
+                                           [0.5, 1.0, 1.83, 3.0])
 
-    once: dict[str, dict] = {}
-    for name, command in (("evaluate", evaluate), ("zscale", zscale)):
-        read.clear()
-        with monkeypatch.context() as patched:
-            patched.setattr(DenseGridReader, "inspect", counting)
-            once[name] = command()
-        assert read, f"fixture: {name} reads cells"
-        assert {c for _, c in read} <= selected, f"{name} read unselected Analyses"
-        twice = {cell: n for cell, n in read.items() if n > 1}
-        assert not twice, f"{name} read {len(twice)} cells more than once, up to " \
-                          f"{max(twice.values())} times"
-    harness.workers = 2
-    try:
+        (r,), (e,) = blocks["R"], blocks["E"]
+        expected = {"evaluate": 2 * rows[r] + 2 * rows[e], "zscale": 2 * rows[r]}
+        once: dict[str, dict] = {}
+        for name, command in (("evaluate", evaluate), ("zscale", zscale)):
+            loads.clear()
+            with pytest.MonkeyPatch.context() as m, element_reads(m) as counts:
+                m.setattr(driver, "_capped_eigensystem", counted_load)
+                once[name] = command()
+            read = {plane: counts[key] for plane, key in planes.items()}
+            assert read == dict.fromkeys(planes, expected[name]), (name, read, expected[name])
+            assert set(loads.values()) == {1}, (name, dict(loads))
+        assert once["evaluate"]["extension"]["used"] is True, "fixture: the extension runs"
+        harness.workers = 2
         assert evaluate() == once["evaluate"] and zscale() == once["zscale"], "over workers"
-    finally:
-        harness.workers = 1
 
 
 def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
@@ -3457,12 +3481,12 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
     protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 40, 1, {"EUR": rule})
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
     _assert_peaks_split_and_read_z_alone(store, rule, protocol, tmp_path, monkeypatch)
+    _assert_each_cell_read_once(store, tmp_path, monkeypatch)
     with driver.open_harness(store) as harness:
         entry = driver.make_plan_store(harness, rule, protocol, 1)
         assert entry["frozen"]["lown"]["observed_maf_floor"] is not None, "fixture: a floor"
         assert entry["analyses"] == {"A": ["lown"], "B": ["even"], "C": ["flat"]}
         driver.verify_store(harness, entry, rule, protocol, 1)
-        _assert_each_cell_read_once(harness, entry, protocol, monkeypatch)
 
         def swap(e: dict) -> None:
             e["analyses"].update(B=["flat"], C=["even"])
