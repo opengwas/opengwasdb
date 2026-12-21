@@ -754,8 +754,21 @@ def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
     manifest = _manifest(replaced["path"])
     identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
     monkeypatch.setattr(splice_proof, "_half_step", lambda _source: 0.0)
+    built = tmp_path / "built"
+    built.mkdir()
+    own = query_digests.reference_of
+
+    def reference_of(q: Any, *args: Any, **kwargs: Any) -> Any:
+        (built / f"{os.getpid()}-{time.monotonic_ns()}").touch()
+        return own(q, *args, **kwargs)
+
+    monkeypatch.setattr(query_digests, "reference_of", reference_of)
     serial = splice_proof._answer_proof(plan, replaced["path"], identity)
     assert serial[1], "the stricter tolerance leaves a difference to find"
+    # In one process, each question set is built once: SOURCE's, then the Increment's.
+    assert [entry.name.split("-")[0] for entry in built.iterdir()] == [str(os.getpid())] * 2
+    for entry in built.iterdir():
+        entry.unlink()
     met = tmp_path / "met"
     met.mkdir()
     real = query_digests.projected_arrays
@@ -767,16 +780,7 @@ def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
             os.sched_yield()
         return real(path, reference, **kwargs)
 
-    built = tmp_path / "built"
-    built.mkdir()
-    own = query_digests.reference_of
-
-    def reference_of(q: Any, *args: Any, **kwargs: Any) -> Any:
-        (built / f"{os.getpid()}-{time.monotonic_ns()}").touch()
-        return own(q, *args, **kwargs)
-
     monkeypatch.setattr(query_digests, "projected_arrays", walked)
-    monkeypatch.setattr(query_digests, "reference_of", reference_of)
     # A fixture's walk is small: four fit whatever the host holds (`pool_workers`).
     monkeypatch.setattr(splice_proof, "WALK_BYTES", 2**20)
     monkeypatch.setattr(splice_proof, "WALK_RESULT_BYTES", 2**20)

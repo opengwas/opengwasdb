@@ -236,12 +236,17 @@ def _answer_proof(
     return counts, differences
 
 
-#: What one answer walk holds in its worker at its peak on OGS-00011: its question set
-#: (`reference_of`'s whole-axis index map), the Store Reader's variant table and the
-#: answers (`projected_arrays`; #599 audit, ~43 GB a walk).
-WALK_BYTES = 43 * 2**30
-#: What one walk's answers hold in the parent, back from its worker (OGS-00011).
-WALK_RESULT_BYTES = 4 * 2**30
+#: What one answer walk holds in its worker at its peak, measured on OGS-00011 (#599 fix
+#: round 1, 32 workers): ~78 GB of PSS walking (the Store Reader's whole-axis variant table
+#: as Python records, and the answers, the projected variant table among them), then
+#: 150 GB while it pickles those answers back to the parent; its question set, now built
+#: in the worker, adds ~7 GB (the parent's growth building both, 11 to 25 GB). So a host
+#: whose budget (a quarter of available memory) holds less runs the walks one at a time,
+#: in the parent, pickling nothing (`ordered_map` on one worker).
+WALK_BYTES = 160 * 2**30
+#: What one walk's answers hold in the parent, back from its worker: 47 GB held, 84 GB
+#: while unpickled (SOURCE's question set, OGS-00011).
+WALK_RESULT_BYTES = 84 * 2**30
 
 #: A walk's answers, and the ALIDs its question set probes (`Reference.probed`).
 Walked = tuple[dict[str, dict[str, Any]], list[str]]
