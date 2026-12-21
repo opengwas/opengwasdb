@@ -37,12 +37,18 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import numpy as np
-import sklearn
-from sklearn.linear_model import ElasticNet
-from sklearn.linear_model._base import _pre_fit
-from sklearn.linear_model._coordinate_descent import _alpha_grid, enet_path
-from sklearn.model_selection import KFold
-from sklearn.utils.extmath import safe_sparse_dot
+
+# One import of scikit-learn, which ships no type stubs (one mypy finding, as the
+# `ElasticNetCV` import it replaces had): its coordinate-descent module loads every
+# module this one reads, its `_base`, `model_selection` and `utils.extmath` among them.
+import sklearn.linear_model._coordinate_descent
+
+ElasticNet = sklearn.linear_model.ElasticNet
+KFold = sklearn.model_selection.KFold
+_pre_fit = sklearn.linear_model._base._pre_fit
+_alpha_grid = sklearn.linear_model._coordinate_descent._alpha_grid
+enet_path = sklearn.linear_model._coordinate_descent.enet_path
+safe_sparse_dot = sklearn.utils.extmath.safe_sparse_dot
 
 __all__ = ["ElasticNetPath", "fit_settings", "shared_fits", "shared_path"]
 
