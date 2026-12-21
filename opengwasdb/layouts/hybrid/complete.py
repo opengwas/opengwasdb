@@ -927,7 +927,9 @@ def _floors_to_derive(src: Path) -> list[str] | None:
 class _OverflowColumns:
     """The source's Ragged Overflow as `offsets` and whole flat columns (`variant_index`,
     `z`, `se`, `eaf`, and `n` where it keeps an `n` plane, None otherwise), each a file's,
-    mapped read-only; the variants its associations use (``used``); and what the Dense pass
+    mapped read-only; the variants its associations use (``used``, a byte a variant of the
+    source axis up to the last one used, 1 where one is: never a Python set of every
+    variant, #599); and what the Dense pass
     reads of them (`record`), all from one windowed decode."""
 
     offsets: np.ndarray
@@ -936,7 +938,7 @@ class _OverflowColumns:
     se: Column
     eaf: Column
     n: Column | None
-    used: set[int]
+    used: bytearray
     record: _OverflowRecord
 
 
@@ -964,19 +966,29 @@ def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _Ove
     exact = _exact_plane(src, total)
     summary = _OverflowSummary(src, len(offsets) - 1, summarise=summarise)
     columns = _ColumnFiles(scratch / "overflow", carries_n=reader.carries_n)
-    used: set[int] = set()
+    used = bytearray()
     for window in reader.windows():
         assert window.pos is not None
         rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
         found = reader.read(window, expect_spaces=reader.spaces)
         se = found.se if exact is None else _exact_window(src, exact, rows, found.se)
         columns.add(found.variant_index, found.z, se, found.eaf, found.n)
-        used.update(np.unique(found.variant_index).tolist())
+        _mark_used(used, found.variant_index)
         summary.add(np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1, found)
     if columns.n_rows != total:
         raise HybridCompletionError(
             f"{src}: the Overflow's windows read {columns.n_rows:,} associations of {total:,}")
     return _OverflowColumns(offsets, *columns.columns(), used, summary.record())
+
+
+def _mark_used(used: bytearray, variant_index: np.ndarray) -> None:
+    """Mark each variant a window's associations use in ``used``, grown to hold the last."""
+    if not len(variant_index):
+        return
+    last = int(np.max(variant_index))
+    if last >= len(used):
+        used.extend(bytes(last + 1 - len(used)))
+    np.frombuffer(used, dtype=np.uint8)[np.asarray(variant_index, dtype=np.int64)] = 1
 
 
 class _OverflowSummary:
@@ -1088,7 +1100,7 @@ def _read_source_overflow(
     rsids: dict[str, str] = {}
     with closing(open_store(src).variant_axis(aliases=False)) as axis:
         for row in source_records(axis, cpra=cpras):
-            if row.variant_index in used:
+            if row.variant_index < len(used) and used[row.variant_index]:
                 vi_to_key[row.variant_index] = row.key
             source_keys[row.key] = row.source_key
             if row.rsid:

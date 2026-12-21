@@ -32,6 +32,7 @@ __all__ = [
     "grid_largest_sample_sizes",
     "grid_sizes",
     "larger_sample_sizes",
+    "reduce_by_analysis",
     "sequence_largest_sample_sizes",
 ]
 
@@ -103,6 +104,27 @@ def sequence_largest_sample_sizes(path: str | Path) -> dict[int, float]:
     return largest.sizes()
 
 
+def reduce_by_analysis(
+    ufunc: np.ufunc, into: np.ndarray, analysis: np.ndarray, values: np.ndarray
+) -> None:
+    """``into[a] = ufunc(into[a], v)`` for every cell's ``analysis_index`` ``a`` and value
+    ``v``, ``ufunc`` `np.minimum` or `np.maximum`: one `reduceat` over each run of cells of
+    one Analysis where ``analysis`` never decreases, as a sequence's cells come in
+    ``analysis_index`` order (#599), `ufunc.at` otherwise, a cell at a time. Either is exact:
+    the minimum and maximum of a set are the same whatever its order."""
+    at = np.asarray(analysis, dtype=np.int64)
+    v = np.asarray(values)
+    if not at.size:
+        return
+    step = np.diff(at)
+    if (step < 0).any():
+        ufunc.at(into, at, v)
+        return
+    starts = np.concatenate(([0], np.flatnonzero(step) + 1))
+    runs = at[starts]
+    into[runs] = ufunc(into[runs], ufunc.reduceat(v, starts))
+
+
 class LargestSampleSizes:
     """Accumulates each Analysis's largest stored N over a sequence read in any number of
     pieces: as codes (`add_codes`, `sequence_largest_sample_sizes`), or as the counts a
@@ -115,7 +137,7 @@ class LargestSampleSizes:
     def add_codes(self, analysis: np.ndarray, codes: np.ndarray, where: str) -> None:
         """Cells' `n` codes, and each one's ``analysis_index``."""
         _refuse_unreadable(codes, where, analysis)
-        np.maximum.at(self._largest, analysis, _sizes(codes))
+        reduce_by_analysis(np.maximum, self._largest, analysis, _sizes(codes))
 
     def add(self, analysis: np.ndarray, n: np.ndarray) -> None:
         """Cells' decoded N (``float64``, NaN where a cell holds none: what the Store Reader
@@ -130,9 +152,8 @@ class LargestSampleSizes:
                 f"analysis_index {int(np.asarray(analysis)[at])} holds N {counts[at]!r}, which "
                 "is no sample size: validate the release before completing it"
             )
-        np.maximum.at(
-            self._largest, np.asarray(analysis, dtype=np.int64),
-            np.where(held, counts, 0).astype(np.int64),
+        reduce_by_analysis(
+            np.maximum, self._largest, analysis, np.where(held, counts, 0).astype(np.int64)
         )
 
     def sizes(self) -> dict[int, float]:

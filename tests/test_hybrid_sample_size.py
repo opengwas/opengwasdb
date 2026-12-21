@@ -1596,9 +1596,11 @@ def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None
     """A Hybrid completion takes each Analysis's largest Overflow N from its decode (#593):
     the counts the Store Reader decodes the codes to, exactly, in `float64`, NaN for the
     missing code. Their maximum is the maximum `sequence_largest_sample_sizes` takes over
-    the codes, as `int64`, an Analysis holding none absent, whatever the pieces. A count no
-    code spells -- 0, a fraction, above `N_MAX` -- is refused by Analysis, never read as
-    one; the codes' own refusal is unchanged."""
+    the codes, as `int64`, an Analysis holding none absent, whatever the pieces: in
+    `analysis_index` order, as a decode reads them, each Analysis's run reduced at once
+    (`reduce_by_analysis`, #599), or shuffled, a cell at a time. A count no code spells --
+    0, a fraction, above `N_MAX` -- is refused by Analysis, never read as one; the codes'
+    own refusal is unchanged."""
     from ogquery.encoding.codec import decode_sample_sizes
 
     from opengwasdb.store.largest_sample_size import LargestSampleSizes
@@ -1618,6 +1620,10 @@ def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None
             for a in range(7) if a != 4}
     assert by_codes.sizes() == by_counts.sizes() == want
     assert want[int(analysis[17])] == float(N_MAX)
+    shuffled, unsorted = rng.permutation(5_000), LargestSampleSizes(7)
+    for part in np.array_split(shuffled, 9):
+        unsorted.add(analysis[part], decode_sample_sizes(codes[part], "uint32"))
+    assert unsorted.sizes() == want
     for bad in (0.0, 2.5, float(N_MAX) + 1, -3.0):
         counts = np.array([10.0, bad, np.nan])
         with pytest.raises(ValueError, match=r"analysis_index 6 holds N .*no sample size"):
