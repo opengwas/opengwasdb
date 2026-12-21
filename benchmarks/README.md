@@ -1263,6 +1263,10 @@ The fills are compared with the hidden truths:
 
 Each T measure of the verdict's cell carries a 95% cluster-bootstrap interval (clusters
 are Analysis × block, drawn with replacement, a repeated cluster counted each time). The
+draws are made in one process, in order, from the seed; their statistics are computed in
+batches across `--workers` forked processes, each draw gathering only the columns its
+statistics read (`METRIC_COLUMNS`, `SIGNAL_DTYPE`), never the target rows, so the result
+is byte for byte the one process's. The
 old and corrected rules are paired on the same targets: the two rules hold out the same
 rows, and a target held out under one rule only stops the run. A target keeps its
 corrected N stratum under both rules, so a target that the changed reference N moves

@@ -2293,7 +2293,8 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
     monkeypatch.setattr(driver, "summarize_evidence", summarize_evidence)
     monkeypatch.setattr(driver, "joined", lambda a, b: [*a, *b])
     store = {"blocks": {"R": ["1/a", "1/b"], "E": ["2/c"], "S": {}}}
-    harness = type("H", (), {"store": type("S", (), {"label": "EUR"}), "retained": {}})()
+    harness = type("H", (), {"store": type("S", (), {"label": "EUR"}), "retained": {},
+                             "workers": 1})()
     out = driver.evaluate_store(harness, store, Tolerances(), seed=595, inputs_approved=True,
                                 extension_blocks=1)
     assert seen == [(["1/a", "1/b"], True), (["2/c"], False)]
@@ -2406,7 +2407,7 @@ def _paired(rows: list[dict]) -> list[dict]:
                      for r in rows)]
 
 
-def _summarize(table: np.ndarray, draws: int = 0) -> dict:
+def _summarize(table: np.ndarray, draws: int = 0, workers: int = 1) -> dict:
     """`summarize` under the approved tolerances, but for ``draws`` bootstrap draws (only
     1,000 is approved), every band's production share small."""
     from benchmarks._variable_n_holdout import Tolerances
@@ -2414,7 +2415,47 @@ def _summarize(table: np.ndarray, draws: int = 0) -> dict:
 
     return summarize(table, Tolerances(bootstrap_draws=draws),
                      production={"fills": 1, "share": _SMALL}, controls_identical=True,
-                     inputs_approved=True, ineligible=[], seed=595)
+                     inputs_approved=True, ineligible=[], seed=595, workers=workers)
+
+
+def _assert_draws_gather_metric_columns_across_workers(
+    table: np.ndarray, once: dict, tmp_path: Path
+) -> None:
+    """The bootstrap draws gather only the columns their statistics read, never the target
+    rows (`TARGET_DTYPE`, 629 bytes each: the review's 944 GB a round at EUR scale), and run
+    across the workers in batches, each draw's clusters drawn in order from the one seed:
+    over two workers the summary is the one process's, byte for byte."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_holdout import strict_json
+
+    seen = tmp_path / "draw-widths"
+    seen.mkdir()
+    real_values, real_signal = driver._values, driver.signal_counts
+
+    def note(width: int) -> None:
+        with Path(seen, str(os.getpid())).open("a") as f:
+            f.write(f"{width}\n")
+
+    def values(c: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+        note(c.dtype.itemsize)
+        return real_values(c, *args, **kwargs)
+
+    def signal(filled: np.ndarray, fill_z: np.ndarray, z_obs: np.ndarray, tol: Any) -> Any:
+        note(z_obs.strides[0])
+        return real_signal(filled, fill_z, z_obs, tol)
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(driver, "_values", values)
+        m.setattr(driver, "signal_counts", signal)
+        two = _summarize(table, draws=50, workers=2)
+    assert strict_json(two) == strict_json(once), "over workers"
+    widths = {int(f.name): {int(w) for w in f.read_text().split()} for f in seen.iterdir()}
+    drawn = {pid: w for pid, w in widths.items() if pid != os.getpid()}
+    assert drawn, "no draw ran in a worker"
+    wide = {pid: sorted(w) for pid, w in drawn.items()
+            if max(w) > 9 * np.dtype(np.float64).itemsize}
+    assert not wide, f"draws gathered target rows of {driver.TARGET_DTYPE.itemsize} " \
+                     f"bytes: {wide}"
 
 
 def test_t6_counts_each_scheme_s_own_hits_at_full_n_and_never_pools() -> None:
@@ -2452,7 +2493,9 @@ def _calibrated(scheme: str, rule: str, slope: float, n: int = 400) -> list[dict
              "maf": 0.004 if k % 10 == 0 else 0.3} for k in range(n)]
 
 
-def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n() -> None:
+def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n(
+    tmp_path: Path,
+) -> None:
     """Both schemes and rules over a judged band, with a bootstrap: every T measure of the
     verdict's rows has an interval; each scheme's old-to-corrected difference, on the
     targets both rules filled, is reported with intervals for the T measures; beta is
@@ -2480,6 +2523,7 @@ def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n(
     band = next(b for b in m["bands"] if b["lo"] == 0.95)
     assert band["median_effective_n_ratio"] == pytest.approx(1.0)
     strict_json(out)
+    _assert_draws_gather_metric_columns_across_workers(table, out, tmp_path)
 
 
 def test_the_rules_are_compared_on_the_same_targets_in_the_corrected_stratum() -> None:

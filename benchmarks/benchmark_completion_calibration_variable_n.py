@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 import numpy as np
+from numpy.lib.recfunctions import repack_fields
 from ogquery.associations.dense_n import DenseNGrid
 from ogquery.associations.record import State
 from ogquery.associations.record import classify as classify_associations
@@ -1368,6 +1369,27 @@ def _derived(t: np.ndarray) -> np.ndarray:
     return t
 
 
+#: The columns `_values` reads: all a bootstrap draw of the T measures gathers.
+METRIC_COLUMNS = ("r2", "z_tilde_imp", "z_tilde_obs", "fill_se", "se_obs", "n_obs", "n_ref",
+                  "beta_imp", "beta_obs")
+#: What a draw of the signal counts gathers (`signal_counts`): filled, and both z.
+SIGNAL_DTYPE = np.dtype([("filled", np.bool_), ("fill_z", np.float64), ("z_obs", np.float64)])
+
+
+def _metrics(c: np.ndarray) -> np.ndarray:
+    """The targets ``c`` (`_derived`) with `METRIC_COLUMNS` alone, packed: what a draw
+    gathers, a seventh of a target row."""
+    return repack_fields(c[list(METRIC_COLUMNS)])
+
+
+def _signal_columns(c: np.ndarray) -> np.ndarray:
+    """The targets ``c`` as `SIGNAL_DTYPE`: what a draw of their signal counts gathers."""
+    out = np.empty(len(c), dtype=SIGNAL_DTYPE)
+    out["filled"] = c["outcome"] == "filled"
+    out["fill_z"], out["z_obs"] = c["fill_z"], c["z_obs"]
+    return out
+
+
 def _ranges(r2: np.ndarray, judged: Sequence[float]) -> dict[str, np.ndarray]:
     """Which of the scores ``r2`` each measure of `_values` reads: each judged band of T1
     (``over_<lo>``, its `BINS` interval) and each predicted-r2 range of `GATE_RANGES`."""
@@ -1407,7 +1429,7 @@ def _values(
 
 def scheme_measures(
     t: np.ndarray, tol: Tolerances, scheme: str, production_share: Mapping[float, float] | None,
-    rng: np.random.Generator | None, required: Collection[float] = (),
+    rng: np.random.Generator | None, required: Collection[float] = (), workers: int = 1,
 ) -> dict[str, Any]:
     """T1-T5 for one scheme's targets ``t`` (one rule, group and stratum, random blocks):
     the measures on its filled targets at panel MAF from `Tolerances.maf_min`, beta by MAF
@@ -1438,8 +1460,9 @@ def scheme_measures(
     keys = [*(f"over_{lo}" for lo in judged), "error", "median_rho", "slope",
             "coverage_high", "coverage_mid"]
     draws = 0 if rng is None else tol.bootstrap_draws
-    intervals = cluster_intervals(lambda p: _values(c[index.rows(p)], judged), keys,
-                                  index.size, draws, rng or np.random.default_rng(0))
+    metrics = _metrics(c)
+    intervals = cluster_intervals(lambda p: _values(metrics[index.rows(p)], judged), keys,
+                                  index.size, draws, rng or np.random.default_rng(0), workers)
     status = {
         "T1": bands["T1"], "T2": bands["T2"],
         "T3": _within(point["median_rho"], tol.se_ratio),
@@ -1591,7 +1614,7 @@ def fill_coverage(t: np.ndarray) -> list[dict[str, Any]]:
 
 
 def signal_summary(
-    t: np.ndarray, tol: Tolerances, draws: int, rng: np.random.Generator
+    t: np.ndarray, tol: Tolerances, draws: int, rng: np.random.Generator, workers: int = 1,
 ) -> dict[str, Any]:
     """Signal errors in every cell (rule, scheme, block set, group, N stratum) of the
     targets at panel MAF from `Tolerances.maf_min`, each with its denominators, and T6 as
@@ -1620,14 +1643,15 @@ def signal_summary(
         verdict_rows[scheme] = signal_counts(c["outcome"] == "filled", c["fill_z"],
                                              c["z_obs"], tol)
         index = ClusterIndex(_clusters(c))
+        columns = _signal_columns(c)
 
-        def share(p: np.ndarray, c: np.ndarray = c, index: ClusterIndex = index
-                  ) -> float | None:
+        def share(p: np.ndarray, c: np.ndarray = columns,
+                  index: ClusterIndex = index) -> float | None:
             d = c[index.rows(p)]
-            v = signal_counts(d["outcome"] == "filled", d["fill_z"], d["z_obs"], tol)
+            v = signal_counts(d["filled"], d["fill_z"], d["z_obs"], tol)
             return v["false_share"]
 
-        intervals[scheme] = cluster_interval(share, index.size, draws, rng)
+        intervals[scheme] = cluster_interval(share, index.size, draws, rng, workers)
     t6 = t6_evidence(verdict_rows, tol)
     for scheme, status in t6["by_scheme"].items():
         if status == "pass" and not complete(intervals[scheme]):
@@ -1671,7 +1695,7 @@ def _difference(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any
 
 
 def paired_summary(
-    t: np.ndarray, tol: Tolerances, draws: int, rng: np.random.Generator
+    t: np.ndarray, tol: Tolerances, draws: int, rng: np.random.Generator, workers: int = 1,
 ) -> dict[str, Any]:
     """Corrected against old on the same targets (protocol §6), by block set, scheme, group
     and N stratum. A target's stratum is its corrected one in both, so a target that a
@@ -1709,7 +1733,7 @@ def paired_summary(
                     if block_set == "R":
                         verdict_cell = (group, stratum) == ("variable_n", "full")
                         cell["accuracy"] = _paired_accuracy(
-                            o, n, tol, scheme, draws if verdict_cell else 0, rng)
+                            o, n, tol, scheme, draws if verdict_cell else 0, rng, workers)
                     cells[f"{block_set}/{scheme}/{group}/{stratum}"] = cell
     return {"moved": moved, "cells": cells}
 
@@ -1738,7 +1762,7 @@ def _band_values(c: np.ndarray) -> dict[str, float | None]:
 
 def _paired_accuracy(
     old: np.ndarray, new: np.ndarray, tol: Tolerances, scheme: str, draws: int,
-    rng: np.random.Generator,
+    rng: np.random.Generator, workers: int = 1,
 ) -> dict[str, Any]:
     """The rules compared on the targets both filled, matched by identity (the rows are
     aligned, `paired_rules`), each measure on the targets in its own band or range under
@@ -1777,15 +1801,16 @@ def _paired_accuracy(
                                 {k: b[k] for k in PAIRED_MEASURES}),
     }
     index = ClusterIndex(clusters)
+    om, nm = (_metrics(o), _metrics(n)) if draws else (o, n)
 
     def stat(p: np.ndarray) -> dict[str, float | None]:
         rows = index.rows(p)
         drawn = {k: v[rows] for k, v in common.items()}
-        x, y = _values(o[rows], judged, drawn), _values(n[rows], judged, drawn)
+        x, y = _values(om[rows], judged, drawn), _values(nm[rows], judged, drawn)
         return {k: _minus(y[k], x[k]) for k in PAIRED_MEASURES}
 
-    out["intervals"] = (cluster_intervals(stat, PAIRED_MEASURES, index.size, draws, rng)
-                        if draws else None)
+    out["intervals"] = (cluster_intervals(stat, PAIRED_MEASURES, index.size, draws, rng,
+                                          workers) if draws else None)
     return out
 
 
@@ -1793,9 +1818,10 @@ def summarize(
     t: np.ndarray, tol: Tolerances, *, production: Mapping[str, Any],
     controls_identical: bool | None, inputs_approved: bool | None,
     ineligible: Sequence[tuple[str, str, str, int, str]], seed: int,
-    required_bands: Mapping[str, Collection[float]] | None = None,
+    required_bands: Mapping[str, Collection[float]] | None = None, workers: int = 1,
 ) -> dict[str, Any]:
-    """One ancestry's results.
+    """One ancestry's results, the bootstrap draws across ``workers`` (`cluster_intervals`;
+    the result is the one process's).
     - Fill coverage of every target, by outcome with its denominator, and every pair not
       held out, with its reason.
     - The measures of every cell (rule, scheme, group, N stratum) on random blocks; the
@@ -1825,9 +1851,9 @@ def summarize(
                     verdict_cell = (rule, group, stratum) == ("corrected", "variable_n", "full")
                     measures[f"{rule}/{scheme}/{group}/{stratum}"] = scheme_measures(
                         t[m], tol, scheme, production["share"], rng if verdict_cell else None,
-                        (required_bands or {}).get(scheme, ()) if verdict_cell else ())
-    paired = paired_summary(t, tol, draws, rng)
-    signal = signal_summary(t, tol, draws, rng)
+                        (required_bands or {}).get(scheme, ()) if verdict_cell else (), workers)
+    paired = paired_summary(t, tol, draws, rng, workers)
+    signal = signal_summary(t, tol, draws, rng, workers)
     tests = ("T1", "T2", "T3", "T4", "T5")
     cells = [measures[f"corrected/{s}/variable_n/full"] for s in SCHEMES]
     evidence = {test: worst(c[test] for c in cells) for test in tests}
@@ -1938,7 +1964,7 @@ def evaluate_store(
         first = collect_evidence(harness, store, list(blocks["R"]), signal=True,
                                  keep=shared if len(blocks["E"]) == extension_blocks else ())
         out = summarize_evidence(first, tol, seed=seed, inputs_approved=inputs_approved,
-                                 required={})
+                                 required={}, workers=harness.workers)
         needed = extension_needed(out)
         planned = {"blocks": len(blocks["E"]), "planned": extension_blocks}
         if not needed or len(blocks["E"]) != extension_blocks:
@@ -1948,7 +1974,8 @@ def evaluate_store(
     finally:
         harness.retained.clear()
     out = summarize_evidence(joined(first, more), tol, seed=seed,
-                             inputs_approved=inputs_approved, required=required)
+                             inputs_approved=inputs_approved, required=required,
+                             workers=harness.workers)
     return {**out, "extension": {"needed": True, "used": True, **planned,
                                  "required_bands": required}}
 
@@ -2041,14 +2068,14 @@ def collect_evidence(
 
 def summarize_evidence(
     evidence: Evidence, tol: Tolerances, *, seed: int, inputs_approved: bool,
-    required: Mapping[str, Collection[float]],
+    required: Mapping[str, Collection[float]], workers: int = 1,
 ) -> dict[str, Any]:
     """`summarize` of ``evidence``, with its control comparisons."""
     out = summarize(
         evidence.table, tol, production=_production_share(evidence.production),
         controls_identical=control_evidence(evidence.compared),
         inputs_approved=inputs_approved, ineligible=sorted(evidence.ineligible), seed=seed,
-        required_bands=required,
+        required_bands=required, workers=workers,
     )
     return {**out, "controls_compared": evidence.compared,
             "signal_in_extension": evidence.signal_in_extension}

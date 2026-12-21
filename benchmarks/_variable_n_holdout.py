@@ -27,6 +27,7 @@ from benchmarks._calibration_shared import (
     ols_slope,
     squared_correlation,
 )
+from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.completion.block import (
     BlockReaderFactory,
     ObservedRead,
@@ -522,9 +523,14 @@ class ClusterIndex:
         return np.concatenate([self._members[int(k)] for k in picks])
 
 
+#: Batches a worker is given of a pass's draws (`cluster_intervals`), so that a slow batch
+#: does not hold the others' workers idle at the end.
+BATCHES_PER_WORKER = 4
+
+
 def cluster_intervals(
     stat: Callable[[np.ndarray], Mapping[str, float | None]], keys: Sequence[str],
-    n_clusters: int, draws: int, rng: np.random.Generator,
+    n_clusters: int, draws: int, rng: np.random.Generator, workers: int = 1,
 ) -> dict[str, dict[str, Any] | None]:
     """The 95% percentile interval of each of ``keys`` of ``stat`` over the same ``draws``
     cluster bootstrap draws, each ``n_clusters`` cluster positions drawn with replacement
@@ -532,13 +538,13 @@ def cluster_intervals(
     is not finite (``nonfinite``) is counted for it; the bounds are of the rest, and the
     interval is ``complete`` only when every planned draw gave the statistic. No draw is
     made again or replaced. None for every key with fewer than two clusters or no draws.
-    One draw at a time, so memory is one draw's."""
+    The draws are made here, in order, from ``rng``, and their statistics computed across
+    ``workers`` forked processes (`drawn_statistics`), so the result is one process's."""
     if n_clusters < 2 or draws < 1:
         return dict.fromkeys(keys)
     values: dict[str, list[float]] = {k: [] for k in keys}
     undefined = dict.fromkeys(keys, 0)
-    for _ in range(draws):
-        got = stat(rng.integers(0, n_clusters, n_clusters))
+    for got in drawn_statistics(stat, n_clusters, draws, rng, workers):
         for k in keys:
             v = got[k]
             if v is None:
@@ -556,6 +562,29 @@ def cluster_intervals(
     return out
 
 
+def drawn_statistics(
+    stat: Callable[[np.ndarray], Mapping[str, float | None]], n_clusters: int, draws: int,
+    rng: np.random.Generator, workers: int,
+) -> list[Mapping[str, float | None]]:
+    """``stat`` of each of ``draws`` draws of ``n_clusters`` cluster positions, in draw
+    order. Each draw's positions come from ``rng`` here, in order, as one process draws
+    them, repeats kept; with several ``workers`` the draws are computed in batches
+    (`BATCHES_PER_WORKER` a worker) by forked processes inheriting ``stat``."""
+    if workers <= 1:
+        return [stat(rng.integers(0, n_clusters, n_clusters)) for _ in range(draws)]
+    picks = np.stack([rng.integers(0, n_clusters, n_clusters) for _ in range(draws)])
+    size = -(-draws // (workers * BATCHES_PER_WORKER))
+    batches = [picks[k:k + size] for k in range(0, draws, size)]
+    return [got for batch in ordered_map(_draw_batch, batches, workers, shared=stat)
+            for got in batch]
+
+
+def _draw_batch(
+    stat: Callable[[np.ndarray], Mapping[str, float | None]], picks: np.ndarray
+) -> list[Mapping[str, float | None]]:
+    return [stat(p) for p in picks]
+
+
 def complete(interval: Mapping[str, Any] | None) -> bool:
     """Whether an interval stands: drawn, every planned draw giving its statistic."""
     return interval is not None and interval["complete"] is True
@@ -563,10 +592,11 @@ def complete(interval: Mapping[str, Any] | None) -> bool:
 
 def cluster_interval(
     stat: Callable[[np.ndarray], float | None], n_clusters: int, draws: int,
-    rng: np.random.Generator,
+    rng: np.random.Generator, workers: int = 1,
 ) -> dict[str, Any] | None:
     """`cluster_intervals` of one statistic."""
-    return cluster_intervals(lambda p: {"v": stat(p)}, ["v"], n_clusters, draws, rng)["v"]
+    return cluster_intervals(lambda p: {"v": stat(p)}, ["v"], n_clusters, draws, rng,
+                             workers)["v"]
 
 
 def uncertain(
