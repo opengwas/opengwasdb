@@ -80,5 +80,8 @@ def at_tree_revision(tree: str, job: Callable[[dict[str, Any]], Any],
     harness, as the real one does."""
     from benchmarks import benchmark_completion_calibration_variable_n as driver
 
-    driver.engine_revision = Path(tree).read_text  # type: ignore[assignment]
+    def revision() -> str:
+        return Path(tree).read_text()
+
+    vars(driver)["engine_revision"] = revision  # this process's module, as the parent's
     return job(entry)
