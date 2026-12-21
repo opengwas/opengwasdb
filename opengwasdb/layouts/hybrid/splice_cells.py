@@ -67,7 +67,8 @@ def prove_cells(plan: SplicePlan, staged: Path, n_workers: int = 1) -> CellProof
     height = max((r1 - r0 for r0, r1 in bands), default=0)
     found = _Findings()
     for band in banded_pass(work, bands, n_workers, what="the splice's Dense cell proof",
-                            band_bytes=BYTES_PER_CELL * height * work.width):
+                            band_bytes=BYTES_PER_CELL * height * work.width,
+                            attach=_TableRuns(work.paths()).take):
         found.add(band)
     n_added = len(plan.added_ids)
     cells = rows * plan.n_kept + (rows * n_added if plan.add is not None else 0)
@@ -87,6 +88,33 @@ def _rows(plan: SplicePlan, staged: Path) -> int | str:
     return rows["SOURCE"]
 
 
+class _TableRuns:
+    """Each grid's EAF exception table, streamed once in the parent, in row order, by
+    validation's `TablePages`: each band is handed the run of entries its rows can name,
+    and no worker looks the table up (#599 fix round 1; a windowed lookup bisected the
+    2.02e9-entry table on each band, 13 inner chunks, for the decode and again for the
+    added check, ~25 MB a band on OGS-00011)."""
+
+    def __init__(self, paths: Mapping[str, str]) -> None:
+        from opengwasdb.validation.scans import TablePages
+
+        self.pages: dict[str, tuple[Any, int]] = {}
+        for name, path in paths.items():
+            group = release_arrays(Path(path) / "dense")
+            if EafExceptionTable.index_name in group and EafExceptionTable.value_name in group:
+                self.pages[name] = (TablePages(group, EafExceptionTable),
+                                    int(group["z"].shape[1]))
+
+    def take(self, r0: int, r1: int) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]]]:
+        """The entries of each table at a cell of rows ``[r0, r1)``: those below the band's
+        end that no band before it took (bands are handed out in row order)."""
+        return ({name: pages.take(r1 * width) for name, (pages, width) in self.pages.items()},)
+
+
+#: A band's run of an exact table: its positions and values (`_TableRuns.take`).
+Run = tuple[np.ndarray, np.ndarray]
+
+
 class _Grid:
     """One release's Dense grid as a process opened it: the arrays a band reads, and the
     codecs it decodes them with."""
@@ -99,25 +127,38 @@ class _Grid:
         self.shape = (int(group["z"].shape[0]), int(group["z"].shape[1]))
         self.z_codec = StoreCodec(encoding, z_overflow=_table(ZOverflowTable, group))
         self.se_codec = StoreCodec(encoding, se_exceptions=_table(SeExceptionTable, group))
-        self.eaf_table = EafExceptionTable.open(group)
-        self.eaf_codec = StoreCodec(encoding, eaf_exceptions=self.eaf_table)
+        self.windowed = EafExceptionTable.open(group)
+        self.eaf_table: Any = self.windowed
         self.coefficients = (np.asarray(group["se_coefficients"][:], dtype=np.float32)
                              if encoding.se.is_residual else None)
         names = ["z", "se", "eaf", self.mask, "eaf_baseline", "eaf_reference"]
         self.arrays = {name: group[name] for name in names if name and name in group}
         self._extra: dict[str, Any] = {}
 
-    def read(self, r0: int, r1: int, extra: Iterable[str] = ()) -> dict[str, np.ndarray]:
+    def read(self, r0: int, r1: int, extra: Iterable[str] = (),
+             run: Run | None = None) -> dict[str, np.ndarray]:
         """Rows ``[r0, r1)``: each plane decoded as the query facade decodes it (`z`, `se`,
         `eaf`) and the mask as stored, from one read of each, and the raw `eaf` codes and
-        any ``extra`` arrays as stored."""
+        any ``extra`` arrays as stored. With ``run``, the band's entries of the EAF
+        exception table (`_TableRuns`), the decode and `eaf_table` look them up there."""
         raw = self._raw(r0, r1, extra)
         held = {name: RowWindow(values, r0, self.shape if values.ndim == 2 else (self.shape[0],))
                 for name, values in raw.items()}
+        self.eaf_table = self._run_table(run)
         decoded = self._decoded(held, r0, r1)
         if self.mask is not None:
             decoded[self.mask] = raw[self.mask]
         return {**{f"raw:{name}": values for name, values in raw.items()}, **decoded}
+
+    def _run_table(self, run: Run | None) -> Any:
+        """The table this band's lookups go to: its run, held, where it was handed one that
+        is sorted and unique; else the table on disk, which names the defect as before."""
+        if run is not None:
+            try:
+                return EafExceptionTable(index=run[0], value=run[1])
+            except ValueError:
+                pass
+        return self.windowed
 
     def _raw(self, r0: int, r1: int, extra: Iterable[str]) -> dict[str, np.ndarray]:
         """Rows ``[r0, r1)`` of each array the band reads, as stored, one read each."""
@@ -132,8 +173,9 @@ class _Grid:
         """`z`, `se` and `eaf` of rows ``[r0, r1)`` decoded from the codes ``held``."""
         from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
 
+        eaf_codec = StoreCodec(self.encoding, eaf_exceptions=self.eaf_table)
         eaf = DenseEafPlane(
-            held.get("eaf"), self.eaf_codec, baseline=held.get("eaf_baseline"),
+            held.get("eaf"), eaf_codec, baseline=held.get("eaf_baseline"),
             reference=held.get("eaf_reference"),
             imputed=None if self.mask is None else held[self.mask], group=self.group,
             scored=self.mask == "r2_pred",
@@ -189,6 +231,11 @@ class _CellWork(OpensOnce):
             row_chunk=inner_chunk_of(grids[1]["z"])[0], cuts=cuts,
         )
 
+    def paths(self) -> dict[str, str]:
+        """Each grid the band reads, by the name `_open` holds it under."""
+        return {"source": self.source, "staged": self.staged,
+                **({} if self.increment is None else {"increment": self.increment})}
+
     def _open(self) -> dict[str, Any]:
         opened: dict[str, Any] = {"source": _Grid(self.source), "staged": _Grid(self.staged)}
         if self.increment is not None:
@@ -197,19 +244,22 @@ class _CellWork(OpensOnce):
             opened["encoding"] = open_store(Path(self.staged)).manifest.encoding
         return opened
 
-    def band(self, r0: int, r1: int) -> list[tuple[str, int, str, str]]:
-        """This band's findings: (`kept`, `added` or `n`, the shard, the plane, the text)."""
+    def band(self, r0: int, r1: int, runs: Mapping[str, Run] | None = None,
+             ) -> list[tuple[str, int, str, str]]:
+        """This band's findings: (`kept`, `added` or `n`, the shard, the plane, the text),
+        each grid's EAF exceptions looked up in ``runs``, the band's run of each table."""
         grids = self.opened(self._open)
+        runs = runs or {}
         source, staged = grids["source"], grids["staged"]
         n_grid = () if self.grid is None else (N_GRID_ARRAY,)
-        theirs = source.read(r0, r1, n_grid)
-        mine = staged.read(r0, r1, n_grid)
+        theirs = source.read(r0, r1, n_grid, runs.get("source"))
+        mine = staged.read(r0, r1, n_grid, runs.get("staged"))
         found = self._kept(source.planes, theirs, mine, r0, r1)
         if self.grid is not None:
             found += self._grid(theirs, mine, r0)
         if self.increment is not None:
             exact = () if grids["exact"] is None else (grids["exact"],)
-            added = grids["increment"].read(r0, r1, exact)
+            added = grids["increment"].read(r0, r1, exact, runs.get("increment"))
             found += self._added(grids["increment"].planes, added, mine, grids, r0)
         return found
 
@@ -290,10 +340,10 @@ def _exceptions(table: Any, codes: np.ndarray, r0: int) -> np.ndarray:
     """The exact value the exception table holds at each excepted cell of a band of whole
     rows from ``r0``, NaN elsewhere and where it holds none (then the cell differs).
 
-    Every excepted cell of the band is looked up, never the added columns' alone: the
-    band's entries are one run of the row-major table, which ogquery reads as one span
-    (`WindowedExactTable._lookup_span`), where a sparse subset of it is read a window of
-    `scan_window_entries` at a time, ~115 MB a band on OGS-00011 for ~1 MB of entries."""
+    ``table`` is the band's run of the table, held (`_TableRuns`), so this lookup and the
+    decode's read nothing; on a table the run could not hold, the table on disk, where every
+    excepted cell is looked up as one span of it, never the added columns' alone (a sparse
+    subset is read a window of `scan_window_entries` at a time, ~115 MB a band)."""
     out = np.full(codes.shape, np.nan, dtype=np.float32)
     excepted = np.asarray(codes).astype(np.int64) == EAF_EXCEPTION
     if excepted.any():

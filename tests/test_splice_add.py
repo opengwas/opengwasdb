@@ -769,6 +769,12 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
     copies = {name: rechunked(copied(release, tmp_path / name), (200, 4), (100, 2))
               for name, release in (("source", splice_seed), ("increment", splice_increment),
                                     ("spliced", replaced["path"]))}
+    # Each release's EAF exception table, stored again in chunks of 8 entries, 32 a shard.
+    tables = ("eaf_exception_index", "eaf_exception_value")
+    for release in copies.values():
+        rechunked(release, (32,), (8,), planes=tables)
+    held = {name: _stored(release, tables[0]) for name, release in copies.items()}
+    assert held["spliced"] >= 4 * 8 and held["source"] >= 2 * 8, held
     assert plan.add is not None
     plan = replace(plan, source=copies["source"],
                    add=replace(plan.add, path=copies["increment"]))
@@ -787,6 +793,18 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
     for release in copies.values():
         reads.assert_once(release, planes, tol=1.0)
         assert len(reads.processes(release, "dense/data.zarr/z")) == 2, release
+        # Each chunk of the EAF exception table is read once: the bands' entries are
+        # streamed in row order, never looked up again by the decode or the added check.
+        for table in tables:
+            chunks = -(-_stored(release, table) // 8)
+            assert reads.chunk_reads(release, f"dense/data.zarr/{table}") == {
+                (c,): 1 for c in range(chunks)}, (release, table)
+
+
+def _stored(release: Path, table: str) -> int:
+    """The entries of ``release``'s Dense exact table ``table``; 0 where it holds none."""
+    path = release / "dense" / "data.zarr" / table
+    return int(zarr.open_array(str(path)).shape[0]) if path.exists() else 0
 
 
 # ── a checkpointed Increment build pins a release, not a path (#522 fix 1) ────

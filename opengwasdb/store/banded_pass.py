@@ -111,19 +111,26 @@ def banded_pass(
     what: str,
     band_bytes: int,
     result_bytes: int = 0,
+    attach: Callable[[int, int], tuple[Any, ...]] | None = None,
 ) -> Iterator[R]:
     """``work.band`` of each of ``bands``, in band order, across up to ``n_workers``
     forked workers: as many as memory holds at ``band_bytes`` a band in a worker and
     ``result_bytes`` a result in the parent (`pool_workers`), and never more than there are
-    bands. One worker runs the bands here, in this process."""
+    bands. One worker runs the bands here, in this process.
+
+    With ``attach``, each band is handed ``attach(r0, r1)``'s values as well, made in the
+    parent in band order as the band is handed out: what the parent reads once, in order,
+    for every band, such as a side table's run of entries (`TablePages`)."""
     workers = pool_workers(
         n_workers, band_bytes, what=what, unit=f"band of {what}", units=len(bands),
         result_bytes=result_bytes,
     )
-    return ordered_map(_run_band, bands, workers, shared=work)
+    items: Iterable[tuple[Any, ...]] = (
+        bands if attach is None else ((*band, *attach(*band)) for band in bands))
+    return ordered_map(_run_band, items, workers, shared=work)
 
 
-def _run_band(work: BandWork[R], band: tuple[int, int]) -> R:
+def _run_band(work: BandWork[R], band: tuple[Any, ...]) -> R:
     """One band, its reads (and its process's opens) cut to the chunks it holds."""
     with banded_reads():
         return work.band(*band)
