@@ -741,7 +741,9 @@ def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
 ) -> None:
     """SOURCE, the Increment and the spliced release (twice) asked their question sets are
     four walks of the Store Reader, each in its own forked worker at once: no walk waits on
-    another (#599 fix round 1: four ~64-minute walks, one after another, on OGS-00011). The
+    another (#599 fix round 1: four ~64-minute walks, one after another, on OGS-00011). Each
+    walk builds its own question set where it runs, once: the parent builds none, so neither
+    the build (~10 minutes a release on OGS-00011) nor its ~25 GB is the parent's. The
     counts and the differences are the one process's, and a difference is still found."""
     import os
     import time
@@ -765,7 +767,16 @@ def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
             os.sched_yield()
         return real(path, reference, **kwargs)
 
+    built = tmp_path / "built"
+    built.mkdir()
+    own = query_digests.reference_of
+
+    def reference_of(q: Any, *args: Any, **kwargs: Any) -> Any:
+        (built / f"{os.getpid()}-{time.monotonic_ns()}").touch()
+        return own(q, *args, **kwargs)
+
     monkeypatch.setattr(query_digests, "projected_arrays", walked)
+    monkeypatch.setattr(query_digests, "reference_of", reference_of)
     # A fixture's walk is small: four fit whatever the host holds (`pool_workers`).
     monkeypatch.setattr(splice_proof, "WALK_BYTES", 2**20)
     monkeypatch.setattr(splice_proof, "WALK_RESULT_BYTES", 2**20)
@@ -773,6 +784,8 @@ def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
     walkers = {entry.name.split("-")[0] for entry in met.iterdir()}
     assert len(list(met.iterdir())) == 4 and len(walkers) == 4, sorted(met.iterdir())
     assert str(os.getpid()) not in walkers
+    builders = sorted(entry.name.split("-")[0] for entry in built.iterdir())
+    assert sorted(walkers) == builders, (walkers, builders)
 
 
 def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(

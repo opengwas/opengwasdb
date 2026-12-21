@@ -215,12 +215,10 @@ def _answer_proof(
     or four, run at once on ``n_workers`` (`_walked`)."""
     from opengwasdb.store.query_digests import array_differences
 
-    reference = answer_reference(plan, identity)
-    walks: list[tuple[Path, Any]] = [(plan.source, reference), (staged, reference)]
+    walks: list[tuple[Path, str]] = [(plan.source, "source"), (staged, "source")]
     if plan.add is not None:
-        added_reference = _added_reference(plan, identity)
-        walks += [(Path(plan.add.path), added_reference), (staged, added_reference)]
-    want, got, *added_walks = _walked(walks, n_workers)
+        walks += [(Path(plan.add.path), "added"), (staged, "added")]
+    (want, probed), (got, _), *added_walks = _walked(plan, identity, walks, n_workers)
     dropped_n = _set_aside_dropped_n(plan, staged, want, got)
     dropped_n += _set_aside_filled_reference_n(plan, want, got)
     differences = [d for d in array_differences(want, got) if not d.startswith("names/")]
@@ -229,7 +227,7 @@ def _answer_proof(
     counts: dict[str, Any] = {
         "questions": asked,
         "differences": len(differences),
-        "pruned_alids_asked": len(set(reference.probed) & set(plan.removed_alids)),
+        "pruned_alids_asked": len(set(probed) & set(plan.removed_alids)),
     }
     if plan.add is not None:
         counts["added"], added = _added_answer_proof(plan, staged, identity, added_walks)
@@ -238,40 +236,60 @@ def _answer_proof(
     return counts, differences
 
 
-#: What one answer walk holds in its worker at its peak on OGS-00011: the Store Reader's
-#: variant table and the answers (`projected_arrays`; #599 audit, ~43 GB a walk).
+#: What one answer walk holds in its worker at its peak on OGS-00011: its question set
+#: (`reference_of`'s whole-axis index map), the Store Reader's variant table and the
+#: answers (`projected_arrays`; #599 audit, ~43 GB a walk).
 WALK_BYTES = 43 * 2**30
 #: What one walk's answers hold in the parent, back from its worker (OGS-00011).
 WALK_RESULT_BYTES = 4 * 2**30
 
+#: A walk's answers, and the ALIDs its question set probes (`Reference.probed`).
+Walked = tuple[dict[str, dict[str, Any]], list[str]]
 
-def _walked(walks: list[tuple[Path, Any]], n_workers: int) -> list[dict[str, dict[str, Any]]]:
-    """Each of ``walks``, a release asked a question set, as `projected_arrays` answers
-    it, in order: each in its own forked worker, at once, as many as memory holds at
-    `WALK_BYTES` a walk (`pool_workers`). Each walk is the Store Reader's own, whole: the
-    answer proof's walks are independent, and ran one after another before #599 fix
-    round 1 (~64 minutes each on OGS-00011)."""
+
+def _walked(plan: SplicePlan, identity: ReleaseIdentity, walks: list[tuple[Path, str]],
+            n_workers: int) -> list[Walked]:
+    """Each of ``walks``, a release asked the question set its kind names (``"source"``,
+    `answer_reference`; ``"added"``, `_added_reference`), as `projected_arrays` answers it,
+    in order: each in its own forked worker, at once, as many as memory holds at
+    `WALK_BYTES` a walk (`pool_workers`). Each walk builds its question set where it runs:
+    a set is a whole-axis map, ~10 minutes and ~25 GB a release on OGS-00011, so built in
+    the parent it is serial and held beside every walk. Each walk is the Store Reader's
+    own, whole: the answer proof's walks are independent, and ran one after another
+    before #599 fix round 1 (~64 minutes each on OGS-00011)."""
     from opengwasdb.build.ordered_pool import ordered_map
     from opengwasdb.encoding.memory import pool_workers
 
     workers = pool_workers(n_workers, WALK_BYTES, what="the splice's answer walks",
                            unit="answer walk", units=len(walks),
                            result_bytes=WALK_RESULT_BYTES)
-    return [_answers(found, _Refusal.restored)
-            for found in ordered_map(_walk, range(len(walks)), workers, shared=walks)]
+    built: dict[str, Any] = {}
+    shared = (plan, identity, walks, built)
+    return [(_answers(found, _Refusal.restored), probed)
+            for found, probed in ordered_map(_walk, range(len(walks)), workers,
+                                             shared=shared)]
 
 
-def _walk(walks: list[tuple[Path, Any]], k: int) -> dict[str, dict[str, Any]]:
-    """Walk ``k`` of ``walks`` (`_walked`), each refusal in it carried as a `_Refusal`."""
+def _walk(shared: tuple[SplicePlan, ReleaseIdentity, list[tuple[Path, str]], dict[str, Any]],
+          k: int) -> Walked:
+    """Walk ``k`` (`_walked`), each refusal in it carried as a `_Refusal`. A worker keeps
+    the last question set it built, for a next walk of the same kind."""
     from opengwasdb.query import query_store
     from opengwasdb.store.query_digests import projected_arrays
 
-    path, reference = walks[k]
+    plan, identity, walks, built = shared
+    path, kind = walks[k]
     started = time.monotonic()
+    if kind not in built:
+        built.clear()
+        build = answer_reference if kind == "source" else _added_reference
+        built[kind] = build(plan, identity)
+    reference = built[kind]
+    asked = time.monotonic()
     found = projected_arrays(path, reference, query=query_store)
-    log.info("answer walk %d of %d, %s: %.1f s", k + 1, len(walks), path,
-             time.monotonic() - started)
-    return _answers(found, _Refusal.of)
+    log.info("answer walk %d of %d, %s: %.1f s, its question set %.1f s of it", k + 1,
+             len(walks), path, time.monotonic() - started, asked - started)
+    return _answers(found, _Refusal.of), list(reference.probed)
 
 
 def _answers(found: dict[str, dict[str, Any]],
@@ -438,7 +456,7 @@ def _comparable(alids: Any, values: Any, held: Any) -> bool:
 
 def _added_answer_proof(
     plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
-    walked: list[dict[str, dict[str, Any]]] | None = None,
+    walked: list[Walked] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The added and replaced Analyses asked the Increment's question set, every added id
     and a spread of the new variants among them, projected into the spliced numbering:
@@ -452,9 +470,9 @@ def _added_answer_proof(
     the Increment's and the spliced release's answers where `_answer_proof` walked them."""
     from opengwasdb.store.query_digests import array_differences
 
-    reference = _added_reference(plan, identity)
     assert plan.add is not None
-    want, mine = walked or _walked([(Path(plan.add.path), reference), (staged, reference)], 1)
+    (want, probed), (mine, _) = walked or _walked(
+        plan, identity, [(Path(plan.add.path), "added"), (staged, "added")], 1)
     got = _se_held(want, mine, _se_half_step(plan.source),
                    StoreCodec(open_store(plan.add.path).manifest.encoding))
     delta, rho = _half_step(plan.source), max(_rounding(want), _rounding(got))
@@ -465,7 +483,7 @@ def _added_answer_proof(
     asked = sum(len(answers) for section, answers in want.items() if section != "names")
     return {"questions": asked, "differences": len(differences), "eaf_delta": delta,
             "eaf_rounding": rho, "se_half_step": _se_half_step(plan.source),
-            "new_alids_asked": len(set(reference.probed) & set(plan.added_alids))}, differences
+            "new_alids_asked": len(set(probed) & set(plan.added_alids))}, differences
 
 
 def _se_held(
