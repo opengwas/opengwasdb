@@ -125,8 +125,10 @@ def test_a_worker_that_dies_fails_the_run_naming_its_band(
 def test_a_fork_the_host_refuses_fails_the_run(
     tmp_path: Path, rich_seed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A host out of processes refuses the pool's fork: the run fails, naming the
-    band it was about to hand out; no Store finding is made of a read never begun."""
+    """A host out of processes refuses the pool's fork: the run fails, saying no band
+    was handed out -- the pool forks its workers as it is made, on the thread that
+    makes it (#594), before the pass takes its first band; no Store finding is made of
+    a read never begun."""
     store = copytree(rich_seed, tmp_path / "store.opengwasdb")
     _narrow(monkeypatch, store, RICH)
     assert min(_bands(store)) >= MIN_BANDS
@@ -136,7 +138,7 @@ def test_a_fork_the_host_refuses_fails_the_run(
 
     monkeypatch.setattr(os, "fork", refused)
 
-    awaited = r"pool failed \(BlockingIOError.*waiting for the result of band 1 \(rows 20 to 40\)"
+    awaited = r"pool failed \(BlockingIOError\(11, .*\)\) before any band was handed to it$"
     with pytest.raises(run.PoolFailure, match=awaited):
         validate_store(store, n_workers=WORKERS)
 

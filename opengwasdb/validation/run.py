@@ -661,8 +661,9 @@ class _Pass:
 
         A worker's failure to read its band comes back as that band's outcome, a
         finding like any other. Anything that escapes the pool itself fails the run
-        (`PoolFailure`), naming the band whose result the pass was waiting for: a
-        worker that died and broke the pool (`WorkerLost`), a fork the host refused.
+        (`PoolFailure`), naming the band whose result the pass was waiting for, if it
+        had handed one out: a worker that died and broke the pool (`WorkerLost`), a fork
+        the host refused (made as the pool is, before the first band, #594).
         The Store is not judged on a read that never finished.
         """
         in_flight: deque[tuple[int, Any]] = deque()
