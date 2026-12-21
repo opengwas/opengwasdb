@@ -640,7 +640,13 @@ def test_planning_counts_the_dropped_failures_in_one_pass_across_workers(
     with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
         plan = plan_splice(source, drop=DROPPED, n_workers=2)
     assert plan.n_failed_dropped == serial
-    assert 0 < reads.times(source, "dense/data.zarr/z") <= 1.0
+    # Each chunk holding a dropped column is read once, and no other chunk is: two columns
+    # a chunk, so a column read twice a band shows here though `times` stays under 1.
+    columns = np.flatnonzero(plan.analysis_map.old_to_new < 0)
+    rows = zarr.open_array(str(source / "dense" / "data.zarr" / "z")).shape[0]
+    expected = {(r, c // 2) for r in range(-(-rows // 100)) for c in columns.tolist()}
+    assert len(expected) >= 2 * 2, "the dropped columns span two row shards and chunks"
+    assert reads.chunk_reads(source, "dense/data.zarr/z") == dict.fromkeys(expected, 1)
     assert len(reads.processes(source, "dense/data.zarr/z")) == 2
 
 

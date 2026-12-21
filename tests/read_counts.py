@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -55,7 +56,7 @@ class Reads:
         found = []
         for log in sorted(self.directory.glob("*.tsv")):
             for line in log.read_text(encoding="utf-8").splitlines():
-                pid, path, kind, size = line.split("\t")
+                pid, path, kind, size, _ = line.split("\t")
                 if kind == "index":
                     continue
                 if kind == "whole":
@@ -79,6 +80,24 @@ class Reads:
     def processes(self, release: Path, plane: str) -> set[int]:
         """The processes that read the plane."""
         return {pid for pid, _, _ in self._of(release, plane)}
+
+    def chunk_reads(self, release: Path, plane: str) -> Counter[tuple[int, ...]]:
+        """How often each stored chunk of the plane was read, by its chunk coordinates in
+        the whole array: a read covering a chunk's payload in its shard (the shard's index
+        says where) counts as one read of that chunk. Unlike `times`, a chunk read twice
+        cannot be offset by another left unread."""
+        array = Path(release).resolve() / plane
+        counts: Counter[tuple[int, ...]] = Counter()
+        for log in sorted(self.directory.glob("*.tsv")):
+            for line in log.read_text(encoding="utf-8").splitlines():
+                _, path, kind, size, start = line.split("\t")
+                if kind == "index" or not path.startswith(f"{array}/"):
+                    continue
+                first = 0 if kind == "whole" else int(start)
+                for coords, offset, length in _payloads(array, Path(path)):
+                    if first <= offset and offset + length <= first + int(size):
+                        counts[coords] += 1
+        return counts
 
     def assert_once(self, release: Path, planes: tuple[str, ...], tol: float = 1.1) -> None:
         """Each of ``planes`` read, and at most once: within ``tol`` of its bytes on disk,
@@ -108,6 +127,34 @@ def _index_bytes(plane: Path) -> int:
     return 16 * chunks + (4 if checksum else 0)
 
 
+def _payloads(array: Path, shard: Path) -> list[tuple[tuple[int, ...], int, int]]:
+    """Each stored chunk of a shard file: its coordinates in the whole array, and where its
+    payload lies in the file, from the shard's index (C order of the shard's chunks; an
+    unwritten chunk is left out). An unsharded file is its one chunk."""
+    import json
+
+    meta = json.loads((array / "zarr.json").read_text(encoding="utf-8"))
+    index = shard.relative_to(array).parts[1:]
+    where = tuple(int(i) for i in index)
+    codec = meta["codecs"][0]
+    if codec["name"] != "sharding_indexed":
+        return [(where, 0, shard.stat().st_size)]
+    outer = meta["chunk_grid"]["configuration"]["chunk_shape"]
+    inner = codec["configuration"]["chunk_shape"]
+    per = [o // i for o, i in zip(outer, inner, strict=True)]
+    size = _index_bytes(array)
+    data = shard.read_bytes()
+    table = np.frombuffer(data[len(data) - size:][: 16 * int(np.prod(per))], dtype="<u8")
+    found = []
+    for ordinal, (offset, length) in enumerate(table.reshape(-1, 2).tolist()):
+        if offset == 2**64 - 1:
+            continue
+        local = np.unravel_index(ordinal, per)
+        coords = tuple(int(w * p + c) for w, p, c in zip(where, per, local, strict=True))
+        found.append((coords, int(offset), int(length)))
+    return found
+
+
 def _depth(path: str) -> int:
     """How far up a chunk file's path its array's directory is (`c/<row>/<col>`)."""
     parts = Path(path).parts
@@ -124,8 +171,10 @@ def _counted_get(path: Path, prototype: Any, byte_range: Any) -> Any:
     if directory is not None and result is not None and Path(path).name != "zarr.json":
         kind = ("index" if isinstance(byte_range, SuffixByteRequest)
                 else "whole" if byte_range is None else "range")
+        start = getattr(byte_range, "start", getattr(byte_range, "offset", -1))
         with (directory / f"{os.getpid()}.tsv").open("a", encoding="utf-8") as out:
-            out.write(f"{os.getpid()}\t{Path(path).resolve()}\t{kind}\t{len(result)}\n")
+            out.write(f"{os.getpid()}\t{Path(path).resolve()}\t{kind}\t{len(result)}"
+                      f"\t{start}\n")
     return result
 
 
