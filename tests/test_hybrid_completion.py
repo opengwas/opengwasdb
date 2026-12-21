@@ -579,7 +579,8 @@ def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
 
     The fold takes the crossover's fill, so the Dense pass imputed two cells and the
     release holds one: `complete-hybrid` states that one and no other total, and a
-    `records/complete.json` beside the Store is held to it (#545)."""
+    `records/complete.json` beside the Store is held to it (#545). The #595 replay's
+    stored fills (`stored_fills`) are that one, not the four attempts."""
     from completion_counts import quality_counts
 
     from opengwasdb.completion import block
@@ -635,6 +636,13 @@ def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
     ] == "1", "the unaffected block's fill must survive the corrections"
     overwritten = open_store(completed / "dense").manifest.provenance["completion"]
     assert overwritten["crossover_overwritten"]["n_imputed"] == [1], "fixture: the fold took one"
+    # #595's AFR replay reads what the release holds, never the attempts: four blocks
+    # counted an attempt, three of them at the crossover, and the release stores one fill.
+    from benchmarks.benchmark_completion_calibration_variable_n import stored_fills
+
+    held = stored_fills(completed, completed, ["trait_a"])["trait_a"]
+    assert sum(n for n, _ in quality_counts(completed / "dense").values()) == 4
+    assert (held["old"], held["corrected"], held["lost"], held["gained"]) == (1, 1, 0, 0)
     # The Dense pass's own total (two fills before the fold) is not printed: the Hybrid's is.
     output = run.output
     assert "imputed, " not in output

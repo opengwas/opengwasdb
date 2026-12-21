@@ -1238,6 +1238,378 @@ cannot be mistaken about which format a latency column describes.
 
 ---
 
+### `benchmark_completion_calibration_variable_n.py` (#595)
+
+Calibrates variable-N Reference Completion with held-out observed associations. For each
+selected Analysis and LD block of an **Observed-Only** release, it hides a fifth of the
+observed rows. The holdouts are scattered or in windows of 40 consecutive rows, and both
+schemes run on every pair. The production completion (`completion.block.run_block`, through
+the pinned Dense reader) imputes them under two reference-N rules on the same holdouts:
+- `old`: `sample_size`;
+- `corrected`: the largest stored N over both components.
+
+The fills are compared with the hidden truths:
+- achieved against predicted r2 by band;
+- SE on the reference-N scale;
+- beta slope;
+- beta by MAF bin, and the effective N (N_ref × r2) against the observed N, by band;
+- interval coverage and, apart from it, fill coverage, each with its denominator. Fill
+  coverage counts each hidden target as filled, below its Observed MAF Floor, gated
+  (r < `min_cor`), without r from a fit (`no_r`), unfitted as the fit returned none
+  (`fit_none`; production records no r for both, so the harness watches the fit) or
+  dropped (scored, but code 0 or not admissible, which production removes before its fill
+  rows);
+- false and missed hits, in every cell, with their denominators.
+
+Each T measure of the verdict's cell carries a 95% cluster-bootstrap interval (clusters
+are Analysis × block, drawn with replacement, a repeated cluster counted each time). The
+old and corrected rules are paired on the same targets: the two rules hold out the same
+rows, and a target held out under one rule only stops the run. A target keeps its
+corrected N stratum under both rules, so a target that the changed reference N moves
+between strata is compared with itself; how many moved, and where, is reported. Each
+paired cell gives both rules' fill coverage and signal counts and their differences, and,
+on the targets both rules filled, matched by identity, each measure on the targets in its
+own band or range under both rules: band by band (`BINS`) every measure and its
+difference, then the T measures, T1 on common band members and T3, T4 and each part of T5
+on their own predicted-r2 ranges, with intervals in the verdict's cell. A target whose
+score moves it between bands is counted (`moved`) and compared in neither band, so a
+difference is never of different targets; one crossing a gate's edge inside its band
+(0.571 to 0.630 crosses T5's 0.6) stays in its band and leaves that gate alone. Each rule's own strata and bands are reported apart (`measures`).
+
+The measures are split by N stratum and class:
+- A: reference N changed;
+- B: reference N unchanged;
+- C: no N, the controls.
+
+Classes A and B are also reported each in its own cells, apart from the pooled A and B
+(`variable_n`) the verdict reads; they never gate.
+
+A control whose answer differs between the rules stops the run; the controls count as
+identical only once classes B and C were each compared informatively in each scheme: a
+pair with a defined r and a fill at a hidden target. A pair with nothing held out, no r or
+no prediction at a hidden target compares nothing. Class A, whose reference N changed, must
+feed a judged gate in the verdict's population in each scheme (`contribution`, by class
+and gate): a target in a T1 band judged pass or fail, or in a T3, T4 or T5 range with
+enough evidence. A fill in a band reported only (below 0.5), sparse or undefined is a
+prediction, not evidence. The pooled A and B measures are unchanged. Equal estimates have
+no regression or correlation: `constant` reads equality from the values, since rounding
+leaves 240 copies of 0.1 a std of 1.4e-17. A block that did not load, an
+empty result (its eigensystem did not load) or a selected Analysis without a completion
+row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
+are counted with their reason. A target of a variable-N Analysis needs stored N of its own;
+the harness keeps, per block, only that row mask of each Analysis a holdout selected, and a
+run that hides nothing (the replay, `zscale`, the production shares) reads no stored N. Isolation is tested from the release files on: a copy of a
+synthetic Hybrid whose stored Z, SE and N are rewritten at the hidden targets, opened
+afresh, gives the same frozen metadata and the same fills under both rules; only N above
+the largest, which is fixed metadata read over every row as production reads it, moves the
+reference N, and a plan drawn before is then refused. The z-scale sensitivity (`zscale`) is reported by class,
+apart from accuracy. Helpers: `_calibration_shared.py` (bands, MAF bins and measures
+shared with #579), `_variable_n_holdout.py` (holdout, masking, comparisons, tolerances,
+offered verdict) and `_variable_n_plan.py` (the protocol, selection and the evaluation
+gate).
+
+**Tolerances: owner ruling of 17 Dec 2026**
+([#595](https://github.com/opengwas/opengwasdb/issues/595#issuecomment-7814335688)). The
+owner approved the proposed tolerances, and they are the defaults of `Tolerances`:
+
+| Gate | Criterion |
+|---|---|
+| T1 r2 overstatement | ≤ 0.05 for bands from 0.8, ≤ 0.10 from 0.5 to 0.8; understatement ≤ 0.10 |
+| T2 weighted mean calibration gap | ≤ 0.05 scattered, ≤ 0.08 contiguous, scores from 0.5 |
+| T3 median scaled SE ratio | 0.90–1.20, scores from 0.5 |
+| T4 beta slope | 0.90–1.10, scores from 0.8 |
+| T5 interval coverage | ≥ 92% from 0.8, ≥ 80% from 0.6 to 0.8 |
+| T6 false significant hits | ≤ 5% of at least 20 imputed hits; fewer is inconclusive |
+
+The ruling also fixes how the gates are applied:
+- The gates judge targets observed at N ≥ 90% of the reference N (protocol D2). The
+  lower-N strata are reported separately and never gate.
+- T6 is judged under the corrected rule on classes A and B, full N, MAF ≥ 1%, random and
+  signal blocks together, and each scheme on its own hits: one scheme cannot rescue the
+  other. Every other cell is reported only.
+- A band with no achieved r2 (no correlation) is undefined: inconclusive, never a fail.
+  A material sparse or undefined band calls for the extension whatever any other band
+  shows.
+- A band is judged only with ≥ 200 targets, ≥ 5 Analysis × block clusters and ≥ 3
+  Analyses. A sparser band is reported but not judged. The harness holds every gate to the
+  same minima on its own targets: T3 (scores from 0.5), T4 (from 0.8) and each part of T5
+  (from 0.8; 0.6 to 0.8), reported apart. A gate short of them is inconclusive, so a
+  single perfect target cannot pass it. The protocol exempts an immaterial sparse band of
+  T1 only; T3–T5 have no such exemption here (a conservative reading, for the owner).
+- In the verdict's cell a gate passing at its point estimate is inconclusive without a
+  complete interval: all 1,000 planned draws must give its statistic. Draws where it is
+  undefined or not finite are counted apart, never redrawn or replaced. So is T6, which
+  cannot pass on one pair's hits. A failure stays a failure; without a complete interval
+  it is not labelled uncertain.
+- If a sparse band from 0.5 holds ≥ 5% of production's fills, the random blocks are
+  extended once, with the plan's 40 predefined blocks `E`. An E short of 40 (a panel with
+  too few autosomal blocks left) is not run: the first summary, inconclusive, stands. Only E is run, and summarised
+  with R's evidence. The bands that called for the extension stay required, whatever the
+  new production shares: if one is still sparse, it stays inconclusive. An unknown share
+  counts as material. An Analysis's targets in an extension block that is one of its own
+  signal blocks stay in S, and never enter accuracy; nor do its full-tag fills there enter
+  the production shares a sparse band is weighed by.
+- Fill coverage and interval coverage are reported separately.
+- Each ancestry and each scheme is evaluated separately, with 95% cluster-bootstrap
+  intervals.
+
+Each result records its tolerances, its bootstrap draws (1,000) and whether they are the
+approved ones. Only a protocol sets them; the command line offers neither, and a test
+protocol's other values are recorded as not approved, so its verdict is never PASS.
+
+The verdict is PASS only on complete passing evidence, identical controls, approved
+inputs and approved tolerances, and, in each scheme, an estimable comparison of class A's
+own targets, of class B's own and of class C's own in a band or range the verdict judges
+(`class_a_informative`, `class_b_informative`, `class_c_informative`): an achieved r2 in
+a judged band or a beta slope in a judged T4 range, each on at least three of the
+class's targets there, every value finite, the residual degree of freedom a regression
+needs (`MIN_REGRESSION_TARGETS`). One target, two (any two distinct pairs correlate
+perfectly, whatever their signs), or targets imputed alike never give one. Class C is
+never pooled with A and B; its comparison is only checked for being estimable there
+(`control_contribution`). The identity checks of B and C stand apart from this. Any fail is FAIL, and anything else
+is INCONCLUSIVE, naming each requirement unmet (`unmet`). A FAIL names
+its uncertain measures (intervals reaching the pass region), and those the controls fail
+too (not N-specific). Results are strict JSON: an absent measure is null, never NaN. The verdict
+is offered for the owner's agreement. The ruling approves no real input and no evaluation:
+**any bounded input rebuild and the real evaluation need separate approval**, and no
+publication is authorised.
+
+The selection, seed, model (the EUR cap of 200, `min_cor` and `thresh`), exclusions,
+forced Analyses and tolerances are `PROTOCOL_595`'s, bound to the protocol document's
+sha256; the command line offers no other. `_variable_n_plan.py` is the one owner of
+drawing a plan and checking one. `plan` draws an unapproved plan, for every ancestry of
+the protocol, at a committed engine revision. It records:
+- each Analysis left out, with its reason (the protocol's exclusions, not completed by
+  production, or no usable sample_size, read by production's `sample_size_reference_n`,
+  so a blank one is left out rather than crashing the census), each class's population and
+  the Analyses drawn from it, A, B then C from one stream `default_rng([595, 0, store_no])`. Production's own `impute_set` decides what it completes: the ancestry filter
+  less the protocol's exclusions, named not imputed as the completion names them;
+- R, exactly 40 autosomal blocks (a Store with fewer has no plan); E, the 40 extension blocks, from the rest; and S, up to 5 blocks
+  per class-A Analysis outside R, by descending peak |z| with ties in genome order. A
+  signal block that the extension also drew stays that Analysis's signal block: its
+  targets are counted once, in S, and the number left out of E is named;
+- the content of every file of the release (planes, maps and indexes included; a linked
+  directory followed and bound, one reached twice refused), the byte genome and the
+  panel's own gate digest;
+- each selected Analysis's frozen metadata: scope, sample_size, reference N under each
+  rule and Observed MAF Floor. These are fixed metadata, read over every row as production
+  reads them, never training inputs.
+
+`evaluate` and `zscale` read the plan once and stop unless all of these hold:
+- its sha256 is given and matches the bytes read;
+- it covers each ancestry of the protocol once, and is complete and the protocol's: classes
+  A, B and C each selected and disjoint, frozen metadata of each Analysis's own class,
+  unique autosomal blocks, R the protocol's count, R and E apart, no S block in R, no set
+  over its count;
+- every Store in it is marked approved;
+- the engine revision is the plan's (the commit and the fingerprint of the `opengwasdb`
+  actually imported), with no uncommitted change. The run's revision is fixed as it
+  starts and holds the whole run: each Store's process, which imports the code afresh,
+  checks its own against the plan's before it opens the release, and refuses a mismatch
+  by name; and a record is not written once the revision has changed since the start (a
+  commit, checkout or re-lock mid-run), so Stores run on other code are never pooled
+  under one revision. Each record carries the run's revision (`engine_rev`) and the
+  plan's (`plan_engine_rev`) beside `plan_sha256`; a replay's, the inputs'
+  (`inputs_engine_rev`) beside `inputs_sha256`;
+- drawn again from the open release, the plan is the same: content digests, panel digest,
+  exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
+  taken for its own membership. Binding the content hashes the whole release twice (plan
+  and evaluation); its cost on the real Stores is not yet measured.
+
+Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10), in a
+spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
+fits, eigensystem loads and bootstrap summary all count, and the parent waits for its
+result no longer than the limit: one absolute deadline until every byte of the result is
+received (a reader thread takes it off the pipe and records the monotonic time it had it
+all; the parent waits on that thread and accepts only an outcome received by the deadline,
+however late the parent itself wakes), so a result that starts arriving before the limit
+and pauses midway, or completes just after it, is stopped at the limit, never accepted
+late. A limit checked between calls could not stop a call already
+under way. At the limit the parent kills the Store's whole process group, wherever
+it is, so nothing it started outlives it; the child also kills its group if its parent
+dies. A record marked `complete: false`, naming the Stores still to come, is written after
+each Store; a Store reaching its limit writes the finished Stores and the aborted one by
+name (`aborted`, with its reason and the limit), with no result of it, and stops the run
+non-zero. A Store that fails is named with its error (`failed`) and the error raised in the
+parent as itself, the child's traceback a note; a process that ends with no result is a
+`StoreFailed` naming its exit code, as is a result the parent cannot read. The group is
+killed before its leader is reaped, so no signal reaches a reused process id. Only a run that finishes writes `complete: true`. Each
+record, of every command, replaces the last whole or not at all (`replace_record`), and is
+private to the user who ran the command, readable and writable by no one else, from its
+first byte on: an unpublished research record. It is staged beside `--out` in a file of a
+unique name `mkstemp` creates, set to 0600 on its descriptor before its first byte (so a
+restrictive umask cannot leave the run unable to replace its own snapshot), flushed, and
+renamed over `--out` with that mode; no mode, group or ACL is set after the write, so
+neither the umask nor a directory's inherited ACL widens it. A new `--out` is 0600, and so
+is an existing one once replaced, whatever its mode, group or ACL had been: to share a
+record, review it and share a copy.
+
+`--out` is checked before any Store is opened or any input hashed, once the command's
+input document is read (and, for `evaluate`, `zscale` and `replay`, verified against its
+sha256), and again before each record replaces it. It is refused (`PlanRefused`) if it is
+one of the inputs that document declares (the document itself, a byte genome, a refit
+table) or lies within one (a Store, a panel's `ld_dir`, a completed release, a probe's
+dumps): a report never replaces what the run reads (protocol §10), as `zscale --out
+plan.json` once replaced the approved plan. `--out`'s components are followed in
+filesystem order, as the kernel takes them: a link's target replaces the link where it is
+met, and `..` climbs from the directory actually reached, not from the text before it.
+`--out` is refused if it ends at an input file or within an input tree, resolved, or if
+any link it follows on the way lies within an input tree, wherever the path goes after
+it: a release may hold linked directories, and a path that follows one has entered the
+Store, so `<store>/data.zarr/z/c/0/0` is refused though `z` and `c` both link out of the
+Store. A linked parent that leads into an input is refused, as `--out` ends in it. Only `--out`'s
+own components are examined, never the input trees, so a path that follows no link
+inside an input and ends outside every input is an ordinary output: a report beside a
+Store, one reached by climbing out of a Store through its ordinary directories (`..`),
+and the target of a Store's linked directory named by its own path.
+More than 40 links along `--out` is refused (`ELOOP`). It is
+refused as well, before the first Store runs, if its directory cannot be opened, written
+and searched (`EACCES`), or an existing `--out` is one the user may not write (`EACCES`),
+a directory (`EISDIR`) or a symbolic link, FIFO or device (`EINVAL`), which a rename would
+replace rather than write. A write that fails before the rename, on a full disk or a
+file-size limit, removes the stage and raises, the last whole record in place. The rename
+is the commit point: if the directory's flush fails after it, the error is raised and the
+new record is in place whole, but whether it survives a crash is uncertain; nothing is
+rolled back and no recovery copy is kept. Each
+Store's process imports the harness afresh, a few seconds against an evaluation's hour.
+
+`replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the
+comparison inputs, apart from accuracy: it is labelled outcome-selected and gives no
+verdict. Given the Observed-Only input, the old- and corrected-rule releases completed from
+it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed of them
+(required: the refits are part of the evidence), it reports:
+- the refit of every dump against that table, to its 3 decimals (Z1); each mismatch, and
+  each dump or line missing from the other side, is written with both sides, an undefined
+  r as null, so a failed replay reports why;
+- the public completion with nothing hidden under each rule against that rule's release,
+  r and imputed count block for block, on the blocks whose imputed count differs between
+  the releases and the control blocks named (Z1, "18 + 3 blocks"; r moves on every block
+  of a rescaled Analysis), every expected pair present or named missing;
+- each Analysis's stored fills (`stored`): the cells each completed release holds
+  imputed, read a window at a time through the Association Reader and compared by
+  canonical variant identity (CPRA), never by row or block, so a shifted axis or block
+  changes nothing: how many each holds, how many the corrected retained, lost and gained,
+  with the first 20 of each difference. A release not Reference-Completed, a layout other
+  than Dense or Hybrid, an absent Analysis, unjoinable keys, a key held twice or cells out
+  of variant order are refused. Each lost cell is attributed by its CPRA to the block
+  whose old-rule replay filled it, and each gained cell to the corrected rule's
+  (`attribution`); a cell no replayed block filled is `unassigned`, one two blocks filled
+  `ambiguous` (spec §12: agreeing fills of overlapping blocks are one stored cell), and one
+  a block that was not replayed could have filled `unexamined`, each counted and the first
+  20 named, and each block an ambiguous or unexamined cell could be owned by counted among
+  its `candidates`: no owner is chosen. Replay picks blocks by changed attempt counts, and
+  an overlapping block can share a lost cell with an unchanged count, so every block that
+  could fill a changed cell is first found (`plausible_holders`): each attempted block (a
+  `completion_quality` row with imputed attempts under either rule) that can fill a CPRA a
+  replayed block can, by the panel's own keys less ceded endpoints, and each attempted
+  block whose gate changed. Those not replayed are named (`unexamined_blocks`); they are
+  not replayed, so a cell they could fill is withheld from any owner. The replayed blocks
+  that can hold a cell no replay filled are its `possible` owners, whether the cell is
+  unassigned or, as an unreplayed block can also hold it, unexamined. A side whose replayed blocks filled
+  nothing leaves every cell of it unassigned. Beside the stream only the replayed
+  blocks' fill keys are held. The replayed fills a release does not hold imputed are
+  counted by rule and block (`not_held`: overwritten by a crossover's observation, or held
+  missing, spec §12);
+- the releases' own account per Analysis: blocks whose gate the corrected rule failed
+  (r under the gate, or none), admitted or unchanged (a block without r, or under the
+  gate, under both rules is unchanged); of the failed, those to which stored losses are
+  attributed (`lost`, with `lost_cells` by block) and, apart, those that lost no stored
+  fill (`zero_loss`: no old fill, or only attempts a crossover overwrote, and no unmatched
+  lost cell it could hold); the candidates of an ambiguous or unexamined loss and the
+  possible owners of an unassigned one (`unresolved`, never `zero_loss`); whether every
+  loss is attributed (`loss_complete`, with `unattributed`: the unassigned, ambiguous and
+  unexamined counts, candidates, possible owners and examples); a stored loss on a block whose gate did not fail (`lost_elsewhere`); the
+  blocks to which stored gains are attributed (`gained`) and, apart, openings that gained
+  nothing (`zero_gain`), with `gain_unresolved` and `gain_complete` likewise; the
+  blocks whose count changed with the attempts there under each rule, and in all
+  (`attempts`, `attempted`: `completion_quality` counts attempts, which a Hybrid crossover
+  can overwrite with an observation, spec §12, so they are a diagnostic, never read as
+  fills held); its replayed r by rule and block beside its reference N under each rule,
+  and whether each replayed pair's codes rose, fell, stayed, had no fills or filled other
+  targets, compared target by target;
+- whether the regression is reproduced (`reproduction`), bound to what the comparison
+  observed (`PROTOCOL_595.regression`), each part named: every expected pair agrees; the
+  21 dumps refit to the table, each at both reference Ns to the r replayed on its own
+  block under the rule of that N; GCST90239668's stored losses are attributed to exactly
+  18 blocks whose gate failed, 3 of them without r, none to another block, and every lost
+  or gained cell to one replayed block (`fills_attributed`: none unassigned, ambiguous or
+  unexamined); with a loss unattributed neither
+  the block count nor its undefined subset is judged, and with a gain unattributed no
+  absence of gains is;
+  it gained fills on no block (a gate opening without a fill is not a gain); its stored
+  fills lost exactly 19,783 cells and gained none, so every other is retained
+  (`fills_lost`, `no_fill_gained`). A block whose attempts changed only as a crossover
+  overwrote them is not a lost block, whatever its attempt counts; GCST90239674
+  changed no attempt count and kept the same stored fills (`control_fills_kept`); and on
+  3 control blocks the Analysis's codes rose and the control's
+  stayed identical (protocol §9). Which blocks and dumps those are is an owner-approved
+  `BlockInventory`'s: `PROTOCOL_595`'s is `AFR_INVENTORY`, approved by the owner on
+  21 Dec 2026 (opengwas/opengwasdb#595, comment 7905813112). It was transcribed read-only
+  from `dryrun/587-refn`'s artefacts, not from its report: the 18 blocks whose imputed
+  count went from more than 0 to 0 in the two completed releases' `completion_quality`
+  (no other count changed), the 3 of them without r under the corrected rule
+  (`16/24344311-26119504`, `20/12037214-13707828`, `6/135614756-138017959`), the 3 control
+  blocks (`1/102190802-103548953`, `1/103548953-105886179`, `1/105886179-109703087`), and
+  the 21 dumps and rows of `refit.txt`, each named for its block. A protocol without an
+  inventory reports a replay matching every count `unverified`, never reproduced; none is
+  inferred from its inputs.
+  Any other change is never reproduced;
+- holdouts of the Analysis on the blocks that lost its stored fills (`lost`), rejected and
+  undefined-r apart, by rule and scheme, with fill coverage and the accuracy of what was
+  filled (Z3); a gate change that lost no stored fill, a crossover-only block included, is
+  not among them. Z3 runs only on a complete loss population: with a loss unassigned,
+  ambiguous or unexamined it is withheld (`withheld`), no block read, and the unresolved
+  blocks, counts, candidates, possible owners and examples are reported in its place.
+
+`replay-inputs` records the inputs unapproved, at a committed revision, and refuses inputs
+other than the frozen regression's (its Analysis, control, 3 control blocks, the
+inventory's, reference Ns 29,612 and 99,432, scales 1, 3 and 10,
+each in that order, the order of the refit table's columns):
+the paths, the Analysis, controls and control
+blocks, and the content of the release, the byte genome,
+both completed releases, each probe dump and the refit table, with the panel's digest.
+`replay` reads that record only under its sha256, once the owner has marked it approved,
+and refuses it if any input has changed since. It has run only on synthetic stand-ins (a
+fit whose r follows the scale of z~), whose two-block panel has no control block, so the
+synthetic round trip is never called reproduced; on the real AFR inputs it needs the
+owner's approval, as the evaluation does. The synthetic panel's second block holds only a
+crossover target, so its one attempt is lost while no stored fill is: it is `zero_loss`,
+outside the undefined subset and Z3, and its attempt is `not_held`. Its two blocks share
+no fillable CPRA, so none is left unexamined and Z3 runs; overlapping blocks are tested
+on fills merged by production's own merger (`apply_fill_batch`). Z2, the z-scale breadth
+on R, stays `zscale`.
+
+**Order.** The inventory is part of the code, so it was committed before any `plan` or
+`replay-inputs` is run: both bind the engine revision, and a later commit makes every
+plan or inputs record drawn before it invalid (`load_plan`, `read_replay`).
+
+**Approval.** `approved` is set by hand, in a plan on each Store and in replay inputs on
+`replay_inputs`, and only together with an `approval` beside it naming the owner's
+approval comment (for example `opengwas/opengwasdb#595, comment <id>`): at a plan's top
+level, and in `replay_inputs`. The record's sha256 is then taken again. Each result
+records that reference beside the sha256 it ran under (`plan_approval`, `inputs_approval`;
+null where none was given).
+
+**Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
+`label`, `root`, `ld_dir` and `byte_genome`):
+
+```bash
+H=benchmarks/benchmark_completion_calibration_variable_n.py
+pixi run -e dev python $H plan --stores stores.json --out plan.json  # unapproved draft
+pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
+pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
+pixi run -e dev python $H replay-inputs --store afr.json --analysis GCST90239668 \
+  --control GCST90239674 --completed old=<base release> --completed corrected=<new release> \
+  --block <control block> --probe <dumps> --refit refit.txt --reference-n 29612,99432 \
+  --weight-n 29612 --out replay-inputs.json  # unapproved draft
+pixi run -e dev python $H replay --inputs replay-inputs.json --inputs-sha256 <sha256> \
+  --out replay.json
+```
+
+It has been run only on the synthetic fixtures of `tests/test_completion_calibration.py`.
+
+---
+
 ### `benchmark_completion_calibration.py` (#579)
 
 Calibrates Reference Completion on the Pan-UKB EUR panel against the fit size. On real
