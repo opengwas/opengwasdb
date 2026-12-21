@@ -246,6 +246,288 @@ def test_info_prints_the_content_digest_only_when_asked_and_only_as_json(
     assert changed != dense["content_digest"]
 
 
+#: `splice_seed`'s Analyses as its builder numbers them: `a` to `e` in order (#521).
+SEED_MAP = [{"analysis_id": aid, "analysis_index": i} for i, aid in enumerate("abcde")]
+
+
+def _rewrite_analyses(release: Path, rows: list[tuple[bytes, ...]] | None,
+                      header: dict[bytes, bytes] | None = None) -> None:
+    """Rewrite the `(analysis_index, analysis_id)` cells of `analyses.tsv`'s leading rows,
+    in file order, keeping every other byte (its `\\r\\n` included); a row given as one
+    cell stops after `analysis_index`. `rows=None` rewrites none, and `header` renames
+    columns."""
+    lines = (release / "analyses.tsv").read_bytes().splitlines(keepends=True)
+    names = lines[0].rstrip(b"\r\n").split(b"\t")
+    assert names[:2] == [b"analysis_index", b"analysis_id"], "fixture: the leading columns"
+    given = rows or []
+    assert len(given) <= len(lines) - 1, "fixture: a rewritten row exists"
+    body = [
+        b"\t".join(cells) + (b"\t" + line.split(b"\t", 2)[2] if len(cells) == 2 else b"\r\n")
+        for cells, line in zip(given, lines[1:], strict=False)
+    ] + lines[1 + len(given):]
+    head = b"\t".join((header or {}).get(name, name) for name in names) + b"\r\n"
+    (release / "analyses.tsv").write_bytes(head + b"".join(body))
+
+
+def test_info_prints_the_analysis_map_only_when_asked_in_physical_order(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """#596: `--analysis-map` adds each Analysis's `analysis_id` and `analysis_index`, in
+    `analysis_index` order whatever the table's row order (spec §7a), from the table
+    `n_analyses` counts; a Dense Component answers with its Hybrid's. Without the flag the
+    page is as it was; in text it is refused; beside the digests it changes neither."""
+    plain = json.loads(_info(str(splice_seed), "--format", "json").stdout)
+    assert "analysis_map" not in plain
+    mapped = _info(str(splice_seed), "--format", "json", "--analysis-map")
+    assert mapped.exit_code == 0, mapped.output
+    assert json.loads(mapped.stdout) == {**plain, "analysis_map": SEED_MAP}
+    assert plain["n_analyses"] == len(SEED_MAP)
+    dense = _info(str(splice_seed / "dense"), "--format", "json", "--analysis-map")
+    assert dense.exit_code == 0 and json.loads(dense.stdout)["analysis_map"] == SEED_MAP
+
+    text = _info(str(splice_seed), "--analysis-map")
+    assert text.exit_code == 2 and text.stdout == ""
+    assert normalize_cli_output(text.stderr).endswith(
+        "Invalid value: --analysis-map needs --format json"
+    )
+
+    digests = ("--format", "json", "--fingerprint", "--content-digest")
+    both = json.loads(_info(str(splice_seed), *digests).stdout)
+    with_map = _info(str(splice_seed), *digests, "--analysis-map")
+    assert with_map.exit_code == 0, with_map.output
+    assert json.loads(with_map.stdout) == {**both, "analysis_map": SEED_MAP}
+
+    # Renumbered, rows left in file order: a, b, 007 (was c), d, e. An id that reads as a
+    # number stays the string it is.
+    copy = copied(splice_seed, tmp_path)
+    _rewrite_analyses(copy, [(b"3", b"a"), (b"0", b"b"), (b"4", b"007"), (b"1", b"d"),
+                             (b"2", b"e")])
+    moved = _info(str(copy), "--format", "json", "--analysis-map", "--content-digest")
+    assert moved.exit_code == 0, moved.output
+    assert json.loads(moved.stdout)["analysis_map"] == [
+        {"analysis_id": "b", "analysis_index": 0}, {"analysis_id": "d", "analysis_index": 1},
+        {"analysis_id": "e", "analysis_index": 2}, {"analysis_id": "a", "analysis_index": 3},
+        {"analysis_id": "007", "analysis_index": 4},
+    ]
+
+
+def _cut_within_the_last_id(release: Path) -> None:
+    """A copy that stopped part way through the last row's id: `trait_b` read as `trait`,
+    every cell after it missing, which a dict reader gives as None, not blank (#596)."""
+    _rewrite_analyses(release, [(b"0", b"a"), (b"1", b"b"), (b"2", b"c"), (b"3", b"d"),
+                                (b"4", b"trait_b")])
+    data = (release / "analyses.tsv").read_bytes()
+    cut = data.rindex(b"\n4\ttrait_b\t") + len(b"\n4\ttrait")
+    assert data[cut:cut + 3] == b"_b\t", "fixture: the cut falls inside the last id"
+    (release / "analyses.tsv").write_bytes(data[:cut])
+
+
+def _column_appended(name: bytes, values: list[bytes]) -> Any:
+    """A second column of `name` at the end of `analyses.tsv`, which a dict reader of the
+    table would take in place of the first (#596)."""
+    def append(release: Path) -> None:
+        lines = (release / "analyses.tsv").read_bytes().splitlines()
+        assert len(lines) == len(values) + 1, "fixture: one value per Analysis"
+        cells = [name, *values]
+        (release / "analyses.tsv").write_bytes(
+            b"".join(line + b"\t" + cell + b"\r\n" for line, cell in zip(lines, cells,
+                                                                       strict=True)))
+    return append
+
+
+def _refused_map(release: Path, part: str, named: str) -> None:
+    """`info --analysis-map` at `release / part`, digest or not, exits 1 naming the
+    release's `analyses.tsv` and `named`, prints nothing on stdout and raises nothing
+    (#596)."""
+    for extra in ((), ("--content-digest",)):
+        result = _info(str(release / part), "--format", "json", "--analysis-map", *extra)
+        assert result.exit_code == 1 and result.stdout == "", result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert str(release / "analyses.tsv") in result.stderr and named in result.stderr
+        assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize(("rows", "header", "named"), [
+    ([(b"0", b"a"), (b"0", b"b")], None, "more than one row for analysis_index 0"),
+    ([(b"0", b"a"), (b"1", b"b"), (b"2", b"c"), (b"3", b"d"), (b"5", b"e")], None,
+     "not exactly the range 0..4"),
+    ([(b"-1", b"a")], None, "not exactly the range 0..4"),
+    ([(b"0", b"a"), (b"1.0", b"b")], None, "non-integer analysis_index '1.0'"),
+    ([(b"", b"a")], None, "non-integer analysis_index ''"),
+    ([(b"0", b"a"), (b"1", b"a")], None, "more than one row for analysis_id 'a'"),
+    ([(b"0", b"")], None, "analysis_index 0 has no analysis_id"),
+    ([(b"0",)], None, "row 1 stops before analysis_id"),
+    (None, {b"analysis_id": b"analysis_name"}, "has no analysis_id column"),
+    (None, {b"analysis_index": b"index"}, "has no analysis_index column"),
+    ([], None, "holds no Analysis"),
+    (_column_appended(b"analysis_id", [b"one", b"two", b"three", b"four", b"five"]), None,
+     "names analysis_id 2 times"),
+    (_column_appended(b"analysis_index", [b"4", b"3", b"2", b"1", b"0"]), None,
+     "names analysis_index 2 times"),
+    ([(b"a",)], {b"analysis_index": b"analysis_id", b"analysis_id": b"analysis_index"},
+     "stops before analysis_index"),
+    (_cut_within_the_last_id, None, "row 5 stops before analysis_label"),
+], ids=["index-twice", "index-gap", "index-negative", "index-not-integer", "index-blank",
+        "id-twice", "id-blank", "id-cut-short", "no-id-column", "no-index-column", "no-rows",
+        "id-column-twice", "index-column-twice", "index-cut-short", "cut-within-last-id"])
+def test_info_refuses_an_analysis_map_it_cannot_state_and_prints_nothing(
+    splice_seed: Path, tmp_path: Path, rows: Any, header: Any, named: str
+) -> None:
+    """#596: a table whose indices are not exactly 0..n-1, or whose ids are missing or
+    named twice, is refused by name, exit 1, nothing on stdout, with or without the digest:
+    never a partial or coerced map. So is a header naming either column twice, whose last
+    column a dict reader would silently take, and a row that stops before its index. `info`
+    without the flag reports on it as before."""
+    copy = copied(splice_seed, tmp_path)
+    if callable(rows):
+        rows(copy)
+    elif rows == []:
+        (copy / "analyses.tsv").write_bytes(
+            (copy / "analyses.tsv").read_bytes().splitlines(keepends=True)[0])
+    else:
+        _rewrite_analyses(copy, rows, header)
+    for part in ("", "dense"):
+        plain = _info(str(copy / part), "--format", "json")
+        assert plain.exit_code == 0, f"fixture: info reports on {part or 'the Hybrid'}"
+        _refused_map(copy, part, named)
+
+
+def _stamp_a_splice(release: Path, n_after: int) -> None:
+    """Record a last `provenance.lineage` entry (spec §2b) in both manifests, as a drop of
+    one Analysis `z` that leaves `n_after`: a spliced release whose table the lineage
+    counts (#596)."""
+    entry = {
+        "source_release_id": "before", "source_fingerprint": None,
+        "increment_release_id": None, "added": [], "dropped": ["z"],
+        "n_analyses_before": n_after + 1, "n_analyses_after": n_after, "source_record": None,
+        "reason": "erratum: test", "at": "2026-12-20T00:00:00Z", "tool": "test",
+        "opengwasdb_version": "test", "opengwasdb_git_hash": "test",
+    }
+    for name in ("manifest.json", "dense/manifest.json"):
+        manifest = json.loads((release / name).read_text())
+        manifest["provenance"]["lineage"] = [entry]
+        (release / name).write_text(json.dumps(manifest))
+
+
+def test_info_refuses_a_spliced_analysis_map_its_lineage_does_not_count(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """#596: a spliced release states how many Analyses it holds (`n_analyses_after`, spec
+    §2b). A table cut at a row boundary still numbers its rows 0..n-1, so only that count
+    tells it is short: the map is refused at the Hybrid and its Dense Component, digest or
+    not, and an intact splice maps as any release does."""
+    copy = copied(splice_seed, tmp_path)
+    _stamp_a_splice(copy, len(SEED_MAP))
+    for part in ("", "dense"):
+        intact = _info(str(copy / part), "--format", "json", "--analysis-map")
+        assert intact.exit_code == 0, intact.output
+        assert json.loads(intact.stdout)["analysis_map"] == SEED_MAP
+    lines = (copy / "analyses.tsv").read_bytes().splitlines(keepends=True)
+    assert len(lines) == len(SEED_MAP) + 1, "fixture: a header and one row per Analysis"
+    (copy / "analyses.tsv").write_bytes(b"".join(lines[:-1]))
+    for part in ("", "dense"):
+        assert _info(str(copy / part), "--format", "json").exit_code == 0, "fixture"
+        _refused_map(copy, part, "n_analyses_after 5, but analyses.tsv holds 4")
+
+
+#: The committed 0.4.0 Reference-Completed Hybrid: built, never spliced, so its manifests
+#: count its Analyses only as the builder's `provenance.n_analyses`.
+HYBRID_COMPLETED = (
+    Path(__file__).parent / "store_reader_contract" / "0.4.0" / "releases" / "hybrid_completed"
+)
+
+
+def _cut_after_row_three(release: Path) -> None:
+    """A copy that stopped at a row boundary: rows 0..2, numbered as a whole table (#596)."""
+    lines = (release / "analyses.tsv").read_bytes().splitlines(keepends=True)
+    assert len(lines) == 5, "fixture: a header and four Analyses"
+    (release / "analyses.tsv").write_bytes(b"".join(lines[:4]))
+
+
+def _cut_inside_a_utf8_id(release: Path) -> None:
+    """The last id written as `dé`, then the copy stopped between the two bytes of `é`
+    (#596)."""
+    lines = (release / "analyses.tsv").read_bytes().splitlines(keepends=True)
+    assert lines[4].startswith(b"3\td\t"), "fixture: the last row is Analysis d"
+    (release / "analyses.tsv").write_bytes(b"".join(lines[:4]) + b"3\td\xc3")
+
+
+def _no_recorded_count(release: Path) -> None:
+    """Neither manifest records `provenance.n_analyses` (#596)."""
+    for name in ("manifest.json", "dense/manifest.json"):
+        manifest = json.loads((release / name).read_text())
+        del manifest["provenance"]["n_analyses"]
+        (release / name).write_text(json.dumps(manifest))
+
+
+@pytest.mark.parametrize(("change", "named"), [
+    (_cut_after_row_three, "provenance.n_analyses is 4, but analyses.tsv holds 3"),
+    (_cut_inside_a_utf8_id, "is not UTF-8 text (byte c3: unexpected end of data)"),
+    (_no_recorded_count, "records no Analysis count apart from analyses.tsv"),
+], ids=["cut-after-row-three", "cut-inside-a-utf8-id", "no-recorded-count"])
+def test_info_refuses_an_analysis_map_its_builder_did_not_count(
+    tmp_path: Path, change: Any, named: str
+) -> None:
+    """#596: an unspliced release's table must hold the `provenance.n_analyses` its
+    builder recorded, at the Hybrid and its Dense Component, digest or not. A copy cut at a
+    row boundary still numbers its rows 0..n-1, one cut inside an id is not UTF-8, and a
+    manifest that records no count leaves the rows to vouch for themselves: each is refused
+    by name with nothing on stdout, never a map of the rows that are left."""
+    copy = Path(shutil.copytree(HYBRID_COMPLETED, tmp_path / HYBRID_COMPLETED.name))
+    for part in ("", "dense"):
+        provenance = json.loads((copy / part / "manifest.json").read_text())["provenance"]
+        assert "lineage" not in provenance and provenance["n_analyses"] == 4, "fixture"
+        intact = _info(str(copy / part), "--format", "json", "--analysis-map")
+        assert intact.exit_code == 0, intact.output
+        assert json.loads(intact.stdout)["analysis_map"] == [
+            {"analysis_id": aid, "analysis_index": i} for i, aid in enumerate("abcd")]
+    change(copy)
+    for part in ("", "dense"):
+        _refused_map(copy, part, named)
+
+
+#: Run in a fresh interpreter: every file `info` opens, by name, through an audit hook,
+#: which a test process cannot remove again.
+_COUNT_OPENS = """
+import collections, json, sys
+from typer.testing import CliRunner
+from opengwasdb.cli.main import app
+opened = collections.Counter()
+def hook(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes)) or (
+            event == "open" and hasattr(args[0], "__fspath__")):
+        name = str(args[0])
+        if name.endswith(("manifest.json", "analyses.tsv")):
+            opened[name] += 1
+sys.addaudithook(hook)
+counts = {}
+for path in sys.argv[1:]:
+    for flags in ((), ("--analysis-map",)):
+        opened.clear()
+        result = CliRunner().invoke(app, ["info", path, "--format", "json", *flags])
+        assert result.exit_code == 0, result.output
+        counts[" ".join((path, *flags))] = dict(opened)
+print(json.dumps(counts))
+"""
+
+
+def test_the_analysis_map_opens_nothing_info_does_not(splice_seed: Path) -> None:
+    """#596: the map is made from the manifest and table `info` already reads, at the
+    Hybrid and its Dense Component: the same files, each opened as often."""
+    import subprocess
+    import sys
+
+    paths = [str(splice_seed), str(splice_seed / "dense")]
+    done = subprocess.run([sys.executable, "-c", _COUNT_OPENS, *paths],
+                          capture_output=True, text=True, check=True)
+    counts = json.loads(done.stdout)
+    for path in paths:
+        plain, mapped = counts[path], counts[f"{path} --analysis-map"]
+        assert str(splice_seed / "analyses.tsv") in plain, "fixture: the table is counted"
+        assert str(splice_seed / "manifest.json") in plain, "fixture: the manifest is counted"
+        assert mapped == plain
+
+
 def _symlink_to_file(release: Path) -> Path:
     (release / "target").write_bytes(b"x")
     (release / "link").symlink_to(release / "target")
