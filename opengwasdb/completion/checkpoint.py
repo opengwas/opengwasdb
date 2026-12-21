@@ -211,16 +211,22 @@ def _bound_values(
     if analysis_record((a, v) for a, v in pairs) != record:
         raise ValueError(f"This checkpoint's {key} does not match its own digest: it was "
                          "edited. Restart the completion with --overwrite")
-    named = [a for a, _ in pairs]
-    if named != list(ids):
-        first = next((k for k, (a, b) in enumerate(zip(named, ids, strict=False)) if a != b),
-                     min(len(named), len(ids)))
-        raise ValueError(
-            f"This checkpoint's {key} names {len(named):,} Analyses, the source's "
-            f"analyses.tsv {len(ids):,}, first differing at analysis_index {first}. "
-            "Restore the source, or restart with --overwrite"
-        )
+    _require_same_analyses(key, [a for a, _ in pairs], ids)
     return pairs
+
+
+def _require_same_analyses(key: str, named: list[str], ids: list[str]) -> None:
+    """Refuse, by the first ``analysis_index`` they differ at, a checkpoint binding ``key``
+    for other Analyses than the source's ``ids``."""
+    if named == list(ids):
+        return
+    first = next((k for k, (a, b) in enumerate(zip(named, ids, strict=False)) if a != b),
+                 min(len(named), len(ids)))
+    raise ValueError(
+        f"This checkpoint's {key} names {len(named):,} Analyses, the source's "
+        f"analyses.tsv {len(ids):,}, first differing at analysis_index {first}. "
+        "Restore the source, or restart with --overwrite"
+    )
 
 
 #: The `build_params.json` key under which a Hybrid completion records itself in its Dense

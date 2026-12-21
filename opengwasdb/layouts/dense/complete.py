@@ -578,7 +578,6 @@ def start_dense_completion(
     all it observes (#565), its reference N the largest it stores anywhere (#587).
     ``finalisation``: `_run_completion`'s. Every run pins the named table for resume.
     """
-    src = source.path
     if impute_analysis_ids is None:
         impute_analysis_ids = _ancestry_matched(source, panel, gated)
     owned = checkpoint_dir is None
@@ -589,13 +588,9 @@ def start_dense_completion(
     ld_dir, ancestry, panel_version = _panel_to_read(
         checkpoint_dir, panel, gated, cpra=genome is not None
     )
-
     build_params = {
         **_run_params(source, dst, ld_dir, ancestry, options, impute_analysis_ids),
-        **cpra_checkpoint_inputs(
-            src, source.manifest, genome, source.analyses_path, floors, largest
-        ),
-        **(checkpoint_params or {}),
+        **_bound_inputs(source, genome, floors, largest), **(checkpoint_params or {}),
     }
     with bound_panel_inputs(panel_version):
         check_panel_has_chromosomes(ld_dir, ancestry)
@@ -604,7 +599,7 @@ def start_dense_completion(
             gated=None if gated is None else gated.opened,
         )
         result = _run_completion(
-            src, dst, ld_dir, ancestry=ancestry, panel_version=panel_version,
+            source.path, dst, ld_dir, ancestry=ancestry, panel_version=panel_version,
             opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
             floors=floors, largest=largest, crossovers=crossovers,
@@ -613,6 +608,17 @@ def start_dense_completion(
     if owned:
         shutil.rmtree(checkpoint_dir)
     return result
+
+
+def _bound_inputs(
+    source: OpenGWASDBStore, genome: CompletionGenome | None,
+    floors: ObservedMafFloors | None, largest: Mapping[int, float] | None,
+) -> dict[str, object]:
+    """What a pass's checkpoint binds of its source (`cpra_checkpoint_inputs`): with the
+    floors and largest N read before its blocks, which a resume reads back (#599)."""
+    return cpra_checkpoint_inputs(
+        source.path, source.manifest, genome, source.analyses_path, floors, largest
+    )
 
 
 def _pass_checkpoint(dst: Path, checkpoint_dir: Path | None, overwrite: bool) -> Path:

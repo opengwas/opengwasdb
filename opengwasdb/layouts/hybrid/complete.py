@@ -687,9 +687,7 @@ def _completed_hybrid(
         # Read the source overflow once, into the scratch: the crossovers the Dense pass
         # writes are its.
         overflow = _read_source_overflow(
-            src, cpras=genome is not None, scratch=scratch,
-            # A resume reads the floors and largest N its checkpoint binds (#599).
-            summarise=genome is not None and isinstance(run.dense_pass, _StartedPass),
+            src, cpras=genome is not None, scratch=scratch, summarise=_summarises(run),
         )
         crossovers = _Crossovers.of(overflow, src, scratch)
         # Phase 1: complete the Dense Component via the dense pipeline, its band
@@ -712,6 +710,12 @@ def _completed_hybrid(
         n_panel=axis.n_panel, n_off_panel=axis.n_off_panel, n_overflow=written.n_associations,
         n_imputed=axis.n_imputed, n_below_floor=n_below_floor,
     ))
+
+
+def _summarises(run: _HybridRun) -> bool:
+    """Whether the Overflow's decode takes its floors and largest N: for a 0.4.0
+    completion's start alone. A resume reads both from its checkpoint (#599)."""
+    return run.genome is not None and isinstance(run.dense_pass, _StartedPass)
 
 
 def _recorded_result(

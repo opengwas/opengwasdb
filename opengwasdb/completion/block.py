@@ -580,9 +580,6 @@ def _complete_loaded_block(
     basis = None if scoring is None else score_basis(eigenvalues, eigenvectors, scoring.panel_n)
     scored = None if scoring is None or basis is None else (scoring, basis)
 
-    quality_rows: list[QualityRow] = []
-    fills: list[np.ndarray] = []
-    skipped: list[np.ndarray] = []
     named = np.array([alid is not None for alid in canonical_alids], dtype=bool)
     left_alone = _left_alone(canonical_alids, positions, ceded, outside)
     fit = partial(
@@ -590,17 +587,11 @@ def _complete_loaded_block(
         eigenvalues=eigenvalues, min_cor=min_cor, region_cap_bp=region_cap_bp,
     )
     with shared_fits(eigenvectors):  # Analyses observed at the same rows share a design
-        for ai in analysis_indices:
-            read = read_observed(ai)
-            unowned = left_alone(ai)
-            block_result = _fit_analysis(fit, read, unowned, ai, scored, eaf)
-            analysis_fills, quality, below = _owned_rows(
-                ai, block_result, named, unowned, np.isnan(read[0])
-            )
-            fills.append(analysis_fills)
-            quality_rows.append(quality)
-            if skips == "cells":  # a Dense block records its owned positions instead
-                skipped.append(_skip_records(ai, below))
+        quality_rows, fills, skipped = _fit_analyses(
+            analysis_indices, read_observed, left_alone,
+            lambda ai, read, unowned: _fit_analysis(fit, read, unowned, ai, scored, eaf),
+            named, skips == "cells",
+        )
 
     skip_cells, owned = _recorded_skips(skips, skipped, lambda: _owned_frequencies(
         eaf, named, left_alone(_EVERY_ANALYSIS)
@@ -610,6 +601,30 @@ def _complete_loaded_block(
         fills=np.concatenate(fills) if fills else np.empty(0, dtype=BLOCK_FILL_DTYPE),
         floored=skips is not None, skips=skip_cells, owned=owned,
     )
+
+
+def _fit_analyses(
+    analysis_indices: Iterable[int], read_observed: Callable[[int], ObservedRead],
+    left_alone: Callable[[int], np.ndarray | None],
+    fit_one: Callable[[int, ObservedRead, np.ndarray | None], BlockAnalysisResult],
+    named: np.ndarray, record_cells: bool,
+) -> tuple[list[QualityRow], list[np.ndarray], list[np.ndarray]]:
+    """Each Analysis's quality row, owned fills and, where a block records its skipped
+    cells (``record_cells``), its skips, in ``analysis_indices``' order."""
+    quality_rows: list[QualityRow] = []
+    fills: list[np.ndarray] = []
+    skipped: list[np.ndarray] = []
+    for ai in analysis_indices:
+        read = read_observed(ai)
+        unowned = left_alone(ai)
+        analysis_fills, quality, below = _owned_rows(
+            ai, fit_one(ai, read, unowned), named, unowned, np.isnan(read[0])
+        )
+        fills.append(analysis_fills)
+        quality_rows.append(quality)
+        if record_cells:  # a Dense block records its owned positions instead
+            skipped.append(_skip_records(ai, below))
+    return quality_rows, fills, skipped
 
 
 def _recorded_skips(
