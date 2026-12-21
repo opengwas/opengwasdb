@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -118,5 +119,6 @@ def test_a_held_band_answers_only_its_own_rows() -> None:
     assert window[9:11].tolist() == [[3, 4, 5], [6, 7, 8]]
     with pytest.raises(IndexError):
         window[7:9]
+    row: Any = 8  # a row index, which a window refuses: it holds slices of rows alone
     with pytest.raises(TypeError):
-        window[8]  # type: ignore[index]
+        window[row]

@@ -664,6 +664,10 @@ def test_the_cell_proof_reads_each_plane_once_across_workers(
     for release in (source, got):
         reads.assert_once(release, planes, tol=1.0)
         assert len(reads.processes(release, "dense/data.zarr/z")) == 2, release
+        # A small exact table is held whole by each worker, never read again a band.
+        for table in ("z_overflow_index", "se_exception_index"):
+            if (release / "dense" / "data.zarr" / table).exists():
+                assert reads.times(release, f"dense/data.zarr/{table}") <= 2.0, table
         # A span of segments ends inside a chunk the next span reads again: at most one
         # chunk a span boundary, never one read of the plane an Analysis.
         reads.assert_once(release, overflow, tol=1.5)

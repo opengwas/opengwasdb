@@ -601,9 +601,9 @@ def plan_splice(
     """Check every refusal a splice of `source` meets, and compute its maps (§1, §2, §3).
 
     Writes nothing. Its one pass over SOURCE's Dense grid (`_failed_dropped`) runs on
-    ``n_workers`` spawned workers. `source_record` is the registry's attestation (§3, §12): an add's
-    pins use what SOURCE did not record, and its lineage entry records exactly that (§9).
-    A drop builds nothing against SOURCE's Variant Reference, so it uses none of it."""
+    ``n_workers`` forked workers. `source_record` is the registry's attestation (§3, §12):
+    an add's pins use what SOURCE did not record, and its lineage entry records exactly
+    that (§9). A drop builds nothing against SOURCE's Variant Reference, so it uses none."""
     path = Path(source).resolve()
     read, fingerprint = _read_then_fingerprinted(path)
     root = _refuse_source(read)
@@ -617,10 +617,7 @@ def plan_splice(
     dropped = _refuse_drop(ids, drop, adding=side is not None)
     admission = _plan_admission(root, ids, dropped, increment, side)
     keep = ~np.isin(np.array(ids, dtype=object), np.array(dropped, dtype=object))
-    if side is None:
-        _refuse_fallback_change(table.rows, keep)
-    else:
-        _as_refusal(refuse_fallback, table.rows, keep, side.table.rows)
+    _refuse_fallback(table, keep, side)
     analysis_map = IndexMap.keeping(keep)
     shared_map, removed = _shared_map(root, analysis_map, None if side is None else side.path)
     union = _union(root, shared_map, side, source_collisions, increment)
@@ -1268,6 +1265,15 @@ def _refuse_unheld(ids: Sequence[str], dropped: tuple[str, ...], *, adding: bool
             f"dropping all {len(ids)} Analyses would leave no Analysis; a release holds at "
             "least one"
         )
+
+
+def _refuse_fallback(table: AnalysesTable, keep: np.ndarray, side: AddSide | None) -> None:
+    """Refuse a splice that switches whether completion imputes every Analysis: a drop by
+    `_refuse_fallback_change`, an add by `refuse_fallback` (§3)."""
+    if side is None:
+        _refuse_fallback_change(table.rows, keep)
+    else:
+        _as_refusal(refuse_fallback, table.rows, keep, side.table.rows)
 
 
 def _refuse_fallback_change(rows: Sequence[Mapping[str, str]], keep: np.ndarray) -> None:

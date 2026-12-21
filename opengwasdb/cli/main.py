@@ -3017,10 +3017,6 @@ def splice_release_command(
         "byte_genome": byte_genome, "dbsnp": dbsnp,
     }
     _refuse_splice_modes(plan, prove_only, reason, source_record, adding=add is not None)
-    if n_workers is None:
-        from opengwasdb.encoding.memory import usable_cpus
-
-        n_workers = usable_cpus()
     if defer_proof and (plan or prove_only):
         raise typer.BadParameter(
             "--defer-proof defers a splice's own proof; --plan writes nothing and "
@@ -3063,16 +3059,19 @@ def _refuse_splice_modes(
 
 def _splice_report(
     source: Path, destination: Path, inputs: dict[str, Any], reason: str | None,
-    plan: bool, prove_only: bool, n_workers: int, *, defer_proof: bool = False,
+    plan: bool, prove_only: bool, workers: int | None, *, defer_proof: bool = False,
 ) -> dict[str, Any]:
     """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
-    or a splice's."""
+    or a splice's; on ``workers``, or every usable CPU where none are named (#599)."""
+    from opengwasdb.encoding.memory import usable_cpus
     from opengwasdb.layouts.hybrid.splice import (
         SpliceRequest,
         preflight,
         prove_staged,
         splice_release,
     )
+
+    n_workers = usable_cpus() if workers is None else workers
 
     if plan:
         planned, _post_inputs = preflight(

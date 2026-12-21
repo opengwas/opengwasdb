@@ -97,8 +97,8 @@ class _Grid:
         self.group, self.encoding = group, encoding
         self.mask = mask_plane(group)
         self.shape = (int(group["z"].shape[0]), int(group["z"].shape[1]))
-        self.z_codec = StoreCodec(encoding, z_overflow=ZOverflowTable.open(group))
-        self.se_codec = StoreCodec(encoding, se_exceptions=SeExceptionTable.open(group))
+        self.z_codec = StoreCodec(encoding, z_overflow=_table(ZOverflowTable, group))
+        self.se_codec = StoreCodec(encoding, se_exceptions=_table(SeExceptionTable, group))
         self.eaf_table = EafExceptionTable.open(group)
         self.eaf_codec = StoreCodec(encoding, eaf_exceptions=self.eaf_table)
         self.coefficients = (np.asarray(group["se_coefficients"][:], dtype=np.float32)
@@ -111,16 +111,27 @@ class _Grid:
         """Rows ``[r0, r1)``: each plane decoded as the query facade decodes it (`z`, `se`,
         `eaf`) and the mask as stored, from one read of each, and the raw `eaf` codes and
         any ``extra`` arrays as stored."""
-        from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
-
-        raw = {name: np.asarray(array[r0:r1]) for name, array in self.arrays.items()}
-        for name in extra:
-            array = self._extra.get(name)
-            if array is None:
-                array = self._extra[name] = self.group[name]
-            raw[name] = np.asarray(array[r0:r1])
+        raw = self._raw(r0, r1, extra)
         held = {name: RowWindow(values, r0, self.shape if values.ndim == 2 else (self.shape[0],))
                 for name, values in raw.items()}
+        decoded = self._decoded(held, r0, r1)
+        if self.mask is not None:
+            decoded[self.mask] = raw[self.mask]
+        return {**{f"raw:{name}": values for name, values in raw.items()}, **decoded}
+
+    def _raw(self, r0: int, r1: int, extra: Iterable[str]) -> dict[str, np.ndarray]:
+        """Rows ``[r0, r1)`` of each array the band reads, as stored, one read each."""
+        raw = {name: np.asarray(array[r0:r1]) for name, array in self.arrays.items()}
+        for name in extra:
+            if name not in self._extra:
+                self._extra[name] = self.group[name]
+            raw[name] = np.asarray(self._extra[name][r0:r1])
+        return raw
+
+    def _decoded(self, held: Mapping[str, RowWindow], r0: int, r1: int) -> dict[str, Any]:
+        """`z`, `se` and `eaf` of rows ``[r0, r1)`` decoded from the codes ``held``."""
+        from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
+
         eaf = DenseEafPlane(
             held.get("eaf"), self.eaf_codec, baseline=held.get("eaf_baseline"),
             reference=held.get("eaf_reference"),
@@ -129,10 +140,7 @@ class _Grid:
         ).band(r0, r1)
         se = DenseSePlane(held["se"], self.se_codec, None, self.coefficients, self.group).band(
             r0, r1, eaf=eaf if self.encoding.se.is_residual else None)
-        decoded = {"z": DenseZPlane(held["z"], self.z_codec).band(r0, r1), "se": se, "eaf": eaf}
-        if self.mask is not None:
-            decoded[self.mask] = raw[self.mask]
-        return {**{f"raw:{name}": values for name, values in raw.items()}, **decoded}
+        return {"z": DenseZPlane(held["z"], self.z_codec).band(r0, r1), "se": se, "eaf": eaf}
 
     @property
     def planes(self) -> list[str]:
@@ -164,16 +172,12 @@ class _CellWork(OpensOnce):
 
     @classmethod
     def of(cls, plan: SplicePlan, staged: Path, grid: KeptGrid | None, rows: int) -> _CellWork:
-        source = release_arrays(plan.source / "dense")
-        increment = None if plan.add is None else release_arrays(Path(plan.add.path) / "dense")
-        spliced = release_arrays(staged / "dense")
-        kept_rows = _shard_rows(source[mask_plane(source) or "imputed"])
-        added_rows = 1 if increment is None else _shard_rows(
-            increment[mask_plane(increment) or "imputed"])
+        increment = None if plan.add is None else Path(plan.add.path)
+        grids = [release_arrays(path / "dense") for path in (plan.source, staged, increment)
+                 if path is not None]
+        kept_rows, added_rows, cuts = _cuts(grids, grid)
         se = open_store(plan.source).manifest.encoding.se
-        width = sum(int(g["z"].shape[1]) for g in (source, spliced, increment) if g is not None)
-        cuts = (kept_rows, *(() if increment is None else (added_rows,)),
-                *(() if grid is None else (grid.shard_rows,)))
+        width = sum(int(g["z"].shape[1]) for g in grids)
         return cls(
             source=str(plan.source), staged=str(staged),
             increment=None if plan.add is None else str(plan.add.path),
@@ -182,7 +186,7 @@ class _CellWork(OpensOnce):
             kept_rows=kept_rows, added_rows=added_rows,
             half=float(se.step) / 2.0 if se.is_residual else 0.0, grid=grid, n_rows=rows,
             width=width,
-            row_chunk=inner_chunk_of(spliced["z"])[0], cuts=cuts,
+            row_chunk=inner_chunk_of(grids[1]["z"])[0], cuts=cuts,
         )
 
     def _open(self) -> dict[str, Any]:
@@ -300,6 +304,34 @@ def _exceptions(table: Any, codes: np.ndarray, r0: int) -> np.ndarray:
         except ValueError:
             pass
     return out
+
+
+#: The most entries of an exact table a process holds whole (`_table`): ~48 MB.
+HELD_TABLE_ENTRIES = 4_000_000
+
+
+def _table(kind: Any, group: Any) -> Any:
+    """A grid's exact table (`ZOverflowTable`, `SeExceptionTable`): held whole where it is
+    at most `HELD_TABLE_ENTRIES`, else windowed (`SparseExactTable.open`). A windowed
+    lookup reads at least one inner chunk of the table, 200,000 entries on OGS-00011,
+    whatever it needs: its 482,617-entry `z` overflow table was read ~29,000 times over,
+    175 GB, once a band (#599)."""
+    held = kind.index_name in group and int(group[kind.index_name].shape[0]) <= HELD_TABLE_ENTRIES
+    return kind.read(group) if held else kind.open(group)
+
+
+def _cuts(grids: list[Any], grid: KeptGrid | None) -> tuple[int, int, tuple[int, ...]]:
+    """The shard heights differences are named by, SOURCE's mask's and the Increment's (1
+    without one), and every row a band must not span: those, and the `n` grid's shards."""
+    kept_rows = _mask_rows(grids[0])
+    added = [_mask_rows(grids[2])] if len(grids) > 2 else []
+    named = [] if grid is None else [grid.shard_rows]
+    return kept_rows, (added or [1])[0], (kept_rows, *added, *named)
+
+
+def _mask_rows(group: Any) -> int:
+    """The stored shard height of a grid's imputed mask: the rows a difference is named by."""
+    return _shard_rows(group[mask_plane(group) or "imputed"])
 
 
 def _shard_rows(array: Any) -> int:
