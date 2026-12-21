@@ -220,7 +220,8 @@ def test_with_nothing_hidden_the_harness_completes_as_production_does(
 
 
 def _hybrid_study(
-    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch, *, crossover: bool = False
+    tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch, *, crossover: bool = False,
+    rare_overflow: bool = False,
 ) -> tuple[Path, Path]:
     """An Observed-Only Hybrid of the two-cluster study, its Dense Component the panel's
     rows (`tests/test_hybrid_sample_size.build_study`):
@@ -236,7 +237,10 @@ def _hybrid_study(
     40,000 and 2.62 at 20,000), and 1:100027:G:A, which they observe off the panel, in the
     Overflow, at N 20,000. The LD block extends the Dense axis to it, so a completion
     attempts it there and the fold overwrites the attempt with the observation: a crossover
-    (spec §12)."""
+    (spec §12).
+
+    With ``rare_overflow``, `lown` observes 3:100002:A:C at frequency 0.1, so its lowest MAF
+    lies in its Overflow alone: its Observed MAF Floor is 0.1, its Dense Component's 0.4."""
     import tests.test_hybrid_sample_size as hybrid
     from tests.cpra_stores import set_analyses_cells
     from tests.test_dense_sample_size import (
@@ -250,8 +254,9 @@ def _hybrid_study(
     tags = [*_CLUSTER_A, *_CLUSTER_B_TAGS]
     panel_rows = [(pos, alt, ref) for pos, alt, ref, _ in tags] + list(_CLUSTER_B_TARGETS)
 
-    def row(chrom: str, pos: int, ref: str, alt: str, n: float, beta: float = 0.02) -> tuple:
-        return (chrom, pos, ref, alt, beta, 0.01 * np.sqrt(_REFERENCE_N / n), 0.4)
+    def row(chrom: str, pos: int, ref: str, alt: str, n: float, beta: float = 0.02,
+            eaf: float = 0.4) -> tuple:
+        return (chrom, pos, ref, alt, beta, 0.01 * np.sqrt(_REFERENCE_N / n), eaf)
 
     varying = [row("1", pos, ref, alt, n) for pos, alt, ref, n in tags]
     varying.append(row("3", 100_002, "A", "C", 20_000))
@@ -262,8 +267,11 @@ def _hybrid_study(
         varying += [row("1", p, r, a, 5_000, 0.0185) for p, a, r in second]
         varying.append(row("1", pos, ref, alt, 20_000))
         sizes += ["5000"] * len(second) + ["20000"]
+    lown = list(varying)
+    if rare_overflow:
+        lown[len(tags)] = row("3", 100_002, "A", "C", 20_000, eaf=0.1)
     study = {
-        "lown": ("hg38", varying, sizes),
+        "lown": ("hg38", lown, sizes),
         "even": ("hg38", varying, sizes),
         "flat": ("hg38", [row("1", pos, ref, alt, _REFERENCE_N) for pos, alt, ref, _ in tags],
                  ["10000"] * len(tags)),
@@ -348,14 +356,20 @@ def hybrid_case(
     return source, panel, production
 
 
-def test_on_a_hybrid_the_harness_reads_production_s_n_and_completes_as_it_does(
-    genome: Path, hybrid_case: tuple, monkeypatch: pytest.MonkeyPatch
+def test_on_a_hybrid_the_harness_reads_production_s_n_and_floors_and_completes_as_it_does(
+    genome: Path, hybrid_case: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """On a Hybrid whose largest N lies in the Overflow alone, the harness reads each rule's
     reference N as production does: the corrected one is the Overflow's 20,000 (the Dense
     Component holds at most 10,000), the old one each sample_size. With nothing hidden its
     fills are `complete_hybrid_store`'s, variant for variant and code for code, Z and SE
     within the codec step.
+
+    Its floors are production's too: the ones its build recorded (#568), and, for a Hybrid
+    built before #568 that records none (OGS-00011's 13 Dec release), the ones
+    `complete_hybrid_store` derives and applies over both components, never refused nor
+    floored over the Dense Component alone: `lown`'s 0.1, observed in its Overflow only,
+    not the Dense Component's 0.4.
 
     The review's finding: every block visited kept every variable-N Analysis's raw stored N,
     unmasked runs included, which hold nothing out. An unmasked run reads no stored N; a
@@ -372,7 +386,7 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_completes_as_it_does(
         raise AssertionError("an unmasked run read the stored N")
 
     with driver.open_harness(store) as harness:
-        assert harness.hybrid
+        assert harness.hybrid and harness.floor_source == "recorded"
         index = {a: harness.analysis_index(a) for a in _HYBRID_IDS}
         reference = {r: {a: harness.plans[r].reference_n.of(i) for a, i in index.items()}
                      for r in driver.RULES}
@@ -406,6 +420,39 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_completes_as_it_does(
             assert r2 == pytest.approx(theirs[cpra][0], abs=1e-6), (name, cpra)
             assert z == pytest.approx(theirs[cpra][1], rel=5e-3), (name, cpra)
             assert se == pytest.approx(theirs[cpra][2], rel=5e-3), (name, cpra)
+    _assert_derives_production_s_floors(genome, tmp_path, monkeypatch)
+
+
+def _assert_derives_production_s_floors(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Hybrid recording no floors, `lown`'s lowest MAF in its Overflow alone: the harness's
+    floors are the ones `complete_hybrid_store` applies (`completion_observed_maf_floor`),
+    Analysis for Analysis, and `lown`'s is below its Dense Component's."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+    from opengwasdb.store.observed_maf_floor import floor_text, grid_floors
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.hybrid import dense_component_path
+    from tests.cpra_stores import analyses_column, without_observed_floors
+    from tests.dbsnp_writer_fixtures import study_dbsnp
+
+    older, panel = _hybrid_study(tmp_path / "older", genome, monkeypatch, rare_overflow=True)
+    without_observed_floors(older)
+    completed = tmp_path / "older-completed.opengwasdb"
+    complete_hybrid_store(older, completed, PanelSource(str(panel), "EUR"),
+                          byte_genome=genome, dbsnp=study_dbsnp(genome))
+    applied = analyses_column(completed, "completion_observed_maf_floor")
+    assert float(applied["lown"]) == pytest.approx(0.1, abs=1e-3), "fixture: Overflow's floor"
+    with driver.open_harness(driver.StoreInput("EUR", older, panel, "EUR", genome, None)) as h:
+        assert h.floor_source == "derived"
+        lown = h.analysis_index("lown")
+        ids = [a.analysis_id for a in h.analyses]
+        assert {a: floor_text(h.floors.get(i)) for i, a in enumerate(ids)} == applied
+        dense_only = grid_floors(open_store(dense_component_path(older)), ids)
+        assert dense_only.get(lown) == pytest.approx(0.4, abs=1e-3)
+        assert h.floors.of(lown) < dense_only.of(lown)
 
 
 def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
@@ -2751,7 +2798,8 @@ def _fake_plan(tmp_path: Path) -> tuple[dict, object]:
             "byte_genome": str(tmp_path / "genome.bytes"), "max_components": None,
             "min_cor": 0.7, "thresh": 0.9, "approved": True,
             "inputs": input_digests(root, tmp_path / "genome.bytes"),
-            "panel_digest": "p", "exclude": ["x1", "x2"], "forced": {"A": ["lown"]},
+            "panel_digest": "p", "floor_source": "recorded", "exclude": ["x1", "x2"],
+            "forced": {"A": ["lown"]},
             "excluded": {"x1": "excluded by the protocol", "gone": "not completed"},
             "analyses": {"A": ["lown"], "B": ["even"], "C": ["flat"]},
             "frozen": {a: {"class": k} for k, a in (("A", "lown"), ("B", "even"),
@@ -3009,6 +3057,7 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
 
         for change, word in (
             (lambda e: e.update(panel_digest="other"), "panel_digest"),
+            (lambda e: e.update(floor_source="derived"), "floor_source"),
             (lambda e: e["frozen"]["lown"].update(observed_maf_floor=0.5), "frozen"),
             (lambda e: e["frozen"]["even"]["reference_n"].update(corrected=1.0), "frozen"),
             (swap, "analyses"),

@@ -144,6 +144,7 @@ from opengwasdb.store.observed_maf_floor import (
     below_floor,
     panel_maf,
     recorded_floors,
+    release_floors,
 )
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import read_analyses
@@ -229,10 +230,13 @@ class Harness:
     def __init__(
         self, store: StoreInput, dense: Path, genome: CompletionGenome, bound: BoundPanel,
         analyses: list[Analysis], plans: dict[str, ScoringPlan], floors: ObservedMafFloors,
+        floor_source: str,
     ) -> None:
         self.store, self.dense, self.genome, self.bound = store, dense, genome, bound
         self.hybrid = dense != Path(store.root)
         self.analyses, self.plans, self.floors = analyses, plans, floors
+        #: Where the floors came from (`_floors`): ``recorded`` or ``derived``.
+        self.floor_source = floor_source
         self._index = {a.analysis_id: i for i, a in enumerate(analyses)}
         #: Pairs with fewer eligible rows are not held out (protocol §5); a plan may set it.
         self.min_eligible = MIN_ELIGIBLE
@@ -461,16 +465,23 @@ def _scaled(make_reader: BlockReaderFactory, c: float) -> BlockReaderFactory:
     return factory
 
 
-def _floors(root: Path, dense_store: OpenGWASDBStore, hybrid: bool) -> ObservedMafFloors:
-    """Production's floors: a Dense release's (`observed_maf_floor_of`); a Hybrid's as its
-    build recorded them over both components (#568). A Hybrid recording none is refused
-    rather than floored over its Dense Component alone."""
+def _floors(
+    root: Path, dense_store: OpenGWASDBStore, hybrid: bool
+) -> tuple[ObservedMafFloors, str]:
+    """Production's floors and their source, ``recorded`` or ``derived``: a Dense release's
+    (`observed_maf_floor_of`, derived over its grid where it records none); a Hybrid's as
+    its build recorded them over both components (#568), or, for one built before #568,
+    derived over both by their owner (`release_floors`: the lower of the Dense Component's
+    grid floor and the Overflow's `sequence_floors`), the rule and Analysis order
+    `complete-hybrid` applies through `_floors_to_derive` and ``also_observed``. Never
+    floored over the Dense Component alone."""
     if not hybrid:
-        return observed_maf_floor_of(dense_store)
-    recorded = recorded_floors(read_analysis_records(root / "analyses.tsv"))
-    if recorded is None:
-        raise ValueError(f"{root}: a Hybrid whose analyses.tsv records no observed MAF floors")
-    return recorded
+        recorded = recorded_floors(read_analysis_records(dense_store.analyses_path))
+        floors = observed_maf_floor_of(dense_store)
+    else:
+        recorded = recorded_floors(read_analysis_records(root / "analyses.tsv"))
+        floors = recorded if recorded is not None else release_floors(root)
+    return floors, "derived" if recorded is None else "recorded"
 
 
 @contextmanager
@@ -497,7 +508,7 @@ def open_harness(store: StoreInput) -> Iterator[Harness]:
               else derive_impute_analysis_ids(rows, store.ancestry))
     completed = [(i, a) for i, a in enumerate(analyses)
                  if impute is None or a.analysis_id in impute]
-    floors = _floors(root, source, hybrid)
+    floors, floor_source = _floors(root, source, hybrid)
     largest = larger_sample_sizes(
         grid_largest_sample_sizes(source), sequence_largest_sample_sizes(root) if hybrid else None
     )
@@ -513,7 +524,7 @@ def open_harness(store: StoreInput) -> Iterator[Harness]:
             "old": ScoringPlan.read(completed, bound.opened, floors, {}),
             "corrected": ScoringPlan.read(completed, bound.opened, floors, largest),
         }
-        yield Harness(store, dense, genome, bound, analyses, plans, floors)
+        yield Harness(store, dense, genome, bound, analyses, plans, floors, floor_source)
 
 
 # ── Evaluation (protocol §6-§9) ──────────────────────────────────────────────────────────
@@ -2279,7 +2290,8 @@ def make_plan_store(
 ) -> dict[str, Any]:
     """One Store's entry of a plan, **unapproved**, drawn under ``protocol``
     (`draw_selection`), with the model (``rule``), the content digests of its inputs, the
-    panel's digest from its own gate and the frozen metadata of every selected Analysis."""
+    panel's digest from its own gate, where its floors came from (``floor_source``,
+    `_floors`) and the frozen metadata of every selected Analysis."""
     drawn = draw_selection(census(harness), rule, protocol, store_no)
     store = harness.store
     return {
@@ -2289,6 +2301,7 @@ def make_plan_store(
         "thresh": store.thresh, "approved": False,
         "inputs": input_digests(store.root, store.byte_genome),
         "panel_digest": harness.bound.opened.digest,
+        "floor_source": harness.floor_source,
         "exclude": sorted(rule.exclude),
         "forced": {k: list(v) for k, v in rule.forced.items()},
         **drawn, "frozen": frozen_metadata(harness, drawn["analyses"]),

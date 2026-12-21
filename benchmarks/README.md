@@ -1393,7 +1393,16 @@ the protocol, at a committed engine revision. It records:
   panel's own gate digest;
 - each selected Analysis's frozen metadata: scope, sample_size, reference N under each
   rule and Observed MAF Floor. These are fixed metadata, read over every row as production
-  reads them, never training inputs.
+  reads them, never training inputs;
+- where the floors came from (`floor_source`, drawn again on evaluation): `recorded`, as
+  the build recorded them in `analyses.tsv` (#568), or `derived`, for a release built
+  before #568 that records none (OGS-00011's 13 Dec release). A derived Hybrid's floors are
+  `observed_maf_floor.release_floors`', each the lower of its Dense Component's grid floor
+  and its Overflow's (`sequence_floors`), the rule and Analysis order `complete-hybrid`
+  applies (`_floors_to_derive`, `also_observed`); a derived Dense release's are its grid's
+  (`observed_maf_floor_of`). Never floored over a Hybrid's Dense Component alone. Deriving
+  them reads every stored frequency, in `plan` and again in each command that opens the
+  release.
 
 `evaluate` and `zscale` read the plan once and stop unless all of these hold:
 - its sha256 is given and matches the bytes read;
