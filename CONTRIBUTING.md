@@ -63,8 +63,9 @@ review, and each was tested only on Stores of ten Analyses.
 1. **Parallel by default.** A pass over a Store (build, completion, proof,
    validation, derivation) splits its rows or Analyses across the configured
    workers. A single-process pass over data that splits naturally needs a
-   reason in its docstring. Use spawned processes for CPU work: forked pools
-   hang under zarr's own thread pool (ADR 0056).
+   reason in its docstring. Use the builders' process pool
+   (`build/ordered_pool.py`): forked workers are safe because zarr's pipeline
+   keeps one worker (ADR 0056), and they share the parent's read-only arrays.
 2. **One read per plane per pass.** Walk a plane once, in bands, and give each
    band to every consumer that needs it: floors, largest N, proofs, counts.
    Never re-read a plane per Analysis, per check or per command; derive a value
