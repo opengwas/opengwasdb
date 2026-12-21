@@ -50,7 +50,7 @@ from opengwasdb.model.regions import (
     read_store_regions,
 )
 from opengwasdb.store.open import records_se_out_of_range
-from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
 from opengwasdb.store_reader.encoding.plan import EafEncoding
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.release import release_arrays
@@ -89,9 +89,9 @@ def retired_columns(target: Target) -> Iterator[str]:
         )
 
 
-def _integer_rows(target: Target) -> Iterator[tuple[int | None, dict[str, str]]]:
+def _integer_rows(table: AnalysesTable) -> Iterator[tuple[int | None, dict[str, str]]]:
     """Each row with its `analysis_index` as an int, or None when it is not one."""
-    for row in target.analyses.rows:
+    for row in table.rows:
         try:
             yield int(row.get("analysis_index", "")), row
         except ValueError:
@@ -100,8 +100,14 @@ def _integer_rows(target: Target) -> Iterator[tuple[int | None, dict[str, str]]]
 
 def analysis_index(target: Target) -> Iterator[str]:
     """One row per `analysis_index`, covering exactly 0..n-1."""
+    yield from analysis_index_findings(target.analyses)
+
+
+def analysis_index_findings(table: AnalysesTable) -> Iterator[str]:
+    """`analysis_index`'s findings on a table already read, which `info --analysis-map`
+    refuses on too (#596)."""
     seen: set[int] = set()
-    for index, row in _integer_rows(target):
+    for index, row in _integer_rows(table):
         if index is None:
             raw = row.get("analysis_index", "")
             yield f"analyses.tsv row has a non-integer analysis_index {raw!r}"
@@ -109,15 +115,20 @@ def analysis_index(target: Target) -> Iterator[str]:
         if index in seen:
             yield f"analyses.tsv has more than one row for analysis_index {index}"
         seen.add(index)
-    n = len(target.analyses.rows)
+    n = len(table.rows)
     if seen and seen != set(range(n)):
         yield f"analyses.tsv analysis_index values are not exactly the range 0..{n - 1}"
 
 
 def analysis_id(target: Target) -> Iterator[str]:
     """No `analysis_id` names two rows (a row with no integer index is judged above)."""
+    yield from analysis_id_findings(target.analyses)
+
+
+def analysis_id_findings(table: AnalysesTable) -> Iterator[str]:
+    """`analysis_id`'s findings on a table already read, as `analysis_index_findings`."""
     seen: set[str] = set()
-    for index, row in _integer_rows(target):
+    for index, row in _integer_rows(table):
         if index is None:
             continue
         identifier = row.get("analysis_id", "")

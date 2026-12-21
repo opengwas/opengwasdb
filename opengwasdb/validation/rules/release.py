@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic
@@ -606,14 +606,22 @@ def lineage(target: Target) -> list[str]:
     |added|`, every added id is a row, and no dropped id that was not re-added is."""
     from opengwasdb.store_reader.analyses import read_analyses
 
-    entries = target.store.manifest.provenance["lineage"]
+    store = target.store
+    return lineage_faults(store.manifest.provenance["lineage"],
+                          lambda: read_analyses(store.analyses_path).rows)
+
+
+def lineage_faults(entries: Any, rows: Callable[[], Iterable[Mapping[str, str]]]) -> list[str]:
+    """`lineage`'s faults, from a manifest's `provenance.lineage` and the rows of the table
+    it counts, asked for only once the last entry is well formed. `info --analysis-map`
+    judges the table it has already read by it too (#596)."""
     if not isinstance(entries, list) or not entries or not isinstance(entries[-1], dict):
         return ["provenance.lineage is not a list of entries, oldest first (spec §2b)"]
     last = entries[-1]
     malformed = _lineage_shape_faults(last)
     if malformed:
         return malformed
-    ids = {row["analysis_id"] for row in read_analyses(target.store.analyses_path).rows}
+    ids = {row["analysis_id"] for row in rows()}
     return _lineage_count_faults(last, len(ids)) + _lineage_id_faults(last, ids)
 
 
