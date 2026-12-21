@@ -745,7 +745,7 @@ def _hybrid_phases(
     analyses = _read_analyses(dense.dir)
     written = _write_shared_tables_and_overflow(
         staged, run.src, run.src_manifest, dense, axis, overflow, run.naming,
-        run.collision_record,
+        run.collision_record, scratch=crossovers.scratch, n_workers=run.options.n_workers,
     )
     return axis, analyses, written
 
@@ -1527,10 +1527,15 @@ def _write_shared_tables_and_overflow(
     overflow: _SourceOverflow,
     naming: BuildDbsnp | None,
     collision_record: CollisionRecord | None,
+    *,
+    scratch: Path,
+    n_workers: int,
 ) -> _OverflowWrite:
     """Write the shared variant table and dense_to_shared map on the
     completed axis, then rebuild the overflow CSR on its remapped shared
-    indices minus the folded crossovers. Returns the overflow association
+    indices minus the folded crossovers: held in files under ``scratch``, never in
+    memory, and written a region of whole shards at a time across ``n_workers``
+    (`_SpilledWriter`, `RaggedCSRWriter.flush_regions`, #599). Returns the overflow association
     count, and per Analysis the rows the rebuild left out for an SE above
     `float16`'s range -- only a source before format 0.2.3 holds one (#338).
 
@@ -1554,7 +1559,7 @@ def _write_shared_tables_and_overflow(
     # Every Overflow cell is an observation decoded from the source, so it keeps the
     # value it decodes to (#390): re-coded against the shared model, it is an exact
     # exception where no code reaches it.
-    csr = RaggedCSRWriter(axis.n_shared, carried=True)
+    csr = _SpilledWriter(axis.n_shared, scratch / "rebuilt")
     # The Ragged Overflow's per-variant baselines travel with its values
     # across the shared-axis remap (ADR 0037 §2): recomputing them from the
     # decoded frequencies would re-quantise every cell against a moved baseline.
@@ -1567,15 +1572,78 @@ def _write_shared_tables_and_overflow(
             new_vi, z, se, eaf=eaf, n=n, where=f"complete-hybrid, the Overflow {ai}",
             phenotype_sd=PhenotypeSd.APPLIED,
         )
-    csr.flush(
-        staged.path,
-        src_manifest.encoding,
-        eaf_baseline=overflow_baseline,
-        se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
-        exact_se=SE_EXACT in release_arrays(src)["ragged"],
-    )
+    with csr.mapped():
+        csr.flush_regions(
+            staged.path,
+            src_manifest.encoding,
+            eaf_baseline=overflow_baseline,
+            se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
+            exact_se=SE_EXACT in release_arrays(src)["ragged"],
+            n_workers=n_workers,
+        )
     build_variant_index(staged.path, n_axis=axis.n_shared)
     return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
+
+
+class _SpilledWriter(RaggedCSRWriter):
+    """The Overflow rebuild's writer (a Hybrid completion's: every cell carried), each
+    Analysis's held columns appended to files in ``directory`` as it is added, and read
+    back mapped (`mapped`) for the flush: OGS-00011's 881 million associations are some
+    21 GB held, never in memory at once (#599). The columns are what the writer would
+    hold, byte for byte, so the flush writes what it would from memory."""
+
+    _COLUMNS = ("_variant_indices", "_zscores", "_ses", "_eafs", "_ns")
+
+    def __init__(self, n_variants: int, directory: Path) -> None:
+        super().__init__(n_variants, carried=True)
+        directory.mkdir()
+        self._directory = directory
+        self._spilled: dict[str, list[tuple[int, int, np.dtype[Any]] | None]] = {
+            name: [] for name in self._COLUMNS}
+        self._bytes = dict.fromkeys(self._COLUMNS, 0)
+
+    def _hold(self, vi: np.ndarray, kept: Any, n: np.ndarray | None, *, flagged: bool,
+              codes: np.ndarray | None = None) -> None:
+        super()._hold(vi, kept, n, flagged=flagged, codes=codes)
+        for name in self._COLUMNS:
+            held: list[Any] = getattr(self, name)
+            column = held[-1]
+            held[-1] = None
+            if column is None:
+                self._spilled[name].append(None)
+                continue
+            column = np.ascontiguousarray(column)
+            with open(self._directory / f"{name}.bin", "ab") as handle:
+                column.tofile(handle)
+            self._spilled[name].append((self._bytes[name], len(column), column.dtype))
+            self._bytes[name] += column.nbytes
+
+    def _mapped_column(self, name: str, maps: list[np.memmap]) -> list[np.ndarray | None]:
+        """Each Analysis's ``name`` column, a view of its file mapped read-only (in
+        ``maps``); None where the Analysis held none."""
+        spilled = self._spilled[name]
+        if self._bytes[name] == 0:
+            return [None if at is None else np.empty(0, dtype=at[2]) for at in spilled]
+        whole = np.memmap(self._directory / f"{name}.bin", dtype=np.uint8, mode="r",
+                          shape=(self._bytes[name],))
+        maps.append(whole)
+        return [None if at is None else whole[at[0]:at[0] + at[1] * at[2].itemsize].view(at[2])
+                for at in spilled]
+
+    @contextmanager
+    def mapped(self) -> Iterator[None]:
+        """Inside, every held column is its file's, mapped read-only; after, none is held
+        or open, so the scratch can be removed."""
+        maps: list[np.memmap] = []
+        try:
+            for name in self._COLUMNS:
+                setattr(self, name, self._mapped_column(name, maps))
+            yield
+        finally:
+            # The last references to the maps: dropping them unmaps the files.
+            for name in self._COLUMNS:
+                setattr(self, name, [])
+            maps.clear()
 
 
 def _remapped_analysis_arrays(

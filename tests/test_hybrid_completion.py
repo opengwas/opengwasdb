@@ -1681,3 +1681,100 @@ def test_a_scratch_file_that_cannot_be_removed_is_never_published(
     assert refused, "fixture: the scratch's z.bin was to be removed"
     assert ("the work failed" in str(raised.value)) is aborted
     assert not dst.exists()
+
+
+@pytest.mark.parametrize("plan_kind", ["float16_exact", "residual"])
+def test_the_overflow_rebuilt_from_files_by_regions_is_the_held_flush_s_bytes(
+    tmp_path: Path, plan_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Hybrid completion rebuilds its Overflow from files, never held (`_SpilledWriter`),
+    a region of whole shards at a time across workers (`flush_regions`, #599). Every file
+    it writes, chunks, tables and metadata, is byte for byte what the writer holding every
+    Analysis in memory writes in one `flush`: under a `float16` SE plan with an `n` plane
+    and `se_exact`, and under a residual one coded against a given model and baseline.
+    Shards of 500 cells, each its own region, so several regions span several Analyses."""
+    from reader_constants import set_reader_constant
+
+    from opengwasdb.encoding.sd_units import PhenotypeSd
+    from opengwasdb.layouts.hybrid.complete import _SpilledWriter
+    from opengwasdb.layouts.ragged import zarr_csr
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+    from opengwasdb.store_reader import layout as store_layout
+    from opengwasdb.store_reader.encoding.plan import (
+        EafEncoding,
+        NEncoding,
+        SeEncoding,
+        StoreEncoding,
+        ZEncoding,
+    )
+
+    rng = np.random.default_rng(599)
+    n_variants, n_analyses = 5_000, 7
+    residual = plan_kind == "residual"
+    plan = StoreEncoding(
+        z=ZEncoding("float16"),
+        se=SeEncoding("int8_residual", 0.5) if residual else SeEncoding("float16"),
+        eaf=EafEncoding("int8_residual", 0.5) if residual else EafEncoding("float32"),
+        n=None if residual else NEncoding(),
+    )
+    analyses = []
+    for ai in range(n_analyses):
+        k = int(rng.integers(0, 1_500)) if ai != 3 else 0  # one Analysis holding nothing
+        vi = np.sort(rng.choice(n_variants, k, replace=False))
+        eaf = rng.uniform(0.01, 0.99, k)
+        if not residual:  # a residual SE is coded against every cell's frequency
+            eaf[rng.random(k) < 0.1] = np.nan
+        n = np.where(rng.random(k) < 0.2, np.nan, rng.integers(1_000, 500_000, k).astype(float))
+        analyses.append((vi, rng.normal(0, 3, k), rng.uniform(0.005, 0.2, k), eaf,
+                         None if residual else n))
+    assert sum(len(a[0]) for a in analyses) > 4_000, "fixture: regions span Analyses"
+    set_reader_constant(monkeypatch, store_layout, "RAGGED_SEQUENCE_SHARD_ELEMENTS", 500)
+    set_reader_constant(monkeypatch, store_layout, "ASSOCIATION_SEQUENCE_CHUNK", 100)
+    monkeypatch.setattr(zarr_csr, "sequence_region_step", lambda _total, _cells: 500)
+    kwargs: dict[str, Any] = {}
+    if residual:
+        kwargs |= {"eaf_baseline": rng.uniform(0.05, 0.95, n_variants).astype(np.float32),
+                   "se_coefficients": np.column_stack(
+                       [rng.normal(-3, 0.2, n_analyses), rng.normal(-0.5, 0.05, n_analyses)])}
+    held, spilled = RaggedCSRWriter(n_variants, carried=True), _SpilledWriter(
+        n_variants, tmp_path / "spill")
+    for writer in (held, spilled):
+        for ai, (vi, z, se, eaf, n) in enumerate(analyses):
+            writer.add_analysis(vi, z, se, eaf=eaf, n=n, where=f"test {ai}",
+                                phenotype_sd=PhenotypeSd.APPLIED)
+    held.flush(tmp_path / "held", plan, exact_se=not residual, **kwargs)
+    with spilled.mapped():
+        spilled.flush_regions(tmp_path / "spilled", plan, exact_se=not residual,
+                              n_workers=3, **kwargs)
+
+    def files(root: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
+                if p.is_file()}
+
+    want, got = files(tmp_path / "held"), files(tmp_path / "spilled")
+    assert any("se_exact" in name for name in want) is not residual, "fixture: se_exact"
+    assert any("se_exception" in name for name in want) is residual, "fixture: exceptions"
+    assert sorted(got) == sorted(want)
+    differ = [name for name in want if got[name] != want[name]]
+    assert spilled._variant_indices == [], "nothing held mapped after the flush"
+    if not residual:
+        assert differ == []
+        return
+    # A residual SE is coded against the frequency a reader decodes, every carried cell to
+    # decode to exactly its value (#301): the region write's codec does so; the held
+    # `flush`, which read the frequencies back from its own plane, left one a float32 step
+    # off. Only the SE plane and its exceptions may differ, and only toward exact.
+    assert {name.split("/")[2] for name in differ} <= {"se", "se_exception_index",
+                                                        "se_exception_value"}
+    exact = np.concatenate(held._ses).astype(np.float32)
+    assert (_decoded_se(tmp_path / "spilled", plan, len(exact)) == exact).all()
+
+
+def _decoded_se(store: Path, plan: Any, total: int) -> np.ndarray:
+    """A Ragged sequence's SEs as a reader decodes them, as `float32`."""
+    import zarr
+    from ogquery.encoding.planes import RaggedSePlane
+
+    group = zarr.open_group(store / "data.zarr" / "ragged", mode="r")
+    decoded: np.ndarray = RaggedSePlane.open(group, plan).slice(0, total).astype(np.float32)
+    return decoded

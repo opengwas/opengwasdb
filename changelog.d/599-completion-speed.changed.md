@@ -33,3 +33,12 @@
   one up in two Python dicts: 1,201 ns an association, about 55 minutes between them. Each
   is now one array lookup, built once over the Overflow's variants: 23 ns, the same
   indices, and still refusing a variant the source's axis does not name.
+- **A Hybrid completion rebuilds its Overflow from files, a region at a time across its
+  workers (#599).** The rebuild held every association in the writer (about 21 GB for
+  OGS-00011's 881 million) and wrote them in one process. Each Analysis's columns now go
+  to files as they are remapped, mapped back for a write of whole shards per worker
+  (`flush_regions`, which now writes `se_exact` too). Under a `float16` SE plan, the
+  plan every published Hybrid uses, the bytes are unchanged. Under an `int8_residual` one
+  the old write left an occasional carried SE a `float32` step off its source value,
+  against #301's rule that a carried cell decodes exactly; the region write decodes each
+  exactly.
