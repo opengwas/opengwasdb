@@ -203,8 +203,13 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
     assert plan["variants_added"] == [cpra]
     assert not destination.exists()
 
+    unions = _spied_unions(monkeypatch)
     for mode in ([], ["--prove-only"]):
+        unions.clear()
         receipt = json.loads(_cli(*args, *mode))
+        # The plan merges the CPRA union once a run; the axis writer and the names proof
+        # take the plan's, never merging it again (#599).
+        assert len(unions) == 1, (mode, unions)
         proof = receipt["proof"]["answer_proof"]
         assert proof["differences"] == proof["added"]["differences"] == 0
         assert proof["added"]["new_alids_asked"] == 1
@@ -273,6 +278,78 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
             os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
     _prove_refuses_tampering(args, increment, destination)
+
+
+def test_the_union_names_each_row_once_and_refuses_what_the_record_loop_refused() -> None:
+    """The CPRA union merged a window at a time (#599) keeps the record loop's rules: a
+    fresh row takes its input's CPRA and `source_cpra`; a row both inputs hold takes the
+    Increment's `source_cpra` where SOURCE held none, a change, in Increment row order;
+    a row named two ways, or given two `source_cpra`s, is refused."""
+    import numpy as np
+
+    from opengwasdb.layouts.hybrid.splice_cpra import _merge_window
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    def union() -> tuple[Any, Any, list[dict[str, str | None]]]:
+        keys = np.full(4, None, dtype=object)
+        origins = np.full(4, None, dtype=object)
+        changes: list[dict[str, str | None]] = []
+        _merge_window(keys, origins, changes, np.array([0, 1, 2]),
+                      np.array(["1:1:A:C", "1:2:A:G", "1:3:C:T"], dtype=object),
+                      np.array([None, "1:20:A:G", None], dtype=object))
+        return keys, origins, changes
+
+    keys, origins, changes = union()
+    _merge_window(keys, origins, changes, np.array([3, 2, 0, 1]),
+                  np.array(["1:4:G:T", "1:3:C:T", "1:1:A:C", "1:2:A:G"], dtype=object),
+                  np.array([None, "1:30:C:T", "1:10:A:C", None], dtype=object))
+    assert keys.tolist() == ["1:1:A:C", "1:2:A:G", "1:3:C:T", "1:4:G:T"]
+    assert origins.tolist() == ["1:10:A:C", "1:20:A:G", "1:30:C:T", None]
+    assert [c["alid"] for c in changes] == ["1:3:C:T", "1:1:A:C"]
+    assert changes[0] == {"alid": "1:3:C:T", "field": "source_cpra", "before": None,
+                          "after": "1:30:C:T"}
+    keys, origins, changes = union()
+    with pytest.raises(DbsnpError, match="union row 1 maps both 1:2:A:G and 1:2:A:T"):
+        _merge_window(keys, origins, changes, np.array([1]),
+                      np.array(["1:2:A:T"], dtype=object), np.array([None], dtype=object))
+    keys, origins, changes = union()
+    with pytest.raises(DbsnpError, match="1:2:A:G: SOURCE and Increment hold conflicting "
+                       "source_cpra values '1:20:A:G' and '1:21:A:G'"):
+        _merge_window(keys, origins, changes, np.array([1]),
+                      np.array(["1:2:A:G"], dtype=object), np.array(["1:21:A:G"], dtype=object))
+
+
+def test_the_union_s_none_masks_never_build_a_python_list() -> None:
+    """The masks over the 49.9M-row CPRA axis (`is_none`: the union's, the merge's and the
+    names proof's) are numpy, never a Python list of the axis (#599 fix round 1)."""
+    import numpy as np
+
+    from opengwasdb.layouts.hybrid.splice_cpra import is_none
+
+    class Unlisted(np.ndarray):
+        def tolist(self) -> Any:  # a Python list of the axis is the cost being refused
+            raise AssertionError("is_none built a Python list")
+
+    values = np.array([[None, "1:1:A:C"], ["1:2:A:G", None]], dtype=object).view(Unlisted)
+    assert np.asarray(is_none(values)).tolist() == [[True, False], [False, True]]
+    assert not is_none(np.array(["", "None", 0], dtype=object)).any()
+
+
+def _spied_unions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each CPRA union merged (`splice_cpra.cpra_union_rows`), wherever it is called from."""
+    from opengwasdb.layouts.hybrid import splice, splice_cpra, splice_proof
+
+    merged: list[str] = []
+    real = splice_cpra.cpra_union_rows
+
+    def spied(*args: Any, **kwargs: Any) -> Any:
+        merged.append(str(args[0]))
+        return real(*args, **kwargs)
+
+    for module in (splice, splice_cpra, splice_proof):
+        if hasattr(module, "cpra_union_rows"):
+            monkeypatch.setattr(module, "cpra_union_rows", spied)
+    return merged
 
 
 def _prove_refuses_tampering(args: list[str], increment: Path, destination: Path) -> None:

@@ -123,6 +123,8 @@ class TablePages:
         self.index_array = group[table_type.index_name]
         self.value_array = group[table_type.value_name]
         self.total = array_length(self.index_array)
+        #: The table's inner chunk: a page is whole chunks of it (`_next_page`).
+        self.chunk = int(inner_chunk_of(self.index_array)[0])
         #: Entries handed to blocks, in order.
         self.taken = 0
         #: Entries read from the table, and the pages they came in.
@@ -178,7 +180,10 @@ class TablePages:
 
     def _next_page(self) -> tuple[np.ndarray, np.ndarray]:
         start = self.read
-        stop = min(start + SPAN_PAGE, self.total)
+        # Whole inner chunks where a page holds one: a page ending inside a chunk read it
+        # again with the next (262,144 over 200,000 read OGS-00011's table ~1.8 times; #599).
+        page = SPAN_PAGE // self.chunk * self.chunk if SPAN_PAGE >= self.chunk else SPAN_PAGE
+        stop = min(start + page, self.total)
         index = np.asarray(self.index_array[start:stop], dtype=np.int64)
         value = np.asarray(self.value_array[start:stop], dtype=np.float32)
         self.read, self.pages = stop, self.pages + 1

@@ -536,6 +536,22 @@ class ShardWriteRecorder:
 _WRITE_RECORDER: ShardWriteRecorder | None = None
 
 
+#: zarr's gap between two byte ranges of a shard that it reads as one, in a band's reads: 0.
+#: A shard's inner chunks are stored in Morton order, so a band's chunks are not contiguous
+#: in its shard, and zarr's default (1 MiB) reads the other bands' chunks between them as
+#: well: a band of half a shard's rows read 1.5 times its bytes on the test grid, and each
+#: such chunk is read again by its own band (#599).
+BAND_COALESCE_GAP_BYTES = 0
+
+
+@contextmanager
+def banded_reads() -> Iterator[None]:
+    """zarr's runtime configuration for a banded pass's reads (`store.banded_pass`): a
+    shard's byte ranges read one by one, never coalesced across the gap between them."""
+    with zarr.config.set({"array.sharding_coalesce_max_gap_bytes": BAND_COALESCE_GAP_BYTES}):
+        yield
+
+
 @contextmanager
 def count_shard_writes(*, record_bytes: bool = True) -> Iterator[ShardWriteRecorder]:
     """Record every Store write's bytes and shard key while the block runs.

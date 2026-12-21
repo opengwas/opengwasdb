@@ -1258,10 +1258,14 @@ def test_a_hybrid_completion_killed_outright_takes_its_band_workers_with_it(
     from opengwasdb.completion import hybrid_checkpoint
     from opengwasdb.completion.checkpoint import checkpoint_dir_for
     from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_hybrid_completion import _band_write_host
     from tests.test_ordered_pool import killed_with_its_workers
 
     src = _build_hybrid(tmp_path, study)
     _tiny_dense_shards(monkeypatch)
+    # Two band workers whatever the host's memory: a small runner's budget, after a long
+    # session, would size the pool to one, and the second worker this waits for never starts.
+    _band_write_host(monkeypatch, "ample")
     panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
     dst = tmp_path / "completed"
     checkpoint = Path(str(dst.parent / f".{dst.name}.checkpoint"))
@@ -1693,7 +1697,7 @@ def _refuses_a_checkout_switched_under_a_loaded_writer(
     for when in ("before", "in-ld"):
         tree, dst = tmp_path / f"switched-{when}", tmp_path / f"switched-{when}-release"
         result = _run_switched(tree, when, _complete_hybrid_args(src, dst, panel, study))
-        error = " ".join(result.stderr.split())  # as the CLI wrapped it, unwrapped
+        error = normalize_cli_output(result.stderr)  # as the CLI wrapped and styled it, plain
         assert result.returncode != 0, (when, result.stdout, error[-2000:])
         assert "is not the code this process loaded: layouts/dense/complete.py" in error, error
         checkpoint = checkpoint_dir_for(dst)
@@ -1712,7 +1716,7 @@ def _refused_from_a_checkout(
 ) -> str:
     """`_resumed_from_a_checkout` refused, naming ``naming``, the checkpoint kept; its error."""
     result = _resumed_from_a_checkout(checkpoint, tree, revised=revised)
-    error = " ".join(result.stderr.split())  # as the CLI wrapped it, unwrapped
+    error = normalize_cli_output(result.stderr)  # as the CLI wrapped and styled it, plain
     assert result.returncode != 0 and "FinalisationRefused" in error, (result.stdout, error)
     assert f"recorded under other {naming} (" in error, error
     assert not dst.exists() and (checkpoint / "staged").is_dir()

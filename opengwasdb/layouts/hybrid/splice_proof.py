@@ -12,7 +12,6 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +21,7 @@ import numpy.typing as npt
 from opengwasdb.admission.membership import AdmissionMembershipError, read_membership_counts
 from opengwasdb.encoding.codec import (
     StoreCodec,
-    coded_cells_differ,
     decoded_se_differs,
-    exception_values,
     float16_se_spacing,
 )
 from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS, PinError, require_splice_formats
@@ -37,17 +34,18 @@ from opengwasdb.layouts.hybrid.splice import (
     kept_pairs,
     spliced_spaces,
 )
-from opengwasdb.layouts.hybrid.splice_cpra import cpra_union_rows
-from opengwasdb.layouts.hybrid.splice_n import prove_grid
+from opengwasdb.layouts.hybrid.splice_cells import prove_cells
+from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
+from opengwasdb.layouts.hybrid.splice_overflow import prove_overflow_cells
 from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
-from opengwasdb.store.arrays import SE_EXACT, mask_plane, observed_cells
+from opengwasdb.store.arrays import mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import UnknownAnalysisError, read_analyses
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.format import CPRA_FORMAT_VERSION, UnsupportedFormatVersion
-from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
+from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
@@ -58,28 +56,35 @@ log = logging.getLogger(__name__)
 # ── the proof (§8b) ───────────────────────────────────────────────────────────
 
 
-def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+def prove_splice(
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, *, n_workers: int = 1
+) -> dict[str, Any]:
     """The splice proof (§8b): the spliced axis held to SOURCE's first (`_require_axis`),
     then the cell proof, the dropped-id and pruned-ALID probes, and the answer proof;
     raises `SpliceProofError` naming every difference of them all. `identity` is the
-    spliced release's, as splice minted it. Returns the counts."""
+    spliced release's, as splice minted it. The cell proof's Dense part is one banded pass
+    over the three releases' grids, and its Overflow part one over spans of segments, each
+    on ``n_workers`` (`splice_cells`, `splice_overflow`, #599). Returns the counts."""
     _require_axis(plan, staged, identity)
     found = list(_prove_names(plan, staged))
     found.extend(_prove_admission(plan, staged))
-    cells = _prove_dense(plan, staged, found)
-    found.extend(_prove_overflow(plan, staged, spliced_spaces(identity)))
+    dense = prove_cells(plan, staged, n_workers)
+    overflow = prove_overflow_cells(plan, staged, spliced_spaces(identity), n_workers)
+    found.extend(dense.kept)
+    found.extend(overflow.kept)
     if plan.add is not None:
-        cells += _prove_added_dense(plan, staged, found)
-        found.extend(_prove_added_overflow(plan, staged, spliced_spaces(identity)))
+        found.extend(dense.added)
+        found.extend(overflow.added)
+        found.extend(overflow.eaf)
     found.extend(_prove_rho(plan, staged))
     found.extend(_probe_dropped_and_pruned(plan, staged))
-    answers, differences = _answer_proof(plan, staged, identity)
+    answers, differences = _answer_proof(plan, staged, identity, n_workers)
     found.extend(differences)
     _refuse_differences(found)
     return {
         "kept_analyses": plan.n_kept,
         "added_analyses": len(plan.added_ids),
-        "dense_cells": cells,
+        "dense_cells": dense.cells,
         "refused_ids": list(plan.dropped_only),
         "pruned_variants_absent": len(plan.removed_alids),
         "answer_proof": answers,
@@ -197,7 +202,7 @@ def _spread_of(alids: list[str]) -> list[str]:
 
 
 def _answer_proof(
-    plan: SplicePlan, staged: Path, identity: ReleaseIdentity
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int = 1
 ) -> tuple[dict[str, Any], list[str]]:
     """The answer proof (§8b, part 2), on an axis `_require_axis` has held to SOURCE's:
     SOURCE and the spliced release asked SOURCE's question set, each answer projected
@@ -206,13 +211,16 @@ def _answer_proof(
     every kept code is carried byte for byte (ADR 0112 §13). Names apart: a kept variant's
     must be SOURCE's except at the rows the merge listed, in the state it listed (§7). The
     Clump counts are left to validation. An add's Analyses are asked the Increment's
-    questions (`_added_answer_proof`). Its counts, and every difference."""
-    from opengwasdb.query import query_store
-    from opengwasdb.store.query_digests import array_differences, projected_arrays
+    questions (`_added_answer_proof`). Its counts, and every difference. The walks, two
+    or four, run at once on ``n_workers`` (`_walked`)."""
+    from opengwasdb.store.query_digests import array_differences
 
     reference = answer_reference(plan, identity)
-    want = projected_arrays(plan.source, reference, query=query_store)
-    got = projected_arrays(staged, reference, query=query_store)
+    walks: list[tuple[Path, Any]] = [(plan.source, reference), (staged, reference)]
+    if plan.add is not None:
+        added_reference = _added_reference(plan, identity)
+        walks += [(Path(plan.add.path), added_reference), (staged, added_reference)]
+    want, got, *added_walks = _walked(walks, n_workers)
     dropped_n = _set_aside_dropped_n(plan, staged, want, got)
     dropped_n += _set_aside_filled_reference_n(plan, want, got)
     differences = [d for d in array_differences(want, got) if not d.startswith("names/")]
@@ -224,10 +232,80 @@ def _answer_proof(
         "pruned_alids_asked": len(set(reference.probed) & set(plan.removed_alids)),
     }
     if plan.add is not None:
-        counts["added"], added = _added_answer_proof(plan, staged, identity)
+        counts["added"], added = _added_answer_proof(plan, staged, identity, added_walks)
         differences += added
         counts["differences"] = len(differences)
     return counts, differences
+
+
+#: What one answer walk holds in its worker at its peak on OGS-00011: the Store Reader's
+#: variant table and the answers (`projected_arrays`; #599 audit, ~43 GB a walk).
+WALK_BYTES = 43 * 2**30
+#: What one walk's answers hold in the parent, back from its worker (OGS-00011).
+WALK_RESULT_BYTES = 4 * 2**30
+
+
+def _walked(walks: list[tuple[Path, Any]], n_workers: int) -> list[dict[str, dict[str, Any]]]:
+    """Each of ``walks``, a release asked a question set, as `projected_arrays` answers
+    it, in order: each in its own forked worker, at once, as many as memory holds at
+    `WALK_BYTES` a walk (`pool_workers`). Each walk is the Store Reader's own, whole: the
+    answer proof's walks are independent, and ran one after another before #599 fix
+    round 1 (~64 minutes each on OGS-00011)."""
+    from opengwasdb.build.ordered_pool import ordered_map
+    from opengwasdb.encoding.memory import pool_workers
+
+    workers = pool_workers(n_workers, WALK_BYTES, what="the splice's answer walks",
+                           unit="answer walk", units=len(walks),
+                           result_bytes=WALK_RESULT_BYTES)
+    return [_answers(found, _Refusal.restored)
+            for found in ordered_map(_walk, range(len(walks)), workers, shared=walks)]
+
+
+def _walk(walks: list[tuple[Path, Any]], k: int) -> dict[str, dict[str, Any]]:
+    """Walk ``k`` of ``walks`` (`_walked`), each refusal in it carried as a `_Refusal`."""
+    from opengwasdb.query import query_store
+    from opengwasdb.store.query_digests import projected_arrays
+
+    path, reference = walks[k]
+    started = time.monotonic()
+    found = projected_arrays(path, reference, query=query_store)
+    log.info("answer walk %d of %d, %s: %.1f s", k + 1, len(walks), path,
+             time.monotonic() - started)
+    return _answers(found, _Refusal.of)
+
+
+def _answers(found: dict[str, dict[str, Any]],
+             change: Callable[[Any], Any]) -> dict[str, dict[str, Any]]:
+    """``found`` with ``change`` made to each answer."""
+    return {section: {name: change(answer) for name, answer in answers.items()}
+            for section, answers in found.items()}
+
+
+class _Refusal:
+    """A refusal answer on its way from a walk's worker to the parent: its type, `args`
+    and attributes. A refusal is an answer, compared by its type and message, and some are
+    built with arguments their `args` do not hold (ogquery's `UnstoredThresholdError`), so
+    pickling them breaks the pool; the parent rebuilds the same exception, its `__init__`
+    not called."""
+
+    def __init__(self, kind: type[BaseException], args: tuple[Any, ...],
+                 state: dict[str, Any]) -> None:
+        self.kind, self.args, self.state = kind, args, state
+
+    @classmethod
+    def of(cls, answer: Any) -> Any:
+        if not isinstance(answer, BaseException):
+            return answer
+        return cls(type(answer), answer.args, dict(vars(answer)))
+
+    @staticmethod
+    def restored(answer: Any) -> Any:
+        if not isinstance(answer, _Refusal):
+            return answer
+        refused = answer.kind.__new__(answer.kind)
+        refused.args = answer.args
+        vars(refused).update(answer.state)
+        return refused
 
 
 def _set_aside_dropped_n(
@@ -359,7 +437,8 @@ def _comparable(alids: Any, values: Any, held: Any) -> bool:
 
 
 def _added_answer_proof(
-    plan: SplicePlan, staged: Path, identity: ReleaseIdentity
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+    walked: list[dict[str, dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The added and replaced Analyses asked the Increment's question set, every added id
     and a spread of the new variants among them, projected into the spliced numbering:
@@ -369,15 +448,14 @@ def _added_answer_proof(
     Increment's own answer holds (`_se_held`, ruling 10); never as SOURCE did. Names are
     judged by the merge (§7), not here. The `eaf` tolerance is
     ogquery 0.8's `eaf_logit_tolerance`, the Increment's `eaf` being exact; `eaf_tolerance`
-    is in frequency units, and is never given a logit bound (ADR 0112 §13)."""
-    from opengwasdb.query import query_store
-    from opengwasdb.store.query_digests import array_differences, projected_arrays
+    is in frequency units, and is never given a logit bound (ADR 0112 §13). ``walked``,
+    the Increment's and the spliced release's answers where `_answer_proof` walked them."""
+    from opengwasdb.store.query_digests import array_differences
 
     reference = _added_reference(plan, identity)
     assert plan.add is not None
-    want = projected_arrays(plan.add.path, reference, query=query_store)
-    got = _se_held(want, projected_arrays(staged, reference, query=query_store),
-                   _se_half_step(plan.source),
+    want, mine = walked or _walked([(Path(plan.add.path), reference), (staged, reference)], 1)
+    got = _se_held(want, mine, _se_half_step(plan.source),
                    StoreCodec(open_store(plan.add.path).manifest.encoding))
     delta, rho = _half_step(plan.source), max(_rounding(want), _rounding(got))
     differences = [
@@ -598,114 +676,18 @@ def _first_misnamed(
     return None if first is None else int(first[0])
 
 
-def prove_answers(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+def prove_answers(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+                  n_workers: int = 1) -> dict[str, Any]:
     """The answer proof alone (`_answer_proof`), on an axis held to SOURCE's first
     (`_require_axis`), refusing any difference."""
     _require_axis(plan, staged, identity)
-    answers, differences = _answer_proof(plan, staged, identity)
+    answers, differences = _answer_proof(plan, staged, identity, n_workers)
     _refuse_differences(differences)
     return answers
 
 
-def _decoded_planes(release: Path) -> dict[str, Any]:
-    from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
-
-    store = open_store(release / "dense")
-    group = release_arrays(release / "dense")
-    encoding = store.manifest.encoding
-    # `eaf` with or without a physical plane: an imputed cell reads the panel's EAF
-    # (`eaf_reference`) either way, and that is an answer the splice must keep (§8b).
-    mask = mask_plane(group) or "imputed"  # the stored mask: `r2_pred` from 0.4.0
-    return {
-        "z": DenseZPlane.open(group, encoding), "se": DenseSePlane.open(group, encoding),
-        "eaf": DenseEafPlane.open(group, encoding), mask: group[mask],
-    }
-
-
-def _stored_mask(planes: Mapping[str, Any]) -> Any:
-    """The stored imputed mask of `_decoded_planes`' planes: `imputed`, or `r2_pred`."""
-    return planes[mask_plane(planes) or "imputed"]
-
-
-def _prove_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
-    """Every kept column of every Dense plane decodes to the source's, band by band."""
-    source, spliced = _decoded_planes(plan.source), _decoded_planes(staged)
-    kept = plan.analysis_map.kept
-    mask = _stored_mask(source)
-    n_rows, rows = int(mask.shape[0]), int(mask.shards[0] or 1)
-    cells = 0
-    for r0 in range(0, n_rows, rows):
-        r1 = min(r0 + rows, n_rows)
-        for name in source:
-            want = _band(source[name], r0, r1)[:, kept]
-            got = _band(spliced[name], r0, r1)[:, : len(kept)]
-            if not _same(want, got):
-                found.append(f"Dense {name}, rows {r0}-{r1}: {_first_cell(want, got, plan)}")
-        cells += (r1 - r0) * len(kept)
-    found.extend(prove_grid(plan, staged))
-    return cells
-
-
-def _band(plane: Any, r0: int, r1: int) -> np.ndarray:
-    return np.asarray(plane.band(r0, r1) if hasattr(plane, "band") else plane[r0:r1])
-
-
 def _same(want: np.ndarray, got: np.ndarray) -> bool:
     return want.shape == got.shape and want.tobytes() == got.tobytes()
-
-
-def _first_cell(want: np.ndarray, got: np.ndarray, plan: SplicePlan) -> str:
-    """The first cell whose stored bytes differ, named by its Analysis and row."""
-    if want.shape != got.shape or want.dtype != got.dtype:
-        return f"shape {got.shape} {got.dtype}, the source's kept {want.shape} {want.dtype}"
-    as_bits = f"u{want.dtype.itemsize}"
-    row, col = (int(x) for x in np.argwhere(want.view(as_bits) != got.view(as_bits))[0])
-    return (f"{plan.kept_ids[col]} at row {row}: {got[row, col]!r}, the source's "
-            f"{want[row, col]!r}")
-
-
-def _prove_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) -> Iterator[str]:
-    """Every kept Overflow segment reads as the source's, through the Store Reader's
-    association reader, its variants through `shared_map`. An old index is read in
-    SOURCE's spaces and its image in the spliced release's (`spaces`), so a reader of
-    the wrong release refuses rather than answers (ogquery#13)."""
-    from ogquery.associations.cells import Cells
-
-    source, spliced = _overflow_reader(plan.source), _overflow_reader(staged)
-    mapped = plan.shared_map.old_to_new
-    for new, old in enumerate(plan.analysis_map.kept):
-        want = source.read(Cells.analysis(int(old)), expect_spaces=plan.source_spaces)
-        got = spliced.read(Cells.analysis(new), expect_spaces=spaces)
-        aid = plan.analysis_ids[int(old)]
-        vi = mapped[np.asarray(want.variant_index)].astype(np.asarray(got.variant_index).dtype)
-        if not _same(vi, np.asarray(got.variant_index)):
-            yield f"Overflow variant_index of {aid}: its segment differs from the source's"
-        for name in ("z", "se", "eaf", "status"):
-            if not _same(np.asarray(getattr(want, name)), np.asarray(getattr(got, name))):
-                yield f"Overflow {name} of {aid}: its segment differs from the source's"
-        if not _same_n(want, got):
-            yield f"Overflow n of {aid}: its segment's N differs from the source's"
-
-
-def _same_n(want: Any, got: Any) -> bool:
-    """A segment's N as read: the same, NaN where none is stored, a release without an `n`
-    plane holding none (#587)."""
-    def read(found: Any) -> np.ndarray:
-        n = getattr(found, "n", None)
-        return (np.full(len(np.asarray(found.z)), np.nan) if n is None
-                else np.asarray(n, dtype=np.float64))
-    return np.array_equal(read(want), read(got), equal_nan=True)
-
-
-def _overflow_reader(release: Path) -> Any:
-    """A Hybrid's Overflow, read as the query facade reads it: observed by construction,
-    so with no imputed mask (ADR 0026)."""
-    from ogquery.associations.csr import CsrReader
-
-    return CsrReader.open(
-        release, open_store(release).manifest.encoding,
-        source=f"Ragged Overflow of {release}", requires_mask=False,
-    )
 
 
 _ProofInput = tuple[Path, np.ndarray, CollisionRecord | None]
@@ -757,17 +739,22 @@ def _prove_cpra_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
 def _prove_cpra_union_names(
     plan: SplicePlan, staged: Path, increment: Path, increment_map: npt.NDArray[np.int64],
 ) -> Iterator[str]:
-    merged = cpra_union_rows(plan.source, plan.shared_map.old_to_new, increment, increment_map,
-                            plan.n_variants_after)
-    with closing(open_store(staged).variant_axis(aliases=False)) as axis:
-        for record in axis.records():
-            expected = merged.origins[record.variant_index]
-            if record["source_cpra"] != expected:
-                yield (f"names: {record['cpra']} has source_cpra {record['source_cpra']!r}, "
-                       f"expected {expected!r}")
+    from opengwasdb.layouts.hybrid.splice import planned_cpra_union
+
+    expected = np.asarray(planned_cpra_union(plan).origins, dtype=object)
+    for rows, cpras, got in cpra_origins(staged):
+        want = expected[rows] if rows[-1] < len(expected) else np.full(rows.size, None, object)
+        for k in np.flatnonzero(_origins_differ(want, got)).tolist():
+            yield f"names: {cpras[k]} has source_cpra {got[k]!r}, expected {want[k]!r}"
     yield from _prove_cpra_rsids(plan.source, staged, plan.shared_map.old_to_new)
     yield from _prove_cpra_rsids(increment, staged, increment_map)
     yield from _prove_cpra_aliases((plan.source, increment), staged)
+
+
+def _origins_differ(want: np.ndarray, got: np.ndarray) -> np.ndarray:
+    """Each row whose `source_cpra` is not the one expected, None matching None alone."""
+    none_want, none_got = is_none(want), is_none(got)
+    return np.asarray((none_want != none_got) | (~none_want & ~none_got & (want != got)))
 
 
 def _prove_cpra_rsids(
@@ -1082,166 +1069,6 @@ def _prove_added_pairs(
             yield f"Rho {name}: an added Analysis's pairs are not the estimator's again"
 
 
-def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
-    """Every added column of every Dense plane holds the Increment's: `z` and `imputed`
-    exactly, `eaf` coded from the Increment's exact value, its code within 0.5 of the
-    coder's quotient in float64 (`codec.coded_cells_differ`), never compared as decoded
-    `float32` frequencies (§8b); `se` exactly, or, in an `int8_residual` release, decoded
-    within half its step in log of the Increment's exact value, its `se_exact`
-    (`codec.decoded_se_differs`, ruling 10, #355)."""
-    assert plan.add is not None
-    increment, spliced = _decoded_planes(plan.add.path), _decoded_planes(staged)
-    eaf, half = _AddedEaf.dense(plan, staged), _se_half_step(plan.source)
-    # Into a residual release, the Increment's exact SEs, which the splice coded (#355).
-    exact = release_arrays(plan.add.path / "dense")[SE_EXACT] if half else None
-    mask = _stored_mask(increment)
-    n_rows, rows = int(mask.shape[0]), int(mask.shards[0] or 1)
-    for r0 in range(0, n_rows, rows):
-        r1 = min(r0 + rows, n_rows)
-        for name in increment:
-            got = _band(spliced[name], r0, r1)[:, plan.n_kept :]
-            want = _added_want(name, increment, exact, r0, r1)
-            bad = eaf.differs(r0, r1) if name == "eaf" else _cells_differ(name, want, got, half)
-            if bad.any():
-                row, col = (int(x) for x in np.argwhere(bad)[0])
-                found.append(f"Dense {name} of added {plan.added_ids[col]} at row {r0 + row}: "
-                             f"{got[row, col]!r}, the Increment's {want[row, col]!r}")
-    return n_rows * len(plan.added_ids)
-
-
-def _added_want(name: str, increment: Mapping[str, Any], exact: Any, r0: int, r1: int
-                ) -> np.ndarray:
-    """Rows `[r0, r1)` of the Increment's plane `name`, and for `se`, where the Increment
-    carries them, its exact SEs, which the splice coded from (#355)."""
-    if name == "se" and exact is not None:
-        return np.asarray(exact[r0:r1])
-    return _band(increment[name], r0, r1)
-
-
-def _cells_differ(name: str, want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
-    """Each added cell of plane `name` not holding the Increment's: `se` by
-    `_se_differs`, every other plane by its bytes."""
-    return _se_differs(want, got, half) if name == "se" else _bytes_differ(want, got)
-
-
-@dataclass(frozen=True)
-class _AddedEaf:
-    """An added Analysis's `eaf` as the spliced release stores it, beside the exact
-    `float32` values the Increment holds (§5, §8b)."""
-
-    codes: Any
-    values: Any
-    baseline: np.ndarray | None
-    exceptions: tuple[np.ndarray, np.ndarray]
-    encoding: Any
-    n_kept: int
-    n_after: int
-
-    @classmethod
-    def dense(cls, plan: SplicePlan, staged: Path) -> _AddedEaf:
-        assert plan.add is not None
-        group, held = release_arrays(staged / "dense"), release_arrays(plan.add.path / "dense")
-        return cls(
-            codes=group["eaf"] if "eaf" in group else None,
-            values=held["eaf"] if "eaf" in held else None,
-            baseline=(np.asarray(group["eaf_baseline"][:], np.float32)
-                      if "eaf_baseline" in group else None),
-            exceptions=_table(group, "eaf_exception_index"),
-            encoding=open_store(staged).manifest.encoding, n_kept=plan.n_kept,
-            n_after=plan.n_analyses_after,
-        )
-
-    def differs(self, r0: int, r1: int) -> np.ndarray:
-        """The added cells of rows `[r0, r1)` that do not hold the Increment's value."""
-        n_added = self.n_after - self.n_kept
-        values = (np.asarray(self.values[r0:r1], np.float32) if self.values is not None
-                  else np.full((r1 - r0, n_added), np.nan, np.float32))
-        if self.codes is None:
-            return np.asarray(np.isfinite(values))
-        codes = np.asarray(self.codes[r0:r1, self.n_kept :])
-        if not self.encoding.eaf.is_residual:
-            return _bytes_differ(values, codes.astype(np.float32))
-        rows = np.arange(r0, r1, dtype=np.int64)[:, None]
-        keys = rows * self.n_after + self.n_kept + np.arange(n_added, dtype=np.int64)[None, :]
-        assert self.baseline is not None
-        return coded_cells_differ(
-            values, codes, np.broadcast_to(self.baseline[r0:r1, None], codes.shape),
-            float(self.encoding.eaf.step), exception_values(*self.exceptions, keys),
-        )
-
-
-def _table(group: Any, index_name: str) -> tuple[np.ndarray, np.ndarray]:
-    """An exact-value table's index and values; empty where the group holds none."""
-    if index_name not in group:
-        return np.empty(0, np.int64), np.empty(0, np.float32)
-    return (np.asarray(group[index_name][:], np.int64),
-            np.asarray(group[index_name.replace("_index", "_value")][:], np.float32))
-
-
-def _prove_added_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) -> Iterator[str]:
-    """Every added Overflow segment reads as the Increment's, its variants through the
-    Increment's map: `z`, `se` and the status exactly, `eaf` coded from the Increment's
-    exact value (`codec.coded_cells_differ`, §8b)."""
-    from ogquery.associations.cells import Cells
-
-    assert plan.add is not None and plan.increment_map is not None
-    increment, spliced = _overflow_reader(plan.add.path), _overflow_reader(staged)
-    own, half = release_spaces(plan.add.path), _se_half_step(plan.source)
-    ragged = release_arrays(plan.add.path)["ragged"]
-    exact, offsets = ragged[SE_EXACT] if half else None, np.asarray(ragged["offsets"][:])
-    for j, aid in enumerate(plan.added_ids):
-        want = increment.read(Cells.analysis(j), expect_spaces=own)
-        got = spliced.read(Cells.analysis(plan.n_kept + j), expect_spaces=spaces)
-        vi = plan.increment_map[np.asarray(want.variant_index)]
-        held = np.asarray(got.variant_index)
-        if not _same(vi.astype(held.dtype), held):
-            yield f"Overflow variant_index of added {aid}: not the Increment's segment"
-            continue
-        held_exact = None if exact is None else np.asarray(exact[offsets[j] : offsets[j + 1]])
-        yield from _segment_differences(aid, want, got, held_exact, half)
-    yield from _added_overflow_eaf(plan, staged)
-
-
-def _segment_differences(aid: str, want: Any, got: Any, exact: np.ndarray | None,
-                         half: float) -> Iterator[str]:
-    """An added segment's `z`, `se` and status against the Increment's, its `se` against
-    its exact SEs where it carries them (#355)."""
-    for name in ("z", "se", "status"):
-        mine, theirs = np.asarray(getattr(want, name)), np.asarray(getattr(got, name))
-        if name == "se" and exact is not None:
-            mine = exact
-        if _cells_differ(name, mine, theirs, half).any():
-            yield f"Overflow {name} of added {aid}: its segment differs from the Increment's"
-
-
-def _added_overflow_eaf(plan: SplicePlan, staged: Path) -> Iterator[str]:
-    """Each added segment's stored `eaf` against the Increment's exact values."""
-    assert plan.add is not None
-    group, held = release_arrays(staged)["ragged"], release_arrays(plan.add.path)["ragged"]
-    encoding = open_store(staged).manifest.encoding
-    if "eaf" not in group:
-        if "eaf" in held and np.isfinite(np.asarray(held["eaf"][:], np.float32)).any():
-            yield "Overflow eaf: the Increment's frequencies are not held"
-        return
-    offsets = np.asarray(group["offsets"][:], np.int64)
-    first = int(offsets[plan.n_kept])
-    codes = np.asarray(group["eaf"][first:])
-    values = (np.asarray(held["eaf"][:], np.float32) if "eaf" in held
-              else np.full(len(codes), np.nan, np.float32))
-    if not encoding.eaf.is_residual:
-        bad = _bytes_differ(values, codes.astype(np.float32))
-    else:
-        variants = np.asarray(group["variant_index"][first:], np.int64)
-        baseline = np.asarray(group["eaf_baseline"][:], np.float32)[variants]
-        exceptions = exception_values(*_table(group, "eaf_exception_index"),
-                                      first + np.arange(len(codes), dtype=np.int64))
-        bad = coded_cells_differ(values, codes, baseline, float(encoding.eaf.step), exceptions)
-    for ordinal in np.flatnonzero(bad)[:1]:
-        segment = int(np.searchsorted(offsets, first + ordinal, side="right") - 1)
-        yield (f"Overflow eaf of added {plan.added_ids[segment - plan.n_kept]} at ordinal "
-               f"{first + int(ordinal)}: not coded from the Increment's value")
-
-
 def _half_step(source: Path) -> float:
     """Half the release's `eaf` step in logit (§5); 0 for an exact plane."""
     eaf = open_store(source).manifest.encoding.eaf
@@ -1253,23 +1080,6 @@ def _se_half_step(source: Path) -> float:
     holds each added SE as the Increment does."""
     se = open_store(source).manifest.encoding.se
     return float(se.step) / 2.0 if se.is_residual else 0.0
-
-
-def _se_differs(want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
-    """Each added SE not holding the Increment's: its bytes, from an exact plane; from a
-    residual one, decoded within `half` a step in log (`codec.decoded_se_differs`)."""
-    if not half or want.shape != got.shape:
-        return _bytes_differ(want, got)
-    return np.asarray(decoded_se_differs(want, got, half))
-
-
-def _bytes_differ(want: np.ndarray, got: np.ndarray) -> np.ndarray:
-    """Each cell whose stored bytes differ; every cell, where the shapes do."""
-    if want.shape != got.shape or want.dtype != got.dtype:
-        return np.ones(np.broadcast_shapes(want.shape, got.shape) if want.ndim == got.ndim
-                       else want.shape, dtype=bool)
-    bits = f"u{want.dtype.itemsize}"
-    return np.asarray(want.view(bits) != got.view(bits))
 
 
 __all__ = ["PRUNED_ASKED", "answer_reference", "prove_answers", "prove_splice"]

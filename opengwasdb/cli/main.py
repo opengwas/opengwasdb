@@ -797,6 +797,22 @@ _VALIDATE_WORKERS_OPTION = typer.Option(
 )
 
 
+# Issue #599: a splice's passes (planning, its proof, validate) run on every usable CPU
+# unless told otherwise: parallel by default (CONTRIBUTING, Performance is the product).
+_SPLICE_WORKERS_OPTION = typer.Option(
+    None,
+    "--n-workers",
+    "--workers",
+    min=1,
+    show_default="the CPUs this process may use",
+    help=(
+        "Fork process-pool size for the splice's banded passes (planning's dropped-failure "
+        "count, the proof's Dense cells) and validate's association scan, capped by a "
+        "quarter of available memory; the answer is the same at any size."
+    ),
+)
+
+
 # ADR 0106 §2: the Assigned Ancestry -> LD Store mapping the Clumps are written and
 # re-checked with. An input, never a default the engine holds.
 _LD_STORE_HELP = (
@@ -2975,7 +2991,7 @@ def splice_release_command(
     reason: str | None = _SPLICE_REASON_OPTION,
     plan: bool = _SPLICE_PLAN_OPTION,
     prove_only: bool = _SPLICE_PROVE_ONLY_OPTION,
-    n_workers: int = _VALIDATE_WORKERS_OPTION,
+    n_workers: int | None = _SPLICE_WORKERS_OPTION,
     byte_genome: Path | None = _SPLICE_BYTE_GENOME_OPTION,
     dbsnp: Path | None = _SPLICE_DBSNP_OPTION,
     defer_proof: bool = _SPLICE_DEFER_PROOF_OPTION,
@@ -3043,10 +3059,11 @@ def _refuse_splice_modes(
 
 def _splice_report(
     source: Path, destination: Path, inputs: dict[str, Any], reason: str | None,
-    plan: bool, prove_only: bool, n_workers: int, *, defer_proof: bool = False,
+    plan: bool, prove_only: bool, workers: int | None, *, defer_proof: bool = False,
 ) -> dict[str, Any]:
     """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
-    or a splice's."""
+    or a splice's; on ``workers``, or every usable CPU where none are named (#599)."""
+    from opengwasdb.encoding.memory import usable_cpus
     from opengwasdb.layouts.hybrid.splice import (
         SpliceRequest,
         preflight,
@@ -3054,8 +3071,12 @@ def _splice_report(
         splice_release,
     )
 
+    n_workers = usable_cpus() if workers is None else workers
+
     if plan:
-        planned, _post_inputs = preflight(source, destination, SpliceRequest(**inputs))
+        planned, _post_inputs = preflight(
+            source, destination, SpliceRequest(**inputs), n_workers=n_workers
+        )
         return planned.as_dict()
     if prove_only:
         return prove_staged(
