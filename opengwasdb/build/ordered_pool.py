@@ -36,6 +36,13 @@ one as a run waits on the workers its first left at work -- is held back until t
 exited, then raised as the caller's handler raises it (`interrupts_held`). A worker cannot
 be stopped mid-write and the parent let go of what it writes; one is waited for, and a
 process killed outright (SIGTERM, SIGKILL) takes its workers with it (`fork_pool`).
+
+``spawned_map`` is ``ordered_map``'s form for a pass that reads Store arrays in its workers
+(#599): the same window and input order, but its workers are spawned, not forked, since a
+forked worker can hang on the parent's zarr thread pool (ADR 0056). A spawned worker
+inherits nothing, so ``shared`` is pickled once a worker, as the pool starts it, and opens
+what it reads for itself. Each worker first runs `WORKER_HOOKS`, which is how a test counts
+the reads its workers make (`tests/read_counts.py`).
 """
 
 from __future__ import annotations
@@ -422,3 +429,61 @@ def _fork_each(
 def _call_shared(fn: Callable[[Any, T], R], item: T) -> R:
     """Run ``fn`` in a worker against the value its parent shared before forking."""
     return fn(_shared, item)
+
+
+#: What every spawned worker calls first, in order, before any work (`spawned_map`):
+#: picklable by reference, each taking no argument. Empty outside a test that counts the
+#: reads a pass's workers make (`tests/read_counts.py`).
+WORKER_HOOKS: tuple[Callable[[], object], ...] = ()
+
+
+def spawned_map(
+    fn: Callable[[S, T], R], items: Iterable[T], n_workers: int, *, shared: S
+) -> Generator[R, None, None]:
+    """Yield ``fn(shared, item)`` for each item, in input order, across ``n_workers``
+    spawned processes (module docstring): `ordered_map`'s window, order and failure,
+    with ``shared`` pickled once to each worker as it starts rather than inherited. With
+    ``n_workers <= 1`` the calls run here. Each worker dies with its parent, runs BLAS on
+    one thread, and calls `WORKER_HOOKS` first. Inside `owned_pools`, the scope owns the
+    map."""
+    return _owned(_spawned_map(fn, items, n_workers, shared))
+
+
+def _spawned_map(
+    fn: Callable[[S, T], R], items: Iterable[T], n_workers: int, shared: S
+) -> Generator[R, None, None]:
+    if n_workers <= 1:
+        for item in items:
+            yield fn(shared, item)
+        return
+    spawn = multiprocessing.get_context("spawn")
+    with _SettlingPool(
+        max_workers=n_workers, mp_context=spawn, initializer=_start_spawned,
+        initargs=(os.getpid(), shared, WORKER_HOOKS),
+    ) as pool:
+
+        def _submit(item: T) -> Future[R]:
+            return pool.submit(_call_spawned, fn, item)
+
+        yield from _in_input_order(_submit, items, RESULTS_HELD_PER_WORKER * n_workers)
+
+
+#: The value a spawned worker was started with (`_start_spawned`).
+_spawned: Any = None
+
+
+def _start_spawned(parent: int, shared: Any, hooks: tuple[Callable[[], object], ...]) -> None:
+    """A spawned worker's first act: die with ``parent``, cap BLAS at one thread, run the
+    hooks, and hold ``shared`` for every call it runs. A fresh process, so threadpoolctl's
+    walk of the loader, which a forked worker must never make, is safe here."""
+    global _spawned
+    _exit_with_parent(parent)
+    threadpool_limits(limits=1)
+    for hook in hooks:
+        hook()
+    _spawned = shared
+
+
+def _call_spawned(fn: Callable[[Any, T], R], item: T) -> R:
+    """Run ``fn`` in a spawned worker against the value it was started with."""
+    return fn(_spawned, item)
