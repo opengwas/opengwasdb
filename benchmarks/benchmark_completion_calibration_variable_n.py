@@ -55,7 +55,7 @@ from ogquery.encoding.codec import (
     StoreDecoder,
     positions_flat,
 )
-from ogquery.encoding.planes import RaggedEafPlane
+from ogquery.encoding.planes import DenseZPlane, RaggedEafPlane
 
 from benchmarks._artifact import package_fingerprint
 from benchmarks._calibration_shared import BINS, band_r2, git_rev, squared_correlation
@@ -635,18 +635,18 @@ class _KeptZ:
     z: np.ndarray
 
 
-class _ServedZ:
-    """The Z plane (`DenseZPlane`) a fit's reader reads through: a cross read's cells
-    ``kept`` holds given as kept, the rest read from ``plane``, so the reader's own decode
-    and judgement (`inspect`) run unchanged on Z read once."""
+class _ServedZ(DenseZPlane):
+    """The Z plane a fit's reader reads through: ``plane`` (its array and decoder), whose
+    cross reads give the cells ``kept`` holds as kept and read only the rest, so the
+    reader's own decode and judgement (`inspect`) run unchanged on Z read once."""
 
-    def __init__(self, plane: Any, kept: _KeptZ) -> None:
+    def __init__(self, plane: DenseZPlane, kept: _KeptZ) -> None:
+        super().__init__(plane.array, plane._codec, plane._group)
         self._plane, self._kept = plane, kept
 
-    def __getattr__(self, name: str) -> Any:  # every other read, the plane's own
-        return getattr(self._plane, name)
-
-    def block(self, row_indices: Sequence[int], col_indices: Sequence[int]) -> np.ndarray:
+    def block(
+        self, row_indices: Sequence[int] | np.ndarray, col_indices: Sequence[int] | np.ndarray
+    ) -> np.ndarray:
         kept = self._kept
         rows = np.asarray(row_indices, dtype=np.int64)
         cols = np.asarray(col_indices, dtype=np.int64)
@@ -666,11 +666,11 @@ def _inspected(reader: DenseGridReader, cells: Cells, kept: _KeptZ | None) -> An
     if kept is None:
         return reader.inspect(cells, expect_spaces=reader.spaces)
     plane = reader._z
-    setattr(reader, "_z", _ServedZ(plane, kept))  # noqa: B010
+    reader._z = _ServedZ(plane, kept)
     try:
         return reader.inspect(cells, expect_spaces=reader.spaces)
     finally:
-        setattr(reader, "_z", plane)  # noqa: B010
+        reader._z = plane
 
 
 @dataclass(frozen=True)
