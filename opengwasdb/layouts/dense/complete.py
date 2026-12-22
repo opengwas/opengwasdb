@@ -1972,12 +1972,17 @@ _BAND_ROWS: int | None = None
 #: that. The rule is the grid's alone, never the host's memory, so a resume cuts the bands,
 #: and their fill shards and records, as the run it resumes did.
 _BAND_TARGET_BYTES = 4 * 1024**3
+#: The most rows a band takes however narrow the grid: the band before #599 sized it by
+#: bytes, so a narrow release's bands still spread across the workers (OGS-00033's 2
+#: Analyses fit 71 M rows, its whole axis, in the byte target alone).
+_BAND_ROW_CAP = 250_000
 
 
 def completion_band_rows(shard_rows: int, n_analyses: int) -> int:
     """Rows per completion band: whole Dense shards, as many as keep a band's measured
-    bytes (`_band_bytes`, over ``n_analyses`` columns) within `_BAND_TARGET_BYTES`, one at
-    least.
+    bytes (`_band_bytes`, over ``n_analyses`` columns) within `_BAND_TARGET_BYTES` and its
+    rows within `_BAND_ROW_CAP`, one at least: a function of the grid alone, so a resume
+    cuts the bands the run it resumes did.
 
     The completion band writer sets ``z_arr[r0:r1]`` and the same for se,
     imputed and eaf, so a band that ends inside a shard turns every one of those
@@ -1987,7 +1992,7 @@ def completion_band_rows(shard_rows: int, n_analyses: int) -> int:
     if _BAND_ROWS is not None:
         return max(rows, (_BAND_ROWS // rows) * rows)
     cell = _BAND_BYTES_PER_CELL * max(int(n_analyses), 1)
-    fit = max(_BAND_TARGET_BYTES - _BAND_FIXED_BYTES, 0) // cell
+    fit = min(max(_BAND_TARGET_BYTES - _BAND_FIXED_BYTES, 0) // cell, _BAND_ROW_CAP)
     return max(rows, int(fit) // rows * rows)
 
 

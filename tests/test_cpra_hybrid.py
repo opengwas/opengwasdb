@@ -1205,13 +1205,18 @@ def test_a_band_is_as_many_whole_shards_as_its_measured_cost_fits() -> None:
     from opengwasdb.layouts.dense import complete as dense_complete
 
     rows = dense_complete.completion_band_rows
-    target = dense_complete._BAND_TARGET_BYTES
+    target, cap = dense_complete._BAND_TARGET_BYTES, dense_complete._BAND_ROW_CAP
     assert rows(100_000, 3_317) == 100_000, "OGS-00011's width: one shard"
+    # A narrow grid keeps the bands it had (#247), so its pool still spreads them across the
+    # workers: a 2-Analysis Hybrid's 20.6 M rows in 103 bands, not in one.
+    assert rows(100_000, 2) == 200_000, "OGS-00033's 2 Analyses: two shards, as before"
     for shard, width in ((100_000, 3_317), (100_000, 64), (1_000, 955), (1_000, 2)):
         band = rows(shard, width)
         assert band % shard == 0 and band >= shard, (shard, width, band)
-        assert band == shard or dense_complete._band_bytes(width, band) <= target
-        assert dense_complete._band_bytes(width, band + shard) > target, (shard, width, band)
+        assert band == shard or (dense_complete._band_bytes(width, band) <= target
+                                 and band <= cap)
+        assert (dense_complete._band_bytes(width, band + shard) > target
+                or band + shard > cap), (shard, width, band)
 
 
 def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_band(

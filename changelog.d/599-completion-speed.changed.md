@@ -119,3 +119,7 @@
   `VmRSS`. At OGS-00011's band write, 15.5 GB of the parent's 37.8 GB was the dbSNP table
   it maps. Those are clean file pages that `MemAvailable` already counts as available,
   so counting them again as held cost the pool two workers.
+- **A narrow release keeps its bands (#599 round 3).** A completion band takes whole
+  shards up to 250,000 rows as well as up to its byte target. Without the cap, a
+  2-Analysis Hybrid's 20.6 million rows fit one band, and its band write ran on one
+  worker.
