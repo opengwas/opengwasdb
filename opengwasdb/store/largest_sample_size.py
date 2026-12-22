@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MAX, N_MISSING
 from opengwasdb.store_reader.stored import sequence_arrays
@@ -79,29 +80,57 @@ def grid_sizes(columns: list[int], largest: np.ndarray) -> dict[int, float]:
     return {index: float(n) for index, n in zip(columns, largest.tolist(), strict=True) if n}
 
 
-def sequence_largest_sample_sizes(path: str | Path) -> dict[int, float]:
+def sequence_largest_sample_sizes(path: str | Path, *, n_workers: int = 1) -> dict[int, float]:
     """Each Analysis's largest N in the `n` plane of the release at ``path`` (a Ragged
     release's sequence, or a Hybrid's Overflow), by `analysis_index`; none where the release
-    keeps no plane, or the Analysis holds no N in it."""
+    keeps no plane, or the Analysis holds no N in it. Read in bands of `_SEQUENCE_STEP`
+    cells (five of the plane's 200,000-cell chunks) across ``n_workers`` forked workers
+    (`banded_pass`, #599 review); the parent takes the larger of each band's, which is the
+    serial read's whatever the split."""
     group = sequence_arrays(path)
     if "n" not in group:
         return {}
-    plane = group["n"]
     offsets = np.asarray(group["offsets"][...], dtype=np.int64)
     total = int(offsets[-1])
-    if int(plane.shape[0]) != total:
+    if int(group["n"].shape[0]) != total:
         raise ValueError(
-            f"{path}: data.zarr/ragged/n has {int(plane.shape[0])} cells but offsets imply {total}"
+            f"{path}: data.zarr/ragged/n has {int(group['n'].shape[0])} cells but offsets "
+            f"imply {total}"
         )
-    largest = LargestSampleSizes(len(offsets) - 1)
-    for start in range(0, total, _SEQUENCE_STEP):
-        stop = min(start + _SEQUENCE_STEP, total)
+    step = max(int(_SEQUENCE_STEP), 1)
+    bands = [(start, min(start + step, total)) for start in range(0, total, step)]
+    n_analyses = len(offsets) - 1
+    largest = np.zeros(n_analyses, dtype=np.int64)
+    for band in banded_pass(
+        _SequenceBand(str(path), offsets), bands, n_workers,
+        what="the largest N of a sequence's n plane", band_bytes=_SEQUENCE_CELL_BYTES * step,
+        result_bytes=8 * n_analyses,
+    ):
+        np.maximum(largest, band, out=largest)
+    return {int(index): float(largest[index]) for index in np.flatnonzero(largest)}
+
+
+#: What a band of the sequence holds a cell: its `uint32` code, its Analysis and its count
+#: (`int64` each), and the maximum's scratch.
+_SEQUENCE_CELL_BYTES = 32
+
+
+class _SequenceBand(OpensOnce):
+    """One band of a sequence's `n` plane: each Analysis's largest N in cells ``[start,
+    stop)``, refused where a code is no sample size (`LargestSampleSizes.add_codes`)."""
+
+    def __init__(self, path: str, offsets: np.ndarray) -> None:
+        self.path = path
+        self.offsets = offsets
+
+    def band(self, start: int, stop: int) -> np.ndarray:
+        plane = self.opened(lambda: sequence_arrays(self.path)["n"])
         # Each cell's Analysis: the last whose slice starts at or before it.
-        analysis = np.searchsorted(offsets, np.arange(start, stop), side="right") - 1
-        largest.add_codes(
-            analysis, np.asarray(plane[start:stop]), f"{path}: data.zarr/ragged/n, cells {start}-"
-        )
-    return largest.sizes()
+        analysis = np.searchsorted(self.offsets, np.arange(start, stop), side="right") - 1
+        largest = LargestSampleSizes(len(self.offsets) - 1)
+        largest.add_codes(analysis, np.asarray(plane[start:stop]),
+                          f"{self.path}: data.zarr/ragged/n, cells {start}-")
+        return largest.largest
 
 
 class LargestSampleSizes:
@@ -127,6 +156,11 @@ class LargestSampleSizes:
             self._largest, np.asarray(analysis, dtype=np.int64),
             np.where(held, counts, 0).astype(np.int64),
         )
+
+    @property
+    def largest(self) -> np.ndarray:
+        """Each Analysis's largest N so far, 0 where it holds none, by `analysis_index`."""
+        return self._largest
 
     def sizes(self) -> dict[int, float]:
         """Each Analysis's largest N by `analysis_index`; none for one that holds none."""

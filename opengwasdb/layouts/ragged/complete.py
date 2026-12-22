@@ -2056,7 +2056,7 @@ def _scoring_plan(
         return None
     return ScoringPlan.read(
         _imputable_analyses(state), panel, cpra.floors,
-        sequence_largest_sample_sizes(state.src),
+        sequence_largest_sample_sizes(state.src, n_workers=options.n_workers),
     )
 
 

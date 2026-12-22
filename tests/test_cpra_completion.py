@@ -1952,3 +1952,39 @@ def test_a_subset_score_plane_whose_declared_fill_is_not_255_is_refused(
         if "indexed subset 'all' r2_pred has fill value 0, not 255" in f.message
     ]
     assert found
+
+
+@pytest.mark.parametrize("records_floors", [True, False], ids=["recorded", "before-568"])
+def test_a_fresh_completion_reads_each_source_chunk_once_a_pass(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    records_floors: bool,
+) -> None:
+    """The whole of a fresh 0.4.0 completion's reads of its source's Dense planes, in every
+    process (#599 review): each chunk read at most once by each of its passes over them,
+    the blocks' reads and the band write's, and, for a source built before #568, which
+    records no floors, the one banded pre-pass that derives them; a source recording its
+    floors is read by no pre-pass. Planes stored in one-row-band chunks, so a pass reading a
+    chunk twice shows."""
+    from read_counts import counted_reads, rechunked
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = _floored_panel(tmp_path / "panel")
+    copy = tmp_path / "source.opengwasdb"
+    shutil.copytree(source, copy)
+    if not records_floors:
+        without_observed_floors(copy)
+    rechunked(copy, (2, 1), (2, 1), group_path="data.zarr")
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        _complete(copy, tmp_path / "completed.opengwasdb", panel, genome)
+    # The completion's own staging is read too, and renamed away by now: keep the source's.
+    root = f"{copy.resolve()}/"
+    for log in reads.directory.glob("*.tsv"):
+        lines = log.read_text(encoding="utf-8").splitlines(keepends=True)
+        log.write_text("".join(row for row in lines if row.split("\t")[1].startswith(root)),
+                       encoding="utf-8")
+    passes = 2 if records_floors else 3
+    for plane in ("z", "se", "eaf"):
+        counts = reads.chunk_reads(copy, f"data.zarr/{plane}")
+        assert len(counts) == 6, f"fixture: {plane} in six chunks"
+        assert max(counts.values()) == passes, (plane, counts)
+        assert min(counts.values()) >= passes - 1, (plane, counts)

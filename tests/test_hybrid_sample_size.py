@@ -1747,3 +1747,31 @@ def test_a_resume_s_overflow_decode_reduces_no_n_but_still_refuses_a_bad_one(
     monkeypatch.setattr(hybrid_complete.CsrReader, "read", zero_n)
     with pytest.raises(ValueError, match="no sample size"):
         hybrid_complete._read_overflow_columns(store, summarise=False, scratch=_made(tmp_path / "bad"))
+
+
+def test_the_sequence_s_largest_n_is_read_in_bands_across_workers(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: a Ragged completion's fallback read of each Analysis's largest N, over
+    its `n` plane, runs as a banded pass across the completion's workers: the bands' largest,
+    taken together, are the serial read's, whatever their split (here, this Hybrid's
+    Overflow plane a cell a band)."""
+    from opengwasdb.store import largest_sample_size
+    from opengwasdb.store_reader.stored import sequence_arrays
+
+    plane = sequence_arrays(store)["n"]
+    assert int(plane.shape[0]) > 2, "fixture: the plane splits into several bands"
+    monkeypatch.setattr(largest_sample_size, "_SEQUENCE_STEP", 1)
+    passes: list[tuple[int, int]] = []
+    real = largest_sample_size.banded_pass
+
+    def counted(work: Any, bands: Any, n_workers: int, **kwargs: Any) -> Any:
+        passes.append((len(bands), n_workers))
+        return real(work, bands, n_workers, **kwargs)
+
+    monkeypatch.setattr(largest_sample_size, "banded_pass", counted)
+    names = list(analyses_column(store, "analysis_id"))
+    want = {names.index(name): float(max(sizes.values()))
+            for name, sizes in OVERFLOW_N.items() if sizes}
+    assert largest_sample_size.sequence_largest_sample_sizes(store, n_workers=3) == want
+    assert passes == [(int(plane.shape[0]), 3)]

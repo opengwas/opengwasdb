@@ -59,3 +59,7 @@
 - **A Hybrid completion's resume reduces no N it discards (#599 review).** Its Overflow
   decode, for the columns alone, still took every window's largest N and threw it away;
   it now only refuses an N that is no sample size, as a fresh decode does.
+- **A Ragged completion reads its largest N in bands across its workers (#599 review).**
+  The fallback read of each Analysis's largest stored N over a Ragged release's `n` plane
+  ran serially, a million cells at a time; it is now a banded pass, the parent taking
+  the larger of each band's.
