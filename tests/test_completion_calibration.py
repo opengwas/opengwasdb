@@ -506,6 +506,7 @@ def _assert_overflow_shares_read_each_plane_once(
     )
     from opengwasdb.store.observed_maf_floor import ObservedMafFloors, sequence_floors
     from opengwasdb.store_reader.associations import CsrReader
+    from opengwasdb.store_reader.hybrid import dense_component_path
     from tests.store_reads import element_reads, times_read
 
     group = zarr.open_group(str(release / "data.zarr" / "ragged"), mode="r")
@@ -537,6 +538,16 @@ def _assert_overflow_shares_read_each_plane_once(
     with pytest.raises(InvalidAssociations, match="partial"):
         for k in range(parts):
             driver._overflow_share(str(partial), tuple(ids), True, k, parts)
+    # The fix-6 review: over two workers the owner's refusal could not cross back (it does
+    # not pickle), so the pool broke and the cell was lost. It names the same cell however
+    # many workers derive the floors.
+    refused = []
+    for workers in (1, 2):
+        with pytest.raises(ValueError, match="partial") as caught:
+            driver.release_values(partial, dense_component_path(partial), ids, True, True,
+                                  workers)
+        refused.append((type(caught.value), str(caught.value)))
+    assert refused[0] == refused[1] and "(variant " in refused[0][1], refused
 
 
 def _assert_overflow_reduced_by_analysis_span(

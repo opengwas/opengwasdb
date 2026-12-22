@@ -43,7 +43,7 @@ from typing import Any, TypeVar, cast
 import numpy as np
 from numpy.lib.recfunctions import repack_fields
 from ogquery.associations.dense_n import DenseNGrid
-from ogquery.associations.record import State
+from ogquery.associations.record import InvalidAssociations, State
 from ogquery.associations.record import classify as classify_associations
 from ogquery.encoding.codec import (
     EAF_BASELINE,
@@ -981,6 +981,13 @@ class _OverflowBands:
         return z, eaf
 
 
+class CellsRefused(ValueError):
+    """The owner's refusal of a release's invalid cells (`InvalidAssociations`), its message
+    whole: the cells it names, the first by variant and Analysis. The owner's exception is
+    built from arrays and does not cross back from a forked worker (the pool breaks and
+    the cells are lost), so a share raises this instead, however many workers there are."""
+
+
 def _release_share(
     shared: tuple[str, str, tuple[str, ...], bool, int,
                   Mapping[int, list[tuple[str, np.ndarray]]], np.ndarray | None,
@@ -989,9 +996,12 @@ def _release_share(
 ) -> _Share:
     root, dense, ids, floors_wanted, parts, pieces, baseline, exceptions = shared
     part, share = item
-    if part == "grid":
-        return _grid_share(dense, ids, floors_wanted, share, pieces.get(share, ()))
-    return _overflow_share(root, ids, floors_wanted, share, parts, baseline, exceptions)
+    try:
+        if part == "grid":
+            return _grid_share(dense, ids, floors_wanted, share, pieces.get(share, ()))
+        return _overflow_share(root, ids, floors_wanted, share, parts, baseline, exceptions)
+    except InvalidAssociations as exc:
+        raise CellsRefused(str(exc)) from None
 
 
 def release_values(
