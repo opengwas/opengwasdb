@@ -1678,27 +1678,13 @@ def _write_shared_tables_and_overflow(
     dbsnp_provenance = _write_shared_tables(
         staged, src, src_manifest, axis, overflow, naming, collision_record
     )
-    # Every Overflow cell is an observation decoded from the source, so it keeps the
-    # value it decodes to (#390): re-coded against the shared model, it is an exact
-    # exception where no code reaches it.
-    csr = _SpilledWriter(axis.n_shared, scratch / "rebuilt")
+    csr = _remapped_overflow(overflow, axis, scratch, n_workers)
     # The Ragged Overflow's per-variant baselines travel with its values
     # across the shared-axis remap (ADR 0037 §2): recomputing them from the
     # decoded frequencies would re-quantise every cell against a moved baseline.
     overflow_baseline = _remapped_overflow_baseline(
         src, overflow.vi_to_key, axis.index, axis.n_shared
     )
-    # Runs of Analyses remapped and spilled across the workers, each to files of its own,
-    # which the writer adopts in Analysis order (#599 review).
-    runs = analysis_runs(overflow.offsets, _REMAP_RUN_ASSOCIATIONS)
-    parts = scratch / "rebuilt-parts"
-    parts.mkdir()
-    for part in banded_pass(
-        _RemapRun(overflow, axis, parts), runs, n_workers, what="the Overflow's remap",
-        band_bytes=_REMAP_BYTES_A_CELL * _REMAP_RUN_ASSOCIATIONS + 64 * 1024**2,
-        result_bytes=64 * 1024 + 64 * overflow.n_analyses,
-    ):
-        csr.adopt(part)
     with csr.mapped():
         csr.flush_regions(
             staged.path,
@@ -1710,6 +1696,29 @@ def _write_shared_tables_and_overflow(
         )
     build_variant_index(staged.path, n_axis=axis.n_shared, n_workers=n_workers)
     return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
+
+
+def _remapped_overflow(
+    overflow: _SourceOverflow, axis: _SharedAxis, scratch: Path, n_workers: int
+) -> _SpilledWriter:
+    """The Overflow remapped onto the shared axis, held in files under ``scratch``: runs of
+    Analyses remapped and spilled across the workers, each to files of its own, which the
+    writer adopts in Analysis order (#599 review).
+
+    Every Overflow cell is an observation decoded from the source, so it keeps the value it
+    decodes to (#390): re-coded against the shared model, it is an exact exception where
+    no code reaches it."""
+    csr = _SpilledWriter(axis.n_shared, scratch / "rebuilt")
+    runs = analysis_runs(overflow.offsets, _REMAP_RUN_ASSOCIATIONS)
+    parts = scratch / "rebuilt-parts"
+    parts.mkdir()
+    for part in banded_pass(
+        _RemapRun(overflow, axis, parts), runs, n_workers, what="the Overflow's remap",
+        band_bytes=_REMAP_BYTES_A_CELL * _REMAP_RUN_ASSOCIATIONS + 64 * 1024**2,
+        result_bytes=64 * 1024 + 64 * overflow.n_analyses,
+    ):
+        csr.adopt(part)
+    return csr
 
 
 def _write_shared_tables(

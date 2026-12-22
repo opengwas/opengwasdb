@@ -7,6 +7,7 @@ import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 
@@ -181,12 +182,18 @@ class _CandidateScan(OpensOnce):
                         *([self.mask] if self.mask is not None else []),
                         *(["eaf"] if self.has_eaf else [])]
 
-    def band(self, lo: int, hi: int) -> dict[str, list[np.ndarray]]:
+    def reader(self) -> RaggedCSRReader:
+        """The parent's reader in the parent; a forked worker's own, opened once."""
         pid, held = self.held
-        if pid != os.getpid() and self.reopen is None:
+        if pid == os.getpid():
+            return held
+        reopen = self.reopen
+        if reopen is None:
             raise RuntimeError("a Top-Hit scan band in a worker needs a reader of its own")
-        csr: RaggedCSRReader = self.opened(
-            lambda: held if pid == os.getpid() or self.reopen is None else self.reopen())
+        return cast(RaggedCSRReader, self.opened(reopen))
+
+    def band(self, lo: int, hi: int) -> dict[str, list[np.ndarray]]:
+        csr = self.reader()
         parts: dict[str, list[np.ndarray]] = {name: [] for name in self.columns}
         for start in range(lo, hi, self.step):
             found = _gather_slice_candidates(

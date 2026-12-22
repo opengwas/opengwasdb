@@ -437,6 +437,26 @@ def _write_index_arrays(source: Any, index: Any, by_offsets: np.ndarray, n_rows:
             )
 
 
+def _band_order(cells: np.ndarray, band: int, start: int, stop: int) -> np.ndarray:
+    """The order that puts a band's cells on its rows, refusing a band whose cells do not
+    fill each of its rows ``[start, stop)`` exactly once."""
+    if len(cells) != stop - start:
+        raise ValueError(
+            f"by_variant band {band} holds {len(cells)} cells but its destination "
+            f"range [{start}, {stop}) has {stop - start} rows; the index would read "
+            "a fill value where an association belongs"
+        )
+    order = np.argsort(cells["dest"].astype(np.int64), kind="stable")
+    filled = cells["dest"][order].astype(np.int64)
+    if not np.array_equal(filled, np.arange(stop - start, dtype=np.int64)):
+        raise ValueError(
+            f"by_variant band {band} does not place exactly one cell on every row; "
+            "the destination ordinals are not a permutation of the band, so the "
+            "index would hold a duplicated or missing association"
+        )
+    return order
+
+
 class _WriteBand(_Run):
     """A band of the index, assembled from its runs' spill files in run order and written
     as whole shards, which no other band's worker writes."""
@@ -456,20 +476,7 @@ class _WriteBand(_Run):
                  if (p := _band_file(self.spill_dir, band, a0)).exists()]
         parts = [np.fromfile(path, dtype=self.record) for path in paths]
         cells = np.concatenate(parts) if parts else np.empty(0, dtype=self.record)
-        if len(cells) != stop - start:
-            raise ValueError(
-                f"by_variant band {band} holds {len(cells)} cells but its destination "
-                f"range [{start}, {stop}) has {stop - start} rows; the index would read "
-                "a fill value where an association belongs"
-            )
-        order = np.argsort(cells["dest"].astype(np.int64), kind="stable")
-        filled = cells["dest"][order].astype(np.int64)
-        if not np.array_equal(filled, np.arange(stop - start, dtype=np.int64)):
-            raise ValueError(
-                f"by_variant band {band} does not place exactly one cell on every row; "
-                "the destination ordinals are not a permutation of the band, so the "
-                "index would hold a duplicated or missing association"
-            )
+        order = _band_order(cells, band, start, stop)
         index["analysis_index"][start:stop] = cells["ai"][order]
         for array_name, field in _PAYLOAD_FIELDS.items():
             if array_name in index:
@@ -588,12 +595,9 @@ def _default_spill_dir(store_path: str | Path) -> Path:
     return store.parent / f".{store.name}.byvariant-spill"
 
 
-def _build(
-    ragged_path: Path, *, n_axis: int, group_name: str, spill: Path, n_workers: int = 1,
-) -> tuple[int, int]:
-    """The four-pass build, opening the component and writing the group: the runs counted,
-    then partitioned and re-keyed, and the bands written, each pass across the workers."""
-    source = store_arrays.open_group_for_write(ragged_path, "a")
+def _checked_offsets(source: Any, n_axis: int, group_name: str) -> np.ndarray:
+    """The component's offsets, refusing a component whose variant indices they do not
+    cover, an empty axis, or a stale group (`_refuse_a_stale_group`)."""
     offsets = _read_offsets(source)
     n_associations = int(offsets[-1])
     if array_length(source["variant_index"]) != n_associations:
@@ -605,6 +609,34 @@ def _build(
     if n_axis <= 0:
         raise ValueError(f"the variant axis length must be positive, got {n_axis}")
     _refuse_a_stale_group(source, group_name)
+    return offsets
+
+
+def _partitioned(
+    work: _PartitionRun, runs: list[tuple[int, int]], n_workers: int, run_bytes: int
+) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]]]:
+    """The runs partitioned into their bands' spill files across the workers, and each
+    exception table's re-keyed parts, in run order."""
+    rekeyed_index: list[list[np.ndarray]] = [[] for _ in work.tables]
+    rekeyed_value: list[list[np.ndarray]] = [[] for _ in work.tables]
+    for run_index, run_value in banded_pass(
+        work, runs, n_workers, what="the by-variant index's partition", band_bytes=run_bytes,
+    ):
+        for slot, parts in enumerate(run_index):
+            rekeyed_index[slot].extend(parts)
+        for slot, parts in enumerate(run_value):
+            rekeyed_value[slot].extend(parts)
+    return rekeyed_index, rekeyed_value
+
+
+def _build(
+    ragged_path: Path, *, n_axis: int, group_name: str, spill: Path, n_workers: int = 1,
+) -> tuple[int, int]:
+    """The four-pass build, opening the component and writing the group: the runs counted,
+    then partitioned and re-keyed, and the bands written, each pass across the workers."""
+    source = store_arrays.open_group_for_write(ragged_path, "a")
+    offsets = _checked_offsets(source, n_axis, group_name)
+    n_associations = int(offsets[-1])
     runs = analysis_runs(offsets, _RUN_ASSOCIATIONS)
     largest = max((int(offsets[a1] - offsets[a0]) for a0, a1 in runs), default=0)
     run_bytes = _RUN_BYTES_A_CELL * min(largest, BAND_ROWS) + 16 * n_axis
@@ -621,16 +653,10 @@ def _build(
     n_bands = max(1, -(-n_associations // BAND_ROWS))
     log.info("by_variant: partitioning into %d bands", n_bands)
     source_tables = _read_source_exception_tables(source)
-    rekeyed_index: list[list[np.ndarray]] = [[] for _ in source_tables]
-    rekeyed_value: list[list[np.ndarray]] = [[] for _ in source_tables]
-    for run_index, run_value in banded_pass(
+    rekeyed_index, rekeyed_value = _partitioned(
         _PartitionRun(ragged_path, offsets, spill, record, source_tables), runs, n_workers,
-        what="the by-variant index's partition", band_bytes=run_bytes,
-    ):
-        for slot, parts in enumerate(run_index):
-            rekeyed_index[slot].extend(parts)
-        for slot, parts in enumerate(run_value):
-            rekeyed_value[slot].extend(parts)
+        run_bytes,
+    )
     log.info("by_variant: assembling bands")
     for _ in banded_pass(
         _WriteBand(ragged_path, offsets, spill, record, group_name, runs),

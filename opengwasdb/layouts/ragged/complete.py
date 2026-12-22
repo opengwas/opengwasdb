@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import shutil
 from collections.abc import Iterator
-from contextlib import closing, nullcontext
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -2015,10 +2015,7 @@ def _run_completion(
     manifest, source_format_version = _open_source(src)
 
     genome = None if cpra is None else cpra.genome
-    prepared = None if cpra is None else checkpoint_dir / checkpoint.PREPARED_PANEL_DIR
-    guard = nullcontext() if cpra is None else checkpoint.protect_panel_reads(
-        checkpoint_dir, ld_dir, ancestry, cpra.panel,
-    )
+    prepared, guard = _prepared_panel(cpra, checkpoint_dir, ld_dir, ancestry)
     with OpenGWASDBStore.staging(dst, overwrite=True) as staged, guard:
         state = _read_source_state(
             src, impute_analysis_ids, cpra=cpra is not None,
@@ -2054,6 +2051,17 @@ def _run_completion(
             n_workers=options.n_workers,
         )
         return _completion_result(dst, state, axis, csr, plan, written)
+
+
+def _prepared_panel(
+    cpra: _CpraRun | None, checkpoint_dir: Path, ld_dir: Path, ancestry: str
+) -> tuple[Path | None, AbstractContextManager[Any]]:
+    """A cpra completion's prepared-panel directory and the guard over its panel reads
+    (`checkpoint.protect_panel_reads`); neither for an ALID-keyed one."""
+    if cpra is None:
+        return None, nullcontext()
+    return (checkpoint_dir / checkpoint.PREPARED_PANEL_DIR,
+            checkpoint.protect_panel_reads(checkpoint_dir, ld_dir, ancestry, cpra.panel))
 
 
 def _scoring_plan(
