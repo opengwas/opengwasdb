@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 from ogquery.associations.dense_n import DenseNGrid
 
-from opengwasdb.build.ordered_pool import KEPT_FREE_BYTES, ordered_map
+from opengwasdb.build.ordered_pool import KEPT_FREE_BYTES, RESULTS_HELD_PER_WORKER, ordered_map
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
     REGION_CAP_BP,
@@ -169,7 +169,11 @@ from opengwasdb.encoding.codec import (
 )
 from opengwasdb.encoding.memory import (
     EXCEPTION_CELLS_PER_RESULT_BYTE,
+    available_memory_bytes,
+    memory_budget_bytes,
     pool_workers,
+    resident_bytes,
+    worker_bytes,
 )
 from opengwasdb.encoding.planes import with_cells_replaced
 from opengwasdb.encoding.r2_pred import R2_NONE
@@ -223,6 +227,7 @@ from opengwasdb.store_reader.encoding.codec import (
     EafExceptionTable,
     SeExceptionTable,
     ZOverflowTable,
+    positions_rows_cols,
 )
 from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MISSING, SE_MISSING, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, CompletionState, PrimaryStorageLayout
@@ -2207,6 +2212,171 @@ def _busiest_band(plan: _BandPlan, n_bands: int) -> int:
     return int(plan.crossovers.per_band(plan.band_rows, n_bands).max())
 
 
+def _busiest_unit(plan: _BandPlan, n_bands: int, parts: tuple[_Part, ...] | None = None) -> int:
+    """The most crossovers any unit of the write holds: a band's, or a part's of one."""
+    parts = plan.parts if parts is None else parts
+    if not parts:
+        return _busiest_band(plan, n_bands)
+    if plan.crossovers is None or not len(plan.crossovers):
+        return 0
+    return max(int(plan.crossovers.per_band(plan.band_rows, n_bands, part.columns).max())
+               for part in parts)
+
+
+#: Column shards a part takes in place of `_column_parts`' choice (tests set one); None
+#: chooses by what a part costs.
+_PART_SHARDS: int | None = None
+
+
+def _column_parts(
+    plan: _BandPlan, requested: int, n_bands: int, pending: int,
+) -> tuple[_Part, ...]:
+    """Each band's parts, whole column shards of every plane the bands write (#599 review
+    round 2): a band is one unit of the write's pool, or, where a band is more than the
+    memory budget lets ``requested`` workers hold at once, several, each as many column
+    shards as keep every worker the budget allows busy (`_shards_a_part`). None, a band
+    written whole, where one is enough. Parts never change what is written: the release is
+    the same, cell for cell, however a band is cut (the parent takes a band's parts
+    together, `_take_parts`)."""
+    shard = int(np.lcm.reduce([_column_shard(plan.root[name]) for name in _band_planes(plan)]))
+    n_shards = -(-plan.n_analyses // shard)
+    grid = None if plan.sample_sizes is None else _grid_columns(plan)
+    if n_shards <= 1 or (grid is not None and np.any(np.diff(grid) <= 0)):
+        return ()
+    k = _PART_SHARDS if _PART_SHARDS is not None else _shards_a_part(
+        plan, requested, n_bands, pending, shard, n_shards)
+    if k >= n_shards:
+        return ()
+    edges = [*range(0, plan.n_analyses, k * shard), plan.n_analyses]
+    return tuple(
+        _Part(c0, c1, *(0, 0) if grid is None else
+              (int(np.searchsorted(grid, c0)), int(np.searchsorted(grid, c1))))
+        for c0, c1 in zip(edges[:-1], edges[1:], strict=True)
+    )
+
+
+def _column_shard(array: Any) -> int:
+    shards = getattr(array, "shards", None) or array.chunks
+    return int(shards[1])
+
+
+def _shards_a_part(
+    plan: _BandPlan, requested: int, n_bands: int, pending: int, shard: int, n_shards: int,
+) -> int:
+    """The most column shards a part may take for the budget to hold as many workers as
+    the write has units and ``requested`` allows, each holding its part's cells, the most
+    crossovers any one holds and the memory it keeps (`_band_workers`' unit): the widest
+    such part, so fewest units; one shard where none is."""
+    if requested <= 1:
+        return n_shards
+    budget = memory_budget_bytes(available_memory_bytes())
+    if budget is None:
+        return n_shards
+    room = budget - resident_bytes()
+    for k in range(n_shards, 0, -1):
+        edges = [*range(0, plan.n_analyses, k * shard), plan.n_analyses]
+        parts = tuple(_Part(c0, c1, 0, 0) for c0, c1 in zip(edges[:-1], edges[1:], strict=True))
+        width = min(k * shard, plan.n_analyses)
+        busiest = _busiest_unit(plan, n_bands, parts)
+        per_worker = (
+            worker_bytes(_band_bytes(width, plan.band_rows, busiest) + KEPT_FREE_BYTES)
+            + RESULTS_HELD_PER_WORKER * _band_result_bytes(width, plan.band_rows, busiest)
+        )
+        if room // per_worker >= min(requested, pending * len(parts)):
+            return k
+    return 1
+
+
+def _take_parts(plan: _BandPlan, written: Iterable[_BandOutcome]) -> Iterator[_BandOutcome]:
+    """Each band's outcome from its parts', which arrive together in order: its counts
+    summed, its side-table runs laid in flat order (`_merged_tables`), and, once every part
+    is on disk, its rows of the `n` grid written whole and the band recorded (#594), so a
+    recorded band is a band on disk, as a band written whole is."""
+    fresh = iter(written)
+    while True:
+        first = next(fresh, None)
+        if first is None:
+            return
+        parts = [first, *(next(fresh) for _ in plan.parts[1:])]
+        if any(outcome.band != first.band for outcome in parts):
+            raise RuntimeError(f"a part of band {first.band} arrived with another band's")
+        outcome = _merged_outcome(parts)
+        r0, r1 = plan.rows(outcome.band)
+        planes = list(_band_planes(plan))
+        if plan.sample_sizes is not None:
+            _write_band_sizes(plan, outcome.band, r0, r1)
+            planes.append(N_GRID_ARRAY)
+        if plan.recording is not None:
+            plan.recording.record(plan, outcome, planes, r0, r1)
+        yield outcome
+
+
+def _write_band_sizes(plan: _BandPlan, band: int, r0: int, r1: int) -> None:
+    """The band's rows of the `n` grid, from its parts' (`_hold_part_sizes`), written once."""
+    assert plan.sample_sizes is not None
+    sizes = np.full((r1 - r0, int(plan.sample_sizes.shape[1])), N_MISSING, dtype=np.uint32)
+    held = []
+    for part in plan.parts:
+        if part.j1 > part.j0:
+            path = _part_sizes_path(plan, band, part)
+            sizes[:, part.j0 : part.j1] = np.load(path)
+            held.append(path)
+    plan.root[N_GRID_ARRAY][r0:r1] = sizes
+    for path in held:
+        path.unlink()
+
+
+def _merged_outcome(parts: list[_BandOutcome]) -> _BandOutcome:
+    """One band's outcome from its parts': each count per Analysis, a part's zero beyond
+    its columns, summed."""
+    first = parts[0]
+
+    def summed(name: str) -> np.ndarray:
+        total: np.ndarray = np.sum([getattr(part, name) for part in parts], axis=0)
+        return total
+
+    se_counts = None
+    if first.se_counts is not None:
+        se_counts = SeExceptionCounts.zeros(len(first.imputed_by_analysis))
+        for part in parts:
+            assert part.se_counts is not None
+            se_counts.merge(part.se_counts)
+    skips = None if first.skips is None else _BandSkips(
+        np.sum([p.skips.attempts for p in parts if p.skips is not None], axis=0),
+        np.sum([p.skips.cells for p in parts if p.skips is not None], axis=0))
+    overwritten = None
+    for part in parts:
+        if part.overwritten is not None:
+            overwritten = (part.overwritten if overwritten is None
+                           else overwritten.plus(part.overwritten))
+    return _BandOutcome(
+        first.band, summed("n_missing_off_panel"), summed("se_out_of_range"),
+        summed("imputed_out_of_range"), sum(part.n_imputed for part in parts),
+        summed("imputed_by_analysis"),
+        sum(part.n_missing_imputation_failed for part in parts),
+        _merged_tables([part.tables for part in parts]),
+        np.concatenate([part.dropped for part in parts]),
+        sum(part.n_conflicted_cells for part in parts), se_counts, skips, overwritten,
+    )
+
+
+def _merged_tables(runs: list[SideTables]) -> SideTables:
+    """A band's side tables from its parts': each part's entries a run of flat positions
+    ascending within it, interleaved row by row with the others', so laid in flat order --
+    the order the band written whole holds them in -- which `SparseExactTable` checks."""
+    def merged(table_type: Any, tables: list[Any]) -> Any:
+        index = np.concatenate([table.index for table in tables])
+        order = np.argsort(index, kind="stable")
+        value = np.concatenate([table.value for table in tables])
+        return table_type(index=index[order], value=value[order])
+
+    return SideTables(
+        merged(ZOverflowTable, [run.z_overflow for run in runs]),
+        merged(EafExceptionTable, [run.eaf_exceptions for run in runs]),
+        merged(SeExceptionTable, [run.se_exceptions for run in runs]),
+    )
+
+
 def _band_source_rows(
     out_to_src: np.ndarray, r0: int, r1: int
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -2214,6 +2384,26 @@ def _band_source_rows(
     they map to."""
     valid = np.where(out_to_src[r0:r1] >= 0)[0]
     return valid, out_to_src[r0:r1][valid]
+
+
+@dataclass(frozen=True)
+class _Part:
+    """The columns ``[c0, c1)`` of a band, whole column shards of every plane the bands
+    write, and the columns ``[j0, j1)`` of the completed `n` grid that hold their Analyses'
+    N (ADR 0117), which are contiguous since the grid keeps its Analyses in order."""
+
+    c0: int
+    c1: int
+    j0: int
+    j1: int
+
+    @property
+    def width(self) -> int:
+        return self.c1 - self.c0
+
+    @property
+    def columns(self) -> tuple[int, int]:
+        return self.c0, self.c1
 
 
 @dataclass(frozen=True)
@@ -2251,6 +2441,15 @@ class _BandPlan:
     crossovers: CrossoverCells | None = None
     #: Where each band is recorded once written, under a finalisation record (#594).
     recording: _BandRecording | None = None
+    #: Each band's parts, whole column shards each, a unit of the write's pool apiece
+    #: (`_column_parts`, #599 review round 2); none where a band is written whole.
+    parts: tuple[_Part, ...] = ()
+
+    @property
+    def whole(self) -> _Part:
+        """A band's every column: the part a band written whole is."""
+        n_cols = 0 if self.sample_sizes is None else int(self.sample_sizes.shape[1])
+        return _Part(0, self.n_analyses, 0, n_cols)
 
     @property
     def scored(self) -> bool:
@@ -2320,35 +2519,36 @@ class _BandSkips(NamedTuple):
 
 
 def _band_skips(
-    skips: FloorSkips, z: np.ndarray, imputed: np.ndarray, r0: int, r1: int
+    skips: FloorSkips, z: np.ndarray, imputed: np.ndarray, r0: int, r1: int, c0: int = 0,
 ) -> _BandSkips:
     """Each cell its blocks skipped below its Analysis's observed MAF floor (#565): a target
     (a cell the source left missing, so now missing or imputed) some owning block judged
     rarer in the panel than the floor, as `completion.block` judged it. Skipped, it is left
     missing; one another block filled is a CPRA its blocks give conflicting frequencies,
-    which is refused."""
-    n_analyses = z.shape[1]
-    attempts = np.zeros(n_analyses, dtype=np.int64)
-    cells = np.zeros(n_analyses, dtype=np.int64)
-    highest = np.nanmax(skips.floors) if np.isfinite(skips.floors).any() else -np.inf
+    which is refused. ``z`` and ``imputed`` are the columns from ``c0`` (a part's, #599);
+    the counts are per Analysis of the whole grid."""
+    width = z.shape[1]
+    floors = skips.floors[c0 : c0 + width]
+    attempts = np.zeros(len(skips.floors), dtype=np.int64)
+    cells = np.zeros(len(skips.floors), dtype=np.int64)
+    highest = np.nanmax(floors) if np.isfinite(floors).any() else -np.inf
     owned = skips.owned
     with np.errstate(invalid="ignore"):
         rare = owned.lowest(r0, r1) < highest
     local = np.flatnonzero(rare)
-    step = step_rows(n_analyses)
+    step = step_rows(width)
     for s0 in range(0, len(local), step):
         at = local[s0 : s0 + step]
-        owners = owned.rare_owners(r0 + at, skips.floors)
+        owners = owned.rare_owners(r0 + at, floors)
         target = np.isnan(z[at, :]) | (imputed[at, :] != 0)
         skipped = (owners > 0) & target
         filled = skipped & (imputed[at, :] != 0)
         if filled.any():
             row, analysis = (int(i[0]) for i in np.nonzero(filled))
-            raise RuntimeError(
-                _filled_below_floor(owned, r0 + int(at[row]), analysis, owners[row, analysis])
-            )
-        attempts += (owners * target).sum(axis=0)
-        cells += skipped.sum(axis=0)
+            raise RuntimeError(_filled_below_floor(
+                owned, r0 + int(at[row]), c0 + analysis, owners[row, analysis]))
+        attempts[c0 : c0 + width] += (owners * target).sum(axis=0)
+        cells[c0 : c0 + width] += skipped.sum(axis=0)
     return _BandSkips(attempts, cells)
 
 
@@ -2372,40 +2572,62 @@ def _filled_below_floor(
     )
 
 
-def _complete_band(plan: _BandPlan, band: int) -> _BandOutcome:
-    """Read, fill, count, encode and write one row band; runs in a pool worker.
+def _complete_unit(plan: _BandPlan, unit: int) -> _BandOutcome:
+    """One unit of the write's pool: a band, or with ``plan.parts`` one part of a band
+    (``unit`` is ``band * len(parts) + part``)."""
+    if not plan.parts:
+        return _complete_band(plan, unit)
+    band, part = divmod(unit, len(plan.parts))
+    return _complete_band(plan, band, plan.parts[part])
+
+
+def _complete_band(plan: _BandPlan, band: int, part: _Part | None = None) -> _BandOutcome:
+    """Read, fill, count, encode and write one row band, or one ``part`` of it (its column
+    shards, #599 review round 2); runs in a pool worker. A band written whole is recorded
+    here; a part's band is recorded by the parent once its every part is written, and the
+    parent writes its rows of the narrow `n` grid, which no part's columns cover whole
+    (`_take_parts`).
 
     The source's cells are judged as they are read, before any fill, and every
-    completed cell is judged whole (`storable`) before any plane holds it.
+    completed cell is judged whole (`storable`) before any plane holds it. Each count is
+    per Analysis of the whole grid, a part's zero outside its own columns.
     """
     r0, r1 = plan.rows(band)
-    cells = _seed_band(plan, r0, r1)
+    split = part is not None
+    part = plan.whole if part is None else part
+    c0, c1 = part.columns
+    cells = _seed_band(plan, r0, r1, part)
     n_missing_off_panel = np.zeros(plan.n_analyses, dtype=np.int64)
-    _count_band_off_panel_missing(n_missing_off_panel, cells.z, plan.on_panel, r0, r1)
+    _count_band_off_panel_missing(n_missing_off_panel[c0:c1], cells.z, plan.on_panel, r0, r1)
     assert cells.imputed is not None
     r2_band = np.full(cells.z.shape, R2_NONE, dtype=np.uint8) if plan.scored else None
-    imputed_by_analysis, dropped, n_conflicted = _apply_fill_shard_records(
+    imputed_by_analysis = np.zeros(plan.n_analyses, dtype=np.int64)
+    imputed_by_analysis[c0:c1], dropped, n_conflicted = _apply_fill_shard_records(
         cells.z, cells.se, cells.imputed, fill_shard_path(plan.fill_shard_dir, band), r0,
-        impute_mask=plan.impute_mask, r2_band=r2_band,
+        impute_mask=plan.impute_mask, r2_band=r2_band, columns=part.columns if split else None,
     )
     n_failed = _count_band_imputation_failed(cells.z, plan.on_panel, r0, r1)
     skips = (
         None if plan.skips is None
-        else _band_skips(plan.skips, cells.z, cells.imputed, r0, r1)
+        else _band_skips(plan.skips, cells.z, cells.imputed, r0, r1, c0)
     )
     if skips is not None:  # a skipped target is no failed imputation (#565)
         n_failed -= int(skips.cells.sum())
-    sizes = _seed_sample_sizes(plan, r0, r1)
+    sizes = _seed_sample_sizes(plan, r0, r1, part)
     codes, tables, left_out, left_out_off_panel, se_counts = _encode_band(
-        plan, cells, r0, r2_band, sizes
+        plan, cells, r0, r2_band, sizes, part
     )
     # An off-panel cell the encode leaves out is a cell the release holds no value at.
     n_missing_off_panel += left_out_off_panel
     # Every count above is of the band as completion made it; the crossovers then replace
     # their cells in memory, and the band is written once (#593).
-    tables, overwritten = _write_crossovers(plan, cells.z, codes, tables, r0, r1)
+    tables, overwritten = _write_crossovers(plan, cells.z, codes, tables, r0, r1, part)
     del cells
-    _write_band(plan, codes, r0, r1)
+    if split:
+        _hold_part_sizes(plan, codes.pop(N_GRID_ARRAY, None), band, part)
+        _write_part(plan, codes, r0, r1, c0, c1)
+    else:
+        _write_band(plan, codes, r0, r1)
     planes = list(codes)
     del codes
     outcome = _BandOutcome(
@@ -2417,46 +2639,54 @@ def _complete_band(plan: _BandPlan, band: int) -> _BandOutcome:
         skips,
         overwritten,
     )
-    if plan.recording is not None:
+    if plan.recording is not None and not split:
         plan.recording.record(plan, outcome, planes, r0, r1)
     return outcome
 
 
-def _seed_band(plan: _BandPlan, r0: int, r1: int) -> CellValues:
-    """The band's source cells, missing on every row no source cell maps to, and
-    an imputed mask with nothing imputed yet."""
-    shape = (r1 - r0, plan.n_analyses)
+def _seed_band(plan: _BandPlan, r0: int, r1: int, part: _Part) -> CellValues:
+    """The band's source cells in ``part``'s columns, missing on every row no source cell
+    maps to, and an imputed mask with nothing imputed yet."""
+    shape = (r1 - r0, part.width)
     z = np.full(shape, np.nan, dtype=np.float32)
     se = np.full(shape, np.nan, dtype=np.float32)
     eaf = np.full(shape, np.nan, dtype=np.float32) if plan.carries_eaf else None
     valid, rows = _band_source_rows(plan.out_to_src, r0, r1)
+    columns = None if part.width == plan.n_analyses else part.columns
     for s0, s1 in plan.steps(len(valid)):
-        _seed_paired_bands(z, se, eaf, plan.source, valid[s0:s1], rows[s0:s1])
+        _seed_paired_bands(z, se, eaf, plan.source, valid[s0:s1], rows[s0:s1], columns)
         if plan.exact is not None and s1 > s0:
-            se[valid[s0:s1], :] = _exact_rows(plan.exact, rows[s0:s1], se[valid[s0:s1], :])
+            se[valid[s0:s1], :] = _exact_rows(plan.exact, rows[s0:s1], se[valid[s0:s1], :],
+                                              part.columns)
     return CellValues(z, se, eaf, imputed=np.zeros(shape, dtype=np.uint8))
 
 
-def _seed_sample_sizes(plan: _BandPlan, r0: int, r1: int) -> np.ndarray | None:
-    """The band's rows of the completed `n` grid: the source's codes at every row a source
-    row maps to, the missing code elsewhere (an imputed cell holds no N, §15.1); None where
-    the source keeps no N. `_encode_band` clears a cell the band does not keep observed."""
+def _seed_sample_sizes(plan: _BandPlan, r0: int, r1: int, part: _Part) -> np.ndarray | None:
+    """The band's rows of the completed `n` grid in ``part``'s columns of it: the source's
+    codes at every row a source row maps to, the missing code elsewhere (an imputed cell
+    holds no N, §15.1); None where the source keeps no N. `_encode_band` clears a cell the
+    band does not keep observed."""
     if plan.sample_sizes is None:
         return None
-    sizes = np.full((r1 - r0, int(plan.sample_sizes.shape[1])), N_MISSING, dtype=np.uint32)
+    sizes = np.full((r1 - r0, part.j1 - part.j0), N_MISSING, dtype=np.uint32)
     valid, rows = _band_source_rows(plan.out_to_src, r0, r1)
-    if len(valid):
+    if len(valid) and part.j1 > part.j0:
         sizes[valid, :] = np.asarray(
-            plan.sample_sizes.get_orthogonal_selection((rows, slice(None))), dtype=np.uint32
+            plan.sample_sizes.get_orthogonal_selection((rows, slice(part.j0, part.j1))),
+            dtype=np.uint32,
         )
     return sizes
 
 
-def _exact_rows(exact: zarr.Array, rows: np.ndarray, decoded: np.ndarray) -> np.ndarray:
-    """Source rows `rows` of `se_exact`, refused where they disagree with the decoded
-    `se` on which cells hold an SE: seeded in its place, an exact NaN would replace a
-    held SE with nothing (ADR 0112 §3, #522)."""
-    held = np.asarray(exact.get_orthogonal_selection((rows, slice(None))), dtype=np.float32)
+def _exact_rows(
+    exact: zarr.Array, rows: np.ndarray, decoded: np.ndarray,
+    columns: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Source rows `rows` of `se_exact` (its ``columns``, ``[c0, c1)``, where given),
+    refused where they disagree with the decoded `se` on which cells hold an SE: seeded in
+    its place, an exact NaN would replace a held SE with nothing (ADR 0112 §3, #522)."""
+    held = np.asarray(exact.get_orthogonal_selection(
+        (rows, slice(None) if columns is None else slice(*columns))), dtype=np.float32)
     if not np.array_equal(np.isnan(held), np.isnan(decoded)):
         raise ValueError(
             f"complete-dense: the source's {SE_EXACT} does not hold an SE exactly where se "
@@ -2471,10 +2701,13 @@ def _seed_paired_bands(
     source: DenseGridReader,
     valid: np.ndarray,
     rows: np.ndarray,
+    columns: tuple[int, int] | None = None,
 ) -> None:
     """Seed band rows ``valid`` with source rows ``rows``: z, SE, and -- where
     the release carries them -- the frequencies, refusing a source cell the
-    presence rule calls invalid (`InvalidAssociations`, ADR 0070).
+    presence rule calls invalid (`InvalidAssociations`, ADR 0070). With ``columns``,
+    ``[c0, c1)``, those Analyses alone, read as a cross of the rows and them: a band's
+    part reads its own column chunks, never another part's (#599 review round 2).
 
     A fill lands where z is missing, so a half-missing source cell (spec §15)
     would come out with an imputed z beside an observed SE, or with its SE
@@ -2487,13 +2720,23 @@ def _seed_paired_bands(
     """
     if not len(valid):
         return
-    cells = source.inspect(
-        Cells.variants(rows), expect_spaces=source.spaces
+    if columns is None:
+        cells = source.inspect(
+            Cells.variants(rows), expect_spaces=source.spaces
+        ).associations(_SOURCE)
+        zb[valid, :] = _by_row(cells.z, source.n_analyses)
+        sb[valid, :] = _by_row(cells.se, source.n_analyses)
+        if eb is not None:
+            eb[valid, :] = _by_row(cells.eaf, source.n_analyses)
+        return
+    width = columns[1] - columns[0]
+    cells = source.inspect(  # Analysis-major, as a cross emits it
+        Cells.cross(rows, np.arange(*columns, dtype=np.int64)), expect_spaces=source.spaces
     ).associations(_SOURCE)
-    zb[valid, :] = _by_row(cells.z, source.n_analyses)
-    sb[valid, :] = _by_row(cells.se, source.n_analyses)
+    zb[valid, :] = np.asarray(cells.z).reshape(width, len(rows)).T
+    sb[valid, :] = np.asarray(cells.se).reshape(width, len(rows)).T
     if eb is not None:
-        eb[valid, :] = _by_row(cells.eaf, source.n_analyses)
+        eb[valid, :] = np.asarray(cells.eaf).reshape(width, len(rows)).T
 
 
 def _count_band_off_panel_missing(
@@ -2541,8 +2784,11 @@ def _apply_fill_shard_records(
     *,
     impute_mask: np.ndarray | None = None,
     r2_band: np.ndarray | None = None,
+    columns: tuple[int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Stream one band's fill-shard records into its NaN-seeded z and SE bands.
+    """Stream one band's fill-shard records into its NaN-seeded z and SE bands: with
+    ``columns``, ``[c0, c1)``, a part's, the records of its Analyses alone, the bands its
+    columns.
 
     A 0.4.0 band gives ``r2_band``, which each fill's score code lands in beside its cell. A
     fill with no usable code is refused (`FillScores.judged`): a cell stored with code 255
@@ -2565,7 +2811,8 @@ def _apply_fill_shard_records(
     cells the release did not hold -- so it is said, not silently re-filtered.
     """
     filled = np.zeros(imputed_band.shape[1], dtype=np.int64)
-    for records in iter_fill_records(shard_path):
+    c0 = 0 if columns is None else columns[0]
+    for records in _fill_records(shard_path, columns):
         lr = records["row"] - r0
         ai = records["ai"]
         if impute_mask is not None and len(ai) and not impute_mask[ai].all():
@@ -2575,7 +2822,7 @@ def _apply_fill_shard_records(
                 "checkpoint resolution and the one applied here disagree"
             )
         apply_fill_batch(
-            zb, sb, imputed_band, lr, ai, records["z"], records["se"], filled,
+            zb, sb, imputed_band, lr, ai - c0, records["z"], records["se"], filled,
             scores=None if r2_band is None else FillScores.judged(
                 r2_band, records, f"complete-dense: {shard_path.name}"
             ),
@@ -2583,16 +2830,30 @@ def _apply_fill_shard_records(
     if imputed_band.max(initial=0) < CONFLICTED:
         return filled, _NO_FILLS, 0
     conflicted = imputed_band == CONFLICTED
-    dropped = _conflicting_fill_records(shard_path, conflicted, r0)
+    dropped = _conflicting_fill_records(shard_path, conflicted, r0, columns)
     clear_conflicted(zb, sb, imputed_band, conflicted)
     return filled, dropped, int(conflicted.sum())
 
 
-def _conflicting_fill_records(shard_path: Path, conflicted: np.ndarray, r0: int) -> np.ndarray:
-    """Every fill record at a conflicted cell, in the shard's order."""
+def _fill_records(shard_path: Path, columns: tuple[int, int] | None) -> Iterator[np.ndarray]:
+    """The shard's fill records a batch at a time: with ``columns``, ``[c0, c1)``, those
+    of its Analyses alone."""
+    for records in iter_fill_records(shard_path):
+        if columns is None:
+            yield records
+        else:
+            yield records[(records["ai"] >= columns[0]) & (records["ai"] < columns[1])]
+
+
+def _conflicting_fill_records(
+    shard_path: Path, conflicted: np.ndarray, r0: int, columns: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Every fill record at a conflicted cell (of ``columns`` alone, where given), in the
+    shard's order."""
+    c0 = 0 if columns is None else columns[0]
     parts = [
-        records[conflicted[records["row"] - r0, records["ai"]]]
-        for records in iter_fill_records(shard_path)
+        records[conflicted[records["row"] - r0, records["ai"] - c0]]
+        for records in _fill_records(shard_path, columns)
     ]
     return np.concatenate(parts) if parts else _NO_FILLS
 
@@ -2626,7 +2887,7 @@ def _band_planes(plan: _BandPlan) -> tuple[str, ...]:
 
 def _encode_band(
     plan: _BandPlan, cells: CellValues, r0: int, r2_band: np.ndarray | None = None,
-    sizes: np.ndarray | None = None,
+    sizes: np.ndarray | None = None, part: _Part | None = None,
 ) -> tuple[
     dict[str, np.ndarray],
     SideTables,
@@ -2643,12 +2904,15 @@ def _encode_band(
     Each step is placed at its own rows, so a cell's code and its side-table
     entry are the ones a whole-band encode gives it. ``sizes``, the band's `n` grid
     seeded from the source (`_seed_sample_sizes`), keeps its N only at the cells the
-    band stores as observed, and is the `n` plane's codes.
+    band stores as observed, and is the `n` plane's codes. A ``part``'s cells are its
+    columns, placed at their own flat positions; its counts are per Analysis of the grid.
     """
+    part = plan.whole if part is None else part
+    c0, c1 = part.columns
     n_rows = len(cells.z)
     dtypes = {name: plan.root[name].dtype for name in _band_planes(plan)}
-    codes = {name: np.empty((n_rows, plan.n_analyses), dtype=dt) for name, dt in dtypes.items()}
-    columns = None if sizes is None else _grid_columns(plan)
+    codes = {name: np.empty((n_rows, part.width), dtype=dt) for name, dt in dtypes.items()}
+    columns = None if sizes is None else _grid_columns(plan)[part.j0 : part.j1] - c0
     z_overflow, eaf_exceptions, se_exceptions = (
         ZOverflowBuilder(), EafExceptionBuilder(), SeExceptionBuilder()
     )
@@ -2665,20 +2929,21 @@ def _encode_band(
         )
         encoded = plan.codec.encode(
             step,
-            Placement.band(r0 + s0, r0 + s1, plan.n_analyses),
+            _part_placement(r0 + s0, r0 + s1, part, plan.n_analyses),
             where=f"complete-dense, rows {r0 + s0:,} to {r0 + s1:,}",
             # Every cell not flagged imputed was decoded from the source Store,
             # so its EAF and SE must decode to themselves (#301, #390).
             carried=None if step.imputed is None else np.asarray(step.imputed) == 0,
         )
+        # Counted per Analysis of the grid, by each cell's own Analysis (`Placement`).
         se_out_of_range += encoded.storable.se_out_of_range
         imputed_out_of_range += encoded.storable.imputed_out_of_range
         off = plan.on_panel[r0 + s0 : r0 + s1] == 0
-        off_panel_left_out += (~encoded.storable.stored[off]).sum(axis=0, dtype=np.int64)
+        off_panel_left_out[c0:c1] += (~encoded.storable.stored[off]).sum(axis=0, dtype=np.int64)
         if se_counts is not None:
             assert encoded.imputed is not None
             se_counts.add(
-                encoded.se, np.broadcast_to(np.arange(plan.n_analyses), encoded.se.shape),
+                encoded.se, np.broadcast_to(np.arange(c0, c1), encoded.se.shape),
                 encoded.imputed,
             )
         held = {"z": encoded.z, "se": encoded.se, "eaf": encoded.eaf}
@@ -2710,9 +2975,20 @@ def _encode_band(
     return codes, tables, (se_out_of_range, imputed_out_of_range), off_panel_left_out, se_counts
 
 
+def _part_placement(r0: int, r1: int, part: _Part, n_analyses: int) -> Placement:
+    """Rows ``[r0, r1)`` of ``part``'s columns: a whole band's, or a part's at the flat
+    positions its cells hold in the whole grid, which key every side table (spec §6a)."""
+    if part.width == n_analyses:
+        return Placement.band(r0, r1, n_analyses)
+    rows = np.arange(r0, r1, dtype=np.int64)
+    analyses = np.arange(*part.columns, dtype=np.int64)
+    return Placement(rows[:, None], analyses[None, :],
+                     positions_rows_cols(rows, analyses, n_analyses), n_analyses)
+
+
 def _write_crossovers(
     plan: _BandPlan, z: np.ndarray, codes: dict[str, np.ndarray], tables: SideTables,
-    r0: int, r1: int,
+    r0: int, r1: int, part: _Part | None = None,
 ) -> tuple[SideTables, Overwritten | None]:
     """Write the band's crossovers over the codes its fills left, in memory, before any
     plane of the band is written (#593), and return the band's side tables with them and
@@ -2726,15 +3002,18 @@ def _write_crossovers(
     crossovers = plan.crossovers
     if crossovers is None:
         return tables, None
-    at = crossovers.within(r0, r1)
+    part = plan.whole if part is None else part
+    at = crossovers.within(r0, r1, None if part.width == plan.n_analyses else part.columns)
     if not len(at):
         return tables, Overwritten.zeros(plan.n_analyses, residual=plan.codec.plan.se.is_residual)
     rows, cols = crossovers.rows[at], crossovers.columns[at]
     local = rows - r0
-    replaced = _replaced(plan, z, codes, rows, local, cols)
+    replaced = _replaced(plan, z, codes, rows, local, cols, part.c0)
     observed = crossovers.observed(at)
     encoded = _coded_crossovers(plan, rows, cols, observed)
-    _patch_codes(plan, codes, local, cols, crossovers.n_columns[at], observed, encoded)
+    n_columns = np.asarray(crossovers.n_columns[at])
+    _patch_codes(plan, codes, local, cols - part.c0,
+                 np.where(n_columns >= 0, n_columns - part.j0, -1), observed, encoded)
     written_se = None
     if plan.codec.plan.se.is_residual:
         written_se = SeExceptionCounts.zeros(plan.n_analyses)
@@ -2747,16 +3026,18 @@ def _write_crossovers(
 
 def _replaced(
     plan: _BandPlan, z: np.ndarray, codes: dict[str, np.ndarray], rows: np.ndarray,
-    local: np.ndarray, cols: np.ndarray,
+    local: np.ndarray, cols: np.ndarray, c0: int = 0,
 ) -> Overwritten:
     """Per Analysis, the cells the crossovers at ``(rows, cols)`` (``local`` in the band)
     replace: imputed where the band's mask holds a fill, else missing (``z``, the band's
     values, is NaN there), and of those the cells skipped below the floor; with their SE
     codes, for a residual plane. A cell holding an observation is refused: a crossover never
-    has a second owner. What the crossovers write is not yet counted (``written_se``)."""
+    has a second owner. What the crossovers write is not yet counted (``written_se``).
+    ``z`` and ``codes`` hold the columns from ``c0`` (a band's part, #599)."""
     no_fill = R2_NONE if plan.scored else 0
-    imputed = codes[plan.mask][local, cols] != no_fill
-    missing = ~imputed & np.isnan(z[local, cols])
+    held = cols - c0
+    imputed = codes[plan.mask][local, held] != no_fill
+    missing = ~imputed & np.isnan(z[local, held])
     if not (imputed | missing).all():
         row = int(rows[np.flatnonzero(~(imputed | missing))[0]])
         raise CrossoverError(f"a crossover at completed row {row:,} meets an observed cell")
@@ -2767,7 +3048,7 @@ def _replaced(
     replaced_se = None
     if plan.codec.plan.se.is_residual:
         replaced_se = SeExceptionCounts.zeros(plan.n_analyses)
-        replaced_se.add(codes["se"][local, cols], cols, imputed.astype(np.uint8))
+        replaced_se.add(codes["se"][local, held], cols, imputed.astype(np.uint8))
 
     def per_analysis(mask: np.ndarray) -> np.ndarray:
         return np.bincount(cols[mask], minlength=plan.n_analyses).astype(np.int64)
@@ -2869,6 +3150,30 @@ def _write_band(plan: _BandPlan, codes: dict[str, np.ndarray], r0: int, r1: int)
     other band's worker writes."""
     for name, values in codes.items():
         plan.root[name][r0:r1] = values
+
+
+def _write_part(
+    plan: _BandPlan, codes: dict[str, np.ndarray], r0: int, r1: int, c0: int, c1: int,
+) -> None:
+    """Each plane's rows of this band in the columns ``[c0, c1)`` of a part, written once:
+    whole shards, which no other part's worker writes (`_column_parts`)."""
+    for name, values in codes.items():
+        plan.root[name][r0:r1, c0:c1] = values
+
+
+def _part_sizes_path(plan: _BandPlan, band: int, part: _Part) -> Path:
+    """Where a part holds its rows of the `n` grid for its band's parent to write."""
+    return plan.fill_shard_dir / f"n-{band:07d}-{part.c0:07d}.npy"
+
+
+def _hold_part_sizes(
+    plan: _BandPlan, sizes: np.ndarray | None, band: int, part: _Part,
+) -> None:
+    """A part's rows of the `n` grid's columns of its Analyses, saved for the parent: the
+    grid is narrower than the planes, so one of its shards spans parts, and only the
+    parent, once every part of the band is done, writes it whole (`_take_parts`)."""
+    if sizes is not None and part.j1 > part.j0:
+        np.save(_part_sizes_path(plan, band, part), sizes)
 
 
 @dataclass(frozen=True)
@@ -3220,13 +3525,17 @@ def _run_bands(
     n_bands = -(-plan.n_variants // plan.band_rows)
     recorded = {} if recorded is None else recorded
     pending = sorted(set(range(n_bands)) - set(recorded))
+    plan = replace(plan, parts=_column_parts(plan, n_workers, n_bands, max(len(pending), 1)))
+    n_parts = max(len(plan.parts), 1)
+    widest = max((part.width for part in plan.parts), default=plan.n_analyses)
     workers = _band_workers(
-        n_workers, plan.n_analyses, plan.band_rows, max(len(pending), 1),
-        _busiest_band(plan, n_bands))
+        n_workers, widest, plan.band_rows, max(len(pending), 1) * n_parts,
+        _busiest_unit(plan, n_bands))
     started = time.monotonic()
+    units = [band * n_parts + part for band in pending for part in range(n_parts)]
+    written = ordered_map(_complete_unit, units, workers, shared=plan, keep_freed=True)
     outcomes = _in_band_order(
-        ordered_map(_complete_band, pending, workers, shared=plan, keep_freed=True), recorded,
-        n_bands,
+        written if not plan.parts else _take_parts(plan, written), recorded, n_bands,
         plan.n_analyses)
     for band, outcome in enumerate(outcomes):
         if outcome.band != band:

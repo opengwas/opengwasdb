@@ -1165,6 +1165,60 @@ def test_a_hybrid_completion_writes_the_same_release_whatever_its_band_height(
     _same_hybrid_release(straight, taller)
 
 
+def _two_column_shards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Completed Dense planes in shards two rows high and two Analyses wide: this study's
+    three Analyses in two column shards, its axis in several row shards."""
+    from reader_constants import set_reader_constant
+
+    import opengwasdb.layouts.dense.complete as dense_complete
+    import opengwasdb.store_reader.layout as layout_module
+
+    set_reader_constant(monkeypatch, layout_module, "DENSE_SHARD_SHAPE", (2, 2))
+    set_reader_constant(monkeypatch, layout_module, "DENSE_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "DEFAULT_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 2)
+
+
+def test_a_hybrid_completion_writes_the_same_release_whatever_its_column_parts(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 review round 2: a band's work is split by column shard as well as by row, so the
+    write uses the CPUs it is given. A band in two parts, each a column shard written by a
+    worker of its own (the parent writing the band's narrow `n` rows and its record), writes
+    the release a band whole writes, cell for cell and record for record, crossovers and side
+    tables included; and a run killed inside a part resumes to it."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    src = _build_hybrid(tmp_path, study)
+    _two_column_shards(monkeypatch)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    z = zarr.open_group(str(straight / "dense" / "data.zarr"), mode="r")["z"]
+    assert z.shape[1] == 3 and z.shards[1] == 2, "fixture: two column shards"
+    monkeypatch.setattr(dense_complete, "_PART_SHARDS", 1)
+    parts: list[tuple[int, int]] = []
+    real = dense_complete._write_part
+
+    def spied(plan: Any, codes: Any, r0: int, r1: int, c0: int, c1: int) -> None:
+        parts.append((c0, c1))
+        real(plan, codes, r0, r1, c0, c1)
+
+    monkeypatch.setattr(dense_complete, "_write_part", spied)
+    split = tmp_path / "split"
+    done = CliRunner().invoke(
+        app, [*_complete_hybrid_args(src, split, panel, study), "--n-workers", "3"])
+    assert done.exit_code == 0, (done.output, done.exception)
+    _same_hybrid_release(straight, split)
+
+    killed = tmp_path / "killed"
+    _interrupted(monkeypatch, _complete_hybrid_args(src, killed, panel, study), killed,
+                 dense_complete, "_write_part", after=3)
+    assert set(parts) == {(0, 2), (2, 3)}, "fixture: each band written in two parts"
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+
+    _resumed(checkpoint_dir_for(killed))
+    _same_hybrid_release(straight, killed)
+
+
 def test_a_hybrid_completion_remaps_its_overflow_in_runs_across_workers(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -227,12 +227,17 @@ class CrossoverCells:
     def __len__(self) -> int:
         return len(self.rows)
 
-    def within(self, r0: int, r1: int) -> np.ndarray:
+    def within(
+        self, r0: int, r1: int, analyses: tuple[int, int] | None = None
+    ) -> np.ndarray:
         """The indexes of the cells of rows ``[r0, r1)``, one band's, in row order and, in
-        a row, Analysis order: found in each Analysis's run by its rows, which ascend."""
+        a row, Analysis order: found in each Analysis's run by its rows, which ascend. With
+        ``analyses``, ``[c0, c1)``, those of that band's part alone (#599)."""
+        spans = self._spans_of(analyses)
+
         def bounds(rows: np.ndarray, release: Release) -> list[np.ndarray]:
             found = []
-            for _, start, stop in self.spans.tolist():
+            for _, start, stop in spans.tolist():
                 run = rows[start:stop]
                 lo, hi = (start + int(np.searchsorted(run, r, side="left")) for r in (r0, r1))
                 del run
@@ -248,15 +253,26 @@ class CrossoverCells:
         at = np.concatenate(found)
         return at[np.lexsort((self.columns[at], self.rows[at]))]
 
-    def per_band(self, band_rows: int, n_bands: int) -> np.ndarray:
-        """How many cells each of ``n_bands`` bands of ``band_rows`` rows holds: each
-        Analysis's run of ascending rows searched for every band's first row, a run at a
-        time, its pages released after. No observation and no position is read (#594)."""
+    def _spans_of(self, analyses: tuple[int, int] | None) -> np.ndarray:
+        """The spans of the Analyses ``[c0, c1)``, or every span."""
+        if analyses is None or not len(self.spans):
+            return self.spans
+        held = (self.spans[:, 0] >= analyses[0]) & (self.spans[:, 0] < analyses[1])
+        return self.spans[held]
+
+    def per_band(
+        self, band_rows: int, n_bands: int, analyses: tuple[int, int] | None = None
+    ) -> np.ndarray:
+        """How many cells each of ``n_bands`` bands of ``band_rows`` rows holds (of the
+        Analyses ``analyses``, ``[c0, c1)``, where given): each Analysis's run of ascending
+        rows searched for every band's first row, a run at a time, its pages released after.
+        No observation and no position is read (#594)."""
         edges = np.arange(n_bands + 1, dtype=np.int64) * int(band_rows)
+        spans = self._spans_of(analyses)
 
         def counted(rows: np.ndarray, release: Release) -> np.ndarray:
             counts = np.zeros(n_bands, dtype=np.int64)
-            for _, start, stop in self.spans.tolist():
+            for _, start, stop in spans.tolist():
                 run = rows[start:stop]
                 counts += np.diff(np.searchsorted(run, edges, side="left"))
                 del run

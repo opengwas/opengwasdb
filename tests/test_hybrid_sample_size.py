@@ -1264,13 +1264,17 @@ def test_a_splice_refuses_an_increment_that_records_no_reference_n_where_source_
     assert not spliced.exists()
 
 
-def _completed(store: Path, tmp_path: Path, genome: Path) -> Path:
+def _completed(
+    store: Path, tmp_path: Path, genome: Path, name: str = "completed.opengwasdb"
+) -> Path:
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 
-    out = tmp_path / "completed.opengwasdb"
+    out = tmp_path / name
+    panel = tmp_path / "panel"
     complete_hybrid_store(
-        store, out, PanelSource(str(_completion_panel(tmp_path / "panel")), "EUR"),
+        store, out,
+        PanelSource(str(panel if panel.exists() else _completion_panel(panel)), "EUR"),
         byte_genome=genome, dbsnp=study_dbsnp(genome),
     )
     return out
@@ -1350,6 +1354,42 @@ def test_complete_hybrid_completes_both_components_with_n(
         assert overflow[analysis] == cells, analysis
     assert overflow["const"] == {}, "const's Overflow row crossed over too"
     assert validate_store(out).errors == []
+    _assert_column_parts_write_the_n_a_whole_band_does(store, tmp_path, genome, monkeypatch)
+
+
+def _assert_column_parts_write_the_n_a_whole_band_does(
+    store: Path, tmp_path: Path, genome: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 review round 2: a band split by column shard writes its planes a part at a
+    time, but the `n` grid, narrower than the planes, a band at a time from its parts'
+    columns of it. In shards two Analyses wide, a band in parts writes the completed Dense
+    Component a band written whole does, its `n` grid among it."""
+    from reader_constants import set_reader_constant
+
+    import opengwasdb.layouts.dense.complete as dense_complete
+    import opengwasdb.store_reader.layout as layout_module
+    from tests.cpra_stores import zarr_values
+
+    set_reader_constant(monkeypatch, layout_module, "DENSE_SHARD_SHAPE", (2, 2))
+    set_reader_constant(monkeypatch, layout_module, "DENSE_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "DEFAULT_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 2)
+    whole = _completed(store, tmp_path, genome, "whole.opengwasdb")
+    sizes: list[int] = []
+    real = dense_complete._write_band_sizes
+
+    def spied(plan: Any, band: int, r0: int, r1: int) -> None:
+        sizes.append(len([p for p in plan.parts if p.j1 > p.j0]))
+        real(plan, band, r0, r1)
+
+    monkeypatch.setattr(dense_complete, "_write_band_sizes", spied)
+    monkeypatch.setattr(dense_complete, "_PART_SHARDS", 1)
+    parts = _completed(store, tmp_path, genome, "parts.opengwasdb")
+    grid = zarr.open_group(str(parts / "dense" / "data.zarr"), mode="r")
+    assert grid["n"].shape[1] < grid["z"].shape[1], "fixture: the n grid is narrower"
+    assert sizes and max(sizes) >= 2, "fixture: a band's n rows from two parts"
+    assert zarr_values(parts / "dense") == zarr_values(whole / "dense")
+    assert zarr_values(parts) == zarr_values(whole)
 
 
 def test_complete_hybrid_reads_the_overflow_once_for_its_largest_n(

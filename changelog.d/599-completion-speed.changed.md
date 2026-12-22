@@ -150,3 +150,13 @@
   and so do Ragged GWAS-SSF builds. A Ragged completion of a source built before #568
   derives its floors this way too. Previously the Overflow pass, over OGS-00011's 2.735
   billion cells, ran in one process. The floors are unchanged.
+- **A completion's band write splits a band by column shard as well as by row (#599
+  round 4).** Where whole bands would let fewer workers run than the write was given, the
+  write splits each band into parts. Each part is whole column shards of every plane, and
+  is a unit of the pool, sized with its own crossovers against the memory budget: the
+  widest part that keeps every allowed worker busy. A part reads its own columns of the
+  source and fills, and writes its own shards. The parent then takes a band's parts
+  together: it sums their counts, lays their side-table runs in flat order, writes the
+  band's rows of the narrower `n` grid from the parts' columns of it, and records the band
+  once every part is on disk. The release is the same, cell for cell, however a band is
+  cut, and a run stopped inside a part resumes to it.
