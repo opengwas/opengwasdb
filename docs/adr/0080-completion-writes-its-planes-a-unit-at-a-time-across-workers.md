@@ -74,8 +74,10 @@ completed whole; the parent takes the units' results in unit order.**
   parts, each whole column shards of every plane the band writes, and each part is a
   unit of the pool, sized with its own busiest crossovers: the widest part that lets
   the budget run as many workers as there are units and were asked for. A part reads
-  the cross of its band's rows and its Analyses, its Analyses' fills (it reads its
-  band's whole fill shard and keeps theirs), and writes its own shards, so no two
+  the cross of its band's rows and its Analyses, and its Analyses' fills alone: since
+  #599 round 5 the merge routes each fill by band and by `z`'s column shard, keeping
+  each file's records in checkpoint order, so each fill file is read once. It writes
+  its own shards, so no two
   workers write one shard file. The `n` grid is narrower than the planes (OGS-00011's
   955 columns are one shard), so a part saves its columns of it; the parent takes a
   band's parts in order, adds their counts, lays their side-table entries in flat
@@ -160,8 +162,8 @@ differ there.
   worker's memory would not grow with the Store's width. Rejected at first: fill
   shards are cut by row band, so each unit would read its band's whole shard,
   and the memory cap turned width into fewer workers. Adopted in #599 round 4
-  where that cap idles workers (the column parts above). Each part still reads
-  its band's whole fill shard, and parts are as wide as the budget allows.
+  where that cap idles workers (the column parts above). The fill shards are now cut
+  by band and column shard too, and parts are as wide as the budget allows.
 
 ## Consequences
 

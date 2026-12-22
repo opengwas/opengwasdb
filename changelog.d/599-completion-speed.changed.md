@@ -177,3 +177,11 @@
   scalar-N Analysis at the same tags was fitted on the weighted rows: its fills changed,
   or were lost. The weighted refit now fits a copy of its own, as a wider design always
   got.
+- **Each column part reads only its own fills (#599 round 5).** The merge cut fill files
+  by row band alone, so each part of a band read the band's whole file and kept its own
+  Analyses' records. On OGS-00011, four parts a band read each record four times. The
+  merge now routes each fill by row band and by `z`'s column shard, and keeps each file's
+  records in checkpoint order. A part reads its own columns' files, and a whole band reads
+  all of them in column order, so each fill file is read once. A cell's value does not
+  depend on the order its fills arrive in. Only the order of the dropped-fill log
+  changes, which now runs a column shard at a time.

@@ -87,6 +87,30 @@ def by_row_band(band_rows: int) -> ShardKey:
     return key
 
 
+def by_row_band_and_column(band_rows: int, columns: int, n_analyses: int) -> ShardKey:
+    """Shard by variant-row band and column shard: Dense writes a band's columns a part at a
+    time (whole column shards of ``columns`` Analyses each), and each part reads the shards
+    of its own columns alone. A band's shards are numbered from ``band * column_shards``
+    (`band_column_shard`); a record keeps its order within its shard."""
+    shards = column_shards(n_analyses, columns)
+
+    def key(rows: np.ndarray, ai: np.ndarray) -> np.ndarray:
+        keys: np.ndarray = (rows // band_rows) * shards + ai // columns
+        return keys
+
+    return key
+
+
+def column_shards(n_analyses: int, columns: int) -> int:
+    """How many column shards of ``columns`` Analyses ``n_analyses`` takes."""
+    return max(-(-n_analyses // columns), 1)
+
+
+def band_column_shard(band: int, column_shard: int, n_analyses: int, columns: int) -> int:
+    """The shard `by_row_band_and_column` keys a band's column shard by."""
+    return band * column_shards(n_analyses, columns) + column_shard
+
+
 def by_analysis_batch(batch_of: np.ndarray) -> ShardKey:
     """Shard by Analysis batch: Ragged writes its sequence an Analysis at a time,
     and `batch_of[analysis]` is the batch whose shard holds that Analysis's fills."""

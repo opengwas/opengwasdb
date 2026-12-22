@@ -24,7 +24,7 @@ import json
 import logging
 import shutil
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -80,7 +80,8 @@ from opengwasdb.completion.fill_shards import (
     FillScores,
     OwnedRowFrequencies,
     apply_fill_batch,
-    by_row_band,
+    band_column_shard,
+    by_row_band_and_column,
     clear_conflicted,
     fill_shard_path,
     iter_fill_records,
@@ -1370,7 +1371,9 @@ def _merge_checkpoint_fills(
         staged,
         union,
         axis.n_variants,
-        by_row_band(band_rows),
+        # By band and column shard, so a band's part reads its own Analyses' fills alone.
+        by_row_band_and_column(
+            band_rows, _dense_shard_rows(staged, effective_chunks, axis=1), axis.n_analyses),
         impute_mask=axis.impute_mask,
         n_workers=n_workers,
         floored=floored,
@@ -2005,10 +2008,13 @@ def completion_band_rows(shard_rows: int, n_analyses: int) -> int:
 _completion_band_rows = completion_band_rows
 
 
-def _dense_shard_rows(staged: StagedRelease, effective_chunks: tuple[int, int]) -> int:
-    """The variant-axis height of the completed planes' shard, read from `z`."""
+def _dense_shard_rows(
+    staged: StagedRelease, effective_chunks: tuple[int, int], axis: int = 0,
+) -> int:
+    """The variant-axis height of the completed planes' shard, read from `z`; with
+    ``axis`` 1, its width in Analyses (`_fill_columns`)."""
     shards = getattr(staged.arrays(mode="r")["z"], "shards", None)
-    return int(shards[0]) if shards is not None else int(effective_chunks[0])
+    return int(shards[axis]) if shards is not None else int(effective_chunks[axis])
 
 
 def _create_se_plane(
@@ -2646,7 +2652,7 @@ def _complete_band(plan: _BandPlan, band: int, part: _Part | None = None) -> _Ba
     r2_band = np.full(cells.z.shape, R2_NONE, dtype=np.uint8) if plan.scored else None
     imputed_by_analysis = np.zeros(plan.n_analyses, dtype=np.int64)
     imputed_by_analysis[c0:c1], dropped, n_conflicted = _apply_fill_shard_records(
-        cells.z, cells.se, cells.imputed, fill_shard_path(plan.fill_shard_dir, band), r0,
+        cells.z, cells.se, cells.imputed, _fill_paths(plan, band, part), r0,
         impute_mask=plan.impute_mask, r2_band=r2_band, columns=part.columns if split else None,
     )
     n_failed, skips = _failed_and_skipped(plan, cells, r0, r1, c0)
@@ -2806,7 +2812,7 @@ def _apply_fill_shard_records(
     zb: np.ndarray,
     sb: np.ndarray,
     imputed_band: np.ndarray,
-    shard_path: Path,
+    shard_path: Path | Sequence[Path],
     r0: int,
     *,
     impute_mask: np.ndarray | None = None,
@@ -2839,7 +2845,7 @@ def _apply_fill_shard_records(
     """
     filled = np.zeros(imputed_band.shape[1], dtype=np.int64)
     c0 = 0 if columns is None else columns[0]
-    for records in _fill_records(shard_path, columns):
+    for path, records in _fill_records(shard_path, columns):
         lr = records["row"] - r0
         ai = records["ai"]
         if impute_mask is not None and len(ai) and not impute_mask[ai].all():
@@ -2851,7 +2857,7 @@ def _apply_fill_shard_records(
         apply_fill_batch(
             zb, sb, imputed_band, lr, ai - c0, records["z"], records["se"], filled,
             scores=None if r2_band is None else FillScores.judged(
-                r2_band, records, f"complete-dense: {shard_path.name}"
+                r2_band, records, f"complete-dense: {path.name}"
             ),
         )
     if imputed_band.max(initial=0) < CONFLICTED:
@@ -2862,25 +2868,48 @@ def _apply_fill_shard_records(
     return filled, dropped, int(conflicted.sum())
 
 
-def _fill_records(shard_path: Path, columns: tuple[int, int] | None) -> Iterator[np.ndarray]:
-    """The shard's fill records a batch at a time: with ``columns``, ``[c0, c1)``, those
-    of its Analyses alone."""
-    for records in iter_fill_records(shard_path):
-        if columns is None:
-            yield records
-        else:
-            yield records[(records["ai"] >= columns[0]) & (records["ai"] < columns[1])]
+def _fill_columns(root: Any) -> int:
+    """The Analyses a fill shard holds of a band (`by_row_band_and_column`): the `z`
+    plane's column shard, which the merge creates (`_dense_shard_rows`, ``axis=1``) and
+    nothing changes after, so the merge and every band, a resumed run's included, route a
+    fill alike."""
+    return _column_shard(root["z"])
+
+
+def _fill_paths(plan: _BandPlan, band: int, part: _Part) -> list[Path]:
+    """The fill shards of ``part``'s columns of ``band``, in column order."""
+    width = _fill_columns(plan.root)
+    return [
+        fill_shard_path(plan.fill_shard_dir,
+                        band_column_shard(band, shard, plan.n_analyses, width))
+        for shard in range(part.c0 // width, -(-part.c1 // width))
+    ]
+
+
+def _fill_records(
+    shard_paths: Path | Sequence[Path], columns: tuple[int, int] | None,
+) -> Iterator[tuple[Path, np.ndarray]]:
+    """Each shard's fill records a batch at a time, the shards in turn: with ``columns``,
+    ``[c0, c1)``, those of its Analyses alone."""
+    for path in [shard_paths] if isinstance(shard_paths, Path) else shard_paths:
+        for records in iter_fill_records(path):
+            if columns is None:
+                yield path, records
+            else:
+                yield path, records[
+                    (records["ai"] >= columns[0]) & (records["ai"] < columns[1])]
 
 
 def _conflicting_fill_records(
-    shard_path: Path, conflicted: np.ndarray, r0: int, columns: tuple[int, int] | None = None,
+    shard_path: Path | Sequence[Path], conflicted: np.ndarray, r0: int,
+    columns: tuple[int, int] | None = None,
 ) -> np.ndarray:
     """Every fill record at a conflicted cell (of ``columns`` alone, where given), in the
-    shard's order."""
+    shards' order."""
     c0 = 0 if columns is None else columns[0]
     parts = [
         records[conflicted[records["row"] - r0, records["ai"] - c0]]
-        for records in _fill_records(shard_path, columns)
+        for _, records in _fill_records(shard_path, columns)
     ]
     return np.concatenate(parts) if parts else _NO_FILLS
 

@@ -1179,6 +1179,23 @@ def _two_column_shards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dense_complete, "_BAND_ROWS", 2)
 
 
+def _count_fill_reads(monkeypatch: pytest.MonkeyPatch, module: Any, log: Path) -> None:
+    """Log each fill file a band's worker reads: its path, the records read from it, and
+    the column shards (two Analyses wide) those records' Analyses fall in."""
+    real = module.iter_fill_records
+
+    def counted(path: Path) -> Any:
+        n, shards = 0, set()
+        for records in real(path):
+            n += len(records)
+            shards |= {int(a) // 2 for a in records["ai"]}
+            yield records
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(f"{path}\t{n}\t{','.join(map(str, sorted(shards)))}\n")
+
+    monkeypatch.setattr(module, "iter_fill_records", counted)
+
+
 def test_a_hybrid_completion_writes_the_same_release_whatever_its_column_parts(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1203,11 +1220,23 @@ def test_a_hybrid_completion_writes_the_same_release_whatever_its_column_parts(
         real(plan, codes, r0, r1, c0, c1)
 
     monkeypatch.setattr(dense_complete, "_write_part", spied)
+    reads = tmp_path / "fill-reads.tsv"
+    _count_fill_reads(monkeypatch, dense_complete, reads)
     split = tmp_path / "split"
     done = CliRunner().invoke(
         app, [*_complete_hybrid_args(src, split, panel, study), "--n-workers", "3"])
     assert done.exit_code == 0, (done.output, done.exception)
     _same_hybrid_release(straight, split)
+    # Review round 3: each part reads its own Analyses' fills, not its band's every fill.
+    # The merge routes them by band and column shard, so each fill file is read once, by
+    # the part whose columns hold every record in it.
+    read = [line.split("\t") for line in reads.read_text(encoding="utf-8").splitlines()]
+    assert sum(int(n) for _, n, _ in read) > 0, "fixture: the parts read fills"
+    paths = [path for path, _, _ in read]
+    assert len(paths) == len(set(paths)), "a fill file read once"
+    assert all(len(set(shards.split(","))) == 1 for _, _, shards in read if shards), (
+        "a fill file holds one column shard's records")
+    reads.unlink()
 
     killed = tmp_path / "killed"
     _interrupted(monkeypatch, _complete_hybrid_args(src, killed, panel, study), killed,
