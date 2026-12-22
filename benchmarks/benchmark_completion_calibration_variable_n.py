@@ -220,6 +220,9 @@ class BlockRun:
     #: The Analyses whose fit returned none (`fits_returning_none`): no r, as production
     #: records a fit with an undefined r, but its own outcome (protocol §7).
     fit_none: set[int] = field(default_factory=set)
+    #: Its hidden targets (`target_rows`), assembled in the worker that ran it where its
+    #: fit asked for evidence (`Fit.block_set`).
+    targets: np.ndarray | None = None
 
 
 @contextmanager
@@ -562,6 +565,10 @@ class Fit:
     rule: str
     scheme: str | None
     z_scale: float = 1.0
+    #: Where set, the block set (R or S) its targets are evidence for, assembled in the
+    #: fit's worker (`target_rows`) with each Analysis's class (``classes``, by index).
+    block_set: str | None = None
+    classes: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -691,9 +698,13 @@ def _fit_block(
             prior.eigensystem, prior.observed.with_columns(
                 _read_observed(harness.dense, block.alids, lacking)))
     gone = ceded.get(block_id, frozenset())
-    return [harness._run(block, gone, [harness.analysis_index(a) for a in f.analysis_ids],
-                         f.rule, f.scheme, f.z_scale, loaded) for f in fits], (
-        loaded if keep else None)
+    runs = [harness._run(block, gone, [harness.analysis_index(a) for a in f.analysis_ids],
+                         f.rule, f.scheme, f.z_scale, loaded) for f in fits]
+    for f, run in zip(fits, runs, strict=True):
+        if f.block_set is not None:  # assembled here, in the block's worker
+            run.targets = target_rows(run, dict(f.classes), f.block_set,
+                                      harness.store.min_cor)
+    return runs, (loaded if keep else None)
 
 
 def _scaled(make_reader: BlockReaderFactory, c: float) -> BlockReaderFactory:
@@ -1436,7 +1447,6 @@ def target_rows(
     for h in run.held:
         ai, rows, q = h.analysis_index, h.rows, quality[h.analysis_index]
         mine = fills[fills["analysis_index"] == ai]
-        at = {int(i): k for k, i in enumerate(mine["local_index"])}
         floor = run.floors[ai]
         below = rows[below_floor(eaf[rows], floor)] if floor is not None else rows[:0]
         outcome = classify(rows, mine["local_index"], below, q.pearson_r,
@@ -1452,11 +1462,16 @@ def target_rows(
         part["maf"], part["outcome"] = maf[rows], outcome
         part["pearson_r"] = np.nan if q.pearson_r is None else q.pearson_r
         part["fill_z"], part["fill_se"], part["code"] = np.nan, np.nan, R2_NONE
-        for k, row in enumerate(rows):
-            if outcome[k] == "filled":
-                f = mine[at[int(row)]]
-                part["fill_z"][k], part["fill_se"][k], part["code"][k] = (
-                    f["z"], f["se"], f["r2_code"])
+        filled = np.flatnonzero(outcome == "filled")
+        if len(filled):  # each filled target's fill, joined by its block row at once
+            order = np.argsort(mine["local_index"], kind="stable")
+            slot = np.searchsorted(mine["local_index"], rows[filled], sorter=order)
+            at = order[np.minimum(slot, max(len(order) - 1, 0))] if len(order) else slot
+            if not len(order) or not np.array_equal(mine["local_index"][at], rows[filled]):
+                raise ValueError(f"{run.block.block_id}: a filled target has no fill")
+            f = mine[at]
+            part["fill_z"][filled], part["fill_se"][filled] = f["z"], f["se"]
+            part["code"][filled] = f["r2_code"]
         parts.append(part)
     return np.concatenate(parts) if parts else np.zeros(0, dtype=TARGET_DTYPE)
 
@@ -2177,19 +2192,21 @@ def collect_evidence(
     ``keep`` are kept as read for the extension (`Harness.fit_all`)."""
     classes = _classes_of(harness, store["analyses"])
     ids = [a for klass in ("A", "B", "C") for a in store["analyses"][klass]]
-    min_cor = harness.store.min_cor
     # Every fit asked of these blocks, run at once so each block is read once for all.
     fits: list[Fit] = []
 
+    known = tuple(sorted(classes.items()))
+
     def asked(analysis_ids: Sequence[str], blocks: Sequence[str], rule: str,
-              scheme: str | None) -> range:
+              scheme: str | None, block_set: str | None = None) -> range:
         start = len(fits)
-        fits.extend(Fit(tuple(analysis_ids), b, rule, scheme) for b in blocks)
+        fits.extend(Fit(tuple(analysis_ids), b, rule, scheme, block_set=block_set,
+                        classes=known if block_set else ()) for b in blocks)
         return range(start, len(fits))
 
-    random_fits = {(rule, scheme): asked(ids, random_blocks, rule, scheme)
+    random_fits = {(rule, scheme): asked(ids, random_blocks, rule, scheme, "R")
                    for rule in RULES for scheme in SCHEMES}
-    signal_fits = [asked([analysis_id], blocks, rule, scheme)
+    signal_fits = [asked([analysis_id], blocks, rule, scheme, "S")
                    for analysis_id, blocks in store["blocks"]["S"].items() if signal
                    for rule in RULES for scheme in SCHEMES]
     production_fits = asked(ids, random_blocks, "corrected", None)
@@ -2207,7 +2224,7 @@ def collect_evidence(
                 f"{bad[:5]}; neither rule changes their N, so the harness is at fault"
             )
     names = {ai: harness.analyses[ai].analysis_id for ai in classes}
-    tables = [target_rows(r, classes, "R", min_cor) for rs in runs.values() for r in rs]
+    tables = [_assembled(r) for rs in runs.values() for r in rs]
     ineligible = {(r.block.block_id, str(r.scheme), names[ai], n, why)
                   for rs in runs.values() for r in rs for ai, n, why in r.ineligible}
     table = np.concatenate(tables) if tables else np.zeros(0, dtype=TARGET_DTYPE)
@@ -2216,7 +2233,7 @@ def collect_evidence(
         parts = [table]
         for ks in signal_fits:
             for r in (done[k] for k in ks):
-                parts.append(target_rows(r, classes, "S", min_cor))
+                parts.append(_assembled(r))
                 ineligible |= {(r.block.block_id, str(r.scheme), names[ai], n, why)
                                for ai, n, why in r.ineligible}
         table = np.concatenate(parts)
@@ -2226,6 +2243,13 @@ def collect_evidence(
     production = _production_codes((done[k] for k in production_fits), set(classes),
                                    signal_pairs)
     return Evidence(table, ineligible, compared, production, dropped)
+
+
+def _assembled(run: BlockRun) -> np.ndarray:
+    """``run``'s targets, as its worker assembled them (`Fit.block_set`)."""
+    if run.targets is None:
+        raise ValueError(f"{run.block.block_id}: a run's targets were not assembled")
+    return run.targets
 
 
 def summarize_evidence(

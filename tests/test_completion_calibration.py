@@ -3637,10 +3637,12 @@ def _assert_each_cell_read_once(
     extra Z cells read past the count of `inspect` calls. Over two workers, each command
     gives the one process's result."""
     import dataclasses
+    import functools
     from collections import Counter
 
     import zarr
 
+    import tests.supervised_jobs as jobs
     from benchmarks import benchmark_completion_calibration_variable_n as driver
     from benchmarks._variable_n_plan import Protocol, StoreProtocol
     from opengwasdb.store.open import open_store
@@ -3691,8 +3693,20 @@ def _assert_each_cell_read_once(
             assert read == dict.fromkeys(planes, expected[name]), (name, read, expected[name])
             assert set(loads.values()) == {1}, (name, dict(loads))
         assert once["evaluate"]["extension"]["used"] is True, "fixture: the extension runs"
+        # The fix-6 review: each run's targets were assembled in the parent, one target at
+        # a time; they are assembled in the run's own worker.
         harness.workers = 2
-        assert evaluate() == once["evaluate"] and zscale() == once["zscale"], "over workers"
+        assembled = tmp_path / "assembled-in"
+        assembled.mkdir()
+        jobs.REAL["target_rows"] = driver.target_rows
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(driver, "target_rows", functools.partial(
+                jobs.record_pid, str(assembled), "target_rows"))
+            assert evaluate() == once["evaluate"] and zscale() == once["zscale"], \
+                "over workers"
+        at = {int(f.name) for f in assembled.iterdir()}
+        assert at and os.getpid() not in at, f"targets assembled in {at}, the parent " \
+                                             f"{os.getpid()}"
 
 
 def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
