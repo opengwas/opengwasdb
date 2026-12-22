@@ -862,16 +862,70 @@ def write_exact_table(
         (table.index_name, table.index, "int64"),
         (table.value_name, table.value, "float32"),
     ):
-        create_array(
-            group,
-            name,
-            role if role is not None else ArrayRole.EXCEPTION_TABLE,
-            data=np.asarray(data, dtype=dtype),
-            dtype=dtype,
-            compressor=compressor,
-            hint=EXACT_TABLE_CHUNK,
-            overwrite=True,
-        )
+        _write_table_column(group, name, data, dtype, compressor, role)
+
+
+def _write_table_column(
+    group: Any, name: str, data: np.ndarray, dtype: str, compressor: Any,
+    role: ArrayRole | None,
+) -> None:
+    create_array(
+        group,
+        name,
+        role if role is not None else ArrayRole.EXCEPTION_TABLE,
+        data=np.asarray(data, dtype=dtype),
+        dtype=dtype,
+        compressor=compressor,
+        hint=EXACT_TABLE_CHUNK,
+        overwrite=True,
+    )
+
+
+def write_exact_table_runs(
+    table_type: type[SparseExactTable],
+    runs: list[Any],
+    group: Any,
+    *,
+    compressor: Any = None,
+    role: ArrayRole | None = None,
+) -> None:
+    """`write_exact_table` of ``runs`` laid end to end (`table_end_to_end`), each run
+    released as it is copied: ``runs`` is emptied, and a column is assembled only once
+    the runs' share of it is let go, the index first and then the value (#599 round 3).
+
+    A table is written as one shard, so its column is whole before it is written; laid
+    end to end first, OGS-00011's 2.02 G EAF exceptions (24 GB) were held twice, and its
+    completion's parent peaked 36 GiB over what it held. Each run is its own sorted,
+    unique table, so the runs are one when each starts past the last one's end: a run
+    out of order, or overlapping the last, is refused as the table itself would be."""
+    last = -1
+    for run in runs:
+        if len(run.index) and int(run.index[0]) <= last:
+            raise ValueError(
+                f"{table_type.what} table index must be sorted and unique: a run starting at "
+                f"{int(run.index[0])} follows one ending at {last}"
+            )
+        if len(run.index):
+            last = int(run.index[-1])
+    columns = [run.index for run in runs], [run.value for run in runs]
+    runs.clear()
+    for name, parts, dtype in zip(
+        (table_type.index_name, table_type.value_name), columns, ("int64", "float32"),
+        strict=True,
+    ):
+        _write_table_column(group, name, _drained(parts, dtype), dtype, compressor, role)
+
+
+def _drained(parts: list[np.ndarray], dtype: str) -> np.ndarray:
+    """``parts`` laid end to end in one array, each released as it is copied."""
+    column = np.empty(sum(len(part) for part in parts), dtype=dtype)
+    parts.reverse()
+    at = 0
+    while parts:
+        part = parts.pop()
+        column[at : at + len(part)] = part
+        at += len(part)
+    return column
 
 
 # ── `eaf` in logit space, computed in float64 (ADR 0112 §5, #522) ────────────

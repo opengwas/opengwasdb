@@ -123,3 +123,10 @@
   shards up to 250,000 rows as well as up to its byte target. Without the cap, a
   2-Analysis Hybrid's 20.6 million rows fit one band, and its band write ran on one
   worker.
+- **A band write's side tables are written as their runs are released (#599 round 3).**
+  `write_exact_table_runs` builds each column of z's overflow table and of the EAF
+  exception table from the bands' runs, releasing each run as it is copied. Previously
+  the runs were laid end to end into a second copy while all of them were still held.
+  OGS-00011's 2.02 G EAF exceptions (24 GB) were held twice that way, and its
+  completion's parent peaked at 91.3 GiB, 36 GiB over what it held through the bands.
+  The stored table is unchanged.

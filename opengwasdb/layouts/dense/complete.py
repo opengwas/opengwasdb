@@ -165,8 +165,7 @@ from opengwasdb.encoding.association_codec import (
 from opengwasdb.encoding.codec import (
     SideTables,
     encode_sample_sizes,
-    table_end_to_end,
-    write_exact_table,
+    write_exact_table_runs,
 )
 from opengwasdb.encoding.memory import (
     EXCEPTION_CELLS_PER_RESULT_BYTE,
@@ -3252,6 +3251,14 @@ def _in_band_order(
         yield _outcome_of(recorded[band], n_analyses) if band in recorded else next(fresh)
 
 
+def _write_side_tables(root: Any, tables: _BandTables, *, eaf: bool) -> None:
+    """z's overflow table, and with ``eaf`` the EAF exception table, from the bands' runs,
+    each released as it is written (`write_exact_table_runs`)."""
+    write_exact_table_runs(ZOverflowTable, tables.z_overflow, root)
+    if eaf:
+        write_exact_table_runs(EafExceptionTable, tables.eaf_exceptions, root)
+
+
 def _write_side_arrays(
     root: Any,
     tables: _BandTables,
@@ -3262,9 +3269,8 @@ def _write_side_arrays(
     table; the carried EAF baseline and its exception table, when the release
     carries one (a baseline-less plane has no residual codes to make exceptions
     for); and a residual SE plane's exception table and model."""
-    write_exact_table(table_end_to_end(ZOverflowTable, tables.z_overflow), root)
     if baseline is not None:
         write_eaf_baseline(root, baseline, compressor=_COMPRESSOR)
-        write_exact_table(table_end_to_end(EafExceptionTable, tables.eaf_exceptions), root)
+    _write_side_tables(root, tables, eaf=baseline is not None)
     if coefficients is not None:
         write_dense_se_side_arrays(root, tables.se_exceptions, coefficients)
