@@ -71,7 +71,10 @@ completed whole; the parent takes the units' results in unit order.**
   one helper for every pool). The workers and the parent together stay within
   a quarter of `MemAvailable` at the phase's start, as for the Dense build's
   EAF encode (#320). The parent counts at its resident set when the pool
-  starts, and a Ragged assembly's parent also counts the 17 bytes a row its
+  starts (since #599 round 3, its anonymous and shared-memory pages, `RssAnon` +
+  `RssShmem`: the clean pages of the files it maps are reclaimable, and
+  `MemAvailable` already counts them as available; OGS-00011's band-write parent
+  mapped 15.5 GB of dbSNP table, which had cost the pool two workers), and a Ragged assembly's parent also counts the 17 bytes a row its
   writer will hold by the end. Each unit's working set was measured with
   `--write-workers` above 1 (the profiler) or by the pilot harness, each worker's
   private memory sampled. Every budget includes the fork's floor, 512 MiB, which
@@ -79,7 +82,7 @@ completed whole; the parent takes the units' results in unit order.**
 
   | unit | budget | measured |
   |---|---|---|
-  | Dense band | 256 MiB + 28 B a cell + 96 B a crossover (#599; was 4 GiB + 24 B a cell, 16.4 GB for a 200,000-row band of OGS-00009's 2,514 Analyses): 21.2 GB (with the fork's floor) for OGS-00011's busiest 200,000-row band of 3,317 Analyses and 18.9 M crossovers | 10.2 GB on OGS-00009; 16.7 GB peak RSS over the fork on OGS-00011's busiest band, 23.1 B a cell over its 122 bands (#599) |
+  | Dense band | 256 MiB + 28 B a cell + 96 B a crossover, and since #599 round 3 the 3 GiB a band's worker keeps of what it frees (`KEPT_FREE_BYTES`: glibc's trim threshold and top pad, set so the band's arrays are not faulted in again; 92% of the band write's worker time had been in the kernel) (#599; was 4 GiB + 24 B a cell, 16.4 GB for a 200,000-row band of OGS-00009's 2,514 Analyses): 21.2 GB (with the fork's floor) for OGS-00011's busiest 200,000-row band of 3,317 Analyses and 18.9 M crossovers | 10.2 GB on OGS-00009; 16.7 GB peak RSS over the fork on OGS-00011's busiest band, 23.1 B a cell over its 122 bands (#599) |
   | checkpoint | historical: 512 MiB + 4 x the largest checkpoint file, 7.10 GB for OGS-00009's 8-band slice, whose largest was 1.64 GB. Since #599 the code budgets 7 x (`_RESOLVE_BYTES_PER_CHECKPOINT_BYTE`): a checkpoint keys each fill by its block row, 17 bytes a fill, and resolving one holds about 101 bytes a fill | 4.57 GB (`bands_ogs00009_head-b8-w4-record.json`, under the old 77-byte fills) |
   | Ragged Analysis | 512 MiB + 16 B a merged-axis variant + 32 B a row of the largest Analysis | 264 MB on the OGS-00006 subset (budget 935 MB) |
   | Ragged region | 512 MiB + 120 B a cell | 5.15 GB for a 50 M-cell region (budget 6.5 GB) |
