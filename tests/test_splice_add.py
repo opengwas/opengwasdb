@@ -877,8 +877,14 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
     monkeypatch.setattr(banding, "DECODED_BAND_BYTES", banding.BYTES_PER_CELL * 7 * 100)
     manifest = _manifest(copies["spliced"])
     identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+    looked_up = _counted_eaf_lookups(monkeypatch, tmp_path / "looked-up")
     with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
         proof = prove_splice(plan, copies["spliced"], identity, n_workers=2)
+    # Each band resolves each excepted cell's key once: the decode's lookup, which the added
+    # check shares, never a second lookup of the band's keys, kept columns included.
+    excepted = sum(_excepted_cells(release) for release in copies.values())
+    assert excepted, "the grids hold EAF exceptions to look up"
+    assert looked_up() == excepted, (looked_up(), excepted)
     rows = int(zarr.open_array(str(copies["spliced"] / "dense" / "data.zarr" / "z")).shape[0])
     assert rows > 200, "the grid has several shards and bands to split"
     assert proof["dense_cells"] == rows * len(SPLICED)
@@ -892,6 +898,35 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
             chunks = -(-_stored(release, table) // 8)
             assert reads.chunk_reads(release, f"dense/data.zarr/{table}") == {
                 (c,): 1 for c in range(chunks)}, (release, table)
+
+
+def _counted_eaf_lookups(monkeypatch: pytest.MonkeyPatch, where: Path) -> Any:
+    """Count the keys every process asks an EAF exception table for on behalf of the Dense
+    cell proof (`splice_cells`); returns the total."""
+    import os
+    import traceback
+
+    from ogquery.encoding.codec import EafExceptionTable
+
+    where.mkdir()
+    own = EafExceptionTable.lookup
+
+    def lookup(self: Any, positions: np.ndarray) -> np.ndarray:
+        if any(frame.filename.endswith("splice_cells.py") for frame in traceback.extract_stack()):
+            with open(where / str(os.getpid()), "a", encoding="utf-8") as out:
+                out.write(f"{len(np.asarray(positions).reshape(-1))}\n")
+        return own(self, positions)
+
+    monkeypatch.setattr(EafExceptionTable, "lookup", lookup)
+    return lambda: sum(int(n) for path in where.iterdir() for n in path.read_text().split())
+
+
+def _excepted_cells(release: Path) -> int:
+    """The cells of ``release``'s Dense `eaf` plane coded as an exception."""
+    from ogquery.encoding.codec import EAF_EXCEPTION
+
+    codes = np.asarray(zarr.open_array(str(release / "dense" / "data.zarr" / "eaf"))[:])
+    return int(np.count_nonzero(codes.astype(np.int64) == EAF_EXCEPTION))
 
 
 def _stored(release: Path, table: str) -> int:
