@@ -748,25 +748,20 @@ def test_the_spliced_overflow_baseline_reads_only_the_kept_segments(
     splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`c` dropped between `b` and `d`: the spliced Overflow `eaf_baseline` marks the rows
-    kept associations hold from the kept segments of `variant_index`, read a window at a
-    time, each chunk they touch once and none of `c`'s alone, never the whole sequence
-    loaded, gathered and sorted (#599: 881M rows as int64 on OGS-00011, twice over)."""
+    kept associations hold from the plan's bitmap, marked in its one read of
+    `variant_index` (`SplicePlan.kept_observed`), reading none of the sequence itself, never
+    the whole of it loaded, gathered and sorted (#599: 881M rows as int64 on OGS-00011,
+    twice over)."""
     from opengwasdb.layouts.hybrid import splice
 
     source = _sharded(splice_seed, tmp_path / "source")
     plan = plan_splice(source, drop=["c"])
     offsets = np.asarray(zarr.open_array(str(source / "data.zarr" / "ragged" / "offsets"))[:])
     kept = np.flatnonzero(plan.analysis_map.old_to_new >= 0)
-    touched = {(chunk,) for k in kept.tolist() if offsets[k + 1] > offsets[k]
-               for chunk in range(offsets[k] // 8, (offsets[k + 1] - 1) // 8 + 1)}
-    dropped = list(plan.analysis_ids).index("c")
-    assert -(-offsets[dropped] // 8) + 2 <= offsets[dropped + 1] // 8, "c's own chunks"
     src = zarr.open_group(str(source / "data.zarr" / "ragged"), mode="r")
-    monkeypatch.setattr(splice, "_SEGMENT_READ", 40)
     with counted_reads(monkeypatch, tmp_path / "reads") as reads:
         baseline = splice._spliced_overflow_baseline(plan, src, None)
-    assert reads.chunk_reads(source, "data.zarr/ragged/variant_index") == dict.fromkeys(
-        touched, 1)
+    assert not reads.chunk_reads(source, "data.zarr/ragged/variant_index")
     # The rows SOURCE's kept associations hold keep SOURCE's baseline, moved; no other does.
     mapped = plan.shared_map.old_to_new
     variants = np.asarray(src["variant_index"][:], dtype=np.int64)
@@ -777,6 +772,26 @@ def test_the_spliced_overflow_baseline_reads_only_the_kept_segments(
     moved[mapped[mapped >= 0]] = np.asarray(src["eaf_baseline"][:])[mapped >= 0]
     assert 0 < held.sum() < plan.n_variants_after
     assert np.array_equal(baseline, np.where(held, moved, np.nan), equal_nan=True)
+
+
+def test_the_plan_prunes_from_the_overflow_segments_read_once(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`e` dropped: the rows the drop prunes are those `e`'s segment holds and no kept
+    segment or Dense row does, marked from the Overflow's `variant_index` itself, each chunk
+    read at most once, never looked up row by row in `by_variant` (#599: planning sat in
+    `by_variant`'s coordinate selection for minutes on OGS-00011)."""
+    source = _sharded(splice_seed, tmp_path / "source")
+    rechunked(source, (32,), (8,), planes=("analysis_index",),
+              group_path="data.zarr/ragged/by_variant")
+    expected = plan_splice(splice_seed, drop=DROPPED)
+    assert sorted(expected.removed_alids) == sorted(row.alid for row in E_ONLY)
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        plan = plan_splice(source, drop=DROPPED, n_workers=2)
+    assert plan.removed_alids == expected.removed_alids
+    assert np.array_equal(plan.shared_map.old_to_new, expected.shared_map.old_to_new)
+    assert not reads.chunk_reads(source, "data.zarr/ragged/by_variant/analysis_index")
+    assert set(reads.chunk_reads(source, "data.zarr/ragged/variant_index").values()) == {1}
 
 
 def test_the_parallel_cell_proof_names_each_difference_the_serial_one_does(

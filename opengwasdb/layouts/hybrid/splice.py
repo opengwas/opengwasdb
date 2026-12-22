@@ -218,8 +218,6 @@ _TABLE_READ = 50_000_000
 #: Overflow associations gathered at a time for one output shard.
 _SEGMENT_READ = 50_000_000
 
-#: Variants whose Analyses are gathered at a time while the orphans are found.
-_ORPHAN_BATCH = 1_000_000
 
 #: A release's derived groups, rebuilt after the surgery, and its `index.sqlite`, rewritten
 #: from the source's: the copy leaves them out, so nothing is copied to be deleted.
@@ -436,6 +434,10 @@ class SplicePlan:
     n_variants_after: int = 0
     #: What an add brings (`splice_add.plan_add`); None for a drop.
     add: AddSide | None = None
+    #: Which of SOURCE's shared rows a kept Overflow association holds, marked while the
+    #: plan reads `variant_index` for the rows the drop prunes (`_observed_by`): the
+    #: spliced baseline's held rows, never read again (#599).
+    kept_observed: np.ndarray | None = None
     #: The Increment's shared rows on the spliced axis (§2); None for a drop.
     increment_map: np.ndarray | None = None
     #: The ALIDs new to the release: rows only the Increment holds.
@@ -622,7 +624,7 @@ def plan_splice(
     keep = ~np.isin(np.array(ids, dtype=object), np.array(dropped, dtype=object))
     _refuse_fallback(table, keep, side)
     analysis_map = IndexMap.keeping(keep)
-    shared_map, removed = _shared_map(root, analysis_map, None if side is None else side.path)
+    shared_map, removed, kept_observed = _shared_map(root, analysis_map, side, n_workers)
     union = _union(root, shared_map, side, source_collisions, increment)
     return _finished(SplicePlan(
         source=path,
@@ -633,7 +635,7 @@ def plan_splice(
         dropped=dropped,
         analysis_map=analysis_map,
         shared_map=union.pop("shared_map", shared_map),
-        removed_alids=removed,
+        removed_alids=removed, kept_observed=kept_observed,
         n_dense=len(np.load(dense_to_shared_path(path), mmap_mode="r")),
         n_missing_off_panel=_with_added(_missing_off_panel(read, table.rows, keep), side,
                                         "completion_n_missing_total"),
@@ -1294,56 +1296,79 @@ def _refuse_fallback_change(rows: Sequence[Mapping[str, str]], keep: np.ndarray)
 
 
 def _shared_map(
-    root: OpenGWASDBStore, analysis_map: IndexMap, increment: Path | None = None
-) -> tuple[IndexMap, tuple[str, ...]]:
+    root: OpenGWASDBStore, analysis_map: IndexMap, side: AddSide | None = None,
+    n_workers: int = 1,
+) -> tuple[IndexMap, tuple[str, ...], np.ndarray]:
     """`shared_map` after a drop, and the ALIDs it removes: every off-panel row a dropped
     Analysis observes and no kept Analysis does (§6), less any the Increment holds, which
-    stays, named by both releases (§7). A Dense row never leaves."""
-    ragged = release_arrays(root.path)["ragged"]
-    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
-    dropped = np.flatnonzero(analysis_map.old_to_new < 0)
-    candidates = _observed_rows(ragged["variant_index"], offsets, dropped)
-    dense_rows = np.load(dense_to_shared_path(root.path), mmap_mode="r")
-    candidates = np.setdiff1d(candidates, np.asarray(dense_rows), assume_unique=False)
-    pruned = candidates[~_kept_observes(ragged["by_variant"], candidates, analysis_map)]
+    stays, named by both releases (§7). A Dense row never leaves. And SOURCE's rows a kept
+    Overflow association holds (`SplicePlan.kept_observed`)."""
     with closing(root.variant_axis(aliases=False)) as axis:
         n_shared = int(axis.n_variants)
+        kept, dropped = _observed_by(root.path, analysis_map.old_to_new >= 0, n_shared,
+                                     n_workers)
+        dropped[np.load(dense_to_shared_path(root.path), mmap_mode="r")] = False
+        pruned = np.flatnonzero(dropped & ~kept)
         found = axis.identity_by_indices(pruned, expect_space=release_spaces(root.path).variant)
         key = "cpra" if axis.keys_are_cpra else "alid"
         removed = tuple(str(a) for a in found[key])
-    if increment is not None and removed:
-        held = increment_holds(increment, removed)
+    if side is not None and removed:
+        held = increment_holds(side.path, removed)
         pruned, removed = pruned[~held], tuple(a for a, h in zip(removed, held, strict=True)
                                                if not h)
     keep = np.ones(n_shared, dtype=bool)
     keep[pruned] = False
-    return IndexMap.keeping(keep), removed
+    return IndexMap.keeping(keep), removed, kept
 
 
-def _observed_rows(variant_index: Any, offsets: np.ndarray, analyses: np.ndarray) -> np.ndarray:
-    """The shared rows `analyses`' Overflow segments observe, sorted and unique."""
-    parts = [np.empty(0, dtype=np.int64)]
-    for a in analyses:
-        lo, hi = int(offsets[a]), int(offsets[a + 1])
-        for start in range(lo, hi, _SEGMENT_READ):
-            parts.append(np.asarray(variant_index[start : min(hi, start + _SEGMENT_READ)]))
-    return np.unique(np.concatenate(parts).astype(np.int64))
+def _observed_by(
+    path: Path, kept: np.ndarray, n_rows: int, n_workers: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Which shared rows a kept Analysis's Overflow segment holds, and which a dropped
+    one's: two bitmaps marked from the whole of `variant_index`, read once in windows of
+    whole chunks across ``n_workers`` forked workers, each window's segments marked as kept
+    or dropped by ``kept`` (one flag per Analysis). The spec's `by_variant` index holds the
+    same associations by row; read row by row it held planning for minutes on OGS-00011,
+    and the windows read in one process took 146 s (#599)."""
+    from opengwasdb.store.banded_pass import banded_pass
+
+    ragged = release_arrays(path)["ragged"]
+    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
+    total = int(offsets[-1])
+    chunk = int(inner_chunk_of(ragged["variant_index"])[0])
+    # Whole chunks, at most `_SEGMENT_READ` a window, and a window for each worker.
+    step = max(chunk, min(_SEGMENT_READ, -(-total // max(1, n_workers))) // chunk * chunk)
+    windows = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+    observed = np.zeros(n_rows, dtype=bool), np.zeros(n_rows, dtype=bool)
+    height = max((hi - lo for lo, hi in windows), default=0)
+    work = _ObservedBy(str(path), offsets, kept, n_rows)
+    for marks in banded_pass(work, windows, n_workers, what="the rows the drop prunes",
+                             band_bytes=12 * height + 2 * n_rows, result_bytes=n_rows // 4):
+        for side, packed in zip(observed, marks, strict=True):
+            side |= np.unpackbits(packed, count=n_rows).view(bool)
+    return observed
 
 
-def _kept_observes(by_variant: Any, rows: np.ndarray, analysis_map: IndexMap) -> np.ndarray:
-    """For each of `rows`, whether a kept Analysis has an Overflow association there: read
-    from the release's `by_variant` index, each row's Analyses (spec §11.1)."""
-    offsets = np.asarray(by_variant["offsets"][:], dtype=np.int64)
-    out = np.zeros(len(rows), dtype=bool)
-    for lo in range(0, len(rows), _ORPHAN_BATCH):
-        batch = rows[lo : lo + _ORPHAN_BATCH]
-        starts, counts = offsets[batch], offsets[batch + 1] - offsets[batch]
-        at = np.repeat(starts - np.cumsum(counts) + counts, counts) + np.arange(counts.sum())
-        analyses = np.asarray(by_variant["analysis_index"].get_coordinate_selection(at))
-        kept = (analysis_map.old_to_new[analyses] >= 0).astype(np.int64)
-        firsts = np.cumsum(counts) - counts
-        out[lo : lo + len(batch)] = np.add.reduceat(kept, firsts) > 0 if len(at) else False
-    return out
+@dataclass(frozen=True)
+class _ObservedBy(OpensOnce):
+    """One window of `_observed_by`: its stretch of `variant_index`, read once, each
+    segment's rows marked kept or dropped; the two bitmaps packed, to be ORed."""
+
+    path: str
+    offsets: np.ndarray
+    kept: np.ndarray
+    n_rows: int
+
+    def band(self, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+        sequence = self.opened(lambda: release_arrays(Path(self.path))["ragged"]["variant_index"])
+        values = np.asarray(sequence[lo:hi], dtype=np.int64)
+        marks = np.zeros(self.n_rows, dtype=bool), np.zeros(self.n_rows, dtype=bool)
+        offsets = self.offsets
+        first = int(np.searchsorted(offsets, lo, side="right")) - 1
+        for analysis in range(first, int(np.searchsorted(offsets, hi, side="left"))):
+            a, b = max(int(offsets[analysis]), lo), min(int(offsets[analysis + 1]), hi)
+            marks[0 if self.kept[analysis] else 1][values[a - lo : b - lo]] = True
+        return np.packbits(marks[0]), np.packbits(marks[1])
 
 
 # ── the post steps' inputs: refused before anything is staged (§3, §4) ────────
@@ -1967,68 +1992,23 @@ def _spliced_overflow_baseline(
     mapped = plan.shared_map.old_to_new
     values = scatter_onto_axis(np.asarray(src["eaf_baseline"][:]), mapped,
                                plan.n_variants_after, np.nan)
-    observed = _kept_observed(plan, src)
+    observed = _kept_observed(plan)
     if added is not None:
         return added.baseline(values, observed)
     values[~observed] = np.nan
     return values
 
 
-def _kept_observed(plan: SplicePlan, src: Any) -> np.ndarray:
-    """Which spliced rows a kept Overflow association holds: a bitmap over the new axis,
-    marked from the kept segments of SOURCE's `variant_index` through `shared_map`, read in
-    windows of whole chunks (`_kept_windows`), each chunk a kept segment touches once and
-    no other; never the whole sequence loaded, gathered and sorted (#599: 881M rows on
-    OGS-00011)."""
-    mapped = plan.shared_map.old_to_new
-    offsets = np.asarray(src["offsets"][:], dtype=np.int64)
-    sequence = src["variant_index"]
+def _kept_observed(plan: SplicePlan) -> np.ndarray:
+    """Which spliced rows a kept Overflow association holds: the plan's bitmap over
+    SOURCE's axis (`SplicePlan.kept_observed`, marked in its one read of `variant_index`),
+    moved through `shared_map`; never the sequence loaded, gathered and sorted again (#599:
+    881M rows as int64 on OGS-00011, twice a splice)."""
+    if plan.kept_observed is None:
+        raise SpliceError("the plan holds no kept Overflow rows (`kept_observed`)")
     observed = np.zeros(plan.n_variants_after, dtype=bool)
-    runs = _kept_runs(offsets, plan.analysis_map.kept)
-    chunk = int(inner_chunk_of(sequence)[0])
-    for lo, hi, held in _kept_windows(runs, chunk, int(offsets[-1])):
-        values = np.asarray(sequence[lo:hi], dtype=np.int64)
-        for a, b in held:
-            observed[mapped[values[a - lo : b - lo]]] = True
+    observed[plan.shared_map.old_to_new[np.flatnonzero(plan.kept_observed)]] = True
     return observed
-
-
-def _kept_runs(offsets: np.ndarray, kept: np.ndarray) -> list[tuple[int, int]]:
-    """The kept segments' ordinals, as runs: adjacent kept segments make one."""
-    runs: list[tuple[int, int]] = []
-    for analysis in kept.tolist():
-        lo, hi = int(offsets[analysis]), int(offsets[analysis + 1])
-        if runs and runs[-1][1] == lo:
-            runs[-1] = (runs[-1][0], hi)
-        elif hi > lo:
-            runs.append((lo, hi))
-    return runs
-
-
-def _kept_windows(
-    runs: list[tuple[int, int]], chunk: int, total: int
-) -> Iterator[tuple[int, int, list[tuple[int, int]]]]:
-    """Windows of the sequence in whole chunks, at most `_SEGMENT_READ` long (cut at its
-    multiples of the chunk), covering the chunks the kept `runs` touch, each with the parts
-    of the runs it holds: a chunk two runs share is one window's."""
-    step = max(chunk, _SEGMENT_READ // chunk * chunk)
-    for lo, end in _chunk_spans(runs, chunk, total):
-        while lo < end:
-            hi = min((lo // step + 1) * step, end)
-            yield lo, hi, [(max(r0, lo), min(r1, hi)) for r0, r1 in runs if r0 < hi and r1 > lo]
-            lo = hi
-
-
-def _chunk_spans(runs: list[tuple[int, int]], chunk: int, total: int) -> list[list[int]]:
-    """The runs widened to whole chunks, those that meet merged."""
-    spans: list[list[int]] = []
-    for lo, hi in runs:
-        a, b = lo // chunk * chunk, min(-(-hi // chunk) * chunk, total)
-        if spans and a <= spans[-1][1]:
-            spans[-1][1] = max(spans[-1][1], b)
-        else:
-            spans.append([a, b])
-    return spans
 
 
 def _write_shared_axis(
