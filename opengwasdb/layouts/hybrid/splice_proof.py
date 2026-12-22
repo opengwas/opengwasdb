@@ -324,10 +324,13 @@ def _judge_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...]
         for want, got in _lockstep(walks[0], walks[1], _subsets(held), _subsets(staged)):
             judge.take(want, got)
             want = got = None  # let go of before the next pair is asked
+    counts, differences = judge.verdict(reference.probed)
     log.info("answer walks, %s's question set: built in %.1f s; %s walked in %.1f s, the "
-             "spliced release in %.1f s; %.1f s in all", kind, built, held, clocks[0],
-             clocks[1], time.monotonic() - started)
-    return judge.verdict(reference.probed)
+             "spliced release in %.1f s; %.1f s in all; %d questions, %d differences%s",
+             kind, built, held, clocks[0], clocks[1], time.monotonic() - started,
+             counts["questions"], len(differences),
+             f", first: {differences[0]}" if differences else "")
+    return counts, differences
 
 
 def _held_and_judged(plan: SplicePlan, staged: Path,
