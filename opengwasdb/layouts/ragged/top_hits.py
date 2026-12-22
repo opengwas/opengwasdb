@@ -6,8 +6,9 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any
 
 import numpy as np
 
@@ -20,8 +21,16 @@ from opengwasdb.store.arrays import (
 from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store_reader import stats as reader_stats
 from opengwasdb.store_reader.csr import RaggedCSRReader
+from opengwasdb.store_reader.encoding.codec import (
+    EAF_REFERENCE,
+    EafExceptionTable,
+    StoreDecoder,
+    positions_at,
+)
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.guard import ReleaseIdentity
+from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.store_reader.stored import eaf_baseline, optional_array, sequence_arrays
 from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 
 log = logging.getLogger(__name__)
@@ -72,35 +81,91 @@ def _slice_analysis_indices(offsets: np.ndarray, lo: int, hi: int) -> np.ndarray
     return np.concatenate(parts) if parts else np.empty(0, dtype=np.int32)
 
 
+@dataclass(frozen=True)
+class _BoundSequence:
+    """A sequence's reader, with what a slice's candidate frequencies are decoded against
+    held in this process: the per-variant ``eaf_baseline`` and ``eaf_reference``, read whole
+    once, and the EAF decoder. The reader's own gathers read the baseline again for every
+    slice, once for the SE and once for the output: six workers read 97 GB of OGS-00011's
+    162 MB baseline (#599 review round 4)."""
+
+    csr: RaggedCSRReader
+    eaf: Any
+    mask: Any
+    baseline: np.ndarray | None
+    reference: np.ndarray | None
+    decoder: StoreDecoder
+
+    @classmethod
+    def of(cls, csr: RaggedCSRReader, store_path: Path, encoding: StoreEncoding
+           ) -> _BoundSequence:
+        group = sequence_arrays(store_path)
+        reference = optional_array(group, EAF_REFERENCE)
+        return cls(
+            csr, optional_array(group, "eaf"),
+            None if csr.mask_name is None else group[csr.mask_name],
+            eaf_baseline(group),
+            None if reference is None else np.asarray(reference[:], dtype=np.float32),
+            StoreDecoder(encoding, eaf_exceptions=EafExceptionTable.open(group)),
+        )
+
+    def frequencies(self, positions: np.ndarray, rows: np.ndarray,
+                    imputed: np.ndarray | None) -> np.ndarray:
+        """The EAF at flat ``positions`` as `RaggedEafPlane.read_at` decodes it, from the
+        Variant Indexes (``rows``) and mask the slice already holds and the per-variant
+        arrays held here, so neither is gathered again."""
+        reference = None if self.reference is None else self.reference[rows]
+        carries_reference = bool(self.decoder.encoding.eaf.reference)
+        imputed = imputed if carries_reference else None
+        if self.eaf is None:
+            blank = np.full(len(positions), np.nan, dtype=np.float32)
+            if not carries_reference:
+                return blank
+            return self.decoder.decode_eaf(
+                blank, imputed=imputed, reference=reference, scored=self.csr.scored)
+        return self.decoder.decode_eaf(
+            np.asarray(self.eaf.oindex[positions]),
+            baseline=None if self.baseline is None else self.baseline[rows],
+            positions=positions_at(positions), imputed=imputed, reference=reference,
+            scored=self.csr.scored,
+        )
+
+
 def _gather_slice_candidates(
-    csr: RaggedCSRReader,
+    bound: _BoundSequence,
     offsets: np.ndarray,
     lo: int,
     hi: int,
     loosest: float,
-    mask: str | None,
     has_eaf: bool,
 ) -> dict[str, np.ndarray] | None:
     """The candidate cells of one flat CSR slice, or None when none pass.
 
     Only the slice's decoded ``z`` is held, and only the passing cells' companion
-    arrays are gathered -- the bounded working set issue #233 asks for.
+    arrays are gathered -- the bounded working set issue #233 asks for. Each is read once:
+    the slice's Variant Indexes and mask go to the EAF decode, and its EAF to the SE decode
+    and the index alike (#599 review round 4).
     """
+    csr = bound.csr
     z = csr.z_slice(lo, hi)
     keep = np.abs(z) >= loosest
     if not keep.any():
         return None
     positions = np.flatnonzero(keep).astype(np.int64) + lo
+    variants = csr.variant_index(lo, hi)[keep]
+    mask = None if bound.mask is None else np.asarray(bound.mask.oindex[positions], np.uint8)
+    eaf = (bound.frequencies(positions, variants, mask) if has_eaf
+           else np.full(len(positions), np.nan, dtype=np.float32))
     columns: dict[str, np.ndarray] = {
-        "variant_index": csr.variant_index_at(positions),
+        "variant_index": variants,
         "analysis_index": _slice_analysis_indices(offsets, lo, hi)[keep],
         "z": z[keep],
-        "se": csr.se_at(positions),
+        "se": csr.se_at(positions, eaf=eaf),
     }
     if mask is not None:
-        columns[mask] = csr.imputed_at(positions)
+        columns[str(csr.mask_name)] = mask
     if has_eaf:
-        columns["eaf"] = csr.eaf_at(positions)
+        columns["eaf"] = eaf
     return columns
 
 
@@ -121,6 +186,8 @@ def _collect_ragged_candidates(
     thresholds: tuple[float, ...],
     slice_cells: int,
     *,
+    store_path: Path,
+    encoding: StoreEncoding,
     n_workers: int = 1,
     reopen: Callable[[], RaggedCSRReader] | None = None,
 ) -> tuple[dict[str, np.ndarray], int]:
@@ -139,17 +206,21 @@ def _collect_ragged_candidates(
     that pass, so a no-frequency component and a Reference-Completed component
     with an ``imputed`` column keep exactly the columns the materialising loader
     produced.
+
+    A slice of at least a chunk is cut down to whole chunks of the sequence
+    (`_aligned_step`), so no chunk is read by two slices.
     """
     total = csr.sequence_length
     offsets = csr.offsets
     n_analyses = len(offsets) - 1
-    scan = _CandidateScan(csr, thresholds, max(1, int(slice_cells)), reopen)
+    scan = _CandidateScan(csr, thresholds, _aligned_step(slice_cells, csr.association_chunk),
+                          reopen, store_path, encoding)
     parts: dict[str, list[np.ndarray]] = {name: [] for name in scan.columns}
     band = scan.step * max(1, int(_SLICES_A_BAND))
     bands = [(lo, min(lo + band, total)) for lo in range(0, total, band)]
     for found in banded_pass(
         scan, bands, n_workers, what="the Ragged Top-Hit scan",
-        band_bytes=_SCAN_BYTES_A_CELL * scan.step,
+        band_bytes=_SCAN_BYTES_A_CELL * scan.step + scan.bound_bytes,
         result_bytes=_CANDIDATE_BYTES_A_SLICE * max(1, int(_SLICES_A_BAND)),
     ):
         for name, values in found.items():
@@ -163,14 +234,30 @@ def _collect_ragged_candidates(
 _SCAN_BYTES_A_CELL = 32
 
 
+def _aligned_step(slice_cells: int, chunk: int) -> int:
+    """``slice_cells`` cut down to whole chunks of ``chunk`` cells, when it holds one: the
+    default 2**21 cells is 10.5 of a real sequence's 200,000-cell chunks, so every tenth
+    chunk was read by two slices (#599 review round 4). A smaller slice is kept."""
+    cells = max(1, int(slice_cells))
+    return cells if cells < chunk else cells // chunk * chunk
+
+
 class _CandidateScan(OpensOnce):
     """A band of the Top-Hit scan: its slices' candidates, the reader opened once in each
     process that runs it (the parent's, in the parent; a forked worker's own)."""
 
     def __init__(self, csr: RaggedCSRReader, thresholds: tuple[float, ...], step: int,
-                 reopen: Callable[[], RaggedCSRReader] | None) -> None:
+                 reopen: Callable[[], RaggedCSRReader] | None, store_path: Path,
+                 encoding: StoreEncoding) -> None:
         self.held = (os.getpid(), csr)
         self.reopen = reopen
+        self.store_path = store_path
+        self.encoding = encoding
+        group = sequence_arrays(store_path)
+        #: The per-variant arrays a process holds whole (`_BoundSequence`).
+        self.bound_bytes = sum(
+            4 * int(np.prod(array.shape)) for name in ("eaf_baseline", EAF_REFERENCE)
+            if (array := optional_array(group, name)) is not None)
         self.offsets = csr.offsets
         self.loosest = reader_stats.z_critical(max(thresholds))
         # The tier copies the component's mask under its own name (the reader's): `r2_pred`,
@@ -183,22 +270,29 @@ class _CandidateScan(OpensOnce):
                         *(["eaf"] if self.has_eaf else [])]
 
     def reader(self) -> RaggedCSRReader:
-        """The parent's reader in the parent; a forked worker's own, opened once."""
+        """The parent's reader in the parent; a forked worker's own."""
         pid, held = self.held
         if pid == os.getpid():
             return held
         reopen = self.reopen
         if reopen is None:
             raise RuntimeError("a Top-Hit scan band in a worker needs a reader of its own")
-        return cast(RaggedCSRReader, self.opened(reopen))
+        return reopen()
+
+    def bound(self) -> _BoundSequence:
+        """This process's reader and per-variant arrays, opened and read once."""
+        found = self.opened(
+            lambda: _BoundSequence.of(self.reader(), self.store_path, self.encoding))
+        assert isinstance(found, _BoundSequence)
+        return found
 
     def band(self, lo: int, hi: int) -> dict[str, list[np.ndarray]]:
-        csr = self.reader()
+        bound = self.bound()
         parts: dict[str, list[np.ndarray]] = {name: [] for name in self.columns}
         for start in range(lo, hi, self.step):
             found = _gather_slice_candidates(
-                csr, self.offsets, start, min(start + self.step, hi), self.loosest,
-                self.mask, self.has_eaf)
+                bound, self.offsets, start, min(start + self.step, hi), self.loosest,
+                self.has_eaf)
             if found is not None:
                 for name, values in found.items():
                     parts[name].append(values)
@@ -239,9 +333,12 @@ def build_ragged_top_hit_indexes(
         slice_cells,
     )
     csr = RaggedCSRReader(store_path, encoding, identity=identity)
+    # The reader's own: the builder's ``encoding`` before its manifest, else the release's.
+    decoding = encoding or StoreManifest.load(store_path).encoding
     with log_phase(log, "Ragged top-hit scan"):
         columns, n_analyses = _collect_ragged_candidates(
-            csr, thresholds, slice_cells, n_workers=n_workers,
+            csr, thresholds, slice_cells, store_path=store_path, encoding=decoding,
+            n_workers=n_workers,
             reopen=lambda: RaggedCSRReader(store_path, encoding, identity=identity))
 
     root = open_group_for_write(store_path / "data.zarr", "a")

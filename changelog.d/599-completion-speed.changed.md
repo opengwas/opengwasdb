@@ -193,3 +193,11 @@
   reads `n` only for a caller that asks its largest N, and the sequence pass opens its
   readers with `read_n=False`, so no window reads an `n` code. On OGS-00027 and OGS-00004
   the floors match the previous code's.
+- **The Ragged Top-Hit scan reads each input once (#599 round 6).** A slice gathered its
+  candidates' Variant Indexes, then the EAF baseline once for their SE and again for their
+  output. Six workers read 97 GB of OGS-00011's 162 MB baseline. Each process now reads
+  the per-variant baseline and reference whole, once. A slice's Variant Indexes and mask go
+  to its EAF decode, and that EAF to the SE decode and the index. Slices are cut to whole
+  200,000-cell chunks, so none reads a chunk another read. On the completed OGS-00011
+  Overflow's first 200 M cells at 6 workers, the candidates are identical, the scan takes
+  16.5 s against 99.7 s, and the bytes read (`rchar`) are 11.5 GB against 49.2 GB.
