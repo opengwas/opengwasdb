@@ -66,6 +66,54 @@ class TestElasticNetImpute:
         z = np.full(small_ld.shape[0], np.nan)
         assert elastic_net_impute(z, vecs, len(vals)) is None
 
+    def test_too_few_or_identical_tags_are_no_fill(self, small_ld):
+        """The fits the kernel has always left unfilled, before any fit is tried: under two
+        tags, or tags that all hold one z."""
+        vals, vecs = ld_pca(small_ld, thresh=0.9)
+        one = np.full(small_ld.shape[0], np.nan)
+        one[3] = 1.5
+        same = np.full(small_ld.shape[0], np.nan)
+        same[:6] = 2.0
+        assert elastic_net_impute(one, vecs, len(vals)) is None
+        assert elastic_net_impute(same, vecs, len(vals)) is None
+
+    def test_a_fit_that_raises_fails_its_block(self, monkeypatch):
+        """#599 review: a fit scikit-learn cannot run -- 1.5.2's `_alpha_grid` refuses the
+        `positive` this kernel passes -- is an error, not a fit that found nothing: counted
+        as no fill, it silently left every cell of every block missing."""
+        from opengwasdb.completion import elastic_net
+
+        def refused(*args, **kwargs):
+            raise TypeError("_alpha_grid() got an unexpected keyword argument 'positive'")
+
+        monkeypatch.setattr(elastic_net, "_alpha_grid", refused)
+        rng = np.random.default_rng(599)
+        E = _design(rng, 60, 10)
+        seen = np.zeros(60, dtype=bool)
+        seen[:30] = True
+        z, _ = _analysis(rng, E, seen, False)
+        with pytest.raises(TypeError, match="positive"):
+            elastic_net_impute(z, E, 10)
+
+    def test_scikit_learn_is_bounded_to_the_versions_the_fit_is_verified_on(self):
+        """#599 review: the fit calls scikit-learn's private path functions, held bit for bit
+        to `ElasticNetCV` by the tests above on 1.9.0 and 1.9.1; 1.5.2 to 1.8.0 fail them.
+        Both dependency tables bound it there, and the installed one is within."""
+        import tomllib
+
+        import sklearn
+        from packaging.specifiers import SpecifierSet
+
+        project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+        declared = [
+            d.removeprefix("scikit-learn") for d in project["project"]["dependencies"]
+            if d.startswith("scikit-learn")
+        ]
+        pixi = project["tool"]["pixi"]["dependencies"]["scikit-learn"]
+        assert declared == [">=1.9,<1.10"]
+        assert pixi == ">=1.9,<1.10"
+        assert sklearn.__version__ in SpecifierSet(declared[0])
+
     @pytest.mark.parametrize("weighted", [False, True])
     @pytest.mark.parametrize(
         ("rows", "comps", "observed"),

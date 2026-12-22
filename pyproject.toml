@@ -69,7 +69,10 @@ dependencies = [
   "typer>=0.12",
   "scipy>=1.11",
   "pandas>=2.0",
-  "scikit-learn>=1.3",
+  # The completion's fit calls scikit-learn's private path functions (`_alpha_grid`,
+  # `_pre_fit`, `enet_path`), held bit for bit to `ElasticNetCV` by
+  # tests/test_ragged_impute.py on 1.9.0 and 1.9.1 only: 1.5.2 to 1.8.0 fail it (#599).
+  "scikit-learn>=1.9,<1.10",
   "pyliftover>=0.4",
   "threadpoolctl>=3.0",
   # opengwasdb.ld opens an LD Store over HTTP(S) as well as from disk
@@ -345,7 +348,7 @@ numcodecs = ">=0.17"  # threaded Blosc needs its decompress lock; see [project] 
 typer = ">=0.12"
 scipy = ">=1.11"
 pandas = ">=2.0"
-scikit-learn = ">=1.3"
+scikit-learn = ">=1.9,<1.10"  # the versions the completion's fit is verified on; see [project]
 pyliftover = ">=0.4"
 threadpoolctl = ">=3.0"
 fsspec = ">=2024.12"  # opengwasdb.ld reads an LD Store over HTTP(S); see [project]

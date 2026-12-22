@@ -47,3 +47,10 @@
   band, which took 15.6 GiB (peak RSS over its worker's fork, 122 real bands). It is now
   256 MiB + 28 B a cell + 96 B a crossover (23.1 B and 56 B measured, 14 MiB fixed), so
   the pool runs more workers on the same host.
+- **scikit-learn is bounded to 1.9, and a fit that raises fails its block (#599 review).**
+  The fit calls scikit-learn's private path functions, which the bit-for-bit test holds
+  to `ElasticNetCV` on 1.9.0 and 1.9.1 only; 1.5.2 to 1.8.0 fail it, and 1.5.2's
+  `_alpha_grid` refuses the fit's `positive`. That error was counted as a fit that found
+  nothing, so every fill was lost silently. `pyproject.toml` and the pixi table now
+  require `>=1.9,<1.10`, and an exception inside a fit propagates; under two tags and
+  tags that all hold one z remain no fill, as they always were.
