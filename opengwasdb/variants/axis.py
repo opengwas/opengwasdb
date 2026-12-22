@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
+import struct
+import zlib
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import batched, repeat
 from pathlib import Path
@@ -330,7 +334,8 @@ def write_variant_axis(
     if series != CPRA_AXIS:
         raise ValueError("dbSNP rsids require a 0.4.0 Variant Axis")
     names = dbsnp.lookup(rows.key, n_workers)
-    _write_axis_files(store, rows, rsid_by_alid, source_alids, series, dbsnp_rsids=names.rsids)
+    _write_axis_files(store, rows, rsid_by_alid, source_alids, series, dbsnp_rsids=names.rsids,
+                      n_workers=n_workers)
     return dbsnp.write_indexes(store, names)
 
 
@@ -342,13 +347,16 @@ def _write_axis_files(
     series: AxisSeries,
     *,
     dbsnp_rsids: npt.NDArray[np.uint32] | None = None,
+    n_workers: int = 1,
 ) -> None:
-    """Write the table and key, source and position sidecars for either series."""
+    """Write the table and key, source and position sidecars for either series; the table
+    deflated on ``n_workers`` threads (`_write_bgzf_table`)."""
     sources: list[str | None] = (
         list(source_alids) if source_alids is not None else [None] * len(rows)
     )
     _write_key_sidecars(store, series, rows.key, sources, lambda: _write_table(
-        store, rows, rsid_by_alid, source_alids, series.header, dbsnp_rsids=dbsnp_rsids
+        store, rows, rsid_by_alid, source_alids, series.header, dbsnp_rsids=dbsnp_rsids,
+        n_workers=n_workers,
     ))
     # The position sidecar (format 0.3.0, #468, ADR 0105 §6): every row's position and
     # each chromosome's rows, which answer a range without tabix. It refuses rows out
@@ -457,8 +465,9 @@ def _write_table(
     header: str = VARIANT_HEADER,
     *,
     dbsnp_rsids: npt.NDArray[np.uint32] | None = None,
+    n_workers: int = 1,
 ) -> None:
-    """`variants.tsv.gz` and its tabix index, both written with htslib, under ``header``
+    """`variants.tsv.gz` (`_write_bgzf_table`) and its tabix index, under ``header``
     (a 0.4.0 table's columns stand where 0.3's do, §21.5).
 
     From format 0.3.0 no query reads either (#469): they are a convenience restating the
@@ -476,7 +485,7 @@ def _write_table(
                 _rsid_cells(rows, rsid_by_alid, dbsnp_rsids), sources, strict=True)
         )
     )
-    _write_bgzf_table(variant_table_path(store), header, lines)
+    _write_bgzf_table(variant_table_path(store), header, lines, n_workers)
 
 
 def _rsid_cells(
@@ -490,26 +499,58 @@ def _rsid_cells(
     return (f"rs{number}" if number else "." for number in dbsnp_rsids.tolist())
 
 
-def _write_bgzf_table(table_path: Path, header: str, rows: Iterable[str]) -> None:
-    """Write a Variant Table, ``header`` then ``rows``, as BGZF with htslib, and index it."""
-    import pysam  # on use: importing the axis module, as every query does, loads no htslib
+def _write_bgzf_table(
+    table_path: Path, header: str, rows: Iterable[str], n_workers: int = 1
+) -> None:
+    """Write a Variant Table, ``header`` then ``rows``, as BGZF, and index it with htslib.
 
-    with pysam.BGZFile(str(table_path), "w") as handle:  # type: ignore[call-arg]
-        handle.write(header.encode("utf-8"))
-        # BGZF fills each block from the bytes in order, however they are handed over, so
-        # the lines are written a batch at a time.
+    The blocks are htslib's: the stream cut every `_BGZF_BLOCK` bytes, each deflated
+    alone, raw, at zlib's default level, then the end-of-file block; the bytes are the
+    ones `pysam.BGZFile` writes. They are deflated on ``n_workers`` threads (zlib lets go
+    of the GIL while it deflates) and written in order (#599: htslib's one thread took
+    146 s of OGS-00011's splice axis, 3.4 GB of lines; the threads take 16 s at 24)."""
+    pending: deque[Future[bytes]] = deque()
+    stream = bytearray(header.encode("utf-8"))
+    with table_path.open("wb") as out, ThreadPoolExecutor(max(1, n_workers)) as pool:
         for batch in batched(rows, _TABLE_BATCH_LINES):
-            handle.write("".join(batch).encode("utf-8"))
+            stream += "".join(batch).encode("utf-8")
+            whole = len(stream) // _BGZF_BLOCK * _BGZF_BLOCK
+            for at in range(0, whole, _BGZF_BLOCK):
+                pending.append(pool.submit(_bgzf_block, bytes(stream[at : at + _BGZF_BLOCK])))
+            del stream[:whole]
+            while len(pending) > 4 * max(1, n_workers):
+                out.write(pending.popleft().result())
+        if stream:
+            pending.append(pool.submit(_bgzf_block, bytes(stream)))
+        while pending:
+            out.write(pending.popleft().result())
+        out.write(_BGZF_EOF)
     _index_table(table_path)
 
 
-#: The Variant Table lines `_write_bgzf_table` hands to htslib at a time.
+def _bgzf_block(data: bytes) -> bytes:
+    """One BGZF block of ``data``, as htslib writes it: a gzip member with the `BC` extra
+    field giving its size, raw deflate at zlib's default level, then CRC32 and length."""
+    deflate = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15, 8,
+                               zlib.Z_DEFAULT_STRATEGY)
+    body = deflate.compress(data) + deflate.flush()
+    head = struct.pack("<4BI2BH2BHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(body) + 25)
+    return head + body + struct.pack("<II", zlib.crc32(data), len(data))
+
+
+#: The Variant Table lines `_write_bgzf_table` encodes at a time.
 _TABLE_BATCH_LINES = 65_536
+
+#: The uncompressed bytes of a BGZF block: htslib's `BGZF_BLOCK_SIZE`, 0xff00.
+_BGZF_BLOCK = 0xFF00
+
+#: The empty block that ends every BGZF file (the SAM specification, §4.1.2).
+_BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
 
 
 def _index_table(table_path: Path) -> None:
     """(Re)write the tabix index of the Variant Table at `table_path`."""
-    import pysam  # on use, as in `_write_table`
+    import pysam  # on use: importing the axis module, as every query does, loads no htslib
 
     pysam.tabix_index(
         str(table_path),

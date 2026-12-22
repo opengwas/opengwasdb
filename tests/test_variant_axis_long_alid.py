@@ -243,6 +243,46 @@ def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
     assert written == _CPRA_AXIS_DIGESTS
 
 
+def test_the_variant_table_is_compressed_on_threads_into_the_bytes_htslib_writes(
+    tmp_path, monkeypatch
+):
+    """#599: the Variant Table's BGZF blocks are deflated on ``n_workers`` threads, each
+    block the 65,280 bytes of the stream htslib would put in it, and the file is the bytes
+    pysam's single-threaded writer makes of the same lines, end-of-file block included (on
+    OGS-00011, 3.4 GB of lines in 16 s on 24 threads, where htslib took 146 s)."""
+    import threading
+
+    import pysam
+
+    from opengwasdb.variants import axis
+
+    header = "#chrom\tpos\n"
+    lines = [f"{1 + i % 22}\t{1000 + 37 * i}\tsome text to deflate {i * 7919}\n"
+             for i in range(12_000)]
+    assert len("".join(lines).encode()) > 4 * 65_280, "several blocks"
+    expected = tmp_path / "expected.tsv.gz"
+    with pysam.BGZFile(str(expected), "w") as handle:  # type: ignore[call-arg]
+        handle.write(header.encode())
+        handle.write("".join(lines).encode())
+    threads: set[int] = set()
+    real_block = axis._bgzf_block
+    # The first two blocks wait for each other, so one quick thread cannot take them all.
+    meet, calls = threading.Barrier(2, timeout=30), iter(range(len(lines)))
+
+    def block(data: bytes) -> bytes:
+        threads.add(threading.get_ident())
+        if next(calls) < 2:
+            meet.wait()
+        return real_block(data)
+
+    monkeypatch.setattr(axis, "_bgzf_block", block)
+    monkeypatch.setattr(axis, "_index_table", lambda _path: None)
+    written = tmp_path / "written.tsv.gz"
+    axis._write_bgzf_table(written, header, iter(lines), n_workers=2)
+    assert written.read_bytes() == expected.read_bytes()
+    assert len(threads) == 2
+
+
 def test_axis_rows_are_their_keys_and_cannot_be_given_columns_that_contradict_them(tmp_path):
     """#537 review: an axis row given position 100 and alleles A/C beside the key
     `1:200:G:T` wrote an axis whose CPRA and position indexes disagreed. A row is its key:
