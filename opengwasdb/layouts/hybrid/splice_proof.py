@@ -38,7 +38,7 @@ from opengwasdb.layouts.hybrid.splice_cells import prove_cells
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
 from opengwasdb.layouts.hybrid.splice_overflow import prove_overflow_cells
 from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
-from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N, spell_reference_n
 from opengwasdb.store.arrays import mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
@@ -215,10 +215,9 @@ def _answer_proof(
     or four, run at once on ``n_workers`` (`_walked`)."""
     from opengwasdb.store.query_digests import array_differences
 
-    walks: list[tuple[Path, str]] = [(plan.source, "source"), (staged, "source")]
-    if plan.add is not None:
-        walks += [(Path(plan.add.path), "added"), (staged, "added")]
-    (want, probed), (got, _), *added_walks = _walked(plan, identity, walks, n_workers)
+    kinds = ("source", "added") if plan.add is not None else ("source",)
+    pairs = _walk_pairs(plan, staged, identity, kinds, n_workers)
+    want, got, probed = pairs["source"]
     dropped_n = _set_aside_dropped_n(plan, staged, want, got)
     dropped_n += _set_aside_filled_reference_n(plan, want, got)
     differences = [d for d in array_differences(want, got) if not d.startswith("names/")]
@@ -230,7 +229,7 @@ def _answer_proof(
         "pruned_alids_asked": len(set(probed) & set(plan.removed_alids)),
     }
     if plan.add is not None:
-        counts["added"], added = _added_answer_proof(plan, staged, identity, added_walks)
+        counts["added"], added = _added_answer_proof(plan, staged, identity, pairs["added"])
         differences += added
         counts["differences"] = len(differences)
     return counts, differences
@@ -250,10 +249,82 @@ WALK_RESULT_BYTES = 84 * 2**30
 
 #: A walk's answers, and the ALIDs its question set probes (`Reference.probed`).
 Walked = tuple[dict[str, dict[str, Any]], list[str]]
+#: A question set asked of two releases: the answers to hold to (SOURCE's, or the
+#: Increment's), the spliced release's, and the ALIDs the set probes.
+Pair = tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[str]]
+#: Opens a release for a walk, as `projected_arrays`'s ``query=`` does.
+Opener = Callable[[Path], Any]
 
 
-def _walked(plan: SplicePlan, identity: ReleaseIdentity, walks: list[tuple[Path, str]],
-            n_workers: int) -> list[Walked]:
+def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+                kinds: tuple[str, ...], n_workers: int) -> dict[str, Pair]:
+    """Each question set of ``kinds`` (``"source"``: SOURCE's, asked of SOURCE and the
+    spliced release; ``"added"``: the Increment's, asked of the Increment and the spliced
+    release), as a `Pair`. The one call the lockstep walk replaces, once ogquery streams
+    projected answers (the #599 ogquery lane): today each release is walked whole
+    (`_walked`). SOURCE is opened by `source_walk_opener`, at the reference N its
+    completion applied, and refused before any walk where that cannot be stated."""
+    opened = {"source": source_walk_opener(plan)} if "source" in kinds else {}
+    walks: list[tuple[Path, str, Opener | None]] = []
+    for kind in kinds:
+        held = plan.source if kind == "source" else Path(_increment_path(plan))
+        walks += [(held, kind, opened.get(kind)), (staged, kind, None)]
+    walked = _walked(plan, identity, walks, n_workers)
+    return {kind: (walked[2 * k][0], walked[2 * k + 1][0], walked[2 * k][1])
+            for k, kind in enumerate(kinds)}
+
+
+def _increment_path(plan: SplicePlan) -> str:
+    assert plan.add is not None, "only an add asks the Increment's question set"
+    return str(plan.add.path)
+
+
+class UnstatedReferenceN(SpliceError):
+    """SOURCE's walk needs a reference N stated for some kept Analyses, and the Store Reader
+    offers no read at a stated one (`source_walk_opener`)."""
+
+
+def stated_reference_ns(plan: SplicePlan) -> dict[str, float]:
+    """The reference N SOURCE's walk must be asked at, by kept `analysis_id`: where SOURCE
+    records no `completion_reference_n`, each kept Analysis that is completed and
+    `variant_level`, whose imputed rows ogquery refuses unread (`MissingSampleSize`: the
+    release does not say which rule its completion applied), at the N its completion did
+    apply, `sample_size` before #587, as the splice fills it (`filled_value`, its one owner;
+    owner ruling, #599 fix round 2). Empty where SOURCE records the column. A row the fill
+    leaves blank is not stated, and ogquery refuses it by name."""
+    table = read_analyses(plan.source / "analyses.tsv")
+    if COMPLETION_REFERENCE_N in table.fieldnames:
+        return {}
+    kept = set(plan.kept_ids)
+    return {row["analysis_id"]: float(filled_value(row)) for row in table.rows
+            if row["analysis_id"] in kept and row.get("sample_size_scope") == "variant_level"
+            and filled_value(row)}
+
+
+def source_walk_opener(plan: SplicePlan) -> Opener:
+    """How SOURCE's walk opens it: as any release (`query_store`) where no reference N need
+    be stated (`stated_reference_ns`). Otherwise at the stated ones, every column compared,
+    `effective_n` included; but ogquery has no read at a stated reference N yet (it needs
+    `ogquery.facade.query_release(store, *, reference_ns=...)`), so this refuses, by name
+    and before any walk, rather than skip those Analyses or let ogquery guess."""
+    from opengwasdb.query import query_store
+
+    stated = stated_reference_ns(plan)
+    if not stated:
+        return query_store
+    named = ", ".join(f"{a} at {spell_reference_n(n)}" for a, n in list(stated.items())[:5])
+    raise UnstatedReferenceN(
+        f"SOURCE records no {COMPLETION_REFERENCE_N}, and its completion applied each "
+        f"Analysis's sample_size as its reference N (before #587): {len(stated)} kept "
+        f"variant_level Analyses must be asked at it ({named}"
+        f"{', ...' if len(stated) > 5 else ''}), which ogquery refuses to guess, and ogquery "
+        "offers no read at a stated reference N (needed: query_release(store, *, "
+        "reference_ns=...)); the answer proof refuses rather than skip them"
+    )
+
+
+def _walked(plan: SplicePlan, identity: ReleaseIdentity,
+            walks: list[tuple[Path, str, Opener | None]], n_workers: int) -> list[Walked]:
     """Each of ``walks``, a release asked the question set its kind names (``"source"``,
     `answer_reference`; ``"added"``, `_added_reference`), as `projected_arrays` answers it,
     in order: each in its own forked worker, at once, as many as memory holds at
@@ -275,7 +346,8 @@ def _walked(plan: SplicePlan, identity: ReleaseIdentity, walks: list[tuple[Path,
                                              shared=shared)]
 
 
-def _walk(shared: tuple[SplicePlan, ReleaseIdentity, list[tuple[Path, str]], dict[str, Any]],
+def _walk(shared: tuple[SplicePlan, ReleaseIdentity, list[tuple[Path, str, Opener | None]],
+                        dict[str, Any]],
           k: int) -> Walked:
     """Walk ``k`` (`_walked`), each refusal in it carried as a `_Refusal`. A worker keeps
     the last question set it built, for a next walk of the same kind."""
@@ -283,7 +355,7 @@ def _walk(shared: tuple[SplicePlan, ReleaseIdentity, list[tuple[Path, str]], dic
     from opengwasdb.store.query_digests import projected_arrays
 
     plan, identity, walks, built = shared
-    path, kind = walks[k]
+    path, kind, opener = walks[k]
     started = time.monotonic()
     if kind not in built:
         built.clear()
@@ -291,7 +363,7 @@ def _walk(shared: tuple[SplicePlan, ReleaseIdentity, list[tuple[Path, str]], dic
         built[kind] = build(plan, identity)
     reference = built[kind]
     asked = time.monotonic()
-    found = projected_arrays(path, reference, query=query_store)
+    found = projected_arrays(path, reference, query=opener or query_store)
     log.info("answer walk %d of %d, %s: %.1f s, its question set %.1f s of it", k + 1,
              len(walks), path, time.monotonic() - started, asked - started)
     return _answers(found, _Refusal.of), list(reference.probed)
@@ -461,7 +533,7 @@ def _comparable(alids: Any, values: Any, held: Any) -> bool:
 
 def _added_answer_proof(
     plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
-    walked: list[Walked] | None = None,
+    walked: Pair | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The added and replaced Analyses asked the Increment's question set, every added id
     and a spread of the new variants among them, projected into the spliced numbering:
@@ -476,8 +548,7 @@ def _added_answer_proof(
     from opengwasdb.store.query_digests import array_differences
 
     assert plan.add is not None
-    (want, probed), (mine, _) = walked or _walked(
-        plan, identity, [(Path(plan.add.path), "added"), (staged, "added")], 1)
+    want, mine, probed = walked or _walk_pairs(plan, staged, identity, ("added",), 1)["added"]
     got = _se_held(want, mine, _se_half_step(plan.source),
                    StoreCodec(open_store(plan.add.path).manifest.encoding))
     delta, rho = _half_step(plan.source), max(_rounding(want), _rounding(got))
@@ -1105,4 +1176,7 @@ def _se_half_step(source: Path) -> float:
     return float(se.step) / 2.0 if se.is_residual else 0.0
 
 
-__all__ = ["PRUNED_ASKED", "answer_reference", "prove_answers", "prove_splice"]
+__all__ = [
+    "PRUNED_ASKED", "UnstatedReferenceN", "answer_reference", "prove_answers", "prove_splice",
+    "source_walk_opener", "stated_reference_ns",
+]
