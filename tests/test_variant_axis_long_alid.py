@@ -193,7 +193,8 @@ _CPRA_AXIS_DIGESTS = {
 }
 
 
-@pytest.mark.parametrize(("given", "n_workers"), [("rows", 1), ("variants", 1), ("rows", 2)])
+@pytest.mark.parametrize(("given", "n_workers"),
+                         [("rows", 1), ("variants", 1), ("rows", 2), ("rows", 224)])
 def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
     tmp_path, given, n_workers, monkeypatch
 ):
@@ -204,7 +205,10 @@ def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
     zlib's, and the tabix index not at all; OGS-00009's real-data comparison is of raw
     bytes, those files included. #599: the dbSNP lookup, two keys a span here, runs on
     ``n_workers`` forked workers (on OGS-00011 it was 458 s of the splice's axis in one
-    process), and the files are the same."""
+    process), and the files are the same. Never on more workers than it has spans: a
+    splice's default is every CPU (224 on the IEU node), and a fixture's few keys forked
+    them all, one of which deadlocked the pool under load (#599 round 5)."""
+    from opengwasdb.build import ordered_pool
     from opengwasdb.variants import dbsnp_build
 
     monkeypatch.setattr(dbsnp_build, "_LOOKUP_ROWS", 2)
@@ -217,6 +221,14 @@ def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
         return real_lookup(self, cpras)
 
     monkeypatch.setattr(DbsnpRsids, "lookup", lookup)
+    forked: list[int] = []
+    real_fork_pool = ordered_pool.fork_pool
+
+    def fork_pool(workers: int) -> Any:
+        forked.append(workers)
+        return real_fork_pool(workers)
+
+    monkeypatch.setattr(ordered_pool, "fork_pool", fork_pool)
     long_keys = [key for key in _CPRA_KEYS if len(key.encode()) > ALID_WIDTH]
     assert len(long_keys) == 2 and long_keys[0][:ALID_WIDTH] == long_keys[1][:ALID_WIDTH]
     table = DbsnpRsids(study_dbsnp(primary_genome(tmp_path / "grch38.bytes")))
@@ -232,8 +244,12 @@ def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
         store, variants, {}, _SOURCE_CPRAS, series=CPRA_AXIS, dbsnp=BuildDbsnp(table, {}),
         n_workers=n_workers,
     )
-    assert len(_CPRA_KEYS) > 2 * 2, "several spans to look up"
-    assert len(set(looked_up_in.read_text().split())) == n_workers
+    spans = -(-len(_CPRA_KEYS) // 2)
+    assert 2 < spans < 224, "several spans to look up, fewer than the most workers"
+    # Which worker takes which span is the pool's: the forks requested are exact.
+    pids = set(looked_up_in.read_text().split())
+    assert forked == ([] if n_workers == 1 else [min(n_workers, spans)]), forked
+    assert pids == {str(os.getpid())} if n_workers == 1 else str(os.getpid()) not in pids
     written = {
         path.name: hashlib.sha256(
             gzip.decompress(path.read_bytes()) if path.suffix == ".gz" else path.read_bytes()

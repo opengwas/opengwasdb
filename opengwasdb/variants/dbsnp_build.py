@@ -224,12 +224,13 @@ class BuildDbsnp:
         several rsids named; the table refuses a disputed CPRA it does not name. The keys
         are looked up `_LOOKUP_ROWS` at a time on ``n_workers`` forked workers, which
         inherit the table and the keys (#599: 458 s of OGS-00011's 50M-row splice axis in
-        one process)."""
+        one process); never on more workers than there are spans to look up."""
         rsids = np.empty(len(cpras), dtype=dbsnp.RSID_DTYPE)
         named_by_lowest = 0
         spans = [(start, min(start + _LOOKUP_ROWS, len(cpras)))
                  for start in range(0, len(cpras), _LOOKUP_ROWS)]
-        found = ordered_map(_looked_up, spans, n_workers, shared=(self.table, cpras))
+        found = ordered_map(_looked_up, spans, max(1, min(n_workers, len(spans))),
+                            shared=(self.table, cpras))
         for (start, stop), (rsid, disputed) in zip(spans, found, strict=True):
             rsids[start:stop] = rsid
             named_by_lowest += disputed
