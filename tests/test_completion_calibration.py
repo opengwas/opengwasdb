@@ -3622,6 +3622,67 @@ def _assert_chromosomes_prepared_in_workers(store: Any, tmp_path: Path) -> None:
         assert prepared(2) == alone
     seen = {int(p.name) for p in pids.iterdir()}
     assert seen and os.getpid() not in seen, f"prepared in the parent: {seen}"
+    _assert_contracts_checked_in_workers(store, tmp_path)
+
+
+def _assert_contracts_checked_in_workers(store: Any, tmp_path: Path) -> None:
+    """A CPRA-native panel's block contracts are checked across the workers by their owner
+    (`ld_panel._require_contract`), never in the parent, each against the table its
+    preparation parsed from the verified bytes: every table parsed once. A block whose
+    files are not the block its manifest declares is refused at open all the same, by
+    name. The fix-6 review: the gate parsed EUR's 20.84 M table rows serially in the
+    parent, then the workers parsed each table again."""
+    import dataclasses
+    import functools
+    import json
+    from collections import Counter
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.completion import ld_panel
+    from opengwasdb.ld.build.cpra_panel import BlockSpan, generate_panel
+    from tests.test_cpra_panel_completion import _digest, _Rows
+
+    native = tmp_path / "native-panel"
+    generate_panel(_Rows(_digest(store.byte_genome)), [BlockSpan("1", 100_003, 100_010),
+                                                       BlockSpan("1", 100_011, 100_022)],
+                   native, ancestry="EUR")
+    manifest = native / "EUR" / "cpra_panel.json"
+    record = json.loads(manifest.read_text())
+    assert len(record["cpra_panel"]["blocks"]) == 2, "fixture: a native panel of two blocks"
+    at = dataclasses.replace(store, ld_dir=native)
+
+    def opened(workers: int) -> dict[str, list]:
+        with driver.open_harness(at, workers=workers) as harness:
+            return {b: harness.blocks.block(b).alids for b in harness.block_ids()}
+
+    alone = opened(1)
+    assert len(alone) == 2 and all(alone.values()), "fixture: two blocks with rows"
+    checked, parsed = tmp_path / "contracts-in", tmp_path / "tables-parsed"
+    checked.mkdir()
+    real_parse = ld_panel._read_cpra_table
+
+    def parse(path: Path, *args: Any) -> Any:
+        with open(parsed, "a", encoding="utf-8") as out:
+            out.write(f"{path.name}\n")
+        return real_parse(path, *args)
+
+    jobs.REAL["require_contract"] = ld_panel._require_contract
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(ld_panel, "_require_contract", functools.partial(
+            jobs.record_pid, str(checked), "require_contract"))
+        m.setattr(ld_panel, "_read_cpra_table", parse)
+        assert opened(2) == alone
+    seen = {int(f.name) for f in checked.iterdir()}
+    assert seen and os.getpid() not in seen, f"contracts checked in {seen}, the parent " \
+                                             f"{os.getpid()}"
+    tables = Counter(parsed.read_text(encoding="utf-8").split())
+    assert tables == {f"{b.split('/')[1]}.tsv": 1 for b in alone}, tables
+    name = sorted(alone)[1]
+    record["cpra_panel"]["blocks"][name]["n_variants"] += 1
+    manifest.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ld_panel.CpraPanelError, match=f"block {name} holds"):
+        opened(2)
 
 
 def _assert_each_cell_read_once(

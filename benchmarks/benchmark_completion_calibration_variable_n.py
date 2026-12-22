@@ -109,7 +109,7 @@ from benchmarks._variable_n_plan import (
 from benchmarks._variable_n_supervise import RunLimit, run_supervised
 from opengwasdb.admission.rules import minor_allele_frequencies, usable_frequencies
 from opengwasdb.build.ordered_pool import ordered_map
-from opengwasdb.completion import impute
+from opengwasdb.completion import impute, ld_panel
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
     REGION_CAP_BP,
@@ -491,14 +491,36 @@ class PanelBlocks:
 
     def load(self, chrom: str) -> tuple[dict[str, LDBlock], dict[str, frozenset[str]]]:
         """A chromosome's blocks as `cpra_blocks` prepares them, and the variants each cedes
-        to the next (`ceded_at_end`, over the whole chromosome as the planner does)."""
+        to the next (`ceded_at_end`, over the whole chromosome as the planner does). On a
+        CPRA-native panel each block's contract is checked here by its owner
+        (`ld_panel._require_contract`), on the table this preparation parsed from the
+        verified bytes: the gate's check, deferred to the process preparing it."""
         ld = Path(self.store.ld_dir)
         with open_panel_indel_reference(ld / self.store.ancestry) as indels:
             blocks = list(cpra_blocks(
                 None, ld, self.store.ancestry, chrom, self.genome.handle,
                 indel_reference=indels, panel=self.bound.opened,
             ))
+        opened = self.bound.opened
+        if opened.provenance is not None:
+            for b in blocks:
+                ld_panel._require_contract(opened.root, b.block_id, opened.provenance,
+                                           list(b.snp_ids))
         return {b.block_id: b for b in blocks}, dict(ceded_at_end(blocks))
+
+    def require_contracts(self) -> None:
+        """Refuse a block the gated panel's manifest declares that no preparation checked
+        (`load`): every block's contract is checked, as the gate checks them, before any
+        block is read for the release."""
+        opened = self.bound.opened
+        if opened.provenance is None:
+            return
+        held = {b for blocks, _ in self._chromosomes.values() for b in blocks}
+        missing = sorted(set(opened.provenance["blocks"]) - held)
+        if missing:
+            raise CpraPanelError(
+                f"{opened.root}: block {missing[0]} is declared but was never prepared, so "
+                f"its contract is unchecked ({len(missing)} block(s))")
 
     def prepare(self, block_ids: Iterable[str], workers: int) -> None:
         """The chromosomes of ``block_ids`` not yet prepared, prepared across ``workers``
@@ -1341,9 +1363,14 @@ def open_harness(
         )
         if genome is None:
             raise ValueError(f"{root}: the harness reads 0.4.0 releases only")
-        bound = bound_cpra_panel(store.ld_dir, store.ancestry, genome.handle)
+        bound = bound_cpra_panel(store.ld_dir, store.ancestry, genome.handle,
+                                 defer_contracts=True)
         stack.enter_context(bound_panel_inputs(bound.inputs))
         blocks = PanelBlocks(store, genome, bound)
+        # The gate's block contracts, checked across the workers as each chromosome is
+        # prepared (`PanelBlocks.load`), before anything else reads the panel.
+        blocks.prepare(blocks.block_ids(), workers)
+        blocks.require_contracts()
         found = _release_values(
             root, dense, analyses, hybrid, planned, derive, workers,
             lambda: block_rows(blocks, dense, blocks.block_ids(), workers))
