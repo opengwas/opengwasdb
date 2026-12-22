@@ -616,9 +616,21 @@ def checked_panel_version(
     than captured again (#599); a read recorded under the legacy version captures its own."""
     state = _eligible_panel_read_state(checkpoint_dir, ld_dir / ancestry, require_attestation)
     legacy = bool(state) and not state.startswith(_READING)
+    inputs = (bound if bound is not None and not legacy
+              else _captured_panel_inputs(ld_dir, ancestry, state, legacy=legacy, cpra=cpra))
+    if state and state not in (_VERIFIED, _READING + inputs.version, inputs.legacy_version):
+        raise changed_panel(ld_dir / ancestry)
+    return inputs
+
+
+def _captured_panel_inputs(
+    ld_dir: Path, ancestry: str, state: str, *, legacy: bool, cpra: bool
+) -> PanelInputs:
+    """The panel's inputs, captured now (`scan_panel_inputs`): a path lost since a read the
+    checkpoint records (``state``) is a changed panel; one lost before any is the missing
+    panel `check_panel_has_chromosomes` names."""
     try:
-        inputs = (bound if bound is not None and not legacy
-                  else scan_panel_inputs(ld_dir, ancestry, legacy=legacy, cpra=cpra))
+        return scan_panel_inputs(ld_dir, ancestry, legacy=legacy, cpra=cpra)
     except OSError as exc:
         if not panel_path_lost(exc):
             raise
@@ -626,9 +638,6 @@ def checked_panel_version(
             check_panel_has_chromosomes(ld_dir, ancestry)
             raise
         raise changed_panel(ld_dir / ancestry) from exc
-    if state and state not in (_VERIFIED, _READING + inputs.version, inputs.legacy_version):
-        raise changed_panel(ld_dir / ancestry)
-    return inputs
 
 
 def _panel_read_state(checkpoint_dir: Path) -> str:
