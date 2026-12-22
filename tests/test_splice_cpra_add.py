@@ -244,12 +244,18 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
     assert not destination.exists()
 
     unions = _spied_unions(monkeypatch)
+    genome_hashes = _spied_genome_hashes(monkeypatch, Path(references[1]))
     for mode in ([], ["--prove-only"]):
         unions.clear()
+        genome_hashes.clear()
         receipt = json.loads(_cli(*args, *mode))
         # The plan merges the CPRA union once a run; the axis writer and the names proof
         # take the plan's, never merging it again (#599).
         assert len(unions) == 1, (mode, unions)
+        # The splice hashes the Byte Genome's bytes once a run, verifying it; its stamp
+        # stands for that hash after, to the last check (#599: three 3.1 GB hashes a
+        # splice). `validate` verifies the genome it is handed for itself.
+        assert genome_hashes == ["verify", "validate"], (mode, genome_hashes)
         proof = receipt["proof"]["answer_proof"]
         assert proof["differences"] == proof["added"]["differences"] == 0
         assert proof["added"]["new_alids_asked"] == 1
@@ -390,6 +396,36 @@ def _spied_unions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         if hasattr(module, "cpra_union_rows"):
             monkeypatch.setattr(module, "cpra_union_rows", spied)
     return merged
+
+
+def _spied_genome_hashes(monkeypatch: pytest.MonkeyPatch, genome: Path) -> list[str]:
+    """Each hash of the Byte Genome's bytes while ``monkeypatch`` holds: a verification
+    (`ByteGenome`'s own pass; "validate" where `validate` asks it), or a whole-file
+    SHA-256 of it by the splice ("sha256")."""
+    import traceback
+
+    from ogquery.genome import ByteGenome
+
+    from opengwasdb.layouts.hybrid import splice_cpra
+
+    seen: list[str] = []
+    real_compute, real_sha = ByteGenome._compute, splice_cpra.compute_file_sha256
+
+    def compute(self: Any) -> Any:
+        if getattr(self, "_computed", None) is None:
+            callers = [frame.filename for frame in traceback.extract_stack()]
+            seen.append("validate" if any(f.endswith("store/convert.py") for f in callers)
+                        else "verify")
+        return real_compute(self)
+
+    def sha(path: str | Path, *args: object) -> object:
+        if Path(path).resolve() == genome.resolve():
+            seen.append("sha256")
+        return real_sha(path, *args)
+
+    monkeypatch.setattr(ByteGenome, "_compute", compute)
+    monkeypatch.setattr(splice_cpra, "compute_file_sha256", sha)
+    return seen
 
 
 def _prove_refuses_tampering(args: list[str], increment: Path, destination: Path) -> None:

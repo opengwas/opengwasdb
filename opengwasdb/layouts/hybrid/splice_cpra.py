@@ -127,6 +127,28 @@ def _merge_window(
                    for k in taken.tolist())
 
 
+#: Each reference file's SHA-256, by the `(path, size, mtime_ns)` stamp it was read under:
+#: a file is hashed once a run, and while its stamp stands the hash does (#599: the 3.1 GB
+#: Byte Genome was hashed three times a splice, ~11 min on OGS-00011). The dbSNP table's
+#: files stand on their receipt the same way (#536).
+_HASHED: dict[tuple[str, int, int], str] = {}
+
+
+def file_stamp(path: Path) -> tuple[str, int, int]:
+    """A file's `(path, size, mtime_ns)`: what `stamped_sha256` keys a hash by."""
+    stat = path.stat()
+    return str(path), stat.st_size, stat.st_mtime_ns
+
+
+def stamped_sha256(path: Path) -> str:
+    """The file's SHA-256: hashed once for each stamp it is read under, the same stamp's
+    hash after."""
+    stamp = file_stamp(Path(path))
+    if stamp not in _HASHED:
+        _HASHED[stamp] = compute_file_sha256(path)
+    return _HASHED[stamp]
+
+
 @dataclass(frozen=True)
 class CpraSpliceReferences:
     """The writer's naming resource and exact input bytes used by the final proof."""
@@ -137,9 +159,10 @@ class CpraSpliceReferences:
     digests: dict[str, str]
 
     def require_unchanged(self) -> None:
-        """Refuse a reference that changed while the release was staged or proven."""
+        """Refuse a reference that changed while the release was staged or proven: its
+        stamp moved and its bytes now hash otherwise (`stamped_sha256`)."""
         for name, path in self.files.items():
-            if not name.startswith("dbsnp/") and compute_file_sha256(path) != self.digests[name]:
+            if not name.startswith("dbsnp/") and stamped_sha256(path) != self.digests[name]:
                 raise dbsnp.DbsnpError(f"{path}: {name} changed during the splice")
         # The table's files: the receipt is checked again, not the bytes (#536).
         now = dbsnp_input_digests(self.naming.table)
@@ -161,7 +184,10 @@ def open_splice_references(
     if byte_genome is None or derived is None:
         raise dbsnp.DbsnpError("format 0.4.0 splice requires --byte-genome and --dbsnp together")
     genome_path = Path(byte_genome).resolve()
+    stamp = file_stamp(genome_path)
     digest, genome_sha256 = _verified_genome(manifest, genome_path)
+    # Verification hashed the bytes; the stamp they were read under stands for that hash.
+    _HASHED[stamp] = genome_sha256
     table = BuildDbsnp.open(
         Path(derived).resolve(), sequence_digest=digest,
         source_provenance=manifest.provenance,
@@ -181,7 +207,7 @@ def _splice_digests(files: Mapping[str, Path], table: BuildDbsnp) -> dict[str, s
     so `_require_declared_outputs` confirms the declared file set and nothing more. An edit
     that kept size and mtime is `validate-reference`'s to find (spec, residual risk)."""
     return {
-        **{name: compute_file_sha256(path) for name, path in files.items()
+        **{name: stamped_sha256(path) for name, path in files.items()
            if not name.startswith("dbsnp/")},
         **dbsnp_input_digests(table.table),
     }
