@@ -1460,7 +1460,10 @@ the protocol, at a committed engine revision. It records:
   at the selected Analyses' columns and the blocks' matched rows grouped by row of shards,
   each band read once for every block it holds, the bands split in contiguous runs over
   `--workers`. Where `plan` derives floors, the peaks of every Analysis come from the
-  floors' own read of z in the band pass, and nothing reads z for them again. Binding the content hashes the whole release twice
+  floors' own read of z in the band pass, and nothing reads z for them again. On
+  evaluation the Z this redraw reads of the blocks the plan fits (R, S, E) is kept, and
+  their fits' reader is served it (`_ServedZ`), so no fit reads a Z cell the redraw read.
+  Binding the content hashes the whole release twice
   (plan and evaluation), file by file over `--workers` forked processes, the digest the
   one process's. With the files in the page cache, OGS-00011 (149 GB) took 140 s in one
   process and 18.5 s over 16 workers; OGS-00032 10.5 and 2.3 s; OGS-00033 15.1 and 2.8 s

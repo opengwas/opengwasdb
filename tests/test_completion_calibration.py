@@ -3627,20 +3627,24 @@ def _assert_chromosomes_prepared_in_workers(store: Any, tmp_path: Path) -> None:
 def _assert_each_cell_read_once(
     store: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`evaluate` and `zscale` read each block's eigensystem once, and its Z, SE and EAF
-    cells once, at its matched rows and the Analyses its fits name, whatever the rules,
-    schemes, production counts and scales that fit it: the planes' elements are counted
-    as zarr returns them, against those cells. On ``store`` with its block split in two,
+    """`evaluate` and `zscale`, each through its Store job (`evaluate_planned_store`,
+    `zscale_planned_store`: the plan verified, then the fits), read each block's eigensystem
+    once, and each of its selected cells once in each of Z, SE and EAF: its matched rows at
+    the Analyses its fits name, whatever the rules, schemes, production counts and scales
+    that fit it, the plan's redrawn peaks included, and no Z cell twice. Cells are counted
+    by plane as each plane reads them (its cross read), and zarr's elements must be no
+    more; SE and EAF are read nowhere else. On ``store`` with its block split in two,
     `flat` unselected, one random block R and the other both the extension E and `lown`'s
-    signal block S: the extension reads only the columns S did not. The reviews counted 5
-    and 4 reads of the random block; then E's block read again in the extension, and 21
-    extra Z cells read past the count of `inspect` calls. Over two workers, each command
-    gives the one process's result."""
+    signal block S. The reviews counted 5 and 4 reads of the random block; then E's block
+    read again in the extension; then the redraw's peaks reading the fits' Z again, 21 Z
+    cells against 14 for `evaluate` and 11 against 4 for `zscale`. Over two workers, each
+    command gives the one process's result."""
     import dataclasses
     import functools
     from collections import Counter
 
     import zarr
+    from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
 
     import tests.supervised_jobs as jobs
     from benchmarks import benchmark_completion_calibration_variable_n as driver
@@ -3672,37 +3676,66 @@ def _assert_each_cell_read_once(
             loads[block.block_id] += 1
             return real_load(block, *args)
 
-        def evaluate() -> dict:
-            return driver.evaluate_store(harness, entry, protocol.tolerances,
-                                         seed=protocol.seed, inputs_approved=True,
-                                         extension_blocks=protocol.extension_blocks)
+        rev = driver.engine_revision()
 
-        def zscale() -> dict:
-            return driver.gate_sensitivity(harness, entry["analyses"], blocks["R"],
-                                           [0.5, 1.0, 1.83, 3.0])
+        def evaluate(workers: int = 1) -> dict:
+            return driver.evaluate_planned_store(entry, protocol, rev, workers)
 
+        def zscale(workers: int = 1) -> dict:
+            return driver.zscale_planned_store(entry, protocol, rev, [0.5, 1.0, 1.83, 3.0],
+                                               workers)
+
+        matched = {b: driver._match_source_rows(
+            source, harness._chromosome("1")[0][b].alids)[1] for b in harness.block_ids()}
         (r,), (e,) = blocks["R"], blocks["E"]
-        expected = {"evaluate": 2 * rows[r] + 2 * rows[e], "zscale": 2 * rows[r]}
+        selected = [harness.analysis_index(a) for a in ("lown", "even")]
+        fitted = {"evaluate": (r, e), "zscale": (r,)}
+        cells: Counter[tuple[str, int, int]] = Counter()
+
+        def crossed(plane: str, real: Any) -> Any:
+            def read(self: Any, rows: Any, cols: Any, *args: Any, **kwargs: Any) -> Any:
+                cells.update((plane, int(row), int(c)) for row in np.asarray(rows).tolist()
+                             for c in np.asarray(cols).tolist())
+                return real(self, rows, cols, *args, **kwargs)
+            return read
+
+        reads = {(DenseZPlane, "block"): "z", (DenseSePlane, "block"): "se",
+                 (DenseEafPlane, "read_block"): "eaf"}
+
         once: dict[str, dict] = {}
+        twice: list[str] = []
         for name, command in (("evaluate", evaluate), ("zscale", zscale)):
             loads.clear()
+            cells.clear()
             with pytest.MonkeyPatch.context() as m, element_reads(m) as counts:
                 m.setattr(driver, "_capped_eigensystem", counted_load)
+                for (kind, method), plane in reads.items():
+                    m.setattr(kind, method, crossed(plane, getattr(kind, method)))
                 once[name] = command()
-            read = {plane: counts[key] for plane, key in planes.items()}
-            assert read == dict.fromkeys(planes, expected[name]), (name, read, expected[name])
+            want = {(int(row), c) for b in fitted[name] for row in matched[b] for c in selected}
+            for plane in ("z", "se", "eaf"):
+                assert counts[planes[plane]] == sum(
+                    n for key, n in cells.items() if key[0] == plane), (name, plane, "escaped")
+                got = {cell: cells[(plane, *cell)] for cell in want}
+                over = {key: n for key, n in cells.items() if key[0] == plane and n > 1}
+                if set(got.values()) != {1} or over:
+                    total = sum(n for (p, *_), n in cells.items() if p == plane)
+                    twice.append(f"{name} {plane}: {total} reads, {len(want)} fit cells")
+                if plane != "z":  # read nowhere but the fits' cells
+                    read = {(row, c) for p, row, c in cells if p == plane}
+                    assert read == want, (name, plane, sorted(read - want))
             assert set(loads.values()) == {1}, (name, dict(loads))
+        assert not twice, twice
         assert once["evaluate"]["extension"]["used"] is True, "fixture: the extension runs"
         # The fix-6 review: each run's targets were assembled in the parent, one target at
         # a time; they are assembled in the run's own worker.
-        harness.workers = 2
         assembled = tmp_path / "assembled-in"
         assembled.mkdir()
         jobs.REAL["target_rows"] = driver.target_rows
         with pytest.MonkeyPatch.context() as m:
             m.setattr(driver, "target_rows", functools.partial(
                 jobs.record_pid, str(assembled), "target_rows"))
-            assert evaluate() == once["evaluate"] and zscale() == once["zscale"], \
+            assert evaluate(2) == once["evaluate"] and zscale(2) == once["zscale"], \
                 "over workers"
         at = {int(f.name) for f in assembled.iterdir()}
         assert at and os.getpid() not in at, f"targets assembled in {at}, the parent " \

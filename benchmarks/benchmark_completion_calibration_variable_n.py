@@ -259,6 +259,10 @@ class Harness:
         #: By block, each Analysis's peak |z| there where the plan's floors were derived,
         #: from the floors' own read of `z` (`release_values`): what `observed_peaks` gives.
         self.peak_table: dict[str, BlockPeaks] | None = None
+        #: The blocks a plan fits (`_verified`), whose Z the redraw's peaks read is kept
+        #: (`kept_z`, by block) and served to their fits (`_ServedZ`), never read again.
+        self.keep_z: frozenset[str] = frozenset()
+        self.kept_z: dict[str, _KeptZ] = {}
         #: Processes a pass over the release splits across (`plan --workers`).
         self.workers = workers
         #: Each Analysis's largest stored N over both components, by ``analysis_index``.
@@ -383,8 +387,10 @@ class Harness:
         if table is not None and all(b in table for b in block_ids):
             found = {b: table[b].at(list(index.values())) for b in block_ids}
         else:
-            found = read_peaks(self, list(block_ids),
-                               np.asarray(list(index.values()), dtype=np.int64))
+            found, kept = read_peaks(self, list(block_ids),
+                                     np.asarray(list(index.values()), dtype=np.int64),
+                                     self.keep_z)
+            self.kept_z.update(kept)
         peaks: dict[str, dict[str, float]] = {a: {} for a in analysis_ids}
         for block_id in block_ids:
             for analysis_id, peak in zip(index, found[block_id].peaks(), strict=True):
@@ -598,6 +604,54 @@ class _BlockObserved:
 
 
 @dataclass(frozen=True)
+class _KeptZ:
+    """A block's decoded Z at its rows (sorted) and ``columns`` (sorted), rows by columns,
+    as the redraw's peaks read it (`_band_peaks`): served to its fits (`_ServedZ`)."""
+
+    rows: np.ndarray
+    columns: np.ndarray
+    z: np.ndarray
+
+
+class _ServedZ:
+    """The Z plane (`DenseZPlane`) a fit's reader reads through: a cross read's cells
+    ``kept`` holds given as kept, the rest read from ``plane``, so the reader's own decode
+    and judgement (`inspect`) run unchanged on Z read once."""
+
+    def __init__(self, plane: Any, kept: _KeptZ) -> None:
+        self._plane, self._kept = plane, kept
+
+    def __getattr__(self, name: str) -> Any:  # every other read, the plane's own
+        return getattr(self._plane, name)
+
+    def block(self, row_indices: Sequence[int], col_indices: Sequence[int]) -> np.ndarray:
+        kept = self._kept
+        rows = np.asarray(row_indices, dtype=np.int64)
+        cols = np.asarray(col_indices, dtype=np.int64)
+        at = np.minimum(np.searchsorted(kept.rows, rows), len(kept.rows) - 1)
+        held = np.isin(cols, kept.columns)
+        if not len(kept.rows) or not np.array_equal(kept.rows[at], rows) or not held.any():
+            return np.asarray(self._plane.block(row_indices, col_indices))
+        out = np.empty((len(rows), len(cols)), dtype=kept.z.dtype)
+        out[:, held] = kept.z[np.ix_(at, np.searchsorted(kept.columns, cols[held]))]
+        if not held.all():
+            out[:, ~held] = self._plane.block(rows.tolist(), cols[~held].tolist())
+        return out
+
+
+def _inspected(reader: DenseGridReader, cells: Cells, kept: _KeptZ | None) -> Any:
+    """``reader``'s `inspect` of ``cells``, its Z served from ``kept`` where held."""
+    if kept is None:
+        return reader.inspect(cells, expect_spaces=reader.spaces)
+    plane = reader._z
+    setattr(reader, "_z", _ServedZ(plane, kept))  # noqa: B010
+    try:
+        return reader.inspect(cells, expect_spaces=reader.spaces)
+    finally:
+        setattr(reader, "_z", plane)  # noqa: B010
+
+
+@dataclass(frozen=True)
 class _LoadedBlock:
     eigensystem: tuple[np.ndarray, np.ndarray]
     observed: _BlockObserved
@@ -617,19 +671,22 @@ def _source(dense: Path) -> tuple[Any, DenseGridReader]:
     return _SOURCES[key]
 
 
-def _read_observed(dense: Path, alids: list[str | None], analyses: list[int]) -> _BlockObserved:
+def _read_observed(
+    dense: Path, alids: list[str | None], analyses: list[int], kept: _KeptZ | None = None
+) -> _BlockObserved:
     """``analyses``' observed Z and SE at a block's rows, read as production's reader reads
     every Analysis's (`_make_reader`: the rows `_match_source_rows` matches, the cells
-    unjudged through `inspect`), and their stored N from the source's `n` grid as
-    `_block_sample_sizes` reads it, at their columns alone."""
+    unjudged through `inspect`), its Z served from ``kept`` where the redraw kept it, and
+    their stored N from the source's `n` grid as `_block_sample_sizes` reads it, at their
+    columns alone."""
     store, reader = _source(dense)
     local, matched = _match_source_rows(store, alids)
     columns = np.asarray(analyses, dtype=np.int64)
     z = np.full((len(alids), len(columns)), np.nan, dtype=np.float64)
     se = np.full((len(alids), len(columns)), np.nan, dtype=np.float64)
     if local and len(columns):
-        cells = reader.inspect(Cells.cross(np.asarray(matched, dtype=np.int64), columns),
-                               expect_spaces=reader.spaces)
+        cells = _inspected(reader, Cells.cross(np.asarray(matched, dtype=np.int64), columns),
+                           kept)
         # Cross reads come Analysis-major: each column's rows in turn.
         z[local, :] = np.asarray(cells.z).reshape(len(columns), len(matched)).T
         se[local, :] = np.asarray(cells.se).reshape(len(columns), len(matched)).T
@@ -681,6 +738,7 @@ def _fit_block(
     blocks, ceded = harness._chromosome(block_id.split("/", 1)[0])
     block = blocks[block_id]
     analyses = sorted({harness.analysis_index(a) for f in fits for a in f.analysis_ids})
+    kept = harness.kept_z.get(block_id)
     if prior is None:
         try:
             eigensystem = _capped_eigensystem(block, harness.store.thresh,
@@ -691,12 +749,12 @@ def _fit_block(
             raise ValueError(f"LD block {block_id}: its eigensystem did not load ({exc}); "
                              "its pairs would drop out of every denominator") from exc
         loaded = _LoadedBlock(eigensystem,
-                              _read_observed(harness.dense, block.alids, analyses))
+                              _read_observed(harness.dense, block.alids, analyses, kept))
     else:
         lacking = [ai for ai in analyses if ai not in prior.observed.columns]
         loaded = prior if not lacking else _LoadedBlock(
             prior.eigensystem, prior.observed.with_columns(
-                _read_observed(harness.dense, block.alids, lacking)))
+                _read_observed(harness.dense, block.alids, lacking, kept)))
     gone = ceded.get(block_id, frozenset())
     runs = [harness._run(block, gone, [harness.analysis_index(a) for a in f.analysis_ids],
                          f.rule, f.scheme, f.z_scale, loaded) for f in fits]
@@ -1370,35 +1428,54 @@ def by_band(
 
 
 def read_peaks(
-    harness: Harness, block_ids: list[str], columns: np.ndarray
-) -> dict[str, BlockPeaks]:
+    harness: Harness, block_ids: list[str], columns: np.ndarray,
+    keep: Collection[str] = frozenset(),
+) -> tuple[dict[str, BlockPeaks], dict[str, _KeptZ]]:
     """Each block's peaks at ``columns``: its rows grouped by the grid's shard rows
     (`by_band`), each band's `z` read once at the rows any block takes of it
     (`_band_peaks`), the bands split across the harness's workers in contiguous runs and
-    each block's bands joined. A block with no row has none."""
+    each block's bands joined. A block with no row has none. The Z read of each block of
+    ``keep`` is handed back too (`_KeptZ`), so its fits need not read it again."""
     store, _ = _z_reader(harness.dense)
     band = _shard_shape(store.arrays(mode="r")["z"])[0]
     bands = sorted(by_band(harness.block_rows(block_ids), band).items())
     runs = _contiguous_runs(bands, 4 * harness.workers)
-    found = _joined(ordered_map(_band_peaks, runs, harness.workers,
-                                shared=(harness.dense, columns)))
-    return {b: found.get(b, BlockPeaks.none(len(columns))) for b in block_ids}
+    parts = list(ordered_map(_band_peaks, runs, harness.workers,
+                             shared=(harness.dense, columns, frozenset(keep))))
+    found = _joined([(b, peaks) for b, peaks, _ in part] for part in parts)
+    pieces: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for part in parts:
+        for b, _, piece in part:
+            if piece is not None:
+                pieces.setdefault(b, []).append(piece)
+    order = np.argsort(columns, kind="stable")
+    kept = {}
+    for b, held in pieces.items():
+        rows = np.concatenate([r for r, _ in held])
+        z = np.concatenate([v for _, v in held], axis=1).T  # rows by columns
+        by_row = np.argsort(rows, kind="stable")
+        kept[b] = _KeptZ(rows[by_row], columns[order], z[np.ix_(by_row, order)])
+    return {b: found.get(b, BlockPeaks.none(len(columns))) for b in block_ids}, kept
 
 
 def _band_peaks(
-    shared: tuple[Path, np.ndarray],
+    shared: tuple[Path, np.ndarray, frozenset[str]],
     bands: Sequence[tuple[int, list[tuple[str, np.ndarray]]]],
-) -> list[tuple[str, BlockPeaks]]:
+) -> list[tuple[str, BlockPeaks, tuple[np.ndarray, np.ndarray] | None]]:
     """Each band's |z| read once, of the `z` plane alone (`DenseGridReader.z`) at the
-    ``columns`` and every row a block takes of the band, and each block's peaks there."""
-    dense, columns = shared
+    ``columns`` and every row a block takes of the band, and each block's peaks there,
+    with the Z read of each block of ``keep`` (its rows, and columns by rows)."""
+    dense, columns, keep = shared
     _, reader = _z_reader(dense)
     out = []
     for _, pieces in bands:
         rows = np.unique(np.concatenate([r for _, r in pieces]))
-        z = np.abs(reader.z(Cells.cross(rows, columns), expect_spaces=reader.spaces)
-                   .reshape(len(columns), len(rows)))
-        out += [(b, BlockPeaks.of(z[:, np.searchsorted(rows, r)], axis=1)) for b, r in pieces]
+        z = reader.z(Cells.cross(rows, columns), expect_spaces=reader.spaces).reshape(
+            len(columns), len(rows))
+        for b, r in pieces:
+            mine = z[:, np.searchsorted(rows, r)]
+            out.append((b, BlockPeaks.of(np.abs(mine), axis=1),
+                        (r, mine) if b in keep else None))
     return out
 
 
@@ -3303,6 +3380,10 @@ def _verified(
     rule = protocol.stores[label]
     with open_harness(_store_input(label, entry, rule), planned=entry,
                       derive=False, workers=workers) as harness:
+        # The redraw's peaks keep the Z of the blocks the plan fits, for their fits.
+        blocks = entry["blocks"]
+        harness.keep_z = frozenset([*blocks["R"], *blocks["E"],
+                                    *(b for bs in blocks["S"].values() for b in bs)])
         verify_store(harness, entry, rule, protocol, _store_no(protocol, label))
         harness.min_eligible = protocol.min_eligible
         yield harness
