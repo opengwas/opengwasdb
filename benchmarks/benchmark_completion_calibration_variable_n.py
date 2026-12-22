@@ -48,9 +48,12 @@ from ogquery.associations.record import classify as classify_associations
 from ogquery.encoding.codec import (
     EAF_BASELINE,
     EAF_REFERENCE,
+    SE_COEFFICIENTS,
     EafExceptionTable,
+    SeExceptionTable,
     SparseExactTable,
     StoreDecoder,
+    positions_flat,
 )
 from ogquery.encoding.planes import RaggedEafPlane
 
@@ -841,7 +844,7 @@ def _overflow_share(
             _add_codes(largest, np.asarray(plane[start:end]), analyses, starts,
                        f"{root}: data.zarr/ragged/n, cells {start}-")
         if bands is not None and floors is not None:
-            z, eaf = bands.read(start, end)
+            z, eaf = bands.read(start, end, analyses, starts)
             f = np.where(np.isnan(z), np.nan, np.asarray(eaf, dtype=np.float64))
             with np.errstate(invalid="ignore"):
                 maf = np.where(usable_frequencies(f), minor_allele_frequencies(f), np.inf)
@@ -941,7 +944,10 @@ class _OverflowBands:
     needs: `z` and `se` (the owner's `classify`; a band holding any invalid cell, a partial
     one among them, is refused by the owner, `Inspection.associations`), and `eaf` through
     the owner's plane (`RaggedEafPlane`, its baseline and exception table held, not read
-    again from the store), each band read once."""
+    again from the store), each band read once. `se` is decoded by the owner's codec
+    (`StoreDecoder.decode_se`, as `RaggedSePlane.slice` decodes it) given each cell's
+    Analysis from the band's spans, and given none where the SE is literal float16, which
+    reads none: never one built per cell from the offsets."""
 
     def __init__(self, root: str, baseline: np.ndarray | None,
                  exceptions: SparseExactTable | None) -> None:
@@ -964,15 +970,26 @@ class _OverflowBands:
             reference=group[EAF_REFERENCE] if EAF_REFERENCE in group else None,
             group=group,
         )
+        self.se = group["se"]
+        self.residual_se = manifest.encoding.se.is_residual
+        self.se_codec = StoreDecoder(manifest.encoding,
+                                     se_exceptions=SeExceptionTable.open(group))
+        self.coefficients = (np.asarray(group[SE_COEFFICIENTS][:], dtype=np.float32)
+                             if self.residual_se else np.empty((0, 2)))
 
-    def read(self, start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+    def read(self, start: int, stop: int, analyses: np.ndarray,
+             starts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The cells ``[start, stop)``'s Z and EAF, refused as the owner refuses an invalid
         cell."""
-        csr = self.reader.structure
         positions = Cells.positions(np.arange(start, stop, dtype=np.int64))
         z = self.reader.z(positions, expect_spaces=self.reader.spaces)
         eaf = self.eaf.read_slice(start, stop).values
-        se = csr.se_slice(start, stop, eaf=eaf)
+        cells = (np.repeat(analyses, np.diff(np.append(starts, stop - start)))
+                 if self.residual_se else np.empty(0, dtype=np.int64))
+        se = self.se_codec.decode_se(
+            np.asarray(self.se[start:stop]), eaf=np.asarray(eaf, dtype=np.float32),
+            analysis_index=cells, coefficients=self.coefficients,
+            positions=positions_flat(start))
         if np.any(classify_associations(z, se) > State.IMPUTED):
             # The owner's refusal, naming each invalid cell as `sequence_floors` does.
             self.reader.inspect(positions, expect_spaces=self.reader.spaces).associations(

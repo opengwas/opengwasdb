@@ -639,6 +639,69 @@ def _assert_overflow_reduced_by_analysis_span(
     assert across[:2] == (floors, largest), "over workers"
 
 
+def _assert_overflow_se_indexed_by_span(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fix-6 review: the Overflow's SE decode built every cell's Analysis index
+    (`RaggedSePlane.slice`, 2.735 B on EUR) though literal float16 SE never reads one. A
+    float16 Overflow's decode is given none; a residual one's are its band's Analysis spans,
+    each cell's the owner's (its offsets), and both answers are still the owners'."""
+    import functools
+    import json
+    from unittest import mock
+
+    from ogquery.encoding.codec import StoreDecoder
+    from ogquery.encoding.planes import RaggedSePlane
+
+    import opengwasdb.encoding.se as se_module
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.store.observed_maf_floor import ObservedMafFloors, sequence_floors
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.associations import CsrReader
+    from opengwasdb.store_reader.hybrid import dense_component_path
+
+    # The owner's choice, each candidate charged its own cost (residual) or float16's.
+    with mock.patch.object(se_module, "_charged_jointly",
+                           lambda dense, overflow, *, joint_float, **_: joint_float):
+        literal, _ = _hybrid_study(tmp_path / "literal-se", genome, monkeypatch,
+                                   crossover=True, rare_overflow=True)
+    with mock.patch.object(se_module, "_charged_jointly",
+                           lambda dense, overflow, **_: dense + overflow):
+        residual, _ = _hybrid_study(tmp_path / "residual-se", genome, monkeypatch,
+                                    crossover=True, rare_overflow=True)
+    for root, kind in ((literal, "float16"), (residual, "int8_residual")):
+        assert json.loads((root / "manifest.json").read_text())["encoding"]["se"]["kind"] \
+            == kind, f"fixture: {kind} SE"
+        ids = [a.analysis_id for a in driver.read_analysis_records(
+            open_store(dense_component_path(root)).analyses_path)]
+        given: list[np.ndarray] = []
+        per_cell: list[int] = []
+        real_decode, real_index = StoreDecoder.decode_se, RaggedSePlane._analysis_indices
+
+        def decode(self: Any, raw: Any, *, analysis_index: Any, _real: Any = real_decode,
+                   _given: list = given, **kwargs: Any) -> Any:
+            _given.append(np.array(analysis_index))
+            return _real(self, raw, analysis_index=analysis_index, **kwargs)
+
+        def indexed(self: Any, positions: Any, _real: Any = real_index,
+                    _per_cell: list = per_cell) -> Any:
+            _per_cell.append(len(positions))
+            return _real(self, positions)
+
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(StoreDecoder, "decode_se", decode)
+            m.setattr(RaggedSePlane, "_analysis_indices", indexed)
+            shares = [driver._overflow_share(str(root), tuple(ids), True, k, 2)
+                      for k in range(2)]
+        assert given and not per_cell, f"{kind}: {sum(per_cell)} cells indexed by the plane"
+        offsets = np.asarray(CsrReader.open(root, requires_mask=False).structure.offsets)
+        owner = np.searchsorted(offsets[1:], np.arange(offsets[-1]), side="right")
+        assert np.array_equal(np.concatenate(given), owner if kind == "int8_residual"
+                              else owner[:0]), kind
+        assert functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares]) == (
+            sequence_floors(CsrReader.open(root, requires_mask=False), ids)), kind
+
+
 def _assert_derives_production_s_floors(
     genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -695,6 +758,7 @@ def _assert_derives_production_s_floors(
             _assert_peaks_came_from_the_floors_z(h, [a.analysis_id for a in h.analyses])
         _assert_grid_shares_are_grid_floors(tmp_path)
     _assert_overflow_shares_read_each_plane_once(older, ids, tmp_path)
+    _assert_overflow_se_indexed_by_span(genome, tmp_path, monkeypatch)
     _assert_overflow_reduced_by_analysis_span(genome, tmp_path, monkeypatch)
     assert entry["floors"]["source"] == "derived"
     assert dict(entry["floors"]["values"]) == applied
