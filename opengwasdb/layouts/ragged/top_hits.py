@@ -4,6 +4,8 @@ Top-Hit Index module (`opengwasdb.top_hits`), which owns the format."""
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +16,7 @@ from opengwasdb.store.arrays import (
     R2_PRED,
     open_group_for_write,
 )
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store_reader import stats as reader_stats
 from opengwasdb.store_reader.csr import RaggedCSRReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
@@ -27,6 +30,13 @@ log = logging.getLogger(__name__)
 #: its cells (int32) -- about 11 bytes a cell -- so 2**21 is roughly a 25 MiB
 #: working set whatever the component's cell count (issue #233).
 DEFAULT_TOP_HIT_SCAN_CELLS = 1 << 21
+
+#: The slices one band of the scan reads in a worker (#599 review): 32 slices, 67 million
+#: cells, a band of each of a sequence's 200-million-cell shards' worth of bands.
+_SLICES_A_BAND = 32
+#: What a band's candidates take of the parent, at most, a slice: a real component's
+#: candidates are a tiny fraction of its cells (`_collect_ragged_candidates`).
+_CANDIDATE_BYTES_A_SLICE = 4 * 1024**2
 
 #: The dtype each candidate array is gathered as. One table, so an optional
 #: array (`imputed` or a 0.4.0 completion's `r2_pred`, `eaf`) cannot acquire a
@@ -109,13 +119,19 @@ def _collect_ragged_candidates(
     csr: RaggedCSRReader,
     thresholds: tuple[float, ...],
     slice_cells: int,
+    *,
+    n_workers: int = 1,
+    reopen: Callable[[], RaggedCSRReader] | None = None,
 ) -> tuple[dict[str, np.ndarray], int]:
     """Every cell clearing the loosest tier, gathered slice by slice.
 
     The component is never decoded whole. Each slice contributes only the cells
     whose decoded ``|z|`` clears ``top_hits.z_critical(max(thresholds))`` -- a tiny
     fraction of a real component -- and the downstream tier write sorts that
-    candidate set, not a plane (issue #233).
+    candidate set, not a plane (issue #233). The slices run in bands of
+    `_SLICES_A_BAND` across ``n_workers`` forked workers (`banded_pass`, #599 review),
+    each opening its own reader (``reopen``); the parent takes the bands' candidates in
+    band order, so the set, and its order, is the serial scan's.
 
     Analysis indices come from the CSR offsets (``_slice_analysis_indices``),
     and the optional ``imputed``/``eaf`` columns are gathered only for the cells
@@ -126,35 +142,60 @@ def _collect_ragged_candidates(
     total = csr.sequence_length
     offsets = csr.offsets
     n_analyses = len(offsets) - 1
-    loosest = reader_stats.z_critical(max(thresholds))
-    # The tier copies the component's mask under its own name (the reader's): `r2_pred`, the
-    # codes as stored, for a 0.4.0 completion (spec §15.1); `imputed` for a 0.3.x one.
-    mask = csr.mask_name
-    has_eaf = csr.can_report_frequencies
-
-    parts: dict[str, list[np.ndarray]] = {
-        "variant_index": [],
-        "analysis_index": [],
-        "z": [],
-        "se": [],
-    }
-    if mask is not None:
-        parts[mask] = []
-    if has_eaf:
-        parts["eaf"] = []
-
-    step = max(1, int(slice_cells))
-    for lo in range(0, total, step):
-        slice_columns = _gather_slice_candidates(
-            csr, offsets, lo, min(lo + step, total), loosest, mask, has_eaf
-        )
-        if slice_columns is None:
-            continue
-        for name, values in slice_columns.items():
-            parts[name].append(values)
-
+    scan = _CandidateScan(csr, thresholds, max(1, int(slice_cells)), reopen)
+    parts: dict[str, list[np.ndarray]] = {name: [] for name in scan.columns}
+    band = scan.step * max(1, int(_SLICES_A_BAND))
+    bands = [(lo, min(lo + band, total)) for lo in range(0, total, band)]
+    for found in banded_pass(
+        scan, bands, n_workers, what="the Ragged Top-Hit scan",
+        band_bytes=_SCAN_BYTES_A_CELL * scan.step,
+        result_bytes=_CANDIDATE_BYTES_A_SLICE * max(1, int(_SLICES_A_BAND)),
+    ):
+        for name, values in found.items():
+            parts[name].extend(values)
     columns = _concat_candidate_parts(parts)
     return columns, n_analyses
+
+
+#: A slice's working set a cell: its decoded ``z``, the keep mask and the Analysis indices
+#: (about 11 bytes, `DEFAULT_TOP_HIT_SCAN_CELLS`), and the decode's own copies.
+_SCAN_BYTES_A_CELL = 32
+
+
+class _CandidateScan(OpensOnce):
+    """A band of the Top-Hit scan: its slices' candidates, the reader opened once in each
+    process that runs it (the parent's, in the parent; a forked worker's own)."""
+
+    def __init__(self, csr: RaggedCSRReader, thresholds: tuple[float, ...], step: int,
+                 reopen: Callable[[], RaggedCSRReader] | None) -> None:
+        self.held = (os.getpid(), csr)
+        self.reopen = reopen
+        self.offsets = csr.offsets
+        self.loosest = reader_stats.z_critical(max(thresholds))
+        # The tier copies the component's mask under its own name (the reader's): `r2_pred`,
+        # the codes as stored, for a 0.4.0 completion (spec §15.1); `imputed` for a 0.3.x one.
+        self.mask = csr.mask_name
+        self.has_eaf = csr.can_report_frequencies
+        self.step = step
+        self.columns = ["variant_index", "analysis_index", "z", "se",
+                        *([self.mask] if self.mask is not None else []),
+                        *(["eaf"] if self.has_eaf else [])]
+
+    def band(self, lo: int, hi: int) -> dict[str, list[np.ndarray]]:
+        pid, held = self.held
+        if pid != os.getpid() and self.reopen is None:
+            raise RuntimeError("a Top-Hit scan band in a worker needs a reader of its own")
+        csr: RaggedCSRReader = self.opened(
+            lambda: held if pid == os.getpid() or self.reopen is None else self.reopen())
+        parts: dict[str, list[np.ndarray]] = {name: [] for name in self.columns}
+        for start in range(lo, hi, self.step):
+            found = _gather_slice_candidates(
+                csr, self.offsets, start, min(start + self.step, hi), self.loosest,
+                self.mask, self.has_eaf)
+            if found is not None:
+                for name, values in found.items():
+                    parts[name].append(values)
+        return parts
 
 
 def build_ragged_top_hit_indexes(
@@ -181,19 +222,20 @@ def build_ragged_top_hit_indexes(
     tier, and the tier write below sorts that candidate set. Analysis indices
     are derived from the CSR offsets rather than by searching a materialised
     position range. Each step logs its start and elapsed time (issue #221).
-    ``n_workers`` is accepted for a uniform build surface but the pass is left
-    serial: the slices feed one candidate sort and are I/O-bound, not
-    CPU-bound (see issue #221's profiling note).
+    The slices run in bands across ``n_workers`` forked workers (#599 review): a real
+    Hybrid's Overflow, 881 million cells, took 6 min 39 s scanned in one process.
     """
     store_path = Path(store_path)
     log.info(
-        "Ragged top-hit index: scanning CSR in slices (n_workers=%d, serial, slice_cells=%d)",
+        "Ragged top-hit index: scanning CSR in slices (n_workers=%d, slice_cells=%d)",
         n_workers,
         slice_cells,
     )
     csr = RaggedCSRReader(store_path, encoding, identity=identity)
     with log_phase(log, "Ragged top-hit scan"):
-        columns, n_analyses = _collect_ragged_candidates(csr, thresholds, slice_cells)
+        columns, n_analyses = _collect_ragged_candidates(
+            csr, thresholds, slice_cells, n_workers=n_workers,
+            reopen=lambda: RaggedCSRReader(store_path, encoding, identity=identity))
 
     root = open_group_for_write(store_path / "data.zarr", "a")
     top_hits.write_index(root, columns, thresholds, n_analyses)

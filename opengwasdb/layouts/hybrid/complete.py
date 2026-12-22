@@ -707,6 +707,7 @@ def _completed_hybrid(
         staged, run.src_manifest, run.options.release_id,
         _root_analyses(src, analyses, written.left_out), axis, overflow, written,
         remove=Path.unlink if fin is None else partial(fin.set_aside, "hybrid"),
+        n_workers=run.options.n_workers,
     )
     # The skips the crossovers left: one over a skipped cell takes it off (`_unskipped`).
     n_below_floor = None if dense.n_below_floor is None else below_floor_total(analyses)
@@ -1864,9 +1865,12 @@ def _finalize_completed_hybrid(
     overflow: _SourceOverflow,
     written: _OverflowWrite,
     remove: Callable[[Path], None] = Path.unlink,
+    *,
+    n_workers: int = 1,
 ) -> None:
     """Write the reference-completed Hybrid manifest, the overflow top-hit
-    index, and the shared analyses.tsv rollup over both components. The Dense copies are
+    index (its scan across ``n_workers``), and the shared analyses.tsv rollup over both
+    components. The Dense copies are
     taken away by ``remove`` (set aside under a finalisation record, #594)."""
     # The manifest precedes analyses.tsv: overview.html reads manifest.json
     # fresh from output_path for its header (ADR 0032).
@@ -1890,7 +1894,8 @@ def _finalize_completed_hybrid(
         written=written,
     )
 
-    build_ragged_top_hit_indexes(staged.path, encoding=src_manifest.encoding)
+    build_ragged_top_hit_indexes(
+        staged.path, encoding=src_manifest.encoding, n_workers=n_workers)
     # Dense Component counts already live on `analyses` (read back from
     # complete_dense_store's already-completed output); add the Ragged
     # Overflow Component's counts on top -- the two partition an Analysis's

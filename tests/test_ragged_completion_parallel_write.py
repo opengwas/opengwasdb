@@ -204,3 +204,42 @@ def test_a_flush_of_regions_refuses_a_residual_plan_with_no_model(tmp_path: Path
         writer.flush_regions(tmp_path / "refused.opengwasdb", plan, n_workers=2)
 
 
+
+
+def test_the_ragged_top_hit_scan_across_workers_writes_the_serial_index(
+    completion: CompletionInputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: the Ragged Top-Hit scan's slices run in bands across workers, each
+    band handing back its candidates, which the parent takes in band order: the index is
+    the serial scan's, array for array, however the slices are banded. A loose tier, so
+    the candidates come from many bands."""
+    import shutil
+
+    from opengwasdb.layouts.ragged import top_hits as ragged_top_hits
+
+    serial, banded = tmp_path / "serial", tmp_path / "banded"
+    shutil.copytree(completion.serial, serial)
+    shutil.copytree(completion.serial, banded)
+    loose = (0.5,)
+    ragged_top_hits.build_ragged_top_hit_indexes(serial, loose, slice_cells=3)
+    bands: list[int] = []
+    real = ragged_top_hits.banded_pass
+
+    def spied(work: Any, cut: Any, *args: Any, **kwargs: Any) -> Any:
+        bands.append(len(cut))
+        return real(work, cut, *args, **kwargs)
+
+    monkeypatch.setattr(ragged_top_hits, "banded_pass", spied)
+    monkeypatch.setattr(ragged_top_hits, "_SLICES_A_BAND", 1)
+    ragged_top_hits.build_ragged_top_hit_indexes(banded, loose, slice_cells=3, n_workers=3)
+    assert bands and bands[0] > 10, "fixture: the scan ran in many bands"
+
+    def tiers(store: Path) -> dict[str, bytes]:
+        group = zarr.open_group(str(store / "data.zarr" / "top_hits"), mode="r")
+        found = {f"{tier}/{name}": np.asarray(array[...]).tobytes()
+                 for tier, sub in group.groups() for name, array in sub.arrays()}
+        hits = [np.asarray(sub["z"][...]) for _, sub in group.groups() if "z" in sub]
+        assert hits and len(hits[0]) > 10, "fixture: the tier holds hits from many bands"
+        return found
+
+    assert tiers(banded) == tiers(serial)

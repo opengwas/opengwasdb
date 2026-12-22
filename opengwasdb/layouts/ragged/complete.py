@@ -1830,8 +1830,10 @@ def _write_top_hits_and_analyses(
     source_format_version: str,
     floors: ObservedMafFloors | None = None,
     scoring: ScoringPlan | None = None,
+    n_workers: int = 1,
 ) -> list[Analysis]:
-    """Phase 5 metadata: top-hit indexes built with the completed encoding,
+    """Phase 5 metadata: top-hit indexes built with the completed encoding, scanned across
+    ``n_workers``,
     and analyses.tsv -- rollup from index.sqlite (ADR 0030), `eaf_scope` from
     what the release holds, completion columns refreshed,
     `n_missing_se_out_of_range` the source's plus what `left_out` counts (issue
@@ -1846,7 +1848,8 @@ def _write_top_hits_and_analyses(
         state.src_analyses, source_format_version, source=f"source release {state.src}"
     )
     print("Building top-hit indexes...")
-    build_ragged_top_hit_indexes(staged.path, encoding=encode_plan.encoding)
+    build_ragged_top_hit_indexes(
+        staged.path, encoding=encode_plan.encoding, n_workers=n_workers)
 
     print("Writing analyses.tsv...")
     with staged.index_connection() as quality_db:
@@ -2048,6 +2051,7 @@ def _run_completion(
         written = _write_top_hits_and_analyses(
             staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out, csr=csr,
             source_format_version=source_format_version, floors=floors, scoring=plan.scoring,
+            n_workers=options.n_workers,
         )
         return _completion_result(dst, state, axis, csr, plan, written)
 

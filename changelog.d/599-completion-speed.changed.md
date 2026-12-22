@@ -87,3 +87,8 @@
   OGS-00011, half the memory, so twice the workers on the same budget. The rule reads only
   the grid, so a resume cuts the same bands. Bands one shard and three shards high write
   the same release, cell for cell.
+- **The Ragged Top-Hit scan runs across a completion's workers (#599 review).** Its
+  slices were scanned in one process: 6 min 39 s over OGS-00011's 881-million-cell
+  Overflow. Bands of 32 slices now run across the workers, each opening its own reader,
+  and the parent takes their candidates in band order. The index is the serial scan's,
+  array for array. A build, a splice and both completions pass their workers.
