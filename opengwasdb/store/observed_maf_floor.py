@@ -35,8 +35,10 @@ reaches the kernel's answer exactly (`completion.below_floor`).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import os
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -336,39 +338,85 @@ class _GridBand(OpensOnce):
         return lowest, largest
 
 
-def sequence_floors(reader: CsrReader, ids: Sequence[str]) -> ObservedMafFloors:
+#: A sequence's floor window: the reader's scan window (None), or this many cells.
+_SEQUENCE_WINDOW: int | None = None
+#: The windows a band of `sequence_floors` reads, in one worker.
+_SEQUENCE_BAND_WINDOWS = 8
+#: What a worker holds a cell of its window: the reader's decode of Z, SE, EAF, N, the
+#: variant and the Analysis.
+_SEQUENCE_CELL_BYTES = 64
+
+
+def sequence_floors(
+    open_reader: Callable[[], CsrReader], ids: Sequence[str], n_workers: int = 1
+) -> ObservedMafFloors:
     """Each Analysis's observed MAF floor over a sequence's observed rows (a Ragged
     release's, or a Hybrid's Overflow), read a window at a time: the smallest MAF of its rows
     with a usable frequency and a Z, none for one with no such row. ``ids`` are the
-    Analyses' ids in ``analysis_index`` order."""
-    offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
+    Analyses' ids in ``analysis_index`` order. Bands of whole windows run across
+    ``n_workers`` forked workers (`banded_pass`, #599 review round 2), each opening its own
+    reader (``open_reader``); the parent takes the lowest of the bands', which is the serial
+    read's whatever the split."""
+    reader = open_reader()
     floors = FloorReader(ids)
-    for window in reader.windows():
-        found = reader.read(window, expect_spaces=reader.spaces)
-        if found.eaf is None:
-            break
-        assert window.pos is not None
-        analysis = np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1
-        floors.add_observed(analysis, found.z, found.eaf)
+    offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
+    total = int(offsets[-1])
+    window = int(_SEQUENCE_WINDOW or reader.structure.scan_window)
+    step = window * _SEQUENCE_BAND_WINDOWS
+    work = _SequenceFloorBand(open_reader, offsets, window, len(ids))
+    object.__setattr__(work, "_opened", (os.getpid(), reader))  # a band run here reads it
+    for lowest in banded_pass(
+        work, [(lo, min(lo + step, total)) for lo in range(0, total, step)], n_workers,
+        what="the observed MAF floors of a sequence",
+        band_bytes=_SEQUENCE_CELL_BYTES * window, result_bytes=8 * len(ids),
+    ):
+        floors.add_lowest(lowest)
     return floors.floors()
 
 
-def release_floors(path: str | Path, ids: Sequence[str] | None = None) -> ObservedMafFloors:
+class _SequenceFloorBand(OpensOnce):
+    """A band of `sequence_floors`: each Analysis's smallest MAF in cells ``[lo, hi)``."""
+
+    def __init__(self, open_reader: Callable[[], CsrReader], offsets: np.ndarray,
+                 window: int, n_analyses: int) -> None:
+        self.open_reader, self.offsets = open_reader, offsets
+        self.window, self.n_analyses = window, n_analyses
+
+    def band(self, lo: int, hi: int) -> np.ndarray:
+        reader = self.opened(self.open_reader)
+        floors = FloorReader(["" for _ in range(self.n_analyses)])
+        for start in range(lo, hi, self.window):
+            cells = Cells.positions(np.arange(start, min(start + self.window, hi),
+                                              dtype=np.int64))
+            assert cells.pos is not None
+            found = reader.read(cells, expect_spaces=reader.spaces)
+            if found.eaf is None:  # a sequence storing no frequency floors nothing
+                break
+            analysis = np.searchsorted(self.offsets, cells.pos, side="right") - 1
+            floors.add_observed(analysis, found.z, found.eaf)
+        return floors.lowest()
+
+
+def release_floors(
+    path: str | Path, ids: Sequence[str] | None = None, n_workers: int = 1
+) -> ObservedMafFloors:
     """Each Analysis's observed MAF floor over every association the release at ``path``
     stores, in any layout: a Hybrid's the lower of its Dense Component's and its Overflow's,
     as an Analysis's floor is of all it observes. ``ids`` default to its `analyses.tsv`'s; a
-    build passes them before it has written one."""
+    build passes them before it has written one. Each pass runs across ``n_workers``."""
     store = open_store(path)
     if ids is None:
         ids = [a.analysis_id for a in read_analysis_records(store.analyses_path)]
     layout = store.manifest.primary_layout
     if layout is PrimaryStorageLayout.DENSE:
-        return grid_floors(store, ids)
+        return grid_floors(store, ids, n_workers)
     source = f"the observed MAF floors of {store.path}"
     if layout is PrimaryStorageLayout.RAGGED:
-        return sequence_floors(CsrReader.open(store.path, source=source), ids)
-    overflow = sequence_floors(CsrReader.open(store.path, source=source, requires_mask=False), ids)
-    return grid_floors(store.dense_component(), ids).lower(overflow)
+        return sequence_floors(partial(CsrReader.open, store.path, source=source), ids, n_workers)
+    overflow = sequence_floors(
+        partial(CsrReader.open, store.path, source=source, requires_mask=False), ids, n_workers
+    )
+    return grid_floors(store.dense_component(), ids, n_workers).lower(overflow)
 
 
 def recorded_floors(analyses: Sequence[Analysis]) -> ObservedMafFloors | None:
@@ -407,28 +455,31 @@ def _with_observed_floors(
     ]
 
 
-def with_release_floors(path: str | Path, analyses: Sequence[Analysis]) -> list[Analysis]:
+def with_release_floors(
+    path: str | Path, analyses: Sequence[Analysis], n_workers: int = 1
+) -> list[Analysis]:
     """``analyses`` with the floors a 0.4.0 Dense or Hybrid build records (#568): derived
     from the frequencies the release it is writing at ``path`` stores, once its arrays and
-    manifest are written, so the record is of exactly what a completion would read."""
+    manifest are written, so the record is of exactly what a completion would read; across
+    the build's ``n_workers``."""
     return _with_observed_floors(
-        analyses, release_floors(path, [a.analysis_id for a in analyses])
+        analyses, release_floors(path, [a.analysis_id for a in analyses], n_workers)
     )
 
 
 def with_sequence_floors(
     path: str | Path, analyses: Sequence[Analysis], encoding: StoreEncoding,
-    identity: ReleaseIdentity,
+    identity: ReleaseIdentity, n_workers: int = 1,
 ) -> list[Analysis]:
     """``analyses`` with the floors a 0.4.0 Ragged build records (#568), derived from the
     sequence it has written at ``path``: before its manifest, so read under the build's own
-    ``encoding`` and ``identity``, as its top-hit indexes are."""
-    reader = CsrReader.open(
-        path, encoding, source=f"the observed MAF floors of {path}", requires_mask=False,
-        identity=identity,
+    ``encoding`` and ``identity``, as its top-hit indexes are; across ``n_workers``."""
+    reader = partial(
+        CsrReader.open, path, encoding, source=f"the observed MAF floors of {path}",
+        requires_mask=False, identity=identity,
     )
     return _with_observed_floors(
-        analyses, sequence_floors(reader, [a.analysis_id for a in analyses])
+        analyses, sequence_floors(reader, [a.analysis_id for a in analyses], n_workers)
     )
 
 

@@ -542,6 +542,7 @@ def _build_ssf_release(
         consistency=consistency, csr=csr, floors=request.cpra is not None,
         identity=ReleaseIdentity(request.store_id, request.release_id),
         flagged=sizes.flagged if request.cpra is not None else None,
+        n_workers=request.n_workers,
     )
     regions = _stored_regions(staged, request)
     _write_manifest(
@@ -1337,6 +1338,7 @@ def _write_indexes_and_metadata(
     identity: ReleaseIdentity,
     floors: bool = False,
     flagged: Sequence[int] | None = None,
+    n_workers: int = 1,
 ) -> None:
     """Build the top-hit index and write analyses.tsv from the manifest.
 
@@ -1372,7 +1374,7 @@ def _write_indexes_and_metadata(
         for a, eaf_scope in zip(analytes, eaf_scopes, strict=True)
     ]
     if floors:
-        analyses = with_sequence_floors(staged.path, analyses, encoding, identity)
+        analyses = with_sequence_floors(staged.path, analyses, encoding, identity, n_workers)
     if flagged is not None:
         analyses = with_sample_size_scopes(analyses, flagged)
     write_analysis_records(

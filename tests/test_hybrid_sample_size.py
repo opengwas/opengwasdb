@@ -1704,6 +1704,36 @@ def test_one_banded_pass_reads_the_grids_floors_and_largest_n_as_a_serial_read(
         assert found.floors == serial.floors(), workers
         assert found.largest == largest, workers
     assert grid_observations(dense, ids, floors=False, n_workers=3).floors is None
+    monkeypatch.undo()
+    _assert_release_floors_take_the_workers(store, ids, monkeypatch)
+
+
+def _assert_release_floors_take_the_workers(
+    store: Path, ids: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review round 2: a build records its floors (`release_floors`) over its grid and
+    its Overflow, each in a banded pass across the build's workers, and gets what one
+    process gets. A window a cell and a band a window, so the Overflow is several bands."""
+    from opengwasdb.store import observed_maf_floor
+    from opengwasdb.store.observed_maf_floor import release_floors
+
+    serial = release_floors(store, ids)
+    assert serial.floors, "fixture: floors"
+    passes: list[tuple[str, int, int]] = []
+    real = observed_maf_floor.banded_pass
+
+    def spied(work: Any, bands: Any, n_workers: int, **kwargs: Any) -> Any:
+        passes.append((kwargs["what"], n_workers, len(bands)))
+        return real(work, bands, n_workers, **kwargs)
+
+    monkeypatch.setattr(observed_maf_floor, "banded_pass", spied)
+    monkeypatch.setattr(observed_maf_floor, "_SEQUENCE_WINDOW", 1)
+    monkeypatch.setattr(observed_maf_floor, "_SEQUENCE_BAND_WINDOWS", 1)
+    assert release_floors(store, ids, n_workers=3) == serial
+    assert {what for what, _, _ in passes} == {
+        "the observed MAF floors and largest N", "the observed MAF floors of a sequence"}
+    assert all(workers == 3 for _, workers, _ in passes), passes
+    assert max(n for what, _, n in passes if "sequence" in what) > 1, "fixture: bands"
 
 
 def _made(directory: Path) -> Path:

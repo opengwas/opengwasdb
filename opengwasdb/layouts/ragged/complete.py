@@ -36,6 +36,7 @@ import shutil
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -310,7 +311,9 @@ def _open_source_sequence(src: Path) -> CsrReader:
     return CsrReader.open(src, source=f"complete-ragged's source {src}")
 
 
-def _source_floors(src: Path, genome: CompletionGenome | None) -> ObservedMafFloors | None:
+def _source_floors(
+    src: Path, genome: CompletionGenome | None, n_workers: int = 1
+) -> ObservedMafFloors | None:
     """A 0.4.0 completion's observed MAF floors: the ones its source's `analyses.tsv`
     records (#568), or, for a source built before #568, the ones derived over its sequence
     (`sequence_floors`, #565); None for a 0.3 completion, which has no floor."""
@@ -320,7 +323,8 @@ def _source_floors(src: Path, genome: CompletionGenome | None) -> ObservedMafFlo
     recorded = recorded_floors(analyses)
     if recorded is not None:
         return recorded
-    return sequence_floors(_open_source_sequence(src), [a.analysis_id for a in analyses])
+    return sequence_floors(partial(_open_source_sequence, src),
+                           [a.analysis_id for a in analyses], n_workers)
 
 
 def _source_observations(
@@ -329,7 +333,7 @@ def _source_observations(
     """A 0.4.0 completion's floors (`_source_floors`) and each Analysis's largest stored N
     (`sequence_largest_sample_sizes`, across ``n_workers``), derived once, at its start, for
     its checkpoint to bind; None for a 0.3 completion."""
-    floors = _source_floors(src, genome)
+    floors = _source_floors(src, genome, n_workers)
     if floors is None:
         return None
     return floors, sequence_largest_sample_sizes(src, n_workers=n_workers)

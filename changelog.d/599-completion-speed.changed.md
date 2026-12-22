@@ -143,3 +143,10 @@
   holds, with Analysis IDs taken from the offsets. Previously a chunk two Analyses shared
   was read once for each of them. The real OGS-00011 Overflow's offsets imply 7,722 chunk
   reads a plane, against 4,408 distinct chunks. The index is unchanged, byte for byte.
+- **A build records its observed MAF floors across its workers (#599 round 4).**
+  `sequence_floors` reads bands of whole windows across forked workers, each opening its
+  own reader. `release_floors` passes the build's workers to both the grid pass and the
+  sequence pass. Hybrid and Dense VCF builds now record their floors across `--n-workers`,
+  and so do Ragged GWAS-SSF builds. A Ragged completion of a source built before #568
+  derives its floors this way too. Previously the Overflow pass, over OGS-00011's 2.735
+  billion cells, ran in one process. The floors are unchanged.
