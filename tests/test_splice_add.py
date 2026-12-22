@@ -980,6 +980,50 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
                 (c,): 1 for c in range(first, -(-rows // 8))}, (name, plane)
 
 
+def test_the_overflow_surgery_carries_the_kept_segments_across_workers(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Overflow surgery writes each sequence's kept segments a window of whole output
+    shards at a time across two workers (#599: 377 s on OGS-00011, four sequences of 881M
+    in one process), and what it writes is what one process writes, array by array."""
+    from opengwasdb.store.rewrite import copy_release
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    source = copied(splice_seed, tmp_path / "source")
+    rechunked(source, (32,), (8,), planes=OVERFLOW, group_path="data.zarr/ragged")
+    assert plan.add is not None
+    plan = replace(plan, source=source)
+    monkeypatch.setattr(splice, "_SEGMENT_READ", 64)
+    # The staged sequences in shards of 32 rows, 8-row chunks: several windows to split.
+    create = splice.store_arrays.create_array
+
+    def small_shards(group: Any, name: str, role: Any, **kwargs: Any) -> Any:
+        if role is ArrayRole.ASSOCIATION_SEQUENCE and "data" not in kwargs:
+            kwargs.update(inner_chunk=(8,), shards=(32,))
+        return create(group, name, role, **kwargs)
+
+    monkeypatch.setattr(splice.store_arrays, "create_array", small_shards)
+    written = {}
+    for n_workers in (1, 2):
+        staged = tmp_path / f"staged-{n_workers}"
+        copy_release(source, staged, splice._left_out(source))
+        with counted_reads(monkeypatch, tmp_path / f"reads-{n_workers}", rendezvous=n_workers) \
+                as reads:
+            splice._splice_overflow(plan, source, staged, None, n_workers=n_workers)
+        group = zarr.open_group(str(staged / "data.zarr" / "ragged"), mode="r")
+        written[n_workers] = {name: np.asarray(group[name][...]) for name in OVERFLOW
+                              if name in group}
+    n_kept = int(zarr.open_array(str(staged / "data.zarr" / "ragged" / "offsets"))[-1])
+    assert n_kept > 2 * 64, "the sequences span several windows"
+    assert zarr.open_array(str(staged / "data.zarr" / "ragged" / "z")).shards == (32,)
+    for name in ("variant_index", "z", "se", "eaf"):
+        assert len(reads.processes(source, f"data.zarr/ragged/{name}")) == 2, name
+    assert written[1].keys() == written[2].keys() and written[1]
+    for name, values in written[1].items():
+        assert np.array_equal(values, written[2][name], equal_nan=True), name
+
+
 def test_the_dense_surgery_reads_each_plane_once_across_workers_and_counts_its_cells(
     splice_seed: Path, splice_increment: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

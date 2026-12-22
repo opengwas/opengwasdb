@@ -1758,27 +1758,62 @@ def kept_offsets(offsets: np.ndarray, analysis_map: IndexMap) -> np.ndarray:
 
 
 def carry_segments(
-    source: Any, group: Any, name: str, offsets: np.ndarray, analysis_map: IndexMap,
-    *, transform: Any = None, length: int | None = None,
+    source: Path, staged: Path, name: str, offsets: np.ndarray, analysis_map: IndexMap,
+    *, mapped: np.ndarray | None = None, length: int | None = None, n_workers: int = 1,
 ) -> Any:
-    """Write the kept Overflow segments of the sequence `source` as `group[name]`, in their
-    new order, one whole output shard at a time; `transform` maps each value (a
-    `variant_index` through `shared_map`), else the codes are carried as stored. `length`,
-    for an add, is the new sequence's: what follows the kept segments is the caller's."""
+    """Write the kept Overflow segments of SOURCE's sequence `name` as the staged
+    release's, in their new order, in windows of whole output shards across ``n_workers``
+    forked workers (`_SegmentCarry`); `mapped` maps each value (a `variant_index` through
+    `shared_map`), else the codes are carried as stored. `length`, for an add, is the new
+    sequence's: what follows the kept segments is the caller's. Returns the staged array."""
+    from opengwasdb.store.banded_pass import banded_pass
+
+    array = release_arrays(source)["ragged"][name]
     new_offsets = kept_offsets(offsets, analysis_map)
     total = int(new_offsets[-1])
+    group = store_arrays.open_group_for_write(staged / "data.zarr" / "ragged", "a")
     target = store_arrays.create_array(
         group, name, ArrayRole.ASSOCIATION_SEQUENCE, shape=(total if length is None else length,),
-        dtype=source.dtype, fill_value=source.fill_value,
-        compressor=store_arrays.compressor_of(source), overwrite=True,
+        dtype=array.dtype, fill_value=array.fill_value,
+        compressor=store_arrays.compressor_of(array), overwrite=True,
     )
-    step = max(int((target.shards or target.chunks)[0]), 1)
-    step *= max(1, _SEGMENT_READ // step)
-    for out_lo in range(0, total, step):
-        out_hi = min(out_lo + step, total)
-        values = _gather_segments(source, offsets, new_offsets, analysis_map, out_lo, out_hi)
-        target[out_lo:out_hi] = values if transform is None else transform(values)
+    shard = max(int((target.shards or target.chunks)[0]), 1)
+    # Whole shards, at most `_SEGMENT_READ` a window, and a window for each worker.
+    step = shard * max(1, min(_SEGMENT_READ, -(-total // max(1, n_workers))) // shard)
+    windows = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+    work = _SegmentCarry(str(source), str(staged), name, offsets, new_offsets, analysis_map,
+                         mapped)
+    per_value = 2 * array.dtype.itemsize + (8 if mapped is not None else 0)
+    for _ in banded_pass(work, windows, n_workers, what=f"the Overflow's `{name}` carried",
+                         band_bytes=per_value * step):
+        pass
     return target
+
+
+@dataclass(frozen=True)
+class _SegmentCarry(OpensOnce):
+    """One window of `carry_segments`: the new sequence's `[lo, hi)`, read from the kept
+    segments it spans and written whole, its shards no other window's."""
+
+    source: str
+    staged: str
+    name: str
+    offsets: np.ndarray
+    new_offsets: np.ndarray
+    analysis_map: IndexMap
+    mapped: np.ndarray | None
+
+    def band(self, lo: int, hi: int) -> None:
+        source, target = self.opened(self._open)
+        values = _gather_segments(source, self.offsets, self.new_offsets, self.analysis_map,
+                                  lo, hi)
+        target[lo:hi] = values if self.mapped is None else self.mapped[values].astype(
+            target.dtype)
+
+    def _open(self) -> tuple[Any, Any]:
+        group = store_arrays.open_group_for_write(Path(self.staged) / "data.zarr" / "ragged",
+                                                  "a")
+        return release_arrays(Path(self.source))["ragged"][self.name], group[self.name]
 
 
 def _gather_segments(
@@ -1887,10 +1922,13 @@ class _Overflow:
     new_offsets: np.ndarray
     kept_total: int
     added: AddedOverflow | None
+    staged: Path
+    n_workers: int
 
 
 def _splice_overflow(
-    plan: SplicePlan, source: Path, staged: Path, share: ExceptionShare | None = None
+    plan: SplicePlan, source: Path, staged: Path, share: ExceptionShare | None = None,
+    n_workers: int = 1,
 ) -> int:
     """The Overflow CSR (segment surgery), an add's segments after the kept, and its
     tables and per-variant baseline (§4); returns its association count."""
@@ -1904,7 +1942,7 @@ def _splice_overflow(
     )
     surgery = _Overflow(plan, src, dst, offsets,
                         new_offsets if added is None else added.offsets_after(new_offsets),
-                        int(new_offsets[-1]), added)
+                        int(new_offsets[-1]), added, staged, n_workers)
     for name in sorted(src.array_keys(), key=_overflow_order):
         if name != "n":  # `splice_plane`, below, from the segments that hold N
             _splice_overflow_array(surgery, name)
@@ -1955,11 +1993,14 @@ def _splice_overflow_array(surgery: _Overflow, name: str) -> None:
 
 def _splice_sequence(surgery: _Overflow, name: str, array: Any) -> None:
     """One association sequence: the kept segments in their new order, `variant_index`
-    through `shared_map`; then an add's, coded under SOURCE's plan."""
-    mapped = surgery.plan.shared_map.old_to_new
-    transform = (lambda v: mapped[v].astype(array.dtype)) if name == "variant_index" else None
-    target = carry_segments(array, surgery.dst, name, surgery.offsets, surgery.plan.analysis_map,
-                            transform=transform, length=int(surgery.new_offsets[-1]))
+    through `shared_map`, on the surgery's workers; then an add's, coded under SOURCE's
+    plan."""
+    plan = surgery.plan
+    target = carry_segments(
+        plan.source, surgery.staged, name, surgery.offsets, plan.analysis_map,
+        mapped=plan.shared_map.old_to_new if name == "variant_index" else None,
+        length=int(surgery.new_offsets[-1]), n_workers=surgery.n_workers,
+    )
     if surgery.added is not None:
         baseline = (np.asarray(surgery.dst["eaf_baseline"][:], dtype=np.float32)
                     if "eaf_baseline" in surgery.dst else None)
@@ -2832,7 +2873,7 @@ def _surgery(
     with phases.phase("dense"):
         dense = _splice_dense(plan, plan.source, staged, share, n_workers)
     with phases.phase("overflow"):
-        n_overflow = _splice_overflow(plan, plan.source, staged, share)
+        n_overflow = _splice_overflow(plan, plan.source, staged, share, n_workers)
     with phases.phase("shared_axis"):
         dbsnp_provenance = _write_shared_axis(plan, plan.source, staged, cpra)
     with phases.phase("by_variant"):
