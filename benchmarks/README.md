@@ -1263,6 +1263,10 @@ The fills are compared with the hidden truths:
 
 Each T measure of the verdict's cell carries a 95% cluster-bootstrap interval (clusters
 are Analysis × block, drawn with replacement, a repeated cluster counted each time). The
+draws are made in one process, in order, from the seed; their statistics are computed in
+batches across `--workers` forked processes, each draw gathering only the columns its
+statistics read (`METRIC_COLUMNS`, `SIGNAL_DTYPE`), never the target rows, so the result
+is byte for byte the one process's. The
 old and corrected rules are paired on the same targets: the two rules hold out the same
 rows, and a target held out under one rule only stops the run. A target keeps its
 corrected N stratum under both rules, so a target that the changed reference N moves
@@ -1296,9 +1300,15 @@ no regression or correlation: `constant` reads equality from the values, since r
 leaves 240 copies of 0.1 a std of 1.4e-17. A block that did not load, an
 empty result (its eigensystem did not load) or a selected Analysis without a completion
 row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
-are counted with their reason. A target of a variable-N Analysis needs stored N of its own;
-the harness keeps, per block, only that row mask of each Analysis a holdout selected, and a
-run that hides nothing (the replay, `zscale`, the production shares) reads no stored N. Isolation is tested from the release files on: a copy of a
+are counted with their reason. A target of a variable-N Analysis needs stored N of its own.
+`evaluate` and `zscale` gather every fit they ask of a block (rules, schemes, production
+counts, scales) and run them on one read of it: its verified eigensystem and its observed Z,
+SE, EAF and stored N at the selected Analyses' columns alone, shared by all its fits, the
+distinct blocks split over `--workers` forked processes (`Harness.fit_all`), the results the
+one process's, in its order. The panel's chromosomes are prepared across the
+same workers, one a process, and kept in panel order (`PanelBlocks.prepare`). A block that is both an extension block (E) and a signal block
+(S) is kept as read through the extension decision, and the extension reads only the
+columns S did not. Isolation is tested from the release files on: a copy of a
 synthetic Hybrid whose stored Z, SE and N are rewritten at the hidden targets, opened
 afresh, gives the same frozen metadata and the same fills under both rules; only N above
 the largest, which is fixed metadata read over every row as production reads it, moves the
@@ -1401,12 +1411,29 @@ the protocol, at a committed engine revision. It records:
   lower of its Dense Component's grid floor and its Overflow's (`release_floors`, the rule
   and Analysis order `complete-hybrid` applies through `_floors_to_derive` and
   `also_observed`), a Dense release's its grid's. They are derived **once, in `plan`**,
-  over `--workers` spawned processes (row bands of the grid and windows of the Overflow,
-  each share by the owners' accumulators, `FloorReader` and `LargestSampleSizes`, joined
-  by `ObservedMafFloors.lower`); the Overflow's largest N comes from the same decode.
+  in the release's band pass (`release_values`) over `--workers` forked processes;
   `evaluate`, `zscale` and each Store's process read them back from the plan, bound by its
   sha256 and the release's content digests, and never derive them again; a plan without
-  derived floors for a release that records none is refused. Recorded floors are read from
+  derived floors for a release that records none is refused.
+- every Analysis's largest stored N over both components (`largest`: `source` `derived`,
+  each Analysis holding N with its largest, in `analysis_index` order): no build records
+  one, so it is always derived, in the same band pass as the floors, and read back the
+  same way. The pass reads the grid's planes once, by row of shards (z and eaf in
+  half-shard column blocks only where floors are derived, the `n` codes whole): a shard's
+  chunks lie in Morton order, so a narrower band of rows fetches the gaps between its
+  chunks too (one shard row of OGS-00011's z: 349.7 MB stored, 518.9 MB read by
+  5,000-row bands). The Overflow is read by contiguous chunk run, each run's bounds
+  set before any cell is read: where floors are derived its `z`, `se`, `eaf` and `n` once each,
+  every cell judged by the owner's association check (`classify`; a band holding an invalid
+  cell, a partial one among them, is refused as `sequence_floors` refuses it), the EAF
+  baseline read once, by chunk run across the workers, and held for every share; the
+  exception table read forward a band at a time, each share's cells cut by its chunks, so
+  a share holds about a band's entries and a chunk is read by at most the two shares it
+  borders, and MAF and N
+  reduced per Analysis span, never per cell; else its `n` plane alone, once. Each band's codes are reduced per Analysis to its least and largest
+  held code and given to the owner (`LargestSampleSizes.add_codes`), which refuses an
+  unreadable code as `grid_largest_sample_sizes` and `sequence_largest_sample_sizes` do;
+  the shares are joined by `larger_sample_sizes` and `ObservedMafFloors.lower`. Recorded floors are read from
   `analyses.tsv` and must equal the plan's. Never floored over a Hybrid's Dense Component
   alone. A replay derives the floors of its own input only if it records none (the AFR
   replay's does).
@@ -1429,11 +1456,22 @@ the protocol, at a committed engine revision. It records:
   (`inputs_engine_rev`) beside `inputs_sha256`;
 - drawn again from the open release, the plan is the same: content digests, panel digest,
   exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
-  taken for its own membership. Binding the content hashes the whole release twice (plan
-  and evaluation); its cost on the real Stores is not yet measured.
+  taken for its own membership. The signal stratum's peaks are read from the z plane alone,
+  at the selected Analyses' columns and the blocks' matched rows grouped by row of shards,
+  each band read once for every block it holds, the bands split in contiguous runs over
+  `--workers`. Where `plan` derives floors, the peaks of every Analysis come from the
+  floors' own read of z in the band pass, and nothing reads z for them again. On
+  evaluation the Z this redraw reads of the blocks the plan fits (R, S, E) is kept, and
+  their fits' reader is served it (`_ServedZ`), so no fit reads a Z cell the redraw read.
+  Binding the content hashes the whole release twice
+  (plan and evaluation), file by file over `--workers` forked processes, the digest the
+  one process's. With the files in the page cache, OGS-00011 (149 GB) took 140 s in one
+  process and 18.5 s over 16 workers; OGS-00032 10.5 and 2.3 s; OGS-00033 15.1 and 2.8 s
+  (`resume-20/private595-logs/fix4-digest-*.log` in the #579 orchestration directory).
 
-Each Store runs under its own limit, `Protocol.store_hours` (3 h, protocol §10), in a
-spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
+Each Store of `evaluate`, and of `zscale` (its record `stores` by label, `complete` and
+`pending`, as `evaluate`'s), runs under its own limit, `Protocol.store_hours` (3 h,
+protocol §10), in a spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
 fits, eigensystem loads and bootstrap summary all count, and the parent waits for its
 result no longer than the limit: one absolute deadline until every byte of the result is
 received (a reader thread takes it off the pipe and records the monotonic time it had it
@@ -1612,8 +1650,8 @@ null where none was given).
 ```bash
 H=benchmarks/benchmark_completion_calibration_variable_n.py
 pixi run -e dev python $H plan --stores stores.json --workers 16 --out plan.json  # unapproved draft
-pixi run -e dev python $H evaluate --plan plan.json --plan-sha256 <sha256> --out result.json
-pixi run -e dev python $H zscale --plan plan.json --plan-sha256 <sha256> --out zscale.json
+pixi run -e dev python $H evaluate --workers 16 --plan plan.json --plan-sha256 <sha256> --out result.json
+pixi run -e dev python $H zscale --workers 16 --plan plan.json --plan-sha256 <sha256> --out zscale.json
 pixi run -e dev python $H replay-inputs --store afr.json --analysis GCST90239668 \
   --control GCST90239674 --completed old=<base release> --completed corrected=<new release> \
   --block <control block> --probe <dumps> --refit refit.txt --reference-n 29612,99432 \
