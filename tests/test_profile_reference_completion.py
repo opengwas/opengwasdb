@@ -53,3 +53,41 @@ def test_the_fill_count_reads_a_checkpoint_of_either_format(tmp_path) -> None:
     np.savez(neither, format=np.array([10]))
     with pytest.raises(KeyError, match="f_local"):
         _checkpoint_fills(neither)
+
+
+def test_the_bands_subcommand_profiles_a_slice_of_a_real_completion(tmp_path) -> None:
+    """#599 review round 2: the profiler's `bands` subcommand drives the completion's own
+    band functions, so a change to their signatures broke it and no test saw. It runs here
+    on a small Dense completion: the slice's band rows are the ones the completion sizes
+    for its Analyses (`completion_band_rows(shard_rows, n_analyses)`), and its artifact
+    accounts for its wall time."""
+    import json
+
+    from benchmarks.profile_reference_completion import main
+    from opengwasdb.layouts.dense import complete as dense
+    from opengwasdb.layouts.dense.constants import dense_layout_records
+    from tests.test_dense_completion import (
+        SOURCE_HEADER,
+        SOURCE_ROWS,
+        _make_ld_panel,
+        build_dense_fixture,
+    )
+
+    tsv = tmp_path / "associations.tsv"
+    tsv.write_text(SOURCE_HEADER + "\n" + "\n".join(SOURCE_ROWS) + "\n", encoding="utf-8")
+    source = tmp_path / "obs.opengwasdb"
+    build_dense_fixture([tsv], source, store_id="test", release_id="obs-v1",
+                        reference_assembly="GRCh38")
+    panel = _make_ld_panel(tmp_path / "panel")
+    output = tmp_path / "bands.json"
+    assert main(["bands", str(source), str(panel), "--work", str(tmp_path / "work"),
+                 "--output", str(output), "--allow-dirty", "--bands", "1",
+                 "--n-workers", "1", "--load-period", "60"]) == 0
+    artifact = json.loads(output.read_text(encoding="utf-8"))
+    assert artifact["n_analyses"] >= 2, "fixture: a band across Analyses"
+    shard_rows = int(dense_layout_records(
+        (artifact["union_variants"], artifact["n_analyses"]), hint=dense.DEFAULT_CHUNK_SHAPE,
+    )["shard_shape"][0])
+    assert artifact["band_rows"] == dense.completion_band_rows(shard_rows, artifact["n_analyses"])
+    assert artifact["slice_rows"] > 0 and artifact["bands_run"] == 1
+    assert not (tmp_path / "work").exists(), "the profile removes what it made"

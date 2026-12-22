@@ -63,6 +63,7 @@ from typing import Any
 
 from benchmarks._artifact import LoadSampler, artifact_header, host_load, write_artifact
 from opengwasdb.completion.fill_shards import resolve_unit_bytes
+from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.encoding.memory import worker_bytes
 from opengwasdb.encoding.timing import PhaseTimer
 
@@ -479,7 +480,7 @@ def profile_bands(
             layout = dense_layout_records(
                 (axis.n_variants, axis.n_analyses), hint=dense.DEFAULT_CHUNK_SHAPE
             )
-            band_rows = dense.completion_band_rows(int(layout["shard_shape"][0]))
+            band_rows = dense.completion_band_rows(int(layout["shard_shape"][0]), axis.n_analyses)
             slice_rows = min(n_bands * band_rows, axis.n_variants)
             require_slice_fills_pool(-(-slice_rows // band_rows), write_workers)
             blocks = _blocks_covering(axis, slice_rows)
@@ -487,7 +488,8 @@ def profile_bands(
             with stages.stage("ld_block_phase_slice"):
                 blocks_dir = dense._complete_pending_blocks(
                     dataclasses.replace(axis, tsv_paths=blocks), source, work / "checkpoints",
-                    min_cor=DEFAULT_MIN_COR, thresh=DEFAULT_THRESH, n_workers=n_workers,
+                    CompletionOptions(min_cor=DEFAULT_MIN_COR, thresh=DEFAULT_THRESH,
+                                      n_workers=n_workers),
                 )
             largest = max((path.stat().st_size for path in blocks_dir.glob("*.npz")), default=0)
             sliced = dataclasses.replace(
@@ -556,11 +558,11 @@ def _merge_and_write(
     try:
         with _patched(merge, stages), _patched(band, stages):
             with stages.stage("merge_other"):
-                encoding, _, effective_chunks, fill_dir, _ = dense._merge_checkpoint_fills(
+                encoding, _, effective_chunks, fill_dir = dense._merge_checkpoint_fills(
                     staged, sliced, blocks_dir, ld_dir, ancestry, source_encoding, write_workers
-                )
+                )[:4]
             assert dense.completion_band_rows(
-                dense._dense_shard_rows(staged, effective_chunks)
+                dense._dense_shard_rows(staged, effective_chunks), sliced.n_analyses
             ) == band_rows
             outer = "band_write_other" if write_workers <= 1 else "band_write_pool"
             with stages.stage(outer):

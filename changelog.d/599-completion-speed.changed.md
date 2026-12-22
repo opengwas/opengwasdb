@@ -160,3 +160,7 @@
   band's rows of the narrower `n` grid from the parts' columns of it, and records the band
   once every part is on disk. The release is the same, cell for cell, however a band is
   cut, and a run stopped inside a part resumes to it.
+- **The Reference Completion profiler's `bands` subcommand runs again (#599 round 4).**
+  It sizes its slice's bands for their Analyses, as the completion does, and calls the
+  block scheduler and the merge as they now are. A test runs it on a small Dense
+  completion.
