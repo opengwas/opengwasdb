@@ -3,12 +3,19 @@ Overflow segment reads as SOURCE's, its variants through `shared_map`, every add
 the Increment's, and every added `eaf` code holds the Increment's exact value, in windows
 of the spliced release's rows across the workers (`store.banded_pass`).
 
-A window is whole inner chunks of the spliced sequence, at most `SPAN_ROWS` rows, cut at the
-first added row; a long Analysis is split across windows. Each window reads each plane of
-the spliced release once, and the rows of SOURCE (or the Increment) it maps to once, and
-decodes them as the Store Reader does, with the Store Reader's planes (`RaggedEafPlane`,
-`RaggedSePlane`, `classify`), from the codes held (`RowWindow`). Three things are read once
-for the whole pass rather than once a window:
+A window is whole inner chunks of the spliced sequence, at most `SPAN_ROWS` rows; a long
+Analysis is split across windows, and a window may hold kept rows and added ones both, so
+no spliced chunk is read by two. A window reads the SOURCE and Increment rows it compares
+as runs, each Analysis's rows one, those sharing a chunk one (`_Layout.spans`): never a
+chunk only a dropped Analysis's segment holds, and no more input rows than `SPAN_ROWS`
+(a window that would decode more is halved). It decodes them as the Store Reader does,
+with the Store Reader's planes (`RaggedEafPlane`, `RaggedSePlane`, `classify`), from the
+codes held (`RowWindow`). Each chunk of each Overflow plane of the three releases is read
+once (OGS-00011's counts are in ADR 0112 §8b). Four things are read once for the whole
+pass rather than once a window:
+
+- the input chunks two windows read, read by the parent before the workers fork and
+  inherited by them (`_Windows.shared`);
 
 - the per-variant `eaf_baseline` (and `eaf_reference`) each release's EAF decode gathers,
   read in the parent and inherited by the forked workers: a window's variants reach almost
@@ -27,7 +34,7 @@ per-Analysis ones: the parent gathers which plane of which Analysis differs in a
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -100,6 +107,8 @@ def prove_overflow_cells(
     found = _Found(work.layout.unequal(), work.layout.n_kept)
     if windows:
         planned = _Windows(work, windows)
+        # Read here, before the workers fork, and inherited by them as `held` is.
+        work = replace(work, handed=planned.shared())
         for result in banded_pass(
             work, windows, n_workers, what="the splice's Overflow cell proof",
             band_bytes=_ROW_BYTES * planned.widest, attach=planned.attach,
@@ -218,11 +227,11 @@ def _runs(lo: np.ndarray, hi: np.ndarray, chunk: int) -> np.ndarray:
 
 
 class _Windows:
-    """The windows as the parent hands them out, in order (`banded_pass`'s ``attach``):
-    each with its run of each EAF exception table (`TableRuns`) and the input chunks it
-    shares with another window, read once, here, and handed to both (`_Sequence.decode`).
-    Without them each window read the chunk at its edge and the next read it again: 1,019
-    reads of the Increment's 970 `variant_index` chunks on OGS-00011 (#599 review 2)."""
+    """The windows as the parent hands them out, in order (`banded_pass`'s ``attach``),
+    each with its run of each EAF exception table (`TableRuns`), and the input chunks two
+    windows read (`shared`). Without those each window read the chunk at its edge and
+    the next read it again: 1,019 reads of the Increment's 970 `variant_index` chunks on
+    OGS-00011 (#599 review 2)."""
 
     def __init__(self, work: _OverflowWork, windows: list[tuple[int, int]]) -> None:
         self.work = work
@@ -231,15 +240,6 @@ class _Windows:
         self.widest = max(b - a + sum(int((r[:, 1] - r[:, 0]).sum()) for r in spans.values())
                           for (a, b), spans in zip(windows, self.spans, strict=True))
         self.tables = TableRuns(work.paths(), ragged=True)
-        #: Each shared chunk, by input and chunk, and the last window that reads it.
-        self.last: dict[tuple[str, int], int] = {}
-        seen: dict[tuple[str, int], int] = {}
-        for i, spans in enumerate(self.spans):
-            for side, chunk in self._chunks(spans):
-                if seen.setdefault((side, chunk), i) != i:
-                    self.last[side, chunk] = i
-        self.held: dict[tuple[str, int], dict[str, np.ndarray]] = {}
-        self.groups: dict[str, Any] = {}
 
     def _chunks(self, spans: Mapping[str, np.ndarray]) -> Iterable[tuple[str, int]]:
         """The input chunks ``spans`` touch."""
@@ -249,32 +249,40 @@ class _Windows:
                 for chunk in range(lo // size, (hi - 1) // size + 1):
                     yield side, chunk
 
-    def attach(self, a: int, b: int) -> tuple[dict[str, Run], Mapping[str, _Handed]]:
-        """Window ``[a, b)``'s exception-table runs, and the shared chunks it reads."""
-        i = self.index[a, b]
+    def attach(self, a: int, b: int) -> tuple[dict[str, Run]]:
+        """Window ``[a, b)``'s exception-table runs."""
         untils = {"staged": b, **{side: int(runs[:, 1].max())
-                                  for side, runs in self.spans[i].items()}}
-        handed: dict[str, dict[int, Mapping[str, np.ndarray]]] = {}
-        for side, chunk in self._chunks(self.spans[i]):
-            if (side, chunk) not in self.last:
-                continue
-            if (side, chunk) not in self.held:
-                self.held[side, chunk] = self._read(side, chunk)
-            size = self.work.layout.input_chunks[side]
-            handed.setdefault(side, {})[chunk * size] = self.held[side, chunk]
-            if self.last[side, chunk] == i:
-                del self.held[side, chunk]
-        return self.tables.take_rows(untils)[0], handed
+                                  for side, runs in self.spans[self.index[a, b]].items()}}
+        return self.tables.take_rows(untils)
 
-    def _read(self, side: str, chunk: int) -> dict[str, np.ndarray]:
-        """Chunk ``chunk`` of input ``side``'s planes a window's decode reads."""
-        if side not in self.groups:
-            self.groups[side] = release_arrays(Path(self.work.paths()[side]))["ragged"]
-        group = self.groups[side]
+    def shared(self) -> Mapping[str, _Handed]:
+        """Each input chunk two windows read, read once, by input and first row: each plane
+        a window's decode reads of it, read at once, in threads (the parent's reads,
+        serial, held the workers back on a cold page cache: ~1,200 of them on OGS-00011,
+        about one a window and plane)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        seen: dict[tuple[str, int], int] = {}
+        shared = sorted({key for i, spans in enumerate(self.spans)
+                         for key in self._chunks(spans) if seen.setdefault(key, i) != i})
+        handed: dict[str, dict[int, Mapping[str, np.ndarray]]] = {}
+        with ThreadPoolExecutor(max_workers=_SHARED_READERS) as pool:
+            for (side, chunk), read in zip(shared, pool.map(self._read, shared), strict=True):
+                handed.setdefault(side, {})[chunk * self.work.layout.input_chunks[side]] = read
+        return handed
+
+    def _read(self, key: tuple[str, int]) -> dict[str, np.ndarray]:
+        """Chunk ``key`` (input, chunk) of the input's planes a window's decode reads."""
+        side, chunk = key
+        group = release_arrays(Path(self.work.paths()[side]))["ragged"]
         size = self.work.layout.input_chunks[side]
         names = [*_PLANES, *self.work.extra(side)]
         return {name: np.asarray(group[name][chunk * size:(chunk + 1) * size])
                 for name in names if name in group}
+
+
+#: The threads `_Windows.shared` reads the shared chunks in.
+_SHARED_READERS = 16
 
 
 #: The input chunks handed to a window, by their first row: each plane's rows of it.
@@ -296,6 +304,8 @@ class _OverflowWork(OpensOnce):
     half: float
     #: Each release's per-variant arrays, read once, here, and inherited by the workers.
     held: Mapping[str, Mapping[str, np.ndarray]]
+    #: The input chunks two windows read, read once, here, and inherited (`_Windows`).
+    handed: Mapping[str, _Handed] = field(default_factory=dict)
 
     @classmethod
     def of(cls, plan: SplicePlan, staged: Path) -> _OverflowWork:
@@ -329,14 +339,13 @@ class _OverflowWork(OpensOnce):
         Increment's exact `se` where it carries them (#355)."""
         return (SE_EXACT,) if side == "increment" and self.half else ()
 
-    def band(self, a: int, b: int, runs: Mapping[str, Run] | None = None,
-             handed: Mapping[str, _Handed] | None = None) -> _Result:
+    def band(self, a: int, b: int, runs: Mapping[str, Run] | None = None) -> _Result:
         """Window ``[a, b)``'s differences: which plane of which spliced Analysis. Its
         kept rows are compared with SOURCE's, its added ones with the Increment's, each
         input read as the window's `spans`, the chunks it shares with another window
-        from ``handed``."""
+        taken from `handed`."""
         opened = self.opened(self._open)
-        runs, handed = runs or {}, handed or {}
+        runs, handed = runs or {}, self.handed
         k, rows = self.layout.rows(a, b)
         keep = ~np.isin(k, list(self.layout.unequal()))
         k, rows, ordinals = k[keep], rows[keep], np.arange(a, b, dtype=np.int64)[keep]
