@@ -165,7 +165,9 @@
   47 min 20 s for 244 whole bands on 10. Its Dense Component matched the whole bands'
   byte for byte, in all 5,266 array files. A part's worker peaked at 25.3 GiB, against
   30.1 GiB for a whole band. The workers' total time rose 41%, almost all of it in user
-  time, and the parent ran at about 91% CPU.
+  time, and the parent ran at about 91% CPU. Both runs imputed one Analysis of the 3,317
+  (7.0 M imputed cells, against about 6.7 B fills in a full completion), so they do not
+  time a full run's fill reads.
 - **The Reference Completion profiler's `bands` subcommand runs again (#599 round 4).**
   It sizes its slice's bands for their Analyses, as the completion does, and calls the
   block scheduler and the merge as they now are. A test runs it on a small Dense

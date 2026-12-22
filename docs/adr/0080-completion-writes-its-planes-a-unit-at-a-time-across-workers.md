@@ -86,7 +86,10 @@ completed whole; the parent takes the units' results in unit order.**
   parts of 1,024 Analyses matched the 244 whole bands' in all 5,266 array files,
   byte for byte. Its band write took 34 min 11 s on 23 workers, against 47 min 20 s on
   10. Parts cost 41% more worker time in all (user time, 9.5% kernel), so the gain
-  is less than the workers'.
+  is less than the workers'. Both runs imputed one Analysis of the 3,317 (the rest
+  named not imputed, to bound the run): 7.0 M imputed cells, where a full completion
+  writes about 6.7 B fills. The figures time the read, encode and write of every cell
+  and the crossovers, but not a full run's fill reads and fill applications.
 - **The Overflow decode reduces with `ufunc.at`.** Each decode band's lowest MAF and
   largest N per Analysis are `np.minimum.at` and `np.maximum.at`. A sort and
   `reduceat` was measured instead and is not used: 17 s against 9 s over OGS-00011's
