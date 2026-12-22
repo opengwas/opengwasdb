@@ -188,8 +188,8 @@ def test_a_side_table_is_written_from_its_runs_as_they_are_released(tmp_path: Pa
     import zarr
 
     from opengwasdb.encoding.codec import table_end_to_end, write_exact_table
-    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
     from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
 
     starts = [0, 50, 10_000, 10_040, 2_000_000]
     expected = zarr.open_group(str(tmp_path / "a"), mode="w", zarr_format=3)
