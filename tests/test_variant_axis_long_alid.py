@@ -261,7 +261,7 @@ def test_the_variant_table_is_compressed_on_threads_into_the_bytes_htslib_writes
              for i in range(12_000)]
     assert len("".join(lines).encode()) > 4 * 65_280, "several blocks"
     expected = tmp_path / "expected.tsv.gz"
-    with pysam.BGZFile(str(expected), "w") as handle:  # type: ignore[call-arg]
+    with pysam.BGZFile(str(expected), "w", None) as handle:
         handle.write(header.encode())
         handle.write("".join(lines).encode())
     threads: set[int] = set()
