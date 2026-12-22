@@ -42,3 +42,8 @@
   the old write left an occasional carried SE a `float32` step off its source value,
   against #301's rule that a carried cell decodes exactly; the region write decodes each
   exactly.
+- **The band write sizes its pool on measured bands (#599).** `_band_bytes` was an
+  unmeasured 4 GiB + 24 B a cell + 256 B a crossover, 23.3 GiB for OGS-00011's busiest
+  band, which took 15.6 GiB (peak RSS over its worker's fork, 122 real bands). It is now
+  256 MiB + 28 B a cell + 96 B a crossover (23.1 B and 56 B measured, 14 MiB fixed), so
+  the pool runs more workers on the same host.

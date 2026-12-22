@@ -170,7 +170,6 @@ from opengwasdb.encoding.codec import (
 )
 from opengwasdb.encoding.memory import (
     EXCEPTION_CELLS_PER_RESULT_BYTE,
-    FORK_FLOOR_BYTES,
     pool_workers,
 )
 from opengwasdb.encoding.planes import with_cells_replaced
@@ -2104,22 +2103,25 @@ def _create_completed_zarr(
 
 #: A band worker's fixed footprint and its footprint per cell of its band, in
 #: bytes: what the write pool divides the host's budget by (`_band_bytes`). A
-#: band holds its z, SE and EAF (`float32`), its imputed mask and its codes,
-#: 18 bytes a cell; the fixed part is a step's intermediates. With the fork's
-#: floor, which `pool_workers` adds, a band's fixed part is the 4 GiB #321
-#: budgeted against OGS-00009, kept until #322 measures the write at full size.
-_BAND_FIXED_BYTES = 4 * 1024**3 - FORK_FLOOR_BYTES
-_BAND_BYTES_PER_CELL = 24
+#: band holds its z, SE and EAF (`float32`), its imputed mask, its `n` codes and
+#: its codes; the fixed part is a step's intermediates (`STEP_CELLS`). Fitted to
+#: the peak RSS each band added over its worker's fork, measured on real bands
+#: (#599): 23.1 bytes a cell over OGS-00011's 122 bands of 3,317 Analyses (the
+#: fit's intercept over 663.4 M cells), and 14 MiB fixed over 104 bands of a
+#: 2-Analysis Hybrid. Set at 28 a cell (21% above) and 256 MiB fixed, 16 bytes a
+#: cell of one step. The 4 GiB #321 budgeted, unmeasured, put OGS-00011's band at
+#: 23.3 GiB against the 15.6 GiB its worst band took, and ran 6 of 12 workers.
+_BAND_FIXED_BYTES = 256 * 1024**2
+_BAND_BYTES_PER_CELL = 28
 
 
 #: What one crossover a band writes holds beside the band's own cells, at the write's peak
-#: (#594, the #593 review): its index among the band's cells and their sort (16 bytes), its
-#: row, column and `n` grid column gathered (16), its position and observation, z, SE, EAF
-#: and N, gathered (28), each gather's sort and copy (about 24 a column), the codes, masks
-#: and float64 intermediates it is judged and coded by (about 48), and its side-table
-#: entries in the band's tables (36). 256 bytes, over five times the 48 its indices and
-#: observations alone take, so a band whose cells are mostly crossovers is not undercounted.
-_CROSSOVER_BYTES = 256
+#: (#594, the #593 review): its index among the band's cells, its row, column and `n` grid
+#: column, its observation gathered, the sorts and copies of each gather, and its side-table
+#: entries. Fitted over OGS-00011's bands, from 1.4 M to 18.9 M crossovers each, at 56
+#: bytes (#599; a noisy fit, r = 0.59, a band's retained heap varying beside it), and set
+#: at 96, 71% above it and twice the 48 its indices and observations alone take.
+_CROSSOVER_BYTES = 96
 
 #: What the parent holds of one band's crossovers until it takes the band: an entry in each
 #: of the three side tables at most, an `int64` index and a `float32` value.

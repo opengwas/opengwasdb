@@ -914,12 +914,15 @@ def _scratch_mappings(where: str) -> tuple[int, int]:
 _MiB = 1024**2
 
 #: Hosts the band write is sized against, as `opengwasdb.encoding.memory` reads them:
-#: `MemAvailable` and the parent's resident set, in bytes. ``hosted`` is the GitHub runner
-#: of CI run 50589760066 on ec3991ef -- a 3,493 MiB budget beside a 459 MiB parent, under
-#: the 4,096 MiB a band worker is planned at -- and ``ample`` has room for two such workers.
+#: `MemAvailable` and the parent's resident set, in bytes. ``tight`` holds no band worker
+#: beside its 459 MiB parent (the parent of the GitHub runner of CI run 50589760066 on
+#: ec3991ef), and ``ample`` has room for two.
 _BAND_WRITE_HOSTS = {
     "ample": (4 * 16_384 * _MiB, 459 * _MiB),
-    "hosted": (4 * 3_493 * _MiB, 459 * _MiB),
+    # A budget that holds no band worker beside the parent. The hosted runner's 3,493 MiB
+    # held none at the unmeasured 4 GiB band (#597); at the measured estimate (#599) it
+    # holds two of the tiny world's 768 MiB bands, so the inline route is a smaller host's.
+    "tight": (4 * 1_024 * _MiB, 459 * _MiB),
 }
 
 
@@ -942,8 +945,8 @@ def _band_write_pools(records: list[logging.LogRecord]) -> list[str]:
 
 @pytest.mark.parametrize(
     ("n_workers", "host", "band_workers"),
-    [(1, None, 1), (2, "ample", 2), (2, "hosted", 1)],
-    ids=["one-worker", "two-workers", "two-workers-inline-within-hosted-budget"],
+    [(1, None, 1), (2, "ample", 2), (2, "tight", 1)],
+    ids=["one-worker", "two-workers", "two-workers-inline-within-a-tight-budget"],
 )
 def test_every_crossover_is_written_once_in_the_dense_output(
     tiny_world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1369,7 +1372,7 @@ def test_a_band_write_pool_budgets_its_busiest_band_s_crossovers(
 ) -> None:
     """The #593 review's case at full logical size, allocating none of it: a 200,000-row
     band of ADR 0080's 2,514 Analyses holding 200 million crossovers. Its values, codes and
-    crossover arrays take at least 18.65 GB, over the 16.36 GB a band alone was budgeted, so
+    crossover arrays take at least 18.65 GB, over the 14.89 GB a band alone is budgeted, so
     a worker's estimate counts the busiest band's crossovers and the parent's share of its
     result (#594), and a host two crossover-free bands fit runs this one band at a time."""
     import logging
@@ -1379,7 +1382,7 @@ def test_a_band_write_pool_budgets_its_busiest_band_s_crossovers(
 
     rows, analyses, crossovers, bands = 200_000, 2_514, 200_000_000, 3
     free = memory.worker_bytes(dense_complete._band_bytes(analyses, rows))
-    assert free == pytest.approx(16.36e9, rel=0.01), "fixture: the review's band estimate"
+    assert free == pytest.approx(14.89e9, rel=0.01), "fixture: the band's estimate (#599)"
     busy = memory.worker_bytes(dense_complete._band_bytes(analyses, rows, crossovers))
     assert busy >= 18.65e9, busy
     assert dense_complete._band_result_bytes(analyses, rows, crossovers) >= (
@@ -1395,6 +1398,34 @@ def test_a_band_write_pool_budgets_its_busiest_band_s_crossovers(
         assert dense_complete._band_workers(2, analyses, rows, bands, 0) == 2
         assert dense_complete._band_workers(2, analyses, rows, bands, crossovers) == 1
     assert any("200,000,000 crossovers" in r.getMessage() for r in caplog.records)
+
+
+#: Band-worker footprints measured with `complete-hybrid` on real Stores (#599): each band's
+#: peak RSS (`VmHWM`, reset per band) less its worker's RSS at the fork, which is the
+#: parent's pages it shares. (Analyses, rows, crossovers, bytes): OGS-00011's worst of 122
+#: 200,000-row bands of 3,317 Analyses, its band with the fewest crossovers, and the worst
+#: of 104 bands of the 2-Analysis OGS-00033 sample (#587).
+_MEASURED_BANDS = [
+    (3_317, 200_000, 18_901_972, int(15.59 * 1024**3)),
+    (3_317, 200_000, 1_435_930, int(13.72 * 1024**3)),
+    (2, 200_000, 24, int(14.1 * 1024**2)),
+]
+
+
+@pytest.mark.parametrize(("analyses", "rows", "crossovers", "measured"), _MEASURED_BANDS)
+def test_a_band_s_estimate_covers_its_measured_footprint_without_overstating_it(
+    analyses: int, rows: int, crossovers: int, measured: int
+) -> None:
+    """The band write's pool divides the host by `_band_bytes` (#599): it must cover every
+    measured band, with room, or a pool overruns the host; overstated, the pool runs
+    fewer workers than the host holds (OGS-00011's ran 9 of 32, then 6 of 12, at a 23.3 GiB
+    estimate of a 15.6 GiB band). A wide band within 35% above its measurement; a narrow one,
+    whose estimate is the fixed part, of one step's intermediates, under 256 MiB beside it."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    estimate = dense_complete._band_bytes(analyses, rows, crossovers)
+    assert estimate >= 1.2 * measured if analyses > 2 else estimate >= measured
+    assert estimate <= (1.35 * measured if analyses > 2 else measured + 256 * 1024**2)
 
 
 @pytest.mark.parametrize(("scored", "observed_code"), [(True, 255), (False, 0)])
