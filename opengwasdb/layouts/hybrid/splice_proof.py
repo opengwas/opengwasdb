@@ -333,7 +333,7 @@ def _walked(plan: SplicePlan, identity: ReleaseIdentity,
     the parent it is serial and held beside every walk. Each walk is the Store Reader's
     own, whole: the answer proof's walks are independent, and ran one after another
     before #599 fix round 1 (~64 minutes each on OGS-00011)."""
-    from opengwasdb.build.ordered_pool import ordered_map
+    from opengwasdb.build.ordered_pool import ordered_map, uncarried
     from opengwasdb.encoding.memory import pool_workers
 
     workers = pool_workers(n_workers, WALK_BYTES, what="the splice's answer walks",
@@ -341,7 +341,7 @@ def _walked(plan: SplicePlan, identity: ReleaseIdentity,
                            result_bytes=WALK_RESULT_BYTES)
     built: dict[str, Any] = {}
     shared = (plan, identity, walks, built)
-    return [(_answers(found, _Refusal.restored), probed)
+    return [(_answers(found, uncarried), probed)
             for found, probed in ordered_map(_walk, range(len(walks)), workers,
                                              shared=shared)]
 
@@ -349,12 +349,27 @@ def _walked(plan: SplicePlan, identity: ReleaseIdentity,
 def _walk(shared: tuple[SplicePlan, ReleaseIdentity, list[tuple[Path, str, Opener | None]],
                         dict[str, Any]],
           k: int) -> Walked:
-    """Walk ``k`` (`_walked`), each refusal in it carried as a `_Refusal`. A worker keeps
-    the last question set it built, for a next walk of the same kind."""
+    """Walk ``k`` (`_walked`), each refusal answer in it `carried` to the parent (ogquery's
+    `UnstoredThresholdError` is built from arguments its `args` do not hold); an error in it
+    noted with the walk, in a worker as here. A worker keeps the last question set it
+    built, for a next walk of the same kind."""
+    plan, identity, walks, built = shared
+    path, kind, _ = walks[k]
+    try:
+        return _walk_one(plan, identity, walks, built, k)
+    except Exception as error:
+        error.add_note(f"answer walk {k + 1} of {len(walks)}: {kind}, {path}")
+        raise
+
+
+def _walk_one(plan: SplicePlan, identity: ReleaseIdentity,
+              walks: list[tuple[Path, str, Opener | None]], built: dict[str, Any],
+              k: int) -> Walked:
+    """Walk ``k``: its question set, built here unless this process holds it, asked."""
+    from opengwasdb.build.ordered_pool import carried
     from opengwasdb.query import query_store
     from opengwasdb.store.query_digests import projected_arrays
 
-    plan, identity, walks, built = shared
     path, kind, opener = walks[k]
     started = time.monotonic()
     if kind not in built:
@@ -366,7 +381,7 @@ def _walk(shared: tuple[SplicePlan, ReleaseIdentity, list[tuple[Path, str, Opene
     found = projected_arrays(path, reference, query=opener or query_store)
     log.info("answer walk %d of %d, %s: %.1f s, its question set %.1f s of it", k + 1,
              len(walks), path, time.monotonic() - started, asked - started)
-    return _answers(found, _Refusal.of), list(reference.probed)
+    return _answers(found, carried), list(reference.probed)
 
 
 def _answers(found: dict[str, dict[str, Any]],
@@ -374,33 +389,6 @@ def _answers(found: dict[str, dict[str, Any]],
     """``found`` with ``change`` made to each answer."""
     return {section: {name: change(answer) for name, answer in answers.items()}
             for section, answers in found.items()}
-
-
-class _Refusal:
-    """A refusal answer on its way from a walk's worker to the parent: its type, `args`
-    and attributes. A refusal is an answer, compared by its type and message, and some are
-    built with arguments their `args` do not hold (ogquery's `UnstoredThresholdError`), so
-    pickling them breaks the pool; the parent rebuilds the same exception, its `__init__`
-    not called."""
-
-    def __init__(self, kind: type[BaseException], args: tuple[Any, ...],
-                 state: dict[str, Any]) -> None:
-        self.kind, self.args, self.state = kind, args, state
-
-    @classmethod
-    def of(cls, answer: Any) -> Any:
-        if not isinstance(answer, BaseException):
-            return answer
-        return cls(type(answer), answer.args, dict(vars(answer)))
-
-    @staticmethod
-    def restored(answer: Any) -> Any:
-        if not isinstance(answer, _Refusal):
-            return answer
-        refused = answer.kind.__new__(answer.kind)
-        refused.args = answer.args
-        vars(refused).update(answer.state)
-        return refused
 
 
 def _set_aside_dropped_n(

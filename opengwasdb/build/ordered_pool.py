@@ -44,6 +44,7 @@ import ctypes
 import logging
 import multiprocessing
 import os
+import pickle
 import signal
 import sys
 import threading
@@ -360,7 +361,7 @@ def _ordered_map(
     limit = RESULTS_HELD_PER_WORKER * n_workers
     if shared is _NO_SHARED:
         with fork_pool(n_workers) as pool:
-            yield from _in_input_order(partial(pool.submit, fn), items, limit)
+            yield from _in_input_order(partial(pool.submit, _crossing, fn), items, limit)
         return
     with _sharing_value(shared), fork_pool(n_workers) as pool:
 
@@ -383,9 +384,9 @@ def _in_input_order(
         for item in items:
             pending.append(submit(item))
             if len(pending) >= limit:
-                yield pending.popleft().result()
+                yield _result(pending.popleft())
         while pending:
-            yield pending.popleft().result()
+            yield _result(pending.popleft())
     finally:
         for future in pending:
             future.cancel()
@@ -416,9 +417,80 @@ def _fork_each(
     with _sharing_value(shared), fork_pool(n_workers) as pool:
         futures = [pool.submit(_call_shared, fn, item) for item in items]
         for future in as_completed(futures):
-            yield future.result()
+            yield _result(future)
 
 
 def _call_shared(fn: Callable[[Any, T], R], item: T) -> R:
     """Run ``fn`` in a worker against the value its parent shared before forking."""
-    return fn(_shared, item)
+    return _crossing(fn, _shared, item)
+
+
+def _crossing(fn: Callable[..., R], *args: Any) -> R:
+    """``fn(*args)`` in a worker, an exception it raises made to reach the parent whole
+    (`Crossing`)."""
+    try:
+        return fn(*args)
+    except Exception as error:
+        raise Crossing.of(error) from None
+
+
+def _result(future: Future[R]) -> R:
+    """``future``'s result; a worker's exception as the worker raised it (`Crossing`)."""
+    try:
+        return future.result()
+    except Crossing as crossing:
+        raise crossing.restored() from crossing.__cause__
+
+
+class Crossing(Exception):
+    """A worker's exception on its way to the parent: its type, `args` and attributes.
+
+    A pool pickles a worker's exception as its type and `args`, and the parent calls the
+    type with them; one built from arguments its `args` do not hold (ogquery's
+    `InvalidAssociations`, which names the variant and Analysis) then fails to unpickle,
+    which breaks the pool (`BrokenProcessPool`) and loses the error (#599 review 2). The
+    parent rebuilds the same exception from this, its ``__init__`` not called, so it
+    reads as it would have inline. One that survives pickling crosses as it is."""
+
+    def __init__(self, kind: type[BaseException], args: tuple[Any, ...],
+                 state: dict[str, Any]) -> None:
+        super().__init__(kind, args, state)
+        self.kind, self.held, self.state = kind, args, state
+
+    @classmethod
+    def of(cls, error: Exception) -> Exception:
+        """``error`` itself where it survives a pickle round trip; else its carrier, with
+        its attributes where they pickle; else a `RuntimeError` naming it."""
+        if _round_trips(error):
+            return error
+        for state in (dict(vars(error)), {}):
+            carrier = cls(type(error), error.args, state)
+            if _round_trips(carrier):
+                return carrier
+        return RuntimeError(f"{type(error).__qualname__}: {error}")
+
+    def restored(self) -> BaseException:
+        error = self.kind.__new__(self.kind)
+        error.args = self.held
+        vars(error).update(self.state)
+        return error
+
+
+def carried(value: Any) -> Any:
+    """``value`` ready to leave a worker as a result: an exception as its `Crossing`,
+    anything else as it is. A refusal answer, compared by its type and message, is one."""
+    return Crossing.of(value) if isinstance(value, Exception) else value
+
+
+def uncarried(value: Any) -> Any:
+    """``value`` as it was before `carried`."""
+    return value.restored() if isinstance(value, Crossing) else value
+
+
+def _round_trips(error: BaseException) -> bool:
+    """Whether ``error`` pickles and unpickles as the same type and message."""
+    try:
+        crossed = pickle.loads(pickle.dumps(error))
+    except Exception:  # noqa: BLE001 - any failure to rebuild is the one guarded
+        return False
+    return type(crossed) is type(error) and str(crossed) == str(error)

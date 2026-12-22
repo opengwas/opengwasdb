@@ -93,6 +93,38 @@ def test_a_banded_pass_reads_each_cell_once_across_spawned_workers(
     assert workers == {pid for _, pid, _ in results}
 
 
+@dataclass(frozen=True)
+class _Invalid(_Sum):
+    """`_Sum`, but rows [200, 300) hold a cell §15 forbids, as an Overflow read refuses it."""
+
+    def band(self, r0: int, r1: int) -> tuple[int, int, np.ndarray]:
+        from ogquery.associations.record import InvalidAssociations
+
+        if r0 == 200:
+            raise InvalidAssociations(f"Ragged Overflow of {self.root}", np.array([241]),
+                                      np.array([5]), np.array([3]))
+        return super().band(r0, r1)
+
+
+def test_a_band_refused_in_a_worker_names_its_cell_and_band_as_inline(grid: Path) -> None:
+    """A band's refusal reaches the parent as the band raised it, naming the variant and
+    Analysis, on two workers as on one (never `BrokenProcessPool`, #599 review 2), and says
+    which pass and band it came from."""
+    from ogquery.associations.record import InvalidAssociations
+
+    bands = [(0, 100), (100, 200), (200, 300), (300, 400)]
+    refused = []
+    for workers in (1, 2):
+        with pytest.raises(InvalidAssociations) as caught:
+            list(banded_pass(_Invalid(str(grid)), bands, workers, what="test cells",
+                             band_bytes=1))
+        refused.append(caught.value)
+    inline, forked = refused
+    assert str(forked) == str(inline) and "variant 241, analysis 5" in str(forked)
+    assert getattr(forked, "__notes__", None) == getattr(inline, "__notes__", None) == [
+        "test cells: the band of rows [200, 300)"]
+
+
 def test_one_worker_runs_the_bands_here(grid: Path) -> None:
     results = list(banded_pass(_Sum(str(grid)), [(0, 250), (250, 400)], 1, what="test",
                                band_bytes=1))

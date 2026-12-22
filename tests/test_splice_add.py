@@ -827,6 +827,26 @@ def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
     assert str(os.getpid()) not in walkers
     builders = sorted(entry.name.split("-")[0] for entry in built.iterdir())
     assert sorted(walkers) == builders, (walkers, builders)
+    # A read the spliced release refuses (§15) reaches the parent as the walk raised it,
+    # naming the variant and Analysis, on four workers as on one (never
+    # `BrokenProcessPool`, #599 review 2), noted with its walk.
+    from ogquery.associations.record import InvalidAssociations
+
+    def refused(path: Any, reference: Any, **kwargs: Any) -> Any:
+        if Path(path) == Path(replaced["path"]):
+            raise InvalidAssociations(f"Ragged Overflow of {path}", np.array([17]),
+                                      np.array([2]), np.array([3]))
+        return real(path, reference, **kwargs)
+
+    monkeypatch.setattr(query_digests, "projected_arrays", refused)
+    errors = []
+    for workers in (1, 4):
+        with pytest.raises(InvalidAssociations) as caught:
+            splice_proof._answer_proof(plan, replaced["path"], identity, workers)
+        errors.append(caught.value)
+    assert str(errors[1]) == str(errors[0]) and "variant 17, analysis 2" in str(errors[1])
+    assert errors[1].__notes__ == errors[0].__notes__, errors[1].__notes__
+    assert errors[1].__notes__[0].startswith("answer walk 2 of 4: source, ")
 
 
 def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(

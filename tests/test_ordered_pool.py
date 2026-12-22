@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from opengwasdb.build.ordered_pool import RESULTS_HELD_PER_WORKER, ordered_map
@@ -77,10 +78,49 @@ def test_parallel_results_come_back_in_input_order() -> None:
     assert list(_completion_order)[-1] == 0
 
 
+def _invalid_on_three(i: int) -> int:
+    """ogquery's `InvalidAssociations` at item 3: an error its message cannot rebuild."""
+    from ogquery.associations.record import InvalidAssociations
+
+    if i == 3:
+        raise InvalidAssociations("Ragged Overflow of x", np.array([41]), np.array([7]),
+                                  np.array([3]))
+    return i
+
+
 @pytest.mark.parametrize("n_workers", [3])
 def test_worker_error_propagates(n_workers: int) -> None:
     with pytest.raises(RuntimeError, match="column 3 failed"):
         list(ordered_map(_fail_on_three, range(10), n_workers=n_workers))
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_worker_error_its_message_cannot_rebuild_reaches_the_parent_as_raised(
+    shared: bool,
+) -> None:
+    """An exception built from arguments its message does not hold -- ogquery's
+    `InvalidAssociations`, naming the variant and Analysis -- pickles, then fails to
+    unpickle in the parent, which breaks the pool (`BrokenProcessPool`) and loses the cell
+    (#599 review 2). It arrives as inline: its type, its message, its attributes."""
+    from ogquery.associations.record import InvalidAssociations
+
+    def run(n_workers: int) -> BaseException:
+        fn: Callable[..., int] = (
+            partial(_ignore_shared, _invalid_on_three) if shared else _invalid_on_three)
+        kwargs = {"shared": {"tag": 1}} if shared else {}
+        with pytest.raises(Exception) as caught:
+            list(ordered_map(fn, range(10), n_workers=n_workers, **kwargs))
+        return caught.value
+
+    inline, forked = run(1), run(3)
+    assert type(inline) is InvalidAssociations, inline
+    assert type(forked) is InvalidAssociations, repr(forked)
+    assert str(forked) == str(inline) and "variant 41, analysis 7" in str(forked)
+    assert forked.count == inline.count == 1
+
+
+def _ignore_shared(fn: Callable[[int], int], _shared: Any, i: int) -> int:
+    return fn(i)
 
 
 # ── ordered_map with one shared value (#395) ────────────────────────────────
