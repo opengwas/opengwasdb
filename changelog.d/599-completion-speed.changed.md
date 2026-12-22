@@ -114,3 +114,8 @@
   estimate counts the up to 3 GiB a worker keeps. Other pools keep glibc's defaults: kept
   memory let 24 LD-block workers run 18% faster, but each held 2.2 GiB more, which costs a
   memory-capped pool 28% of its workers.
+- **A pool's parent counts the memory it holds, not the files it maps (#599 round 3).**
+  `resident_bytes` is now the parent's anonymous and shared-memory pages, not its whole
+  `VmRSS`. At OGS-00011's band write, 15.5 GB of the parent's 37.8 GB was the dbSNP table
+  it maps. Those are clean file pages that `MemAvailable` already counts as available,
+  so counting them again as held cost the pool two workers.
