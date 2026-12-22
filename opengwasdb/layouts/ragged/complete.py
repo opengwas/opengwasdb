@@ -34,8 +34,9 @@ from __future__ import annotations
 import logging
 import shutil
 from collections.abc import Iterator
-from contextlib import closing, nullcontext
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +81,7 @@ from opengwasdb.completion.naming import (
     resume_completion_dbsnp,
 )
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
-from opengwasdb.completion.parallel import run_block_tasks
+from opengwasdb.completion.parallel import block_bytes, run_block_tasks
 from opengwasdb.completion.prepared_panel import (
     cpra_reference_eaf,
     prepared_block_path,
@@ -200,6 +201,8 @@ class _BlockTask:
     #: The inventory the gate verified, which a block read in the worker loads with; a
     #: prepared block was keyed with it in the planner.
     panel: OpenedPanel | None = None
+    #: The block's panel rows, by which the pool charges its memory (`block_bytes`).
+    rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -308,7 +311,9 @@ def _open_source_sequence(src: Path) -> CsrReader:
     return CsrReader.open(src, source=f"complete-ragged's source {src}")
 
 
-def _source_floors(src: Path, genome: CompletionGenome | None) -> ObservedMafFloors | None:
+def _source_floors(
+    src: Path, genome: CompletionGenome | None, n_workers: int = 1
+) -> ObservedMafFloors | None:
     """A 0.4.0 completion's observed MAF floors: the ones its source's `analyses.tsv`
     records (#568), or, for a source built before #568, the ones derived over its sequence
     (`sequence_floors`, #565); None for a 0.3 completion, which has no floor."""
@@ -318,7 +323,32 @@ def _source_floors(src: Path, genome: CompletionGenome | None) -> ObservedMafFlo
     recorded = recorded_floors(analyses)
     if recorded is not None:
         return recorded
-    return sequence_floors(_open_source_sequence(src), [a.analysis_id for a in analyses])
+    return sequence_floors(partial(_open_source_sequence, src),
+                           [a.analysis_id for a in analyses], n_workers)
+
+
+def _source_observations(
+    src: Path, genome: CompletionGenome | None, n_workers: int
+) -> tuple[ObservedMafFloors, dict[int, float]] | None:
+    """A 0.4.0 completion's floors (`_source_floors`) and each Analysis's largest stored N
+    (`sequence_largest_sample_sizes`, across ``n_workers``), derived once, at its start, for
+    its checkpoint to bind; None for a 0.3 completion."""
+    floors = _source_floors(src, genome, n_workers)
+    if floors is None:
+        return None
+    return floors, sequence_largest_sample_sizes(src, n_workers=n_workers)
+
+
+def _checkpointed_observations(
+    params: dict[str, Any], src: Path, genome: CompletionGenome | None
+) -> tuple[ObservedMafFloors, dict[int, float]] | None:
+    """The floors and largest N a 0.4.0 checkpoint binds, read back, never derived again
+    (`checkpoint.checkpointed_observations`, spec §12.1, #599): a checkpoint binding either
+    not at all is refused by name. None for a 0.3 completion's."""
+    if genome is None:
+        return None
+    ids = [a.analysis_id for a in read_analysis_records(src / "analyses.tsv")]
+    return checkpoint.checkpointed_observations(params, ids)
 
 
 def _block_source_keys(
@@ -458,20 +488,24 @@ class _CpraRun:
     panel: PanelInputs
     #: Each Analysis's observed MAF floor, which the checkpoint binds (#565).
     floors: ObservedMafFloors
+    #: Each Analysis's largest stored N by `analysis_index`, its reference N where it keeps
+    #: per-variant N (#587): derived once, at the start, and bound in the checkpoint, which
+    #: a resume reads it back from (`LARGEST_N_KEY`, #599).
+    largest: dict[int, float]
 
 
 def _cpra_run(
     checkpoint_dir: Path, ld_dir: Path, ancestry: str,
     genome: CompletionGenome | None, naming: BuildDbsnp | None,
-    floors: ObservedMafFloors | None, *, resume: bool = False,
+    observations: tuple[ObservedMafFloors, dict[int, float]] | None, *, resume: bool = False,
 ) -> _CpraRun | None:
     if genome is None:
         return None
-    assert naming is not None and floors is not None
+    assert naming is not None and observations is not None
     version = checkpoint.checked_panel_version(
         checkpoint_dir, ld_dir, ancestry, cpra=True, require_attestation=resume,
     )
-    return _CpraRun(genome, naming, version, floors)
+    return _CpraRun(genome, naming, version, *observations)
 
 
 def _start_completion(
@@ -485,7 +519,8 @@ def _start_completion(
     table, impute_analysis_ids, resolved = _check_completion_inputs(
         src, ld_dir, ancestry, cis_window_bp, impute_analysis_ids
     )
-    floors = _source_floors(src, genome)
+    observations = _source_observations(src, genome, options.n_workers)
+    floors, largest = (None, None) if observations is None else observations
     build_params = {
         "source_path": str(src.resolve()),
         "dest_path": str(dst.resolve()),
@@ -498,14 +533,16 @@ def _start_completion(
         "impute_analysis_ids": None if impute_analysis_ids is None else sorted(impute_analysis_ids),
         "region_cap_bp": region_cap_bp,
         **_region_params(table),
-        **checkpoint.cpra_checkpoint_inputs(src, manifest, genome, src / "analyses.tsv", floors),
+        **checkpoint.cpra_checkpoint_inputs(
+            src, manifest, genome, src / "analyses.tsv", floors, largest
+        ),
         **dbsnp_checkpoint_inputs(naming),
     }
     checkpoint_dir = checkpoint.checkpoint_dir_for(dst)
     checkpoint.require_fresh_destination(
         dst, checkpoint_dir, options.overwrite, "resume_ragged_completion()"
     )
-    cpra = _cpra_run(checkpoint_dir, ld_dir, ancestry, genome, naming, floors)
+    cpra = _cpra_run(checkpoint_dir, ld_dir, ancestry, genome, naming, observations)
     with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
         identity = checkpoint.start_checkpoint(
             checkpoint_dir, build_params, panel, genome=genome, read_from=ld_dir
@@ -540,13 +577,14 @@ def resume_ragged_completion(
     manifest = StoreManifest.load(src)
     where = f"source release {src}"
     with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
-        floors = _source_floors(src, genome)
+        observations = _checkpointed_observations(params, src, genome)
         checkpoint.require_same_cpra_inputs(
-            params, src, manifest, genome, src / "analyses.tsv", floors
+            params, src, manifest, genome, src / "analyses.tsv",
+            None if observations is None else observations[0],
         )
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Ragged")
         result = _resume_checked(
-            checkpoint_dir, params, src, ld_dir, genome, naming, n_workers, floors
+            checkpoint_dir, params, src, ld_dir, genome, naming, n_workers, observations
         )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -555,7 +593,7 @@ def resume_ragged_completion(
 def _resume_checked(
     checkpoint_dir: Path, params: dict[str, Any], src: Path, ld_dir: Path,
     genome: CompletionGenome | None, naming: BuildDbsnp | None, n_workers: int,
-    floors: ObservedMafFloors | None,
+    observations: tuple[ObservedMafFloors, dict[int, float]] | None,
 ) -> CompletionResult:
     _open_source(src)
     impute_ids = params.get("impute_analysis_ids")
@@ -565,7 +603,7 @@ def _resume_checked(
     )
     with checkpoint.record_panel_changes(checkpoint_dir):
         cpra = _cpra_run(
-            checkpoint_dir, ld_dir, params["ancestry"], genome, naming, floors,
+            checkpoint_dir, ld_dir, params["ancestry"], genome, naming, observations,
             resume=bool(params.get("ld_panel_digest")),
         )
         with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
@@ -1182,13 +1220,17 @@ def _run_pending_blocks(
                     ),
                     scoring=plan.block_scoring(block_id),
                     panel=plan.panel if plan.prepared_dir is None else None,
+                    rows=len(plan.block_canonical_alids.get(block_id, ())),
                 )
             )
 
     if pending:
         print(f"  {n_existing:,} blocks already checkpointed, {len(pending):,} remaining")
 
-    run_block_tasks(pending, n_workers, _run_block)
+    run_block_tasks(
+        pending, n_workers, _run_block,
+        task_bytes=lambda task: block_bytes(task.rows, len(task.analysis_indices)),
+    )
 
 
 #: Fill records one Analysis batch's shard aims to hold: 2**28 records is 4 GiB,
@@ -1809,7 +1851,7 @@ def _write_completed_zarr(
     if se_exceptions is not None:
         report_se_exceptions(se_exceptions, where="complete-ragged")
     print("Building variant-centric index...")
-    build_variant_index(staged.path, n_axis=n_variants)
+    build_variant_index(staged.path, n_axis=n_variants, n_workers=n_workers)
     return se_exceptions
 
 
@@ -1824,8 +1866,10 @@ def _write_top_hits_and_analyses(
     source_format_version: str,
     floors: ObservedMafFloors | None = None,
     scoring: ScoringPlan | None = None,
+    n_workers: int = 1,
 ) -> list[Analysis]:
-    """Phase 5 metadata: top-hit indexes built with the completed encoding,
+    """Phase 5 metadata: top-hit indexes built with the completed encoding, scanned across
+    ``n_workers``,
     and analyses.tsv -- rollup from index.sqlite (ADR 0030), `eaf_scope` from
     what the release holds, completion columns refreshed,
     `n_missing_se_out_of_range` the source's plus what `left_out` counts (issue
@@ -1840,7 +1884,8 @@ def _write_top_hits_and_analyses(
         state.src_analyses, source_format_version, source=f"source release {state.src}"
     )
     print("Building top-hit indexes...")
-    build_ragged_top_hit_indexes(staged.path, encoding=encode_plan.encoding)
+    build_ragged_top_hit_indexes(
+        staged.path, encoding=encode_plan.encoding, n_workers=n_workers)
 
     print("Writing analyses.tsv...")
     with staged.index_connection() as quality_db:
@@ -2006,10 +2051,7 @@ def _run_completion(
     manifest, source_format_version = _open_source(src)
 
     genome = None if cpra is None else cpra.genome
-    prepared = None if cpra is None else checkpoint_dir / checkpoint.PREPARED_PANEL_DIR
-    guard = nullcontext() if cpra is None else checkpoint.protect_panel_reads(
-        checkpoint_dir, ld_dir, ancestry, cpra.panel,
-    )
+    prepared, guard = _prepared_panel(cpra, checkpoint_dir, ld_dir, ancestry)
     with OpenGWASDBStore.staging(dst, overwrite=True) as staged, guard:
         state = _read_source_state(
             src, impute_analysis_ids, cpra=cpra is not None,
@@ -2042,8 +2084,20 @@ def _run_completion(
         written = _write_top_hits_and_analyses(
             staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out, csr=csr,
             source_format_version=source_format_version, floors=floors, scoring=plan.scoring,
+            n_workers=options.n_workers,
         )
         return _completion_result(dst, state, axis, csr, plan, written)
+
+
+def _prepared_panel(
+    cpra: _CpraRun | None, checkpoint_dir: Path, ld_dir: Path, ancestry: str
+) -> tuple[Path | None, AbstractContextManager[Any]]:
+    """A cpra completion's prepared-panel directory and the guard over its panel reads
+    (`checkpoint.protect_panel_reads`); neither for an ALID-keyed one."""
+    if cpra is None:
+        return None, nullcontext()
+    return (checkpoint_dir / checkpoint.PREPARED_PANEL_DIR,
+            checkpoint.protect_panel_reads(checkpoint_dir, ld_dir, ancestry, cpra.panel))
 
 
 def _scoring_plan(
@@ -2054,10 +2108,7 @@ def _scoring_plan(
     reference N the largest N its `n` plane holds, where it holds any (#587)."""
     if cpra is None:
         return None
-    return ScoringPlan.read(
-        _imputable_analyses(state), panel, cpra.floors,
-        sequence_largest_sample_sizes(state.src),
-    )
+    return ScoringPlan.read(_imputable_analyses(state), panel, cpra.floors, cpra.largest)
 
 
 def _source_eaf_baseline(source_path: Path) -> np.ndarray | None:

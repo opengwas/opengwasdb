@@ -203,8 +203,13 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
     assert plan["variants_added"] == [cpra]
     assert not destination.exists()
 
+    unions = _spied_unions(monkeypatch)
     for mode in ([], ["--prove-only"]):
+        unions.clear()
         receipt = json.loads(_cli(*args, *mode))
+        # The plan merges the CPRA union once a run; the axis writer and the names proof
+        # take the plan's, never merging it again (#599).
+        assert len(unions) == 1, (mode, unions)
         proof = receipt["proof"]["answer_proof"]
         assert proof["differences"] == proof["added"]["differences"] == 0
         assert proof["added"]["new_alids_asked"] == 1
@@ -273,6 +278,78 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
             os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
     _prove_refuses_tampering(args, increment, destination)
+
+
+def test_the_union_names_each_row_once_and_refuses_what_the_record_loop_refused() -> None:
+    """The CPRA union merged a window at a time (#599) keeps the record loop's rules: a
+    fresh row takes its input's CPRA and `source_cpra`; a row both inputs hold takes the
+    Increment's `source_cpra` where SOURCE held none, a change, in Increment row order;
+    a row named two ways, or given two `source_cpra`s, is refused."""
+    import numpy as np
+
+    from opengwasdb.layouts.hybrid.splice_cpra import _merge_window
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    def union() -> tuple[Any, Any, list[dict[str, str | None]]]:
+        keys = np.full(4, None, dtype=object)
+        origins = np.full(4, None, dtype=object)
+        changes: list[dict[str, str | None]] = []
+        _merge_window(keys, origins, changes, np.array([0, 1, 2]),
+                      np.array(["1:1:A:C", "1:2:A:G", "1:3:C:T"], dtype=object),
+                      np.array([None, "1:20:A:G", None], dtype=object))
+        return keys, origins, changes
+
+    keys, origins, changes = union()
+    _merge_window(keys, origins, changes, np.array([3, 2, 0, 1]),
+                  np.array(["1:4:G:T", "1:3:C:T", "1:1:A:C", "1:2:A:G"], dtype=object),
+                  np.array([None, "1:30:C:T", "1:10:A:C", None], dtype=object))
+    assert keys.tolist() == ["1:1:A:C", "1:2:A:G", "1:3:C:T", "1:4:G:T"]
+    assert origins.tolist() == ["1:10:A:C", "1:20:A:G", "1:30:C:T", None]
+    assert [c["alid"] for c in changes] == ["1:3:C:T", "1:1:A:C"]
+    assert changes[0] == {"alid": "1:3:C:T", "field": "source_cpra", "before": None,
+                          "after": "1:30:C:T"}
+    keys, origins, changes = union()
+    with pytest.raises(DbsnpError, match="union row 1 maps both 1:2:A:G and 1:2:A:T"):
+        _merge_window(keys, origins, changes, np.array([1]),
+                      np.array(["1:2:A:T"], dtype=object), np.array([None], dtype=object))
+    keys, origins, changes = union()
+    with pytest.raises(DbsnpError, match="1:2:A:G: SOURCE and Increment hold conflicting "
+                       "source_cpra values '1:20:A:G' and '1:21:A:G'"):
+        _merge_window(keys, origins, changes, np.array([1]),
+                      np.array(["1:2:A:G"], dtype=object), np.array(["1:21:A:G"], dtype=object))
+
+
+def test_the_union_s_none_masks_never_build_a_python_list() -> None:
+    """The masks over the 49.9M-row CPRA axis (`is_none`: the union's, the merge's and the
+    names proof's) are numpy, never a Python list of the axis (#599 fix round 1)."""
+    import numpy as np
+
+    from opengwasdb.layouts.hybrid.splice_cpra import is_none
+
+    class Unlisted(np.ndarray):
+        def tolist(self) -> Any:  # a Python list of the axis is the cost being refused
+            raise AssertionError("is_none built a Python list")
+
+    values = np.array([[None, "1:1:A:C"], ["1:2:A:G", None]], dtype=object).view(Unlisted)
+    assert np.asarray(is_none(values)).tolist() == [[True, False], [False, True]]
+    assert not is_none(np.array(["", "None", 0], dtype=object)).any()
+
+
+def _spied_unions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each CPRA union merged (`splice_cpra.cpra_union_rows`), wherever it is called from."""
+    from opengwasdb.layouts.hybrid import splice, splice_cpra, splice_proof
+
+    merged: list[str] = []
+    real = splice_cpra.cpra_union_rows
+
+    def spied(*args: Any, **kwargs: Any) -> Any:
+        merged.append(str(args[0]))
+        return real(*args, **kwargs)
+
+    for module in (splice, splice_cpra, splice_proof):
+        if hasattr(module, "cpra_union_rows"):
+            monkeypatch.setattr(module, "cpra_union_rows", spied)
+    return merged
 
 
 def _prove_refuses_tampering(args: list[str], increment: Path, destination: Path) -> None:
@@ -385,6 +462,43 @@ def test_an_increment_completes_against_the_panel_its_preflight_gated(
         ["ld_panel_digest"] for path in (source, out / "dense")
     ]
     assert digests[0] == digests[1]
+
+
+@pytest.mark.parametrize("killed_in", ["_run_block", "publishing"])
+def test_an_interrupted_increment_completion_resumes_through_one_panel_gate(
+    completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, killed_in: str,
+) -> None:
+    """#599 review round 4: a resumed Increment's preflight gates SOURCE's panel, and its
+    Dense pass holds the checkpoint to that gated panel and its bound inputs rather than
+    hashing the panel again (on the EUR panel a second gate reads 843 GB). Killed in its first
+    LD block, or with the Hybrid finished and only its publication left (where the resume
+    checks the pass's inputs alone), the resume hashes the panel's files once."""
+    from opengwasdb.completion import hybrid_checkpoint, ld_panel
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_cpra_hybrid import _killed, _resumed
+
+    source, _increment, _record, references = completed_pair
+    out = tmp_path / "again"
+    args = [
+        "complete-hybrid", str(tmp_path / "increment.observed"), str(out), *references,
+        "--ld-panel", str(tmp_path / "ld-panel"), "--min-cor", "0", "--release-id",
+        "inc-complete", "--increment-of", str(source),
+    ]
+    owner = (dense_complete if killed_in == "_run_block" else hybrid_checkpoint.Finalisation)
+    checkpoint = _killed(monkeypatch, args, owner, killed_in)
+    gates: list[int] = []
+    real = ld_panel._sha256_each
+
+    def counted(files: Any) -> Any:
+        files = list(files)
+        gates.append(len(files))
+        return real(files)
+
+    monkeypatch.setattr(ld_panel, "_sha256_each", counted)
+    _resumed(checkpoint)
+    assert (out / "manifest.json").exists()
+    assert len(gates) == 1 and gates[0] > 0, gates
 
 
 @pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])

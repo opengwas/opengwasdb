@@ -310,7 +310,7 @@ opengwasdb splice-release SOURCE DESTINATION
     [--indexed-subset NAME=PATH,POLICY …]  one per subset SOURCE carries: its variant list and overflow policy (§4)
     [--reason TEXT]                   recorded in the lineage entry, e.g. "erratum: stores#532"
     [--plan]                          check every refusal and print the maps and the work; write nothing
-    [--n-workers N]
+    [--n-workers N]                  the forked workers of every banded pass; default every usable CPU (#599)
 ```
 
 ```python
@@ -893,6 +893,25 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
      Increment answer exists to compare it with.
 
    It is a banded read of both grids and both CSRs, plus a second estimate of the new pairs.
+
+   *21 Dec 2026 (#599):* the Dense part is one banded pass over SOURCE's, the Increment's
+   and the spliced grids, on the splice's forked workers (`store.banded_pass`, the
+   builders' pool, ADR 0056). A band reads each chunk of each plane of each release once,
+   and every comparison takes it from there: the kept planes, the added planes, the mask
+   and the kept `n` grid columns. Each grid's EAF exception table is streamed once, in row
+   order, by the parent (validation's `TablePages`), and each band is handed its run of
+   it; the decode and the added check look up that run, not the table. A difference is
+   still named by the first cell of each plane in each stored shard of rows. The Overflow
+   part reads windows of whole inner chunks of the spliced rows (a long Analysis split
+   across them) on the same pool: each spliced chunk once, and the SOURCE or Increment
+   rows a window maps to once, a chunk read again only where a window boundary falls
+   inside it (one chunk a window, at most 5% at OGS-00011's 200,000-row chunks and
+   4,000,000-row windows). The per-variant `eaf_baseline` is read once by the parent and
+   inherited, the exception tables are streamed as the Dense one is, and the exact-`eaf`
+   check of the added rows runs in the windows that read them. Differences are gathered
+   per Analysis and named as before, in the same order. The answer proof's walks (two, or
+   four for an add) each run whole in their own forked worker, at once, as many as memory
+   holds at 43 GB a walk. The `--n-workers` default is every usable CPU.
 2. **The answer proof, by projection.** Questions are posed by `analysis_id` and ALID, never
    by index. Each answer is projected before anything is compared:
    - **Projection happens before any truncation.** A question with a limit, such as a global

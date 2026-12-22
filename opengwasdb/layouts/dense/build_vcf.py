@@ -1007,7 +1007,7 @@ def _finalize_store(
         apply_eaf_scope(list(encoded.analyses), encoded.column_has_eaf), eaf_report, consistency
     )
     if prepared.cpra is not None:  # a 0.4.0 build records each Observed MAF Floor (#568)
-        analyses = with_release_floors(staged.path, analyses)
+        analyses = with_release_floors(staged.path, analyses, n_workers)
     write_analyses_tsv(
         staged.path,
         with_se_out_of_range(add_hit_counts(staged.path, analyses), encoded.se_out_of_range),

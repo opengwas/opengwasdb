@@ -101,6 +101,36 @@ def _pages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(scans, "SPAN_PAGE", 64)
 
 
+def test_the_table_is_streamed_a_chunk_once_whatever_the_page(
+    small_copy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A page of the streamed table is whole inner chunks of it: a page boundary inside a
+    chunk read that chunk again with the next page (#599 fix round 1: 262,144-entry pages
+    over OGS-00011's 200,000-entry chunks read the table ~1.8 times)."""
+    from read_counts import counted_reads, rechunked
+
+    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
+
+    tables = (EAF_EXCEPTION_INDEX, EAF_EXCEPTION_VALUE)
+    rechunked(small_copy, (96,), (48,), planes=tables, group_path="data.zarr")
+    total = int(_root(small_copy)[EAF_EXCEPTION_INDEX].shape[0])
+    assert total >= 4 * 48, "the table spans several chunks and pages"
+    last = int(np.asarray(_root(small_copy)[EAF_EXCEPTION_INDEX][-1]))
+    monkeypatch.setattr(scans, "SPAN_PAGE", 64)
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        pages = scans.TablePages(_root(small_copy), EafExceptionTable)
+        taken = 0
+        for until in range(0, last + 1, 97):
+            taken += len(pages.take(until)[0])
+        pages.finish()
+    assert taken <= pages.read == total
+    for table in tables:
+        assert reads.chunk_reads(small_copy, f"data.zarr/{table}") == {
+            (c,): 1 for c in range(-(-total // 48))}, table
+
+
 def test_a_disordered_table_stops_the_value_rules_as_it_did(
     small_copy: Path,
     monkeypatch: pytest.MonkeyPatch,

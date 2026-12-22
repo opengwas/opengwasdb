@@ -154,7 +154,7 @@ def _resume(layout, root: Path) -> Path:
     blocks = list((checkpoint_dir / "blocks").glob("*.npz"))
     assert len(blocks) == 1
     with np.load(blocks[0], allow_pickle=False) as c:
-        held = {a.decode() for a in c["f_long_alid"]}
+        held = {a.decode() for a in c["b_long_alid"]}
     assert held & set(LONG.values()), "the checkpoint must hold long ALIDs, whole"
     if layout is _dense:
         from opengwasdb.layouts.dense.complete import resume_dense_completion as resume
@@ -375,7 +375,7 @@ def test_a_checkpoint_whose_r2_codes_are_not_its_fills_is_refused_by_name(
     path = blocks / f"{block_id.replace('/', '__')}.npz"
     with np.load(path, allow_pickle=False) as saved:
         arrays = {name: saved[name] for name in saved.files}
-    assert "f_r2" in arrays and len(arrays["f_r2"]) == len(arrays["f_alid"])  # fixture first
+    assert "f_r2" in arrays and len(arrays["f_r2"]) == len(arrays["f_local"])  # fixture first
     with open(path, "wb") as fh:
         np.savez(fh, **damage(arrays))
 

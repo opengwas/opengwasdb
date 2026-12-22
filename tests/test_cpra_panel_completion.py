@@ -590,5 +590,5 @@ def test_a_ragged_native_completion_scores_its_fill(
     assert isinstance(result.exception, RuntimeError), (result.output, result.exception)
     [block] = (checkpoint_dir_for(inputs.destination) / "blocks").glob("*.npz")
     with np.load(block) as saved:
-        assert saved["f_alid"].tolist() == [b"1:100016:A:G"]
+        assert saved["b_alid"][saved["f_local"]].tolist() == [b"1:100016:A:G"]
         assert saved["f_r2"].tolist() == [53]

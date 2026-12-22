@@ -2910,7 +2910,7 @@ def _write_shared_metadata(
     )
     analyses = components.analyses
     if components.cpra is not None:  # a 0.4.0 build records each Observed MAF Floor (#568)
-        analyses = with_release_floors(prepared.staged.path, analyses)
+        analyses = with_release_floors(prepared.staged.path, analyses, options.n_workers)
     dense_counted = add_hit_counts(prepared.dense_dir, analyses)
     shared_analyses = add_hit_counts(prepared.staged.path, dense_counted)
     write_analyses_tsv(prepared.staged.path, shared_analyses)

@@ -1098,10 +1098,13 @@ class RaggedCSRWriter:
         se_coefficients: np.ndarray | None = None,
         n_workers: int = 1,
         region_cells: int = DEFAULT_FLUSH_REGION_CELLS,
+        exact_se: bool = False,
     ) -> SeExceptionCounts | None:
         """Write the whole CSR a region at a time, each region whole, across
         ``n_workers`` (#321): what `flush` writes, for a writer whose SE model is
-        given (a Reference Completion's, issue #301) or whose plan is `float16`.
+        given (a Reference Completion's, issue #301, or a Hybrid completion's Overflow
+        rebuild, #599) or whose plan is `float16`; with ``exact_se``, `se_exact` as
+        `flush` writes it.
 
         A region is whole sequence shards (`_flat_regions`), so a forked worker
         writes every plane of its own region and no other worker touches those
@@ -1118,6 +1121,10 @@ class RaggedCSRWriter:
                 "flush_regions codes SE against a given model; a writer that fits its own "
                 "is written by flush"
             )
+        if exact_se and encoding.se.is_residual:
+            raise ValueError(
+                "exact_se keeps an Increment's exact SEs beside a float16 se plane; this plan "
+                "is int8_residual, whose exceptions are exact already")
         self._log_completion_out_of_range()
         root = store_arrays.open_group_for_write(Path(store_path) / RAGGED_ZARR_PATH, "w")
         offsets = np.asarray(self._offsets, dtype=np.int64)
@@ -1125,7 +1132,9 @@ class RaggedCSRWriter:
             root, "offsets", ArrayRole.ASSOCIATION_OFFSETS, data=offsets, dtype=np.int64,
             compressor=_COMPRESSOR,
         )
-        plan = self._region_plan(root, encoding, offsets, eaf_baseline, se_coefficients)
+        plan = self._region_plan(
+            root, encoding, offsets, eaf_baseline, se_coefficients, exact_se=exact_se
+        )
         tables = _RegionTables(SeExceptionCounts.zeros(self.n_analyses))
         regions = list(self._flat_regions(self.n_associations, region_cells))
         workers = _region_workers(n_workers, regions, self.n_analyses)
@@ -1147,6 +1156,8 @@ class RaggedCSRWriter:
         offsets: np.ndarray,
         eaf_baseline: np.ndarray | None,
         se_coefficients: np.ndarray | None,
+        *,
+        exact_se: bool = False,
     ) -> _RegionPlan:
         """Every plane, created empty at full length, and what each region reads."""
         total = self.n_associations
@@ -1157,6 +1168,8 @@ class RaggedCSRWriter:
                 root, reference, compressor=_COMPRESSOR, role=ArrayRole.RAGGED_PER_VARIANT
             )
         planes = self._region_planes(encoding, codec)
+        if exact_se:
+            planes[SE_EXACT] = np.float32
         for name, dtype in planes.items():
             self._plane(root, name, total, dtype)
         baseline = self._flush_baseline(encoding, eaf_baseline)
@@ -1436,6 +1449,7 @@ def _write_region(plan: _RegionPlan, region: tuple[int, int]) -> _RegionOutcome:
         "imputed": imputed,
         R2_PRED: writer._gather_r2(offsets, lo, hi) if R2_PRED in plan.planes else None,
         "se": encoded.se,
+        SE_EXACT: np.asarray(errors, dtype=np.float32),
     }
     for name in plan.planes:
         plan.root[name][lo:hi] = written[name]

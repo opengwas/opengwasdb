@@ -11,6 +11,8 @@ table whose positions point at other cells.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -165,3 +167,52 @@ def test_a_band_of_the_wrong_length_is_refused(monkeypatch: pytest.MonkeyPatch) 
             0.0,
             n_workers=1,
         )
+
+
+# ── a band write's side tables, written as their runs are released (#599 round 3) ─────
+
+
+def _runs(starts: list[int], length: int) -> list[Any]:
+    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
+
+    return [EafExceptionTable(index=np.arange(s, s + length, dtype=np.int64),
+                              value=np.arange(s, s + length, dtype=np.float32) / 7)
+            for s in starts]
+
+
+def test_a_side_table_is_written_from_its_runs_as_they_are_released(tmp_path: Path) -> None:
+    """OGS-00011's band write held 2.02 G EAF exceptions (24 GB) as one run a band, then
+    laid them end to end into one more copy to write them: its parent peaked at 91.3 GiB,
+    36 GiB over what it held. The table is written from its runs, each released as it is
+    copied, and stores what the runs laid end to end store."""
+    import zarr
+
+    from opengwasdb.encoding.codec import table_end_to_end, write_exact_table
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
+
+    starts = [0, 50, 10_000, 10_040, 2_000_000]
+    expected = zarr.open_group(str(tmp_path / "a"), mode="w", zarr_format=3)
+    write_exact_table(table_end_to_end(EafExceptionTable, _runs(starts, 30)), expected)
+    tables = dense_complete._BandTables(eaf_exceptions=_runs(starts, 30))
+    written = zarr.open_group(str(tmp_path / "b"), mode="w", zarr_format=3)
+    dense_complete._write_side_tables(written, tables, eaf=True)
+    assert tables.eaf_exceptions == [], "each run released once written"
+    for name in ("eaf_exception_index", "eaf_exception_value"):
+        assert (tmp_path / "a" / name / "zarr.json").read_bytes() == (
+            tmp_path / "b" / name / "zarr.json").read_bytes()
+        np.testing.assert_array_equal(written[name][:], expected[name][:])
+    assert written["eaf_exception_index"].shape == (150,)
+    assert written["z_overflow_index"].shape == (0,)
+
+
+def test_side_table_runs_out_of_order_are_refused(tmp_path: Path) -> None:
+    import zarr
+
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    group = zarr.open_group(str(tmp_path), mode="w", zarr_format=3)
+    for starts in ([100, 0], [0, 29]):  # out of order; overlapping at the seam
+        tables = dense_complete._BandTables(eaf_exceptions=_runs(starts, 30))
+        with pytest.raises(ValueError, match="sorted and unique"):
+            dense_complete._write_side_tables(group, tables, eaf=True)

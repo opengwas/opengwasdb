@@ -94,6 +94,21 @@ def _real_grch38_gaps(request: pytest.FixtureRequest, monkeypatch: pytest.Monkey
     read_committed_grch38(monkeypatch)
 
 
+@pytest.fixture(autouse=True)
+def _completion_commands_run_inline(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A completion command given no --n-workers runs on one worker here, as it did before
+    #599 made the default every usable CPU: the fixtures' blocks are tiny, and a test's
+    in-process kill or spy reaches only the process it runs in. A test marked
+    `completion_workers` sees the real default."""
+    if request.node.get_closest_marker("completion_workers") is not None:
+        return
+    from opengwasdb.cli import main
+
+    monkeypatch.setattr(main, "_completion_workers", lambda n_workers: n_workers or 1)
+
+
 #: Test modules whose every GWAS-SSF read is also made as batches and compared
 #: (`batch_fixtures.shadow_gwas_ssf`, #319): the ones that write their own sources.
 _SHADOWED_MODULES = {"test_readers", "test_effect_recovery"}

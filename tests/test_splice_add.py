@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 import zarr
 from clump_stores import LD_STORE, panel_rows
+from read_counts import counted_reads, rechunked
 from splice_increments import (
     FLIPPED,
     I_ONLY,
@@ -39,6 +40,7 @@ from typer.testing import CliRunner
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
 from opengwasdb.cli.main import app
+from opengwasdb.encoding import banding
 from opengwasdb.layouts.hybrid import splice, splice_add, splice_proof
 from opengwasdb.layouts.hybrid.increment import PINNED, PinError
 from opengwasdb.layouts.hybrid.splice import (
@@ -733,6 +735,46 @@ def test_the_added_answer_proof_holds_the_increments_answers(
     assert any(d.endswith("/eaf") for d in differences), differences
 
 
+def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SOURCE, the Increment and the spliced release (twice) asked their question sets are
+    four walks of the Store Reader, each in its own forked worker at once: no walk waits on
+    another (#599 fix round 1: four ~64-minute walks, one after another, on OGS-00011). The
+    counts and the differences are the one process's, and a difference is still found."""
+    import os
+    import time
+
+    from opengwasdb.store import query_digests
+
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    manifest = _manifest(replaced["path"])
+    identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+    monkeypatch.setattr(splice_proof, "_half_step", lambda _source: 0.0)
+    serial = splice_proof._answer_proof(plan, replaced["path"], identity)
+    assert serial[1], "the stricter tolerance leaves a difference to find"
+    met = tmp_path / "met"
+    met.mkdir()
+    real = query_digests.projected_arrays
+
+    def walked(path: Any, reference: Any, **kwargs: Any) -> Any:
+        (met / f"{os.getpid()}-{Path(path).name}-{id(reference)}").touch()
+        deadline = time.monotonic() + 60
+        while len(list(met.iterdir())) < 4 and time.monotonic() < deadline:
+            os.sched_yield()
+        return real(path, reference, **kwargs)
+
+    monkeypatch.setattr(query_digests, "projected_arrays", walked)
+    # A fixture's walk is small: four fit whatever the host holds (`pool_workers`).
+    monkeypatch.setattr(splice_proof, "WALK_BYTES", 2**20)
+    monkeypatch.setattr(splice_proof, "WALK_RESULT_BYTES", 2**20)
+    assert splice_proof._answer_proof(plan, replaced["path"], identity, 4) == serial
+    walkers = {entry.name.split("-")[0] for entry in met.iterdir()}
+    assert len(list(met.iterdir())) == 4 and len(walkers) == 4, sorted(met.iterdir())
+    assert str(os.getpid()) not in walkers
+
+
 def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
     replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -750,6 +792,95 @@ def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
     with pytest.raises(SpliceProofError) as refused:
         prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
     assert any(d.startswith("Dense z of added f at row 0") for d in refused.value.differences)
+
+
+def test_the_cell_proof_names_an_added_overflow_eaf_not_coded_from_the_increment(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An added Overflow `eaf` code moved in the spliced release's last window: the proof
+    names its ordinal, the first not coded from the Increment's exact value, as it did when
+    it read every added row in one process (#599 fix round 1: the check runs in the
+    windows that read those rows, two workers splitting them)."""
+    import zarr
+
+    from opengwasdb.layouts.hybrid import splice_overflow
+
+    copy = copied(replaced["path"], tmp_path)
+    ragged = zarr.open_group(str(copy / "data.zarr" / "ragged"), mode="r+")
+    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
+    n_kept = len(SPLICED) - len(ADDED)
+    codes = np.asarray(ragged["eaf"][:])
+    rows = np.arange(int(offsets[n_kept]), int(offsets[-1]))
+    if codes.dtype.kind == "i":
+        rows = rows[(codes[rows] > -100) & (codes[rows] < 100)]
+    assert len(rows) > 1, "the added segments hold coded frequencies"
+    ordinal = int(rows[-1])
+    moved = codes[ordinal] + (np.int8(20) if codes.dtype.kind == "i" else np.float32(0.25))
+    ragged["eaf"][ordinal] = moved
+    aid = SPLICED[int(np.searchsorted(offsets, ordinal, side="right")) - 1]
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
+    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", max(8, len(codes) // 3))
+    manifest = _manifest(copy)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]),
+                     n_workers=2)
+    assert (f"Overflow eaf of added {aid} at ordinal {ordinal}: not coded from the "
+            "Increment's value") in refused.value.differences
+
+
+def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kept columns held to SOURCE's and the added ones to the Increment's come from one
+    read of each spliced plane, never one read for each comparison; SOURCE's and the
+    Increment's planes are read once too, and the bands are split across two workers. Each
+    release is stored again in several row shards and column chunks, so a re-read cannot
+    hide in one chunk; the plan is taken of the releases as built and pointed at the copies.
+    The names proof and the Rho proof, which read observations and thinned rows of their
+    own, stand down (#599: they are the pass's next consumers, not yet on it)."""
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    copies = {name: rechunked(copied(release, tmp_path / name), (200, 4), (100, 2))
+              for name, release in (("source", splice_seed), ("increment", splice_increment),
+                                    ("spliced", replaced["path"]))}
+    # Each release's EAF exception table, stored again in chunks of 8 entries, 32 a shard.
+    tables = ("eaf_exception_index", "eaf_exception_value")
+    for release in copies.values():
+        rechunked(release, (32,), (8,), planes=tables)
+    held = {name: _stored(release, tables[0]) for name, release in copies.items()}
+    assert held["spliced"] >= 4 * 8 and held["source"] >= 2 * 8, held
+    assert plan.add is not None
+    plan = replace(plan, source=copies["source"],
+                   add=replace(plan.add, path=copies["increment"]))
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
+    monkeypatch.setattr(splice_proof, "_prove_names", lambda *_args: iter(()))
+    monkeypatch.setattr(splice_proof, "_prove_rho", lambda *_args: iter(()))
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", banding.BYTES_PER_CELL * 7 * 100)
+    manifest = _manifest(copies["spliced"])
+    identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        proof = prove_splice(plan, copies["spliced"], identity, n_workers=2)
+    rows = int(zarr.open_array(str(copies["spliced"] / "dense" / "data.zarr" / "z")).shape[0])
+    assert rows > 200, "the grid has several shards and bands to split"
+    assert proof["dense_cells"] == rows * len(SPLICED)
+    planes = tuple(f"dense/data.zarr/{plane}" for plane in ("z", "se", "eaf", "imputed"))
+    for release in copies.values():
+        reads.assert_once(release, planes, tol=1.0)
+        assert len(reads.processes(release, "dense/data.zarr/z")) == 2, release
+        # Each chunk of the EAF exception table is read once: the bands' entries are
+        # streamed in row order, never looked up again by the decode or the added check.
+        for table in tables:
+            chunks = -(-_stored(release, table) // 8)
+            assert reads.chunk_reads(release, f"dense/data.zarr/{table}") == {
+                (c,): 1 for c in range(chunks)}, (release, table)
+
+
+def _stored(release: Path, table: str) -> int:
+    """The entries of ``release``'s Dense exact table ``table``; 0 where it holds none."""
+    path = release / "dense" / "data.zarr" / table
+    return int(zarr.open_array(str(path)).shape[0]) if path.exists() else 0
 
 
 # ── a checkpointed Increment build pins a release, not a path (#522 fix 1) ────

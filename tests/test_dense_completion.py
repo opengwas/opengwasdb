@@ -55,16 +55,22 @@ def assert_a_resume_refuses_an_older_checkpoint(dst: Path, resume) -> None:
     """Rewrite the one block checkpoint an interrupted completion of ``dst``
     left as an older package wrote it, and require ``resume`` to refuse it,
     naming the directory and both ways out, and discarding nothing: first as
-    format 3, whose fills carry no r2_pred code (#557), naming that format; then
-    without its format mark, as a package before endpoint ownership wrote every one."""
+    format 4, which keyed each fill by a 64-byte ALID (#599), and format 3, whose fills
+    carry no r2_pred code (#557), naming each format; then without its format mark, as a
+    package before endpoint ownership wrote every one."""
     checkpoint_dir = checkpoint_dir_for(dst)
     (written,) = (checkpoint_dir / "blocks").glob("*.npz")
     with np.load(written, allow_pickle=False) as checkpoint:
         arrays = {name: checkpoint[name] for name in checkpoint.files if name != "format"}
-    assert "f_r2" in arrays and "f_alid" in arrays  # fixture first: written at format 4
-    format_3 = {name: values for name, values in arrays.items() if name != "f_r2"}
+    assert "f_r2" in arrays and "f_local" in arrays  # fixture first: written at format 5
+    unmarked = _keyed_by_alid(arrays)
+    format_4 = unmarked | {"format": np.array([4], dtype=np.int32)}
+    format_3 = {name: values for name, values in unmarked.items() if name != "f_r2"}
     format_3["format"] = np.array([3], dtype=np.int32)
-    for older, reason in ((format_3, r"format 3\).*r2_pred code"), (arrays, "")):
+    for older, reason in (
+        (format_4, r"format 4\).*block row"), (format_3, r"format 3\).*r2_pred code"),
+        (unmarked, ""),
+    ):
         with open(written, "wb") as fh:
             np.savez(fh, **older)
         with pytest.raises(
@@ -75,6 +81,17 @@ def assert_a_resume_refuses_an_older_checkpoint(dst: Path, resume) -> None:
         assert written.exists() and not dst.exists()
     with np.load(written, allow_pickle=False) as rewritten:
         assert "format" not in rewritten.files and "f_alid" in rewritten.files
+
+
+def _keyed_by_alid(arrays: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """A format-5 checkpoint's arrays as format 4 held them: each fill's ALID in place of its
+    block row, and no block keys."""
+    keys = arrays["b_alid"]
+    older = {k: v for k, v in arrays.items() if not k.startswith("b_") and k != "f_local"}
+    older["f_alid"] = keys[arrays["f_local"]]
+    older["f_long_at"] = np.empty(0, dtype=np.int64)
+    older["f_long_alid"] = np.empty(0, dtype="S1")
+    return older
 
 
 def _crash_on_the_second_block(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -519,7 +536,7 @@ def test_dense_retries_native_tabix_iterator_io(tmp_path, observed_store, ld_pan
     [fill] = (checkpoint / "blocks").glob("*.npz")
     saved_fill = fill.read_bytes()
     with np.load(fill) as record:
-        assert record["f_alid"].size > 0
+        assert record["f_local"].size > 0
 
     panel_module._indel_references.clear()
     try:
@@ -845,14 +862,18 @@ class TestResume:
         checkpointed = list((checkpoint_dir / "blocks").glob("*.npz"))
         assert len(checkpointed) == 1  # exactly one block finished before the crash
         with np.load(checkpointed[0], allow_pickle=False) as saved:
-            assert saved["format"].item() == CHECKPOINT_FORMAT == 4
-            # A 0.3 checkpoint is written as before #565: no count of targets below an
-            # observed MAF floor, and no record of them, so one an older package wrote and
-            # one this version writes resume alike.
+            assert saved["format"].item() == CHECKPOINT_FORMAT == 5
+            # A 0.3 checkpoint counts no target below an observed MAF floor and records
+            # none (#565). Since #599 a fill names its block row, and the block's keys are
+            # held once: 17 bytes a fill, where a 64-byte ALID made it 77.
             assert set(saved.files) == {
                 "format", "block_id", "q_ai", "q_pearson", "q_nimp", "q_nmiss",
-                "f_alid", "f_long_at", "f_long_alid", "f_ai", "f_z", "f_se", "f_r2",
+                "b_alid", "b_long_at", "b_long_alid",
+                "f_local", "f_ai", "f_z", "f_se", "f_r2",
             }
+            assert len(saved["b_alid"]) > 0  # the block's keys, once
+            assert sum(saved[f].dtype.itemsize for f in (
+                "f_local", "f_ai", "f_z", "f_se", "f_r2")) == 17
         # The panel-read marker an older package left, still active.
         legacy = scan_panel_inputs(Path(ld_panel).resolve(), "EUR", legacy=True).legacy_version
         assert legacy is not None

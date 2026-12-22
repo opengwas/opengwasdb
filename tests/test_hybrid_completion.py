@@ -914,12 +914,15 @@ def _scratch_mappings(where: str) -> tuple[int, int]:
 _MiB = 1024**2
 
 #: Hosts the band write is sized against, as `opengwasdb.encoding.memory` reads them:
-#: `MemAvailable` and the parent's resident set, in bytes. ``hosted`` is the GitHub runner
-#: of CI run 50589760066 on ec3991ef -- a 3,493 MiB budget beside a 459 MiB parent, under
-#: the 4,096 MiB a band worker is planned at -- and ``ample`` has room for two such workers.
+#: `MemAvailable` and the parent's resident set, in bytes. ``tight`` holds no band worker
+#: beside its 459 MiB parent (the parent of the GitHub runner of CI run 50589760066 on
+#: ec3991ef), and ``ample`` has room for two.
 _BAND_WRITE_HOSTS = {
     "ample": (4 * 16_384 * _MiB, 459 * _MiB),
-    "hosted": (4 * 3_493 * _MiB, 459 * _MiB),
+    # A budget that holds no band worker beside the parent. The hosted runner's 3,493 MiB
+    # held none at the unmeasured 4 GiB band (#597); at the measured estimate (#599) it
+    # holds two of the tiny world's 768 MiB bands, so the inline route is a smaller host's.
+    "tight": (4 * 1_024 * _MiB, 459 * _MiB),
 }
 
 
@@ -942,8 +945,8 @@ def _band_write_pools(records: list[logging.LogRecord]) -> list[str]:
 
 @pytest.mark.parametrize(
     ("n_workers", "host", "band_workers"),
-    [(1, None, 1), (2, "ample", 2), (2, "hosted", 1)],
-    ids=["one-worker", "two-workers", "two-workers-inline-within-hosted-budget"],
+    [(1, None, 1), (2, "ample", 2), (2, "tight", 1)],
+    ids=["one-worker", "two-workers", "two-workers-inline-within-a-tight-budget"],
 )
 def test_every_crossover_is_written_once_in_the_dense_output(
     tiny_world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1318,8 +1321,21 @@ def test_a_crossover_written_twice_missed_or_misplaced_is_refused() -> None:
                             alid_to_row={"a": 3, "c": 7})
     with pytest.raises(HybridCompletionError, match="at another row than its band write"):
         _require_written(dense, selection, overflow)
+    del dense.alid_to_row["c"]  # the published axis lost c: its row is none, not 6
+    with pytest.raises(HybridCompletionError, match="at another row than its band write"):
+        _require_written(dense, selection, overflow)
     dense.alid_to_row["c"] = 6
     assert _require_written(dense, selection, overflow) is dense.overwritten
+    # Looked up by table, one an association (#599): a variant no Overflow association
+    # uses, or past the source's axis, is refused, never read as a row.
+    from opengwasdb.layouts.hybrid.complete import _VariantRows
+
+    rows = _VariantRows.of({12: "c", 10: "a", 11: "b"}, {"a": 3, "c": 6})
+    assert rows.rows(np.array([12, 10, 11, 12])).tolist() == [6, 3, -1, 6]
+    assert rows.crossing(np.array([11, 10])).tolist() == [False, True]
+    for unknown in (9, 13, -1):
+        with pytest.raises(HybridCompletionError, match=f"variant_index {unknown} is not"):
+            rows.rows(np.array([10, unknown]))
     dense.overwritten = record
     with pytest.raises(HybridCompletionError, match="wrote 1 crossover\\(s\\) of the 2"):
         _require_written(dense, selection, overflow)
@@ -1356,7 +1372,7 @@ def test_a_band_write_pool_budgets_its_busiest_band_s_crossovers(
 ) -> None:
     """The #593 review's case at full logical size, allocating none of it: a 200,000-row
     band of ADR 0080's 2,514 Analyses holding 200 million crossovers. Its values, codes and
-    crossover arrays take at least 18.65 GB, over the 16.36 GB a band alone was budgeted, so
+    crossover arrays take at least 18.65 GB, over the 14.89 GB a band alone is budgeted, so
     a worker's estimate counts the busiest band's crossovers and the parent's share of its
     result (#594), and a host two crossover-free bands fit runs this one band at a time."""
     import logging
@@ -1366,15 +1382,16 @@ def test_a_band_write_pool_budgets_its_busiest_band_s_crossovers(
 
     rows, analyses, crossovers, bands = 200_000, 2_514, 200_000_000, 3
     free = memory.worker_bytes(dense_complete._band_bytes(analyses, rows))
-    assert free == pytest.approx(16.36e9, rel=0.01), "fixture: the review's band estimate"
+    assert free == pytest.approx(14.89e9, rel=0.01), "fixture: the band's estimate (#599)"
     busy = memory.worker_bytes(dense_complete._band_bytes(analyses, rows, crossovers))
     assert busy >= 18.65e9, busy
     assert dense_complete._band_result_bytes(analyses, rows, crossovers) >= (
         dense_complete._band_result_bytes(analyses, rows) + 36 * crossovers)
 
     parent = 1 << 30
-    per_worker = free + memory.RESULTS_HELD_PER_WORKER * dense_complete._band_result_bytes(
-        analyses, rows)
+    # A band's worker also keeps what it frees, which the pool counts (#599 round 3).
+    per_worker = free + dense_complete.KEPT_FREE_BYTES + (
+        memory.RESULTS_HELD_PER_WORKER * dense_complete._band_result_bytes(analyses, rows))
     available = memory.MEMORY_BUDGET_DIVISOR * (parent + 2 * per_worker)
     monkeypatch.setattr(memory, "available_memory_bytes", lambda path=memory.MEMINFO: available)
     monkeypatch.setattr(memory, "resident_bytes", lambda path=memory.SELF_STATUS: parent)
@@ -1382,6 +1399,34 @@ def test_a_band_write_pool_budgets_its_busiest_band_s_crossovers(
         assert dense_complete._band_workers(2, analyses, rows, bands, 0) == 2
         assert dense_complete._band_workers(2, analyses, rows, bands, crossovers) == 1
     assert any("200,000,000 crossovers" in r.getMessage() for r in caplog.records)
+
+
+#: Band-worker footprints measured with `complete-hybrid` on real Stores (#599): each band's
+#: peak RSS (`VmHWM`, reset per band) less its worker's RSS at the fork, which is the
+#: parent's pages it shares. (Analyses, rows, crossovers, bytes): OGS-00011's worst of 122
+#: 200,000-row bands of 3,317 Analyses, its band with the fewest crossovers, and the worst
+#: of 104 bands of the 2-Analysis OGS-00033 sample (#587).
+_MEASURED_BANDS = [
+    (3_317, 200_000, 18_901_972, int(15.59 * 1024**3)),
+    (3_317, 200_000, 1_435_930, int(13.72 * 1024**3)),
+    (2, 200_000, 24, int(14.1 * 1024**2)),
+]
+
+
+@pytest.mark.parametrize(("analyses", "rows", "crossovers", "measured"), _MEASURED_BANDS)
+def test_a_band_s_estimate_covers_its_measured_footprint_without_overstating_it(
+    analyses: int, rows: int, crossovers: int, measured: int
+) -> None:
+    """The band write's pool divides the host by `_band_bytes` (#599): it must cover every
+    measured band, with room, or a pool overruns the host; overstated, the pool runs
+    fewer workers than the host holds (OGS-00011's ran 9 of 32, then 6 of 12, at a 23.3 GiB
+    estimate of a 15.6 GiB band). A wide band within 35% above its measurement; a narrow one,
+    whose estimate is the fixed part, of one step's intermediates, under 256 MiB beside it."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    estimate = dense_complete._band_bytes(analyses, rows, crossovers)
+    assert estimate >= 1.2 * measured if analyses > 2 else estimate >= measured
+    assert estimate <= (1.35 * measured if analyses > 2 else measured + 256 * 1024**2)
 
 
 @pytest.mark.parametrize(("scored", "observed_code"), [(True, 255), (False, 0)])
@@ -1555,10 +1600,10 @@ def test_placing_and_checking_crossovers_leaves_no_scratch_page_resident(
     n_analyses, per, every = 64, 16_384, 400
     scratch = tmp_path / ".overflow-scratch"
     scratch.mkdir()
-    files = _ColumnFiles(scratch / "overflow", carries_n=True)
+    files = _ColumnFiles(scratch / "overflow", carries_n=True, n_rows=n_analyses * per)
     for a in range(n_analyses):
-        files.add(np.arange(per, dtype=np.int32), np.full(per, 2.0), np.full(per, 0.1),
-                  np.full(per, 0.3), np.full(per, 1_000.0 + a))
+        files.write(a * per, np.arange(per, dtype=np.int32), np.full(per, 2.0),
+                    np.full(per, 0.1), np.full(per, 0.3), np.full(per, 1_000.0 + a))
     variant_index, z, se, eaf, n = files.columns()
     assert isinstance(z, FileColumn) and n is not None, "fixture: the columns are files"
     total = n_analyses * per
@@ -1668,3 +1713,118 @@ def test_a_scratch_file_that_cannot_be_removed_is_never_published(
     assert refused, "fixture: the scratch's z.bin was to be removed"
     assert ("the work failed" in str(raised.value)) is aborted
     assert not dst.exists()
+
+
+@pytest.mark.parametrize("plan_kind", ["float16_exact", "residual"])
+def test_the_overflow_rebuilt_from_files_by_regions_is_the_held_flush_s_bytes_or_exact(
+    tmp_path: Path, plan_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Hybrid completion rebuilds its Overflow from files, never held (`_SpilledWriter`),
+    a region of whole shards at a time across workers (`flush_regions`, #599). Every file
+    it writes, chunks, tables and metadata, is byte for byte what the writer holding every
+    Analysis in memory writes in one `flush` under a `float16` SE plan with an `n` plane
+    and `se_exact`. Under a residual one, coded against a given model and baseline, it
+    decodes every carried SE to its source value, which the held flush did not (#301).
+    Shards of 500 cells, each its own region, so several regions span several Analyses."""
+    from reader_constants import set_reader_constant
+
+    from opengwasdb.encoding.sd_units import PhenotypeSd
+    from opengwasdb.layouts.hybrid.complete import _SpilledWriter
+    from opengwasdb.layouts.ragged import zarr_csr
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+    from opengwasdb.store_reader import layout as store_layout
+    from opengwasdb.store_reader.encoding.plan import (
+        EafEncoding,
+        NEncoding,
+        SeEncoding,
+        StoreEncoding,
+        ZEncoding,
+    )
+
+    rng = np.random.default_rng(599)
+    n_variants, n_analyses = 5_000, 7
+    residual = plan_kind == "residual"
+    plan = StoreEncoding(
+        z=ZEncoding("float16"),
+        se=SeEncoding("int8_residual", 0.5) if residual else SeEncoding("float16"),
+        eaf=EafEncoding("int8_residual", 0.5) if residual else EafEncoding("float32"),
+        n=None if residual else NEncoding(),
+    )
+    analyses = []
+    for ai in range(n_analyses):
+        k = int(rng.integers(0, 1_500)) if ai != 3 else 0  # one Analysis holding nothing
+        vi = np.sort(rng.choice(n_variants, k, replace=False))
+        eaf = rng.uniform(0.01, 0.99, k)
+        if not residual:  # a residual SE is coded against every cell's frequency
+            eaf[rng.random(k) < 0.1] = np.nan
+        n = np.where(rng.random(k) < 0.2, np.nan, rng.integers(1_000, 500_000, k).astype(float))
+        analyses.append((vi, rng.normal(0, 3, k), rng.uniform(0.005, 0.2, k), eaf,
+                         None if residual else n))
+    assert sum(len(a[0]) for a in analyses) > 4_000, "fixture: regions span Analyses"
+    set_reader_constant(monkeypatch, store_layout, "RAGGED_SEQUENCE_SHARD_ELEMENTS", 500)
+    set_reader_constant(monkeypatch, store_layout, "ASSOCIATION_SEQUENCE_CHUNK", 100)
+    monkeypatch.setattr(zarr_csr, "sequence_region_step", lambda _total, _cells: 500)
+    kwargs: dict[str, Any] = {}
+    if residual:
+        kwargs |= {"eaf_baseline": rng.uniform(0.05, 0.95, n_variants).astype(np.float32),
+                   "se_coefficients": np.column_stack(
+                       [rng.normal(-3, 0.2, n_analyses), rng.normal(-0.5, 0.05, n_analyses)])}
+    held, spilled = RaggedCSRWriter(n_variants, carried=True), _SpilledWriter(
+        n_variants, tmp_path / "spill")
+    for writer in (held, spilled):
+        for ai, (vi, z, se, eaf, n) in enumerate(analyses):
+            writer.add_analysis(vi, z, se, eaf=eaf, n=n, where=f"test {ai}",
+                                phenotype_sd=PhenotypeSd.APPLIED)
+    # As the completion's workers spill it (#599 review): a part of its own for each run of
+    # Analyses, which the parent's writer adopts in order.
+    adopted = _SpilledWriter(n_variants, tmp_path / "adopted")
+    for part, run in enumerate(((0, 2), (2, 3), (3, 6), (6, n_analyses))):
+        worker = _SpilledWriter(n_variants, tmp_path / f"part-{part}")
+        for ai in range(*run):
+            vi, z, se, eaf, n = analyses[ai]
+            worker.add_analysis(vi, z, se, eaf=eaf, n=n, where=f"test {ai}",
+                                phenotype_sd=PhenotypeSd.APPLIED)
+        adopted.adopt(worker.part())
+    held.flush(tmp_path / "held", plan, exact_se=not residual, **kwargs)
+    for writer, name in ((spilled, "spilled"), (adopted, "adopted")):
+        with writer.mapped():
+            writer.flush_regions(tmp_path / name, plan, exact_se=not residual,
+                                 n_workers=3, **kwargs)
+    assert adopted.n_analyses == n_analyses and (
+        adopted.se_out_of_range == spilled.se_out_of_range).all()
+
+    def files(root: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
+                if p.is_file()}
+
+    want, got = files(tmp_path / "held"), files(tmp_path / "spilled")
+    assert files(tmp_path / "adopted") == got, "the adopted parts flush as one spill"
+    assert any("se_exact" in name for name in want) is not residual, "fixture: se_exact"
+    assert any("se_exception" in name for name in want) is residual, "fixture: exceptions"
+    assert sorted(got) == sorted(want)
+    differ = [name for name in want if got[name] != want[name]]
+    assert spilled._variant_indices == [], "nothing held mapped after the flush"
+    if not residual:
+        assert differ == []
+        return
+    # A correction, approved: a residual SE is coded against the frequency a reader decodes,
+    # every carried cell to decode to exactly its source value (#301). The region write
+    # decodes each to its source SE; the held `flush`, which read the frequencies back from
+    # its own plane, left one a float32 step off it. Only the SE plane and its exceptions
+    # differ.
+    assert {name.split("/")[2] for name in differ} <= {"se", "se_exception_index",
+                                                        "se_exception_value"}
+    source = np.concatenate([se for _, _, se, _, _ in analyses]).astype(np.float32)
+    assert (_decoded_se(tmp_path / "spilled", plan, len(source)) == source).all()
+    off = _decoded_se(tmp_path / "held", plan, len(source)) != source
+    assert int(off.sum()) == 1, "fixture: the old write left one carried SE off its source"
+
+
+def _decoded_se(store: Path, plan: Any, total: int) -> np.ndarray:
+    """A Ragged sequence's SEs as a reader decodes them, as `float32`."""
+    import zarr
+    from ogquery.encoding.planes import RaggedSePlane
+
+    group = zarr.open_group(store / "data.zarr" / "ragged", mode="r")
+    decoded: np.ndarray = RaggedSePlane.open(group, plan).slice(0, total).astype(np.float32)
+    return decoded

@@ -80,7 +80,7 @@ _NO_SHARED: Any = object()
 RESULTS_HELD_PER_WORKER = 2
 
 
-def fork_pool(n_workers: int) -> ProcessPoolExecutor:
+def fork_pool(n_workers: int, *, keep_freed: bool = False) -> ProcessPoolExecutor:
     """A ``ProcessPoolExecutor`` pinned to the fork start method.
 
     Its workers inherit the parent's read-only state, numpy lookup arrays among
@@ -95,6 +95,9 @@ def fork_pool(n_workers: int) -> ProcessPoolExecutor:
     -- a caller's background thread runs a completion as the main thread does (#594
     review) -- rather than at its first submit, wherever that falls. That thread holds the
     pool until it closes (a ``with`` block, `owned_pools`), so it outlives the workers.
+
+    With ``keep_freed``, each worker keeps the memory it frees (`_keep_freed_memory`): up
+    to `KEPT_FREE_BYTES` more a worker, which its pool's budget must count.
     """
     fork_ctx = multiprocessing.get_context("fork")
     if not sys.platform.startswith("linux"):
@@ -102,7 +105,7 @@ def fork_pool(n_workers: int) -> ProcessPoolExecutor:
     _prctl()
     pool = _SettlingPool(
         max_workers=n_workers, mp_context=fork_ctx,
-        initializer=_exit_with_parent, initargs=(os.getpid(),),
+        initializer=_start_worker, initargs=(os.getpid(), keep_freed),
     )
     try:
         # The first submit forks them all (the fork start method); this one, on this thread.
@@ -181,6 +184,50 @@ def _prctl() -> Any:
                       ctypes.c_ulong]
     prctl.restype = ctypes.c_int
     return prctl
+
+
+def _start_worker(parent: int, keep_freed: bool) -> None:
+    """A forked worker's first acts: die with ``parent`` (`_exit_with_parent`), and, with
+    ``keep_freed``, keep the memory it frees (`_keep_freed_memory`)."""
+    _exit_with_parent(parent)
+    if keep_freed:
+        _keep_freed_memory()
+
+
+#: glibc's `mallopt` parameters (malloc.h).
+_M_TRIM_THRESHOLD, _M_TOP_PAD, _M_MMAP_MAX = -1, -2, -4
+#: The free heap a worker keeps before trimming, and grows by.
+_KEPT_TRIM, _KEPT_PAD = 2 * 1024**3, 1024**3
+#: What a `keep_freed` worker holds beyond its own peak, at most, besides fragmentation: its
+#: trim threshold and its top pad. OGS-00011's LD blocks measured 2.2 GiB a worker (a fit's
+#: fixed part, 0.55 -> 2.75 GiB) and 2.9 GiB at most.
+KEPT_FREE_BYTES = _KEPT_TRIM + _KEPT_PAD
+
+
+def _keep_freed_memory() -> None:
+    """Have this worker's glibc keep the memory numpy frees, for its next array, rather
+    than hand it to the kernel (#599 round 3): no allocation by `mmap`, the heap trimmed
+    only past 2 GiB free, grown 1 GiB at a time. A worker allocates and frees arrays over
+    and over; returned each time, each came back as fresh pages the kernel had to zero,
+    and on a loaded host with no free memory, reclaim first: at 48 LD-block workers a
+    quarter of their CPU, and 92% of the band write's 14 (30,000 page faults a second).
+    Set in each worker, after the fork, never in the parent, whose held memory would then
+    outlive what it holds. A process without glibc keeps its defaults.
+
+    The cost is memory (`KEPT_FREE_BYTES` a worker), so a pool opts in (`fork_pool`'s
+    ``keep_freed``) where its budget counts it and the time saved pays for the workers it
+    loses: the band write. The LD blocks keep the defaults: kept, 24 of them ran 18%
+    faster, but each held 2.2 GiB more, which costs a memory-capped pool 28% of its
+    workers."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+    except OSError:
+        return
+    for parameter, value in ((_M_MMAP_MAX, 0), (_M_TRIM_THRESHOLD, _KEPT_TRIM),
+                             (_M_TOP_PAD, _KEPT_PAD)):
+        if libc.mallopt(parameter, value) != 1:
+            log.warning("mallopt(%d, %d) refused: this worker's malloc keeps its defaults",
+                        parameter, value)
 
 
 def _exit_with_parent(parent: int) -> None:
@@ -320,6 +367,7 @@ def ordered_map(
     n_workers: int,
     *,
     shared: S,
+    keep_freed: bool = False,
 ) -> Generator[R, None, None]: ...
 
 
@@ -329,6 +377,7 @@ def ordered_map(
     n_workers: int,
     *,
     shared: Any = _NO_SHARED,
+    keep_freed: bool = False,
 ) -> Generator[R, None, None]:
     """Yield ``fn(item)`` for each item, in input order.
 
@@ -342,12 +391,14 @@ def ordered_map(
     yielded, which bounds the results the parent holds. An exception raised by
     ``fn`` propagates from the iteration at that item's position; remaining
     submitted work is cancelled. Inside `owned_pools`, the scope owns the map.
+    ``keep_freed``: `fork_pool`'s.
     """
-    return _owned(_ordered_map(fn, items, n_workers, shared))
+    return _owned(_ordered_map(fn, items, n_workers, shared, keep_freed))
 
 
 def _ordered_map(
     fn: Callable[..., R], items: Iterable[T], n_workers: int, shared: Any,
+    keep_freed: bool = False,
 ) -> Generator[R, None, None]:
     if n_workers <= 1:
         if shared is _NO_SHARED:
@@ -359,10 +410,10 @@ def _ordered_map(
         return
     limit = RESULTS_HELD_PER_WORKER * n_workers
     if shared is _NO_SHARED:
-        with fork_pool(n_workers) as pool:
+        with fork_pool(n_workers, keep_freed=keep_freed) as pool:
             yield from _in_input_order(partial(pool.submit, fn), items, limit)
         return
-    with _sharing_value(shared), fork_pool(n_workers) as pool:
+    with _sharing_value(shared), fork_pool(n_workers, keep_freed=keep_freed) as pool:
 
         def _submit(item: T) -> Future[R]:
             return pool.submit(_call_shared, fn, item)

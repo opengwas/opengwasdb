@@ -797,6 +797,22 @@ _VALIDATE_WORKERS_OPTION = typer.Option(
 )
 
 
+# Issue #599: a splice's passes (planning, its proof, validate) run on every usable CPU
+# unless told otherwise: parallel by default (CONTRIBUTING, Performance is the product).
+_SPLICE_WORKERS_OPTION = typer.Option(
+    None,
+    "--n-workers",
+    "--workers",
+    min=1,
+    show_default="the CPUs this process may use",
+    help=(
+        "Fork process-pool size for the splice's banded passes (planning's dropped-failure "
+        "count, the proof's Dense cells) and validate's association scan, capped by a "
+        "quarter of available memory; the answer is the same at any size."
+    ),
+)
+
+
 # ADR 0106 §2: the Assigned Ancestry -> LD Store mapping the Clumps are written and
 # re-checked with. An input, never a default the engine holds.
 _LD_STORE_HELP = (
@@ -2038,22 +2054,29 @@ def calibrate_ancestry_command(
         )
 
 
-#: Completion's post-block pools share the memory cap (#321); Dense Top-Hit
+#: Completion's pools share the memory cap (#321; the LD blocks #599); Dense Top-Hit
 #: scans also cap the requested count by the number of bands (#435).
 _DENSE_WORKERS_HELP = (
-    "Process-pool size for LD blocks, checkpoint merge, band write and Dense Top-Hit scan; "
-    "the post-block pools are capped by a quarter of available memory, "
-    "and the scan also by the number of bands"
+    "Process-pool size (default: every usable CPU) for LD blocks, checkpoint merge, "
+    "band write and Dense Top-Hit scan; each pool is capped by a quarter of available "
+    "memory, and the scan also by the number of bands"
 )
 _HYBRID_WORKERS_HELP = (
-    "Process-pool size for the Dense Component's LD blocks, checkpoint merge, band write "
-    "and Top-Hit scans; the post-block pools are capped by a quarter of available memory, "
-    "and the scans also by the number of bands"
+    "Process-pool size (default: every usable CPU) for the Dense Component's LD blocks, "
+    "checkpoint merge, band write and Top-Hit scans; each pool is capped by a quarter of "
+    "available memory, and the scans also by the number of bands"
 )
 _RAGGED_WORKERS_HELP = (
-    "Process-pool size for the LD blocks, then for the checkpoint merge, the Analyses' "
-    "assembly and the CSR write, which run fewer when a quarter of available memory holds fewer"
+    "Process-pool size (default: every usable CPU) for the LD blocks, then for the "
+    "checkpoint merge, the Analyses' assembly and the CSR write; each runs fewer when a "
+    "quarter of available memory holds fewer"
 )
+
+#: A completion command's ``--n-workers``: none given asks for every usable CPU
+#: (`_completion_workers`).
+_DenseWorkers = Annotated[int | None, typer.Option(help=_DENSE_WORKERS_HELP)]
+_HybridWorkers = Annotated[int | None, typer.Option(help=_HYBRID_WORKERS_HELP)]
+_RaggedWorkers = Annotated[int | None, typer.Option(help=_RAGGED_WORKERS_HELP)]
 
 
 #: The LD-panel options `complete-hybrid`, `complete-ragged` and `complete-dense` share.
@@ -2099,15 +2122,24 @@ def _panel_source(ld_panel: str, ancestry: str, ld_panel_id: str | None) -> "Pan
 
 
 def _completion_options(
-    min_cor: float, release_id: str | None, n_workers: int, overwrite: bool,
+    min_cor: float, release_id: str | None, n_workers: int | None, overwrite: bool,
 ) -> "CompletionOptions":
     """The tuning a completion command was given; ``thresh`` stays the completion's own
     unless the command has the option (see `_with_thresh`)."""
     from opengwasdb.completion.options import CompletionOptions
 
     return CompletionOptions(
-        min_cor=min_cor, release_id=release_id or None, n_workers=n_workers, overwrite=overwrite,
+        min_cor=min_cor, release_id=release_id or None, n_workers=_completion_workers(n_workers),
+        overwrite=overwrite,
     )
+
+
+def _completion_workers(n_workers: int | None) -> int:
+    """The workers a completion asks for: ``--n-workers`` where given, else every CPU this
+    process may run on (`usable_cpus`, #599); each of its pools is then capped by memory."""
+    from opengwasdb.encoding import memory
+
+    return memory.usable_cpus() if n_workers is None else n_workers
 
 
 def _timed(complete: Any, *args: Any, **kwargs: Any) -> tuple[Any, float]:
@@ -2144,7 +2176,7 @@ def complete_hybrid_command(
     thresh: float = typer.Option(0.9),
     max_components: int | None = _MAX_COMPONENTS_OPTION,
     release_id: str = typer.Option(None),
-    n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
+    n_workers: _HybridWorkers = None,
     overwrite: bool = typer.Option(False),
     byte_genome: CompleteByteGenome = None,
     dbsnp: Annotated[
@@ -2193,7 +2225,7 @@ def complete_hybrid_command(
 @app.command("complete-hybrid-resume")
 def complete_hybrid_resume_command(
     checkpoint_dir: Path,
-    n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
+    n_workers: _HybridWorkers = None,
 ) -> None:
     """Resume an interrupted format 0.4.0 complete-hybrid from its checkpoint directory.
 
@@ -2206,7 +2238,9 @@ def complete_hybrid_resume_command(
     from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
 
     with _hybrid_completion_errors("checkpoint_dir", "checkpoint_dir"):
-        result, elapsed = _timed(resume_hybrid_completion, checkpoint_dir, n_workers=n_workers)
+        result, elapsed = _timed(
+            resume_hybrid_completion, checkpoint_dir, n_workers=_completion_workers(n_workers)
+        )
     _echo_hybrid_completion_result(result, elapsed)
 
 
@@ -2434,7 +2468,7 @@ def complete_ragged_command(
     cis_window_bp: int = typer.Option(1_000_000),
     min_cor: float = typer.Option(0.7),
     release_id: str = typer.Option(None),
-    n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
+    n_workers: _RaggedWorkers = None,
     overwrite: bool = typer.Option(False),
     byte_genome: Annotated[
         Path | None, typer.Option("--byte-genome", help="The 0.4.0 source's GRCh38 Byte Genome."),
@@ -2469,14 +2503,16 @@ def complete_ragged_command(
 
 @app.command("complete-ragged-resume")
 def complete_ragged_resume_command(
-    checkpoint_dir: Path, n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
+    checkpoint_dir: Path, n_workers: _RaggedWorkers = None,
 ) -> None:
     """Resume Ragged completion with the input identities recorded in CHECKPOINT_DIR."""
     from opengwasdb.layouts.ragged.complete import resume_ragged_completion
     from opengwasdb.variants.dbsnp import DbsnpError
 
     try:
-        result, elapsed = _timed(resume_ragged_completion, checkpoint_dir, n_workers=n_workers)
+        result, elapsed = _timed(
+            resume_ragged_completion, checkpoint_dir, n_workers=_completion_workers(n_workers)
+        )
     except DbsnpError as exc:
         raise typer.BadParameter(str(exc), param_hint="checkpoint_dir") from exc
     _echo_ragged_completion_result(result, elapsed)
@@ -2533,7 +2569,7 @@ def complete_dense_command(
     max_components: int | None = _MAX_COMPONENTS_OPTION,
     release_id: str = typer.Option(None),
     ld_panel_id: LdPanelName = None,
-    n_workers: int = typer.Option(1, help=_DENSE_WORKERS_HELP),
+    n_workers: _DenseWorkers = None,
     overwrite: bool = typer.Option(False),
     byte_genome: CompleteByteGenome = None,
     dbsnp: _BUILD_DBSNP_OPTION = None,
@@ -2558,7 +2594,7 @@ def complete_dense_command(
 @app.command("complete-dense-resume")
 def complete_dense_resume_command(
     checkpoint_dir: Path,
-    n_workers: int = typer.Option(1, help=_DENSE_WORKERS_HELP),
+    n_workers: _DenseWorkers = None,
 ) -> None:
     """Resume an interrupted complete-dense run from its checkpoint directory.
 
@@ -2567,7 +2603,9 @@ def complete_dense_resume_command(
     """
     from opengwasdb.layouts.dense.complete import resume_dense_completion
 
-    result, elapsed = _timed(resume_dense_completion, checkpoint_dir, n_workers=n_workers)
+    result, elapsed = _timed(
+        resume_dense_completion, checkpoint_dir, n_workers=_completion_workers(n_workers)
+    )
     _echo_dense_completion_result(result, elapsed)
 
 
@@ -2975,7 +3013,7 @@ def splice_release_command(
     reason: str | None = _SPLICE_REASON_OPTION,
     plan: bool = _SPLICE_PLAN_OPTION,
     prove_only: bool = _SPLICE_PROVE_ONLY_OPTION,
-    n_workers: int = _VALIDATE_WORKERS_OPTION,
+    n_workers: int | None = _SPLICE_WORKERS_OPTION,
     byte_genome: Path | None = _SPLICE_BYTE_GENOME_OPTION,
     dbsnp: Path | None = _SPLICE_DBSNP_OPTION,
     defer_proof: bool = _SPLICE_DEFER_PROOF_OPTION,
@@ -3043,10 +3081,11 @@ def _refuse_splice_modes(
 
 def _splice_report(
     source: Path, destination: Path, inputs: dict[str, Any], reason: str | None,
-    plan: bool, prove_only: bool, n_workers: int, *, defer_proof: bool = False,
+    plan: bool, prove_only: bool, workers: int | None, *, defer_proof: bool = False,
 ) -> dict[str, Any]:
     """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
-    or a splice's."""
+    or a splice's; on ``workers``, or every usable CPU where none are named (#599)."""
+    from opengwasdb.encoding.memory import usable_cpus
     from opengwasdb.layouts.hybrid.splice import (
         SpliceRequest,
         preflight,
@@ -3054,8 +3093,12 @@ def _splice_report(
         splice_release,
     )
 
+    n_workers = usable_cpus() if workers is None else workers
+
     if plan:
-        planned, _post_inputs = preflight(source, destination, SpliceRequest(**inputs))
+        planned, _post_inputs = preflight(
+            source, destination, SpliceRequest(**inputs), n_workers=n_workers
+        )
         return planned.as_dict()
     if prove_only:
         return prove_staged(

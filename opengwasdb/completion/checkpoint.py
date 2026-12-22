@@ -39,7 +39,7 @@ from opengwasdb.model.ld_panel_files import (
     panel_path_lost,
     scan_panel_inputs,
 )
-from opengwasdb.store.observed_maf_floor import FLOORS_KEY, ObservedMafFloors
+from opengwasdb.store.observed_maf_floor import FLOORS_KEY, ObservedMafFloors, floor_value
 from opengwasdb.store_reader.manifest import StoreManifest
 
 #: Most ALIDs are short (chr:pos:a1:a2), and a fixed-width byte string holds
@@ -77,7 +77,12 @@ def is_long(encoded: bytes) -> bool:
 #: **4** (#557): every fill carries its ``uint8`` r2_pred code (``f_r2``). A
 #: format-3 checkpoint holds none, and nothing in it says what a fill's code
 #: would have been, so it is refused rather than read with a made-up code.
-CHECKPOINT_FORMAT = 4
+#:
+#: **5** (#599): a record names its block row (``{prefix}_local``, ``int32``), and the
+#: block's ALIDs are held once (``b_alid``, `block_key_arrays`). Format 4 held a 64-byte
+#: ALID per fill: 77 bytes a fill, ~605 GB of checkpoints for OGS-00011, and a binary
+#: search of the axis's ALIDs per fill to merge them. A format-4 checkpoint is refused.
+CHECKPOINT_FORMAT = 5
 
 #: Format 5 stores the prepared CPRA keys separately from other block metadata.
 #: Format 4 could settle indels through a stale cached table and subtract rounded
@@ -98,7 +103,10 @@ CHECKPOINT_FORMAT = 4
 #: fitted, scored and scaled at the largest N it stores, not at its `sample_size`. A format-8
 #: checkpoint's fills of such an Analysis are at its `sample_size`, which its table still
 #: records, so nothing in the checkpoint tells them apart: it is refused.
-CPRA_CHECKPOINT_FORMAT = 9
+#: Format 10 (#599): records are keyed by block row and the block's keys are held once, as
+#: format 5 of a 0.3 checkpoint (`CHECKPOINT_FORMAT`); a format-9 checkpoint keys each fill
+#: by a 64-byte ALID, which this version no longer reads, so it is refused.
+CPRA_CHECKPOINT_FORMAT = 10
 
 #: Why a resume refuses each earlier CPRA checkpoint format, by the format found.
 _OLDER_CPRA_FORMATS = {
@@ -107,6 +115,8 @@ _OLDER_CPRA_FORMATS = {
     6: "its fills' r2_pred was scored on the 95% basis, not on the components the fit kept",
     7: "its fills were fitted without each tag's per-variant N, and its rows record no "
     "n_observed or scoring method",
+    8: "its fills of an Analysis that keeps per-variant N were fitted at its sample_size",
+    9: "it keys each fill by a 64-byte ALID, not by its block row",
 }
 PREPARED_PANEL_DIR = "cpra-panel"
 
@@ -118,6 +128,7 @@ SAMPLE_SIZES_KEY = "analysis_sample_sizes"
 def cpra_checkpoint_inputs(
     source_path: Path, manifest: StoreManifest, genome: CompletionGenome | None,
     analyses_path: Path, floors: ObservedMafFloors | None,
+    largest: Mapping[int, float] | None = None,
 ) -> dict[str, object]:
     """Identity of the immutable source release, the verified genome, what the fit reads
     of the source's Analysis table (`analysis_sample_sizes`), and each Analysis's observed
@@ -138,7 +149,84 @@ def cpra_checkpoint_inputs(
         SOURCE_IDENTITY_KEY: source_identity(source_path, manifest),
         SAMPLE_SIZES_KEY: analysis_sample_sizes(analyses_path),
         FLOORS_KEY: analysis_record(floors.texts()),
+        **({} if largest is None else {LARGEST_N_KEY: analysis_record(
+            (name, _size_text(largest.get(i))) for i, name in enumerate(floors.ids)
+        )}),
     }
+
+
+#: The `build_params.json` key binding a Dense pass's checkpoint to each Analysis's largest
+#: stored N (#587), its reference N where it keeps per-variant N: derived once, in the pass
+#: that derives the floors (`observed_maf_floor.grid_observations`), and read back by a
+#: resume, which derives neither again (#599).
+LARGEST_N_KEY = "analysis_largest_sample_sizes"
+
+
+def _size_text(n: float | None) -> str:
+    """A largest N as a checkpoint binds it: the shortest text that reads back as the same
+    float64, blank where the Analysis stores none."""
+    return "" if n is None else repr(float(n))
+
+
+def checkpointed_observations(
+    params: Mapping[str, Any], ids: list[str]
+) -> tuple[ObservedMafFloors, dict[int, float]]:
+    """The observed MAF floors and largest N a 0.4.0 Dense pass's checkpoint binds
+    (`FLOORS_KEY`, `LARGEST_N_KEY`), read back exactly, for a resume, which derives neither
+    again (#599): refused, by name, where the checkpoint binds either not at all or for
+    other Analyses than ``ids``, the source's, in ``analysis_index`` order. The source is the
+    one the checkpoint was started on (`SOURCE_IDENTITY_KEY`, held by its manifest's digest),
+    so what was derived from it then is what it holds now."""
+    floors = _bound_values(params, FLOORS_KEY, ids, "its fills were not floored by the "
+                           "observed MAF floor of each Analysis, so they cannot be resumed "
+                           "beside fills that are")
+    sizes = _bound_values(params, LARGEST_N_KEY, ids, "the largest N each Analysis stores, "
+                          "its reference N, was not recorded where it was read")
+    found: dict[int, float] = {}
+    without: dict[int, str] = {}
+    for index, (name, text) in enumerate(floors):
+        floor = floor_value(text)
+        if floor is None:
+            raise ValueError(f"This checkpoint records {FLOORS_KEY} {text!r} for {name}, "
+                             "which is no minor allele frequency; restart with --overwrite")
+        if np.isnan(floor):
+            without[index] = name
+        else:
+            found[index] = floor
+    largest = {index: float(text) for index, (_, text) in enumerate(sizes) if text}
+    return ObservedMafFloors(found, without, tuple(ids)), largest
+
+
+def _bound_values(
+    params: Mapping[str, Any], key: str, ids: list[str], why: str
+) -> list[list[str]]:
+    """The ``[id, value]`` pairs a checkpoint binds under ``key``, checked against its own
+    digest and against ``ids``; refused by name where missing, altered or of other Analyses."""
+    record = params.get(key)
+    if not isinstance(record, dict) or "analyses" not in record:
+        raise ValueError(
+            f"This checkpoint records no {key}: {why}. Restart the completion with --overwrite"
+        )
+    pairs = [[str(a), str(v)] for a, v in record["analyses"]]
+    if analysis_record((a, v) for a, v in pairs) != record:
+        raise ValueError(f"This checkpoint's {key} does not match its own digest: it was "
+                         "edited. Restart the completion with --overwrite")
+    _require_same_analyses(key, [a for a, _ in pairs], ids)
+    return pairs
+
+
+def _require_same_analyses(key: str, named: list[str], ids: list[str]) -> None:
+    """Refuse, by the first ``analysis_index`` they differ at, a checkpoint binding ``key``
+    for other Analyses than the source's ``ids``."""
+    if named == list(ids):
+        return
+    first = next((k for k, (a, b) in enumerate(zip(named, ids, strict=False)) if a != b),
+                 min(len(named), len(ids)))
+    raise ValueError(
+        f"This checkpoint's {key} names {len(named):,} Analyses, the source's "
+        f"analyses.tsv {len(ids):,}, first differing at analysis_index {first}. "
+        "Restore the source, or restart with --overwrite"
+    )
 
 
 #: The `build_params.json` key under which a Hybrid completion records itself in its Dense
@@ -430,10 +518,13 @@ def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
 
 
 def require_same_panel(
-    checkpoint_dir: Path, params: dict[str, Any], *, genome: CompletionGenome | None
+    checkpoint_dir: Path, params: dict[str, Any], *, genome: CompletionGenome | None,
+    gated: OpenedPanel | None = None,
 ) -> PanelIdentity:
     """Verify the recorded panel or repair its digest if preparation has yet to start, and
-    return the identity the gate verified, whose inventory the resumed run loads blocks with."""
+    return the identity the gate verified, whose inventory the resumed run loads blocks with.
+    ``gated`` is the panel a caller's preflight has gated already (a resumed Hybrid
+    Increment's): the checkpoint is held to it, and the panel is not hashed again (#599)."""
     expected = params.get("ld_panel_digest")
     recorded = "ld_panel_path" in params  # a checkpoint before #327 names no panel but ld_dir
     source = PanelSource(
@@ -450,10 +541,11 @@ def require_same_panel(
             )
         return start_checkpoint(
             checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"],
-            claim=False,
+            gated=gated, claim=False,
         )
     panel = PanelIdentity.read(
-        source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"]
+        source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"],
+        gated=gated,
     )
     if panel.digest != expected:
         raise ValueError(
@@ -516,14 +608,29 @@ class PanelWorkerOutcomesUnknown(ValueError):
 
 def checked_panel_version(
     checkpoint_dir: Path, ld_dir: Path, ancestry: str, *, cpra: bool,
-    require_attestation: bool = False,
+    require_attestation: bool = False, bound: PanelInputs | None = None,
 ) -> PanelInputs:
     """Capture the input version before hashing and check any interrupted read: of the inputs a
-    completion of the format ``cpra`` says reads (`scan_panel_inputs`), 0.4.0's or 0.3's."""
+    completion of the format ``cpra`` says reads (`scan_panel_inputs`), 0.4.0's or 0.3's. With
+    ``bound``, the inputs a caller's preflight gated the panel under, those are checked rather
+    than captured again (#599); a read recorded under the legacy version captures its own."""
     state = _eligible_panel_read_state(checkpoint_dir, ld_dir / ancestry, require_attestation)
     legacy = bool(state) and not state.startswith(_READING)
+    inputs = (bound if bound is not None and not legacy
+              else _captured_panel_inputs(ld_dir, ancestry, state, legacy=legacy, cpra=cpra))
+    if state and state not in (_VERIFIED, _READING + inputs.version, inputs.legacy_version):
+        raise changed_panel(ld_dir / ancestry)
+    return inputs
+
+
+def _captured_panel_inputs(
+    ld_dir: Path, ancestry: str, state: str, *, legacy: bool, cpra: bool
+) -> PanelInputs:
+    """The panel's inputs, captured now (`scan_panel_inputs`): a path lost since a read the
+    checkpoint records (``state``) is a changed panel; one lost before any is the missing
+    panel `check_panel_has_chromosomes` names."""
     try:
-        inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy, cpra=cpra)
+        return scan_panel_inputs(ld_dir, ancestry, legacy=legacy, cpra=cpra)
     except OSError as exc:
         if not panel_path_lost(exc):
             raise
@@ -531,9 +638,6 @@ def checked_panel_version(
             check_panel_has_chromosomes(ld_dir, ancestry)
             raise
         raise changed_panel(ld_dir / ancestry) from exc
-    if state and state not in (_VERIFIED, _READING + inputs.version, inputs.legacy_version):
-        raise changed_panel(ld_dir / ancestry)
-    return inputs
 
 
 def _panel_read_state(checkpoint_dir: Path) -> str:
@@ -642,7 +746,8 @@ def require_current_checkpoints(
         reason = (
             "an older package wrote them, before a variant two LD blocks share had one owner "
             "(ADR 0072), before an ALID over 64 bytes was kept whole (#361) or before every "
-            "fill carried its r2_pred code (#557)"
+            "fill carried its r2_pred code (#557), or before a fill was keyed by its block "
+            "row (#599)"
             if format_version == CHECKPOINT_FORMAT
             else "they lack the current CPRA checkpoint format"
         )
@@ -744,6 +849,7 @@ def write_block_checkpoint(
         "format": np.array([format_version], dtype=np.int32),
         "block_id": np.array([result.block_id]),
         **_quality_arrays(result.quality_rows, floored=result.floored),
+        **block_key_arrays(result.alids),
         **_fill_arrays(result),
         **_skip_arrays(result),
     }
@@ -830,9 +936,21 @@ def split_alids(alids: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarra
     return short, np.array(at, dtype=np.int64), long_
 
 
+#: A record's block row in a checkpoint: a block has far fewer rows than ``int32`` holds.
+LOCAL_DTYPE = np.int32
+
+
+def block_key_arrays(alids: list[str | None]) -> dict[str, np.ndarray]:
+    """The block's key at each of its rows, held once (``b_alid``, ``b_long_at``,
+    ``b_long_alid``, as `split_alids` splits them; an empty key where a row names none):
+    every record names its row of these (``{prefix}_local``), never a key of its own."""
+    short, long_at, long_ = split_alids(alid or "" for alid in alids)
+    return {"b_alid": short, "b_long_at": long_at, "b_long_alid": long_}
+
+
 def _fill_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
     return {
-        **_alid_arrays(result.alids, result.fills["local_index"], "f"),
+        "f_local": _local(result.fills["local_index"], result.alids),
         "f_ai": result.fills["analysis_index"],
         "f_z": result.fills["z"].astype(np.float32),
         "f_se": result.fills["se"].astype(np.float32),
@@ -845,37 +963,19 @@ def _skip_arrays(result: BlockCompletionResult) -> dict[str, np.ndarray]:
     each owned position's judged MAF (``p_``); nothing for a 0.3 result."""
     arrays: dict[str, np.ndarray] = {}
     if result.skips is not None:
-        arrays |= _alid_arrays(result.alids, result.skips["local_index"], "s")
+        arrays["s_local"] = _local(result.skips["local_index"], result.alids)
         arrays["s_ai"] = result.skips["analysis_index"]
     if result.owned is not None:
-        arrays |= _alid_arrays(result.alids, result.owned.local_index, "p")
+        arrays["p_local"] = _local(result.owned.local_index, result.alids)
         arrays["p_maf"] = result.owned.maf
     return arrays
 
 
-def _alid_arrays(
-    alids: list[str | None], local: np.ndarray, prefix: str
-) -> dict[str, np.ndarray]:
-    """The ALID of each of ``local`` (block positions), as ``{prefix}_alid``,
-    ``{prefix}_long_at`` and ``{prefix}_long_alid``."""
-    # Encode once per panel row. Gather by integer index for every fill, keeping
-    # long ALIDs out of the fixed-width array exactly as format 3 requires.
-    short, long_at, long_ = split_alids(alid or "" for alid in alids)
-    long_slot = np.full(len(short), -1, dtype=np.int64)
-    long_slot[long_at] = np.arange(len(long_at))
-    selected = long_slot[local]
-    fill_long_at = np.flatnonzero(selected >= 0)
-    long_indices = selected[fill_long_at]
-    # Determine the filled-only width before gathering: the block's longest
-    # ALID may be unfilled, and an intermediate at that width can be enormous.
-    lengths = np.char.str_len(long_)
-    width = int(lengths[long_indices].max()) if len(long_indices) else 1
-    # Narrow the small panel array first, not the per-fill array. Every selected
-    # ALID fits this width; only unselected scratch entries can be shortened.
-    # np.take(out=...) still allocates at its input dtype before the output cast.
-    fill_long = long_.astype(f"S{width}")[long_indices]
-    return {
-        f"{prefix}_alid": short[local],
-        f"{prefix}_long_at": fill_long_at,
-        f"{prefix}_long_alid": fill_long,
-    }
+def _local(local: np.ndarray, alids: list[str | None]) -> np.ndarray:
+    """Records' block rows as `LOCAL_DTYPE`, each a row of the block's keys."""
+    rows = np.asarray(local, dtype=np.int64)
+    if len(rows) and (rows.min() < 0 or rows.max() >= len(alids)):
+        raise AssertionError(
+            f"a record names block row {int(rows.max())} of a block of {len(alids)} rows"
+        )
+    return rows.astype(LOCAL_DTYPE)
