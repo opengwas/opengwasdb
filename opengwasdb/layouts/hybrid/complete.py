@@ -112,6 +112,7 @@ from opengwasdb.encoding.association_codec import (
     log_se_out_of_range,
     storable,
 )
+from opengwasdb.encoding.banding import analysis_runs
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.dense.build import write_analyses_tsv
 from opengwasdb.layouts.dense.complete import (
@@ -1689,7 +1690,7 @@ def _write_shared_tables_and_overflow(
     )
     # Runs of Analyses remapped and spilled across the workers, each to files of its own,
     # which the writer adopts in Analysis order (#599 review).
-    runs = _analysis_runs(overflow.offsets, _REMAP_RUN_ASSOCIATIONS)
+    runs = analysis_runs(overflow.offsets, _REMAP_RUN_ASSOCIATIONS)
     parts = scratch / "rebuilt-parts"
     parts.mkdir()
     for part in banded_pass(
@@ -1707,7 +1708,7 @@ def _write_shared_tables_and_overflow(
             exact_se=SE_EXACT in release_arrays(src)["ragged"],
             n_workers=n_workers,
         )
-    build_variant_index(staged.path, n_axis=axis.n_shared)
+    build_variant_index(staged.path, n_axis=axis.n_shared, n_workers=n_workers)
     return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
 
 
@@ -1853,20 +1854,6 @@ _REMAP_RUN_ASSOCIATIONS = 20_000_000
 #: What the remap holds a cell of its largest Analysis: the columns read (25 bytes), the
 #: remap's keep mask, new indices and order, and `storable`'s judgement and copies.
 _REMAP_BYTES_A_CELL = 96
-
-
-def _analysis_runs(offsets: np.ndarray, associations: int) -> list[tuple[int, int]]:
-    """Consecutive runs ``[a0, a1)`` of the Analyses, each of whole Analyses holding about
-    ``associations`` between them, at least one Analysis a run."""
-    runs: list[tuple[int, int]] = []
-    n = len(offsets) - 1
-    a0 = 0
-    while a0 < n:
-        limit = int(offsets[a0]) + max(int(associations), 1)
-        a1 = max(a0 + 1, int(np.searchsorted(offsets, limit, side="right")) - 1)
-        runs.append((a0, min(a1, n)))
-        a0 = min(a1, n)
-    return runs
 
 
 class _RemapRun:

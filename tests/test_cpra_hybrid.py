@@ -1173,13 +1173,13 @@ def test_a_hybrid_completion_remaps_its_overflow_in_runs_across_workers(
     writer adopts in Analysis order: the release is the one-process rebuild's."""
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
 
-    cut = hybrid_complete._analysis_runs
+    cut = hybrid_complete.analysis_runs
     offsets = np.array([0, 0, 5, 6, 6, 30, 31])
     assert cut(offsets, 5) == [(0, 2), (2, 4), (4, 5), (5, 6)]
     assert cut(offsets, 100) == [(0, 6)] and cut(offsets, 1)[-1] == (5, 6)
     src = _build_hybrid(tmp_path, study)
     panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
-    monkeypatch.setattr(hybrid_complete, "_analysis_runs",
+    monkeypatch.setattr(hybrid_complete, "analysis_runs",
                         lambda offsets, _: [(a, a + 1) for a in range(len(offsets) - 1)])
     runs: list[list[tuple[int, int]]] = []
     real = hybrid_complete.banded_pass

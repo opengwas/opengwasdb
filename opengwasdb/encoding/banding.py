@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+import numpy as np
+
 #: The row cap: the band a narrow release had before the byte budget existed.
 BAND_ROWS = 250_000
 
@@ -71,3 +73,19 @@ def window_cells(cell_chunk: int, working_bytes: int | None = None) -> int:
     if cell_chunk > 0 and cells >= cell_chunk:
         cells = cells // cell_chunk * cell_chunk
     return cells
+
+
+def analysis_runs(offsets: np.ndarray, associations: int) -> list[tuple[int, int]]:
+    """Consecutive runs ``[a0, a1)`` of a sequence's Analyses (``offsets``, each one's
+    start and the end), each of whole Analyses holding about ``associations`` between
+    them, one Analysis at least: how a pass over a sequence a run of Analyses at a time
+    cuts it across its workers (#599)."""
+    runs: list[tuple[int, int]] = []
+    n = len(offsets) - 1
+    a0 = 0
+    while a0 < n:
+        limit = int(offsets[a0]) + max(int(associations), 1)
+        a1 = min(max(a0 + 1, int(np.searchsorted(offsets, limit, side="right")) - 1), n)
+        runs.append((a0, a1))
+        a0 = a1
+    return runs

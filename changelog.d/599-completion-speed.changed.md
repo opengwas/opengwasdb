@@ -98,3 +98,11 @@
   associations each, now run across the workers, each spilling to files of its own. The
   rebuild's writer takes the runs on in Analysis order and maps every part's files for
   the region write. The release is the one-process rebuild's, file for file.
+- **The by-variant index is built across a completion's workers (#599 review).** Its
+  count, partition and band assembly ran in one process: 9 min 35 s for OGS-00011's
+  Overflow. Runs of whole Analyses, about 50 million associations each, are now counted,
+  partitioned into band spill files of their own and re-keyed across the workers. The
+  parent turns the runs' counts into each run's first destination per variant. Each band
+  is assembled from its runs' spills and written as whole shards on a worker. The
+  exception tables are read once, by the parent. The index is the one-process build's,
+  byte for byte.

@@ -1815,7 +1815,7 @@ def _write_completed_zarr(
     if se_exceptions is not None:
         report_se_exceptions(se_exceptions, where="complete-ragged")
     print("Building variant-centric index...")
-    build_variant_index(staged.path, n_axis=n_variants)
+    build_variant_index(staged.path, n_axis=n_variants, n_workers=n_workers)
     return se_exceptions
 
 

@@ -27,6 +27,7 @@ import sys
 from json import loads
 from pathlib import Path
 from shutil import copytree
+from typing import Any
 
 import numpy as np
 import pytest
@@ -192,6 +193,51 @@ def test_variant_shapes_match_analysis_side_oracle(residual: RaggedResidualScena
                 canon(got_lookup)[key], canon(want_phewas)[key], err_msg=f"lookup:{key}"
             )
 
+
+
+def test_the_index_built_across_workers_is_the_one_process_build_s(
+    residual: RaggedResidualScenario, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: the build runs its runs of Analyses (counting, partitioning, re-keying
+    the exception tables) and its bands (each a whole shard) across workers. Every file
+    of the index is the one-process build's, byte for byte, on the fixture carrying an
+    imputed mask and a re-keyed SE exception table. Shards of 40 rows and runs of an
+    Analysis or two, so runs and bands straddle each other."""
+    from reader_constants import set_reader_constant
+
+    from opengwasdb.layouts.ragged import by_variant
+
+    set_reader_constant(monkeypatch, store_layout, "RAGGED_SEQUENCE_SHARD_ELEMENTS", 40)
+    set_reader_constant(monkeypatch, store_layout, "ASSOCIATION_SEQUENCE_CHUNK", 20)
+    monkeypatch.setattr(by_variant, "BAND_ROWS", 40)
+    n_axis = by_variant.component_n_axis(residual.completed)
+
+    def built(name: str, **kwargs: Any) -> dict[str, bytes]:
+        store = tmp_path / name
+        copytree(residual.completed, store)
+        group = store / "data.zarr" / "ragged" / BY_VARIANT_GROUP
+        shutil.rmtree(group)
+        by_variant.build_variant_index(store, n_axis=n_axis, **kwargs)
+        return {str(p.relative_to(group)): p.read_bytes()
+                for p in sorted(group.rglob("*")) if p.is_file()}
+
+    serial = built("serial")
+    total = int(zarr.open_group(str(residual.completed / "data.zarr" / "ragged"),
+                                mode="r")["offsets"][-1])
+    assert total > 3 * 40, "fixture: the index in several bands"
+    passes: list[int] = []
+    real = by_variant.banded_pass
+
+    def spied(work: Any, cut: Any, *args: Any, **kwargs: Any) -> Any:
+        passes.append(len(cut))
+        return real(work, cut, *args, **kwargs)
+
+    monkeypatch.setattr(by_variant, "banded_pass", spied)
+    monkeypatch.setattr(by_variant, "_RUN_ASSOCIATIONS", 30)
+    spread = built("spread", n_workers=3)
+    assert len(passes) >= 3 and min(passes) > 1, "fixture: runs and bands, several each"
+    assert any("se_exception_index" in name for name in serial), "fixture: re-keyed SE"
+    assert spread == serial
 
 
 def test_the_reader_recovers_each_rows_variant_from_the_offsets(observed_ssf: Path) -> None:
