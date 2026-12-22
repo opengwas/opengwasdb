@@ -1618,9 +1618,10 @@ class _SpilledWriter(RaggedCSRWriter):
             name: [] for name in self._COLUMNS}
         self._bytes = dict.fromkeys(self._COLUMNS, 0)
 
-    def _hold(self, vi: np.ndarray, kept: Any, n: np.ndarray | None, *, flagged: bool,
-              codes: np.ndarray | None = None) -> None:
-        super()._hold(vi, kept, n, flagged=flagged, codes=codes)
+    def add_analysis(self, *args: Any, **kwargs: Any) -> None:
+        """`RaggedCSRWriter.add_analysis`, which holds one entry of every column per
+        Analysis, each then moved to its file."""
+        super().add_analysis(*args, **kwargs)
         for name in self._COLUMNS:
             held: list[Any] = getattr(self, name)
             column = held[-1]
