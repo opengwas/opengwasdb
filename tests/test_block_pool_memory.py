@@ -119,20 +119,53 @@ def _ld_blocks(directory: Path) -> None:
 
 
 def _completion_bands(directory: Path) -> None:
-    # The band write's pool (`ordered_map` with a shared plan), and every banded pass's.
+    # The band write's pool: `ordered_map` with a shared plan, keeping what it frees.
+    for _ in ordered_map(_freed_and_kept_item, [0, 1], 2, shared=str(directory),
+                         keep_freed=True):
+        pass
+
+
+def _banded_passes(directory: Path) -> None:
+    # Every other fork pool (banded passes, validation): glibc's defaults.
     for _ in ordered_map(_freed_and_kept_item, [0, 1], 2, shared=str(directory)):
         pass
 
 
-@pytest.mark.parametrize("pool", [_ld_blocks, _completion_bands], ids=["ld-blocks", "bands"])
-def test_a_completion_worker_keeps_the_memory_it_frees(tmp_path: Path, pool: Any) -> None:
-    """#599 round 3: at 48 workers on a loaded host the blocks' source reads spent 3.7x
-    their 24-worker time in the kernel (12,763 s of system time against 2,986 s), and the
-    band write's workers 92% of theirs (OGS-00011, 14 workers: 150 s user, 1,829 s
-    system, 30,000 page faults a second), faulting in again what glibc had just handed
-    back. Every forked worker keeps what it frees, for its next array: a freed 256 MiB
-    array stays resident in the worker."""
-    pool(tmp_path)
-    kept = [int(line.split("\t")[1])
-            for line in (tmp_path / "kept").read_text().splitlines()]
+def _kept(directory: Path) -> list[int]:
+    return [int(line.split("\t")[1]) for line in (directory / "kept").read_text().splitlines()]
+
+
+def test_a_band_write_worker_keeps_the_memory_it_frees(tmp_path: Path) -> None:
+    """#599 round 3: the band write's workers spent 92% of their time in the kernel
+    (OGS-00011, 14 workers: 150 s user, 1,829 s system, 30,000 page faults a second),
+    faulting in again what glibc had just handed back. A band's worker keeps what it
+    frees, for its next array: a freed 256 MiB array stays resident in the worker."""
+    _completion_bands(tmp_path)
+    kept = _kept(tmp_path)
     assert len(kept) == 2 and min(kept) > 200 * 1024**2, kept
+
+
+@pytest.mark.parametrize("pool", [_ld_blocks, _banded_passes], ids=["ld-blocks", "passes"])
+def test_other_workers_hand_back_what_they_free(tmp_path: Path, pool: Any) -> None:
+    """Kept memory costs a worker up to `KEPT_FREE_BYTES`; an LD block's worker kept 2.2
+    GiB more, which on a memory-capped pool costs more workers than the 18% it saved, so
+    only the band write keeps it. A freed 256 MiB array leaves these workers."""
+    pool(tmp_path)
+    kept = _kept(tmp_path)
+    assert len(kept) == 2 and max(kept) < 64 * 1024**2, kept
+
+
+def test_the_band_write_counts_what_its_workers_keep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The band write's pool counts each worker's kept memory in its unit."""
+    from opengwasdb.build.ordered_pool import KEPT_FREE_BYTES
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    seen: list[int] = []
+
+    def counted(requested: int, unit_bytes: int, **kwargs: Any) -> int:
+        seen.append(unit_bytes)
+        return 1
+
+    monkeypatch.setattr(dense_complete, "pool_workers", counted)
+    dense_complete._band_workers(8, 3317, 100_000, 10, 0)
+    assert seen == [dense_complete._band_bytes(3317, 100_000) + KEPT_FREE_BYTES]

@@ -1389,8 +1389,9 @@ def test_a_band_write_pool_budgets_its_busiest_band_s_crossovers(
         dense_complete._band_result_bytes(analyses, rows) + 36 * crossovers)
 
     parent = 1 << 30
-    per_worker = free + memory.RESULTS_HELD_PER_WORKER * dense_complete._band_result_bytes(
-        analyses, rows)
+    # A band's worker also keeps what it frees, which the pool counts (#599 round 3).
+    per_worker = free + dense_complete.KEPT_FREE_BYTES + (
+        memory.RESULTS_HELD_PER_WORKER * dense_complete._band_result_bytes(analyses, rows))
     available = memory.MEMORY_BUDGET_DIVISOR * (parent + 2 * per_worker)
     monkeypatch.setattr(memory, "available_memory_bytes", lambda path=memory.MEMINFO: available)
     monkeypatch.setattr(memory, "resident_bytes", lambda path=memory.SELF_STATUS: parent)

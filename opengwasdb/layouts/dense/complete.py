@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 from ogquery.associations.dense_n import DenseNGrid
 
-from opengwasdb.build.ordered_pool import ordered_map
+from opengwasdb.build.ordered_pool import KEPT_FREE_BYTES, ordered_map
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
     REGION_CAP_BP,
@@ -2182,11 +2182,13 @@ def _band_workers(
 ) -> int:
     """The band write's pool (`pool_workers`): each worker's unit is a band, sized as the
     busiest band, with the ``busiest`` crossovers any one band holds (#594), and the parent
-    holds as many of their outcomes as `ordered_map` keeps."""
+    holds as many of their outcomes as `ordered_map` keeps. A band's worker keeps the
+    memory it frees (`KEPT_FREE_BYTES`, `ordered_map`'s ``keep_freed``), which its unit
+    counts."""
     held = f", the busiest holding {busiest:,} crossovers" if busiest else ""
     return pool_workers(
         requested,
-        _band_bytes(n_analyses, band_rows, busiest),
+        _band_bytes(n_analyses, band_rows, busiest) + KEPT_FREE_BYTES,
         what=BAND_PHASE,
         unit=f"{band_rows:,}-row band of {n_analyses:,} Analyses{held}",
         units=n_bands,
@@ -3219,7 +3221,8 @@ def _run_bands(
         _busiest_band(plan, n_bands))
     started = time.monotonic()
     outcomes = _in_band_order(
-        ordered_map(_complete_band, pending, workers, shared=plan), recorded, n_bands,
+        ordered_map(_complete_band, pending, workers, shared=plan, keep_freed=True), recorded,
+        n_bands,
         plan.n_analyses)
     for band, outcome in enumerate(outcomes):
         if outcome.band != band:
