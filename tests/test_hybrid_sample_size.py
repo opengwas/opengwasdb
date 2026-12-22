@@ -1704,3 +1704,46 @@ def test_one_banded_pass_reads_the_grids_floors_and_largest_n_as_a_serial_read(
         assert found.floors == serial.floors(), workers
         assert found.largest == largest, workers
     assert grid_observations(dense, ids, floors=False, n_workers=3).floors is None
+
+
+def _made(directory: Path) -> Path:
+    directory.mkdir()
+    return directory
+
+
+def test_a_resume_s_overflow_decode_reduces_no_n_but_still_refuses_a_bad_one(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: a Hybrid completion's resume decodes the Overflow again for its columns
+    (`summarise=False`), its largest N already in its checkpoint, so it reduces none: the
+    decode of this Overflow, which keeps N, used to take every window's maxima and discard
+    them. It still refuses an N that is no sample size, as a fresh decode does, and a
+    fresh decode (`summarise`) takes each Analysis's largest Overflow N."""
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import derivations
+
+    derived = derivations(monkeypatch)
+    resumed = hybrid_complete._read_overflow_columns(
+        store, summarise=False, scratch=_made(tmp_path / "resumed"))
+    assert derived == [], "a resume's decode reduced N it discards"
+    assert resumed.record.largest is None
+    fresh = hybrid_complete._read_overflow_columns(
+        store, summarise=True, scratch=_made(tmp_path / "fresh"))
+    assert "add" in derived, "fixture: a fresh decode reduces the N its Overflow keeps"
+    names = list(analyses_column(store, "analysis_id"))
+    assert fresh.record.largest == {
+        names.index(name): float(max(sizes.values()))
+        for name, sizes in OVERFLOW_N.items() if sizes
+    }
+
+    real = hybrid_complete.CsrReader.read
+
+    def zero_n(self: Any, *args: Any, **kwargs: Any) -> Any:
+        found = real(self, *args, **kwargs)
+        if found.n is not None and (~np.isnan(found.n)).any():
+            found.n[np.flatnonzero(~np.isnan(found.n))[0]] = 0.0
+        return found
+
+    monkeypatch.setattr(hybrid_complete.CsrReader, "read", zero_n)
+    with pytest.raises(ValueError, match="no sample size"):
+        hybrid_complete._read_overflow_columns(store, summarise=False, scratch=_made(tmp_path / "bad"))

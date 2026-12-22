@@ -140,7 +140,7 @@ from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.collisions import CollisionRecord, recorded
-from opengwasdb.store.largest_sample_size import LargestSampleSizes
+from opengwasdb.store.largest_sample_size import LargestSampleSizes, check_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
     FloorReader,
     ObservedMafFloors,
@@ -1012,8 +1012,12 @@ class _OverflowSummary:
     def add(self, analysis: np.ndarray, found: Associations) -> None:
         if self.floors is not None:
             self.floors.add_observed(analysis, found.z, found.eaf)
-        if found.n is not None:
+        if found.n is None:
+            return
+        if self.summarise:
             self.largest.add(analysis, found.n)
+        else:  # a resume's checkpoint holds the largest N: refuse a bad N, reduce none
+            check_sample_sizes(analysis, found.n)
 
     def record(self) -> _OverflowRecord:
         floors = None if self.floors is None else self.floors.floors()

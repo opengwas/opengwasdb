@@ -29,6 +29,7 @@ from opengwasdb.store_reader.stored import sequence_arrays
 __all__ = [
     "LargestSampleSizes",
     "band_largest",
+    "check_sample_sizes",
     "grid_largest_sample_sizes",
     "grid_sizes",
     "larger_sample_sizes",
@@ -119,17 +120,9 @@ class LargestSampleSizes:
 
     def add(self, analysis: np.ndarray, n: np.ndarray) -> None:
         """Cells' decoded N (``float64``, NaN where a cell holds none: what the Store Reader
-        decodes a code to, exactly), and each one's ``analysis_index``. A count that is no
-        code's, 1 to `N_MAX` whole, is refused by Analysis as its code would be."""
-        counts = np.asarray(n, dtype=np.float64)
-        held = ~np.isnan(counts)
-        bad = held & ((counts < 1) | (counts > N_MAX) | (counts != np.floor(counts)))
-        if bad.any():
-            at = int(np.flatnonzero(bad)[0])
-            raise ValueError(
-                f"analysis_index {int(np.asarray(analysis)[at])} holds N {counts[at]!r}, which "
-                "is no sample size: validate the release before completing it"
-            )
+        decodes a code to, exactly), and each one's ``analysis_index``, each refused as
+        `check` refuses it."""
+        counts, held = check_sample_sizes(analysis, n)
         np.maximum.at(
             self._largest, np.asarray(analysis, dtype=np.int64),
             np.where(held, counts, 0).astype(np.int64),
@@ -139,6 +132,22 @@ class LargestSampleSizes:
         """Each Analysis's largest N by `analysis_index`; none for one that holds none."""
         largest = self._largest
         return {int(index): float(largest[index]) for index in np.flatnonzero(largest)}
+
+
+def check_sample_sizes(analysis: np.ndarray, n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Cells' decoded N as counts, and which hold one, refusing by Analysis a count that is
+    no code's, 1 to `N_MAX` whole, as its code would be: what a decode that takes no largest
+    N (a Hybrid completion's resume, #599 review) still refuses."""
+    counts = np.asarray(n, dtype=np.float64)
+    held = ~np.isnan(counts)
+    bad = held & ((counts < 1) | (counts > N_MAX) | (counts != np.floor(counts)))
+    if bad.any():
+        at = int(np.flatnonzero(bad)[0])
+        raise ValueError(
+            f"analysis_index {int(np.asarray(analysis)[at])} holds N {counts[at]!r}, which "
+            "is no sample size: validate the release before completing it"
+        )
+    return counts, held
 
 
 def larger_sample_sizes(

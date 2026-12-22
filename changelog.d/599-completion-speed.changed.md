@@ -54,3 +54,6 @@
   nothing, so every fill was lost silently. `pyproject.toml` and the pixi table now
   require `>=1.9,<1.10`, and an exception inside a fit propagates; under two tags and
   tags that all hold one z remain no fill, as they always were.
+- **A Hybrid completion's resume reduces no N it discards (#599 review).** Its Overflow
+  decode, for the columns alone, still took every window's largest N and threw it away;
+  it now only refuses an N that is no sample size, as a fresh decode does.
