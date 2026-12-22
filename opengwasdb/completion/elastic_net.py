@@ -146,7 +146,10 @@ class ElasticNetPath:
         if sw is None:
             model.fit(self.X, y)
         else:
-            model.fit(self.X, y, sample_weight=sw)
+            # A weighted fit rescales its design in place (`copy_X=False`), and a one-column
+            # design is the shared path's own, Fortran-ordered already, so scikit-learn
+            # takes it uncopied: it gets a private copy, the one a wider design gets.
+            model.fit(np.array(self.X, order="F"), y, sample_weight=sw)
         predicted: np.ndarray = model.predict(E)
         return predicted
 

@@ -142,10 +142,16 @@ class TestElasticNetImpute:
         assert got is not None
         assert np.array_equal(got, want)
 
-    def test_a_block_shares_each_tag_set_and_changes_no_fit(self, monkeypatch):
+    @pytest.mark.parametrize("comps", [25, 1], ids=["25-components", "one-component"])
+    def test_a_block_shares_each_tag_set_and_changes_no_fit(self, monkeypatch, comps):
         """#599: inside one block's `shared_fits`, Analyses observed at the same rows share
         one path (its folds and their Gram matrices), an Analysis alone in its tag set and a
-        weighted one get the fit they would alone, and every fit is `ElasticNetCV`'s."""
+        weighted one get the fit they would alone, and every fit is `ElasticNetCV`'s.
+
+        One component (review round 3): the shared design is then one column, Fortran-
+        and C-contiguous at once, so scikit-learn takes it uncopied; a weighted fit (a
+        per-variant N Analysis) that rescaled it in place left the scalar-N Analysis after
+        it, at the same tags, a design of the weighted rows, and other fills."""
         from opengwasdb.build.ordered_pool import single_threaded_blas
         from opengwasdb.completion import elastic_net
 
@@ -158,7 +164,7 @@ class TestElasticNetImpute:
 
         monkeypatch.setattr(elastic_net, "ElasticNetPath", counted)
         rng = np.random.default_rng(599)
-        E = _design(rng, 300, 25)
+        E = _design(rng, 300, comps)
         shared = np.zeros(300, dtype=bool)
         shared[rng.choice(300, 200, replace=False)] = True
         alone = np.zeros(300, dtype=bool)
@@ -170,9 +176,23 @@ class TestElasticNetImpute:
         ]
         with single_threaded_blas():
             with elastic_net.shared_fits(E):
-                got = [elastic_net_impute(z, E, 25, w) for z, w in analyses]
+                got = [elastic_net_impute(z, E, comps, w) for z, w in analyses]
+                cached = list(elastic_net._SHARED.get().paths.values())
             want = [_elastic_net_cv(z, E, w) for z, w in analyses]
+        # No fit wrote into what the block shares: each path's design, and each fold's
+        # training design, its kernel's copy and its Gram, are what a fresh path computes.
+        for path in cached:
+            tags = {200: shared, 150: alone}[len(path.X)]
+            fresh = real(E[tags])
+            assert np.array_equal(path.X, fresh.X)
+            for kept, new in zip(path.folds, fresh.folds, strict=True):
+                fresh._unweighted(new)
+                for name in ("X_train", "X_train_f", "gram"):
+                    held = getattr(kept, name)
+                    assert held is None or np.array_equal(held, getattr(new, name)), name
         assert made == [200, 150], "three unweighted Analyses at one tag set share one path"
+        assert analyses[3][1] is not None and analyses[4][1] is None, (
+            "fixture: a weighted Analysis, then an unweighted one, at one tag set")
         for g, w in zip(got, want, strict=True):
             assert g is not None
             assert np.array_equal(g, w)

@@ -170,3 +170,10 @@
   It sizes its slice's bands for their Analyses, as the completion does, and calls the
   block scheduler and the merge as they now are. A test runs it on a small Dense
   completion.
+- **A weighted fit no longer changes the next fit at its tags (#599 round 5).** Within a
+  block, Analyses observed at the same tags share one design. With one component kept,
+  that design is one column, so scikit-learn took it without copying it. The weighted
+  refit of an Analysis with per-variant N then rescaled it in place, and a later
+  scalar-N Analysis at the same tags was fitted on the weighted rows: its fills changed,
+  or were lost. The weighted refit now fits a copy of its own, as a wider design always
+  got.
