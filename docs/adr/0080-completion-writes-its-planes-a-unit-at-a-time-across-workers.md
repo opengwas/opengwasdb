@@ -124,9 +124,13 @@ completed whole; the parent takes the units' results in unit order.**
 
 **"Identical" means decoded values and metadata, not stored bytes.** Where #599's
 changelog says a parallel step writes the one-process result "file for file" or
-"byte for byte", it means each chunk's decompressed bytes. In the two-Analysis
-A/B of #599 round 2, 12 shard files differed in their stored bytes and none in
-their decompressed bytes. The
+"byte for byte", it means each chunk's decompressed bytes. #599's two-Analysis
+A/B (OGS-00033's sample, AFR panel, 12 workers), re-run in round 4 at 4299cbd3
+(the column parts and the last side-table change) against daee9005: 1,236 of
+1,251 files byte-identical, the manifests and overview differing in
+`release_id` and `created_at`, and 12 shard files (Ragged planes, the by-variant
+index, SE exception tables) differing in their stored bytes, with 0 of their
+decoded cells different. The
 release comparison tool (`benchmarks/compare_store_releases.py`) compares every
 array's metadata, its on-disk size included, and its decoded values. It also
 compares `analyses.tsv` and `variants.tsv.gz`. The tests add the
