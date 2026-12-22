@@ -774,6 +774,30 @@ def test_the_spliced_overflow_baseline_reads_only_the_kept_segments(
     assert np.array_equal(baseline, np.where(held, moved, np.nan), equal_nan=True)
 
 
+def test_the_spliced_tiers_scan_the_overflow_across_the_workers_they_are_given(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The splice rebuilds the Overflow's tiers with its `--n-workers`: the Ragged top-hit
+    scan reads its slices on that many forked workers (#599: on OGS-00011 it took 11.5 min
+    in one process, given 24), and the tiers are the ones one process writes."""
+    from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
+
+    tiers: dict[int, dict[str, np.ndarray]] = {}
+    for n_workers in (1, 2):
+        store = _sharded(splice_seed, tmp_path / f"store-{n_workers}")
+        with counted_reads(monkeypatch, tmp_path / f"reads-{n_workers}",
+                           rendezvous=n_workers) as reads:
+            build_ragged_top_hit_indexes(store, n_workers=n_workers, slice_cells=64)
+        root = zarr.open_group(str(store / "data.zarr" / "top_hits"), mode="r")
+        tiers[n_workers] = {f"{tier}/{name}": np.asarray(root[tier][name][...])
+                            for tier in root.group_keys() for name in root[tier].array_keys()}
+        assert len(reads.processes(store, "data.zarr/ragged/z")) == n_workers
+    assert any(len(values) for values in tiers[1].values()), "the tiers hold hits"
+    assert tiers[1].keys() == tiers[2].keys()
+    for name, values in tiers[1].items():
+        assert np.array_equal(values, tiers[2][name], equal_nan=True), name
+
+
 def test_the_plan_prunes_from_the_overflow_segments_read_once(
     splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
