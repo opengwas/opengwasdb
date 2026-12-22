@@ -288,10 +288,15 @@ def profile_block(
 
 
 def _checkpoint_fills(checkpoint: Path) -> int:
+    """A block checkpoint's fills: keyed by block row (``f_local``) since #599, by ALID
+    (``f_alid``) in a baseline written before it."""
     import numpy as np
 
     with np.load(checkpoint) as loaded:
-        return int(loaded["f_alid"].shape[0])
+        for key in ("f_local", "f_alid"):
+            if key in loaded.files:
+                return int(loaded[key].shape[0])
+    raise KeyError(f"{checkpoint}: a block checkpoint holds f_local or f_alid, and this neither")
 
 
 def _timed_generator(clock: StageClock, stage: str, original: Callable[..., Any]) -> Any:
