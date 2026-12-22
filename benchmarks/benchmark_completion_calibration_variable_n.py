@@ -57,6 +57,7 @@ from ogquery.encoding.planes import RaggedEafPlane
 from benchmarks._artifact import package_fingerprint
 from benchmarks._calibration_shared import BINS, band_r2, git_rev, squared_correlation
 from benchmarks._variable_n_holdout import (
+    BATCHES_PER_WORKER,
     MIN_REGRESSION_TARGETS,
     OUTCOMES,
     SCHEMES,
@@ -898,6 +899,42 @@ def overflow_baseline(root: str) -> np.ndarray | None:
     return np.asarray(group[EAF_BASELINE][...]) if EAF_BASELINE in group else None
 
 
+def overflow_eaf_tables(root: str, workers: int) -> tuple[np.ndarray | None, SparseExactTable]:
+    """A Hybrid Overflow's EAF baseline (None: it has none) and exception table, each read
+    once, whole (`read_across`), and the table held by its owner (`EafExceptionTable`,
+    empty where the store has none, as `EafExceptionTable.read` makes it)."""
+    group = sequence_arrays(root)
+    table = (EafExceptionTable.index_name, EafExceptionTable.value_name)
+    names = [n for n in (EAF_BASELINE,) if n in group]
+    names += list(table) if all(n in group for n in table) else []
+    found = read_across(root, names, workers)
+    if not all(n in found for n in table):
+        return found.get(EAF_BASELINE), EafExceptionTable.empty()
+    return found.get(EAF_BASELINE), EafExceptionTable(
+        index=np.asarray(found[table[0]], dtype=np.int64),
+        value=np.asarray(found[table[1]], dtype=np.float32))
+
+
+def read_across(root: str, names: Sequence[str], workers: int) -> dict[str, np.ndarray]:
+    """Whole arrays ``names`` of a Hybrid's Overflow, each read once, by contiguous chunk
+    runs (`_chunk_run`, `BATCHES_PER_WORKER` a worker) across ``workers`` forked processes
+    (`_array_run`), and joined in order. One process decoding EUR's EAF exception table,
+    1.95 GB, took 417 s."""
+    group = sequence_arrays(root)
+    runs = workers * BATCHES_PER_WORKER
+    items = [(name, *_chunk_run(int(group[name].shape[0]), int(group[name].chunks[0]), k,
+                                runs))
+             for name in names for k in range(runs)]
+    read = list(ordered_map(_array_run, items, workers, shared=root))
+    return {name: np.concatenate([r for (n, _, _), r in zip(items, read, strict=True)
+                                  if n == name]) for name in names}
+
+
+def _array_run(root: str, item: tuple[str, int, int]) -> np.ndarray:
+    name, start, stop = item
+    return np.asarray(sequence_arrays(root)[name][start:stop])
+
+
 class _OverflowBands:
     """A Hybrid Overflow's cells by band, decoded and judged as its owner's reader decodes
     and judges them (`CsrReader.read`, `sequence_floors`' read) from the planes a floor
@@ -978,10 +1015,10 @@ def release_values(
     # The Overflow's shares first, so the longest work starts first.
     parts = 4 * workers if hybrid else 0
     items = [("overflow", k) for k in range(parts)] + [("grid", k) for k in range(shards)]
-    # Read once here, so the forked shares hold the parent's and none reads it again.
-    baseline = overflow_baseline(str(root)) if hybrid and floors_wanted else None
-    exceptions = (EafExceptionTable.read(sequence_arrays(str(root)))
-                  if hybrid and floors_wanted else None)
+    # Read once, across the workers, so the forked shares hold the parent's and none reads
+    # them again.
+    baseline, exceptions = (overflow_eaf_tables(str(root), workers)
+                            if hybrid and floors_wanted else (None, None))
     shared = (str(root), str(dense), tuple(ids), floors_wanted, parts, pieces, baseline,
               exceptions)
     shares = list(ordered_map(_release_share, items, workers, shared=shared))
@@ -1460,7 +1497,7 @@ def scheme_measures(
     keys = [*(f"over_{lo}" for lo in judged), "error", "median_rho", "slope",
             "coverage_high", "coverage_mid"]
     draws = 0 if rng is None else tol.bootstrap_draws
-    metrics = _metrics(c)
+    metrics = _metrics(c) if draws else c
     intervals = cluster_intervals(lambda p: _values(metrics[index.rows(p)], judged), keys,
                                   index.size, draws, rng or np.random.default_rng(0), workers)
     status = {
@@ -1643,7 +1680,7 @@ def signal_summary(
         verdict_rows[scheme] = signal_counts(c["outcome"] == "filled", c["fill_z"],
                                              c["z_obs"], tol)
         index = ClusterIndex(_clusters(c))
-        columns = _signal_columns(c)
+        columns = _signal_columns(c) if draws else c
 
         def share(p: np.ndarray, c: np.ndarray = columns,
                   index: ClusterIndex = index) -> float | None:

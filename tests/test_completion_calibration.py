@@ -546,12 +546,16 @@ def _assert_overflow_reduced_by_analysis_span(
     index per cell and scattered MAF and N per cell, and every share reopened the EAF
     exception table. Each band now gives the owners (`FloorReader`, `LargestSampleSizes`)
     one value per Analysis it holds, as the N-only path does, and a release's band pass
-    reads the exception table once, in its parent, for every share. Here `lown` and `even`
-    hold two Overflow cells each; the answers are still the owners'."""
+    reads the exception table once for every share. Here `lown` and `even` hold two
+    Overflow cells each; the answers are still the owners'. Over two workers the table and
+    the EAF baseline are read by chunk run in the workers, never whole in one process
+    (`EafExceptionTable.read`: 417 s for EUR's 1.95 GB), and the answers are the same."""
     import functools
 
     import zarr
+    from ogquery.encoding.codec import EafExceptionTable
 
+    import tests.supervised_jobs as jobs
     from benchmarks import benchmark_completion_calibration_variable_n as driver
     from opengwasdb.store.largest_sample_size import (
         LargestSampleSizes,
@@ -606,6 +610,22 @@ def _assert_overflow_reduced_by_analysis_span(
     assert functools.reduce(larger_sample_sizes, [s.largest for s in shares]) == (
         sequence_largest_sample_sizes(wide))
     assert floors is not None and largest
+
+    pids = tmp_path / "exception-readers"
+    pids.mkdir()
+
+    def whole(cls: Any, group: Any) -> Any:
+        raise AssertionError("the exception table read whole, in one process")
+
+    jobs.REAL["array_run"] = driver._array_run
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(EafExceptionTable, "read", classmethod(whole))
+        m.setattr(driver, "_array_run", functools.partial(
+            jobs.split_across_workers, str(pids), "array_run"))
+        across = driver.release_values(wide, dense_component_path(wide), ids, True, True, 2)
+    readers = {int(f.name) for f in pids.iterdir()}
+    assert len(readers) == 2 and os.getpid() not in readers, f"read in {readers}"
+    assert across[:2] == (floors, largest), "over workers"
 
 
 def _assert_derives_production_s_floors(
