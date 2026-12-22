@@ -160,7 +160,12 @@
   together: it sums their counts, lays their side-table runs in flat order, writes the
   band's rows of the narrower `n` grid from the parts' columns of it, and records the band
   once every part is on disk. The release is the same, cell for cell, however a band is
-  cut, and a run stopped inside a part resumes to it.
+  cut, and a run stopped inside a part resumes to it. On OGS-00011 (24 workers asked for)
+  the band write ran 976 parts of 1,024 Analyses on 23 workers in 34 min 11 s, against
+  47 min 20 s for 244 whole bands on 10. Its Dense Component matched the whole bands'
+  byte for byte, in all 5,266 array files. A part's worker peaked at 25.3 GiB, against
+  30.1 GiB for a whole band. The workers' total time rose 41%, almost all of it in user
+  time, and the parent ran at about 91% CPU.
 - **The Reference Completion profiler's `bands` subcommand runs again (#599 round 4).**
   It sizes its slice's bands for their Analyses, as the completion does, and calls the
   block scheduler and the merge as they now are. A test runs it on a small Dense

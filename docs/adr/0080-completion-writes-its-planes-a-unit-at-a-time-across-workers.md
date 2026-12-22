@@ -80,7 +80,11 @@ completed whole; the parent takes the units' results in unit order.**
   955 columns are one shard), so a part saves its columns of it; the parent takes a
   band's parts in order, adds their counts, lays their side-table entries in flat
   order, writes the band's `n` rows once, and only then records the band (#594).
-  The release is the one a whole band writes.
+  The release is the one a whole band writes: OGS-00011's Dense Component in 976
+  parts of 1,024 Analyses matched the 244 whole bands' in all 5,266 array files,
+  byte for byte. Its band write took 34 min 11 s on 23 workers, against 47 min 20 s on
+  10. Parts cost 41% more worker time in all (user time, 9.5% kernel), so the gain
+  is less than the workers'.
 - **The Overflow decode reduces with `ufunc.at`.** Each decode band's lowest MAF and
   largest N per Analysis are `np.minimum.at` and `np.maximum.at`. A sort and
   `reduceat` was measured instead and is not used: 17 s against 9 s over OGS-00011's
