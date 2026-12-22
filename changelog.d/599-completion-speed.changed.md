@@ -92,3 +92,9 @@
   Overflow. Bands of 32 slices now run across the workers, each opening its own reader,
   and the parent takes their candidates in band order. The index is the serial scan's,
   array for array. A build, a splice and both completions pass their workers.
+- **A Hybrid completion remaps its Overflow across its workers (#599 review).** The remap
+  onto the shared axis, the judgement of each association and the spill to files ran one
+  Analysis after another in one process. Runs of whole Analyses, about 20 million
+  associations each, now run across the workers, each spilling to files of its own. The
+  rebuild's writer takes the runs on in Analysis order and maps every part's files for
+  the region write. The release is the one-process rebuild's, file for file.

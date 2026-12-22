@@ -1687,12 +1687,17 @@ def _write_shared_tables_and_overflow(
     overflow_baseline = _remapped_overflow_baseline(
         src, overflow.vi_to_key, axis.index, axis.n_shared
     )
-    for ai in range(overflow.n_analyses):
-        new_vi, z, se, eaf, n = _remapped_analysis_arrays(ai, overflow, axis)
-        csr.add_analysis(
-            new_vi, z, se, eaf=eaf, n=n, where=f"complete-hybrid, the Overflow {ai}",
-            phenotype_sd=PhenotypeSd.APPLIED,
-        )
+    # Runs of Analyses remapped and spilled across the workers, each to files of its own,
+    # which the writer adopts in Analysis order (#599 review).
+    runs = _analysis_runs(overflow.offsets, _REMAP_RUN_ASSOCIATIONS)
+    parts = scratch / "rebuilt-parts"
+    parts.mkdir()
+    for part in banded_pass(
+        _RemapRun(overflow, axis, parts), runs, n_workers, what="the Overflow's remap",
+        band_bytes=_REMAP_BYTES_A_CELL * _REMAP_RUN_ASSOCIATIONS + 64 * 1024**2,
+        result_bytes=64 * 1024 + 64 * overflow.n_analyses,
+    ):
+        csr.adopt(part)
     with csr.mapped():
         csr.flush_regions(
             staged.path,
@@ -1730,12 +1735,30 @@ def _write_shared_tables(
     return dbsnp_provenance
 
 
+#: Where one Analysis's column was spilled: its file, byte offset, values and dtype.
+_Spill = tuple[Path, int, int, np.dtype[Any]]
+
+
+@dataclass(frozen=True)
+class _SpilledPart:
+    """What a worker's `_SpilledWriter` spilled of a run of Analyses (`part`), for the
+    parent's writer to take on as its own (`adopt`): each Analysis's column spills, and the
+    counts `RaggedCSRWriter.add_analysis` keeps of it."""
+
+    spilled: dict[str, list[_Spill | None]]
+    stored: list[int]
+    se_out_of_range: list[int]
+    imputed_out_of_range: list[int]
+
+
 class _SpilledWriter(RaggedCSRWriter):
     """The Overflow rebuild's writer (a Hybrid completion's: every cell carried), each
     Analysis's held columns appended to files in ``directory`` as it is added, and read
     back mapped (`mapped`) for the flush: OGS-00011's 881 million associations are some
     21 GB held, never in memory at once (#599). The columns are what the writer would
-    hold, byte for byte, so the flush writes what it would from memory."""
+    hold, byte for byte, so the flush writes what it would from memory. A run of Analyses
+    spilled by a worker's writer of its own is taken on whole (`part`, `adopt`), its
+    files read where that writer wrote them (#599 review)."""
 
     _COLUMNS = ("_variant_indices", "_zscores", "_ses", "_eafs", "_ns")
 
@@ -1743,8 +1766,7 @@ class _SpilledWriter(RaggedCSRWriter):
         super().__init__(n_variants, carried=True)
         directory.mkdir()
         self._directory = directory
-        self._spilled: dict[str, list[tuple[int, int, np.dtype[Any]] | None]] = {
-            name: [] for name in self._COLUMNS}
+        self._spilled: dict[str, list[_Spill | None]] = {name: [] for name in self._COLUMNS}
         self._bytes = dict.fromkeys(self._COLUMNS, 0)
 
     def add_analysis(self, *args: Any, **kwargs: Any) -> None:
@@ -1759,23 +1781,56 @@ class _SpilledWriter(RaggedCSRWriter):
                 self._spilled[name].append(None)
                 continue
             column = np.ascontiguousarray(column)
-            with open(self._directory / f"{name}.bin", "ab") as handle:
+            path = self._directory / f"{name}.bin"
+            with open(path, "ab") as handle:
                 column.tofile(handle)
-            self._spilled[name].append((self._bytes[name], len(column), column.dtype))
+            self._spilled[name].append((path, self._bytes[name], len(column), column.dtype))
             self._bytes[name] += column.nbytes
+
+    def part(self) -> _SpilledPart:
+        """What this writer spilled, for another's `adopt`."""
+        counts = np.diff(np.asarray(self._offsets, dtype=np.int64))
+        return _SpilledPart({name: list(spills) for name, spills in self._spilled.items()},
+                            [int(c) for c in counts], list(self._se_out_of_range),
+                            list(self._imputed_out_of_range))
+
+    def adopt(self, part: _SpilledPart) -> None:
+        """Take on a worker's spilled Analyses after this writer's own, in order, as though
+        each had been added here: the Overflow is observed, so none holds a mask."""
+        n = len(part.stored)
+        if any(len(spills) != n for spills in part.spilled.values()) or len(
+                part.se_out_of_range) != n or len(part.imputed_out_of_range) != n:
+            raise HybridCompletionError("a spilled part of the Overflow counts its Analyses "
+                                        "otherwise in one column than another")
+        for name in self._COLUMNS:
+            self._spilled[name].extend(part.spilled[name])
+            getattr(self, name).extend([None] * n)
+        self._imputed.extend([None] * n)
+        self._r2_codes.extend([None] * n)
+        self._se_out_of_range.extend(part.se_out_of_range)
+        self._imputed_out_of_range.extend(part.imputed_out_of_range)
+        for stored in part.stored:
+            self._offsets.append(self._offsets[-1] + stored)
+        self._derived_baseline = None
 
     def _mapped_column(self, name: str, maps: list[np.memmap]) -> list[np.ndarray | None]:
         """Each Analysis's ``name`` column, a view of its file mapped read-only (in
-        ``maps``); None where the Analysis held none."""
-        spilled = self._spilled[name]
-        if self._bytes[name] == 0:
-            return [None if at is None else np.empty(0, dtype=at[2]) for at in spilled]
-        whole = np.memmap(self._directory / f"{name}.bin", dtype=np.uint8, mode="r",
-                          shape=(self._bytes[name],))
-        maps.append(whole)
-        return [None if at is None else whole[at[0]:at[0] + at[1] * at[2].itemsize].view(at[2])
-                for at in spilled]
-
+        ``maps``, a map a file); None where the Analysis held none."""
+        whole: dict[Path, np.memmap] = {}
+        columns: list[np.ndarray | None] = []
+        for at in self._spilled[name]:
+            if at is None:
+                columns.append(None)
+                continue
+            path, offset, count, dtype = at
+            if count == 0:
+                columns.append(np.empty(0, dtype=dtype))
+                continue
+            if path not in whole:
+                whole[path] = np.memmap(path, dtype=np.uint8, mode="r")
+                maps.append(whole[path])
+            columns.append(whole[path][offset:offset + count * dtype.itemsize].view(dtype))
+        return columns
     @contextmanager
     def mapped(self) -> Iterator[None]:
         """Inside, every held column is its file's, mapped read-only; after, none is held
@@ -1790,6 +1845,47 @@ class _SpilledWriter(RaggedCSRWriter):
             for name in self._COLUMNS:
                 setattr(self, name, [])
             maps.clear()
+
+
+#: The associations a run of the Overflow's remap holds, about: whole Analyses, so a run
+#: of one Analysis larger than this holds that Analysis.
+_REMAP_RUN_ASSOCIATIONS = 20_000_000
+#: What the remap holds a cell of its largest Analysis: the columns read (25 bytes), the
+#: remap's keep mask, new indices and order, and `storable`'s judgement and copies.
+_REMAP_BYTES_A_CELL = 96
+
+
+def _analysis_runs(offsets: np.ndarray, associations: int) -> list[tuple[int, int]]:
+    """Consecutive runs ``[a0, a1)`` of the Analyses, each of whole Analyses holding about
+    ``associations`` between them, at least one Analysis a run."""
+    runs: list[tuple[int, int]] = []
+    n = len(offsets) - 1
+    a0 = 0
+    while a0 < n:
+        limit = int(offsets[a0]) + max(int(associations), 1)
+        a1 = max(a0 + 1, int(np.searchsorted(offsets, limit, side="right")) - 1)
+        runs.append((a0, min(a1, n)))
+        a0 = min(a1, n)
+    return runs
+
+
+class _RemapRun:
+    """A run of the Overflow's Analyses remapped onto the shared axis and spilled by a
+    `_SpilledWriter` of the run's own (`_SpilledPart`): what each held, written in the files
+    a forked worker reads its columns from (`FileColumn`)."""
+
+    def __init__(self, overflow: _SourceOverflow, axis: _SharedAxis, directory: Path) -> None:
+        self.overflow, self.axis, self.directory = overflow, axis, directory
+
+    def band(self, a0: int, a1: int) -> _SpilledPart:
+        writer = _SpilledWriter(self.axis.n_shared, self.directory / f"{a0:07d}")
+        for ai in range(a0, a1):
+            new_vi, z, se, eaf, n = _remapped_analysis_arrays(ai, self.overflow, self.axis)
+            writer.add_analysis(
+                new_vi, z, se, eaf=eaf, n=n, where=f"complete-hybrid, the Overflow {ai}",
+                phenotype_sd=PhenotypeSd.APPLIED,
+            )
+        return writer.part()
 
 
 def _remapped_analysis_arrays(

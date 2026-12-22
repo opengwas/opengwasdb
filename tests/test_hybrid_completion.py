@@ -1774,16 +1774,30 @@ def test_the_overflow_rebuilt_from_files_by_regions_is_the_held_flush_s_bytes_or
         for ai, (vi, z, se, eaf, n) in enumerate(analyses):
             writer.add_analysis(vi, z, se, eaf=eaf, n=n, where=f"test {ai}",
                                 phenotype_sd=PhenotypeSd.APPLIED)
+    # As the completion's workers spill it (#599 review): a part of its own for each run of
+    # Analyses, which the parent's writer adopts in order.
+    adopted = _SpilledWriter(n_variants, tmp_path / "adopted")
+    for part, run in enumerate(((0, 2), (2, 3), (3, 6), (6, n_analyses))):
+        worker = _SpilledWriter(n_variants, tmp_path / f"part-{part}")
+        for ai in range(*run):
+            vi, z, se, eaf, n = analyses[ai]
+            worker.add_analysis(vi, z, se, eaf=eaf, n=n, where=f"test {ai}",
+                                phenotype_sd=PhenotypeSd.APPLIED)
+        adopted.adopt(worker.part())
     held.flush(tmp_path / "held", plan, exact_se=not residual, **kwargs)
-    with spilled.mapped():
-        spilled.flush_regions(tmp_path / "spilled", plan, exact_se=not residual,
-                              n_workers=3, **kwargs)
+    for writer, name in ((spilled, "spilled"), (adopted, "adopted")):
+        with writer.mapped():
+            writer.flush_regions(tmp_path / name, plan, exact_se=not residual,
+                                 n_workers=3, **kwargs)
+    assert adopted.n_analyses == n_analyses and (
+        adopted.se_out_of_range == spilled.se_out_of_range).all()
 
     def files(root: Path) -> dict[str, bytes]:
         return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
                 if p.is_file()}
 
     want, got = files(tmp_path / "held"), files(tmp_path / "spilled")
+    assert files(tmp_path / "adopted") == got, "the adopted parts flush as one spill"
     assert any("se_exact" in name for name in want) is not residual, "fixture: se_exact"
     assert any("se_exception" in name for name in want) is residual, "fixture: exceptions"
     assert sorted(got) == sorted(want)

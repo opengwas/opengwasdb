@@ -1165,6 +1165,39 @@ def test_a_hybrid_completion_writes_the_same_release_whatever_its_band_height(
     _same_hybrid_release(straight, taller)
 
 
+def test_a_hybrid_completion_remaps_its_overflow_in_runs_across_workers(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 review: the Overflow's remap onto the shared axis and its spill run in runs of
+    Analyses across the workers, each spilling to files of its own, which the rebuild's
+    writer adopts in Analysis order: the release is the one-process rebuild's."""
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    cut = hybrid_complete._analysis_runs
+    offsets = np.array([0, 0, 5, 6, 6, 30, 31])
+    assert cut(offsets, 5) == [(0, 2), (2, 4), (4, 5), (5, 6)]
+    assert cut(offsets, 100) == [(0, 6)] and cut(offsets, 1)[-1] == (5, 6)
+    src = _build_hybrid(tmp_path, study)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    monkeypatch.setattr(hybrid_complete, "_analysis_runs",
+                        lambda offsets, _: [(a, a + 1) for a in range(len(offsets) - 1)])
+    runs: list[list[tuple[int, int]]] = []
+    real = hybrid_complete.banded_pass
+
+    def spied(work: Any, cut: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(work, hybrid_complete._RemapRun):
+            runs.append(list(cut))
+        return real(work, cut, *args, **kwargs)
+
+    monkeypatch.setattr(hybrid_complete, "banded_pass", spied)
+    spread = tmp_path / "spread"
+    done = CliRunner().invoke(
+        app, [*_complete_hybrid_args(src, spread, panel, study), "--n-workers", "3"])
+    assert done.exit_code == 0, (done.output, done.exception)
+    assert runs and len(runs[0]) >= 3, "fixture: the remap ran in several runs"
+    _same_hybrid_release(straight, spread)
+
+
 def test_a_band_is_as_many_whole_shards_as_its_measured_cost_fits() -> None:
     """#599 round 3: a band is whole shards (a band ending inside one would read-modify-write
     it), as many as keep its worker's measured bytes (`_band_bytes`) within the target, one
