@@ -137,3 +137,9 @@
   scans the sequence for neither. A checkpoint that binds either not at all is refused by
   name (spec §12.1). Previously a Ragged resume scanned N again, and one built before #568
   derived its floors again.
+- **The by-variant index reads each source chunk once per pass (#599 round 4).** Its runs
+  are chunk-aligned ranges of cells rather than whole Analyses. Each run reads windows of
+  whole chunks, one plane at a time, and slices each Analysis's share from the window it
+  holds, with Analysis IDs taken from the offsets. Previously a chunk two Analyses shared
+  was read once for each of them. The real OGS-00011 Overflow's offsets imply 7,722 chunk
+  reads a plane, against 4,408 distinct chunks. The index is unchanged, byte for byte.

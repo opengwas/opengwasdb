@@ -202,7 +202,13 @@ def test_the_index_built_across_workers_is_the_one_process_build_s(
     the exception tables) and its bands (each a whole shard) across workers. Every file
     of the index is the one-process build's, byte for byte, on the fixture carrying an
     imputed mask and a re-keyed SE exception table. Shards of 40 rows and runs of an
-    Analysis or two, so runs and bands straddle each other."""
+    Analysis or two, so runs and bands straddle each other.
+
+    Round 2 of its review: the source's cells are read in chunk-aligned windows, each
+    Analysis's share sliced from them, never an Analysis at a time. Stored in chunks of 7
+    cells, which an Analysis's segment starts inside, every chunk of every plane is
+    read exactly once by the partition, and `variant_index` once more by the count."""
+    from read_counts import counted_reads, rechunked
     from reader_constants import set_reader_constant
 
     from opengwasdb.layouts.ragged import by_variant
@@ -211,12 +217,16 @@ def test_the_index_built_across_workers_is_the_one_process_build_s(
     set_reader_constant(monkeypatch, store_layout, "ASSOCIATION_SEQUENCE_CHUNK", 20)
     monkeypatch.setattr(by_variant, "BAND_ROWS", 40)
     n_axis = by_variant.component_n_axis(residual.completed)
+    planes = ("variant_index", "z", "se", "eaf", "imputed", "r2_pred", "n")
+
+    for name in ("serial", "spread"):  # each source in chunks of 7, before any count
+        copytree(residual.completed, tmp_path / name)
+        shutil.rmtree(tmp_path / name / "data.zarr" / "ragged" / BY_VARIANT_GROUP)
+        rechunked(tmp_path / name, (28,), (7,), planes, group_path="data.zarr/ragged")
 
     def built(name: str, **kwargs: Any) -> dict[str, bytes]:
         store = tmp_path / name
-        copytree(residual.completed, store)
         group = store / "data.zarr" / "ragged" / BY_VARIANT_GROUP
-        shutil.rmtree(group)
         by_variant.build_variant_index(store, n_axis=n_axis, **kwargs)
         return {str(p.relative_to(group)): p.read_bytes()
                 for p in sorted(group.rglob("*")) if p.is_file()}
@@ -234,10 +244,22 @@ def test_the_index_built_across_workers_is_the_one_process_build_s(
 
     monkeypatch.setattr(by_variant, "banded_pass", spied)
     monkeypatch.setattr(by_variant, "_RUN_ASSOCIATIONS", 30)
-    spread = built("spread", n_workers=3)
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        spread = built("spread", n_workers=3)
     assert len(passes) >= 3 and min(passes) > 1, "fixture: runs and bands, several each"
     assert any("se_exception_index" in name for name in serial), "fixture: re-keyed SE"
     assert spread == serial
+    source = tmp_path / "spread" / "data.zarr" / "ragged"
+    offsets = np.asarray(zarr.open_group(str(source), mode="r")["offsets"][...])
+    inside = [int(o) for o in offsets[1:-1] if int(o) % 7]
+    assert inside, "fixture: an Analysis starts inside a chunk"
+    read = {plane: reads.chunk_reads(source, plane) for plane in planes
+            if (source / plane).is_dir()}
+    assert {"variant_index", "z", "se"} <= read.keys()
+    chunks = {(k,) for k in range(-(-total // 7))}
+    for plane, counts in read.items():
+        once = 2 if plane == "variant_index" else 1
+        assert set(counts) == chunks and set(counts.values()) == {once}, (plane, counts)
 
 
 def test_the_reader_recovers_each_rows_variant_from_the_offsets(observed_ssf: Path) -> None:

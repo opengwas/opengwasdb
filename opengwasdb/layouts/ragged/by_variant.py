@@ -40,7 +40,6 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.encoding.banding import analysis_runs
 from opengwasdb.encoding.codec import require_parallel
 from opengwasdb.model.files import replace_durably
 from opengwasdb.model.manifest import normalise_coverage
@@ -78,12 +77,16 @@ log = logging.getLogger(__name__)
 #: codes at OGS-00011's widest dtype.
 BAND_ROWS = store_layout.RAGGED_SEQUENCE_SHARD_ELEMENTS
 
-#: The associations one run of the build's Analyses holds, about: the unit its counting,
-#: partitioning and re-keying run in across the workers (#599 review), whole Analyses.
+#: The associations one run of the build's cells holds, about: the unit its counting,
+#: partitioning and re-keying run in across the workers (#599 review), whole chunks of the
+#: source's planes, so no two runs read one chunk (`_cell_runs`).
 _RUN_ASSOCIATIONS = 50_000_000
-#: What a run's worker holds an association of its largest Analysis: its codes read, its
-#: variant indices and destinations, and its record (`_record_dtype`, 26 bytes at most).
+#: What a run's worker holds an association of the window it reads: its codes, its
+#: variant index, Analysis and destination, and its record (`_record_dtype`, 26 bytes at
+#: most).
 _RUN_BYTES_A_CELL = 64
+#: The source planes a run reads, where the component holds them.
+_READ_PLANES = ("variant_index", "z", "se", "eaf", "imputed", store_arrays.R2_PRED, "n")
 
 #: The cell-keyed exception tables, by the name a `by_variant/` leaf drops the
 #: component prefix to.  Each is keyed on the flat CSR ordinal, so the index's
@@ -238,34 +241,33 @@ def _cursor_file(spill_dir: Path, run: int) -> Path:
 class _Run(OpensOnce):
     """What a pass over a run of the Analyses opens: the component, once a process."""
 
-    def __init__(self, ragged_path: Path, offsets: np.ndarray, spill_dir: Path) -> None:
+    def __init__(self, ragged_path: Path, offsets: np.ndarray, spill_dir: Path,
+                 window: int = BAND_ROWS) -> None:
         self.ragged_path, self.offsets, self.spill_dir = str(ragged_path), offsets, spill_dir
+        #: The cells a run reads at a time: whole chunks of every plane (`_cell_runs`).
+        self.window = window
 
     def source(self) -> Any:
         # As the build opens it: the group it writes its index into (read here only).
         return self.opened(lambda: store_arrays.open_group_for_write(self.ragged_path, "a"))
-
-    def cells(self, a0: int, a1: int) -> tuple[int, int]:
-        return int(self.offsets[a0]), int(self.offsets[a1])
 
 
 class _CountRun(_Run):
     """Rows per variant in a run of the Analyses, saved for the parent (`_counts_file`)."""
 
     def __init__(self, ragged_path: Path, offsets: np.ndarray, spill_dir: Path,
-                 n_axis: int) -> None:
-        super().__init__(ragged_path, offsets, spill_dir)
+                 n_axis: int, window: int) -> None:
+        super().__init__(ragged_path, offsets, spill_dir, window)
         self.n_axis = n_axis
 
-    def band(self, a0: int, a1: int) -> None:
+    def band(self, c0: int, c1: int) -> None:
         source = self.source()
-        start, stop = self.cells(a0, a1)
         counts = np.zeros(self.n_axis, dtype=np.int64)
-        for lo in range(start, stop, BAND_ROWS):
-            window = np.asarray(source["variant_index"][lo:min(lo + BAND_ROWS, stop)],
+        for lo in range(c0, c1, self.window):
+            window = np.asarray(source["variant_index"][lo:min(lo + self.window, c1)],
                                 dtype=np.int64)
             counts += np.bincount(window, minlength=self.n_axis)
-        np.save(_counts_file(self.spill_dir, a0), counts)
+        np.save(_counts_file(self.spill_dir, c0), counts)
 
 
 def _cursors(spill_dir: Path, runs: list[tuple[int, int]], n_axis: int) -> np.ndarray:
@@ -285,37 +287,73 @@ def _cursors(spill_dir: Path, runs: list[tuple[int, int]], n_axis: int) -> np.nd
 
 
 class _PartitionRun(_Run):
-    """A run of the Analyses split into the bands' spill files of its own, and its share
-    of each exception table re-keyed: the tables, read once by the parent, are inherited."""
+    """A run of the cells split into the bands' spill files of its own, and its share of
+    each exception table re-keyed: the tables, read once by the parent, are inherited.
+
+    Read a window of whole chunks at a time, each plane once, and each Analysis's share
+    sliced from the window, its Analysis from the offsets (#599 review round 2): read an
+    Analysis at a time, a chunk two Analyses share was read for each."""
 
     def __init__(self, ragged_path: Path, offsets: np.ndarray, spill_dir: Path,
-                 record: np.dtype, tables: list[tuple[str, str, str, np.ndarray, np.ndarray]]
-                 ) -> None:
-        super().__init__(ragged_path, offsets, spill_dir)
+                 record: np.dtype, tables: list[tuple[str, str, str, np.ndarray, np.ndarray]],
+                 window: int) -> None:
+        super().__init__(ragged_path, offsets, spill_dir, window)
         self.record, self.tables = record, tables
 
-    def band(self, a0: int, a1: int) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]]]:
+    def band(self, c0: int, c1: int) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]]]:
         source = self.source()
-        cursor = np.load(_cursor_file(self.spill_dir, a0))
+        cursor = np.load(_cursor_file(self.spill_dir, c0))
         rekeyed_index: list[list[np.ndarray]] = [[] for _ in self.tables]
         rekeyed_value: list[list[np.ndarray]] = [[] for _ in self.tables]
         handles: dict[int, Any] = {}
         try:
-            for analysis in range(a0, a1):
-                start, stop = int(self.offsets[analysis]), int(self.offsets[analysis + 1])
-                if stop <= start:
-                    continue
-                variant_index = np.asarray(source["variant_index"][start:stop], dtype=np.int32)
-                destination = _destination_ordinals(variant_index, cursor)
-                _partition_segment(source, analysis, start, stop, destination, self.record,
-                                   lambda band: _opened_band(handles, self.spill_dir, band, a0))
-                _rekey_segment(self.tables, rekeyed_index, rekeyed_value, start, stop,
-                               destination)
+            for lo in range(c0, c1, self.window):
+                hi = min(lo + self.window, c1)
+                analysis = _cell_analyses(self.offsets, lo, hi)
+                destination = _window_destinations(
+                    np.asarray(source["variant_index"][lo:hi], dtype=np.int32), analysis, cursor
+                )
+                _partition_window(source, lo, hi, analysis, destination, self.record,
+                                  lambda band: _opened_band(handles, self.spill_dir, band, c0))
+                _rekey_window(self.tables, rekeyed_index, rekeyed_value, lo, hi, destination)
         finally:
             for handle in handles.values():
                 handle.close()
-        _cursor_file(self.spill_dir, a0).unlink()
+        _cursor_file(self.spill_dir, c0).unlink()
         return rekeyed_index, rekeyed_value
+
+
+def _cell_analyses(offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
+    """Each cell's `analysis_index` in ``[lo, hi)``: the last Analysis whose slice starts at
+    or before it, an empty Analysis's slice starting where the next one's does."""
+    return (np.searchsorted(offsets, np.arange(lo, hi, dtype=np.int64), side="right") - 1
+            ).astype(np.int32)
+
+
+def _window_destinations(
+    variant_index: np.ndarray, analysis: np.ndarray, cursor: np.ndarray
+) -> np.ndarray:
+    """A window's destination ordinals, an Analysis's share of it at a time in order
+    (`_destination_ordinals`): a variant's runs are counted within one Analysis's segment."""
+    if len(analysis) == 0:
+        return np.empty(0, dtype=np.int64)
+    edges = [0, *(np.flatnonzero(np.diff(analysis)) + 1).tolist(), len(analysis)]
+    return np.concatenate([_destination_ordinals(variant_index[a:b], cursor)
+                           for a, b in zip(edges[:-1], edges[1:], strict=True)])
+
+
+def _cell_runs(
+    offsets: np.ndarray, source: Any, associations: int
+) -> tuple[list[tuple[int, int]], int]:
+    """Consecutive runs ``[c0, c1)`` of the component's cells, each about ``associations``
+    of them, and the window a run reads at a time, about `BAND_ROWS`: both whole chunks of
+    every plane a run reads (`_READ_PLANES`), so no chunk is read twice."""
+    total = int(offsets[-1])
+    chunk = int(np.lcm.reduce([int(source[name].chunks[0]) for name in _READ_PLANES
+                               if name in source]))
+    step = max(chunk, int(associations) // chunk * chunk)
+    window = max(chunk, BAND_ROWS // chunk * chunk)
+    return [(start, min(start + step, total)) for start in range(0, total, step)], window
 
 
 def _opened_band(handles: dict[int, Any], spill_dir: Path, band: int, run: int) -> Any:
@@ -344,19 +382,20 @@ def _read_source_exception_tables(
     return tables
 
 
-def _partition_segment(
+def _partition_window(
     source: Any,
-    analysis: int,
     start: int,
     stop: int,
+    analysis: np.ndarray,
     destination: np.ndarray,
     record: np.dtype,
     handle: Any,
 ) -> None:
-    """Partition one Analysis's segment into the band spill files, ``handle(band)`` each."""
+    """Partition a window of cells, each of its ``analysis``, into the band spill files,
+    ``handle(band)`` each, in cell order."""
     band = (destination // BAND_ROWS).astype(np.int64)
     payload = {
-        "ai": np.full(stop - start, analysis, dtype=np.int32),
+        "ai": analysis,
         "z": np.asarray(source["z"][start:stop]),
         "se": np.asarray(source["se"][start:stop]),
     }
@@ -377,7 +416,7 @@ def _partition_segment(
         chunk.tofile(handle(int(b)))
 
 
-def _rekey_segment(
+def _rekey_window(
     source_tables: list[tuple[str, str, str, np.ndarray, np.ndarray]],
     rekeyed_index: list[list[np.ndarray]],
     rekeyed_value: list[list[np.ndarray]],
@@ -389,8 +428,8 @@ def _rekey_segment(
 
     An exception is only a cell that happens to carry an exact value, so it is
     re-keyed from the same destination ordinals the partition computed.  Each
-    Analysis's slice is appended to a list and concatenated once at the end, not
-    concatenated per Analysis: the latter copies O(Analyses x E) (review round 1,
+    window's slice is appended to a list and concatenated once at the end, not
+    concatenated per window: the latter copies O(windows x E) (review round 1,
     finding 14).
     """
     for slot, (_label, _index_name, _value_name, index, value) in enumerate(source_tables):
@@ -637,12 +676,12 @@ def _build(
     source = store_arrays.open_group_for_write(ragged_path, "a")
     offsets = _checked_offsets(source, n_axis, group_name)
     n_associations = int(offsets[-1])
-    runs = analysis_runs(offsets, _RUN_ASSOCIATIONS)
-    largest = max((int(offsets[a1] - offsets[a0]) for a0, a1 in runs), default=0)
-    run_bytes = _RUN_BYTES_A_CELL * min(largest, BAND_ROWS) + 16 * n_axis
+    runs, window = _cell_runs(offsets, source, _RUN_ASSOCIATIONS)
+    largest = max((c1 - c0 for c0, c1 in runs), default=0)
+    run_bytes = _RUN_BYTES_A_CELL * min(largest, window) + 16 * n_axis
     log.info("by_variant: counting %d associations over %d variants in %d runs",
              n_associations, n_axis, len(runs))
-    for _ in banded_pass(_CountRun(ragged_path, offsets, spill, n_axis), runs, n_workers,
+    for _ in banded_pass(_CountRun(ragged_path, offsets, spill, n_axis, window), runs, n_workers,
                          what="the by-variant index's count", band_bytes=run_bytes):
         pass
     by_offsets = _cursors(spill, runs, n_axis)
@@ -654,7 +693,7 @@ def _build(
     log.info("by_variant: partitioning into %d bands", n_bands)
     source_tables = _read_source_exception_tables(source)
     rekeyed_index, rekeyed_value = _partitioned(
-        _PartitionRun(ragged_path, offsets, spill, record, source_tables), runs, n_workers,
+        _PartitionRun(ragged_path, offsets, spill, record, source_tables, window), runs, n_workers,
         run_bytes,
     )
     log.info("by_variant: assembling bands")
