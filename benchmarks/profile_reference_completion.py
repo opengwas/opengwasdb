@@ -399,6 +399,8 @@ def _band_write_table(dense: Any) -> list[tuple[Any, str, str]]:
         (StoreCodec, "encode_se", "band_compute_encode_se"),
         (dense, "_encode_band", "band_compute_encode_other"),
         (dense, "_write_band", "band_write"),
+        # A band written in column parts (#599) writes each part's columns here instead.
+        (dense, "_write_part", "band_write"),
         (dense, "_carried_eaf_baseline", "band_side_arrays"),
         (dense, "_source_se_coefficients", "band_side_arrays"),
         (dense, "_write_side_arrays", "band_side_arrays"),
