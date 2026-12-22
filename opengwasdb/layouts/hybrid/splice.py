@@ -2054,10 +2054,11 @@ def _kept_observed(plan: SplicePlan) -> np.ndarray:
 
 def _write_shared_axis(
     plan: SplicePlan, source: Path, staged: Path, cpra: CpraSpliceReferences | None,
+    n_workers: int = 1,
 ) -> dict[str, Any] | None:
     """Rewrite the root axis and its Dense Component's map through shared_map (§4)."""
     if cpra is not None:
-        provenance = _write_cpra_splice_axis(plan, staged, cpra)
+        provenance = _write_cpra_splice_axis(plan, staged, cpra, n_workers)
     else:
         if plan.add is None:
             _write_legacy_drop_axis(plan, source, staged)
@@ -2071,7 +2072,7 @@ def _write_shared_axis(
 
 
 def _write_cpra_splice_axis(
-    plan: SplicePlan, staged: Path, cpra: CpraSpliceReferences,
+    plan: SplicePlan, staged: Path, cpra: CpraSpliceReferences, n_workers: int = 1,
 ) -> dict[str, Any]:
     from opengwasdb.variants.dbsnp import DbsnpError
 
@@ -2084,7 +2085,7 @@ def _write_cpra_splice_axis(
             raise SpliceError("the source_cpra changes at the merge differ from the plan")
         cpras, origins = merged.keys, merged.origins
     try:
-        return write_cpra_axis(staged, cpras, origins, cpra.naming)
+        return write_cpra_axis(staged, cpras, origins, cpra.naming, n_workers)
     except DbsnpError as exc:
         raise SpliceError(str(exc)) from exc
 
@@ -2875,7 +2876,7 @@ def _surgery(
     with phases.phase("overflow"):
         n_overflow = _splice_overflow(plan, plan.source, staged, share, n_workers)
     with phases.phase("shared_axis"):
-        dbsnp_provenance = _write_shared_axis(plan, plan.source, staged, cpra)
+        dbsnp_provenance = _write_shared_axis(plan, plan.source, staged, cpra, n_workers)
     with phases.phase("by_variant"):
         build_variant_index(staged, n_axis=plan.n_variants_after)
     with phases.phase("tables"):

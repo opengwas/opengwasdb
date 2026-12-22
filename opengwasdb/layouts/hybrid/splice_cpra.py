@@ -241,12 +241,15 @@ def _require_declared_outputs(
 
 def write_cpra_axis(
     staged: Path, cpras: list[str], sources: Sequence[str | None], naming: BuildDbsnp,
+    n_workers: int = 1,
 ) -> dict[str, Any]:
-    """Name the resulting rows with the same dbSNP resource and rebuild root indexes."""
+    """Name the resulting rows with the same dbSNP resource, looked up on ``n_workers``
+    forked workers, and rebuild root indexes."""
     from opengwasdb.layouts.hybrid.build import write_variant_table
 
     provenance = write_variant_table(
         staged, cpras, dict(zip(cpras, sources, strict=True)), {}, cpras=True, dbsnp=naming,
+        n_workers=n_workers,
     )
     if provenance is None:
         raise dbsnp.DbsnpError("the spliced CPRA axis did not record dbSNP provenance")

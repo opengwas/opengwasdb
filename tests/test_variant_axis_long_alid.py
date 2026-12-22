@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import os
 from dataclasses import FrozenInstanceError
 from typing import Any
 
@@ -192,20 +193,35 @@ _CPRA_AXIS_DIGESTS = {
 }
 
 
-@pytest.mark.parametrize("given", ["rows", "variants"])
+@pytest.mark.parametrize(("given", "n_workers"), [("rows", 1), ("variants", 1), ("rows", 2)])
 def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
-    tmp_path, given
+    tmp_path, given, n_workers, monkeypatch
 ):
     """#537: `build-dense-vcf` and `build-hybrid` give `write_variant_axis` their CPRAs as
     `AxisRows`, split once, where they gave one `CanonicalVariant` per row. Either way each
     sidecar (`.npy`) is the bytes the per-row writer wrote, and the Variant Table the same
     lines (`_CPRA_AXIS_DIGESTS`). The table is compared decompressed, its BGZF bytes being
     zlib's, and the tabix index not at all; OGS-00009's real-data comparison is of raw
-    bytes, those files included."""
+    bytes, those files included. #599: the dbSNP lookup, two keys a span here, runs on
+    ``n_workers`` forked workers (on OGS-00011 it was 458 s of the splice's axis in one
+    process), and the files are the same."""
+    from opengwasdb.variants import dbsnp_build
+
+    monkeypatch.setattr(dbsnp_build, "_LOOKUP_ROWS", 2)
+    looked_up_in = tmp_path / "looked-up-in"
+    real_lookup = DbsnpRsids.lookup
+
+    def lookup(self: DbsnpRsids, cpras: Any) -> Any:
+        with looked_up_in.open("a") as out:
+            out.write(f"{os.getpid()}\n")
+        return real_lookup(self, cpras)
+
+    monkeypatch.setattr(DbsnpRsids, "lookup", lookup)
     long_keys = [key for key in _CPRA_KEYS if len(key.encode()) > ALID_WIDTH]
     assert len(long_keys) == 2 and long_keys[0][:ALID_WIDTH] == long_keys[1][:ALID_WIDTH]
     table = DbsnpRsids(study_dbsnp(primary_genome(tmp_path / "grch38.bytes")))
     assert table.lookup(_CPRA_KEYS).rsid.tolist()[:3] == [10, 0, 14]
+    looked_up_in.unlink()
     variants = (
         AxisRows(_CPRA_KEYS) if given == "rows"
         else [CanonicalVariant(*split_raw_site_key(key)) for key in _CPRA_KEYS]
@@ -214,7 +230,10 @@ def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
     store.mkdir()
     write_variant_axis(
         store, variants, {}, _SOURCE_CPRAS, series=CPRA_AXIS, dbsnp=BuildDbsnp(table, {}),
+        n_workers=n_workers,
     )
+    assert len(_CPRA_KEYS) > 2 * 2, "several spans to look up"
+    assert len(set(looked_up_in.read_text().split())) == n_workers
     written = {
         path.name: hashlib.sha256(
             gzip.decompress(path.read_bytes()) if path.suffix == ".gz" else path.read_bytes()

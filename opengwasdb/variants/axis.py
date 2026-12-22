@@ -281,6 +281,7 @@ def write_variant_axis(
     *,
     series: AxisSeries = ALID_AXIS,
     dbsnp: BuildDbsnp | None = None,
+    n_workers: int = 1,
 ) -> dict[str, Any] | None:
     """Write the Store Variant Table, its tabix index, and the sidecars beside it: the
     ALID sidecar (`opengwasdb.store_reader.alid_sidecar`), the position sidecar
@@ -308,6 +309,7 @@ def write_variant_axis(
     §21.5's names. A supplied ``dbsnp`` names that axis and gives the caller its
     manifest provenance. Until all #524 callers have migrated, a CPRA axis
     without that input writes an unnamed Variant Table without rsid sidecars.
+    ``dbsnp``'s lookup runs on ``n_workers`` forked workers (`BuildDbsnp.lookup`).
     """
 
     rows = variants if isinstance(variants, AxisRows) else AxisRows.of_variants(variants)
@@ -327,7 +329,7 @@ def write_variant_axis(
         return None
     if series != CPRA_AXIS:
         raise ValueError("dbSNP rsids require a 0.4.0 Variant Axis")
-    names = dbsnp.lookup(rows.key)
+    names = dbsnp.lookup(rows.key, n_workers)
     _write_axis_files(store, rows, rsid_by_alid, source_alids, series, dbsnp_rsids=names.rsids)
     return dbsnp.write_indexes(store, names)
 
