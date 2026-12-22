@@ -755,18 +755,19 @@ def resume_dense_pass(
     checkpoint_dir: Path, params: dict[str, Any], source: OpenGWASDBStore,
     genome: CompletionGenome | None, naming: BuildDbsnp | None, options: CompletionOptions,
     *, dst: Path, crossovers: CrossoverSource | None = None,
-    finalisation: Finalisation | None = None,
+    finalisation: Finalisation | None = None, gated: BoundPanel | None = None,
 ) -> CompletionResult:
     """Check the checkpoint at ``checkpoint_dir`` against what its fills depend on (its
     source, sample sizes and floors, its panel), then complete the pass from it to ``dst``:
     `resume_dense_completion`'s, and a Hybrid's Dense pass (`resume_hybrid_completion`),
     whose ``crossovers`` are its crossovers, as at the start (#569, #593), and
     ``finalisation`` its record of the units after the blocks (#594). The floors and largest
-    N are the checkpoint's, over every component, never derived again (#599). The caller
-    removes the checkpoint."""
+    N are the checkpoint's, over every component, never derived again (#599). ``gated`` is
+    the panel a resumed Hybrid Increment's preflight gated, which the checkpoint is held to
+    (`_checked_resume`). The caller removes the checkpoint."""
     src = source.path
     ld_dir = Path(params["ld_dir"])
-    with _checked_resume(checkpoint_dir, params, source, genome) as checked:
+    with _checked_resume(checkpoint_dir, params, source, genome, gated) as checked:
         (floors, largest), panel_version, identity = checked
         impute_ids = params.get("impute_analysis_ids")
         return _run_completion(
@@ -780,23 +781,26 @@ def resume_dense_pass(
 
 def check_resumed_pass(
     checkpoint_dir: Path, params: dict[str, Any], source: OpenGWASDBStore,
-    genome: CompletionGenome | None,
+    genome: CompletionGenome | None, gated: BoundPanel | None = None,
 ) -> None:
     """`resume_dense_pass`'s checks of its inputs alone, for a resume whose Dense pass is
     recorded done and whose Dense Component was taken into the Hybrid (#594): each input
     is held to the checkpoint as a resume that runs the pass holds it."""
-    with _checked_resume(checkpoint_dir, params, source, genome):
+    with _checked_resume(checkpoint_dir, params, source, genome, gated):
         pass
 
 
 @contextmanager
 def _checked_resume(
     checkpoint_dir: Path, params: dict[str, Any], source: OpenGWASDBStore,
-    genome: CompletionGenome | None,
+    genome: CompletionGenome | None, gated: BoundPanel | None = None,
 ) -> Iterator[tuple[_Observations, PanelInputs, Any]]:
     """The checkpoint's source, sample sizes and panel held to it, by name, and the floors
     and largest N it binds, read back (`checkpointed_observations`: derived once, at the
-    start, never again, #599); inside, the panel's inputs stay bound (`bound_panel_inputs`)."""
+    start, never again, #599); inside, the panel's inputs stay bound (`bound_panel_inputs`).
+    Where a caller's preflight gated the panel (``gated``), the checkpoint is held to that
+    panel and the inputs it bound, and the panel is not hashed a second time (#599 review
+    round 4: an 843 GB read on the EUR panel)."""
     with record_panel_changes(checkpoint_dir):
         observations = _checkpointed(params, source, genome)
         floors = observations[0]
@@ -806,10 +810,12 @@ def _checked_resume(
         panel_version = checked_panel_version(
             checkpoint_dir, Path(params["ld_dir"]), params["ancestry"], cpra=genome is not None,
             require_attestation=genome is not None and bool(params.get("ld_panel_digest")),
+            bound=None if gated is None else gated.inputs,
         )
         with bound_panel_inputs(panel_version):
             yield observations, panel_version, require_same_panel(
-                checkpoint_dir, params, genome=genome
+                checkpoint_dir, params, genome=genome,
+                gated=None if gated is None else gated.opened,
             )
 
 

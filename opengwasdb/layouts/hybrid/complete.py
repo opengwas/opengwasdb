@@ -517,18 +517,21 @@ class _ResumedPass:
         """Complete ``source``, the Dense Component, to ``dst`` from the checkpoint, its
         band write writing ``crossovers`` as a fresh pass does, each band once: a band
         recorded in ``finalisation`` (#594) is not written again, and one in flight when the
-        run was interrupted is written whole. The resumed pass verifies the panel against
-        the checkpoint itself, so ``panel`` and ``gated`` are not read."""
+        run was interrupted is written whole. The resumed pass holds the checkpoint to the
+        panel: an Increment's to the one its preflight gated (``gated``), not hashed again
+        (#599), another's to the one it gates itself. ``panel`` is not read."""
         return resume_dense_pass(
             self.checkpoint, self.params, source, genome, naming, options, dst=dst,
-            crossovers=crossovers, finalisation=finalisation,
+            crossovers=crossovers, finalisation=finalisation, gated=gated,
         )
 
-    def check(self, source: OpenGWASDBStore, genome: CompletionGenome | None) -> None:
+    def check(self, source: OpenGWASDBStore, genome: CompletionGenome | None,
+              gated: BoundPanel | None) -> None:
         """The pass's inputs held to the checkpoint, as `run` holds them, where its record
         holds the Hybrid finished and only its publication is left (#594): the floors and
-        largest N are the checkpoint's, so nothing is decoded to check them (#599)."""
-        check_resumed_pass(self.checkpoint, self.params, source, genome)
+        largest N are the checkpoint's, so nothing is decoded to check them (#599), and an
+        Increment's panel is the one its preflight gated (``gated``)."""
+        check_resumed_pass(self.checkpoint, self.params, source, genome, gated)
 
     def published(self) -> None:
         """The Hybrid release is published: its checkpoint has nothing left to resume."""
@@ -775,7 +778,7 @@ def _finished_hybrid(
     if not isinstance(dense_pass, _ResumedPass):
         raise RuntimeError("a Hybrid completion from the start has no finished record")
     fin.require_bindings(finalisation_bindings(dense_pass.checkpoint), derived=DERIVED_BINDINGS)
-    dense_pass.check(open_store(dense_component_path(run.src)), run.genome)
+    dense_pass.check(open_store(dense_component_path(run.src)), run.genome, run.gated)
     result = HybridCompletionResult(output_path=run.dst, **finished["result"])
     _say_done(result)
     return result

@@ -201,3 +201,8 @@
   200,000-cell chunks, so none reads a chunk another read. On the completed OGS-00011
   Overflow's first 200 M cells at 6 workers, the candidates are identical, the scan takes
   16.5 s against 99.7 s, and the bytes read (`rchar`) are 11.5 GB against 49.2 GB.
+- **A resumed CPRA Increment gates its panel once (#599 round 6).** The resume's preflight
+  gated SOURCE's panel, and the Dense pass then opened and hashed it again: an 843 GB read
+  on the EUR panel. Both resume paths, the one that runs the pass and the one that only
+  checks its inputs before publication, now hold the checkpoint's panel digest, lineage
+  and read state to the panel the preflight gated and the inputs it bound.

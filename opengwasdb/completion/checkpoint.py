@@ -518,10 +518,13 @@ def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
 
 
 def require_same_panel(
-    checkpoint_dir: Path, params: dict[str, Any], *, genome: CompletionGenome | None
+    checkpoint_dir: Path, params: dict[str, Any], *, genome: CompletionGenome | None,
+    gated: OpenedPanel | None = None,
 ) -> PanelIdentity:
     """Verify the recorded panel or repair its digest if preparation has yet to start, and
-    return the identity the gate verified, whose inventory the resumed run loads blocks with."""
+    return the identity the gate verified, whose inventory the resumed run loads blocks with.
+    ``gated`` is the panel a caller's preflight has gated already (a resumed Hybrid
+    Increment's): the checkpoint is held to it, and the panel is not hashed again (#599)."""
     expected = params.get("ld_panel_digest")
     recorded = "ld_panel_path" in params  # a checkpoint before #327 names no panel but ld_dir
     source = PanelSource(
@@ -538,10 +541,11 @@ def require_same_panel(
             )
         return start_checkpoint(
             checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"],
-            claim=False,
+            gated=gated, claim=False,
         )
     panel = PanelIdentity.read(
-        source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"]
+        source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"],
+        gated=gated,
     )
     if panel.digest != expected:
         raise ValueError(
@@ -604,14 +608,17 @@ class PanelWorkerOutcomesUnknown(ValueError):
 
 def checked_panel_version(
     checkpoint_dir: Path, ld_dir: Path, ancestry: str, *, cpra: bool,
-    require_attestation: bool = False,
+    require_attestation: bool = False, bound: PanelInputs | None = None,
 ) -> PanelInputs:
     """Capture the input version before hashing and check any interrupted read: of the inputs a
-    completion of the format ``cpra`` says reads (`scan_panel_inputs`), 0.4.0's or 0.3's."""
+    completion of the format ``cpra`` says reads (`scan_panel_inputs`), 0.4.0's or 0.3's. With
+    ``bound``, the inputs a caller's preflight gated the panel under, those are checked rather
+    than captured again (#599); a read recorded under the legacy version captures its own."""
     state = _eligible_panel_read_state(checkpoint_dir, ld_dir / ancestry, require_attestation)
     legacy = bool(state) and not state.startswith(_READING)
     try:
-        inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy, cpra=cpra)
+        inputs = (bound if bound is not None and not legacy
+                  else scan_panel_inputs(ld_dir, ancestry, legacy=legacy, cpra=cpra))
     except OSError as exc:
         if not panel_path_lost(exc):
             raise
