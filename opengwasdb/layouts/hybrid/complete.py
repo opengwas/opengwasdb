@@ -44,8 +44,9 @@ the Dense pass from its checkpointed blocks, then the phases above, unchanged.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -139,6 +140,7 @@ from opengwasdb.model.analyses import (
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store.collisions import CollisionRecord, recorded
 from opengwasdb.store.largest_sample_size import LargestSampleSizes, check_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
@@ -160,7 +162,7 @@ from opengwasdb.store.open import (
     open_store,
 )
 from opengwasdb.store_reader.analyses import read_analyses
-from opengwasdb.store_reader.associations import Associations, CsrReader
+from opengwasdb.store_reader.associations import Associations, Cells, CsrReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import carries_cpra
@@ -690,6 +692,7 @@ def _completed_hybrid(
         # writes are its.
         overflow = _read_source_overflow(
             src, cpras=genome is not None, scratch=scratch, summarise=_summarises(run),
+            n_workers=run.options.n_workers,
         )
         crossovers = _Crossovers.of(overflow, src, scratch)
         # Phase 1: complete the Dense Component via the dense pipeline, its band
@@ -948,12 +951,27 @@ class _OverflowColumns:
     record: _OverflowRecord
 
 
-def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _OverflowColumns:
+#: The Overflow decode's window: the reader's scan window (None), or this many cells.
+_DECODE_WINDOW: int | None = None
+#: The windows a band of the Overflow's decode reads, in one worker (#599 review).
+_DECODE_BAND_WINDOWS = 8
+#: What a worker of the decode holds a cell of its window: the reader's decode of Z, SE,
+#: EAF, N, the variant and the Analysis, its classification and the file writes' copies.
+_DECODE_CELL_BYTES = 128
+
+
+def _read_overflow_columns(
+    src: Path, *, summarise: bool, scratch: Path, n_workers: int = 1,
+) -> _OverflowColumns:
     """The source's Ragged Overflow, read through the Association Reader a window at a time,
     once, into files under ``scratch``: the columns, and, for a 0.4.0 completion
     (``summarise``), each Analysis's largest stored N (#587) and, where `analyses.tsv`
     records none, its Overflow's observed MAF floor (#565), taken from the windows the
-    decode reads (#593), never in a pass of their own. Only a window is in memory at once.
+    decode reads (#593), never in a pass of their own. Bands of whole windows run across
+    ``n_workers`` forked workers (`banded_pass`, #599 review), each writing its rows of the
+    columns where they belong and handing back its reductions, which the parent takes
+    together; a worker holds one window at once. The windows are the reader's own,
+    however the bands split them, so every value is the one-process decode's.
 
     D1: the Overflow is carried across, so the reader refuses a cell the
     presence rule calls invalid, as the Dense Component's completion refuses
@@ -962,29 +980,111 @@ def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _Ove
     owes no imputed mask. An Increment's exact SEs (`ragged/se_exact`) replace the decoded
     ones window by window (`_exact_window`).
     """
-    reader = CsrReader.open(
-        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
-    )
+    reader = _open_overflow(src)
     total = reader.structure.sequence_length
     offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
     if reader.carries_n:
         _require_n_cells(src, total)
-    exact = _exact_plane(src, total)
-    summary = _OverflowSummary(src, len(offsets) - 1, summarise=summarise)
-    columns = _ColumnFiles(scratch / "overflow", carries_n=reader.carries_n)
+    _exact_plane(src, total)  # refused here, before any band; each worker opens its own
+    summary = _OverflowSummary(
+        len(offsets) - 1, _floors_to_derive(src) if summarise else None, summarise=summarise)
+    columns = _ColumnFiles(scratch / "overflow", carries_n=reader.carries_n, n_rows=total)
+    window = int(_DECODE_WINDOW or reader.structure.scan_window)
+    step = window * _DECODE_BAND_WINDOWS
+    bands = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+    work = _OverflowDecode(str(src), offsets, window, columns.directory,
+                           summary.floor_ids, summarise, held=reader)
     used = bytearray()
-    for window in reader.windows():
-        assert window.pos is not None
-        rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
-        found = reader.read(window, expect_spaces=reader.spaces)
-        se = found.se if exact is None else _exact_window(src, exact, rows, found.se)
-        columns.add(found.variant_index, found.z, se, found.eaf, found.n)
-        _mark_used(used, found.variant_index)
-        summary.add(np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1, found)
-    if columns.n_rows != total:
+    read = 0
+    for band in banded_pass(
+        work, bands, n_workers, what="the Overflow's decode",
+        band_bytes=_DECODE_CELL_BYTES * window + 64 * 1024**2,
+        result_bytes=16 * len(offsets) + 16 * 1024**2,
+    ):
+        read += band.rows
+        summary.take(band)
+        _or_used(used, band.used, band.n_used)
+    if read != total:
         raise HybridCompletionError(
-            f"{src}: the Overflow's windows read {columns.n_rows:,} associations of {total:,}")
+            f"{src}: the Overflow's windows read {read:,} associations of {total:,}")
     return _OverflowColumns(offsets, *columns.columns(), used, summary.record())
+
+
+def _open_overflow(src: Path) -> CsrReader:
+    return CsrReader.open(
+        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
+    )
+
+
+@dataclass(frozen=True)
+class _DecodedBand:
+    """What a band of the Overflow's decode hands its parent: the rows it read, its
+    Analyses' smallest observed MAF (None where no floor is derived) and largest N (None
+    where none is reduced), and the variants it used, packed a bit each (`np.packbits`)."""
+
+    rows: int
+    lowest: np.ndarray | None
+    largest: np.ndarray | None
+    used: np.ndarray
+    n_used: int
+
+
+class _OverflowDecode(OpensOnce):
+    """A band of the Overflow's decode: its windows read through the Association Reader,
+    which each process opens once, written to the columns' files at their own rows."""
+
+    def __init__(self, src: str, offsets: np.ndarray, window: int, directory: Path,
+                 floor_ids: tuple[str, ...] | None, summarise: bool, *,
+                 held: CsrReader) -> None:
+        self.src, self.offsets, self.window = src, offsets, window
+        self.directory, self.floor_ids, self.summarise = directory, floor_ids, summarise
+        #: The parent's reader, which a band run in the parent reads through; a forked
+        #: worker opens its own (ADR 0056), and none is pickled.
+        self.held = (os.getpid(), held)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {k: v for k, v in super().__getstate__().items() if k != "held"}
+
+    def _reader(self) -> tuple[CsrReader, Any]:
+        src, total = Path(self.src), int(self.offsets[-1])
+        pid, held = self.__dict__.get("held", (None, None))
+        opened: tuple[CsrReader, Any] = self.opened(lambda: (
+            held if pid == os.getpid() else _open_overflow(src), _exact_plane(src, total)))
+        return opened
+
+    def band(self, lo: int, hi: int) -> _DecodedBand:
+        src = Path(self.src)
+        reader, exact = self._reader()
+        columns = _ColumnFiles.opened(self.directory, carries_n=reader.carries_n)
+        summary = _OverflowSummary(len(self.offsets) - 1, self.floor_ids,
+                                   summarise=self.summarise)
+        used = bytearray()
+        for start in range(lo, hi, self.window):
+            cells = Cells.positions(
+                np.arange(start, min(start + self.window, hi), dtype=np.int64))
+            assert cells.pos is not None
+            rows = slice(int(cells.pos[0]), int(cells.pos[-1]) + 1)
+            found = reader.read(cells, expect_spaces=reader.spaces)
+            se = found.se if exact is None else _exact_window(src, exact, rows, found.se)
+            columns.write(rows.start, found.variant_index, found.z, se, found.eaf, found.n)
+            _mark_used(used, found.variant_index)
+            summary.add(np.searchsorted(self.offsets, cells.pos, side="right") - 1, found)
+        return _DecodedBand(
+            hi - lo,
+            None if summary.floors is None else summary.floors.lowest(),
+            summary.largest.largest if self.summarise else None,
+            np.packbits(np.frombuffer(used, dtype=np.uint8)), len(used),
+        )
+
+
+def _or_used(used: bytearray, packed: np.ndarray, n: int) -> None:
+    """Mark in ``used`` each variant a band marked (``packed``, ``n`` bytes unpacked)."""
+    if not n:
+        return
+    if n > len(used):
+        used.extend(bytes(n - len(used)))
+    mine = np.frombuffer(used, dtype=np.uint8)[:n]
+    np.bitwise_or(mine, np.unpackbits(packed, count=n), out=mine)
 
 
 def _mark_used(used: bytearray, variant_index: np.ndarray) -> None:
@@ -1003,11 +1103,19 @@ class _OverflowSummary:
     completion, and recorded for a 0.4.0 one (``summarise``); and, where `analyses.tsv`
     records no floors, each one's observed MAF floor by `sequence_floors`'s rule."""
 
-    def __init__(self, src: Path, n_analyses: int, *, summarise: bool) -> None:
-        ids = _floors_to_derive(src) if summarise else None
-        self.floors = None if ids is None else FloorReader(ids)
+    def __init__(self, n_analyses: int, floor_ids: Iterable[str] | None, *,
+                 summarise: bool) -> None:
+        self.floor_ids = None if floor_ids is None else tuple(floor_ids)
+        self.floors = None if self.floor_ids is None else FloorReader(self.floor_ids)
         self.largest = LargestSampleSizes(n_analyses)
         self.summarise = summarise
+
+    def take(self, band: _DecodedBand) -> None:
+        """A band's reductions, decoded in a worker: the smaller floor, the larger N."""
+        if self.floors is not None and band.lowest is not None:
+            self.floors.add_lowest(band.lowest)
+        if self.summarise and band.largest is not None:
+            self.largest.add_largest(band.largest)
 
     def add(self, analysis: np.ndarray, found: Associations) -> None:
         if self.floors is not None:
@@ -1029,29 +1137,44 @@ class _ColumnFiles:
     ``directory`` and mapped back read-only once written: a column of 2.7 billion
     associations is a file, which the Dense pass's fit never holds."""
 
-    def __init__(self, directory: Path, *, carries_n: bool) -> None:
-        directory.mkdir()
+    def __init__(self, directory: Path, *, carries_n: bool, n_rows: int,
+                 create: bool = True) -> None:
         self.directory = directory
         self.dtypes: dict[str, type] = {
             "variant_index": np.int32, "z": np.float32, "se": np.float32, "eaf": np.float32,
             **({"n": np.float64} if carries_n else {}),
         }
-        for name in self.dtypes:
-            (directory / f"{name}.bin").touch(exist_ok=False)
-        self.n_rows = 0
+        self.n_rows = n_rows
+        if not create:
+            return
+        directory.mkdir()
+        for name, dtype in self.dtypes.items():
+            with open(directory / f"{name}.bin", "xb") as handle:
+                handle.truncate(n_rows * np.dtype(dtype).itemsize)
 
-    def add(self, variant_index: np.ndarray, z: np.ndarray, se: np.ndarray, eaf: np.ndarray,
-            n: np.ndarray | None) -> None:
+    @classmethod
+    def opened(cls, directory: Path, *, carries_n: bool) -> _ColumnFiles:
+        """The files a parent made, for a worker to write its rows of."""
+        n_rows = (directory / "z.bin").stat().st_size // np.dtype(np.float32).itemsize
+        return cls(directory, carries_n=carries_n, n_rows=n_rows, create=False)
+
+    def write(self, start: int, variant_index: np.ndarray, z: np.ndarray, se: np.ndarray,
+              eaf: np.ndarray, n: np.ndarray | None) -> None:
+        """A window's rows, from ``start``: each band writes its own rows, so the files are
+        written in any order, by any number of workers."""
         values = {"variant_index": variant_index, "z": z, "se": se, "eaf": eaf, "n": n}
         if ("n" in self.dtypes) != (n is not None):
             raise HybridCompletionError("a window of the Overflow read without its n")
+        if start + len(variant_index) > self.n_rows:
+            raise HybridCompletionError(
+                f"a window of the Overflow at {start:,} runs past its {self.n_rows:,} rows")
         for name, dtype in self.dtypes.items():
             column: np.ndarray = np.asarray(values[name], dtype=dtype)
             if len(column) != len(variant_index):
                 raise HybridCompletionError(f"a window of the Overflow's {name} of another length")
-            with open(self.directory / f"{name}.bin", "ab") as handle:
+            with open(self.directory / f"{name}.bin", "r+b") as handle:
+                handle.seek(start * column.itemsize)
                 column.tofile(handle)
-        self.n_rows += len(variant_index)
 
     def columns(self) -> tuple[Column, Column, Column, Column, Column | None]:
         """The columns written, each read back a window at a time (`FileColumn`): none held
@@ -1097,13 +1220,14 @@ def _exact_window(src: Path, plane: Any, rows: slice, se: np.ndarray) -> np.ndar
 
 
 def _read_source_overflow(
-    src: Path, *, cpras: bool, summarise: bool, scratch: Path,
+    src: Path, *, cpras: bool, summarise: bool, scratch: Path, n_workers: int = 1,
 ) -> _SourceOverflow:
     """Read the observed source's Ragged Overflow Component and shared axis
     once: the crossovers and the overflow rebuild share these arrays, files in ``scratch``,
     and the Dense pass the summaries a 0.4.0 completion (``summarise``) takes in the same
     decode."""
-    columns = _read_overflow_columns(src, summarise=summarise, scratch=scratch)
+    columns = _read_overflow_columns(
+        src, summarise=summarise, scratch=scratch, n_workers=n_workers)
     used = columns.used
     vi_to_key: dict[int, str] = {}
     source_keys: dict[str, str | None] = {}

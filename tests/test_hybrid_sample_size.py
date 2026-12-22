@@ -1746,7 +1746,49 @@ def test_a_resume_s_overflow_decode_reduces_no_n_but_still_refuses_a_bad_one(
 
     monkeypatch.setattr(hybrid_complete.CsrReader, "read", zero_n)
     with pytest.raises(ValueError, match="no sample size"):
-        hybrid_complete._read_overflow_columns(store, summarise=False, scratch=_made(tmp_path / "bad"))
+        hybrid_complete._read_overflow_columns(
+            store, summarise=False, scratch=_made(tmp_path / "bad"))
+
+
+def test_the_overflow_is_decoded_in_bands_across_workers_as_one_process_decodes_it(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: a Hybrid completion's one decode of its Overflow runs as a banded pass
+    across the completion's workers, each band whole windows of the reader's: the columns
+    written, the variants used, the floors and the largest N are the one-process decode's,
+    whatever the split (here a window a cell and a band a window)."""
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.cpra_stores import without_observed_floors
+
+    source = tmp_path / "source.opengwasdb"
+    shutil.copytree(store, source)
+    without_observed_floors(source)  # built before #568: the decode derives its floors
+
+    def decoded(name: str, workers: int) -> Any:
+        return hybrid_complete._read_overflow_columns(
+            source, summarise=True, scratch=_made(tmp_path / name), n_workers=workers)
+
+    serial = decoded("serial", 1)
+    bands: list[int] = []
+    real = hybrid_complete.banded_pass
+
+    def spied(work: Any, cut: Any, *args: Any, **kwargs: Any) -> Any:
+        bands.append(len(cut))
+        return real(work, cut, *args, **kwargs)
+
+    monkeypatch.setattr(hybrid_complete, "banded_pass", spied)
+    monkeypatch.setattr(hybrid_complete, "_DECODE_WINDOW", 1)
+    monkeypatch.setattr(hybrid_complete, "_DECODE_BAND_WINDOWS", 1)
+    banded = decoded("banded", 3)
+    total = int(serial.offsets[-1])
+    assert total > 3 and bands == [total], "fixture: the decode ran a band a cell"
+    for name in ("variant_index", "z", "se", "eaf", "n"):
+        want, got = getattr(serial, name)[0:total], getattr(banded, name)[0:total]
+        assert want.dtype == got.dtype and want.tobytes() == got.tobytes(), name
+    assert bytes(serial.used).rstrip(b"\0") == bytes(banded.used).rstrip(b"\0")
+    assert serial.record.largest and banded.record.largest == serial.record.largest
+    assert serial.record.floors is not None and serial.record.floors.floors
+    assert banded.record.floors == serial.record.floors
 
 
 def test_the_sequence_s_largest_n_is_read_in_bands_across_workers(
@@ -1775,3 +1817,35 @@ def test_the_sequence_s_largest_n_is_read_in_bands_across_workers(
             for name, sizes in OVERFLOW_N.items() if sizes}
     assert largest_sample_size.sequence_largest_sample_sizes(store, n_workers=3) == want
     assert passes == [(int(plane.shape[0]), 3)]
+
+
+def test_the_overflow_decode_reads_each_chunk_of_its_planes_once(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: the Overflow's banded decode reads each chunk of each plane it decodes
+    once, in whichever worker, its bands cut at whole windows of whole chunks. Planes
+    stored a window to a chunk, so a band re-reading a neighbour's chunk shows."""
+    from read_counts import counted_reads, rechunked
+
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    source = tmp_path / "source.opengwasdb"
+    shutil.copytree(store, source)
+    planes = ("z", "se", "eaf", "n", "variant_index")
+    rechunked(source, (1,), (1,), planes=planes, group_path="data.zarr/ragged")
+    monkeypatch.setattr(hybrid_complete, "_DECODE_WINDOW", 1)
+    monkeypatch.setattr(hybrid_complete, "_DECODE_BAND_WINDOWS", 1)
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        hybrid_complete._read_overflow_columns(
+            source, summarise=True, scratch=_made(tmp_path / "decoded"), n_workers=3)
+    for plane in planes:
+        counts = reads.chunk_reads(source, f"data.zarr/ragged/{plane}")
+        assert len(counts) > 2, f"fixture: {plane} in several chunks, each read"
+        assert len(reads.processes(source, f"data.zarr/ragged/{plane}")) > 1, plane
+        assert set(counts.values()) == {READS_A_DECODE[plane]}, (plane, counts)
+
+
+#: How often the decode reads each chunk of a plane. The reader reads `variant_index`
+#: twice a window: for the rows, and for the EAF baseline's gather (ogquery's
+#: `RaggedEafPlane.read_slice`), which no caller of the reader can hand the first read.
+READS_A_DECODE = {"z": 1, "se": 1, "eaf": 1, "n": 1, "variant_index": 2}

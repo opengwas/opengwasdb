@@ -71,3 +71,12 @@
   84.5 B at most, over 96 real OGS-00011 blocks) and runs the largest first. A block
   starts only while every running block, and each worker's fork floor, fits a quarter
   of available memory beside the parent. Checkpoints are unchanged.
+- **A Hybrid completion decodes its Overflow across its workers (#599 review).** The one
+  decode of the Overflow ran serially: on OGS-00011 it read 881 million associations
+  in one process, and with the crossovers it took 39 minutes. It now runs bands of whole
+  reader windows across the completion's workers. Each band writes its rows of the
+  column files in place and hands back its floors, largest N and used variants. The
+  windows are the reader's own, so every value is the one-process decode's. Each chunk
+  of `z`, `se`, `eaf` and `n` is read once, and `variant_index` twice: once for the rows
+  and once for the EAF baseline's gather. That second read, and the baseline gathered
+  again each window, are inside the Store Reader's plane and need an ogquery option.

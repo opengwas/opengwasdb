@@ -1599,10 +1599,10 @@ def test_placing_and_checking_crossovers_leaves_no_scratch_page_resident(
     n_analyses, per, every = 64, 16_384, 400
     scratch = tmp_path / ".overflow-scratch"
     scratch.mkdir()
-    files = _ColumnFiles(scratch / "overflow", carries_n=True)
+    files = _ColumnFiles(scratch / "overflow", carries_n=True, n_rows=n_analyses * per)
     for a in range(n_analyses):
-        files.add(np.arange(per, dtype=np.int32), np.full(per, 2.0), np.full(per, 0.1),
-                  np.full(per, 0.3), np.full(per, 1_000.0 + a))
+        files.write(a * per, np.arange(per, dtype=np.int32), np.full(per, 2.0),
+                    np.full(per, 0.1), np.full(per, 0.3), np.full(per, 1_000.0 + a))
     variant_index, z, se, eaf, n = files.columns()
     assert isinstance(z, FileColumn) and n is not None, "fixture: the columns are files"
     total = n_analyses * per

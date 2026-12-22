@@ -157,6 +157,11 @@ class LargestSampleSizes:
             np.where(held, counts, 0).astype(np.int64),
         )
 
+    def add_largest(self, largest: np.ndarray) -> None:
+        """Each Analysis's largest N from another reading (`largest`, 0 for none): how a
+        pass's parent takes its workers' bands."""
+        np.maximum(self._largest, np.asarray(largest, dtype=np.int64), out=self._largest)
+
     @property
     def largest(self) -> np.ndarray:
         """Each Analysis's largest N so far, 0 where it holds none, by `analysis_index`."""
