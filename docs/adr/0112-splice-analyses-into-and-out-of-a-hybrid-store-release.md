@@ -927,13 +927,26 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
    check of the added rows runs in the windows that read them. Differences are gathered
    per Analysis and named as before, in the same order. An error a band or a walk raises
    in a worker reaches the parent as raised: its type, message and attributes (ogquery's
-   `InvalidAssociations` names the variant and Analysis), noted with the band or walk. The answer proof's walks (two, or
-   four for an add) are independent Store Reader walks, each building its own question set:
-   in forked workers at once where memory holds them, else one at a time in the process.
-   A walk is not banded: on OGS-00011 one held ~78 GB walking and 150 GB handing its
-   answers back, and its answers 47 GB in the parent, so under the 200 GB a run may hold
-   they go one at a time (45 min for the spliced release asked SOURCE's questions). The
-   `--n-workers` default is every usable CPU.
+   `InvalidAssociations` names the variant and Analysis), noted with the band or walk. The answer proof asks each
+   question set (SOURCE's; for an add, the Increment's too) of its two releases in
+   lockstep (`ogquery.digests.projected_answers`): each pair of answers is compared and let
+   go of before the next is asked, so a walk holds one answer of each release, never its
+   whole answer set (on OGS-00011 that was ~78 GB walking and 150 GB handing the answers
+   back, so the walks went one at a time). Each set runs in its own forked worker, building
+   its question set there, both sets at once where memory holds them; a set's two walks
+   take turns, so each walk's banded reads run on the set's share of `--n-workers`. Only
+   the counts and differences come back. The added Analyses' `eaf` bound, δ plus ρ, needs
+   every answer's rounding (ρ): each pair is judged within δ plus its own ρ, which is no
+   wider, and only a pair whose `eaf` differs there keeps its two `eaf` arrays, to be
+   judged again within the whole ρ; one pass. A release is asked through its own Indexed
+   Variant Subsets, which the Increment does not carry: those answers come alone and are
+   not the Increment's (§8b). Where the Increment keeps no per-variant N and the spliced
+   release does, each added Analysis's spliced `n` is proved to be its `sample_size`
+   (`analysis_level`) and set aside, as SOURCE's is where every N is dropped. SOURCE
+   completed before #587 is asked at the reference N its completion applied, as the
+   splice fills it (`stated_reference_ns`, ogquery's `reference_ns`), every column
+   compared: ogquery refuses a stated N the release contradicts, and the refusal is the
+   proof's failure. The `--n-workers` default is every usable CPU.
 2. **The answer proof, by projection.** Questions are posed by `analysis_id` and ALID, never
    by index. Each answer is projected before anything is compared:
    - **Projection happens before any truncation.** A question with a limit, such as a global

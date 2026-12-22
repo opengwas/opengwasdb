@@ -772,18 +772,21 @@ def test_the_added_answer_proof_holds_the_increments_answers(
     assert any(d.endswith("/eaf") for d in differences), differences
 
 
-def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
+def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process(
     replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SOURCE, the Increment and the spliced release (twice) asked their question sets are
-    four walks of the Store Reader, each in its own forked worker at once: no walk waits on
-    another (#599 fix round 1: four ~64-minute walks, one after another, on OGS-00011). Each
-    walk builds its own question set where it runs, once: the parent builds none, so neither
-    the build (~10 minutes a release on OGS-00011) nor its ~25 GB is the parent's. The
-    counts and the differences are the one process's, and a difference is still found."""
+    """SOURCE and the spliced release asked SOURCE's question set, and the Increment and the
+    spliced release asked the Increment's, are walked in lockstep (`projected_answers`):
+    each pair of answers compared and let go of before the next is asked, so a walk holds
+    one answer at a time, never its release's whole answer set (#599: ~150 GB a walk on
+    OGS-00011, which ran them one at a time). The two pairs run at once, each in its own
+    forked worker, which builds its question set once; each walk's reads take the pair's
+    share of the workers. The counts and the differences are the one process's, and a
+    difference is still found."""
     import os
     import time
+    import weakref
 
     from opengwasdb.store import query_digests
 
@@ -808,23 +811,47 @@ def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
         entry.unlink()
     met = tmp_path / "met"
     met.mkdir()
-    real = query_digests.projected_arrays
+    real = query_digests.projected_answers
+
+    def held_numbers(answer: Any) -> list[Any]:
+        # `eaf` apart: the added judge keeps a pair's `eaf` where it differs within the
+        # pair's own ρ, to judge it again within the whole walk's (`_AddedJudge`), and the
+        # tolerance here is left to differ.
+        return [weakref.ref(values) for name, values in (
+            answer.items() if isinstance(answer, dict) else ())
+            if isinstance(values, np.ndarray) and values.dtype.kind in "fiu"
+            and name not in ("variant_index", "analysis_index", "eaf")]
 
     def walked(path: Any, reference: Any, **kwargs: Any) -> Any:
-        (met / f"{os.getpid()}-{Path(path).name}-{id(reference)}").touch()
+        (met / f"{os.getpid()}-{time.monotonic_ns()}").write_text(
+            f"{Path(path).resolve()}\t{kwargs.get('workers')}")
         deadline = time.monotonic() + 60
-        while len(list(met.iterdir())) < 4 and time.monotonic() < deadline:
+        while len({e.name.split("-")[0] for e in met.iterdir()}) < 2 and (
+                time.monotonic() < deadline) and kwargs.get("workers") != 4:
             os.sched_yield()
-        return real(path, reference, **kwargs)
+        held: list[Any] = []
+        for item in real(path, reference, **kwargs):
+            # The answer before this one was compared and let go of: one is held at a time.
+            assert all(ref() is None for ref in held), (path, item.section, item.name)
+            held = held_numbers(item.answer)
+            yield item
 
-    monkeypatch.setattr(query_digests, "projected_arrays", walked)
-    # A fixture's walk is small: four fit whatever the host holds (`pool_workers`).
-    monkeypatch.setattr(splice_proof, "WALK_BYTES", 2**20)
-    monkeypatch.setattr(splice_proof, "WALK_RESULT_BYTES", 2**20)
+    monkeypatch.setattr(query_digests, "projected_answers", walked)
+    # A fixture's question set is small: two fit whatever the host holds (`pool_workers`).
+    monkeypatch.setattr(splice_proof, "PAIR_BYTES", 2**20)
     assert splice_proof._answer_proof(plan, replaced["path"], identity, 4) == serial
-    walkers = {entry.name.split("-")[0] for entry in met.iterdir()}
-    assert len(list(met.iterdir())) == 4 and len(walkers) == 4, sorted(met.iterdir())
+    walks = [(entry.name.split("-")[0], *entry.read_text().split("\t"))
+             for entry in met.iterdir()]
+    walkers = {pid for pid, _path, _workers in walks}
+    assert len(walks) == 4 and len(walkers) == 2, walks
     assert str(os.getpid()) not in walkers
+    # Each worker walks one pair, the spliced release and the release it is held to, and
+    # each walk reads on the pair's share of the four workers.
+    spliced = str(Path(replaced["path"]).resolve())
+    for pid in walkers:
+        paths = [path for p, path, _ in walks if p == pid]
+        assert len(paths) == 2 and paths.count(spliced) == 1, walks
+    assert {workers for _pid, _path, workers in walks} == {"2"}, walks
     builders = sorted(entry.name.split("-")[0] for entry in built.iterdir())
     assert sorted(walkers) == builders, (walkers, builders)
     # A read the spliced release refuses (§15) reaches the parent as the walk raised it,
@@ -838,7 +865,7 @@ def test_the_answer_proof_s_four_walks_run_at_once_and_answer_as_one_process(
                                       np.array([2]), np.array([3]))
         return real(path, reference, **kwargs)
 
-    monkeypatch.setattr(query_digests, "projected_arrays", refused)
+    monkeypatch.setattr(query_digests, "projected_answers", refused)
     errors = []
     for workers in (1, 4):
         with pytest.raises(InvalidAssociations) as caught:

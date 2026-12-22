@@ -775,10 +775,9 @@ def test_a_source_completed_before_587_is_asked_at_the_reference_n_it_applied(
     rows (`MissingSampleSize`): SOURCE does not record which rule its completion applied.
     It applied `sample_size` (before #587), which the splice fills and states by one owner
     (`splice_reference_n.filled_value`), so SOURCE's walk is asked at that N for each kept
-    Analysis that needs it, every column compared. ogquery has no read at a stated
-    reference N yet (`query_release(store, reference_ns=...)`, the ogquery #599 lane), so
-    the proof refuses, by name and before any walk, rather than skip those Analyses or
-    walk ~30 minutes into the refusal; never letting ogquery guess."""
+    Analysis that needs it (`reference_ns`, ogquery's #599 lane), every column compared,
+    and the splice is proved. An N the release contradicts is ogquery's to refuse, and
+    the refusal is the proof's failure, by name: never a skip, and never ogquery's guess."""
     import csv
 
     from ogquery.associations import MissingSampleSize
@@ -797,20 +796,37 @@ def test_a_source_completed_before_587_is_asked_at_the_reference_n_it_applied(
         query.analysis("base-0")
     plan = plan_splice(source, add=increment, source_record=json.loads(record.read_text()))
     assert plan.reference_n_fill is not None and "base-0" in plan.reference_n_fill
-    assert splice_proof.stated_reference_ns(plan) == {"base-0": 10000.0}
+    stated = splice_proof.stated_reference_ns(plan)
+    assert stated == {"base-0": 10000.0}
 
-    walked: list[str] = []
-    real = query_digests.projected_arrays
+    walked: list[tuple[str, Any]] = []
+    real = query_digests.projected_answers
 
-    def projected_arrays(path: Any, reference: Any, **kwargs: Any) -> Any:
-        walked.append(str(path))
+    def projected_answers(path: Any, reference: Any, **kwargs: Any) -> Any:
+        walked.append((Path(path).name, kwargs.get("reference_ns")))
         return real(path, reference, **kwargs)
 
-    monkeypatch.setattr(query_digests, "projected_arrays", projected_arrays)
+    monkeypatch.setattr(query_digests, "projected_answers", projected_answers)
     args = ["splice-release", str(source), str(source.parent / "spliced"), "--add",
             str(increment), *references, "--source-record", str(record), "--n-workers", "1"]
-    refused = CliRunner().invoke(app, args)
-    assert refused.exit_code == 1, (refused.exit_code, refused.output, refused.exception)
-    assert "base-0 at 10000" in refused.output and "reference_ns" in refused.output, (
-        refused.output)
-    assert walked == []
+    receipt = json.loads(_cli(*args))
+    proof = receipt["proof"]["answer_proof"]
+    assert proof["differences"] == proof["added"]["differences"] == 0, proof
+    assert (source.name, stated) in walked, walked
+    assert all(n is None for name, n in walked if name != source.name), walked
+
+    # An analysis_level Analysis's reference N is its sample_size under either rule: a
+    # stated N it contradicts is refused by ogquery, and the proof fails naming it, from a
+    # forked walk as in one process.
+    level = next(aid for aid, row in rows.items()
+                 if row["sample_size_scope"] == "analysis_level" and row["completed_against"])
+    monkeypatch.setattr(splice_proof, "stated_reference_ns",
+                        lambda _plan: {**stated, level: 1.0})
+    monkeypatch.setattr(splice_proof, "PAIR_BYTES", 2**20)
+    for workers in ("1", "2"):
+        args[2], args[-1] = str(source.parent / f"contradicted-{workers}"), workers
+        refused = CliRunner().invoke(app, args)
+        assert refused.exit_code == 1, (refused.exit_code, refused.output, refused.exception)
+        assert "SOURCE refuses the reference N" in refused.output, refused.output
+        assert f"{level}: stated reference N 1" in refused.output, refused.output
+        assert not Path(args[2]).exists()
