@@ -72,8 +72,8 @@
   starts only while every running block, and each worker's fork floor, fits a quarter
   of available memory beside the parent. Checkpoints are unchanged.
 - **A Hybrid completion decodes its Overflow across its workers (#599 review).** The one
-  decode of the Overflow ran serially: on OGS-00011 it read 881 million associations
-  in one process, and with the crossovers it took 39 minutes. It now runs bands of whole
+  decode of the Overflow ran serially: on OGS-00011 it decoded the source Overflow's
+  2.735 billion cells in one process, and with the crossovers it took 39 minutes. It now runs bands of whole
   reader windows across the completion's workers. Each band writes its rows of the
   column files in place and hands back its floors, largest N and used variants. The
   windows are the reader's own, so every value is the one-process decode's. Each chunk
@@ -97,7 +97,8 @@
   Analysis after another in one process. Runs of whole Analyses, about 20 million
   associations each, now run across the workers, each spilling to files of its own. The
   rebuild's writer takes the runs on in Analysis order and maps every part's files for
-  the region write. The release is the one-process rebuild's, file for file.
+  the region write. The release is the one-process rebuild's, file for file in
+  decompressed bytes (a chunk's stored bytes can differ: compression order, ADR 0080).
 - **The by-variant index is built across a completion's workers (#599 review).** Its
   count, partition and band assembly ran in one process: 9 min 35 s for OGS-00011's
   Overflow. Runs of whole Analyses, about 50 million associations each, are now counted,
@@ -105,7 +106,7 @@
   parent turns the runs' counts into each run's first destination per variant. Each band
   is assembled from its runs' spills and written as whole shards on a worker. The
   exception tables are read once, by the parent. The index is the one-process build's,
-  byte for byte.
+  in decompressed bytes.
 - **The band write's workers keep the memory they free (#599 round 3).** Each band's
   forked worker tells glibc not to hand freed arrays back to the kernel: no `mmap`
   allocations, and the heap trimmed only past 2 GiB free. OGS-00011's band write had
@@ -142,7 +143,7 @@
   whole chunks, one plane at a time, and slices each Analysis's share from the window it
   holds, with Analysis IDs taken from the offsets. Previously a chunk two Analyses shared
   was read once for each of them. The real OGS-00011 Overflow's offsets imply 7,722 chunk
-  reads a plane, against 4,408 distinct chunks. The index is unchanged, byte for byte.
+  reads a plane, against 4,408 distinct chunks. The index is unchanged, in decompressed bytes.
 - **A build records its observed MAF floors across its workers (#599 round 4).**
   `sequence_floors` reads bands of whole windows across forked workers, each opening its
   own reader. `release_floors` passes the build's workers to both the grid pass and the

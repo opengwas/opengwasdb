@@ -67,6 +67,24 @@ completed whole; the parent takes the units' results in unit order.**
 - **The fill-shard pass resolves its checkpoints on the same pool.** The
   parent stays the only writer of the shard files and of `completion_quality`,
   in checkpoint-name order.
+- **A Dense band is split by column shard where whole bands would idle workers**
+  (#599 round 4, `_column_parts`). OGS-00011's one-shard band of 3,317 Analyses costs
+  14.3 GB a worker with the 3 GiB it keeps, so round 3's resumed run, against a
+  157,591 MiB budget beside a 36,897 MiB parent, wrote with 10 of 24 workers. A band is then cut into
+  parts, each whole column shards of every plane the band writes, and each part is a
+  unit of the pool, sized with its own busiest crossovers: the widest part that lets
+  the budget run as many workers as there are units and were asked for. A part reads
+  the cross of its band's rows and its Analyses, its Analyses' fills (it reads its
+  band's whole fill shard and keeps theirs), and writes its own shards, so no two
+  workers write one shard file. The `n` grid is narrower than the planes (OGS-00011's
+  955 columns are one shard), so a part saves its columns of it; the parent takes a
+  band's parts in order, adds their counts, lays their side-table entries in flat
+  order, writes the band's `n` rows once, and only then records the band (#594).
+  The release is the one a whole band writes.
+- **The Overflow decode reduces with `ufunc.at`.** Each decode band's lowest MAF and
+  largest N per Analysis are `np.minimum.at` and `np.maximum.at`. A sort and
+  `reduceat` was measured instead and is not used: 17 s against 9 s over OGS-00011's
+  881 M cells (numpy 2.4.6), the same values.
 - **The pool is `--n-workers`, capped by memory** (`encoding.memory.pool_workers`,
   one helper for every pool). The workers and the parent together stay within
   a quarter of `MemAvailable` at the phase's start, as for the Dense build's
@@ -82,7 +100,7 @@ completed whole; the parent takes the units' results in unit order.**
 
   | unit | budget | measured |
   |---|---|---|
-  | Dense band | 256 MiB + 28 B a cell + 96 B a crossover, and since #599 round 3 the 3 GiB a band's worker keeps of what it frees (`KEPT_FREE_BYTES`: glibc's trim threshold and top pad, set so the band's arrays are not faulted in again; 92% of the band write's worker time had been in the kernel) (#599; was 4 GiB + 24 B a cell, 16.4 GB for a 200,000-row band of OGS-00009's 2,514 Analyses): 21.2 GB (with the fork's floor) for OGS-00011's busiest 200,000-row band of 3,317 Analyses and 18.9 M crossovers | 10.2 GB on OGS-00009; 16.7 GB peak RSS over the fork on OGS-00011's busiest band, 23.1 B a cell over its 122 bands (#599) |
+  | Dense band | 256 MiB + 28 B a cell + 96 B a crossover, and since #599 round 3 the 3 GiB a band's worker keeps of what it frees (`KEPT_FREE_BYTES`: glibc's trim threshold and top pad, set so the band's arrays are not faulted in again; 92% of the band write's worker time had been in the kernel) (#599; was 4 GiB + 24 B a cell, 16.4 GB for a 200,000-row band of OGS-00009's 2,514 Analyses): 24.4 GB with the fork's floor and the 3 GiB kept (21.2 GB without the 3 GiB) for OGS-00011's busiest 200,000-row band of 3,317 Analyses and 18.9 M crossovers; at the one-shard, 100,000-row band OGS-00011 now gets, 14.3 GB for its busiest band (10.7 M crossovers), and 8.7 GB for one 1,024-Analysis part of it (below) | 10.2 GB on OGS-00009; 16.7 GB peak RSS over the fork on OGS-00011's busiest band, 23.1 B a cell over its 122 bands (#599) |
   | checkpoint | historical: 512 MiB + 4 x the largest checkpoint file, 7.10 GB for OGS-00009's 8-band slice, whose largest was 1.64 GB. Since #599 the code budgets 7 x (`_RESOLVE_BYTES_PER_CHECKPOINT_BYTE`): a checkpoint keys each fill by its block row, 17 bytes a fill, and resolving one holds about 101 bytes a fill | 4.57 GB (`bands_ogs00009_head-b8-w4-record.json`, under the old 77-byte fills) |
   | Ragged Analysis | 512 MiB + 16 B a merged-axis variant + 32 B a row of the largest Analysis | 264 MB on the OGS-00006 subset (budget 935 MB) |
   | Ragged region | 512 MiB + 120 B a cell | 5.15 GB for a 50 M-cell region (budget 6.5 GB) |
@@ -100,7 +118,11 @@ completed whole; the parent takes the units' results in unit order.**
   and a resume runs the merge and the whole write again from the block
   checkpoints.
 
-**"Identical" means decoded values and metadata, not stored bytes.** The
+**"Identical" means decoded values and metadata, not stored bytes.** Where #599's
+changelog says a parallel step writes the one-process result "file for file" or
+"byte for byte", it means each chunk's decompressed bytes. In the two-Analysis
+A/B of #599 round 2, 12 shard files differed in their stored bytes and none in
+their decompressed bytes. The
 release comparison tool (`benchmarks/compare_store_releases.py`) compares every
 array's metadata, its on-disk size included, and its decoded values. It also
 compares `analyses.tsv` and `variants.tsv.gz`. The tests add the
@@ -127,9 +149,11 @@ differ there.
   checkpoint format. The LD blocks are the hours of a run, and a resume
   already keeps them.
 - **Units of one shard on both axes**, a row band by 1,024 Analyses, so a
-  worker's memory would not grow with the Store's width. Rejected for now. Fill
-  shards are cut by row band, so each unit would read its band's whole shard.
-  The memory cap already turns width into fewer workers.
+  worker's memory would not grow with the Store's width. Rejected at first: fill
+  shards are cut by row band, so each unit would read its band's whole shard,
+  and the memory cap turned width into fewer workers. Adopted in #599 round 4
+  where that cap idles workers (the column parts above). Each part still reads
+  its band's whole fill shard, and parts are as wide as the budget allows.
 
 ## Consequences
 
