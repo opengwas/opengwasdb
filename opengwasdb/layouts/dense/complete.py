@@ -79,6 +79,7 @@ from opengwasdb.completion.fill_shards import (
     FILL_RECORD_DTYPE,
     FillScores,
     OwnedRowFrequencies,
+    ShardKey,
     apply_fill_batch,
     band_column_shard,
     by_row_band_and_column,
@@ -1364,19 +1365,10 @@ def _merge_checkpoint_fills(
         eaf_reference=eaf_reference,
         mask=mask,
     )
-    band_rows = completion_band_rows(
-        _dense_shard_rows(staged, effective_chunks), axis.n_analyses)
     fill_shard_dir, quality_count, left_missing = shard_checkpoint_fills(
-        blocks_dir,
-        staged,
-        union,
-        axis.n_variants,
-        # By band and column shard, so a band's part reads its own Analyses' fills alone.
-        by_row_band_and_column(
-            band_rows, _dense_shard_rows(staged, effective_chunks, axis=1), axis.n_analyses),
-        impute_mask=axis.impute_mask,
-        n_workers=n_workers,
-        floored=floored,
+        blocks_dir, staged, union, axis.n_variants,
+        _fill_shard_key(staged, effective_chunks, axis.n_analyses),
+        impute_mask=axis.impute_mask, n_workers=n_workers, floored=floored,
     )
     print(f"Wrote {quality_count:,} completion quality rows")
     return _MergedFills(
@@ -1384,6 +1376,16 @@ def _merge_checkpoint_fills(
         LeftOut.from_merge(left_missing, axis.n_analyses),
         owned_row_frequencies(blocks_dir, union, axis.n_variants) if floored else None,
     )
+
+
+def _fill_shard_key(
+    staged: StagedRelease, effective_chunks: tuple[int, int], n_analyses: int
+) -> ShardKey:
+    """Fills sharded by the band of rows and the column shard they land in, so the band's
+    part that owns a column shard reads its own Analyses' fills alone (#599 review round 3)."""
+    band_rows = completion_band_rows(_dense_shard_rows(staged, effective_chunks), n_analyses)
+    columns = _dense_shard_rows(staged, effective_chunks, axis=1)
+    return by_row_band_and_column(band_rows, columns, n_analyses)
 
 
 class _MergedFills(NamedTuple):

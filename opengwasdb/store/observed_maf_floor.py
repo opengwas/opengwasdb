@@ -360,7 +360,8 @@ def sequence_floors(
     Analyses' ids in ``analysis_index`` order. Bands of whole windows run across
     ``n_workers`` forked workers (`banded_pass`, #599 review round 2), each opening its own
     reader (``open_reader``); the parent takes the lowest of the bands', which is the serial
-    read's whatever the split."""
+    read's whatever the split. A floor is a frequency's, so ``open_reader`` need read no N
+    (`CsrReader.open`'s ``read_n``, as `release_floors` opens it; #599 review round 3)."""
     reader = open_reader()
     floors = FloorReader(ids)
     offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
@@ -393,26 +394,12 @@ class _SequenceFloorBand(OpensOnce):
             cells = Cells.positions(np.arange(start, min(start + self.window, hi),
                                               dtype=np.int64))
             assert cells.pos is not None
-            found = _window_frequencies(reader, start, min(start + self.window, hi))
-            if found is None:  # a sequence storing no frequency floors nothing
+            found = reader.read(cells, expect_spaces=reader.spaces)
+            if found.eaf is None:  # a sequence storing no frequency floors nothing
                 break
             analysis = np.searchsorted(self.offsets, cells.pos, side="right") - 1
-            floors.add_observed(analysis, *found)
+            floors.add_observed(analysis, found.z, found.eaf)
         return floors.lowest()
-
-
-def _window_frequencies(
-    reader: CsrReader, start: int, stop: int
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """The Z and EAF of the sequence's cells ``[start, stop)``, as the reader decodes a run
-    of them (`CsrReader.read` of a run of positions reads these slices), and no other
-    plane: a floor reads neither an SE nor an N (#599 review round 3). None for a sequence
-    storing no frequency."""
-    structure = reader.structure
-    if not structure.can_report_frequencies:
-        return None
-    return (structure.z_slice(start, stop),
-            structure.eaf_slice_read(start, stop, want_imputed=True).values)
 
 
 def release_floors(
@@ -430,9 +417,11 @@ def release_floors(
         return grid_floors(store, ids, n_workers)
     source = f"the observed MAF floors of {store.path}"
     if layout is PrimaryStorageLayout.RAGGED:
-        return sequence_floors(partial(CsrReader.open, store.path, source=source), ids, n_workers)
+        return sequence_floors(
+            partial(CsrReader.open, store.path, source=source, read_n=False), ids, n_workers)
     overflow = sequence_floors(
-        partial(CsrReader.open, store.path, source=source, requires_mask=False), ids, n_workers
+        partial(CsrReader.open, store.path, source=source, requires_mask=False, read_n=False),
+        ids, n_workers
     )
     return grid_floors(store.dense_component(), ids, n_workers).lower(overflow)
 
@@ -494,7 +483,7 @@ def with_sequence_floors(
     ``encoding`` and ``identity``, as its top-hit indexes are; across ``n_workers``."""
     reader = partial(
         CsrReader.open, path, encoding, source=f"the observed MAF floors of {path}",
-        requires_mask=False, identity=identity,
+        requires_mask=False, identity=identity, read_n=False,
     )
     return _with_observed_floors(
         analyses, sequence_floors(reader, [a.analysis_id for a in analyses], n_workers)
