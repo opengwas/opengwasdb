@@ -862,7 +862,7 @@ def _union(root: HeldRelease, shared_map: IndexMap, side: AddSide | None,
     if side is None or increment is None:
         return {}
     path = root.path
-    union = union_axis(path, shared_map.old_to_new >= 0, side.path)
+    union = _as_refusal(union_axis, path, shared_map.old_to_new >= 0, side.path)
     result = {
         "shared_map": IndexMap(union.source_map), "increment_map": union.increment_map,
         "n_variants_after": union.n_after, "added_alids": union.added_alids,

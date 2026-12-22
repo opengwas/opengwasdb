@@ -488,22 +488,37 @@ def increment_holds(increment: Path, alids: Sequence[str]) -> np.ndarray:
 
 def union_axis(source: Path, keep: np.ndarray, increment: Path) -> UnionAxis:
     """The union of SOURCE's kept rows (`keep`, over its shared axis) and the Increment's
-    axis, ordered by `variants.axis.sorted_alids`, the axis's one order (§11), and each
-    side's rows mapped onto it by `AlidIndex`, which confirms every hit by its string."""
-    from opengwasdb.layouts.hybrid.key_table import AlidIndex
-    from opengwasdb.variants.axis import sorted_alids
+    axis, ordered by `variants.axis.alid_order`, the axis's one order (§11), and each
+    side's rows mapped onto it, by string: one sort of both sides together, a run of equal
+    ALIDs one row of the union. Two ALIDs the order holds equal that are not one string are
+    refused. OGS-00011's union took 760 s sorted, then hashed and looked up a row at a time
+    (#599 fix 2)."""
+    from opengwasdb.variants.axis import AlidKeys, alid_text
 
     kept = held_alids(source)[keep]
     added_side = held_alids(increment)
-    merged = sorted_alids([*kept.tolist(), *added_side.tolist()])
-    index = AlidIndex(merged)
+    text = alid_text([*kept.tolist(), *added_side.tolist()])
+    del added_side
+    keys = AlidKeys.of(text)
+    order = keys.order()
+    ordered = text[order]
+    del text
+    begins = np.concatenate(([True], ordered[1:] != ordered[:-1]))
+    starts = np.flatnonzero(begins)
+    tied = keys.tied(order[starts])
+    if tied.any():
+        at = int(np.flatnonzero(tied)[0])
+        raise AddRefused(f"the union holds {str(ordered[starts[at]])!r} and "
+                         f"{str(ordered[starts[at + 1]])!r}, two spellings of one variant")
+    del keys
+    row_of = np.empty(len(order), dtype=np.int64)
+    row_of[order] = np.cumsum(begins) - 1
     source_map = np.full(len(keep), -1, dtype=np.int64)
-    source_map[keep] = index.lookup(kept.tolist())
-    increment_map = index.lookup(added_side.tolist()).astype(np.int64)
-    new = np.ones(len(merged), dtype=bool)
-    new[source_map[keep]] = False
-    return UnionAxis(source_map, increment_map, len(merged),
-                     tuple(merged[int(i)] for i in np.flatnonzero(new)))
+    source_map[keep] = row_of[: len(kept)]
+    new = np.ones(len(starts), dtype=bool)
+    new[row_of[: len(kept)]] = False
+    return UnionAxis(source_map, row_of[len(kept):], len(starts),
+                     tuple(str(alid) for alid in ordered[starts[new]].tolist()))
 
 
 # ── the names at the merge (§7) ──────────────────────────────────────────────

@@ -637,6 +637,43 @@ def test_new_variants_join_the_axis_in_its_order(
     assert report["n_variants_after"] == len(source) + len(I_ONLY)
 
 
+def test_the_union_axis_maps_each_side_in_one_sort(
+    splice_seed: Path, splice_increment: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§2's union, a kept subset of SOURCE's rows and every Increment row, each mapped to
+    its row of the `sorted_alids` order, as a by-string index maps it; built from one sort
+    of the two sides together, its maps read off that sort's runs, never an index hashed and
+    looked up a row at a time: OGS-00011's union took 760 s that way, 292 s of it lookups,
+    318 s the sort, most of the splice's planning (#599 fix 2)."""
+    from opengwasdb.layouts.hybrid import key_table, splice_add
+    from opengwasdb.variants.axis import sorted_alids
+
+    source, increment = (splice_add.held_alids(p).tolist() for p in (splice_seed, splice_increment))
+    keep = np.arange(len(source)) % 3 != 1
+    assert keep.sum() < len(source) and set(source) & set(increment), "a subset, overlapping"
+    kept = [alid for alid, k in zip(source, keep, strict=True) if k]
+    merged = sorted_alids([*kept, *increment])
+    at = {alid: row for row, alid in enumerate(merged)}
+    assert len(merged) > len(set(kept)) and len(merged) > len(set(increment))
+
+    def unbuilt(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("an AlidIndex built for the union")
+
+    monkeypatch.setattr(key_table, "AlidIndex", unbuilt)
+    union = splice_add.union_axis(splice_seed, keep, splice_increment)
+    assert union.n_after == len(merged)
+    assert union.source_map.tolist() == [at[a] if k else -1
+                                         for a, k in zip(source, keep, strict=True)]
+    assert union.increment_map.tolist() == [at[a] for a in increment]
+    assert union.added_alids == tuple(a for a in merged if a not in set(kept))
+    # Two spellings of one variant are refused, never made two rows of the axis.
+    sides = {splice_seed: np.array(["1:5:A:G", "1:9:A:G"], dtype=object),
+             splice_increment: np.array(["chr1:5:A:G"], dtype=object)}
+    monkeypatch.setattr(splice_add, "held_alids", sides.__getitem__)
+    with pytest.raises(splice_add.AddRefused, match="'1:5:A:G' and 'chr1:5:A:G'"):
+        splice_add.union_axis(splice_seed, np.ones(2, dtype=bool), splice_increment)
+
+
 def test_names_at_the_merge(replaced: dict[str, Any]) -> None:
     """§7: a variant new to the release takes the Increment's name; a SOURCE blank no
     dispute of SOURCE's build reached takes the Increment's name too, as the union does,
