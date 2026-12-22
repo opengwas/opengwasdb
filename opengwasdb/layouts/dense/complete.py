@@ -1359,7 +1359,8 @@ def _merge_checkpoint_fills(
         eaf_reference=eaf_reference,
         mask=mask,
     )
-    band_rows = completion_band_rows(_dense_shard_rows(staged, effective_chunks))
+    band_rows = completion_band_rows(
+        _dense_shard_rows(staged, effective_chunks), axis.n_analyses)
     fill_shard_dir, quality_count, left_missing = shard_checkpoint_fills(
         blocks_dir,
         staged,
@@ -1962,19 +1963,32 @@ def _completed(fin: Finalisation | None, stage: str, data: Mapping[str, Any] | N
 
 # Row-band height for streaming the completed matrix — the seed/fill/write pass
 # never holds the full (n_variants × n_analyses) matrices in RAM (issue 044).
-_BAND_ROWS = 250_000
+#: A fixed row target in place of `_BAND_TARGET_BYTES` (tests set one); None sizes a band
+#: by what it costs.
+_BAND_ROWS: int | None = None
+#: What one band's worker may hold, beside its fork (`_band_bytes`), unless one shard is
+#: more (#599 round 3): 4 GiB. A band was 250,000 rows whatever the width, 15.6 GiB at
+#: OGS-00011's 3,317 Analyses, so the pool ran 6 to 9 workers; a band a shard high halves
+#: that. The rule is the grid's alone, never the host's memory, so a resume cuts the bands,
+#: and their fill shards and records, as the run it resumes did.
+_BAND_TARGET_BYTES = 4 * 1024**3
 
 
-def completion_band_rows(shard_rows: int) -> int:
-    """Rows per completion band: whole Dense shards, about `_BAND_ROWS` of them.
+def completion_band_rows(shard_rows: int, n_analyses: int) -> int:
+    """Rows per completion band: whole Dense shards, as many as keep a band's measured
+    bytes (`_band_bytes`, over ``n_analyses`` columns) within `_BAND_TARGET_BYTES`, one at
+    least.
 
     The completion band writer sets ``z_arr[r0:r1]`` and the same for se,
     imputed and eaf, so a band that ends inside a shard turns every one of those
-    writes into a read-modify-write.  The band is at least one shard, then as
-    many whole shards as fit the ~`_BAND_ROWS` memory target (issue #247).
+    writes into a read-modify-write (issue #247).
     """
     rows = max(int(shard_rows), 1)
-    return max(rows, (_BAND_ROWS // rows) * rows)
+    if _BAND_ROWS is not None:
+        return max(rows, (_BAND_ROWS // rows) * rows)
+    cell = _BAND_BYTES_PER_CELL * max(int(n_analyses), 1)
+    fit = max(_BAND_TARGET_BYTES - _BAND_FIXED_BYTES, 0) // cell
+    return max(rows, int(fit) // rows * rows)
 
 
 # The observed-view check derives the same band from a completed Store's `z`
@@ -3136,7 +3150,8 @@ def _write_completed_bands(
     Under a record (``fin``, #594) a worker records each band it writes, and a resume
     writes only those not recorded.
     """
-    n_bands = -(-n_variants // completion_band_rows(_dense_shard_rows(staged, effective_chunks)))
+    band_rows = completion_band_rows(_dense_shard_rows(staged, effective_chunks), n_analyses)
+    n_bands = -(-n_variants // band_rows)
     recorded_bands = {} if fin is None else fin.enter_bands(n_bands, unread=_TABLE_FIELDS)
     if fin is not None and fin.reuse("dense_bands") is not None:
         return _recorded_tallies(recorded_bands, n_analyses, n_bands)
@@ -3152,7 +3167,7 @@ def _write_completed_bands(
                                eaf_reference=_held_eaf_reference(root),
                                se_coefficients=coefficients),
         impute_mask=impute_mask,
-        band_rows=completion_band_rows(_dense_shard_rows(staged, effective_chunks)),
+        band_rows=band_rows,
         n_variants=n_variants, n_analyses=n_analyses, carries_eaf=carries_eaf,
         exact=exact, mask=mask, skips=skips, crossovers=crossovers,
         sample_sizes=_carried_sample_sizes(root, src_root, source_encoding),

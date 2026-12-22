@@ -80,3 +80,10 @@
   of `z`, `se`, `eaf` and `n` is read once, and `variant_index` twice: once for the rows
   and once for the EAF baseline's gather. That second read, and the baseline gathered
   again each window, are inside the Store Reader's plane and need an ogquery option.
+- **A completion's band is as many whole shards as its measured cost fits (#599).** A
+  band was 250,000 rows whatever the width: 200,000 rows by 3,317 Analyses, about 15 GiB
+  a worker, so OGS-00011's band write ran 6 to 9 workers. A band is now whole shards, as
+  many as keep `_band_bytes` within 4 GiB, one at least: one 100,000-row shard for
+  OGS-00011, half the memory, so twice the workers on the same budget. The rule reads only
+  the grid, so a resume cuts the same bands. Bands one shard and three shards high write
+  the same release, cell for cell.

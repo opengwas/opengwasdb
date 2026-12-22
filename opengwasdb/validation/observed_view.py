@@ -347,7 +347,8 @@ def _check_dense(
     analyses = _analyses_record(pair)
     axis = _map_axis(pair.source_path, pair.target_path, pair.parent.n_rows, pair.child.n_rows)
     chunk_rows = int(inner_chunk_of(pair.parent.z_array)[0])
-    band_rows = completion_band_rows(_shard_rows(pair.child.z_array))
+    band_rows = completion_band_rows(
+        _shard_rows(pair.child.z_array), int(pair.child.z_array.shape[1]))
     record = _header_record(pair, seed, n_random, analyses, axis, (chunk_rows, band_rows))
     axis_seconds = time.time() - started
     if axis.ok and analyses["identical"]:

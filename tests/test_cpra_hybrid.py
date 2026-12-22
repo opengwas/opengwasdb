@@ -1136,6 +1136,51 @@ def _published_unrewritten(dst: Path, files: dict[str, list[int]]) -> None:
 _RESUME = "complete-hybrid-resume"
 
 
+def test_a_hybrid_completion_writes_the_same_release_whatever_its_band_height(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 round 3: the band write's height is chosen from what a band costs, so a release
+    must not depend on it. Bands a shard high and bands three shards high write the same
+    release, cell for cell and record for record, crossovers and side tables included."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    src = _build_hybrid(tmp_path, study)
+    _tiny_dense_shards(monkeypatch)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    z = zarr.open_group(str(straight / "dense" / "data.zarr"), mode="r")["z"]
+    assert -(-z.shape[0] // z.shards[0]) >= 4, "fixture: bands a shard high, several"
+    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 3 * int(z.shards[0]))
+    taller = tmp_path / "taller"
+    heights: list[int] = []
+    real = dense_complete._write_band
+
+    def recorded(plan: Any, codes: Any, r0: int, r1: int) -> None:
+        heights.append(r1 - r0)
+        real(plan, codes, r0, r1)
+
+    monkeypatch.setattr(dense_complete, "_write_band", recorded)
+    done = CliRunner().invoke(app, _complete_hybrid_args(src, taller, panel, study))
+    assert done.exit_code == 0, (done.output, done.exception)
+    assert max(heights) == 3 * int(z.shards[0]), "fixture: bands three shards high"
+    _same_hybrid_release(straight, taller)
+
+
+def test_a_band_is_as_many_whole_shards_as_its_measured_cost_fits() -> None:
+    """#599 round 3: a band is whole shards (a band ending inside one would read-modify-write
+    it), as many as keep its worker's measured bytes (`_band_bytes`) within the target, one
+    at least: the pool then runs as many bands as memory holds, however wide the grid."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    rows = dense_complete.completion_band_rows
+    target = dense_complete._BAND_TARGET_BYTES
+    assert rows(100_000, 3_317) == 100_000, "OGS-00011's width: one shard"
+    for shard, width in ((100_000, 3_317), (100_000, 64), (1_000, 955), (1_000, 2)):
+        band = rows(shard, width)
+        assert band % shard == 0 and band >= shard, (shard, width, band)
+        assert band == shard or dense_complete._band_bytes(width, band) <= target
+        assert dense_complete._band_bytes(width, band + shard) > target, (shard, width, band)
+
+
 def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_band(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
