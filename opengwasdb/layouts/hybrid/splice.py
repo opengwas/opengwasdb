@@ -1967,17 +1967,68 @@ def _spliced_overflow_baseline(
     mapped = plan.shared_map.old_to_new
     values = scatter_onto_axis(np.asarray(src["eaf_baseline"][:]), mapped,
                                plan.n_variants_after, np.nan)
-    offsets = np.asarray(src["offsets"][:], dtype=np.int64)
-    kept = np.zeros(len(offsets) - 1, dtype=bool)
-    kept[plan.analysis_map.kept] = True
-    variants = np.asarray(src["variant_index"][:], dtype=np.int64)
-    kept_rows = np.unique(mapped[variants[np.repeat(kept, np.diff(offsets))]])
+    observed = _kept_observed(plan, src)
     if added is not None:
-        return added.baseline(values, kept_rows)
-    observed = np.zeros(plan.n_variants_after, dtype=bool)
-    observed[kept_rows] = True
+        return added.baseline(values, observed)
     values[~observed] = np.nan
     return values
+
+
+def _kept_observed(plan: SplicePlan, src: Any) -> np.ndarray:
+    """Which spliced rows a kept Overflow association holds: a bitmap over the new axis,
+    marked from the kept segments of SOURCE's `variant_index` through `shared_map`, read in
+    windows of whole chunks (`_kept_windows`), each chunk a kept segment touches once and
+    no other; never the whole sequence loaded, gathered and sorted (#599: 881M rows on
+    OGS-00011)."""
+    mapped = plan.shared_map.old_to_new
+    offsets = np.asarray(src["offsets"][:], dtype=np.int64)
+    sequence = src["variant_index"]
+    observed = np.zeros(plan.n_variants_after, dtype=bool)
+    runs = _kept_runs(offsets, plan.analysis_map.kept)
+    chunk = int(inner_chunk_of(sequence)[0])
+    for lo, hi, held in _kept_windows(runs, chunk, int(offsets[-1])):
+        values = np.asarray(sequence[lo:hi], dtype=np.int64)
+        for a, b in held:
+            observed[mapped[values[a - lo : b - lo]]] = True
+    return observed
+
+
+def _kept_runs(offsets: np.ndarray, kept: np.ndarray) -> list[tuple[int, int]]:
+    """The kept segments' ordinals, as runs: adjacent kept segments make one."""
+    runs: list[tuple[int, int]] = []
+    for analysis in kept.tolist():
+        lo, hi = int(offsets[analysis]), int(offsets[analysis + 1])
+        if runs and runs[-1][1] == lo:
+            runs[-1] = (runs[-1][0], hi)
+        elif hi > lo:
+            runs.append((lo, hi))
+    return runs
+
+
+def _kept_windows(
+    runs: list[tuple[int, int]], chunk: int, total: int
+) -> Iterator[tuple[int, int, list[tuple[int, int]]]]:
+    """Windows of the sequence in whole chunks, at most `_SEGMENT_READ` long (cut at its
+    multiples of the chunk), covering the chunks the kept `runs` touch, each with the parts
+    of the runs it holds: a chunk two runs share is one window's."""
+    step = max(chunk, _SEGMENT_READ // chunk * chunk)
+    for lo, end in _chunk_spans(runs, chunk, total):
+        while lo < end:
+            hi = min((lo // step + 1) * step, end)
+            yield lo, hi, [(max(r0, lo), min(r1, hi)) for r0, r1 in runs if r0 < hi and r1 > lo]
+            lo = hi
+
+
+def _chunk_spans(runs: list[tuple[int, int]], chunk: int, total: int) -> list[list[int]]:
+    """The runs widened to whole chunks, those that meet merged."""
+    spans: list[list[int]] = []
+    for lo, hi in runs:
+        a, b = lo // chunk * chunk, min(-(-hi // chunk) * chunk, total)
+        if spans and a <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+    return spans
 
 
 def _write_shared_axis(

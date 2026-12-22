@@ -1743,16 +1743,15 @@ class AddedOverflow:
         return (np.asarray(self.held["eaf"][:], dtype=np.float32) if "eaf" in self.held
                 else np.full(len(self.variant_index), np.nan, dtype=np.float32))
 
-    def baseline(self, moved: np.ndarray, kept_rows: np.ndarray) -> np.ndarray:
+    def baseline(self, moved: np.ndarray, kept: np.ndarray) -> np.ndarray:
         """The spliced per-variant baseline: SOURCE's moved onto the new axis, NaN on a
-        row no kept association holds; where that leaves NaN, the median of the
-        Increment's frequencies there (a union build's); NaN on a row no association
-        holds (§4)."""
+        row no kept association holds (`kept`, a mask over the new axis); where that leaves
+        NaN, the median of the Increment's frequencies there (a union build's); NaN on a
+        row no association holds (§4)."""
         from opengwasdb.encoding.codec import eaf_baseline_from_pairs
 
         out = np.asarray(moved, dtype=np.float32).copy()
-        held = np.zeros(len(out), dtype=bool)
-        held[kept_rows] = True
+        held = np.asarray(kept, dtype=bool).copy()
         out[~held] = np.nan
         fill = eaf_baseline_from_pairs(self.variant_index, self.eaf_values(), len(out))
         out = np.where(np.isnan(out), fill, out).astype(np.float32)
