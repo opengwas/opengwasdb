@@ -935,7 +935,11 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
    back, so the walks went one at a time). Each set runs in its own forked worker, building
    its question set there, both sets at once where memory holds them; a set's two walks
    take turns, so each walk's banded reads run on the set's share of `--n-workers`. Only
-   the counts and differences come back. The added Analyses' `eaf` bound, δ plus ρ, needs
+   the counts and differences come back. The caller's heap and each question set are
+   frozen out of Python's cyclic collector while the walks run (`gc.freeze`): a walk
+   allocates a container per variant, and the collections that triggers traversed the
+   write's whole heap (OGS-00011: 59k variants a second, over 90% of it collecting,
+   against 1.1M a second alone). The added Analyses' `eaf` bound, δ plus ρ, needs
    every answer's rounding (ρ): each pair is judged within δ plus its own ρ, which is no
    wider, and only a pair whose `eaf` differs there keeps its two `eaf` arrays, to be
    judged again within the whole ρ; one pass. A release is asked through its own Indexed

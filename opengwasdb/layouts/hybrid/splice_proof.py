@@ -7,6 +7,7 @@ writes nothing.
 
 from __future__ import annotations
 
+import gc
 import logging
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping
@@ -257,7 +258,15 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
     its whole answer set (~150 GB a release on OGS-00011, #599 fix round 1). The sets run at
     once, each in its own forked worker, as many as memory holds at `PAIR_BYTES` a set
     (`pool_workers`); a set's two walks take turns, so each walk's banded reads run on the
-    set's share of ``n_workers``. Nothing but the verdicts comes back to the parent."""
+    set's share of ``n_workers``. Nothing but the verdicts comes back to the parent.
+
+    The caller's heap is frozen out of the cyclic collector while the walks run
+    (`gc.freeze`), and thawed after: a walk allocates a container per variant, and each
+    full collection it triggers would traverse everything the caller holds (in a splice,
+    everything its write built), and in a forked worker dirty those pages. On OGS-00011 the
+    walk ran at 59k variants a second beside the write's heap, over 90% of it in
+    collection, against 1.1M a second alone (#599 round 5). Frozen objects are still freed
+    by their counts."""
     from opengwasdb.build.ordered_pool import ordered_map
     from opengwasdb.encoding.memory import pool_workers
 
@@ -265,7 +274,11 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
                            unit="question set", units=len(kinds),
                            result_bytes=PAIR_RESULT_BYTES)
     shared = (plan, staged, identity, kinds, max(1, n_workers // at_once))
-    verdicts = ordered_map(_judge_pair, range(len(kinds)), at_once, shared=shared)
+    gc.freeze()
+    try:
+        verdicts = list(ordered_map(_judge_pair, range(len(kinds)), at_once, shared=shared))
+    finally:
+        gc.unfreeze()
     return dict(zip(kinds, verdicts, strict=True))
 
 
@@ -300,6 +313,7 @@ def _judge_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...]
     kind = kinds[p]
     started = time.monotonic()
     reference = (answer_reference if kind == "source" else _added_reference)(plan, identity)
+    gc.freeze()  # the question set, a whole-axis map, out of the walks' collections too
     built = time.monotonic() - started
     held, stated, judge = _held_and_judged(plan, staged, kind)
     clocks = [0.0, 0.0]

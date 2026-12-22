@@ -784,6 +784,7 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
     forked worker, which builds its question set once; each walk's reads take the pair's
     share of the workers. The counts and the differences are the one process's, and a
     difference is still found."""
+    import gc
     import os
     import time
     import weakref
@@ -822,7 +823,14 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
             if isinstance(values, np.ndarray) and values.dtype.kind in "fiu"
             and name not in ("variant_index", "analysis_index", "eaf")]
 
+    # A walk's every collection would traverse the caller's heap (on OGS-00011 the 45-minute
+    # write's: 17 times slower than the walk alone, #599 round 5) and its question set: both
+    # are frozen out of collection (`gc.freeze`) while the walks run, and thawed after.
+    callers = [object()]
+
     def walked(path: Any, reference: Any, **kwargs: Any) -> Any:
+        collected = {id(entry) for entry in gc.get_objects()}
+        assert id(callers) not in collected and id(reference) not in collected, path
         (met / f"{os.getpid()}-{time.monotonic_ns()}").write_text(
             f"{Path(path).resolve()}\t{kwargs.get('workers')}")
         deadline = time.monotonic() + 60
@@ -840,6 +848,7 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
     # A fixture's question set is small: two fit whatever the host holds (`pool_workers`).
     monkeypatch.setattr(splice_proof, "PAIR_BYTES", 2**20)
     assert splice_proof._answer_proof(plan, replaced["path"], identity, 4) == serial
+    assert gc.get_freeze_count() == 0
     walks = [(entry.name.split("-")[0], *entry.read_text().split("\t"))
              for entry in met.iterdir()]
     walkers = {pid for pid, _path, _workers in walks}
@@ -854,6 +863,9 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
     assert {workers for _pid, _path, workers in walks} == {"2"}, walks
     builders = sorted(entry.name.split("-")[0] for entry in built.iterdir())
     assert sorted(walkers) == builders, (walkers, builders)
+    # In one process as on workers: frozen while the walks run, and thawed after.
+    assert splice_proof._answer_proof(plan, replaced["path"], identity, 1) == serial
+    assert gc.get_freeze_count() == 0 and id(callers) in {id(o) for o in gc.get_objects()}
     # A read the spliced release refuses (§15) reaches the parent as the walk raised it,
     # naming the variant and Analysis, on four workers as on one (never
     # `BrokenProcessPool`, #599 review 2), noted with its walk.
