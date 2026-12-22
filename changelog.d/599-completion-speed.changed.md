@@ -130,3 +130,10 @@
   OGS-00011's 2.02 G EAF exceptions (24 GB) were held twice that way, and its
   completion's parent peaked at 91.3 GiB, 36 GiB over what it held through the bands.
   The stored table is unchanged.
+- **A Ragged completion's resume reads its floors and largest N from its checkpoint (#599
+  round 4).** The start derives each Analysis's observed MAF floor and largest stored N
+  once and binds both in `build_params.json` (`analysis_observed_maf_floors`,
+  `analysis_largest_sample_sizes`), as the Dense pass does. A resume reads them back and
+  scans the sequence for neither. A checkpoint that binds either not at all is refused by
+  name (spec §12.1). Previously a Ragged resume scanned N again, and one built before #568
+  derived its floors again.

@@ -16,13 +16,17 @@ from region_tables import write_region_table
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
-from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
+from opengwasdb.completion.checkpoint import (
+    CPRA_CHECKPOINT_FORMAT,
+    LARGEST_N_KEY,
+    checkpoint_dir_for,
+)
 from opengwasdb.completion.impute import min_observed_points
 from opengwasdb.completion.r2_score import ReferenceNMissing
 from opengwasdb.completion.regions import region_blocks
 from opengwasdb.layouts.ragged import complete
 from opengwasdb.model.regions import read_store_regions
-from opengwasdb.store.observed_maf_floor import ObservedMafFloorMissing
+from opengwasdb.store.observed_maf_floor import FLOORS_KEY, ObservedMafFloorMissing
 from opengwasdb.validation.observed_view import ObservedViewRefused
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.dbsnp import PROVENANCE, DbsnpError
@@ -37,11 +41,13 @@ from tests.cpra_stores import (
 )
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.test_cpra_completion import (
+    _never_again,
     _project_on_the_first_eigenvector,
     _without_sample_size,
     _write_panel_block,
     analyses_rows,
     assert_resume_refuses_changed_sample_sizes,
+    derivations,
     quality_rows,
 )
 from tests.test_cpra_ragged_build import _A, _source
@@ -88,14 +94,19 @@ PANEL_ROWS = [
 ]
 
 
-def make_inputs(tmp_path: Path, rows: list[tuple] = _A) -> _Inputs:
-    """The observed Ragged study (Analysis a's `rows`), its genome, dbSNP table and on-read
-    panel, under `tmp_path`."""
+def make_inputs(
+    tmp_path: Path, rows: list[tuple] = _A, sizes: list[int] | None = None
+) -> _Inputs:
+    """The observed Ragged study (Analysis a's `rows`, each row's N `sizes` where given),
+    its genome, dbSNP table and on-read panel, under `tmp_path`."""
     genome = primary_genome(tmp_path / "genome.bytes")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = tmp_path / "panel"
     _write_panel_block(panel, PANEL_BLOCK, PANEL_ROWS)
-    _source(tmp_path / "a.tsv.gz", rows)
+    if sizes is None:
+        _source(tmp_path / "a.tsv.gz", rows)
+    else:
+        _source_with_n(tmp_path / "a.tsv.gz", rows, sizes)
     manifest = tmp_path / "analyses.tsv"
     manifest.write_text(
         "analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build"
@@ -117,6 +128,23 @@ def make_inputs(tmp_path: Path, rows: list[tuple] = _A) -> _Inputs:
     ])
     assert built.exit_code == 0, (built.output, built.exception)
     return _Inputs(genome, dbsnp, panel, source, tmp_path / "completed")
+
+
+def _source_with_n(path: Path, rows: list[tuple], sizes: list[int]) -> None:
+    """`_source` with an `n` column: row k's N is ``sizes[k]``."""
+    import gzip
+
+    from tests.test_cpra_ragged_build import _HEADER
+
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(_HEADER + "\tn\n" + "".join(
+            "\t".join(map(str, (*row, n))) + "\n" for row, n in zip(rows, sizes, strict=True)
+        ))
+
+
+#: Analysis a's N in the six-N source, by `_A`'s rows: the last row, a ref_mismatch, is
+#: dropped with its N, so the largest stored N is 6000, not 7000.
+_SIX_N = [1000, 2000, 3000, 4000, 5000, 6000, 7000]
 
 
 @pytest.fixture(scope="module")
@@ -188,9 +216,40 @@ def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
     assert [block.block_id for block in left.blocks[0]] == ["1/100005-100022"]
 
 
+@pytest.fixture(params=["as built", "six N", "before #568"])
+def resumable(
+    request: pytest.FixtureRequest, inputs: _Inputs, completed: dict,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[_Inputs, str | None]:
+    """A source a resume is tried on, its straight-through completion at `destination`, and
+    the largest N its checkpoint must bind for Analysis a (blank where it keeps none): the
+    module's build; one whose six kept rows hold six N (#599 review round 2); and the
+    module's build as it was before #568, its floors not recorded but derived."""
+    if request.param == "as built":
+        return inputs, ""
+    root = tmp_path_factory.mktemp("resumable")
+    if request.param == "six N":
+        case, largest = make_inputs(root, sizes=_SIX_N), "6000.0"
+    else:
+        older = Path(shutil.copytree(inputs.source, root / "older"))
+        without_observed_floors(older)
+        case, largest = replace(inputs, source=older, destination=root / "completed"), ""
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        result = CliRunner().invoke(app, case.complete_args())
+    assert result.exit_code == 0, (result.output, result.exception)
+    return case, largest
+
+
 def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
-    inputs: _Inputs, completed: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    resumable: tuple[_Inputs, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    """Interrupted after its block checkpoint, a completion resumes to the straight-through
+    release, refusing changed inputs by name. Its floors and each Analysis's largest N were
+    derived once, at the start, and bound in the checkpoint: the resume reads them back and
+    derives neither again (spec §12.1, #599), and refuses a checkpoint binding either not at
+    all -- for every source, one keeping six N and one built before #568 among them."""
+    inputs, largest = resumable
     _project_on_the_first_eigenvector(monkeypatch)
     destination = tmp_path / "completed"
     destination.mkdir()
@@ -231,9 +290,23 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
         inputs.source / "analyses.tsv", "a",
         lambda: complete.resume_ragged_completion(checkpoint), checkpoint,
     )
+    params = json.loads(saved)
+    assert params[LARGEST_N_KEY]["analyses"] == [["a", largest]]
+    assert FLOORS_KEY in params, "fixture: the start bound the floors"
+    for key in (FLOORS_KEY, LARGEST_N_KEY):
+        (checkpoint / "build_params.json").write_text(
+            json.dumps({k: v for k, v in params.items() if k != key}))
+        with pytest.raises(ValueError, match=f"records no {key}"):
+            complete.resume_ragged_completion(checkpoint)
+        (checkpoint / "build_params.json").write_bytes(saved)
     monkeypatch.setattr(complete, "_run_block", must_reuse)
-    resumed = runner.invoke(app, ["complete-ragged-resume", str(checkpoint)])
+    with monkeypatch.context() as patched:
+        derived = derivations(patched)
+        for name in ("sequence_floors", "sequence_largest_sample_sizes"):
+            patched.setattr(complete, name, _never_again)
+        resumed = runner.invoke(app, ["complete-ragged-resume", str(checkpoint)])
     assert resumed.exit_code == 0, (resumed.output, resumed.exception)
+    assert derived == [], "the resume derived a floor or a largest N again"
     assert not checkpoint.exists()
     assert set(values(destination)) - set(values(inputs.source)) == {_LEFT, _NAMED}
     # Resumed from its checkpoint, the release holds what the straight-through run wrote,
