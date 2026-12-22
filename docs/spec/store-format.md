@@ -5598,7 +5598,12 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   pins on both releases, then runs those proofs and `validate` again with all clumping
   reference maps.
   `--n-workers N` sizes every banded pass of the run, planning's count of the dropped
-  Analyses' failures, the Dense cell proof's one pass over SOURCE's, the Increment's and
+  Analyses' failures and its read of the Overflow `variant_index` for the rows a drop
+  prunes, the Dense surgery (each shard-row band of every plane written whole, kept and
+  added columns together, its exception tables re-keyed band by band and streamed into
+  their one shard), the Overflow surgery's windows of whole output shards, the spliced
+  axis's dbSNP lookup and its Variant Table's BGZF blocks (deflated on threads, the bytes
+  htslib writes), both tiers' top-hit scans, the Dense cell proof's one pass over SOURCE's, the Increment's and
   the spliced grids, the Overflow cell proof's windows of whole chunks of the spliced
   rows (each chunk of each Overflow plane of SOURCE, the Increment and the spliced
   release read at most once, and only SOURCE's chunks its kept segments touch: on

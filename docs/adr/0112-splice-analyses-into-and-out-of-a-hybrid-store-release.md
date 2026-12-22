@@ -1335,17 +1335,28 @@ above left a choice to the code:
   axis is a subset of SOURCE's, in SOURCE's order. `AlidIndex` (§2) is the add's, where
   two axes are merged. The pruned rows are the Overflow rows a dropped Analysis's segment
   holds, less the Dense rows, less every row whose `by_variant` entry names a kept
-  Analysis.
+  Analysis. *(#599)* The plan finds both sets from `variant_index` itself, the rows kept
+  segments hold and the rows dropped ones hold, read once in windows of whole chunks
+  across the run's workers, not row by row from `by_variant`, which holds the same
+  associations by row: on OGS-00011 that lookup held planning for over 20 min, the
+  windows read 881M associations in 4.2 s at 24 workers. The kept rows are the spliced
+  `eaf_baseline`'s held rows too, carried on the plan.
 - **Column surgery keeps the untouched shards.** Where the plane's recorded layout,
   clipped to the new shape, is the staged copy's, the copy is resized in place and only
   the shard columns from the first moved column on are rewritten; the shards before it
   stay the reflinked source's bytes. Otherwise (a release narrower than one inner chunk
   of Analyses) the plane is written whole.
-- **An exact-value table is held once, whole, while it is re-keyed**, since its one shard
-  holds it all: OGS-00011's Dense `eaf` table is 1,160,596,577 entries, about 14 GB. The
-  re-key streams the source table into one preallocated int64 key and float32 value
-  buffer, and writes those buffers without a copy. The §8c rehearsal measures the real
-  peak.
+- **An exact-value table is re-keyed a row band at a time** *(#599; held once, whole,
+  before it)*. Its keys are row-major, so each band of the Dense surgery is handed its run
+  of SOURCE's table, in order, re-keys it with the band's added entries, and the parent
+  appends the band's run to the spliced table's one shard as the bands come back in
+  order, writing the shard index and checksum last (`splice_table.StreamedTable`): the
+  bytes a whole write makes, with no Store-sized buffer. (Before #599 the re-key held
+  OGS-00011's Dense `eaf` table, 1,160,596,577 entries, about 14 GB, in one preallocated
+  buffer, and the planes were carried a column shard at a time in one process.) The
+  surgery writes every plane of a band, kept and added columns together, on forked
+  workers (`splice_dense`), and counts the band's stored cells as it goes, where
+  `_stored_associations` decoded the whole staged `z` again.
 - **Counts restated in the manifests** come from what the release holds after the
   surgery: `analyses.tsv`'s `completion_n_imputed_total` (`n_imputed`,
   `n_imputed_dense`) and `completion_n_missing_total` (`n_missing_off_panel`), the axis
