@@ -1672,7 +1672,7 @@ def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None
 
 
 def test_one_banded_pass_reads_the_grids_floors_and_largest_n_as_a_serial_read(
-    store: Path, monkeypatch: pytest.MonkeyPatch
+    store: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """A completion reads a Dense grid's observed MAF floors and the largest N of its `n`
     grid in one banded pass before its blocks (`grid_observations`, #599). Split a row a
@@ -1745,15 +1745,21 @@ def test_one_banded_pass_reads_the_grids_floors_and_largest_n_as_a_serial_read(
         assert found.largest == largest, workers
     assert grid_observations(dense, ids, floors=False, n_workers=3).floors is None
     monkeypatch.undo()
-    _assert_release_floors_take_the_workers(store, ids, monkeypatch)
+    _assert_release_floors_take_the_workers(store, ids, monkeypatch, tmp_path)
 
 
 def _assert_release_floors_take_the_workers(
-    store: Path, ids: list[str], monkeypatch: pytest.MonkeyPatch
+    store: Path, ids: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """#599 review round 2: a build records its floors (`release_floors`) over its grid and
     its Overflow, each in a banded pass across the build's workers, and gets what one
-    process gets. A window a cell and a band a window, so the Overflow is several bands."""
+    process gets. A window a cell and a band a window, so the Overflow is several bands.
+
+    Review round 3: a floor is a frequency's, so neither pass reads an N: not the Dense
+    Component's `n` grid, which the grid pass reduces only for a caller asking its largest
+    N, nor the Overflow's `n` plane."""
+    from read_counts import counted_reads
+
     from opengwasdb.store import observed_maf_floor
     from opengwasdb.store.observed_maf_floor import release_floors
 
@@ -1769,7 +1775,13 @@ def _assert_release_floors_take_the_workers(
     monkeypatch.setattr(observed_maf_floor, "banded_pass", spied)
     monkeypatch.setattr(observed_maf_floor, "_SEQUENCE_WINDOW", 1)
     monkeypatch.setattr(observed_maf_floor, "_SEQUENCE_BAND_WINDOWS", 1)
-    assert release_floors(store, ids, n_workers=3) == serial
+    with counted_reads(monkeypatch, tmp_path / "floor-reads") as reads:
+        assert release_floors(store, ids, n_workers=3) == serial
+    for plane in ("dense/data.zarr/z", "data.zarr/ragged/z"):
+        assert reads.bytes_read(store, plane) > 0, f"fixture: the floors read {plane}"
+    for plane in ("dense/data.zarr/n", "data.zarr/ragged/n"):
+        assert (store / plane).exists(), f"fixture: the release keeps {plane}"
+        assert reads.bytes_read(store, plane) == 0, f"floors read {plane}"
     assert {what for what, _, _ in passes} == {
         "the observed MAF floors and largest N", "the observed MAF floors of a sequence"}
     assert all(workers == 3 for _, workers, _ in passes), passes

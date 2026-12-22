@@ -185,3 +185,8 @@
   all of them in column order, so each fill file is read once. A cell's value does not
   depend on the order its fills arrive in. Only the order of the dropped-fill log
   changes, which now runs a column shard at a time.
+- **Recording floors reads no N (#599 round 5).** A floor is a frequency's. A build's
+  grid pass still reduced the whole `n` grid (52.4 GB decoded at OGS-00011's scale) and
+  discarded it, and the sequence pass decoded every window's SE and N. The grid pass now
+  reads `n` only for a caller that asks its largest N, and a sequence window reads its Z
+  and EAF slices alone. On OGS-00027 and OGS-00004 the floors match the previous code's.

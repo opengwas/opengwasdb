@@ -239,7 +239,7 @@ def grid_floors(
     Association Reader: the smallest MAF of its cells with a usable frequency and a Z, none
     for one with no such cell. ``ids`` are the Analyses' ids in ``analysis_index`` order.
     One banded pass across ``n_workers`` (`grid_observations`)."""
-    found = grid_observations(store, ids, floors=True, n_workers=n_workers).floors
+    found = grid_observations(store, ids, floors=True, largest=False, n_workers=n_workers).floors
     assert found is not None
     return found
 
@@ -255,7 +255,8 @@ class GridObservations:
 
 
 def grid_observations(
-    store: OpenGWASDBStore, ids: Sequence[str], *, floors: bool, n_workers: int = 1
+    store: OpenGWASDBStore, ids: Sequence[str], *, floors: bool, largest: bool = True,
+    n_workers: int = 1,
 ) -> GridObservations:
     """A Dense grid's observed MAF floors (where ``floors``: the frequencies, by `FloorReader`'s
     rule, of every cell with a Z) and its `n` columns' largest N (`largest_sample_size`), in
@@ -264,14 +265,15 @@ def grid_observations(
     floors are derived, and `n` as codes, and hands them to both consumers; the parent takes
     the lowest and the largest of the bands' (both exact, whatever the bands' order). A
     completion reads both before any block runs, and binds them in its checkpoint, so a
-    resume reads neither again (`completion.checkpoint`)."""
-    work = _GridBand(str(store.path), floors)
+    resume reads neither again (`completion.checkpoint`). Without ``largest`` (a build
+    recording its floors alone) the `n` grid is not read, and ``largest`` is empty."""
+    work = _GridBand(str(store.path), floors, largest)
     reader, n_grid, columns = work.opened(work.open)
     n_rows, width = reader.n_variants, reader.n_analyses
     bands = grid_bands(n_rows, width, inner_chunk_of(store.arrays(mode="r")["z"])[0])
     height = max((r1 - r0 for r0, r1 in bands), default=0)
     lowest = np.full(width, np.inf)
-    largest = np.zeros(len(columns), dtype=np.int64)
+    maxima = np.zeros(len(columns), dtype=np.int64)
     for band_lowest, band_large in banded_pass(
         work, bands, n_workers, what="the observed MAF floors and largest N",
         band_bytes=(BYTES_PER_CELL * width if floors else 0) * height
@@ -281,13 +283,13 @@ def grid_observations(
         if band_lowest is not None:
             np.minimum(lowest, band_lowest, out=lowest)
         if band_large is not None:
-            np.maximum(largest, band_large, out=largest)
+            np.maximum(maxima, band_large, out=maxima)
     found = None
     if floors:
         reading = FloorReader(ids)
         reading.add_lowest(lowest)
         found = reading.floors()
-    return GridObservations(found, grid_sizes(columns, largest) if n_grid is not None else {})
+    return GridObservations(found, grid_sizes(columns, maxima) if n_grid is not None else {})
 
 
 @dataclass(frozen=True)
@@ -296,6 +298,8 @@ class _GridBand(OpensOnce):
 
     path: str
     floors: bool
+    #: Whether the band reads the `n` grid for its columns' largest N.
+    largest: bool = True
 
     def open(self) -> tuple[DenseGridReader, Any, list[int]]:
         store = open_store(self.path)
@@ -304,7 +308,7 @@ class _GridBand(OpensOnce):
             group, store.manifest.encoding, source=f"the observed MAF floors of {self.path}"
         )
         declared = store.manifest.encoding.n_grid
-        if declared is None:
+        if declared is None or not self.largest:
             return reader, None, []
         grid = group[N_GRID_ARRAY]
         columns = [int(c) for c in declared.analysis_index]
@@ -389,12 +393,26 @@ class _SequenceFloorBand(OpensOnce):
             cells = Cells.positions(np.arange(start, min(start + self.window, hi),
                                               dtype=np.int64))
             assert cells.pos is not None
-            found = reader.read(cells, expect_spaces=reader.spaces)
-            if found.eaf is None:  # a sequence storing no frequency floors nothing
+            found = _window_frequencies(reader, start, min(start + self.window, hi))
+            if found is None:  # a sequence storing no frequency floors nothing
                 break
             analysis = np.searchsorted(self.offsets, cells.pos, side="right") - 1
-            floors.add_observed(analysis, found.z, found.eaf)
+            floors.add_observed(analysis, *found)
         return floors.lowest()
+
+
+def _window_frequencies(
+    reader: CsrReader, start: int, stop: int
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """The Z and EAF of the sequence's cells ``[start, stop)``, as the reader decodes a run
+    of them (`CsrReader.read` of a run of positions reads these slices), and no other
+    plane: a floor reads neither an SE nor an N (#599 review round 3). None for a sequence
+    storing no frequency."""
+    structure = reader.structure
+    if not structure.can_report_frequencies:
+        return None
+    return (structure.z_slice(start, stop),
+            structure.eaf_slice_read(start, stop, want_imputed=True).values)
 
 
 def release_floors(
