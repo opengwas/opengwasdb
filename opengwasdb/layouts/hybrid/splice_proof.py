@@ -195,10 +195,25 @@ def answer_reference(plan: SplicePlan, identity: ReleaseIdentity) -> Any:
     )
 
 
-def _through(indices: Mapping[str, int], index_map: IndexMap) -> dict[str, int]:
-    """Each key's index put through `index_map`, the keys it leaves out dropped."""
+def _through(indices: Mapping[str, int], index_map: IndexMap) -> Mapping[str, int]:
+    """Each key's index put through `index_map`, the keys it leaves out dropped, in order.
+
+    A reference's ALID map (ogquery's `VariantKeys`, every variant of the release) stays
+    one: mapped as arrays and built once, each walk's projector takes it as it is, where a
+    dict of every ALID was encoded and indexed again by each (#599 round 6: 444 s of
+    SOURCE's question set on OGS-00011)."""
+    from ogquery.variant_keys import VariantKeys
+
     mapped = index_map.old_to_new
-    return {key: int(mapped[i]) for key, i in indices.items() if mapped[i] >= 0}
+    if not isinstance(indices, VariantKeys):
+        return {key: int(mapped[i]) for key, i in indices.items() if mapped[i] >= 0}
+    whole = indices.as_dict()
+    keys = np.empty(len(whole), dtype=object)
+    keys[:] = list(whole)
+    images = mapped[np.fromiter(whole.values(), dtype=np.int64, count=len(whole))]
+    del whole
+    kept = images >= 0
+    return VariantKeys(keys[kept], images[kept])
 
 
 def _pruned_spread(plan: Any) -> list[str]:

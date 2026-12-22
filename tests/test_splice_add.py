@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 import zarr
 from clump_stores import LD_STORE, panel_rows
+from ogquery.variant_keys import VariantKeys
 from read_counts import OVERFLOW, counted_reads, rechunked
 from splice_increments import (
     FLIPPED,
@@ -804,6 +805,21 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
         return own(q, *args, **kwargs)
 
     monkeypatch.setattr(query_digests, "reference_of", reference_of)
+    # The reference's ALID map reaches the walks as the arrays `VariantKeys` holds, put
+    # through the splice's map once a question set: never a dict of every ALID that each
+    # walk's projector encodes again (#599 round 6: on OGS-00011, 101 s to make the dict
+    # and 343 s in the two walks' projectors, re-encoding it and indexing it twice).
+    encoded = tmp_path / "encoded"
+    encoded.mkdir()
+    of_mapping: Any = vars(VariantKeys)["of_mapping"].__func__
+
+    def counted(cls: type[VariantKeys], mapping: Any) -> VariantKeys:
+        if not isinstance(mapping, VariantKeys):
+            (encoded / f"{os.getpid()}-{time.monotonic_ns()}").write_text(str(len(mapping)))
+        found: VariantKeys = of_mapping(cls, mapping)
+        return found
+
+    monkeypatch.setattr(VariantKeys, "of_mapping", classmethod(counted))
     serial = splice_proof._answer_proof(plan, replaced["path"], identity)
     assert serial[1], "the stricter tolerance leaves a difference to find"
     # In one process, each question set is built once: SOURCE's, then the Increment's.
@@ -849,6 +865,7 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
     monkeypatch.setattr(splice_proof, "PAIR_BYTES", 2**20)
     assert splice_proof._answer_proof(plan, replaced["path"], identity, 4) == serial
     assert gc.get_freeze_count() == 0
+    assert not [entry.read_text() for entry in encoded.iterdir()], "a walk encoded a dict"
     walks = [(entry.name.split("-")[0], *entry.read_text().split("\t"))
              for entry in met.iterdir()]
     walkers = {pid for pid, _path, _workers in walks}
