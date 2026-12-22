@@ -1715,14 +1715,15 @@ def test_a_scratch_file_that_cannot_be_removed_is_never_published(
 
 
 @pytest.mark.parametrize("plan_kind", ["float16_exact", "residual"])
-def test_the_overflow_rebuilt_from_files_by_regions_is_the_held_flush_s_bytes(
+def test_the_overflow_rebuilt_from_files_by_regions_is_the_held_flush_s_bytes_or_exact(
     tmp_path: Path, plan_kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Hybrid completion rebuilds its Overflow from files, never held (`_SpilledWriter`),
     a region of whole shards at a time across workers (`flush_regions`, #599). Every file
     it writes, chunks, tables and metadata, is byte for byte what the writer holding every
-    Analysis in memory writes in one `flush`: under a `float16` SE plan with an `n` plane
-    and `se_exact`, and under a residual one coded against a given model and baseline.
+    Analysis in memory writes in one `flush` under a `float16` SE plan with an `n` plane
+    and `se_exact`. Under a residual one, coded against a given model and baseline, it
+    decodes every carried SE to its source value, which the held flush did not (#301).
     Shards of 500 cells, each its own region, so several regions span several Analyses."""
     from reader_constants import set_reader_constant
 
@@ -1791,14 +1792,17 @@ def test_the_overflow_rebuilt_from_files_by_regions_is_the_held_flush_s_bytes(
     if not residual:
         assert differ == []
         return
-    # A residual SE is coded against the frequency a reader decodes, every carried cell to
-    # decode to exactly its value (#301): the region write's codec does so; the held
-    # `flush`, which read the frequencies back from its own plane, left one a float32 step
-    # off. Only the SE plane and its exceptions may differ, and only toward exact.
+    # A correction, approved: a residual SE is coded against the frequency a reader decodes,
+    # every carried cell to decode to exactly its source value (#301). The region write
+    # decodes each to its source SE; the held `flush`, which read the frequencies back from
+    # its own plane, left one a float32 step off it. Only the SE plane and its exceptions
+    # differ.
     assert {name.split("/")[2] for name in differ} <= {"se", "se_exception_index",
                                                         "se_exception_value"}
-    exact = np.concatenate(held._ses).astype(np.float32)
-    assert (_decoded_se(tmp_path / "spilled", plan, len(exact)) == exact).all()
+    source = np.concatenate([se for _, _, se, _, _ in analyses]).astype(np.float32)
+    assert (_decoded_se(tmp_path / "spilled", plan, len(source)) == source).all()
+    off = _decoded_se(tmp_path / "held", plan, len(source)) != source
+    assert int(off.sum()) == 1, "fixture: the old write left one carried SE off its source"
 
 
 def _decoded_se(store: Path, plan: Any, total: int) -> np.ndarray:

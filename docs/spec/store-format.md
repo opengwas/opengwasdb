@@ -3576,10 +3576,13 @@ refused, naming each Analysis whose `sample_size` changed, and the completion re
 so is a checkpoint that records none. A 0.3 completion's fit reads no `sample_size`, and
 its checkpoint records none. A 0.4.0 checkpoint likewise records its fills' observed MAF
 floors (§12.2), `analysis_observed_maf_floors`: each Analysis's `analysis_id` and floor
-as `analyses.tsv` writes it (blank for none), in `analysis_index` order, and their SHA-256,
-the floors read again from the source on resume (from its `observed_maf_floor` where it
-records one, #568, else derived as at the start; both give the same text). A resume whose floors differ is refused,
-naming each Analysis whose floor changed; so is a checkpoint that records none. A 0.4.0
+as `analyses.tsv` writes it (blank for none), in `analysis_index` order, and their SHA-256;
+and each Analysis's largest stored N, its reference N (§12.2), `analysis_largest_sample_sizes`,
+in the same form. Both are read once, before any block runs, and a resume reads them back
+from the checkpoint and derives neither from the source again (#599): the checkpoint also
+binds the source's identity, so what was derived from it is what it holds. A checkpoint that
+records either for other Analyses than the source's, or not at all, is refused by name; so
+is one whose record no longer matches its own SHA-256 (edited). A 0.4.0
 block checkpoint also records each (Analysis, block)'s skips, `q_nfloor`, and a resume
 refuses one without them, by name; a 0.3 block checkpoint records none, and resumes as it
 did before #565. A checkpoint with no digest can recover by
