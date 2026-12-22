@@ -550,6 +550,67 @@ def _assert_overflow_shares_read_each_plane_once(
     assert refused[0] == refused[1] and "(variant " in refused[0][1], refused
 
 
+class _CountedArray:
+    """A 1-D array read as zarr reads one (``[a:b]``, ``.chunks``, ``.shape``), counting
+    each inner chunk a read touches."""
+
+    def __init__(self, values: np.ndarray, chunk: int) -> None:
+        self.values, self.chunks, self.shape = values, (chunk,), values.shape
+        self.reads: dict[int, int] = {}
+
+    def __getitem__(self, key: slice) -> np.ndarray:
+        start, stop, _ = key.indices(len(self.values))
+        for c in range(start // self.chunks[0], -(-stop // self.chunks[0])):
+            self.reads[c] = self.reads.get(c, 0) + 1
+        return self.values[key]
+
+
+def _assert_exceptions_read_by_band() -> None:
+    """The fix-6 review: the band pass held the whole EAF exception table (about 3.9 GB on
+    EUR while two copies met). A share's cells now run between the plane chunks its
+    exception chunks start in (`_exception_run`), and its exceptions are read forward a
+    band at a time (`BandExceptions`), so a share holds about a band's entries; a chunk is
+    read by at most the two shares it borders, and once by each; every lookup is the
+    owner's answer (`SparseExactTable.lookup`, its refusal of a missing entry too)."""
+    from ogquery.encoding.codec import EafExceptionTable
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    rng = np.random.default_rng(595)
+    # A table chunk at least a plane chunk, as every Store's (200,000 both): a share steps
+    # back at most one chunk to its first cell's entry.
+    total, plane, band, chunk = 5_000, 20, 40, 25
+    exceptional = np.sort(rng.choice(total, 600, replace=False)).astype(np.int64)
+    exceptional = exceptional[(exceptional < 1_000) | (exceptional >= 1_400)]  # a gap
+    owner = EafExceptionTable(index=exceptional,
+                              value=rng.random(len(exceptional)).astype(np.float32))
+    for parts in (1, 3, 8, 12, 200):
+        index = _CountedArray(owner.index, chunk)
+        value = _CountedArray(owner.value, chunk)
+        runs, held = [], 0
+        for share in range(parts):
+            first, stop, table = driver._exception_run(index, value, total, plane, share,
+                                                       parts)
+            runs.append((first, stop))
+            before = {**index.reads}
+            for start in range(first, stop, band):
+                at = exceptional[(exceptional >= start) & (exceptional < min(start + band,
+                                                                              stop))]
+                assert np.array_equal(table.lookup(at), owner.lookup(at)), (parts, start)
+                held = max(held, table.held())
+            mine = [n - before.get(c, 0) for c, n in index.reads.items()]
+            assert max(mine, default=0) <= 1, f"share {share} of {parts} read a chunk twice"
+        cells = [r for r in runs if r[1] > r[0]]  # a share holding no table chunk: none
+        assert [r[0] for r in cells] == [0, *(r[1] for r in cells[:-1])], runs
+        assert cells[-1][1] == total and all(r[0] % plane == 0 for r in cells), runs
+        assert max(index.reads.values()) <= 2 and max(value.reads.values()) <= 2, parts
+        assert held <= band + 2 * chunk, f"{parts} shares: a window held {held} entries"
+        if parts == 3:
+            with pytest.raises(ValueError, match="no entry"):
+                driver._exception_run(index, value, total, plane, 0, 1)[2].lookup(
+                    np.array([1_200]))
+
+
 def _assert_overflow_reduced_by_analysis_span(
     genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -760,6 +821,7 @@ def _assert_derives_production_s_floors(
     _assert_overflow_shares_read_each_plane_once(older, ids, tmp_path)
     _assert_overflow_se_indexed_by_span(genome, tmp_path, monkeypatch)
     _assert_overflow_reduced_by_analysis_span(genome, tmp_path, monkeypatch)
+    _assert_exceptions_read_by_band()
     assert entry["floors"]["source"] == "derived"
     assert dict(entry["floors"]["values"]) == applied
 

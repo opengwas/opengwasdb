@@ -1426,8 +1426,10 @@ the protocol, at a committed engine revision. It records:
   set before any cell is read: where floors are derived its `z`, `se`, `eaf` and `n` once each,
   every cell judged by the owner's association check (`classify`; a band holding an invalid
   cell, a partial one among them, is refused as `sequence_floors` refuses it), the EAF
-  baseline and exception table read once, by chunk run across the workers, and held for
-  every share, and MAF and N
+  baseline read once, by chunk run across the workers, and held for every share; the
+  exception table read forward a band at a time, each share's cells cut by its chunks, so
+  a share holds about a band's entries and a chunk is read by at most the two shares it
+  borders, and MAF and N
   reduced per Analysis span, never per cell; else its `n` plane alone, once. Each band's codes are reduced per Analysis to its least and largest
   held code and given to the owner (`LargestSampleSizes.add_codes`), which refuses an
   unreadable code as `grid_largest_sample_sizes` and `sequence_largest_sample_sizes` do;

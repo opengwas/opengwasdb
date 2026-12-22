@@ -813,16 +813,19 @@ def _grid_share(dense: str, ids: tuple[str, ...], floors_wanted: bool, shard: in
 
 def _overflow_share(
     root: str, ids: tuple[str, ...], floors_wanted: bool, share: int, workers: int,
-    baseline: np.ndarray | None = None, exceptions: SparseExactTable | None = None,
+    baseline: np.ndarray | None = None,
 ) -> _Share:
     """A Hybrid Overflow's share, read once: the ``share``-th of ``workers`` contiguous runs
-    of its chunks (`_chunk_run`), by band. Each band's `n` codes give each Analysis it holds
-    its least and largest code (`_add_codes`, `sequence_largest_sample_sizes`' answer).
-    Where ``floors_wanted``, its cells are decoded and judged as the owner's reader judges
-    them (`_OverflowBands`), and each Analysis's least usable MAF there given to the floors'
-    owner (`FloorReader.add_cells`, `sequence_floors`' rule): one value an Analysis a band,
-    never one a cell. ``baseline`` and ``exceptions``, the EAF baseline and exception
-    table, are read once for every share by the caller (here where not given)."""
+    of its chunks (`_chunk_run`; where floors are derived from a release with an EAF
+    exception table, the runs its table's chunks cut, `_exception_run`), by band. Each
+    band's `n` codes give each Analysis it holds its least and largest code (`_add_codes`,
+    `sequence_largest_sample_sizes`' answer). Where ``floors_wanted``, its cells are
+    decoded and judged as the owner's reader judges them (`_OverflowBands`), and each
+    Analysis's least usable MAF there given to the floors' owner (`FloorReader.add_cells`,
+    `sequence_floors`' rule): one value an Analysis a band, never one a cell.
+    ``baseline``, the EAF baseline, is read once for every share by the caller (here where
+    not given); the exception table is read forward a band at a time (`BandExceptions`),
+    never whole."""
     group = sequence_arrays(root)
     offsets = np.asarray(group["offsets"][...], dtype=np.int64)
     total = int(offsets[-1])
@@ -834,9 +837,15 @@ def _overflow_share(
                          f"offsets imply {total}")
     largest = LargestSampleSizes(len(offsets) - 1)
     floors = FloorReader(ids) if floors_wanted else None
-    bands = _OverflowBands(root, baseline, exceptions) if floors_wanted else None
     chunk = int((plane if plane is not None else group["z"]).chunks[0])
-    first, stop = _chunk_run(total, chunk, share, workers)
+    table = (EafExceptionTable.index_name, EafExceptionTable.value_name)
+    exceptions: SparseExactTable = EafExceptionTable.empty()
+    if floors_wanted and all(name in group for name in table):
+        first, stop, exceptions = _exception_run(group[table[0]], group[table[1]], total,
+                                                 chunk, share, workers)
+    else:
+        first, stop = _chunk_run(total, chunk, share, workers)
+    bands = _OverflowBands(root, baseline, exceptions) if floors_wanted else None
     for start in range(first, stop, 8 * chunk):
         end = min(start + 8 * chunk, stop)
         analyses, starts = _spans(offsets, start, end)
@@ -902,20 +911,110 @@ def overflow_baseline(root: str) -> np.ndarray | None:
     return np.asarray(group[EAF_BASELINE][...]) if EAF_BASELINE in group else None
 
 
-def overflow_eaf_tables(root: str, workers: int) -> tuple[np.ndarray | None, SparseExactTable]:
-    """A Hybrid Overflow's EAF baseline (None: it has none) and exception table, each read
-    once, whole (`read_across`), and the table held by its owner (`EafExceptionTable`,
-    empty where the store has none, as `EafExceptionTable.read` makes it)."""
-    group = sequence_arrays(root)
-    table = (EafExceptionTable.index_name, EafExceptionTable.value_name)
-    names = [n for n in (EAF_BASELINE,) if n in group]
-    names += list(table) if all(n in group for n in table) else []
-    found = read_across(root, names, workers)
-    if not all(n in found for n in table):
-        return found.get(EAF_BASELINE), EafExceptionTable.empty()
-    return found.get(EAF_BASELINE), EafExceptionTable(
-        index=np.asarray(found[table[0]], dtype=np.int64),
-        value=np.asarray(found[table[1]], dtype=np.float32))
+def _exception_run(
+    index: Any, value: Any, total: int, chunk: int, share: int, parts: int,
+) -> tuple[int, int, BandExceptions]:
+    """The ``share``-th of ``parts`` runs of an Overflow's ``total`` cells for the floor
+    pass, cut by its EAF exception table (``index``, ``value``): the share holds the
+    ``share``-th contiguous run of the table's inner chunks (`_chunk_run`), and its cells
+    run from the plane chunk (``chunk`` cells) its first table chunk's first entry falls
+    in to the one the next share's does, so the runs tile the cells along plane chunks.
+    Its exceptions are read forward by band (`BandExceptions`) from the chunk holding its
+    first cell's entry: where a table chunk holds at least a plane chunk's cells (both are
+    200,000 in every Store), a table chunk is read by at most the two shares it borders,
+    once by each, each share holding at least two table chunks, and a share past those holds no
+    cells. An empty table cuts nothing, and the runs are the plane chunks'
+    (`_chunk_run`)."""
+    table = BandExceptions.of(index, value)
+    n = table.n_chunks
+    if n == 0:
+        return (*_chunk_run(total, chunk, share, parts), table)
+    parts = max(1, min(parts, n // 2))
+    if share >= parts:
+        return 0, 0, table
+    a, b = n * share // parts, n * (share + 1) // parts
+    if a == b:
+        return 0, 0, table
+    first, stop = table.edge(a, total, chunk), table.edge(b, total, chunk)
+    table.start_at(a, first)
+    return first, stop, table
+
+
+@dataclass(frozen=True)
+class BandExceptions(EafExceptionTable):
+    """An EAF exception table read forward through a window of its inner chunks: a
+    lookup (a band's positions, past the last band's) reads the chunks holding them and
+    keeps only those that reach it, so the window holds about a band's entries, never the
+    table (EUR's is 1.95 GB). Each lookup is the owner's (`SparseExactTable.lookup` over
+    the window), which refuses a position with no entry."""
+
+    index_zarr: Any = None
+    value_zarr: Any = None
+    #: ``window``: the held chunks' (index, value), in order; ``next``: the chunk to read
+    #: next; ``indexes``: chunks whose index was read to place the run, not yet held.
+    state: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def of(cls, index: Any, value: Any) -> BandExceptions:
+        table = cls(index=np.empty(0, dtype=np.int64), value=np.empty(0, dtype=np.float32),
+                    index_zarr=index, value_zarr=value)
+        table.state.update(window=[], next=0, indexes={})
+        return table
+
+    @property
+    def n_chunks(self) -> int:
+        return -(-int(self.index_zarr.shape[0]) // int(self.index_zarr.chunks[0]))
+
+    def _index(self, k: int) -> np.ndarray:
+        indexes = self.state["indexes"]
+        if k not in indexes:
+            size = int(self.index_zarr.chunks[0])
+            indexes[k] = np.asarray(self.index_zarr[k * size:(k + 1) * size], dtype=np.int64)
+        return cast(np.ndarray, indexes[k])
+
+    def edge(self, k: int, total: int, chunk: int) -> int:
+        """Where the run starting at table chunk ``k`` starts: the plane chunk its first
+        entry falls in (0 for the first chunk, ``total`` past the last)."""
+        if k == 0:
+            return 0
+        if k >= self.n_chunks:
+            return total
+        return int(self._index(k)[0]) // chunk * chunk
+
+    def start_at(self, k: int, first: int) -> None:
+        """Read from the chunk holding the first entry at or past cell ``first``: chunk
+        ``k`` or, where its first entry is past ``first``, the one before it, and so on."""
+        while k > 0 and int(self._index(k)[0]) > first:
+            k -= 1
+        self.state["indexes"] = {c: v for c, v in self.state["indexes"].items() if c >= k}
+        self.state["next"] = k
+
+    def held(self) -> int:
+        """Entries the window holds."""
+        return sum(len(i) for i, _ in self.state["window"])
+
+    def lookup(self, positions: np.ndarray) -> np.ndarray:
+        positions = np.asarray(positions, dtype=np.int64)
+        if not len(positions):
+            return np.empty(0, dtype=np.float32)
+        lo, hi = int(positions.min()), int(positions.max())
+        window, size = self.state["window"], int(self.index_zarr.chunks[0])
+        while (not window or window[-1][0][-1] < hi) and self.state["next"] < self.n_chunks:
+            k = self.state["next"]
+            index = self.state["indexes"].pop(k, None)
+            if index is None:
+                index = np.asarray(self.index_zarr[k * size:(k + 1) * size], dtype=np.int64)
+            window.append((index, np.asarray(self.value_zarr[k * size:(k + 1) * size],
+                                             dtype=np.float32)))
+            self.state["next"] = k + 1
+            while len(window) > 1 and window[0][0][-1] < lo:
+                window.pop(0)
+        while window and window[0][0][-1] < lo:
+            window.pop(0)
+        held = EafExceptionTable(
+            index=np.concatenate([i for i, _ in window] or [np.empty(0, dtype=np.int64)]),
+            value=np.concatenate([v for _, v in window] or [np.empty(0, dtype=np.float32)]))
+        return held.lookup(positions)
 
 
 def read_across(root: str, names: Sequence[str], workers: int) -> dict[str, np.ndarray]:
@@ -1007,16 +1106,15 @@ class CellsRefused(ValueError):
 
 def _release_share(
     shared: tuple[str, str, tuple[str, ...], bool, int,
-                  Mapping[int, list[tuple[str, np.ndarray]]], np.ndarray | None,
-                  SparseExactTable | None],
+                  Mapping[int, list[tuple[str, np.ndarray]]], np.ndarray | None],
     item: tuple[str, int],
 ) -> _Share:
-    root, dense, ids, floors_wanted, parts, pieces, baseline, exceptions = shared
+    root, dense, ids, floors_wanted, parts, pieces, baseline = shared
     part, share = item
     try:
         if part == "grid":
             return _grid_share(dense, ids, floors_wanted, share, pieces.get(share, ()))
-        return _overflow_share(root, ids, floors_wanted, share, parts, baseline, exceptions)
+        return _overflow_share(root, ids, floors_wanted, share, parts, baseline)
     except InvalidAssociations as exc:
         raise CellsRefused(str(exc)) from None
 
@@ -1044,10 +1142,10 @@ def release_values(
     items = [("overflow", k) for k in range(parts)] + [("grid", k) for k in range(shards)]
     # Read once, across the workers, so the forked shares hold the parent's and none reads
     # them again.
-    baseline, exceptions = (overflow_eaf_tables(str(root), workers)
-                            if hybrid and floors_wanted else (None, None))
-    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts, pieces, baseline,
-              exceptions)
+    group = sequence_arrays(str(root)) if hybrid and floors_wanted else None
+    baseline = (read_across(str(root), [EAF_BASELINE], workers)[EAF_BASELINE]
+                if group is not None and EAF_BASELINE in group else None)
+    shared = (str(root), str(dense), tuple(ids), floors_wanted, parts, pieces, baseline)
     shares = list(ordered_map(_release_share, items, workers, shared=shared))
     floors = (functools.reduce(ObservedMafFloors.lower,
                                [s.floors for s in shares if s.floors is not None])
