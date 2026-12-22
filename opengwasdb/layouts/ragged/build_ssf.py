@@ -553,9 +553,7 @@ def _build_ssf_release(
         association_coverage=request.coverage,
         mhc_analyses=[a.analysis_id for a in analytes if a.mhc],
         encoding=encoding,
-        eaf_orientation=eaf_report.provenance(
-            allow_unverified=request.allow_unverified_eaf
-        ),
+        eaf_orientation=eaf_report.provenance(allow_unverified=request.allow_unverified_eaf),
         lift=ingested.lift,
         regions=regions,
         cpra=None if request.cpra is None else request.cpra.declared(ingested.admission),

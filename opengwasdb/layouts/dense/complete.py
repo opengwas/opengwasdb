@@ -2240,19 +2240,33 @@ def _column_parts(
     together, `_take_parts`)."""
     shard = int(np.lcm.reduce([_column_shard(plan.root[name]) for name in _band_planes(plan)]))
     n_shards = -(-plan.n_analyses // shard)
-    grid = None if plan.sample_sizes is None else _grid_columns(plan)
-    if n_shards <= 1 or (grid is not None and np.any(np.diff(grid) <= 0)):
+    grid = _ordered_grid_columns(plan)
+    if n_shards <= 1 or grid is None:
         return ()
     k = _PART_SHARDS if _PART_SHARDS is not None else _shards_a_part(
         plan, requested, n_bands, pending, shard, n_shards)
     if k >= n_shards:
         return ()
-    edges = [*range(0, plan.n_analyses, k * shard), plan.n_analyses]
     return tuple(
-        _Part(c0, c1, *(0, 0) if grid is None else
-              (int(np.searchsorted(grid, c0)), int(np.searchsorted(grid, c1))))
-        for c0, c1 in zip(edges[:-1], edges[1:], strict=True)
+        _Part(c0, c1, int(np.searchsorted(grid, c0)), int(np.searchsorted(grid, c1)))
+        for c0, c1 in _column_spans(plan.n_analyses, k * shard)
     )
+
+
+def _ordered_grid_columns(plan: _BandPlan) -> np.ndarray | None:
+    """The Analysis column of each `n` grid column, ascending, so a part's Analyses hold
+    contiguous grid columns; none where the grid is out of order (a band is then written
+    whole). Empty where the source keeps no N."""
+    if plan.sample_sizes is None:
+        return np.zeros(0, dtype=np.int64)
+    grid = _grid_columns(plan)
+    return None if np.any(np.diff(grid) <= 0) else grid
+
+
+def _column_spans(n_analyses: int, width: int) -> list[tuple[int, int]]:
+    """``[c0, c1)`` spans of ``width`` columns across ``n_analyses``, the last the rest."""
+    edges = [*range(0, n_analyses, width), n_analyses]
+    return list(zip(edges[:-1], edges[1:], strict=True))
 
 
 def _column_shard(array: Any) -> int:
@@ -2274,8 +2288,7 @@ def _shards_a_part(
         return n_shards
     room = budget - resident_bytes()
     for k in range(n_shards, 0, -1):
-        edges = [*range(0, plan.n_analyses, k * shard), plan.n_analyses]
-        parts = tuple(_Part(c0, c1, 0, 0) for c0, c1 in zip(edges[:-1], edges[1:], strict=True))
+        parts = tuple(_Part(c0, c1, 0, 0) for c0, c1 in _column_spans(plan.n_analyses, k * shard))
         width = min(k * shard, plan.n_analyses)
         busiest = _busiest_unit(plan, n_bands, parts)
         per_worker = (
@@ -2329,35 +2342,51 @@ def _write_band_sizes(plan: _BandPlan, band: int, r0: int, r1: int) -> None:
 def _merged_outcome(parts: list[_BandOutcome]) -> _BandOutcome:
     """One band's outcome from its parts': each count per Analysis, a part's zero beyond
     its columns, summed."""
-    first = parts[0]
-
     def summed(name: str) -> np.ndarray:
         total: np.ndarray = np.sum([getattr(part, name) for part in parts], axis=0)
         return total
 
-    se_counts = None
-    if first.se_counts is not None:
-        se_counts = SeExceptionCounts.zeros(len(first.imputed_by_analysis))
-        for part in parts:
-            assert part.se_counts is not None
-            se_counts.merge(part.se_counts)
-    skips = None if first.skips is None else _BandSkips(
-        np.sum([p.skips.attempts for p in parts if p.skips is not None], axis=0),
-        np.sum([p.skips.cells for p in parts if p.skips is not None], axis=0))
-    overwritten = None
-    for part in parts:
-        if part.overwritten is not None:
-            overwritten = (part.overwritten if overwritten is None
-                           else overwritten.plus(part.overwritten))
     return _BandOutcome(
-        first.band, summed("n_missing_off_panel"), summed("se_out_of_range"),
+        parts[0].band, summed("n_missing_off_panel"), summed("se_out_of_range"),
         summed("imputed_out_of_range"), sum(part.n_imputed for part in parts),
         summed("imputed_by_analysis"),
         sum(part.n_missing_imputation_failed for part in parts),
         _merged_tables([part.tables for part in parts]),
         np.concatenate([part.dropped for part in parts]),
-        sum(part.n_conflicted_cells for part in parts), se_counts, skips, overwritten,
+        sum(part.n_conflicted_cells for part in parts), _merged_se_counts(parts),
+        _merged_skips(parts), _merged_overwritten(parts),
     )
+
+
+def _merged_se_counts(parts: list[_BandOutcome]) -> SeExceptionCounts | None:
+    """The band's SE exception counts, its parts' merged."""
+    held = [part.se_counts for part in parts if part.se_counts is not None]
+    if not held:
+        return None
+    merged = SeExceptionCounts.zeros(len(parts[0].imputed_by_analysis))
+    for counts in held:
+        merged.merge(counts)
+    return merged
+
+
+def _merged_skips(parts: list[_BandOutcome]) -> _BandSkips | None:
+    """The band's skips below the floor, its parts' summed."""
+    held = [part.skips for part in parts if part.skips is not None]
+    if not held:
+        return None
+    return _BandSkips(np.sum([skips.attempts for skips in held], axis=0),
+                      np.sum([skips.cells for skips in held], axis=0))
+
+
+def _merged_overwritten(parts: list[_BandOutcome]) -> Overwritten | None:
+    """What the band's crossovers replaced, its parts' added."""
+    held = [part.overwritten for part in parts if part.overwritten is not None]
+    if not held:
+        return None
+    total = held[0]
+    for overwritten in held[1:]:
+        total = total.plus(overwritten)
+    return total
 
 
 def _merged_tables(runs: list[SideTables]) -> SideTables:
@@ -2581,6 +2610,20 @@ def _complete_unit(plan: _BandPlan, unit: int) -> _BandOutcome:
     return _complete_band(plan, band, plan.parts[part])
 
 
+def _failed_and_skipped(
+    plan: _BandPlan, cells: CellValues, r0: int, r1: int, c0: int,
+) -> tuple[int, _BandSkips | None]:
+    """The band's (or part's, its columns from ``c0``) failed imputations, and its skips
+    below the floor where the plan counts them: a skipped target is no failed
+    imputation (#565)."""
+    assert cells.imputed is not None
+    n_failed = _count_band_imputation_failed(cells.z, plan.on_panel, r0, r1)
+    if plan.skips is None:
+        return n_failed, None
+    skips = _band_skips(plan.skips, cells.z, cells.imputed, r0, r1, c0)
+    return n_failed - int(skips.cells.sum()), skips
+
+
 def _complete_band(plan: _BandPlan, band: int, part: _Part | None = None) -> _BandOutcome:
     """Read, fill, count, encode and write one row band, or one ``part`` of it (its column
     shards, #599 review round 2); runs in a pool worker. A band written whole is recorded
@@ -2606,13 +2649,7 @@ def _complete_band(plan: _BandPlan, band: int, part: _Part | None = None) -> _Ba
         cells.z, cells.se, cells.imputed, fill_shard_path(plan.fill_shard_dir, band), r0,
         impute_mask=plan.impute_mask, r2_band=r2_band, columns=part.columns if split else None,
     )
-    n_failed = _count_band_imputation_failed(cells.z, plan.on_panel, r0, r1)
-    skips = (
-        None if plan.skips is None
-        else _band_skips(plan.skips, cells.z, cells.imputed, r0, r1, c0)
-    )
-    if skips is not None:  # a skipped target is no failed imputation (#565)
-        n_failed -= int(skips.cells.sum())
+    n_failed, skips = _failed_and_skipped(plan, cells, r0, r1, c0)
     sizes = _seed_sample_sizes(plan, r0, r1, part)
     codes, tables, left_out, left_out_off_panel, se_counts = _encode_band(
         plan, cells, r0, r2_band, sizes, part
@@ -2623,21 +2660,11 @@ def _complete_band(plan: _BandPlan, band: int, part: _Part | None = None) -> _Ba
     # their cells in memory, and the band is written once (#593).
     tables, overwritten = _write_crossovers(plan, cells.z, codes, tables, r0, r1, part)
     del cells
-    if split:
-        _hold_part_sizes(plan, codes.pop(N_GRID_ARRAY, None), band, part)
-        _write_part(plan, codes, r0, r1, c0, c1)
-    else:
-        _write_band(plan, codes, r0, r1)
-    planes = list(codes)
+    planes = _write_unit(plan, codes, band, part if split else None)
     del codes
     outcome = _BandOutcome(
         band, n_missing_off_panel, *left_out, int(imputed_by_analysis.sum()), imputed_by_analysis,
-        n_failed, tables,
-        dropped,
-        n_conflicted,
-        se_counts,
-        skips,
-        overwritten,
+        n_failed, tables, dropped, n_conflicted, se_counts, skips, overwritten,
     )
     if plan.recording is not None and not split:
         plan.recording.record(plan, outcome, planes, r0, r1)
@@ -3152,6 +3179,20 @@ def _write_band(plan: _BandPlan, codes: dict[str, np.ndarray], r0: int, r1: int)
         plan.root[name][r0:r1] = values
 
 
+def _write_unit(
+    plan: _BandPlan, codes: dict[str, np.ndarray], band: int, part: _Part | None,
+) -> list[str]:
+    """A band's planes written whole, or a ``part``'s columns of them, its `n` grid
+    columns held for the parent (`_hold_part_sizes`); the planes written."""
+    r0, r1 = plan.rows(band)
+    if part is None:
+        _write_band(plan, codes, r0, r1)
+        return list(codes)
+    _hold_part_sizes(plan, codes.pop(N_GRID_ARRAY, None), band, part)
+    _write_part(plan, codes, r0, r1, part.c0, part.c1)
+    return list(codes)
+
+
 def _write_part(
     plan: _BandPlan, codes: dict[str, np.ndarray], r0: int, r1: int, c0: int, c1: int,
 ) -> None:
@@ -3525,18 +3566,9 @@ def _run_bands(
     n_bands = -(-plan.n_variants // plan.band_rows)
     recorded = {} if recorded is None else recorded
     pending = sorted(set(range(n_bands)) - set(recorded))
-    plan = replace(plan, parts=_column_parts(plan, n_workers, n_bands, max(len(pending), 1)))
-    n_parts = max(len(plan.parts), 1)
-    widest = max((part.width for part in plan.parts), default=plan.n_analyses)
-    workers = _band_workers(
-        n_workers, widest, plan.band_rows, max(len(pending), 1) * n_parts,
-        _busiest_unit(plan, n_bands))
     started = time.monotonic()
-    units = [band * n_parts + part for band in pending for part in range(n_parts)]
-    written = ordered_map(_complete_unit, units, workers, shared=plan, keep_freed=True)
     outcomes = _in_band_order(
-        written if not plan.parts else _take_parts(plan, written), recorded, n_bands,
-        plan.n_analyses)
+        _write_pending(plan, n_workers, pending, n_bands), recorded, n_bands, plan.n_analyses)
     for band, outcome in enumerate(outcomes):
         if outcome.band != band:
             raise RuntimeError(f"band {outcome.band} arrived where band {band} belongs")
@@ -3547,6 +3579,22 @@ def _run_bands(
         log_progress(log, BAND_PHASE, band + 1, n_bands, started, every=max(1, n_bands // 20))
     _require_every_crossover_written(plan, tallies)
     return tallies, tables
+
+
+def _write_pending(
+    plan: _BandPlan, n_workers: int, pending: list[int], n_bands: int,
+) -> Iterable[_BandOutcome]:
+    """The ``pending`` bands written across the pool, a unit a band or a band's part
+    (`_column_parts`), each band's outcome in band order."""
+    plan = replace(plan, parts=_column_parts(plan, n_workers, n_bands, max(len(pending), 1)))
+    n_parts = max(len(plan.parts), 1)
+    widest = max((part.width for part in plan.parts), default=plan.n_analyses)
+    workers = _band_workers(
+        n_workers, widest, plan.band_rows, max(len(pending), 1) * n_parts,
+        _busiest_unit(plan, n_bands))
+    units = [band * n_parts + part for band in pending for part in range(n_parts)]
+    written = ordered_map(_complete_unit, units, workers, shared=plan, keep_freed=True)
+    return _take_parts(plan, written) if plan.parts else written
 
 
 def _in_band_order(
