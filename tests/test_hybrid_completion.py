@@ -927,13 +927,18 @@ _BAND_WRITE_HOSTS = {
 
 
 def _band_write_host(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
-    """The memory readings `pool_workers` sizes the band write's pool from, fixed to
-    ``host``'s, so the route a two-worker request takes is the case's, not the machine's."""
+    """The memory readings `pool_workers` sizes the band write's pool from, and the band
+    write cuts its bands into parts by (`_shards_a_part`, which reads them by its own import),
+    fixed to ``host``'s, so the route a two-worker request takes is the case's, not the
+    machine's: a 16 GB runner cut its bands into parts where a larger host did not."""
     import opengwasdb.encoding.memory as memory
+    import opengwasdb.layouts.dense.complete as dense_complete
 
     available, parent = _BAND_WRITE_HOSTS[host]
-    monkeypatch.setattr(memory, "available_memory_bytes", lambda path=memory.MEMINFO: available)
-    monkeypatch.setattr(memory, "resident_bytes", lambda path=memory.SELF_STATUS: parent)
+    for owner in (memory, dense_complete):
+        monkeypatch.setattr(owner, "available_memory_bytes",
+                            lambda path=memory.MEMINFO: available)
+        monkeypatch.setattr(owner, "resident_bytes", lambda path=memory.SELF_STATUS: parent)
 
 
 def _band_write_pools(records: list[logging.LogRecord]) -> list[str]:
@@ -963,7 +968,10 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     every band where the host's budget holds two band workers, and run every band in the
     parent where it holds none, as the hosted runner's did (#597). At one worker, its inline
     LD pass opens the source's release and grid reader once for every block, and each block
-    its own variant axis, closed with it (#593; `test_an_inline_ld_pass_opens_its_source_once`)."""
+    its own variant axis, closed with it (#593; `test_an_inline_ld_pass_opens_its_source_once`).
+    Two requested workers write each band in parts, a column shard each, as a runner whose
+    budget holds no two whole bands does (#599): the benchmark records each part, and its
+    ledger takes a band's parts together, so every count is a whole band's."""
     import opengwasdb.layouts.dense.complete as dense_complete
     from benchmarks import benchmark_hybrid_finalisation as bench
     from opengwasdb.store_reader.release import release_arrays
@@ -972,6 +980,7 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     _small_dense_shards(monkeypatch)
     if host is not None:
         _band_write_host(monkeypatch, host)
+        monkeypatch.setattr(dense_complete, "_PART_SHARDS", 1)
     caplog.set_level(logging.INFO, logger="opengwasdb.encoding.memory")
     at_fit: list[tuple[int, int]] = []
     fit = dense_complete._complete_pending_blocks
@@ -992,6 +1001,12 @@ def test_every_crossover_is_written_once_in_the_dense_output(
     openings = _Openings(monkeypatch)
     dst = tmp_path / "completed"
     report = bench.complete_once(tiny_world, dst, n_workers)
+    parts = report["worker_parts"]
+    if n_workers == 2 and band_workers == 2:
+        # fixture: each band was written in parts, each recorded by the worker that wrote it.
+        assert parts and min(parts.values()) > 1, parts
+    else:
+        assert parts == {}, parts
     # fixture: the band write's pool was sized for this case's host, to its band workers.
     # One requested worker never reads the host; two say what they found.
     pools = _band_write_pools(caplog.records)
@@ -1047,11 +1062,16 @@ def test_every_crossover_is_written_once_in_the_dense_output(
         z = arrays["z"]
         assert report["worker_bands"] == list(range(-(-z.shape[0] // z.shards[0])))
         assert report["unrecorded_bands"] == []
-        assert {plane: by_workers[plane]["writes"] for plane in _PLANES} == shards
+        # A band written in parts has its narrow `n` rows written by the parent, which no
+        # part's columns cover whole (`_take_parts`); every other plane by its workers.
+        by_parts = [plane for plane in _PLANES if plane != "n"]
+        assert "n" not in by_workers and "n" in shards, (by_workers, shards)
+        assert {plane: by_workers[plane]["writes"] for plane in by_parts} == {
+            plane: shards[plane] for plane in by_parts}
         assert bench._worker_bytes(run) == sum(e["bytes"] for e in by_workers.values()) > 0
         assert timers["bands"] == report["worker_bands"] and parent_writes == []
         crossover_write = timers["phases"]["crossover_write"]
-        assert crossover_write["calls"] == len(report["worker_bands"])
+        assert crossover_write["calls"] == sum(parts.values())
         assert 0 < crossover_write["wall_s"] < timers["wall_s"] and timers["cpu_s"] > 0
         assert bench._worker_timer(run, "crossover_write") == crossover_write["wall_s"]
 
