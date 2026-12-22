@@ -102,7 +102,7 @@ def fork_pool(n_workers: int) -> ProcessPoolExecutor:
     _prctl()
     pool = _SettlingPool(
         max_workers=n_workers, mp_context=fork_ctx,
-        initializer=_exit_with_parent, initargs=(os.getpid(),),
+        initializer=_start_worker, initargs=(os.getpid(),),
     )
     try:
         # The first submit forks them all (the fork start method); this one, on this thread.
@@ -181,6 +181,37 @@ def _prctl() -> Any:
                       ctypes.c_ulong]
     prctl.restype = ctypes.c_int
     return prctl
+
+
+def _start_worker(parent: int) -> None:
+    """A forked worker's first acts: die with ``parent`` (`_exit_with_parent`), and keep
+    the memory it frees (`_keep_freed_memory`)."""
+    _exit_with_parent(parent)
+    _keep_freed_memory()
+
+
+#: glibc's `mallopt` parameters (malloc.h).
+_M_TRIM_THRESHOLD, _M_TOP_PAD, _M_MMAP_MAX = -1, -2, -4
+
+
+def _keep_freed_memory() -> None:
+    """Have this worker's glibc keep the memory numpy frees, for its next array, rather
+    than hand it to the kernel (#599 round 3): no allocation by `mmap`, the heap trimmed
+    only past 2 GiB free, grown 1 GiB at a time. A worker allocates and frees arrays over
+    and over; returned each time, each came back as fresh pages the kernel had to zero,
+    and on a loaded host with no free memory, reclaim first: at 48 LD-block workers a
+    quarter of their CPU, and 92% of the band write's 14 (30,000 page faults a second).
+    Set in each worker, after the fork, never in the parent, whose held memory would then
+    outlive what it holds. A process without glibc keeps its defaults."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+    except OSError:
+        return
+    for parameter, value in ((_M_MMAP_MAX, 0), (_M_TRIM_THRESHOLD, 2**31 - 1),
+                             (_M_TOP_PAD, 2**30)):
+        if libc.mallopt(parameter, value) != 1:
+            log.warning("mallopt(%d, %d) refused: this worker's malloc keeps its defaults",
+                        parameter, value)
 
 
 def _exit_with_parent(parent: int) -> None:

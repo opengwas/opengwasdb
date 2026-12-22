@@ -106,3 +106,10 @@
   is assembled from its runs' spills and written as whole shards on a worker. The
   exception tables are read once, by the parent. The index is the one-process build's,
   byte for byte.
+- **Every completion worker keeps the memory it frees (#599 round 3).** Each forked pool
+  worker (LD blocks, band write, banded passes) tells glibc not to hand freed arrays back
+  to the kernel: no `mmap` allocations, and the heap trimmed only past 2 GiB free. On a
+  loaded host, every returned page came back as a fresh fault. At 48 LD-block workers the
+  source reads took 3.7× their 24-worker time in the kernel. OGS-00011's band write spent
+  92% of its workers' time there: 150 s user against 1,829 s system, at 30,000 page faults
+  a second. The parent keeps glibc's defaults.

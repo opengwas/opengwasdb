@@ -5,6 +5,7 @@ import math
 import re
 import shutil
 import sys
+from typing import Any
 
 import numpy as np
 import pytest
@@ -370,6 +371,7 @@ def test_a_completion_runs_on_every_usable_cpu_unless_told(
     from typer.testing import CliRunner
 
     from opengwasdb.cli.main import app
+    from opengwasdb.completion.options import CompletionOptions
     from opengwasdb.encoding import memory
 
     asked: list[int] = []
@@ -377,11 +379,11 @@ def test_a_completion_runs_on_every_usable_cpu_unless_told(
     class Stop(Exception):
         pass
 
-    def stopped(*args: object, **kwargs: object) -> object:
-        options = kwargs.get("n_workers")
-        if options is None:
-            options = next(a for a in args if hasattr(a, "n_workers")).n_workers  # type: ignore[attr-defined]
-        asked.append(int(options))  # type: ignore[call-overload]
+    def stopped(*args: Any, **kwargs: Any) -> Any:
+        workers = kwargs.get("n_workers")
+        if workers is None:
+            workers = next(a for a in args if isinstance(a, CompletionOptions)).n_workers
+        asked.append(int(workers))
         raise Stop
 
     monkeypatch.setattr(memory, "usable_cpus", lambda: 37)

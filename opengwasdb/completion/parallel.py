@@ -74,26 +74,43 @@ def run_block_tasks(
     total = len(pending)
     started = time.monotonic()
     label = f"LD {noun}"
-    sizes: list[int] | None = None
-    if task_bytes is not None:
-        by_size = sorted(((int(task_bytes(task)), task) for task in pending),
-                         key=lambda sized: -sized[0])
-        sizes, pending = [size for size, _ in by_size], [task for _, task in by_size]
+
+    def progress(done: int) -> None:
+        log_progress(log, label, done, total, started, every=every)
+
+    sizes, pending = _largest_first(pending, task_bytes)
     room, n_workers = _block_room(n_workers, sizes, label)
     if n_workers <= 1:
         for i, task in enumerate(pending):
             run_block(task)
-            log_progress(log, label, i + 1, total, started, every=every)
+            progress(i + 1)
         return
+    _run_in_pool(pending, sizes, room, n_workers, run_block, progress)
+
+
+def _largest_first(
+    pending: list[Any], task_bytes: Callable[[Any], int] | None
+) -> tuple[list[int] | None, list[Any]]:
+    """The tasks' sizes and the tasks, largest first; without ``task_bytes``, as given."""
+    if task_bytes is None:
+        return None, pending
+    by_size = sorted(((int(task_bytes(task)), task) for task in pending),
+                     key=lambda sized: -sized[0])
+    return [size for size, _ in by_size], [task for _, task in by_size]
+
+
+def _run_in_pool(
+    pending: list[Any], sizes: list[int] | None, room: int | None, n_workers: int,
+    run_block: Any, progress: Callable[[int], None],
+) -> None:
+    """The tasks on ``n_workers`` forked workers: all submitted at once when uncapped
+    (``room`` None), else each while the running ones leave it room (`_submit_within`)."""
     # BLAS and OpenMP on one thread a worker, set before the workers fork
     # (`single_threaded_fork_pool` says why not in each worker): one block
     # a worker gives process-level parallelism that scales with n_workers.
     futures: list[Future[Any]] = []
     try:
         with single_threaded_fork_pool(n_workers) as pool:
-            def progress(done: int) -> None:
-                log_progress(log, label, done, total, started, every=every)
-
             if room is None:
                 futures.extend(pool.submit(run_block, task) for task in pending)
                 for i, fut in enumerate(as_completed(futures)):
