@@ -980,6 +980,53 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
                 (c,): 1 for c in range(first, -(-rows // 8))}, (name, plane)
 
 
+def test_the_dense_surgery_reads_each_plane_once_across_workers_and_counts_its_cells(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Dense surgery writes the spliced grid a shard row a band across two workers
+    (#599: 8,588 s on OGS-00011, every plane in turn in one process): SOURCE's and the
+    Increment's planes each read once, every chunk, SOURCE's EAF exception table streamed
+    once in row order, never held whole; and the stored cells it reports are the spliced
+    `z` cells that decode to a value, counted in the pass, not in a decode afterwards."""
+    from ogquery.encoding.planes import DenseZPlane
+
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store.rewrite import copy_release
+
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    copies = {name: rechunked(copied(release, tmp_path / name), (200, 4), (100, 2))
+              for name, release in (("source", splice_seed), ("increment", splice_increment))}
+    tables = ("eaf_exception_index", "eaf_exception_value")
+    rechunked(copies["source"], (32,), (8,), planes=tables)
+    # SOURCE's recorded layout, as its rechunked planes now hold it: the spliced planes are
+    # written in shards of 200 rows, so the grid's bands are several.
+    def layout(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["dense"].update(chunk_shape=[100, 2], shard_shape=[200, 4])
+
+    _rewrite(copies["source"] / "dense" / "manifest.json", layout)
+    assert plan.add is not None
+    plan = replace(plan, source=copies["source"],
+                   add=replace(plan.add, path=copies["increment"]))
+    staged = tmp_path / "staged"
+    copy_release(copies["source"], staged, splice._left_out(copies["source"]))
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        surgery = splice._splice_dense(plan, copies["source"], staged, None, n_workers=2)
+    z = zarr.open_array(str(staged / "dense" / "data.zarr" / "z"))
+    assert int(z.shape[0]) > 200 and tuple(z.shards) == (200, 4), "several shard rows"
+    for name, release in copies.items():
+        planes = tuple(f"dense/data.zarr/{p}" for p in ("z", "se", "eaf", "imputed")
+                       if (release / "dense" / "data.zarr" / p).exists())
+        reads.assert_once(release, planes, tol=1.0)
+        assert len(reads.processes(release, "dense/data.zarr/z")) == 2, name
+    for table in tables:
+        chunks = -(-_stored(copies["source"], table) // 8)
+        assert chunks > 2 and reads.chunk_reads(
+            copies["source"], f"dense/data.zarr/{table}") == {(c,): 1 for c in range(chunks)}
+    group = zarr.open_group(str(staged / "dense" / "data.zarr"), mode="r")
+    plane = DenseZPlane.open(group, open_store(staged / "dense").manifest.encoding)
+    assert surgery.stored_cells == int(np.isfinite(plane.band(0, int(z.shape[0]))).sum()) > 0
+
+
 def _offsets(release: Path) -> np.ndarray:
     return np.asarray(zarr.open_array(str(release / "data.zarr" / "ragged" / "offsets"))[:])
 
@@ -1891,6 +1938,53 @@ def test_an_add_with_no_new_entries_keeps_the_kept_buffers() -> None:
     keys, values = np.array([1, 5, 9], np.int64), np.array([0.1, 0.5, 0.9], np.float32)
     out = merged_entries((keys, values), (np.empty(0, np.int64), np.empty(0, np.float32)))
     assert out[0] is keys and out[1] is values
+
+
+@pytest.mark.parametrize("n", [0, 1, 5, 199_999, 200_000, 200_001, 450_000])
+def test_a_table_written_run_by_run_is_the_bytes_written_whole(n: int, tmp_path: Path) -> None:
+    """The banded surgery's table writer (`StreamedTable`, #599) writes the bytes
+    `write_exact_table` writes from the whole table, metadata and shard, at every size
+    around the inner chunk (200,000) and with a chunk all fill value, from runs of any
+    length, one of them empty."""
+    from opengwasdb.encoding.codec import write_exact_table
+    from opengwasdb.layouts.hybrid.splice_table import StreamedTable
+    from opengwasdb.store import arrays as store_arrays
+    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    keys = np.arange(n, dtype=np.int64) * 3 + 1
+    values = np.linspace(0.01, 0.99, n, dtype=np.float32)
+    values[200_000:400_000] = 0.0
+    whole = store_arrays.open_group_for_write(tmp_path / "whole.zarr", "w")
+    write_exact_table(EafExceptionTable(index=keys, value=values), whole,
+                      role=ArrayRole.EXCEPTION_TABLE)
+    streamed = store_arrays.open_group_for_write(tmp_path / "streamed.zarr", "w")
+    table = StreamedTable(tmp_path / "streamed.zarr", EafExceptionTable,
+                          ArrayRole.EXCEPTION_TABLE)
+    cuts = sorted({0, n, *np.random.default_rng(n).integers(0, n + 1, size=6).tolist()})
+    for lo, hi in zip([0, *cuts], [*cuts, n], strict=True):
+        table.add(keys[lo:hi], values[lo:hi])
+    table.finish(streamed)
+
+    def files(root: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
+                if p.is_file()}
+
+    assert files(tmp_path / "streamed.zarr") == files(tmp_path / "whole.zarr")
+    assert (n > 0) == (tmp_path / "whole.zarr" / "eaf_exception_index" / "c" / "0").exists()
+
+
+def test_a_table_written_run_by_run_refuses_a_run_out_of_order(tmp_path: Path) -> None:
+    from opengwasdb.layouts.hybrid.splice_table import StreamedTable
+    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    table = StreamedTable(tmp_path, EafExceptionTable, ArrayRole.EXCEPTION_TABLE)
+    table.add(np.array([4, 9]), np.array([0.1, 0.2], np.float32))
+    with pytest.raises(ValueError, match="do not ascend"):
+        table.add(np.array([9, 12]), np.array([0.3, 0.4], np.float32))
+    table.discard()
+    assert not list(tmp_path.iterdir())
 
 
 def test_new_entries_merge_into_the_kept_order() -> None:

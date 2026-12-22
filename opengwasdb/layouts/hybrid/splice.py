@@ -23,7 +23,8 @@ What a drop does, in one staged pass (`splice_release`):
    the identity.
 4. **Stage** a reflinked copy of the source (`store.rewrite.copy_release`), leaving out what is
    rebuilt, and rewrite through the maps (§4): Dense columns code for code
-   (`carry_columns`), exception tables re-keyed (`rekey_flat_table`, `rekey_ordinal_table`),
+   (`splice_dense`, one banded pass on the workers), exception tables re-keyed
+   (`splice_dense.rekey_run` a band's run at a time, `rekey_ordinal_table`),
    Overflow segments (`carry_segments`) and its per-variant baseline (`scatter_onto_axis`), the
    shared axis and its sidecars (`variants.axis.write_variant_axis`), `dense_to_shared`, the
    Rho Matrix re-packed byte for byte, `completion_quality`, `analyses.tsv` and both manifests
@@ -88,9 +89,6 @@ from opengwasdb.completion.ancestry_filter import imputes_every_analysis
 from opengwasdb.encoding.codec import StoreCodec, write_exact_table
 from opengwasdb.layouts.dense.indexed_subsets import (
     VariantList,
-    flat_column,
-    flat_key,
-    flat_row,
     resolve_variant_list,
 )
 from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
@@ -113,7 +111,6 @@ from opengwasdb.layouts.hybrid.splice_add import (
     increment_holds,
     kept_record,
     merge_axes,
-    merged_entries,
     omit_undeclared_policies,
     plan_add,
     recorded_collisions,
@@ -132,9 +129,15 @@ from opengwasdb.layouts.hybrid.splice_cpra import (
     open_splice_references,
     write_cpra_axis,
 )
+from opengwasdb.layouts.hybrid.splice_dense import (
+    PLANE_ROLES,
+    DenseMaps,
+    DenseSurgery,
+    splice_dense,
+)
 from opengwasdb.layouts.hybrid.splice_n import (
-    splice_grid,
     splice_plane,
+    spliced_columns,
     stamp_sample_size_encodings,
 )
 from opengwasdb.layouts.hybrid.splice_reference_n import (
@@ -190,7 +193,7 @@ from opengwasdb.store_reader.guard import (
     ReleaseIdentity,
 )
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
-from opengwasdb.store_reader.layout import ArrayRole, shard_layout
+from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
@@ -1691,77 +1694,6 @@ def _refuse_unmatched_subsets(held: list[str], given: list[str]) -> None:
 # ── the surgery: written for both directions and any Store Encoding (§4, §11) ─
 
 
-def carry_columns(
-    source: Any,
-    group: Any,
-    name: str,
-    columns: np.ndarray,
-    *,
-    chunk: Sequence[int],
-    shard: Sequence[int],
-    first_moved: int = 0,
-    width: int | None = None,
-) -> Any:
-    """Write `source[:, columns]` as `group[name]`, code for code, under the recorded
-    `chunk`/`shard` layout clipped to the new shape, as `validate` judges it (spec §10a).
-
-    Where the staged array already has that layout it is resized in place, and only the
-    shard columns from the one holding `first_moved` on are rewritten: the shards before it
-    stay the reflinked source's bytes. Otherwise a fresh array is written whole. `width`,
-    for an add, is the new column count: the columns after the carried ones are the
-    caller's to write (`splice_add.AddedDense`)."""
-    role = store_arrays.role_for_array_path(name)
-    if role is None:
-        raise SpliceError(f"{name}: no Store array role; splice does not know how to carry it")
-    shape = (int(source.shape[0]), len(columns) if width is None else width)
-    inner = tuple(min(int(c), d) for c, d in zip(chunk, shape, strict=True))
-    shards = shard_layout(
-        role, shape, inner_chunk=inner, dense_shard=(int(shard[0]), int(shard[1]))
-    )
-    target, start = _column_target(source, group, name, role, shape, inner, shards, first_moved)
-    if start >= len(columns):
-        return target
-    lo, hi = int(columns[start]), int(columns[-1]) + 1
-    for r0 in range(0, shape[0], shards[0]):
-        r1 = min(r0 + shards[0], shape[0])
-        band = np.asarray(source[r0:r1, lo:hi])
-        target[r0:r1, start : len(columns)] = band[:, columns[start:] - lo]
-    return target
-
-
-def _column_target(
-    source: Any, group: Any, name: str, role: Any, shape: tuple[int, int],
-    inner: tuple[int, ...], shards: tuple[int, ...], first_moved: int,
-) -> tuple[Any, int]:
-    """The array `carry_columns` writes into, and the first column it must write."""
-    held = group[name] if name in group else None
-    if held is not None and tuple(held.chunks) == inner and tuple(held.shards or ()) == shards:
-        held.resize(shape)
-        return held, first_moved // shards[1] * shards[1]
-    target = store_arrays.create_array(
-        group, name, role, shape=shape, dtype=source.dtype, fill_value=source.fill_value,
-        compressor=store_arrays.compressor_of(source), inner_chunk=inner, shards=shards,
-        overwrite=True,
-    )
-    return target, 0
-
-
-def rekey_flat_table(
-    index: Any, value: Any, n_before: int, analysis_map: IndexMap, n_after: int | None = None
-) -> tuple[np.ndarray, np.ndarray]:
-    """A Dense exact-value table re-keyed: a kept key `v·n + a` becomes `v·n′ + A(a)`, a
-    dropped column's entries leave (spec §6a). `A` is monotone, so the order holds. `n′`
-    is the kept count, or `n_after` where an add appends columns."""
-    n_after = analysis_map.n_after if n_after is None else n_after
-
-    def rekey(old: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        mapped = analysis_map.old_to_new[flat_column(old, n_before)]
-        kept = mapped >= 0
-        return flat_key(flat_row(old[kept], n_before), mapped[kept], n_after), kept
-
-    return _rekeyed(index, value, rekey)
-
-
 def rekey_ordinal_table(
     index: Any, value: Any, offsets: np.ndarray, new_offsets: np.ndarray, analysis_map: IndexMap
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1842,57 +1774,45 @@ def _gather_segments(
 
 
 def _splice_dense(
-    plan: SplicePlan, source: Path, staged: Path, share: ExceptionShare | None = None
-) -> None:
-    """The Dense Component's planes (column surgery), exact-value tables (re-keyed) and
-    per-Analysis arrays (filtered); an add's columns after the kept (`AddedDense`).
-    Per-variant arrays are carried: the Dense axis is fixed by the build's inputs (§2)."""
+    plan: SplicePlan, source: Path, staged: Path, share: ExceptionShare | None = None,
+    n_workers: int = 1,
+) -> DenseSurgery:
+    """The Dense Component's planes (column surgery), `n` grid and exact-value tables
+    (re-keyed), with an add's columns after the kept (`AddedDense`), in one banded pass
+    (`splice_dense`); its per-Analysis arrays filtered. Per-variant arrays are carried: the
+    Dense axis is fixed by the build's inputs (§2)."""
     src = release_arrays(source / "dense")
-    dst = store_arrays.open_group_for_write(staged / "dense" / "data.zarr", "a")
-    layout = json.loads((source / "dense" / "manifest.json").read_text(encoding="utf-8"))
-    recorded = layout["provenance"]["dense"]
-    # The Dense manifest's plan: only it declares the panel's EAF on imputed cells
-    # (`eaf.reference`), which a residual `se` is coded against there.
     added = None if plan.add is None else AddedDense(
         plan.add.path, src, open_store(source / "dense").manifest.encoding, plan.n_kept,
         plan.n_analyses_after, share or ExceptionShare.none(len(plan.added_ids)),
         plan.added_se_coefficients,
     )
+    _carry_dense_others(plan, src, staged, added)
+    analysis_map = plan.analysis_map
+    maps = DenseMaps(analysis_map.kept, analysis_map.old_to_new, analysis_map.n_before,
+                     plan.n_analyses_after)
+    return splice_dense(source, staged, maps, added=added, grid=spliced_columns(plan),
+                        share=share or ExceptionShare.none(len(plan.added_ids)),
+                        n_workers=n_workers)
+
+
+def _carry_dense_others(plan: SplicePlan, src: Any, staged: Path, added: AddedDense | None
+                        ) -> None:
+    """The Dense arrays the pass does not write, carried or filtered (`_carry_other`); an
+    Increment table SOURCE's plan has no place for is refused before the pass begins."""
+    dst = store_arrays.open_group_for_write(staged / "dense" / "data.zarr", "a")
     for name in _dense_arrays(src):
-        array = src[name]
         role = store_arrays.role_for_array_path(name)
-        if role in (ArrayRole.DENSE_STATISTIC_PLANE,
-                    ArrayRole.DENSE_IMPUTED_MASK):
-            target = carry_columns(array, dst, name, plan.analysis_map.kept,
-                                   chunk=recorded["chunk_shape"], shard=recorded["shard_shape"],
-                                   first_moved=plan.analysis_map.first_moved(),
-                                   width=plan.n_analyses_after)
-            if added is not None:
-                added.append(name, target, int(target.shards[0] if target.shards
-                                               else target.chunks[0]))
-        elif name in _EXACT_TABLES:
-            _splice_dense_table(plan, name, src, dst, role, added)
-        else:
-            _carry_other(name, array, role, dst, plan.analysis_map, plan.added_se_coefficients)
-    splice_grid(plan, staged)
+        if name in _EXACT_TABLES and added is not None and name not in added.made:
+            _as_refusal(added.entries, name, 0, 0)
+        if role in PLANE_ROLES or name in _EXACT_TABLES:
+            continue
+        _carry_other(name, src[name], role, dst, plan.analysis_map, plan.added_se_coefficients)
 
 
 def _dense_arrays(src: Any) -> list[str]:
-    """The Dense arrays the loop above writes: all but the `n` grid, which `splice_grid`
-    writes from SOURCE's and an add's grids."""
+    """The Dense arrays besides the `n` grid, which the pass writes with the planes."""
     return sorted(set(src.array_keys()) - {N_GRID_ARRAY})
-
-
-def _splice_dense_table(
-    plan: SplicePlan, name: str, src: Any, dst: Any, role: Any, added: AddedDense | None
-) -> None:
-    """A Dense exact-value table re-keyed onto the spliced grid, with an add's new
-    entries merged in key order."""
-    kept = rekey_flat_table(src[name], src[_value_name(name)], plan.analysis_map.n_before,
-                            plan.analysis_map, n_after=plan.n_analyses_after)
-    keys, values = kept if added is None else merged_entries(
-        kept, _as_refusal(added.entries, name))
-    _write_table(dst, name, keys, values, role)
 
 
 def _value_name(index_name: str) -> str:
@@ -2724,8 +2644,9 @@ def splice_release(
             entry.update(_cpra_lineage(plan, inputs.cpra))
         if defer_proof:
             entry["proof"] = DEFERRED
-        added = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra)
-        post = _post_steps(staged.path, inputs, n_workers, phases)
+        added, dense = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra,
+                                n_workers)
+        post = _post_steps(staged.path, inputs, n_workers, phases, dense)
         _last_lineage(staged.path)
         _require_destination_post_steps(staged.path, inputs)
         proof, verdict = (DEFERRED, DEFERRED) if defer_proof else _proved(
@@ -2867,17 +2788,18 @@ def _validated(release: Path, inputs: PostInputs, n_workers: int) -> dict[str, A
 
 def _surgery(
     plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], phases: _Phases,
-    cpra: CpraSpliceReferences | None,
-) -> dict[str, Any]:
+    cpra: CpraSpliceReferences | None, n_workers: int = 1,
+) -> tuple[dict[str, Any], DenseSurgery]:
     """Copy the source, and rewrite every structure through the maps (§4). Returns each
-    added Analysis's `eaf` exception share and EAF-orientation verdict (§5, §12.3)."""
+    added Analysis's `eaf` exception share and EAF-orientation verdict (§5, §12.3), and
+    what the Dense pass counted."""
     from opengwasdb.layouts.ragged.by_variant import build_variant_index
 
     share = ExceptionShare.none(len(plan.added_ids))
     with phases.phase("copy"):
         copy_release(plan.source, staged, _left_out(plan.source))
     with phases.phase("dense"):
-        _splice_dense(plan, plan.source, staged, share)
+        dense = _splice_dense(plan, plan.source, staged, share, n_workers)
     with phases.phase("overflow"):
         n_overflow = _splice_overflow(plan, plan.source, staged, share)
     with phases.phase("shared_axis"):
@@ -2896,7 +2818,7 @@ def _surgery(
     if plan.rho_overflow_only is not None:
         with phases.phase("rho"):
             _splice_rho(plan, plan.source, staged)
-    return _added_report(plan, share)
+    return _added_report(plan, share), dense
 
 
 def _added_report(plan: SplicePlan, share: ExceptionShare) -> dict[str, Any]:
@@ -2955,9 +2877,11 @@ def _axis_file(entry: Path) -> bool:
 
 
 def _post_steps(
-    staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases
+    staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases, dense: DenseSurgery
 ) -> dict[str, Any]:
-    """Every derived structure rebuilt by its owner, and the post-step counts (§12)."""
+    """Every derived structure rebuilt by its owner, and the post-step counts (§12): the
+    stored associations are the Overflow's and the Dense cells the surgery's pass counted
+    (`DenseSurgery`), never a second decode of the plane."""
     from opengwasdb.clumps import clump_store
     from opengwasdb.overview import write_overview_html
     from opengwasdb.store.top_hit_counts import recount_top_hits
@@ -2981,26 +2905,13 @@ def _post_steps(
         write_overview_html(staged, read_analyses(staged / "analyses.tsv"))
     rows = read_analyses(staged / "analyses.tsv").rows
     counts: dict[str, Any] = {
-        "n_associations": _stored_associations(staged),
+        "n_associations": dense.stored_cells + int(
+            release_arrays(staged)["ragged"].attrs["n_associations"]),
         "n_top_hits": sum(int(r["n_hits_5e8"] or 0) for r in rows),
     }
     if clumped is not None:
         counts.update(n_loci_5e8=clumped.n_loci_5e8, n_unclumped_5e8=clumped.n_unclumped_5e8)
     return counts
-
-
-def _stored_associations(staged: Path) -> int:
-    """The release's stored associations: its Overflow's, and every Dense cell holding a
-    value, observed or imputed."""
-    from ogquery.encoding.planes import DenseZPlane
-
-    group = release_arrays(staged / "dense")
-    plane = DenseZPlane.open(group, open_store(staged / "dense").manifest.encoding)
-    n_rows, rows = plane.shape[0], int(group["z"].shards[0] or 1)
-    dense = sum(int(np.isfinite(plane.band(r0, min(r0 + rows, n_rows))).sum())
-                for r0 in range(0, n_rows, rows))
-    ragged = release_arrays(staged)["ragged"]
-    return dense + int(ragged.attrs["n_associations"])
 
 
 __all__ = [
@@ -3013,7 +2924,6 @@ __all__ = [
     "SpliceRequest",
     "SpliceRun",
     "SubsetInput",
-    "carry_columns",
     "carry_segments",
     "kept_offsets",
     "kept_pairs",
@@ -3023,7 +2933,6 @@ __all__ = [
     "prove_staged",
     "spliced_spaces",
     "refuse_post_inputs",
-    "rekey_flat_table",
     "rekey_ordinal_table",
     "splice_release",
 ]

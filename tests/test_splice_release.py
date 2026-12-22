@@ -1012,9 +1012,9 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
 ) -> None:
     """A Dense exception table re-keyed with the wrong values, and the Overflow baseline
     left on the old axis: the proof names both, and the staging directory goes."""
-    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.layouts.hybrid import splice, splice_dense
 
-    real = splice.rekey_flat_table
+    real = splice_dense.rekey_run
 
     def doubled(*args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
         keys, values = real(*args, **kwargs)
@@ -1024,7 +1024,7 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
                 fill: Any = np.nan) -> np.ndarray:
         return values[:n_after].copy()
 
-    monkeypatch.setattr(splice, "rekey_flat_table", doubled)
+    monkeypatch.setattr(splice_dense, "rekey_run", doubled)
     monkeypatch.setattr(splice, "scatter_onto_axis", unmoved)
     _without_the_answer_proof(monkeypatch)
     with pytest.raises(SpliceProofError) as refused:
