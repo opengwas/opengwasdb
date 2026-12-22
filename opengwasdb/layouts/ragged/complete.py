@@ -80,7 +80,7 @@ from opengwasdb.completion.naming import (
     resume_completion_dbsnp,
 )
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
-from opengwasdb.completion.parallel import run_block_tasks
+from opengwasdb.completion.parallel import block_bytes, run_block_tasks
 from opengwasdb.completion.prepared_panel import (
     cpra_reference_eaf,
     prepared_block_path,
@@ -200,6 +200,8 @@ class _BlockTask:
     #: The inventory the gate verified, which a block read in the worker loads with; a
     #: prepared block was keyed with it in the planner.
     panel: OpenedPanel | None = None
+    #: The block's panel rows, by which the pool charges its memory (`block_bytes`).
+    rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -1182,13 +1184,17 @@ def _run_pending_blocks(
                     ),
                     scoring=plan.block_scoring(block_id),
                     panel=plan.panel if plan.prepared_dir is None else None,
+                    rows=len(plan.block_canonical_alids.get(block_id, ())),
                 )
             )
 
     if pending:
         print(f"  {n_existing:,} blocks already checkpointed, {len(pending):,} remaining")
 
-    run_block_tasks(pending, n_workers, _run_block)
+    run_block_tasks(
+        pending, n_workers, _run_block,
+        task_bytes=lambda task: block_bytes(task.rows, len(task.analysis_indices)),
+    )
 
 
 #: Fill records one Analysis batch's shard aims to hold: 2**28 records is 4 GiB,

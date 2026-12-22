@@ -63,3 +63,11 @@
   The fallback read of each Analysis's largest stored N over a Ragged release's `n` plane
   ran serially, a million cells at a time; it is now a banded pass, the parent taking
   the larger of each band's.
+- **A completion command runs on every usable CPU unless given `--n-workers`, and its LD
+  blocks run while they fit memory (#599).** `complete-dense`, `complete-ragged`,
+  `complete-hybrid` and their resumes defaulted to one worker. They now ask for
+  `usable_cpus()`, and each pool is capped by memory. The LD block pool was uncapped. It
+  now charges each block 256 MiB + 100 B a cell (rows × Analyses read; 71 B measured,
+  84.5 B at most, over 96 real OGS-00011 blocks) and runs the largest first. A block
+  starts only while every running block, and each worker's fork floor, fits a quarter
+  of available memory beside the parent. Checkpoints are unchanged.

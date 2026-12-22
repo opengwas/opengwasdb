@@ -125,7 +125,7 @@ from opengwasdb.completion.naming import (
     resume_completion_dbsnp,
 )
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
-from opengwasdb.completion.parallel import run_block_tasks
+from opengwasdb.completion.parallel import block_bytes, run_block_tasks
 from opengwasdb.completion.prepared_panel import (
     cpra_blocks,
     cpra_reference_eaf,
@@ -319,6 +319,8 @@ class _BlockTask:
     #: The source as an inline pass opened it for all its blocks (`_OpenedSource`); None
     #: for a block that opens its own, as each a pool's worker runs does.
     source: _OpenedSource | None = field(default=None, compare=False, repr=False)
+    #: The block's panel rows, by which the pool charges its memory (`block_bytes`).
+    rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -893,6 +895,8 @@ class _UnionAxis:
     dbsnp: dict[str, Any] | None = None
     #: The inventory the gate verified, which every block is loaded with.
     panel: OpenedPanel | None = None
+    #: Per block's TSV, its panel rows, by which the block pool charges its memory.
+    block_rows: dict[Path, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -968,6 +972,8 @@ class _Panel:
     placement: dict[str, dict[str, object]]
     #: Per block's TSV, how this read placed its rows (`BlockPlacement`).
     blocks: dict[Path, BlockPlacement]
+    #: Per block's TSV, its panel rows.
+    rows: dict[Path, int]
 
 
 class _CpraPanel(NamedTuple):
@@ -1000,6 +1006,7 @@ def _enumerate_panel(
     tsv_paths: list[Path] = []
     panel_alids: set[str] = set()
     ceded: dict[Path, frozenset[str]] = {}
+    rows: dict[Path, int] = {}
     placement = PanelPlacement(cpra=prepared is not None)
     with (
         nullcontext() if prepared is None else open_panel_indel_reference(ld_dir / ancestry)
@@ -1007,6 +1014,7 @@ def _enumerate_panel(
         for blocks in _blocks_by_chromosome(ld_dir, ancestry, prepared, indel_reference, opened):
             for block in blocks:
                 tsv_paths.append(block.tsv_path)
+                rows[block.tsv_path] = len(block.alids)
                 panel_alids.update(alid for alid in block.alids if alid is not None)
                 placement.add(block)
             at_end = ceded_at_end(blocks)
@@ -1020,7 +1028,7 @@ def _enumerate_panel(
         f"{sum(map(len, ceded.values())):,} at an endpoint two blocks share"
     )
     placement.log(ld_dir, ancestry)
-    return _Panel(tsv_paths, panel_alids, ceded, record, placement.blocks)
+    return _Panel(tsv_paths, panel_alids, ceded, record, placement.blocks, rows)
 
 
 def _union_variant_table(
@@ -1178,6 +1186,7 @@ def _build_union_axis(
         prepared_dir=None if prepared is None else prepared.directory,
         dbsnp=dbsnp,
         panel=opened,
+        block_rows=panel.rows,
     )
 
 
@@ -1247,7 +1256,11 @@ def _complete_pending_blocks(
     pending, n_existing = _pending_tasks(axis, src, blocks_dir, options, scoring)
     if pending:
         print(f"  {n_existing:,} blocks already checkpointed, {len(pending):,} remaining")
-    run_block_tasks(_opened_inline(pending, src, options.n_workers), options.n_workers, _run_block)
+    run_block_tasks(
+        _opened_inline(pending, src, options.n_workers), options.n_workers, _run_block,
+        # A worker reads every Analysis's cells at its block's rows, whichever it completes.
+        task_bytes=lambda task: block_bytes(task.rows, axis.n_analyses),
+    )
     return blocks_dir
 
 
@@ -1279,6 +1292,7 @@ def _pending_tasks(
                     ),
                     scoring=None if scoring is None else scoring.block(block_id),
                     panel=axis.panel if axis.prepared_dir is None else None,
+                    rows=axis.block_rows.get(tsv_path, 0),
                 )
             )
 

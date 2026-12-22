@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import Future, as_completed
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, as_completed, wait
 from typing import Any
 
 from opengwasdb.build.ordered_pool import single_threaded_fork_pool
 from opengwasdb.completion.checkpoint import PanelWorkerOutcomesUnknown
+from opengwasdb.encoding import memory
 from opengwasdb.encoding.timing import log_progress
 from opengwasdb.model.ld_panel_files import (
     PanelInputChanged,
@@ -29,6 +31,21 @@ from opengwasdb.model.ld_panel_files import (
 log = logging.getLogger(__name__)
 
 
+#: What an LD block's worker holds beside its fork, a cell of the block (its panel rows by
+#: the Analyses it completes): its observed Z, SE and N read as `float64` rows, the
+#: decode they came from, and its fills. Fitted to the peak RSS over the fork of 96 real
+#: OGS-00011 blocks (6,000 to 35,000 rows by 3,317 Analyses, 48 workers, #599 round 3):
+#: 71 bytes a cell, 84.5 at most; set at 100, with a fixed 256 MiB.
+BLOCK_BYTES_PER_CELL = 100
+BLOCK_FIXED_BYTES = 256 * 1024**2
+
+
+def block_bytes(rows: int, n_analyses: int) -> int:
+    """What one LD block's worker holds, beside its fork's floor, completing ``rows`` panel
+    rows for ``n_analyses`` Analyses."""
+    return BLOCK_FIXED_BYTES + BLOCK_BYTES_PER_CELL * int(rows) * int(n_analyses)
+
+
 def run_block_tasks(
     pending: list[Any],
     n_workers: int,
@@ -36,6 +53,7 @@ def run_block_tasks(
     *,
     noun: str = "blocks",
     every: int = 200,
+    task_bytes: Callable[[Any], int] | None = None,
 ) -> None:
     """Run completion block tasks over a process pool, or serially when
     ``n_workers <= 1``, propagating worker errors and logging progress, with an
@@ -44,32 +62,108 @@ def run_block_tasks(
     dense and ragged completion drivers, which differ only in what
     ``run_block`` does.
 
+    With ``task_bytes`` (what a task's worker holds, `block_bytes`), the pool is capped by
+    memory (#599 round 3): it forks as many of ``n_workers`` as the phase's budget holds at
+    the median task, and runs a task only while every running task, and every worker's
+    fork floor, fits the budget beside the parent; a task larger than the room runs alone.
+    The largest tasks start first, so the longest block is not the last. Each task writes
+    its own checkpoint, so the order changes nothing written.
+
     The ETA extrapolates the mean time per block so far; blocks differ in size,
     so it is a guide, not a promise."""
     total = len(pending)
     started = time.monotonic()
     label = f"LD {noun}"
+    sizes: list[int] | None = None
+    if task_bytes is not None:
+        by_size = sorted(((int(task_bytes(task)), task) for task in pending),
+                         key=lambda sized: -sized[0])
+        sizes, pending = [size for size, _ in by_size], [task for _, task in by_size]
+    room, n_workers = _block_room(n_workers, sizes, label)
     if n_workers <= 1:
         for i, task in enumerate(pending):
             run_block(task)
             log_progress(log, label, i + 1, total, started, every=every)
-    else:
-        # BLAS and OpenMP on one thread a worker, set before the workers fork
-        # (`single_threaded_fork_pool` says why not in each worker): one block
-        # a worker gives process-level parallelism that scales with n_workers.
-        futures: list[Future[Any]] = []
-        try:
-            with single_threaded_fork_pool(n_workers) as pool:
+        return
+    # BLAS and OpenMP on one thread a worker, set before the workers fork
+    # (`single_threaded_fork_pool` says why not in each worker): one block
+    # a worker gives process-level parallelism that scales with n_workers.
+    futures: list[Future[Any]] = []
+    try:
+        with single_threaded_fork_pool(n_workers) as pool:
+            def progress(done: int) -> None:
+                log_progress(log, label, done, total, started, every=every)
+
+            if room is None:
                 futures.extend(pool.submit(run_block, task) for task in pending)
                 for i, fut in enumerate(as_completed(futures)):
                     fut.result()  # propagate worker errors; result is on disk
-                    log_progress(log, label, i + 1, total, started, every=every)
-        except PanelInputChanged:
-            raise
-        except (Exception, KeyboardInterrupt):
-            if bound_panel_version() is not None:
-                _check_panel_worker_outcomes(futures)
-            raise
+                    progress(i + 1)
+            else:
+                _submit_within(pool, pending, sizes, room, n_workers, run_block, futures,
+                               progress)
+    except PanelInputChanged:
+        raise
+    except (Exception, KeyboardInterrupt):
+        if bound_panel_version() is not None:
+            _check_panel_worker_outcomes(futures)
+        raise
+
+
+def _block_room(
+    n_workers: int, sizes: list[int] | None, label: str
+) -> tuple[int | None, int]:
+    """The bytes the running tasks may hold (None: uncapped) and the workers to fork: as
+    many of ``n_workers`` as the budget beside the parent holds at the median task's size
+    and a fork's floor each (`encoding.memory`), never more than there are tasks."""
+    if sizes is None or n_workers <= 1 or not sizes:
+        return None, n_workers if sizes is None else min(n_workers, max(len(sizes), 1))
+    budget = memory.memory_budget_bytes(memory.available_memory_bytes())
+    if budget is None:
+        log.warning("%s: cannot read %s, so no memory budget; running on one worker",
+                    label, memory.MEMINFO)
+        return None, 1
+    room = budget - memory.resident_bytes()
+    median = sorted(sizes)[len(sizes) // 2]
+    workers = max(1, min(n_workers, len(sizes),
+                         max(room, 0) // (memory.FORK_FLOOR_BYTES + median)))
+    log.info(
+        "%s: %d of %d worker(s); a task holds %d to %d MiB (median %d) beside a %d MiB fork "
+        "floor, run while they fit %d MiB beside the parent",
+        label, workers, n_workers, sizes[-1] >> 20, sizes[0] >> 20, median >> 20,
+        memory.FORK_FLOOR_BYTES >> 20, max(room, 0) >> 20,
+    )
+    return room - workers * memory.FORK_FLOOR_BYTES, workers
+
+
+def _submit_within(
+    pool: Any, pending: list[Any], sizes: list[int] | None, room: int,
+    n_workers: int, run_block: Any, futures: list[Future[Any]],
+    progress: Callable[[int], None],
+) -> None:
+    """Submit each task once the running ones leave it ``room`` and a worker, and take each
+    result as it completes, propagating a worker's error."""
+    running: dict[Future[Any], int] = {}
+    held = done = 0
+
+    def take(finished: set[Future[Any]]) -> None:
+        nonlocal held, done
+        for future in finished:
+            future.result()  # propagate worker errors; result is on disk
+            held -= running.pop(future)
+            done += 1
+            progress(done)
+
+    for i, task in enumerate(pending):
+        size = 0 if sizes is None else sizes[i]
+        while running and (held + size > room or len(running) >= n_workers):
+            take(wait(running, return_when=FIRST_COMPLETED).done)
+        future = pool.submit(run_block, task)
+        futures.append(future)
+        running[future] = size
+        held += size
+    while running:
+        take(wait(running, return_when=FIRST_COMPLETED).done)
 
 
 def _check_panel_worker_outcomes(futures: list[Future[Any]]) -> None:
