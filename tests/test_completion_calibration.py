@@ -527,14 +527,14 @@ def _assert_overflow_shares_read_each_plane_once(
         assert times_read(counts, group[name]) == 1, (name, times_read(counts, group[name]))
     assert times_read(counts, group["eaf_baseline"]) <= parts
     assert sum(built) <= total, f"{sum(built)} positions built for {total} cells"
-    owner = sequence_floors(CsrReader.open(release, requires_mask=False), ids)
+    owner = sequence_floors(functools.partial(CsrReader.open, release, requires_mask=False), ids)
     assert functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares]) == owner
     largest = functools.reduce(larger_sample_sizes, [s.largest for s in shares])
     assert largest == sequence_largest_sample_sizes(release) and largest, "fixture: N"
     partial = Path(shutil.copytree(release, tmp_path / "partial-se.opengwasdb"))
     zarr.open_group(str(partial / "data.zarr" / "ragged"), mode="r+")["se"][0] = np.nan
     with pytest.raises(InvalidAssociations, match="partial"):
-        sequence_floors(CsrReader.open(partial, requires_mask=False), ids)
+        sequence_floors(functools.partial(CsrReader.open, partial, requires_mask=False), ids)
     with pytest.raises(InvalidAssociations, match="partial"):
         for k in range(parts):
             driver._overflow_share(str(partial), tuple(ids), True, k, parts)
@@ -677,7 +677,7 @@ def _assert_overflow_reduced_by_analysis_span(
         held = analysis[: len(analysis) // 2] if name == "add_codes" else analysis
         assert len(np.unique(held)) == len(held), f"{name}: per cell, not per Analysis: {held}"
     assert in_pass == dict.fromkeys(in_pass, 1.0), f"the exception table, by share: {in_pass}"
-    owner = sequence_floors(CsrReader.open(wide, requires_mask=False), ids)
+    owner = sequence_floors(functools.partial(CsrReader.open, wide, requires_mask=False), ids)
     assert functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares]) == owner
     assert functools.reduce(larger_sample_sizes, [s.largest for s in shares]) == (
         sequence_largest_sample_sizes(wide))
@@ -760,7 +760,8 @@ def _assert_overflow_se_indexed_by_span(
         assert np.array_equal(np.concatenate(given), owner if kind == "int8_residual"
                               else owner[:0]), kind
         assert functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares]) == (
-            sequence_floors(CsrReader.open(root, requires_mask=False), ids)), kind
+            sequence_floors(functools.partial(CsrReader.open, root, requires_mask=False), ids)
+        ), kind
 
 
 def _assert_derives_production_s_floors(
