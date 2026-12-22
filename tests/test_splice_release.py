@@ -11,6 +11,7 @@ is a literal; none comes from splice's code.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 from pathlib import Path
@@ -685,19 +686,62 @@ def test_the_cell_proof_reads_each_plane_once_across_workers(
         for table in ("z_overflow_index", "se_exception_index"):
             if (release / "dense" / "data.zarr" / table).exists():
                 assert reads.times(release, f"dense/data.zarr/{table}") <= 2.0, table
-        assert len(reads.processes(release, "data.zarr/ragged/z")) == 2, release
+        # Two workers read the windows; the parent, the chunks two windows share.
+        assert len(reads.processes(release, "data.zarr/ragged/z") - {os.getpid()}) == 2, release
         # The per-variant baseline and the exception table: each chunk once, for the pass.
         for table in _PER_VARIANT:
             counts = reads.chunk_reads(release, f"data.zarr/ragged/{table}")
             assert set(counts.values()) == {1}, (release, table, counts)
         # The windows are whole chunks of the spliced rows, so each of its chunks is read
-        # once; SOURCE's rows a window maps to may end inside a chunk the next window
-        # reads again: at most one chunk a boundary, of every plane (`variant_index` too).
+        # once; SOURCE's rows two windows map to may share a chunk, which the parent reads
+        # once and hands to both: every chunk once, of every plane (`variant_index` too).
         for plane in (p for p in overflow if (release / p).exists()):
             counts = reads.chunk_reads(release, plane)
-            again = [chunk for chunk, n in counts.items() if n > 1]
-            assert counts and max(counts.values()) <= 2, (release, plane, counts)
-            assert len(again) <= (0 if release == got else windows - 1), (release, plane)
+            assert counts and set(counts.values()) == {1}, (release, plane, counts)
+    assert windows > 2
+
+
+def test_the_overflow_proof_reads_only_the_chunks_kept_rows_touch(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`c` dropped between `b` and `d`: a window of the spliced rows maps across `c`'s
+    segment of SOURCE. It reads only the chunk-aligned runs its kept rows touch, each chunk
+    once across windows and workers, never a chunk of `c`'s alone, and no window decodes
+    more SOURCE rows than `SPAN_ROWS` (#599 review 2: on OGS-00011 one 4M-row window
+    decoded 65.0M SOURCE rows across dropped Analyses)."""
+    from opengwasdb.layouts.hybrid import splice_overflow
+
+    _without_the_answer_proof(monkeypatch)
+    out = tmp_path / "spliced.opengwasdb"
+    with answer_proof_stood_down():
+        splice_release(splice_seed, out, drop=["c"], ld_stores=EUR,
+                       indexed_subsets=_subsets(splice_seed))
+    source = _sharded(splice_seed, tmp_path / "source")
+    got = _sharded(out, tmp_path / "got")
+    plan = plan_splice(source, drop=["c"])
+    _bands_of(monkeypatch, 100)
+    # Windows of 400 rows: the one from 800 holds `b`'s last rows and `d`'s first, which
+    # SOURCE holds 599 rows of `c` apart.
+    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", 400)
+    offsets = np.asarray(zarr.open_array(str(source / "data.zarr" / "ragged" / "offsets"))[:])
+    kept = np.flatnonzero(plan.analysis_map.old_to_new >= 0)
+    touched = {(chunk,) for k in kept.tolist() if offsets[k + 1] > offsets[k]
+               for chunk in range(offsets[k] // 8, (offsets[k + 1] - 1) // 8 + 1)}
+    dropped = list(plan.analysis_ids).index("c")
+    alone = set(range(-(-offsets[dropped] // 8), offsets[dropped + 1] // 8))
+    assert len(alone) >= 2 and 0 < dropped < len(offsets) - 2, "c's own chunks, between"
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        prove_splice(plan, got, _identity(got), n_workers=2)
+    for plane in (p for p in (f"data.zarr/ragged/{p}" for p in OVERFLOW)
+                  if (source / p).exists()):
+        assert reads.chunk_reads(source, plane) == dict.fromkeys(touched, 1), plane
+    for plane in (p for p in (f"data.zarr/ragged/{p}" for p in OVERFLOW) if (got / p).exists()):
+        assert set(reads.chunk_reads(got, plane).values()) == {1}, plane
+    # No window decodes more SOURCE rows than the bound, whatever it spans.
+    work = splice_overflow._OverflowWork.of(plan, got)
+    windows = work.layout.windows()
+    assert len(windows) > 2
+    assert max(work.layout.input_rows(a, b) for a, b in windows) <= splice_overflow.SPAN_ROWS
 
 
 def test_the_parallel_cell_proof_names_each_difference_the_serial_one_does(

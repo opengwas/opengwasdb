@@ -26,7 +26,7 @@ import numpy as np
 import pytest
 import zarr
 from clump_stores import LD_STORE, panel_rows
-from read_counts import counted_reads, rechunked
+from read_counts import OVERFLOW, counted_reads, rechunked
 from splice_increments import (
     FLIPPED,
     I_ONLY,
@@ -41,7 +41,7 @@ from typer.testing import CliRunner
 from opengwasdb.build.eaf_orientation import EafOrientationError
 from opengwasdb.cli.main import app
 from opengwasdb.encoding import banding
-from opengwasdb.layouts.hybrid import splice, splice_add, splice_proof
+from opengwasdb.layouts.hybrid import splice, splice_add, splice_overflow, splice_proof
 from opengwasdb.layouts.hybrid.increment import PINNED, PinError
 from opengwasdb.layouts.hybrid.splice import (
     SpliceError,
@@ -923,6 +923,10 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
     tables = ("eaf_exception_index", "eaf_exception_value")
     for release in copies.values():
         rechunked(release, (32,), (8,), planes=tables)
+        # Its Overflow, in chunks of 8 rows: the spliced release's first added row (1,797)
+        # falls inside one, and the Increment's rows two windows map to share some.
+        rechunked(release, (32,), (8,), planes=(*OVERFLOW, *tables),
+                  group_path="data.zarr/ragged")
     held = {name: _stored(release, tables[0]) for name, release in copies.items()}
     assert held["spliced"] >= 4 * 8 and held["source"] >= 2 * 8, held
     assert plan.add is not None
@@ -932,6 +936,7 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
     monkeypatch.setattr(splice_proof, "_prove_names", lambda *_args: iter(()))
     monkeypatch.setattr(splice_proof, "_prove_rho", lambda *_args: iter(()))
     monkeypatch.setattr(banding, "DECODED_BAND_BYTES", banding.BYTES_PER_CELL * 7 * 100)
+    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", 400)
     manifest = _manifest(copies["spliced"])
     identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
     looked_up = _counted_eaf_lookups(monkeypatch, tmp_path / "looked-up")
@@ -955,6 +960,28 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
             chunks = -(-_stored(release, table) // 8)
             assert reads.chunk_reads(release, f"dense/data.zarr/{table}") == {
                 (c,): 1 for c in range(chunks)}, (release, table)
+    # The Overflow: the spliced release's chunk holding the first added row is read once,
+    # by the window holding kept rows and added ones both; a chunk of the Increment (or
+    # SOURCE) two windows map to is read once, by the parent, and handed to both. Every
+    # chunk SOURCE's kept segments touch, and the Increment's and spliced release's every
+    # chunk, once; SOURCE's dropped `a` alone, never (#599 review 2: 1.0507 times the
+    # stored `variant_index` on OGS-00011, from 1,019 Increment chunk reads of 970).
+    offsets = np.asarray(zarr.open_array(
+        str(copies["source"] / "data.zarr" / "ragged" / "offsets"))[:])
+    first_kept = int(offsets[1])
+    assert first_kept % 8 and int(_offsets(copies["spliced"])[3]) % 8, "cuts inside chunks"
+    for name, release in copies.items():
+        for plane in (f"data.zarr/ragged/{p}" for p in OVERFLOW):
+            if not (release / plane).exists():
+                continue
+            rows = int(zarr.open_array(str(release / plane)).shape[0])
+            first = first_kept // 8 if name == "source" else 0
+            assert reads.chunk_reads(release, plane) == {
+                (c,): 1 for c in range(first, -(-rows // 8))}, (name, plane)
+
+
+def _offsets(release: Path) -> np.ndarray:
+    return np.asarray(zarr.open_array(str(release / "data.zarr" / "ragged" / "offsets"))[:])
 
 
 def _counted_eaf_lookups(monkeypatch: pytest.MonkeyPatch, where: Path) -> Any:
