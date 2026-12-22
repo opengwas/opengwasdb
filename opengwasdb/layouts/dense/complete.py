@@ -199,6 +199,7 @@ from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
 from opengwasdb.store.arrays import (
     R2_PRED,
     SE_EXACT,
+    banded_reads,
     completed_mask_plane,
     compressor,
     create_array,
@@ -2617,11 +2618,15 @@ def _filled_below_floor(
 
 def _complete_unit(plan: _BandPlan, unit: int) -> _BandOutcome:
     """One unit of the write's pool: a band, or with ``plan.parts`` one part of a band
-    (``unit`` is ``band * len(parts) + part``)."""
-    if not plan.parts:
-        return _complete_band(plan, unit)
-    band, part = divmod(unit, len(plan.parts))
-    return _complete_band(plan, band, plan.parts[part])
+    (``unit`` is ``band * len(parts) + part``). Its reads are a banded pass's
+    (`banded_reads`): a part's chunks lie between other parts' in their shards, and zarr's
+    default reads those too, coalescing across the gap (#599 review round 4: 35.7 MB of a
+    part's EAF where its own chunks are 20.0 MB)."""
+    with banded_reads():
+        if not plan.parts:
+            return _complete_band(plan, unit)
+        band, part = divmod(unit, len(plan.parts))
+        return _complete_band(plan, band, plan.parts[part])
 
 
 def _failed_and_skipped(

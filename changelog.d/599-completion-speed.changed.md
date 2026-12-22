@@ -206,3 +206,7 @@
   on the EUR panel. Both resume paths, the one that runs the pass and the one that only
   checks its inputs before publication, now hold the checkpoint's panel digest, lineage
   and read state to the panel the preflight gated and the inputs it bound.
+- **A band's parts read their source as a banded pass does (#599 round 6).** A part's
+  chunks lie between other parts' chunks in their shards, and zarr's default coalescing
+  read those as well. Each band unit now runs under `banded_reads`, so a shard's byte
+  ranges are read one by one.

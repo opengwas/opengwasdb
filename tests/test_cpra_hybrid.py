@@ -1222,11 +1222,26 @@ def test_a_hybrid_completion_writes_the_same_release_whatever_its_column_parts(
     monkeypatch.setattr(dense_complete, "_write_part", spied)
     reads = tmp_path / "fill-reads.tsv"
     _count_fill_reads(monkeypatch, dense_complete, reads)
+    gaps = tmp_path / "read-gaps.txt"
+    seed = dense_complete._seed_band
+
+    def seeded(plan: Any, r0: int, r1: int, part: Any) -> Any:
+        with open(gaps, "a", encoding="utf-8") as fh:  # a file: the parts run in workers
+            fh.write(f"{zarr.config.get('array.sharding_coalesce_max_gap_bytes')}\n")
+        return seed(plan, r0, r1, part)
+
+    monkeypatch.setattr(dense_complete, "_seed_band", seeded)
     split = tmp_path / "split"
     done = CliRunner().invoke(
         app, [*_complete_hybrid_args(src, split, panel, study), "--n-workers", "3"])
     assert done.exit_code == 0, (done.output, done.exception)
     _same_hybrid_release(straight, split)
+    # Review round 4: a part reads its source cells as a banded pass does, a shard's byte
+    # ranges one by one, never coalesced across its other parts' chunks between them.
+    from opengwasdb.store.arrays import BAND_COALESCE_GAP_BYTES
+
+    seen = gaps.read_text(encoding="utf-8").split()
+    assert seen and set(seen) == {str(BAND_COALESCE_GAP_BYTES)}, seen
     # Review round 3: each part reads its own Analyses' fills, not its band's every fill.
     # The merge routes them by band and column shard, so each fill file is read once, by
     # the part whose columns hold every record in it.
