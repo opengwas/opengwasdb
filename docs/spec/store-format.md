@@ -5600,7 +5600,10 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   `--n-workers N` sizes every banded pass of the run, planning's count of the dropped
   Analyses' failures, the Dense cell proof's one pass over SOURCE's, the Increment's and
   the spliced grids, the Overflow cell proof's windows of whole chunks of the spliced
-  rows, the answer proof's walks (each release asked its question set, two or four, at once
+  rows (each chunk of each Overflow plane of SOURCE, the Increment and the spliced
+  release read at most once, and only SOURCE's chunks its kept segments touch: on
+  OGS-00011 4,408, 970 and 3,480 chunks, each once, in 37.7 s at 32 workers), the answer
+  proof's walks (each release asked its question set, two or four, at once
   where memory holds them, else one at a time), and `validate`'s scan, each capped by a quarter of available
   memory; without it, a splice uses every CPU it may run on (#599). The answer is the same
   at any size.

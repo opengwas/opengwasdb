@@ -900,16 +900,34 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
    and every comparison takes it from there: the kept planes, the added planes, the mask
    and the kept `n` grid columns. Each grid's EAF exception table is streamed once, in row
    order, by the parent (validation's `TablePages`), and each band is handed its run of
-   it; the decode and the added check look up that run, not the table. A difference is
-   still named by the first cell of each plane in each stored shard of rows. The Overflow
-   part reads windows of whole inner chunks of the spliced rows (a long Analysis split
-   across them) on the same pool: each spliced chunk once, and the SOURCE or Increment
-   rows a window maps to once, a chunk read again only where a window boundary falls
-   inside it (one chunk a window, at most 5% at OGS-00011's 200,000-row chunks and
-   4,000,000-row windows). The per-variant `eaf_baseline` is read once by the parent and
+   it; the decode looks each excepted cell up once in that run, and the added check takes
+   the values the decode resolved, never looking a key up again (a staged OGS-00011 band
+   had resolved its 1,750 keys twice, kept columns included). A difference is still named
+   by the first cell of each plane in each stored shard of rows. The Overflow part reads
+   windows of whole inner chunks of the spliced rows on the same pool. A long Analysis is
+   split across windows, and a window may hold kept rows and added ones both, so no
+   spliced chunk is read by two. A window reads the SOURCE and Increment rows it compares
+   as runs: each Analysis's rows one, those sharing a chunk one. It never reads a chunk
+   that only a dropped Analysis's segment holds, and a window that would decode more than
+   4,000,000 input rows is halved (one OGS-00011 window had decoded 65.0M SOURCE rows
+   across dropped Analyses). A chunk of SOURCE or the Increment that two windows read is
+   read once, by the parent, before the workers fork, and inherited. Measured on OGS-00011
+   at 32 workers (22 Dec 2026, counted per chunk; 245 windows):
+   - the spliced release's 4,408 chunks of each plane, each once (before: the chunk at the
+     first added row twice);
+   - the Increment's 970, each once (before: 1,019 reads, 1.0507 times its stored
+     `variant_index`);
+   - SOURCE's 3,480 chunks that its kept segments touch, each once: 0.7957 times its
+     stored `variant_index` (before: all 4,408, 1.0391 times).
+
+   The Overflow proof took 37.7 s, against 47.4 s for the code before run back to back
+   on the same host. The Dense proof took 12 min 37 s to 15 min 37 s by host load
+   (21 Dec). The per-variant `eaf_baseline` is read once by the parent and
    inherited, the exception tables are streamed as the Dense one is, and the exact-`eaf`
    check of the added rows runs in the windows that read them. Differences are gathered
-   per Analysis and named as before, in the same order. The answer proof's walks (two, or
+   per Analysis and named as before, in the same order. An error a band or a walk raises
+   in a worker reaches the parent as raised: its type, message and attributes (ogquery's
+   `InvalidAssociations` names the variant and Analysis), noted with the band or walk. The answer proof's walks (two, or
    four for an add) are independent Store Reader walks, each building its own question set:
    in forked workers at once where memory holds them, else one at a time in the process.
    A walk is not banded: on OGS-00011 one held ~78 GB walking and 150 GB handing its
