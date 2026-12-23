@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import select
+import shutil
 import stat
 import threading
 import time
@@ -3627,6 +3628,52 @@ def _assert_chromosomes_prepared_in_workers(store: Any, tmp_path: Path) -> None:
     _assert_contracts_checked_in_workers(store, tmp_path)
 
 
+def _assert_panel_hashed_once_across_commands(
+    store: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each command opens the harness, and with it the panel's gate. Kept in
+    ``panel_digests``, the panel's verified digest is reused: the first command hashes every
+    input, the next none, with the same digest. A file rewritten since, its bytes the same,
+    refuses the panel, naming it, and nothing is hashed or reused; once its record is
+    removed, the panel is verified afresh. The final review: each command rehashed the EUR
+    panel, 843 GB and about 206 s a command."""
+    import dataclasses
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.completion import ld_panel
+
+    panel = Path(shutil.copytree(store.ld_dir, tmp_path / "hashed-once-panel"))
+    hashed: list[Path] = []
+    real = ld_panel._sha256
+
+    def counted(path: Path) -> str:
+        hashed.append(path)
+        return real(path)
+
+    monkeypatch.setattr(ld_panel, "_sha256", counted)
+
+    def command(digests: Path | None) -> tuple[str, int]:
+        hashed.clear()
+        at = dataclasses.replace(store, ld_dir=panel, panel_digests=digests)
+        with driver.open_harness(at) as harness:
+            return harness.bound.opened.digest, len(hashed)
+
+    digest, every = command(None)
+    assert every > 1 and command(None) == (digest, every), "fixture: unkept, each hashes all"
+    kept = tmp_path / "panel-digests"
+    assert command(kept) == (digest, every)
+    (record,) = kept.iterdir()
+    assert command(kept) == (digest, 0)
+    table = sorted((panel / "EUR" / "1").glob("*.tsv"))[0]
+    table.write_bytes(table.read_bytes())
+    hashed.clear()
+    with pytest.raises(ld_panel.CpraPanelError, match=f"{table.name} rewritten"):
+        command(kept)
+    assert hashed == []
+    record.unlink()
+    assert command(kept) == (digest, every)
+
+
 def _assert_contracts_checked_in_workers(store: Any, tmp_path: Path) -> None:
     """A CPRA-native panel's block contracts are checked across the workers by their owner
     (`ld_panel._require_contract`), never in the parent, each against the table its
@@ -3828,6 +3875,7 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
     _assert_peaks_split_and_read_z_alone(store, rule, protocol, tmp_path, monkeypatch)
     _assert_each_cell_read_once(store, tmp_path, monkeypatch)
     _assert_chromosomes_prepared_in_workers(store, tmp_path)
+    _assert_panel_hashed_once_across_commands(store, tmp_path, monkeypatch)
     with driver.open_harness(store) as harness:
         entry = driver.make_plan_store(harness, rule, protocol, 1)
         assert entry["frozen"]["lown"]["observed_maf_floor"] is not None, "fixture: a floor"

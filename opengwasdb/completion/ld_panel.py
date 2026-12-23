@@ -1133,17 +1133,30 @@ class BoundPanel:
 
 def bound_cpra_panel(
     ld_dir: str | Path, ancestry: str, genome: GenomeIdentity | None, *,
-    defer_contracts: bool = False,
+    defer_contracts: bool = False, verified: Path | None = None,
 ) -> BoundPanel:
     """The panel at ``ld_dir``/``ancestry``, its inputs captured (`scan_panel_inputs`) and
     gated once under them (`open_cpra_panel`), once it has chromosomes to read. Its root is
-    resolved once, here, and gated as resolved. ``defer_contracts`` as `open_cpra_panel_at`."""
+    resolved once, here, and gated as resolved. ``defer_contracts`` as `open_cpra_panel_at`.
+
+    With ``verified``, a directory of verified digests (`VerifiedDigests`, #599), the gate
+    takes each file's SHA-256 from the panel's record there where its inputs stand at the
+    stamps they were hashed at, and refuses the panel where they have changed since; with no
+    record, it hashes them and writes one once it has passed."""
+    from opengwasdb.completion.verified_panel import VerifiedDigests
+
     root = Path(ld_dir).resolve()
     check_panel_has_chromosomes(root, ancestry)
     inputs = scan_panel_inputs(root, ancestry, cpra=genome is not None)
+    record = None if verified is None else VerifiedDigests.open(
+        verified, root / ancestry, ancestry, None if genome is None else genome.digest(), inputs)
+    hashes = _sha256_each if record is None else record.hashes(_sha256_each)
     with bound_panel_inputs(inputs):
-        return BoundPanel(inputs, open_cpra_panel_at(root / ancestry, ancestry, genome,
-                                                     defer_contracts=defer_contracts))
+        opened = open_cpra_panel_at(root / ancestry, ancestry, genome,
+                                    defer_contracts=defer_contracts, hashes=hashes)
+    if record is not None:
+        record.keep(opened.digest)
+    return BoundPanel(inputs, opened)
 
 
 def open_cpra_panel(
@@ -1166,17 +1179,20 @@ def open_cpra_panel(
 
 def open_cpra_panel_at(
     root: Path, ancestry: str, genome: GenomeIdentity | None, *,
-    defer_contracts: bool = False,
+    defer_contracts: bool = False, hashes: Callable[[Sequence[Path]], list[str]] | None = None,
 ) -> OpenedPanel:
     """`open_cpra_panel` of the directory ``root``, its directory already resolved, opened as
     ``ancestry``'s panel whatever ``root`` is named: a link's target, or a generator's staged
     directory, is never read as an ancestry of its own name. With ``defer_contracts`` its
     blocks' contracts are left to the caller, which checks every block's
     (`_require_contract`) before it reads any: the calibration harness, which checks them
-    across its workers against the tables it prepares."""
+    across its workers against the tables it prepares. ``hashes`` gives each input's
+    SHA-256: `_sha256_each`, each read whole, unless a verified record stands for it
+    (`bound_cpra_panel`)."""
+    hashes = hashes or _sha256_each
     manifest = _read_manifest(root)
     if manifest is None:
-        return _opened_on_read(root, ancestry, genome)
+        return _opened_on_read(root, ancestry, genome, hashes)
     provenance = manifest.provenance
     if provenance["ancestry"] != ancestry:
         raise CpraPanelError(
@@ -1187,7 +1203,8 @@ def open_cpra_panel_at(
     files = panel_input_files(root.parent, root.name, cpra=genome is not None)
     declared = declared_files(provenance)
     _require_declared(root, files, declared)
-    hashed = _require_hashes(root, [path for path in files if path != manifest.path], declared)
+    hashed = _require_hashes(
+        root, [path for path in files if path != manifest.path], declared, hashes)
     for name in [] if defer_contracts else provenance["blocks"]:
         _require_contract(root, name, provenance)
     hashed[manifest.path] = manifest.sha256
@@ -1197,21 +1214,25 @@ def open_cpra_panel_at(
     return OpenedPanel(root, ancestry, digest, provenance)
 
 
-def _opened_on_read(root: Path, ancestry: str, genome: GenomeIdentity | None) -> OpenedPanel:
+def _opened_on_read(
+    root: Path, ancestry: str, genome: GenomeIdentity | None,
+    hashes: Callable[[Sequence[Path]], list[str]],
+) -> OpenedPanel:
     """`open_cpra_panel_at` of a panel keyed on read: refused where a table of it is native,
     else its digest, of the inputs a completion of its format reads (`panel_input_files`): a
     0.4.0 one's (a ``genome``) hash each block's provenance, a 0.3 one's do not."""
     _refuse_unprovenanced_native_tables(root.parent, root.name)
     files = panel_input_files(root.parent, root.name, cpra=genome is not None)
-    return OpenedPanel(root, ancestry, _digest_of(root, files, _sha256_each(files)))
+    return OpenedPanel(root, ancestry, _digest_of(root, files, hashes(files)))
 
 
 def _require_hashes(
-    root: Path, files: list[Path], declared: Mapping[str, Any]
+    root: Path, files: list[Path], declared: Mapping[str, Any],
+    hashes: Callable[[Sequence[Path]], list[str]],
 ) -> dict[Path, str]:
-    """Each block file's SHA-256, refused, naming the first, where one is not the hash its
-    manifest records."""
-    hashed = dict(zip(files, _sha256_each(files), strict=True))
+    """Each block file's SHA-256 (``hashes``'), refused, naming the first, where one is not
+    the hash its manifest records."""
+    hashed = dict(zip(files, hashes(files), strict=True))
     for path, digest in hashed.items():
         name = path.relative_to(root).as_posix()
         if declared[name]["sha256"] != digest:
