@@ -412,6 +412,15 @@ def _judge_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...]
                 p: int) -> Judged:
     """Question set ``p`` of `_walk_pairs`: built here, asked of its two releases at once
     (`_Ahead`) and judged in lockstep, each walk's reads on ``workers``; each walk timed."""
+    from opengwasdb.encoding.memory import collector_spared
+
+    with collector_spared():  # this worker's own hold: its parent's passes are not its
+        return _judged_pair(shared, p)
+
+
+def _judged_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...], int],
+                 p: int) -> Judged:
+    """`_judge_pair`, inside the worker's hold on the frozen heap."""
     from opengwasdb.encoding.memory import refreeze_heap
 
     plan, staged, identity, kinds, workers = shared

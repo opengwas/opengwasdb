@@ -256,16 +256,28 @@ class _FrozenHeap:
     thaws it, whichever way it leaves. A heap a caller froze itself before any pass
     entered is left frozen (#599 round 11: two passes that each decided for themselves
     from the freeze count left 160,497 objects frozen).
+
+    The count is the process's own. A child forked mid-pass holds nothing: the parent's
+    passes are not its to end. It keeps the frozen heap it inherited -- a worker's
+    collections skip it -- and owes it the thaw the parent's pass would have made, so its
+    own last pass out thaws, and a reused child never keeps what its passes left (#599
+    round 12: a child's validations, inheriting the parent's count, never thawed).
+    `gc.unfreeze` thaws every frozen object, so the inherited snapshot cannot be kept
+    while the child's own are let go.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active = 0
         self._thaw = True
+        self._owed = False  # a forked child's: frozen by its parent's pass, thawed by none
 
-    def renew_lock(self) -> None:
-        """A forked child's own lock: the parent's may have been held by another thread."""
+    def forked(self) -> None:
+        """A forked child's owner: its own lock -- another thread may have held the
+        parent's -- and no pass of its own; a heap the parent's pass froze is owed a thaw."""
         self._lock = threading.Lock()
+        self._owed = (self._active > 0 and self._thaw) or (self._active == 0 and self._owed)
+        self._active = 0
 
     @property
     def active(self) -> int:
@@ -276,7 +288,7 @@ class _FrozenHeap:
     def held(self) -> Iterator[None]:
         with self._lock:
             if self._active == 0:
-                self._thaw = gc.get_freeze_count() <= _FROZEN_AT_IMPORT
+                self._thaw = self._owed or gc.get_freeze_count() <= _FROZEN_AT_IMPORT
             self._active += 1
             gc.freeze()
         try:
@@ -286,6 +298,7 @@ class _FrozenHeap:
                 self._active -= 1
                 if self._active == 0 and self._thaw:
                     gc.unfreeze()
+                    self._owed = False
 
     def refreeze(self) -> None:
         with self._lock:
@@ -294,7 +307,7 @@ class _FrozenHeap:
 
 
 _HEAP = _FrozenHeap()
-os.register_at_fork(after_in_child=_HEAP.renew_lock)
+os.register_at_fork(after_in_child=_HEAP.forked)
 
 
 def collector_spared() -> contextlib.AbstractContextManager[None]:
@@ -313,5 +326,6 @@ def collector_spared() -> contextlib.AbstractContextManager[None]:
 
 def refreeze_heap() -> None:
     """Freeze what a running pass has allocated since it began, before it forks workers
-    that would inherit it; nothing when no pass holds the heap frozen."""
+    that would inherit it; nothing when no pass of this process holds the heap frozen --
+    a forked worker's parent's passes are not its own (`collector_spared` is)."""
     _HEAP.refreeze()

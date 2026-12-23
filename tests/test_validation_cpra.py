@@ -1074,6 +1074,69 @@ def test_overlapping_passes_leave_the_collector_as_they_found_it(
     assert gc.get_freeze_count() <= before, "thawed once the last pass left"
 
 
+def test_a_child_forked_mid_pass_thaws_what_its_own_passes_froze(
+    release: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process forked while a pass holds the heap frozen -- a reused worker, say -- and
+    then running validations of its own. It inherited the parent's count of passes, so its
+    own last pass out never thawed, and each validation left what it made frozen: a
+    reviewer's child, collected after each of three, held more each time (#599 round 12).
+    Its owner is its own: it holds nothing at the fork, a bare refreeze freezes nothing,
+    and its last pass out thaws the heap its parent's pass froze."""
+    from opengwasdb.encoding import memory
+    from opengwasdb.encoding.memory import refreeze_heap
+    from opengwasdb.validation.rules import variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", 16_384)
+    _repeat_across_blocks(release)
+    grouped, driver = variants._grouped, os.getpid()
+    read, write = os.pipe()
+
+    def child() -> dict[str, Any]:
+        inherited = gc.get_freeze_count()
+        made = [[i] for i in range(10_000)]  # young, cyclic-collectable, unfrozen
+        refreeze_heap()
+        bare = gc.get_freeze_count() - inherited
+        del made
+        counts, found = [], []
+        for _ in range(3):
+            result = validate_store(release, rules=["variant_table.cpra_unique"], n_workers=1)
+            gc.collect()
+            counts.append(gc.get_freeze_count())
+            found.append(messages(result, "variant_table.cpra_unique"))
+        return {"inherited": inherited, "bare": bare, "counts": counts, "found": found}
+
+    def forking(rows: Any) -> Any:
+        # the pass's own read, not its count: the count reads before the pass holds
+        if os.getpid() == driver and not forked and memory._HEAP.active:
+            forked.append(os.fork())
+            if forked[0] == 0:  # the child, inside its parent's pass
+                try:
+                    os.write(write, json.dumps(child()).encode())
+                finally:
+                    os._exit(0)
+        yield from grouped(rows)
+
+    forked: list[int] = []
+    monkeypatch.setattr(variants, "_grouped", forking)
+    before = gc.get_freeze_count()
+    assert before <= memory._FROZEN_AT_IMPORT, "the parent's pass will thaw, as will the child's"
+    parent = validate_store(release, rules=["variant_table.cpra_unique"], n_workers=1)
+    os.close(write)
+    with os.fdopen(read, "rb") as pipe:
+        seen = json.loads(pipe.read() or b"null")
+    assert os.waitpid(forked[0], 0)[1] == 0 and seen is not None, "the child never reported"
+    assert seen["inherited"] > before, "the child was forked inside a pass, its heap frozen"
+    words = messages(parent, "variant_table.cpra_unique")
+    assert words and seen["found"] == [words] * 3, "the child's validations judged the table"
+    assert seen["bare"] == 0, "a bare refreeze in the child froze its parent's pass's way"
+    # A collection keeps CPython's immortal objects in the permanent generation, frozen or
+    # not: 375 in this interpreter, counted at import (`_FROZEN_AT_IMPORT`) as at the fork.
+    floor = memory._FROZEN_AT_IMPORT
+    assert all(count <= floor for count in seen["counts"]), (seen["counts"], floor)
+    assert gc.get_freeze_count() <= before, "the parent thawed once its pass left"
+
+
 def test_an_alias_whose_index_is_absent_fails_the_alias_rule(release: Path, genome: Path) -> None:
     for name in ("variant_rsid_index.npy", "variant_rsid_index_rows.npy"):
         (release / name).unlink()
