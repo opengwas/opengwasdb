@@ -680,27 +680,51 @@ def test_a_file_the_repair_does_not_write_changed_in_the_copy_refuses(
 
 
 @pytest.mark.parametrize("layout", ["dense", "hybrid"])
-def test_the_grid_is_written_from_memory_mapped_columns(
+def test_the_grid_is_read_once_and_written_from_memory_mapped_columns(
     layout: str, request: pytest.FixtureRequest, genome: Path, inputs: RepairInputs,
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """#586's writer reads a band at a time; the repair hands it spilled columns, never a
-    grid held in memory (OGS-00011's would be 13.7 million rows by ~818 Analyses)."""
+    grid held in memory (OGS-00011's would be 13.7 million rows by ~818 Analyses). The
+    Dense grid's cells are read once, a read a band on the workers, never once an
+    Analysis (#599: OGS-00011's 955 varying Analyses each read their whole chunk column,
+    6.15 h), and the by-variant copy is rebuilt on the run's workers."""
+    from store_reads import reads_in_every_process
+
+    from opengwasdb.encoding import banding
+
     handed: list[type] = []
     writer = write_dense_grid
+    indexed: list[int] = []
+    index = repair_module.build_variant_index
 
     def recording(group: Any, columns: Any, n_rows: int, **kwargs: Any) -> None:
         handed.extend(type(column) for column in columns)
         writer(group, columns, n_rows, **kwargs)
 
+    def index_recording(*args: Any, n_workers: int = 1, **kwargs: Any) -> Any:
+        indexed.append(n_workers)
+        return index(*args, n_workers=n_workers, **kwargs)
+
     monkeypatch.setattr(repair_module, "write_dense_grid", recording)
+    monkeypatch.setattr(repair_module, "build_variant_index", index_recording)
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", 1)  # a band a chunk high
     if layout == "dense":
-        repair_sample_sizes(request.getfixturevalue("bare"), inputs)
+        store, run_inputs = request.getfixturevalue("bare"), inputs
+        grid = store / "data.zarr"
     else:
         hybrid = request.getfixturevalue("hybrid")
         store = request.getfixturevalue("bare_hybrid")
-        repair_sample_sizes(store, _hybrid_inputs(hybrid, genome, inputs.manifest))
+        run_inputs = _hybrid_inputs(hybrid, genome, inputs.manifest)
+        grid = store / "dense" / "data.zarr"
+    z = zarr.open_array(str(grid / "z"), mode="r")
+    with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
+        repair_sample_sizes(store, run_inputs, n_workers=2)
     assert handed == [np.memmap] * len(FLAGGED)
+    assert indexed == ([] if layout == "dense" else [2])
+    z_reads = reads.get(str(z.store_path), [])
+    bands = -(-z.shape[0] // z.chunks[0])
+    assert len(z_reads) == bands, f"{len(z_reads)} reads of z's {bands} row bands"
 
 
 def test_the_command_prints_its_run(bare: Path, inputs: RepairInputs) -> None:
