@@ -935,10 +935,10 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
    back, so the walks went one at a time). Each set runs in its own forked worker, building
    its question set there, both sets at once where memory holds them; a set's two walks
    run at once, each on its own thread, one answer made ahead of the judge that takes
-   them in lockstep and compares up to three pairs at once on threads (six answers of a
-   walk held at most), and each walk's banded reads run on the set's share of
-   `--n-workers`. The answer proof begins as the axis is held, beside
-   the cell proof, where a quarter of `MemAvailable` holds both (#599 round 7). Only
+   them in lockstep (three of a walk held at most), and each walk's banded reads run on
+   the set's share of `--n-workers`. The answer proof begins as the axis is held, beside
+   the cell proof, where a quarter of `MemAvailable` holds as many sets at once there as
+   after the cells; otherwise after them (#599 round 7). Only
    the counts and differences come back. The caller's heap and each question set are
    frozen out of Python's cyclic collector while the walks run (`gc.freeze`): a walk
    allocates a container per variant, and the collections that triggers traversed the

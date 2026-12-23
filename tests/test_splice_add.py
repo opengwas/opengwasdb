@@ -862,13 +862,11 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
         rendezvous.wait()
         held: list[list[Any]] = []
         for item in real(path, reference, **kwargs):
-            # Of the answers before this one, all but the judge's were compared and let go
-            # of: the one waiting for the judge, the one it takes and those it compares
-            # (`JUDGING`), the oldest of which it may be waiting for; a names answer between
-            # them is let go of as it is taken.
-            held = [refs for refs in held if any(ref() is not None for ref in refs)]
-            assert len(held) <= splice_proof.JUDGING + 2, (path, item.section, item.name)
-            held.append(held_numbers(item.answer))
+            # Of the answers before this one, all but two were compared and let go of: the
+            # one the judge compares and the one waiting for it. Three are held at most.
+            assert all(ref() is None for refs in held[:-2] for ref in refs), (
+                path, item.section, item.name)
+            held = [*held[-2:], held_numbers(item.answer)]
             yield item
 
     monkeypatch.setattr(query_digests, "projected_answers", walked)
@@ -891,30 +889,8 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
     assert {workers for _pid, _path, workers in walks} == {"2"}, walks
     builders = sorted(entry.name.split("-")[0] for entry in built.iterdir())
     assert sorted(walkers) == builders, (walkers, builders)
-    # In one process as on workers: frozen while the walks run, and thawed after. A judge
-    # compares several pairs at once (#599 round 7: on OGS-00011 the Increment's judge was
-    # busy 88% of its pair's time, its walks idle): its first comparison is still under way
-    # as a later one begins, and the verdict is the same.
-    compare = query_digests.array_differences
-    under_way: list[int] = []
-    overlapped: list[int] = []
-    begun = threading.Event()  # a second comparison began while the first was under way
-
-    def compared(*args: Any, **kwargs: Any) -> list[str]:
-        under_way.append(1)
-        if sum(under_way) > 1:
-            begun.set()
-        if len(under_way) == 1:
-            begun.wait(10)
-        overlapped.append(sum(under_way))
-        found = compare(*args, **kwargs)
-        under_way.append(-1)
-        return found
-
-    monkeypatch.setattr(query_digests, "array_differences", compared)
+    # In one process as on workers: frozen while the walks run, and thawed after.
     assert splice_proof._answer_proof(plan, replaced["path"], identity, 1) == serial
-    assert max(overlapped) >= 2, overlapped
-    monkeypatch.setattr(query_digests, "array_differences", compare)
     assert gc.get_freeze_count() == 0 and id(callers) in {id(o) for o in gc.get_objects()}
     # A read the spliced release refuses (§15) reaches the parent as the walk raised it,
     # naming the variant and Analysis, on four workers as on one (never
