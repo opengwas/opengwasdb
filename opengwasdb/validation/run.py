@@ -437,8 +437,9 @@ class _Run:
         or those judged after it that nothing has stopped. Returns what each hands
         the blocks to, for those that read the blocks."""
         boarded: list[_Boarded] = []
+        rules: list[_Riding]
         if waiting:
-            rules = self.waiting.get((scan.name, i), [])
+            rules = list(self.waiting.get((scan.name, i), []))
         else:
             rules = [rule for rule in self.riders_on(scan) if self.may_ride(rule, i, target)]
         for rule in rules:
@@ -447,16 +448,17 @@ class _Run:
                 boarded.append((rule.name, rider))
         return boarded
 
-    def riders_on(self, scan: Scan[Any]) -> list[Check]:
+    def riders_on(self, scan: Scan[Any]) -> list[_Riding]:
         return [
             rule
             for rule in self.rules
-            if isinstance(rule, Check) and rule.ride is not None and rule.ride.scan is scan
+            if isinstance(rule, (Check, Fold)) and rule.ride is not None and rule.ride.scan is scan
         ]
 
-    def may_ride(self, rule: Check, i: int, target: Target) -> bool:
-        """A check judged after the pass rides it unless it is decided, or a
-        prerequisite already decided stops it; nothing undecided is decided here."""
+    def may_ride(self, rule: _Riding, i: int, target: Target) -> bool:
+        """A check, or a fold on another scan, judged after the pass rides it unless it is
+        decided, or a prerequisite already decided stops it; nothing undecided is decided
+        here."""
         if not self.undecided(rule, i, target):
             return False
         for name in rule.after:
@@ -526,6 +528,9 @@ def _blocks(rule: Rule, state: str) -> bool:
 
 #: A riding check boarded on a pass, by name, and what it hands each block to.
 _Boarded = tuple[str, Rider[Any]]
+#: A rule that may ride a pass: a check, or a fold taking part of what it judges from a
+#: scan other than its own.
+_Riding = Check | Fold[Any, Any]
 
 
 def _carries(rule: Check, target: Target) -> bool:
@@ -538,7 +543,7 @@ def _carries(rule: Check, target: Target) -> bool:
         return False
 
 
-def _board(rule: Check, target: Target) -> Rider[Any] | None:
+def _board(rule: _Riding, target: Target) -> Rider[Any] | None:
     """What `rule` hands each block to; a ride that fails to board is no ride, and
     the check reads for itself."""
     assert rule.ride is not None

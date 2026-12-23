@@ -535,12 +535,18 @@ class Fold(Rule, Generic[B, M]):
     `measure` returns what one block holds (an int, an array, or a value with
     `+`); the runner adds the measures from `zero` in block order and hands the
     total to `judge`. Every fold on one scan shares its single read.
+
+    A fold with a `ride` also takes part of what it judges from another scan's pass, one
+    read before its own, rather than reading it again (#599 round 11): its rider leaves
+    what it took on the target, and its judge reads for itself where no whole pass did.
+    It never waits for that pass, as a riding check may.
     """
 
     scan: Scan[B]
     zero: M
     measure: Callable[[Target, B], M]
     judge: Callable[[Target, M], Iterable[str]]
+    ride: Ride[Any] | None = None
 
     def findings(self, target: Target) -> Iterator[Finding]:
         raise TypeError(f"fold {self.name!r} is judged from its scan, {self.scan.name!r}")

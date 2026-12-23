@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import copytree
+from typing import Any
 
 import numpy as np
 import pytest
@@ -131,6 +132,9 @@ class Case:
     slow: tuple[int, int] | None = None
     #: A sequence's case: its windows' cells, where ``rows`` is a grid's (#599 round 10).
     cells: int | None = None
+    #: Rows of each window of its variant-centric index, when the index is read in more
+    #: than one (#599 round 11).
+    index_rows: int | None = None
 
     @property
     def kind(self) -> Kind:
@@ -164,16 +168,40 @@ def sequence_cell_repeated(cell: int) -> Callable[[Path], None]:
     return corrupt
 
 
+def index_rows_swapped(row: int) -> Callable[[Path], None]:
+    """Index rows ``row - 1`` and ``row``, one variant's two Analyses, given each other's
+    Analysis: the variant's run falls from Analysis 1 to 0 (`by_variant.order`)."""
+
+    def corrupt(store: Path) -> None:
+        index = zarr.open_group(str(store / "data.zarr" / "ragged" / "by_variant"), mode="r+")
+        bounds = np.asarray(index["offsets"][:])
+        variant = np.searchsorted(bounds, [row - 1, row], side="right") - 1
+        analysis = np.asarray(index["analysis_index"][:])
+        assert variant[0] == variant[1] and analysis[row - 1] < analysis[row], "one run, in order"
+        analysis[[row - 1, row]] = analysis[[row, row - 1]]
+        index["analysis_index"][:] = analysis
+
+    return corrupt
+
+
 #: The residual Ragged release's windows: 100 of its 1,208 cells, so a break at cell 300,
 #: inside its first Analysis (cells 0 to 603), is the first cell of a window a worker reads
 #: and only the cell before it, the driver's, shows it.
 WINDOW, _EDGE = 100, 300
+_INDEX_WINDOW, _INDEX_EDGE = 101, 303
 
 CASES: dict[str, Case] = {
     "residual-ragged-break-at-a-window-edge": Case(
         "residual_ragged", sequence_cell_repeated(_EDGE), 0,
         frozenset({"csr.segment_order", "by_variant.counts"}),
         cells=WINDOW,
+    ),
+    # Its index in windows of 101 rows, a variant's run of two straddling the edge at row
+    # 303: only the last row of one window against the first of the next shows the break.
+    "residual-ragged-index-break-at-a-window-edge": Case(
+        "residual_ragged", index_rows_swapped(_INDEX_EDGE), 0,
+        frozenset({"by_variant.order"}),
+        cells=WINDOW, index_rows=_INDEX_WINDOW,
     ),
     "small-entry-dropped": Case(
         "small_seed", table_entry_dropped(_SMALL_EXCEPTION), SMALL, _UNDECODABLE,
@@ -288,7 +316,7 @@ def cases_of(*seeds: str) -> object:
         if chosen.cells is None:
             _narrow(monkeypatch, store, chosen.rows)
         else:
-            _windows(monkeypatch, chosen.cells, tmp_path / "windows")
+            _windows(monkeypatch, chosen.cells, tmp_path / "windows", chosen.index_rows)
         if chosen.table_page is not None:
             monkeypatch.setattr(scans, "SPAN_PAGE", chosen.table_page)
         if chosen.slow is not None:
@@ -300,18 +328,29 @@ def cases_of(*seeds: str) -> object:
     return case
 
 
-def _windows(monkeypatch: pytest.MonkeyPatch, cells: int, readers: Path) -> None:
-    """Windows of ``cells`` cells of each sequence; each process that reads one is written
-    to ``readers``, one line a window."""
-    monkeypatch.setattr(scans, "window_cells", lambda _chunk, _working=None: cells)
-    read = scans.SequenceSplit.read
+def _windows(
+    monkeypatch: pytest.MonkeyPatch, cells: int, readers: Path, index_rows: int | None = None
+) -> None:
+    """Windows of ``cells`` cells of each sequence, and of ``index_rows`` rows of its index
+    where given; each process that reads one is written to ``readers``, one line a window,
+    the index's to ``readers`` beside it, suffixed ``-index``."""
+    from opengwasdb.validation.rules import by_variant
 
-    def recorded(split: scans.SequenceSplit, unit: scans.SequenceWindow) -> scans.Block:
-        with readers.open("a") as out:
+    monkeypatch.setattr(scans, "window_cells", lambda _chunk, _working=None: cells)
+    if index_rows is not None:
+        monkeypatch.setattr(by_variant, "_WINDOW", index_rows)
+    for split, written in ((scans.SequenceSplit, readers),
+                           (by_variant.IndexSplit, readers.with_name(f"{readers.name}-index"))):
+        monkeypatch.setattr(split, "read", _recording(split.read, written))
+
+
+def _recording(read: Callable[[Any, Any], Any], written: Path) -> Callable[[Any, Any], Any]:
+    def recorded(split: Any, unit: Any) -> Any:
+        with written.open("a") as out:
             out.write(f"{os.getpid()}\n")
         return read(split, unit)
 
-    monkeypatch.setattr(scans.SequenceSplit, "read", recorded)
+    return recorded
 
 
 def assert_the_same_report(store: Path, chosen: Case) -> None:
@@ -323,7 +362,9 @@ def assert_the_same_report(store: Path, chosen: Case) -> None:
 
     serial = _report(store, 1)
     readers = store.parent / "windows"
+    indexed = readers.with_name("windows-index")
     readers.unlink(missing_ok=True)
+    indexed.unlink(missing_ok=True)
     spread = _report(store, WORKERS)
 
     assert _failed(spread) == chosen.fails, spread
@@ -331,3 +372,6 @@ def assert_the_same_report(store: Path, chosen: Case) -> None:
     if chosen.kind is Kind.CSR:
         pids = {int(pid) for pid in readers.read_text().split()}
         assert pids - {os.getpid()}, "workers must read the windows"
+    if chosen.index_rows is not None:
+        pids = [int(pid) for pid in indexed.read_text().split()]
+        assert len(pids) >= MIN_BANDS and set(pids) - {os.getpid()}, "workers read the index"

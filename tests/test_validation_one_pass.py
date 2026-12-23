@@ -29,6 +29,7 @@ from opengwasdb.store_reader.encoding.codec import EAF_EXCEPTION_INDEX, EAF_EXCE
 from opengwasdb.store_reader.encoding.plan import Z_OVERFLOW
 from opengwasdb.validation import scans, validate_store
 from opengwasdb.validation.rule import Severity
+from tests.dbsnp_writer_fixtures import genome as genome
 
 NAME = "hm3"
 #: Forty-row bands of the two-Analysis grid: five over its 200 variants.
@@ -162,3 +163,50 @@ def test_a_disordered_table_stops_the_value_rules_as_it_did(
         "associations.eaf_range",
         "top_hits.eaf",
     }
+
+
+# ── An association sequence and its variant-centric index, each plane read once ──
+
+
+@pytest.fixture(scope="module")
+def per_association_n(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A Ragged release with an `n` plane and its variant-centric index (#585)."""
+    from test_ragged_ssf_sample_size import build_study, write_study
+
+    tmp = tmp_path_factory.mktemp("n-ragged-reads")
+    return build_study(tmp, genome, *write_study(tmp))
+
+
+#: The rules that read the sequence's `n` and the index's rows, and none that samples them.
+_INDEX_RULES = (
+    "by_variant.analyses", "by_variant.order", "by_variant.planes", "sample_size.codes",
+)
+
+
+def test_a_sequence_and_its_index_are_read_once_a_window(
+    per_association_n: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The index's `analysis_index` is read once by its pass, and `by_variant.planes` takes
+    its digest of the index's copied planes in that pass's windows; the sequence's `n` is
+    read once a window, the planes digest sharing `sample_size`'s read of it. Before
+    #599 round 11 the digest read `analysis_index` again, the index's planes in the
+    driver, and every window of `n` twice."""
+    from store_reads import element_reads, times_read
+
+    from opengwasdb.validation.rules import by_variant
+
+    monkeypatch.setattr(by_variant, "_WINDOW", 3)
+    monkeypatch.setattr(scans, "window_cells", lambda _chunk, _working=None: 3)
+    ragged = zarr.open_group(str(per_association_n / "data.zarr" / "ragged"), mode="r")
+    index = ragged["by_variant"]
+    planes = [name for name in ("n", "imputed", "r2_pred") if name in ragged and name in index]
+    assert "n" in planes and int(ragged["offsets"][-1]) >= 7, "three windows of n, at least"
+
+    with element_reads(monkeypatch) as counts:
+        result = validate_store(per_association_n, rules=_INDEX_RULES)
+
+    assert result.failed() == frozenset() and not result.skipped, result.findings
+    reads = {f"by_variant/{name}": times_read(counts, index[name])
+             for name in ("analysis_index", *planes)}
+    reads |= {name: times_read(counts, ragged[name]) for name in planes}
+    assert reads == dict.fromkeys(reads, 1.0), reads
