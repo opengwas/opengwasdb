@@ -225,7 +225,7 @@ def _hybrid_study(
     rare_overflow: bool = False, overflow_eaf: float = 0.1,
 ) -> tuple[Path, Path]:
     """An Observed-Only Hybrid of the two-cluster study, its Dense Component the panel's
-    rows (`tests/test_hybrid_sample_size.build_study`):
+    rows (`tests/hybrid_sample_size_study.build_study`):
     - `lown` (class A) and `even` (class B) observe the seven tags at N 1,000 to 10,000,
       and 3:100002:A:C, off the panel and so in the Overflow, at N 20,000: their largest N
       is in the Overflow alone. `lown`'s sample_size is 40,000, `even`'s 20,000.
@@ -243,7 +243,7 @@ def _hybrid_study(
     With ``rare_overflow``, `lown` observes 3:100002:A:C at frequency 0.1, so its lowest MAF
     lies in its Overflow alone: its Observed MAF Floor is 0.1, its Dense Component's 0.4
     (``overflow_eaf`` another frequency there: 0.001 is stored exactly, an EAF exception)."""
-    import tests.test_hybrid_sample_size as hybrid
+    import tests.hybrid_sample_size_study as hybrid
     from tests.cpra_stores import set_analyses_cells
     from tests.test_dense_sample_size import (
         _CLUSTER_A,

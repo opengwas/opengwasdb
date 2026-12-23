@@ -34,10 +34,10 @@ from opengwasdb.validation import RULES, validate_store
 from opengwasdb.validation.rule import Severity, ValidationResult
 from opengwasdb.variants.axis import CPRA_AXIS, write_variant_axis
 from opengwasdb.variants.normalise import CanonicalVariant
+from tests.cpra_hybrid_cases import _build_hybrid
+from tests.cpra_hybrid_cases import study as study
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.test_cpra_builds import build_study
-from tests.test_cpra_hybrid import _build_hybrid
-from tests.test_cpra_hybrid import study as study
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 

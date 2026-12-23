@@ -18,11 +18,11 @@ from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.variants.dbsnp_build import cpra_dbsnp_identity, dbsnp_input_paths
 from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
+from tests.cpra_hybrid_cases import _HEADER, _VCF, _row
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
 from tests.splice_releases import answer_proof_stood_down, scores_of
 from tests.test_cpra_completion import _project_on_the_first_eigenvector
-from tests.test_cpra_hybrid import _HEADER, _VCF, _row
 from tests.test_cpra_panel_completion import _digest, native_panel
 
 
@@ -552,7 +552,7 @@ def test_an_interrupted_increment_completion_resumes_through_one_panel_gate(
     checks the pass's inputs alone), the resume hashes the panel's files once."""
     from opengwasdb.completion import hybrid_checkpoint, ld_panel
     from opengwasdb.layouts.dense import complete as dense_complete
-    from tests.test_cpra_hybrid import _killed, _resumed
+    from tests.cpra_hybrid_cases import _killed, _resumed
 
     source, _increment, _record, references = completed_pair
     out = tmp_path / "again"
