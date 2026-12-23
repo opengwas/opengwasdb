@@ -12,8 +12,10 @@ import logging
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping
 from collections.abc import Set as AbstractSet
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -326,7 +328,7 @@ def _answer_proof(
 
 
 #: What one answer pair holds in its worker at its peak, by question set: its question set,
-#: built where it runs, both releases open, each walk's workers and three answers of each
+#: built where it runs, both releases open, each walk's workers and up to six answers of each
 #: (`_judge_pair`, `_Ahead`). Provisional until #599 round 7 measures both on OGS-00011.
 PAIR_BYTES = {"source": 96 * 2**30, "added": 96 * 2**30}
 #: What the cell proof (`prove_cells`, `prove_overflow_cells`) holds beside its parent, a
@@ -422,7 +424,7 @@ def _judge_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...]
                           side, workers=workers,
                           reference_ns=(stated or None) if side == 0 else None))
              for side, path in enumerate((held, staged))]
-    with closing(walks[0]), closing(walks[1]):
+    with closing(judge.weighing), closing(walks[0]), closing(walks[1]):
         for want, got in _lockstep(walks[0], walks[1], _subsets(held), _subsets(staged)):
             judge.take(want, got)
             want = got = None  # let go of before the next pair is asked
@@ -470,8 +472,8 @@ def _walk(path: Path, reference: Any, walk: tuple[int, int, str], clocks: list[f
         raise
 
 
-#: The answers a walk makes ahead of its judge (`_Ahead`): with the one it is making and the
-#: one the judge compares, a walk holds three at most.
+#: The answers a walk makes ahead of its judge (`_Ahead`): with the one it is making, the
+#: one its judge takes and the `JUDGING` it compares, a walk holds `JUDGING` + 3 at most.
 AHEAD = 1
 
 
@@ -612,6 +614,45 @@ def _one_sided(want: Any, got: Any) -> str | None:
     return None if alone is None else f"{alone.section}/{alone.name}"
 
 
+#: The answer pairs a judge compares at once (`_Weighing`).
+JUDGING = 3
+
+
+class _Weighing:
+    """A judge's comparisons (`array_differences`) run on `JUDGING` threads, each folded
+    into the judge's verdict in the order the pairs were asked: ogquery compares whole
+    arrays in numpy, most of it with the GIL released, and on OGS-00011 the Increment's
+    judge, one comparison at a time, was busy 88% of its pair's time while both its walks
+    waited (#599 round 7). At most `JUDGING` pairs are compared and not yet folded."""
+
+    def __init__(self) -> None:
+        self._pool = ThreadPoolExecutor(JUDGING, thread_name_prefix="answer judge")
+        self._pending: deque[tuple[Future[list[str]], Callable[[list[str]], None]]] = deque()
+
+    def weigh(self, fold: Callable[[list[str]], None], ours: Any, others: Any,
+              **tolerance: float) -> None:
+        """``ours`` and ``others`` compared, then ``fold``ed with what differs."""
+        from opengwasdb.store.query_digests import array_differences
+
+        while len(self._pending) >= JUDGING:
+            self._fold_oldest()
+        self._pending.append((self._pool.submit(array_differences, ours, others, **tolerance),
+                              fold))
+
+    def settle(self) -> None:
+        """Every comparison asked, folded."""
+        while self._pending:
+            self._fold_oldest()
+
+    def _fold_oldest(self) -> None:
+        future, fold = self._pending.popleft()
+        fold(future.result())
+
+    def close(self) -> None:
+        self._pending.clear()
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+
 class _SourceJudge:
     """SOURCE's answers and the spliced release's, judged a pair at a time
     (`_answer_proof`): the numbers exactly (`array_differences`), a dropped N
@@ -630,6 +671,7 @@ class _SourceJudge:
         self.questions = 0
         #: The last answer's place and key column, which the names after it are keyed by.
         self.keyed: tuple[str, Any] = ("", None)
+        self.weighing = _Weighing()
 
     def take(self, want: Any, got: Any) -> None:
         alone = _one_sided(want, got)
@@ -650,15 +692,14 @@ class _SourceJudge:
                                                   mine.get(column), self.listed)]
 
     def _numbers(self, section: str, name: str, theirs: Any, mine: Any) -> None:
-        from opengwasdb.store.query_digests import array_differences
-
         self.questions += 1
         self.keyed = (f"{section}/{name}",
                       theirs.get(self.key) if isinstance(theirs, Mapping) else None)
         theirs = self._set_aside(section, name, theirs, mine)
-        self.numbers += [d for d in array_differences({section: {name: theirs}},
-                                                      {section: {name: mine}})
-                         if not d.startswith("names/")]
+        self.weighing.weigh(self._fold, {section: {name: theirs}}, {section: {name: mine}})
+
+    def _fold(self, found: list[str]) -> None:
+        self.numbers += [d for d in found if not d.startswith("names/")]
 
     def _set_aside(self, section: str, name: str, theirs: Any, mine: Any) -> Any:
         """``theirs`` without a dropped N, and ``mine`` without a filled reference N, each
@@ -672,6 +713,7 @@ class _SourceJudge:
         return theirs
 
     def verdict(self, probed: list[str]) -> Judged:
+        self.weighing.settle()
         differences = [*sorted(self.numbers), *self.set_aside, *self.names]
         return {"questions": self.questions, "differences": len(differences),
                 "pruned_alids_asked": len(set(probed) & set(self.plan.removed_alids)),
@@ -701,6 +743,7 @@ class _AddedJudge:
         self.numbers: list[str] = []
         self.held: list[tuple[str, str, Any, Any]] = []
         self.questions = 0
+        self.weighing = _Weighing()
 
     def take(self, want: Any, got: Any) -> None:
         alone = _one_sided(want, got)
@@ -714,8 +757,6 @@ class _AddedJudge:
             self._numbers(want.section, want.name, want.answer, got.answer)
 
     def _numbers(self, section: str, name: str, theirs: Any, got: Any) -> None:
-        from opengwasdb.store.query_digests import array_differences
-
         self.questions += 1
         mine = self._held_to(section, name, theirs, got)
         ours, others = {section: {name: theirs}}, {section: {name: mine}}
@@ -723,12 +764,17 @@ class _AddedJudge:
         self.rho = max(self.rho, rho)
         if f"{section}/".startswith(_NOT_THE_INCREMENTS):
             return
-        found = array_differences(ours, others, eaf_logit_tolerance=self.delta + rho)
+        bound = self.delta + rho
         eaf = f"{section}/{name}/eaf"
-        if _both_answer_eaf(theirs, mine) and (eaf in found or not self.delta + rho):
-            self.held.append((section, name, theirs["eaf"], mine["eaf"]))
-            found = [d for d in found if d != eaf]
-        self.numbers += found
+        both = _both_answer_eaf(theirs, mine)
+
+        def fold(found: list[str]) -> None:
+            if both and (eaf in found or not bound):
+                self.held.append((section, name, theirs["eaf"], mine["eaf"]))
+                found = [d for d in found if d != eaf]
+            self.numbers += found
+
+        self.weighing.weigh(fold, ours, others, eaf_logit_tolerance=bound)
 
     def _held_to(self, section: str, name: str, theirs: Any, got: Any) -> Any:
         """The spliced answer ``got``, its `se` and `beta` the Increment's where they hold
@@ -743,6 +789,7 @@ class _AddedJudge:
     def verdict(self, probed: list[str]) -> Judged:
         from opengwasdb.store.query_digests import array_differences
 
+        self.weighing.settle()
         bound = self.delta + self.rho
         for section, name, theirs, mine in self.held:
             self.numbers += array_differences({section: {name: {"eaf": theirs}}},
