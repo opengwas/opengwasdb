@@ -179,7 +179,9 @@ The statuses: `ok`; `ref_mismatch` (the declared REF is not the genome's);
 `allele_not_reference` (neither allele is the genome's); `indel_unresolved` (an indel with no
 declared REF); `off_sequence` (an `N`, or off the contig); `contig_not_primary` (not 1-22, X, Y
 or MT); `invalid_allele` (empty, not A/C/G/T, two alike, or a REF that is neither allele);
-`lift_failed` (GRCh37 only).
+`position_missing` (a GRCh38 row with no position: NaN, masked or None, from the library;
+a GRCh37 table's positions must be integers, and `opengwasdb to-cpra` refuses an empty or
+non-integer position by line); `lift_failed` (GRCh37 only).
 
 ## Indexed Variant Subsets (fast repeated extraction)
 

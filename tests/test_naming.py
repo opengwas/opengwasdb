@@ -109,8 +109,17 @@ def test_a_table_of_every_status(genome: ByteGenome, chain: Path) -> None:
     ]
     counts = status_counts(got)
     assert list(counts) == list(STATUSES)
-    assert all(counts[s] == 1 for s in STATUSES if s != "off_sequence")
-    assert counts["off_sequence"] == 0
+    # A GRCh37 table's positions must be integers, so no row of it lacks one; a GRCh38
+    # table's can (ogquery 0.20), and is asked below.
+    unasked = ("off_sequence", "position_missing")
+    assert all(counts[s] == 1 for s in STATUSES if s not in unasked)
+    assert all(counts[s] == 0 for s in unasked)
+
+    # A GRCh38 row with no position is named, not guessed and not raised (ogquery#68).
+    missing = to_cpra(genome, ["1", "1"], np.array([1.0, np.nan]), ["A", "A"], ["G", "G"],
+                      [None, None])
+    assert missing.status.tolist() == ["ok", "position_missing"]
+    assert status_counts(missing)["position_missing"] == 1
 
     # A lifted SNV whose declared REF GRCh38 does not carry, but whose other allele it
     # does, is spelt as a Store keeps it (#540): REF taken from GRCh38, the effect allele
