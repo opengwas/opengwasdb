@@ -257,18 +257,25 @@ def _repeats(target: Target, total: _Hashes) -> list[tuple[int, int]]:
     parts = total.parts
     if parts is None:
         return []
-    sizes = [sum(len(rows) for _keys, rows in held) for held in parts]
-    workers = min(target.options.n_workers, -(-sum(sizes) // _ROWS_A_SORT_WORKER))
-    if workers > 1:
-        workers = pool_workers(
-            workers, max(max(sizes), 1) * _SORT_BYTES_A_ROW, what="variant_table.cpra_unique",
-            unit="partition", units=_PARTITIONS, result_bytes=4_096,
-        )
+    workers = _sort_workers(target, parts)
     if workers > 1:
         found = ordered_map(_partition_repeats, range(_PARTITIONS), workers, shared=parts)
     else:
         found = (_partition_repeats(parts, p) for p in range(_PARTITIONS))
     return [pair for pairs in found for pair in pairs]
+
+
+def _sort_workers(target: Target, parts: tuple[list[_Part], ...]) -> int:
+    """The workers the partitions are sorted on: one each `_ROWS_A_SORT_WORKER` hashes, no
+    more than the run's, as many as memory holds the largest partition's sort."""
+    sizes = [sum(len(rows) for _keys, rows in held) for held in parts]
+    workers = min(target.options.n_workers, -(-sum(sizes) // _ROWS_A_SORT_WORKER))
+    if workers <= 1:
+        return 1
+    return pool_workers(
+        workers, max(max(sizes), 1) * _SORT_BYTES_A_ROW, what="variant_table.cpra_unique",
+        unit="partition", units=_PARTITIONS, result_bytes=4_096,
+    )
 
 
 def _confirmed(target: Target, pairs: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
