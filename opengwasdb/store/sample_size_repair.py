@@ -14,7 +14,8 @@ whose every other file is proven unchanged, then swapped in.
 - **One read per source.** An Analysis whose reader names no N column, or whose manifest
   says the column is not a sample size, is not read. Every other source is read once,
   its batches spilled to disk; a source whose N is the same on every row it yields
-  stores the same N at every cell, so it stops there.
+  stores the same N at every cell, so it stops there, once that N is judged as the
+  builder judges it (below 1, or under 1% of the Analysis's `sample_size`, refuses).
 - **Each cell's row, by key and z** (plan 588-join): every row is keyed as a build keys
   it (`variants.cpra.settle_sites`, against the release's Byte Genome), looked up among
   the release's CPRAs, and held to the cell it meets (`validation.fidelity.compare_cells`).
@@ -300,6 +301,7 @@ class ReadOnce:
                 sizes.add(batch)
         self.n_rows = sizes.rows
         self.raw_varies = sizes.varies
+        self.raw_constant = sizes.constant
         self.reference_declared = reader_declaration(reader)
 
     @property
@@ -352,6 +354,11 @@ class _RawSizes:
     @property
     def varies(self) -> bool:
         return self._present > 0 and (self._present != self.rows or self._differs)
+
+    @property
+    def constant(self) -> float | None:
+        """The one N every row holds, where they do not vary; None where none holds one."""
+        return None if self.varies else self._first
 
 
 # ── Where an Analysis's cells are, and how its N is written: a layout's sink ──────
@@ -814,12 +821,43 @@ def _repair_analysis(context: _Context, index: int) -> AnalysisRepair:
     read = ReadOnce(reader, context.spill_dir / f"{index}.batches")
     try:
         if not read.raw_varies:
+            _judge_constant(context, row, read)
             return AnalysisRepair(row.trait_id, index, "raw_constant", rows_read=read.n_rows)
         matched = _matched(context, row, index, read, gate)
     finally:
         read.close()
     outcome = _judged(context, row, index, matched)
     return replace(outcome, rows_read=read.n_rows, seconds=time.perf_counter() - started)
+
+
+def _judge_constant(context: _Context, row: ManifestRow, read: ReadOnce) -> None:
+    """A source whose every row holds one N, judged as the builder judges the N its cells
+    store, every one of them that one N (`judge_sample_sizes`): below 1, or under 1% of
+    the Analysis's `sample_size`, it refuses the repair as it refuses a build. A column
+    the manifest says is no sample size never reaches here (`excluded`); one no row
+    reports an N in holds none to judge, as in the build."""
+    if read.raw_constant is None:
+        return
+    others = len(context.sink.encodings()) - 1
+    stored = [StoredSampleSizes(np.zeros(1, np.int64), np.array([read.raw_constant])),
+              *[StoredSampleSizes.none()] * others]
+    _judge(row, {0: stored}, read.sample_size_column,
+           [[f"(each of its {read.n_rows})"], *[[]] * others])
+
+
+def _judge(
+    row: ManifestRow, stored: Mapping[int, Sequence[StoredSampleSizes]], column: str | None,
+    keys: Sequence[Sequence[str]],
+) -> Any:
+    """`judge_sample_sizes` of one Analysis, its refusal the repair's: nothing is written
+    and the command exits 1, naming the Analysis and the row as a build would."""
+    try:
+        return judge_sample_sizes(
+            stored, [manifest_row_to_analysis(row)],
+            {row.trait_id: SampleSizeSource(row.file_path, column, "")}, keys,
+        )
+    except ValueError as refusal:
+        raise SampleSizeRepairRefusal(f"{refusal}; nothing was swapped") from refusal
 
 
 @dataclass(frozen=True)
@@ -1039,11 +1077,8 @@ def _judged(context: _Context, row: ManifestRow, index: int, matched: _Matched) 
         rows_matched=len(rows), rows_unmatched=matched.rows_disagreeing, cells_unreached=0,
     )
     parts = _component_sizes(matched, rows, len(context.sink.encodings()))
-    judged = judge_sample_sizes(
-        {0: [part.sizes for part in parts]}, [manifest_row_to_analysis(row)],
-        {row.trait_id: SampleSizeSource(row.file_path, matched.column, "")},
-        [part.names for part in parts],
-    )
+    judged = _judge(row, {0: [part.sizes for part in parts]}, matched.column,
+                    [part.names for part in parts])
     if not judged.flagged:
         return found
     context.sink.spill(

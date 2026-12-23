@@ -346,6 +346,49 @@ def test_a_cell_whose_row_no_longer_agrees_refuses_naming_it(
     assert _beside(bare) == []
 
 
+def _with_n(analysis: str, n: dict[int, str]) -> dict[str, list[Any]]:
+    """`STUDY` with ``analysis``'s N at each position of ``n`` spelt so instead."""
+    return {**STUDY, analysis: [
+        (pos, ea, oa, beta, se, n.get(pos, row_n))
+        for pos, ea, oa, beta, se, row_n in STUDY[analysis]
+    ]}
+
+
+#: `const`'s rows' positions: every one of them holds the same N.
+_CONST = [row[0] for row in STUDY["const"]]
+
+
+@pytest.mark.parametrize(
+    ("study", "refusal"),
+    [
+        # A constant column of study counts, 25 against a sample_size of 10,000: the N-aware
+        # builder refuses it (#587), and a repair that stamped it `raw_constant` let it
+        # through (final review, 23 Dec).
+        (_with_n("const", dict.fromkeys(_CONST, "25")),
+         r"'const'.*largest N 25 is under 1% of its sample_size 10000"),
+        (_with_n("const", dict.fromkeys(_CONST, "0.5")), r"'const'.*N 0\.5, below 1"),
+        # The same judge refuses a varying column as the builder does, and says so as a
+        # refusal: nothing written, the command's exit 1.
+        (_with_n("vary", {100_002: "0.6"}), r"'vary'.*1:100002:A:C holds N 0\.6, below 1"),
+    ],
+    ids=["constant-under-1pc", "constant-below-one", "varying-below-one"],
+)
+def test_a_column_the_n_aware_builder_refuses_refuses_the_repair(
+    bare: Path, genome: Path, tmp_path: Path, study: dict[str, list[Any]], refusal: str
+) -> None:
+    """The repair judges every column the builder judges, constant or not, through the one
+    judge (`judge_sample_sizes`); `notn`, whose manifest says its column is no sample size,
+    is excluded as it is in every case here."""
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    inputs = RepairInputs(write_study(sources, study), genome, study_dbsnp(genome))
+    before = _digests(bare)
+    with pytest.raises(SampleSizeRepairRefusal, match=refusal):
+        repair_sample_sizes(bare, inputs)
+    assert _digests(bare) == before
+    assert _beside(bare) == []
+
+
 def _died_before_swapping(store: Path, staged: Path, backup: Path) -> None:
     shutil.copytree(store, staged)
     (staged / "half-written").write_text("a file the dead run left in its copy")
