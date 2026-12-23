@@ -14,6 +14,7 @@ read in pages of 64. Every corruption is planted on a copy.
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from shutil import copytree as copy_release
@@ -225,18 +226,60 @@ def test_a_sequence_and_its_index_are_read_once_a_window(
         _assert_read_once_a_window(reads.get(str(array.store_path), []), array, n_workers)
 
 
-def _assert_read_once_a_window(reads: list[Read], array: zarr.Array, n_workers: int) -> None:
+@pytest.mark.parametrize("n_workers", [1, 4], ids=["one-process", "four-workers"])
+def test_a_riding_check_read_alone_is_read_on_the_workers_and_charged(
+    small_copy: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    caplog: pytest.LogCaptureFixture, n_workers: int,
+) -> None:
+    """`encoding.eaf` selected alone: it rides the association scan, watching its read of
+    the EAF exception table, and no fold reads the scan, so the table is read for it
+    alone. Before #599 round 13 that read was the driver's, page after page, and the
+    phase table charged none of it: on OGS-00011's Dense component, 24 GB in 110 s.
+    Each page is now read once, on the workers when the run has them, and the read is
+    a phase of its own."""
+    from store_reads import reads_in_every_process
+
+    from opengwasdb.store_reader.arrays import inner_chunk_of
+
+    page = 64
+    monkeypatch.setattr(scans, "SPAN_PAGE", page)
+    root = _root(small_copy)
+    chunk = int(inner_chunk_of(root[EAF_EXCEPTION_INDEX])[0])
+    page = page // chunk * chunk if page >= chunk else page
+    tables = [root[EAF_EXCEPTION_INDEX], root[EAF_EXCEPTION_VALUE]]
+    assert tables[0].shape[0] > 3 * page, "the table spans several pages"
+
+    with caplog.at_level(logging.INFO, logger="opengwasdb.validation.run"), \
+            reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
+        result = validate_store(small_copy, rules=["encoding.eaf"], n_workers=n_workers)
+
+    assert result.failed() == frozenset() and not result.skipped, result.findings
+    for array in tables:
+        _assert_read_once_a_window(reads.get(str(array.store_path), []), array, n_workers,
+                                   window=page, driver_first=False)
+    timings = [r.getMessage() for r in caplog.records
+               if r.getMessage().startswith("Validation phase timings")]
+    charged = [line for line in timings[-1].splitlines() if "for its riders alone" in line]
+    assert [line.split()[:3] for line in charged] == [["scan", "associations", "on"]], timings
+
+
+def _assert_read_once_a_window(
+    reads: list[Read], array: zarr.Array, n_workers: int, *,
+    window: int = _TEST_WINDOW, driver_first: bool = True,
+) -> None:
     """``array``'s reads, in every process, tile it once, one window a read: none read
-    twice, by any two processes, nor read whole, nor after the first window by the driver
-    when it forked."""
+    twice, by any two processes, nor read whole, nor by the driver when it forked --
+    but for the first window, where ``driver_first``: a pass reads its first block where
+    it is driven."""
     name = str(array.store_path)
     assert reads and all(read.rows is not None for read in reads), (name, reads)
     spans = sorted(read.rows for read in reads if read.rows is not None)
     assert spans[0][0] == 0 and spans[-1][1] == array.shape[0], (name, spans)
     assert all(hi == lo for (_, hi), (lo, _) in zip(spans, spans[1:], strict=False)), (
         name, spans)
-    assert all(0 < hi - lo <= _TEST_WINDOW for lo, hi in spans), (name, spans)
+    assert all(0 < hi - lo <= window for lo, hi in spans), (name, spans)
     assert len(spans) >= 3, (name, spans)
     if n_workers > 1:  # a pass reads its first block where it is driven, then forks
-        later = [read for read in reads if read.rows is not None and read.rows[0] > 0]
+        later = [read for read in reads
+                 if read.rows is not None and (read.rows[0] > 0 or not driver_first)]
         assert all(read.pid != os.getpid() for read in later), (name, reads)

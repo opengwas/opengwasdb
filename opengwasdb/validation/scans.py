@@ -30,15 +30,18 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import BrokenExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from typing import Any, NamedTuple
 
 import numpy as np
 
-from opengwasdb.build.ordered_pool import carried, uncarried
+from opengwasdb.build.ordered_pool import carried, ordered_map, uncarried
 from opengwasdb.encoding.banding import BYTES_PER_CELL, band_limits, band_rows, window_cells
 from opengwasdb.encoding.codec import StoreCodec
+from opengwasdb.encoding.memory import pool_workers
 from opengwasdb.encoding.r2_pred import imputed_from_codes as imputed_from_codes
 from opengwasdb.encoding.r2_pred import score_plane_problem as score_plane_problem
 from opengwasdb.store.arrays import R2_PRED, SE_COEFFICIENTS, SE_EXACT
@@ -62,7 +65,16 @@ from opengwasdb.store_reader.encoding.planes import (
 )
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.stored import optional_array
-from opengwasdb.validation.rule import Kind, Scan, Split, Target, Unreadable, failed_words
+from opengwasdb.validation.rule import (
+    Kind,
+    PoolFailure,
+    Scan,
+    Split,
+    Target,
+    Unreadable,
+    WorkerLost,
+    failed_words,
+)
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +114,29 @@ SPAN_PAGE = 262_144
 TableWatcher = Callable[[int, np.ndarray, np.ndarray], None]
 
 
+class PageWatcher:
+    """A watcher that judges a page wherever it is read: `part` in any process, its
+    parts joined in table order where the pass is driven (`join`). A table whose every
+    watcher is one is read on the run's workers when no block takes its pages: a riding
+    check read alone (#599 round 13). Called, it judges a page in place."""
+
+    def part(self, start: int, positions: np.ndarray, values: np.ndarray) -> Any:
+        raise NotImplementedError
+
+    def join(self, part: Any) -> None:
+        raise NotImplementedError
+
+    def __call__(self, start: int, positions: np.ndarray, values: np.ndarray) -> None:
+        self.join(self.part(start, positions, values))
+
+
+@dataclass(frozen=True)
+class _PageFailed:
+    """What a worker could not do with a page, in words: read it, or judge it."""
+
+    words: str
+
+
 class TablePages:
     """A sorted side table, read once per pass, in order, a page at a time.
 
@@ -120,9 +155,18 @@ class TablePages:
     disorder however the spans fall.
     """
 
-    def __init__(self, group: Any, table_type: type[SparseExactTable]) -> None:
+    def __init__(
+        self,
+        group: Any,
+        table_type: type[SparseExactTable],
+        reopen: Callable[[], Any] | None = None,
+    ) -> None:
+        self.table_type = table_type
         self.index_array = group[table_type.index_name]
         self.value_array = group[table_type.value_name]
+        #: How a forked worker opens the group for itself; None where none can.
+        self._reopen = reopen
+        self._pid = os.getpid()
         self.total = array_length(self.index_array)
         #: The table's inner chunk: a page is whole chunks of it (`_next_page`).
         self.chunk = int(inner_chunk_of(self.index_array)[0])
@@ -167,11 +211,77 @@ class TablePages:
             np.concatenate(value_parts) if value_parts else np.empty(0, dtype=np.float32),
         )
 
-    def finish(self) -> None:
-        """Read the pages no block reached, for the watchers of the whole table."""
+    def finish(self, n_workers: int = 1, what: str = "a side table") -> None:
+        """Read the pages no block reached, for the watchers of the whole table.
+
+        Where several pages remain and every watcher judges a page where it is read
+        (`PageWatcher`), they are read on up to ``n_workers`` forked workers and joined
+        in table order: a riding check read alone, which no block hands a page (#599
+        round 13: OGS-00011's Dense table, 24 GB, read in the driver in 110 s). A page a
+        worker cannot read fails the read as it would here; the pool's own failure
+        fails the run (`PoolFailure`)."""
+        pages = self._pages_left()
+        if (n_workers > 1 and len(pages) > 1 and self._reopen is not None and self.watchers
+                and all(isinstance(w, PageWatcher) for w in self.watchers)):
+            self._finish_on(pages, n_workers, what)
         while self.read < self.total:
             self._next_page()
         self.complete = True
+
+    def _pages_left(self) -> list[tuple[int, int]]:
+        """The pages `_next_page` would read from here, as entry ranges."""
+        page = self._page_entries()
+        return [(lo, min(lo + page, self.total)) for lo in range(self.read, self.total, page)]
+
+    def _page_entries(self) -> int:
+        # Whole inner chunks where a page holds one: a page ending inside a chunk read it
+        # again with the next (262,144 over 200,000 read OGS-00011's table ~1.8 times; #599).
+        return SPAN_PAGE // self.chunk * self.chunk if SPAN_PAGE >= self.chunk else SPAN_PAGE
+
+    def _finish_on(self, pages: list[tuple[int, int]], n_workers: int, what: str) -> None:
+        width = int(self.index_array.dtype.itemsize) + int(self.value_array.dtype.itemsize)
+        workers = pool_workers(n_workers, 3 * self._page_entries() * width, what=what,
+                               unit="page", units=len(pages), result_bytes=4_096)
+        if workers <= 1:
+            return
+        watchers = list(self.watchers)
+        results = ordered_map(_page_parts, pages, workers, shared=self)
+        with closing(results):
+            for at, (start, stop) in enumerate(pages):
+                try:
+                    parts = next(results)
+                except BrokenExecutor as exc:
+                    died = _page_awaited(what, "a forked worker died", at, pages)
+                    raise WorkerLost(died) from exc
+                except Exception as exc:  # the pool's own failure: a page's comes back as words
+                    failed = f"the worker pool failed ({exc!r})"
+                    raise PoolFailure(_page_awaited(what, failed, at, pages)) from exc
+                if isinstance(parts, _PageFailed):  # the read failed, as it would have here
+                    raise ValueError(f"{what}: entries {start:,} to {stop:,}: {parts.words}")
+                self.read, self.pages = stop, self.pages + 1
+                for watcher, part in zip(watchers, parts, strict=True):
+                    self._join(watcher, part)
+
+    def _join(self, watcher: Any, part: Any) -> None:
+        if watcher not in self.watchers:
+            return
+        try:
+            if isinstance(part, _PageFailed):
+                raise ValueError(part.words)
+            watcher.join(part)
+        except Exception:  # that rule reads the table for itself instead
+            self.watchers.remove(watcher)
+
+    def page(self, start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+        """Entries ``[start, stop)``, read through this process's own handle."""
+        if os.getpid() != self._pid and self._reopen is not None:
+            group = self._reopen()
+            self.index_array = group[self.table_type.index_name]
+            self.value_array = group[self.table_type.value_name]
+            self._pid = os.getpid()
+        index = np.asarray(self.index_array[start:stop], dtype=np.int64)
+        value = np.asarray(self.value_array[start:stop], dtype=np.float32)
+        return index, value
 
     @property
     def bytes_read(self) -> int:
@@ -181,12 +291,8 @@ class TablePages:
 
     def _next_page(self) -> tuple[np.ndarray, np.ndarray]:
         start = self.read
-        # Whole inner chunks where a page holds one: a page ending inside a chunk read it
-        # again with the next (262,144 over 200,000 read OGS-00011's table ~1.8 times; #599).
-        page = SPAN_PAGE // self.chunk * self.chunk if SPAN_PAGE >= self.chunk else SPAN_PAGE
-        stop = min(start + page, self.total)
-        index = np.asarray(self.index_array[start:stop], dtype=np.int64)
-        value = np.asarray(self.value_array[start:stop], dtype=np.float32)
+        stop = min(start + self._page_entries(), self.total)
+        index, value = self.page(start, stop)
         self.read, self.pages = stop, self.pages + 1
         for watcher in list(self.watchers):
             try:
@@ -194,6 +300,31 @@ class TablePages:
             except Exception:  # that rule reads the table for itself instead
                 self.watchers.remove(watcher)
         return index, value
+
+
+def _page_parts(table: TablePages, page: tuple[int, int]) -> list[Any] | _PageFailed:
+    """A worker's read of one page, judged by each watcher (`PageWatcher.part`); what it
+    could not read, or a watcher could not judge, comes back in words."""
+    start, stop = page
+    try:
+        index, value = table.page(start, stop)
+    except Exception as exc:  # the read's failure, sent as words: it must cross the pipe
+        return _PageFailed(f"{type(exc).__name__}: {exc}")
+    parts: list[Any] = []
+    for watcher in table.watchers:
+        try:
+            if not isinstance(watcher, PageWatcher):
+                raise TypeError("the watcher judges no page apart")
+            parts.append(watcher.part(start, index, value))
+        except Exception as exc:  # that rule reads the table for itself instead
+            parts.append(_PageFailed(f"{type(exc).__name__}: {exc}"))
+    return parts
+
+
+def _page_awaited(what: str, failed: str, at: int, pages: list[tuple[int, int]]) -> str:
+    start, stop = pages[at]
+    return (f"{what}: {failed} while reading the table's remaining pages, waiting for "
+            f"entries {start:,} to {stop:,} (page {at + 1} of {len(pages)})")
 
 
 #: Where a pass keeps the EAF exception table it streams, for the blocks and watchers.
@@ -211,8 +342,9 @@ def eaf_table(target: Target) -> TablePages | None:
         return None
     if EafExceptionTable.index_name not in group or EafExceptionTable.value_name not in group:
         return None
+    reopen = target.reopen if target.reopens else None
     return target.remember(
-        EAF_TABLE, lambda: TablePages(group, EafExceptionTable), until=SCAN_NAME
+        EAF_TABLE, lambda: TablePages(group, EafExceptionTable, reopen), until=SCAN_NAME
     )
 
 
@@ -221,7 +353,7 @@ def _finish_tables(target: Target) -> None:
     table: TablePages | None = target.recalled(EAF_TABLE)
     if table is None:
         return
-    table.finish()
+    table.finish(target.options.n_workers, what=f"{target.label}: eaf exception table")
     log.info(
         "%s: eaf exception table read once, %d of %d entries (%d bytes) in %d pages",
         target.label,

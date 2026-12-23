@@ -264,15 +264,31 @@ class _Run:
             self.read_alone(scan, i, self.targets[i])
 
     def read_alone(self, scan: Scan[Any], i: int, target: Target) -> None:
-        """The riders' share of a pass no fold reads: what `finish` streams, alone."""
+        """The waiting checks' share of a pass no fold reads, read for them alone.
+
+        A check whose ride reads blocks has the pass read for it, riders only, on the
+        run's workers, as a fold's ride is (`ride_alone`); one that only watches a side
+        table the pass streams has the rest of the table read, on the workers where
+        each watcher judges a page where it is read (`TablePages.finish`). Either read
+        is its own phase: before #599 round 13 `encoding.eaf` alone read OGS-00011's
+        Dense exception table, 24 GB, in the driver, and the phase table charged none
+        of its 110 s.
+        """
         self.scanned.add((scan.name, i))
-        if not self.waiting.get((scan.name, i)):
+        waiting = list(self.waiting.get((scan.name, i), []))
+        if not waiting:
             return
+        label = f"{_scan_label(scan, target)}, for its riders alone"
         try:
-            for rule in self.waiting.get((scan.name, i), []):
-                _board(rule, target)
-            _finish(scan, target)
-            self.settle_waiting(scan, i, target)
+            with log_phase(log, label), self.timer.phase(label) as clock:
+                boarded = [(rule.name, rider) for rule in waiting
+                           if (rider := _board(rule, target)) is not None]
+                if boarded:
+                    log.info("%s: %s", label, ", ".join(_serves([], boarded)))
+                    _Pass(scan, target, [], boarded).drive()
+                _finish(scan, target)
+                with clock.paused():  # each check is its own phase, as after a pass
+                    self.settle_waiting(scan, i, target)
         finally:
             target.release(scan.name)
 
@@ -582,6 +598,8 @@ def _finish(scan: Scan[Any], target: Target) -> None:
         return
     try:
         scan.finish(target)
+    except PoolFailure:  # the run's failure, not the Store's
+        raise
     except Exception as exc:  # each rider reads for itself instead
         log.info("%s: the riders' remaining read failed (%s)", _scan_label(scan, target), exc)
 

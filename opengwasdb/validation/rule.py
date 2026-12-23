@@ -197,6 +197,11 @@ class Target:
             self._group = self._open_group()
         return self._group
 
+    @property
+    def reopens(self) -> bool:
+        """Whether another process can open `group` for itself (`reopen`)."""
+        return not self._given_group
+
     def reopen(self) -> Any:
         """Open `group` again, in this process, and read through the new handle from now
         on: a forked worker's own (issue #315). A group handed in cannot be reopened."""
