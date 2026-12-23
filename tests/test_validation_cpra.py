@@ -700,6 +700,14 @@ def _alias_current_absent(store: Path) -> None:
     _write_rsid_files(store, [5], [0], [2], [7])
 
 
+def _alias_current_between_names(store: Path) -> None:
+    """Rows named rs5 and rs9, and aliases whose current rsids fall below, between and
+    above them, none of them a name: the membership is a search of the rising index
+    (#599 round 11), so every place it can land is judged as `np.isin` judged it."""
+    _name_a_row(store, numbers=[5, 9], rows=[0, 1], table_rows={0: "rs5", 1: "rs9"})
+    _write_rsid_files(store, [5, 9], [0, 1], [2, 3, 4], [3, 7, 12])
+
+
 def _alias_merged_is_a_name(store: Path) -> None:
     _name_a_row(store, numbers=[5], rows=[0], table_rows={0: "rs5"})
     _write_rsid_files(store, [5], [0], [5], [5])
@@ -720,6 +728,7 @@ def _alias_lengths(store: Path) -> None:
 
 ALIAS_FAULTS = [
     (_alias_current_absent, "alias rs2 -> rs7: the current rsid is not in"),
+    (_alias_current_between_names, "alias rs2 -> rs3: the current rsid is not in"),
     (_alias_merged_is_a_name, "alias rs5 -> rs5: the merged rsid is in"),
     (_alias_not_rising, "does not strictly rise at entry 1"),
     (_alias_rs0, "is rs0"),

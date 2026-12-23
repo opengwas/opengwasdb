@@ -218,7 +218,15 @@ def _alias_order_faults(merged: _Array, current: _Array) -> Iterator[str]:
 
 
 def _in(values: _Array, held: _Array) -> npt.NDArray[np.bool_]:
-    return np.isin(np.asarray(values), np.asarray(held))
+    """Whether each of `values` is in `held`, which rises: the index is judged for its
+    membership only once its order holds (`_index_order_faults`). A binary search of it,
+    where `np.isin` sorted both, the index's 49.9 million entries twice a run, 86 s of the
+    driver's on OGS-00011 (#599 round 11)."""
+    values, held = np.asarray(values), np.asarray(held)
+    if not len(held):
+        return np.zeros(len(values), dtype=bool)
+    at = np.searchsorted(held, values)
+    return np.asarray((at < len(held)) & (held[np.minimum(at, len(held) - 1)] == values))
 
 
 def _alias_membership_faults(
