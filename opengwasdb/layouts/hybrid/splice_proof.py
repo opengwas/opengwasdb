@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import gc
 import logging
+import queue
+import threading
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping
 from collections.abc import Set as AbstractSet
@@ -272,8 +274,9 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
     before the next is asked, so a walk holds one answer of each release at a time, never
     its whole answer set (~150 GB a release on OGS-00011, #599 fix round 1). The sets run at
     once, each in its own forked worker, as many as memory holds at `PAIR_BYTES` a set
-    (`pool_workers`); a set's two walks take turns, so each walk's banded reads run on the
-    set's share of ``n_workers``. Nothing but the verdicts comes back to the parent.
+    (`pool_workers`); a set's two walks run at once, each on its own thread (`_Ahead`), and
+    each walk's reads on the set's share of ``n_workers``. Nothing but the verdicts comes
+    back to the parent.
 
     The caller's heap is frozen out of the cyclic collector while the walks run
     (`gc.freeze`), and thawed after: a walk allocates a container per variant, and each
@@ -322,8 +325,8 @@ def stated_reference_ns(plan: SplicePlan) -> dict[str, float]:
 
 def _judge_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...], int],
                 p: int) -> Judged:
-    """Question set ``p`` of `_walk_pairs`: built here, asked of its two releases in
-    lockstep, each walk's reads on ``workers``, and judged; each walk timed."""
+    """Question set ``p`` of `_walk_pairs`: built here, asked of its two releases at once
+    (`_Ahead`) and judged in lockstep, each walk's reads on ``workers``; each walk timed."""
     plan, staged, identity, kinds, workers = shared
     kind = kinds[p]
     started = time.monotonic()
@@ -332,8 +335,9 @@ def _judge_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...]
     built = time.monotonic() - started
     held, stated, judge = _held_and_judged(plan, staged, kind)
     clocks = [0.0, 0.0]
-    walks = [_walk(path, reference, (2 * p + 1 + side, 2 * len(kinds), kind), clocks, side,
-                   workers=workers, reference_ns=(stated or None) if side == 0 else None)
+    walks = [_Ahead(_walk(path, reference, (2 * p + 1 + side, 2 * len(kinds), kind), clocks,
+                          side, workers=workers,
+                          reference_ns=(stated or None) if side == 0 else None))
              for side, path in enumerate((held, staged))]
     with closing(walks[0]), closing(walks[1]):
         for want, got in _lockstep(walks[0], walks[1], _subsets(held), _subsets(staged)):
@@ -381,6 +385,73 @@ def _walk(path: Path, reference: Any, walk: tuple[int, int, str], clocks: list[f
     except Exception as error:
         error.add_note(f"answer walk {k} of {of}: {kind}, {path}")
         raise
+
+
+#: The answers a walk makes ahead of its judge (`_Ahead`): with the one it is making and the
+#: one the judge compares, a walk holds three at most.
+AHEAD = 1
+
+
+class _Ahead:
+    """A walk (`_walk`) run on its own thread, its answers taken in order, so the two walks
+    of a pair run at once rather than in turns: since ogquery asks a walk's questions on
+    its workers (#599 round 7), a walk mostly waits on them, and the other's wait is spent
+    beside it. A walk makes `AHEAD` answers ahead of its judge, and is held there until the
+    judge takes one. An error in the walk is raised to the judge as the walk raised it, at
+    the answer it would have been; closed, the walk ends at its next answer, and the thread
+    that drove it closes it (its release with it), as the judge's thread waits for it."""
+
+    _END = object()
+
+    def __init__(self, walk: Generator[Any, None, None]) -> None:
+        self._ready: queue.Queue[tuple[Any, BaseException | None]] = queue.Queue(AHEAD)
+        self._closed = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(walk,), daemon=True,
+                                         name="answer walk")
+        self._thread.start()
+
+    def _run(self, walk: Generator[Any, None, None]) -> None:
+        try:
+            for answer in walk:
+                if not self._hand((answer, None)):
+                    return
+                answer = None  # let go of here: the judge holds it
+            self._hand((self._END, None))
+        except BaseException as error:  # raised again in the judge's thread
+            self._hand((self._END, error))
+        finally:
+            walk.close()
+
+    def _hand(self, item: tuple[Any, BaseException | None]) -> bool:
+        """``item`` handed to the judge; False once the walk is closed."""
+        while not self._closed.is_set():
+            try:
+                self._ready.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def __iter__(self) -> _Ahead:
+        return self
+
+    def __next__(self) -> Any:
+        answer, error = self._ready.get()
+        if error is not None:
+            raise error
+        if answer is self._END:
+            self._ready.put((self._END, None))  # an exhausted walk stays exhausted
+            raise StopIteration
+        return answer
+
+    def close(self) -> None:
+        self._closed.set()
+        while self._thread.is_alive():
+            try:
+                self._ready.get(timeout=0.1)
+            except queue.Empty:
+                continue
+        self._thread.join()
 
 
 def _first(answers: Iterator[Any], clocks: list[float], side: int,

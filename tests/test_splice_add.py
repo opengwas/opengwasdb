@@ -787,6 +787,7 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
     difference is still found."""
     import gc
     import os
+    import threading
     import time
     import weakref
 
@@ -844,6 +845,11 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
     # are frozen out of collection (`gc.freeze`) while the walks run, and thawed after.
     callers = [object()]
 
+    # A pair's two walks run at once, each on its own thread, not in turns (#599 round 7:
+    # since ogquery answers on its workers, a walk mostly waits): each walk's first answer
+    # is asked while the other's is, which turn-taking never does.
+    rendezvous = threading.Barrier(2, timeout=30)
+
     def walked(path: Any, reference: Any, **kwargs: Any) -> Any:
         collected = {id(entry) for entry in gc.get_objects()}
         assert id(callers) not in collected and id(reference) not in collected, path
@@ -853,11 +859,14 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
         while len({e.name.split("-")[0] for e in met.iterdir()}) < 2 and (
                 time.monotonic() < deadline) and kwargs.get("workers") != 4:
             os.sched_yield()
-        held: list[Any] = []
+        rendezvous.wait()
+        held: list[list[Any]] = []
         for item in real(path, reference, **kwargs):
-            # The answer before this one was compared and let go of: one is held at a time.
-            assert all(ref() is None for ref in held), (path, item.section, item.name)
-            held = held_numbers(item.answer)
+            # Of the answers before this one, all but two were compared and let go of: the
+            # one the judge compares and the one waiting for it. Three are held at most.
+            assert all(ref() is None for refs in held[:-2] for ref in refs), (
+                path, item.section, item.name)
+            held = [*held[-2:], held_numbers(item.answer)]
             yield item
 
     monkeypatch.setattr(query_digests, "projected_answers", walked)
