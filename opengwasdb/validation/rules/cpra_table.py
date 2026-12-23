@@ -177,6 +177,10 @@ _PARTITIONS = 1 << _PARTITION_BITS
 #: What sorting one partition holds a row by: its hash and row, the sort's order and the
 #: sorted copy, and the comparisons.
 _SORT_BYTES_A_ROW = 96
+#: The hashes one worker is forked for: a few seconds' sort (OGS-00011's 49.9 million
+#: take 24). A table of fewer is sorted where the pass is driven, whatever the run's
+#: workers: a splice validates on every usable CPU, and a fork each would outweigh it.
+_ROWS_A_SORT_WORKER = 2_000_000
 
 #: One partition's hashes and their rows, each in row order.
 _Part = tuple[np.ndarray, np.ndarray]
@@ -253,11 +257,11 @@ def _repeats(target: Target, total: _Hashes) -> list[tuple[int, int]]:
     parts = total.parts
     if parts is None:
         return []
-    workers = target.options.n_workers
+    sizes = [sum(len(rows) for _keys, rows in held) for held in parts]
+    workers = min(target.options.n_workers, -(-sum(sizes) // _ROWS_A_SORT_WORKER))
     if workers > 1:
-        largest = max(sum(len(rows) for _keys, rows in held) for held in parts)
         workers = pool_workers(
-            workers, max(largest, 1) * _SORT_BYTES_A_ROW, what="variant_table.cpra_unique",
+            workers, max(max(sizes), 1) * _SORT_BYTES_A_ROW, what="variant_table.cpra_unique",
             unit="partition", units=_PARTITIONS, result_bytes=4_096,
         )
     if workers > 1:

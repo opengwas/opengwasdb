@@ -901,9 +901,11 @@ def test_a_repeated_cpra_across_blocks_fails_cpra_unique_naming_both_rows(
     release: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
     plant: Callable[[Path], None], rule: str, words: str, block_rows: int, n_workers: int,
 ) -> None:
-    from opengwasdb.validation.rules import variants
+    from opengwasdb.validation.rules import cpra_table, variants
 
     monkeypatch.setattr(variants, "_BLOCK_ROWS", block_rows)
+    # A worker for every 20,000 hashes, where OGS-00011's is forked for 2 million.
+    monkeypatch.setattr(cpra_table, "_ROWS_A_SORT_WORKER", 20_000)
     frozen: list[int] = []  # the reading process's frozen heap, where it is this one
     read = variants.TableSplit.read
 
@@ -984,6 +986,10 @@ def test_overlapping_passes_leave_the_collector_as_they_found_it(
             thread.join(120)
     assert order == ["serial", "spread"] and set(results) == {"serial", "spread"}, order
     assert any("scan variant_table" in r.getMessage() for r in caplog.records), "no workers"
+    # 70,000 hashes are sorted where the pass is driven, at any number of workers: a splice
+    # validates on every usable CPU, and forked one a partition it outlasted its own sort.
+    assert not [r for r in caplog.records
+                if r.getMessage().startswith("variant_table.cpra_unique: ")], "a small sort forked"
     words = "'1:65634:A:C' is held by rows 65534 and 65536"
     assert [words in m for m in messages(results["spread"], "variant_table.cpra_unique")] == [True]
     assert messages(results["spread"], "variant_table.cpra_unique") == messages(
