@@ -29,10 +29,10 @@ from opengwasdb.store.fingerprint import content_digest, release_fingerprint
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES
 from tests.cli_output import normalize_cli_output
+from tests.cpra_hybrid_cases import _build_hybrid, _study
 from tests.pass2_fixtures import write_vcf
 from tests.splice_releases import scores_of
 from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
-from tests.test_cpra_hybrid import _build_hybrid, _study
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 

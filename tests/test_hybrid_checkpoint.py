@@ -342,7 +342,8 @@ class TestRefusals:
 
 
 # ── The Hybrid completion's finalisation record (#594, `completion.hybrid_checkpoint`) ──
-# Its rules on files alone; the completion's interruptions are `test_cpra_hybrid`'s. The
+# Its rules on files alone; the completion's interruptions are `test_cpra_hybrid_resume`'s,
+# `test_cpra_hybrid_bands`' and `test_cpra_hybrid_finalisation`'s. The
 # Hybrid build's checkpoint above and the completion's record are separate contracts.
 
 

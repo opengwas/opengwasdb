@@ -23,6 +23,7 @@ import panel_genome
 import pytest
 import zarr
 from clump_stores import set_ancestry
+from cpra_hybrid_cases import _HEADER, _VCF, _row
 from ogquery.ld.query.ldstore import open as open_ld_store
 from ogquery.ld.store import StoreReader
 from pass2_fixtures import write_vcf
@@ -39,7 +40,6 @@ from test_build_ploidy import (
 )
 from test_clump_rules import _slices
 from test_clump_y import ANCESTRY, ROWS, _rewritten, dense_of, slice_of
-from test_cpra_hybrid import _HEADER, _VCF, _row
 from typer.testing import CliRunner, Result
 
 import opengwasdb.ld

@@ -36,12 +36,12 @@ import panel_genome
 import pytest
 import testdata
 from clump_stores import set_ancestry
+from cpra_hybrid_cases import _HEADER, _VCF, _row
 from ogquery.ld.query.ldstore import open as open_ld_store
 from pass2_fixtures import write_vcf
 from store_copies import private_sidecar_copy
 from test_build_ploidy import PAR1_FROM, chr22, write, x_calls
 from test_clump_mt import _haploid_dbsnp, _ok
-from test_cpra_hybrid import _HEADER, _VCF, _row
 from test_genotype_one_store import filesets, keys
 
 import opengwasdb.ld
