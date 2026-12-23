@@ -897,18 +897,20 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
     # as a later one begins, and the verdict is the same.
     compare = query_digests.array_differences
     under_way: list[int] = []
+    overlapped: list[int] = []
+    begun = threading.Event()  # a second comparison began while the first was under way
 
     def compared(*args: Any, **kwargs: Any) -> list[str]:
         under_way.append(1)
-        deadline = time.monotonic() + 10
-        while len(under_way) == 1 and time.monotonic() < deadline:
-            time.sleep(0.01)
+        if sum(under_way) > 1:
+            begun.set()
+        if len(under_way) == 1:
+            begun.wait(10)
+        overlapped.append(sum(under_way))
         found = compare(*args, **kwargs)
         under_way.append(-1)
-        overlapped.append(sum(under_way[:-1]))
         return found
 
-    overlapped: list[int] = []
     monkeypatch.setattr(query_digests, "array_differences", compared)
     assert splice_proof._answer_proof(plan, replaced["path"], identity, 1) == serial
     assert max(overlapped) >= 2, overlapped
