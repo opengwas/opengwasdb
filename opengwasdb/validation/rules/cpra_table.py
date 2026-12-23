@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from concurrent.futures import BrokenExecutor
 from dataclasses import dataclass, field, replace
 from typing import Final
 
@@ -21,7 +22,7 @@ from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.encoding.memory import pool_workers
 from opengwasdb.store_reader.source_alid_sidecar import SourceAlidSidecar
 from opengwasdb.store_reader.variant_axis import AnyVariantRecord, CpraVariantRecord
-from opengwasdb.validation.rule import Fold, Kind, Rule, Target
+from opengwasdb.validation.rule import Fold, Kind, PoolFailure, Rule, Target, WorkerLost
 from opengwasdb.validation.rules.release import REQUIRED
 from opengwasdb.validation.rules.variants import (
     VARIANT_TABLE,
@@ -258,11 +259,33 @@ def _repeats(target: Target, total: _Hashes) -> list[tuple[int, int]]:
     if parts is None:
         return []
     workers = _sort_workers(target, parts)
-    if workers > 1:
-        found = ordered_map(_partition_repeats, range(_PARTITIONS), workers, shared=parts)
-    else:
-        found = (_partition_repeats(parts, p) for p in range(_PARTITIONS))
-    return [pair for pairs in found for pair in pairs]
+    if workers <= 1:
+        return [pair for p in range(_PARTITIONS) for pair in _partition_repeats(parts, p)]
+    return _sorted_on(parts, workers)
+
+
+def _sorted_on(parts: tuple[list[_Part], ...], workers: int) -> list[tuple[int, int]]:
+    """`_repeats` on `workers` forked workers. The pool's own failure -- a worker killed,
+    for memory say, or a fork the host refused -- fails the run, naming the partition it
+    was waiting for: it says nothing about the Store, so it is no finding (ADR 0074)."""
+    pairs: list[tuple[int, int]] = []
+    waiting = 0
+    try:
+        for found in ordered_map(_partition_repeats, range(_PARTITIONS), workers, shared=parts):
+            pairs.extend(found)
+            waiting += 1
+    except BrokenExecutor as exc:
+        raise WorkerLost(_sort_failed("a forked worker died", waiting)) from exc
+    except Exception as exc:  # the pool's own failure: the sort reads nothing of the Store
+        raise PoolFailure(_sort_failed(f"the worker pool failed ({exc!r})", waiting)) from exc
+    return pairs
+
+
+def _sort_failed(what: str, waiting: int) -> str:
+    return (
+        f"variant_table.cpra_unique: {what} while sorting the CPRA hashes, waiting for "
+        f"partition {waiting} of {_PARTITIONS}; no finding is made of a sort that never ended"
+    )
 
 
 def _sort_workers(target: Target, parts: tuple[list[_Part], ...]) -> int:

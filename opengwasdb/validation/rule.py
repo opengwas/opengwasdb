@@ -385,6 +385,16 @@ class Unreadable(Exception):
         self.reported_by = reported_by
 
 
+class PoolFailure(RuntimeError):
+    """The worker pool itself failed -- a fork the host refused, say -- so the pass
+    cannot finish: a failure of the run, not a finding about the Store (issue #315). A
+    pool a rule forks for its own judgement fails the run the same way (#599)."""
+
+
+class WorkerLost(PoolFailure):
+    """A forked worker died -- killed for memory, say -- and broke the pool."""
+
+
 class Skip(Exception):
     """Raised by a rule that cannot judge this target; recorded with its reason.
 

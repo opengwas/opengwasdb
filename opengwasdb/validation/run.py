@@ -42,6 +42,7 @@ from opengwasdb.validation.rule import (
     Check,
     Finding,
     Fold,
+    PoolFailure,
     Rider,
     Rule,
     Scan,
@@ -51,6 +52,7 @@ from opengwasdb.validation.rule import (
     Target,
     Unreadable,
     ValidationResult,
+    WorkerLost,
     failed_words,
 )
 
@@ -785,15 +787,6 @@ class _Pass:
                 self.blocked[fold.name] = first.name
 
 
-class PoolFailure(RuntimeError):
-    """The worker pool itself failed -- a fork the host refused, say -- so the pass
-    cannot finish: a failure of the run, not a finding about the Store (issue #315)."""
-
-
-class WorkerLost(PoolFailure):
-    """A forked worker died -- killed for memory, say -- and broke the pool."""
-
-
 def _awaited(
     label: str, what: str, split: Split[Any], in_flight: deque[tuple[int, Any]]
 ) -> str:
@@ -979,6 +972,8 @@ def _contained(
         found.extend(findings())
     except Skip as skip:
         return skip
+    except PoolFailure:  # the run's failure, not the Store's (a rule's own pool, #599)
+        raise
     except Exception as exc:  # this rule's failure, and no other's
         found.append(_failure(rule, target, exc))
     return found

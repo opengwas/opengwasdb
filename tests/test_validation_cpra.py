@@ -9,11 +9,13 @@ site outside the study axis so the real writer produces empty naming indexes (§
 
 from __future__ import annotations
 
+import errno
 import gc
 import gzip
 import hashlib
 import json
 import logging
+import os
 import shutil
 import threading
 from collections.abc import Callable
@@ -840,18 +842,24 @@ def test_manifest_dbsnp_bounds_the_header_read(
     assert result.ok, result.errors
 
 
-def _repeat_across_blocks(store: Path) -> None:
-    """70,000 distinct CPRAs, three of them at one position (rows 65,534 to 65,536), then
-    row 65,536 given row 65,534's CPRA: a repeat that neither sits beside its twin nor shares
-    a block of 65,536 rows with it, and that keeps the table in position order."""
+def _distinct_rows(store: Path) -> None:
+    """70,000 distinct CPRAs in position order, three of them at one position (rows 65,534
+    to 65,536)."""
     site = 100 + 65_534
     cpras = [f"1:{100 + i}:A:C" for i in range(65_534)]
     cpras += [f"1:{site}:A:{alt}" for alt in "CGT"]
     cpras += [f"1:{site + 1 + i}:A:C" for i in range(70_000 - len(cpras))]
     rewrite_axis(store, cpras, [None] * len(cpras))
     _declare_rsid_counts(store, named=0, aliases=0, n_variants=len(cpras))
+    assert len({row[5] for row in rows_of(store)[1:]}) == 70_000, "distinct"
+
+
+def _repeat_across_blocks(store: Path) -> None:
+    """`_distinct_rows`, then row 65,536 given row 65,534's CPRA: a repeat that neither sits
+    beside its twin nor shares a block of 65,536 rows with it, and that keeps the table in
+    position order."""
+    _distinct_rows(store)
     rows = rows_of(store)
-    assert len({row[5] for row in rows[1:]}) == 70_000, "distinct before the plant"
     rows[65_537] = [*rows[65_535][:2], rows[65_537][2], *rows[65_535][3:]]
     rewrite_table(store, rows)
 
@@ -940,6 +948,68 @@ def test_a_repeated_cpra_across_blocks_fails_cpra_unique_naming_both_rows(
     # traversal of all of it (OGS-00011: 56% of the scan, in an 18 GB parent).
     assert bool(frozen) == (n_workers > 1), frozen[:3]
     assert all(count > before for count in frozen), (before, frozen[:3])
+
+
+def _sort_worker_dies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker sorting a partition is killed -- for memory, say -- mid-sort. The pool
+    sends its function by name, so the sort it calls is the one replaced: a forked worker
+    finds it in the module it inherited."""
+    from opengwasdb.validation.rules import cpra_table
+
+    sort, driver = cpra_table._repeated_rows, os.getpid()
+
+    def dies(keys: Any, rows: Any) -> Any:
+        if os.getpid() != driver:
+            os._exit(1)
+        return sort(keys, rows)
+
+    monkeypatch.setattr(cpra_table, "_repeated_rows", dies)
+
+
+def _sort_fork_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host refuses the sort pool's forks, once the table's own pass has ended."""
+    from opengwasdb.validation.rules import cpra_table
+
+    size = cpra_table._sort_workers
+
+    def refusing(target: Any, parts: Any) -> int:
+        def refused() -> int:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+        monkeypatch.setattr(os, "fork", refused)
+        return size(target, parts)
+
+    monkeypatch.setattr(cpra_table, "_sort_workers", refusing)
+
+
+#: Each way the sort's pool fails, the error it raises, and its words (#599 round 12).
+SORT_POOL_FAILURES = [
+    (_sort_worker_dies, "WorkerLost", "a forked worker died while sorting the CPRA hashes"),
+    (_sort_fork_refused, "PoolFailure", r"the worker pool failed \(BlockingIOError"),
+]
+
+
+@pytest.mark.parametrize(("fail", "raised", "words"), SORT_POOL_FAILURES,
+                         ids=[fail.__name__ for fail, _, _ in SORT_POOL_FAILURES])
+def test_a_sort_pool_that_fails_fails_the_run_not_the_store(
+    release: Path, monkeypatch: pytest.MonkeyPatch,
+    fail: Callable[[pytest.MonkeyPatch], None], raised: str, words: str,
+) -> None:
+    """`cpra_unique`'s sort pool fails as the scans' pools do (ADR 0074, #315): the run
+    ends with `PoolFailure`, naming what it waited for, and no finding is made of a sort
+    that never ended. Before, the pool's error was the rule's own, and a clean release
+    came back failing `variant_table.cpra_unique`."""
+    from opengwasdb.validation import rule
+    from opengwasdb.validation.rules import cpra_table, variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", 16_384)
+    monkeypatch.setattr(cpra_table, "_ROWS_A_SORT_WORKER", 20_000)
+    _distinct_rows(release)
+    clean = validate_store(release, rules=["variant_table.cpra_unique"], n_workers=4)
+    assert clean.failed() == frozenset() and not clean.findings, "a clean release"
+    fail(monkeypatch)
+    with pytest.raises(getattr(rule, raised), match=words):
+        validate_store(release, rules=["variant_table.cpra_unique"], n_workers=4)
 
 
 def test_overlapping_passes_leave_the_collector_as_they_found_it(
