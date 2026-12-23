@@ -329,8 +329,13 @@ def _answer_proof(
 
 #: What one answer pair holds in its worker at its peak, by question set: its question set,
 #: built where it runs, both releases open, each walk's workers and up to six answers of each
-#: (`_judge_pair`, `_Ahead`). Provisional until #599 round 7 measures both on OGS-00011.
-PAIR_BYTES = {"source": 96 * 2**30, "added": 96 * 2**30}
+#: (`_judge_pair`, `_Ahead`). Measured on OGS-00011 (#599 round 7, ogquery 1691ec9), both
+#: sets at once, each pair's two walks at once on 12 workers a walk, as the proportional set
+#: size of each pair's process tree (its worker and its walks' workers), one judge thread:
+#: SOURCE's 63.0 GB (58.6 GiB) at its peak, the Increment's 59.2 GB (55.1 GiB) through its
+#: first 80 min. Each rounded up to 64 GiB; the end-to-end rehearsal measures them again
+#: with `JUDGING` threads. The parent's own pages are counted apart (`pool_workers`).
+PAIR_BYTES = {"source": 64 * 2**30, "added": 64 * 2**30}
 #: What the cell proof (`prove_cells`, `prove_overflow_cells`) holds beside its parent, a
 #: worker: on OGS-00011 at 24 workers its tree's proportional set size rose from the
 #: parent's 16.9 GB to 35.5 GB (#599 round 5), 0.78 GB a worker, here rounded up to 1 GiB.
