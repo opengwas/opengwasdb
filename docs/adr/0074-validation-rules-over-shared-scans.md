@@ -656,6 +656,15 @@ digest has the index's pass read for it, before its own, with riders alone, thro
 same pool (#599 round 12), as a riding check's pass is. The rule reads for itself only
 where no whole pass did. Its sequence side uses the block's one read of `n`, which `sample_size` shares.
 
+**A riding check read alone** (round 13). A check registered before its scan's first fold
+waits for the pass; where no fold reads it on a target, the check's share is read for it
+alone, as its own phase (`… , for its riders alone`). A ride that reads blocks has the pass
+driven for it, riders only, through the pool. `encoding.eaf` reads no block: it watches
+the EAF exception table the pass streams, so the table's remaining pages are read on the
+workers, each judged where it is read (`PageWatcher`), the parts joined in table order.
+A riders-only pass of the grid would have read every band for it. Before, the table was
+read page after page in the driver, and the phase table charged none of it.
+
 **A 0.4.0 table's blocks** (`TableSplit`). One reader, in the driver, cuts the table's
 lines into the blocks one process reads -- 65,536 rows, with the text of the row before
 each -- and a worker parses and judges them. The split is not by byte ranges of the BGZF
@@ -715,6 +724,11 @@ At `952655e` (round 12: the forked child's own hold, the sort pool's failures, t
 pass read for it), validate alone took 1,052 s, its verdict equal to round 9's, the
 drivers' tails 29 s, 0 s, 2 s and 19 s. `by_variant.planes` selected alone read the index's
 882 windows on the 24 workers in 5.7 s, riders only.
+
+At `46d35a2` (round 13), `encoding.eaf` selected alone on that release took 6.6 s at 24
+workers, against 108.8 s at `952655e`. The Dense table's 2.02 billion entries were read on
+the workers in 2.7 s, and the phase table charges that read; before, none of it. Validate
+alone took 1,021 s, its verdict equal to round 9's.
 
 ## Alternatives considered
 
