@@ -857,6 +857,18 @@ def _repeat_at_a_block_boundary(store: Path) -> None:
     rewrite_table(store, rows)
 
 
+def _two_repeats_later_first(store: Path) -> None:
+    """`_repeat_across_blocks`'s repeat of '1:65634:A:C' (rows 65,534 and 65,536), and row
+    69,005 given row 69,004's CPRA, '1:69102:A:C', whose hash sorts first, in partition
+    10 of 256 against the other's 49: the rule names the repeat one sort of every hash
+    meets first, whatever its rows, as it did before the hashes were partitioned."""
+    _repeat_across_blocks(store)
+    rows = rows_of(store)
+    assert rows[69_005][5] == "1:69102:A:C", rows[69_005]
+    rows[69_006] = [*rows[69_005][:2], rows[69_006][2], *rows[69_005][3:]]
+    rewrite_table(store, rows)
+
+
 #: Each plant, the rule it fails, and its words, at a block of 65,536 rows read in one
 #: process, and at blocks of 16,384 spread over four forked workers (#599 round 10): the
 #: scan's blocks are the same, each with the row before it.
@@ -865,6 +877,10 @@ ACROSS_BLOCKS = [
      "'1:65634:A:C' is held by rows 65534 and 65536"),
     (_repeat_at_a_block_boundary, "variant_table.sequence",
      "duplicate canonical variants in variant table"),
+    (_repeat_at_a_block_boundary, "variant_table.cpra_unique",
+     "'1:65634:A:G' is held by rows 65535 and 65536"),
+    (_two_repeats_later_first, "variant_table.cpra_unique",
+     "'1:69102:A:C' is held by rows 69004 and 69005"),
 ]
 
 
@@ -898,6 +914,10 @@ def test_a_repeated_cpra_across_blocks_fails_cpra_unique_naming_both_rows(
     assert words in message
     spread = [r.getMessage() for r in caplog.records if "scan variant_table" in r.getMessage()]
     assert bool(spread) == (n_workers > 1), spread  # the four workers read the blocks
+    if rule == "variant_table.cpra_unique":  # and sort the hashes' partitions (#599 round 11)
+        sorted_on = [r.getMessage() for r in caplog.records
+                     if r.getMessage().startswith("variant_table.cpra_unique: ")]
+        assert bool(sorted_on) == (n_workers > 1), sorted_on
     # The heap the pass began with is out of the collector's reach while it reads, here
     # and so in the workers it forks: a block's records would otherwise each trigger a
     # traversal of all of it (OGS-00011: 56% of the scan, in an 18 GB parent).

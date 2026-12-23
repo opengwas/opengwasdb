@@ -17,6 +17,8 @@ import numpy as np
 from ogquery.cpra_query import parse_cpra
 from ogquery.identity import VariantNormalisationError
 
+from opengwasdb.build.ordered_pool import ordered_map
+from opengwasdb.encoding.memory import pool_workers
 from opengwasdb.store_reader.source_alid_sidecar import SourceAlidSidecar
 from opengwasdb.store_reader.variant_axis import AnyVariantRecord, CpraVariantRecord
 from opengwasdb.validation.rule import Fold, Kind, Rule, Target
@@ -168,14 +170,39 @@ def _judge_shape(target: Target, total: _Shape) -> Iterator[str]:
         )
 
 
+#: The top bits of a hash's first word that say which partition it is kept in: each
+#: partition is sorted on its own, on the run's workers (#599 round 11).
+_PARTITION_BITS = 8
+_PARTITIONS = 1 << _PARTITION_BITS
+#: What sorting one partition holds a row by: its hash and row, the sort's order and the
+#: sorted copy, and the comparisons.
+_SORT_BYTES_A_ROW = 96
+
+#: One partition's hashes and their rows, each in row order.
+_Part = tuple[np.ndarray, np.ndarray]
+
+
 @dataclass(frozen=True)
 class _Hashes:
-    """Every row's 128-bit hash of its CPRA, in row order, block by block."""
+    """Every row's 128-bit hash of its CPRA, with its row, kept by the hash's top bits in
+    `_PARTITIONS` partitions, each in row order.
 
-    keys: tuple[np.ndarray, ...] = ()
+    A block's measure holds its own rows' partitions (`block`), cut wherever the block was
+    read; the total holds a list of them per partition, filled in place as each block is
+    added, so the zero holds nothing and is never written to. Sorted a partition at a
+    time, in partition order, the hashes fall in the order one sort of them all puts them
+    in, ties in row order.
+    """
+
+    parts: tuple[list[_Part], ...] | None = None
+    block: tuple[_Part, ...] = ()
 
     def __add__(self, other: _Hashes) -> _Hashes:
-        return _Hashes(self.keys + other.keys)
+        parts = self.parts if self.parts is not None else tuple([] for _ in range(_PARTITIONS))
+        for held, more in zip(parts, other.block, strict=False):
+            if len(more[1]):
+                held.append(more)
+        return _Hashes(parts)
 
 
 def _hash(cpra: str) -> tuple[int, int]:
@@ -184,12 +211,19 @@ def _hash(cpra: str) -> tuple[int, int]:
 
 
 def _hashes(_target: Target, block: TableBlock) -> _Hashes:
-    """The hash of each row's CPRA: two uint64 columns, which `_judge_repeats` sorts whole."""
+    """The hash of each row's CPRA, two uint64 columns, and its row, cut into partitions."""
+    n = len(block.records)
     pairs = np.array([_hash(identity(record)) for record in block.records], dtype=np.uint64)
-    return _Hashes((pairs.reshape(len(block.records), 2),))
+    pairs = pairs.reshape(n, 2)
+    rows = np.arange(block.start, block.start + n, dtype=np.int64)
+    prefix = (pairs[:, 0] >> np.uint64(64 - _PARTITION_BITS)).astype(np.intp)
+    order = np.argsort(prefix, kind="stable")
+    cuts = np.searchsorted(prefix[order], np.arange(1, _PARTITIONS))
+    keys, at = np.split(pairs[order], cuts), np.split(rows[order], cuts)
+    return _Hashes(block=tuple(zip(keys, at, strict=True)))
 
 
-def _repeated_rows(keys: np.ndarray) -> list[tuple[int, int]]:
+def _repeated_rows(keys: np.ndarray, rows: np.ndarray) -> list[tuple[int, int]]:
     """Each pair of rows, `(first, second)`, whose 128-bit hashes are equal: neighbours in
     a stable sort of the hashes, so every row of a run is paired with the first."""
     order = np.lexsort((keys[:, 1], keys[:, 0]))
@@ -200,8 +234,37 @@ def _repeated_rows(keys: np.ndarray) -> list[tuple[int, int]]:
         first = at - 1
         while first > 0 and (ordered[first - 1] == ordered[at]).all():
             first -= 1
-        pairs.append((int(order[first]), int(order[at])))
+        pairs.append((int(rows[order[first]]), int(rows[order[at]])))
     return pairs
+
+
+def _partition_repeats(parts: tuple[list[_Part], ...], p: int) -> list[tuple[int, int]]:
+    """Partition `p`'s repeated pairs, in the order its sorted hashes put them."""
+    held = parts[p]
+    if not held:
+        return []
+    keys = np.concatenate([keys for keys, _rows in held])
+    return _repeated_rows(keys, np.concatenate([rows for _keys, rows in held]))
+
+
+def _repeats(target: Target, total: _Hashes) -> list[tuple[int, int]]:
+    """Every repeated pair, partition by partition in partition order, so in the order one
+    sort of every hash puts them; the partitions are sorted on the run's workers."""
+    parts = total.parts
+    if parts is None:
+        return []
+    workers = target.options.n_workers
+    if workers > 1:
+        largest = max(sum(len(rows) for _keys, rows in held) for held in parts)
+        workers = pool_workers(
+            workers, max(largest, 1) * _SORT_BYTES_A_ROW, what="variant_table.cpra_unique",
+            unit="partition", units=_PARTITIONS, result_bytes=4_096,
+        )
+    if workers > 1:
+        found = ordered_map(_partition_repeats, range(_PARTITIONS), workers, shared=parts)
+    else:
+        found = (_partition_repeats(parts, p) for p in range(_PARTITIONS))
+    return [pair for pairs in found for pair in pairs]
 
 
 def _confirmed(target: Target, pairs: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
@@ -220,9 +283,7 @@ def _confirmed(target: Target, pairs: list[tuple[int, int]]) -> list[tuple[int, 
 def _judge_repeats(target: Target, total: _Hashes) -> Iterator[str]:
     """No two rows hold one CPRA, however far apart they are (spec §20.0a): exact over the
     whole table, by sorting every row's 128-bit hash and then confirming a match as text."""
-    if not total.keys:
-        return
-    pairs = _repeated_rows(np.concatenate(total.keys))
+    pairs = _repeats(target, total)
     for first, second, cpra in _confirmed(target, pairs)[:1]:
         yield (
             f"two rows of variants.tsv.gz hold one CPRA, {cpra!r} is held by rows {first} and "
