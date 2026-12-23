@@ -893,6 +893,13 @@ ACROSS_BLOCKS = [
 ]
 
 
+def _pool_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What the pools said of their size (`pool_workers`): only a pool says it. The runner's
+    own progress names its scans too, and is captured wherever another test has set the
+    root logger to INFO (the CLI's `basicConfig`), so it is never counted as a pool's."""
+    return [r.getMessage() for r in caplog.records if r.name == "opengwasdb.encoding.memory"]
+
+
 @pytest.mark.parametrize(("block_rows", "n_workers"), [(65_536, 1), (16_384, 4)],
                          ids=["one-process", "four-workers"])
 @pytest.mark.parametrize(("plant", "rule", "words"), ACROSS_BLOCKS,
@@ -923,11 +930,10 @@ def test_a_repeated_cpra_across_blocks_fails_cpra_unique_naming_both_rows(
     assert gc.get_freeze_count() <= before, "thawed after the pass"
     [message] = messages(result, rule)
     assert words in message
-    spread = [r.getMessage() for r in caplog.records if "scan variant_table" in r.getMessage()]
+    spread = [m for m in _pool_lines(caplog) if m.startswith("scan variant_table on .: ")]
     assert bool(spread) == (n_workers > 1), spread  # the four workers read the blocks
     if rule == "variant_table.cpra_unique":  # and sort the hashes' partitions (#599 round 11)
-        sorted_on = [r.getMessage() for r in caplog.records
-                     if r.getMessage().startswith("variant_table.cpra_unique: ")]
+        sorted_on = [m for m in _pool_lines(caplog) if m.startswith("variant_table.cpra_unique: ")]
         assert bool(sorted_on) == (n_workers > 1), sorted_on
     # The heap the pass began with is out of the collector's reach while it reads, here
     # and so in the workers it forks: a block's records would otherwise each trigger a
@@ -985,11 +991,11 @@ def test_overlapping_passes_leave_the_collector_as_they_found_it(
         for thread in threads.values():
             thread.join(120)
     assert order == ["serial", "spread"] and set(results) == {"serial", "spread"}, order
-    assert any("scan variant_table" in r.getMessage() for r in caplog.records), "no workers"
+    assert any(m.startswith("scan variant_table on .: ") for m in _pool_lines(caplog)), "no workers"
     # 70,000 hashes are sorted where the pass is driven, at any number of workers: a splice
     # validates on every usable CPU, and forked one a partition it outlasted its own sort.
-    assert not [r for r in caplog.records
-                if r.getMessage().startswith("variant_table.cpra_unique: ")], "a small sort forked"
+    assert not [m for m in _pool_lines(caplog)
+                if m.startswith("variant_table.cpra_unique: ")], "a small sort forked"
     words = "'1:65634:A:C' is held by rows 65534 and 65536"
     assert [words in m for m in messages(results["spread"], "variant_table.cpra_unique")] == [True]
     assert messages(results["spread"], "variant_table.cpra_unique") == messages(
