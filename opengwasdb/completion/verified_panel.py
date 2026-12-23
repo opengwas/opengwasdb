@@ -165,13 +165,8 @@ def _require_unchanged(path: Path, recorded: Mapping[str, Any], inputs: PanelInp
     if recorded.get("inventory") == inputs.version:
         return
     now = {_name(p, root): list(stamp) for p, stamp in inputs.files.items()}
-    then = {name: entry.get("stamp") for name, entry in recorded["files"].items()}
-    changes = [
-        *(f"{name} added" for name in sorted(set(now) - set(then))),
-        *(f"{name} removed" for name in sorted(set(then) - set(now))),
-        *(f"{name} rewritten (stamp {then[name]}, now {now[name]})"
-          for name in sorted(set(now) & set(then)) if now[name] != then[name]),
-    ]
+    changes = _changes({name: entry.get("stamp") for name, entry in recorded["files"].items()},
+                       now)
     first = changes[0] if changes else "its directories were replaced or renamed"
     raise CpraPanelError(
         f"the panel at {root} has changed since {path} verified it at "
@@ -179,6 +174,16 @@ def _require_unchanged(path: Path, recorded: Mapping[str, Any], inputs: PanelInp
         "recorded digest is not reused, and nothing was read: remove the record to verify the "
         "panel afresh"
     )
+
+
+def _changes(then: Mapping[str, Any], now: Mapping[str, Any]) -> list[str]:
+    """Each file added, removed or rewritten between two inventories, by name."""
+    return [
+        *(f"{name} added" for name in sorted(set(now) - set(then))),
+        *(f"{name} removed" for name in sorted(set(then) - set(now))),
+        *(f"{name} rewritten (stamp {then[name]}, now {now[name]})"
+          for name in sorted(set(now) & set(then)) if now[name] != then[name]),
+    ]
 
 
 def _write(path: Path, text: str) -> None:

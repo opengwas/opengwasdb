@@ -1194,11 +1194,7 @@ def open_cpra_panel_at(
     if manifest is None:
         return _opened_on_read(root, ancestry, genome, hashes)
     provenance = manifest.provenance
-    if provenance["ancestry"] != ancestry:
-        raise CpraPanelError(
-            f"{root}: {PROVENANCE_FILE} records ancestry {provenance['ancestry']!r}, and the "
-            f"completion asked for {ancestry!r}: its LD is another population's"
-        )
+    _require_recorded_ancestry(root, provenance, ancestry)
     require_panel_genome(provenance, genome, root)
     files = panel_input_files(root.parent, root.name, cpra=genome is not None)
     declared = declared_files(provenance)
@@ -1212,6 +1208,16 @@ def open_cpra_panel_at(
         root, files, [hashed[path] for path in files], {manifest.path: manifest.size}
     )
     return OpenedPanel(root, ancestry, digest, provenance)
+
+
+def _require_recorded_ancestry(
+    root: Path, provenance: Mapping[str, Any], ancestry: str
+) -> None:
+    if provenance["ancestry"] != ancestry:
+        raise CpraPanelError(
+            f"{root}: {PROVENANCE_FILE} records ancestry {provenance['ancestry']!r}, and the "
+            f"completion asked for {ancestry!r}: its LD is another population's"
+        )
 
 
 def _opened_on_read(

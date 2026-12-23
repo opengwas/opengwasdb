@@ -495,25 +495,29 @@ class _SpilledCells:
     def column(self, analysis_index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """One column's present rows (`int64`), z and SE (`float64`), read back a band at
         a time, as `DenseGridReader.inspect` of the whole column gives them."""
-        k = int(np.searchsorted(self.columns, analysis_index))
-        if k == len(self.columns) or int(self.columns[k]) != analysis_index:
-            raise RuntimeError(f"Analysis {analysis_index}'s Dense cells were not read")
+        k = self._place(analysis_index)
         offsets = self.counts[:, :k].sum(axis=1)
-        planes = (("rows", np.dtype(np.uint32)), ("z", np.dtype(self.dtypes[0])),
-                  ("se", np.dtype(self.dtypes[1])))
-        parts: list[tuple[np.ndarray, ...]] = []
-        for b, (r0, _) in enumerate(self.bands):
-            lo, count = int(offsets[b]), int(self.counts[b, k])
-            if count:
-                parts.append(tuple(
-                    np.fromfile(self.directory / f"{r0}.{name}", dtype=dtype, count=count,
-                                offset=lo * dtype.itemsize)
-                    for name, dtype in planes))
+        parts = [self._read(r0, int(offsets[b]), int(self.counts[b, k]))
+                 for b, (r0, _) in enumerate(self.bands) if self.counts[b, k]]
         if not parts:
             return np.empty(0, np.int64), np.empty(0), np.empty(0)
         return (np.concatenate([p[0] for p in parts]).astype(np.int64),
                 np.concatenate([p[1] for p in parts]).astype(np.float64),
                 np.concatenate([p[2] for p in parts]).astype(np.float64))
+
+
+    def _place(self, analysis_index: int) -> int:
+        k = int(np.searchsorted(self.columns, analysis_index))
+        if k == len(self.columns) or int(self.columns[k]) != analysis_index:
+            raise RuntimeError(f"Analysis {analysis_index}'s Dense cells were not read")
+        return k
+
+    def _read(self, r0: int, lo: int, count: int) -> tuple[np.ndarray, ...]:
+        """``count`` cells from the ``lo``-th of band ``r0``'s files, one read a plane."""
+        planes = (("rows", np.dtype(np.uint32)), ("z", np.dtype(self.dtypes[0])),
+                  ("se", np.dtype(self.dtypes[1])))
+        return tuple(np.fromfile(self.directory / f"{r0}.{name}", dtype=dtype, count=count,
+                                 offset=lo * dtype.itemsize) for name, dtype in planes)
 
 
 @dataclass(frozen=True)
