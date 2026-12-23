@@ -564,7 +564,7 @@ def _read_dense_cells(
     ``spill_dir``: every chunk the columns share read once, never once per Analysis.
     On OGS-00011 at 32 workers, the 1,558 columns read for N took one 293 s pass reading
     127 GiB, at 54 GiB peak PSS, where the 955 flagged Analyses read one by one would take
-    about 1,340 s and 7.2 TiB (64 of them: 90 s, 482 GiB), and an Analysis reads its cells
+    about 1,340 s and 7.0 TiB (64 of them: 90 s, 482 GiB), and an Analysis reads its cells
     back in about 1 s. On disk, 12 bytes a present cell (its row, its `float32` z and SE):
     138 GB there, removed with the run's spill."""
     if sink.n_rows >= 2**32:
