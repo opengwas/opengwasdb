@@ -18,19 +18,18 @@ order, so the report is the one a single process makes at any worker count.
 
 from __future__ import annotations
 
-import gc
 import logging
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Sequence
 from concurrent.futures import BrokenExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import cache, partial
 from typing import Any
 
 from opengwasdb.build.ordered_pool import ordered_map
-from opengwasdb.encoding.memory import pool_workers
+from opengwasdb.encoding.memory import collector_spared, pool_workers, refreeze_heap
 from opengwasdb.encoding.timing import (
     PhaseTimer,
     format_duration,
@@ -621,7 +620,7 @@ class _Pass:
         total = self.counted(label)
         overran = False
         try:
-            with _collector_spared(), closing(self.measured(label, total)) as blocks:
+            with collector_spared(), closing(self.measured(label, total)) as blocks:
                 for done, measured in enumerate(blocks, start=1):
                     if measured.read_failure is not None:
                         self.read_failed(measured.read_failure)
@@ -652,7 +651,7 @@ class _Pass:
         # first block -- a Top-Hit Index's tiers, say -- is loaded once, before the
         # workers fork, and each inherits it rather than loading a copy of its own.
         yield _measure_unit(work, (first, self.stopped()))
-        gc.freeze()  # what the first block loaded, too, before the workers inherit it
+        refreeze_heap()  # what the first block loaded, too, before the workers inherit it
         workers = _pool_size(n_workers, split, label, None if total is None else total - 1)
         yield from self.spread(work, units, workers, label)
 
@@ -779,30 +778,6 @@ class _Pass:
             self.failures[first.name] = first.finding(self.target, message, Severity.ERROR)
             for fold in measuring[1:]:
                 self.blocked[fold.name] = first.name
-
-
-#: The objects the interpreter itself had frozen when this module was imported (CPython
-#: 3.12 starts with a few hundred): a count above it is a caller's own freeze.
-_FROZEN_AT_IMPORT = gc.get_freeze_count()
-
-
-@contextmanager
-def _collector_spared() -> Iterator[None]:
-    """A pass with the heap it began with frozen out of the cyclic collector (`gc.freeze`),
-    thawed after unless the caller had frozen its own.
-
-    A pass builds containers a row or a block at a time, and each full collection they
-    trigger traverses everything the process holds: on OGS-00011's splice, validate's
-    variant-table scan spent 56% of its time collecting an 18 GB parent (#599 round 9). A
-    worker forked during the pass inherits the frozen heap, so its collections skip it
-    too, and do not dirty its pages. Frozen objects are still freed by their counts."""
-    outer = gc.get_freeze_count() > _FROZEN_AT_IMPORT
-    gc.freeze()
-    try:
-        yield
-    finally:
-        if not outer:
-            gc.unfreeze()
 
 
 class PoolFailure(RuntimeError):

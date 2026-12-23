@@ -25,11 +25,15 @@ rather than the high-water of every unit it has worked (#451).
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
+import gc
 import logging
 import os
-from collections.abc import Callable, Mapping
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from operator import methodcaller
 from pathlib import Path
 
@@ -237,3 +241,77 @@ def release_freed_heap() -> None:
     trim = _malloc_trim()
     if trim is not None:
         trim(0)
+
+
+#: The objects the interpreter itself had frozen when this module was imported (CPython
+#: 3.12 starts with a few hundred): more at a pass's start is a caller's own freeze.
+_FROZEN_AT_IMPORT = gc.get_freeze_count()
+
+
+class _FrozenHeap:
+    """The process's one owner of `gc.freeze`: the passes that run with it, counted.
+
+    The first pass to enter freezes the heap; every later entry, and a pass about to fork
+    its workers (`refreeze`), adds what has been allocated since; only the last pass out
+    thaws it, whichever way it leaves. A heap a caller froze itself before any pass
+    entered is left frozen (#599 round 11: two passes that each decided for themselves
+    from the freeze count left 160,497 objects frozen).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._thaw = True
+
+    def renew_lock(self) -> None:
+        """A forked child's own lock: the parent's may have been held by another thread."""
+        self._lock = threading.Lock()
+
+    @property
+    def active(self) -> int:
+        """How many passes hold the heap frozen now."""
+        return self._active
+
+    @contextmanager
+    def held(self) -> Iterator[None]:
+        with self._lock:
+            if self._active == 0:
+                self._thaw = gc.get_freeze_count() <= _FROZEN_AT_IMPORT
+            self._active += 1
+            gc.freeze()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active -= 1
+                if self._active == 0 and self._thaw:
+                    gc.unfreeze()
+
+    def refreeze(self) -> None:
+        with self._lock:
+            if self._active:
+                gc.freeze()
+
+
+_HEAP = _FrozenHeap()
+os.register_at_fork(after_in_child=_HEAP.renew_lock)
+
+
+def collector_spared() -> contextlib.AbstractContextManager[None]:
+    """A pass run with the heap frozen out of the cyclic collector (`gc.freeze`).
+
+    A pass builds containers a row or a block at a time, and each full collection they
+    trigger traverses everything the process holds: on OGS-00011's splice, validate's
+    variant-table scan spent 56% of its time collecting an 18 GB parent (#599 round 9),
+    and the splice proof's walks over 90% (round 5). A worker forked during the pass
+    inherits the frozen heap, so its collections skip it too and do not dirty its pages.
+    Frozen objects are still freed by their reference counts. Passes may overlap, on
+    threads or nested: the heap is thawed when the last of them leaves (`_FrozenHeap`).
+    """
+    return _HEAP.held()
+
+
+def refreeze_heap() -> None:
+    """Freeze what a running pass has allocated since it began, before it forks workers
+    that would inherit it; nothing when no pass holds the heap frozen."""
+    _HEAP.refreeze()

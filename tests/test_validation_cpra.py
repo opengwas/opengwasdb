@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import shutil
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -902,6 +903,64 @@ def test_a_repeated_cpra_across_blocks_fails_cpra_unique_naming_both_rows(
     # traversal of all of it (OGS-00011: 56% of the scan, in an 18 GB parent).
     assert bool(frozen) == (n_workers > 1), frozen[:3]
     assert all(count > before for count in frozen), (before, frozen[:3])
+
+
+def test_overlapping_passes_leave_the_collector_as_they_found_it(
+    release: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two validations on two threads, their passes overlapping: one in one process begins
+    first; one on four workers begins while it reads, and waits until it has finished
+    before reading its first block and forking. Each pass deciding for itself whether to
+    thaw, the first thawed the second's heap and the second, having found it frozen,
+    froze it again and never thawed it (#599 round 11). Counted by one owner, the last
+    pass out thaws it."""
+    from opengwasdb.validation.rules import variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", 16_384)
+    _repeat_across_blocks(release)
+    assert len(rows_of(release)) - 1 == 70_000, "five blocks: the four workers read four"
+    serial_in, spread_in, serial_out = (threading.Event() for _ in range(3))
+    grouped, order = variants._grouped, []
+
+    def paced(rows: Any) -> Any:
+        if threading.current_thread().name == "serial":
+            serial_in.set()
+            assert spread_in.wait(60), "the spread pass never began"
+        else:
+            spread_in.set()
+            assert serial_out.wait(60), "the serial pass never ended"
+        order.append(threading.current_thread().name)
+        yield from grouped(rows)
+
+    monkeypatch.setattr(variants, "_grouped", paced)
+    results: dict[str, ValidationResult] = {}
+
+    def run(name: str, n_workers: int) -> None:
+        try:
+            results[name] = validate_store(
+                release, rules=["variant_table.cpra_unique"], n_workers=n_workers
+            )
+        finally:
+            if name == "serial":
+                serial_out.set()
+
+    before = gc.get_freeze_count()
+    threads = {name: threading.Thread(target=run, args=(name, n), name=name)
+               for name, n in (("serial", 1), ("spread", 4))}
+    with caplog.at_level(logging.INFO, logger="opengwasdb.encoding.memory"):
+        threads["serial"].start()
+        assert serial_in.wait(60), "the serial pass never began"
+        threads["spread"].start()
+        for thread in threads.values():
+            thread.join(120)
+    assert order == ["serial", "spread"] and set(results) == {"serial", "spread"}, order
+    assert any("scan variant_table" in r.getMessage() for r in caplog.records), "no workers"
+    words = "'1:65634:A:C' is held by rows 65534 and 65536"
+    assert [words in m for m in messages(results["spread"], "variant_table.cpra_unique")] == [True]
+    assert messages(results["spread"], "variant_table.cpra_unique") == messages(
+        results["serial"], "variant_table.cpra_unique"
+    )
+    assert gc.get_freeze_count() <= before, "thawed once the last pass left"
 
 
 def test_an_alias_whose_index_is_absent_fails_the_alias_rule(release: Path, genome: Path) -> None:
