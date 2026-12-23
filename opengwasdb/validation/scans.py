@@ -36,6 +36,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
+from opengwasdb.build.ordered_pool import carried, uncarried
 from opengwasdb.encoding.banding import BYTES_PER_CELL, band_limits, band_rows, window_cells
 from opengwasdb.encoding.codec import StoreCodec
 from opengwasdb.encoding.r2_pred import imputed_from_codes as imputed_from_codes
@@ -803,7 +804,11 @@ _BANDING: dict[Kind, _Banding] = {
         lambda target, limits: _dense_blocks(target, limits),
         lambda target, limits: GridSplit(target, limits),
     ),
-    Kind.CSR: _Banding(_sequence_limits, lambda target, limits: _sequence_blocks(target, limits)),
+    Kind.CSR: _Banding(
+        _sequence_limits,
+        lambda target, limits: _sequence_blocks(target, limits),
+        lambda target, limits: SequenceSplit(target, limits),
+    ),
 }
 
 
@@ -999,13 +1004,37 @@ class _Sequence:
     def coefficients(self) -> np.ndarray:
         return _coefficients(self.target)
 
-    def window(self, lo: int, hi: int, previous: tuple[int, int] | None) -> Block:
+    def unit(self, lo: int, hi: int, previous: tuple[int, int] | None) -> SequenceWindow:
+        """The window ``[lo, hi)`` as a worker reads it: its span of the EAF exception
+        table, taken from the pass's one read of it where the pass is driven (issue #314),
+        and how many entries the pass had handed out once it was."""
+        span, failure = self._span(hi)
+        return SequenceWindow(lo, hi, previous, span, carried(failure), self._taken())
+
+    def last_cell(self, hi: int) -> tuple[int, int]:
+        """The Analysis and variant of cell ``hi - 1``: the cell before the next window."""
+        analysis = analyses_of(self.offsets, hi - 1, hi)
+        return int(analysis[-1]), int(np.asarray(self.variant_index[hi - 1 : hi])[-1])
+
+    def _span(self, hi: int) -> tuple[tuple[np.ndarray, np.ndarray] | None, Exception | None]:
+        """Every entry of the exception table cells before ``hi`` can name, or why the
+        table cannot be read: a window whose frequencies it does not decode takes none."""
+        if not self.decodes_eaf or self.eaf_array is None:
+            return None, None
+        try:
+            table = self.eaf_table
+            return (None if table is None else table.take(hi)), None
+        except (ValueError, EafBaselineError, KeyError) as exc:
+            return None, exc
+
+    def window(self, unit: SequenceWindow) -> Block:
+        """The window's planes, read as codes and decoded from them, in this process."""
+        lo, hi, previous = unit.lo, unit.hi, unit.previous
         z_codes = np.asarray(self.z[lo:hi])
         variant = np.asarray(self.variant_index[lo:hi])
         imputed, r2_codes = _read_mask(self.imputed, self.r2_array, lo, hi)
         eaf_codes = None if self.eaf_array is None else np.asarray(self.eaf_array[lo:hi])
-        span: list[tuple[np.ndarray, np.ndarray] | None] = [None]
-        eaf, failure = self._eaf(eaf_codes, variant, imputed, (lo, hi), span)
+        eaf, failure = self._eaf(eaf_codes, variant, imputed, (lo, hi), unit)
         analysis = analyses_of(self.offsets, lo, hi)
         return Block(
             offset=lo,
@@ -1021,8 +1050,8 @@ class _Sequence:
             ),
             read_n=None if self.n_array is None else partial(self._n, lo, hi),
             read_se_exact=None if self.se_exact is None else partial(self._se_exact, lo, hi),
-            eaf_span=span[0],
-            eaf_taken=self._taken(),
+            eaf_span=unit.span,
+            eaf_taken=unit.taken,
         )
 
     def _taken(self) -> int:
@@ -1047,7 +1076,7 @@ class _Sequence:
         variant: np.ndarray,
         imputed: np.ndarray | None,
         bounds: tuple[int, int],
-        span: list[tuple[np.ndarray, np.ndarray] | None],
+        unit: SequenceWindow,
     ) -> tuple[np.ndarray | None, Exception | None]:
         """The window's decoded frequencies, from the codes it holds, or why they cannot be.
 
@@ -1056,17 +1085,19 @@ class _Sequence:
         rule says why. A side array the plan names and the group lacks is a plan
         rule's finding, and leaves the window's frequencies undecodable here.
 
-        The window's span of the exception table, every entry its cells can name, is
-        taken from the pass's one read of it and left in `span` for the side-table
-        rule (issue #314).
+        The window's span of the exception table, every entry its cells can name, was
+        taken from the pass's one read of it where the pass is driven (`unit`), and is
+        left on the block for the side-table rule (issue #314).
         """
         if not self.decodes_eaf:
             return None, None
+        failure = uncarried(unit.failure)
+        if failure is not None:
+            return None, failure
         lo, hi = bounds
         try:
-            table = self.eaf_table if codes is not None else None
-            span[0] = None if table is None else table.take(hi)
-            codec = self.eaf_codec if span[0] is None else _span_codec(self.encoding, span[0])
+            span = unit.span
+            codec = self.eaf_codec if span is None else _span_codec(self.encoding, span)
             plane = RaggedEafPlane(
                 None if codes is None else _RowWindow(codes, lo, self.shape),
                 codec,
@@ -1126,14 +1157,88 @@ def _sequence_window_se(
 
 def _sequence_blocks(target: Target, limits: Iterable[tuple[int, int]]) -> Iterator[Block]:
     """The windows `limits` names, each carrying the Analysis and variant of the cell
-    before it, so a rule about consecutive cells sees across a window's edge."""
-    sequence = _Sequence(target)
-    previous: tuple[int, int] | None = None
-    for lo, hi in limits:
-        block = sequence.window(lo, hi, previous)
-        assert block.analysis is not None and block.variant is not None
-        previous = (int(block.analysis[-1]), int(block.variant[-1]))
-        yield block
+    before it, so a rule about consecutive cells sees across a window's edge.
+
+    Through the same split a pass's workers read them by (#599 round 10): one process
+    reading every window reads exactly the windows the workers would.
+    """
+    split = SequenceSplit(target, limits)
+    for unit in split.units():
+        yield split.read(unit)
+
+
+@dataclass(frozen=True)
+class SequenceWindow:
+    """One window of an association sequence as a worker reads it (#599 round 10).
+
+    Its cells; the Analysis and variant of the cell before it, read where the pass is
+    driven; its span of the EAF exception table cut from the pass's one read of the table,
+    or why the table could not be read (`ordered_pool.carried`, so it crosses to a worker
+    whole); and how many entries the pass had handed out once it was cut.
+    """
+
+    lo: int
+    hi: int
+    previous: tuple[int, int] | None
+    span: tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)
+    failure: Any = None
+    taken: int = 0
+
+
+class SequenceSplit(Split[Block]):
+    """A sequence's windows as units a forked worker reads alone (#599 round 10, as
+    `GridSplit` a grid's bands, issue #315).
+
+    The pass's driver cuts each window's span of the EAF exception table from its one read
+    of the table, in order, and reads the cell before it; a worker opens the sequence's
+    arrays for itself, after the fork, and reads only its window's cells. The per-variant
+    vectors are read once, where the pass is driven, and inherited.
+    """
+
+    def __init__(self, target: Target, limits: Iterable[tuple[int, int]]) -> None:
+        self.target, self.limits = target, limits
+        self._sequence, self._pid = _Sequence(target), os.getpid()
+
+    @property
+    def sequence(self) -> _Sequence:
+        """The sequence as this process opened it: a forked worker opens its own."""
+        if os.getpid() != self._pid:
+            self.target.reopen()
+            self._sequence, self._pid = _Sequence(self.target), os.getpid()
+        return self._sequence
+
+    @property
+    def unit_bytes(self) -> int:
+        """A window's decoded budget: its cells at `BYTES_PER_CELL` a cell."""
+        return self._cells() * BYTES_PER_CELL
+
+    @property
+    def result_bytes(self) -> int:
+        """A window's outcome as the driving process holds it: a few totals per Analysis
+        for each fold, and the window's share of the EAF exception table."""
+        sequence = self._sequence
+        table = sequence.__dict__.get("eaf_table")
+        entries = 0 if table is None else table.total
+        windows = max(-(-sequence.n_cells // max(self._cells(), 1)), 1)
+        return RESULT_TOTALS * 8 * sequence.n_analyses + 12 * -(-entries // windows)
+
+    def _cells(self) -> int:
+        cells = window_cells(inner_chunk_of(self._sequence.z)[0])
+        return min(cells, max(self._sequence.n_cells, 1))
+
+    def units(self) -> Iterator[SequenceWindow]:
+        sequence = self.sequence
+        before: int | None = None
+        for lo, hi in self.limits:
+            previous = None if before is None else sequence.last_cell(before)
+            yield sequence.unit(lo, hi, previous)
+            before = hi
+
+    def read(self, unit: SequenceWindow) -> Block:
+        return self.sequence.window(unit)
+
+    def describe(self, unit: SequenceWindow) -> str:
+        return f"cells {unit.lo:,} to {unit.hi:,}"
 
 
 def _blocks(target: Target) -> Iterator[Block]:

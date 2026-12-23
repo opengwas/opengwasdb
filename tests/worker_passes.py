@@ -55,11 +55,12 @@ def _narrow(monkeypatch: pytest.MonkeyPatch, store: Path, rows: int) -> None:
     band_rows(monkeypatch, rows, width)
 
 
-def _bands(store: Path) -> list[int]:
-    """How many bands each Dense grid of the release is read in."""
+def _bands(store: Path, kind: Kind = Kind.GRID) -> list[int]:
+    """How many bands each Dense grid of the release is read in; with ``kind``
+    `Kind.CSR`, how many windows each association sequence is."""
     targets = release_targets(open_store(store), ValidationOptions())
     try:
-        return [scans._association_blocks(t) for t in targets if t.kind is Kind.GRID]
+        return [scans._association_blocks(t) for t in targets if t.kind is kind]
     finally:
         for target in targets:
             target.close()
@@ -128,6 +129,12 @@ class Case:
     #: A band whose worker is held until another band has been read, so the two
     #: finish out of band order.
     slow: tuple[int, int] | None = None
+    #: A sequence's case: its windows' cells, where ``rows`` is a grid's (#599 round 10).
+    cells: int | None = None
+
+    @property
+    def kind(self) -> Kind:
+        return Kind.GRID if self.cells is None else Kind.CSR
 
 
 #: The rich seed keeps 20 rows for tests that pin an exception in its second band; the
@@ -143,7 +150,31 @@ _UNDECODABLE = frozenset(
 _SMALL_EXCEPTION = 3_000 * 2 + 1
 assert 3_000 % EXCEPTION_EVERY == 0
 
+def sequence_cell_repeated(cell: int) -> Callable[[Path], None]:
+    """Cell ``cell`` of the sequence given the variant of the cell before it, both in one
+    Analysis: a break in `variant_index` order (`csr.segment_order`)."""
+
+    def corrupt(store: Path) -> None:
+        variant = zarr.open_group(str(store / "data.zarr" / "ragged"), mode="r+")["variant_index"]
+        codes = np.asarray(variant[:])
+        assert codes[cell] > codes[cell - 1], "in order before the corruption"
+        codes[cell] = codes[cell - 1]
+        variant[:] = codes
+
+    return corrupt
+
+
+#: The residual Ragged release's windows: 100 of its 1,208 cells, so a break at cell 300,
+#: inside its first Analysis (cells 0 to 603), is the first cell of a window a worker reads
+#: and only the cell before it, the driver's, shows it.
+WINDOW, _EDGE = 100, 300
+
 CASES: dict[str, Case] = {
+    "residual-ragged-break-at-a-window-edge": Case(
+        "residual_ragged", sequence_cell_repeated(_EDGE), 0,
+        frozenset({"csr.segment_order", "by_variant.counts"}),
+        cells=WINDOW,
+    ),
     "small-entry-dropped": Case(
         "small_seed", table_entry_dropped(_SMALL_EXCEPTION), SMALL, _UNDECODABLE,
         table_page=64,
@@ -254,7 +285,10 @@ def cases_of(*seeds: str) -> object:
         chosen = CASES[request.param]
         store = copytree(request.getfixturevalue(chosen.seed), tmp_path / "store.opengwasdb")
         chosen.corrupt(store)
-        _narrow(monkeypatch, store, chosen.rows)
+        if chosen.cells is None:
+            _narrow(monkeypatch, store, chosen.rows)
+        else:
+            _windows(monkeypatch, chosen.cells, tmp_path / "windows")
         if chosen.table_page is not None:
             monkeypatch.setattr(scans, "SPAN_PAGE", chosen.table_page)
         if chosen.slow is not None:
@@ -266,14 +300,34 @@ def cases_of(*seeds: str) -> object:
     return case
 
 
+def _windows(monkeypatch: pytest.MonkeyPatch, cells: int, readers: Path) -> None:
+    """Windows of ``cells`` cells of each sequence; each process that reads one is written
+    to ``readers``, one line a window."""
+    monkeypatch.setattr(scans, "window_cells", lambda _chunk, _working=None: cells)
+    read = scans.SequenceSplit.read
+
+    def recorded(split: scans.SequenceSplit, unit: scans.SequenceWindow) -> scans.Block:
+        with readers.open("a") as out:
+            out.write(f"{os.getpid()}\n")
+        return read(split, unit)
+
+    monkeypatch.setattr(scans.SequenceSplit, "read", recorded)
+
+
 def assert_the_same_report(store: Path, chosen: Case) -> None:
     """The case's release spans its bands, fails what it must, and reports the same at
-    one worker and at `WORKERS`."""
-    bands = _bands(store)
-    assert bands and min(bands) >= MIN_BANDS, f"each grid must span {MIN_BANDS} bands: {bands}"
+    one worker and at `WORKERS`; a sequence's windows past the first are read by
+    workers."""
+    bands = _bands(store, chosen.kind)
+    assert bands and min(bands) >= MIN_BANDS, f"each must span {MIN_BANDS} blocks: {bands}"
 
     serial = _report(store, 1)
+    readers = store.parent / "windows"
+    readers.unlink(missing_ok=True)
     spread = _report(store, WORKERS)
 
     assert _failed(spread) == chosen.fails, spread
     assert spread == serial
+    if chosen.kind is Kind.CSR:
+        pids = {int(pid) for pid in readers.read_text().split()}
+        assert pids - {os.getpid()}, "workers must read the windows"
