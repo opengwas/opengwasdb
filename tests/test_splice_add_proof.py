@@ -427,6 +427,22 @@ def test_the_overflow_surgery_carries_the_kept_segments_across_workers(
     assert written[1].keys() == written[2].keys() and written[1]
     for name, values in written[1].items():
         assert np.array_equal(values, written[2][name], equal_nan=True), name
+    # The whole surgery hands the by_variant index its workers too (#599 final review: the
+    # round-9 splice spent 456 s indexing OGS-00011's 881M Overflow rows in one process).
+    from opengwasdb.layouts.ragged import by_variant
+
+    given: list[int] = []
+    build = by_variant.build_variant_index
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        given.append(kwargs.get("n_workers", 1))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(by_variant, "build_variant_index", recorded)
+    splice._surgery(plan, tmp_path / "surgery", "spliced",
+                    splice.lineage_entry(plan, reason=None, at="now"), splice._Phases(plan),
+                    None, n_workers=2)
+    assert given == [2]
 
 
 def test_the_dense_surgery_reads_each_plane_once_across_workers_and_counts_its_cells(

@@ -149,14 +149,44 @@ def write_sample_size_plane(
     for analysis, segment in codes.items():
         _require_segment_codes(bounds, analysis, segment)
     total = int(bounds[-1])
-    plane = store_arrays.create_array(
-        root, "n", ArrayRole.ASSOCIATION_SEQUENCE, shape=(total,), dtype=np.uint32,
-        compressor=_COMPRESSOR, overwrite=True,
-    )
+    plane = create_sample_size_plane(root, total)
     step = sequence_region_step(total, region_cells)
     for lo in range(0, total, step):
         hi = min(lo + step, total)
         plane[lo:hi] = _segment_codes(bounds, codes, lo, hi, n_analyses)
+
+
+def create_sample_size_plane(root: Any, total: int) -> Any:
+    """The empty `n` plane of a sequence of ``total`` associations in the Ragged group
+    ``root``, as `write_sample_size_plane` makes it: a splice carrying N in windows across
+    workers (`splice_n.splice_plane`) creates it so, and writes the same codes into it."""
+    return store_arrays.create_array(
+        root, "n", ArrayRole.ASSOCIATION_SEQUENCE, shape=(int(total),), dtype=np.uint32,
+        compressor=_COMPRESSOR, overwrite=True,
+    )
+
+
+def write_sample_size_region(
+    plane: Any, offsets: np.ndarray, codes: Mapping[int, np.ndarray], lo: int, hi: int,
+) -> None:
+    """Write flat cells `[lo, hi)` of an `n` plane (`create_sample_size_plane`): each of
+    ``codes``' segments, by `analysis_index`, which the range must hold whole, refused as
+    `write_sample_size_plane` refuses one; the missing code for every other segment."""
+    bounds = np.asarray(offsets, dtype=np.int64)
+    for analysis, segment in codes.items():
+        _require_segment_codes(bounds, analysis, segment)
+        if not lo <= int(bounds[analysis]) <= int(bounds[analysis + 1]) <= hi:
+            raise ValueError(f"analysis_index {analysis}'s segment is not in [{lo}, {hi})")
+    plane[lo:hi] = _segment_codes(bounds, codes, lo, hi, len(bounds) - 1)
+
+
+def refuse_unsized_codes(analysis: int, codes: np.ndarray) -> None:
+    """Refuse a run of an Analysis's stored `n` codes holding 0, which is no sample size
+    (ADR 0067), as `write_sample_size_plane` refuses its segment."""
+    if bool(np.any(codes == 0)):
+        raise ValueError(
+            f"analysis_index {analysis}'s n codes hold 0, which is no sample size (ADR 0067)"
+        )
 
 
 def _require_segment_codes(bounds: np.ndarray, analysis: int, segment: np.ndarray) -> None:
@@ -179,10 +209,7 @@ def _require_segment_codes(bounds: np.ndarray, analysis: int, segment: np.ndarra
             f"analysis_index {analysis}'s n codes are {segment.dtype}, not the uint32 codes "
             "encode_sample_sizes makes of whole counts; a float N would be cast, not coded"
         )
-    if bool(np.any(segment == 0)):
-        raise ValueError(
-            f"analysis_index {analysis}'s n codes hold 0, which is no sample size (ADR 0067)"
-        )
+    refuse_unsized_codes(analysis, segment)
 
 
 def _segment_codes(

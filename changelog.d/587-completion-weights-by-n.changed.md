@@ -11,12 +11,13 @@ Dense grid. `complete-dense` no longer copies the source's `encoding.n_grid` wit
 Each 0.4.0 `completion_quality` row now records `n_observed`, the Analysis's observed tags in
 the LD block (all given to its fit), and `r2_pred_scoring`, how its fills were scored
 (`exact`, or NULL where none were); `validate` refuses a row whose audit disagrees with its
-counts. Releases completed earlier have neither column and still validate. The CPRA
-checkpoint format is now 8; a format-7 checkpoint is refused by name, since its fills were
-fitted without each tag's N.
+counts. Releases completed earlier have neither column and still validate. A CPRA
+checkpoint from before this release (format 7 or older; the format is now 10, #599) is
+refused by name, since its fills were fitted without each tag's N.
 
 `splice-release` and `build-hybrid --increment-of` carry per-variant N, where they refused a
 release that keeps it: an Increment keeps its own Analyses' N, and a splice carries each kept
-and added `variant_level` Analysis's Dense grid column and Overflow `n` segment, re-indexed, and
-proves them against SOURCE and the Increment. A splice that drops every Analysis keeping N
+and added `variant_level` Analysis's Dense grid column and Overflow `n` segment, re-indexed (the
+`n` plane in windows of whole shards across the splice's workers, as its other sequences are,
+#599), and proves them against SOURCE and the Increment. A splice that drops every Analysis keeping N
 publishes a release declaring none.

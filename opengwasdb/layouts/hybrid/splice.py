@@ -136,6 +136,7 @@ from opengwasdb.layouts.hybrid.splice_dense import (
     splice_dense,
 )
 from opengwasdb.layouts.hybrid.splice_n import (
+    shard_windows_step,
     splice_plane,
     spliced_columns,
     stamp_sample_size_encodings,
@@ -1777,9 +1778,7 @@ def carry_segments(
         dtype=array.dtype, fill_value=array.fill_value,
         compressor=store_arrays.compressor_of(array), overwrite=True,
     )
-    shard = max(int((target.shards or target.chunks)[0]), 1)
-    # Whole shards, at most `_SEGMENT_READ` a window, and a window for each worker.
-    step = shard * max(1, min(_SEGMENT_READ, -(-total // max(1, n_workers))) // shard)
+    step = shard_windows_step(target, total, n_workers, _SEGMENT_READ)
     windows = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
     work = _SegmentCarry(str(source), str(staged), name, offsets, new_offsets, analysis_map,
                          mapped)
@@ -1946,7 +1945,8 @@ def _splice_overflow(
     for name in sorted(src.array_keys(), key=_overflow_order):
         if name != "n":  # `splice_plane`, below, from the segments that hold N
             _splice_overflow_array(surgery, name)
-    splice_plane(plan, staged, surgery.new_offsets)
+    splice_plane(plan, staged, offsets, surgery.new_offsets, n_workers=n_workers,
+                 segment_read=_SEGMENT_READ)
     total = int(surgery.new_offsets[-1])
     dst.attrs.update({"n_analyses": plan.n_analyses_after, "n_associations": total})
     return total
@@ -2878,7 +2878,7 @@ def _surgery(
     with phases.phase("shared_axis"):
         dbsnp_provenance = _write_shared_axis(plan, plan.source, staged, cpra, n_workers)
     with phases.phase("by_variant"):
-        build_variant_index(staged, n_axis=plan.n_variants_after)
+        build_variant_index(staged, n_axis=plan.n_variants_after, n_workers=n_workers)
     with phases.phase("tables"):
         _splice_quality(plan, staged)
         _splice_analyses(plan, staged)
