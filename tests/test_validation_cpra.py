@@ -9,9 +9,11 @@ site outside the study axis so the real writer produces empty naming indexes (§
 
 from __future__ import annotations
 
+import gc
 import gzip
 import hashlib
 import json
+import logging
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -844,13 +846,62 @@ def _repeat_across_blocks(store: Path) -> None:
     rewrite_table(store, rows)
 
 
+def _repeat_at_a_block_boundary(store: Path) -> None:
+    """`_repeat_across_blocks`'s 70,000 CPRAs, with row 65,536 given row 65,535's CPRA: a
+    repeat beside its twin, the twin the last row of a block and the repeat the first of the
+    next, which only the row before a block (`TableBlock.previous`) shows."""
+    _repeat_across_blocks(store)
+    rows = rows_of(store)
+    rows[65_537] = [*rows[65_536][:2], rows[65_537][2], *rows[65_536][3:]]
+    rewrite_table(store, rows)
+
+
+#: Each plant, the rule it fails, and its words, at a block of 65,536 rows read in one
+#: process, and at blocks of 16,384 spread over four forked workers (#599 round 10): the
+#: scan's blocks are the same, each with the row before it.
+ACROSS_BLOCKS = [
+    (_repeat_across_blocks, "variant_table.cpra_unique",
+     "'1:65634:A:C' is held by rows 65534 and 65536"),
+    (_repeat_at_a_block_boundary, "variant_table.sequence",
+     "duplicate canonical variants in variant table"),
+]
+
+
+@pytest.mark.parametrize(("block_rows", "n_workers"), [(65_536, 1), (16_384, 4)],
+                         ids=["one-process", "four-workers"])
+@pytest.mark.parametrize(("plant", "rule", "words"), ACROSS_BLOCKS,
+                         ids=[plant.__name__ for plant, _, _ in ACROSS_BLOCKS])
 def test_a_repeated_cpra_across_blocks_fails_cpra_unique_naming_both_rows(
-    release: Path,
+    release: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    plant: Callable[[Path], None], rule: str, words: str, block_rows: int, n_workers: int,
 ) -> None:
-    _repeat_across_blocks(release)
-    result = validate_store(release, rules=["variant_table.cpra_unique"])
-    [message] = messages(result, "variant_table.cpra_unique")
-    assert "'1:65634:A:C' is held by rows 65534 and 65536" in message
+    from opengwasdb.validation.rules import variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", block_rows)
+    frozen: list[int] = []  # the reading process's frozen heap, where it is this one
+    read = variants.TableSplit.read
+
+    def counted(split: Any, unit: Any) -> Any:
+        frozen.append(gc.get_freeze_count())  # a walk of the frozen heap: once a block
+        return read(split, unit)
+
+    monkeypatch.setattr(variants.TableSplit, "read", counted)
+    plant(release)
+    rows = rows_of(release)
+    assert len(rows) - 1 == 70_000 and 65_536 % block_rows == 0, "the repeat is at a boundary"
+    before = gc.get_freeze_count()  # an interpreter starts with a few hundred frozen
+    with caplog.at_level(logging.INFO, logger="opengwasdb.encoding.memory"):
+        result = validate_store(release, rules=[rule], n_workers=n_workers)
+    assert gc.get_freeze_count() <= before, "thawed after the pass"
+    [message] = messages(result, rule)
+    assert words in message
+    spread = [r.getMessage() for r in caplog.records if "scan variant_table" in r.getMessage()]
+    assert bool(spread) == (n_workers > 1), spread  # the four workers read the blocks
+    # The heap the pass began with is out of the collector's reach while it reads, here
+    # and so in the workers it forks: a block's records would otherwise each trigger a
+    # traversal of all of it (OGS-00011: 56% of the scan, in an 18 GB parent).
+    assert bool(frozen) == (n_workers > 1), frozen[:3]
+    assert all(count > before for count in frozen), (before, frozen[:3])
 
 
 def test_an_alias_whose_index_is_absent_fails_the_alias_rule(release: Path, genome: Path) -> None:

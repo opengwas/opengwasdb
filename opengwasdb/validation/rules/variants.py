@@ -14,9 +14,11 @@ a second time to reach its last row. The alias rule reads a 0.2 release's
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 
@@ -40,9 +42,11 @@ from opengwasdb.store_reader.variant_axis import (
     AnyVariantRecord,
     CpraVariantRecord,
     VariantRecord,
+    parse_variant_line,
+    variant_table_path,
 )
 from opengwasdb.validation import rule as validation_rule
-from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Scan, Skip, Target
+from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Scan, Skip, Split, Target
 from opengwasdb.validation.rules.release import (
     REQUIRED,
     FoldByFormat,
@@ -50,7 +54,10 @@ from opengwasdb.validation.rules.release import (
 )
 from opengwasdb.variants.assembly_gaps import AssemblySequence, grch38
 from opengwasdb.variants.axis import alid_record
+from opengwasdb.variants.legacy_table import variant_table_lines
 from opengwasdb.variants.normalise import chromosome_sort_key
+
+R = TypeVar("R")
 
 #: Rows one block of the stream holds: enough to amortise the per-block work,
 #: few enough that a block's records are a small, bounded allocation.
@@ -128,19 +135,90 @@ def _blocks(target: Target) -> Iterator[TableBlock]:
     and the rest read its key through `identity`.
     """
     cpra = carries_cpra(target.store.manifest.format_version)
+    rows = target.variant_axis.written_table_records()
+    for start, records, previous in _grouped(r if cpra else alid_record(r) for r in rows):
+        yield TableBlock(start, records, previous)
+
+
+def _grouped(rows: Iterable[R]) -> Iterator[tuple[int, list[R], R | None]]:
+    """``rows`` a block at a time (`_block_limits`), each with the row before it: the one
+    place a block is cut, whether its rows are records (`_blocks`) or text (`TableSplit`)."""
     limits = _block_limits(None)
     limit = next(limits)
-    previous: AnyVariantRecord | None = None
+    previous: R | None = None
     start = 0
-    records: list[AnyVariantRecord] = []
-    for record in target.variant_axis.written_table_records():
-        records.append(record if cpra else alid_record(record))
-        if start + len(records) >= limit[1]:
-            yield TableBlock(start, records, previous)
-            previous, start, records = records[-1], start + len(records), []
+    held: list[R] = []
+    for row in rows:
+        held.append(row)
+        if start + len(held) >= limit[1]:
+            yield start, held, previous
+            previous, start, held = held[-1], start + len(held), []
             limit = next(limits)
-    if records:
-        yield TableBlock(start, records, previous)
+    if held:
+        yield start, held, previous
+
+
+@dataclass(frozen=True)
+class TableRows:
+    """A block of the table as it is written, and the row before it: `TableSplit`'s unit."""
+
+    start: int
+    lines: list[str]
+    previous: str | None
+
+
+#: What a worker holds while it parses and measures one block, a row: its text and its
+#: record, and what the folds build from it (the hashes, the shape's and sidecars' lists).
+_BYTES_A_ROW = 4_096
+#: What a block's outcome holds in the driving process, a row: its 16-byte CPRA hash
+#: (`cpra_unique`), an indel's row and the few totals beside them, generously.
+_RESULT_BYTES_A_ROW = 64
+
+
+class TableSplit(Split[TableBlock]):
+    """A 0.4.0 table's blocks as units forked workers parse and measure (#599 round 10).
+
+    The table is one BGZF stream, so it is read once, in order, where the pass is driven:
+    each unit is the text of `_grouped`'s block and of the row before it, and a worker
+    parses both as `VariantAxis.written_table_records` does and measures the block. The
+    blocks are the ones the pass reads in one process, cut by the same code, so every fold
+    sees the same rows, starts and rows before. The offsets of the rows are not used to
+    cut the table: they are a sidecar the scan judges (#308).
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @property
+    def unit_bytes(self) -> int:
+        return _BLOCK_ROWS * _BYTES_A_ROW
+
+    @property
+    def result_bytes(self) -> int:
+        return _BLOCK_ROWS * _RESULT_BYTES_A_ROW
+
+    def units(self) -> Iterator[TableRows]:
+        for start, lines, previous in _grouped(variant_table_lines(self.path)):
+            yield TableRows(start, lines, previous)
+
+    def read(self, unit: TableRows) -> TableBlock:
+        records = [parse_variant_line(line, cpra=True) for line in unit.lines]
+        before = unit.previous
+        previous = None if before is None else parse_variant_line(before, cpra=True)
+        return TableBlock(unit.start, records, previous)
+
+    def describe(self, unit: TableRows) -> str:
+        return f"rows {unit.start} to {unit.start + len(unit.lines) - 1} of {self.path}"
+
+
+def _split(target: Target) -> TableSplit | None:
+    """The table's split where its rows are read as one stream of 0.4.0 rows: a 0.4.0
+    release's own table (`own_0_4_0_table`), read as the validation axis reads it
+    (`TabixVariantTable`: `variant_table_lines` of the release's own path). Earlier
+    formats are read in this process."""
+    if not own_0_4_0_table(target):
+        return None
+    return TableSplit(variant_table_path(target.store.path))
 
 
 def _read_failure(target: Target, exc: Exception) -> str:
@@ -149,7 +227,9 @@ def _read_failure(target: Target, exc: Exception) -> str:
     return validation_rule.failed_words(exc)
 
 
-VARIANT_TABLE: Scan[TableBlock] = Scan("variant_table", _blocks, _read_failure, _n_blocks)
+VARIANT_TABLE: Scan[TableBlock] = Scan(
+    "variant_table", _blocks, _read_failure, _n_blocks, split=_split
+)
 
 
 def _rows(_target: Target, block: TableBlock) -> int:
