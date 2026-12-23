@@ -101,9 +101,9 @@ def validate_store(
     clumped against (ADR 0109); the re-clump uses it too. ``ld_stores_mt`` maps an ancestry
     to its MT Store, for its MT rows, as ``ld_stores_y`` does for Y.
 
-    ``n_workers`` spreads the bands of each Dense grid's association scan across
-    that many forked workers (issue #315); the report is the one a single process
-    makes. Every other check, and an association sequence's scan, runs here.
+    ``n_workers`` forks that many workers for each Dense grid's bands (issue #315), each
+    association sequence's windows and a 0.4.0 Store Variant Table's blocks (#599); the
+    report is the one a single process makes. Every other check runs here.
 
     ``byte_genome`` gives a 0.4.0 release's Byte Genome, which ``variant_table.ref_alt``
     and ``variant_table.indel_left_aligned`` read a seeded sample of its rows against
