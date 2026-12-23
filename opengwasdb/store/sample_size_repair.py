@@ -481,14 +481,16 @@ class DenseSink:
 class _SpilledCells:
     """The stored cells of a Dense grid's ``columns`` (`analysis_index`, ascending), as one
     banded pass read them (`_read_dense_cells`): band ``b`` (rows ``bands[b]``) spilled
-    under ``directory``, column after column, each one's present rows ascending, its rows,
-    and its z and SE as the Association Reader decodes them; ``counts[b, k]`` cells of
-    column ``k`` in band ``b``."""
+    under ``directory``, column after column, each one's present rows ascending: its rows
+    (`uint32`), and its z and SE as the Association Reader decodes them (``dtypes``), a raw
+    file a plane, so a column's slice of a band is one read at an offset; ``counts[b, k]``
+    cells of column ``k`` in band ``b``."""
 
     directory: Path
     columns: np.ndarray
     bands: tuple[tuple[int, int], ...]
     counts: np.ndarray
+    dtypes: tuple[str, str]
 
     def column(self, analysis_index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """One column's present rows (`int64`), z and SE (`float64`), read back a band at
@@ -496,14 +498,17 @@ class _SpilledCells:
         k = int(np.searchsorted(self.columns, analysis_index))
         if k == len(self.columns) or int(self.columns[k]) != analysis_index:
             raise RuntimeError(f"Analysis {analysis_index}'s Dense cells were not read")
-        offsets = np.cumsum(self.counts, axis=1) - self.counts
-        parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        offsets = self.counts[:, :k].sum(axis=1)
+        planes = (("rows", np.dtype(np.uint32)), ("z", np.dtype(self.dtypes[0])),
+                  ("se", np.dtype(self.dtypes[1])))
+        parts: list[tuple[np.ndarray, ...]] = []
         for b, (r0, _) in enumerate(self.bands):
-            lo, count = int(offsets[b, k]), int(self.counts[b, k])
+            lo, count = int(offsets[b]), int(self.counts[b, k])
             if count:
                 parts.append(tuple(
-                    np.load(self.directory / f"{r0}.{name}.npy", mmap_mode="r")[lo:lo + count]
-                    for name in ("rows", "z", "se")))
+                    np.fromfile(self.directory / f"{r0}.{name}", dtype=dtype, count=count,
+                                offset=lo * dtype.itemsize)
+                    for name, dtype in planes))
         if not parts:
             return np.empty(0, np.int64), np.empty(0), np.empty(0)
         return (np.concatenate([p[0] for p in parts]).astype(np.int64),
@@ -522,7 +527,7 @@ class _DenseCells(OpensOnce):
     columns: np.ndarray
     directory: str
 
-    def band(self, r0: int, r1: int) -> np.ndarray:
+    def band(self, r0: int, r1: int) -> tuple[np.ndarray, str, str]:
         grid = self.opened(self._open)
         found = grid.inspect(Cells.cross(np.arange(r0, r1, dtype=np.int64), self.columns),
                              expect_spaces=grid.spaces)
@@ -535,9 +540,11 @@ class _DenseCells(OpensOnce):
         _, rows = np.nonzero(held)  # column-major: each column's rows, ascending
         for name, values in (("rows", (rows + r0).astype(np.uint32)), ("z", z[held]),
                              ("se", se[held])):
-            _save(Path(self.directory) / f"{r0}.{name}.npy", values)
+            path = Path(self.directory) / f"{r0}.{name}"
+            values.tofile(path.with_name(path.name + ".tmp"))
+            path.with_name(path.name + ".tmp").replace(path)
         counts: np.ndarray = held.sum(axis=1).astype(np.int64)
-        return counts
+        return counts, z.dtype.str, se.dtype.str
 
     def _open(self) -> DenseGridReader:
         store = open_store(Path(self.component))
@@ -551,10 +558,11 @@ def _read_dense_cells(
     """The stored cells of the grid's ``columns``, read in one banded pass across
     ``n_workers`` forked workers (`store.banded_pass`, #599) and spilled under
     ``spill_dir``: every chunk the columns share read once, never once per Analysis.
-    OGS-00011's 955 flagged Analyses each read their whole 64-column chunk column, about
-    18 times a scan's decodes, and its repair took 6.15 h on 32 workers (final review).
-    On disk, 12 bytes a present cell (its row, its `float32` z and SE), removed with the
-    run's spill."""
+    On OGS-00011 at 32 workers, the 1,558 columns read for N took one 293 s pass reading
+    127 GiB, at 54 GiB peak PSS, where the 955 flagged Analyses read one by one would take
+    about 1,340 s and 7.2 TiB (64 of them: 90 s, 482 GiB), and an Analysis reads its cells
+    back in about 1 s. On disk, 12 bytes a present cell (its row, its `float32` z and SE):
+    138 GB there, removed with the run's spill."""
     if sink.n_rows >= 2**32:
         raise SampleSizeRepairRefusal(f"{sink.component}: {sink.n_rows} rows spill as uint32")
     wanted = np.asarray(sorted(columns), dtype=np.int64)
@@ -563,11 +571,15 @@ def _read_dense_cells(
     bands = grid_bands(sink.n_rows, len(wanted), inner_chunk_of(z)[0]) if len(wanted) else []
     work = _DenseCells(str(sink.component), sink.encoding, wanted, str(spill_dir))
     height = max((r1 - r0 for r0, r1 in bands), default=0)
-    counts = list(banded_pass(work, bands, n_workers, what="the repair's stored Dense cells",
-                              band_bytes=BYTES_PER_CELL * height * len(wanted),
-                              result_bytes=8 * len(wanted)))
-    held = np.asarray(counts, dtype=np.int64).reshape(len(bands), len(wanted))
-    return _SpilledCells(spill_dir, wanted, tuple(bands), held)
+    results = list(banded_pass(work, bands, n_workers, what="the repair's stored Dense cells",
+                               band_bytes=BYTES_PER_CELL * height * len(wanted),
+                               result_bytes=8 * len(wanted)))
+    dtypes = {(z, se) for _, z, se in results} or {("<f4", "<f4")}
+    if len(dtypes) != 1:
+        raise RuntimeError(f"{sink.component}: bands decoded z and SE as {sorted(dtypes)}")
+    held = np.asarray([counts for counts, _, _ in results],
+                      dtype=np.int64).reshape(len(bands), len(wanted))
+    return _SpilledCells(spill_dir, wanted, tuple(bands), held, dtypes.pop())
 
 
 def _declare_n_grid(manifest_path: Path, flagged: Sequence[int]) -> None:
