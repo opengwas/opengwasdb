@@ -64,10 +64,12 @@ S = TypeVar("S")
 
 log = logging.getLogger(__name__)
 
-# The value a shared call hands its workers. Set in the parent before the pool
-# forks and cleared when it closes, so a worker reads what the parent held.
+# The value a shared call hands its workers, and the process that shared it. Set in the
+# parent as the pool forks and cleared once it has, so a worker reads what the parent held.
 _shared: Any = None
-_sharing = False
+_shared_by: int | None = None
+# Held while a shared pool forks: one thread's value never reaches another's workers.
+_share_lock = threading.Lock()
 
 #: Marks a call that carries no shared value, so that one which is deliberately
 #: ``None`` is still shared rather than silently dropped.
@@ -232,22 +234,38 @@ def single_threaded_fork_pool(n_workers: int) -> Iterator[ProcessPoolExecutor]:
 
 
 @contextmanager
-def _sharing_value(value: Any) -> Iterator[None]:
-    """Hold ``value`` for the workers about to fork; refuse a nested share.
+def _shared_pool(value: Any, n_workers: int) -> Iterator[ProcessPoolExecutor]:
+    """A `fork_pool` whose workers inherit ``value``; a share in a worker is refused.
 
     A worker that opened its own pool would hand that pool's children a value
-    whose owner is still open, so the second share is refused rather than
-    guessed at. The value goes when the pool closes, whether or not the work
-    succeeded.
+    whose owner is still open, so its share is refused rather than guessed at. In
+    the parent the value is held only while the pool forks, under a lock, and goes
+    once its workers have it, whether or not that succeeded: another thread may
+    share its own beside an open pool (#599 round 7: the splice proof's answer
+    walks beside its cell proof's banded passes), never with these workers.
     """
-    global _shared, _sharing
-    if _sharing:
+    global _shared, _shared_by
+    if _shared_by is not None and _shared_by != os.getpid():
         raise RuntimeError("a shared value is already with an open pool")
-    _shared, _sharing = value, True
+    with _share_lock:
+        _shared, _shared_by = value, os.getpid()
+        try:
+            pool = fork_pool(n_workers)
+            with _settled_if_raised(pool):
+                pool.submit(int).result()  # forked here, wherever `fork_pool` forks
+        finally:
+            _shared, _shared_by = None, None
+    with pool:
+        yield pool
+
+
+@contextmanager
+def _settled_if_raised(pool: ProcessPoolExecutor) -> Iterator[None]:
     try:
         yield
-    finally:
-        _shared, _sharing = None, False
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
 
 
 #: Per thread, the maps each enclosing `owned_pools` scope owns, innermost last.
@@ -363,7 +381,7 @@ def _ordered_map(
         with fork_pool(n_workers) as pool:
             yield from _in_input_order(partial(pool.submit, _crossing, fn), items, limit)
         return
-    with _sharing_value(shared), fork_pool(n_workers) as pool:
+    with _shared_pool(shared, n_workers) as pool:
 
         def _submit(item: T) -> Future[R]:
             return pool.submit(_call_shared, fn, item)
@@ -414,7 +432,7 @@ def _fork_each(
         for item in items:
             yield fn(shared, item)
         return
-    with _sharing_value(shared), fork_pool(n_workers) as pool:
+    with _shared_pool(shared, n_workers) as pool:
         futures = [pool.submit(_call_shared, fn, item) for item in items]
         for future in as_completed(futures):
             yield _result(future)

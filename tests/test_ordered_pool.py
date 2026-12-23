@@ -9,6 +9,7 @@ import select
 import signal
 import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -148,6 +149,28 @@ def test_shared_value_keeps_input_order_under_a_slow_item() -> None:
     # order really differed from input order: item 0 completed last.
     assert os.getpid() not in {pid for _i, _tag, pid in results}
     assert list(_completion_order)[-1] == 0
+    # A value is held only while its pool forks: with one shared map open, another thread
+    # shares its own with a second, and each pool's workers have their own (#599 round 7:
+    # the splice proof's answer walks run beside its cell proof's banded passes).
+    first = ordered_map(_tagged, range(_ITEMS), n_workers=2, shared={"tag": 1})
+    assert next(first)[:2] == (0, 1)
+    with ThreadPoolExecutor(1) as other:
+        second = other.submit(lambda: list(
+            ordered_map(_tagged, range(_ITEMS), n_workers=2, shared={"tag": 2}))).result()
+    assert [(i, tag) for i, tag, _pid in second] == [(i, 2) for i in range(_ITEMS)]
+    assert [(i, tag) for i, tag, _pid in first] == [(i, 1) for i in range(1, _ITEMS)]
+    assert os.getpid() not in {pid for _i, _tag, pid in second}
+    # A worker still refuses a share of its own: its pool's value is still open to it.
+    with pytest.raises(RuntimeError, match="already with an open pool"):
+        list(ordered_map(_nested_share, range(2), n_workers=2, shared={"tag": 3}))
+
+
+def _tagged(shared: dict[str, Any], i: int) -> tuple[int, int, int]:
+    return i, shared["tag"], os.getpid()
+
+
+def _nested_share(shared: dict[str, Any], i: int) -> list[tuple[int, int, int]]:
+    return list(ordered_map(_tagged, range(2), n_workers=2, shared={"tag": shared["tag"]}))
 
 
 # ── fork_each: one shared value, results in completion order ─────────────────
