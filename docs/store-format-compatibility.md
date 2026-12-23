@@ -43,10 +43,12 @@ on the resulting CPRA axis, and records the Increment's content fingerprint in i
 lineage. When the splice keeps every SOURCE Analysis, both manifests carry the sum of
 the two builds' Admission totals.
 
-Dense 0.4.0 completion reuses format 9 block checkpoints after verifying the
+Dense 0.4.0 completion reuses format 10 block checkpoints after verifying the
 source identity, Byte Genome sequence digest and LD Reference Panel digest.
 Older CPRA checkpoints require a fresh completion, and the refusal names the
-format found. The 0.3 series uses format 4 block checkpoints. Both formats moved
+format found. The 0.3 series uses format 5 block checkpoints. Both moved last with
+#599, which keys each fill by its block row and holds the block's ALIDs once (a
+fill went from 77 bytes to 17); a format-9 or format-4 checkpoint is refused. Both formats moved
 with #557 (ADR 0116), because every fill now carries its `r2_pred` code: a format-5
 or format-3 checkpoint holds none, so it is refused rather than read with a
 made-up code. The CPRA format moved again, to 7, with #579: a format-6 checkpoint's

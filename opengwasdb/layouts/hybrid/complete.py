@@ -44,8 +44,9 @@ the Dense pass from its checkpointed blocks, then the phases above, unchanged.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -111,6 +112,7 @@ from opengwasdb.encoding.association_codec import (
     log_se_out_of_range,
     storable,
 )
+from opengwasdb.encoding.banding import analysis_runs
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.dense.build import write_analyses_tsv
 from opengwasdb.layouts.dense.complete import (
@@ -139,8 +141,9 @@ from opengwasdb.model.analyses import (
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store.collisions import CollisionRecord, recorded
-from opengwasdb.store.largest_sample_size import LargestSampleSizes
+from opengwasdb.store.largest_sample_size import LargestSampleSizes, check_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
     FloorReader,
     ObservedMafFloors,
@@ -160,7 +163,7 @@ from opengwasdb.store.open import (
     open_store,
 )
 from opengwasdb.store_reader.analyses import read_analyses
-from opengwasdb.store_reader.associations import Associations, CsrReader
+from opengwasdb.store_reader.associations import Associations, Cells, CsrReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import carries_cpra
@@ -261,6 +264,8 @@ class _SharedAxis:
     index: dict[str, int]
     dense_alids: list[str]
     crossing: _VariantRows
+    #: Each Overflow variant's shared index, by its source shared-axis index (#599).
+    shared: _VariantRows
     n_shared: int
     n_panel: int
     n_off_panel: int
@@ -512,21 +517,21 @@ class _ResumedPass:
         """Complete ``source``, the Dense Component, to ``dst`` from the checkpoint, its
         band write writing ``crossovers`` as a fresh pass does, each band once: a band
         recorded in ``finalisation`` (#594) is not written again, and one in flight when the
-        run was interrupted is written whole. The resumed pass verifies the panel against
-        the checkpoint itself, so ``panel`` and ``gated`` are not read."""
+        run was interrupted is written whole. The resumed pass holds the checkpoint to the
+        panel: an Increment's to the one its preflight gated (``gated``), not hashed again
+        (#599), another's to the one it gates itself. ``panel`` is not read."""
         return resume_dense_pass(
             self.checkpoint, self.params, source, genome, naming, options, dst=dst,
-            also_observed=overflow.floors, also_stored=overflow.largest, crossovers=crossovers,
-            finalisation=finalisation,
+            crossovers=crossovers, finalisation=finalisation, gated=gated,
         )
 
-    def check(
-        self, source: OpenGWASDBStore, genome: CompletionGenome | None,
-        overflow: _OverflowRecord,
-    ) -> None:
+    def check(self, source: OpenGWASDBStore, genome: CompletionGenome | None,
+              gated: BoundPanel | None) -> None:
         """The pass's inputs held to the checkpoint, as `run` holds them, where its record
-        holds the Hybrid finished and only its publication is left (#594)."""
-        check_resumed_pass(self.checkpoint, self.params, source, genome, overflow.floors)
+        holds the Hybrid finished and only its publication is left (#594): the floors and
+        largest N are the checkpoint's, so nothing is decoded to check them (#599), and an
+        Increment's panel is the one its preflight gated (``gated``)."""
+        check_resumed_pass(self.checkpoint, self.params, source, genome, gated)
 
     def published(self) -> None:
         """The Hybrid release is published: its checkpoint has nothing left to resume."""
@@ -690,7 +695,8 @@ def _completed_hybrid(
         # Read the source overflow once, into the scratch: the crossovers the Dense pass
         # writes are its.
         overflow = _read_source_overflow(
-            src, cpras=genome is not None, summarise=genome is not None, scratch=scratch
+            src, cpras=genome is not None, scratch=scratch, summarise=_summarises(run),
+            n_workers=run.options.n_workers,
         )
         crossovers = _Crossovers.of(overflow, src, scratch)
         # Phase 1: complete the Dense Component via the dense pipeline, its band
@@ -705,6 +711,7 @@ def _completed_hybrid(
         staged, run.src_manifest, run.options.release_id,
         _root_analyses(src, analyses, written.left_out), axis, overflow, written,
         remove=Path.unlink if fin is None else partial(fin.set_aside, "hybrid"),
+        n_workers=run.options.n_workers,
     )
     # The skips the crossovers left: one over a skipped cell takes it off (`_unskipped`).
     n_below_floor = None if dense.n_below_floor is None else below_floor_total(analyses)
@@ -713,6 +720,12 @@ def _completed_hybrid(
         n_panel=axis.n_panel, n_off_panel=axis.n_off_panel, n_overflow=written.n_associations,
         n_imputed=axis.n_imputed, n_below_floor=n_below_floor,
     ))
+
+
+def _summarises(run: _HybridRun) -> bool:
+    """Whether the Overflow's decode takes its floors and largest N: for a 0.4.0
+    completion's start alone. A resume reads both from its checkpoint (#599)."""
+    return run.genome is not None and isinstance(run.dense_pass, _StartedPass)
 
 
 def _recorded_result(
@@ -740,7 +753,7 @@ def _hybrid_phases(
     analyses = _read_analyses(dense.dir)
     written = _write_shared_tables_and_overflow(
         staged, run.src, run.src_manifest, dense, axis, overflow, run.naming,
-        run.collision_record,
+        run.collision_record, scratch=crossovers.scratch, n_workers=run.options.n_workers,
     )
     return axis, analyses, written
 
@@ -765,22 +778,10 @@ def _finished_hybrid(
     if not isinstance(dense_pass, _ResumedPass):
         raise RuntimeError("a Hybrid completion from the start has no finished record")
     fin.require_bindings(finalisation_bindings(dense_pass.checkpoint), derived=DERIVED_BINDINGS)
-    dense_pass.check(open_store(dense_component_path(run.src)), run.genome,
-                     _finished_floors(run, staged))
+    dense_pass.check(open_store(dense_component_path(run.src)), run.genome, run.gated)
     result = HybridCompletionResult(output_path=run.dst, **finished["result"])
     _say_done(result)
     return result
-
-
-def _finished_floors(run: _HybridRun, staged: StagedRelease) -> _OverflowRecord:
-    """The Overflow's part of the floors a finished resume holds to the checkpoint: none to
-    read where the source's `analyses.tsv` records them (#568); for a source built before
-    #568, the Overflow decoded again, whole, as the run that recorded it decoded it."""
-    if run.genome is None or _floors_to_derive(run.src) is None:
-        return _OverflowRecord(None, None)
-    with _overflow_scratch(staged.path) as scratch:
-        return _read_source_overflow(
-            run.src, cpras=True, summarise=True, scratch=scratch).record
 
 
 #: Where a Hybrid completion keeps its decoded Overflow and its placed crossovers, in its
@@ -940,7 +941,9 @@ def _floors_to_derive(src: Path) -> list[str] | None:
 class _OverflowColumns:
     """The source's Ragged Overflow as `offsets` and whole flat columns (`variant_index`,
     `z`, `se`, `eaf`, and `n` where it keeps an `n` plane, None otherwise), each a file's,
-    mapped read-only; the variants its associations use (``used``); and what the Dense pass
+    mapped read-only; the variants its associations use (``used``, a byte a variant of the
+    source axis up to the last one used, 1 where one is: never a Python set of every
+    variant, #599); and what the Dense pass
     reads of them (`record`), all from one windowed decode."""
 
     offsets: np.ndarray
@@ -949,16 +952,31 @@ class _OverflowColumns:
     se: Column
     eaf: Column
     n: Column | None
-    used: set[int]
+    used: bytearray
     record: _OverflowRecord
 
 
-def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _OverflowColumns:
+#: The Overflow decode's window: the reader's scan window (None), or this many cells.
+_DECODE_WINDOW: int | None = None
+#: The windows a band of the Overflow's decode reads, in one worker (#599 review).
+_DECODE_BAND_WINDOWS = 8
+#: What a worker of the decode holds a cell of its window: the reader's decode of Z, SE,
+#: EAF, N, the variant and the Analysis, its classification and the file writes' copies.
+_DECODE_CELL_BYTES = 128
+
+
+def _read_overflow_columns(
+    src: Path, *, summarise: bool, scratch: Path, n_workers: int = 1,
+) -> _OverflowColumns:
     """The source's Ragged Overflow, read through the Association Reader a window at a time,
     once, into files under ``scratch``: the columns, and, for a 0.4.0 completion
     (``summarise``), each Analysis's largest stored N (#587) and, where `analyses.tsv`
     records none, its Overflow's observed MAF floor (#565), taken from the windows the
-    decode reads (#593), never in a pass of their own. Only a window is in memory at once.
+    decode reads (#593), never in a pass of their own. Bands of whole windows run across
+    ``n_workers`` forked workers (`banded_pass`, #599 review), each writing its rows of the
+    columns where they belong and handing back its reductions, which the parent takes
+    together; a worker holds one window at once. The windows are the reader's own,
+    however the bands split them, so every value is the one-process decode's.
 
     D1: the Overflow is carried across, so the reader refuses a cell the
     presence rule calls invalid, as the Dense Component's completion refuses
@@ -967,29 +985,121 @@ def _read_overflow_columns(src: Path, *, summarise: bool, scratch: Path) -> _Ove
     owes no imputed mask. An Increment's exact SEs (`ragged/se_exact`) replace the decoded
     ones window by window (`_exact_window`).
     """
-    reader = CsrReader.open(
-        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
-    )
+    reader = _open_overflow(src)
     total = reader.structure.sequence_length
     offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
     if reader.carries_n:
         _require_n_cells(src, total)
-    exact = _exact_plane(src, total)
-    summary = _OverflowSummary(src, len(offsets) - 1, summarise=summarise)
-    columns = _ColumnFiles(scratch / "overflow", carries_n=reader.carries_n)
-    used: set[int] = set()
-    for window in reader.windows():
-        assert window.pos is not None
-        rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
-        found = reader.read(window, expect_spaces=reader.spaces)
-        se = found.se if exact is None else _exact_window(src, exact, rows, found.se)
-        columns.add(found.variant_index, found.z, se, found.eaf, found.n)
-        used.update(np.unique(found.variant_index).tolist())
-        summary.add(np.searchsorted(offsets, np.asarray(window.pos), side="right") - 1, found)
-    if columns.n_rows != total:
+    _exact_plane(src, total)  # refused here, before any band; each worker opens its own
+    summary = _OverflowSummary(
+        len(offsets) - 1, _floors_to_derive(src) if summarise else None, summarise=summarise)
+    columns = _ColumnFiles(scratch / "overflow", carries_n=reader.carries_n, n_rows=total)
+    window = int(_DECODE_WINDOW or reader.structure.scan_window)
+    step = window * _DECODE_BAND_WINDOWS
+    bands = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+    work = _OverflowDecode(str(src), offsets, window, columns.directory,
+                           summary.floor_ids, summarise, held=reader)
+    used = bytearray()
+    read = 0
+    for band in banded_pass(
+        work, bands, n_workers, what="the Overflow's decode",
+        band_bytes=_DECODE_CELL_BYTES * window + 64 * 1024**2,
+        result_bytes=16 * len(offsets) + 16 * 1024**2,
+    ):
+        read += band.rows
+        summary.take(band)
+        _or_used(used, band.used, band.n_used)
+    if read != total:
         raise HybridCompletionError(
-            f"{src}: the Overflow's windows read {columns.n_rows:,} associations of {total:,}")
+            f"{src}: the Overflow's windows read {read:,} associations of {total:,}")
     return _OverflowColumns(offsets, *columns.columns(), used, summary.record())
+
+
+def _open_overflow(src: Path) -> CsrReader:
+    return CsrReader.open(
+        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
+    )
+
+
+@dataclass(frozen=True)
+class _DecodedBand:
+    """What a band of the Overflow's decode hands its parent: the rows it read, its
+    Analyses' smallest observed MAF (None where no floor is derived) and largest N (None
+    where none is reduced), and the variants it used, packed a bit each (`np.packbits`)."""
+
+    rows: int
+    lowest: np.ndarray | None
+    largest: np.ndarray | None
+    used: np.ndarray
+    n_used: int
+
+
+class _OverflowDecode(OpensOnce):
+    """A band of the Overflow's decode: its windows read through the Association Reader,
+    which each process opens once, written to the columns' files at their own rows."""
+
+    def __init__(self, src: str, offsets: np.ndarray, window: int, directory: Path,
+                 floor_ids: tuple[str, ...] | None, summarise: bool, *,
+                 held: CsrReader) -> None:
+        self.src, self.offsets, self.window = src, offsets, window
+        self.directory, self.floor_ids, self.summarise = directory, floor_ids, summarise
+        #: The parent's reader, which a band run in the parent reads through; a forked
+        #: worker opens its own (ADR 0056), and none is pickled.
+        self.held = (os.getpid(), held)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {k: v for k, v in super().__getstate__().items() if k != "held"}
+
+    def _reader(self) -> tuple[CsrReader, Any]:
+        src, total = Path(self.src), int(self.offsets[-1])
+        pid, held = self.__dict__.get("held", (None, None))
+        opened: tuple[CsrReader, Any] = self.opened(lambda: (
+            held if pid == os.getpid() else _open_overflow(src), _exact_plane(src, total)))
+        return opened
+
+    def band(self, lo: int, hi: int) -> _DecodedBand:
+        src = Path(self.src)
+        reader, exact = self._reader()
+        columns = _ColumnFiles.opened(self.directory, carries_n=reader.carries_n)
+        summary = _OverflowSummary(len(self.offsets) - 1, self.floor_ids,
+                                   summarise=self.summarise)
+        used = bytearray()
+        for start in range(lo, hi, self.window):
+            cells = Cells.positions(
+                np.arange(start, min(start + self.window, hi), dtype=np.int64))
+            assert cells.pos is not None
+            rows = slice(int(cells.pos[0]), int(cells.pos[-1]) + 1)
+            found = reader.read(cells, expect_spaces=reader.spaces)
+            se = found.se if exact is None else _exact_window(src, exact, rows, found.se)
+            columns.write(rows.start, found.variant_index, found.z, se, found.eaf, found.n)
+            _mark_used(used, found.variant_index)
+            summary.add(np.searchsorted(self.offsets, cells.pos, side="right") - 1, found)
+        return _DecodedBand(
+            hi - lo,
+            None if summary.floors is None else summary.floors.lowest(),
+            summary.largest.largest if self.summarise else None,
+            np.packbits(np.frombuffer(used, dtype=np.uint8)), len(used),
+        )
+
+
+def _or_used(used: bytearray, packed: np.ndarray, n: int) -> None:
+    """Mark in ``used`` each variant a band marked (``packed``, ``n`` bytes unpacked)."""
+    if not n:
+        return
+    if n > len(used):
+        used.extend(bytes(n - len(used)))
+    mine = np.frombuffer(used, dtype=np.uint8)[:n]
+    np.bitwise_or(mine, np.unpackbits(packed, count=n), out=mine)
+
+
+def _mark_used(used: bytearray, variant_index: np.ndarray) -> None:
+    """Mark each variant a window's associations use in ``used``, grown to hold the last."""
+    if not len(variant_index):
+        return
+    last = int(np.max(variant_index))
+    if last >= len(used):
+        used.extend(bytes(last + 1 - len(used)))
+    np.frombuffer(used, dtype=np.uint8)[np.asarray(variant_index, dtype=np.int64)] = 1
 
 
 class _OverflowSummary:
@@ -998,17 +1108,29 @@ class _OverflowSummary:
     completion, and recorded for a 0.4.0 one (``summarise``); and, where `analyses.tsv`
     records no floors, each one's observed MAF floor by `sequence_floors`'s rule."""
 
-    def __init__(self, src: Path, n_analyses: int, *, summarise: bool) -> None:
-        ids = _floors_to_derive(src) if summarise else None
-        self.floors = None if ids is None else FloorReader(ids)
+    def __init__(self, n_analyses: int, floor_ids: Iterable[str] | None, *,
+                 summarise: bool) -> None:
+        self.floor_ids = None if floor_ids is None else tuple(floor_ids)
+        self.floors = None if self.floor_ids is None else FloorReader(self.floor_ids)
         self.largest = LargestSampleSizes(n_analyses)
         self.summarise = summarise
+
+    def take(self, band: _DecodedBand) -> None:
+        """A band's reductions, decoded in a worker: the smaller floor, the larger N."""
+        if self.floors is not None and band.lowest is not None:
+            self.floors.add_lowest(band.lowest)
+        if self.summarise and band.largest is not None:
+            self.largest.add_largest(band.largest)
 
     def add(self, analysis: np.ndarray, found: Associations) -> None:
         if self.floors is not None:
             self.floors.add_observed(analysis, found.z, found.eaf)
-        if found.n is not None:
+        if found.n is None:
+            return
+        if self.summarise:
             self.largest.add(analysis, found.n)
+        else:  # a resume's checkpoint holds the largest N: refuse a bad N, reduce none
+            check_sample_sizes(analysis, found.n)
 
     def record(self) -> _OverflowRecord:
         floors = None if self.floors is None else self.floors.floors()
@@ -1020,29 +1142,44 @@ class _ColumnFiles:
     ``directory`` and mapped back read-only once written: a column of 2.7 billion
     associations is a file, which the Dense pass's fit never holds."""
 
-    def __init__(self, directory: Path, *, carries_n: bool) -> None:
-        directory.mkdir()
+    def __init__(self, directory: Path, *, carries_n: bool, n_rows: int,
+                 create: bool = True) -> None:
         self.directory = directory
         self.dtypes: dict[str, type] = {
             "variant_index": np.int32, "z": np.float32, "se": np.float32, "eaf": np.float32,
             **({"n": np.float64} if carries_n else {}),
         }
-        for name in self.dtypes:
-            (directory / f"{name}.bin").touch(exist_ok=False)
-        self.n_rows = 0
+        self.n_rows = n_rows
+        if not create:
+            return
+        directory.mkdir()
+        for name, dtype in self.dtypes.items():
+            with open(directory / f"{name}.bin", "xb") as handle:
+                handle.truncate(n_rows * np.dtype(dtype).itemsize)
 
-    def add(self, variant_index: np.ndarray, z: np.ndarray, se: np.ndarray, eaf: np.ndarray,
-            n: np.ndarray | None) -> None:
+    @classmethod
+    def opened(cls, directory: Path, *, carries_n: bool) -> _ColumnFiles:
+        """The files a parent made, for a worker to write its rows of."""
+        n_rows = (directory / "z.bin").stat().st_size // np.dtype(np.float32).itemsize
+        return cls(directory, carries_n=carries_n, n_rows=n_rows, create=False)
+
+    def write(self, start: int, variant_index: np.ndarray, z: np.ndarray, se: np.ndarray,
+              eaf: np.ndarray, n: np.ndarray | None) -> None:
+        """A window's rows, from ``start``: each band writes its own rows, so the files are
+        written in any order, by any number of workers."""
         values = {"variant_index": variant_index, "z": z, "se": se, "eaf": eaf, "n": n}
         if ("n" in self.dtypes) != (n is not None):
             raise HybridCompletionError("a window of the Overflow read without its n")
+        if start + len(variant_index) > self.n_rows:
+            raise HybridCompletionError(
+                f"a window of the Overflow at {start:,} runs past its {self.n_rows:,} rows")
         for name, dtype in self.dtypes.items():
             column: np.ndarray = np.asarray(values[name], dtype=dtype)
             if len(column) != len(variant_index):
                 raise HybridCompletionError(f"a window of the Overflow's {name} of another length")
-            with open(self.directory / f"{name}.bin", "ab") as handle:
+            with open(self.directory / f"{name}.bin", "r+b") as handle:
+                handle.seek(start * column.itemsize)
                 column.tofile(handle)
-        self.n_rows += len(variant_index)
 
     def columns(self) -> tuple[Column, Column, Column, Column, Column | None]:
         """The columns written, each read back a window at a time (`FileColumn`): none held
@@ -1088,20 +1225,21 @@ def _exact_window(src: Path, plane: Any, rows: slice, se: np.ndarray) -> np.ndar
 
 
 def _read_source_overflow(
-    src: Path, *, cpras: bool, summarise: bool, scratch: Path,
+    src: Path, *, cpras: bool, summarise: bool, scratch: Path, n_workers: int = 1,
 ) -> _SourceOverflow:
     """Read the observed source's Ragged Overflow Component and shared axis
     once: the crossovers and the overflow rebuild share these arrays, files in ``scratch``,
     and the Dense pass the summaries a 0.4.0 completion (``summarise``) takes in the same
     decode."""
-    columns = _read_overflow_columns(src, summarise=summarise, scratch=scratch)
+    columns = _read_overflow_columns(
+        src, summarise=summarise, scratch=scratch, n_workers=n_workers)
     used = columns.used
     vi_to_key: dict[int, str] = {}
     source_keys: dict[str, str | None] = {}
     rsids: dict[str, str] = {}
     with closing(open_store(src).variant_axis(aliases=False)) as axis:
         for row in source_records(axis, cpra=cpras):
-            if row.variant_index in used:
+            if row.variant_index < len(used) and used[row.variant_index]:
                 vi_to_key[row.variant_index] = row.key
             source_keys[row.key] = row.source_key
             if row.rsid:
@@ -1196,54 +1334,61 @@ class _Crossovers:
         return self.selection
 
 
+#: What `_VariantRows.table` holds for a source variant no Overflow association uses.
+_UNUSED = -2
+
+
 @dataclass(frozen=True)
 class _VariantRows:
-    """Each Overflow variant (its source shared-axis index, in ``variants``, sorted) and its
-    completed Dense row, -1 where the completed axis does not hold it."""
+    """Each Overflow variant's row on another axis (``table``, by its source shared-axis
+    index: -1 where that axis does not hold it, `_UNUSED` for a variant no Overflow
+    association uses): the completed Dense row, or the completed shared index. Built a
+    variant at a time, once (`of`); asked an association at a time by indexing, never a
+    Python lookup one an association (#599): OGS-00011 asks 1.85 billion crossovers and
+    881 million associations."""
 
-    variants: np.ndarray
-    dense_rows: np.ndarray
+    table: np.ndarray
 
     @property
     def any_crossing(self) -> bool:
         """Whether the completed axis holds any Overflow variant: with none, no association
         crosses, and placement reads nothing one an association."""
-        return bool((self.dense_rows >= 0).any())
+        return bool((self.table >= 0).any())
 
     @classmethod
     def of(cls, vi_to_key: Mapping[int, str], row_of: Mapping[str, int]) -> _VariantRows:
         variants = np.fromiter(vi_to_key, dtype=np.int64, count=len(vi_to_key))
-        order = np.argsort(variants, kind="stable")
-        variants = variants[order]
-        dense_rows = np.fromiter((row_of.get(vi_to_key[int(v)], -1) for v in variants),
-                                 dtype=np.int64, count=len(variants))
-        return cls(variants, dense_rows)
+        rows = np.fromiter((row_of.get(key, -1) for key in vi_to_key.values()),
+                           dtype=np.int64, count=len(variants))
+        table = np.full(int(variants.max()) + 1 if len(variants) else 0, _UNUSED, np.int64)
+        table[variants] = rows
+        return cls(table)
 
     def _lookup(self, variant_index: np.ndarray) -> np.ndarray:
-        """Where each of ``variant_index`` is in ``variants``; refused for one the source's
-        shared axis does not name, whose association has no variant to place."""
-        k = np.searchsorted(self.variants, variant_index)
-        found = k < len(self.variants)
-        found[found] = self.variants[k[found]] == variant_index[found]
-        if not found.all():
-            v = int(variant_index[np.flatnonzero(~found)[0]])
+        """Each of ``variant_index``'s row; refused for one the source's shared axis does
+        not name, whose association has no variant to place."""
+        vi = np.asarray(variant_index, dtype=np.int64)
+        inside = (vi >= 0) & (vi < len(self.table))
+        rows = np.full(len(vi), _UNUSED, dtype=np.int64)
+        rows[inside] = self.table[vi[inside]]
+        if (rows == _UNUSED).any():
+            v = int(vi[np.flatnonzero(rows == _UNUSED)[0]])
             raise HybridCompletionError(
                 f"an Overflow association's variant_index {v} is not on the source's shared axis"
             )
-        return k
+        return rows
 
     def crossing(self, variant_index: np.ndarray) -> np.ndarray:
         """Whether the completed axis holds each association's variant."""
         out = np.empty(len(variant_index), dtype=bool)
         for start in range(0, len(variant_index), _PLACEMENT_CHUNK):
             chunk = variant_index[start:start + _PLACEMENT_CHUNK]
-            out[start:start + len(chunk)] = self.dense_rows[self._lookup(chunk)] >= 0
+            out[start:start + len(chunk)] = self._lookup(chunk) >= 0
         return out
 
     def rows(self, variant_index: np.ndarray) -> np.ndarray:
-        """The completed rows of variants the completed axis holds."""
-        rows: np.ndarray = self.dense_rows[self._lookup(variant_index)]
-        return rows
+        """The rows of ``variant_index`` (-1 for one the other axis does not hold)."""
+        return self._lookup(variant_index)
 
 
 def _remap_shared_axis(dense: _CompletedDense, crossovers: _Crossovers, src: Path) -> _SharedAxis:
@@ -1267,11 +1412,13 @@ def _remap_shared_axis(dense: _CompletedDense, crossovers: _Crossovers, src: Pat
 
     # Every Overflow association's variant: `vi_to_key` holds exactly the ones they use.
     union = sorted_alids(set(dense.alids) | set(crossovers.overflow.vi_to_key.values()))
+    index = {alid: i for i, alid in enumerate(union)}
     return _SharedAxis(
         alids=union,
-        index={alid: i for i, alid in enumerate(union)},
+        index=index,
         dense_alids=dense.alids,
         crossing=selection.variants,
+        shared=_VariantRows.of(crossovers.overflow.vi_to_key, index),
         n_shared=len(union),
         n_panel=len(dense.alids),
         n_off_panel=len(union) - len(dense.alids),
@@ -1291,12 +1438,11 @@ def _require_written(
         raise HybridCompletionError(
             f"the Dense pass wrote {written:,} crossover(s) of the {len(cells):,} selected"
         )
+    # The published axis's rows, looked up again from its own keys, not the placement's.
+    rows = _VariantRows.of(overflow.vi_to_key, dense.alid_to_row) if len(cells) else None
     for part in cells.chunks():
-        published = np.fromiter(
-            (dense.alid_to_row.get(overflow.vi_to_key[int(v)], -1)
-             for v in overflow.variant_index[cells.positions[part]]),
-            dtype=np.int64, count=part.stop - part.start,
-        )
+        assert rows is not None
+        published = rows.rows(overflow.variant_index[cells.positions[part]])
         if not np.array_equal(published, cells.rows[part]):
             raise HybridCompletionError(
                 "the completed Dense axis places a crossover at another row than its band "
@@ -1514,10 +1660,15 @@ def _write_shared_tables_and_overflow(
     overflow: _SourceOverflow,
     naming: BuildDbsnp | None,
     collision_record: CollisionRecord | None,
+    *,
+    scratch: Path,
+    n_workers: int,
 ) -> _OverflowWrite:
     """Write the shared variant table and dense_to_shared map on the
     completed axis, then rebuild the overflow CSR on its remapped shared
-    indices minus the folded crossovers. Returns the overflow association
+    indices minus the folded crossovers: held in files under ``scratch``, never in
+    memory, and written a region of whole shards at a time across ``n_workers``
+    (`_SpilledWriter`, `RaggedCSRWriter.flush_regions`, #599). Returns the overflow association
     count, and per Analysis the rows the rebuild left out for an SE above
     `float16`'s range -- only a source before format 0.2.3 holds one (#338).
 
@@ -1527,6 +1678,63 @@ def _write_shared_tables_and_overflow(
     completed_against; writing it back at the shared root is the one place
     Analysis metadata is written, not a second provenance carry.
     """
+    dbsnp_provenance = _write_shared_tables(
+        staged, src, src_manifest, axis, overflow, naming, collision_record
+    )
+    csr = _remapped_overflow(overflow, axis, scratch, n_workers)
+    # The Ragged Overflow's per-variant baselines travel with its values
+    # across the shared-axis remap (ADR 0037 §2): recomputing them from the
+    # decoded frequencies would re-quantise every cell against a moved baseline.
+    overflow_baseline = _remapped_overflow_baseline(
+        src, overflow.vi_to_key, axis.index, axis.n_shared
+    )
+    with csr.mapped():
+        csr.flush_regions(
+            staged.path,
+            src_manifest.encoding,
+            eaf_baseline=overflow_baseline,
+            se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
+            exact_se=SE_EXACT in release_arrays(src)["ragged"],
+            n_workers=n_workers,
+        )
+    build_variant_index(staged.path, n_axis=axis.n_shared, n_workers=n_workers)
+    return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
+
+
+def _remapped_overflow(
+    overflow: _SourceOverflow, axis: _SharedAxis, scratch: Path, n_workers: int
+) -> _SpilledWriter:
+    """The Overflow remapped onto the shared axis, held in files under ``scratch``: runs of
+    Analyses remapped and spilled across the workers, each to files of its own, which the
+    writer adopts in Analysis order (#599 review).
+
+    Every Overflow cell is an observation decoded from the source, so it keeps the value it
+    decodes to (#390): re-coded against the shared model, it is an exact exception where
+    no code reaches it."""
+    csr = _SpilledWriter(axis.n_shared, scratch / "rebuilt")
+    runs = analysis_runs(overflow.offsets, _REMAP_RUN_ASSOCIATIONS)
+    parts = scratch / "rebuilt-parts"
+    parts.mkdir()
+    for part in banded_pass(
+        _RemapRun(overflow, axis, parts), runs, n_workers, what="the Overflow's remap",
+        band_bytes=_REMAP_BYTES_A_CELL * _REMAP_RUN_ASSOCIATIONS + 64 * 1024**2,
+        result_bytes=64 * 1024 + 64 * overflow.n_analyses,
+    ):
+        csr.adopt(part)
+    return csr
+
+
+def _write_shared_tables(
+    staged: StagedRelease,
+    src: Path,
+    src_manifest: StoreManifest,
+    axis: _SharedAxis,
+    overflow: _SourceOverflow,
+    naming: BuildDbsnp | None,
+    collision_record: CollisionRecord | None,
+) -> dict[str, Any] | None:
+    """The shared variant table, the carried collision record and the dense_to_shared
+    map on the completed axis; returns the table's dbSNP provenance."""
     source_by_alid = {a: overflow.source_key_by_key.get(a) for a in axis.alids}
     dbsnp_provenance = write_variant_table(
         staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid,
@@ -1537,32 +1745,146 @@ def _write_shared_tables_and_overflow(
     _carry_collisions(src, staged.path, axis, collision_record)
     dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
     np.save(dense_to_shared_path(staged.path), dense_to_shared)
+    return dbsnp_provenance
 
-    # Every Overflow cell is an observation decoded from the source, so it keeps the
-    # value it decodes to (#390): re-coded against the shared model, it is an exact
-    # exception where no code reaches it.
-    csr = RaggedCSRWriter(axis.n_shared, carried=True)
-    # The Ragged Overflow's per-variant baselines travel with its values
-    # across the shared-axis remap (ADR 0037 §2): recomputing them from the
-    # decoded frequencies would re-quantise every cell against a moved baseline.
-    overflow_baseline = _remapped_overflow_baseline(
-        src, overflow.vi_to_key, axis.index, axis.n_shared
-    )
-    for ai in range(overflow.n_analyses):
-        new_vi, z, se, eaf, n = _remapped_analysis_arrays(ai, overflow, axis)
-        csr.add_analysis(
-            new_vi, z, se, eaf=eaf, n=n, where=f"complete-hybrid, the Overflow {ai}",
-            phenotype_sd=PhenotypeSd.APPLIED,
-        )
-    csr.flush(
-        staged.path,
-        src_manifest.encoding,
-        eaf_baseline=overflow_baseline,
-        se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
-        exact_se=SE_EXACT in release_arrays(src)["ragged"],
-    )
-    build_variant_index(staged.path, n_axis=axis.n_shared)
-    return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
+
+#: Where one Analysis's column was spilled: its file, byte offset, values and dtype.
+_Spill = tuple[Path, int, int, np.dtype[Any]]
+
+
+@dataclass(frozen=True)
+class _SpilledPart:
+    """What a worker's `_SpilledWriter` spilled of a run of Analyses (`part`), for the
+    parent's writer to take on as its own (`adopt`): each Analysis's column spills, and the
+    counts `RaggedCSRWriter.add_analysis` keeps of it."""
+
+    spilled: dict[str, list[_Spill | None]]
+    stored: list[int]
+    se_out_of_range: list[int]
+    imputed_out_of_range: list[int]
+
+
+class _SpilledWriter(RaggedCSRWriter):
+    """The Overflow rebuild's writer (a Hybrid completion's: every cell carried), each
+    Analysis's held columns appended to files in ``directory`` as it is added, and read
+    back mapped (`mapped`) for the flush: OGS-00011's 881 million associations are some
+    21 GB held, never in memory at once (#599). The columns are what the writer would
+    hold, byte for byte, so the flush writes what it would from memory. A run of Analyses
+    spilled by a worker's writer of its own is taken on whole (`part`, `adopt`), its
+    files read where that writer wrote them (#599 review)."""
+
+    _COLUMNS = ("_variant_indices", "_zscores", "_ses", "_eafs", "_ns")
+
+    def __init__(self, n_variants: int, directory: Path) -> None:
+        super().__init__(n_variants, carried=True)
+        directory.mkdir()
+        self._directory = directory
+        self._spilled: dict[str, list[_Spill | None]] = {name: [] for name in self._COLUMNS}
+        self._bytes = dict.fromkeys(self._COLUMNS, 0)
+
+    def add_analysis(self, *args: Any, **kwargs: Any) -> None:
+        """`RaggedCSRWriter.add_analysis`, which holds one entry of every column per
+        Analysis, each then moved to its file."""
+        super().add_analysis(*args, **kwargs)
+        for name in self._COLUMNS:
+            held: list[Any] = getattr(self, name)
+            column = held[-1]
+            held[-1] = None
+            if column is None:
+                self._spilled[name].append(None)
+                continue
+            column = np.ascontiguousarray(column)
+            path = self._directory / f"{name}.bin"
+            with open(path, "ab") as handle:
+                column.tofile(handle)
+            self._spilled[name].append((path, self._bytes[name], len(column), column.dtype))
+            self._bytes[name] += column.nbytes
+
+    def part(self) -> _SpilledPart:
+        """What this writer spilled, for another's `adopt`."""
+        counts = np.diff(np.asarray(self._offsets, dtype=np.int64))
+        return _SpilledPart({name: list(spills) for name, spills in self._spilled.items()},
+                            [int(c) for c in counts], list(self._se_out_of_range),
+                            list(self._imputed_out_of_range))
+
+    def adopt(self, part: _SpilledPart) -> None:
+        """Take on a worker's spilled Analyses after this writer's own, in order, as though
+        each had been added here: the Overflow is observed, so none holds a mask."""
+        n = len(part.stored)
+        if any(len(spills) != n for spills in part.spilled.values()) or len(
+                part.se_out_of_range) != n or len(part.imputed_out_of_range) != n:
+            raise HybridCompletionError("a spilled part of the Overflow counts its Analyses "
+                                        "otherwise in one column than another")
+        for name in self._COLUMNS:
+            self._spilled[name].extend(part.spilled[name])
+            getattr(self, name).extend([None] * n)
+        self._imputed.extend([None] * n)
+        self._r2_codes.extend([None] * n)
+        self._se_out_of_range.extend(part.se_out_of_range)
+        self._imputed_out_of_range.extend(part.imputed_out_of_range)
+        for stored in part.stored:
+            self._offsets.append(self._offsets[-1] + stored)
+        self._derived_baseline = None
+
+    def _mapped_column(self, name: str, maps: list[np.memmap]) -> list[np.ndarray | None]:
+        """Each Analysis's ``name`` column, a view of its file mapped read-only (in
+        ``maps``, a map a file); None where the Analysis held none."""
+        whole: dict[Path, np.memmap] = {}
+        columns: list[np.ndarray | None] = []
+        for at in self._spilled[name]:
+            if at is None:
+                columns.append(None)
+                continue
+            path, offset, count, dtype = at
+            if count == 0:
+                columns.append(np.empty(0, dtype=dtype))
+                continue
+            if path not in whole:
+                whole[path] = np.memmap(path, dtype=np.uint8, mode="r")
+                maps.append(whole[path])
+            columns.append(whole[path][offset:offset + count * dtype.itemsize].view(dtype))
+        return columns
+    @contextmanager
+    def mapped(self) -> Iterator[None]:
+        """Inside, every held column is its file's, mapped read-only; after, none is held
+        or open, so the scratch can be removed."""
+        maps: list[np.memmap] = []
+        try:
+            for name in self._COLUMNS:
+                setattr(self, name, self._mapped_column(name, maps))
+            yield
+        finally:
+            # The last references to the maps: dropping them unmaps the files.
+            for name in self._COLUMNS:
+                setattr(self, name, [])
+            maps.clear()
+
+
+#: The associations a run of the Overflow's remap holds, about: whole Analyses, so a run
+#: of one Analysis larger than this holds that Analysis.
+_REMAP_RUN_ASSOCIATIONS = 20_000_000
+#: What the remap holds a cell of its largest Analysis: the columns read (25 bytes), the
+#: remap's keep mask, new indices and order, and `storable`'s judgement and copies.
+_REMAP_BYTES_A_CELL = 96
+
+
+class _RemapRun:
+    """A run of the Overflow's Analyses remapped onto the shared axis and spilled by a
+    `_SpilledWriter` of the run's own (`_SpilledPart`): what each held, written in the files
+    a forked worker reads its columns from (`FileColumn`)."""
+
+    def __init__(self, overflow: _SourceOverflow, axis: _SharedAxis, directory: Path) -> None:
+        self.overflow, self.axis, self.directory = overflow, axis, directory
+
+    def band(self, a0: int, a1: int) -> _SpilledPart:
+        writer = _SpilledWriter(self.axis.n_shared, self.directory / f"{a0:07d}")
+        for ai in range(a0, a1):
+            new_vi, z, se, eaf, n = _remapped_analysis_arrays(ai, self.overflow, self.axis)
+            writer.add_analysis(
+                new_vi, z, se, eaf=eaf, n=n, where=f"complete-hybrid, the Overflow {ai}",
+                phenotype_sd=PhenotypeSd.APPLIED,
+            )
+        return writer.part()
 
 
 def _remapped_analysis_arrays(
@@ -1593,10 +1915,7 @@ def _remapped_analysis_arrays(
     keep = ~axis.crossing.crossing(variant_index)
     if not keep.any():
         return empty
-    new_vi = np.array(
-        [axis.index[overflow.vi_to_key[int(v)]] for v in variant_index[keep]],
-        dtype=np.int32,
-    )
+    new_vi = axis.shared.rows(variant_index[keep]).astype(np.int32)
     order = np.argsort(new_vi, kind="stable")
     z = overflow.z[s:e][keep].astype(np.float32)[order]
     se = overflow.se[s:e][keep].astype(np.float32)[order]
@@ -1641,9 +1960,12 @@ def _finalize_completed_hybrid(
     overflow: _SourceOverflow,
     written: _OverflowWrite,
     remove: Callable[[Path], None] = Path.unlink,
+    *,
+    n_workers: int = 1,
 ) -> None:
     """Write the reference-completed Hybrid manifest, the overflow top-hit
-    index, and the shared analyses.tsv rollup over both components. The Dense copies are
+    index (its scan across ``n_workers``), and the shared analyses.tsv rollup over both
+    components. The Dense copies are
     taken away by ``remove`` (set aside under a finalisation record, #594)."""
     # The manifest precedes analyses.tsv: overview.html reads manifest.json
     # fresh from output_path for its header (ADR 0032).
@@ -1667,7 +1989,8 @@ def _finalize_completed_hybrid(
         written=written,
     )
 
-    build_ragged_top_hit_indexes(staged.path, encoding=src_manifest.encoding)
+    build_ragged_top_hit_indexes(
+        staged.path, encoding=src_manifest.encoding, n_workers=n_workers)
     # Dense Component counts already live on `analyses` (read back from
     # complete_dense_store's already-completed output); add the Ragged
     # Overflow Component's counts on top -- the two partition an Analysis's

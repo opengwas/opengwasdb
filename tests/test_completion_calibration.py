@@ -39,6 +39,7 @@ from opengwasdb.encoding.r2_pred import decode_r2
 from opengwasdb.store.observed_maf_floor import ObservedMafFloors
 from tests.dbsnp_writer_fixtures import genome as genome
 from tests.ld_blocks import write_ld_block
+from tests.store_reads import chunk_reads, duplicate_chunk_keys
 
 # ── Seam 1: observed holdout membership ──────────────────────────────────────────────────
 
@@ -221,7 +222,7 @@ def test_with_nothing_hidden_the_harness_completes_as_production_does(
 
 def _hybrid_study(
     tmp: Path, genome: Path, monkeypatch: pytest.MonkeyPatch, *, crossover: bool = False,
-    rare_overflow: bool = False,
+    rare_overflow: bool = False, overflow_eaf: float = 0.1,
 ) -> tuple[Path, Path]:
     """An Observed-Only Hybrid of the two-cluster study, its Dense Component the panel's
     rows (`tests/test_hybrid_sample_size.build_study`):
@@ -240,7 +241,8 @@ def _hybrid_study(
     (spec §12).
 
     With ``rare_overflow``, `lown` observes 3:100002:A:C at frequency 0.1, so its lowest MAF
-    lies in its Overflow alone: its Observed MAF Floor is 0.1, its Dense Component's 0.4."""
+    lies in its Overflow alone: its Observed MAF Floor is 0.1, its Dense Component's 0.4
+    (``overflow_eaf`` another frequency there: 0.001 is stored exactly, an EAF exception)."""
     import tests.test_hybrid_sample_size as hybrid
     from tests.cpra_stores import set_analyses_cells
     from tests.test_dense_sample_size import (
@@ -269,7 +271,7 @@ def _hybrid_study(
         sizes += ["5000"] * len(second) + ["20000"]
     lown = list(varying)
     if rare_overflow:
-        lown[len(tags)] = row("3", 100_002, "A", "C", 20_000, eaf=0.1)
+        lown[len(tags)] = row("3", 100_002, "A", "C", 20_000, eaf=overflow_eaf)
     study = {
         "lown": ("hg38", lown, sizes),
         "even": ("hg38", varying, sizes),
@@ -372,35 +374,34 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_floors_and_completes_a
     not the Dense Component's 0.4.
 
     The review's finding: every block visited kept every variable-N Analysis's raw stored N,
-    unmasked runs included, which hold nothing out. An unmasked run reads no stored N; a
-    holdout still takes only rows with their own N, here once `lown`'s cluster-A rows have
-    none."""
+    unmasked runs included, which hold nothing out. A block's stored N is read once, with
+    its Z and SE, at the fitted Analyses' columns alone (`_read_observed`); a holdout takes
+    only rows with their own N, here once `lown`'s cluster-A rows have none."""
     from benchmarks import benchmark_completion_calibration_variable_n as driver
 
     source, panel, production = hybrid_case
     _z_dependent_fit(monkeypatch)
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
-    real_sizes = driver._block_sample_sizes
-
-    def unread(*args: object) -> None:
-        raise AssertionError("an unmasked run read the stored N")
+    real_read = driver._read_observed
 
     with driver.open_harness(store) as harness:
         assert harness.hybrid and harness.floor_source == "recorded"
+        assert harness.largest == _owners_largest(source) and harness.largest
         index = {a: harness.analysis_index(a) for a in _HYBRID_IDS}
         reference = {r: {a: harness.plans[r].reference_n.of(i) for a, i in index.items()}
                      for r in driver.RULES}
-        monkeypatch.setattr(driver, "_block_sample_sizes", unread)
         (plain,) = harness.complete(_HYBRID_IDS, harness.block_ids(), "corrected", None)
 
-        def cluster_a_without_n(*args: object) -> dict:
-            sizes = real_sizes(*args)
+        def cluster_a_without_n(*args: Any) -> Any:
+            observed = real_read(*args)
+            assert set(observed.columns) == set(index.values()), "the fitted Analyses alone"
+            sizes = observed.n
             assert sizes is not None and np.isfinite(sizes[index["lown"]][:7]).all(), (
                 "fixture: lown's seven tags carry N")
             sizes[index["lown"]][:5] = np.nan
-            return sizes
+            return observed
 
-        monkeypatch.setattr(driver, "_block_sample_sizes", cluster_a_without_n)
+        monkeypatch.setattr(driver, "_read_observed", cluster_a_without_n)
         harness.min_eligible = 2
         (masked,) = harness.complete(_HYBRID_IDS, harness.block_ids(), "corrected",
                                      "scattered")
@@ -420,7 +421,347 @@ def test_on_a_hybrid_the_harness_reads_production_s_n_and_floors_and_completes_a
             assert r2 == pytest.approx(theirs[cpra][0], abs=1e-6), (name, cpra)
             assert z == pytest.approx(theirs[cpra][1], rel=5e-3), (name, cpra)
             assert se == pytest.approx(theirs[cpra][2], rel=5e-3), (name, cpra)
+    with driver.open_harness(store, workers=2) as two:
+        assert two.largest == _owners_largest(source), "the n plane alone, split"
     _assert_derives_production_s_floors(genome, tmp_path, monkeypatch)
+
+
+def _owners_largest(release: Path) -> dict[int, float]:
+    """Each Analysis's largest stored N over a Hybrid's both components, by their owners."""
+    from opengwasdb.store.largest_sample_size import (
+        grid_largest_sample_sizes,
+        larger_sample_sizes,
+        sequence_largest_sample_sizes,
+    )
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.hybrid import dense_component_path
+
+    return larger_sample_sizes(grid_largest_sample_sizes(open_store(dense_component_path(
+        release))), sequence_largest_sample_sizes(release))
+
+
+def _assert_grid_shares_are_grid_floors(tmp_path: Path) -> None:
+    """On a Dense grid whose every Analysis floors at its own row, with a frequency without
+    a Z, the band pass's grid shares (as cut by the caller) joined are `grid_floors`'."""
+    import functools
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.layouts.dense.build import NormalisedAssociation
+    from opengwasdb.store.observed_maf_floor import grid_floors
+    from opengwasdb.store.open import open_store
+    from opengwasdb.variants import CanonicalVariant
+    from tests.dense_sources import build_dense_from_records
+
+    rows, ids = 8, [f"a{k}" for k in range(5)]
+    records = [
+        NormalisedAssociation(analysis_id=a, variant=CanonicalVariant("1", r + 1, "A", "G"),
+                              z=1.0, se=0.2,
+                              eaf=0.02 * (k + 1) + 0.01 * r if r == (2 * k + 1) % rows
+                              else 0.45 - 0.01 * k)
+        for k, a in enumerate(ids) for r in range(rows) if (k, r) != (4, 0)
+    ]
+    path = build_dense_from_records(records, tmp_path / "floored.opengwasdb",
+                                    store_id="floored", release_id="floored-v1",
+                                    reference_assembly="GRCh38", chunk_shape=(2, 2)).output_path
+    owners = grid_floors(open_store(path), ids)
+    assert len(set(owners.texts())) == len(ids), f"fixture: floors {owners.texts()}"
+    shares = [driver._grid_share(str(path), tuple(ids), True, k) for k in range(-(-rows // 3))]
+    joined = functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares if s.floors])
+    assert joined == owners, (joined.texts(), owners.texts())
+
+
+def _assert_peaks_came_from_the_floors_z(harness: Any, ids: list[str]) -> None:
+    """Where a plan derives floors, its peaks are the one-process completion reader's and
+    come from the floors' own read of `z` (the band pass): the peak pass reads no `z`."""
+    blocks = harness.block_ids()
+    reference = _completion_reader_peaks(harness, ids, blocks)
+    assert any(reference.values()), "fixture: an observed peak"
+    with pytest.MonkeyPatch.context() as counted, chunk_reads(counted, ("z",)) as reads:
+        assert harness.observed_peaks(ids, blocks) == reference
+    assert reads["z"] == [], "the peaks read z again after the floors' band pass"
+
+
+def _assert_overflow_shares_read_each_plane_once(
+    release: Path, ids: list[str], tmp_path: Path
+) -> None:
+    """A Hybrid's Overflow floors and largest N, derived in shares, are the owners'
+    (`sequence_floors`, `sequence_largest_sample_sizes`), and read the planes they need
+    once between the shares: `z`, `se`, `eaf`, `n` and `variant_index` once each, the EAF
+    baseline once a share; and no share builds another's positions. The review found every
+    share building every window's positions, and each window reading every plane,
+    `variant_index` twice, and gathering the baseline again. The fix-5 review's: a cell
+    with Z and EAF but no SE (partial) is refused as `sequence_floors` refuses it, where
+    the shares had taken its frequency (0.0998 against the Dense Component's 0.4)."""
+    import functools
+    import shutil
+
+    import zarr
+    from ogquery.associations.cells import Cells
+    from ogquery.associations.record import InvalidAssociations
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.store.largest_sample_size import (
+        larger_sample_sizes,
+        sequence_largest_sample_sizes,
+    )
+    from opengwasdb.store.observed_maf_floor import ObservedMafFloors, sequence_floors
+    from opengwasdb.store_reader.associations import CsrReader
+    from opengwasdb.store_reader.hybrid import dense_component_path
+    from tests.store_reads import element_reads, times_read
+
+    group = zarr.open_group(str(release / "data.zarr" / "ragged"), mode="r")
+    total, parts = int(group["z"].shape[0]), 2
+    assert total >= parts and "eaf_baseline" in group and "n" in group, "fixture: an Overflow"
+    built: list[int] = []
+    real = Cells.positions
+
+    def counted(cls: Any, pos: Any) -> Any:
+        built.append(len(pos))
+        return real(pos)
+
+    with pytest.MonkeyPatch.context() as m, element_reads(m) as counts:
+        m.setattr(Cells, "positions", classmethod(counted))
+        shares = [driver._overflow_share(str(release), tuple(ids), True, k, parts)
+                  for k in range(parts)]
+    for name in ("z", "se", "eaf", "n", "variant_index"):
+        assert times_read(counts, group[name]) == 1, (name, times_read(counts, group[name]))
+    assert times_read(counts, group["eaf_baseline"]) <= parts
+    assert sum(built) <= total, f"{sum(built)} positions built for {total} cells"
+    owner = sequence_floors(functools.partial(CsrReader.open, release, requires_mask=False), ids)
+    assert functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares]) == owner
+    largest = functools.reduce(larger_sample_sizes, [s.largest for s in shares])
+    assert largest == sequence_largest_sample_sizes(release) and largest, "fixture: N"
+    partial = Path(shutil.copytree(release, tmp_path / "partial-se.opengwasdb"))
+    zarr.open_group(str(partial / "data.zarr" / "ragged"), mode="r+")["se"][0] = np.nan
+    with pytest.raises(InvalidAssociations, match="partial"):
+        sequence_floors(functools.partial(CsrReader.open, partial, requires_mask=False), ids)
+    with pytest.raises(InvalidAssociations, match="partial"):
+        for k in range(parts):
+            driver._overflow_share(str(partial), tuple(ids), True, k, parts)
+    # The fix-6 review: over two workers the owner's refusal could not cross back (it does
+    # not pickle), so the pool broke and the cell was lost. It names the same cell however
+    # many workers derive the floors.
+    refused = []
+    for workers in (1, 2):
+        with pytest.raises(ValueError, match="partial") as caught:
+            driver.release_values(partial, dense_component_path(partial), ids, True, True,
+                                  workers)
+        refused.append((type(caught.value), str(caught.value)))
+    assert refused[0] == refused[1] and "(variant " in refused[0][1], refused
+
+
+class _CountedArray:
+    """A 1-D array read as zarr reads one (``[a:b]``, ``.chunks``, ``.shape``), counting
+    each inner chunk a read touches."""
+
+    def __init__(self, values: np.ndarray, chunk: int) -> None:
+        self.values, self.chunks, self.shape = values, (chunk,), values.shape
+        self.reads: dict[int, int] = {}
+
+    def __getitem__(self, key: slice) -> np.ndarray:
+        start, stop, _ = key.indices(len(self.values))
+        for c in range(start // self.chunks[0], -(-stop // self.chunks[0])):
+            self.reads[c] = self.reads.get(c, 0) + 1
+        return self.values[key]
+
+
+def _assert_exceptions_read_by_band() -> None:
+    """The fix-6 review: the band pass held the whole EAF exception table (about 3.9 GB on
+    EUR while two copies met). A share's cells now run between the plane chunks its
+    exception chunks start in (`_exception_run`), and its exceptions are read forward a
+    band at a time (`BandExceptions`), so a share holds about a band's entries; a chunk is
+    read by at most the two shares it borders, and once by each; every lookup is the
+    owner's answer (`SparseExactTable.lookup`, its refusal of a missing entry too)."""
+    from ogquery.encoding.codec import EafExceptionTable
+
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    rng = np.random.default_rng(595)
+    # A table chunk at least a plane chunk, as every Store's (200,000 both): a share steps
+    # back at most one chunk to its first cell's entry.
+    total, plane, band, chunk = 5_000, 20, 40, 25
+    exceptional = np.sort(rng.choice(total, 600, replace=False)).astype(np.int64)
+    exceptional = exceptional[(exceptional < 1_000) | (exceptional >= 1_400)]  # a gap
+    owner = EafExceptionTable(index=exceptional,
+                              value=rng.random(len(exceptional)).astype(np.float32))
+    for parts in (1, 3, 8, 12, 200):
+        index = _CountedArray(owner.index, chunk)
+        value = _CountedArray(owner.value, chunk)
+        runs, held = [], 0
+        for share in range(parts):
+            first, stop, table = driver._exception_run(index, value, total, plane, share,
+                                                       parts)
+            runs.append((first, stop))
+            before = {**index.reads}
+            for start in range(first, stop, band):
+                at = exceptional[(exceptional >= start) & (exceptional < min(start + band,
+                                                                              stop))]
+                assert np.array_equal(table.lookup(at), owner.lookup(at)), (parts, start)
+                held = max(held, table.held())
+            mine = [n - before.get(c, 0) for c, n in index.reads.items()]
+            assert max(mine, default=0) <= 1, f"share {share} of {parts} read a chunk twice"
+        cells = [r for r in runs if r[1] > r[0]]  # a share holding no table chunk: none
+        assert [r[0] for r in cells] == [0, *(r[1] for r in cells[:-1])], runs
+        assert cells[-1][1] == total and all(r[0] % plane == 0 for r in cells), runs
+        assert max(index.reads.values()) <= 2 and max(value.reads.values()) <= 2, parts
+        assert held <= band + 2 * chunk, f"{parts} shares: a window held {held} entries"
+        if parts == 3:
+            with pytest.raises(ValueError, match="no entry"):
+                driver._exception_run(index, value, total, plane, 0, 1)[2].lookup(
+                    np.array([1_200]))
+
+
+def _assert_overflow_reduced_by_analysis_span(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fix-5 reviews: deriving the Overflow's floors and largest N expanded an Analysis
+    index per cell and scattered MAF and N per cell, and every share reopened the EAF
+    exception table. Each band now gives the owners (`FloorReader`, `LargestSampleSizes`)
+    one value per Analysis it holds, as the N-only path does, and a release's band pass
+    reads the exception table once for every share. Here `lown` and `even` hold two
+    Overflow cells each; the answers are still the owners'. Over two workers the table and
+    the EAF baseline are read by chunk run in the workers, never whole in one process
+    (`EafExceptionTable.read`: 417 s for EUR's 1.95 GB), and the answers are the same."""
+    import functools
+
+    import zarr
+    from ogquery.encoding.codec import EafExceptionTable
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.store.largest_sample_size import (
+        LargestSampleSizes,
+        larger_sample_sizes,
+        sequence_largest_sample_sizes,
+    )
+    from opengwasdb.store.observed_maf_floor import (
+        FloorReader,
+        ObservedMafFloors,
+        sequence_floors,
+    )
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.associations import CsrReader
+    from opengwasdb.store_reader.hybrid import dense_component_path
+    from tests.cpra_stores import without_observed_floors
+    from tests.store_reads import element_reads, times_read
+
+    wide, _ = _hybrid_study(tmp_path / "wide", genome, monkeypatch, crossover=True,
+                            rare_overflow=True, overflow_eaf=0.001)
+    without_observed_floors(wide)
+    offsets = np.asarray(CsrReader.open(wide, requires_mask=False).structure.offsets)
+    assert np.diff(offsets).max() >= 2, "fixture: an Analysis with two Overflow cells"
+    table = zarr.open_group(str(wide / "data.zarr" / "ragged"), mode="r")
+    assert table["eaf_exception_index"].shape[0] >= 1, "fixture: an EAF exception"
+    ids = [a.analysis_id for a in driver.read_analysis_records(
+        open_store(dense_component_path(wide)).analyses_path)]
+    given: list[tuple[str, np.ndarray]] = []
+    with pytest.MonkeyPatch.context() as m, element_reads(m) as counts:
+        for owner, name in ((FloorReader, "add_cells"), (LargestSampleSizes, "add"),
+                            (LargestSampleSizes, "add_codes")):
+            real = getattr(owner, name)
+
+            def watched(self: Any, analysis: Any, *rest: Any, _real: Any = real,
+                        _name: str = name) -> Any:
+                given.append((_name, np.asarray(analysis)))
+                return _real(self, analysis, *rest)
+
+            m.setattr(owner, name, watched)
+        floors, largest, _ = driver.release_values(
+            wide, dense_component_path(wide), ids, True, True, 1)
+        in_pass = {name: times_read(counts, table[name])
+                   for name in ("eaf_exception_index", "eaf_exception_value")}
+        shares = [driver._overflow_share(str(wide), tuple(ids), True, k, 2) for k in range(2)]
+    assert given, "fixture: values reach the owners"
+    for name, analysis in given:
+        # add_codes takes each Analysis twice, its least and its largest code.
+        held = analysis[: len(analysis) // 2] if name == "add_codes" else analysis
+        assert len(np.unique(held)) == len(held), f"{name}: per cell, not per Analysis: {held}"
+    assert in_pass == dict.fromkeys(in_pass, 1.0), f"the exception table, by share: {in_pass}"
+    owner = sequence_floors(functools.partial(CsrReader.open, wide, requires_mask=False), ids)
+    assert functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares]) == owner
+    assert functools.reduce(larger_sample_sizes, [s.largest for s in shares]) == (
+        sequence_largest_sample_sizes(wide))
+    assert floors is not None and largest
+
+    pids = tmp_path / "exception-readers"
+    pids.mkdir()
+
+    def whole(cls: Any, group: Any) -> Any:
+        raise AssertionError("the exception table read whole, in one process")
+
+    jobs.REAL["array_run"] = driver._array_run
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(EafExceptionTable, "read", classmethod(whole))
+        m.setattr(driver, "_array_run", functools.partial(
+            jobs.split_across_workers, str(pids), "array_run"))
+        across = driver.release_values(wide, dense_component_path(wide), ids, True, True, 2)
+    readers = {int(f.name) for f in pids.iterdir()}
+    assert len(readers) == 2 and os.getpid() not in readers, f"read in {readers}"
+    assert across[:2] == (floors, largest), "over workers"
+
+
+def _assert_overflow_se_indexed_by_span(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fix-6 review: the Overflow's SE decode built every cell's Analysis index
+    (`RaggedSePlane.slice`, 2.735 B on EUR) though literal float16 SE never reads one. A
+    float16 Overflow's decode is given none; a residual one's are its band's Analysis spans,
+    each cell's the owner's (its offsets), and both answers are still the owners'."""
+    import functools
+    import json
+    from unittest import mock
+
+    from ogquery.encoding.codec import StoreDecoder
+    from ogquery.encoding.planes import RaggedSePlane
+
+    import opengwasdb.encoding.se as se_module
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.store.observed_maf_floor import ObservedMafFloors, sequence_floors
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.associations import CsrReader
+    from opengwasdb.store_reader.hybrid import dense_component_path
+
+    # The owner's choice, each candidate charged its own cost (residual) or float16's.
+    with mock.patch.object(se_module, "_charged_jointly",
+                           lambda dense, overflow, *, joint_float, **_: joint_float):
+        literal, _ = _hybrid_study(tmp_path / "literal-se", genome, monkeypatch,
+                                   crossover=True, rare_overflow=True)
+    with mock.patch.object(se_module, "_charged_jointly",
+                           lambda dense, overflow, **_: dense + overflow):
+        residual, _ = _hybrid_study(tmp_path / "residual-se", genome, monkeypatch,
+                                    crossover=True, rare_overflow=True)
+    for root, kind in ((literal, "float16"), (residual, "int8_residual")):
+        assert json.loads((root / "manifest.json").read_text())["encoding"]["se"]["kind"] \
+            == kind, f"fixture: {kind} SE"
+        ids = [a.analysis_id for a in driver.read_analysis_records(
+            open_store(dense_component_path(root)).analyses_path)]
+        given: list[np.ndarray] = []
+        per_cell: list[int] = []
+        real_decode, real_index = StoreDecoder.decode_se, RaggedSePlane._analysis_indices
+
+        def decode(self: Any, raw: Any, *, analysis_index: Any, _real: Any = real_decode,
+                   _given: list = given, **kwargs: Any) -> Any:
+            _given.append(np.array(analysis_index))
+            return _real(self, raw, analysis_index=analysis_index, **kwargs)
+
+        def indexed(self: Any, positions: Any, _real: Any = real_index,
+                    _per_cell: list = per_cell) -> Any:
+            _per_cell.append(len(positions))
+            return _real(self, positions)
+
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(StoreDecoder, "decode_se", decode)
+            m.setattr(RaggedSePlane, "_analysis_indices", indexed)
+            shares = [driver._overflow_share(str(root), tuple(ids), True, k, 2)
+                      for k in range(2)]
+        assert given and not per_cell, f"{kind}: {sum(per_cell)} cells indexed by the plane"
+        offsets = np.asarray(CsrReader.open(root, requires_mask=False).structure.offsets)
+        owner = np.searchsorted(offsets[1:], np.arange(offsets[-1]), side="right")
+        assert np.array_equal(np.concatenate(given), owner if kind == "int8_residual"
+                              else owner[:0]), kind
+        assert functools.reduce(ObservedMafFloors.lower, [s.floors for s in shares]) == (
+            sequence_floors(functools.partial(CsrReader.open, root, requires_mask=False), ids)
+        ), kind
 
 
 def _assert_derives_production_s_floors(
@@ -438,7 +779,7 @@ def _assert_derives_production_s_floors(
     from benchmarks._variable_n_plan import PlanRefused, Protocol, StoreProtocol
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-    from opengwasdb.store import observed_maf_floor
+    from opengwasdb.store import largest_sample_size, observed_maf_floor
     from opengwasdb.store.observed_maf_floor import floor_text, grid_floors, release_floors
     from opengwasdb.store.open import open_store
     from opengwasdb.store_reader.hybrid import dense_component_path
@@ -462,11 +803,26 @@ def _assert_derives_production_s_floors(
             ids = [a.analysis_id for a in h.analyses]
             assert {a: floor_text(h.floors.get(i)) for i, a in enumerate(ids)} == applied
             assert h.floors == release_floors(older), workers
+            assert h.largest == _owners_largest(older), workers
             assert h.plans["corrected"].reference_n.of(lown) == 20_000, "the Overflow's N"
             dense_only = grid_floors(open_store(dense_component_path(older)), ids)
             assert dense_only.get(lown) == pytest.approx(0.4, abs=1e-3)
             assert h.floors.of(lown) < dense_only.of(lown)
+            _assert_peaks_came_from_the_floors_z(h, ids)
             entry = {**driver.make_plan_store(h, rule, protocol, 1), "approved": True}
+    with monkeypatch.context() as cut:
+        # Shards of 3 rows read in bands of 2: each shard's last band short.
+        cut.setattr(driver, "_shard_shape", lambda plane: (3, 4))
+        cut.setattr(driver, "_band_rows", lambda plane, width: 2)
+        with driver.open_harness(store, workers=2) as h:
+            assert h.floors == release_floors(older), "by row of shards and band"
+            assert h.largest == _owners_largest(older), "by row of shards"
+            _assert_peaks_came_from_the_floors_z(h, [a.analysis_id for a in h.analyses])
+        _assert_grid_shares_are_grid_floors(tmp_path)
+    _assert_overflow_shares_read_each_plane_once(older, ids, tmp_path)
+    _assert_overflow_se_indexed_by_span(genome, tmp_path, monkeypatch)
+    _assert_overflow_reduced_by_analysis_span(genome, tmp_path, monkeypatch)
+    _assert_exceptions_read_by_band()
     assert entry["floors"]["source"] == "derived"
     assert dict(entry["floors"]["values"]) == applied
 
@@ -477,9 +833,12 @@ def _assert_derives_production_s_floors(
         for owner, name in ((observed_maf_floor, "release_floors"),
                             (observed_maf_floor, "grid_floors"),
                             (observed_maf_floor, "sequence_floors"),
-                            (driver, "derive_floors"), (driver, "_grid_floor_share"),
-                            (driver, "_overflow_floor_share")):
-            patched.setattr(owner, name, derived_again)
+                            (largest_sample_size, "grid_largest_sample_sizes"),
+                            (largest_sample_size, "sequence_largest_sample_sizes"),
+                            (driver, "release_values"), (driver, "_release_share"),
+                            (driver, "_grid_share"), (driver, "_overflow_share")):
+            patched.setattr(owner, name, derived_again, raising=owner is not driver)
+            patched.setattr(driver, name, derived_again, raising=False)
         result = driver.evaluate_planned_store(entry, protocol, driver.engine_revision())
         assert result, "fixture: the Store is evaluated"
         for change, word in (
@@ -487,6 +846,8 @@ def _assert_derives_production_s_floors(
             (lambda e: e["floors"].update(source="recorded"), "records no derived floors"),
             (lambda e: e["floors"].update(values=None), "records no derived floors"),
             (lambda e: e["floors"]["values"].reverse(), "not its Analyses' in their order"),
+            (lambda e: e.pop("largest"), "records no largest stored N"),
+            (lambda e: e["largest"]["values"].reverse(), "largest N are not its Analyses'"),
         ):
             tampered = copy.deepcopy(entry)
             change(tampered)
@@ -506,7 +867,7 @@ def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
     source, panel, _ = hybrid_case
     _z_dependent_fit(monkeypatch)
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
-    real_reader = driver._make_reader
+    real_reader = driver._observed_reader
     with driver.open_harness(store) as harness:
         harness.min_eligible = 4
         blocks = harness.block_ids()
@@ -518,8 +879,8 @@ def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
         assert len(hidden) == 3 and all(len(rows) == 2 for rows in hidden.values()), (
             "fixture: two of seven hidden each")
 
-        def absurd(task: object) -> BlockReaderFactory:
-            inner = real_reader(task)
+        def absurd(*task: Any) -> BlockReaderFactory:
+            inner = real_reader(*task)
 
             def factory(
                 blk: LDBlock, alids: list[str | None]
@@ -537,7 +898,7 @@ def test_on_a_hybrid_hidden_values_reach_no_fill_score_reference_n_or_floor(
 
             return factory
 
-        monkeypatch.setattr(driver, "_make_reader", absurd)
+        monkeypatch.setattr(driver, "_observed_reader", absurd)
         for rule, expected_n in (("old", 40000), ("corrected", 20000)):
             (a,), (b,) = honest[rule], harness.complete(_HYBRID_IDS, blocks, rule, "scattered")
             assert len(a.result.fills) > 0, "fixture: the masked fit fills"
@@ -662,9 +1023,10 @@ def replay_releases(genome: Path, tmp_path_factory: pytest.TempPathFactory
         with pytest.MonkeyPatch.context() as patch:
             _scale_gated_fit(patch)
             if rule == "old":
-                # No largest stored N in either component: the Dense grid's, and the
-                # Overflow's, taken in its one decode since #593.
-                patch.setattr(dense_complete, "grid_largest_sample_sizes", lambda *a, **k: {})
+                # No largest stored N in either component: the Dense grid's, read in the
+                # pass before the blocks since #599, joined with the Overflow's, taken in
+                # its one decode since #593.
+                patch.setattr(dense_complete, "larger_sample_sizes", lambda *a, **k: {})
                 patch.setattr(hybrid_complete.LargestSampleSizes, "sizes", lambda self: {})
             out[rule] = tmp / f"{rule}.opengwasdb"
             hybrid_complete.complete_hybrid_store(
@@ -1623,11 +1985,18 @@ def test_engine_revision_names_the_package_actually_imported(
 
 
 def test_the_release_digest_binds_linked_directories_and_refuses_a_loop(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The review's repro: a linked `data.zarr` was skipped, so its content was unbound. It
-    is followed and bound; a link back into the release is refused, never walked."""
+    is followed and bound; a link back into the release is refused, never walked. Hashed
+    file by file across two workers, both of which take files, the digest is the one
+    process's, each file's path, size and sha256 as `files_sha256` binds them."""
+    import functools
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import _variable_n_plan as plan
     from benchmarks._variable_n_plan import PlanRefused, release_digest
+    from opengwasdb.model.digests import compute_file_sha256, files_sha256
 
     root, elsewhere = tmp_path / "release", tmp_path / "planes"
     root.mkdir()
@@ -1636,6 +2005,18 @@ def test_the_release_digest_binds_linked_directories_and_refuses_a_loop(
     (elsewhere / "z").write_bytes(b"1")
     (root / "data.zarr").symlink_to(elsewhere, target_is_directory=True)
     before = release_digest(root)
+    assert before == files_sha256(sorted(
+        (name, (root / name).stat().st_size, compute_file_sha256(root / name))
+        for name in ("manifest.json", "data.zarr/z")))
+    pids = tmp_path / "digest-workers"
+    pids.mkdir()
+    jobs.REAL["file_entry"] = plan._file_entry
+    with monkeypatch.context() as patched:
+        patched.setattr(plan, "_file_entry", functools.partial(
+            jobs.split_across_workers, str(pids), "file_entry"))
+        assert release_digest(root, workers=2) == before
+    split = {int(p.name) for p in pids.iterdir()}
+    assert len(split) == 2 and os.getpid() not in split, split
     (elsewhere / "z").write_bytes(b"2")
     assert release_digest(root) != before
     (elsewhere / "back").symlink_to(root, target_is_directory=True)
@@ -2053,7 +2434,8 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
     seen: list[tuple[list[str], bool]] = []
     summaries: list[tuple[list[str], dict]] = []
 
-    def collect(harness: object, store: object, blocks: list[str], *, signal: bool) -> list:
+    def collect(harness: object, store: object, blocks: list[str], *, signal: bool,
+                keep: object = ()) -> list:
         seen.append((list(blocks), signal))
         return list(blocks)
 
@@ -2070,7 +2452,8 @@ def test_the_extension_is_drawn_once_from_the_plan_and_then_stands(
     monkeypatch.setattr(driver, "summarize_evidence", summarize_evidence)
     monkeypatch.setattr(driver, "joined", lambda a, b: [*a, *b])
     store = {"blocks": {"R": ["1/a", "1/b"], "E": ["2/c"], "S": {}}}
-    harness = type("H", (), {"store": type("S", (), {"label": "EUR"})})()
+    harness = type("H", (), {"store": type("S", (), {"label": "EUR"}), "retained": {},
+                             "workers": 1})()
     out = driver.evaluate_store(harness, store, Tolerances(), seed=595, inputs_approved=True,
                                 extension_blocks=1)
     assert seen == [(["1/a", "1/b"], True), (["2/c"], False)]
@@ -2183,7 +2566,7 @@ def _paired(rows: list[dict]) -> list[dict]:
                      for r in rows)]
 
 
-def _summarize(table: np.ndarray, draws: int = 0) -> dict:
+def _summarize(table: np.ndarray, draws: int = 0, workers: int = 1) -> dict:
     """`summarize` under the approved tolerances, but for ``draws`` bootstrap draws (only
     1,000 is approved), every band's production share small."""
     from benchmarks._variable_n_holdout import Tolerances
@@ -2191,7 +2574,47 @@ def _summarize(table: np.ndarray, draws: int = 0) -> dict:
 
     return summarize(table, Tolerances(bootstrap_draws=draws),
                      production={"fills": 1, "share": _SMALL}, controls_identical=True,
-                     inputs_approved=True, ineligible=[], seed=595)
+                     inputs_approved=True, ineligible=[], seed=595, workers=workers)
+
+
+def _assert_draws_gather_metric_columns_across_workers(
+    table: np.ndarray, once: dict, tmp_path: Path
+) -> None:
+    """The bootstrap draws gather only the columns their statistics read, never the target
+    rows (`TARGET_DTYPE`, 629 bytes each: the review's 944 GB a round at EUR scale), and run
+    across the workers in batches, each draw's clusters drawn in order from the one seed:
+    over two workers the summary is the one process's, byte for byte."""
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_holdout import strict_json
+
+    seen = tmp_path / "draw-widths"
+    seen.mkdir()
+    real_values, real_signal = driver._values, driver.signal_counts
+
+    def note(width: int) -> None:
+        with Path(seen, str(os.getpid())).open("a") as f:
+            f.write(f"{width}\n")
+
+    def values(c: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+        note(c.dtype.itemsize)
+        return real_values(c, *args, **kwargs)
+
+    def signal(filled: np.ndarray, fill_z: np.ndarray, z_obs: np.ndarray, tol: Any) -> Any:
+        note(z_obs.strides[0])
+        return real_signal(filled, fill_z, z_obs, tol)
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(driver, "_values", values)
+        m.setattr(driver, "signal_counts", signal)
+        two = _summarize(table, draws=50, workers=2)
+    assert strict_json(two) == strict_json(once), "over workers"
+    widths = {int(f.name): {int(w) for w in f.read_text().split()} for f in seen.iterdir()}
+    drawn = {pid: w for pid, w in widths.items() if pid != os.getpid()}
+    assert drawn, "no draw ran in a worker"
+    wide = {pid: sorted(w) for pid, w in drawn.items()
+            if max(w) > 9 * np.dtype(np.float64).itemsize}
+    assert not wide, f"draws gathered target rows of {driver.TARGET_DTYPE.itemsize} " \
+                     f"bytes: {wide}"
 
 
 def test_t6_counts_each_scheme_s_own_hits_at_full_n_and_never_pools() -> None:
@@ -2229,7 +2652,9 @@ def _calibrated(scheme: str, rule: str, slope: float, n: int = 400) -> list[dict
              "maf": 0.004 if k % 10 == 0 else 0.3} for k in range(n)]
 
 
-def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n() -> None:
+def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n(
+    tmp_path: Path,
+) -> None:
     """Both schemes and rules over a judged band, with a bootstrap: every T measure of the
     verdict's rows has an interval; each scheme's old-to-corrected difference, on the
     targets both rules filled, is reported with intervals for the T measures; beta is
@@ -2257,6 +2682,7 @@ def test_the_summary_reports_intervals_paired_rules_beta_by_maf_and_effective_n(
     band = next(b for b in m["bands"] if b["lo"] == 0.95)
     assert band["median_effective_n_ratio"] == pytest.approx(1.0)
     strict_json(out)
+    _assert_draws_gather_metric_columns_across_workers(table, out, tmp_path)
 
 
 def test_the_rules_are_compared_on_the_same_targets_in_the_corrected_stratum() -> None:
@@ -2769,7 +3195,8 @@ def test_a_draw_leaves_out_an_unusable_sample_size_and_refuses_too_few_blocks() 
     harness = SimpleNamespace(
         analyses=analyses, plans={"corrected": SimpleNamespace(reference_n=reference)},
         block_ids=lambda: blocks, position=lambda b: (1, blocks.index(b)),
-        observed_peaks=lambda ids, bl: {a: {} for a in ids})
+        observed_peaks=lambda ids, bl: {a: {} for a in ids}, workers=1,
+        blocks=SimpleNamespace(prepare=lambda ids, workers: None))
     found = census_of(harness)
     assert found.analyses[0] == ("blank", "variant_level", None, None, True)
     drawn = draw_selection(found, StoreProtocol("EUR", None, {"A": 1, "B": 1, "C": 1}),
@@ -2838,6 +3265,7 @@ def _fake_plan(tmp_path: Path) -> tuple[dict, object]:
             "min_cor": 0.7, "thresh": 0.9, "approved": True,
             "inputs": input_digests(root, tmp_path / "genome.bytes"),
             "panel_digest": "p", "floors": {"source": "recorded", "values": []},
+            "largest": {"source": "derived", "values": []},
             "exclude": ["x1", "x2"],
             "forced": {"A": ["lown"]},
             "excluded": {"x1": "excluded by the protocol", "gone": "not completed"},
@@ -3011,7 +3439,7 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
 
     source, panel = _study(tmp_path / "study", genome)
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
-    real_run, real_reader = driver.run_block, driver._make_reader
+    real_loaded, real_reader = driver._complete_loaded_block, driver._observed_reader
     with driver.open_harness(store) as harness:
         harness.min_eligible = 4
         blocks = harness.block_ids()
@@ -3019,19 +3447,20 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
         def attempt() -> list:
             return list(harness.complete(["lown", "flat"], blocks, "corrected", "scattered"))
 
-        monkeypatch.setattr(driver, "run_block", lambda *a, **k: None)
-        with pytest.raises(ValueError, match="did not load"):
-            attempt()
-        monkeypatch.setattr(driver, "run_block",
+        with monkeypatch.context() as unloaded:
+            unloaded.setattr(driver, "_capped_eigensystem", lambda *a: 1 / 0)
+            with pytest.raises(ValueError, match="eigensystem did not load"):
+                attempt()
+        monkeypatch.setattr(driver, "_complete_loaded_block",
                             lambda *a, **k: BlockCompletionResult(blocks[0], []))
-        with pytest.raises(ValueError, match="eigensystem"):
-            attempt()
-        monkeypatch.setattr(driver, "run_block", real_run)
-        monkeypatch.setattr(driver, "_make_reader", lambda task: (
-            lambda block, alids: ([0], real_reader(task)(block, alids)[1])))
         with pytest.raises(ValueError, match="no completion row"):
             attempt()
-        monkeypatch.setattr(driver, "_make_reader", real_reader)
+        monkeypatch.setattr(driver, "_complete_loaded_block", real_loaded)
+        monkeypatch.setattr(driver, "_observed_reader", lambda *task: (
+            lambda block, alids: ([0], real_reader(*task)(block, alids)[1])))
+        with pytest.raises(ValueError, match="no completion row"):
+            attempt()
+        monkeypatch.setattr(driver, "_observed_reader", real_reader)
         calls: list[int] = []
         real_fit = driver.impute.elastic_net_impute
 
@@ -3065,8 +3494,319 @@ def test_a_block_or_analysis_production_did_not_complete_stops_the_run(
             pass
 
 
+def _completion_reader_peaks(
+    harness: Any, ids: Sequence[str], blocks: Sequence[str]
+) -> dict[str, dict[str, float]]:
+    """Each Analysis's peak |z| by block, read as the signal stratum first read it: one
+    process, through the completion's reader (`make_reader`, every plane)."""
+    from opengwasdb.layouts.dense.complete import _BlockTask, _make_reader
+
+    index = {a: harness.analysis_index(a) for a in ids}
+    peaks: dict[str, dict[str, float]] = {a: {} for a in ids}
+    for block_id in blocks:
+        chromosome, ceded = harness._chromosome(block_id.split("/", 1)[0])
+        block = chromosome[block_id]
+        task = _BlockTask(
+            tsv_path=block.tsv_path, source_path=harness.dense, min_cor=harness.store.min_cor,
+            thresh=harness.store.thresh, checkpoint_path=Path("/nonexistent"), placement=None,
+            ceded=ceded.get(block_id, frozenset()),
+            scoring=harness.plans["corrected"].block(block_id, list(index.values())),
+            max_components=harness.store.max_components, panel=harness.bound.opened,
+        )
+        _, read = _make_reader(task)(block, block.alids)
+        for analysis_id, ai in index.items():
+            z = read(ai)[0]
+            if np.isfinite(z).any():
+                peaks[analysis_id][block_id] = float(np.nanmax(np.abs(z)))
+    return peaks
+
+
+def _assert_peaks_split_and_read_z_alone(
+    store: Any, rule: Any, protocol: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On ``store`` with its panel given a second block (`_CROSSOVER_BLOCK`'s), the signal
+    stratum's peaks, and the plan drawn from them, are the one-process completion reader's,
+    at one worker and split across two; neither reads through the completion's reader,
+    which decodes every plane, and two workers both take blocks. Their lookups are read by
+    source band: a `z` chunk the blocks share is fetched once."""
+    import dataclasses
+    import functools
+    import shutil
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from tests.test_cpra_completion import _write_panel_block
+
+    panel = Path(shutil.copytree(store.ld_dir, tmp_path / "two-block-panel"))
+    _write_panel_block(panel, "100022-100027", [
+        (f"1:{p}:{r}:{a}", p, a, 0.4, "") for p, a, r in _CROSSOVER_BLOCK])
+    pids = tmp_path / "peak-workers"
+    pids.mkdir()
+    jobs.REAL["matched_rows"] = driver._matched_rows
+
+    def every_plane(*args: object) -> None:
+        raise AssertionError("the peaks were read through the fits' reader")
+
+    with driver.open_harness(dataclasses.replace(store, ld_dir=panel)) as harness:
+        ids = sorted(harness._index)
+        blocks = harness.block_ids()
+        reference = _completion_reader_peaks(harness, ids, blocks)
+        assert len(blocks) == 2 and sum(map(len, reference.values())) >= 2, "fixture: peaks"
+        drawn = driver.make_plan_store(harness, rule, protocol, 1)
+        with monkeypatch.context() as patched:
+            patched.setattr(driver, "_read_observed", every_plane)
+            for workers in (1, 2):
+                if workers == 2:
+                    patched.setattr(driver, "_matched_rows", functools.partial(
+                        jobs.split_across_workers, str(pids), "matched_rows"))
+                harness.workers = workers
+                assert harness.observed_peaks(ids, blocks) == reference, workers
+                assert driver.make_plan_store(harness, rule, protocol, 1) == drawn, workers
+    split = {int(p.name) for p in pids.iterdir()}
+    assert len(split) >= 2 and os.getpid() not in split, split
+    # The review's finding: each block read its own z, so a chunk two observed blocks share
+    # was fetched once a block. Read by source band, it is fetched once.
+    halves = _split_panel(store.ld_dir, tmp_path / "split-panel")
+    with driver.open_harness(dataclasses.replace(store, ld_dir=halves)) as harness:
+        blocks = harness.block_ids()
+        reference = _completion_reader_peaks(harness, ids, blocks)
+        assert len(blocks) == 2 and all(len(set(p)) == 2 for p in reference.values()), (
+            "fixture: every Analysis observed in both blocks")
+        with pytest.MonkeyPatch.context() as counted, chunk_reads(counted, ("z",)) as reads:
+            assert harness.observed_peaks(ids, blocks) == reference
+        assert reads["z"], "fixture: the peaks read z"
+        assert duplicate_chunk_keys(reads) == {}, reads
+
+
+def _split_panel(panel: Path, dest: Path) -> Path:
+    """``panel``'s one block of chromosome 1 cut into two at its 100,010 bp, each half its
+    own block with its own eigensystem: two blocks whose rows share the grid's chunks."""
+    from tests.test_cpra_completion import _write_panel_block
+
+    (table,) = (panel / "EUR" / "1").glob("*.tsv")
+    header, *lines = table.read_text(encoding="utf-8").splitlines()
+    rows = [dict(zip(header.split("\t"), line.split("\t"), strict=True)) for line in lines]
+    for name, part in (("100001-100010", [r for r in rows if int(r["BP"]) <= 100_010]),
+                       ("100011-100021", [r for r in rows if int(r["BP"]) > 100_010])):
+        _write_panel_block(dest, name, [(r["SNP"], int(r["BP"]), r["EA"], float(r["EAF"]),
+                                         r.get("REF", "")) for r in part])
+    return dest
+
+
+def _assert_chromosomes_prepared_in_workers(store: Any, tmp_path: Path) -> None:
+    """The panel's chromosomes are prepared across the workers, not in the parent (the
+    review: EUR's 1,459 tables parsed serially before any pool), and merged in panel order:
+    each block, its rows and what it cedes to the next are the one process's."""
+    import dataclasses
+    import functools
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+
+    halves = _split_panel(store.ld_dir, tmp_path / "prepared-panel")
+    pids = tmp_path / "chromosome-workers"
+    pids.mkdir()
+
+    def prepared(workers: int) -> list[tuple[str, list[tuple[str, list]], list]]:
+        with driver.open_harness(dataclasses.replace(store, ld_dir=halves),
+                                 workers=workers) as harness:
+            driver.census(harness)
+            return [(chrom, [(b, block.alids) for b, block in blocks.items()],
+                     sorted((b, sorted(c)) for b, c in ceded.items()))
+                    for chrom, (blocks, ceded) in harness.blocks._chromosomes.items()]
+
+    alone = prepared(1)
+    assert alone and len(alone[0][1]) == 2, "fixture: a chromosome of two blocks"
+    jobs.REAL["prepared_chromosome"] = driver._prepared_chromosome
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(driver, "_prepared_chromosome", functools.partial(
+            jobs.record_pid, str(pids), "prepared_chromosome"))
+        assert prepared(2) == alone
+    seen = {int(p.name) for p in pids.iterdir()}
+    assert seen and os.getpid() not in seen, f"prepared in the parent: {seen}"
+    _assert_contracts_checked_in_workers(store, tmp_path)
+
+
+def _assert_contracts_checked_in_workers(store: Any, tmp_path: Path) -> None:
+    """A CPRA-native panel's block contracts are checked across the workers by their owner
+    (`ld_panel._require_contract`), never in the parent, each against the table its
+    preparation parsed from the verified bytes: every table parsed once. A block whose
+    files are not the block its manifest declares is refused at open all the same, by
+    name. The fix-6 review: the gate parsed EUR's 20.84 M table rows serially in the
+    parent, then the workers parsed each table again."""
+    import dataclasses
+    import functools
+    import json
+    from collections import Counter
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from opengwasdb.completion import ld_panel
+    from opengwasdb.ld.build.cpra_panel import BlockSpan, generate_panel
+    from tests.test_cpra_panel_completion import _digest, _Rows
+
+    native = tmp_path / "native-panel"
+    generate_panel(_Rows(_digest(store.byte_genome)), [BlockSpan("1", 100_003, 100_010),
+                                                       BlockSpan("1", 100_011, 100_022)],
+                   native, ancestry="EUR")
+    manifest = native / "EUR" / "cpra_panel.json"
+    record = json.loads(manifest.read_text())
+    assert len(record["cpra_panel"]["blocks"]) == 2, "fixture: a native panel of two blocks"
+    at = dataclasses.replace(store, ld_dir=native)
+
+    def opened(workers: int) -> dict[str, list]:
+        with driver.open_harness(at, workers=workers) as harness:
+            return {b: harness.blocks.block(b).alids for b in harness.block_ids()}
+
+    alone = opened(1)
+    assert len(alone) == 2 and all(alone.values()), "fixture: two blocks with rows"
+    checked, parsed = tmp_path / "contracts-in", tmp_path / "tables-parsed"
+    checked.mkdir()
+    real_parse = ld_panel._read_cpra_table
+
+    def parse(path: Path, *args: Any) -> Any:
+        with open(parsed, "a", encoding="utf-8") as out:
+            out.write(f"{path.name}\n")
+        return real_parse(path, *args)
+
+    jobs.REAL["require_contract"] = ld_panel._require_contract
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(ld_panel, "_require_contract", functools.partial(
+            jobs.record_pid, str(checked), "require_contract"))
+        m.setattr(ld_panel, "_read_cpra_table", parse)
+        assert opened(2) == alone
+    seen = {int(f.name) for f in checked.iterdir()}
+    assert seen and os.getpid() not in seen, f"contracts checked in {seen}, the parent " \
+                                             f"{os.getpid()}"
+    tables = Counter(parsed.read_text(encoding="utf-8").split())
+    assert tables == {f"{b.split('/')[1]}.tsv": 1 for b in alone}, tables
+    name = sorted(alone)[1]
+    record["cpra_panel"]["blocks"][name]["n_variants"] += 1
+    manifest.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ld_panel.CpraPanelError, match=f"block {name} holds"):
+        opened(2)
+
+
+def _assert_each_cell_read_once(
+    store: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`evaluate` and `zscale`, each through its Store job (`evaluate_planned_store`,
+    `zscale_planned_store`: the plan verified, then the fits), read each block's eigensystem
+    once, and each of its selected cells once in each of Z, SE and EAF: its matched rows at
+    the Analyses its fits name, whatever the rules, schemes, production counts and scales
+    that fit it, the plan's redrawn peaks included, and no Z cell twice. Cells are counted
+    by plane as each plane reads them (its cross read), and zarr's elements must be no
+    more; SE and EAF are read nowhere else. On ``store`` with its block split in two,
+    `flat` unselected, one random block R and the other both the extension E and `lown`'s
+    signal block S. The reviews counted 5 and 4 reads of the random block; then E's block
+    read again in the extension; then the redraw's peaks reading the fits' Z again, 21 Z
+    cells against 14 for `evaluate` and 11 against 4 for `zscale`. Over two workers, each
+    command gives the one process's result."""
+    import dataclasses
+    import functools
+    from collections import Counter
+
+    import zarr
+    from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
+
+    import tests.supervised_jobs as jobs
+    from benchmarks import benchmark_completion_calibration_variable_n as driver
+    from benchmarks._variable_n_plan import Protocol, StoreProtocol
+    from opengwasdb.store.open import open_store
+    from tests.store_reads import array_key, element_reads
+
+    rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 0})
+    protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 1, 1, {"EUR": rule})
+    halves = _split_panel(store.ld_dir, tmp_path / "read-once-panel")
+    grid = zarr.open_group(str(Path(store.root) / "data.zarr"), mode="r")
+    planes = {name: array_key(grid[name]) for name in ("z", "se", "eaf")}
+    with driver.open_harness(dataclasses.replace(store, ld_dir=halves)) as harness:
+        harness.min_eligible = protocol.min_eligible
+        entry = driver.make_plan_store(harness, rule, protocol, 1)
+        blocks = entry["blocks"]
+        assert entry["analyses"] == {"A": ["lown"], "B": ["even"], "C": []}, "fixture"
+        assert len(harness._index) > 2, "fixture: an unselected Analysis"
+        assert blocks["E"] == blocks["S"]["lown"] and blocks["E"] != blocks["R"], (
+            "fixture: E is lown's signal block", blocks)
+        source = open_store(harness.dense)
+        rows = {b: len(driver._match_source_rows(source, harness._chromosome("1")[0][b].alids)[1])
+                for b in harness.block_ids()}
+        assert all(rows.values()), f"fixture: both blocks observed {rows}"
+        loads: Counter[str] = Counter()
+        real_load = driver._capped_eigensystem
+
+        def counted_load(block: Any, *args: Any) -> Any:
+            loads[block.block_id] += 1
+            return real_load(block, *args)
+
+        rev = driver.engine_revision()
+
+        def evaluate(workers: int = 1) -> dict:
+            return driver.evaluate_planned_store(entry, protocol, rev, workers)
+
+        def zscale(workers: int = 1) -> dict:
+            return driver.zscale_planned_store(entry, protocol, rev, [0.5, 1.0, 1.83, 3.0],
+                                               workers)
+
+        matched = {b: driver._match_source_rows(
+            source, harness._chromosome("1")[0][b].alids)[1] for b in harness.block_ids()}
+        (r,), (e,) = blocks["R"], blocks["E"]
+        selected = [harness.analysis_index(a) for a in ("lown", "even")]
+        fitted = {"evaluate": (r, e), "zscale": (r,)}
+        cells: Counter[tuple[str, int, int]] = Counter()
+
+        def crossed(plane: str, real: Any) -> Any:
+            def read(self: Any, rows: Any, cols: Any, *args: Any, **kwargs: Any) -> Any:
+                cells.update((plane, int(row), int(c)) for row in np.asarray(rows).tolist()
+                             for c in np.asarray(cols).tolist())
+                return real(self, rows, cols, *args, **kwargs)
+            return read
+
+        reads = {(DenseZPlane, "block"): "z", (DenseSePlane, "block"): "se",
+                 (DenseEafPlane, "read_block"): "eaf"}
+
+        once: dict[str, dict] = {}
+        twice: list[str] = []
+        for name, command in (("evaluate", evaluate), ("zscale", zscale)):
+            loads.clear()
+            cells.clear()
+            with pytest.MonkeyPatch.context() as m, element_reads(m) as counts:
+                m.setattr(driver, "_capped_eigensystem", counted_load)
+                for (kind, method), plane in reads.items():
+                    m.setattr(kind, method, crossed(plane, getattr(kind, method)))
+                once[name] = command()
+            want = {(int(row), c) for b in fitted[name] for row in matched[b] for c in selected}
+            for plane in ("z", "se", "eaf"):
+                assert counts[planes[plane]] == sum(
+                    n for key, n in cells.items() if key[0] == plane), (name, plane, "escaped")
+                got = {cell: cells[(plane, *cell)] for cell in want}
+                over = {key: n for key, n in cells.items() if key[0] == plane and n > 1}
+                if set(got.values()) != {1} or over:
+                    total = sum(n for (p, *_), n in cells.items() if p == plane)
+                    twice.append(f"{name} {plane}: {total} reads, {len(want)} fit cells")
+                if plane != "z":  # read nowhere but the fits' cells
+                    read = {(row, c) for p, row, c in cells if p == plane}
+                    assert read == want, (name, plane, sorted(read - want))
+            assert set(loads.values()) == {1}, (name, dict(loads))
+        assert not twice, twice
+        assert once["evaluate"]["extension"]["used"] is True, "fixture: the extension runs"
+        # The fix-6 review: each run's targets were assembled in the parent, one target at
+        # a time; they are assembled in the run's own worker.
+        assembled = tmp_path / "assembled-in"
+        assembled.mkdir()
+        jobs.REAL["target_rows"] = driver.target_rows
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(driver, "target_rows", functools.partial(
+                jobs.record_pid, str(assembled), "target_rows"))
+            assert evaluate(2) == once["evaluate"] and zscale(2) == once["zscale"], \
+                "over workers"
+        at = {int(f.name) for f in assembled.iterdir()}
+        assert at and os.getpid() not in at, f"targets assembled in {at}, the parent " \
+                                             f"{os.getpid()}"
+
+
 def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
-    genome: Path, tmp_path: Path
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A plan entry is drawn on the release (`make_plan_store`), then drawn again from the
     release as evaluation opens it (`verify_store`): accepted as drawn; refused when the
@@ -3085,6 +3825,9 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
     rule = StoreProtocol("EUR", None, {"A": (1, 0, 0, 0), "B": 1, "C": 1})
     protocol = Protocol("synthetic", "0" * 64, 595, 4, 1, 40, 1, {"EUR": rule})
     store = driver.StoreInput("EUR", source, panel, "EUR", genome, None)
+    _assert_peaks_split_and_read_z_alone(store, rule, protocol, tmp_path, monkeypatch)
+    _assert_each_cell_read_once(store, tmp_path, monkeypatch)
+    _assert_chromosomes_prepared_in_workers(store, tmp_path)
     with driver.open_harness(store) as harness:
         entry = driver.make_plan_store(harness, rule, protocol, 1)
         assert entry["frozen"]["lown"]["observed_maf_floor"] is not None, "fixture: a floor"
@@ -3099,6 +3842,7 @@ def test_evaluation_draws_the_plan_again_and_refuses_any_difference(
             (lambda e: e.update(panel_digest="other"), "panel_digest"),
             (lambda e: e["floors"].update(source="derived"), "floors"),
             (lambda e: e["floors"]["values"][0].__setitem__(1, "0.01"), "floors"),
+            (lambda e: e["largest"]["values"][0].__setitem__(1, 1.0), "largest"),
             (lambda e: e["frozen"]["lown"].update(observed_maf_floor=0.5), "frozen"),
             (lambda e: e["frozen"]["even"]["reference_n"].update(corrected=1.0), "frozen"),
             (swap, "analyses"),
@@ -3269,7 +4013,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
 
     def evaluate(*extra: str) -> dict:
         digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
-        main(["evaluate", "--plan", str(plan_path), "--plan-sha256", digest,
+        main(["evaluate", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", digest,
               "--out", str(out), *extra])
         return json.loads(out.read_text())
 
@@ -3280,7 +4024,8 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     plan_path.write_text(json.dumps({**plan, "stores": [entry], "approval": approval}))
     approved = hashlib.sha256(plan_path.read_bytes()).hexdigest()
     for command in ("evaluate", "zscale"):
-        refused_outputs([command, "--plan", str(plan_path), "--plan-sha256", approved],
+        refused_outputs([command, "--workers", "1", "--plan", str(plan_path),
+                         "--plan-sha256", approved],
                         [plan_path, genome, *inside], [plan_path, genome])
     held = tmp_path / "held"
     held.mkdir()
@@ -3289,7 +4034,7 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
     report.chmod(0o400)
     with monkeypatch.context() as m:
         m.setattr(driver, "evaluate_stores", unopened)
-        argv = ["evaluate", "--plan", str(plan_path), "--plan-sha256", approved,
+        argv = ["evaluate", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", approved,
                 "--out", str(report)]
         with pytest.raises(PermissionError):
             main(argv)
@@ -3360,9 +4105,24 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
 
     zout = tmp_path / "zscale.json"
     digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
-    main(["zscale", "--plan", str(plan_path), "--plan-sha256", digest, "--scales", "1,3",
-          "--out", str(zout)])
-    z = json.loads(zout.read_text())["EUR"]
+    # The review's finding: zscale ran every Store inline and wrote only once all finished,
+    # with no limit. Each Store now runs under its own (`evaluate_stores`), as evaluate's do.
+    supervised: list[tuple[list[str], float]] = []
+
+    def watched(entries: Any, job: Any, hours: float, partial: Any) -> Any:
+        supervised.append(([e["label"] for e in entries], hours))
+        return stores_at_tree(entries, job, hours, partial)
+
+    with monkeypatch.context() as m:
+        m.setattr(driver, "evaluate_stores", watched)
+        main(["zscale", "--workers", "2", "--plan", str(plan_path), "--plan-sha256", digest,
+              "--scales", "1,3",
+              "--out", str(zout)])
+    assert supervised == [(["EUR"], protocol.store_hours)]
+    zrecord = json.loads(zout.read_text())
+    assert zrecord["complete"] is True and zrecord["pending"] == []
+    assert zrecord["status"].startswith("z-scale sensitivity")
+    z = zrecord["stores"]["EUR"]
     assert z["pairs"] == 3 and set(z["by_class"]) == {"A", "B", "C"}
     assert set(z["by_class"]["A"]) == {"1.0", "3.0"}
     assert z["by_class"]["A"]["1.0"]["flips_from_1"] == 0
@@ -3609,7 +4369,7 @@ def _run_record_cli(
     before = os.umask(umask)
     try:
         with contextlib.ExitStack() as stack:
-            driver.main(["evaluate", "--plan", str(tmp_path / "plan.json"),
+            driver.main(["evaluate", "--workers", "2", "--plan", str(tmp_path / "plan.json"),
                          "--plan-sha256", "0" * 64, "--out", str(out)], protocol)
     finally:
         left = os.umask(before)

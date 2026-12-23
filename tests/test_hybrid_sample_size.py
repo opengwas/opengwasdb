@@ -1264,13 +1264,17 @@ def test_a_splice_refuses_an_increment_that_records_no_reference_n_where_source_
     assert not spliced.exists()
 
 
-def _completed(store: Path, tmp_path: Path, genome: Path) -> Path:
+def _completed(
+    store: Path, tmp_path: Path, genome: Path, name: str = "completed.opengwasdb"
+) -> Path:
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 
-    out = tmp_path / "completed.opengwasdb"
+    out = tmp_path / name
+    panel = tmp_path / "panel"
     complete_hybrid_store(
-        store, out, PanelSource(str(_completion_panel(tmp_path / "panel")), "EUR"),
+        store, out,
+        PanelSource(str(panel if panel.exists() else _completion_panel(panel)), "EUR"),
         byte_genome=genome, dbsnp=study_dbsnp(genome),
     )
     return out
@@ -1350,6 +1354,42 @@ def test_complete_hybrid_completes_both_components_with_n(
         assert overflow[analysis] == cells, analysis
     assert overflow["const"] == {}, "const's Overflow row crossed over too"
     assert validate_store(out).errors == []
+    _assert_column_parts_write_the_n_a_whole_band_does(store, tmp_path, genome, monkeypatch)
+
+
+def _assert_column_parts_write_the_n_a_whole_band_does(
+    store: Path, tmp_path: Path, genome: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 review round 2: a band split by column shard writes its planes a part at a
+    time, but the `n` grid, narrower than the planes, a band at a time from its parts'
+    columns of it. In shards two Analyses wide, a band in parts writes the completed Dense
+    Component a band written whole does, its `n` grid among it."""
+    from reader_constants import set_reader_constant
+
+    import opengwasdb.layouts.dense.complete as dense_complete
+    import opengwasdb.store_reader.layout as layout_module
+    from tests.cpra_stores import zarr_values
+
+    set_reader_constant(monkeypatch, layout_module, "DENSE_SHARD_SHAPE", (2, 2))
+    set_reader_constant(monkeypatch, layout_module, "DENSE_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "DEFAULT_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 2)
+    whole = _completed(store, tmp_path, genome, "whole.opengwasdb")
+    sizes: list[int] = []
+    real = dense_complete._write_band_sizes
+
+    def spied(plan: Any, band: int, r0: int, r1: int) -> None:
+        sizes.append(len([p for p in plan.parts if p.j1 > p.j0]))
+        real(plan, band, r0, r1)
+
+    monkeypatch.setattr(dense_complete, "_write_band_sizes", spied)
+    monkeypatch.setattr(dense_complete, "_PART_SHARDS", 1)
+    parts = _completed(store, tmp_path, genome, "parts.opengwasdb")
+    grid = zarr.open_group(str(parts / "dense" / "data.zarr"), mode="r")
+    assert grid["n"].shape[1] < grid["z"].shape[1], "fixture: the n grid is narrower"
+    assert sizes and max(sizes) >= 2, "fixture: a band's n rows from two parts"
+    assert zarr_values(parts / "dense") == zarr_values(whole / "dense")
+    assert zarr_values(parts) == zarr_values(whole)
 
 
 def test_complete_hybrid_reads_the_overflow_once_for_its_largest_n(
@@ -1596,9 +1636,10 @@ def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None
     """A Hybrid completion takes each Analysis's largest Overflow N from its decode (#593):
     the counts the Store Reader decodes the codes to, exactly, in `float64`, NaN for the
     missing code. Their maximum is the maximum `sequence_largest_sample_sizes` takes over
-    the codes, as `int64`, an Analysis holding none absent, whatever the pieces. A count no
-    code spells -- 0, a fraction, above `N_MAX` -- is refused by Analysis, never read as
-    one; the codes' own refusal is unchanged."""
+    the codes, as `int64`, an Analysis holding none absent, whatever the pieces: in
+    `analysis_index` order, as a decode reads them, or shuffled. A count no code spells --
+    0, a fraction, above `N_MAX` -- is refused by Analysis, never read as one; the codes'
+    own refusal is unchanged."""
     from ogquery.encoding.codec import decode_sample_sizes
 
     from opengwasdb.store.largest_sample_size import LargestSampleSizes
@@ -1618,9 +1659,275 @@ def test_the_largest_n_of_decoded_counts_is_the_largest_of_their_codes() -> None
             for a in range(7) if a != 4}
     assert by_codes.sizes() == by_counts.sizes() == want
     assert want[int(analysis[17])] == float(N_MAX)
+    shuffled, unsorted = rng.permutation(5_000), LargestSampleSizes(7)
+    for part in np.array_split(shuffled, 9):
+        unsorted.add(analysis[part], decode_sample_sizes(codes[part], "uint32"))
+    assert unsorted.sizes() == want
     for bad in (0.0, 2.5, float(N_MAX) + 1, -3.0):
         counts = np.array([10.0, bad, np.nan])
         with pytest.raises(ValueError, match=r"analysis_index 6 holds N .*no sample size"):
             LargestSampleSizes(7).add(np.array([5, 6, 6]), counts)
     with pytest.raises(ValueError, match="analysis_index 3 holds code 0"):
         LargestSampleSizes(7).add_codes(np.array([3]), np.array([0], dtype=np.uint32), "x")
+
+
+def test_one_banded_pass_reads_the_grids_floors_and_largest_n_as_a_serial_read(
+    store: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A completion reads a Dense grid's observed MAF floors and the largest N of its `n`
+    grid in one banded pass before its blocks (`grid_observations`, #599). Split a row a
+    band across forked workers, it gives exactly what one whole serial read gives: the
+    lowest usable MAF of each Analysis's cells with a Z, and its column's largest N. One
+    Analysis's lowest-frequency cell is read with its EAF and no Z, a missing cell, so it
+    floors nothing: its floor is its next one, never that cell's."""
+    import dataclasses
+
+    from opengwasdb.store import observed_maf_floor
+    from opengwasdb.store.largest_sample_size import grid_largest_sample_sizes
+    from opengwasdb.store.observed_maf_floor import FloorReader, grid_observations
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.associations import Cells, DenseGridReader
+
+    dense = open_store(dense_component_path(store))
+    ids = [a.analysis_id for a in read_analysis_records(store / "analyses.tsv")]
+    reader = DenseGridReader.open(dense.arrays(mode="r"), dense.manifest.encoding, source="test")
+    whole = reader.inspect(
+        Cells.variants(np.arange(reader.n_variants)), expect_spaces=reader.spaces
+    ).associations("test")
+    z = whole.z.reshape(-1, len(ids)).copy()
+    eaf = whole.eaf.reshape(-1, len(ids)).astype(np.float64)
+    maf = np.where(np.isnan(z) | np.isnan(eaf), np.inf, np.minimum(eaf, 1 - eaf))
+    unique = [c for c in range(len(ids)) if np.isfinite(maf[:, c]).sum() > 1
+              and (maf[:, c] == maf[:, c].min()).sum() == 1]
+    assert unique, "fixture: an Analysis with one lowest-frequency cell and others"
+    hidden = (int(np.argmin(maf[:, unique[0]])), unique[0])
+    z[hidden] = np.nan  # its EAF stays: a missing cell, read with a frequency
+    eaf[np.isnan(z)] = np.nan
+    serial = FloorReader(ids)
+    serial.add_grid(eaf)
+    largest = grid_largest_sample_sizes(dense)
+    assert reader.n_variants > 2 and largest and serial.floors().floors, "fixture"
+    assert serial.floors().floors[hidden[1]] > maf[hidden], "fixture: the hidden cell floored"
+
+    class _Hiding:
+        """The grid's reader, its cell ``hidden`` read with its EAF and no Z."""
+
+        def __init__(self, real: Any) -> None:
+            self.real = real
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.real, name)
+
+        def inspect(self, cells: Any, **kwargs: Any) -> Any:
+            return _HiddenZ(self.real.inspect(cells, **kwargs), np.asarray(cells.vi),
+                            self.real.n_analyses)
+
+    class _HiddenZ:
+        def __init__(self, found: Any, rows: np.ndarray, width: int) -> None:
+            self.found, self.rows, self.width = found, rows, width
+
+        def associations(self, source: str) -> Any:
+            got = self.found.associations(source)
+            zz = np.array(got.z).reshape(-1, self.width)
+            zz[np.flatnonzero(self.rows == hidden[0]), hidden[1]] = np.nan
+            return dataclasses.replace(got, z=zz.reshape(-1))
+
+    real_open = observed_maf_floor.DenseGridReader.open
+    monkeypatch.setattr(observed_maf_floor.DenseGridReader, "open",
+                        lambda *a, **k: _Hiding(real_open(*a, **k)))
+
+    rows = reader.n_variants
+    monkeypatch.setattr(observed_maf_floor, "grid_bands",
+                        lambda *a, **k: [(r, r + 1) for r in range(rows)])
+    for workers in (1, 3):
+        found = grid_observations(dense, ids, floors=True, n_workers=workers)
+        assert found.floors == serial.floors(), workers
+        assert found.largest == largest, workers
+    assert grid_observations(dense, ids, floors=False, n_workers=3).floors is None
+    monkeypatch.undo()
+    _assert_release_floors_take_the_workers(store, ids, monkeypatch, tmp_path)
+
+
+def _assert_release_floors_take_the_workers(
+    store: Path, ids: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """#599 review round 2: a build records its floors (`release_floors`) over its grid and
+    its Overflow, each in a banded pass across the build's workers, and gets what one
+    process gets. A window a cell and a band a window, so the Overflow is several bands.
+
+    Review round 3: a floor is a frequency's, so neither pass reads an N: not the Dense
+    Component's `n` grid, which the grid pass reduces only for a caller asking its largest
+    N, nor the Overflow's `n` plane."""
+    from read_counts import counted_reads
+
+    from opengwasdb.store import observed_maf_floor
+    from opengwasdb.store.observed_maf_floor import release_floors
+
+    serial = release_floors(store, ids)
+    assert serial.floors, "fixture: floors"
+    passes: list[tuple[str, int, int]] = []
+    real = observed_maf_floor.banded_pass
+
+    def spied(work: Any, bands: Any, n_workers: int, **kwargs: Any) -> Any:
+        passes.append((kwargs["what"], n_workers, len(bands)))
+        return real(work, bands, n_workers, **kwargs)
+
+    monkeypatch.setattr(observed_maf_floor, "banded_pass", spied)
+    monkeypatch.setattr(observed_maf_floor, "_SEQUENCE_WINDOW", 1)
+    monkeypatch.setattr(observed_maf_floor, "_SEQUENCE_BAND_WINDOWS", 1)
+    with counted_reads(monkeypatch, tmp_path / "floor-reads") as reads:
+        assert release_floors(store, ids, n_workers=3) == serial
+    for plane in ("dense/data.zarr/z", "data.zarr/ragged/z"):
+        assert reads.bytes_read(store, plane) > 0, f"fixture: the floors read {plane}"
+    for plane in ("dense/data.zarr/n", "data.zarr/ragged/n"):
+        assert (store / plane).exists(), f"fixture: the release keeps {plane}"
+        assert reads.bytes_read(store, plane) == 0, f"floors read {plane}"
+    assert {what for what, _, _ in passes} == {
+        "the observed MAF floors and largest N", "the observed MAF floors of a sequence"}
+    assert all(workers == 3 for _, workers, _ in passes), passes
+    assert max(n for what, _, n in passes if "sequence" in what) > 1, "fixture: bands"
+
+
+def _made(directory: Path) -> Path:
+    directory.mkdir()
+    return directory
+
+
+def test_a_resume_s_overflow_decode_reduces_no_n_but_still_refuses_a_bad_one(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: a Hybrid completion's resume decodes the Overflow again for its columns
+    (`summarise=False`), its largest N already in its checkpoint, so it reduces none: the
+    decode of this Overflow, which keeps N, used to take every window's maxima and discard
+    them. It still refuses an N that is no sample size, as a fresh decode does, and a
+    fresh decode (`summarise`) takes each Analysis's largest Overflow N."""
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import derivations
+
+    derived = derivations(monkeypatch)
+    resumed = hybrid_complete._read_overflow_columns(
+        store, summarise=False, scratch=_made(tmp_path / "resumed"))
+    assert derived == [], "a resume's decode reduced N it discards"
+    assert resumed.record.largest is None
+    fresh = hybrid_complete._read_overflow_columns(
+        store, summarise=True, scratch=_made(tmp_path / "fresh"))
+    assert "add" in derived, "fixture: a fresh decode reduces the N its Overflow keeps"
+    names = list(analyses_column(store, "analysis_id"))
+    assert fresh.record.largest == {
+        names.index(name): float(max(sizes.values()))
+        for name, sizes in OVERFLOW_N.items() if sizes
+    }
+
+    real = hybrid_complete.CsrReader.read
+
+    def zero_n(self: Any, *args: Any, **kwargs: Any) -> Any:
+        found = real(self, *args, **kwargs)
+        if found.n is not None and (~np.isnan(found.n)).any():
+            found.n[np.flatnonzero(~np.isnan(found.n))[0]] = 0.0
+        return found
+
+    monkeypatch.setattr(hybrid_complete.CsrReader, "read", zero_n)
+    with pytest.raises(ValueError, match="no sample size"):
+        hybrid_complete._read_overflow_columns(
+            store, summarise=False, scratch=_made(tmp_path / "bad"))
+
+
+def test_the_overflow_is_decoded_in_bands_across_workers_as_one_process_decodes_it(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: a Hybrid completion's one decode of its Overflow runs as a banded pass
+    across the completion's workers, each band whole windows of the reader's: the columns
+    written, the variants used, the floors and the largest N are the one-process decode's,
+    whatever the split (here a window a cell and a band a window)."""
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.cpra_stores import without_observed_floors
+
+    source = tmp_path / "source.opengwasdb"
+    shutil.copytree(store, source)
+    without_observed_floors(source)  # built before #568: the decode derives its floors
+
+    def decoded(name: str, workers: int) -> Any:
+        return hybrid_complete._read_overflow_columns(
+            source, summarise=True, scratch=_made(tmp_path / name), n_workers=workers)
+
+    serial = decoded("serial", 1)
+    bands: list[int] = []
+    real = hybrid_complete.banded_pass
+
+    def spied(work: Any, cut: Any, *args: Any, **kwargs: Any) -> Any:
+        bands.append(len(cut))
+        return real(work, cut, *args, **kwargs)
+
+    monkeypatch.setattr(hybrid_complete, "banded_pass", spied)
+    monkeypatch.setattr(hybrid_complete, "_DECODE_WINDOW", 1)
+    monkeypatch.setattr(hybrid_complete, "_DECODE_BAND_WINDOWS", 1)
+    banded = decoded("banded", 3)
+    total = int(serial.offsets[-1])
+    assert total > 3 and bands == [total], "fixture: the decode ran a band a cell"
+    for name in ("variant_index", "z", "se", "eaf", "n"):
+        want, got = getattr(serial, name)[0:total], getattr(banded, name)[0:total]
+        assert want.dtype == got.dtype and want.tobytes() == got.tobytes(), name
+    assert bytes(serial.used).rstrip(b"\0") == bytes(banded.used).rstrip(b"\0")
+    assert serial.record.largest and banded.record.largest == serial.record.largest
+    assert serial.record.floors is not None and serial.record.floors.floors
+    assert banded.record.floors == serial.record.floors
+
+
+def test_the_sequence_s_largest_n_is_read_in_bands_across_workers(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: a Ragged completion's fallback read of each Analysis's largest N, over
+    its `n` plane, runs as a banded pass across the completion's workers: the bands' largest,
+    taken together, are the serial read's, whatever their split (here, this Hybrid's
+    Overflow plane a cell a band)."""
+    from opengwasdb.store import largest_sample_size
+    from opengwasdb.store_reader.stored import sequence_arrays
+
+    plane = sequence_arrays(store)["n"]
+    assert int(plane.shape[0]) > 2, "fixture: the plane splits into several bands"
+    monkeypatch.setattr(largest_sample_size, "_SEQUENCE_STEP", 1)
+    passes: list[tuple[int, int]] = []
+    real = largest_sample_size.banded_pass
+
+    def counted(work: Any, bands: Any, n_workers: int, **kwargs: Any) -> Any:
+        passes.append((len(bands), n_workers))
+        return real(work, bands, n_workers, **kwargs)
+
+    monkeypatch.setattr(largest_sample_size, "banded_pass", counted)
+    names = list(analyses_column(store, "analysis_id"))
+    want = {names.index(name): float(max(sizes.values()))
+            for name, sizes in OVERFLOW_N.items() if sizes}
+    assert largest_sample_size.sequence_largest_sample_sizes(store, n_workers=3) == want
+    assert passes == [(int(plane.shape[0]), 3)]
+
+
+def test_the_overflow_decode_reads_each_chunk_of_its_planes_once(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 review: the Overflow's banded decode reads each chunk of each plane it decodes
+    once, in whichever worker, its bands cut at whole windows of whole chunks. Planes
+    stored a window to a chunk, so a band re-reading a neighbour's chunk shows."""
+    from read_counts import counted_reads, rechunked
+
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    source = tmp_path / "source.opengwasdb"
+    shutil.copytree(store, source)
+    planes = ("z", "se", "eaf", "n", "variant_index")
+    rechunked(source, (1,), (1,), planes=planes, group_path="data.zarr/ragged")
+    monkeypatch.setattr(hybrid_complete, "_DECODE_WINDOW", 1)
+    monkeypatch.setattr(hybrid_complete, "_DECODE_BAND_WINDOWS", 1)
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        hybrid_complete._read_overflow_columns(
+            source, summarise=True, scratch=_made(tmp_path / "decoded"), n_workers=3)
+    for plane in planes:
+        counts = reads.chunk_reads(source, f"data.zarr/ragged/{plane}")
+        assert len(counts) > 2, f"fixture: {plane} in several chunks, each read"
+        assert len(reads.processes(source, f"data.zarr/ragged/{plane}")) > 1, plane
+        assert set(counts.values()) == {READS_A_DECODE[plane]}, (plane, counts)
+
+
+#: How often the decode reads each chunk of a plane. The reader reads `variant_index`
+#: twice a window: for the rows, and for the EAF baseline's gather (ogquery's
+#: `RaggedEafPlane.read_slice`), which no caller of the reader can hand the first read.
+READS_A_DECODE = {"z": 1, "se": 1, "eaf": 1, "n": 1, "variant_index": 2}

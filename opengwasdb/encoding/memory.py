@@ -29,7 +29,8 @@ import ctypes
 import functools
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from operator import methodcaller
 from pathlib import Path
 
 from opengwasdb.build.ordered_pool import RESULTS_HELD_PER_WORKER
@@ -108,12 +109,16 @@ def worker_bytes(unit_bytes: int) -> int:
 
 
 def resident_bytes(path: Path = SELF_STATUS) -> int:
-    """This process's resident set (`VmRSS`) in bytes.
+    """What this process holds in memory (`RssAnon` + `RssShmem`) in bytes.
 
-    What a pool's parent already holds when the pool forks. Linux always
-    publishes it, so a status file that does not give it as a whole number of
-    kilobytes is refused rather than counted as nothing held: a parent counted
-    at zero sizes its pool for memory the parent is already using (#321).
+    What a pool's parent already holds when the pool forks: its anonymous and
+    shared-memory pages. Not the files it maps (`RssFile`): clean file pages the kernel
+    reclaims, which `MemAvailable` already counts as available, so counting them again
+    as held took two of OGS-00011's band-write workers for the 15.5 GB of the dbSNP
+    table its parent maps (#599 round 3). Linux publishes both fields (since 4.5), so a
+    status file that does not give each as a whole number of kilobytes is refused rather
+    than counted as nothing held: a parent counted at zero sizes its pool for memory the
+    parent is already using (#321).
     """
     try:
         content = path.read_text(encoding="ascii")
@@ -121,18 +126,22 @@ def resident_bytes(path: Path = SELF_STATUS) -> int:
         raise RuntimeError(
             f"cannot read this process's resident set from {path}: {exc}"
         ) from exc
-    for line in content.splitlines():
-        key, _, rest = line.partition(":")
-        if key.strip() != "VmRSS":
-            continue
-        fields = rest.split()
-        if len(fields) == 2 and fields[1] == "kB" and fields[0].isdigit():
-            return int(fields[0]) * 1024
-        raise RuntimeError(
-            f"cannot read this process's resident set from {path}: VmRSS is {rest.strip()!r}, "
-            "not a whole number of kB"
-        )
-    raise RuntimeError(f"cannot read this process's resident set from {path}: it has no VmRSS")
+    fields = {key.strip(): rest for key, _, rest in map(methodcaller("partition", ":"),
+                                                        content.splitlines())}
+    return sum(_status_kib(fields, name, path) for name in ("RssAnon", "RssShmem")) * 1024
+
+
+def _status_kib(fields: Mapping[str, str], name: str, path: Path) -> int:
+    """The status file's ``name`` field, in kB, or a refusal naming the file."""
+    if name not in fields:
+        raise RuntimeError(f"cannot read this process's resident set from {path}: it has no {name}")
+    value = fields[name].split()
+    if len(value) == 2 and value[1] == "kB" and value[0].isdigit():
+        return int(value[0])
+    raise RuntimeError(
+        f"cannot read this process's resident set from {path}: {name} is "
+        f"{fields[name].strip()!r}, not a whole number of kB"
+    )
 
 
 def usable_cpus() -> int:

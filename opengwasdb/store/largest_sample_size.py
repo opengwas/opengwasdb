@@ -22,13 +22,17 @@ from pathlib import Path
 
 import numpy as np
 
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MAX, N_MISSING
 from opengwasdb.store_reader.stored import sequence_arrays
 
 __all__ = [
     "LargestSampleSizes",
+    "band_largest",
+    "check_sample_sizes",
     "grid_largest_sample_sizes",
+    "grid_sizes",
     "larger_sample_sizes",
     "sequence_largest_sample_sizes",
 ]
@@ -55,34 +59,78 @@ def grid_largest_sample_sizes(store: OpenGWASDBStore) -> dict[int, float]:
     step = int(grid.chunks[0])
     for start in range(0, int(grid.shape[0]), step):
         codes = np.asarray(grid[start:start + step])
-        _refuse_unreadable(codes, f"{store.path}: data.zarr/n, rows {start}-", columns)
-        np.maximum(largest, _sizes(codes).max(axis=0, initial=0), out=largest)
+        np.maximum(largest, band_largest(codes, f"{store.path}: data.zarr/n, rows {start}-",
+                                         columns), out=largest)
+    return grid_sizes(columns, largest)
+
+
+def band_largest(codes: np.ndarray, where: str, columns: object) -> np.ndarray:
+    """The largest N in each column of a band of a Dense grid's `n` codes (rows by the
+    grid's columns, ``columns`` their `analysis_index`), 0 where a column holds none; a code
+    that is no sample size is refused, by Analysis (``where`` names the band). What a
+    banded pass over the grid hands each band to (`observed_maf_floor.grid_observations`);
+    the parent takes the larger of each band's."""
+    _refuse_unreadable(codes, where, columns)
+    largest: np.ndarray = _sizes(codes).max(axis=0, initial=0)
+    return largest
+
+
+def grid_sizes(columns: list[int], largest: np.ndarray) -> dict[int, float]:
+    """Each grid column's largest N by `analysis_index`, none for a column holding none."""
     return {index: float(n) for index, n in zip(columns, largest.tolist(), strict=True) if n}
 
 
-def sequence_largest_sample_sizes(path: str | Path) -> dict[int, float]:
+def sequence_largest_sample_sizes(path: str | Path, *, n_workers: int = 1) -> dict[int, float]:
     """Each Analysis's largest N in the `n` plane of the release at ``path`` (a Ragged
     release's sequence, or a Hybrid's Overflow), by `analysis_index`; none where the release
-    keeps no plane, or the Analysis holds no N in it."""
+    keeps no plane, or the Analysis holds no N in it. Read in bands of `_SEQUENCE_STEP`
+    cells (five of the plane's 200,000-cell chunks) across ``n_workers`` forked workers
+    (`banded_pass`, #599 review); the parent takes the larger of each band's, which is the
+    serial read's whatever the split."""
     group = sequence_arrays(path)
     if "n" not in group:
         return {}
-    plane = group["n"]
     offsets = np.asarray(group["offsets"][...], dtype=np.int64)
     total = int(offsets[-1])
-    if int(plane.shape[0]) != total:
+    if int(group["n"].shape[0]) != total:
         raise ValueError(
-            f"{path}: data.zarr/ragged/n has {int(plane.shape[0])} cells but offsets imply {total}"
+            f"{path}: data.zarr/ragged/n has {int(group['n'].shape[0])} cells but offsets "
+            f"imply {total}"
         )
-    largest = LargestSampleSizes(len(offsets) - 1)
-    for start in range(0, total, _SEQUENCE_STEP):
-        stop = min(start + _SEQUENCE_STEP, total)
+    step = max(int(_SEQUENCE_STEP), 1)
+    bands = [(start, min(start + step, total)) for start in range(0, total, step)]
+    n_analyses = len(offsets) - 1
+    largest = np.zeros(n_analyses, dtype=np.int64)
+    for band in banded_pass(
+        _SequenceBand(str(path), offsets), bands, n_workers,
+        what="the largest N of a sequence's n plane", band_bytes=_SEQUENCE_CELL_BYTES * step,
+        result_bytes=8 * n_analyses,
+    ):
+        np.maximum(largest, band, out=largest)
+    return {int(index): float(largest[index]) for index in np.flatnonzero(largest)}
+
+
+#: What a band of the sequence holds a cell: its `uint32` code, its Analysis and its count
+#: (`int64` each), and the maximum's scratch.
+_SEQUENCE_CELL_BYTES = 32
+
+
+class _SequenceBand(OpensOnce):
+    """One band of a sequence's `n` plane: each Analysis's largest N in cells ``[start,
+    stop)``, refused where a code is no sample size (`LargestSampleSizes.add_codes`)."""
+
+    def __init__(self, path: str, offsets: np.ndarray) -> None:
+        self.path = path
+        self.offsets = offsets
+
+    def band(self, start: int, stop: int) -> np.ndarray:
+        plane = self.opened(lambda: sequence_arrays(self.path)["n"])
         # Each cell's Analysis: the last whose slice starts at or before it.
-        analysis = np.searchsorted(offsets, np.arange(start, stop), side="right") - 1
-        largest.add_codes(
-            analysis, np.asarray(plane[start:stop]), f"{path}: data.zarr/ragged/n, cells {start}-"
-        )
-    return largest.sizes()
+        analysis = np.searchsorted(self.offsets, np.arange(start, stop), side="right") - 1
+        largest = LargestSampleSizes(len(self.offsets) - 1)
+        largest.add_codes(analysis, np.asarray(plane[start:stop]),
+                          f"{self.path}: data.zarr/ragged/n, cells {start}-")
+        return largest.largest
 
 
 class LargestSampleSizes:
@@ -101,26 +149,44 @@ class LargestSampleSizes:
 
     def add(self, analysis: np.ndarray, n: np.ndarray) -> None:
         """Cells' decoded N (``float64``, NaN where a cell holds none: what the Store Reader
-        decodes a code to, exactly), and each one's ``analysis_index``. A count that is no
-        code's, 1 to `N_MAX` whole, is refused by Analysis as its code would be."""
-        counts = np.asarray(n, dtype=np.float64)
-        held = ~np.isnan(counts)
-        bad = held & ((counts < 1) | (counts > N_MAX) | (counts != np.floor(counts)))
-        if bad.any():
-            at = int(np.flatnonzero(bad)[0])
-            raise ValueError(
-                f"analysis_index {int(np.asarray(analysis)[at])} holds N {counts[at]!r}, which "
-                "is no sample size: validate the release before completing it"
-            )
+        decodes a code to, exactly), and each one's ``analysis_index``, each refused as
+        `check` refuses it."""
+        counts, held = check_sample_sizes(analysis, n)
         np.maximum.at(
             self._largest, np.asarray(analysis, dtype=np.int64),
             np.where(held, counts, 0).astype(np.int64),
         )
 
+    def add_largest(self, largest: np.ndarray) -> None:
+        """Each Analysis's largest N from another reading (`largest`, 0 for none): how a
+        pass's parent takes its workers' bands."""
+        np.maximum(self._largest, np.asarray(largest, dtype=np.int64), out=self._largest)
+
+    @property
+    def largest(self) -> np.ndarray:
+        """Each Analysis's largest N so far, 0 where it holds none, by `analysis_index`."""
+        return self._largest
+
     def sizes(self) -> dict[int, float]:
         """Each Analysis's largest N by `analysis_index`; none for one that holds none."""
         largest = self._largest
         return {int(index): float(largest[index]) for index in np.flatnonzero(largest)}
+
+
+def check_sample_sizes(analysis: np.ndarray, n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Cells' decoded N as counts, and which hold one, refusing by Analysis a count that is
+    no code's, 1 to `N_MAX` whole, as its code would be: what a decode that takes no largest
+    N (a Hybrid completion's resume, #599 review) still refuses."""
+    counts = np.asarray(n, dtype=np.float64)
+    held = ~np.isnan(counts)
+    bad = held & ((counts < 1) | (counts > N_MAX) | (counts != np.floor(counts)))
+    if bad.any():
+        at = int(np.flatnonzero(bad)[0])
+        raise ValueError(
+            f"analysis_index {int(np.asarray(analysis)[at])} holds N {counts[at]!r}, which "
+            "is no sample size: validate the release before completing it"
+        )
+    return counts, held
 
 
 def larger_sample_sizes(

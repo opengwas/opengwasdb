@@ -540,6 +540,43 @@ def test_an_increment_completes_against_the_panel_its_preflight_gated(
     assert digests[0] == digests[1]
 
 
+@pytest.mark.parametrize("killed_in", ["_run_block", "publishing"])
+def test_an_interrupted_increment_completion_resumes_through_one_panel_gate(
+    completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, killed_in: str,
+) -> None:
+    """#599 review round 4: a resumed Increment's preflight gates SOURCE's panel, and its
+    Dense pass holds the checkpoint to that gated panel and its bound inputs rather than
+    hashing the panel again (on the EUR panel a second gate reads 843 GB). Killed in its first
+    LD block, or with the Hybrid finished and only its publication left (where the resume
+    checks the pass's inputs alone), the resume hashes the panel's files once."""
+    from opengwasdb.completion import hybrid_checkpoint, ld_panel
+    from opengwasdb.layouts.dense import complete as dense_complete
+    from tests.test_cpra_hybrid import _killed, _resumed
+
+    source, _increment, _record, references = completed_pair
+    out = tmp_path / "again"
+    args = [
+        "complete-hybrid", str(tmp_path / "increment.observed"), str(out), *references,
+        "--ld-panel", str(tmp_path / "ld-panel"), "--min-cor", "0", "--release-id",
+        "inc-complete", "--increment-of", str(source),
+    ]
+    owner = (dense_complete if killed_in == "_run_block" else hybrid_checkpoint.Finalisation)
+    checkpoint = _killed(monkeypatch, args, owner, killed_in)
+    gates: list[int] = []
+    real = ld_panel._sha256_each
+
+    def counted(files: Any) -> Any:
+        files = list(files)
+        gates.append(len(files))
+        return real(files)
+
+    monkeypatch.setattr(ld_panel, "_sha256_each", counted)
+    _resumed(checkpoint)
+    assert (out / "manifest.json").exists()
+    assert len(gates) == 1 and gates[0] > 0, gates
+
+
 @pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
 def test_native_cpra_destination_inside_the_increment_is_refused_before_anything_is_made(
     completed_pair: tuple[Path, Path, Path, list[str]], mode: list[str],

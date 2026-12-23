@@ -13,7 +13,6 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -722,10 +721,11 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
     """`complete-hybrid` of a source recording its floors (#568) runs neither pre-pass, the
     Dense Component's or the Overflow's; a copy without the column, as built before #568,
     derives the Overflow's in the one decode of the Overflow the completion makes anyway
-    (#593) and the Dense Component's by its own pass over the grid (`grid_floors`), and
-    takes the lower. Every source read is counted by component, plane and phase: the
-    Overflow is read once, every plane of it, by that decode, from either source; only the
-    older one's Dense fallback reads the grid before the pass. Both complete to the same
+    (#593) and the Dense Component's in the one pass over the grid that reads its largest N
+    (`grid_observations`, #599), and takes the lower. Every source read is counted by
+    component, plane and phase: the Overflow is read once, every plane of it, by that
+    decode, from either source; only the older one's pass decodes the grid's frequencies
+    before the blocks. Both complete to the same
     records, skips, quality rows and arrays, `extra`'s floor its Overflow's 0.3 in each,
     recorded as the completion's: a completed release drops `observed_maf_floor`, an
     Observed-Only release's record."""
@@ -734,7 +734,7 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
     from tests.test_cpra_completion import (
         _project_on_the_first_eigenvector,
         analyses_rows,
-        counting,
+        floor_passes,
         write_panel,
     )
 
@@ -743,7 +743,7 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
     without_observed_floors(older)
     panel = write_panel(tmp_path / "ld-panel")
     _project_on_the_first_eigenvector(monkeypatch)
-    grid = counting(monkeypatch, dense_complete, "grid_floors")
+    grid = floor_passes(monkeypatch, dense_complete)
     for name, source in (("recorded", src), ("derived", older)):
         with counting_source_reads(source) as reads:
             result = CliRunner().invoke(app, [
@@ -752,10 +752,13 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
                 "--release-id", "completed",
             ])
         assert result.exit_code == 0, (name, result.output, result.exception)
-        assert grid == ([] if name == "recorded" else [1]), name
+        assert grid == ([False] if name == "recorded" else [False, True]), name
         _require_one_overflow_pass(reads, source, name)
-        # The Dense fallback, apart: only the older source's floors read the grid first.
-        assert ("grid_floors" in reads.phases("dense")) is (name == "derived"), reads.report()
+        # The Dense fallback, apart: only the older source's pass decodes the grid's
+        # frequencies before the blocks, outside every phase that reads it later.
+        before = {plane for plane, phases in reads.report().get("dense", {}).items()
+                  if "other" in phases}
+        assert ("eaf" in before) is (name == "derived"), reads.report()
 
     recorded, derived = analyses_rows(tmp_path / "recorded"), analyses_rows(tmp_path / "derived")
     assert recorded == derived
@@ -995,14 +998,15 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
 ) -> None:
     """A source recording no floor (built before #568): its completion derives each
     Analysis's floor over both components, the Overflow's in its one decode (#593), and
-    the resume derives them again by the same owner, refusing by name an Overflow that now
-    gives `extra` another floor. Killed after a block, or after its whole Dense pass, in the
-    Hybrid's own phases (the checkpoint outlives the pass), it resumes to the uninterrupted
-    run's release."""
+    binds them, with each one's largest N, in its checkpoint; a resume reads both there and
+    derives neither again (#599): no pass over the grid, and an Overflow decode that
+    summarises nothing, so an Overflow edited to give `extra` another floor changes nothing
+    it reads. Killed after a block, or after its whole Dense pass, in the Hybrid's own phases
+    (the checkpoint outlives the pass), it resumes to the uninterrupted run's release."""
     from opengwasdb.completion import hybrid_checkpoint
     from opengwasdb.layouts.dense import complete as dense_complete
     from opengwasdb.layouts.hybrid import complete as hybrid_complete
-    from tests.test_cpra_completion import _checkpoint_bytes, counting
+    from tests.test_cpra_completion import counting, derivations, floor_passes
 
     src = _build_hybrid(tmp_path, study)
     without_observed_floors(src)
@@ -1012,19 +1016,7 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
     real = hybrid_complete._read_source_overflow
 
-    def lowered(*a: Any, **k: Any) -> Any:
-        overflow = real(*a, **k)
-        floors = overflow.record.floors
-        lower = replace(floors, floors={**floors.floors, 2: floors.floors[2] / 2})
-        return replace(overflow, record=replace(overflow.record, floors=lower))
-
-    before = _checkpoint_bytes(checkpoint)
-    with monkeypatch.context() as patched:
-        patched.setattr(hybrid_complete, "_read_source_overflow", lowered)
-        with pytest.raises(ValueError, match=r"observed MAF floor of Analysis extra \(.*\) chan"):
-            hybrid_complete.resume_hybrid_completion(checkpoint)
-    assert _checkpoint_bytes(checkpoint) == before
-    grid = counting(monkeypatch, dense_complete, "grid_floors")
+    grid = floor_passes(monkeypatch, dense_complete)
     decodes: list[Any] = []
 
     def kept(*a: Any, **k: Any) -> Any:
@@ -1032,10 +1024,12 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
         return decodes[-1]
 
     monkeypatch.setattr(hybrid_complete, "_read_source_overflow", kept)
+    derived = derivations(monkeypatch)
     _resumed(checkpoint)
-    assert grid == [1], "one derivation of the Dense Component's, as the start made"
-    assert [d.record.floors is not None for d in decodes] == [True], (
-        "one decode of the Overflow, deriving its floors, as the start made")
+    assert derived == [], "the resume derived a floor or a largest N again"
+    assert grid == [], "the resume read the Dense Component's floors from its checkpoint"
+    assert [(d.record.floors, d.record.largest) for d in decodes] == [(None, None)], (
+        "one decode of the Overflow, for its columns alone")
     _same_hybrid_release(straight, dst)
 
     shutil.rmtree(dst)
@@ -1050,19 +1044,17 @@ def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
     # the checkpoint keeps (#594): the resume writes none again and builds no Dense index.
     assert (sum(written), builds) == (0, [])
 
-    # Killed with the Hybrid finished, its publication all that is left: the resume still
-    # derives the Overflow's floors, in one decode, and refuses one that changed (#594).
+    # Killed with the Hybrid finished, its publication all that is left: the resume decodes
+    # nothing and derives nothing; it checks the inputs its checkpoint binds (#594, #599).
     shutil.rmtree(dst)
     checkpoint = _killed(monkeypatch, args, hybrid_checkpoint.Finalisation, "publishing")
-    with monkeypatch.context() as patched:
-        patched.setattr(hybrid_complete, "_read_source_overflow", lowered)
-        with pytest.raises(ValueError, match=r"observed MAF floor of Analysis extra \(.*\) chan"):
-            hybrid_complete.resume_hybrid_completion(checkpoint)
-    assert not dst.exists()
+    assert grid[-1:] == [True], "fixture: the start derived the floors in its one pass"
     decodes.clear()
+    grid.clear()
+    derived.clear()
     _resumed(checkpoint)
     assert hybrid_checkpoint.LAST_LEDGER[0].reused[-1] == "hybrid"
-    assert [d.record.floors is not None for d in decodes] == [True]
+    assert (decodes, grid, derived) == ([], [], [])
     _same_hybrid_release(straight, dst)
 
 
@@ -1142,6 +1134,187 @@ def _published_unrewritten(dst: Path, files: dict[str, list[int]]) -> None:
 
 
 _RESUME = "complete-hybrid-resume"
+
+
+def test_a_hybrid_completion_writes_the_same_release_whatever_its_band_height(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 round 3: the band write's height is chosen from what a band costs, so a release
+    must not depend on it. Bands a shard high and bands three shards high write the same
+    release, cell for cell and record for record, crossovers and side tables included."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    src = _build_hybrid(tmp_path, study)
+    _tiny_dense_shards(monkeypatch)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    z = zarr.open_group(str(straight / "dense" / "data.zarr"), mode="r")["z"]
+    assert -(-z.shape[0] // z.shards[0]) >= 4, "fixture: bands a shard high, several"
+    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 3 * int(z.shards[0]))
+    taller = tmp_path / "taller"
+    heights: list[int] = []
+    real = dense_complete._write_band
+
+    def recorded(plan: Any, codes: Any, r0: int, r1: int) -> None:
+        heights.append(r1 - r0)
+        real(plan, codes, r0, r1)
+
+    monkeypatch.setattr(dense_complete, "_write_band", recorded)
+    done = CliRunner().invoke(app, _complete_hybrid_args(src, taller, panel, study))
+    assert done.exit_code == 0, (done.output, done.exception)
+    assert max(heights) == 3 * int(z.shards[0]), "fixture: bands three shards high"
+    _same_hybrid_release(straight, taller)
+
+
+def _two_column_shards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Completed Dense planes in shards two rows high and two Analyses wide: this study's
+    three Analyses in two column shards, its axis in several row shards."""
+    from reader_constants import set_reader_constant
+
+    import opengwasdb.layouts.dense.complete as dense_complete
+    import opengwasdb.store_reader.layout as layout_module
+
+    set_reader_constant(monkeypatch, layout_module, "DENSE_SHARD_SHAPE", (2, 2))
+    set_reader_constant(monkeypatch, layout_module, "DENSE_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "DEFAULT_CHUNK_SHAPE", (1, 2))
+    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 2)
+
+
+def _count_fill_reads(monkeypatch: pytest.MonkeyPatch, module: Any, log: Path) -> None:
+    """Log each fill file a band's worker reads: its path, the records read from it, and
+    the column shards (two Analyses wide) those records' Analyses fall in."""
+    real = module.iter_fill_records
+
+    def counted(path: Path) -> Any:
+        n, shards = 0, set()
+        for records in real(path):
+            n += len(records)
+            shards |= {int(a) // 2 for a in records["ai"]}
+            yield records
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(f"{path}\t{n}\t{','.join(map(str, sorted(shards)))}\n")
+
+    monkeypatch.setattr(module, "iter_fill_records", counted)
+
+
+def test_a_hybrid_completion_writes_the_same_release_whatever_its_column_parts(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 review round 2: a band's work is split by column shard as well as by row, so the
+    write uses the CPUs it is given. A band in two parts, each a column shard written by a
+    worker of its own (the parent writing the band's narrow `n` rows and its record), writes
+    the release a band whole writes, cell for cell and record for record, crossovers and side
+    tables included; and a run killed inside a part resumes to it."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    src = _build_hybrid(tmp_path, study)
+    _two_column_shards(monkeypatch)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    z = zarr.open_group(str(straight / "dense" / "data.zarr"), mode="r")["z"]
+    assert z.shape[1] == 3 and z.shards[1] == 2, "fixture: two column shards"
+    monkeypatch.setattr(dense_complete, "_PART_SHARDS", 1)
+    parts: list[tuple[int, int]] = []
+    real = dense_complete._write_part
+
+    def spied(plan: Any, codes: Any, r0: int, r1: int, c0: int, c1: int) -> None:
+        parts.append((c0, c1))
+        real(plan, codes, r0, r1, c0, c1)
+
+    monkeypatch.setattr(dense_complete, "_write_part", spied)
+    reads = tmp_path / "fill-reads.tsv"
+    _count_fill_reads(monkeypatch, dense_complete, reads)
+    gaps = tmp_path / "read-gaps.txt"
+    seed = dense_complete._seed_band
+
+    def seeded(plan: Any, r0: int, r1: int, part: Any) -> Any:
+        with open(gaps, "a", encoding="utf-8") as fh:  # a file: the parts run in workers
+            fh.write(f"{zarr.config.get('array.sharding_coalesce_max_gap_bytes')}\n")
+        return seed(plan, r0, r1, part)
+
+    monkeypatch.setattr(dense_complete, "_seed_band", seeded)
+    split = tmp_path / "split"
+    done = CliRunner().invoke(
+        app, [*_complete_hybrid_args(src, split, panel, study), "--n-workers", "3"])
+    assert done.exit_code == 0, (done.output, done.exception)
+    _same_hybrid_release(straight, split)
+    # Review round 4: a part reads its source cells as a banded pass does, a shard's byte
+    # ranges one by one, never coalesced across its other parts' chunks between them.
+    from opengwasdb.store.arrays import BAND_COALESCE_GAP_BYTES
+
+    seen = gaps.read_text(encoding="utf-8").split()
+    assert seen and set(seen) == {str(BAND_COALESCE_GAP_BYTES)}, seen
+    # Review round 3: each part reads its own Analyses' fills, not its band's every fill.
+    # The merge routes them by band and column shard, so each fill file is read once, by
+    # the part whose columns hold every record in it.
+    read = [line.split("\t") for line in reads.read_text(encoding="utf-8").splitlines()]
+    assert sum(int(n) for _, n, _ in read) > 0, "fixture: the parts read fills"
+    paths = [path for path, _, _ in read]
+    assert len(paths) == len(set(paths)), "a fill file read once"
+    assert all(len(set(shards.split(","))) == 1 for _, _, shards in read if shards), (
+        "a fill file holds one column shard's records")
+    reads.unlink()
+
+    killed = tmp_path / "killed"
+    _interrupted(monkeypatch, _complete_hybrid_args(src, killed, panel, study), killed,
+                 dense_complete, "_write_part", after=3)
+    assert set(parts) == {(0, 2), (2, 3)}, "fixture: each band written in two parts"
+    from opengwasdb.completion.checkpoint import checkpoint_dir_for
+
+    _resumed(checkpoint_dir_for(killed))
+    _same_hybrid_release(straight, killed)
+
+
+def test_a_hybrid_completion_remaps_its_overflow_in_runs_across_workers(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 review: the Overflow's remap onto the shared axis and its spill run in runs of
+    Analyses across the workers, each spilling to files of its own, which the rebuild's
+    writer adopts in Analysis order: the release is the one-process rebuild's."""
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+
+    cut = hybrid_complete.analysis_runs
+    offsets = np.array([0, 0, 5, 6, 6, 30, 31])
+    assert cut(offsets, 5) == [(0, 2), (2, 4), (4, 5), (5, 6)]
+    assert cut(offsets, 100) == [(0, 6)] and cut(offsets, 1)[-1] == (5, 6)
+    src = _build_hybrid(tmp_path, study)
+    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
+    monkeypatch.setattr(hybrid_complete, "analysis_runs",
+                        lambda offsets, _: [(a, a + 1) for a in range(len(offsets) - 1)])
+    runs: list[list[tuple[int, int]]] = []
+    real = hybrid_complete.banded_pass
+
+    def spied(work: Any, cut: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(work, hybrid_complete._RemapRun):
+            runs.append(list(cut))
+        return real(work, cut, *args, **kwargs)
+
+    monkeypatch.setattr(hybrid_complete, "banded_pass", spied)
+    spread = tmp_path / "spread"
+    done = CliRunner().invoke(
+        app, [*_complete_hybrid_args(src, spread, panel, study), "--n-workers", "3"])
+    assert done.exit_code == 0, (done.output, done.exception)
+    assert runs and len(runs[0]) >= 3, "fixture: the remap ran in several runs"
+    _same_hybrid_release(straight, spread)
+
+
+def test_a_band_is_as_many_whole_shards_as_its_measured_cost_fits() -> None:
+    """#599 round 3: a band is whole shards (a band ending inside one would read-modify-write
+    it), as many as keep its worker's measured bytes (`_band_bytes`) within the target, one
+    at least: the pool then runs as many bands as memory holds, however wide the grid."""
+    from opengwasdb.layouts.dense import complete as dense_complete
+
+    rows = dense_complete.completion_band_rows
+    target, cap = dense_complete._BAND_TARGET_BYTES, dense_complete._BAND_ROW_CAP
+    assert rows(100_000, 3_317) == 100_000, "OGS-00011's width: one shard"
+    # A narrow grid keeps the bands it had (#247), so its pool still spreads them across the
+    # workers: a 2-Analysis Hybrid's 20.6 M rows in 103 bands, not in one.
+    assert rows(100_000, 2) == 200_000, "OGS-00033's 2 Analyses: two shards, as before"
+    for shard, width in ((100_000, 3_317), (100_000, 64), (1_000, 955), (1_000, 2)):
+        band = rows(shard, width)
+        assert band % shard == 0 and band >= shard, (shard, width, band)
+        assert band == shard or (dense_complete._band_bytes(width, band) <= target
+                                 and band <= cap)
+        assert (dense_complete._band_bytes(width, band + shard) > target
+                or band + shard > cap), (shard, width, band)
 
 
 def test_a_hybrid_completion_killed_in_its_dense_bands_reuses_every_recorded_band(
@@ -1642,6 +1815,10 @@ from tests.test_cpra_hybrid import _tiny_dense_shards
 patch = pytest.MonkeyPatch()
 _tiny_dense_shards(patch)
 _project_on_the_first_eigenvector(patch)
+# One worker, as tests/conftest.py runs a completion: the switch below patches this process.
+from opengwasdb.cli import main as cli_main
+
+patch.setattr(cli_main, "_completion_workers", lambda n_workers: n_workers or 1)
 
 
 def switch():
@@ -2440,7 +2617,8 @@ def test_a_sequence_s_floor_is_of_the_frequencies_of_cells_with_a_z() -> None:
     decode (#593) by the rule `sequence_floors` applies (`FloorReader.add_observed`): a
     cell's frequency counts where it has a Z, so a missing cell, a valid read, floors
     nothing whatever frequency it carries; nor does an unusable frequency; and an Analysis
-    with none has no floor, named. Pieces in any order give the same floors."""
+    with none has no floor, named. Pieces in any order give the same floors, as do cells
+    in any order within a piece."""
     from opengwasdb.store.observed_maf_floor import FloorReader
 
     nan = np.nan
@@ -2451,7 +2629,9 @@ def test_a_sequence_s_floor_is_of_the_frequencies_of_cells_with_a_z() -> None:
     whole.add_observed(analysis, z, eaf)
     for part in (slice(3, 6), slice(0, 2), slice(2, 3)):
         pieces.add_observed(analysis[part], z[part], eaf[part])
-    for floors in (whole.floors(), pieces.floors()):
+    backwards = FloorReader(["a", "b", "c"])
+    backwards.add_observed(analysis[::-1], z[::-1], eaf[::-1])
+    for floors in (whole.floors(), pieces.floors(), backwards.floors()):
         assert floors.floors == pytest.approx({0: 0.2, 1: 0.03})
         assert floors.without == {2: "c"}
 

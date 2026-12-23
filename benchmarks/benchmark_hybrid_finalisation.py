@@ -316,6 +316,9 @@ class Ledger:
         self.unrecorded_bands: list[int] = []
         #: Each forked band worker's own timers, by band (`_recording_bands`): overlapping.
         self.worker_timers: dict[int, dict[str, Any]] = {}
+        #: The parts a band was written in, by band, where its workers wrote it in column
+        #: parts (#599): its writes and timers above are its parts' together.
+        self.worker_parts: dict[int, int] = {}
         #: Which code `instrumented` wrapped (`instrumentation`): "593" or "591".
         self.code = ""
 
@@ -454,6 +457,7 @@ class Ledger:
             "counters": dict(sorted(self.counters.items())),
             "shard_writes_by_path": self.writes_by_path(),
             "worker_bands": sorted(self.worker_bands),
+            "worker_parts": {band: n for band, n in sorted(self.worker_parts.items())},
             "unrecorded_bands": sorted(self.unrecorded_bands),
             "worker_shard_writes": self.worker_writes(),
             "shard_keys_written": self.keys_written(),
@@ -641,17 +645,19 @@ def _recording_bands(
     original: Callable[..., Any], parent: int, into: Path, ledger: Ledger | None = None,
 ) -> Callable[..., Any]:
     """The Dense pass's band writer, which in a forked worker writes to ``into`` (one file
-    a band) the shard writes its band made, since the parent's recorder sees only its own
-    process's (#593), and the band's own timers: its wall and CPU time in the worker and,
-    with ``ledger`` (the worker's forked copy), the wrapped phases it ran there, each by its
-    path (a crossover write's). These run at once in every worker and inside the parent's
-    band write: never added to an elapsed time (`WORKER_TIMER_SCOPE`). In the parent (one
-    worker) it is the writer itself, charged to the parent's ledger as ever."""
+    a unit: a band, or one column part of a band, #599) the shard writes its unit made,
+    since the parent's recorder sees only its own process's (#593), and the unit's own
+    timers: its wall and CPU time in the worker and, with ``ledger`` (the worker's forked
+    copy), the wrapped phases it ran there, each by its path (a crossover write's). These
+    run at once in every worker and inside the parent's band write: never added to an
+    elapsed time (`WORKER_TIMER_SCOPE`). In the parent (one worker) it is the writer
+    itself, charged to the parent's ledger as ever."""
 
     @functools.wraps(original)
-    def wrapper(plan: Any, band: int) -> Any:
+    def wrapper(plan: Any, band: int, part: Any = None) -> Any:
+        args = (plan, band) if part is None else (plan, band, part)
         if os.getpid() == parent:
-            return original(plan, band)
+            return original(*args)
         from opengwasdb.store import arrays as store_arrays
 
         recorder = store_arrays._WRITE_RECORDER
@@ -659,7 +665,7 @@ def _recording_bands(
         held = {} if ledger is None else {p: v.copy() for p, v in ledger.exclusive.items()}
         calls = {} if ledger is None else dict(ledger.calls)
         cpu, began = time.process_time(), time.perf_counter()
-        result = original(plan, band)
+        result = original(*args)
         wall, cpu = time.perf_counter() - began, time.process_time() - cpu
         writes = None if recorder is None or start is None else recorder.writes[start:]
         phases = {} if ledger is None else {
@@ -668,30 +674,53 @@ def _recording_bands(
             for path, v in ledger.exclusive.items()
             if ledger.calls[path] != calls.get(path, 0)
         }
-        record = {"band": band, "pid": os.getpid(), "writes": writes,
+        columns = None if part is None else [int(c) for c in part.columns]
+        record = {"band": band, "columns": columns, "pid": os.getpid(), "writes": writes,
                   "wall_s": round(wall, 6), "cpu_s": round(cpu, 6), "phases": phases}
-        (into / f"band-{band}-{os.getpid()}.json").write_text(json.dumps(record))
+        unit = "" if columns is None else f"-columns-{columns[0]}-{columns[1]}"
+        (into / f"band-{band}{unit}-{os.getpid()}.json").write_text(json.dumps(record))
         return result
 
     return wrapper
 
 
 def collect_worker_bands(ledger: Ledger, into: Path) -> None:
-    """The band workers' records into ``ledger``; a band recorded twice is refused, since a
-    worker writes each band once and a second record would count its writes twice."""
+    """The band workers' records into ``ledger``, a band's parts (#599) taken together: its
+    writes, wall and CPU time and phases summed, so it counts as a band written whole does.
+    A unit recorded twice, or a band recorded both whole and in parts, is refused: a worker
+    writes each unit once, and a second record would count its writes twice."""
+    units: dict[int, set[Any]] = defaultdict(set)
     for path in sorted(into.glob("band-*.json")):
         record = json.loads(path.read_text())
-        band = int(record["band"])
-        if band in ledger.worker_bands or band in ledger.unrecorded_bands:
+        band, columns = int(record["band"]), record.get("columns")
+        unit = None if columns is None else tuple(columns)
+        if unit in units[band] or (units[band] and (unit is None or None in units[band])):
             raise RuntimeError(f"band {band} recorded by two workers")
-        if record["writes"] is None:
+        units[band].add(unit)
+        if unit is not None:
+            ledger.worker_parts[band] = len(units[band])
+        _take_worker_unit(ledger, band, record)
+
+
+def _take_worker_unit(ledger: Ledger, band: int, record: dict[str, Any]) -> None:
+    """One unit's record added to its band's: a band any of whose units recorded no writes
+    is unrecorded."""
+    if record["writes"] is None:
+        if band not in ledger.unrecorded_bands:
             ledger.unrecorded_bands.append(band)
-        else:
-            ledger.worker_bands[band] = [(str(k), int(n)) for k, n in record["writes"]]
-        if "wall_s" in record:
-            ledger.worker_timers[band] = {
-                "wall_s": float(record["wall_s"]), "cpu_s": float(record["cpu_s"]),
-                "phases": {p: dict(v) for p, v in record["phases"].items()}}
+        ledger.worker_bands.pop(band, None)
+    elif band not in ledger.unrecorded_bands:
+        ledger.worker_bands.setdefault(band, []).extend(
+            (str(k), int(n)) for k, n in record["writes"])
+    if "wall_s" not in record:
+        return
+    timer = ledger.worker_timers.setdefault(band, {"wall_s": 0.0, "cpu_s": 0.0, "phases": {}})
+    timer["wall_s"] += float(record["wall_s"])
+    timer["cpu_s"] += float(record["cpu_s"])
+    for path, entry in record["phases"].items():
+        held = timer["phases"].setdefault(path, {"wall_s": 0.0, "calls": 0})
+        held["wall_s"] += float(entry["wall_s"])
+        held["calls"] += int(entry["calls"])
 
 
 def _wrapping(ledger: Ledger, label: str, original: Callable[..., Any]) -> Callable[..., Any]:

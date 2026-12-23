@@ -1132,16 +1132,18 @@ class BoundPanel:
 
 
 def bound_cpra_panel(
-    ld_dir: str | Path, ancestry: str, genome: GenomeIdentity | None
+    ld_dir: str | Path, ancestry: str, genome: GenomeIdentity | None, *,
+    defer_contracts: bool = False,
 ) -> BoundPanel:
     """The panel at ``ld_dir``/``ancestry``, its inputs captured (`scan_panel_inputs`) and
     gated once under them (`open_cpra_panel`), once it has chromosomes to read. Its root is
-    resolved once, here, and gated as resolved."""
+    resolved once, here, and gated as resolved. ``defer_contracts`` as `open_cpra_panel_at`."""
     root = Path(ld_dir).resolve()
     check_panel_has_chromosomes(root, ancestry)
     inputs = scan_panel_inputs(root, ancestry, cpra=genome is not None)
     with bound_panel_inputs(inputs):
-        return BoundPanel(inputs, open_cpra_panel_at(root / ancestry, ancestry, genome))
+        return BoundPanel(inputs, open_cpra_panel_at(root / ancestry, ancestry, genome,
+                                                     defer_contracts=defer_contracts))
 
 
 def open_cpra_panel(
@@ -1163,11 +1165,15 @@ def open_cpra_panel(
 
 
 def open_cpra_panel_at(
-    root: Path, ancestry: str, genome: GenomeIdentity | None
+    root: Path, ancestry: str, genome: GenomeIdentity | None, *,
+    defer_contracts: bool = False,
 ) -> OpenedPanel:
     """`open_cpra_panel` of the directory ``root``, its directory already resolved, opened as
     ``ancestry``'s panel whatever ``root`` is named: a link's target, or a generator's staged
-    directory, is never read as an ancestry of its own name."""
+    directory, is never read as an ancestry of its own name. With ``defer_contracts`` its
+    blocks' contracts are left to the caller, which checks every block's
+    (`_require_contract`) before it reads any: the calibration harness, which checks them
+    across its workers against the tables it prepares."""
     manifest = _read_manifest(root)
     if manifest is None:
         return _opened_on_read(root, ancestry, genome)
@@ -1182,7 +1188,7 @@ def open_cpra_panel_at(
     declared = declared_files(provenance)
     _require_declared(root, files, declared)
     hashed = _require_hashes(root, [path for path in files if path != manifest.path], declared)
-    for name in provenance["blocks"]:
+    for name in [] if defer_contracts else provenance["blocks"]:
         _require_contract(root, name, provenance)
     hashed[manifest.path] = manifest.sha256
     digest = _digest_of(
@@ -1236,11 +1242,15 @@ def _require_declared(root: Path, files: list[Path], declared: Mapping[str, Any]
         raise CpraPanelError(f"{root}: {faults[0]} ({len(faults)} file fault(s))")
 
 
-def _require_contract(root: Path, name: str, provenance: PanelProvenance) -> None:
+def _require_contract(
+    root: Path, name: str, provenance: PanelProvenance, keys: list[str] | None = None
+) -> None:
     """Refuse a block whose table and archive are not the block its manifest declares, though
-    their bytes hash as recorded: a manifest can be rewritten to match a broken archive."""
+    their bytes hash as recorded: a manifest can be rewritten to match a broken archive.
+    ``keys`` are its table's, where the caller has parsed it from the verified bytes."""
     tsv_path = root / f"{name}.tsv"
-    keys, _positions, _eaf = _read_cpra_table(tsv_path, tsv_path.parent.name)
+    if keys is None:
+        keys, _positions, _eaf = _read_cpra_table(tsv_path, tsv_path.parent.name)
     values, sidecar, shape = _archive_contract(tsv_path.with_suffix(".ldeig.npz"))
     problem = block_contract_problem(
         provenance["blocks"][name], provenance["rules"]["stored_variance"],

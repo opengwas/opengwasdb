@@ -5,6 +5,7 @@ import math
 import re
 import shutil
 import sys
+from typing import Any
 
 import numpy as np
 import pytest
@@ -340,3 +341,54 @@ def test_every_builder_requires_its_admission_record_path():
         params = {param.name: param for param in get_command(app).commands[command].params}
         assert params["admission_record"].opts == ["--admission-record"], command
         assert params["admission_record"].required, command
+
+
+@pytest.mark.parametrize(
+    ("command", "module", "entry"),
+    [
+        (["complete-dense", "SRC", "DST", "--ld-panel", "PANEL"],
+         "opengwasdb.layouts.dense.complete", "complete_dense_store"),
+        (["complete-dense-resume", "CKPT"], "opengwasdb.layouts.dense.complete",
+         "resume_dense_completion"),
+        (["complete-ragged", "SRC", "DST", "--ld-panel", "PANEL"],
+         "opengwasdb.layouts.ragged.complete", "complete_ragged_store"),
+        (["complete-ragged-resume", "CKPT"], "opengwasdb.layouts.ragged.complete",
+         "resume_ragged_completion"),
+        (["complete-hybrid", "SRC", "DST", "--ld-panel", "PANEL"],
+         "opengwasdb.layouts.hybrid.complete", "complete_hybrid_store"),
+        (["complete-hybrid-resume", "CKPT"], "opengwasdb.layouts.hybrid.complete",
+         "resume_hybrid_completion"),
+    ],
+)
+@pytest.mark.completion_workers
+def test_a_completion_runs_on_every_usable_cpu_unless_told(
+    command: list[str], module: str, entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 policy: a completion command asks for every CPU it may run on (`usable_cpus`)
+    where no --n-workers is given, each pool then capped by memory; one given is kept."""
+    import importlib
+
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.encoding import memory
+
+    asked: list[int] = []
+
+    class Stop(Exception):
+        pass
+
+    def stopped(*args: Any, **kwargs: Any) -> Any:
+        workers = kwargs.get("n_workers")
+        if workers is None:
+            workers = next(a for a in args if isinstance(a, CompletionOptions)).n_workers
+        asked.append(int(workers))
+        raise Stop
+
+    monkeypatch.setattr(memory, "usable_cpus", lambda: 37)
+    monkeypatch.setattr(importlib.import_module(module), entry, stopped)
+    for extra, want in (([], 37), (["--n-workers", "5"], 5)):
+        result = CliRunner().invoke(app, [*command, *extra])
+        assert isinstance(result.exception, Stop), (result.output, result.exception)
+        assert asked[-1] == want, (command, extra, asked)

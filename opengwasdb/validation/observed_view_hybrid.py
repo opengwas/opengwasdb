@@ -147,7 +147,8 @@ def check_hybrid(
     )
     axes = _HybridAxes.map(pair)
     chunk_rows = int(inner_chunk_of(pair.dense.parent.z_array)[0])
-    band_rows = completion_band_rows(_shard_rows(pair.dense.child.z_array))
+    band_rows = completion_band_rows(
+        _shard_rows(pair.dense.child.z_array), int(pair.dense.child.z_array.shape[1]))
     geometry = (chunk_rows, band_rows)
     record = _header_record(pair.dense, seed, n_random, analyses, axes.dense, geometry)
     dense = {"axis": record.pop("axis"), "geometry": record.pop("geometry")}

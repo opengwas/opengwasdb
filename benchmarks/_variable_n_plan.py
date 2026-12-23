@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 
 from benchmarks._variable_n_holdout import Tolerances
+from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.completion.r2_score import sample_size_reference_n
 from opengwasdb.model.digests import compute_file_sha256, files_sha256
 
@@ -381,37 +382,44 @@ def _draw_blocks(pool: Sequence[str], count: int, seed: list[int]) -> list[str]:
 # ── Binding the inputs ───────────────────────────────────────────────────────────────────
 
 
-def release_digest(root: Path) -> str:
+def _file_entry(root: Path, path: str) -> tuple[str, int, str]:
+    """One file's path under ``root``, size and content digest (`compute_file_sha256`)."""
+    file = Path(path)
+    return file.relative_to(root).as_posix(), file.stat().st_size, compute_file_sha256(file)
+
+
+def release_digest(root: Path, workers: int = 1) -> str:
     """The content of every file under a release, the nested Dense Component, its planes,
     maps and indexes included (`files_sha256` of each file's path, size and
     `compute_file_sha256`): one changed byte anywhere changes it. A linked directory is
     followed and bound under its link's path; a directory reached twice (a link loop, or
-    two links to one place) and one that cannot be listed are refused, never skipped."""
+    two links to one place) and one that cannot be listed are refused, never skipped. The
+    files are listed here and hashed file by file across ``workers`` forked processes
+    (`ordered_map`), in listing order: the digest is the one process's."""
     root = Path(root)
 
     def refuse(exc: OSError) -> None:
         raise PlanRefused(f"{exc.filename}: cannot be listed to bind the release") from exc
 
-    files: list[tuple[str, int, str]] = []
+    paths: list[str] = []
     seen: set[str] = set()
     for directory, _, names in os.walk(root, onerror=refuse, followlinks=True):
         real = os.path.realpath(directory)
         if real in seen:
             raise PlanRefused(f"{directory}: reached twice through links; bind it once")
         seen.add(real)
-        for name in names:
-            path = Path(directory) / name
-            files.append((path.relative_to(root).as_posix(), path.stat().st_size,
-                          compute_file_sha256(path)))
-    if not files:
+        paths.extend(str(Path(directory) / name) for name in names)
+    if not paths:
         raise PlanRefused(f"{root}: no files to bind")
-    return files_sha256(sorted(files))
+    return files_sha256(sorted(ordered_map(_file_entry, paths, workers, shared=root)))
 
 
-def input_digests(root: Path, byte_genome: Path) -> dict[str, str]:
-    """What a Store's evaluation reads, bound by content: the release (`release_digest`)
-    and the byte genome. The panel is bound by its own gate's digest beside these."""
-    return {"release": release_digest(root), "byte_genome": compute_file_sha256(byte_genome)}
+def input_digests(root: Path, byte_genome: Path, workers: int = 1) -> dict[str, str]:
+    """What a Store's evaluation reads, bound by content: the release (`release_digest`,
+    over ``workers``) and the byte genome. The panel is bound by its own gate's digest
+    beside these."""
+    return {"release": release_digest(root, workers),
+            "byte_genome": compute_file_sha256(byte_genome)}
 
 
 # ── Checking a plan ──────────────────────────────────────────────────────────────────────
@@ -425,8 +433,8 @@ def _require(record: Mapping[str, Any], keys: Iterable[str], where: str) -> None
 
 _PLAN_KEYS = ("protocol", "seed", "min_eligible", "engine_rev", "stores")
 #: What `require_redrawn` draws again from the release and compares.
-REDRAWN = ("inputs", "panel_digest", "floors", "excluded", "population", "analyses",
-           "shortfall", "frozen", "blocks")
+REDRAWN = ("inputs", "panel_digest", "floors", "largest", "excluded", "population",
+           "analyses", "shortfall", "frozen", "blocks")
 _STORE_KEYS = ("label", "root", "ld_dir", "ancestry", "byte_genome", "max_components",
                "min_cor", "thresh", "approved", "exclude", "forced", *REDRAWN)
 
