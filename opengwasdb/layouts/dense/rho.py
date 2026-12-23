@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 from concurrent.futures import as_completed
 from contextlib import closing
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ from scipy.optimize import minimize_scalar  # type: ignore[import-untyped]
 from scipy.stats import multivariate_normal  # type: ignore[import-untyped]
 
 from opengwasdb.build.ordered_pool import single_threaded_fork_pool
-from opengwasdb.encoding.banding import band_limits
+from opengwasdb.encoding.banding import BYTES_PER_CELL
 from opengwasdb.encoding.codec import require_parallel
 from opengwasdb.layouts.dense.constants import (
     DEFAULT_RHO_MIN_NULLS,
@@ -37,10 +38,16 @@ from opengwasdb.layouts.dense.constants import (
     DEFAULT_RHO_Z_THRESH,
 )
 from opengwasdb.store import arrays as store_arrays
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass, grid_bands
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.arrays import inner_chunk_of
-from opengwasdb.store_reader.associations.cells import Cells
 from opengwasdb.store_reader.associations.dense import DenseGridReader
+from opengwasdb.store_reader.associations.record import InvalidAssociations, State, states
+from opengwasdb.store_reader.encoding.codec import (
+    StoreDecoder,
+    ZOverflowTable,
+    positions_rows_cols,
+)
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.hybrid import hybrid_root_of
 from opengwasdb.store_reader.layout import ArrayRole
@@ -189,56 +196,138 @@ def _open_grid(release: OpenGWASDBStore) -> tuple[Any, DenseGridReader]:
     return root, reader
 
 
-def _observed_z(reader: DenseGridReader, rows: np.ndarray) -> np.ndarray:
-    """Every Analysis's observed Z at `rows` (ascending), NaN at an imputed or missing cell.
+@dataclass(frozen=True)
+class _ThinnedBand:
+    """What one band of the grid gives the Rho pass: which Analyses it observes at any of
+    its rows, and every Analysis's observed Z at its thinned rows (NaN where not observed),
+    as the Association Reader decodes it (`float32`)."""
 
-    Imputed cells (Reference-Completed stores) are not observed: Rho is estimated
-    from source-observed statistics only (PRD "Estimation inputs"). The rows are read a
-    batch at a time under the decoded-band budget (`band_limits`), so the association
-    records one read decodes never span every thinned row of a wide grid: at 177,862
-    rows x 2,514 Analyses their coordinates alone would be ~6.7 GiB. The rows are
-    scattered, not a band, so batches are not aligned to the plane's chunks.
-    """
-    z = np.full((len(rows), reader.n_analyses), np.nan, dtype=np.float64)
-    for lo, hi in band_limits(len(rows), reader.n_analyses, 0):
-        batch = rows[lo:hi]
-        found = reader.read(
-            Cells.variants(batch), observed_only=True, expect_spaces=reader.spaces
-        )
-        z[lo + np.searchsorted(batch, found.variant_index), found.analysis_index] = found.z
-    return z
+    observed: np.ndarray
+    z: np.ndarray
 
 
-def _null_matrices(z: np.ndarray, z_thresh: float) -> tuple[np.ndarray, np.ndarray]:
-    """Observed, nulls-zeroed Z and the null mask, from `_observed_z`."""
-    mask = np.isfinite(z) & (np.abs(z) < z_thresh)
-    return np.where(mask, z, 0.0), mask
+@dataclass(frozen=True)
+class _RhoBand(OpensOnce):
+    """One band of the Rho pass (`_thinned_statistics`): its rows of the `z` plane read
+    once, with the mask's where the grid is Reference-Completed, and nothing else. A cell is
+    observed as the Association Reader classes it (`states`): present and not imputed. One
+    whose mask is invalid, or that is imputed and missing, is refused as the reader refuses
+    it (`InvalidAssociations`); SE is not read, so a cell whose SE alone is missing is the
+    validator's to find."""
+
+    component: str
+    thinned: np.ndarray
+    mask: str | None
+    scored: bool
+    source: str
+
+    def band(self, r0: int, r1: int) -> _ThinnedBand:
+        z, flags, decoder = self.opened(self._open)
+        codes = np.asarray(z[r0:r1])
+        n_analyses = codes.shape[1]
+        missing = decoder.missing_mask(codes)
+        mask = None if flags is None else np.asarray(flags[r0:r1])
+        state = states(missing, missing, mask, scored=self.scored)
+        self._refuse_invalid(state, r0)
+        observed = state == State.OBSERVED
+        lo, hi = np.searchsorted(self.thinned, [r0, r1])
+        rows = np.asarray(self.thinned[lo:hi], dtype=np.int64)
+        values = decoder.decode_z(
+            codes[rows - r0], positions=positions_rows_cols(rows, np.arange(n_analyses),
+                                                            n_analyses))
+        values[~observed[rows - r0]] = np.nan
+        return _ThinnedBand(observed.any(axis=0), values)
+
+    def _refuse_invalid(self, state: np.ndarray, r0: int) -> None:
+        bad = state > State.IMPUTED
+        if np.any(bad):
+            rows, cols = np.nonzero(bad)
+            raise InvalidAssociations(self.source, rows + r0, cols, state[bad])
+
+    def _open(self) -> tuple[Any, Any, StoreDecoder]:
+        release = open_store(Path(self.component))
+        group = release.arrays(mode="r")
+        decoder = StoreDecoder(release.manifest.encoding, z_overflow=ZOverflowTable.open(group))
+        return group["z"], None if self.mask is None else group[self.mask], decoder
 
 
-def _overflow_only_analyses(
-    reader: DenseGridReader, observed: np.ndarray, row_chunk: int
-) -> list[int]:
-    """The Analyses of a Hybrid's Dense Component with no observed association in it --
-    its Overflow-only Analyses -- by `analysis_index`, ascending.
+#: The thinned rows the parent gathers before it adds their products to the sums: a few
+#: thousand, so each product is one large BLAS call, its rows held no longer than that.
+_SUMMED_ROWS = 4096
 
-    `observed` says which Analyses an association already read showed observed (those
-    at the thinned rows); the others are read over the rest of the grid through the
-    same reader, a band at a time (`band_limits`, whole `row_chunk`s of the Z plane),
-    until each has shown one. A
-    component whose every Analysis is observed at a thinned row reads nothing more.
-    """
-    unseen = np.flatnonzero(~np.asarray(observed, dtype=bool))
-    if not len(unseen):
-        return []
-    for lo, hi in band_limits(reader.n_variants, len(unseen), row_chunk):
-        found = reader.read(
-            Cells.cross(np.arange(lo, hi), unseen), observed_only=True,
-            expect_spaces=reader.spaces,
-        )
-        unseen = np.setdiff1d(unseen, found.analysis_index)
-        if not len(unseen):
-            break
-    return [int(i) for i in unseen]
+
+@dataclass
+class _NullSums:
+    """The pairwise sufficient statistics (`_pairwise_sufficient_statistics`) summed over
+    the thinned rows a few thousand at a time, as the bands deliver them. Every observed
+    null Z of a fixed-point plane at a power-of-two scale (the default, 1024) is a multiple
+    of a power of two, and its squares and products sum exactly in float64 (a null's
+    numerator below 2^10 at the default threshold, a sum's below 2^53 for 2^33 rows), so
+    these sums are bit for bit those of the whole thinned matrix at once, in any order."""
+
+    n_analyses: int
+    z_thresh: float
+    held: list[np.ndarray] = field(default_factory=list)
+    a: np.ndarray | None = None
+    b: np.ndarray | None = None
+    n: np.ndarray | None = None
+
+    def add(self, z: np.ndarray) -> None:
+        if len(z):
+            self.held.append(z)
+        if sum(len(part) for part in self.held) >= _SUMMED_ROWS:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.held:
+            return
+        z = np.concatenate(self.held).astype(np.float64)
+        self.held = []
+        mask = np.isfinite(z) & (np.abs(z) < self.z_thresh)
+        a, b, _, n = _pairwise_sufficient_statistics(np.where(mask, z, 0.0), mask)
+        if self.a is None or self.b is None or self.n is None:
+            self.a, self.b, self.n = a, b, n
+        else:
+            self.a += a
+            self.b += b
+            self.n += n
+
+    def totals(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """(A, B, C, n), as `_pairwise_sufficient_statistics` gives them."""
+        self.flush()
+        if self.a is None or self.b is None or self.n is None:
+            empty = np.zeros((self.n_analyses, self.n_analyses))
+            return empty, empty.copy(), empty.copy(), empty.astype(np.int64)
+        return self.a, self.b, self.a.T, self.n
+
+
+def _thinned_statistics(
+    release: OpenGWASDBStore, reader: DenseGridReader, thinned_rows: np.ndarray, *,
+    z_thresh: float, n_workers: int,
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
+    """The thinned rows' pairwise sufficient statistics (`_NullSums`), and which Analyses
+    are observed anywhere in the grid, from one banded pass over its `z` plane (and its
+    mask) across ``n_workers`` forked workers (`store.banded_pass`, #599): never the
+    driver decoding Z, SE and EAF at the thinned rows, then reading the grid again for the
+    Analyses they did not show observed, nor the whole thinned matrix held at once (at
+    OGS-00011's 200,000 thinned rows and 3,317 Analyses, 5.3 GB). The thinned rows touch
+    every inner chunk of the plane, so it is read whole either way, once."""
+    z = release.arrays(mode="r")["z"]
+    n_analyses = reader.n_analyses
+    bands = grid_bands(reader.n_variants, n_analyses, inner_chunk_of(z)[0])
+    work = _RhoBand(str(release.path), np.asarray(thinned_rows, dtype=np.int64),
+                    reader.mask_name, reader.scored, f"Dense grid of {release.path}")
+    height = max((r1 - r0 for r0, r1 in bands), default=0)
+    thinned_per_band = max((int(np.diff(np.searchsorted(thinned_rows, [r0, r1]))[0])
+                            for r0, r1 in bands), default=0)
+    sums = _NullSums(n_analyses, z_thresh)
+    observed = np.zeros(n_analyses, dtype=bool)
+    for band in banded_pass(work, bands, n_workers, what="the Rho Matrix's thinned rows",
+                            band_bytes=BYTES_PER_CELL * height * n_analyses,
+                            result_bytes=(4 * thinned_per_band + 1) * n_analyses):
+        observed |= band.observed
+        sums.add(band.z)
+    return sums.totals(), observed
 
 
 def _pairwise_sufficient_statistics(
@@ -454,7 +543,7 @@ def build_dense_rho(
     through its own Variant Table on 0.2, and records its Overflow-only Analyses.
     """
     release, is_component = _rho_component(store_path)
-    root, reader = _open_grid(release)
+    _, reader = _open_grid(release)
     n_analyses = reader.n_analyses
 
     with closing(release.variant_axis(aliases=False)) as variant_axis:
@@ -464,7 +553,7 @@ def build_dense_rho(
     thinned_rows = select_thinned_variants(chromosomes, positions, window_bp)
 
     rho_flat, n_flat, found = _estimated_pairs(
-        reader, root, thinned_rows, 0, z_thresh=z_thresh, min_nulls=min_nulls,
+        release, reader, thinned_rows, 0, z_thresh=z_thresh, min_nulls=min_nulls,
         n_workers=n_workers, overflow_only=is_component,
     )
     overflow_only = found if is_component else None
@@ -497,29 +586,29 @@ def estimate_added_pairs(
     are Overflow-only. A splice appends these to the kept pairs it carries byte for byte,
     so no kept pair is re-estimated (ADR 0112 §4, #522)."""
     release, _ = _rho_component(store_path)
-    root, reader = _open_grid(release)
+    _, reader = _open_grid(release)
     return _estimated_pairs(
-        reader, root, np.asarray(thinned_rows, dtype=np.int64),
+        release, reader, np.asarray(thinned_rows, dtype=np.int64),
         first_added, z_thresh=z_thresh, min_nulls=min_nulls, n_workers=n_workers,
     )
 
 
 def _estimated_pairs(
-    reader: DenseGridReader, root: Any, thinned_rows: np.ndarray, first: int, *,
-    z_thresh: float, min_nulls: int, n_workers: int, overflow_only: bool = True,
+    release: OpenGWASDBStore, reader: DenseGridReader, thinned_rows: np.ndarray, first: int,
+    *, z_thresh: float, min_nulls: int, n_workers: int, overflow_only: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, list[int]]:
     """The one estimation pipeline both `build_dense_rho` and a splice's added pairs run:
-    every Analysis's observed z at `thinned_rows`, the pairs from row `first` of the
-    packed triangle on estimated, their `n_null`, and the Overflow-only Analyses from
-    `first` on (those before it are not looked for; none, unless `overflow_only`)."""
-    z = _observed_z(reader, thinned_rows)
+    the thinned rows' sufficient statistics and every Analysis's presence, from one banded
+    pass over the grid on ``n_workers`` (`_thinned_statistics`); the pairs from row `first`
+    of the packed triangle on estimated, their `n_null`, and the Overflow-only Analyses from
+    `first` on, those observed nowhere in the grid (none before `first`, and none unless
+    `overflow_only`)."""
+    (A, B, C, n), observed = _thinned_statistics(
+        release, reader, thinned_rows, z_thresh=z_thresh, n_workers=n_workers)
     alone: list[int] = []
     if overflow_only:
-        observed = np.isfinite(z).any(axis=0)
         observed[:first] = True
-        alone = _overflow_only_analyses(reader, observed, inner_chunk_of(root["z"])[0])
-    z_nulls_zeroed, mask = _null_matrices(z, z_thresh)
-    A, B, C, n = _pairwise_sufficient_statistics(z_nulls_zeroed, mask)
+        alone = [int(i) for i in np.flatnonzero(~observed)]
     rows, cols = packed_pairs(reader.n_analyses)
     if first:
         rows, cols = rows[rows >= first], cols[rows >= first]

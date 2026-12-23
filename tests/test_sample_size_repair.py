@@ -346,6 +346,49 @@ def test_a_cell_whose_row_no_longer_agrees_refuses_naming_it(
     assert _beside(bare) == []
 
 
+def _with_n(analysis: str, n: dict[int, str]) -> dict[str, list[Any]]:
+    """`STUDY` with ``analysis``'s N at each position of ``n`` spelt so instead."""
+    return {**STUDY, analysis: [
+        (pos, ea, oa, beta, se, n.get(pos, row_n))
+        for pos, ea, oa, beta, se, row_n in STUDY[analysis]
+    ]}
+
+
+#: `const`'s rows' positions: every one of them holds the same N.
+_CONST = [row[0] for row in STUDY["const"]]
+
+
+@pytest.mark.parametrize(
+    ("study", "refusal"),
+    [
+        # A constant column of study counts, 25 against a sample_size of 10,000: the N-aware
+        # builder refuses it (#587), and a repair that stamped it `raw_constant` let it
+        # through (final review, 23 Dec).
+        (_with_n("const", dict.fromkeys(_CONST, "25")),
+         r"'const'.*largest N 25 is under 1% of its sample_size 10000"),
+        (_with_n("const", dict.fromkeys(_CONST, "0.5")), r"'const'.*N 0\.5, below 1"),
+        # The same judge refuses a varying column as the builder does, and says so as a
+        # refusal: nothing written, the command's exit 1.
+        (_with_n("vary", {100_002: "0.6"}), r"'vary'.*1:100002:A:C holds N 0\.6, below 1"),
+    ],
+    ids=["constant-under-1pc", "constant-below-one", "varying-below-one"],
+)
+def test_a_column_the_n_aware_builder_refuses_refuses_the_repair(
+    bare: Path, genome: Path, tmp_path: Path, study: dict[str, list[Any]], refusal: str
+) -> None:
+    """The repair judges every column the builder judges, constant or not, through the one
+    judge (`judge_sample_sizes`); `notn`, whose manifest says its column is no sample size,
+    is excluded as it is in every case here."""
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    inputs = RepairInputs(write_study(sources, study), genome, study_dbsnp(genome))
+    before = _digests(bare)
+    with pytest.raises(SampleSizeRepairRefusal, match=refusal):
+        repair_sample_sizes(bare, inputs)
+    assert _digests(bare) == before
+    assert _beside(bare) == []
+
+
 def _died_before_swapping(store: Path, staged: Path, backup: Path) -> None:
     shutil.copytree(store, staged)
     (staged / "half-written").write_text("a file the dead run left in its copy")
@@ -637,27 +680,51 @@ def test_a_file_the_repair_does_not_write_changed_in_the_copy_refuses(
 
 
 @pytest.mark.parametrize("layout", ["dense", "hybrid"])
-def test_the_grid_is_written_from_memory_mapped_columns(
+def test_the_grid_is_read_once_and_written_from_memory_mapped_columns(
     layout: str, request: pytest.FixtureRequest, genome: Path, inputs: RepairInputs,
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """#586's writer reads a band at a time; the repair hands it spilled columns, never a
-    grid held in memory (OGS-00011's would be 13.7 million rows by ~818 Analyses)."""
+    grid held in memory (OGS-00011's would be 13.7 million rows by ~818 Analyses). The
+    Dense grid's cells are read once, a read a band on the workers, never once an
+    Analysis (#599: OGS-00011's 955 varying Analyses each read their whole chunk column,
+    6.15 h), and the by-variant copy is rebuilt on the run's workers."""
+    from store_reads import reads_in_every_process
+
+    from opengwasdb.encoding import banding
+
     handed: list[type] = []
     writer = write_dense_grid
+    indexed: list[int] = []
+    index = repair_module.build_variant_index
 
     def recording(group: Any, columns: Any, n_rows: int, **kwargs: Any) -> None:
         handed.extend(type(column) for column in columns)
         writer(group, columns, n_rows, **kwargs)
 
+    def index_recording(*args: Any, n_workers: int = 1, **kwargs: Any) -> Any:
+        indexed.append(n_workers)
+        return index(*args, n_workers=n_workers, **kwargs)
+
     monkeypatch.setattr(repair_module, "write_dense_grid", recording)
+    monkeypatch.setattr(repair_module, "build_variant_index", index_recording)
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", 1)  # a band a chunk high
     if layout == "dense":
-        repair_sample_sizes(request.getfixturevalue("bare"), inputs)
+        store, run_inputs = request.getfixturevalue("bare"), inputs
+        grid = store / "data.zarr"
     else:
         hybrid = request.getfixturevalue("hybrid")
         store = request.getfixturevalue("bare_hybrid")
-        repair_sample_sizes(store, _hybrid_inputs(hybrid, genome, inputs.manifest))
+        run_inputs = _hybrid_inputs(hybrid, genome, inputs.manifest)
+        grid = store / "dense" / "data.zarr"
+    z = zarr.open_array(str(grid / "z"), mode="r")
+    with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
+        repair_sample_sizes(store, run_inputs, n_workers=2)
     assert handed == [np.memmap] * len(FLAGGED)
+    assert indexed == ([] if layout == "dense" else [2])
+    z_reads = reads.get(str(z.store_path), [])
+    bands = -(-z.shape[0] // z.chunks[0])
+    assert len(z_reads) == bands, f"{len(z_reads)} reads of z's {bands} row bands"
 
 
 def test_the_command_prints_its_run(bare: Path, inputs: RepairInputs) -> None:

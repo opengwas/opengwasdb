@@ -14,7 +14,13 @@ whose every other file is proven unchanged, then swapped in.
 - **One read per source.** An Analysis whose reader names no N column, or whose manifest
   says the column is not a sample size, is not read. Every other source is read once,
   its batches spilled to disk; a source whose N is the same on every row it yields
-  stores the same N at every cell, so it stops there.
+  stores the same N at every cell, so it stops there, once that N is judged as the
+  builder judges it (below 1, or under 1% of the Analysis's `sample_size`, refuses).
+- **The grid read once** (#599): the stored cells of every Analysis whose source names
+  an N column are read in one banded pass over the Dense grid on the run's workers
+  (`store.banded_pass`), each band's spilled, and an Analysis's join reads its own back:
+  never its whole chunk column once an Analysis. Whether a source's N varies is known
+  only once it is read, so the pass reads the cells of those whose N proves constant too.
 - **Each cell's row, by key and z** (plan 588-join): every row is keyed as a build keys
   it (`variants.cpra.settle_sites`, against the release's Byte Genome), looked up among
   the release's CPRAs, and held to the cell it meets (`validation.fidelity.compare_cells`).
@@ -59,6 +65,7 @@ from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.rules import AnalysisRules
 from opengwasdb.build.cpra_build import CpraBuild, named_build
 from opengwasdb.build.ordered_pool import ordered_map
+from opengwasdb.encoding.banding import BYTES_PER_CELL
 from opengwasdb.encoding.codec import encode_sample_sizes
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.build_manifest import (
@@ -91,6 +98,7 @@ from opengwasdb.readers.interface import (
     reader_declaration,
 )
 from opengwasdb.store.arrays import open_group_for_write
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass, grid_bands
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store.rewrite import copy_release, stamp_manifests
 from opengwasdb.store.swap import (
@@ -100,6 +108,7 @@ from opengwasdb.store.swap import (
     swap_release,
 )
 from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.associations import Cells, DenseGridReader
 from opengwasdb.store_reader.associations import present as present_cells
 from opengwasdb.store_reader.by_variant import BY_VARIANT_GROUP
@@ -300,6 +309,7 @@ class ReadOnce:
                 sizes.add(batch)
         self.n_rows = sizes.rows
         self.raw_varies = sizes.varies
+        self.raw_constant = sizes.constant
         self.reference_declared = reader_declaration(reader)
 
     @property
@@ -353,6 +363,11 @@ class _RawSizes:
     def varies(self) -> bool:
         return self._present > 0 and (self._present != self.rows or self._differs)
 
+    @property
+    def constant(self) -> float | None:
+        """The one N every row holds, where they do not vary; None where none holds one."""
+        return None if self.varies else self._first
+
 
 # ── Where an Analysis's cells are, and how its N is written: a layout's sink ──────
 
@@ -382,8 +397,15 @@ class SampleSizeSink(Protocol):
         """The plan of each component, in `StoredCells.part` order."""
         ...
 
+    def read_cells(self, columns: Sequence[int], spill_dir: Path,
+                   n_workers: int) -> SampleSizeSink:
+        """The sink, the Dense grid's stored cells of ``columns`` read once, in bands,
+        across ``n_workers``, and spilled under ``spill_dir`` (`_DenseCells`), for
+        `stored` to read an Analysis's back."""
+        ...
+
     def stored(self, analysis_index: int) -> StoredCells:
-        """The Analysis's stored cells in the source release."""
+        """The Analysis's stored cells in the source release, of those `read_cells` read."""
         ...
 
     def writes(self) -> tuple[str, ...]:
@@ -396,7 +418,8 @@ class SampleSizeSink(Protocol):
         the judge numbered them, and the place each is stored at."""
         ...
 
-    def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
+    def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path,
+              n_workers: int = 1) -> None:
         """Write the N of the ``flagged`` Analyses into the staged copy, and declare it."""
         ...
 
@@ -411,21 +434,21 @@ class DenseSink:
     encoding: StoreEncoding
     n_rows: int
     to_shared: np.ndarray | None = None
+    #: The stored cells `read_cells` spilled, None until it has.
+    cells: _SpilledCells | None = None
 
     def encodings(self) -> tuple[StoreEncoding, ...]:
         return (self.encoding,)
 
+    def read_cells(self, columns: Sequence[int], spill_dir: Path, n_workers: int) -> DenseSink:
+        return replace(self, cells=_read_dense_cells(self, columns, spill_dir, n_workers))
+
     def stored(self, analysis_index: int) -> StoredCells:
-        store = open_store(self.component)
-        grid = DenseGridReader.open(
-            store.arrays(mode="r"), self.encoding, source=f"Dense grid {self.component}"
-        )
-        rows = np.arange(self.n_rows, dtype=np.int64)
-        found = grid.inspect(Cells.cross(rows, [analysis_index]), expect_spaces=grid.spaces)
-        z, se = np.asarray(found.z, np.float64), np.asarray(found.se, np.float64)
-        held = np.flatnonzero(present_cells(z, se))
+        if self.cells is None:
+            raise RuntimeError(f"{self.component}: the Dense cells were not read (read_cells)")
+        held, z, se = self.cells.column(analysis_index)
         shared = held if self.to_shared is None else self.to_shared[held].astype(np.int64)
-        return StoredCells(shared, np.zeros(len(held), np.int8), held, z[held], se[held], held)
+        return StoredCells(shared, np.zeros(len(held), np.int8), held, z, se, held)
 
     def writes(self) -> tuple[str, ...]:
         """The `n` grid's array, under the component (the release, or a Hybrid's Dense
@@ -440,7 +463,8 @@ class DenseSink:
         column[places[DENSE]] = encode_sample_sizes(whole[DENSE])
         _save(spill_dir / f"{analysis_index}.dense.npy", column)
 
-    def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
+    def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path,
+              n_workers: int = 1) -> None:
         component = staged / self.component.relative_to(self.release)
         self.write_grid(component, flagged, spill_dir)
         _declare_n_grid(component / "manifest.json", flagged)
@@ -451,6 +475,115 @@ class DenseSink:
         columns = [np.load(spill_dir / f"{index}.dense.npy", mmap_mode="r") for index in flagged]
         group = OpenGWASDBStore(component, open_store(component).manifest).arrays(mode="a")
         write_dense_grid(group, columns, self.n_rows)
+
+
+@dataclass(frozen=True)
+class _SpilledCells:
+    """The stored cells of a Dense grid's ``columns`` (`analysis_index`, ascending), as one
+    banded pass read them (`_read_dense_cells`): band ``b`` (rows ``bands[b]``) spilled
+    under ``directory``, column after column, each one's present rows ascending: its rows
+    (`uint32`), and its z and SE as the Association Reader decodes them (``dtypes``), a raw
+    file a plane, so a column's slice of a band is one read at an offset; ``counts[b, k]``
+    cells of column ``k`` in band ``b``."""
+
+    directory: Path
+    columns: np.ndarray
+    bands: tuple[tuple[int, int], ...]
+    counts: np.ndarray
+    dtypes: tuple[str, str]
+
+    def column(self, analysis_index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """One column's present rows (`int64`), z and SE (`float64`), read back a band at
+        a time, as `DenseGridReader.inspect` of the whole column gives them."""
+        k = self._place(analysis_index)
+        offsets = self.counts[:, :k].sum(axis=1)
+        parts = [self._read(r0, int(offsets[b]), int(self.counts[b, k]))
+                 for b, (r0, _) in enumerate(self.bands) if self.counts[b, k]]
+        if not parts:
+            return np.empty(0, np.int64), np.empty(0), np.empty(0)
+        return (np.concatenate([p[0] for p in parts]).astype(np.int64),
+                np.concatenate([p[1] for p in parts]).astype(np.float64),
+                np.concatenate([p[2] for p in parts]).astype(np.float64))
+
+
+    def _place(self, analysis_index: int) -> int:
+        k = int(np.searchsorted(self.columns, analysis_index))
+        if k == len(self.columns) or int(self.columns[k]) != analysis_index:
+            raise RuntimeError(f"Analysis {analysis_index}'s Dense cells were not read")
+        return k
+
+    def _read(self, r0: int, lo: int, count: int) -> tuple[np.ndarray, ...]:
+        """``count`` cells from the ``lo``-th of band ``r0``'s files, one read a plane."""
+        planes = (("rows", np.dtype(np.uint32)), ("z", np.dtype(self.dtypes[0])),
+                  ("se", np.dtype(self.dtypes[1])))
+        return tuple(np.fromfile(self.directory / f"{r0}.{name}", dtype=dtype, count=count,
+                                 offset=lo * dtype.itemsize) for name, dtype in planes)
+
+
+@dataclass(frozen=True)
+class _DenseCells(OpensOnce):
+    """One band of `_read_dense_cells`: rows ``[r0, r1)`` of the grid's ``columns``, read
+    once through the Association Reader (`inspect`, every plane a cross read of the
+    band's chunks), and each column's present cells (`present`) spilled, a file a plane."""
+
+    component: str
+    encoding: StoreEncoding
+    columns: np.ndarray
+    directory: str
+
+    def band(self, r0: int, r1: int) -> tuple[np.ndarray, str, str]:
+        grid = self.opened(self._open)
+        found = grid.inspect(Cells.cross(np.arange(r0, r1, dtype=np.int64), self.columns),
+                             expect_spaces=grid.spaces)
+        shape = (len(self.columns), r1 - r0)
+        z, se = np.asarray(found.z).reshape(shape), np.asarray(found.se).reshape(shape)
+        if not np.array_equal(np.asarray(found.variant_index).reshape(shape)[:, 0],
+                              np.full(len(self.columns), r0)):
+            raise RuntimeError(f"{self.component}: rows {r0}-{r1} were not read column-major")
+        held = present_cells(z, se)
+        _, rows = np.nonzero(held)  # column-major: each column's rows, ascending
+        for name, values in (("rows", (rows + r0).astype(np.uint32)), ("z", z[held]),
+                             ("se", se[held])):
+            path = Path(self.directory) / f"{r0}.{name}"
+            values.tofile(path.with_name(path.name + ".tmp"))
+            path.with_name(path.name + ".tmp").replace(path)
+        counts: np.ndarray = held.sum(axis=1).astype(np.int64)
+        return counts, z.dtype.str, se.dtype.str
+
+    def _open(self) -> DenseGridReader:
+        store = open_store(Path(self.component))
+        return DenseGridReader.open(store.arrays(mode="r"), self.encoding,
+                                    source=f"Dense grid {self.component}")
+
+
+def _read_dense_cells(
+    sink: DenseSink, columns: Sequence[int], spill_dir: Path, n_workers: int
+) -> _SpilledCells:
+    """The stored cells of the grid's ``columns``, read in one banded pass across
+    ``n_workers`` forked workers (`store.banded_pass`, #599) and spilled under
+    ``spill_dir``: every chunk the columns share read once, never once per Analysis.
+    On OGS-00011 at 32 workers, the 1,558 columns read for N took one 293 s pass reading
+    127 GiB, at 54 GiB peak PSS, where the 955 flagged Analyses read one by one would take
+    about 1,340 s and 7.0 TiB (64 of them: 90 s, 482 GiB), and an Analysis reads its cells
+    back in about 1 s. On disk, 12 bytes a present cell (its row, its `float32` z and SE):
+    138 GB there, removed with the run's spill."""
+    if sink.n_rows >= 2**32:
+        raise SampleSizeRepairRefusal(f"{sink.component}: {sink.n_rows} rows spill as uint32")
+    wanted = np.asarray(sorted(columns), dtype=np.int64)
+    spill_dir.mkdir(parents=True, exist_ok=True)
+    z = open_store(sink.component).arrays(mode="r")["z"]
+    bands = grid_bands(sink.n_rows, len(wanted), inner_chunk_of(z)[0]) if len(wanted) else []
+    work = _DenseCells(str(sink.component), sink.encoding, wanted, str(spill_dir))
+    height = max((r1 - r0 for r0, r1 in bands), default=0)
+    results = list(banded_pass(work, bands, n_workers, what="the repair's stored Dense cells",
+                               band_bytes=BYTES_PER_CELL * height * len(wanted),
+                               result_bytes=8 * len(wanted)))
+    dtypes = {(z, se) for _, z, se in results} or {("<f4", "<f4")}
+    if len(dtypes) != 1:
+        raise RuntimeError(f"{sink.component}: bands decoded z and SE as {sorted(dtypes)}")
+    held = np.asarray([counts for counts, _, _ in results],
+                      dtype=np.int64).reshape(len(bands), len(wanted))
+    return _SpilledCells(spill_dir, wanted, tuple(bands), held, dtypes.pop())
 
 
 def _declare_n_grid(manifest_path: Path, flagged: Sequence[int]) -> None:
@@ -480,6 +613,11 @@ class HybridSink:
 
     def encodings(self) -> tuple[StoreEncoding, ...]:
         return (self.dense.encoding, self.root_encoding)
+
+    def read_cells(self, columns: Sequence[int], spill_dir: Path, n_workers: int) -> HybridSink:
+        """Its Dense Component's cells read once (`DenseSink.read_cells`); an Analysis's
+        Overflow cells, one run of the CSR each, are read with it (`stored`)."""
+        return replace(self, dense=self.dense.read_cells(columns, spill_dir, n_workers))
 
     def stored(self, analysis_index: int) -> StoredCells:
         dense = self.dense.stored(analysis_index)
@@ -516,15 +654,16 @@ class HybridSink:
         np.savez(tmp, place=places[OVERFLOW], whole=whole[OVERFLOW])
         tmp.replace(path)
 
-    def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
+    def write(self, staged: Path, flagged: Sequence[int], spill_dir: Path,
+              n_workers: int = 1) -> None:
         """#586's writers, as `build-hybrid` calls them: the Dense Component's grid, the
-        Overflow's plane and its by-variant copy rebuilt from it, and each component's
-        half of the plan (`component_encodings`)."""
+        Overflow's plane and its by-variant copy rebuilt from it on ``n_workers``, and each
+        component's half of the plan (`component_encodings`)."""
         if not flagged:
             return
         dense = staged / self.dense.component.relative_to(self.release)
         self.dense.write_grid(dense, flagged, spill_dir)
-        _write_overflow_plane(staged, flagged, spill_dir)
+        _write_overflow_plane(staged, flagged, spill_dir, n_workers)
         dense_plan, root_plan = component_encodings(self.root_encoding, flagged)
         _set_encoding(dense / "manifest.json", dense_plan)
         _set_encoding(staged / "manifest.json", root_plan)
@@ -561,15 +700,19 @@ class _OverflowCodes(Mapping[int, np.ndarray]):
         return len(self._flagged)
 
 
-def _write_overflow_plane(staged: Path, flagged: Sequence[int], spill_dir: Path) -> None:
+def _write_overflow_plane(
+    staged: Path, flagged: Sequence[int], spill_dir: Path, n_workers: int = 1
+) -> None:
     """The Overflow's `n` plane (`write_sample_size_plane`), then its by-variant copy
-    rebuilt from it (`build_variant_index`), as `build-hybrid` writes them."""
+    rebuilt from it (`build_variant_index`, on ``n_workers``), as `build-hybrid` writes
+    them."""
     root = open_group_for_write(staged / RAGGED_ZARR_PATH, "a")
     offsets = np.asarray(root["offsets"][:], dtype=np.int64)
     write_sample_size_plane(root, offsets, _OverflowCodes(spill_dir, flagged, offsets))
     n_axis = component_n_axis(staged)
     shutil.rmtree(staged / RAGGED_ZARR_PATH / BY_VARIANT_GROUP)
-    build_variant_index(staged, n_axis=n_axis, spill_dir=spill_dir / "by-variant")
+    build_variant_index(staged, n_axis=n_axis, spill_dir=spill_dir / "by-variant",
+                        n_workers=n_workers)
 
 
 def _set_encoding(manifest_path: Path, plan: StoreEncoding) -> None:
@@ -578,11 +721,26 @@ def _set_encoding(manifest_path: Path, plan: StoreEncoding) -> None:
     manifest_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _overflow_cells(release: Path, encoding: StoreEncoding, analysis_index: int) -> StoredCells:
-    """One Analysis's present Overflow rows: each one's CSR position is its place."""
+#: Each process's Overflow reader, by its pid and release: opened once a process, never
+#: once an Analysis, and a forked worker's never its parent's.
+_OVERFLOW_READERS: dict[tuple[int, str], Any] = {}
+
+
+def _overflow_reader(release: Path, encoding: StoreEncoding) -> Any:
     from ogquery.associations.csr import CsrReader
 
-    reader = CsrReader.open(release, encoding, source=f"Overflow of {release}")
+    key = (os.getpid(), str(release))
+    if key not in _OVERFLOW_READERS:
+        _OVERFLOW_READERS[key] = CsrReader.open(release, encoding,
+                                                source=f"Overflow of {release}")
+    return _OVERFLOW_READERS[key]
+
+
+def _overflow_cells(release: Path, encoding: StoreEncoding, analysis_index: int) -> StoredCells:
+    """One Analysis's present Overflow rows, its one run of the CSR (the Overflow is held
+    Analysis by Analysis, so its chunks are shared only at a run's two ends): each one's
+    CSR position is its place."""
+    reader = _overflow_reader(release, encoding)
     found = reader.inspect(Cells.analysis(analysis_index), expect_spaces=reader.spaces)
     z, se = np.asarray(found.z, np.float64), np.asarray(found.se, np.float64)
     held = np.flatnonzero(present_cells(z, se))
@@ -801,25 +959,69 @@ class _Context:
     spill_dir: Path
 
 
+def _reader(context: _Context, row: ManifestRow) -> tuple[Gate, SourceReader]:
+    """The Analysis's source reader, under its Admission's gate, as the build opened it."""
+    gate = Gate(context.rules[row.trait_id].judging_positions_on(row.source_assembly))
+    return gate, open_analysis_reader(row.source, gate, flags_unplaced=True)
+
+
+def _reads_n(context: _Context, index: int) -> bool:
+    """Whether the Analysis's source is read for its N (`_repair_analysis`): its manifest
+    does not opt its column out, and its reader names one. Only these Analyses' stored
+    cells are read (`SampleSizeSink.read_cells`)."""
+    row = context.rows[index]
+    return not row.sample_size_exclusion_reason and (
+        _reader(context, row)[1].sample_size_column is not None)
+
+
 def _repair_analysis(context: _Context, index: int) -> AnalysisRepair:
     started = time.perf_counter()
     row = context.rows[index]
     if row.sample_size_exclusion_reason:
         return AnalysisRepair(row.trait_id, index, "excluded")
-    rules = context.rules[row.trait_id].judging_positions_on(row.source_assembly)
-    gate = Gate(rules)
-    reader = open_analysis_reader(row.source, gate, flags_unplaced=True)
+    gate, reader = _reader(context, row)
     if reader.sample_size_column is None:
         return AnalysisRepair(row.trait_id, index, "no_n_column")
     read = ReadOnce(reader, context.spill_dir / f"{index}.batches")
     try:
         if not read.raw_varies:
+            _judge_constant(context, row, read)
             return AnalysisRepair(row.trait_id, index, "raw_constant", rows_read=read.n_rows)
         matched = _matched(context, row, index, read, gate)
     finally:
         read.close()
     outcome = _judged(context, row, index, matched)
     return replace(outcome, rows_read=read.n_rows, seconds=time.perf_counter() - started)
+
+
+def _judge_constant(context: _Context, row: ManifestRow, read: ReadOnce) -> None:
+    """A source whose every row holds one N, judged as the builder judges the N its cells
+    store, every one of them that one N (`judge_sample_sizes`): below 1, or under 1% of
+    the Analysis's `sample_size`, it refuses the repair as it refuses a build. A column
+    the manifest says is no sample size never reaches here (`excluded`); one no row
+    reports an N in holds none to judge, as in the build."""
+    if read.raw_constant is None:
+        return
+    others = len(context.sink.encodings()) - 1
+    stored = [StoredSampleSizes(np.zeros(1, np.int64), np.array([read.raw_constant])),
+              *[StoredSampleSizes.none()] * others]
+    _judge(row, {0: stored}, read.sample_size_column,
+           [[f"(each of its {read.n_rows})"], *[[]] * others])
+
+
+def _judge(
+    row: ManifestRow, stored: Mapping[int, Sequence[StoredSampleSizes]], column: str | None,
+    keys: Sequence[Sequence[str]],
+) -> Any:
+    """`judge_sample_sizes` of one Analysis, its refusal the repair's: nothing is written
+    and the command exits 1, naming the Analysis and the row as a build would."""
+    try:
+        return judge_sample_sizes(
+            stored, [manifest_row_to_analysis(row)],
+            {row.trait_id: SampleSizeSource(row.file_path, column, "")}, keys,
+        )
+    except ValueError as refusal:
+        raise SampleSizeRepairRefusal(f"{refusal}; nothing was swapped") from refusal
 
 
 @dataclass(frozen=True)
@@ -1039,11 +1241,8 @@ def _judged(context: _Context, row: ManifestRow, index: int, matched: _Matched) 
         rows_matched=len(rows), rows_unmatched=matched.rows_disagreeing, cells_unreached=0,
     )
     parts = _component_sizes(matched, rows, len(context.sink.encodings()))
-    judged = judge_sample_sizes(
-        {0: [part.sizes for part in parts]}, [manifest_row_to_analysis(row)],
-        {row.trait_id: SampleSizeSource(row.file_path, matched.column, "")},
-        [part.names for part in parts],
-    )
+    judged = _judge(row, {0: [part.sizes for part in parts]}, matched.column,
+                    [part.names for part in parts])
     if not judged.flagged:
         return found
     context.sink.spill(
@@ -1175,15 +1374,24 @@ def _run(
             assert cpra is not None and naming is not None
             _require_recorded_inputs(release, inputs, cpra, naming)
             context = _context(release, inputs, cpra, spill_dir)
-            outcomes = list(ordered_map(
-                _repair_analysis, _selected(context, analyses), n_workers, shared=context,
-            ))
+            selected = _selected(context, analyses)
+            context = _with_cells_read(context, selected, n_workers)
+            outcomes = list(ordered_map(_repair_analysis, selected, n_workers, shared=context))
         if mode.prove_only:
             return RepairRun(str(release.path), str(swap.release), 0.0, None, outcomes,
                              peak_rss_bytes=_peak_rss())
-        return _publish(release, swap, outcomes, context, inputs, mode)
+        return _publish(release, swap, outcomes, context, inputs, mode, n_workers)
     finally:
         shutil.rmtree(spill_dir, ignore_errors=True)
+
+
+def _with_cells_read(context: _Context, selected: list[int], n_workers: int) -> _Context:
+    """``context``, its sink holding the stored cells of every selected Analysis whose
+    source is read for its N (`_reads_n`), read once in one banded pass (#599)."""
+    reads = list(ordered_map(_reads_n, selected, n_workers, shared=context))
+    columns = [index for index, read in zip(selected, reads, strict=True) if read]
+    sink = context.sink.read_cells(columns, context.spill_dir / "cells", n_workers)
+    return replace(context, sink=sink)
 
 
 def _context(
@@ -1223,15 +1431,15 @@ def _staged_copy(release: Path, staged: Path) -> _Copied:
 
 def _publish(
     release: OpenGWASDBStore, swap: ReleaseSwap, outcomes: list[AnalysisRepair],
-    context: _Context, inputs: RepairInputs, mode: _Mode,
+    context: _Context, inputs: RepairInputs, mode: _Mode, n_workers: int,
 ) -> RepairRun:
-    """Stage the copy, write it, stamp it, hold it to what the repair writes, and swap
-    or publish it."""
+    """Stage the copy, write it on ``n_workers``, stamp it, hold it to what the repair
+    writes, and swap or publish it."""
     flagged = [o.analysis_index for o in outcomes if o.flagged]
     copied = _staged_copy(release.path, swap.staged)
     try:
         before = _inventory(swap.staged)
-        context.sink.write(swap.staged, flagged, context.spill_dir)
+        context.sink.write(swap.staged, flagged, context.spill_dir, n_workers)
         release_id = _stamp(release, swap.staged, outcomes, context, inputs)
         _require_only_written(swap.staged, before, context.sink.writes())
     except Exception:

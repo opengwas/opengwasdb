@@ -2717,7 +2717,9 @@ def build_dense_rho_command(
     min_nulls: int = typer.Option(
         DEFAULT_RHO_MIN_NULLS, help="Minimum shared null-variant support; NaN below this"
     ),
-    n_workers: int = typer.Option(1, help="Process pool size for the per-pair MLE"),
+    n_workers: int = typer.Option(
+        1, help="Process pool size for the banded read of the grid and the per-pair MLE"
+    ),
 ) -> None:
     """Build (or rebuild) the pairwise Rho Matrix for a Dense store, or for a Hybrid
     release's Dense Component: give the Hybrid release, not its `dense/` directory."""

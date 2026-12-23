@@ -89,9 +89,9 @@ release; the Dense Component is refused with the release's name, judged by where
 path resolves (a symlink or `dense/data.zarr/..` is refused as `dense/` is), so a
 component's matrix is never built without the record below. A Ragged release has none:
 Rho from shared nulls may not be meaningful on sparse, mostly cis data (owner, 25 Nov
-2026). The builder reads observed Z through the Association Reader on both layouts, so
-an imputed cell is never observed and a Reference-Completed grid without its mask is
-refused, as every reader refuses it.
+2026). The builder classes and decodes observed Z as the Association Reader does (its
+`states` and codec) on both layouts, so an imputed cell is never observed and a
+Reference-Completed grid without its mask is refused, as every reader refuses it.
 
 An Analysis with no observed association in the Dense Component (an Overflow-only
 Analysis) has NaN Rho with every partner, as does a pair below `min_nulls`. The two must
@@ -99,10 +99,12 @@ not be confused, so the builder records exactly the first as the group attribute
 `overflow_only`, and a Rho query naming one raises `OverflowOnlyAnalysisError` rather
 than answer NaN. Membership is a fact of the Store, not of null support: an Analysis
 observed only at rows thinning drops has no support and is not Overflow-only, so the
-builder finds members from the association read itself (the thinned rows, read in
-batches under the same decoded-band budget, then the rest of the grid in `band_limits`
-bands for the Analyses not yet seen; nothing more when every Analysis is observed at a
-thinned row), and `rho.overflow_only` recomputes the set from validation's association
+builder finds members from the association read itself: since #599 (23 Dec 2026) one
+banded pass over the grid's `z` plane and its mask on the build's workers
+(`store.banded_pass`) gives every Analysis's presence and the thinned rows' Z, whose
+sufficient statistics the driver sums a few thousand rows at a time, bit for bit the
+whole matrix's where `z` is fixed-point at a power-of-two scale, the default (OGS-00011's spliced grid: 458 s at 32 workers, from 1,864 s, the same
+matrix to the byte); SE and EAF are not read. `rho.overflow_only` recomputes the set from validation's association
 scan and requires the record to equal it; on a standalone Dense release, which records
 none, it counts no cells. The packed triangle
 keeps its slots for Overflow-only Analyses, unchanged from a Dense release's format.

@@ -200,6 +200,10 @@ class StoreInput:
     #: The Analyses production's completion leaves Observed-Only by name, with reasons
     #: (`not_imputed.impute_set`, `--not-imputed`); none named, the ancestry filter alone.
     not_imputed: Mapping[str, str] = field(default_factory=dict)
+    #: Where the panel's verified digest is kept between commands (`VerifiedDigests`, #599):
+    #: a command whose panel stands as it was hashed reads no file of it to hash it again.
+    #: None hashes the panel whole, every time.
+    panel_digests: Path | None = None
 
 
 @dataclass
@@ -1364,7 +1368,7 @@ def open_harness(
         if genome is None:
             raise ValueError(f"{root}: the harness reads 0.4.0 releases only")
         bound = bound_cpra_panel(store.ld_dir, store.ancestry, genome.handle,
-                                 defer_contracts=True)
+                                 defer_contracts=True, verified=store.panel_digests)
         stack.enter_context(bound_panel_inputs(bound.inputs))
         blocks = PanelBlocks(store, genome, bound)
         # The gate's block contracts, checked across the workers as each chromosome is
@@ -3389,23 +3393,36 @@ def engine_revision() -> str:
 EXCLUDED_REASON = "its n column counts studies, not samples (protocol §5)"
 
 
-def _store_input(label: str, paths: Mapping[str, Any], rule: StoreProtocol) -> StoreInput:
+def _store_input(label: str, paths: Mapping[str, Any], rule: StoreProtocol,
+                 panel_digests: Path | None = None) -> StoreInput:
     """A Store's input: its paths as given, its model as the protocol fixes it, and the
-    protocol's exclusions named not imputed, as the production completion names them."""
+    protocol's exclusions named not imputed, as the production completion names them; its
+    panel's verified digest kept in ``panel_digests``."""
     return StoreInput(label, Path(paths["root"]), Path(paths["ld_dir"]), rule.ancestry,
                       Path(paths["byte_genome"]), rule.max_components, rule.min_cor,
-                      rule.thresh, dict.fromkeys(sorted(rule.exclude), EXCLUDED_REASON))
+                      rule.thresh, dict.fromkeys(sorted(rule.exclude), EXCLUDED_REASON),
+                      panel_digests)
+
+
+def _panel_digests(args: argparse.Namespace) -> Path:
+    """Where a command keeps its panels' verified digests: ``--panel-digests``, or
+    ``panel-digests`` beside its ``--out``, so the commands of one run, written together,
+    hash each panel once between them."""
+    chosen = args.panel_digests or args.out.parent / "panel-digests"
+    return Path(os.path.abspath(chosen))
 
 
 @contextmanager
 def _verified(
-    entry: Mapping[str, Any], protocol: Protocol, workers: int = 1
+    entry: Mapping[str, Any], protocol: Protocol, workers: int = 1,
+    panel_digests: Path | None = None,
 ) -> Iterator[Harness]:
     """A plan's Store opened and verified against the plan (`verify_store`), its passes
-    (the redrawn peaks, the content hashes) split over ``workers``."""
+    (the redrawn peaks, the content hashes) split over ``workers``, its panel's verified
+    digest kept in ``panel_digests``."""
     label = entry["label"]
     rule = protocol.stores[label]
-    with open_harness(_store_input(label, entry, rule), planned=entry,
+    with open_harness(_store_input(label, entry, rule, panel_digests), planned=entry,
                       derive=False, workers=workers) as harness:
         # The redraw's peaks keep the Z of the blocks the plan fits, for their fits.
         blocks = entry["blocks"]
@@ -3452,7 +3469,8 @@ def evaluate_stores(
 
 
 def evaluate_planned_store(
-    entry: Mapping[str, Any], protocol: Protocol, engine_rev: str, workers: int = 1
+    entry: Mapping[str, Any], protocol: Protocol, engine_rev: str, workers: int = 1,
+    panel_digests: Path | None = None,
 ) -> dict[str, Any]:
     """One Store of a plan, opened and verified against it (`_verified`) and evaluated
     (`evaluate_store`): the job `evaluate_stores` runs in each Store's own process. That
@@ -3460,20 +3478,20 @@ def evaluate_planned_store(
     is opened, unless it runs at the plan's ``engine_rev``: a checkout, commit or re-lock
     since the parent's check would otherwise evaluate it with other code."""
     _require_revision(entry, engine_rev)
-    with _verified(entry, protocol, workers) as harness:
+    with _verified(entry, protocol, workers, panel_digests) as harness:
         return evaluate_store(harness, entry, protocol.tolerances, seed=protocol.seed,
                               inputs_approved=True, extension_blocks=protocol.extension_blocks)
 
 
 def zscale_planned_store(
     entry: Mapping[str, Any], protocol: Protocol, engine_rev: str, scales: Sequence[float],
-    workers: int = 1,
+    workers: int = 1, panel_digests: Path | None = None,
 ) -> dict[str, Any]:
     """One Store of a plan, opened and verified against it (`_verified`), its z-scale
     sensitivity at ``scales`` (`gate_sensitivity`): the job `evaluate_stores` runs in each
     Store's own process for `zscale`, refused as `evaluate_planned_store` refuses one."""
     _require_revision(entry, engine_rev)
-    with _verified(entry, protocol, workers) as harness:
+    with _verified(entry, protocol, workers, panel_digests) as harness:
         return gate_sensitivity(harness, entry["analyses"], entry["blocks"]["R"], scales)
 
 
@@ -3499,7 +3517,8 @@ def _evaluate(
         partial({**body, "tolerances": tol.to_dict(), **bound})
 
     job = functools.partial(evaluate_planned_store, protocol=protocol,
-                            engine_rev=plan["engine_rev"], workers=_workers(args))
+                            engine_rev=plan["engine_rev"], workers=_workers(args),
+                            panel_digests=_panel_digests(args))
     out = evaluate_stores(plan["stores"], job, protocol.store_hours, written)
     return {**out, "tolerances": tol.to_dict(), **bound}
 
@@ -3529,7 +3548,7 @@ def _zscale(
 
     job = functools.partial(zscale_planned_store, protocol=protocol,
                             engine_rev=plan["engine_rev"], scales=scales,
-                            workers=_workers(args))
+                            workers=_workers(args), panel_digests=_panel_digests(args))
     return {**head, **evaluate_stores(plan["stores"], job, protocol.store_hours, written)}
 
 
@@ -3577,7 +3596,8 @@ def _replay_inputs(args: argparse.Namespace, protocol: Protocol,
     require_frozen(record, protocol)
     guard(_replay_declared(args.store, record))
     record["digests"] = replay_digests(record)
-    with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
+    with open_harness(_store_input(label, record, protocol.stores[label],
+                                   _panel_digests(args))) as harness:
         record["panel_digest"] = harness.bound.opened.digest
     return {"replay_inputs": record}
 
@@ -3639,7 +3659,8 @@ def _replay(args: argparse.Namespace, protocol: Protocol,
     out["probe"] = probe_refits(Path(record["probe"]), Path(record["refit"]),
                                 record["reference_n"], record["weight_n"], record["scales"])
     label = record["label"]
-    with open_harness(_store_input(label, record, protocol.stores[label])) as harness:
+    with open_harness(_store_input(label, record, protocol.stores[label],
+                                   _panel_digests(args))) as harness:
         if harness.bound.opened.digest != record["panel_digest"]:
             raise PlanRefused(f"{label}: the panel is not the one approved for the replay")
         harness.min_eligible = protocol.min_eligible
@@ -3666,7 +3687,8 @@ def _plan(args: argparse.Namespace, protocol: Protocol,
     for paths in given["stores"]:
         label = paths["label"]
         rule = protocol.stores[label]
-        with open_harness(_store_input(label, paths, rule), workers=_workers(args)) as harness:
+        with open_harness(_store_input(label, paths, rule, _panel_digests(args)),
+                          workers=_workers(args)) as harness:
             stores.append(make_plan_store(harness, rule, protocol, _store_no(protocol, label)))
     return {
         "protocol": {"name": protocol.name, "document_sha256": protocol.document_sha256},
@@ -3733,6 +3755,18 @@ def check_destination(out: Path, inputs: DeclaredInputs) -> None:
     if not os.access(out.parent, os.W_OK | os.X_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out.parent))
     _refuse_unwritable(out)
+
+
+def refuse_within_inputs(path: Path, inputs: DeclaredInputs, flag: str) -> None:
+    """Refuse (`PlanRefused`) a directory the run writes to, ``path``, that lies, resolved,
+    within one of ``inputs``' trees or is one of its files: a run never writes into what it
+    reads (protocol §10)."""
+    end = path.resolve()
+    if end in {f.resolve() for f in inputs.files}:
+        raise PlanRefused(f"{flag} {path} is an input of this run ({end})")
+    for tree in inputs.trees:
+        if end.is_relative_to(tree.resolve()):
+            raise PlanRefused(f"{flag} {path} lies within an input of this run ({tree})")
 
 
 #: The links one path resolution follows before ``ELOOP`` (Linux's ``MAXSYMLINKS``).
@@ -3853,6 +3887,10 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
     run_replay.add_argument("--inputs-sha256", required=True)
     for p in sub.choices.values():
         p.add_argument("--out", type=Path, required=True)
+        p.add_argument("--panel-digests", type=Path,
+                       help="where each panel's verified digest is kept between commands, "
+                            "reused while its files stand as they were hashed (default: "
+                            "panel-digests beside --out)")
     args = ap.parse_args(argv)
     started = datetime.now(UTC)
     # The revision the run is held to, fixed as it starts: the plan or inputs are checked
@@ -3867,6 +3905,7 @@ def main(argv: Sequence[str] | None = None, protocol: Protocol = PROTOCOL_595) -
 
     def guard(inputs: DeclaredInputs) -> None:
         check_destination(args.out, inputs)
+        refuse_within_inputs(_panel_digests(args), inputs, "--panel-digests")
         declared.append(inputs)
 
     def write(body: dict[str, Any]) -> None:
