@@ -871,7 +871,7 @@ def test_the_answer_proof_walks_each_pair_in_lockstep_and_answers_as_one_process
 
     monkeypatch.setattr(query_digests, "projected_answers", walked)
     # A fixture's question set is small: two fit whatever the host holds (`pool_workers`).
-    monkeypatch.setattr(splice_proof, "PAIR_BYTES", 2**20)
+    monkeypatch.setattr(splice_proof, "PAIR_BYTES", {"source": 2**20, "added": 2**20})
     assert splice_proof._answer_proof(plan, replaced["path"], identity, 4) == serial
     assert gc.get_freeze_count() == 0
     assert not [entry.read_text() for entry in encoded.iterdir()], "a walk encoded a dict"
@@ -997,7 +997,25 @@ def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
     assert plan.add is not None
     plan = replace(plan, source=copies["source"],
                    add=replace(plan.add, path=copies["increment"]))
-    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
+    # The answer walks run beside the cell proof where memory holds both (#599 round 7:
+    # ~18 min of cells, then the walks, on OGS-00011): the two meet as the cells begin.
+    import threading
+
+    beside = threading.Barrier(2, timeout=30)
+    cells = splice_proof.prove_cells
+
+    def answered(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], list[str]]:
+        beside.wait()
+        return {}, []
+
+    def proved(*args: Any) -> Any:
+        beside.wait()
+        return cells(*args)
+
+    monkeypatch.setattr(splice_proof, "_answer_proof", answered)
+    monkeypatch.setattr(splice_proof, "prove_cells", proved)
+    monkeypatch.setattr(splice_proof, "PAIR_BYTES", {"source": 2**20, "added": 2**20})
+    monkeypatch.setattr(splice_proof, "CELL_PROOF_WORKER_BYTES", 2**20)
     monkeypatch.setattr(splice_proof, "_prove_names", lambda *_args: iter(()))
     monkeypatch.setattr(splice_proof, "_prove_rho", lambda *_args: iter(()))
     monkeypatch.setattr(banding, "DECODED_BAND_BYTES", banding.BYTES_PER_CELL * 7 * 100)

@@ -67,27 +67,29 @@ def prove_splice(
     raises `SpliceProofError` naming every difference of them all. `identity` is the
     spliced release's, as splice minted it. The cell proof's Dense part is one banded pass
     over the three releases' grids, and its Overflow part one over spans of segments, each
-    on ``n_workers`` (`splice_cells`, `splice_overflow`, #599). Returns the counts."""
+    on ``n_workers`` (`splice_cells`, `splice_overflow`, #599). The answer proof runs beside
+    the rest where memory holds both (`_answers_begun`). Returns the counts."""
     with _step("the shared axis"):
         _require_axis(plan, staged, identity)
-    with _step("names and admission"):
-        found = list(_prove_names(plan, staged))
-        found.extend(_prove_admission(plan, staged))
-    with _step("the Dense cell proof"):
-        dense = prove_cells(plan, staged, n_workers)
-    with _step("the Overflow cell proof"):
-        overflow = prove_overflow_cells(plan, staged, spliced_spaces(identity), n_workers)
-    found.extend(dense.kept)
-    found.extend(overflow.kept)
-    if plan.add is not None:
-        found.extend(dense.added)
-        found.extend(overflow.added)
-        found.extend(overflow.eaf)
-    with _step("Rho and the dropped and pruned probes"):
-        found.extend(_prove_rho(plan, staged))
-        found.extend(_probe_dropped_and_pruned(plan, staged))
-    with _step("the answer proof"):
-        answers, differences = _answer_proof(plan, staged, identity, n_workers)
+    with _answers_begun(plan, staged, identity, n_workers) as answered:
+        with _step("names and admission"):
+            found = list(_prove_names(plan, staged))
+            found.extend(_prove_admission(plan, staged))
+        with _step("the Dense cell proof"):
+            dense = prove_cells(plan, staged, n_workers)
+        with _step("the Overflow cell proof"):
+            overflow = prove_overflow_cells(plan, staged, spliced_spaces(identity), n_workers)
+        found.extend(dense.kept)
+        found.extend(overflow.kept)
+        if plan.add is not None:
+            found.extend(dense.added)
+            found.extend(overflow.added)
+            found.extend(overflow.eaf)
+        with _step("Rho and the dropped and pruned probes"):
+            found.extend(_prove_rho(plan, staged))
+            found.extend(_probe_dropped_and_pruned(plan, staged))
+        with _step("the answer proof, after the rest"):
+            answers, differences = answered()
     found.extend(differences)
     _refuse_differences(found)
     return {
@@ -98,6 +100,57 @@ def prove_splice(
         "pruned_variants_absent": len(plan.removed_alids),
         "answer_proof": answers,
     }
+
+
+@contextmanager
+def _answers_begun(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+                   n_workers: int) -> Iterator[Callable[[], Judged]]:
+    """The answer proof (`_answer_proof`), begun now on a thread of its own where the budget
+    holds its question sets beside the cell proof (`CELL_PROOF_WORKER_BYTES` a worker), so
+    the cells are proved while the walks run (#599 round 7: on OGS-00011, ~18 min of cells
+    before ~73 min of walks); where it does not, begun when its verdict is asked for. Yields
+    what waits for that verdict. Its pairs' pool forks on that thread, which outlives it
+    (`fork_pool`). A failure of the rest waits for the walks to end before it is raised."""
+    from opengwasdb.encoding.memory import (
+        available_memory_bytes,
+        memory_budget_bytes,
+        resident_bytes,
+        worker_bytes,
+    )
+
+    kinds = _kinds(plan)
+    beside = n_workers * CELL_PROOF_WORKER_BYTES
+    budget = memory_budget_bytes(available_memory_bytes())
+    room = None if budget is None else budget - resident_bytes() - beside
+    if room is None or room < worker_bytes(min(PAIR_BYTES[kind] for kind in kinds)):
+        log.info("the answer proof follows the cell proof: %s MiB of the budget is left "
+                 "beside the cells' %d MiB", "no" if room is None else room >> 20,
+                 beside >> 20)
+        yield lambda: _answer_proof(plan, staged, identity, n_workers)
+        return
+    verdict: list[tuple[Judged | None, BaseException | None]] = []
+
+    def run() -> None:
+        try:
+            verdict.append((_answer_proof(plan, staged, identity, n_workers, beside), None))
+        except BaseException as error:  # raised again where the verdict is asked for
+            verdict.append((None, error))
+
+    thread = threading.Thread(target=run, name="answer proof", daemon=True)
+    thread.start()
+
+    def answered() -> Judged:
+        thread.join()
+        found, error = verdict[0]
+        if error is not None:
+            raise error
+        assert found is not None
+        return found
+
+    try:
+        yield answered
+    finally:
+        thread.join()
 
 
 @contextmanager
@@ -234,7 +287,8 @@ def _spread_of(alids: list[str]) -> list[str]:
 
 
 def _answer_proof(
-    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int = 1
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int = 1,
+    beside: int = 0,
 ) -> tuple[dict[str, Any], list[str]]:
     """The answer proof (§8b, part 2), on an axis `_require_axis` has held to SOURCE's:
     SOURCE and the spliced release asked SOURCE's question set, each answer projected
@@ -244,8 +298,8 @@ def _answer_proof(
     SOURCE's except at the rows the merge listed, in the state it listed (§7). The Clump
     counts are left to validation. An add's Analyses are asked the Increment's questions
     (`_AddedJudge`), in the same pass. Its counts, and every difference."""
-    kinds = ("source", "added") if plan.add is not None else ("source",)
-    judged = _walk_pairs(plan, staged, identity, kinds, n_workers)
+    kinds = _kinds(plan)
+    judged = _walk_pairs(plan, staged, identity, kinds, n_workers, beside)
     counts, differences = judged["source"]
     if plan.add is not None:
         counts["added"], added = judged["added"]
@@ -254,10 +308,14 @@ def _answer_proof(
     return counts, differences
 
 
-#: What one answer pair holds in its worker at its peak: its question set, built where it
-#: runs, both releases open and one answer of each (`_judge_pair`). Provisional until the
-#: #599 round 5 rehearsal measures it on OGS-00011.
-PAIR_BYTES = 96 * 2**30
+#: What one answer pair holds in its worker at its peak, by question set: its question set,
+#: built where it runs, both releases open, each walk's workers and three answers of each
+#: (`_judge_pair`, `_Ahead`). Provisional until #599 round 7 measures both on OGS-00011.
+PAIR_BYTES = {"source": 96 * 2**30, "added": 96 * 2**30}
+#: What the cell proof (`prove_cells`, `prove_overflow_cells`) holds beside its parent, a
+#: worker: on OGS-00011 at 24 workers its tree's proportional set size rose from the
+#: parent's 16.9 GB to 35.5 GB (#599 round 5), 0.78 GB a worker, here rounded up to 1 GiB.
+CELL_PROOF_WORKER_BYTES = 2**30
 #: What a pair's verdict holds in the parent: its counts and its differences.
 PAIR_RESULT_BYTES = 2**20
 
@@ -265,8 +323,13 @@ PAIR_RESULT_BYTES = 2**20
 Judged = tuple[dict[str, Any], list[str]]
 
 
+def _kinds(plan: SplicePlan) -> tuple[str, ...]:
+    """The question sets the answer proof asks (`_walk_pairs`)."""
+    return ("source", "added") if plan.add is not None else ("source",)
+
+
 def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
-                kinds: tuple[str, ...], n_workers: int) -> dict[str, Judged]:
+                kinds: tuple[str, ...], n_workers: int, beside: int = 0) -> dict[str, Judged]:
     """Each question set of ``kinds`` (``"source"``: SOURCE's, asked of SOURCE and the
     spliced release; ``"added"``: the Increment's, asked of the Increment and the spliced
     release) judged, as `Judged`: the two releases walked in lockstep
@@ -274,9 +337,10 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
     before the next is asked, so a walk holds one answer of each release at a time, never
     its whole answer set (~150 GB a release on OGS-00011, #599 fix round 1). The sets run at
     once, each in its own forked worker, as many as memory holds at `PAIR_BYTES` a set
-    (`pool_workers`); a set's two walks run at once, each on its own thread (`_Ahead`), and
-    each walk's reads on the set's share of ``n_workers``. Nothing but the verdicts comes
-    back to the parent.
+    (`pool_workers`), beside the parent and the ``beside`` bytes it holds for what runs
+    alongside (the cell proof, `_answers_begun`); a set's two walks run at once, each on
+    its own thread (`_Ahead`), and each walk's reads on the set's share of ``n_workers``.
+    Nothing but the verdicts comes back to the parent.
 
     The caller's heap is frozen out of the cyclic collector while the walks run
     (`gc.freeze`), and thawed after: a walk allocates a container per variant, and each
@@ -286,11 +350,13 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
     collection, against 1.1M a second alone (#599 round 5). Frozen objects are still freed
     by their counts."""
     from opengwasdb.build.ordered_pool import ordered_map
-    from opengwasdb.encoding.memory import pool_workers
+    from opengwasdb.encoding.memory import pool_workers, resident_bytes
 
-    at_once = pool_workers(n_workers, PAIR_BYTES, what="the splice's answer walks",
+    at_once = pool_workers(n_workers, max(PAIR_BYTES[kind] for kind in kinds),
+                           what="the splice's answer walks",
                            unit="question set", units=len(kinds),
-                           result_bytes=PAIR_RESULT_BYTES)
+                           result_bytes=PAIR_RESULT_BYTES,
+                           parent_bytes=resident_bytes() + beside)
     shared = (plan, staged, identity, kinds, max(1, n_workers // at_once))
     gc.freeze()
     try:

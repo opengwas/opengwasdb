@@ -822,7 +822,7 @@ def test_a_source_completed_before_587_is_asked_at_the_reference_n_it_applied(
                  if row["sample_size_scope"] == "analysis_level" and row["completed_against"])
     monkeypatch.setattr(splice_proof, "stated_reference_ns",
                         lambda _plan: {**stated, level: 1.0})
-    monkeypatch.setattr(splice_proof, "PAIR_BYTES", 2**20)
+    monkeypatch.setattr(splice_proof, "PAIR_BYTES", {"source": 2**20, "added": 2**20})
     for workers in ("1", "2"):
         args[2], args[-1] = str(source.parent / f"contradicted-{workers}"), workers
         refused = CliRunner().invoke(app, args)
