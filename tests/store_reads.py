@@ -6,9 +6,12 @@ way `test_query_metadata_reads` counts metadata reads.
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -128,6 +131,80 @@ def largest_read(monkeypatch: pytest.MonkeyPatch) -> Iterator[Counter[str]]:
         monkeypatch.setattr(zarr.Array, method, wrapper)
     yield sizes
     monkeypatch.undo()
+
+
+#: The selections that can return one run of rows of a 1-D array.
+_RUNS = ("get_basic_selection", "get_orthogonal_selection")
+
+
+@dataclass(frozen=True)
+class Read:
+    """One selection of one array: the process that made it and the rows it returned
+    (``lo``, ``hi``), or ``None`` for a selection that is not one run of rows."""
+
+    pid: int
+    array: str
+    rows: tuple[int, int] | None
+
+
+@contextmanager
+def reads_in_every_process(monkeypatch: pytest.MonkeyPatch, written: Path) -> Iterator[
+    dict[str, list[Read]]
+]:
+    """Every selection of every array, in this process and in every worker it forks while
+    recording, by the array's store path once recording ends.
+
+    `element_reads` counts in one process, and sums: a worker's reads are lost, and two
+    reads of one window weigh what a read of two windows does. Each read here is a line
+    of ``written``, appended whole, naming its process and the rows it returned, so a
+    window read twice, by any two processes, is two lines.
+    """
+    for method in _SELECTIONS:
+        original = getattr(zarr.Array, method)
+
+        def wrapper(self: zarr.Array, *args: Any, _original: Any = original, **kwargs: Any) -> Any:
+            result = _original(self, *args, **kwargs)
+            selection = args[0] if args else kwargs.get("selection", ...)
+            # zarr 3 sends `array[lo:hi]` through the orthogonal path, `array[i]` the basic
+            rows = _rows(self, selection) if _original.__name__ in _RUNS else None
+            line = f"{os.getpid()}\t{array_key(self)}\t{rows or ''}\n".encode()
+            out = os.open(written, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+            try:
+                os.write(out, line)
+            finally:
+                os.close(out)
+            return result
+
+        monkeypatch.setattr(zarr.Array, method, wrapper)
+    reads: dict[str, list[Read]] = {}
+    yield reads
+    monkeypatch.undo()
+    for line in written.read_text().splitlines() if written.exists() else []:
+        pid, array, rows = line.split("\t")
+        span: tuple[int, int] | None = None
+        if rows:
+            lo, hi = rows.strip("()").split(", ")
+            span = int(lo), int(hi)
+        reads.setdefault(array, []).append(Read(int(pid), array, span))
+
+
+def _rows(array: zarr.Array, selection: Any) -> tuple[int, int] | None:
+    """The run of rows a basic selection of a 1-D array returns, or None."""
+    if array.ndim != 1:
+        return None
+    if isinstance(selection, tuple):
+        if len(selection) != 1:
+            return None if selection else (0, array.shape[0])
+        selection = selection[0]
+    if selection is Ellipsis:
+        return 0, array.shape[0]
+    if isinstance(selection, slice):
+        lo, hi, step = selection.indices(array.shape[0])
+        return (lo, max(lo, hi)) if step == 1 else None
+    if isinstance(selection, (int, np.integer)):
+        at = int(selection) % array.shape[0]
+        return at, at + 1
+    return None
 
 
 def duplicate_chunk_keys(reads: dict[str, list[str]]) -> dict[str, list[str]]:

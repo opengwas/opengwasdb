@@ -228,6 +228,23 @@ class _Run:
         self.scan(scan, i, target)
         return False
 
+    def ride_alone(self, rule: Fold[Any, Any], i: int, target: Target) -> None:
+        """Read the pass a fold about to measure rides, when no fold selected reads it,
+        before the fold's own: a pass of riders alone, on the run's workers, as a
+        check's (`rides`).
+
+        Otherwise the fold's judge would find no part of the pass and read for itself,
+        in the driver: `by_variant.planes` selected alone read every window of the
+        variant-centric index there, 882 on OGS-00011 (#599 round 12).
+        """
+        if rule.ride is None or (rule.ride.scan.name, i) in self.scanned:
+            return
+        scan = rule.ride.scan
+        if any(isinstance(other, Fold) and other.scan is scan and other.name in self.chosen
+               for other in self.rules):
+            return  # a fold selected reads it, in its own order
+        self.scan(scan, i, target)
+
     def settle_waiting(self, scan: Scan[Any], i: int, target: Target) -> None:
         """Judge the checks waiting for `scan`'s pass over target `i`, which is over.
 
@@ -354,6 +371,8 @@ class _Run:
         self.scanned.add((scan.name, i))
         waiting = {rule.name for rule in self.waiting.get((scan.name, i), [])}
         ready, held = self.ready_folds(scan, i, target, waiting)
+        for fold in ready:
+            self.ride_alone(fold, i, target)
         riders = self.board(scan, i, target, waiting=False)
         if not ready and not riders:
             # Nothing to measure, so no block to read; a waiting check reads alone.

@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import multiprocessing
 import os
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -332,8 +333,8 @@ def _windows(
     monkeypatch: pytest.MonkeyPatch, cells: int, readers: Path, index_rows: int | None = None
 ) -> None:
     """Windows of ``cells`` cells of each sequence, and of ``index_rows`` rows of its index
-    where given; each process that reads one is written to ``readers``, one line a window,
-    the index's to ``readers`` beside it, suffixed ``-index``."""
+    where given; each read of one is written to ``readers``, one line a read naming the
+    process and the window, the index's to ``readers`` beside it, suffixed ``-index``."""
     from opengwasdb.validation.rules import by_variant
 
     monkeypatch.setattr(scans, "window_cells", lambda _chunk, _working=None: cells)
@@ -346,11 +347,31 @@ def _windows(
 
 def _recording(read: Callable[[Any, Any], Any], written: Path) -> Callable[[Any, Any], Any]:
     def recorded(split: Any, unit: Any) -> Any:
-        with written.open("a") as out:
-            out.write(f"{os.getpid()}\n")
+        line = f"{os.getpid()}\t{split.describe(unit)}\n".encode()
+        out = os.open(written, os.O_WRONLY | os.O_APPEND | os.O_CREAT)  # one line, whole
+        try:
+            os.write(out, line)
+        finally:
+            os.close(out)
         return read(split, unit)
 
     return recorded
+
+
+def _reads(written: Path) -> list[tuple[int, str]]:
+    """What `_recording` wrote: each read's process and window, in the order written."""
+    lines = written.read_text().splitlines() if written.exists() else []
+    return [(int(pid), window) for pid, window in (line.split("\t", 1) for line in lines)]
+
+
+def _assert_each_window_read_once(serial: list[tuple[int, str]],
+                                  spread: list[tuple[int, str]], what: str) -> None:
+    """No window read twice, by any two processes, and every window one process read
+    read again on the workers; those after the first by a worker."""
+    twice = sorted(w for w, k in Counter(window for _, window in spread).items() if k > 1)
+    assert not twice, f"{what}: read more than once: {twice}"
+    assert {w for _, w in serial} <= {w for _, w in spread}, (what, serial, spread)
+    assert {pid for pid, _ in spread} - {os.getpid()}, f"workers must read the {what}"
 
 
 def assert_the_same_report(store: Path, chosen: Case) -> None:
@@ -360,9 +381,12 @@ def assert_the_same_report(store: Path, chosen: Case) -> None:
     bands = _bands(store, chosen.kind)
     assert bands and min(bands) >= MIN_BANDS, f"each must span {MIN_BANDS} blocks: {bands}"
 
-    serial = _report(store, 1)
     readers = store.parent / "windows"
     indexed = readers.with_name("windows-index")
+    readers.unlink(missing_ok=True)
+    indexed.unlink(missing_ok=True)
+    serial = _report(store, 1)
+    alone = {path: _reads(path) for path in (readers, indexed)}
     readers.unlink(missing_ok=True)
     indexed.unlink(missing_ok=True)
     spread = _report(store, WORKERS)
@@ -370,8 +394,7 @@ def assert_the_same_report(store: Path, chosen: Case) -> None:
     assert _failed(spread) == chosen.fails, spread
     assert spread == serial
     if chosen.kind is Kind.CSR:
-        pids = {int(pid) for pid in readers.read_text().split()}
-        assert pids - {os.getpid()}, "workers must read the windows"
+        _assert_each_window_read_once(alone[readers], _reads(readers), "sequence's windows")
     if chosen.index_rows is not None:
-        pids = [int(pid) for pid in indexed.read_text().split()]
-        assert len(pids) >= MIN_BANDS and set(pids) - {os.getpid()}, "workers read the index"
+        assert len(alone[indexed]) >= MIN_BANDS, alone[indexed]
+        _assert_each_window_read_once(alone[indexed], _reads(indexed), "index's windows")

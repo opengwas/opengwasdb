@@ -14,6 +14,7 @@ read in pages of 64. Every corruption is planted on a copy.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from shutil import copytree as copy_release
 
@@ -21,6 +22,7 @@ import numpy as np
 import pytest
 import zarr
 from eaf_tables import rewrite_primary_table
+from store_reads import Read
 from test_indexed_subsets import _index_group, _root
 from validation_bands import band_rows
 
@@ -182,31 +184,59 @@ _INDEX_RULES = (
     "by_variant.analyses", "by_variant.order", "by_variant.planes", "sample_size.codes",
 )
 
+#: The window the test cuts, in cells of the sequence and rows of its index.
+_TEST_WINDOW = 3
 
+
+@pytest.mark.parametrize("n_workers", [1, 4], ids=["one-process", "four-workers"])
+@pytest.mark.parametrize("rules", [_INDEX_RULES, ("by_variant.planes",)],
+                         ids=["index-folds", "planes-digest-alone"])
 def test_a_sequence_and_its_index_are_read_once_a_window(
-    per_association_n: Path, monkeypatch: pytest.MonkeyPatch
+    per_association_n: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    rules: tuple[str, ...], n_workers: int,
 ) -> None:
     """The index's `analysis_index` is read once by its pass, and `by_variant.planes` takes
     its digest of the index's copied planes in that pass's windows; the sequence's `n` is
     read once a window, the planes digest sharing `sample_size`'s read of it. Before
     #599 round 11 the digest read `analysis_index` again, the index's planes in the
-    driver, and every window of `n` twice."""
-    from store_reads import element_reads, times_read
+    driver, and every window of `n` twice.
+
+    Every read is recorded in the process that made it, by the rows it returned: each
+    plane's reads tile it once, a window a read, and on four workers none after the first
+    is the driver's. With the digest selected alone no fold reads the index, and before #599
+    round 12 its rider-only fallback read every window in the driver."""
+    from store_reads import reads_in_every_process
 
     from opengwasdb.validation.rules import by_variant
 
-    monkeypatch.setattr(by_variant, "_WINDOW", 3)
-    monkeypatch.setattr(scans, "window_cells", lambda _chunk, _working=None: 3)
+    monkeypatch.setattr(by_variant, "_WINDOW", _TEST_WINDOW)
+    monkeypatch.setattr(scans, "window_cells", lambda _chunk, _working=None: _TEST_WINDOW)
     ragged = zarr.open_group(str(per_association_n / "data.zarr" / "ragged"), mode="r")
     index = ragged["by_variant"]
     planes = [name for name in ("n", "imputed", "r2_pred") if name in ragged and name in index]
-    assert "n" in planes and int(ragged["offsets"][-1]) >= 7, "three windows of n, at least"
+    assert "n" in planes and int(ragged["offsets"][-1]) > 2 * _TEST_WINDOW, "three windows"
 
-    with element_reads(monkeypatch) as counts:
-        result = validate_store(per_association_n, rules=_INDEX_RULES)
+    with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
+        result = validate_store(per_association_n, rules=list(rules), n_workers=n_workers)
 
     assert result.failed() == frozenset() and not result.skipped, result.findings
-    reads = {f"by_variant/{name}": times_read(counts, index[name])
-             for name in ("analysis_index", *planes)}
-    reads |= {name: times_read(counts, ragged[name]) for name in planes}
-    assert reads == dict.fromkeys(reads, 1.0), reads
+    arrays = [index[name] for name in ("analysis_index", *planes)] + [ragged[n] for n in planes]
+    for array in arrays:
+        _assert_read_once_a_window(reads.get(str(array.store_path), []), array, n_workers)
+
+
+def _assert_read_once_a_window(reads: list[Read], array: zarr.Array, n_workers: int) -> None:
+    """``array``'s reads, in every process, tile it once, one window a read: none read
+    twice, by any two processes, nor read whole, nor after the first window by the driver
+    when it forked."""
+    name = str(array.store_path)
+    assert reads and all(read.rows is not None for read in reads), (name, reads)
+    spans = sorted(read.rows for read in reads if read.rows is not None)
+    assert spans[0][0] == 0 and spans[-1][1] == array.shape[0], (name, spans)
+    assert all(hi == lo for (_, hi), (lo, _) in zip(spans, spans[1:], strict=False)), (
+        name, spans)
+    assert all(0 < hi - lo <= _TEST_WINDOW for lo, hi in spans), (name, spans)
+    assert len(spans) >= 3, (name, spans)
+    if n_workers > 1:  # a pass reads its first block where it is driven, then forks
+        later = [read for read in reads if read.rows is not None and read.rows[0] > 0]
+        assert all(read.pid != os.getpid() for read in later), (name, reads)
