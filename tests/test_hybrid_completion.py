@@ -1587,6 +1587,25 @@ def test_the_union_sort_keys_each_chromosome_spelling_once(
     assert sorted(calls) == sorted(set(spellings)), "one normalisation a spelling"
     with pytest.raises(UnsupportedChromosome):
         axis.sorted_alids(["1:5:A:G", "99:5:A:G"])
+    # Nor is a row's ALID split, or its key built, one row at a time in Python: the union
+    # sorted OGS-00011's ~50M ALIDs in 318 s that way, most of its planning (#599 fix 2).
+
+    class Unsplit(str):
+        def split(self, *args: Any, **kwargs: Any) -> list[str]:
+            raise AssertionError("an ALID split in Python")
+
+    assert axis.sorted_alids([Unsplit(alid) for alid in alids]) == expected
+    # In axis order, one spelling a chromosome, its rows are runs, each placed once and
+    # each spelling still normalised once.
+    calls.clear()
+    one_each = ("1", "2", "10", "22", "GL000192.1")
+    in_order = [alid for alid in expected if alid.split(":")[0] in one_each]
+    in_order += [f"{alid}T" for alid in in_order]
+    assert [in_order[i] for i in axis.alid_order(axis.alid_text(in_order))] == sorted(
+        in_order, key=axis.alid_sort_key)
+    assert sorted(calls) == sorted(one_each), "one normalisation a spelling"
+    with pytest.raises(ValueError, match="1:5:A"):
+        axis.sorted_alids(["1:5:A:G", "1:5:A"])
 
 
 

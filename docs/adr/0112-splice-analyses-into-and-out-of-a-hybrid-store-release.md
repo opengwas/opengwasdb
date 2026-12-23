@@ -900,18 +900,61 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
    and every comparison takes it from there: the kept planes, the added planes, the mask
    and the kept `n` grid columns. Each grid's EAF exception table is streamed once, in row
    order, by the parent (validation's `TablePages`), and each band is handed its run of
-   it; the decode and the added check look up that run, not the table. A difference is
-   still named by the first cell of each plane in each stored shard of rows. The Overflow
-   part reads windows of whole inner chunks of the spliced rows (a long Analysis split
-   across them) on the same pool: each spliced chunk once, and the SOURCE or Increment
-   rows a window maps to once, a chunk read again only where a window boundary falls
-   inside it (one chunk a window, at most 5% at OGS-00011's 200,000-row chunks and
-   4,000,000-row windows). The per-variant `eaf_baseline` is read once by the parent and
+   it; the decode looks each excepted cell up once in that run, and the added check takes
+   the values the decode resolved, never looking a key up again (a staged OGS-00011 band
+   had resolved its 1,750 keys twice, kept columns included). A difference is still named
+   by the first cell of each plane in each stored shard of rows. The Overflow part reads
+   windows of whole inner chunks of the spliced rows on the same pool. A long Analysis is
+   split across windows, and a window may hold kept rows and added ones both, so no
+   spliced chunk is read by two. A window reads the SOURCE and Increment rows it compares
+   as runs: each Analysis's rows one, those sharing a chunk one. It never reads a chunk
+   that only a dropped Analysis's segment holds, and a window that would decode more than
+   4,000,000 input rows is halved (one OGS-00011 window had decoded 65.0M SOURCE rows
+   across dropped Analyses). A chunk of SOURCE or the Increment that two windows read is
+   read once, by the parent, before the workers fork, and inherited. Measured on OGS-00011
+   at 32 workers (22 Dec 2026, counted per chunk; 245 windows):
+   - the spliced release's 4,408 chunks of each plane, each once (before: the chunk at the
+     first added row twice);
+   - the Increment's 970, each once (before: 1,019 reads, 1.0507 times its stored
+     `variant_index`);
+   - SOURCE's 3,480 chunks that its kept segments touch, each once: 0.7957 times its
+     stored `variant_index` (before: all 4,408, 1.0391 times).
+
+   The Overflow proof took 37.7 s, against 47.4 s for the code before run back to back
+   on the same host. The Dense proof took 12 min 37 s to 15 min 37 s by host load
+   (21 Dec). The per-variant `eaf_baseline` is read once by the parent and
    inherited, the exception tables are streamed as the Dense one is, and the exact-`eaf`
    check of the added rows runs in the windows that read them. Differences are gathered
-   per Analysis and named as before, in the same order. The answer proof's walks (two, or
-   four for an add) each run whole in their own forked worker, at once, as many as memory
-   holds at 43 GB a walk. The `--n-workers` default is every usable CPU.
+   per Analysis and named as before, in the same order. An error a band or a walk raises
+   in a worker reaches the parent as raised: its type, message and attributes (ogquery's
+   `InvalidAssociations` names the variant and Analysis), noted with the band or walk. The answer proof asks each
+   question set (SOURCE's; for an add, the Increment's too) of its two releases in
+   lockstep (`ogquery.digests.projected_answers`): each pair of answers is compared and let
+   go of before the next is asked, so a walk holds one answer of each release, never its
+   whole answer set (on OGS-00011 that was ~78 GB walking and 150 GB handing the answers
+   back, so the walks went one at a time). Each set runs in its own forked worker, building
+   its question set there, both sets at once where memory holds them; a set's two walks
+   run at once, each on its own thread, one answer made ahead of the judge that takes
+   them in lockstep (three of a walk held at most), and each walk's banded reads run on
+   the set's share of `--n-workers`. The answer proof begins as the axis is held, beside
+   the cell proof, where a quarter of `MemAvailable` holds as many sets at once there as
+   after the cells; otherwise after them (#599 round 7). Only
+   the counts and differences come back. The caller's heap and each question set are
+   frozen out of Python's cyclic collector while the walks run (`gc.freeze`): a walk
+   allocates a container per variant, and the collections that triggers traversed the
+   write's whole heap (OGS-00011: 59k variants a second, over 90% of it collecting,
+   against 1.1M a second alone). The added Analyses' `eaf` bound, δ plus ρ, needs
+   every answer's rounding (ρ): each pair is judged within δ plus its own ρ, which is no
+   wider, and only a pair whose `eaf` differs there keeps its two `eaf` arrays, to be
+   judged again within the whole ρ; one pass. A release is asked through its own Indexed
+   Variant Subsets, which the Increment does not carry: those answers come alone and are
+   not the Increment's (§8b). Where the Increment keeps no per-variant N and the spliced
+   release does, each added Analysis's spliced `n` is proved to be its `sample_size`
+   (`analysis_level`) and set aside, as SOURCE's is where every N is dropped. SOURCE
+   completed before #587 is asked at the reference N its completion applied, as the
+   splice fills it (`stated_reference_ns`, ogquery's `reference_ns`), every column
+   compared: ogquery refuses a stated N the release contradicts, and the refusal is the
+   proof's failure. The `--n-workers` default is every usable CPU.
 2. **The answer proof, by projection.** Questions are posed by `analysis_id` and ALID, never
    by index. Each answer is projected before anything is compared:
    - **Projection happens before any truncation.** A question with a limit, such as a global
@@ -1313,17 +1356,28 @@ above left a choice to the code:
   axis is a subset of SOURCE's, in SOURCE's order. `AlidIndex` (§2) is the add's, where
   two axes are merged. The pruned rows are the Overflow rows a dropped Analysis's segment
   holds, less the Dense rows, less every row whose `by_variant` entry names a kept
-  Analysis.
+  Analysis. *(#599)* The plan finds both sets from `variant_index` itself, the rows kept
+  segments hold and the rows dropped ones hold, read once in windows of whole chunks
+  across the run's workers, not row by row from `by_variant`, which holds the same
+  associations by row: on OGS-00011 that lookup held planning for over 20 min, the
+  windows read 881M associations in 4.2 s at 24 workers. The kept rows are the spliced
+  `eaf_baseline`'s held rows too, carried on the plan.
 - **Column surgery keeps the untouched shards.** Where the plane's recorded layout,
   clipped to the new shape, is the staged copy's, the copy is resized in place and only
   the shard columns from the first moved column on are rewritten; the shards before it
   stay the reflinked source's bytes. Otherwise (a release narrower than one inner chunk
   of Analyses) the plane is written whole.
-- **An exact-value table is held once, whole, while it is re-keyed**, since its one shard
-  holds it all: OGS-00011's Dense `eaf` table is 1,160,596,577 entries, about 14 GB. The
-  re-key streams the source table into one preallocated int64 key and float32 value
-  buffer, and writes those buffers without a copy. The §8c rehearsal measures the real
-  peak.
+- **An exact-value table is re-keyed a row band at a time** *(#599; held once, whole,
+  before it)*. Its keys are row-major, so each band of the Dense surgery is handed its run
+  of SOURCE's table, in order, re-keys it with the band's added entries, and the parent
+  appends the band's run to the spliced table's one shard as the bands come back in
+  order, writing the shard index and checksum last (`splice_table.StreamedTable`): the
+  bytes a whole write makes, with no Store-sized buffer. (Before #599 the re-key held
+  OGS-00011's Dense `eaf` table, 1,160,596,577 entries, about 14 GB, in one preallocated
+  buffer, and the planes were carried a column shard at a time in one process.) The
+  surgery writes every plane of a band, kept and added columns together, on forked
+  workers (`splice_dense`), and counts the band's stored cells as it goes, where
+  `_stored_associations` decoded the whole staged `z` again.
 - **Counts restated in the manifests** come from what the release holds after the
   surgery: `analyses.tsv`'s `completion_n_imputed_total` (`n_imputed`,
   `n_imputed_dense`) and `completion_n_missing_total` (`n_missing_off_panel`), the axis

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from functools import partial
 from typing import Any, Protocol, TypeVar
 
 import numpy as np
@@ -127,7 +128,16 @@ def banded_pass(
     )
     items: Iterable[tuple[Any, ...]] = (
         bands if attach is None else ((*band, *attach(*band)) for band in bands))
-    return ordered_map(_run_band, items, workers, shared=work)
+    return ordered_map(partial(_noted_band, what), items, workers, shared=work)
+
+
+def _noted_band(what: str, work: BandWork[R], band: tuple[Any, ...]) -> R:
+    """`_run_band`, an error in it noted with the pass and the band, in a worker as here."""
+    try:
+        return _run_band(work, band)
+    except Exception as error:
+        error.add_note(f"{what}: the band of rows [{band[0]}, {band[1]})")
+        raise
 
 
 def _run_band(work: BandWork[R], band: tuple[Any, ...]) -> R:

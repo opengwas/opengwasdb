@@ -44,6 +44,7 @@ import ctypes
 import logging
 import multiprocessing
 import os
+import pickle
 import signal
 import sys
 import threading
@@ -63,10 +64,12 @@ S = TypeVar("S")
 
 log = logging.getLogger(__name__)
 
-# The value a shared call hands its workers. Set in the parent before the pool
-# forks and cleared when it closes, so a worker reads what the parent held.
+# The value a shared call hands its workers, and the process that shared it. Set in the
+# parent as the pool forks and cleared once it has, so a worker reads what the parent held.
 _shared: Any = None
-_sharing = False
+_shared_by: int | None = None
+# Held while a shared pool forks: one thread's value never reaches another's workers.
+_share_lock = threading.Lock()
 
 #: Marks a call that carries no shared value, so that one which is deliberately
 #: ``None`` is still shared rather than silently dropped.
@@ -278,22 +281,41 @@ def single_threaded_fork_pool(n_workers: int) -> Iterator[ProcessPoolExecutor]:
 
 
 @contextmanager
-def _sharing_value(value: Any) -> Iterator[None]:
-    """Hold ``value`` for the workers about to fork; refuse a nested share.
+def _shared_pool(
+    value: Any, n_workers: int, *, keep_freed: bool = False,
+) -> Iterator[ProcessPoolExecutor]:
+    """A `fork_pool` (``keep_freed`` its) whose workers inherit ``value``; a share in a
+    worker is refused.
 
     A worker that opened its own pool would hand that pool's children a value
-    whose owner is still open, so the second share is refused rather than
-    guessed at. The value goes when the pool closes, whether or not the work
-    succeeded.
+    whose owner is still open, so its share is refused rather than guessed at. In
+    the parent the value is held only while the pool forks, under a lock, and goes
+    once its workers have it, whether or not that succeeded: another thread may
+    share its own beside an open pool (#599 round 7: the splice proof's answer
+    walks beside its cell proof's banded passes), never with these workers.
     """
-    global _shared, _sharing
-    if _sharing:
+    global _shared, _shared_by
+    if _shared_by is not None and _shared_by != os.getpid():
         raise RuntimeError("a shared value is already with an open pool")
-    _shared, _sharing = value, True
+    with _share_lock:
+        _shared, _shared_by = value, os.getpid()
+        try:
+            pool = fork_pool(n_workers, keep_freed=keep_freed)
+            with _settled_if_raised(pool):
+                pool.submit(int).result()  # forked here, wherever `fork_pool` forks
+        finally:
+            _shared, _shared_by = None, None
+    with pool:
+        yield pool
+
+
+@contextmanager
+def _settled_if_raised(pool: ProcessPoolExecutor) -> Iterator[None]:
     try:
         yield
-    finally:
-        _shared, _sharing = None, False
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
 
 
 #: Per thread, the maps each enclosing `owned_pools` scope owns, innermost last.
@@ -411,9 +433,9 @@ def _ordered_map(
     limit = RESULTS_HELD_PER_WORKER * n_workers
     if shared is _NO_SHARED:
         with fork_pool(n_workers, keep_freed=keep_freed) as pool:
-            yield from _in_input_order(partial(pool.submit, fn), items, limit)
+            yield from _in_input_order(partial(pool.submit, _crossing, fn), items, limit)
         return
-    with _sharing_value(shared), fork_pool(n_workers, keep_freed=keep_freed) as pool:
+    with _shared_pool(shared, n_workers, keep_freed=keep_freed) as pool:
 
         def _submit(item: T) -> Future[R]:
             return pool.submit(_call_shared, fn, item)
@@ -434,9 +456,9 @@ def _in_input_order(
         for item in items:
             pending.append(submit(item))
             if len(pending) >= limit:
-                yield pending.popleft().result()
+                yield _result(pending.popleft())
         while pending:
-            yield pending.popleft().result()
+            yield _result(pending.popleft())
     finally:
         for future in pending:
             future.cancel()
@@ -464,12 +486,83 @@ def _fork_each(
         for item in items:
             yield fn(shared, item)
         return
-    with _sharing_value(shared), fork_pool(n_workers) as pool:
+    with _shared_pool(shared, n_workers) as pool:
         futures = [pool.submit(_call_shared, fn, item) for item in items]
         for future in as_completed(futures):
-            yield future.result()
+            yield _result(future)
 
 
 def _call_shared(fn: Callable[[Any, T], R], item: T) -> R:
     """Run ``fn`` in a worker against the value its parent shared before forking."""
-    return fn(_shared, item)
+    return _crossing(fn, _shared, item)
+
+
+def _crossing(fn: Callable[..., R], *args: Any) -> R:
+    """``fn(*args)`` in a worker, an exception it raises made to reach the parent whole
+    (`Crossing`)."""
+    try:
+        return fn(*args)
+    except Exception as error:
+        raise Crossing.of(error) from None
+
+
+def _result(future: Future[R]) -> R:
+    """``future``'s result; a worker's exception as the worker raised it (`Crossing`)."""
+    try:
+        return future.result()
+    except Crossing as crossing:
+        raise crossing.restored() from crossing.__cause__
+
+
+class Crossing(Exception):
+    """A worker's exception on its way to the parent: its type, `args` and attributes.
+
+    A pool pickles a worker's exception as its type and `args`, and the parent calls the
+    type with them; one built from arguments its `args` do not hold (ogquery's
+    `InvalidAssociations`, which names the variant and Analysis) then fails to unpickle,
+    which breaks the pool (`BrokenProcessPool`) and loses the error (#599 review 2). The
+    parent rebuilds the same exception from this, its ``__init__`` not called, so it
+    reads as it would have inline. One that survives pickling crosses as it is."""
+
+    def __init__(self, kind: type[BaseException], args: tuple[Any, ...],
+                 state: dict[str, Any]) -> None:
+        super().__init__(kind, args, state)
+        self.kind, self.held, self.state = kind, args, state
+
+    @classmethod
+    def of(cls, error: Exception) -> Exception:
+        """``error`` itself where it survives a pickle round trip; else its carrier, with
+        its attributes where they pickle; else a `RuntimeError` naming it."""
+        if _round_trips(error):
+            return error
+        for state in (dict(vars(error)), {}):
+            carrier = cls(type(error), error.args, state)
+            if _round_trips(carrier):
+                return carrier
+        return RuntimeError(f"{type(error).__qualname__}: {error}")
+
+    def restored(self) -> BaseException:
+        error = self.kind.__new__(self.kind)
+        error.args = self.held
+        vars(error).update(self.state)
+        return error
+
+
+def carried(value: Any) -> Any:
+    """``value`` ready to leave a worker as a result: an exception as its `Crossing`,
+    anything else as it is. A refusal answer, compared by its type and message, is one."""
+    return Crossing.of(value) if isinstance(value, Exception) else value
+
+
+def uncarried(value: Any) -> Any:
+    """``value`` as it was before `carried`."""
+    return value.restored() if isinstance(value, Crossing) else value
+
+
+def _round_trips(error: BaseException) -> bool:
+    """Whether ``error`` pickles and unpickles as the same type and message."""
+    try:
+        crossed = pickle.loads(pickle.dumps(error))
+    except Exception:  # noqa: BLE001 - any failure to rebuild is the one guarded
+        return False
+    return type(crossed) is type(error) and str(crossed) == str(error)

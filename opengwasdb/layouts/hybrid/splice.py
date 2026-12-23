@@ -23,7 +23,8 @@ What a drop does, in one staged pass (`splice_release`):
    the identity.
 4. **Stage** a reflinked copy of the source (`store.rewrite.copy_release`), leaving out what is
    rebuilt, and rewrite through the maps (§4): Dense columns code for code
-   (`carry_columns`), exception tables re-keyed (`rekey_flat_table`, `rekey_ordinal_table`),
+   (`splice_dense`, one banded pass on the workers), exception tables re-keyed
+   (`splice_dense.rekey_run` a band's run at a time, `rekey_ordinal_table`),
    Overflow segments (`carry_segments`) and its per-variant baseline (`scatter_onto_axis`), the
    shared axis and its sidecars (`variants.axis.write_variant_axis`), `dense_to_shared`, the
    Rho Matrix re-packed byte for byte, `completion_quality`, `analyses.tsv` and both manifests
@@ -88,9 +89,6 @@ from opengwasdb.completion.ancestry_filter import imputes_every_analysis
 from opengwasdb.encoding.codec import StoreCodec, write_exact_table
 from opengwasdb.layouts.dense.indexed_subsets import (
     VariantList,
-    flat_column,
-    flat_key,
-    flat_row,
     resolve_variant_list,
 )
 from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
@@ -113,7 +111,6 @@ from opengwasdb.layouts.hybrid.splice_add import (
     increment_holds,
     kept_record,
     merge_axes,
-    merged_entries,
     omit_undeclared_policies,
     plan_add,
     recorded_collisions,
@@ -132,9 +129,15 @@ from opengwasdb.layouts.hybrid.splice_cpra import (
     open_splice_references,
     write_cpra_axis,
 )
+from opengwasdb.layouts.hybrid.splice_dense import (
+    PLANE_ROLES,
+    DenseMaps,
+    DenseSurgery,
+    splice_dense,
+)
 from opengwasdb.layouts.hybrid.splice_n import (
-    splice_grid,
     splice_plane,
+    spliced_columns,
     stamp_sample_size_encodings,
 )
 from opengwasdb.layouts.hybrid.splice_reference_n import (
@@ -190,7 +193,7 @@ from opengwasdb.store_reader.guard import (
     ReleaseIdentity,
 )
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
-from opengwasdb.store_reader.layout import ArrayRole, shard_layout
+from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
@@ -215,8 +218,6 @@ _TABLE_READ = 50_000_000
 #: Overflow associations gathered at a time for one output shard.
 _SEGMENT_READ = 50_000_000
 
-#: Variants whose Analyses are gathered at a time while the orphans are found.
-_ORPHAN_BATCH = 1_000_000
 
 #: A release's derived groups, rebuilt after the surgery, and its `index.sqlite`, rewritten
 #: from the source's: the copy leaves them out, so nothing is copied to be deleted.
@@ -433,6 +434,10 @@ class SplicePlan:
     n_variants_after: int = 0
     #: What an add brings (`splice_add.plan_add`); None for a drop.
     add: AddSide | None = None
+    #: Which of SOURCE's shared rows a kept Overflow association holds, marked while the
+    #: plan reads `variant_index` for the rows the drop prunes (`_observed_by`): the
+    #: spliced baseline's held rows, never read again (#599).
+    kept_observed: np.ndarray | None = None
     #: The Increment's shared rows on the spliced axis (§2); None for a drop.
     increment_map: np.ndarray | None = None
     #: The ALIDs new to the release: rows only the Increment holds.
@@ -619,7 +624,7 @@ def plan_splice(
     keep = ~np.isin(np.array(ids, dtype=object), np.array(dropped, dtype=object))
     _refuse_fallback(table, keep, side)
     analysis_map = IndexMap.keeping(keep)
-    shared_map, removed = _shared_map(root, analysis_map, None if side is None else side.path)
+    shared_map, removed, kept_observed = _shared_map(root, analysis_map, side, n_workers)
     union = _union(root, shared_map, side, source_collisions, increment)
     return _finished(SplicePlan(
         source=path,
@@ -630,7 +635,7 @@ def plan_splice(
         dropped=dropped,
         analysis_map=analysis_map,
         shared_map=union.pop("shared_map", shared_map),
-        removed_alids=removed,
+        removed_alids=removed, kept_observed=kept_observed,
         n_dense=len(np.load(dense_to_shared_path(path), mmap_mode="r")),
         n_missing_off_panel=_with_added(_missing_off_panel(read, table.rows, keep), side,
                                         "completion_n_missing_total"),
@@ -862,7 +867,7 @@ def _union(root: HeldRelease, shared_map: IndexMap, side: AddSide | None,
     if side is None or increment is None:
         return {}
     path = root.path
-    union = union_axis(path, shared_map.old_to_new >= 0, side.path)
+    union = _as_refusal(union_axis, path, shared_map.old_to_new >= 0, side.path)
     result = {
         "shared_map": IndexMap(union.source_map), "increment_map": union.increment_map,
         "n_variants_after": union.n_after, "added_alids": union.added_alids,
@@ -1291,56 +1296,79 @@ def _refuse_fallback_change(rows: Sequence[Mapping[str, str]], keep: np.ndarray)
 
 
 def _shared_map(
-    root: OpenGWASDBStore, analysis_map: IndexMap, increment: Path | None = None
-) -> tuple[IndexMap, tuple[str, ...]]:
+    root: OpenGWASDBStore, analysis_map: IndexMap, side: AddSide | None = None,
+    n_workers: int = 1,
+) -> tuple[IndexMap, tuple[str, ...], np.ndarray]:
     """`shared_map` after a drop, and the ALIDs it removes: every off-panel row a dropped
     Analysis observes and no kept Analysis does (§6), less any the Increment holds, which
-    stays, named by both releases (§7). A Dense row never leaves."""
-    ragged = release_arrays(root.path)["ragged"]
-    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
-    dropped = np.flatnonzero(analysis_map.old_to_new < 0)
-    candidates = _observed_rows(ragged["variant_index"], offsets, dropped)
-    dense_rows = np.load(dense_to_shared_path(root.path), mmap_mode="r")
-    candidates = np.setdiff1d(candidates, np.asarray(dense_rows), assume_unique=False)
-    pruned = candidates[~_kept_observes(ragged["by_variant"], candidates, analysis_map)]
+    stays, named by both releases (§7). A Dense row never leaves. And SOURCE's rows a kept
+    Overflow association holds (`SplicePlan.kept_observed`)."""
     with closing(root.variant_axis(aliases=False)) as axis:
         n_shared = int(axis.n_variants)
+        kept, dropped = _observed_by(root.path, analysis_map.old_to_new >= 0, n_shared,
+                                     n_workers)
+        dropped[np.load(dense_to_shared_path(root.path), mmap_mode="r")] = False
+        pruned = np.flatnonzero(dropped & ~kept)
         found = axis.identity_by_indices(pruned, expect_space=release_spaces(root.path).variant)
         key = "cpra" if axis.keys_are_cpra else "alid"
         removed = tuple(str(a) for a in found[key])
-    if increment is not None and removed:
-        held = increment_holds(increment, removed)
+    if side is not None and removed:
+        held = increment_holds(side.path, removed)
         pruned, removed = pruned[~held], tuple(a for a, h in zip(removed, held, strict=True)
                                                if not h)
     keep = np.ones(n_shared, dtype=bool)
     keep[pruned] = False
-    return IndexMap.keeping(keep), removed
+    return IndexMap.keeping(keep), removed, kept
 
 
-def _observed_rows(variant_index: Any, offsets: np.ndarray, analyses: np.ndarray) -> np.ndarray:
-    """The shared rows `analyses`' Overflow segments observe, sorted and unique."""
-    parts = [np.empty(0, dtype=np.int64)]
-    for a in analyses:
-        lo, hi = int(offsets[a]), int(offsets[a + 1])
-        for start in range(lo, hi, _SEGMENT_READ):
-            parts.append(np.asarray(variant_index[start : min(hi, start + _SEGMENT_READ)]))
-    return np.unique(np.concatenate(parts).astype(np.int64))
+def _observed_by(
+    path: Path, kept: np.ndarray, n_rows: int, n_workers: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Which shared rows a kept Analysis's Overflow segment holds, and which a dropped
+    one's: two bitmaps marked from the whole of `variant_index`, read once in windows of
+    whole chunks across ``n_workers`` forked workers, each window's segments marked as kept
+    or dropped by ``kept`` (one flag per Analysis). The spec's `by_variant` index holds the
+    same associations by row; read row by row it held planning for minutes on OGS-00011,
+    and the windows read in one process took 146 s (#599)."""
+    from opengwasdb.store.banded_pass import banded_pass
+
+    ragged = release_arrays(path)["ragged"]
+    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
+    total = int(offsets[-1])
+    chunk = int(inner_chunk_of(ragged["variant_index"])[0])
+    # Whole chunks, at most `_SEGMENT_READ` a window, and a window for each worker.
+    step = max(chunk, min(_SEGMENT_READ, -(-total // max(1, n_workers))) // chunk * chunk)
+    windows = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+    observed = np.zeros(n_rows, dtype=bool), np.zeros(n_rows, dtype=bool)
+    height = max((hi - lo for lo, hi in windows), default=0)
+    work = _ObservedBy(str(path), offsets, kept, n_rows)
+    for marks in banded_pass(work, windows, n_workers, what="the rows the drop prunes",
+                             band_bytes=12 * height + 2 * n_rows, result_bytes=n_rows // 4):
+        for side, packed in zip(observed, marks, strict=True):
+            side |= np.unpackbits(packed, count=n_rows).view(bool)
+    return observed
 
 
-def _kept_observes(by_variant: Any, rows: np.ndarray, analysis_map: IndexMap) -> np.ndarray:
-    """For each of `rows`, whether a kept Analysis has an Overflow association there: read
-    from the release's `by_variant` index, each row's Analyses (spec §11.1)."""
-    offsets = np.asarray(by_variant["offsets"][:], dtype=np.int64)
-    out = np.zeros(len(rows), dtype=bool)
-    for lo in range(0, len(rows), _ORPHAN_BATCH):
-        batch = rows[lo : lo + _ORPHAN_BATCH]
-        starts, counts = offsets[batch], offsets[batch + 1] - offsets[batch]
-        at = np.repeat(starts - np.cumsum(counts) + counts, counts) + np.arange(counts.sum())
-        analyses = np.asarray(by_variant["analysis_index"].get_coordinate_selection(at))
-        kept = (analysis_map.old_to_new[analyses] >= 0).astype(np.int64)
-        firsts = np.cumsum(counts) - counts
-        out[lo : lo + len(batch)] = np.add.reduceat(kept, firsts) > 0 if len(at) else False
-    return out
+@dataclass(frozen=True)
+class _ObservedBy(OpensOnce):
+    """One window of `_observed_by`: its stretch of `variant_index`, read once, each
+    segment's rows marked kept or dropped; the two bitmaps packed, to be ORed."""
+
+    path: str
+    offsets: np.ndarray
+    kept: np.ndarray
+    n_rows: int
+
+    def band(self, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+        sequence = self.opened(lambda: release_arrays(Path(self.path))["ragged"]["variant_index"])
+        values = np.asarray(sequence[lo:hi], dtype=np.int64)
+        marks = np.zeros(self.n_rows, dtype=bool), np.zeros(self.n_rows, dtype=bool)
+        offsets = self.offsets
+        first = int(np.searchsorted(offsets, lo, side="right")) - 1
+        for analysis in range(first, int(np.searchsorted(offsets, hi, side="left"))):
+            a, b = max(int(offsets[analysis]), lo), min(int(offsets[analysis + 1]), hi)
+            marks[0 if self.kept[analysis] else 1][values[a - lo : b - lo]] = True
+        return np.packbits(marks[0]), np.packbits(marks[1])
 
 
 # ── the post steps' inputs: refused before anything is staged (§3, §4) ────────
@@ -1691,77 +1719,6 @@ def _refuse_unmatched_subsets(held: list[str], given: list[str]) -> None:
 # ── the surgery: written for both directions and any Store Encoding (§4, §11) ─
 
 
-def carry_columns(
-    source: Any,
-    group: Any,
-    name: str,
-    columns: np.ndarray,
-    *,
-    chunk: Sequence[int],
-    shard: Sequence[int],
-    first_moved: int = 0,
-    width: int | None = None,
-) -> Any:
-    """Write `source[:, columns]` as `group[name]`, code for code, under the recorded
-    `chunk`/`shard` layout clipped to the new shape, as `validate` judges it (spec §10a).
-
-    Where the staged array already has that layout it is resized in place, and only the
-    shard columns from the one holding `first_moved` on are rewritten: the shards before it
-    stay the reflinked source's bytes. Otherwise a fresh array is written whole. `width`,
-    for an add, is the new column count: the columns after the carried ones are the
-    caller's to write (`splice_add.AddedDense`)."""
-    role = store_arrays.role_for_array_path(name)
-    if role is None:
-        raise SpliceError(f"{name}: no Store array role; splice does not know how to carry it")
-    shape = (int(source.shape[0]), len(columns) if width is None else width)
-    inner = tuple(min(int(c), d) for c, d in zip(chunk, shape, strict=True))
-    shards = shard_layout(
-        role, shape, inner_chunk=inner, dense_shard=(int(shard[0]), int(shard[1]))
-    )
-    target, start = _column_target(source, group, name, role, shape, inner, shards, first_moved)
-    if start >= len(columns):
-        return target
-    lo, hi = int(columns[start]), int(columns[-1]) + 1
-    for r0 in range(0, shape[0], shards[0]):
-        r1 = min(r0 + shards[0], shape[0])
-        band = np.asarray(source[r0:r1, lo:hi])
-        target[r0:r1, start : len(columns)] = band[:, columns[start:] - lo]
-    return target
-
-
-def _column_target(
-    source: Any, group: Any, name: str, role: Any, shape: tuple[int, int],
-    inner: tuple[int, ...], shards: tuple[int, ...], first_moved: int,
-) -> tuple[Any, int]:
-    """The array `carry_columns` writes into, and the first column it must write."""
-    held = group[name] if name in group else None
-    if held is not None and tuple(held.chunks) == inner and tuple(held.shards or ()) == shards:
-        held.resize(shape)
-        return held, first_moved // shards[1] * shards[1]
-    target = store_arrays.create_array(
-        group, name, role, shape=shape, dtype=source.dtype, fill_value=source.fill_value,
-        compressor=store_arrays.compressor_of(source), inner_chunk=inner, shards=shards,
-        overwrite=True,
-    )
-    return target, 0
-
-
-def rekey_flat_table(
-    index: Any, value: Any, n_before: int, analysis_map: IndexMap, n_after: int | None = None
-) -> tuple[np.ndarray, np.ndarray]:
-    """A Dense exact-value table re-keyed: a kept key `v·n + a` becomes `v·n′ + A(a)`, a
-    dropped column's entries leave (spec §6a). `A` is monotone, so the order holds. `n′`
-    is the kept count, or `n_after` where an add appends columns."""
-    n_after = analysis_map.n_after if n_after is None else n_after
-
-    def rekey(old: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        mapped = analysis_map.old_to_new[flat_column(old, n_before)]
-        kept = mapped >= 0
-        return flat_key(flat_row(old[kept], n_before), mapped[kept], n_after), kept
-
-    return _rekeyed(index, value, rekey)
-
-
 def rekey_ordinal_table(
     index: Any, value: Any, offsets: np.ndarray, new_offsets: np.ndarray, analysis_map: IndexMap
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1801,27 +1758,62 @@ def kept_offsets(offsets: np.ndarray, analysis_map: IndexMap) -> np.ndarray:
 
 
 def carry_segments(
-    source: Any, group: Any, name: str, offsets: np.ndarray, analysis_map: IndexMap,
-    *, transform: Any = None, length: int | None = None,
+    source: Path, staged: Path, name: str, offsets: np.ndarray, analysis_map: IndexMap,
+    *, mapped: np.ndarray | None = None, length: int | None = None, n_workers: int = 1,
 ) -> Any:
-    """Write the kept Overflow segments of the sequence `source` as `group[name]`, in their
-    new order, one whole output shard at a time; `transform` maps each value (a
-    `variant_index` through `shared_map`), else the codes are carried as stored. `length`,
-    for an add, is the new sequence's: what follows the kept segments is the caller's."""
+    """Write the kept Overflow segments of SOURCE's sequence `name` as the staged
+    release's, in their new order, in windows of whole output shards across ``n_workers``
+    forked workers (`_SegmentCarry`); `mapped` maps each value (a `variant_index` through
+    `shared_map`), else the codes are carried as stored. `length`, for an add, is the new
+    sequence's: what follows the kept segments is the caller's. Returns the staged array."""
+    from opengwasdb.store.banded_pass import banded_pass
+
+    array = release_arrays(source)["ragged"][name]
     new_offsets = kept_offsets(offsets, analysis_map)
     total = int(new_offsets[-1])
+    group = store_arrays.open_group_for_write(staged / "data.zarr" / "ragged", "a")
     target = store_arrays.create_array(
         group, name, ArrayRole.ASSOCIATION_SEQUENCE, shape=(total if length is None else length,),
-        dtype=source.dtype, fill_value=source.fill_value,
-        compressor=store_arrays.compressor_of(source), overwrite=True,
+        dtype=array.dtype, fill_value=array.fill_value,
+        compressor=store_arrays.compressor_of(array), overwrite=True,
     )
-    step = max(int((target.shards or target.chunks)[0]), 1)
-    step *= max(1, _SEGMENT_READ // step)
-    for out_lo in range(0, total, step):
-        out_hi = min(out_lo + step, total)
-        values = _gather_segments(source, offsets, new_offsets, analysis_map, out_lo, out_hi)
-        target[out_lo:out_hi] = values if transform is None else transform(values)
+    shard = max(int((target.shards or target.chunks)[0]), 1)
+    # Whole shards, at most `_SEGMENT_READ` a window, and a window for each worker.
+    step = shard * max(1, min(_SEGMENT_READ, -(-total // max(1, n_workers))) // shard)
+    windows = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+    work = _SegmentCarry(str(source), str(staged), name, offsets, new_offsets, analysis_map,
+                         mapped)
+    per_value = 2 * array.dtype.itemsize + (8 if mapped is not None else 0)
+    for _ in banded_pass(work, windows, n_workers, what=f"the Overflow's `{name}` carried",
+                         band_bytes=per_value * step):
+        pass
     return target
+
+
+@dataclass(frozen=True)
+class _SegmentCarry(OpensOnce):
+    """One window of `carry_segments`: the new sequence's `[lo, hi)`, read from the kept
+    segments it spans and written whole, its shards no other window's."""
+
+    source: str
+    staged: str
+    name: str
+    offsets: np.ndarray
+    new_offsets: np.ndarray
+    analysis_map: IndexMap
+    mapped: np.ndarray | None
+
+    def band(self, lo: int, hi: int) -> None:
+        source, target = self.opened(self._open)
+        values = _gather_segments(source, self.offsets, self.new_offsets, self.analysis_map,
+                                  lo, hi)
+        target[lo:hi] = values if self.mapped is None else self.mapped[values].astype(
+            target.dtype)
+
+    def _open(self) -> tuple[Any, Any]:
+        group = store_arrays.open_group_for_write(Path(self.staged) / "data.zarr" / "ragged",
+                                                  "a")
+        return release_arrays(Path(self.source))["ragged"][self.name], group[self.name]
 
 
 def _gather_segments(
@@ -1842,57 +1834,45 @@ def _gather_segments(
 
 
 def _splice_dense(
-    plan: SplicePlan, source: Path, staged: Path, share: ExceptionShare | None = None
-) -> None:
-    """The Dense Component's planes (column surgery), exact-value tables (re-keyed) and
-    per-Analysis arrays (filtered); an add's columns after the kept (`AddedDense`).
-    Per-variant arrays are carried: the Dense axis is fixed by the build's inputs (§2)."""
+    plan: SplicePlan, source: Path, staged: Path, share: ExceptionShare | None = None,
+    n_workers: int = 1,
+) -> DenseSurgery:
+    """The Dense Component's planes (column surgery), `n` grid and exact-value tables
+    (re-keyed), with an add's columns after the kept (`AddedDense`), in one banded pass
+    (`splice_dense`); its per-Analysis arrays filtered. Per-variant arrays are carried: the
+    Dense axis is fixed by the build's inputs (§2)."""
     src = release_arrays(source / "dense")
-    dst = store_arrays.open_group_for_write(staged / "dense" / "data.zarr", "a")
-    layout = json.loads((source / "dense" / "manifest.json").read_text(encoding="utf-8"))
-    recorded = layout["provenance"]["dense"]
-    # The Dense manifest's plan: only it declares the panel's EAF on imputed cells
-    # (`eaf.reference`), which a residual `se` is coded against there.
     added = None if plan.add is None else AddedDense(
         plan.add.path, src, open_store(source / "dense").manifest.encoding, plan.n_kept,
         plan.n_analyses_after, share or ExceptionShare.none(len(plan.added_ids)),
         plan.added_se_coefficients,
     )
+    _carry_dense_others(plan, src, staged, added)
+    analysis_map = plan.analysis_map
+    maps = DenseMaps(analysis_map.kept, analysis_map.old_to_new, analysis_map.n_before,
+                     plan.n_analyses_after)
+    return splice_dense(source, staged, maps, added=added, grid=spliced_columns(plan),
+                        share=share or ExceptionShare.none(len(plan.added_ids)),
+                        n_workers=n_workers)
+
+
+def _carry_dense_others(plan: SplicePlan, src: Any, staged: Path, added: AddedDense | None
+                        ) -> None:
+    """The Dense arrays the pass does not write, carried or filtered (`_carry_other`); an
+    Increment table SOURCE's plan has no place for is refused before the pass begins."""
+    dst = store_arrays.open_group_for_write(staged / "dense" / "data.zarr", "a")
     for name in _dense_arrays(src):
-        array = src[name]
         role = store_arrays.role_for_array_path(name)
-        if role in (ArrayRole.DENSE_STATISTIC_PLANE,
-                    ArrayRole.DENSE_IMPUTED_MASK):
-            target = carry_columns(array, dst, name, plan.analysis_map.kept,
-                                   chunk=recorded["chunk_shape"], shard=recorded["shard_shape"],
-                                   first_moved=plan.analysis_map.first_moved(),
-                                   width=plan.n_analyses_after)
-            if added is not None:
-                added.append(name, target, int(target.shards[0] if target.shards
-                                               else target.chunks[0]))
-        elif name in _EXACT_TABLES:
-            _splice_dense_table(plan, name, src, dst, role, added)
-        else:
-            _carry_other(name, array, role, dst, plan.analysis_map, plan.added_se_coefficients)
-    splice_grid(plan, staged)
+        if name in _EXACT_TABLES and added is not None and name not in added.made:
+            _as_refusal(added.entries, name, 0, 0)
+        if role in PLANE_ROLES or name in _EXACT_TABLES:
+            continue
+        _carry_other(name, src[name], role, dst, plan.analysis_map, plan.added_se_coefficients)
 
 
 def _dense_arrays(src: Any) -> list[str]:
-    """The Dense arrays the loop above writes: all but the `n` grid, which `splice_grid`
-    writes from SOURCE's and an add's grids."""
+    """The Dense arrays besides the `n` grid, which the pass writes with the planes."""
     return sorted(set(src.array_keys()) - {N_GRID_ARRAY})
-
-
-def _splice_dense_table(
-    plan: SplicePlan, name: str, src: Any, dst: Any, role: Any, added: AddedDense | None
-) -> None:
-    """A Dense exact-value table re-keyed onto the spliced grid, with an add's new
-    entries merged in key order."""
-    kept = rekey_flat_table(src[name], src[_value_name(name)], plan.analysis_map.n_before,
-                            plan.analysis_map, n_after=plan.n_analyses_after)
-    keys, values = kept if added is None else merged_entries(
-        kept, _as_refusal(added.entries, name))
-    _write_table(dst, name, keys, values, role)
 
 
 def _value_name(index_name: str) -> str:
@@ -1942,10 +1922,13 @@ class _Overflow:
     new_offsets: np.ndarray
     kept_total: int
     added: AddedOverflow | None
+    staged: Path
+    n_workers: int
 
 
 def _splice_overflow(
-    plan: SplicePlan, source: Path, staged: Path, share: ExceptionShare | None = None
+    plan: SplicePlan, source: Path, staged: Path, share: ExceptionShare | None = None,
+    n_workers: int = 1,
 ) -> int:
     """The Overflow CSR (segment surgery), an add's segments after the kept, and its
     tables and per-variant baseline (§4); returns its association count."""
@@ -1959,7 +1942,7 @@ def _splice_overflow(
     )
     surgery = _Overflow(plan, src, dst, offsets,
                         new_offsets if added is None else added.offsets_after(new_offsets),
-                        int(new_offsets[-1]), added)
+                        int(new_offsets[-1]), added, staged, n_workers)
     for name in sorted(src.array_keys(), key=_overflow_order):
         if name != "n":  # `splice_plane`, below, from the segments that hold N
             _splice_overflow_array(surgery, name)
@@ -2010,11 +1993,14 @@ def _splice_overflow_array(surgery: _Overflow, name: str) -> None:
 
 def _splice_sequence(surgery: _Overflow, name: str, array: Any) -> None:
     """One association sequence: the kept segments in their new order, `variant_index`
-    through `shared_map`; then an add's, coded under SOURCE's plan."""
-    mapped = surgery.plan.shared_map.old_to_new
-    transform = (lambda v: mapped[v].astype(array.dtype)) if name == "variant_index" else None
-    target = carry_segments(array, surgery.dst, name, surgery.offsets, surgery.plan.analysis_map,
-                            transform=transform, length=int(surgery.new_offsets[-1]))
+    through `shared_map`, on the surgery's workers; then an add's, coded under SOURCE's
+    plan."""
+    plan = surgery.plan
+    target = carry_segments(
+        plan.source, surgery.staged, name, surgery.offsets, plan.analysis_map,
+        mapped=plan.shared_map.old_to_new if name == "variant_index" else None,
+        length=int(surgery.new_offsets[-1]), n_workers=surgery.n_workers,
+    )
     if surgery.added is not None:
         baseline = (np.asarray(surgery.dst["eaf_baseline"][:], dtype=np.float32)
                     if "eaf_baseline" in surgery.dst else None)
@@ -2047,25 +2033,32 @@ def _spliced_overflow_baseline(
     mapped = plan.shared_map.old_to_new
     values = scatter_onto_axis(np.asarray(src["eaf_baseline"][:]), mapped,
                                plan.n_variants_after, np.nan)
-    offsets = np.asarray(src["offsets"][:], dtype=np.int64)
-    kept = np.zeros(len(offsets) - 1, dtype=bool)
-    kept[plan.analysis_map.kept] = True
-    variants = np.asarray(src["variant_index"][:], dtype=np.int64)
-    kept_rows = np.unique(mapped[variants[np.repeat(kept, np.diff(offsets))]])
+    observed = _kept_observed(plan)
     if added is not None:
-        return added.baseline(values, kept_rows)
-    observed = np.zeros(plan.n_variants_after, dtype=bool)
-    observed[kept_rows] = True
+        return added.baseline(values, observed)
     values[~observed] = np.nan
     return values
 
 
+def _kept_observed(plan: SplicePlan) -> np.ndarray:
+    """Which spliced rows a kept Overflow association holds: the plan's bitmap over
+    SOURCE's axis (`SplicePlan.kept_observed`, marked in its one read of `variant_index`),
+    moved through `shared_map`; never the sequence loaded, gathered and sorted again (#599:
+    881M rows as int64 on OGS-00011, twice a splice)."""
+    if plan.kept_observed is None:
+        raise SpliceError("the plan holds no kept Overflow rows (`kept_observed`)")
+    observed = np.zeros(plan.n_variants_after, dtype=bool)
+    observed[plan.shared_map.old_to_new[np.flatnonzero(plan.kept_observed)]] = True
+    return observed
+
+
 def _write_shared_axis(
     plan: SplicePlan, source: Path, staged: Path, cpra: CpraSpliceReferences | None,
+    n_workers: int = 1,
 ) -> dict[str, Any] | None:
     """Rewrite the root axis and its Dense Component's map through shared_map (§4)."""
     if cpra is not None:
-        provenance = _write_cpra_splice_axis(plan, staged, cpra)
+        provenance = _write_cpra_splice_axis(plan, staged, cpra, n_workers)
     else:
         if plan.add is None:
             _write_legacy_drop_axis(plan, source, staged)
@@ -2079,7 +2072,7 @@ def _write_shared_axis(
 
 
 def _write_cpra_splice_axis(
-    plan: SplicePlan, staged: Path, cpra: CpraSpliceReferences,
+    plan: SplicePlan, staged: Path, cpra: CpraSpliceReferences, n_workers: int = 1,
 ) -> dict[str, Any]:
     from opengwasdb.variants.dbsnp import DbsnpError
 
@@ -2092,7 +2085,7 @@ def _write_cpra_splice_axis(
             raise SpliceError("the source_cpra changes at the merge differ from the plan")
         cpras, origins = merged.keys, merged.origins
     try:
-        return write_cpra_axis(staged, cpras, origins, cpra.naming)
+        return write_cpra_axis(staged, cpras, origins, cpra.naming, n_workers)
     except DbsnpError as exc:
         raise SpliceError(str(exc)) from exc
 
@@ -2724,8 +2717,9 @@ def splice_release(
             entry.update(_cpra_lineage(plan, inputs.cpra))
         if defer_proof:
             entry["proof"] = DEFERRED
-        added = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra)
-        post = _post_steps(staged.path, inputs, n_workers, phases)
+        added, dense = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra,
+                                n_workers)
+        post = _post_steps(staged.path, inputs, n_workers, phases, dense)
         _last_lineage(staged.path)
         _require_destination_post_steps(staged.path, inputs)
         proof, verdict = (DEFERRED, DEFERRED) if defer_proof else _proved(
@@ -2867,21 +2861,22 @@ def _validated(release: Path, inputs: PostInputs, n_workers: int) -> dict[str, A
 
 def _surgery(
     plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], phases: _Phases,
-    cpra: CpraSpliceReferences | None,
-) -> dict[str, Any]:
+    cpra: CpraSpliceReferences | None, n_workers: int = 1,
+) -> tuple[dict[str, Any], DenseSurgery]:
     """Copy the source, and rewrite every structure through the maps (§4). Returns each
-    added Analysis's `eaf` exception share and EAF-orientation verdict (§5, §12.3)."""
+    added Analysis's `eaf` exception share and EAF-orientation verdict (§5, §12.3), and
+    what the Dense pass counted."""
     from opengwasdb.layouts.ragged.by_variant import build_variant_index
 
     share = ExceptionShare.none(len(plan.added_ids))
     with phases.phase("copy"):
         copy_release(plan.source, staged, _left_out(plan.source))
     with phases.phase("dense"):
-        _splice_dense(plan, plan.source, staged, share)
+        dense = _splice_dense(plan, plan.source, staged, share, n_workers)
     with phases.phase("overflow"):
-        n_overflow = _splice_overflow(plan, plan.source, staged, share)
+        n_overflow = _splice_overflow(plan, plan.source, staged, share, n_workers)
     with phases.phase("shared_axis"):
-        dbsnp_provenance = _write_shared_axis(plan, plan.source, staged, cpra)
+        dbsnp_provenance = _write_shared_axis(plan, plan.source, staged, cpra, n_workers)
     with phases.phase("by_variant"):
         build_variant_index(staged, n_axis=plan.n_variants_after)
     with phases.phase("tables"):
@@ -2896,7 +2891,7 @@ def _surgery(
     if plan.rho_overflow_only is not None:
         with phases.phase("rho"):
             _splice_rho(plan, plan.source, staged)
-    return _added_report(plan, share)
+    return _added_report(plan, share), dense
 
 
 def _added_report(plan: SplicePlan, share: ExceptionShare) -> dict[str, Any]:
@@ -2955,9 +2950,11 @@ def _axis_file(entry: Path) -> bool:
 
 
 def _post_steps(
-    staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases
+    staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases, dense: DenseSurgery
 ) -> dict[str, Any]:
-    """Every derived structure rebuilt by its owner, and the post-step counts (§12)."""
+    """Every derived structure rebuilt by its owner, and the post-step counts (§12): the
+    stored associations are the Overflow's and the Dense cells the surgery's pass counted
+    (`DenseSurgery`), never a second decode of the plane."""
     from opengwasdb.clumps import clump_store
     from opengwasdb.overview import write_overview_html
     from opengwasdb.store.top_hit_counts import recount_top_hits
@@ -2981,26 +2978,13 @@ def _post_steps(
         write_overview_html(staged, read_analyses(staged / "analyses.tsv"))
     rows = read_analyses(staged / "analyses.tsv").rows
     counts: dict[str, Any] = {
-        "n_associations": _stored_associations(staged),
+        "n_associations": dense.stored_cells + int(
+            release_arrays(staged)["ragged"].attrs["n_associations"]),
         "n_top_hits": sum(int(r["n_hits_5e8"] or 0) for r in rows),
     }
     if clumped is not None:
         counts.update(n_loci_5e8=clumped.n_loci_5e8, n_unclumped_5e8=clumped.n_unclumped_5e8)
     return counts
-
-
-def _stored_associations(staged: Path) -> int:
-    """The release's stored associations: its Overflow's, and every Dense cell holding a
-    value, observed or imputed."""
-    from ogquery.encoding.planes import DenseZPlane
-
-    group = release_arrays(staged / "dense")
-    plane = DenseZPlane.open(group, open_store(staged / "dense").manifest.encoding)
-    n_rows, rows = plane.shape[0], int(group["z"].shards[0] or 1)
-    dense = sum(int(np.isfinite(plane.band(r0, min(r0 + rows, n_rows))).sum())
-                for r0 in range(0, n_rows, rows))
-    ragged = release_arrays(staged)["ragged"]
-    return dense + int(ragged.attrs["n_associations"])
 
 
 __all__ = [
@@ -3013,7 +2997,6 @@ __all__ = [
     "SpliceRequest",
     "SpliceRun",
     "SubsetInput",
-    "carry_columns",
     "carry_segments",
     "kept_offsets",
     "kept_pairs",
@@ -3023,7 +3006,6 @@ __all__ = [
     "prove_staged",
     "spliced_spaces",
     "refuse_post_inputs",
-    "rekey_flat_table",
     "rekey_ordinal_table",
     "splice_release",
 ]

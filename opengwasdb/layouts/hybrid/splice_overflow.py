@@ -3,12 +3,19 @@ Overflow segment reads as SOURCE's, its variants through `shared_map`, every add
 the Increment's, and every added `eaf` code holds the Increment's exact value, in windows
 of the spliced release's rows across the workers (`store.banded_pass`).
 
-A window is whole inner chunks of the spliced sequence, at most `SPAN_ROWS` rows, cut at the
-first added row; a long Analysis is split across windows. Each window reads each plane of
-the spliced release once, and the rows of SOURCE (or the Increment) it maps to once, and
-decodes them as the Store Reader does, with the Store Reader's planes (`RaggedEafPlane`,
-`RaggedSePlane`, `classify`), from the codes held (`RowWindow`). Three things are read once
-for the whole pass rather than once a window:
+A window is whole inner chunks of the spliced sequence, at most `SPAN_ROWS` rows; a long
+Analysis is split across windows, and a window may hold kept rows and added ones both, so
+no spliced chunk is read by two. A window reads the SOURCE and Increment rows it compares
+as runs, each Analysis's rows one, those sharing a chunk one (`_Layout.spans`): never a
+chunk only a dropped Analysis's segment holds, and no more input rows than `SPAN_ROWS`
+(a window that would decode more is halved). It decodes them as the Store Reader does,
+with the Store Reader's planes (`RaggedEafPlane`, `RaggedSePlane`, `classify`), from the
+codes held (`RowWindow`). Each chunk of each Overflow plane of the three releases is read
+once (OGS-00011's counts are in ADR 0112 §8b). Four things are read once for the whole
+pass rather than once a window:
+
+- the input chunks two windows read, read by the parent before the workers fork and
+  inherited by them (`_Windows.shared`);
 
 - the per-variant `eaf_baseline` (and `eaf_reference`) each release's EAF decode gathers,
   read in the parent and inherited by the forked workers: a window's variants reach almost
@@ -27,7 +34,7 @@ per-Analysis ones: the parent gathers which plane of which Analysis differs in a
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -99,12 +106,12 @@ def prove_overflow_cells(
     windows = work.layout.windows()
     found = _Found(work.layout.unequal(), work.layout.n_kept)
     if windows:
-        widest = max(b - a for a, b in windows)
-        runs = TableRuns(work.paths(), ragged=True)
+        planned = _Windows(work, windows)
+        # Read here, before the workers fork, and inherited by them as `held` is.
+        work = replace(work, handed=planned.shared())
         for result in banded_pass(
             work, windows, n_workers, what="the splice's Overflow cell proof",
-            band_bytes=2 * _ROW_BYTES * widest, attach=lambda a, b: runs.take_rows(
-                work.layout.untils(a, b)),
+            band_bytes=_ROW_BYTES * planned.widest, attach=planned.attach,
         ):
             found.add(result)
     return OverflowProof(found.kept(work.kept_ids), found.added(work.added_ids),
@@ -122,23 +129,31 @@ class _Layout:
     kept: np.ndarray
     n_kept: int
     chunk: int
+    #: Each input's inner chunk of rows: "source", and "increment" for an add.
+    input_chunks: Mapping[str, int]
 
     def windows(self) -> list[tuple[int, int]]:
-        """The spliced rows in whole chunks, `SPAN_ROWS` at most, cut at the first added
-        row."""
+        """The spliced rows in whole chunks, `SPAN_ROWS` at most, and no more input rows to
+        decode than `SPAN_ROWS` (`input_rows`): a window whose kept rows lie either side of
+        dropped Analyses' segments may still hold too many, and is halved, in whole
+        chunks, until it does not or is one chunk. A window may hold kept rows and added
+        ones both, so no chunk of the spliced rows is read by two (#599 review 2: the cut
+        at the first added row read the chunk holding it twice)."""
         total = int(self.staged[-1])
         if total <= 0:
             return []
         step = max(self.chunk, SPAN_ROWS // self.chunk * self.chunk)
-        edges = set(range(0, total, step))
-        if self.increment is not None and 0 < self.first_added < total:
-            edges.add(self.first_added)
-        starts = sorted(edges)
-        return [(a, b) for a, b in zip(starts, [*starts[1:], total], strict=True) if b > a]
-
-    @property
-    def first_added(self) -> int:
-        return int(self.staged[self.n_kept])
+        todo = [(a, min(a + step, total)) for a in reversed(range(0, total, step))]
+        windows = []
+        while todo:
+            a, b = todo.pop()
+            chunks = -(-(b - a) // self.chunk)
+            if chunks > 1 and self.input_rows(a, b) > SPAN_ROWS:
+                middle = a + chunks // 2 * self.chunk
+                todo += [(middle, b), (a, middle)]
+                continue
+            windows.append((a, b))
+        return windows
 
     def lengths(self) -> tuple[np.ndarray, np.ndarray]:
         """Each spliced Analysis's segment length, and its input's."""
@@ -157,19 +172,121 @@ class _Layout:
         return {*unequal, *range(held, len(mine))}
 
     def rows(self, a: int, b: int) -> tuple[np.ndarray, np.ndarray]:
-        """Each spliced row of ``[a, b)``'s Analysis, and the row it maps to in its input."""
+        """Each spliced row of ``[a, b)``'s Analysis, and the row it maps to in its input:
+        SOURCE's for a kept Analysis, the Increment's for an added one."""
         x = np.arange(a, b, dtype=np.int64)
         k = np.searchsorted(self.staged[1:], x, side="right").astype(np.int64)
-        start = (self.source[self.kept[np.minimum(k, self.n_kept - 1)]] if a < self.first_added
-                 or self.increment is None else self.increment[k - self.n_kept])
-        return k, start + (x - self.staged[k])
+        return k, self._starts(k) + (x - self.staged[k])
 
-    def untils(self, a: int, b: int) -> dict[str, int]:
-        """The row each release's exception-table run must reach for window ``[a, b)``."""
-        k, rows = self.rows(a, b)
-        other = "source" if a < self.first_added or self.increment is None else "increment"
-        held = rows[~np.isin(k, list(self.unequal()))] if len(rows) else rows
-        return {"staged": b, other: int(held.max()) + 1 if len(held) else 0}
+    def _starts(self, k: np.ndarray) -> np.ndarray:
+        """Where each of Analyses ``k``'s segment starts in its input."""
+        added = k >= self.n_kept
+        start = np.zeros(len(k), dtype=np.int64)
+        start[~added] = self.source[self.kept[k[~added]]]
+        if self.increment is not None and added.any():
+            at = np.minimum(k[added] - self.n_kept, len(self.increment) - 1)
+            start[added] = self.increment[at]
+        return start
+
+    def spans(self, a: int, b: int) -> dict[str, np.ndarray]:
+        """The input rows window ``[a, b)`` compares, by input (``"source"``,
+        ``"increment"``), as runs ``[lo, hi)`` of shape (n, 2): each Analysis's rows one
+        interval, those sharing a chunk of their input one run, so a run reads each chunk
+        it touches once and no chunk only rows the window does not compare are in: a
+        dropped Analysis's segment between two kept ones is not read (#599 review 2: one
+        4M-row window of OGS-00011 decoded 65.0M SOURCE rows). Analyses `unequal` names
+        are compared by no window."""
+        k = np.arange(int(np.searchsorted(self.staged[1:], a, side="right")),
+                      int(np.searchsorted(self.staged[1:], b - 1, side="right")) + 1)
+        k = k[~np.isin(k, list(self.unequal()))]
+        lo, hi = np.maximum(a, self.staged[k]), np.minimum(b, self.staged[k + 1])
+        k, lo, hi = k[hi > lo], lo[hi > lo], hi[hi > lo]
+        start = self._starts(k) + (lo - self.staged[k])
+        added = k >= self.n_kept
+        sides = {"source": ~added, **({} if self.increment is None else {"increment": added})}
+        return {side: _runs(start[held], start[held] + (hi - lo)[held],
+                            self.input_chunks[side])
+                for side, held in sides.items() if held.any()}
+
+    def input_rows(self, a: int, b: int) -> int:
+        """The input rows window ``[a, b)`` decodes: its `spans`' rows."""
+        return sum(int((runs[:, 1] - runs[:, 0]).sum()) for runs in self.spans(a, b).values())
+
+
+def _runs(lo: np.ndarray, hi: np.ndarray, chunk: int) -> np.ndarray:
+    """Intervals ``[lo, hi)`` as runs of rows, those sharing a chunk of ``chunk`` rows one."""
+    if not len(lo):
+        return np.empty((0, 2), dtype=np.int64)
+    order = np.argsort(lo, kind="stable")
+    lo, hi = lo[order], hi[order]
+    reach = np.maximum.accumulate(hi)
+    begins = np.ones(len(lo), dtype=bool)
+    begins[1:] = lo[1:] // chunk > (reach[:-1] - 1) // chunk
+    at = np.flatnonzero(begins)
+    return np.stack([lo[at], np.maximum.reduceat(hi, at)], axis=1).astype(np.int64)
+
+
+class _Windows:
+    """The windows as the parent hands them out, in order (`banded_pass`'s ``attach``),
+    each with its run of each EAF exception table (`TableRuns`), and the input chunks two
+    windows read (`shared`). Without those each window read the chunk at its edge and
+    the next read it again: 1,019 reads of the Increment's 970 `variant_index` chunks on
+    OGS-00011 (#599 review 2)."""
+
+    def __init__(self, work: _OverflowWork, windows: list[tuple[int, int]]) -> None:
+        self.work = work
+        self.spans = [work.layout.spans(a, b) for a, b in windows]
+        self.index = {window: i for i, window in enumerate(windows)}
+        self.widest = max(b - a + sum(int((r[:, 1] - r[:, 0]).sum()) for r in spans.values())
+                          for (a, b), spans in zip(windows, self.spans, strict=True))
+        self.tables = TableRuns(work.paths(), ragged=True)
+
+    def _chunks(self, spans: Mapping[str, np.ndarray]) -> Iterable[tuple[str, int]]:
+        """The input chunks ``spans`` touch."""
+        for side, runs in spans.items():
+            size = self.work.layout.input_chunks[side]
+            for lo, hi in runs.tolist():
+                for chunk in range(lo // size, (hi - 1) // size + 1):
+                    yield side, chunk
+
+    def attach(self, a: int, b: int) -> tuple[dict[str, Run]]:
+        """Window ``[a, b)``'s exception-table runs."""
+        untils = {"staged": b, **{side: int(runs[:, 1].max())
+                                  for side, runs in self.spans[self.index[a, b]].items()}}
+        return self.tables.take_rows(untils)
+
+    def shared(self) -> Mapping[str, _Handed]:
+        """Each input chunk two windows read, read once, by input and first row: each plane
+        a window's decode reads of it, read at once, in threads (the parent's reads,
+        serial, held the workers back on a cold page cache: ~1,200 of them on OGS-00011,
+        about one a window and plane)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        seen: dict[tuple[str, int], int] = {}
+        shared = sorted({key for i, spans in enumerate(self.spans)
+                         for key in self._chunks(spans) if seen.setdefault(key, i) != i})
+        handed: dict[str, dict[int, Mapping[str, np.ndarray]]] = {}
+        with ThreadPoolExecutor(max_workers=_SHARED_READERS) as pool:
+            for (side, chunk), read in zip(shared, pool.map(self._read, shared), strict=True):
+                handed.setdefault(side, {})[chunk * self.work.layout.input_chunks[side]] = read
+        return handed
+
+    def _read(self, key: tuple[str, int]) -> dict[str, np.ndarray]:
+        """Chunk ``key`` (input, chunk) of the input's planes a window's decode reads."""
+        side, chunk = key
+        group = release_arrays(Path(self.work.paths()[side]))["ragged"]
+        size = self.work.layout.input_chunks[side]
+        names = [*_PLANES, *self.work.extra(side)]
+        return {name: np.asarray(group[name][chunk * size:(chunk + 1) * size])
+                for name in names if name in group}
+
+
+#: The threads `_Windows.shared` reads the shared chunks in.
+_SHARED_READERS = 16
+
+
+#: The input chunks handed to a window, by their first row: each plane's rows of it.
+_Handed = Mapping[int, Mapping[str, np.ndarray]]
 
 
 @dataclass(frozen=True)
@@ -187,6 +304,8 @@ class _OverflowWork(OpensOnce):
     half: float
     #: Each release's per-variant arrays, read once, here, and inherited by the workers.
     held: Mapping[str, Mapping[str, np.ndarray]]
+    #: The input chunks two windows read, read once, here, and inherited (`_Windows`).
+    handed: Mapping[str, _Handed] = field(default_factory=dict)
 
     @classmethod
     def of(cls, plan: SplicePlan, staged: Path) -> _OverflowWork:
@@ -195,11 +314,7 @@ class _OverflowWork(OpensOnce):
         kept = np.asarray(plan.analysis_map.kept, dtype=np.int64)
         paths = {"source": plan.source, "staged": staged,
                  **({} if plan.add is None else {"increment": Path(plan.add.path)})}
-        offsets = {name: np.asarray(release_arrays(p)["ragged"]["offsets"][:], np.int64)
-                   for name, p in paths.items()}
-        chunk = inner_chunk_of(release_arrays(staged)["ragged"]["variant_index"])[0]
-        layout = _Layout(offsets["staged"], offsets["source"], offsets.get("increment"), kept,
-                         plan.n_kept, int(chunk))
+        layout = _laid_out(paths, kept, plan.n_kept)
         return cls(
             source=str(plan.source), staged=str(staged),
             increment=None if plan.add is None else str(plan.add.path), layout=layout,
@@ -219,23 +334,39 @@ class _OverflowWork(OpensOnce):
         return {name: _Sequence(path, self.held[name], self.layout)
                 for name, path in self.paths().items()}
 
+    def extra(self, side: str) -> tuple[str, ...]:
+        """The planes beyond `_PLANES` a window decodes of input ``side``: the
+        Increment's exact `se` where it carries them (#355)."""
+        return (SE_EXACT,) if side == "increment" and self.half else ()
+
     def band(self, a: int, b: int, runs: Mapping[str, Run] | None = None) -> _Result:
-        """Window ``[a, b)``'s differences: which plane of which spliced Analysis."""
+        """Window ``[a, b)``'s differences: which plane of which spliced Analysis. Its
+        kept rows are compared with SOURCE's, its added ones with the Increment's, each
+        input read as the window's `spans`, the chunks it shares with another window
+        taken from `handed`."""
         opened = self.opened(self._open)
-        runs = runs or {}
+        runs, handed = runs or {}, self.handed
         k, rows = self.layout.rows(a, b)
         keep = ~np.isin(k, list(self.layout.unequal()))
         k, rows, ordinals = k[keep], rows[keep], np.arange(a, b, dtype=np.int64)[keep]
         if not len(rows):
             return _Result()
         mine = _picked(opened["staged"].decode(a, b, runs.get("staged")), ordinals - a)
-        if a < self.layout.first_added or self.increment is None:
-            theirs = _mapped(opened["source"], rows, runs.get("source"))
-            return _Result(kept=_kept_differs(theirs, mine, self.mapped, k))
-        exact = (SE_EXACT,) if self.half else ()
-        theirs = _mapped(opened["increment"], rows, runs.get("increment"), exact)
-        return _Result(added=_added_differs(theirs, mine, self, k),
-                       eaf=self._eaf_differs(theirs, mine, opened["staged"], ordinals, runs))
+        spans = self.layout.spans(a, b)
+        added = k >= self.layout.n_kept
+        found = _Result()
+        if not added.all():
+            theirs = _mapped(opened["source"], rows[~added], spans["source"],
+                             runs.get("source"), handed=handed.get("source"))
+            found.kept = _kept_differs(theirs, _picked(mine, ~added), self.mapped, k[~added])
+        if added.any():
+            theirs = _mapped(opened["increment"], rows[added], spans["increment"],
+                             runs.get("increment"), self.extra("increment"),
+                             handed.get("increment"))
+            ours = _picked(mine, added)
+            found.added = _added_differs(theirs, ours, self, k[added])
+            found.eaf = self._eaf_differs(theirs, ours, opened["staged"], ordinals[added], runs)
+        return found
 
     def _eaf_differs(self, theirs: Mapping[str, np.ndarray], mine: Mapping[str, np.ndarray],
                      staged: _Sequence, ordinals: np.ndarray,
@@ -264,6 +395,17 @@ class _OverflowWork(OpensOnce):
         return (int(ordinals[first[0]]), False) if len(first) else None
 
 
+def _laid_out(paths: Mapping[str, Path], kept: np.ndarray, n_kept: int) -> _Layout:
+    """The releases' Overflow segments and inner chunks of rows, as a `_Layout`."""
+    offsets, chunks = {}, {}
+    for name, path in paths.items():
+        group = release_arrays(path)["ragged"]
+        offsets[name] = np.asarray(group["offsets"][:], np.int64)
+        chunks[name] = int(inner_chunk_of(group["variant_index"])[0])
+    return _Layout(offsets["staged"], offsets["source"], offsets.get("increment"), kept,
+                   n_kept, chunks.pop("staged"), chunks)
+
+
 @dataclass
 class _Result:
     """A window's findings: (spliced Analysis, plane) pairs that differ, kept or added,
@@ -279,11 +421,16 @@ def _picked(decoded: Mapping[str, np.ndarray], at: np.ndarray) -> dict[str, np.n
     return {name: values[at] for name, values in decoded.items()}
 
 
-def _mapped(sequence: _Sequence, rows: np.ndarray, run: Run | None,
-            extra: Iterable[str] = ()) -> dict[str, np.ndarray]:
-    """An input's rows ``rows`` (ascending), read as the one run of rows they span."""
-    lo, hi = int(rows.min()), int(rows.max()) + 1
-    return _picked(sequence.decode(lo, hi, run, extra), rows - lo)
+def _mapped(sequence: _Sequence, rows: np.ndarray, spans: np.ndarray, run: Run | None,
+            extra: Iterable[str] = (), handed: _Handed | None = None) -> dict[str, np.ndarray]:
+    """An input's rows ``rows``, read as the runs ``spans`` that hold them (`_Layout.spans`),
+    each decoded once, the chunks ``handed`` taken from it."""
+    parts = [sequence.decode(int(lo), int(hi), run, extra, handed) for lo, hi in spans]
+    decoded = parts[0] if len(parts) == 1 else {
+        name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
+    base = np.concatenate(([0], np.cumsum(spans[:, 1] - spans[:, 0])[:-1]))
+    at = np.searchsorted(spans[:, 0], rows, side="right") - 1
+    return _picked(decoded, base[at] + rows - spans[at, 0])
 
 
 def _kept_differs(theirs: Mapping[str, np.ndarray], mine: Mapping[str, np.ndarray],
@@ -426,15 +573,16 @@ class _Sequence:
             return np.full(len(variants), np.nan, np.float32)
         return baseline.values[np.asarray(variants, dtype=np.int64)]
 
-    def decode(self, lo: int, hi: int, run: Run | None,
-               extra: Iterable[str] = ()) -> dict[str, np.ndarray]:
+    def decode(self, lo: int, hi: int, run: Run | None, extra: Iterable[str] = (),
+               handed: _Handed | None = None) -> dict[str, np.ndarray]:
         """Rows ``[lo, hi)``, each plane read once and decoded as the Store Reader's
-        `CsrReader.read` decodes them, and the raw `variant_index`, `eaf` and ``extra``."""
+        `CsrReader.read` decodes them, and the raw `variant_index`, `eaf` and ``extra``;
+        the rows of a chunk ``handed`` holds are taken from it, not read."""
         from ogquery.encoding.codec import positions_flat
 
         wanted = {*_PLANES, *extra}
-        raw = {name: np.asarray(array[lo:hi]) for name, array in self.arrays.items()
-               if name in wanted}
+        raw = {name: _rows_of(array, name, lo, hi, handed or {})
+               for name, array in self.arrays.items() if name in wanted}
         eaf, se = self._eaf_se(raw, lo, hi, run)
         z = np.asarray(self.z_codec.decode_z(raw["z"], positions=positions_flat(lo)), np.float32)
         n = (self.z_codec.decode_n(raw["n"]) if "n" in raw and self.encoding.n is not None
@@ -476,6 +624,32 @@ class _Sequence:
             raise InvalidAssociations(f"Ragged Overflow of {self.path}", variants, analysis,
                                       state)
         return np.asarray(state)
+
+
+def _rows_of(array: Any, name: str, lo: int, hi: int, handed: _Handed) -> np.ndarray:
+    """Rows ``[lo, hi)`` of plane ``name``: those of a chunk ``handed`` holds from it, the
+    rest read, each stretch between them in one read."""
+    parts = [np.asarray(array[at:end]) if start is None
+             else np.asarray(handed[start][name][at - start:end - start])
+             for at, end, start in _stretches(lo, hi, handed, name)]
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+
+def _stretches(lo: int, hi: int, handed: _Handed,
+               name: str) -> list[tuple[int, int, int | None]]:
+    """``[lo, hi)`` as stretches ``(at, end, start)``: of the chunk ``handed`` holds from
+    row ``start``, or (``start`` None) to be read."""
+    stretches: list[tuple[int, int, int | None]] = []
+    at = lo
+    for start in sorted(handed):
+        end = min(hi, start + len(handed[start][name]))
+        if end <= at or start >= hi:
+            continue
+        if start > at:
+            stretches.append((at, start, None))
+        stretches.append((max(at, start), end, start))
+        at = end
+    return [*stretches, *([(at, hi, None)] if at < hi or not stretches else [])]
 
 
 def _run_table(run: Run | None, windowed: Any) -> Any:

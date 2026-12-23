@@ -153,7 +153,7 @@ class _Grid:
         raw = self._raw(r0, r1, extra)
         held = {name: RowWindow(values, r0, self.shape if values.ndim == 2 else (self.shape[0],))
                 for name, values in raw.items()}
-        self.eaf_table = self._run_table(run)
+        self.eaf_table = _Resolved(self._run_table(run))
         decoded = self._decoded(held, r0, r1)
         if self.mask is not None:
             decoded[self.mask] = raw[self.mask]
@@ -338,26 +338,62 @@ class _CellWork(OpensOnce):
         if not encoding.eaf.is_residual:
             return bytes_differ(values, codes.astype(np.float32))
         baseline = mine["raw:eaf_baseline"].astype(np.float32)
-        exceptions = _exceptions(grids["staged"].eaf_table, mine["raw:eaf"], r0)[:, n_kept:]
+        exceptions = _exceptions(grids["staged"].eaf_table, mine["raw:eaf"], r0, n_kept)
         return coded_cells_differ(
             values, codes, np.broadcast_to(baseline[:, None], codes.shape),
             float(encoding.eaf.step), exceptions,
         )
 
 
-def _exceptions(table: Any, codes: np.ndarray, r0: int) -> np.ndarray:
-    """The exact value the exception table holds at each excepted cell of a band of whole
-    rows from ``r0``, NaN elsewhere and where it holds none (then the cell differs).
+class _Resolved:
+    """A band's EAF exception table, keeping what the decode resolved: the decode looks each
+    excepted cell up once (`StoreCodec.decode_eaf`), and the added check takes its values
+    from here (`resolved`), never looking a key up again (#599 fix round 3: a staged
+    OGS-00011 band resolved its 1,750 keys twice, the second time kept columns included)."""
 
-    ``table`` is the band's run of the table, held (`TableRuns`), so this lookup and the
-    decode's read nothing; on a table the run could not hold, the table on disk, where every
-    excepted cell is looked up as one span of it, never the added columns' alone (a sparse
-    subset is read a window of `scan_window_entries` at a time, ~115 MB a band)."""
-    out = np.full(codes.shape, np.nan, dtype=np.float32)
-    excepted = np.asarray(codes).astype(np.int64) == EAF_EXCEPTION
+    def __init__(self, table: Any) -> None:
+        self.table = table
+        self.keys: list[np.ndarray] = []
+        self.values: list[np.ndarray] = []
+
+    def lookup(self, positions: np.ndarray) -> np.ndarray:
+        values = np.asarray(self.table.lookup(positions))
+        self.keys.append(np.asarray(positions, dtype=np.int64).reshape(-1))
+        self.values.append(values.reshape(-1))
+        return values
+
+    def resolved(self, keys: np.ndarray) -> np.ndarray:
+        """Each of ``keys``' value as the decode resolved it; NaN where it resolved none."""
+        held = np.concatenate(self.keys) if self.keys else np.empty(0, np.int64)
+        values = (np.concatenate(self.values).astype(np.float32) if self.values
+                  else np.empty(0, np.float32))
+        order = np.argsort(held, kind="stable")
+        held, values = held[order], values[order]
+        at = np.minimum(np.searchsorted(held, keys), max(len(held) - 1, 0))
+        out = np.full(len(keys), np.nan, np.float32)
+        hit = (held[at] == keys) if len(held) else np.zeros(len(keys), dtype=bool)
+        out[hit] = values[at[hit]]
+        return out
+
+
+def _exceptions(table: Any, codes: np.ndarray, r0: int, first: int = 0) -> np.ndarray:
+    """The exact value the exception table holds at each excepted cell of columns
+    ``first:`` of a band of whole rows from ``r0``, NaN elsewhere and where it holds none
+    (then the cell differs).
+
+    ``table`` is the band's (`_Resolved`): the values the decode resolved, so nothing is
+    looked up again and no kept column at all. A table that is not, the table itself, its
+    excepted cells of those columns looked up as one span."""
+    width = codes.shape[1]
+    part = np.asarray(codes)[:, first:]
+    out = np.full(part.shape, np.nan, dtype=np.float32)
+    excepted = part.astype(np.int64) == EAF_EXCEPTION
     if excepted.any():
         rows, columns = np.nonzero(excepted)
-        keys = (r0 + rows.astype(np.int64)) * codes.shape[1] + columns
+        keys = (r0 + rows.astype(np.int64)) * width + first + columns
+        if isinstance(table, _Resolved):
+            out[rows, columns] = table.resolved(keys)
+            return out
         try:
             out[rows, columns] = table.lookup(keys)
         except ValueError:

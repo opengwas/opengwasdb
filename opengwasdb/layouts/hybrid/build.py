@@ -4449,11 +4449,13 @@ def write_variant_table(
     *,
     cpras: bool = False,
     dbsnp: BuildDbsnp | None = None,
+    n_workers: int = 1,
 ) -> dict[str, Any] | None:
     """Write the shared Variant Table and return the dbSNP manifest provenance.
 
     Legacy builds pass their source's names. CPRA builds supply the prepared
-    dbSNP input and write names on the root shared axis.
+    dbSNP input and write names on the root shared axis, looked up on ``n_workers``
+    forked workers.
     """
     # A CPRA axis is written from its keys as held, split once (#537).
     rows = AxisRows(alids) if cpras else [
@@ -4464,7 +4466,7 @@ def write_variant_table(
     source_alids = [hg38_to_source.get(alid) for alid in alids]
     return write_variant_axis(
         store_path, rows, rsid_by_alid, source_alids,
-        series=CPRA_AXIS if cpras else ALID_AXIS, dbsnp=dbsnp,
+        series=CPRA_AXIS if cpras else ALID_AXIS, dbsnp=dbsnp, n_workers=n_workers,
     )
 
 

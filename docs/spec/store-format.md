@@ -5601,10 +5601,18 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   pins on both releases, then runs those proofs and `validate` again with all clumping
   reference maps.
   `--n-workers N` sizes every banded pass of the run, planning's count of the dropped
-  Analyses' failures, the Dense cell proof's one pass over SOURCE's, the Increment's and
+  Analyses' failures and its read of the Overflow `variant_index` for the rows a drop
+  prunes, the Dense surgery (each shard-row band of every plane written whole, kept and
+  added columns together, its exception tables re-keyed band by band and streamed into
+  their one shard), the Overflow surgery's windows of whole output shards, the spliced
+  axis's dbSNP lookup and its Variant Table's BGZF blocks (deflated on threads, the bytes
+  htslib writes), both tiers' top-hit scans, the Dense cell proof's one pass over SOURCE's, the Increment's and
   the spliced grids, the Overflow cell proof's windows of whole chunks of the spliced
-  rows, the answer proof's walks (each release asked its question set, two or four, each
-  in its own worker at once), and `validate`'s scan, each capped by a quarter of available
+  rows (each chunk of each Overflow plane of SOURCE, the Increment and the spliced
+  release read at most once, and only SOURCE's chunks its kept segments touch: on
+  OGS-00011 4,408, 970 and 3,480 chunks, each once, in 37.7 s at 32 workers), the answer
+  proof's walks (each release asked its question set, two or four, at once
+  where memory holds them, else one at a time), and `validate`'s scan, each capped by a quarter of available
   memory; without it, a splice uses every CPU it may run on (#599). The answer is the same
   at any size.
   It prints one JSON object without writing to either release. `--plan` checks every

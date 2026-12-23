@@ -488,22 +488,37 @@ def increment_holds(increment: Path, alids: Sequence[str]) -> np.ndarray:
 
 def union_axis(source: Path, keep: np.ndarray, increment: Path) -> UnionAxis:
     """The union of SOURCE's kept rows (`keep`, over its shared axis) and the Increment's
-    axis, ordered by `variants.axis.sorted_alids`, the axis's one order (§11), and each
-    side's rows mapped onto it by `AlidIndex`, which confirms every hit by its string."""
-    from opengwasdb.layouts.hybrid.key_table import AlidIndex
-    from opengwasdb.variants.axis import sorted_alids
+    axis, ordered by `variants.axis.alid_order`, the axis's one order (§11), and each
+    side's rows mapped onto it, by string: one sort of both sides together, a run of equal
+    ALIDs one row of the union. Two ALIDs the order holds equal that are not one string are
+    refused. OGS-00011's union took 760 s sorted, then hashed and looked up a row at a time
+    (#599 fix 2)."""
+    from opengwasdb.variants.axis import AlidKeys, alid_text
 
     kept = held_alids(source)[keep]
     added_side = held_alids(increment)
-    merged = sorted_alids([*kept.tolist(), *added_side.tolist()])
-    index = AlidIndex(merged)
+    text = alid_text([*kept.tolist(), *added_side.tolist()])
+    del added_side
+    keys = AlidKeys.of(text)
+    order = keys.order()
+    ordered = text[order]
+    del text
+    begins = np.concatenate(([True], ordered[1:] != ordered[:-1]))
+    starts = np.flatnonzero(begins)
+    tied = keys.tied(order[starts])
+    if tied.any():
+        at = int(np.flatnonzero(tied)[0])
+        raise AddRefused(f"the union holds {str(ordered[starts[at]])!r} and "
+                         f"{str(ordered[starts[at + 1]])!r}, two spellings of one variant")
+    del keys
+    row_of = np.empty(len(order), dtype=np.int64)
+    row_of[order] = np.cumsum(begins) - 1
     source_map = np.full(len(keep), -1, dtype=np.int64)
-    source_map[keep] = index.lookup(kept.tolist())
-    increment_map = index.lookup(added_side.tolist()).astype(np.int64)
-    new = np.ones(len(merged), dtype=bool)
-    new[source_map[keep]] = False
-    return UnionAxis(source_map, increment_map, len(merged),
-                     tuple(merged[int(i)] for i in np.flatnonzero(new)))
+    source_map[keep] = row_of[: len(kept)]
+    new = np.ones(len(starts), dtype=bool)
+    new[row_of[: len(kept)]] = False
+    return UnionAxis(source_map, row_of[len(kept):], len(starts),
+                     tuple(str(alid) for alid in ordered[starts[new]].tolist()))
 
 
 # ── the names at the merge (§7) ──────────────────────────────────────────────
@@ -1512,6 +1527,7 @@ class AddedDense:
                  se_coefficients: np.ndarray | None = None) -> None:
         from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder, StoreCodec
 
+        self.increment = increment
         self.held = release_arrays(increment / "dense")
         self.mask_name = mask_plane(self.held) or "imputed"
         self.n_added = int(self.held["z"].shape[1])
@@ -1524,6 +1540,7 @@ class AddedDense:
         self.se_coefficients = se_coefficients
         self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, se_coefficients)
         self.share = share
+        self._held: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     @property
     def n_rows(self) -> int:
@@ -1536,15 +1553,18 @@ class AddedDense:
         for r0 in range(0, self.n_rows, step):
             yield r0, min(r0 + step, self.n_rows)
 
-    def append(self, name: str, target: Any, step: int) -> None:
-        """Write the Increment's columns of plane `name` after the kept, a band of `step`
-        rows at a time."""
-        n_rows = int(target.shape[0])
-        for r0 in range(0, n_rows, step):
-            r1 = min(r0 + step, n_rows)
-            target[r0:r1, self.n_kept:] = self._band(name, r0, r1)
+    def fresh(self) -> None:
+        """Start a band of its own (`splice_dense`): new exception builders and a new
+        share, so what `band` codes and counts is that band's alone."""
+        from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder
 
-    def _band(self, name: str, r0: int, r1: int) -> np.ndarray:
+        self.eaf_exceptions, self.se_exceptions = EafExceptionBuilder(), SeExceptionBuilder()
+        self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, self.se_coefficients)
+        self.share = ExceptionShare.none(self.n_added)
+
+    def band(self, name: str, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)` of the Increment's columns of plane `name`, as the spliced plane
+        stores them after the kept."""
         if name == "se" and self.se_coefficients is not None:
             return self._coded_se(r0, r1)
         if name != "eaf":
@@ -1619,14 +1639,18 @@ class AddedDense:
         )
         return coded
 
-    def entries(self, index_name: str) -> tuple[np.ndarray, np.ndarray]:
-        """The new columns' entries of the exact-value table `index_name`, keyed on the
-        spliced grid: the Increment's own `z` entries re-keyed, and the `eaf` (and a
-        residual `se`'s) exceptions `append` made. A table the Increment holds entries in
-        that SOURCE's plan has no place for is refused."""
-        keys, values = _held_entries(self.held, index_name, self.made, "dense")
+    def entries(self, index_name: str, r0: int, r1: int) -> tuple[np.ndarray, np.ndarray]:
+        """The new columns' entries of the exact-value table `index_name` in rows
+        `[r0, r1)`, keyed on the spliced grid: the Increment's own `z` entries re-keyed,
+        and the `eaf` (and a residual `se`'s) exceptions `band` made since `fresh`. A table
+        the Increment holds entries in that SOURCE's plan has no place for is refused."""
         if index_name in self.made:
-            return keys, values
+            return _held_entries(self.held, index_name, self.made, "dense")
+        if index_name not in self._held:
+            self._held[index_name] = _held_entries(self.held, index_name, self.made, "dense")
+        keys, values = self._held[index_name]
+        lo, hi = np.searchsorted(keys, [r0 * self.n_added, r1 * self.n_added])
+        keys, values = keys[lo:hi], values[lo:hi]
         rows, columns = keys // self.n_added, keys % self.n_added
         return rows * self.n_after + self.n_kept + columns, values
 
@@ -1719,16 +1743,15 @@ class AddedOverflow:
         return (np.asarray(self.held["eaf"][:], dtype=np.float32) if "eaf" in self.held
                 else np.full(len(self.variant_index), np.nan, dtype=np.float32))
 
-    def baseline(self, moved: np.ndarray, kept_rows: np.ndarray) -> np.ndarray:
+    def baseline(self, moved: np.ndarray, kept: np.ndarray) -> np.ndarray:
         """The spliced per-variant baseline: SOURCE's moved onto the new axis, NaN on a
-        row no kept association holds; where that leaves NaN, the median of the
-        Increment's frequencies there (a union build's); NaN on a row no association
-        holds (§4)."""
+        row no kept association holds (`kept`, a mask over the new axis); where that leaves
+        NaN, the median of the Increment's frequencies there (a union build's); NaN on a
+        row no association holds (§4)."""
         from opengwasdb.encoding.codec import eaf_baseline_from_pairs
 
         out = np.asarray(moved, dtype=np.float32).copy()
-        held = np.zeros(len(out), dtype=bool)
-        held[kept_rows] = True
+        held = np.asarray(kept, dtype=bool).copy()
         out[~held] = np.nan
         fill = eaf_baseline_from_pairs(self.variant_index, self.eaf_values(), len(out))
         out = np.where(np.isnan(out), fill, out).astype(np.float32)

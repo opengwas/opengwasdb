@@ -7,11 +7,14 @@ writes nothing.
 
 from __future__ import annotations
 
+import gc
 import logging
+import queue
+import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from collections.abc import Set as AbstractSet
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -64,21 +67,29 @@ def prove_splice(
     raises `SpliceProofError` naming every difference of them all. `identity` is the
     spliced release's, as splice minted it. The cell proof's Dense part is one banded pass
     over the three releases' grids, and its Overflow part one over spans of segments, each
-    on ``n_workers`` (`splice_cells`, `splice_overflow`, #599). Returns the counts."""
-    _require_axis(plan, staged, identity)
-    found = list(_prove_names(plan, staged))
-    found.extend(_prove_admission(plan, staged))
-    dense = prove_cells(plan, staged, n_workers)
-    overflow = prove_overflow_cells(plan, staged, spliced_spaces(identity), n_workers)
-    found.extend(dense.kept)
-    found.extend(overflow.kept)
-    if plan.add is not None:
-        found.extend(dense.added)
-        found.extend(overflow.added)
-        found.extend(overflow.eaf)
-    found.extend(_prove_rho(plan, staged))
-    found.extend(_probe_dropped_and_pruned(plan, staged))
-    answers, differences = _answer_proof(plan, staged, identity, n_workers)
+    on ``n_workers`` (`splice_cells`, `splice_overflow`, #599). The answer proof runs beside
+    the rest where memory holds both (`_answers_begun`). Returns the counts."""
+    with _step("the shared axis"):
+        _require_axis(plan, staged, identity)
+    with _answers_begun(plan, staged, identity, n_workers) as answered:
+        with _step("names and admission"):
+            found = list(_prove_names(plan, staged))
+            found.extend(_prove_admission(plan, staged))
+        with _step("the Dense cell proof"):
+            dense = prove_cells(plan, staged, n_workers)
+        with _step("the Overflow cell proof"):
+            overflow = prove_overflow_cells(plan, staged, spliced_spaces(identity), n_workers)
+        found.extend(dense.kept)
+        found.extend(overflow.kept)
+        if plan.add is not None:
+            found.extend(dense.added)
+            found.extend(overflow.added)
+            found.extend(overflow.eaf)
+        with _step("Rho and the dropped and pruned probes"):
+            found.extend(_prove_rho(plan, staged))
+            found.extend(_probe_dropped_and_pruned(plan, staged))
+        with _step("the answer proof, after the rest"):
+            answers, differences = answered()
     found.extend(differences)
     _refuse_differences(found)
     return {
@@ -89,6 +100,82 @@ def prove_splice(
         "pruned_variants_absent": len(plan.removed_alids),
         "answer_proof": answers,
     }
+
+
+@contextmanager
+def _answers_begun(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+                   n_workers: int) -> Iterator[Callable[[], Judged]]:
+    """The answer proof (`_answer_proof`), begun now on a thread of its own where the budget
+    holds its question sets beside the cell proof (`CELL_PROOF_WORKER_BYTES` a worker) as
+    many at once as after it, so the cells are proved while the walks run (#599 round 7:
+    on OGS-00011, ~18 min of cells before the walks); where it does not, begun when its
+    verdict is asked for: a set's pair takes longer than the cells, so sets in turns beside
+    them cost more than the cells first. Yields what waits for the verdict. Its pairs' pool
+    forks on that thread, which outlives it (`fork_pool`). A failure of the rest waits for
+    the walks to end before it is raised."""
+    beside = n_workers * CELL_PROOF_WORKER_BYTES
+    alone, together = (_sets_at_once(plan, n_workers, held) for held in (0, beside))
+    if not together or together < alone:
+        log.info("the answer proof follows the cell proof: %d question set(s) at once beside "
+                 "the cells' %d MiB, %d after them", together, beside >> 20, alone)
+        yield lambda: _answer_proof(plan, staged, identity, n_workers)
+        return
+    verdict: list[tuple[Judged | None, BaseException | None]] = []
+
+    def run() -> None:
+        try:
+            verdict.append((_answer_proof(plan, staged, identity, n_workers, beside), None))
+        except BaseException as error:  # raised again where the verdict is asked for
+            verdict.append((None, error))
+
+    thread = threading.Thread(target=run, name="answer proof", daemon=True)
+    thread.start()
+
+    def answered() -> Judged:
+        thread.join()
+        found, error = verdict[0]
+        if error is not None:
+            raise error
+        assert found is not None
+        return found
+
+    try:
+        yield answered
+    finally:
+        thread.join()
+
+
+def _sets_at_once(plan: SplicePlan, n_workers: int, beside: int) -> int:
+    """How many question sets `_walk_pairs` would run at once beside the parent and
+    ``beside`` bytes more, as `pool_workers` counts them, but 0 where not even one fits: a
+    budget read here, to choose, never to size a pool (`_walk_pairs` sizes it)."""
+    from opengwasdb.build.ordered_pool import RESULTS_HELD_PER_WORKER
+    from opengwasdb.encoding.memory import (
+        available_memory_bytes,
+        memory_budget_bytes,
+        resident_bytes,
+        worker_bytes,
+        workers_within_memory,
+    )
+
+    kinds = _kinds(plan)
+    budget = memory_budget_bytes(available_memory_bytes())
+    if budget is None:
+        return 0
+    room = budget - resident_bytes() - beside
+    per_set = (worker_bytes(max(PAIR_BYTES[kind] for kind in kinds))
+               + RESULTS_HELD_PER_WORKER * PAIR_RESULT_BYTES)
+    if room < per_set:
+        return 0
+    return workers_within_memory(min(n_workers, len(kinds)), per_set, room)
+
+
+@contextmanager
+def _step(name: str) -> Iterator[None]:
+    """A step of the proof, its wall time logged as it ends."""
+    started = time.monotonic()
+    yield
+    log.info("proof step, %s: %.1f s", name, time.monotonic() - started)
 
 
 def _prove_admission(plan: SplicePlan, staged: Path) -> Iterator[str]:
@@ -180,10 +267,25 @@ def answer_reference(plan: SplicePlan, identity: ReleaseIdentity) -> Any:
     )
 
 
-def _through(indices: Mapping[str, int], index_map: IndexMap) -> dict[str, int]:
-    """Each key's index put through `index_map`, the keys it leaves out dropped."""
+def _through(indices: Mapping[str, int], index_map: IndexMap) -> Mapping[str, int]:
+    """Each key's index put through `index_map`, the keys it leaves out dropped, in order.
+
+    A reference's ALID map (ogquery's `VariantKeys`, every variant of the release) stays
+    one: mapped as arrays and built once, each walk's projector takes it as it is, where a
+    dict of every ALID was encoded and indexed again by each (#599 round 6: 444 s of
+    SOURCE's question set on OGS-00011)."""
+    from ogquery.variant_keys import VariantKeys
+
     mapped = index_map.old_to_new
-    return {key: int(mapped[i]) for key, i in indices.items() if mapped[i] >= 0}
+    if not isinstance(indices, VariantKeys):
+        return {key: int(mapped[i]) for key, i in indices.items() if mapped[i] >= 0}
+    whole = indices.as_dict()
+    keys = np.empty(len(whole), dtype=object)
+    keys[:] = list(whole)
+    images = mapped[np.fromiter(whole.values(), dtype=np.int64, count=len(whole))]
+    del whole
+    kept = images >= 0
+    return VariantKeys(keys[kept], images[kept])
 
 
 def _pruned_spread(plan: Any) -> list[str]:
@@ -202,158 +304,506 @@ def _spread_of(alids: list[str]) -> list[str]:
 
 
 def _answer_proof(
-    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int = 1
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int = 1,
+    beside: int = 0,
 ) -> tuple[dict[str, Any], list[str]]:
     """The answer proof (§8b, part 2), on an axis `_require_axis` has held to SOURCE's:
     SOURCE and the spliced release asked SOURCE's question set, each answer projected
-    before any limit (`ogquery.digests.projected_arrays`) and compared as decoded arrays
-    (`array_differences`). Exactly, `eaf` included: no encoding plan is re-derived, so
-    every kept code is carried byte for byte (ADR 0112 §13). Names apart: a kept variant's
-    must be SOURCE's except at the rows the merge listed, in the state it listed (§7). The
-    Clump counts are left to validation. An add's Analyses are asked the Increment's
-    questions (`_added_answer_proof`). Its counts, and every difference. The walks, two
-    or four, run at once on ``n_workers`` (`_walked`)."""
-    from opengwasdb.store.query_digests import array_differences
-
-    reference = answer_reference(plan, identity)
-    walks: list[tuple[Path, Any]] = [(plan.source, reference), (staged, reference)]
+    before any limit and compared as decoded arrays (`array_differences`), a pair at a time
+    (`_walk_pairs`). Exactly, `eaf` included: no encoding plan is re-derived, so every kept
+    code is carried byte for byte (ADR 0112 §13). Names apart: a kept variant's must be
+    SOURCE's except at the rows the merge listed, in the state it listed (§7). The Clump
+    counts are left to validation. An add's Analyses are asked the Increment's questions
+    (`_AddedJudge`), in the same pass. Its counts, and every difference."""
+    kinds = _kinds(plan)
+    judged = _walk_pairs(plan, staged, identity, kinds, n_workers, beside)
+    counts, differences = judged["source"]
     if plan.add is not None:
-        added_reference = _added_reference(plan, identity)
-        walks += [(Path(plan.add.path), added_reference), (staged, added_reference)]
-    want, got, *added_walks = _walked(walks, n_workers)
-    dropped_n = _set_aside_dropped_n(plan, staged, want, got)
-    dropped_n += _set_aside_filled_reference_n(plan, want, got)
-    differences = [d for d in array_differences(want, got) if not d.startswith("names/")]
-    differences += dropped_n + _name_differences(want, got, plan)
-    asked = sum(len(answers) for section, answers in want.items() if section != "names")
-    counts: dict[str, Any] = {
-        "questions": asked,
-        "differences": len(differences),
-        "pruned_alids_asked": len(set(reference.probed) & set(plan.removed_alids)),
-    }
-    if plan.add is not None:
-        counts["added"], added = _added_answer_proof(plan, staged, identity, added_walks)
-        differences += added
+        counts["added"], added = judged["added"]
+        differences = [*differences, *added]
         counts["differences"] = len(differences)
     return counts, differences
 
 
-#: What one answer walk holds in its worker at its peak on OGS-00011: the Store Reader's
-#: variant table and the answers (`projected_arrays`; #599 audit, ~43 GB a walk).
-WALK_BYTES = 43 * 2**30
-#: What one walk's answers hold in the parent, back from its worker (OGS-00011).
-WALK_RESULT_BYTES = 4 * 2**30
+#: What one answer pair holds in its worker at its peak, by question set: its question set,
+#: built where it runs, both releases open, each walk's workers and three answers of each
+#: (`_judge_pair`, `_Ahead`). Measured on OGS-00011 (#599 round 7, ogquery 1691ec9), both
+#: sets at once, each pair's two walks at once on 12 workers a walk, as the proportional set
+#: size of each pair's process tree (its worker and its walks' workers): SOURCE's 63.0 GB
+#: and the Increment's 59.2 GB (through its first 80 min) alone; in the end-to-end
+#: rehearsal, its judge then comparing three pairs at once (more answers held than now),
+#: 74.8 GB (69.7 GiB) and 68.9 GB. Each set at 72 GiB, above every one. The parent's own
+#: pages are counted apart (`pool_workers`).
+PAIR_BYTES = {"source": 72 * 2**30, "added": 72 * 2**30}
+#: What the cell proof (`prove_cells`, `prove_overflow_cells`) holds beside its parent, a
+#: worker: on OGS-00011 at 24 workers its tree's proportional set size rose from the
+#: parent's 16.9 GB to 35.5 GB (#599 round 5), 0.78 GB a worker, here rounded up to 1 GiB.
+CELL_PROOF_WORKER_BYTES = 2**30
+#: What a pair's verdict holds in the parent: its counts and its differences.
+PAIR_RESULT_BYTES = 2**20
+
+#: A question set's verdict: its counts and its differences.
+Judged = tuple[dict[str, Any], list[str]]
 
 
-def _walked(walks: list[tuple[Path, Any]], n_workers: int) -> list[dict[str, dict[str, Any]]]:
-    """Each of ``walks``, a release asked a question set, as `projected_arrays` answers
-    it, in order: each in its own forked worker, at once, as many as memory holds at
-    `WALK_BYTES` a walk (`pool_workers`). Each walk is the Store Reader's own, whole: the
-    answer proof's walks are independent, and ran one after another before #599 fix
-    round 1 (~64 minutes each on OGS-00011)."""
+def _kinds(plan: SplicePlan) -> tuple[str, ...]:
+    """The question sets the answer proof asks (`_walk_pairs`)."""
+    return ("source", "added") if plan.add is not None else ("source",)
+
+
+def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+                kinds: tuple[str, ...], n_workers: int, beside: int = 0) -> dict[str, Judged]:
+    """Each question set of ``kinds`` (``"source"``: SOURCE's, asked of SOURCE and the
+    spliced release; ``"added"``: the Increment's, asked of the Increment and the spliced
+    release) judged, as `Judged`: the two releases walked in lockstep
+    (`ogquery.digests.projected_answers`), each pair of answers compared and let go of
+    before the next is asked, so a walk holds one answer of each release at a time, never
+    its whole answer set (~150 GB a release on OGS-00011, #599 fix round 1). The sets run at
+    once, each in its own forked worker, as many as memory holds at `PAIR_BYTES` a set
+    (`pool_workers`), beside the parent and the ``beside`` bytes it holds for what runs
+    alongside (the cell proof, `_answers_begun`); a set's two walks run at once, each on
+    its own thread (`_Ahead`), and each walk's reads on the set's share of ``n_workers``.
+    Nothing but the verdicts comes back to the parent.
+
+    The caller's heap is frozen out of the cyclic collector while the walks run
+    (`gc.freeze`), and thawed after: a walk allocates a container per variant, and each
+    full collection it triggers would traverse everything the caller holds (in a splice,
+    everything its write built), and in a forked worker dirty those pages. On OGS-00011 the
+    walk ran at 59k variants a second beside the write's heap, over 90% of it in
+    collection, against 1.1M a second alone (#599 round 5). Frozen objects are still freed
+    by their counts."""
     from opengwasdb.build.ordered_pool import ordered_map
-    from opengwasdb.encoding.memory import pool_workers
+    from opengwasdb.encoding.memory import pool_workers, resident_bytes
 
-    workers = pool_workers(n_workers, WALK_BYTES, what="the splice's answer walks",
-                           unit="answer walk", units=len(walks),
-                           result_bytes=WALK_RESULT_BYTES)
-    return [_answers(found, _Refusal.restored)
-            for found in ordered_map(_walk, range(len(walks)), workers, shared=walks)]
+    at_once = pool_workers(n_workers, max(PAIR_BYTES[kind] for kind in kinds),
+                           what="the splice's answer walks",
+                           unit="question set", units=len(kinds),
+                           result_bytes=PAIR_RESULT_BYTES,
+                           parent_bytes=resident_bytes() + beside)
+    shared = (plan, staged, identity, kinds, max(1, n_workers // at_once))
+    gc.freeze()
+    try:
+        verdicts = list(ordered_map(_judge_pair, range(len(kinds)), at_once, shared=shared))
+    finally:
+        gc.unfreeze()
+    return dict(zip(kinds, verdicts, strict=True))
 
 
-def _walk(walks: list[tuple[Path, Any]], k: int) -> dict[str, dict[str, Any]]:
-    """Walk ``k`` of ``walks`` (`_walked`), each refusal in it carried as a `_Refusal`."""
-    from opengwasdb.query import query_store
-    from opengwasdb.store.query_digests import projected_arrays
+def _increment_path(plan: SplicePlan) -> str:
+    assert plan.add is not None, "only an add asks the Increment's question set"
+    return str(plan.add.path)
 
-    path, reference = walks[k]
+
+def stated_reference_ns(plan: SplicePlan) -> dict[str, float]:
+    """The reference N SOURCE's walk is asked at (`projected_answers`' ``reference_ns``), by
+    kept `analysis_id`: where SOURCE records no `completion_reference_n`, each kept Analysis
+    that is completed and `variant_level`, whose imputed rows ogquery refuses unread
+    (`MissingSampleSize`: the release does not say which rule its completion applied), at
+    the N its completion did apply, `sample_size` before #587, as the splice fills it
+    (`filled_value`, its one owner; owner ruling, #599 fix round 2). Empty where SOURCE
+    records the column. A row the fill leaves blank is not stated, and ogquery refuses it
+    by name; so does ogquery a stated N the release contradicts, and the proof fails."""
+    table = read_analyses(plan.source / "analyses.tsv")
+    if COMPLETION_REFERENCE_N in table.fieldnames:
+        return {}
+    kept = set(plan.kept_ids)
+    return {row["analysis_id"]: float(filled_value(row)) for row in table.rows
+            if row["analysis_id"] in kept and row.get("sample_size_scope") == "variant_level"
+            and filled_value(row)}
+
+
+def _judge_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...], int],
+                p: int) -> Judged:
+    """Question set ``p`` of `_walk_pairs`: built here, asked of its two releases at once
+    (`_Ahead`) and judged in lockstep, each walk's reads on ``workers``; each walk timed."""
+    plan, staged, identity, kinds, workers = shared
+    kind = kinds[p]
     started = time.monotonic()
-    found = projected_arrays(path, reference, query=query_store)
-    log.info("answer walk %d of %d, %s: %.1f s", k + 1, len(walks), path,
-             time.monotonic() - started)
-    return _answers(found, _Refusal.of)
+    reference = (answer_reference if kind == "source" else _added_reference)(plan, identity)
+    gc.freeze()  # the question set, a whole-axis map, out of the walks' collections too
+    built = time.monotonic() - started
+    held, stated, judge = _held_and_judged(plan, staged, kind)
+    clocks = [0.0, 0.0]
+    walks = [_Ahead(_walk(path, reference, (2 * p + 1 + side, 2 * len(kinds), kind), clocks,
+                          side, workers=workers,
+                          reference_ns=(stated or None) if side == 0 else None))
+             for side, path in enumerate((held, staged))]
+    with closing(walks[0]), closing(walks[1]):
+        for want, got in _lockstep(walks[0], walks[1], _subsets(held), _subsets(staged)):
+            judge.take(want, got)
+            want = got = None  # let go of before the next pair is asked
+    counts, differences = judge.verdict(reference.probed)
+    log.info("answer walks, %s's question set: built in %.1f s; %s walked in %.1f s, the "
+             "spliced release in %.1f s; %.1f s in all; %d questions, %d differences%s",
+             kind, built, held, clocks[0], clocks[1], time.monotonic() - started,
+             counts["questions"], len(differences),
+             f", first: {differences[0]}" if differences else "")
+    return counts, differences
 
 
-def _answers(found: dict[str, dict[str, Any]],
-             change: Callable[[Any], Any]) -> dict[str, dict[str, Any]]:
-    """``found`` with ``change`` made to each answer."""
-    return {section: {name: change(answer) for name, answer in answers.items()}
-            for section, answers in found.items()}
+def _held_and_judged(plan: SplicePlan, staged: Path,
+                     kind: str) -> tuple[Path, dict[str, float], _SourceJudge | _AddedJudge]:
+    """A question set's release held to, the reference Ns its walk states, and its judge."""
+    if kind == "source":
+        return plan.source, stated_reference_ns(plan), _SourceJudge(plan, staged)
+    return Path(_increment_path(plan)), {}, _AddedJudge(plan, staged)
 
 
-class _Refusal:
-    """A refusal answer on its way from a walk's worker to the parent: its type, `args`
-    and attributes. A refusal is an answer, compared by its type and message, and some are
-    built with arguments their `args` do not hold (ogquery's `UnstoredThresholdError`), so
-    pickling them breaks the pool; the parent rebuilds the same exception, its `__init__`
-    not called."""
+def _walk(path: Path, reference: Any, walk: tuple[int, int, str], clocks: list[float],
+          side: int, **options: Any) -> Generator[Any, None, None]:
+    """`projected_answers` of the release at ``path``, the time spent in it added to
+    ``clocks[side]``, and an error in it noted with its walk (`_judge_pair`)."""
+    from opengwasdb.query import query_store
+    from opengwasdb.store import query_digests
 
-    def __init__(self, kind: type[BaseException], args: tuple[Any, ...],
-                 state: dict[str, Any]) -> None:
-        self.kind, self.args, self.state = kind, args, state
+    k, of, kind = walk
+    try:
+        answers = query_digests.projected_answers(path, reference, query=query_store,
+                                                  **options)
+        try:
+            answer = _first(answers, clocks, side, options.get("reference_ns"))
+            while answer is not None:
+                yield answer
+                answer = None
+                started = time.monotonic()
+                answer = next(answers, None)
+                clocks[side] += time.monotonic() - started
+        finally:
+            if isinstance(answers, Generator):
+                answers.close()  # the release closes as the walk ends, here or early
+    except Exception as error:
+        error.add_note(f"answer walk {k} of {of}: {kind}, {path}")
+        raise
 
-    @classmethod
-    def of(cls, answer: Any) -> Any:
-        if not isinstance(answer, BaseException):
-            return answer
-        return cls(type(answer), answer.args, dict(vars(answer)))
 
-    @staticmethod
-    def restored(answer: Any) -> Any:
-        if not isinstance(answer, _Refusal):
-            return answer
-        refused = answer.kind.__new__(answer.kind)
-        refused.args = answer.args
-        vars(refused).update(answer.state)
-        return refused
+#: The answers a walk makes ahead of its judge (`_Ahead`): with the one it is making and the
+#: one the judge compares, a walk holds three at most.
+AHEAD = 1
 
 
-def _set_aside_dropped_n(
-    plan: SplicePlan, staged: Path, want: dict[str, dict[str, Any]],
-    got: Mapping[str, Mapping[str, Any]],
-) -> list[str]:
-    """Where SOURCE keeps per-variant N and the spliced release, every Analysis keeping it
-    dropped, keeps none (#587), the spliced answers have no `n`: a release declaring no N
-    has no such key (ADR 0117, ogquery's facade). Each SOURCE answer's `n` is then proved
-    to be its row's Analysis's `sample_size`, which `analyses.tsv` still holds, and set
-    aside with its `n_basis`, which must be `analysis_level`; a row answering any other N is
-    a difference. Anything else is left as it is."""
-    if not _dropped_every_n(plan, staged):
-        return []
-    sizes = np.array([_sample_size(row) for row in read_analyses(
-        plan.source / "analyses.tsv").rows], dtype=np.float64)
-    found = []
-    for section, answers in want.items():
-        for question, arrays in list(answers.items()):
-            if _answers_n_only_in_source(arrays, got.get(section, {}).get(question)):
-                found += _set_aside_n(answers, question, sizes, section)
-    return found
+class _Ahead:
+    """A walk (`_walk`) run on its own thread, its answers taken in order, so the two walks
+    of a pair run at once rather than in turns: since ogquery asks a walk's questions on
+    its workers (#599 round 7), a walk mostly waits on them, and the other's wait is spent
+    beside it. A walk makes `AHEAD` answers ahead of its judge, and is held there until the
+    judge takes one. An error in the walk is raised to the judge as the walk raised it, at
+    the answer it would have been; closed, the walk ends at its next answer, and the thread
+    that drove it closes it (its release with it), as the judge's thread waits for it."""
+
+    _END = object()
+
+    def __init__(self, walk: Generator[Any, None, None]) -> None:
+        self._ready: queue.Queue[tuple[Any, BaseException | None]] = queue.Queue(AHEAD)
+        self._closed = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(walk,), daemon=True,
+                                         name="answer walk")
+        self._thread.start()
+
+    def _run(self, walk: Generator[Any, None, None]) -> None:
+        try:
+            for answer in walk:
+                if not self._hand((answer, None)):
+                    return
+                answer = None  # let go of here: the judge holds it
+            self._hand((self._END, None))
+        except BaseException as error:  # raised again in the judge's thread
+            self._hand((self._END, error))
+        finally:
+            walk.close()
+
+    def _hand(self, item: tuple[Any, BaseException | None]) -> bool:
+        """``item`` handed to the judge; False once the walk is closed."""
+        while not self._closed.is_set():
+            try:
+                self._ready.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def __iter__(self) -> _Ahead:
+        return self
+
+    def __next__(self) -> Any:
+        answer, error = self._ready.get()
+        if error is not None:
+            raise error
+        if answer is self._END:
+            self._ready.put((self._END, None))  # an exhausted walk stays exhausted
+            raise StopIteration
+        return answer
+
+    def close(self) -> None:
+        self._closed.set()
+        while self._thread.is_alive():
+            try:
+                self._ready.get(timeout=0.1)
+            except queue.Empty:
+                continue
+        self._thread.join()
+
+
+def _first(answers: Iterator[Any], clocks: list[float], side: int,
+           stated: Mapping[str, float] | None) -> Any:
+    """A walk's first answer, which opens its release: where the walk states reference Ns
+    (`stated_reference_ns`), ogquery refuses one the release contradicts as it opens, and
+    the refusal is the proof's failure, by name."""
+    started = time.monotonic()
+    try:
+        return next(answers, None)
+    except ValueError as refused:
+        if not stated:
+            raise
+        found = (f"SOURCE refuses the reference N its completion applied, as the splice "
+                 f"states it ({len(stated)} kept Analyses, `sample_size` before #587): "
+                 f"{refused}")
+        raise SpliceProofError(found, [found]) from refused
+    finally:
+        clocks[side] += time.monotonic() - started
+
+
+def _subsets(release: Path) -> frozenset[str]:
+    """The Indexed Variant Subsets a release's question set asks through: ogquery's own
+    list (`_subset_questions`), so the two walks' sets are known to differ only there."""
+    from ogquery.indexed import list_indexed_subsets
+
+    return frozenset(list_indexed_subsets(release))
+
+
+def _lockstep(theirs: Iterator[Any], mine: Iterator[Any], their_subsets: frozenset[str],
+              my_subsets: frozenset[str]) -> Iterator[tuple[Any, Any]]:
+    """The two walks' answers, pair by pair: the same question of each. A release is asked
+    through its own Indexed Variant Subsets, which the other may not carry (the Increment
+    carries none): such an answer comes alone, its other side None, and the judge counts
+    it (`_one_sided`). Any other answer out of step is refused."""
+    want, got = next(theirs, None), next(mine, None)
+    while want is not None or got is not None:
+        # Each answer let go of before the next is asked: one of each release held.
+        if _same_question(want, got):
+            yield want, got
+            want = got = None
+            want, got = next(theirs, None), next(mine, None)
+        elif _subset_only(want, my_subsets):
+            yield want, None
+            want = None
+            want = next(theirs, None)
+        elif _subset_only(got, their_subsets):
+            yield None, got
+            got = None
+            got = next(mine, None)
+        else:
+            found = (f"the answer walks fell out of step: {_asked(want)} answered against "
+                     f"{_asked(got)}; the two releases were asked one question set")
+            raise SpliceProofError(found, [found])
+
+
+def _same_question(want: Any, got: Any) -> bool:
+    return (want is not None and got is not None
+            and (want.section, want.name) == (got.section, got.name))
+
+
+def _subset_only(answer: Any, others: frozenset[str]) -> bool:
+    """Whether ``answer`` is asked through a subset the other release does not carry."""
+    return (answer is not None and answer.section == "indexed_subsets"
+            and answer.name.split("/", 1)[0] not in others)
+
+
+def _asked(answer: Any) -> str:
+    return "nothing" if answer is None else f"{answer.section}/{answer.name}"
+
+
+def _one_sided(want: Any, got: Any) -> str | None:
+    """An answer only one release gave, as `array_differences` names it; None for a pair."""
+    alone = want if got is None else got if want is None else None
+    return None if alone is None else f"{alone.section}/{alone.name}"
+
+
+class _SourceJudge:
+    """SOURCE's answers and the spliced release's, judged a pair at a time
+    (`_answer_proof`): the numbers exactly (`array_differences`), a dropped N
+    (`_set_aside_n`) and a filled reference N (`_filled_reference_n`) set aside, and each
+    names answer held to SOURCE's against the merge's list (`_column_names`)."""
+
+    def __init__(self, plan: SplicePlan, staged: Path) -> None:
+        self.plan = plan
+        self.sizes = _sample_sizes(plan.source) if _dropped_every_n(plan, staged) else None
+        self.key = "cpra" if plan.source_format_version == CPRA_FORMAT_VERSION else "alid"
+        self.listed = {(change["alid"], change["field"]): change["after"]
+                       for change in plan.name_changes}
+        self.numbers: list[str] = []
+        self.set_aside: list[str] = []
+        self.names: list[str] = []
+        self.questions = 0
+        #: The last answer's place and key column, which the names after it are keyed by.
+        self.keyed: tuple[str, Any] = ("", None)
+
+    def take(self, want: Any, got: Any) -> None:
+        alone = _one_sided(want, got)
+        if alone is not None:
+            self.questions += want is not None
+            self.numbers.append(alone)
+        elif want.section == "names":
+            self._names(want.name, want.answer, got.answer)
+        else:
+            self._numbers(want.section, want.name, want.answer, got.answer)
+
+    def _names(self, name: str, theirs: Mapping[str, Any], mine: Mapping[str, Any]) -> None:
+        """A names answer, keyed by the key column of the answer before it."""
+        alids = self.keyed[1] if self.keyed[0] == name else None
+        self.keyed = ("", None)
+        self.names += [found for column, values in theirs.items()
+                       for found in _column_names(name, column, alids, values,
+                                                  mine.get(column), self.listed)]
+
+    def _numbers(self, section: str, name: str, theirs: Any, mine: Any) -> None:
+        from opengwasdb.store.query_digests import array_differences
+
+        self.questions += 1
+        self.keyed = (f"{section}/{name}",
+                      theirs.get(self.key) if isinstance(theirs, Mapping) else None)
+        theirs = self._set_aside(section, name, theirs, mine)
+        self.numbers += [d for d in array_differences({section: {name: theirs}},
+                                                      {section: {name: mine}})
+                         if not d.startswith("names/")]
+
+    def _set_aside(self, section: str, name: str, theirs: Any, mine: Any) -> Any:
+        """``theirs`` without a dropped N, and ``mine`` without a filled reference N, each
+        proved first (`_set_aside_n`, `_filled_reference_n`)."""
+        if self.sizes is not None and _answers_n_only_in_source(theirs, mine):
+            held = {name: theirs}
+            self.set_aside += _set_aside_n(held, name, self.sizes, section, _DROPPED_N)
+            theirs = held[name]
+        if (section, name) == ("tables", "analyses_table") and self.plan.reference_n_fill:
+            self.set_aside += _filled_reference_n(theirs, mine)
+        return theirs
+
+    def verdict(self, probed: list[str]) -> Judged:
+        differences = [*sorted(self.numbers), *self.set_aside, *self.names]
+        return {"questions": self.questions, "differences": len(differences),
+                "pruned_alids_asked": len(set(probed) & set(self.plan.removed_alids)),
+                }, differences
+
+
+class _AddedJudge:
+    """The Increment's answers and the spliced release's, judged a pair at a time
+    (`_added_answer_proof`): `se` and `beta` within the residual plane's bound
+    (`_se_answer`); where the Increment keeps no per-variant N and the spliced release does
+    (SOURCE's, #587), each spliced `n` an added Analysis answers proved to be its
+    `sample_size` and set aside (`_set_aside_n`), as SOURCE's is where the splice drops
+    every N; and `eaf` within δ plus ρ, every answer's rounding (`_rounding`). ρ
+    is known only once every answer is walked, so each pair is judged within δ plus its
+    own ρ, which is no wider; a pair whose `eaf` differs there (or that is compared
+    exactly, at a zero bound) keeps its two `eaf` arrays, and only those, to be judged
+    again within the whole ρ (`verdict`). One pass: none on a sound splice."""
+
+    def __init__(self, plan: SplicePlan, staged: Path) -> None:
+        assert plan.add is not None
+        self.plan = plan
+        self.sizes = _sample_sizes(staged) if _gained_n(plan.add.path, staged) else None
+        self.set_aside: list[str] = []
+        self.delta, self.half = _half_step(plan.source), _se_half_step(plan.source)
+        self.codec = StoreCodec(open_store(plan.add.path).manifest.encoding)
+        self.rho = 0.0
+        self.numbers: list[str] = []
+        self.held: list[tuple[str, str, Any, Any]] = []
+        self.questions = 0
+
+    def take(self, want: Any, got: Any) -> None:
+        alone = _one_sided(want, got)
+        if alone is not None:
+            # Its `eaf` is among those ρ is the rounding of, as in a pair.
+            self.rho = max(self.rho, _rounding({"": {"": (want or got).answer}}))
+            self.questions += want is not None
+            if not alone.startswith(_NOT_THE_INCREMENTS):
+                self.numbers.append(alone)
+        elif want.section != "names":
+            self._numbers(want.section, want.name, want.answer, got.answer)
+
+    def _numbers(self, section: str, name: str, theirs: Any, got: Any) -> None:
+        from opengwasdb.store.query_digests import array_differences
+
+        self.questions += 1
+        mine = self._held_to(section, name, theirs, got)
+        ours, others = {section: {name: theirs}}, {section: {name: mine}}
+        rho = max(_rounding(ours), _rounding(others))
+        self.rho = max(self.rho, rho)
+        if f"{section}/".startswith(_NOT_THE_INCREMENTS):
+            return
+        found = array_differences(ours, others, eaf_logit_tolerance=self.delta + rho)
+        eaf = f"{section}/{name}/eaf"
+        if _both_answer_eaf(theirs, mine) and (eaf in found or not self.delta + rho):
+            self.held.append((section, name, theirs["eaf"], mine["eaf"]))
+            found = [d for d in found if d != eaf]
+        self.numbers += found
+
+    def _held_to(self, section: str, name: str, theirs: Any, got: Any) -> Any:
+        """The spliced answer ``got``, its `se` and `beta` the Increment's where they hold
+        within the bound (`_se_answer`), and a gained N set aside, proved first."""
+        mine = _se_answer(theirs, got, self.half, self.codec) if self.half else got
+        if self.sizes is not None and _answers_n_only_in_source(mine, theirs):
+            held = {name: mine}
+            self.set_aside += _set_aside_n(held, name, self.sizes, section, _GAINED_N)
+            mine = held[name]
+        return mine
+
+    def verdict(self, probed: list[str]) -> Judged:
+        from opengwasdb.store.query_digests import array_differences
+
+        bound = self.delta + self.rho
+        for section, name, theirs, mine in self.held:
+            self.numbers += array_differences({section: {name: {"eaf": theirs}}},
+                                              {section: {name: {"eaf": mine}}},
+                                              eaf_logit_tolerance=bound)
+        differences = [f"added: {d}" for d in [*sorted(self.numbers), *self.set_aside]]
+        return {"questions": self.questions, "differences": len(differences),
+                "eaf_delta": self.delta, "eaf_rounding": self.rho,
+                "se_half_step": self.half,
+                "new_alids_asked": len(set(probed) & set(self.plan.added_alids))}, differences
+
+
+def _both_answer_eaf(theirs: Any, mine: Any) -> bool:
+    return (isinstance(theirs, Mapping) and isinstance(mine, Mapping)
+            and "eaf" in theirs and "eaf" in mine)
+
+
+def _sample_sizes(release: Path) -> np.ndarray:
+    """A release's `sample_size` by `analysis_index`, NaN where it has none."""
+    return np.array([_sample_size(row) for row in read_analyses(
+        release / "analyses.tsv").rows], dtype=np.float64)
+
+
+def _gained_n(increment: Path, staged: Path) -> bool:
+    """Whether the Increment keeps no per-variant N and the spliced release does."""
+    return (open_store(increment).manifest.encoding.n is None
+            and open_store(staged).manifest.encoding.n is not None)
+
+
+#: What `_set_aside_n` names a stored N one release answers and the other does not.
+_DROPPED_N = "SOURCE answers a stored N the spliced release, keeping none, does not"
+_GAINED_N = ("the spliced release answers a stored N for an added Analysis that the "
+             "Increment, keeping none, does not")
 
 
 def _set_aside_n(
-    answers: dict[str, Any], question: str, sizes: np.ndarray, section: str
+    answers: dict[str, Any], question: str, sizes: np.ndarray, section: str, held: str
 ) -> list[str]:
+    """``answers[question]`` without its `n` and `n_basis`, where one release declares no
+    N (ADR 0117: its answers have no such key) and the other keeps one: each row's `n`
+    proved to be its Analysis's `sample_size` (``sizes``) on the `analysis_level` basis, or
+    the answer is a difference, ``held`` saying what was held."""
     arrays = answers[question]
     answers[question] = {k: v for k, v in arrays.items() if k not in ("n", "n_basis")}
     if _n_is_sample_size(arrays, sizes):
         return []
-    return [f"{section}/{question}/n: SOURCE answers a stored N the spliced release, "
-            "keeping none, does not"]
+    return [f"{section}/{question}/n: {held}"]
 
 
-def _set_aside_filled_reference_n(
-    plan: SplicePlan, want: Mapping[str, Mapping[str, Any]],
-    got: dict[str, dict[str, Any]],
-) -> list[str]:
+def _filled_reference_n(theirs: Mapping[str, Any], mine: dict[str, Any]) -> list[str]:
     """Where the splice filled `completion_reference_n` for a SOURCE that records none
-    (`splice_reference_n`, #579), SOURCE's kept rows answer no such column and the spliced
-    release's do: each is proved to be the value SOURCE's own row implies (`filled_value`:
-    its `sample_size` where it was completed, else blank) and set aside. Any other value is
-    a difference."""
-    if plan.reference_n_fill is None:
-        return []
-    theirs = want["tables"]["analyses_table"]
-    mine = got["tables"]["analyses_table"]
+    (`splice_reference_n`, #579), SOURCE's `analyses_table` answers no such column and the
+    spliced release's does: each kept row's is proved to be the value SOURCE's own row
+    implies (`filled_value`: its `sample_size` where it was completed, else blank) and set
+    aside (popped from ``mine``). Any other value is a difference."""
     held = mine.pop(COMPLETION_REFERENCE_N, None)
     if held is None:
         return [f"tables/analyses_table/{COMPLETION_REFERENCE_N}: the splice filled none"]
@@ -395,23 +845,6 @@ def _sample_size(row: Mapping[str, str]) -> float:
     return float(value) if value not in ("", None) else float("nan")
 
 
-def _name_differences(
-    want: Mapping[str, Any], got: Mapping[str, Any], plan: SplicePlan
-) -> list[str]:
-    """Each asked variant whose name or `source_alid` is not SOURCE's, unless the merge
-    listed that change and the spliced release holds what it listed (§7, §8b)."""
-    listed = {(change["alid"], change["field"]): change["after"] for change in plan.name_changes}
-    found: list[str] = []
-    for key, columns in want.get("names", {}).items():
-        section, name = key.split("/", 1)
-        key_column = "cpra" if plan.source_format_version == CPRA_FORMAT_VERSION else "alid"
-        alids = want[section][name].get(key_column)
-        theirs = got.get("names", {}).get(key, {})
-        for column, values in columns.items():
-            found.extend(_column_names(key, column, alids, values, theirs.get(column), listed))
-    return found
-
-
 def _column_names(
     key: str, column: str, alids: Any, values: Any, held: Any,
     listed: Mapping[tuple[str, str], Any],
@@ -437,35 +870,19 @@ def _comparable(alids: Any, values: Any, held: Any) -> bool:
 
 
 def _added_answer_proof(
-    plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
-    walked: list[dict[str, dict[str, Any]]] | None = None,
-) -> tuple[dict[str, Any], list[str]]:
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity
+) -> Judged:
     """The added and replaced Analyses asked the Increment's question set, every added id
     and a spread of the new variants among them, projected into the spliced numbering:
     the spliced release must answer as the Increment does, `eaf` within half the
-    release's step in logit (§5, D2), and, in an `int8_residual` release, `se` (and
-    `beta`, ``z * se``) within half its `se` step in log plus the `float16` rounding the
-    Increment's own answer holds (`_se_held`, ruling 10); never as SOURCE did. Names are
-    judged by the merge (§7), not here. The `eaf` tolerance is
+    release's step in logit (§5, D2) plus ρ (`_rounding`), and, in an `int8_residual`
+    release, `se` (and `beta`, ``z * se``) within half its `se` step in log plus the
+    `float16` rounding the Increment's own answer holds (`_se_answer`, ruling 10); never
+    as SOURCE did. Names are judged by the merge (§7), not here. The `eaf` tolerance is
     ogquery 0.8's `eaf_logit_tolerance`, the Increment's `eaf` being exact; `eaf_tolerance`
-    is in frequency units, and is never given a logit bound (ADR 0112 §13). ``walked``,
-    the Increment's and the spliced release's answers where `_answer_proof` walked them."""
-    from opengwasdb.store.query_digests import array_differences
-
-    reference = _added_reference(plan, identity)
-    assert plan.add is not None
-    want, mine = walked or _walked([(Path(plan.add.path), reference), (staged, reference)], 1)
-    got = _se_held(want, mine, _se_half_step(plan.source),
-                   StoreCodec(open_store(plan.add.path).manifest.encoding))
-    delta, rho = _half_step(plan.source), max(_rounding(want), _rounding(got))
-    differences = [
-        f"added: {d}" for d in array_differences(want, got, eaf_logit_tolerance=delta + rho)
-        if not d.startswith(_NOT_THE_INCREMENTS)
-    ]
-    asked = sum(len(answers) for section, answers in want.items() if section != "names")
-    return {"questions": asked, "differences": len(differences), "eaf_delta": delta,
-            "eaf_rounding": rho, "se_half_step": _se_half_step(plan.source),
-            "new_alids_asked": len(set(reference.probed) & set(plan.added_alids))}, differences
+    is in frequency units, and is never given a logit bound (ADR 0112 §13). Walked alone,
+    in this process; `_answer_proof` walks it beside SOURCE's set (`_AddedJudge`)."""
+    return _walk_pairs(plan, staged, identity, ("added",), 1)["added"]
 
 
 def _se_held(
@@ -1082,4 +1499,6 @@ def _se_half_step(source: Path) -> float:
     return float(se.step) / 2.0 if se.is_residual else 0.0
 
 
-__all__ = ["PRUNED_ASKED", "answer_reference", "prove_answers", "prove_splice"]
+__all__ = [
+    "PRUNED_ASKED", "answer_reference", "prove_answers", "prove_splice", "stated_reference_ns",
+]

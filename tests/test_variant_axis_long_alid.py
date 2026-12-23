@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import os
 from dataclasses import FrozenInstanceError
 from typing import Any
 
@@ -192,20 +193,47 @@ _CPRA_AXIS_DIGESTS = {
 }
 
 
-@pytest.mark.parametrize("given", ["rows", "variants"])
+@pytest.mark.parametrize(("given", "n_workers"),
+                         [("rows", 1), ("variants", 1), ("rows", 2), ("rows", 224)])
 def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
-    tmp_path, given
+    tmp_path, given, n_workers, monkeypatch
 ):
     """#537: `build-dense-vcf` and `build-hybrid` give `write_variant_axis` their CPRAs as
     `AxisRows`, split once, where they gave one `CanonicalVariant` per row. Either way each
     sidecar (`.npy`) is the bytes the per-row writer wrote, and the Variant Table the same
     lines (`_CPRA_AXIS_DIGESTS`). The table is compared decompressed, its BGZF bytes being
     zlib's, and the tabix index not at all; OGS-00009's real-data comparison is of raw
-    bytes, those files included."""
+    bytes, those files included. #599: the dbSNP lookup, two keys a span here, runs on
+    ``n_workers`` forked workers (on OGS-00011 it was 458 s of the splice's axis in one
+    process), and the files are the same. Never on more workers than it has spans: a
+    splice's default is every CPU (224 on the IEU node), and a fixture's few keys forked
+    them all, one of which deadlocked the pool under load (#599 round 5)."""
+    from opengwasdb.build import ordered_pool
+    from opengwasdb.variants import dbsnp_build
+
+    monkeypatch.setattr(dbsnp_build, "_LOOKUP_ROWS", 2)
+    looked_up_in = tmp_path / "looked-up-in"
+    real_lookup = DbsnpRsids.lookup
+
+    def lookup(self: DbsnpRsids, cpras: Any) -> Any:
+        with looked_up_in.open("a") as out:
+            out.write(f"{os.getpid()}\n")
+        return real_lookup(self, cpras)
+
+    monkeypatch.setattr(DbsnpRsids, "lookup", lookup)
+    forked: list[int] = []
+    real_fork_pool = ordered_pool.fork_pool
+
+    def fork_pool(workers: int, **options: Any) -> Any:
+        forked.append(workers)
+        return real_fork_pool(workers, **options)
+
+    monkeypatch.setattr(ordered_pool, "fork_pool", fork_pool)
     long_keys = [key for key in _CPRA_KEYS if len(key.encode()) > ALID_WIDTH]
     assert len(long_keys) == 2 and long_keys[0][:ALID_WIDTH] == long_keys[1][:ALID_WIDTH]
     table = DbsnpRsids(study_dbsnp(primary_genome(tmp_path / "grch38.bytes")))
     assert table.lookup(_CPRA_KEYS).rsid.tolist()[:3] == [10, 0, 14]
+    looked_up_in.unlink()
     variants = (
         AxisRows(_CPRA_KEYS) if given == "rows"
         else [CanonicalVariant(*split_raw_site_key(key)) for key in _CPRA_KEYS]
@@ -214,7 +242,14 @@ def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
     store.mkdir()
     write_variant_axis(
         store, variants, {}, _SOURCE_CPRAS, series=CPRA_AXIS, dbsnp=BuildDbsnp(table, {}),
+        n_workers=n_workers,
     )
+    spans = -(-len(_CPRA_KEYS) // 2)
+    assert 2 < spans < 224, "several spans to look up, fewer than the most workers"
+    # Which worker takes which span is the pool's: the forks requested are exact.
+    pids = set(looked_up_in.read_text().split())
+    assert forked == ([] if n_workers == 1 else [min(n_workers, spans)]), forked
+    assert pids == {str(os.getpid())} if n_workers == 1 else str(os.getpid()) not in pids
     written = {
         path.name: hashlib.sha256(
             gzip.decompress(path.read_bytes()) if path.suffix == ".gz" else path.read_bytes()
@@ -222,6 +257,46 @@ def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
         for path in sorted(store.iterdir()) if path.suffix != ".tbi"
     }
     assert written == _CPRA_AXIS_DIGESTS
+
+
+def test_the_variant_table_is_compressed_on_threads_into_the_bytes_htslib_writes(
+    tmp_path, monkeypatch
+):
+    """#599: the Variant Table's BGZF blocks are deflated on ``n_workers`` threads, each
+    block the 65,280 bytes of the stream htslib would put in it, and the file is the bytes
+    pysam's single-threaded writer makes of the same lines, end-of-file block included (on
+    OGS-00011, 3.4 GB of lines in 16 s on 24 threads, where htslib took 146 s)."""
+    import threading
+
+    import pysam
+
+    from opengwasdb.variants import axis
+
+    header = "#chrom\tpos\n"
+    lines = [f"{1 + i % 22}\t{1000 + 37 * i}\tsome text to deflate {i * 7919}\n"
+             for i in range(12_000)]
+    assert len("".join(lines).encode()) > 4 * 65_280, "several blocks"
+    expected = tmp_path / "expected.tsv.gz"
+    with pysam.BGZFile(str(expected), "w", None) as handle:
+        handle.write(header.encode())
+        handle.write("".join(lines).encode())
+    threads: set[int] = set()
+    real_block = axis._bgzf_block
+    # The first two blocks wait for each other, so one quick thread cannot take them all.
+    meet, calls = threading.Barrier(2, timeout=30), iter(range(len(lines)))
+
+    def block(data: bytes) -> bytes:
+        threads.add(threading.get_ident())
+        if next(calls) < 2:
+            meet.wait()
+        return real_block(data)
+
+    monkeypatch.setattr(axis, "_bgzf_block", block)
+    monkeypatch.setattr(axis, "_index_table", lambda _path: None)
+    written = tmp_path / "written.tsv.gz"
+    axis._write_bgzf_table(written, header, iter(lines), n_workers=2)
+    assert written.read_bytes() == expected.read_bytes()
+    assert len(threads) == 2
 
 
 def test_axis_rows_are_their_keys_and_cannot_be_given_columns_that_contradict_them(tmp_path):

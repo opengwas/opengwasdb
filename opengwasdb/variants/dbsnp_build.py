@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import numpy.typing as npt
 
+from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants import dbsnp
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES, RSID_INDEX_FILES
@@ -218,16 +219,21 @@ class BuildDbsnp:
             _require_source_identity(source_provenance, identity, resource)
         return cls(table, identity)
 
-    def lookup(self, cpras: Sequence[str]) -> AxisNames:
+    def lookup(self, cpras: Sequence[str], n_workers: int = 1) -> AxisNames:
         """Row-ordered rs numbers (zero for unnamed rows) and how many rows the lowest of
-        several rsids named; the table refuses a disputed CPRA it does not name."""
+        several rsids named; the table refuses a disputed CPRA it does not name. The keys
+        are looked up `_LOOKUP_ROWS` at a time on ``n_workers`` forked workers, which
+        inherit the table and the keys (#599: 458 s of OGS-00011's 50M-row splice axis in
+        one process); never on more workers than there are spans to look up."""
         rsids = np.empty(len(cpras), dtype=dbsnp.RSID_DTYPE)
         named_by_lowest = 0
-        for start in range(0, len(cpras), _LOOKUP_ROWS):
-            stop = min(start + _LOOKUP_ROWS, len(cpras))
-            found = self.table.lookup(cpras[start:stop])
-            rsids[start:stop] = found.rsid
-            named_by_lowest += int(found.disputed.sum())
+        spans = [(start, min(start + _LOOKUP_ROWS, len(cpras)))
+                 for start in range(0, len(cpras), _LOOKUP_ROWS)]
+        found = ordered_map(_looked_up, spans, max(1, min(n_workers, len(spans))),
+                            shared=(self.table, cpras))
+        for (start, stop), (rsid, disputed) in zip(spans, found, strict=True):
+            rsids[start:stop] = rsid
+            named_by_lowest += disputed
         return AxisNames(rsids, named_by_lowest)
 
     def write_indexes(self, store: Path, names: AxisNames) -> dict[str, Any]:
@@ -255,3 +261,13 @@ class BuildDbsnp:
             },
             "aliases": len(merged),
         }
+
+
+def _looked_up(
+    shared: tuple[dbsnp.DbsnpRsids, Sequence[str]], span: tuple[int, int]
+) -> tuple[np.ndarray, int]:
+    """One span of `BuildDbsnp.lookup`: its keys' rs numbers and how many the lowest of
+    several rsids named."""
+    table, cpras = shared
+    found = table.lookup(cpras[span[0]:span[1]])
+    return found.rsid, int(found.disputed.sum())
