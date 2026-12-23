@@ -651,8 +651,10 @@ with its count, so two windows are compared across their edge as they are added 
 window reads the row before it. `by_variant.planes` keeps its fold over the association
 scan, and rides the index's pass too (`Fold.ride`): each worker digests its window's copied
 planes over the rows it read, the parts joined in window order, so `analysis_index` is read
-once and each copied plane once a window. The rule reads for itself only where no whole
-pass did. Its sequence side uses the block's one read of `n`, which `sample_size` shares.
+once and each copied plane once a window. Selected without any fold on the index, the
+digest has the index's pass read for it, before its own, with riders alone, through the
+same pool (#599 round 12), as a riding check's pass is. The rule reads for itself only
+where no whole pass did. Its sequence side uses the block's one read of `n`, which `sample_size` shares.
 
 **A 0.4.0 table's blocks** (`TableSplit`). One reader, in the driver, cuts the table's
 lines into the blocks one process reads -- 65,536 rows, with the text of the row before
@@ -668,7 +670,9 @@ partitions are sorted on a pool, one worker for every 2 million hashes, and thei
 taken in partition order, ties in row order: the order one sort of every hash puts them, so
 the finding names the repeat the serial read named. `variant_table.rsid_alias_index` finds
 an alias's rsids in the rising rsid index by binary search, where `np.isin` sorted the
-index's 49.9 million entries twice.
+index's 49.9 million entries twice. The sort's pool fails as a scan's does: a worker
+killed or a fork refused raises `PoolFailure`, which ends the run, and no rule's handler
+makes it a finding about the Store (#599 round 12).
 
 **The collector spared.** A pass runs with the heap frozen out of the cyclic collector
 (`gc.freeze`), and freezes again once its first block has loaded what the folds load,
@@ -676,7 +680,11 @@ before the workers inherit it. The process has one owner of the freeze
 (`encoding.memory.collector_spared`), which counts the passes holding it: the last out
 thaws, on every path, so passes overlapping on threads, or the splice proof's walks, never
 leave it frozen. Round 10 let each pass decide from the freeze count, and two overlapping
-passes left 196,651 objects frozen.
+passes left 196,651 objects frozen. The count is each process's own: a child forked
+mid-pass holds nothing, keeps the frozen heap it inherited for its collections to skip,
+and its own last pass out thaws it, as its parent's would have; a worker that freezes
+takes its own hold (round 12: a child inheriting the parent's count never thawed, and
+held more after each validation it ran).
 
 **Measured** on round 9's spliced OGS-00011, validate alone at 24 workers from frozen
 copies of the code, 23 Dec 2026, with round 9's own 171 rules and references; each verdict
@@ -702,6 +710,11 @@ supposed; at `700a0c7` the 26 s are the CPRA sidecar's ogquery check (about 16 s
 pool (2 s) and the rest. The Dense scan's 725 s ran at a load of 27 to 50 on a shared host;
 at round 11's first cut, load 26, it took 618 s. A table worker held 169 MiB at most,
 against the 768 MiB a block is allowed.
+
+At `952655e` (round 12: the forked child's own hold, the sort pool's failures, the digest's
+pass read for it), validate alone took 1,052 s, its verdict equal to round 9's, the
+drivers' tails 29 s, 0 s, 2 s and 19 s. `by_variant.planes` selected alone read the index's
+882 windows on the 24 workers in 5.7 s, riders only.
 
 ## Alternatives considered
 
