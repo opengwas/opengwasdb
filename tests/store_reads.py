@@ -189,9 +189,10 @@ def reads_in_every_process(monkeypatch: pytest.MonkeyPatch, written: Path) -> It
 
 
 def _rows(array: zarr.Array, selection: Any) -> tuple[int, int] | None:
-    """The run of rows a basic selection of a 1-D array returns, or None."""
+    """The run of rows a basic selection of a 1-D array returns, or of an array of more
+    dimensions whose every other axis it takes whole (a grid's band); else None."""
     if array.ndim != 1:
-        return None
+        return _band_rows(array, selection)
     if isinstance(selection, tuple):
         if len(selection) != 1:
             return None if selection else (0, array.shape[0])
@@ -205,6 +206,22 @@ def _rows(array: zarr.Array, selection: Any) -> tuple[int, int] | None:
         at = int(selection) % array.shape[0]
         return at, at + 1
     return None
+
+
+def _band_rows(array: zarr.Array, selection: Any) -> tuple[int, int] | None:
+    """The run of rows ``array[lo:hi]`` (every other axis whole) returns, or None."""
+    held = selection if isinstance(selection, tuple) else (selection,)
+    rest = held[1:]
+    if not held or any(not isinstance(s, slice) or s.indices(n) != (0, n, 1)
+                       for s, n in zip(rest, array.shape[1:], strict=False)):
+        return None
+    first = held[0]
+    if first is Ellipsis and not rest:
+        return 0, array.shape[0]
+    if not isinstance(first, slice):
+        return None
+    lo, hi, step = first.indices(array.shape[0])
+    return (lo, max(lo, hi)) if step == 1 else None
 
 
 def duplicate_chunk_keys(reads: dict[str, list[str]]) -> dict[str, list[str]]:
