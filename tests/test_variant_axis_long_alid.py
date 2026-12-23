@@ -224,9 +224,9 @@ def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
     forked: list[int] = []
     real_fork_pool = ordered_pool.fork_pool
 
-    def fork_pool(workers: int) -> Any:
+    def fork_pool(workers: int, **options: Any) -> Any:
         forked.append(workers)
-        return real_fork_pool(workers)
+        return real_fork_pool(workers, **options)
 
     monkeypatch.setattr(ordered_pool, "fork_pool", fork_pool)
     long_keys = [key for key in _CPRA_KEYS if len(key.encode()) > ALID_WIDTH]
