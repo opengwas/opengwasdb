@@ -5065,8 +5065,12 @@ fold's total, the first failure on the read, a plane reported undecodable, and e
 riding check's share are the ones one process reaching the bands in order reaches, so
 the report is the same at any worker count. The EAF exception table is still read once
 a pass, by the process driving it, and the digest key is drawn there once and shared
-with every worker. An association sequence's read, and every check of the Store
-Variant Table, `analyses.tsv` and the envelope, run in one process.
+with every worker. An association sequence's windows, each with the cell before it, its
+variant-centric index's windows, and a 0.4.0 Store Variant Table's blocks of rows, each with
+the row before it, are spread and added the same way (issue #599); the table is read once,
+in order, by the process driving the pass, and each plane of the index once, a window at a
+time, on the workers. Every other check of the Store Variant Table, and every check of `analyses.tsv`
+and the envelope, runs in one process.
 
 **A release converted by `ogdb rewrite-release --convert-legacy`** (§21.4) records the
 rules it does not meet in `provenance.converted_from.deviations`. Only four may be listed
@@ -5408,6 +5412,8 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
 - `ogdb validate <store> --n-workers N` reads each Dense grid's association scan on N
   forked workers, one band a worker at a time, and reports exactly what one process
   reports: the same records, in the same order, text and JSON (§20.0, issue #315).
+  An association sequence's windows, its variant-centric index's, and a 0.4.0 Store
+  Variant Table's blocks of rows are read the same way (issue #599).
   `N` is at least 1, and 1, the default, reads every band in one process. A worker
   holds one band, which the decoded-band budget bounds (issue #254): a worker's cost is
   its private memory, beside its proportional share (PSS); its `VmHWM` also counts the

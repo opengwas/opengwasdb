@@ -15,6 +15,7 @@ already holds every cell's variant, so the sequence is not read again.
 from __future__ import annotations
 
 import dataclasses
+import os
 from collections.abc import Iterator
 from typing import Any
 
@@ -32,7 +33,18 @@ from opengwasdb.store_reader.encoding import codec as enc_codec
 from opengwasdb.store_reader.encoding import plan as enc_plan
 from opengwasdb.store_reader.format import parse_format_version
 from opengwasdb.store_reader.layout import chunk_layout, shard_layout
-from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Scan, Skip, Target
+from opengwasdb.validation.rule import (
+    Check,
+    Fold,
+    Kind,
+    Ride,
+    Rider,
+    Rule,
+    Scan,
+    Skip,
+    Split,
+    Target,
+)
 from opengwasdb.validation.rules.csr import ARRAYS, LENGTHS
 from opengwasdb.validation.rules.encoding import PLAN
 from opengwasdb.validation.scans import ASSOCIATIONS, Block, release_rows, sequence_offsets
@@ -45,6 +57,10 @@ PRESENT = "by_variant.present"
 OFFSETS = "by_variant.offsets"
 #: Index rows one window holds (issue #254).
 _WINDOW = 1_000_000
+#: What a worker holds a window row by while it reads and measures it: the row's Analysis,
+#: position and variant as `int64`, and each copied plane's codes and hashes as 64-bit
+#: words, with their temporaries (#599 round 11).
+_BYTES_A_ROW = 128
 #: What every message here names: the component the index belongs to.
 _LABEL = "data.zarr/ragged"
 
@@ -181,13 +197,13 @@ def layout(target: Target) -> Iterator[str]:
 
 @dataclasses.dataclass(frozen=True)
 class IndexWindow:
-    """One window of the index's rows: each row's Analysis and variant."""
+    """One window of the index's rows: each row's Analysis and variant, and the index rows
+    it holds, `[lo, hi)`. A rule about consecutive rows compares across a window's edge
+    as its measures are added, in window order (`Order`), so no window carries the row
+    before it and none is read twice."""
 
     analysis: np.ndarray
     variant: np.ndarray
-    #: The `(variant, analysis)` of the row before the window, when there is one.
-    previous: tuple[int, int] | None
-    #: The index rows the window holds, `[lo, hi)`.
     lo: int = 0
     hi: int = 0
 
@@ -204,19 +220,64 @@ def _n_windows(target: Target) -> int:
 
 
 def _index_windows(target: Target) -> Iterator[IndexWindow]:
-    """The index's `analysis_index`, read `_WINDOW` rows at a time, never whole."""
-    column = _index(target)["analysis_index"]
-    bounds = index_offsets(target)
-    previous: tuple[int, int] | None = None
-    for lo, hi in _window_limits(_n_assoc(target)):
-        analysis = np.asarray(column[lo:hi], dtype=np.int64)
-        rows = np.arange(lo, hi, dtype=np.int64)
-        variant = np.searchsorted(bounds, rows, side="right") - 1
-        yield IndexWindow(analysis, variant, previous, lo, hi)
-        previous = (int(variant[-1]), int(analysis[-1]))
+    """The index's `analysis_index`, read `_WINDOW` rows at a time, never whole, through
+    the split its pass's workers read it by: one process reads the windows they would."""
+    split = IndexSplit(target)
+    for unit in split.units():
+        yield split.read(unit)
 
 
-BY_VARIANT: Scan[IndexWindow] = Scan("by_variant", _index_windows, total=_n_windows)
+@dataclasses.dataclass(frozen=True)
+class IndexRows:
+    """One window of the index as a worker reads it: its rows, `[lo, hi)`."""
+
+    lo: int
+    hi: int
+
+
+class IndexSplit(Split[IndexWindow]):
+    """The index's windows as units a forked worker reads alone (#599 round 11, as
+    `SequenceSplit` a sequence's windows).
+
+    The driver hands out bounds only; a worker opens the index for itself after the fork
+    and reads its window's `analysis_index`, and its riders read their planes over the
+    same rows. The run bounds (`index_offsets`) are read once, where the pass is driven,
+    and inherited.
+    """
+
+    def __init__(self, target: Target) -> None:
+        self.target, self._pid = target, os.getpid()
+
+    @property
+    def unit_bytes(self) -> int:
+        return min(_WINDOW, max(_n_assoc(self.target), 1)) * _BYTES_A_ROW
+
+    @property
+    def result_bytes(self) -> int:
+        """A window's outcome: a few totals for each fold and each rider's digest."""
+        return 4_096
+
+    def units(self) -> Iterator[IndexRows]:
+        for lo, hi in _window_limits(_n_assoc(self.target)):
+            yield IndexRows(lo, hi)
+
+    def read(self, unit: IndexRows) -> IndexWindow:
+        if os.getpid() != self._pid:
+            self.target.reopen()
+            self._pid = os.getpid()
+        analysis = np.asarray(_index(self.target)["analysis_index"][unit.lo : unit.hi],
+                              dtype=np.int64)
+        rows = np.arange(unit.lo, unit.hi, dtype=np.int64)
+        variant = np.searchsorted(index_offsets(self.target), rows, side="right") - 1
+        return IndexWindow(analysis, variant, unit.lo, unit.hi)
+
+    def describe(self, unit: IndexRows) -> str:
+        return f"index rows {unit.lo:,} to {unit.hi:,}"
+
+
+BY_VARIANT: Scan[IndexWindow] = Scan(
+    "by_variant", _index_windows, total=_n_windows, split=IndexSplit
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -241,18 +302,37 @@ def _judge_span(target: Target, span: Span) -> Iterator[str]:
         yield f"{_LABEL}/{GROUP}/analysis_index is outside the component's {n_analyses} Analyses"
 
 
-def _decreasing(_target: Target, window: IndexWindow) -> int:
+@dataclasses.dataclass(frozen=True)
+class Order:
+    """Rows whose Analysis falls within their variant's run, and the `(variant, analysis)`
+    of the first and last row measured: two windows added in order compare across their
+    edge, the last row of one with the first of the next, wherever each was read."""
+
+    n: int = 0
+    first: tuple[int, int] | None = None
+    last: tuple[int, int] | None = None
+
+    def __add__(self, other: Order) -> Order:
+        if other.first is None or other.last is None:
+            return self
+        if self.last is None:
+            return Order(self.n + other.n, other.first, other.last)
+        edge = int(self.last[0] == other.first[0] and other.first[1] < self.last[1])
+        return Order(self.n + other.n + edge, self.first, other.last)
+
+
+def _decreasing(_target: Target, window: IndexWindow) -> Order:
     analysis, variant = window.analysis, window.variant
     found = int(np.count_nonzero((variant[1:] == variant[:-1]) & (analysis[1:] < analysis[:-1])))
-    previous = window.previous
-    if previous is not None and previous[0] == int(variant[0]) and int(analysis[0]) < previous[1]:
-        found += 1
-    return found
+    if not len(variant):
+        return Order(found)
+    ends = (int(variant[0]), int(analysis[0])), (int(variant[-1]), int(analysis[-1]))
+    return Order(found, *ends)
 
 
-def _judge_order(_target: Target, n: int) -> Iterator[str]:
+def _judge_order(_target: Target, total: Order) -> Iterator[str]:
     """Within each variant's run, the rows' Analyses are non-decreasing."""
-    if n:
+    if total.n:
         yield f"{_LABEL}/{GROUP}/analysis_index is not non-decreasing within a variant's block"
 
 
@@ -631,7 +711,7 @@ CHECKS: tuple[Rule, ...] = (
         kinds=Kind.CSR,
         after=_INDEXED,
         scan=BY_VARIANT,
-        zero=0,
+        zero=Order(),
         measure=_decreasing,
         judge=_judge_order,
     ),
@@ -686,7 +766,7 @@ def _copied_planes(target: Target) -> tuple[str, ...]:
 def _sequence_codes(block: Block, plane: str) -> np.ndarray | None:
     """One block's stored codes of `plane`, as the scan read them."""
     if plane == "n":
-        return None if block.read_n is None else block.read_n()
+        return block.n_codes  # the block's one read of it, which `sample_size` shares
     return block.r2_codes if plane == R2_PRED else block.mask
 
 
@@ -700,22 +780,66 @@ def _sequence_digest(target: Target, block: Block) -> PlaneDigest:
     return PlaneDigest(tuple(sorted(sums)))
 
 
+def _window_digest(target: Target, planes: tuple[str, ...], window: IndexWindow) -> PlaneDigest:
+    """The digest of one index window's copied planes, read over the window's rows."""
+    index = _index(target)
+    return PlaneDigest(tuple(sorted(
+        (p, _cells_digest(window.analysis, window.variant, index[p][window.lo : window.hi]))
+        for p in planes
+    )))
+
+
 def _index_digest(target: Target) -> PlaneDigest:
-    """The same digest of the index's rows, read a window at a time, never whole."""
-    index, total = _index(target), PlaneDigest()
-    planes = _copied_planes(target)
+    """The same digest of the index's rows, read a window at a time, never whole: what
+    `by_variant.planes` reads for itself where it rode no whole pass of the index."""
+    total, planes = PlaneDigest(), _copied_planes(target)
+    if not planes:
+        return total
     for window in _index_windows(target):
-        total = total + PlaneDigest(tuple(sorted(
-            (p, _cells_digest(window.analysis, window.variant, index[p][window.lo:window.hi]))
-            for p in planes
-        )))
+        total = total + _window_digest(target, planes, window)
     return total
+
+
+#: Where the index's pass leaves its digest for `by_variant.planes`.
+_INDEX_DIGEST = "by_variant.planes/index"
+
+
+class _IndexDigest(Rider[IndexWindow]):
+    """The index's digest, taken in the windows its own pass reads (#599 round 11).
+
+    A window's part is made wherever the window was read, over the same rows, so each
+    copied plane is read once a window and `analysis_index` once in all. The parts are
+    joined in window order; once they reach the index's last row the digest is left for
+    the rule, and a pass that stops short leaves nothing.
+    """
+
+    def __init__(self, target: Target, planes: tuple[str, ...]) -> None:
+        self.target, self.planes, self.n_rows = target, planes, _n_assoc(target)
+        self.total, self.next = PlaneDigest(), 0
+
+    def part(self, block: IndexWindow) -> tuple[int, int, PlaneDigest]:
+        return block.lo, block.hi, _window_digest(self.target, self.planes, block)
+
+    def join(self, part: tuple[int, int, PlaneDigest]) -> None:
+        lo, hi, digest = part
+        if lo != self.next:
+            raise ValueError(f"index rows {lo:,} to {hi:,} do not follow row {self.next:,}")
+        self.total, self.next = self.total + digest, hi
+        if hi == self.n_rows:
+            total = self.total
+            self.target.remember(_INDEX_DIGEST, lambda: total)
+
+
+def _board_index_digest(target: Target) -> Rider[IndexWindow] | None:
+    planes = _copied_planes(target)
+    return _IndexDigest(target, planes) if planes else None
 
 
 def _judge_planes(target: Target, sequence: PlaneDigest) -> Iterator[str]:
     """The index holds each association's `n` and mask codes as the sequence does: every
     row, where `by_variant.sample` compares a sample (spec §11.1)."""
-    held = dict(_index_digest(target).sums)
+    ridden: PlaneDigest | None = target.forget(_INDEX_DIGEST)
+    held = dict((ridden if ridden is not None else _index_digest(target)).sums)
     for plane, digest in sequence.sums:
         if held.get(plane) != digest:
             yield (
@@ -745,6 +869,7 @@ PLANES: Rule = Fold(
     zero=PlaneDigest(),
     measure=_sequence_digest,
     judge=_judge_planes,
+    ride=Ride(BY_VARIANT, _board_index_digest),
 )
 
 #: The sampled comparison, once every rule about the index's shape has passed, and

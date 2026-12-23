@@ -16,6 +16,7 @@ import errno
 import os
 from pathlib import Path
 from shutil import copytree
+from typing import Any
 
 import pytest
 from worker_passes import (
@@ -38,7 +39,14 @@ from worker_passes import (
 from opengwasdb.validation import run, scans, validate_store
 
 _pinned = worker_floor_pinned()
-case = cases_of("rich_seed", "small_seed")
+case = cases_of("rich_seed", "small_seed", "residual_ragged")
+
+
+@pytest.fixture(scope="module")
+def residual_ragged(residual_ragged_scenario: Any) -> Path:
+    """The residual Ragged release: two Analyses of 604 cells, residual SE, an imputed
+    mask and an EAF plane."""
+    return Path(residual_ragged_scenario.completed)
 
 
 def test_the_report_is_the_same_at_one_and_several_workers(case: tuple[Path, Case]) -> None:

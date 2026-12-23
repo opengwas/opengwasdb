@@ -7,7 +7,6 @@ writes nothing.
 
 from __future__ import annotations
 
-import gc
 import logging
 import queue
 import threading
@@ -373,7 +372,7 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
     collection, against 1.1M a second alone (#599 round 5). Frozen objects are still freed
     by their counts."""
     from opengwasdb.build.ordered_pool import ordered_map
-    from opengwasdb.encoding.memory import pool_workers, resident_bytes
+    from opengwasdb.encoding.memory import collector_spared, pool_workers, resident_bytes
 
     at_once = pool_workers(n_workers, max(PAIR_BYTES[kind] for kind in kinds),
                            what="the splice's answer walks",
@@ -381,11 +380,8 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
                            result_bytes=PAIR_RESULT_BYTES,
                            parent_bytes=resident_bytes() + beside)
     shared = (plan, staged, identity, kinds, max(1, n_workers // at_once))
-    gc.freeze()
-    try:
+    with collector_spared():
         verdicts = list(ordered_map(_judge_pair, range(len(kinds)), at_once, shared=shared))
-    finally:
-        gc.unfreeze()
     return dict(zip(kinds, verdicts, strict=True))
 
 
@@ -416,11 +412,22 @@ def _judge_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...]
                 p: int) -> Judged:
     """Question set ``p`` of `_walk_pairs`: built here, asked of its two releases at once
     (`_Ahead`) and judged in lockstep, each walk's reads on ``workers``; each walk timed."""
+    from opengwasdb.encoding.memory import collector_spared
+
+    with collector_spared():  # this worker's own hold: its parent's passes are not its
+        return _judged_pair(shared, p)
+
+
+def _judged_pair(shared: tuple[SplicePlan, Path, ReleaseIdentity, tuple[str, ...], int],
+                 p: int) -> Judged:
+    """`_judge_pair`, inside the worker's hold on the frozen heap."""
+    from opengwasdb.encoding.memory import refreeze_heap
+
     plan, staged, identity, kinds, workers = shared
     kind = kinds[p]
     started = time.monotonic()
     reference = (answer_reference if kind == "source" else _added_reference)(plan, identity)
-    gc.freeze()  # the question set, a whole-axis map, out of the walks' collections too
+    refreeze_heap()  # the question set, a whole-axis map, out of the walks' collections too
     built = time.monotonic() - started
     held, stated, judge = _held_and_judged(plan, staged, kind)
     clocks = [0.0, 0.0]

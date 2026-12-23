@@ -9,10 +9,15 @@ site outside the study axis so the real writer produces empty naming indexes (§
 
 from __future__ import annotations
 
+import errno
+import gc
 import gzip
 import hashlib
 import json
+import logging
+import os
 import shutil
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -697,6 +702,14 @@ def _alias_current_absent(store: Path) -> None:
     _write_rsid_files(store, [5], [0], [2], [7])
 
 
+def _alias_current_between_names(store: Path) -> None:
+    """Rows named rs5 and rs9, and aliases whose current rsids fall below, between and
+    above them, none of them a name: the membership is a search of the rising index
+    (#599 round 11), so every place it can land is judged as `np.isin` judged it."""
+    _name_a_row(store, numbers=[5, 9], rows=[0, 1], table_rows={0: "rs5", 1: "rs9"})
+    _write_rsid_files(store, [5, 9], [0, 1], [2, 3, 4], [3, 7, 12])
+
+
 def _alias_merged_is_a_name(store: Path) -> None:
     _name_a_row(store, numbers=[5], rows=[0], table_rows={0: "rs5"})
     _write_rsid_files(store, [5], [0], [5], [5])
@@ -717,6 +730,7 @@ def _alias_lengths(store: Path) -> None:
 
 ALIAS_FAULTS = [
     (_alias_current_absent, "alias rs2 -> rs7: the current rsid is not in"),
+    (_alias_current_between_names, "alias rs2 -> rs3: the current rsid is not in"),
     (_alias_merged_is_a_name, "alias rs5 -> rs5: the merged rsid is in"),
     (_alias_not_rising, "does not strictly rise at entry 1"),
     (_alias_rs0, "is rs0"),
@@ -828,29 +842,299 @@ def test_manifest_dbsnp_bounds_the_header_read(
     assert result.ok, result.errors
 
 
-def _repeat_across_blocks(store: Path) -> None:
-    """70,000 distinct CPRAs, three of them at one position (rows 65,534 to 65,536), then
-    row 65,536 given row 65,534's CPRA: a repeat that neither sits beside its twin nor shares
-    a block of 65,536 rows with it, and that keeps the table in position order."""
+def _distinct_rows(store: Path) -> None:
+    """70,000 distinct CPRAs in position order, three of them at one position (rows 65,534
+    to 65,536)."""
     site = 100 + 65_534
     cpras = [f"1:{100 + i}:A:C" for i in range(65_534)]
     cpras += [f"1:{site}:A:{alt}" for alt in "CGT"]
     cpras += [f"1:{site + 1 + i}:A:C" for i in range(70_000 - len(cpras))]
     rewrite_axis(store, cpras, [None] * len(cpras))
     _declare_rsid_counts(store, named=0, aliases=0, n_variants=len(cpras))
+    assert len({row[5] for row in rows_of(store)[1:]}) == 70_000, "distinct"
+
+
+def _repeat_across_blocks(store: Path) -> None:
+    """`_distinct_rows`, then row 65,536 given row 65,534's CPRA: a repeat that neither sits
+    beside its twin nor shares a block of 65,536 rows with it, and that keeps the table in
+    position order."""
+    _distinct_rows(store)
     rows = rows_of(store)
-    assert len({row[5] for row in rows[1:]}) == 70_000, "distinct before the plant"
     rows[65_537] = [*rows[65_535][:2], rows[65_537][2], *rows[65_535][3:]]
     rewrite_table(store, rows)
 
 
+def _repeat_at_a_block_boundary(store: Path) -> None:
+    """`_repeat_across_blocks`'s 70,000 CPRAs, with row 65,536 given row 65,535's CPRA: a
+    repeat beside its twin, the twin the last row of a block and the repeat the first of the
+    next, which only the row before a block (`TableBlock.previous`) shows."""
+    _repeat_across_blocks(store)
+    rows = rows_of(store)
+    rows[65_537] = [*rows[65_536][:2], rows[65_537][2], *rows[65_536][3:]]
+    rewrite_table(store, rows)
+
+
+def _two_repeats_later_first(store: Path) -> None:
+    """`_repeat_across_blocks`'s repeat of '1:65634:A:C' (rows 65,534 and 65,536), and row
+    69,005 given row 69,004's CPRA, '1:69102:A:C', whose hash sorts first, in partition
+    10 of 256 against the other's 49: the rule names the repeat one sort of every hash
+    meets first, whatever its rows, as it did before the hashes were partitioned."""
+    _repeat_across_blocks(store)
+    rows = rows_of(store)
+    assert rows[69_005][5] == "1:69102:A:C", rows[69_005]
+    rows[69_006] = [*rows[69_005][:2], rows[69_006][2], *rows[69_005][3:]]
+    rewrite_table(store, rows)
+
+
+#: Each plant, the rule it fails, and its words, at a block of 65,536 rows read in one
+#: process, and at blocks of 16,384 spread over four forked workers (#599 round 10): the
+#: scan's blocks are the same, each with the row before it.
+ACROSS_BLOCKS = [
+    (_repeat_across_blocks, "variant_table.cpra_unique",
+     "'1:65634:A:C' is held by rows 65534 and 65536"),
+    (_repeat_at_a_block_boundary, "variant_table.sequence",
+     "duplicate canonical variants in variant table"),
+    (_repeat_at_a_block_boundary, "variant_table.cpra_unique",
+     "'1:65634:A:G' is held by rows 65535 and 65536"),
+    (_two_repeats_later_first, "variant_table.cpra_unique",
+     "'1:69102:A:C' is held by rows 69004 and 69005"),
+]
+
+
+def _pool_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What the pools said of their size (`pool_workers`): only a pool says it. The runner's
+    own progress names its scans too, and is captured wherever another test has set the
+    root logger to INFO (the CLI's `basicConfig`), so it is never counted as a pool's."""
+    return [r.getMessage() for r in caplog.records if r.name == "opengwasdb.encoding.memory"]
+
+
+@pytest.mark.parametrize(("block_rows", "n_workers"), [(65_536, 1), (16_384, 4)],
+                         ids=["one-process", "four-workers"])
+@pytest.mark.parametrize(("plant", "rule", "words"), ACROSS_BLOCKS,
+                         ids=[plant.__name__ for plant, _, _ in ACROSS_BLOCKS])
 def test_a_repeated_cpra_across_blocks_fails_cpra_unique_naming_both_rows(
-    release: Path,
+    release: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    plant: Callable[[Path], None], rule: str, words: str, block_rows: int, n_workers: int,
 ) -> None:
+    from opengwasdb.validation.rules import cpra_table, variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", block_rows)
+    # A worker for every 20,000 hashes, where OGS-00011's is forked for 2 million.
+    monkeypatch.setattr(cpra_table, "_ROWS_A_SORT_WORKER", 20_000)
+    frozen: list[int] = []  # the reading process's frozen heap, where it is this one
+    read = variants.TableSplit.read
+
+    def counted(split: Any, unit: Any) -> Any:
+        frozen.append(gc.get_freeze_count())  # a walk of the frozen heap: once a block
+        return read(split, unit)
+
+    monkeypatch.setattr(variants.TableSplit, "read", counted)
+    plant(release)
+    rows = rows_of(release)
+    assert len(rows) - 1 == 70_000 and 65_536 % block_rows == 0, "the repeat is at a boundary"
+    before = gc.get_freeze_count()  # an interpreter starts with a few hundred frozen
+    with caplog.at_level(logging.INFO, logger="opengwasdb.encoding.memory"):
+        result = validate_store(release, rules=[rule], n_workers=n_workers)
+    assert gc.get_freeze_count() <= before, "thawed after the pass"
+    [message] = messages(result, rule)
+    assert words in message
+    spread = [m for m in _pool_lines(caplog) if m.startswith("scan variant_table on .: ")]
+    assert bool(spread) == (n_workers > 1), spread  # the four workers read the blocks
+    if rule == "variant_table.cpra_unique":  # and sort the hashes' partitions (#599 round 11)
+        sorted_on = [m for m in _pool_lines(caplog) if m.startswith("variant_table.cpra_unique: ")]
+        assert bool(sorted_on) == (n_workers > 1), sorted_on
+    # The heap the pass began with is out of the collector's reach while it reads, here
+    # and so in the workers it forks: a block's records would otherwise each trigger a
+    # traversal of all of it (OGS-00011: 56% of the scan, in an 18 GB parent).
+    assert bool(frozen) == (n_workers > 1), frozen[:3]
+    assert all(count > before for count in frozen), (before, frozen[:3])
+
+
+def _sort_worker_dies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker sorting a partition is killed -- for memory, say -- mid-sort. The pool
+    sends its function by name, so the sort it calls is the one replaced: a forked worker
+    finds it in the module it inherited."""
+    from opengwasdb.validation.rules import cpra_table
+
+    sort, driver = cpra_table._repeated_rows, os.getpid()
+
+    def dies(keys: Any, rows: Any) -> Any:
+        if os.getpid() != driver:
+            os._exit(1)
+        return sort(keys, rows)
+
+    monkeypatch.setattr(cpra_table, "_repeated_rows", dies)
+
+
+def _sort_fork_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host refuses the sort pool's forks, once the table's own pass has ended."""
+    from opengwasdb.validation.rules import cpra_table
+
+    size = cpra_table._sort_workers
+
+    def refusing(target: Any, parts: Any) -> int:
+        def refused() -> int:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+        monkeypatch.setattr(os, "fork", refused)
+        return size(target, parts)
+
+    monkeypatch.setattr(cpra_table, "_sort_workers", refusing)
+
+
+#: Each way the sort's pool fails, the error it raises, and its words (#599 round 12).
+SORT_POOL_FAILURES = [
+    (_sort_worker_dies, "WorkerLost", "a forked worker died while sorting the CPRA hashes"),
+    (_sort_fork_refused, "PoolFailure", r"the worker pool failed \(BlockingIOError"),
+]
+
+
+@pytest.mark.parametrize(("fail", "raised", "words"), SORT_POOL_FAILURES,
+                         ids=[fail.__name__ for fail, _, _ in SORT_POOL_FAILURES])
+def test_a_sort_pool_that_fails_fails_the_run_not_the_store(
+    release: Path, monkeypatch: pytest.MonkeyPatch,
+    fail: Callable[[pytest.MonkeyPatch], None], raised: str, words: str,
+) -> None:
+    """`cpra_unique`'s sort pool fails as the scans' pools do (ADR 0074, #315): the run
+    ends with `PoolFailure`, naming what it waited for, and no finding is made of a sort
+    that never ended. Before, the pool's error was the rule's own, and a clean release
+    came back failing `variant_table.cpra_unique`."""
+    from opengwasdb.validation import rule
+    from opengwasdb.validation.rules import cpra_table, variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", 16_384)
+    monkeypatch.setattr(cpra_table, "_ROWS_A_SORT_WORKER", 20_000)
+    _distinct_rows(release)
+    clean = validate_store(release, rules=["variant_table.cpra_unique"], n_workers=4)
+    assert clean.failed() == frozenset() and not clean.findings, "a clean release"
+    fail(monkeypatch)
+    with pytest.raises(getattr(rule, raised), match=words):
+        validate_store(release, rules=["variant_table.cpra_unique"], n_workers=4)
+
+
+def test_overlapping_passes_leave_the_collector_as_they_found_it(
+    release: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two validations on two threads, their passes overlapping: one in one process begins
+    first; one on four workers begins while it reads, and waits until it has finished
+    before reading its first block and forking. Each pass deciding for itself whether to
+    thaw, the first thawed the second's heap and the second, having found it frozen,
+    froze it again and never thawed it (#599 round 11). Counted by one owner, the last
+    pass out thaws it."""
+    from opengwasdb.validation.rules import variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", 16_384)
     _repeat_across_blocks(release)
-    result = validate_store(release, rules=["variant_table.cpra_unique"])
-    [message] = messages(result, "variant_table.cpra_unique")
-    assert "'1:65634:A:C' is held by rows 65534 and 65536" in message
+    assert len(rows_of(release)) - 1 == 70_000, "five blocks: the four workers read four"
+    serial_in, spread_in, serial_out = (threading.Event() for _ in range(3))
+    grouped, order = variants._grouped, []
+
+    def paced(rows: Any) -> Any:
+        if threading.current_thread().name == "serial":
+            serial_in.set()
+            assert spread_in.wait(60), "the spread pass never began"
+        else:
+            spread_in.set()
+            assert serial_out.wait(60), "the serial pass never ended"
+        order.append(threading.current_thread().name)
+        yield from grouped(rows)
+
+    monkeypatch.setattr(variants, "_grouped", paced)
+    results: dict[str, ValidationResult] = {}
+
+    def run(name: str, n_workers: int) -> None:
+        try:
+            results[name] = validate_store(
+                release, rules=["variant_table.cpra_unique"], n_workers=n_workers
+            )
+        finally:
+            if name == "serial":
+                serial_out.set()
+
+    before = gc.get_freeze_count()
+    threads = {name: threading.Thread(target=run, args=(name, n), name=name)
+               for name, n in (("serial", 1), ("spread", 4))}
+    with caplog.at_level(logging.INFO, logger="opengwasdb.encoding.memory"):
+        threads["serial"].start()
+        assert serial_in.wait(60), "the serial pass never began"
+        threads["spread"].start()
+        for thread in threads.values():
+            thread.join(120)
+    assert order == ["serial", "spread"] and set(results) == {"serial", "spread"}, order
+    assert any(m.startswith("scan variant_table on .: ") for m in _pool_lines(caplog)), "no workers"
+    # 70,000 hashes are sorted where the pass is driven, at any number of workers: a splice
+    # validates on every usable CPU, and forked one a partition it outlasted its own sort.
+    assert not [m for m in _pool_lines(caplog)
+                if m.startswith("variant_table.cpra_unique: ")], "a small sort forked"
+    words = "'1:65634:A:C' is held by rows 65534 and 65536"
+    assert [words in m for m in messages(results["spread"], "variant_table.cpra_unique")] == [True]
+    assert messages(results["spread"], "variant_table.cpra_unique") == messages(
+        results["serial"], "variant_table.cpra_unique"
+    )
+    assert gc.get_freeze_count() <= before, "thawed once the last pass left"
+
+
+def test_a_child_forked_mid_pass_thaws_what_its_own_passes_froze(
+    release: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process forked while a pass holds the heap frozen -- a reused worker, say -- and
+    then running validations of its own. It inherited the parent's count of passes, so its
+    own last pass out never thawed, and each validation left what it made frozen: a
+    reviewer's child, collected after each of three, held more each time (#599 round 12).
+    Its owner is its own: it holds nothing at the fork, a bare refreeze freezes nothing,
+    and its last pass out thaws the heap its parent's pass froze."""
+    from opengwasdb.encoding import memory
+    from opengwasdb.encoding.memory import refreeze_heap
+    from opengwasdb.validation.rules import variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", 16_384)
+    _repeat_across_blocks(release)
+    grouped, driver = variants._grouped, os.getpid()
+    read, write = os.pipe()
+
+    def child() -> dict[str, Any]:
+        inherited = gc.get_freeze_count()
+        made = [[i] for i in range(10_000)]  # young, cyclic-collectable, unfrozen
+        refreeze_heap()
+        bare = gc.get_freeze_count() - inherited
+        del made
+        counts, found = [], []
+        for _ in range(3):
+            result = validate_store(release, rules=["variant_table.cpra_unique"], n_workers=1)
+            gc.collect()
+            counts.append(gc.get_freeze_count())
+            found.append(messages(result, "variant_table.cpra_unique"))
+        return {"inherited": inherited, "bare": bare, "counts": counts, "found": found}
+
+    def forking(rows: Any) -> Any:
+        # the pass's own read, not its count: the count reads before the pass holds
+        if os.getpid() == driver and not forked and memory._HEAP.active:
+            forked.append(os.fork())
+            if forked[0] == 0:  # the child, inside its parent's pass
+                try:
+                    os.write(write, json.dumps(child()).encode())
+                finally:
+                    os._exit(0)
+        yield from grouped(rows)
+
+    forked: list[int] = []
+    monkeypatch.setattr(variants, "_grouped", forking)
+    before = gc.get_freeze_count()
+    assert before <= memory._FROZEN_AT_IMPORT, "the parent's pass will thaw, as will the child's"
+    parent = validate_store(release, rules=["variant_table.cpra_unique"], n_workers=1)
+    os.close(write)
+    with os.fdopen(read, "rb") as pipe:
+        seen = json.loads(pipe.read() or b"null")
+    assert os.waitpid(forked[0], 0)[1] == 0 and seen is not None, "the child never reported"
+    assert seen["inherited"] > before, "the child was forked inside a pass, its heap frozen"
+    words = messages(parent, "variant_table.cpra_unique")
+    assert words and seen["found"] == [words] * 3, "the child's validations judged the table"
+    assert seen["bare"] == 0, "a bare refreeze in the child froze its parent's pass's way"
+    # A collection keeps CPython's immortal objects in the permanent generation, frozen or
+    # not: 375 in this interpreter, counted at import (`_FROZEN_AT_IMPORT`) as at the fork.
+    floor = memory._FROZEN_AT_IMPORT
+    assert all(count <= floor for count in seen["counts"]), (seen["counts"], floor)
+    assert gc.get_freeze_count() <= before, "the parent thawed once its pass left"
 
 
 def test_an_alias_whose_index_is_absent_fails_the_alias_rule(release: Path, genome: Path) -> None:

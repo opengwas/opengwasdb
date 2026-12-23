@@ -30,14 +30,18 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import BrokenExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from typing import Any, NamedTuple
 
 import numpy as np
 
+from opengwasdb.build.ordered_pool import carried, ordered_map, uncarried
 from opengwasdb.encoding.banding import BYTES_PER_CELL, band_limits, band_rows, window_cells
 from opengwasdb.encoding.codec import StoreCodec
+from opengwasdb.encoding.memory import pool_workers
 from opengwasdb.encoding.r2_pred import imputed_from_codes as imputed_from_codes
 from opengwasdb.encoding.r2_pred import score_plane_problem as score_plane_problem
 from opengwasdb.store.arrays import R2_PRED, SE_COEFFICIENTS, SE_EXACT
@@ -61,7 +65,16 @@ from opengwasdb.store_reader.encoding.planes import (
 )
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.stored import optional_array
-from opengwasdb.validation.rule import Kind, Scan, Split, Target, Unreadable, failed_words
+from opengwasdb.validation.rule import (
+    Kind,
+    PoolFailure,
+    Scan,
+    Split,
+    Target,
+    Unreadable,
+    WorkerLost,
+    failed_words,
+)
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +114,29 @@ SPAN_PAGE = 262_144
 TableWatcher = Callable[[int, np.ndarray, np.ndarray], None]
 
 
+class PageWatcher:
+    """A watcher that judges a page wherever it is read: `part` in any process, its
+    parts joined in table order where the pass is driven (`join`). A table whose every
+    watcher is one is read on the run's workers when no block takes its pages: a riding
+    check read alone (#599 round 13). Called, it judges a page in place."""
+
+    def part(self, start: int, positions: np.ndarray, values: np.ndarray) -> Any:
+        raise NotImplementedError
+
+    def join(self, part: Any) -> None:
+        raise NotImplementedError
+
+    def __call__(self, start: int, positions: np.ndarray, values: np.ndarray) -> None:
+        self.join(self.part(start, positions, values))
+
+
+@dataclass(frozen=True)
+class _PageFailed:
+    """What a worker could not do with a page, in words: read it, or judge it."""
+
+    words: str
+
+
 class TablePages:
     """A sorted side table, read once per pass, in order, a page at a time.
 
@@ -119,9 +155,18 @@ class TablePages:
     disorder however the spans fall.
     """
 
-    def __init__(self, group: Any, table_type: type[SparseExactTable]) -> None:
+    def __init__(
+        self,
+        group: Any,
+        table_type: type[SparseExactTable],
+        reopen: Callable[[], Any] | None = None,
+    ) -> None:
+        self.table_type = table_type
         self.index_array = group[table_type.index_name]
         self.value_array = group[table_type.value_name]
+        #: How a forked worker opens the group for itself; None where none can.
+        self._reopen = reopen
+        self._pid = os.getpid()
         self.total = array_length(self.index_array)
         #: The table's inner chunk: a page is whole chunks of it (`_next_page`).
         self.chunk = int(inner_chunk_of(self.index_array)[0])
@@ -166,11 +211,77 @@ class TablePages:
             np.concatenate(value_parts) if value_parts else np.empty(0, dtype=np.float32),
         )
 
-    def finish(self) -> None:
-        """Read the pages no block reached, for the watchers of the whole table."""
+    def finish(self, n_workers: int = 1, what: str = "a side table") -> None:
+        """Read the pages no block reached, for the watchers of the whole table.
+
+        Where several pages remain and every watcher judges a page where it is read
+        (`PageWatcher`), they are read on up to ``n_workers`` forked workers and joined
+        in table order: a riding check read alone, which no block hands a page (#599
+        round 13: OGS-00011's Dense table, 24 GB, read in the driver in 110 s). A page a
+        worker cannot read fails the read as it would here; the pool's own failure
+        fails the run (`PoolFailure`)."""
+        pages = self._pages_left()
+        if (n_workers > 1 and len(pages) > 1 and self._reopen is not None and self.watchers
+                and all(isinstance(w, PageWatcher) for w in self.watchers)):
+            self._finish_on(pages, n_workers, what)
         while self.read < self.total:
             self._next_page()
         self.complete = True
+
+    def _pages_left(self) -> list[tuple[int, int]]:
+        """The pages `_next_page` would read from here, as entry ranges."""
+        page = self._page_entries()
+        return [(lo, min(lo + page, self.total)) for lo in range(self.read, self.total, page)]
+
+    def _page_entries(self) -> int:
+        # Whole inner chunks where a page holds one: a page ending inside a chunk read it
+        # again with the next (262,144 over 200,000 read OGS-00011's table ~1.8 times; #599).
+        return SPAN_PAGE // self.chunk * self.chunk if SPAN_PAGE >= self.chunk else SPAN_PAGE
+
+    def _finish_on(self, pages: list[tuple[int, int]], n_workers: int, what: str) -> None:
+        width = int(self.index_array.dtype.itemsize) + int(self.value_array.dtype.itemsize)
+        workers = pool_workers(n_workers, 3 * self._page_entries() * width, what=what,
+                               unit="page", units=len(pages), result_bytes=4_096)
+        if workers <= 1:
+            return
+        watchers = list(self.watchers)
+        results = ordered_map(_page_parts, pages, workers, shared=self)
+        with closing(results):
+            for at, (start, stop) in enumerate(pages):
+                try:
+                    parts = next(results)
+                except BrokenExecutor as exc:
+                    died = _page_awaited(what, "a forked worker died", at, pages)
+                    raise WorkerLost(died) from exc
+                except Exception as exc:  # the pool's own failure: a page's comes back as words
+                    failed = f"the worker pool failed ({exc!r})"
+                    raise PoolFailure(_page_awaited(what, failed, at, pages)) from exc
+                if isinstance(parts, _PageFailed):  # the read failed, as it would have here
+                    raise ValueError(f"{what}: entries {start:,} to {stop:,}: {parts.words}")
+                self.read, self.pages = stop, self.pages + 1
+                for watcher, part in zip(watchers, parts, strict=True):
+                    self._join(watcher, part)
+
+    def _join(self, watcher: Any, part: Any) -> None:
+        if watcher not in self.watchers:
+            return
+        try:
+            if isinstance(part, _PageFailed):
+                raise ValueError(part.words)
+            watcher.join(part)
+        except Exception:  # that rule reads the table for itself instead
+            self.watchers.remove(watcher)
+
+    def page(self, start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+        """Entries ``[start, stop)``, read through this process's own handle."""
+        if os.getpid() != self._pid and self._reopen is not None:
+            group = self._reopen()
+            self.index_array = group[self.table_type.index_name]
+            self.value_array = group[self.table_type.value_name]
+            self._pid = os.getpid()
+        index = np.asarray(self.index_array[start:stop], dtype=np.int64)
+        value = np.asarray(self.value_array[start:stop], dtype=np.float32)
+        return index, value
 
     @property
     def bytes_read(self) -> int:
@@ -180,12 +291,8 @@ class TablePages:
 
     def _next_page(self) -> tuple[np.ndarray, np.ndarray]:
         start = self.read
-        # Whole inner chunks where a page holds one: a page ending inside a chunk read it
-        # again with the next (262,144 over 200,000 read OGS-00011's table ~1.8 times; #599).
-        page = SPAN_PAGE // self.chunk * self.chunk if SPAN_PAGE >= self.chunk else SPAN_PAGE
-        stop = min(start + page, self.total)
-        index = np.asarray(self.index_array[start:stop], dtype=np.int64)
-        value = np.asarray(self.value_array[start:stop], dtype=np.float32)
+        stop = min(start + self._page_entries(), self.total)
+        index, value = self.page(start, stop)
         self.read, self.pages = stop, self.pages + 1
         for watcher in list(self.watchers):
             try:
@@ -193,6 +300,31 @@ class TablePages:
             except Exception:  # that rule reads the table for itself instead
                 self.watchers.remove(watcher)
         return index, value
+
+
+def _page_parts(table: TablePages, page: tuple[int, int]) -> list[Any] | _PageFailed:
+    """A worker's read of one page, judged by each watcher (`PageWatcher.part`); what it
+    could not read, or a watcher could not judge, comes back in words."""
+    start, stop = page
+    try:
+        index, value = table.page(start, stop)
+    except Exception as exc:  # the read's failure, sent as words: it must cross the pipe
+        return _PageFailed(f"{type(exc).__name__}: {exc}")
+    parts: list[Any] = []
+    for watcher in table.watchers:
+        try:
+            if not isinstance(watcher, PageWatcher):
+                raise TypeError("the watcher judges no page apart")
+            parts.append(watcher.part(start, index, value))
+        except Exception as exc:  # that rule reads the table for itself instead
+            parts.append(_PageFailed(f"{type(exc).__name__}: {exc}"))
+    return parts
+
+
+def _page_awaited(what: str, failed: str, at: int, pages: list[tuple[int, int]]) -> str:
+    start, stop = pages[at]
+    return (f"{what}: {failed} while reading the table's remaining pages, waiting for "
+            f"entries {start:,} to {stop:,} (page {at + 1} of {len(pages)})")
 
 
 #: Where a pass keeps the EAF exception table it streams, for the blocks and watchers.
@@ -210,8 +342,9 @@ def eaf_table(target: Target) -> TablePages | None:
         return None
     if EafExceptionTable.index_name not in group or EafExceptionTable.value_name not in group:
         return None
+    reopen = target.reopen if target.reopens else None
     return target.remember(
-        EAF_TABLE, lambda: TablePages(group, EafExceptionTable), until=SCAN_NAME
+        EAF_TABLE, lambda: TablePages(group, EafExceptionTable, reopen), until=SCAN_NAME
     )
 
 
@@ -220,7 +353,7 @@ def _finish_tables(target: Target) -> None:
     table: TablePages | None = target.recalled(EAF_TABLE)
     if table is None:
         return
-    table.finish()
+    table.finish(target.options.n_workers, what=f"{target.label}: eaf exception table")
     log.info(
         "%s: eaf exception table read once, %d of %d entries (%d bytes) in %d pages",
         target.label,
@@ -803,7 +936,11 @@ _BANDING: dict[Kind, _Banding] = {
         lambda target, limits: _dense_blocks(target, limits),
         lambda target, limits: GridSplit(target, limits),
     ),
-    Kind.CSR: _Banding(_sequence_limits, lambda target, limits: _sequence_blocks(target, limits)),
+    Kind.CSR: _Banding(
+        _sequence_limits,
+        lambda target, limits: _sequence_blocks(target, limits),
+        lambda target, limits: SequenceSplit(target, limits),
+    ),
 }
 
 
@@ -999,13 +1136,37 @@ class _Sequence:
     def coefficients(self) -> np.ndarray:
         return _coefficients(self.target)
 
-    def window(self, lo: int, hi: int, previous: tuple[int, int] | None) -> Block:
+    def unit(self, lo: int, hi: int, previous: tuple[int, int] | None) -> SequenceWindow:
+        """The window ``[lo, hi)`` as a worker reads it: its span of the EAF exception
+        table, taken from the pass's one read of it where the pass is driven (issue #314),
+        and how many entries the pass had handed out once it was."""
+        span, failure = self._span(hi)
+        return SequenceWindow(lo, hi, previous, span, carried(failure), self._taken())
+
+    def last_cell(self, hi: int) -> tuple[int, int]:
+        """The Analysis and variant of cell ``hi - 1``: the cell before the next window."""
+        analysis = analyses_of(self.offsets, hi - 1, hi)
+        return int(analysis[-1]), int(np.asarray(self.variant_index[hi - 1 : hi])[-1])
+
+    def _span(self, hi: int) -> tuple[tuple[np.ndarray, np.ndarray] | None, Exception | None]:
+        """Every entry of the exception table cells before ``hi`` can name, or why the
+        table cannot be read: a window whose frequencies it does not decode takes none."""
+        if not self.decodes_eaf or self.eaf_array is None:
+            return None, None
+        try:
+            table = self.eaf_table
+            return (None if table is None else table.take(hi)), None
+        except (ValueError, EafBaselineError, KeyError) as exc:
+            return None, exc
+
+    def window(self, unit: SequenceWindow) -> Block:
+        """The window's planes, read as codes and decoded from them, in this process."""
+        lo, hi, previous = unit.lo, unit.hi, unit.previous
         z_codes = np.asarray(self.z[lo:hi])
         variant = np.asarray(self.variant_index[lo:hi])
         imputed, r2_codes = _read_mask(self.imputed, self.r2_array, lo, hi)
         eaf_codes = None if self.eaf_array is None else np.asarray(self.eaf_array[lo:hi])
-        span: list[tuple[np.ndarray, np.ndarray] | None] = [None]
-        eaf, failure = self._eaf(eaf_codes, variant, imputed, (lo, hi), span)
+        eaf, failure = self._eaf(eaf_codes, variant, imputed, (lo, hi), unit)
         analysis = analyses_of(self.offsets, lo, hi)
         return Block(
             offset=lo,
@@ -1021,8 +1182,8 @@ class _Sequence:
             ),
             read_n=None if self.n_array is None else partial(self._n, lo, hi),
             read_se_exact=None if self.se_exact is None else partial(self._se_exact, lo, hi),
-            eaf_span=span[0],
-            eaf_taken=self._taken(),
+            eaf_span=unit.span,
+            eaf_taken=unit.taken,
         )
 
     def _taken(self) -> int:
@@ -1047,7 +1208,7 @@ class _Sequence:
         variant: np.ndarray,
         imputed: np.ndarray | None,
         bounds: tuple[int, int],
-        span: list[tuple[np.ndarray, np.ndarray] | None],
+        unit: SequenceWindow,
     ) -> tuple[np.ndarray | None, Exception | None]:
         """The window's decoded frequencies, from the codes it holds, or why they cannot be.
 
@@ -1056,17 +1217,19 @@ class _Sequence:
         rule says why. A side array the plan names and the group lacks is a plan
         rule's finding, and leaves the window's frequencies undecodable here.
 
-        The window's span of the exception table, every entry its cells can name, is
-        taken from the pass's one read of it and left in `span` for the side-table
-        rule (issue #314).
+        The window's span of the exception table, every entry its cells can name, was
+        taken from the pass's one read of it where the pass is driven (`unit`), and is
+        left on the block for the side-table rule (issue #314).
         """
         if not self.decodes_eaf:
             return None, None
+        failure = uncarried(unit.failure)
+        if failure is not None:
+            return None, failure
         lo, hi = bounds
         try:
-            table = self.eaf_table if codes is not None else None
-            span[0] = None if table is None else table.take(hi)
-            codec = self.eaf_codec if span[0] is None else _span_codec(self.encoding, span[0])
+            span = unit.span
+            codec = self.eaf_codec if span is None else _span_codec(self.encoding, span)
             plane = RaggedEafPlane(
                 None if codes is None else _RowWindow(codes, lo, self.shape),
                 codec,
@@ -1126,14 +1289,88 @@ def _sequence_window_se(
 
 def _sequence_blocks(target: Target, limits: Iterable[tuple[int, int]]) -> Iterator[Block]:
     """The windows `limits` names, each carrying the Analysis and variant of the cell
-    before it, so a rule about consecutive cells sees across a window's edge."""
-    sequence = _Sequence(target)
-    previous: tuple[int, int] | None = None
-    for lo, hi in limits:
-        block = sequence.window(lo, hi, previous)
-        assert block.analysis is not None and block.variant is not None
-        previous = (int(block.analysis[-1]), int(block.variant[-1]))
-        yield block
+    before it, so a rule about consecutive cells sees across a window's edge.
+
+    Through the same split a pass's workers read them by (#599 round 10): one process
+    reading every window reads exactly the windows the workers would.
+    """
+    split = SequenceSplit(target, limits)
+    for unit in split.units():
+        yield split.read(unit)
+
+
+@dataclass(frozen=True)
+class SequenceWindow:
+    """One window of an association sequence as a worker reads it (#599 round 10).
+
+    Its cells; the Analysis and variant of the cell before it, read where the pass is
+    driven; its span of the EAF exception table cut from the pass's one read of the table,
+    or why the table could not be read (`ordered_pool.carried`, so it crosses to a worker
+    whole); and how many entries the pass had handed out once it was cut.
+    """
+
+    lo: int
+    hi: int
+    previous: tuple[int, int] | None
+    span: tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)
+    failure: Any = None
+    taken: int = 0
+
+
+class SequenceSplit(Split[Block]):
+    """A sequence's windows as units a forked worker reads alone (#599 round 10, as
+    `GridSplit` a grid's bands, issue #315).
+
+    The pass's driver cuts each window's span of the EAF exception table from its one read
+    of the table, in order, and reads the cell before it; a worker opens the sequence's
+    arrays for itself, after the fork, and reads only its window's cells. The per-variant
+    vectors are read once, where the pass is driven, and inherited.
+    """
+
+    def __init__(self, target: Target, limits: Iterable[tuple[int, int]]) -> None:
+        self.target, self.limits = target, limits
+        self._sequence, self._pid = _Sequence(target), os.getpid()
+
+    @property
+    def sequence(self) -> _Sequence:
+        """The sequence as this process opened it: a forked worker opens its own."""
+        if os.getpid() != self._pid:
+            self.target.reopen()
+            self._sequence, self._pid = _Sequence(self.target), os.getpid()
+        return self._sequence
+
+    @property
+    def unit_bytes(self) -> int:
+        """A window's decoded budget: its cells at `BYTES_PER_CELL` a cell."""
+        return self._cells() * BYTES_PER_CELL
+
+    @property
+    def result_bytes(self) -> int:
+        """A window's outcome as the driving process holds it: a few totals per Analysis
+        for each fold, and the window's share of the EAF exception table."""
+        sequence = self._sequence
+        table = sequence.__dict__.get("eaf_table")
+        entries = 0 if table is None else table.total
+        windows = max(-(-sequence.n_cells // max(self._cells(), 1)), 1)
+        return RESULT_TOTALS * 8 * sequence.n_analyses + 12 * -(-entries // windows)
+
+    def _cells(self) -> int:
+        cells = window_cells(inner_chunk_of(self._sequence.z)[0])
+        return min(cells, max(self._sequence.n_cells, 1))
+
+    def units(self) -> Iterator[SequenceWindow]:
+        sequence = self.sequence
+        before: int | None = None
+        for lo, hi in self.limits:
+            previous = None if before is None else sequence.last_cell(before)
+            yield sequence.unit(lo, hi, previous)
+            before = hi
+
+    def read(self, unit: SequenceWindow) -> Block:
+        return self.sequence.window(unit)
+
+    def describe(self, unit: SequenceWindow) -> str:
+        return f"cells {unit.lo:,} to {unit.hi:,}"
 
 
 def _blocks(target: Target) -> Iterator[Block]:
