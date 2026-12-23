@@ -972,6 +972,24 @@ def exact_eaf_allowance(values: np.ndarray) -> np.ndarray:
     return out
 
 
+def largest_exact_eaf_allowance(values: np.ndarray) -> float:
+    """`exact_eaf_allowance(values).max()`, 0 for none, read from one value where it can be:
+    the splice's answer proof takes it of both answers of every pair, and the whole array
+    took ~670 s of the Increment's question set on OGS-00011 (#599), its walks waiting.
+
+    In ``[0.5, 1)`` a `float32`'s spacing is 2**-24, so its allowance, 2**-25 over
+    ``p (1 - p)``, rises with ``p`` and is above 2**-23 on ``(0.5, 1)``; a normal ``p`` in
+    ``(0, 0.5]`` spaces at most ``p * 2**-23``, so its allowance is at most 2**-23. With a
+    value in ``(0.5, 1)`` and none subnormal, the largest is therefore the largest value
+    below 1's, by the same arithmetic (``p (1 - p)`` of a `float32` is exact in float64),
+    bit for bit. Else the whole array is taken."""
+    p32 = np.asarray(values, dtype=np.float32)
+    top = np.max(p32, where=p32 < 1, initial=-np.inf)
+    if top > 0.5 and np.min(p32, where=p32 > 0, initial=np.inf) >= np.finfo(np.float32).tiny:
+        return float(exact_eaf_allowance(np.array([top], dtype=np.float32))[0])
+    return float(exact_eaf_allowance(p32).max(initial=0.0))
+
+
 def exact_eaf_logits(values: np.ndarray) -> np.ndarray:
     """An exact `float32` frequency's logit in float64: -inf at 0, +inf at 1, NaN where
     absent, so an endpoint agrees only with itself (`eaf_logits_agree`)."""

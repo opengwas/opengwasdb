@@ -53,7 +53,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -136,6 +136,7 @@ from opengwasdb.layouts.hybrid.splice_dense import (
     splice_dense,
 )
 from opengwasdb.layouts.hybrid.splice_n import (
+    shard_windows_step,
     splice_plane,
     spliced_columns,
     stamp_sample_size_encodings,
@@ -1777,9 +1778,7 @@ def carry_segments(
         dtype=array.dtype, fill_value=array.fill_value,
         compressor=store_arrays.compressor_of(array), overwrite=True,
     )
-    shard = max(int((target.shards or target.chunks)[0]), 1)
-    # Whole shards, at most `_SEGMENT_READ` a window, and a window for each worker.
-    step = shard * max(1, min(_SEGMENT_READ, -(-total // max(1, n_workers))) // shard)
+    step = shard_windows_step(target, total, n_workers, _SEGMENT_READ)
     windows = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
     work = _SegmentCarry(str(source), str(staged), name, offsets, new_offsets, analysis_map,
                          mapped)
@@ -1946,7 +1945,8 @@ def _splice_overflow(
     for name in sorted(src.array_keys(), key=_overflow_order):
         if name != "n":  # `splice_plane`, below, from the segments that hold N
             _splice_overflow_array(surgery, name)
-    splice_plane(plan, staged, surgery.new_offsets)
+    splice_plane(plan, staged, offsets, surgery.new_offsets, n_workers=n_workers,
+                 segment_read=_SEGMENT_READ)
     total = int(surgery.new_offsets[-1])
     dst.attrs.update({"n_analyses": plan.n_analyses_after, "n_associations": total})
     return total
@@ -2620,9 +2620,16 @@ class _Phases:
             raise SpliceError(f"phase {name!r} is not in the plan; the plan is the work")
         started = time.perf_counter()
         yield
-        seconds = round(time.perf_counter() - started, 3)
-        self.run.append({**self.planned[name], "seconds": seconds})
-        print(f"  {name}: {seconds:.1f}s", file=sys.stderr, flush=True)
+        self.ran(name, round(time.perf_counter() - started, 3))
+
+    def ran(self, name: str, seconds: float, *, beside: str | None = None) -> None:
+        """Phase ``name``, timed by its caller: ``beside`` the phase it ran inside, if any."""
+        if name not in self.planned:
+            raise SpliceError(f"phase {name!r} is not in the plan; the plan is the work")
+        self.run.append({**self.planned[name], "seconds": seconds,
+                         **({} if beside is None else {"beside": beside})})
+        print(f"  {name}: {seconds:.1f}s" + ("" if beside is None else f", beside {beside}"),
+              file=sys.stderr, flush=True)
 
 
 def _request_post_inputs(plan: SplicePlan, request: SpliceRequest) -> PostInputs:
@@ -2739,20 +2746,36 @@ def _proved(
     plan: SplicePlan, staged: Path, destination: Path, identity: ReleaseIdentity,
     inputs: PostInputs, n_workers: int, phases: _Phases,
 ) -> tuple[Any, Any]:
-    """The staged splice's proof and `validate` verdict (§8), each in its own phase."""
-    from opengwasdb.layouts.hybrid.splice_proof import prove_splice
-
-    with phases.phase("proof"):
-        proof = prove_splice(plan, staged, identity, n_workers=n_workers)
-    with phases.phase("validate"):
-        verdict = require_valid_staged_release(
+    """The staged splice's proof and `validate` verdict (§8), validate beside the proof's
+    answer walks (`_proof_and_verdict`)."""
+    return _proof_and_verdict(plan, staged, identity, n_workers, phases, lambda: (
+        require_valid_staged_release(
             staged, destination, error=SpliceError, what="spliced", n_workers=n_workers,
             ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
             ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
             byte_genome=None if inputs.cpra is None else inputs.cpra.byte_genome,
             dbsnp=None if inputs.cpra is None else inputs.cpra.naming.table.path,
-        )
-    return proof, verdict
+        )))
+
+
+def _proof_and_verdict(
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int,
+    phases: _Phases, validate: Callable[[], Any],
+) -> tuple[Any, Any]:
+    """The splice proof (§8b) and ``validate``'s verdict: validate runs inside the proof's
+    phase, beside its answer walks once the cells are proved (`prove_splice`'s ``beside``,
+    #599: on OGS-00011 the Increment's walk alone ran 32 min after the cells, validate 16
+    min after the proof), and is reported as its own phase, ``beside`` the proof. Each
+    fails the run by its own error, and a failure of both names the two."""
+    from opengwasdb.layouts.hybrid.splice_proof import Beside, prove_splice
+
+    beside = Beside(validate)
+    with phases.phase("proof"):
+        proof = prove_splice(plan, staged, identity, n_workers=n_workers, beside=beside)
+    if beside.seconds is None:
+        raise SpliceError("the splice proof returned without running validate beside it")
+    phases.ran("validate", beside.seconds, beside="proof")
+    return proof, beside.result
 
 
 def prove_staged(
@@ -2760,10 +2783,9 @@ def prove_staged(
 ) -> SpliceRun:
     """Prove a release a splice already wrote, against SOURCE and the request it was written
     for, without the surgery (`splice-release --prove-only`): the splice proof (§8b) and
-    `validate`. It refuses a destination whose last lineage entry is not this request's
-    over this SOURCE, fingerprint included, and writes nothing."""
-    from opengwasdb.layouts.hybrid.splice_proof import prove_splice
-
+    `validate`, validate beside the proof's answer walks (`_proof_and_verdict`). It refuses
+    a destination whose last lineage entry is not this request's over this SOURCE,
+    fingerprint included, and writes nothing."""
     started = time.perf_counter()
     destination_path = Path(destination).resolve()
     plan = plan_splice(
@@ -2775,11 +2797,10 @@ def prove_staged(
     _require_inputs_as_read(plan)
     identity = _spliced_by(plan, destination_path, inputs.cpra)
     phases = _Phases(plan)
-    with phases.phase("proof"):
-        _require_destination_post_steps(destination_path, inputs)
-        proof = prove_splice(plan, destination_path, identity, n_workers=n_workers)
-    with phases.phase("validate"):
-        verdict = _validated(destination_path, inputs, n_workers)
+    _require_destination_post_steps(destination_path, inputs)
+    proof, verdict = _proof_and_verdict(
+        plan, destination_path, identity, n_workers, phases,
+        lambda: _validated(destination_path, inputs, n_workers))
     _require_unchanged_inputs(plan, inputs.cpra)
     report = {
         **plan.as_dict(), "release_id": identity.release_id,
@@ -2878,7 +2899,7 @@ def _surgery(
     with phases.phase("shared_axis"):
         dbsnp_provenance = _write_shared_axis(plan, plan.source, staged, cpra, n_workers)
     with phases.phase("by_variant"):
-        build_variant_index(staged, n_axis=plan.n_variants_after)
+        build_variant_index(staged, n_axis=plan.n_variants_after, n_workers=n_workers)
     with phases.phase("tables"):
         _splice_quality(plan, staged)
         _splice_analyses(plan, staged)

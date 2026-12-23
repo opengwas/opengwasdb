@@ -9,5 +9,5 @@ per-variant N to the largest N it stores, not to its `sample_size` (`reference_n
 which the fit's `z̃`, the imputed beta and SE, and `effective_n` follow); every other
 Analysis completes as before. The completed `analyses.tsv` records each completed
 Analysis's reference N in a new column, `completion_reference_n`, which ogquery states
-`effective_n` from. The CPRA checkpoint format moves from 8 to 9, so a checkpoint started
-before is refused by name and the completion restarts.
+`effective_n` from. A CPRA checkpoint started before this release is refused by name (the
+format is now 10, #599), and the completion restarts.

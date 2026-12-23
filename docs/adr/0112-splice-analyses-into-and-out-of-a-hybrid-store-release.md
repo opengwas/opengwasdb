@@ -938,7 +938,14 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
    them in lockstep (three of a walk held at most), and each walk's banded reads run on
    the set's share of `--n-workers`. The answer proof begins as the axis is held, beside
    the cell proof, where a quarter of `MemAvailable` holds as many sets at once there as
-   after the cells; otherwise after them (#599 round 7). Only
+   after the cells; otherwise after them (#599 round 7). `validate` runs beside the walks
+   once the cells are proved, as soon as no more question sets walk than the same budget
+   holds beside it (its tree peaked at 49.8 GiB on OGS-00011; 56 GiB is kept), where it
+   followed the proof (#599): on OGS-00011 it begins as SOURCE's set ends and is done 9
+   min before the Increment's. Each fails the run by its own error, a failure of both
+   names the two, and a worker lost in either is noted with which. ρ, the largest
+   allowance, is read from the largest frequency below 1 where one is above 0.5 and none is
+   subnormal, bit for bit the whole array's (`largest_exact_eaf_allowance`). Only
    the counts and differences come back. The caller's heap and each question set are
    frozen out of Python's cyclic collector while the walks run (`gc.freeze`): a walk
    allocates a container per variant, and the collections that triggers traversed the

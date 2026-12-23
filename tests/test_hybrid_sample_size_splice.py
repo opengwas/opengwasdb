@@ -160,6 +160,70 @@ def test_a_splice_adds_an_increment_that_keeps_n(
     assert overflow_n(spliced) == {**overflow_n(source), "added": added_overflow}
     recorded = manifest_of(spliced)["provenance"]["sample_size"]["analyses"]
     assert [entry["analysis_id"] for entry in recorded] == [*FLAGGED, "added"]
+    _n_is_carried_across_workers(source, increment, record, tmp_path, monkeypatch)
+
+
+def _n_is_carried_across_workers(
+    source: Path, increment: Path, record: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#599 final review: the surgery carries the Overflow's N in windows of whole output
+    shards across its workers, as it carries every other sequence (on round 9's offsets the
+    plane was read an Analysis at a time in one process, 2,728 chunk touches over 1,873
+    chunks, every kept segment held before the write), and the plane it writes is the one
+    writer's (`write_sample_size_plane`) of the segments that hold N, file for file."""
+    import shutil
+    from dataclasses import replace
+
+    from read_counts import OVERFLOW, counted_reads, rechunked
+
+    from opengwasdb.layouts.hybrid import splice, splice_n
+    from opengwasdb.layouts.ragged.zarr_csr import write_sample_size_plane
+    from opengwasdb.store.rewrite import copy_release
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    copy = tmp_path / "n-source"
+    shutil.copytree(source, copy)
+    rechunked(copy, (1,), (1,), planes=OVERFLOW, group_path="data.zarr/ragged")
+    plan = splice.plan_splice(source, add=increment,
+                              source_record=json.loads(record.read_text()))
+    plan = replace(plan, source=copy)
+    monkeypatch.setattr(splice, "_SEGMENT_READ", 1)
+    create = splice.store_arrays.create_array
+
+    def small_shards(group: Any, name: str, role: Any, **kwargs: Any) -> Any:
+        if role is ArrayRole.ASSOCIATION_SEQUENCE and "data" not in kwargs:
+            kwargs.update(inner_chunk=(1,), shards=(1,))
+        return create(group, name, role, **kwargs)
+
+    monkeypatch.setattr(splice.store_arrays, "create_array", small_shards)
+    staged = tmp_path / "n-staged"
+    copy_release(copy, staged, splice._left_out(copy))
+    with counted_reads(monkeypatch, tmp_path / "n-reads", rendezvous=2) as reads:
+        splice._splice_overflow(plan, copy, staged, None, n_workers=2)
+    assert len(reads.processes(copy, "data.zarr/ragged/n")) == 2
+    new_offsets = np.asarray(zarr.open_array(str(staged / "data.zarr/ragged/offsets"))[:])
+    kept_total = int(splice.kept_offsets(
+        np.asarray(zarr.open_array(str(copy / "data.zarr/ragged/offsets"))[:]),
+        plan.analysis_map)[-1])
+    # `offref`'s two Overflow rows: one segment, split across two one-row windows.
+    assert kept_total >= 2, "fixture: the kept segments span several windows"
+    codes = {}
+    for column in splice_n.spliced_columns(plan):
+        held = zarr.open_group(str((copy if column.side == "source" else increment)
+                                   / "data.zarr/ragged"), mode="r")
+        bounds = np.asarray(held["offsets"][:])
+        codes[column.analysis_index] = np.asarray(
+            held["n"][int(bounds[column.old]):int(bounds[column.old + 1])])
+    write_sample_size_plane(zarr.open_group(str(tmp_path / "n-oracle"), mode="w"),
+                            new_offsets, codes)
+
+    def files(array: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(array)): p.read_bytes()
+                for p in sorted(array.rglob("*")) if p.is_file()}
+
+    written = files(staged / "data.zarr/ragged/n")
+    assert written == files(tmp_path / "n-oracle" / "n") and len(written) > 2
 
 
 def _the_increment_s_crossover_is_written_once(

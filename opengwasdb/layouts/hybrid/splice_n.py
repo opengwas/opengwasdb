@@ -5,7 +5,8 @@ A `variant_level` Analysis keeps one grid column and its Overflow segment's N. A
 keeps each kept Analysis's, under its new index, and appends an add's, as the Increment
 holds them; a release left with no such Analysis declares neither (both or neither, as
 `hybrid.plan` checks). The grid is copied a stored shard of rows at a time, and the plane
-is written by its one writer, `write_sample_size_plane`, from the segments that hold N.
+is the one writer's (`write_sample_size_plane`), its kept segments carried in windows of
+whole shards across the surgery's workers.
 """
 
 from __future__ import annotations
@@ -17,10 +18,16 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from opengwasdb.layouts.dense.sample_size import create_dense_grid
-from opengwasdb.layouts.ragged.zarr_csr import write_sample_size_plane
+from opengwasdb.layouts.ragged.zarr_csr import (
+    analyses_spanning,
+    create_sample_size_plane,
+    refuse_unsized_codes,
+    write_sample_size_region,
+)
 from opengwasdb.store import arrays as store_arrays
+from opengwasdb.store.banded_pass import OpensOnce
 from opengwasdb.store.open import open_store
-from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MISSING
 from opengwasdb.store_reader.release import release_arrays
 
 if TYPE_CHECKING:
@@ -103,33 +110,127 @@ def _band(grids: dict[str, Any], columns: list[SplicedColumn], r0: int, r1: int)
     return np.stack([bands[c.side][:, c.column] for c in columns], axis=1)
 
 
-def splice_plane(plan: SplicePlan, staged: Path, new_offsets: np.ndarray) -> None:
+def splice_plane(
+    plan: SplicePlan, staged: Path, offsets: np.ndarray, new_offsets: np.ndarray, *,
+    n_workers: int = 1, segment_read: int,
+) -> None:
     """Write the spliced Overflow `n` plane over the copied one, or remove the copy where
     no Analysis keeps N: each kept `variant_level` Analysis's segment as SOURCE stored it,
-    and an add's as the Increment did; every other segment holds the missing code."""
+    and an add's as the Increment did; every other segment holds the missing code.
+
+    SOURCE's `offsets` give its segments, `new_offsets` the spliced ones, the kept first.
+    The kept segments are carried in windows of whole output shards across ``n_workers``
+    forked workers (`_CarriedN`), at most ``segment_read`` codes a window, as every other
+    sequence is (`splice.carry_segments`): SOURCE's plane is read once, never an Analysis
+    at a time, and no window holds more than its own codes (#599 final review). The plane
+    is the one writer's (`write_sample_size_plane`), byte for byte: created by it, and
+    refused as it refuses a segment."""
     group = store_arrays.open_group_for_write(staged / "data.zarr" / "ragged", "a")
     if "n" in group:
         del group["n"]
     columns = spliced_columns(plan)
     if not columns:
         return
-    codes: dict[int, np.ndarray] = {}
-    for side in sorted({c.side for c in columns}):
-        ragged = release_arrays(_release(plan, side))["ragged"]
-        offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
-        for column in (c for c in columns if c.side == side):
-            codes[column.analysis_index] = _segment(ragged, offsets, column.old)
-    write_sample_size_plane(group, new_offsets, codes)
+    carried = np.zeros(len(offsets) - 1, dtype=bool)
+    carried[[c.old for c in columns if c.side == SOURCE]] = True
+    if carried.any():
+        _require_plane(release_arrays(plan.source)["ragged"], int(np.flatnonzero(carried)[0]))
+    kept_total, total = int(new_offsets[plan.n_kept]), int(new_offsets[-1])
+    target = create_sample_size_plane(group, total)
+    work = _CarriedN(str(plan.source), str(staged), np.asarray(offsets, dtype=np.int64),
+                     np.asarray(new_offsets[:plan.n_kept + 1], dtype=np.int64),
+                     np.asarray(plan.analysis_map.kept), carried)
+    _carry_kept(work, shard_windows_step(target, kept_total, n_workers, segment_read),
+                kept_total, n_workers)
+    if total > kept_total:
+        write_sample_size_region(target, new_offsets, _added_codes(plan, columns),
+                                 kept_total, total)
 
 
-def _segment(ragged: Any, offsets: np.ndarray, analysis: int) -> np.ndarray:
-    """An Analysis's stored `n` codes; refused where the release keeps a grid column for it
-    and no plane, which `validate` refuses too (both or neither)."""
+def _added_codes(plan: SplicePlan, columns: list[SplicedColumn]) -> dict[int, np.ndarray]:
+    """An add's segments that keep N, by spliced `analysis_index`, as the Increment holds
+    them: an Increment's Overflow is written whole after the kept, as its other sequences
+    are (`AddedOverflow.values`)."""
+    added = [c for c in columns if c.side == INCREMENT]
+    if not added:
+        return {}
+    ragged = release_arrays(_release(plan, INCREMENT))["ragged"]
+    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
+    return {c.analysis_index: _segment(ragged, offsets, c.old) for c in added}
+
+
+def _carry_kept(work: _CarriedN, step: int, kept_total: int, n_workers: int) -> None:
+    """The kept segments' `[0, kept_total)` of the spliced plane, a window of ``step``
+    rows a band, across ``n_workers`` forked workers."""
+    from opengwasdb.store.banded_pass import banded_pass
+
+    windows = [(lo, min(lo + step, kept_total)) for lo in range(0, kept_total, step)]
+    for _ in banded_pass(work, windows, n_workers, what="the Overflow's `n` carried",
+                         band_bytes=2 * np.dtype(np.uint32).itemsize * step):
+        pass
+
+
+def shard_windows_step(target: Any, total: int, n_workers: int, segment_read: int) -> int:
+    """The rows of one window of a sequence carried into ``target``: whole output shards,
+    at most ``segment_read`` rows, and a window for each worker (`carry_segments`)."""
+    shard = max(int((target.shards or target.chunks)[0]), 1)
+    return shard * max(1, min(segment_read, -(-total // max(1, n_workers))) // shard)
+
+
+@dataclass(frozen=True)
+class _CarriedN(OpensOnce):
+    """One window of `splice_plane`'s kept segments: the spliced plane's `[lo, hi)`, each
+    kept Analysis's codes that keep N read from SOURCE's plane, the missing code for every
+    other, written whole, its shards no other window's."""
+
+    source: str
+    staged: str
+    offsets: np.ndarray
+    new_offsets: np.ndarray
+    kept: np.ndarray
+    carried: np.ndarray
+
+    def band(self, lo: int, hi: int) -> None:
+        source, target = self.opened(self._open)
+        out = np.full(hi - lo, N_MISSING, dtype=np.uint32)
+        for new in analyses_spanning(self.new_offsets, lo, hi, len(self.kept)):
+            old = int(self.kept[new])
+            if not self.carried[old]:
+                continue
+            seg_lo = max(lo, int(self.new_offsets[new]))
+            seg_hi = min(hi, int(self.new_offsets[new + 1]))
+            start = int(self.offsets[old]) + seg_lo - int(self.new_offsets[new])
+            codes = np.asarray(source[start:start + seg_hi - seg_lo])
+            refuse_unsized_codes(new, codes)
+            out[seg_lo - lo:seg_hi - lo] = codes
+        target[lo:hi] = out
+
+    def _open(self) -> tuple[Any, Any]:
+        group = store_arrays.open_group_for_write(Path(self.staged) / "data.zarr" / "ragged",
+                                                  "a")
+        return release_arrays(Path(self.source))["ragged"]["n"], group["n"]
+
+
+def _require_plane(ragged: Any, analysis: int) -> None:
+    """Refuse a release that keeps a grid column for ``analysis`` and no Overflow `n`
+    plane of `uint32` codes, which `validate` refuses too (both or neither)."""
     if "n" not in ragged:
         raise ValueError(
             f"Analysis {analysis} has an `n` grid column and its release no Overflow `n` "
             "plane: a Hybrid keeping N declares both (ADR 0117)"
         )
+    if ragged["n"].dtype != np.uint32:
+        raise ValueError(
+            f"analysis_index {analysis}'s n codes are {ragged['n'].dtype}, not the uint32 "
+            "codes encode_sample_sizes makes of whole counts; a float N would be cast, "
+            "not coded"
+        )
+
+
+def _segment(ragged: Any, offsets: np.ndarray, analysis: int) -> np.ndarray:
+    """An Analysis's stored `n` codes; refused where the release keeps a grid column for it
+    and no plane, which `validate` refuses too (both or neither)."""
+    _require_plane(ragged, analysis)
     return np.asarray(ragged["n"][int(offsets[analysis]):int(offsets[analysis + 1])])
 
 

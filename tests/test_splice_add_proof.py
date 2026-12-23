@@ -284,11 +284,73 @@ def test_the_answer_walks_run_beside_the_cells_only_where_that_costs_them_no_set
 
     monkeypatch.setattr(splice_proof, "_answer_proof", answered)
     plan: Any = SimpleNamespace(add=object())
-    with splice_proof._answers_begun(plan, Path("staged"), Any, 8) as verdict:
+    with splice_proof._walks_begun(plan, Path("staged"), Any, 8) as walks:
         # The cells' 8 GiB (8 workers) and a set's 12.5 GiB beside the parent's 2 GiB.
         assert ran == ([] if not beside else ran)
-        assert verdict() == ({}, [])
-    assert ran == ["answer proof" if beside else threading.current_thread().name], ran
+        assert walks.verdict() == ({}, [])
+    # Begun after the cells or beside them, on a thread of its own: validate runs beside it.
+    assert ran == ["answer proof"], ran
+
+
+@pytest.mark.parametrize(("budget_gib", "walking"), [
+    (30, 1),  # validate and one question set: validate begins as SOURCE's set ends
+    (20, 0),  # not even one beside validate: validate follows the walks
+])
+def test_validate_runs_beside_the_answer_walks_once_the_cells_are_proved(
+    monkeypatch: pytest.MonkeyPatch, budget_gib: int, walking: int,
+) -> None:
+    """`validate` (`prove_splice`'s ``beside``) begins once the cells are proved, as soon as
+    no more question sets are left walking than memory holds beside it, and runs while
+    they walk on (#599: on OGS-00011 the Increment's set walked 32 min alone after the
+    cells, and validate's 16 min followed the proof)."""
+    import threading
+    from types import SimpleNamespace
+
+    from opengwasdb.encoding import memory
+
+    gib = 2**30
+    monkeypatch.setattr(memory, "available_memory_bytes", lambda *_: 4 * budget_gib * gib)
+    monkeypatch.setattr(memory, "resident_bytes", lambda *_: 2 * gib)
+    monkeypatch.setattr(splice_proof, "PAIR_BYTES", {"source": 12 * gib, "added": 12 * gib})
+    monkeypatch.setattr(splice_proof, "CELL_PROOF_WORKER_BYTES", gib)
+    monkeypatch.setattr(splice_proof, "VALIDATE_BYTES", 10 * gib)
+    events: list[str] = []
+    for step in ("_require_axis", "spliced_spaces"):
+        monkeypatch.setattr(splice_proof, step, lambda *_args: None)
+    for step in ("_prove_names", "_prove_admission", "_prove_rho",
+                 "_probe_dropped_and_pruned"):
+        monkeypatch.setattr(splice_proof, step, lambda *_args: iter(()))
+    monkeypatch.setattr(splice_proof, "prove_cells", lambda *_args: (
+        events.append("cells"), SimpleNamespace(kept=[], added=[], cells=0))[1])
+    monkeypatch.setattr(splice_proof, "prove_overflow_cells", lambda *_args: SimpleNamespace(
+        kept=[], added=[], eaf=[]))
+    validating = threading.Event()
+
+    def answered(*args: Any) -> tuple[dict[str, Any], list[str]]:
+        judged = args[-1]
+        events.append("source walked")
+        judged("source")
+        if walking:  # the Increment's set walks on beside validate
+            assert validating.wait(30), "validate did not begin beside the walk"
+        events.append("added walked")
+        judged("added")
+        return {"questions": 0}, []
+
+    def validated() -> dict[str, Any]:
+        events.append("validate")
+        validating.set()
+        return {"ok": True}
+
+    monkeypatch.setattr(splice_proof, "_answer_proof", answered)
+    plan: Any = SimpleNamespace(add=object(), n_kept=1, added_ids=("f",), dropped_only=(),
+                                removed_alids=())
+    beside = splice_proof.Beside(validated)
+    proof = prove_splice(plan, Path("staged"), Any, n_workers=8, beside=beside)
+    assert proof["answer_proof"] == {"questions": 0}
+    assert beside.result == {"ok": True} and beside.seconds is not None
+    assert events.index("cells") < events.index("validate"), events
+    assert events.index("source walked") < events.index("validate"), events
+    assert (events.index("validate") < events.index("added walked")) == bool(walking), events
 
 
 def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
@@ -427,6 +489,22 @@ def test_the_overflow_surgery_carries_the_kept_segments_across_workers(
     assert written[1].keys() == written[2].keys() and written[1]
     for name, values in written[1].items():
         assert np.array_equal(values, written[2][name], equal_nan=True), name
+    # The whole surgery hands the by_variant index its workers too (#599 final review: the
+    # round-9 splice spent 456 s indexing OGS-00011's 881M Overflow rows in one process).
+    from opengwasdb.layouts.ragged import by_variant
+
+    given: list[int] = []
+    build = by_variant.build_variant_index
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        given.append(kwargs.get("n_workers", 1))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(by_variant, "build_variant_index", recorded)
+    splice._surgery(plan, tmp_path / "surgery", "spliced",
+                    splice.lineage_entry(plan, reason=None, at="now"), splice._Phases(plan),
+                    None, n_workers=2)
+    assert given == [2]
 
 
 def test_the_dense_surgery_reads_each_plane_once_across_workers_and_counts_its_cells(

@@ -59,18 +59,25 @@ log = logging.getLogger(__name__)
 
 
 def prove_splice(
-    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, *, n_workers: int = 1
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, *, n_workers: int = 1,
+    beside: Beside | None = None,
 ) -> dict[str, Any]:
     """The splice proof (§8b): the spliced axis held to SOURCE's first (`_require_axis`),
     then the cell proof, the dropped-id and pruned-ALID probes, and the answer proof;
     raises `SpliceProofError` naming every difference of them all. `identity` is the
     spliced release's, as splice minted it. The cell proof's Dense part is one banded pass
     over the three releases' grids, and its Overflow part one over spans of segments, each
-    on ``n_workers`` (`splice_cells`, `splice_overflow`, #599). The answer proof runs beside
-    the rest where memory holds both (`_answers_begun`). Returns the counts."""
+    on ``n_workers`` (`splice_cells`, `splice_overflow`, #599). The answer proof runs on a
+    thread of its own, beside the rest where memory holds both (`_walks_begun`). Returns
+    the counts.
+
+    ``beside`` (`validate`, `Beside`) runs here once the cells are proved, beside the answer
+    walks still walking, as soon as memory holds it with them (`_Walks.room_for`). Each of
+    the two fails the call by its own error, and a failure of both is the proof's, naming
+    validate's beside it (`_failed_beside`): neither hides the other."""
     with _step("the shared axis"):
         _require_axis(plan, staged, identity)
-    with _answers_begun(plan, staged, identity, n_workers) as answered:
+    with _walks_begun(plan, staged, identity, n_workers) as walks:
         with _step("names and admission"):
             found = list(_prove_names(plan, staged))
             found.extend(_prove_admission(plan, staged))
@@ -87,10 +94,17 @@ def prove_splice(
         with _step("Rho and the dropped and pruned probes"):
             found.extend(_prove_rho(plan, staged))
             found.extend(_probe_dropped_and_pruned(plan, staged))
-        with _step("the answer proof, after the rest"):
-            answers, differences = answered()
+        if beside is not None:
+            walks.room_for(VALIDATE_BYTES)
+            with _step("validate, beside the answer walks"):
+                beside()
+        with _step("the answer proof, after the rest"), _failed_beside(beside):
+            answers, differences = walks.verdict()
     found.extend(differences)
-    _refuse_differences(found)
+    with _failed_beside(beside):
+        _refuse_differences(found)
+    if beside is not None and beside.error is not None:
+        raise beside.error
     return {
         "kept_analyses": plan.n_kept,
         "added_analyses": len(plan.added_ids),
@@ -101,47 +115,139 @@ def prove_splice(
     }
 
 
-@contextmanager
-def _answers_begun(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
-                   n_workers: int) -> Iterator[Callable[[], Judged]]:
-    """The answer proof (`_answer_proof`), begun now on a thread of its own where the budget
-    holds its question sets beside the cell proof (`CELL_PROOF_WORKER_BYTES` a worker) as
-    many at once as after it, so the cells are proved while the walks run (#599 round 7:
-    on OGS-00011, ~18 min of cells before the walks); where it does not, begun when its
-    verdict is asked for: a set's pair takes longer than the cells, so sets in turns beside
-    them cost more than the cells first. Yields what waits for the verdict. Its pairs' pool
-    forks on that thread, which outlives it (`fork_pool`). A failure of the rest waits for
-    the walks to end before it is raised."""
-    beside = n_workers * CELL_PROOF_WORKER_BYTES
-    alone, together = (_sets_at_once(plan, n_workers, held) for held in (0, beside))
-    if not together or together < alone:
-        log.info("the answer proof follows the cell proof: %d question set(s) at once beside "
-                 "the cells' %d MiB, %d after them", together, beside >> 20, alone)
-        yield lambda: _answer_proof(plan, staged, identity, n_workers)
-        return
-    verdict: list[tuple[Judged | None, BaseException | None]] = []
+#: What `validate` holds while it runs beside the answer walks (`prove_splice`'s
+#: ``beside``): on OGS-00011 at 32 workers, inside `--prove-only`, its process tree, the
+#: proof's parent included, peaked at 49.8 GiB (53 GB, #599 round 14); here 56 GiB.
+VALIDATE_BYTES = 56 * 2**30
 
-    def run() -> None:
+
+class Beside:
+    """What a caller runs beside the answer walks once the cells are proved (`prove_splice`'s
+    ``beside``): `validate`, on the calling thread. Its result, or the error it raised,
+    which `prove_splice` raises where the proof passed and names beside the proof's where
+    it did not; and its wall time, `None` until it has run."""
+
+    def __init__(self, run: Callable[[], Any]) -> None:
+        self.run = run
+        self.result: Any = None
+        self.error: Exception | None = None
+        self.seconds: float | None = None
+
+    def __call__(self) -> None:
+        started = time.perf_counter()
         try:
-            verdict.append((_answer_proof(plan, staged, identity, n_workers, beside), None))
+            self.result = self.run()
+        except Exception as error:  # raised by `prove_splice`, after the walks have ended
+            error.add_note("raised by validate, run beside the splice proof's answer walks")
+            self.error = error
+        self.seconds = round(time.perf_counter() - started, 3)
+
+
+@contextmanager
+def _failed_beside(beside: Beside | None) -> Iterator[None]:
+    """A proof failure raised in the block, naming ``beside``'s failure too, if it failed:
+    a note for any error, and in the message of a `SpliceError`, which the CLI prints as
+    its message alone."""
+    try:
+        yield
+    except Exception as error:
+        if beside is None or beside.error is None:
+            raise
+        also = f"validate failed too: {type(beside.error).__name__}: {beside.error}"
+        if isinstance(error, SpliceProofError):
+            raise SpliceProofError(f"{error}; {also}", error.differences) from beside.error
+        if isinstance(error, SpliceError):
+            raise SpliceError(f"{error}; {also}") from beside.error
+        error.add_note(also)
+        raise
+
+
+class _Walks:
+    """The answer proof (`_answer_proof`) on a thread of its own (`_walks_begun`): begun at
+    once, or when first waited on; the question sets it has judged, counted as each is;
+    and its verdict, raised as the walks raised it."""
+
+    def __init__(self, plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+                 n_workers: int, beside: int) -> None:
+        self._args = (plan, staged, identity, n_workers, beside)
+        self._plan, self._n_workers = plan, n_workers
+        self._judged = threading.Condition()
+        self._done = 0
+        self._ended = False
+        self._verdict: list[tuple[Judged | None, BaseException | None]] = []
+        self._thread = threading.Thread(target=self._run, name="answer proof", daemon=True)
+
+    def begin(self) -> None:
+        if not self._thread.is_alive() and not self._verdict:
+            self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self._verdict.append((_answer_proof(*self._args, self._set_judged), None))
         except BaseException as error:  # raised again where the verdict is asked for
-            verdict.append((None, error))
+            if isinstance(error, Exception):
+                error.add_note("raised by the splice proof's answer walks")
+            self._verdict.append((None, error))
+        finally:
+            with self._judged:
+                self._ended = True
+                self._judged.notify_all()
 
-    thread = threading.Thread(target=run, name="answer proof", daemon=True)
-    thread.start()
+    def _set_judged(self, kind: str) -> None:
+        with self._judged:
+            self._done += 1
+            self._judged.notify_all()
 
-    def answered() -> Judged:
-        thread.join()
-        found, error = verdict[0]
+    def room_for(self, held: int) -> None:
+        """Wait, the walks begun, until no more question sets are left walking than memory
+        holds beside ``held`` bytes more (`_sets_at_once`, read now), or the walks end."""
+        self.begin()
+        kinds = len(_kinds(self._plan))
+        fit = _sets_at_once(self._plan, self._n_workers, held)
+        with self._judged:
+            log.info("validate waits for the answer walks until at most %d question set(s) "
+                     "walk beside its %d MiB: %d of %d walking", fit, held >> 20,
+                     kinds - self._done, kinds)
+            self._judged.wait_for(lambda: self._ended or kinds - self._done <= fit)
+
+    def verdict(self) -> Judged:
+        self.begin()
+        self._thread.join()
+        found, error = self._verdict[0]
         if error is not None:
             raise error
         assert found is not None
         return found
 
+    def join(self) -> None:
+        if self._thread.is_alive():
+            self._thread.join()
+
+
+@contextmanager
+def _walks_begun(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
+                 n_workers: int) -> Iterator[_Walks]:
+    """The answer proof on its own thread (`_Walks`), begun now where the budget holds its
+    question sets beside the cell proof (`CELL_PROOF_WORKER_BYTES` a worker) as many at
+    once as after it, so the cells are proved while the walks run (#599 round 7: on
+    OGS-00011, ~18 min of cells before the walks); where it does not, begun when first
+    waited on, after the cells: a set's pair takes longer than the cells, so sets in turns
+    beside them cost more than the cells first. Its pairs' pool forks on that thread, which
+    outlives it (`fork_pool`). A failure of the rest waits for the walks to end before it
+    is raised."""
+    beside = n_workers * CELL_PROOF_WORKER_BYTES
+    alone, together = (_sets_at_once(plan, n_workers, held) for held in (0, beside))
+    early = bool(together) and together >= alone
+    if not early:
+        log.info("the answer proof follows the cell proof: %d question set(s) at once beside "
+                 "the cells' %d MiB, %d after them", together, beside >> 20, alone)
+    walks = _Walks(plan, staged, identity, n_workers, beside if early else 0)
+    if early:
+        walks.begin()
     try:
-        yield answered
+        yield walks
     finally:
-        thread.join()
+        walks.join()
 
 
 def _sets_at_once(plan: SplicePlan, n_workers: int, beside: int) -> int:
@@ -304,7 +410,7 @@ def _spread_of(alids: list[str]) -> list[str]:
 
 def _answer_proof(
     plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int = 1,
-    beside: int = 0,
+    beside: int = 0, judged: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The answer proof (§8b, part 2), on an axis `_require_axis` has held to SOURCE's:
     SOURCE and the spliced release asked SOURCE's question set, each answer projected
@@ -313,12 +419,13 @@ def _answer_proof(
     code is carried byte for byte (ADR 0112 §13). Names apart: a kept variant's must be
     SOURCE's except at the rows the merge listed, in the state it listed (§7). The Clump
     counts are left to validation. An add's Analyses are asked the Increment's questions
-    (`_AddedJudge`), in the same pass. Its counts, and every difference."""
+    (`_AddedJudge`), in the same pass. Its counts, and every difference. ``judged`` is
+    told each question set as its verdict is in (`_Walks`)."""
     kinds = _kinds(plan)
-    judged = _walk_pairs(plan, staged, identity, kinds, n_workers, beside)
-    counts, differences = judged["source"]
+    verdicts = _walk_pairs(plan, staged, identity, kinds, n_workers, beside, judged)
+    counts, differences = verdicts["source"]
     if plan.add is not None:
-        counts["added"], added = judged["added"]
+        counts["added"], added = verdicts["added"]
         differences = [*differences, *added]
         counts["differences"] = len(differences)
     return counts, differences
@@ -351,7 +458,8 @@ def _kinds(plan: SplicePlan) -> tuple[str, ...]:
 
 
 def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
-                kinds: tuple[str, ...], n_workers: int, beside: int = 0) -> dict[str, Judged]:
+                kinds: tuple[str, ...], n_workers: int, beside: int = 0,
+                judged: Callable[[str], None] | None = None) -> dict[str, Judged]:
     """Each question set of ``kinds`` (``"source"``: SOURCE's, asked of SOURCE and the
     spliced release; ``"added"``: the Increment's, asked of the Increment and the spliced
     release) judged, as `Judged`: the two releases walked in lockstep
@@ -360,7 +468,7 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
     its whole answer set (~150 GB a release on OGS-00011, #599 fix round 1). The sets run at
     once, each in its own forked worker, as many as memory holds at `PAIR_BYTES` a set
     (`pool_workers`), beside the parent and the ``beside`` bytes it holds for what runs
-    alongside (the cell proof, `_answers_begun`); a set's two walks run at once, each on
+    alongside (the cell proof, `_walks_begun`); a set's two walks run at once, each on
     its own thread (`_Ahead`), and each walk's reads on the set's share of ``n_workers``.
     Nothing but the verdicts comes back to the parent.
 
@@ -380,9 +488,16 @@ def _walk_pairs(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
                            result_bytes=PAIR_RESULT_BYTES,
                            parent_bytes=resident_bytes() + beside)
     shared = (plan, staged, identity, kinds, max(1, n_workers // at_once))
+    log.info("the splice's answer walks: %d question set(s) at once, each of a set's two "
+             "walks reading on %d worker(s)", at_once, shared[-1])
+    verdicts: dict[str, Judged] = {}
     with collector_spared():
-        verdicts = list(ordered_map(_judge_pair, range(len(kinds)), at_once, shared=shared))
-    return dict(zip(kinds, verdicts, strict=True))
+        for kind, verdict in zip(kinds, ordered_map(_judge_pair, range(len(kinds)), at_once,
+                                                    shared=shared), strict=True):
+            verdicts[kind] = verdict
+            if judged is not None:
+                judged(kind)
+    return verdicts
 
 
 def _increment_path(plan: SplicePlan) -> str:
@@ -957,16 +1072,13 @@ def _bytes_equal(a: np.ndarray, b: np.ndarray) -> bool:
 
 def _rounding(answers: Mapping[str, Any]) -> float:
     """ρ: the largest rounding allowance of any `eaf` an answer decoded to `float32`, its
-    own local spacing in logit (`codec.exact_eaf_allowance`). The answer proof's
-    tolerance is D2's δ plus ρ: a decoded frequency is the coded logit rounded to
-    `float32`, which the cell proof compares without rounding (§5, #522)."""
-    from opengwasdb.encoding.codec import exact_eaf_allowance
+    own local spacing in logit (`codec.exact_eaf_allowance`, its largest read from one value
+    where it can be: `largest_exact_eaf_allowance`). The answer proof's tolerance is D2's δ
+    plus ρ: a decoded frequency is the coded logit rounded to `float32`, which the cell
+    proof compares without rounding (§5, #522)."""
+    from opengwasdb.encoding.codec import largest_exact_eaf_allowance
 
-    found = [0.0]
-    for values in _answered_eaf(answers):
-        allowance = exact_eaf_allowance(values)
-        found.append(float(allowance.max()) if allowance.size else 0.0)
-    return max(found)
+    return max([0.0, *map(largest_exact_eaf_allowance, _answered_eaf(answers))])
 
 
 def _answered_eaf(answers: Mapping[str, Any]) -> Iterator[np.ndarray]:
