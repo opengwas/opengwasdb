@@ -106,26 +106,18 @@ def prove_splice(
 def _answers_begun(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
                    n_workers: int) -> Iterator[Callable[[], Judged]]:
     """The answer proof (`_answer_proof`), begun now on a thread of its own where the budget
-    holds its question sets beside the cell proof (`CELL_PROOF_WORKER_BYTES` a worker), so
-    the cells are proved while the walks run (#599 round 7: on OGS-00011, ~18 min of cells
-    before ~73 min of walks); where it does not, begun when its verdict is asked for. Yields
-    what waits for that verdict. Its pairs' pool forks on that thread, which outlives it
-    (`fork_pool`). A failure of the rest waits for the walks to end before it is raised."""
-    from opengwasdb.encoding.memory import (
-        available_memory_bytes,
-        memory_budget_bytes,
-        resident_bytes,
-        worker_bytes,
-    )
-
-    kinds = _kinds(plan)
+    holds its question sets beside the cell proof (`CELL_PROOF_WORKER_BYTES` a worker) as
+    many at once as after it, so the cells are proved while the walks run (#599 round 7:
+    on OGS-00011, ~18 min of cells before the walks); where it does not, begun when its
+    verdict is asked for: a set's pair takes longer than the cells, so sets in turns beside
+    them cost more than the cells first. Yields what waits for the verdict. Its pairs' pool
+    forks on that thread, which outlives it (`fork_pool`). A failure of the rest waits for
+    the walks to end before it is raised."""
     beside = n_workers * CELL_PROOF_WORKER_BYTES
-    budget = memory_budget_bytes(available_memory_bytes())
-    room = None if budget is None else budget - resident_bytes() - beside
-    if room is None or room < worker_bytes(min(PAIR_BYTES[kind] for kind in kinds)):
-        log.info("the answer proof follows the cell proof: %s MiB of the budget is left "
-                 "beside the cells' %d MiB", "no" if room is None else room >> 20,
-                 beside >> 20)
+    alone, together = (_sets_at_once(plan, n_workers, held) for held in (0, beside))
+    if not together or together < alone:
+        log.info("the answer proof follows the cell proof: %d question set(s) at once beside "
+                 "the cells' %d MiB, %d after them", together, beside >> 20, alone)
         yield lambda: _answer_proof(plan, staged, identity, n_workers)
         return
     verdict: list[tuple[Judged | None, BaseException | None]] = []
@@ -151,6 +143,31 @@ def _answers_begun(plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
         yield answered
     finally:
         thread.join()
+
+
+def _sets_at_once(plan: SplicePlan, n_workers: int, beside: int) -> int:
+    """How many question sets `_walk_pairs` would run at once beside the parent and
+    ``beside`` bytes more, as `pool_workers` counts them, but 0 where not even one fits: a
+    budget read here, to choose, never to size a pool (`_walk_pairs` sizes it)."""
+    from opengwasdb.build.ordered_pool import RESULTS_HELD_PER_WORKER
+    from opengwasdb.encoding.memory import (
+        available_memory_bytes,
+        memory_budget_bytes,
+        resident_bytes,
+        worker_bytes,
+        workers_within_memory,
+    )
+
+    kinds = _kinds(plan)
+    budget = memory_budget_bytes(available_memory_bytes())
+    if budget is None:
+        return 0
+    room = budget - resident_bytes() - beside
+    per_set = (worker_bytes(max(PAIR_BYTES[kind] for kind in kinds))
+               + RESULTS_HELD_PER_WORKER * PAIR_RESULT_BYTES)
+    if room < per_set:
+        return 0
+    return workers_within_memory(min(n_workers, len(kinds)), per_set, room)
 
 
 @contextmanager

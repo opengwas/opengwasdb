@@ -969,6 +969,44 @@ def test_the_cell_proof_names_an_added_overflow_eaf_not_coded_from_the_increment
             "Increment's value") in refused.value.differences
 
 
+@pytest.mark.parametrize(("budget_gib", "beside"), [
+    (40, True),   # both question sets at once beside the cells
+    (30, False),  # both at once only without the cells: the cells go first
+    (25, True),   # one at a time either way: beside the cells
+    (9, False),   # not even one beside the cells
+])
+def test_the_answer_walks_run_beside_the_cells_only_where_that_costs_them_no_set(
+    monkeypatch: pytest.MonkeyPatch, budget_gib: int, beside: bool,
+) -> None:
+    """The answer proof begins beside the cell proof only where memory holds its question
+    sets there as many at once as it would after the cells (#599 round 7: on OGS-00011 a
+    set's pair peaked at 63 GB; beside the cells only one fit, and the sets in turns took
+    longer than the cells and the sets at once)."""
+    import threading
+    from types import SimpleNamespace
+
+    from opengwasdb.encoding import memory
+
+    gib = 2**30
+    monkeypatch.setattr(memory, "available_memory_bytes", lambda *_: 4 * budget_gib * gib)
+    monkeypatch.setattr(memory, "resident_bytes", lambda *_: 2 * gib)
+    monkeypatch.setattr(splice_proof, "PAIR_BYTES", {"source": 12 * gib, "added": 10 * gib})
+    monkeypatch.setattr(splice_proof, "CELL_PROOF_WORKER_BYTES", gib)
+    ran: list[str] = []
+
+    def answered(*_args: Any) -> tuple[dict[str, Any], list[str]]:
+        ran.append(threading.current_thread().name)
+        return {}, []
+
+    monkeypatch.setattr(splice_proof, "_answer_proof", answered)
+    plan: Any = SimpleNamespace(add=object())
+    with splice_proof._answers_begun(plan, Path("staged"), Any, 8) as verdict:
+        # The cells' 8 GiB (8 workers) and a set's 12.5 GiB beside the parent's 2 GiB.
+        assert ran == ([] if not beside else ran)
+        assert verdict() == ({}, [])
+    assert ran == ["answer proof" if beside else threading.current_thread().name], ran
+
+
 def test_the_cell_proof_reads_each_plane_of_three_releases_once_across_workers(
     replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
