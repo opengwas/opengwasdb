@@ -102,8 +102,8 @@ def validate_store(
     to its MT Store, for its MT rows, as ``ld_stores_y`` does for Y.
 
     ``n_workers`` forks that many workers for each Dense grid's bands (issue #315), each
-    association sequence's windows and a 0.4.0 Store Variant Table's blocks (#599); the
-    report is the one a single process makes. Every other check runs here.
+    sequence's and variant index's windows and a 0.4.0 Store Variant Table's blocks (#599);
+    the report is the one a single process makes. Every other check runs here.
 
     ``byte_genome`` gives a 0.4.0 release's Byte Genome, which ``variant_table.ref_alt``
     and ``variant_table.indel_left_aligned`` read a seeded sample of its rows against

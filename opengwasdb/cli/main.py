@@ -791,9 +791,10 @@ _VALIDATE_WORKERS_OPTION = typer.Option(
     min=1,
     help=(
         "Fork process-pool size for the association scans -- each Dense grid's bands, "
-        "each association sequence's windows -- and a 0.4.0 Store Variant Table's row "
-        "blocks, one a worker at a time, capped by a quarter of available memory; the "
-        "report is the same at any size. Other checks run in one process."
+        "each association sequence's windows and its variant index's -- and a 0.4.0 "
+        "Store Variant Table's row blocks, one a worker at a time, capped by a quarter "
+        "of available memory; the report is the same at any size. Other checks run in "
+        "one process."
     ),
 )
 
