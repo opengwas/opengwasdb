@@ -1194,9 +1194,10 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     calls: dict[str, Any] = {}
 
     def proof(plan: Any, destination: Path, identity: ReleaseIdentity, *,
-              n_workers: int) -> dict[str, Any]:
+              n_workers: int, beside: Any) -> dict[str, Any]:
         calls["proof"] = (plan, destination, identity)
         calls["proof_workers"] = n_workers
+        beside()  # validate, beside the answer walks
         return {"recorded": "proof"}
 
     def validated(release: Path, inputs: Any, n_workers: int) -> dict[str, Any]:
@@ -1218,6 +1219,64 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     assert report["proof"] == {"recorded": "proof"} and report["validate"] == {"ok": True}
     assert report["release_id"] == spliced["report"]["release_id"]
     assert [phase["name"] for phase in report["phases"]] == ["proof", "validate"]
+    assert report["phases"][1]["beside"] == "proof"
+    assert release_fingerprint(spliced["path"]) == before
+
+
+def _lost(_item: int) -> int:
+    """A pool worker that dies as it works, as one the kernel kills does."""
+    os._exit(3)
+
+
+@pytest.mark.parametrize("failing", [
+    "validate", "proof", "both", "a validate worker", "an answer walk's worker"])
+def test_prove_only_fails_by_the_name_of_what_failed(
+    splice_seed: Path, spliced: dict[str, Any], monkeypatch: pytest.MonkeyPatch, failing: str,
+) -> None:
+    """`validate` runs beside the proof's answer walks (#599, `_proof_and_verdict`): a
+    validate that fails, a proof that finds a difference, or a worker lost in either fails
+    `--prove-only`, naming which; and where both fail, each is named, neither hidden by
+    the other. The proof's cells and walks are real; validate is stubbed to fail or pass."""
+    from opengwasdb.build.ordered_pool import ordered_map
+    from opengwasdb.layouts.hybrid import splice, splice_proof
+
+    walks = splice_proof._answer_proof
+
+    def answered(*args: Any) -> tuple[dict[str, Any], list[str]]:
+        if failing == "an answer walk's worker":
+            list(ordered_map(_lost, range(2), 2))
+        counts, differences = walks(*args)
+        if failing in ("proof", "both"):
+            differences = [*differences, "a difference planted"]
+        return counts, differences
+
+    def validated(release: Path, _inputs: Any, _n_workers: int) -> dict[str, Any]:
+        if failing == "a validate worker":
+            list(ordered_map(_lost, range(2), 2))
+        if failing in ("validate", "both"):
+            raise SpliceError(f"{release} has 1 validation error(s)")
+        return {"ok": True}
+
+    monkeypatch.setattr(splice_proof, "_answer_proof", answered)
+    monkeypatch.setattr(splice, "_validated", validated)
+    before = release_fingerprint(spliced["path"])
+    result = CliRunner().invoke(
+        app, _command(splice_seed, spliced["path"], "--prove-only", "--n-workers", "2"))
+    assert result.exit_code != 0, result.output
+    if failing.endswith("worker"):
+        from concurrent.futures.process import BrokenProcessPool
+
+        assert isinstance(result.exception, BrokenProcessPool), result.exception
+        named = "validate" if failing == "a validate worker" else "answer walks"
+        assert any(named in note for note in result.exception.__notes__), (
+            result.exception.__notes__)
+    else:
+        assert result.exit_code == 1, result.output
+        assert ("differs: a difference planted" in result.stderr) == (failing != "validate")
+        assert ("1 validation error(s)" in result.stderr) == (failing != "proof"), (
+            result.stderr)
+        if failing == "both":
+            assert "validate failed too" in result.stderr, result.stderr
     assert release_fingerprint(spliced["path"]) == before
 
 
