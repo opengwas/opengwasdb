@@ -32,6 +32,7 @@ from scipy.stats import multivariate_normal  # type: ignore[import-untyped]
 from opengwasdb.build.ordered_pool import single_threaded_fork_pool
 from opengwasdb.encoding.banding import BYTES_PER_CELL
 from opengwasdb.encoding.codec import require_parallel
+from opengwasdb.encoding.memory import pool_workers
 from opengwasdb.layouts.dense.constants import (
     DEFAULT_RHO_MIN_NULLS,
     DEFAULT_RHO_WINDOW_BP,
@@ -377,6 +378,11 @@ def _estimate_pairs_worker(
     return _estimate_pairs_batch(A, B, C, n, min_nulls, rho_grid, log_p_grid)
 
 
+#: What one pair costs a batch's worker: its A, B, C and support, sent pickled and
+#: unpickled, and its estimate.
+_PAIR_BATCH_BYTES_PER_PAIR = 2 * 4 * 8 + 8
+
+
 def _estimate_all_pairs(
     A_flat: np.ndarray,
     B_flat: np.ndarray,
@@ -388,14 +394,23 @@ def _estimate_all_pairs(
 ) -> np.ndarray:
     """Per-pair MLE over every flattened pair. ``n_workers`` is a pure runtime
     knob -- the serial and parallel paths share the same per-pair function and
-    the same precomputed grid, so they produce identical results."""
+    the same precomputed grid, so they produce identical results. The pairs are cut
+    into ``n_workers`` batches, run on as many workers as memory holds (`pool_workers`,
+    #599: every usable CPU is the command's default)."""
     rho_grid, log_p_grid = compute_rho_grid(z_thresh)
+    n_chunks = min(n_workers, len(A_flat))
+    if n_chunks > 1:
+        batch = -(-len(A_flat) // n_chunks)
+        n_workers = pool_workers(
+            n_chunks, _PAIR_BATCH_BYTES_PER_PAIR * batch + rho_grid.nbytes + log_p_grid.nbytes,
+            what="the Rho Matrix's per-pair MLE", unit="batch of pairs", units=n_chunks,
+            result_bytes=np.dtype(np.float64).itemsize * batch,
+        )
     if n_workers <= 1 or len(A_flat) == 0:
         return _estimate_pairs_batch(
             A_flat, B_flat, C_flat, n_flat, min_nulls, rho_grid, log_p_grid
         )
 
-    n_chunks = min(n_workers, len(A_flat))
     chunk_index = np.array_split(np.arange(len(A_flat)), n_chunks)
     tasks = [
         (A_flat[c], B_flat[c], C_flat[c], n_flat[c], min_nulls, rho_grid, log_p_grid)

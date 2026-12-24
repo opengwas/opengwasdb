@@ -21,6 +21,7 @@ rule alone; one clean Store is held to the whole validator.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import threading
 from collections.abc import Callable
@@ -336,6 +337,85 @@ def test_output_v2_chunks_are_encoded_once(
     for plane, chunks in planes.items():
         assert chunks, f"{plane} must have at least one physical file"
         assert max(chunks.values()) == 1, f"index {plane} rewrote a physical file"
+
+
+def test_a_build_on_workers_writes_the_one_process_build(
+    tmp_path: Path, rich_store: Path, variant_list: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 post: `build-indexed-subset` copies the planes and re-keys the side tables across
+    forked workers (hm3 on OGS-00011 ran 5,331 s in one process, holding the EAF exception
+    table's 2.02 G entries whole), and writes what one process does, file for file: every
+    array and every attribute but the build's time. Units of a few cells and windows of one
+    entry put each plane and the Z overflow table on more than one worker."""
+    import json
+
+    from store_reads import reads_in_every_process
+
+    from opengwasdb.layouts.dense import indexed_subsets
+
+    one = shutil.copytree(rich_store, tmp_path / "one.opengwasdb")
+    many = shutil.copytree(rich_store, tmp_path / "many.opengwasdb")
+    monkeypatch.setattr(indexed_subsets, "EXCEPTION_TABLE_WINDOW", 1)
+    options = {"reference_assembly": "GRCh38", "band_cells": 8}
+    build_indexed_subset(one, "hm3", variant_list, **options, n_workers=1)
+    root = _root(rich_store)
+    assert root["z_overflow_index"].shape[0] > 2, "fixture: a Z overflow table of windows"
+    with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
+        build_indexed_subset(many, "hm3", variant_list, **options, n_workers=3)
+
+    def files(store: Path) -> dict[str, bytes]:
+        group = store / "data.zarr" / INDEXED_SUBSETS_GROUP / "hm3"
+        found = {str(p.relative_to(group)): p.read_bytes()
+                 for p in sorted(group.rglob("*")) if p.is_file()}
+        attrs = json.loads(found.pop("zarr.json"))
+        attrs["attributes"].pop("created_at")
+        return {**found, "zarr.json": json.dumps(attrs, sort_keys=True).encode()}
+
+    written = files(one)
+    assert len(written) > 8, "fixture: the planes, tables and metadata"
+    assert files(many) == written
+    primary = _root(many)
+    for name in ("z", "se", "eaf", "z_overflow_index", "z_overflow_value"):
+        readers = {read.pid for read in reads.get(str(primary[name].store_path), [])}
+        assert len(readers) > 1, f"{name} was read by {readers}"
+    # The workers' reads of the table are windows; the parent's whole read of it is the
+    # publication gate's check of what they wrote (`_check_remapped_table`).
+    workers = [read for read in reads.get(str(primary["z_overflow_index"].store_path), [])
+               if read.pid != os.getpid()]
+    assert workers and all(read.rows is not None and read.rows[1] - read.rows[0] == 1
+                           for read in workers), workers
+
+
+def test_the_gate_walks_the_eaf_table_across_the_workers(
+    tmp_path: Path, rich_store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 post: a build's publication gate walks the release's EAF exception table for
+    the subset's cells across the build's workers (one process walked OGS-00011's 2.02 G
+    entries in 425 s), a window a worker, and finds the cells one process does."""
+    from store_reads import reads_in_every_process
+
+    from opengwasdb.layouts.dense import indexed_subsets
+
+    store = shutil.copytree(rich_store, tmp_path / "store.opengwasdb")
+    group = zarr.open_group(str(store / "data.zarr"), mode="r+")
+    n_variants, n_analyses = group["z"].shape
+    rng = np.random.default_rng(7)
+    keys = np.unique(rng.integers(0, n_variants * n_analyses, 50)).astype(np.int64)
+    group.create_array("eaf_exception_index", data=keys, overwrite=True)
+    group.create_array("eaf_exception_value", data=rng.random(len(keys)).astype(np.float32),
+                       overwrite=True)
+    subset = np.unique(keys // n_analyses)[::2]
+    monkeypatch.setattr(indexed_subsets, "EXCEPTION_TABLE_WINDOW", 4)
+    root = zarr.open_group(str(store / "data.zarr"), mode="r")
+    alone = indexed_subsets._subset_eaf_cells(root, subset, n_analyses)
+    assert 0 < len(alone[0]) < len(keys), "fixture: some of the table's cells, not all"
+    with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
+        walked = indexed_subsets._subset_eaf_cells(
+            root, subset, n_analyses, indexed_subsets._TableWalk(store, 3))
+    assert all(np.array_equal(a, b) for a, b in zip(walked, alone, strict=True))
+    table = [read for read in reads.get(str(root["eaf_exception_index"].store_path), [])]
+    assert len({read.pid for read in table}) > 1, table
+    assert all(read.rows is not None and read.rows[1] - read.rows[0] <= 4 for read in table)
 
 
 def test_v2_chunk_key_parser_rejects_v3_shard_keys() -> None:

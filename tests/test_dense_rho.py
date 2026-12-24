@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import shutil
+from typing import Any
 
 import numpy as np
 import pytest
@@ -159,10 +160,13 @@ def test_parallel_build_matches_serial_build(rho_store_path, tmp_path, monkeypat
     (#599): its `z` plane's reads tile it once, a band a read, across more than one process
     on three workers, and neither `se` nor `eaf` is read. The final review: the driver
     decoded Z, SE and EAF at the thinned rows, then scanned again for the Analyses they did
-    not show."""
+    not show. The per-pair MLE forks the workers memory holds (`pool_workers`), never
+    every one asked for: `build-dense-rho` asks for every usable CPU (#599 post)."""
     from store_reads import reads_in_every_process
 
-    from opengwasdb.encoding import banding
+    from opengwasdb.build import ordered_pool
+    from opengwasdb.encoding import banding, memory
+    from opengwasdb.layouts.dense import rho as rho_module
 
     store = rho_store_path if fixture == "four-analyses" else _residual_rho_store(tmp_path)
     options = ({"window_bp": 50, "min_nulls": 5} if fixture == "four-analyses"
@@ -176,8 +180,25 @@ def test_parallel_build_matches_serial_build(rho_store_path, tmp_path, monkeypat
     shutil.copytree(store, parallel_path)
 
     build_dense_rho(store, z_thresh=1.0, n_workers=1, **options)
+    sized: dict[str, int] = {}
+    forked: list[int] = []
+
+    def capped(requested: int, unit_bytes: int, *, what: str, **kwargs: Any) -> int:
+        sized[what] = memory.pool_workers(requested, unit_bytes, what=what, **kwargs)
+        sized[what] = min(sized[what], 2)  # memory that holds two of the three
+        return sized[what]
+
+    def pool(n_workers: int) -> Any:
+        forked.append(n_workers)
+        return ordered_pool.single_threaded_fork_pool(n_workers)
+
+    monkeypatch.setattr(rho_module, "pool_workers", capped, raising=False)
+    monkeypatch.setattr(rho_module, "single_threaded_fork_pool", pool)
     with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
         build_dense_rho(parallel_path, z_thresh=1.0, n_workers=3, **options)
+    if fixture == "four-analyses":  # six pairs; the residual fixture's one is run here
+        assert sized.get("the Rho Matrix's per-pair MLE") == 2, sized
+        assert forked == [2], forked
 
     serial_group = open_store(store).arrays(mode="r")["rho"]
     parallel_group = open_store(parallel_path).arrays(mode="r")["rho"]
