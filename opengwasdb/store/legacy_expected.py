@@ -119,8 +119,12 @@ class _MaskedTiers(TopHitTiers):
         self.__dict__.update(tiers.__dict__)
         self._plan = plan
 
-    def tier(self, threshold: float) -> TopHitTier | None:
-        tier = super().tier(threshold)
+    def by_key(self, key: str) -> TopHitTier | None:
+        # Every read of a tier comes through `by_key`: `tier(threshold)` and, since ogquery
+        # 0.15 (opengwas/ogquery#59, a85acda), `at_or_above(threshold)`, which a top-hit
+        # query uses to pick the tightest tier covering its threshold. Overriding `tier`
+        # alone left that path reading the source's unmasked tier.
+        tier = super().by_key(key)
         return None if tier is None else _MaskedTier(tier, self._plan)
 
 

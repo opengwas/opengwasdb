@@ -18,6 +18,18 @@ COMPLETION_QUALITY_COLUMNS = frozenset(
 #: table has none, so a 0.3 completion's `index.sqlite` is unchanged.
 N_BELOW_FLOOR = "n_below_floor"
 
+#: A Hybrid Dense Component's `provenance.completion.crossover_overwritten` (spec §12): per
+#: Analysis, the attempts its crossover overwrote, as `hybrid.complete` writes them, and
+#: written nowhere else. A scored (0.4.0) completion adds `N_BELOW_FLOOR` (#565).
+CROSSOVER_OVERWRITTEN = "crossover_overwritten"
+CROSSOVER_PARTS = ("n_imputed", "n_missing")
+
+
+def crossover_parts(*, scored: bool) -> tuple[str, ...]:
+    """The counts a crossover record holds: `CROSSOVER_PARTS`, and `N_BELOW_FLOOR` where
+    the completion scored its fills (`r2_pred`, 0.4.0)."""
+    return (*CROSSOVER_PARTS, N_BELOW_FLOOR) if scored else CROSSOVER_PARTS
+
 
 @dataclass(frozen=True)
 class CompletionQualityRollup:
@@ -42,10 +54,18 @@ CREATE_COMPLETION_QUALITY_SQL = """
     )
 """
 
-#: A 0.4.0 completion's table: the same, and `N_BELOW_FLOOR` after the counts.
+#: The columns a 0.4.0 completion's table adds from #587, so every (Analysis, block) can be
+#: audited: the observed tags its fit was given, and how its fills' r2_pred was scored
+#: (`checkpoint.SCORING_METHODS`; NULL where none was). A table written before has neither.
+N_OBSERVED = "n_observed"
+R2_PRED_SCORING = "r2_pred_scoring"
+
+#: A 0.4.0 completion's table: the same, and `N_BELOW_FLOOR`, `N_OBSERVED` and
+#: `R2_PRED_SCORING` after the counts.
 CREATE_FLOORED_COMPLETION_QUALITY_SQL = CREATE_COMPLETION_QUALITY_SQL.replace(
     "n_missing      INTEGER NOT NULL,",
-    f"n_missing      INTEGER NOT NULL,\n        {N_BELOW_FLOOR}  INTEGER NOT NULL,",
+    f"n_missing      INTEGER NOT NULL,\n        {N_BELOW_FLOOR}  INTEGER NOT NULL,"
+    f"\n        {N_OBSERVED}     INTEGER NOT NULL,\n        {R2_PRED_SCORING} TEXT,",
 )
 
 

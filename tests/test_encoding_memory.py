@@ -58,22 +58,37 @@ def test_workers_are_capped_by_the_budget_and_never_zero() -> None:
 # ── the completion write pools' count (#321) ─────────────────────────────────
 
 
+def test_a_parent_holds_its_anonymous_pages_not_the_files_it_maps(tmp_path: Path) -> None:
+    """#599 round 3: at OGS-00011's band write the parent's 37.8 GB resident set held
+    15.5 GB of the dbSNP table it maps, clean file pages the kernel reclaims and
+    `MemAvailable` already counts as available. Counted again as held, they took two of
+    the pool's workers. The parent holds its anonymous and shared-memory pages."""
+    status = tmp_path / "status"
+    status.write_text(
+        "VmHWM:\t56239460 kB\nVmRSS:\t37783064 kB\nRssAnon:\t22258112 kB\n"
+        "RssFile:\t15524952 kB\nRssShmem:\t     1000 kB\n"
+    )
+    assert resident_bytes(status) == (22258112 + 1000) * 1024
+
+
 @pytest.mark.parametrize(
     ("body", "why"),
     [
-        ("VmRSS:\t   lots\n", "VmRSS is 'lots', not a whole number of kB"),
-        ("VmPeak:\t 9999 kB\n", "it has no VmRSS"),
+        ("RssAnon:\t   lots\nRssShmem:\t 0 kB\n", "RssAnon is 'lots', not a whole number of kB"),
+        ("VmRSS:\t 9999 kB\nRssShmem:\t 0 kB\n", "it has no RssAnon"),
+        ("RssAnon:\t 9999 kB\n", "it has no RssShmem"),
         (None, "No such file"),
     ],
-    ids=["malformed", "no-field", "missing"],
+    ids=["malformed", "no-anon", "no-shmem", "missing"],
 )
 def test_an_unreadable_resident_set_is_refused_not_counted_as_nothing(
     tmp_path: Path, body: str | None, why: str
 ) -> None:
     """A parent counted as holding nothing sizes its pool for memory it is using.
 
-    Linux always publishes `VmRSS`, so a status file without it is not a host to
-    plan against: the reading fails and names the file and what it found.
+    Linux publishes `RssAnon` and `RssShmem` (since 4.5), so a status file without them
+    is not a host to plan against: the reading fails and names the file and what it
+    found.
     """
     status = tmp_path / "status"
     if body is not None:

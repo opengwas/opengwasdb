@@ -223,14 +223,25 @@ def resolve_effect_source(header: Sequence[str] | Sequence[bytes]) -> EffectSour
     return None
 
 
-def resolve_sample_size_column(header: Sequence[str] | Sequence[bytes]) -> str | None:
+def resolve_sample_size_column(
+    header: Sequence[str] | Sequence[bytes],
+    spellings: tuple[str, ...] = _SAMPLE_SIZE_SPELLINGS,
+) -> str | None:
     """The header cell naming the per-row sample size, or ``None``.
 
-    `n` and `N` are enumerated spellings, resolved under the same duplicate and
-    ambiguity rules as an effect column: silently choosing one of two
-    sample-size columns is exactly the wrong answer this seam exists to prevent.
+    `n` and `N` are enumerated spellings (an association TSV passes its own,
+    `n` and `sample_size`), resolved under the same duplicate and ambiguity
+    rules as an effect column: silently choosing one of two sample-size columns
+    is exactly the wrong answer this seam exists to prevent. The refusal names
+    the manifest field that builds the Analysis without reading either (ADR 0117).
     """
-    match = _resolve_candidate(header, _SAMPLE_SIZE_SPELLINGS, label="sample-size column")
+    try:
+        match = _resolve_candidate(header, spellings, label="sample-size column")
+    except ValueError as exc:
+        raise ValueError(
+            f"{exc}; if neither is the sample size, say so in the manifest's "
+            "sample_size_column_exclusion_reason (spec §7a)"
+        ) from exc
     return None if match is None else _text(match[1])
 
 

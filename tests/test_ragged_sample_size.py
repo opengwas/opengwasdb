@@ -461,7 +461,7 @@ def test_the_flag_on_an_esi_without_frequencies_fails(tmp_path: Path) -> None:
     assert not (tmp_path / "out.opengwasdb").exists()
 
 
-# ── SE stays float16 beside an `n` plane ────────────────────────────────────
+# ── An `n` plane leaves `se`'s coding to its measurements (ADR 0117, #586) ──
 
 
 def _se_measurements_that_choose_a_residual() -> SeMeasurements:
@@ -474,23 +474,25 @@ def _se_measurements_that_choose_a_residual() -> SeMeasurements:
     )
 
 
-def test_an_n_plan_keeps_se_float16_whatever_the_measurements_say() -> None:
+def test_an_n_plan_codes_se_as_the_measurements_say() -> None:
+    """ADR 0067 §4 kept `se` in `float16` beside an `n` plane; ADR 0117 lifts it."""
     measured = _se_measurements_that_choose_a_residual()
     without = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, se=measured))
     assert without.se.is_residual, "the measurements must choose a residual to mean anything"
     with_n = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, se=measured, n_plane=True))
-    assert with_n.se.kind == "float16"
+    assert with_n.se == without.se
 
 
-def test_the_loader_refuses_residual_se_beside_an_n_plan() -> None:
+def test_the_loader_reads_residual_se_beside_an_n_plan() -> None:
     block = StoreEncoding.decide(EncodingMeasurements(n_analyses=1, n_plane=True)).to_manifest()
     block["se"] = {"kind": "int8_residual", "residual_range": 0.5}
-    with pytest.raises(UnsupportedEncoding, match="n plane requires float16 se"):
-        StoreEncoding.from_manifest(block)
+    plan = StoreEncoding.from_manifest(block)
+    assert plan.n == NEncoding() and plan.se.is_residual
 
 
-def test_the_validation_rule_names_residual_se_beside_an_n_plan() -> None:
-    """The rule itself, for a plan that reached validation without the loader."""
+def test_the_validation_rule_accepts_residual_se_beside_an_n_plan() -> None:
+    """The rule itself: an `n` plane beside a residual `se` is no fault of `encoding.n`,
+    while a plane its plan does not declare still is, so the rule can still fail."""
     from dataclasses import replace
 
     from opengwasdb.store_reader.encoding.plan import SeEncoding
@@ -502,14 +504,109 @@ def test_the_validation_rule_names_residual_se_beside_an_n_plan() -> None:
         StoreEncoding.decide(EncodingMeasurements(n_analyses=1, n_plane=True)),
         se=SeEncoding("int8_residual", 0.5),
     )
-    sequence = Target(
-        Kind.CSR, "data.zarr/ragged", group={"n": np.ones(1, dtype=np.uint32)}, encoding=plan
+    group = {"n": np.ones(1, dtype=np.uint32)}
+    sequence = Target(Kind.CSR, "data.zarr/ragged", group=group, encoding=plan)
+    assert [f.message for f in evaluate(encoding.RULES, [sequence]).of("encoding.n")] == []
+    undeclared = Target(
+        Kind.CSR, "data.zarr/ragged", group=group, encoding=replace(plan, n=None)
     )
-    result = evaluate(encoding.RULES, [sequence])
-    assert [f.message for f in result.of("encoding.n")] == [
-        "data.zarr/ragged declares an n plane beside se int8_residual, but an n plane "
-        "requires float16 se (ADR 0067 §4)"
+    assert [f.message for f in evaluate(encoding.RULES, [undeclared]).of("encoding.n")] == [
+        "data.zarr/ragged carries an n plane but the manifest declares none; a reader "
+        "following the plan would never read those sample sizes (ADR 0067)"
     ]
+
+
+def _writer_with_n() -> Any:
+    """A Ragged writer holding two Analyses, the first with each row's N, the second with
+    none."""
+    from opengwasdb.encoding.sd_units import PhenotypeSd
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+
+    writer = RaggedCSRWriter(4)
+    writer.add_analysis(
+        np.arange(3), np.ones(3), np.full(3, 0.1), n=np.array([1000.0, np.nan, 2500.0]),
+        phenotype_sd=PhenotypeSd.APPLIED,
+    )
+    writer.add_analysis(
+        np.arange(2), np.ones(2), np.full(2, 0.1), phenotype_sd=PhenotypeSd.APPLIED
+    )
+    return writer
+
+
+@pytest.mark.parametrize("flush", ["flush", "flush_regions"])
+def test_every_flush_writes_the_n_plane_through_the_one_plane_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flush: str
+) -> None:
+    """A build's flush, a completion's flush by regions and a repair in place write the
+    `n` plane through `write_sample_size_plane` alone (ADR 0117)."""
+    import zarr
+
+    from opengwasdb.layouts.ragged import zarr_csr
+    from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding, ZEncoding
+
+    real = zarr_csr.write_sample_size_plane
+    calls: list[dict[int, list[int]]] = []
+
+    def spy(root: Any, offsets: np.ndarray, codes: Any, **kwargs: Any) -> None:
+        calls.append({index: segment.tolist() for index, segment in codes.items()})
+        real(root, offsets, codes, **kwargs)
+
+    monkeypatch.setattr(zarr_csr, "write_sample_size_plane", spy)
+    plan = StoreEncoding(
+        z=ZEncoding("float16"), se=SeEncoding("float16"), eaf=EafEncoding("absent"),
+        n=NEncoding(),
+    )
+    store = tmp_path / "n.opengwasdb"
+    getattr(_writer_with_n(), flush)(store, plan)
+    assert calls == [{0: [1000, N_MISSING, 2500]}]
+    stored = zarr.open_group(store / "data.zarr" / "ragged", mode="r")["n"][:]
+    assert stored.tolist() == [1000, N_MISSING, 2500, N_MISSING, N_MISSING]
+
+
+@pytest.mark.parametrize("segment, refused", [
+    (np.array([np.nan, 1.9]), "uint32"),
+    (np.array([7, 0], dtype=np.uint32), "0"),
+])
+def test_the_plane_writer_refuses_anything_but_valid_codes(
+    tmp_path: Path, segment: np.ndarray, refused: str
+) -> None:
+    """The plane holds `uint32` codes, 1 and up or the missing code: a float N would be
+    cast (NaN and 1.9 to 0 and 1), and 0 is no sample size (ADR 0067), so each is refused
+    before the plane is created."""
+    import zarr
+
+    from opengwasdb.layouts.ragged.zarr_csr import write_sample_size_plane
+
+    root = zarr.open_group(tmp_path / "ragged", mode="w", zarr_format=3)
+    with pytest.raises(ValueError, match=refused):
+        write_sample_size_plane(root, np.array([0, 2]), {0: segment})
+    assert "n" not in root
+
+
+def test_a_besd_build_with_an_n_plane_still_keeps_se_float16(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The BESD builder's own choice now that the format allows a residual beside `n`
+    (ADR 0067 §4, ADR 0117): it measures no SE residual for a release with a plane."""
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+
+    measured: list[bool] = []
+    real = RaggedCSRWriter.se_measurements
+
+    def spy(self: RaggedCSRWriter, encoding: StoreEncoding) -> SeMeasurements:
+        measured.append(True)
+        return real(self, encoding)
+
+    monkeypatch.setattr(RaggedCSRWriter, "se_measurements", spy)
+    reference = _reference(tmp_path)
+    _build_frequencies(tmp_path, eaf_reference=reference, name="without.opengwasdb")
+    assert measured, "a build without a plane measures the residual"
+    measured.clear()
+    table = _table(tmp_path, [("ENSG00000000100", "rs9000", "1000")])
+    out = _build_frequencies(tmp_path, eaf_reference=reference, sample_size_table=table)
+    assert measured == []
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["encoding"]["se"] == {"kind": "float16"} and "n" in manifest["encoding"]
 
 
 # ── N is exact at the precision boundaries ──────────────────────────────────
@@ -749,8 +846,8 @@ def test_ragged_completion_carries_source_n_and_scores_each_fill(
     # The stand-in is never silent: the one (Analysis, block) that used it says how often.
     assert [w for w in completed_n.warnings if "reference N" in w] == [
         "Analysis 0, LD block 1/100005-100022: 1 observed tag(s) whose n holds the missing "
-        "code given the Analysis's sample_size, 4000, as their N while preparing the fit (the "
-        "reference N; epic #556, ruling 3)"
+        "code given the Analysis's reference N, 4000, as their N while preparing the fit (its "
+        "largest stored N, or its sample_size where it stores none; epic #556, #587)"
     ]
 
     observed = _by_cpra(completed_n.source, lambda q: q.analysis("p1"))
@@ -798,8 +895,14 @@ _TRUE_BETA = 0.05
 #: Every panel row's ALT frequency, so the tags and the targets share one 2pq.
 _PQ_EAF = 0.3
 _MOTIVATION_N = 10_000.0
-#: Each Analysis's two tags' N: both small, both large, and one of each.
-_TAG_N = {"low": (1_000, 1_000), "high": (10_000, 10_000), "mixed": (1_000, 10_000)}
+#: Each Analysis's two tags' N: both small, both large, and one of each; and `low` again,
+#: recorded at its largest N rather than at `_MOTIVATION_N`.
+_TAG_N = {
+    "low": (1_000, 1_000), "high": (10_000, 10_000), "mixed": (1_000, 10_000),
+    "low_at_its_n": (1_000, 1_000),
+}
+#: Each Analysis's recorded `sample_size`.
+_RECORDED_N = {name: 1_000.0 if name == "low_at_its_n" else _MOTIVATION_N for name in _TAG_N}
 
 
 def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
@@ -812,7 +915,12 @@ def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
     `float16` SE's step. Fitted on the raw Z (0.3), the n = 1,000 Analysis's beta would be
     sqrt(10) times smaller. The fit is the hand-worked projection, so this tests the
     reference-N scale, `s`, the score and the SE around it; the elastic net's weights are
-    `test_reference_n_fit`'s."""
+    `test_reference_n_fit`'s.
+
+    The reference N is each Analysis's largest stored N, not its `sample_size` (#587, owner
+    ruling of 14 December): `low`, recorded at 10,000, completes exactly as `low_at_its_n`,
+    recorded at its tags' 1,000, so its tags are not down-weighted against a sample it
+    never had, and its SE and `effective_n` are at 1,000."""
     from typer.testing import CliRunner
 
     from opengwasdb.cli.main import app
@@ -846,7 +954,7 @@ def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
     analyses = tmp_path / "analyses.tsv"
     analyses.write_text(
         "analysis_id\tsample_size\n"
-        + "".join(f"{name}\t{int(_MOTIVATION_N)}\n" for name in _TAG_N),
+        + "".join(f"{name}\t{int(_RECORDED_N[name])}\n" for name in _TAG_N),
         encoding="utf-8",
     )
     source, completed = tmp_path / "observed", tmp_path / "completed"
@@ -890,20 +998,32 @@ def test_two_tags_in_perfect_ld_at_n_1000_and_10000_give_one_imputed_beta(
         rows = _by_cpra(completed, lambda q, a=name: q.analysis(a))
         imputed = {c: row for c, row in rows.items() if not np.isnan(row["r2_pred"])}
         assert imputed.keys() == targets, name
+        reference_n = float(max(ns))
         for cpra, row in imputed.items():
             code = round(row["r2_pred"] * 254)
-            assert row["effective_n"] == effective_n(_MOTIVATION_N, code)
+            assert row["effective_n"] == effective_n(reference_n, code)
             # The SE is from the decoded code, and the beta the tags' shared one, times s.
-            want = imputed_se(scale, _PQ_EAF, _MOTIVATION_N, code)
+            want = imputed_se(scale, _PQ_EAF, reference_n, code)
             assert row["se"] == pytest.approx(float(want), rel=2.0**-11), (name, cpra)
             beta[f"{name} {cpra}"] = row["z"] * row["se"]
             assert beta[f"{name} {cpra}"] == pytest.approx(_TRUE_BETA * scale, rel=2.0**-10)
             codes[f"{name} {cpra}"] = code
     # One beta, whichever N the tags carry: on the raw Z, `low`'s would be sqrt(10) smaller.
     np.testing.assert_allclose(list(beta.values()), _TRUE_BETA, rtol=2.0**-9)
-    # Weighted by min(1, n / N_ref), tags at n = 1,000 predict less: a smaller score, a larger
-    # SE, the same beta.
-    assert codes["low 1:100016:A:G"] < codes["mixed 1:100016:A:G"] < codes["high 1:100016:A:G"]
+    # Weighted by min(1, n / N_ref), a tag at a tenth of its Analysis's largest N predicts
+    # less: a smaller score, a larger SE, the same beta. `low`'s tags are at its largest N.
+    assert codes["mixed 1:100016:A:G"] < codes["low 1:100016:A:G"] == codes["high 1:100016:A:G"]
+    # Each completed Analysis records the reference N it was scaled to (#587).
+    from tests.cpra_stores import analyses_column
+
+    assert analyses_column(completed, "completion_reference_n") == {
+        name: str(max(ns)) for name, ns in _TAG_N.items()
+    }
+    assert analyses_column(source, "sample_size")["low"] == "10000"
+    # `sample_size` no longer matters once N is kept: `low` is `low_at_its_n`, cell for cell.
+    low = _by_cpra(completed, lambda q: q.analysis("low"))
+    assert low.keys() >= targets
+    np.testing.assert_equal(low, _by_cpra(completed, lambda q: q.analysis("low_at_its_n")))
 
 
 def test_both_ragged_orders_and_the_top_hits_agree_on_status_score_and_n(

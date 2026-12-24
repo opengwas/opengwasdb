@@ -126,25 +126,84 @@ def test_two_rho_defects_are_both_reported(rho_store_path):
 
 
 
-def test_parallel_build_matches_serial_build(rho_store_path, tmp_path):
-    parallel_path = tmp_path / "rho-store-parallel.opengwasdb"
-    shutil.copytree(rho_store_path, parallel_path)
-
-    build_dense_rho(rho_store_path, window_bp=50, z_thresh=1.0, min_nulls=5, n_workers=1)
-    build_dense_rho(parallel_path, window_bp=50, z_thresh=1.0, min_nulls=5, n_workers=3)
-
-    serial_group = open_store(rho_store_path).arrays(mode="r")["rho"]
-    parallel_group = open_store(parallel_path).arrays(mode="r")["rho"]
-
-    serial_rho = np.asarray(serial_group["rho"][:])
-    parallel_rho = np.asarray(parallel_group["rho"][:])
-    assert np.array_equal(np.isnan(serial_rho), np.isnan(parallel_rho))
-    finite = ~np.isnan(serial_rho)
-    assert np.array_equal(serial_rho[finite], parallel_rho[finite])
-    assert np.array_equal(
-        np.asarray(serial_group["n_null"][:]), np.asarray(parallel_group["n_null"][:])
+def _unbanded_rho(store_path, z_thresh, min_nulls):
+    """The Rho Matrix as `build_dense_rho` estimated it before #599 moved its read onto a
+    banded pass: every Analysis's observed Z at the thinned rows read through the
+    Association Reader, held whole, its sufficient statistics one product of the matrix."""
+    from opengwasdb.layouts.dense.rho import (
+        _estimate_all_pairs,
+        _pairwise_sufficient_statistics,
+        packed_pairs,
     )
+    from opengwasdb.store_reader.associations.cells import Cells
+    from opengwasdb.store_reader.associations.dense import DenseGridReader
 
+    release = open_store(store_path)
+    reader = DenseGridReader.open(release.arrays(mode="r"), release.manifest.encoding)
+    thinned = np.asarray(release.arrays(mode="r")["rho"]["variant_index"][:], dtype=np.int64)
+    found = reader.read(Cells.variants(thinned), observed_only=True, expect_spaces=reader.spaces)
+    z = np.full((len(thinned), reader.n_analyses), np.nan)
+    z[np.searchsorted(thinned, found.variant_index), found.analysis_index] = found.z
+    mask = np.isfinite(z) & (np.abs(z) < z_thresh)
+    a, b, c, n = _pairwise_sufficient_statistics(np.where(mask, z, 0.0), mask)
+    rows, cols = packed_pairs(reader.n_analyses)
+    rho = _estimate_all_pairs(a[rows, cols], b[rows, cols], c[rows, cols], n[rows, cols],
+                              z_thresh, min_nulls, 1)
+    return rho.astype("float16"), n[rows, cols].astype("int32")
+
+
+@pytest.mark.parametrize("fixture", ["four-analyses", "residual-six-chunks"])
+def test_parallel_build_matches_serial_build(rho_store_path, tmp_path, monkeypatch, fixture):
+    """Serial and on three workers, the matrix is the one the Association Reader's thinned
+    Z gives held whole (`_unbanded_rho`), bit for bit. The grid is read in one banded pass
+    (#599): its `z` plane's reads tile it once, a band a read, across more than one process
+    on three workers, and neither `se` nor `eaf` is read. The final review: the driver
+    decoded Z, SE and EAF at the thinned rows, then scanned again for the Analyses they did
+    not show."""
+    from store_reads import reads_in_every_process
+
+    from opengwasdb.encoding import banding
+
+    store = rho_store_path if fixture == "four-analyses" else _residual_rho_store(tmp_path)
+    options = ({"window_bp": 50, "min_nulls": 5} if fixture == "four-analyses"
+               else {"window_bp": 1000, "min_nulls": 100})
+    z = open_store(store).arrays(mode="r")["z"]
+    # A band a chunk high (`grid_bands` never cuts one): six bands of the residual fixture.
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", 1)
+    chunk = int(z.chunks[0])
+    assert fixture == "four-analyses" or z.shape[0] >= 6 * chunk, "fixture: six bands"
+    parallel_path = tmp_path / "rho-store-parallel.opengwasdb"
+    shutil.copytree(store, parallel_path)
+
+    build_dense_rho(store, z_thresh=1.0, n_workers=1, **options)
+    with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
+        build_dense_rho(parallel_path, z_thresh=1.0, n_workers=3, **options)
+
+    serial_group = open_store(store).arrays(mode="r")["rho"]
+    parallel_group = open_store(parallel_path).arrays(mode="r")["rho"]
+    expected_rho, expected_n = _unbanded_rho(store, 1.0, options["min_nulls"])
+    assert np.isfinite(expected_rho).any(), "fixture: a finite estimate"
+    for group in (serial_group, parallel_group):
+        assert np.asarray(group["rho"][:]).tobytes() == expected_rho.tobytes()
+        assert np.array_equal(np.asarray(group["n_null"][:]), expected_n)
+    grid = zarr_group(parallel_path)
+    z_reads = reads.get(str(grid["z"].store_path), [])
+    assert z_reads and all(read.rows is not None for read in z_reads), (
+        f"z read other than a band at a time: {[r for r in z_reads if r.rows is None][:3]}")
+    spans = sorted(read.rows for read in z_reads if read.rows is not None)
+    assert spans[0][0] == 0 and spans[-1][1] == grid["z"].shape[0], spans
+    assert all(hi == lo for (_, hi), (lo, _) in zip(spans, spans[1:], strict=False)), spans
+    if fixture != "four-analyses":
+        assert len(spans) == grid["z"].shape[0] // chunk, spans
+        assert len({read.pid for read in z_reads}) > 1, "the bands were split over workers"
+    held = [plane for plane in ("se", "eaf") if plane in grid]
+    assert "se" in held, "fixture: an SE plane to leave unread"
+    for plane in held:
+        assert str(grid[plane].store_path) not in reads, f"{plane} was read"
+
+
+def zarr_group(store_path):
+    return open_store(store_path).arrays(mode="r")
 
 
 def _residual_rho_store(tmp_path):

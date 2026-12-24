@@ -36,6 +36,7 @@ from opengwasdb.readers.interface import (
     SiteMetrics,
     SourceVariant,
     row_declarations,
+    row_sample_sizes,
     undeclared_rows,
 )
 from opengwasdb.readers.orientation import a1_frequencies, is_palindromic, swap, swap_one
@@ -291,6 +292,9 @@ class SourceRow(TabularMetricsRow):
     #: A row its harmoniser placed nowhere (`hm_code` 14–16, #410), yielded at its raw
     #: position only by a reader asked to flag such rows (#542); every other reader drops it.
     unplaced: bool = False
+    #: The row's own sample size as its source reports it (any finite number), None where
+    #: the row reports none or its source has no N column (ADR 0117). Never estimated.
+    n: float | None = None
 
 
 def _association_z(row: SourceRow) -> float:
@@ -344,6 +348,7 @@ def stream_associations(
                 "declared": row.declared,
                 "unplaced": row.unplaced,
                 "unplaced_rsid": row.rsid if row.unplaced else "",
+                "n": row.n,
             },
         )
         yield association
@@ -420,6 +425,8 @@ class ReaderBatch:
     - ``declared``: each row's own declaration, for a format whose rows say it one by
       one (`SourceRow.declared`, a harmonised GWAS-SSF file's `hm_code`, #517); None
       where its reader says it of every row (`interface.reader_declaration`).
+    - ``n``: each row's own sample size (`SourceRow.n`), NaN where it reports none; None
+      where no row of the batch reports one (`interface.row_sample_sizes`, ADR 0117).
     """
 
     alid: np.ndarray
@@ -435,10 +442,13 @@ class ReaderBatch:
     alt: np.ndarray
     key_prefix: str = ""
     declared: np.ndarray | None = None
+    n: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if not len(self.ref) == len(self.alt) == len(self.alid):
             raise ValueError("ref and alt must each hold one allele per row of the batch")
+        if self.n is not None and len(self.n) != len(self.alid):
+            raise ValueError("n must hold one sample size per row of the batch")
 
     def __len__(self) -> int:
         return int(self.alid.shape[0])
@@ -459,6 +469,7 @@ class ReaderBatch:
             ref=self.ref[keep],
             alt=self.alt[keep],
             declared=None if self.declared is None else self.declared[keep],
+            n=None if self.n is None else self.n[keep],
         )
 
     def declarations(self, every_row: bool | None, label: str) -> np.ndarray:
@@ -536,4 +547,5 @@ def _batch_of_rows(rows: list[SourceRow], start: int) -> ReaderBatch:
         ref=_row_array(rows, lambda row: row.ref, object),
         alt=_row_array(rows, lambda row: row.alt, object),
         declared=row_declarations([row.declared for row in rows]),
+        n=row_sample_sizes([row.n for row in rows]),
     )

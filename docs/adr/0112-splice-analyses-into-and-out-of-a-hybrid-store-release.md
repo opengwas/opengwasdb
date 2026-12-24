@@ -57,6 +57,80 @@ Where each decision comes from:
     - D1's gates (§3);
     - the rsID asymmetry (§7).
 - **This ADR**, marked *(this ADR)*.
+- **Amended 14 December 2026** (#579, epic per-variant N; the owner's rulings of 12 and 14
+  Dec 2026), for the targeted repair that replaces OGS-00011's 435 affected Analyses by one
+  Increment instead of completing all 3,317 again. Four changes, each with its fixture:
+  1. *(§4, `analyses.tsv`)* An Increment completed under ADR 0116's amended decision 2
+     records `completion_reference_n`; a 0.4.0 SOURCE completed before it does not. The
+     splice no longer refuses that Increment: it writes the column for SOURCE's kept rows
+     from what SOURCE's completion applied, each kept completed row's `sample_size` and
+     blank otherwise (`splice_reference_n`), and the lineage entry records it
+     (`completion_reference_n`: `filled_from`, `analyses`, `why`). The answer proof holds
+     each filled value to the one SOURCE's row implies and permits nothing else. The
+     reverse, a SOURCE recording the column and an Increment that does not, which would
+     have left the added rows blank, is refused by name. *Superseded in part, 17 December
+     2026 (ADR 0116's clarification of that date, #597):* the column's absence alone does
+     not show which rule SOURCE's completion applied (#579). For a kept `analysis_level`
+     Analysis the fill is the reference N under either rule; for a kept Analysis that keeps
+     per-variant N it is a recorded fill, not evidence of the rule, pending positive
+     evidence validated independently (#596), which opengwasdb does not check yet.
+  2. *(§4, provenance)* `completion.not_imputed`, the Analyses a completion left
+     Observed-Only by name (spec §12), is a sparse per-Analysis record like
+     `sample_size.analyses`: each side's entries are carried. So is
+     `sample_size_repair.analyses` (16 Dec), the line per Analysis `repair-sample-sizes`
+     writes into a release it repaired in place (OGS-00011's of 13 Dec): the kept
+     Analyses' lines are carried, and an added Analysis, built with its N, holds none.
+     `--plan` now refuses any per-Analysis provenance list splice does not know, before
+     anything is staged; OGS-00011's first splice met it only at the tables phase.
+     *Clarified 17 Dec (#597, the owner's decisions of that day).* One schema check
+     (`splice_add.refuse_unsupported_provenance`), one traversal of every mapping and list,
+     holds both manifests of SOURCE (a drop's too) and of the Increment, in `--plan` and
+     again as the writer carries them. Lengths are read against each input's own
+     Analyses, never inferred from a list's length. Each record is held to its writer:
+     `se_out_of_range` by `LeftOut.from_provenance` (`observed` and `imputed`), and
+     `crossover_overwritten` on the Dense Component only, with its format's counts
+     (`completion.schema.crossover_parts`: `n_below_floor` from 0.4.0), each a non-negative
+     integer per Analysis; a missing, additional or null part, or a block on the way that
+     is not a mapping, is refused even where both inputs agree, and only an absent key
+     means absent. A known keyed list is a list of records, each naming by a text
+     `analysis_id` a distinct Analysis of its own input; held as anything else it is
+     refused, never rebuilt. An unknown keyed list is refused in an add, and in a drop
+     where a list holds it, so no filter reaches it. An `analysis_index` is refused
+     wherever it is, lineage and every record included. Numbers by position under
+     `completion`, through lists of mappings too, are refused outside the indexed
+     records; any other list, of any length, is ordinary metadata and is kept whole, and
+     the lineage's own records are history. `sample_size_repair` is held to its writer
+     (`store.sample_size_repair.record_faults`): the root manifest only, its keys,
+     command, engine version and inputs, each line read back as an `AnalysisRepair`
+     (an outcome's own counters only, `cells_unreached` always 0), text `flagged` ids
+     that are the lines whose outcome is `flagged`. Its lines and `flagged` are both
+     filtered to the kept, payloads unchanged; a replaced Analysis keeps no repair
+     evidence, and an Increment's repair record is refused, since it was built with its N.
+     *Clarified 18 Dec (#597).* The plan makes the provenance join, not only its check
+     (`splice.PlannedProvenance`): each manifest's per-Analysis lists are resolved against
+     the kept, dropped and added ids by the rules the writing meets (the sparse lists, a
+     list one side lacks rebuilt where its absence says what each record is, refused
+     where it does not), so an Increment without SOURCE's `eaf_orientation.analyses` is
+     refused by `--plan` and before staging. The writer writes that planned join, once
+     each input's manifest still holds what it was planned from, and refuses it
+     otherwise; it never joins a second time. The planned root evidence must also hold
+     a record for each kept and added Analysis that owes one, by the predicate
+     `validate` uses (`model.analyses.owes_orientation_record`: `eaf_scope=association`
+     with a recorded outcome), so one missing row is refused before staging too, and
+     not only after the surgery, or never under `--defer-proof`. A repair line's
+     `rows_matched` and `rows_unmatched` are both routed rows, as the repair's join
+     counts them, so their sum never exceeds `rows_routed` (`AnalysisRepair`).
+  3. *(§4, provenance)* A completion writes `completion.crossover_overwritten` only where its
+     fold overwrote a cell, so a side without it is read as zeros for its Analyses under the
+     other side's keys, where before the add was refused. Only an absent key means that: a
+     record held as null, or one that is not a non-negative integer count per Analysis, is
+     a lost or damaged record and is refused (fix round 1). Any other indexed record one
+     side lacks is still refused.
+  4. *(§1, §8)* `--defer-proof` writes the release without the proof and `validate`, which
+     dominate a splice's time (§10: 248 of the rehearsal's 445 minutes, and 36 more): the
+     report gives both as `deferred`, the lineage entry records `proof: deferred`, and
+     `--prove-only`, unchanged, proves the release later. This applies the owner's ruling of
+     12 Dec that a targeted repair gets no full validation. The default is unchanged.
 
 **The rule for every equivalence gap.** Wherever a splice could differ from a union build,
 this ADR does one of three things, and says which:
@@ -236,7 +310,7 @@ opengwasdb splice-release SOURCE DESTINATION
     [--indexed-subset NAME=PATH,POLICY …]  one per subset SOURCE carries: its variant list and overflow policy (§4)
     [--reason TEXT]                   recorded in the lineage entry, e.g. "erratum: stores#532"
     [--plan]                          check every refusal and print the maps and the work; write nothing
-    [--n-workers N]
+    [--n-workers N]                  the forked workers of every banded pass; default every usable CPU (#599)
 ```
 
 ```python
@@ -434,6 +508,7 @@ new Analysis count. "Carried" means the kept bytes are copied without decoding.
 | `se_coefficients[n, 2]`, both components | Kept rows filtered, byte for byte; each added Analysis's row appended, fitted at the splice from its own cells (§5, ruling 10). Absent under `float16` |
 | `se` under `int8_residual`, and `se_exception_*` | Kept codes carried and kept keys re-keyed, as for every plane. An added cell is coded once, at the splice, from the Increment's exact SE, its `se_exact`, against the EAF the spliced release decodes there (its code under SOURCE's baseline and step, or on an imputed cell the panel's, `eaf_reference`) and its Analysis's new row; an out-of-range residual is an exact exception, merged into the table in key order. The Dense manifest's `completion.se_exceptions` record gains each added Analysis's entry, counted from those codes (ruling 10). On every splice, a drop's included, its `over_budget`, a list of ids, is taken again over the entries it keeps; a record whose `analyses` is not a list of entries is refused before anything is staged *(#522 fix round 4)* |
 | Overflow CSR `offsets`, `variant_index`, `z`, `se`, `eaf` (spec §11) | Segment surgery: kept segments in `A` order, with `variant_index` → `S(v)`; then the Increment's segments with `increment_shared_map`. Exception tables re-keyed by the new ordinals |
+| Per-variant N: the Dense `n` grid and the Overflow `n` plane (ADR 0117) *(#587)* | The grid holds a column for each `variant_level` Analysis only: a kept one's column is carried code for code, a stored shard of rows at a time, under `A(a)`, and an added one's appended after them, as the Increment holds it; `encoding.n_grid.analysis_index` is rewritten to match. The plane is written by its one writer (`write_sample_size_plane`) from the kept and added `variant_level` segments, every other segment holding the missing code. A release left with no `variant_level` Analysis declares neither (`encoding.n` and `n_grid`, both or neither). `provenance.sample_size`'s lists are filtered and appended as they are: a side without one holds no such Analysis. The cell proof compares each kept column and segment's N with SOURCE's; where every Analysis keeping N was dropped, the answer proof sets aside SOURCE's `n` and `n_basis` keys only after proving each row's was its Analysis's `sample_size` (`analysis_level`), which a release declaring no N does not answer as a key |
 | Overflow `eaf_baseline` | Moved onto the new axis through `S`, as `_remapped_overflow_baseline` does (`layouts/hybrid/complete.py:1047`). A row where SOURCE's is NaN, including every off-panel variant only the Increment observes, takes the baseline computed from the Increment's exact Overflow `eaf` there, which is what a union build computes. A row left with no Overflow association after a drop becomes NaN |
 | `ragged/by_variant/` (spec §11.1) | Rebuilt from the new CSR by its owner, `layouts/ragged/by_variant.py:480` `build_variant_index`. It is derived and variant-ordered, and a rebuild is simpler than a merge (13 m 29 s on OGS-00011's completion, measured, stderr 16:03:57 → 16:17:26) |
 | Shared axis: `variants.tsv.gz` and `.tbi`, ALID, position and `source_alid` sidecars, rsID index (ADR 0105) | Rewritten for the new axis (§2) by `variants/axis.py:118` `write_variant_axis`. Names merged by §7 |
@@ -818,6 +893,75 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
      Increment answer exists to compare it with.
 
    It is a banded read of both grids and both CSRs, plus a second estimate of the new pairs.
+
+   *21 Dec 2026 (#599):* the Dense part is one banded pass over SOURCE's, the Increment's
+   and the spliced grids, on the splice's forked workers (`store.banded_pass`, the
+   builders' pool, ADR 0056). A band reads each chunk of each plane of each release once,
+   and every comparison takes it from there: the kept planes, the added planes, the mask
+   and the kept `n` grid columns. Each grid's EAF exception table is streamed once, in row
+   order, by the parent (validation's `TablePages`), and each band is handed its run of
+   it; the decode looks each excepted cell up once in that run, and the added check takes
+   the values the decode resolved, never looking a key up again (a staged OGS-00011 band
+   had resolved its 1,750 keys twice, kept columns included). A difference is still named
+   by the first cell of each plane in each stored shard of rows. The Overflow part reads
+   windows of whole inner chunks of the spliced rows on the same pool. A long Analysis is
+   split across windows, and a window may hold kept rows and added ones both, so no
+   spliced chunk is read by two. A window reads the SOURCE and Increment rows it compares
+   as runs: each Analysis's rows one, those sharing a chunk one. It never reads a chunk
+   that only a dropped Analysis's segment holds, and a window that would decode more than
+   4,000,000 input rows is halved (one OGS-00011 window had decoded 65.0M SOURCE rows
+   across dropped Analyses). A chunk of SOURCE or the Increment that two windows read is
+   read once, by the parent, before the workers fork, and inherited. Measured on OGS-00011
+   at 32 workers (22 Dec 2026, counted per chunk; 245 windows):
+   - the spliced release's 4,408 chunks of each plane, each once (before: the chunk at the
+     first added row twice);
+   - the Increment's 970, each once (before: 1,019 reads, 1.0507 times its stored
+     `variant_index`);
+   - SOURCE's 3,480 chunks that its kept segments touch, each once: 0.7957 times its
+     stored `variant_index` (before: all 4,408, 1.0391 times).
+
+   The Overflow proof took 37.7 s, against 47.4 s for the code before run back to back
+   on the same host. The Dense proof took 12 min 37 s to 15 min 37 s by host load
+   (21 Dec). The per-variant `eaf_baseline` is read once by the parent and
+   inherited, the exception tables are streamed as the Dense one is, and the exact-`eaf`
+   check of the added rows runs in the windows that read them. Differences are gathered
+   per Analysis and named as before, in the same order. An error a band or a walk raises
+   in a worker reaches the parent as raised: its type, message and attributes (ogquery's
+   `InvalidAssociations` names the variant and Analysis), noted with the band or walk. The answer proof asks each
+   question set (SOURCE's; for an add, the Increment's too) of its two releases in
+   lockstep (`ogquery.digests.projected_answers`): each pair of answers is compared and let
+   go of before the next is asked, so a walk holds one answer of each release, never its
+   whole answer set (on OGS-00011 that was ~78 GB walking and 150 GB handing the answers
+   back, so the walks went one at a time). Each set runs in its own forked worker, building
+   its question set there, both sets at once where memory holds them; a set's two walks
+   run at once, each on its own thread, one answer made ahead of the judge that takes
+   them in lockstep (three of a walk held at most), and each walk's banded reads run on
+   the set's share of `--n-workers`. The answer proof begins as the axis is held, beside
+   the cell proof, where a quarter of `MemAvailable` holds as many sets at once there as
+   after the cells; otherwise after them (#599 round 7). `validate` runs beside the walks
+   once the cells are proved, as soon as no more question sets walk than the same budget
+   holds beside it (its tree peaked at 49.8 GiB on OGS-00011; 56 GiB is kept), where it
+   followed the proof (#599): on OGS-00011 it begins as SOURCE's set ends and is done 9
+   min before the Increment's. Each fails the run by its own error, a failure of both
+   names the two, and a worker lost in either is noted with which. ρ, the largest
+   allowance, is read from the largest frequency below 1 where one is above 0.5 and none is
+   subnormal, bit for bit the whole array's (`largest_exact_eaf_allowance`). Only
+   the counts and differences come back. The caller's heap and each question set are
+   frozen out of Python's cyclic collector while the walks run (`gc.freeze`): a walk
+   allocates a container per variant, and the collections that triggers traversed the
+   write's whole heap (OGS-00011: 59k variants a second, over 90% of it collecting,
+   against 1.1M a second alone). The added Analyses' `eaf` bound, δ plus ρ, needs
+   every answer's rounding (ρ): each pair is judged within δ plus its own ρ, which is no
+   wider, and only a pair whose `eaf` differs there keeps its two `eaf` arrays, to be
+   judged again within the whole ρ; one pass. A release is asked through its own Indexed
+   Variant Subsets, which the Increment does not carry: those answers come alone and are
+   not the Increment's (§8b). Where the Increment keeps no per-variant N and the spliced
+   release does, each added Analysis's spliced `n` is proved to be its `sample_size`
+   (`analysis_level`) and set aside, as SOURCE's is where every N is dropped. SOURCE
+   completed before #587 is asked at the reference N its completion applied, as the
+   splice fills it (`stated_reference_ns`, ogquery's `reference_ns`), every column
+   compared: ogquery refuses a stated N the release contradicts, and the refusal is the
+   proof's failure. The `--n-workers` default is every usable CPU.
 2. **The answer proof, by projection.** Questions are posed by `analysis_id` and ALID, never
    by index. Each answer is projected before anything is compared:
    - **Projection happens before any truncation.** A question with a limit, such as a global
@@ -1219,17 +1363,28 @@ above left a choice to the code:
   axis is a subset of SOURCE's, in SOURCE's order. `AlidIndex` (§2) is the add's, where
   two axes are merged. The pruned rows are the Overflow rows a dropped Analysis's segment
   holds, less the Dense rows, less every row whose `by_variant` entry names a kept
-  Analysis.
+  Analysis. *(#599)* The plan finds both sets from `variant_index` itself, the rows kept
+  segments hold and the rows dropped ones hold, read once in windows of whole chunks
+  across the run's workers, not row by row from `by_variant`, which holds the same
+  associations by row: on OGS-00011 that lookup held planning for over 20 min, the
+  windows read 881M associations in 4.2 s at 24 workers. The kept rows are the spliced
+  `eaf_baseline`'s held rows too, carried on the plan.
 - **Column surgery keeps the untouched shards.** Where the plane's recorded layout,
   clipped to the new shape, is the staged copy's, the copy is resized in place and only
   the shard columns from the first moved column on are rewritten; the shards before it
   stay the reflinked source's bytes. Otherwise (a release narrower than one inner chunk
   of Analyses) the plane is written whole.
-- **An exact-value table is held once, whole, while it is re-keyed**, since its one shard
-  holds it all: OGS-00011's Dense `eaf` table is 1,160,596,577 entries, about 14 GB. The
-  re-key streams the source table into one preallocated int64 key and float32 value
-  buffer, and writes those buffers without a copy. The §8c rehearsal measures the real
-  peak.
+- **An exact-value table is re-keyed a row band at a time** *(#599; held once, whole,
+  before it)*. Its keys are row-major, so each band of the Dense surgery is handed its run
+  of SOURCE's table, in order, re-keys it with the band's added entries, and the parent
+  appends the band's run to the spliced table's one shard as the bands come back in
+  order, writing the shard index and checksum last (`splice_table.StreamedTable`): the
+  bytes a whole write makes, with no Store-sized buffer. (Before #599 the re-key held
+  OGS-00011's Dense `eaf` table, 1,160,596,577 entries, about 14 GB, in one preallocated
+  buffer, and the planes were carried a column shard at a time in one process.) The
+  surgery writes every plane of a band, kept and added columns together, on forked
+  workers (`splice_dense`), and counts the band's stored cells as it goes, where
+  `_stored_associations` decoded the whole staged `z` again.
 - **Counts restated in the manifests** come from what the release holds after the
   surgery: `analyses.tsv`'s `completion_n_imputed_total` (`n_imputed`,
   `n_imputed_dense`) and `completion_n_missing_total` (`n_missing_off_panel`), the axis

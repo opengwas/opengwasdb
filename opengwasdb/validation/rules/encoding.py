@@ -12,6 +12,7 @@ the same rules; the label in a message is the group they read.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -25,12 +26,18 @@ from opengwasdb.store_reader.encoding.codec import (
     EafExceptionTable,
     ZOverflowTable,
 )
-from opengwasdb.store_reader.encoding.plan import StoreEncoding
+from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, StoreEncoding
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.validation.rule import Check, Kind, Ride, Rule, Target
 from opengwasdb.validation.rules.csr import ARRAYS
 from opengwasdb.validation.rules.release import REQUIRED
-from opengwasdb.validation.scans import ASSOCIATIONS, TablePages, eaf_table, per_variant
+from opengwasdb.validation.scans import (
+    ASSOCIATIONS,
+    PageWatcher,
+    TablePages,
+    eaf_table,
+    per_variant,
+)
 
 #: The rules a component's values are decoded under: a decode needs every one.
 PLAN = (
@@ -263,14 +270,9 @@ def _validate_z_overflow_table(
 def _validate_n_plan(
     group: Any, encoding: StoreEncoding, errors: list[str], *, label: str
 ) -> None:
-    """The `n` plane is present exactly when the plan declares it, in its dtype,
-    and only beside a `float16` `se` plane (ADR 0067 §4)."""
+    """The `n` plane is present exactly when the plan declares it, in its dtype. Beside
+    any `se` plan: ADR 0117 lifted ADR 0067 §4's rule that it needs `float16` SE."""
     present = "n" in group
-    if encoding.n is not None and encoding.se.is_residual:
-        errors.append(
-            f"{label} declares an n plane beside se {encoding.se.kind}, but an n plane "
-            "requires float16 se (ADR 0067 §4)"
-        )
     if encoding.n is None:
         if present:
             errors.append(
@@ -363,14 +365,17 @@ def _eaf_exception_table(
         yield f"{label} eaf exception table holds a value that is not a frequency in [0, 1]"
 
 
-class _Walked:
+class _Walked(PageWatcher):
     """The table's order and values, judged page by page in table order.
 
     One page at a time, with the last position carried across the boundary, so
     both questions are answered over the whole table, not the page that raised
     them, and the findings keep the order they had when it was read at once. The
     pages are the association scan's read of the table, which this watches when the
-    plan rule rides that pass (issue #314), or the rule's own read of them.
+    plan rule rides that pass (issue #314), or the rule's own read of them. A page
+    is judged wherever it is read (`part`): within itself, and by its first and last
+    position, which `join` compares across the page's edge, in table order -- so read
+    alone the table's pages can be read on workers (#599 round 13).
     """
 
     def __init__(self) -> None:
@@ -379,12 +384,34 @@ class _Walked:
         self.previous: int | None = None
         self.seen = 0
 
-    def __call__(self, start: int, positions: np.ndarray, values: np.ndarray) -> None:
-        if start != self.seen:
-            raise ValueError(f"table page at entry {start} after {self.seen} entries")
-        self.unsorted, self.previous = _page_order(positions, self.previous, self.unsorted)
-        self.not_a_frequency = self.not_a_frequency or _not_frequencies(values)
-        self.seen += len(positions)
+    def part(self, start: int, positions: np.ndarray, values: np.ndarray) -> _Page:
+        unsorted, _last = _page_order(positions, None, False)
+        first = int(positions[0]) if len(positions) else None
+        last = int(positions[-1]) if len(positions) else None
+        return _Page(start, len(positions), first, last, unsorted, _not_frequencies(values))
+
+    def join(self, part: _Page) -> None:
+        if part.start != self.seen:
+            raise ValueError(f"table page at entry {part.start} after {self.seen} entries")
+        broke = (part.first is not None and self.previous is not None
+                 and part.first <= self.previous)
+        self.unsorted = self.unsorted or part.unsorted or broke
+        if part.last is not None:
+            self.previous = part.last
+        self.not_a_frequency = self.not_a_frequency or part.not_a_frequency
+        self.seen += part.entries
+
+
+@dataclass(frozen=True)
+class _Page:
+    """One page of the table as `_Walked` judges it where it is read."""
+
+    start: int
+    entries: int
+    first: int | None
+    last: int | None
+    unsorted: bool
+    not_a_frequency: bool
 
 
 def _page_order(
@@ -506,9 +533,37 @@ def per_variant_chunks(target: Target) -> list[str]:
 
 
 def n_plan(target: Target) -> list[str]:
+    """The Ragged `n` plane against `encoding.n`, and no `encoding.n_grid` beside it. A
+    Dense grid carries no such plane: its
+    `n` array is the per-variant N grid `encoding.n_grid` declares (ADR 0117), whose
+    declared grid `dense_sample_size.declaration` judges. So on a grid this says only
+    that a declared `encoding.n`, or an `n` array nothing declares, is wrong."""
+    if target.kind is Kind.GRID:
+        return list(_grid_n_plan(target))
     errors: list[str] = []
+    if target.encoding.n_grid is not None:
+        errors.append(
+            f"{plan_label(target)} declares encoding.n_grid, the per-variant N grid only a "
+            "Dense grid carries; an association sequence's N is its n plane (ADR 0117, "
+            "spec §6a)"
+        )
     _validate_n_plan(target.group, target.encoding, errors, label=plan_label(target))
     return errors
+
+
+def _grid_n_plan(target: Target) -> Iterator[str]:
+    label, encoding = plan_label(target), target.encoding
+    if encoding.n is not None:
+        yield (
+            f"{label} declares an n plane, which only an association sequence carries; a "
+            "Dense grid's per-variant N is encoding.n_grid's (ADR 0117)"
+        )
+    if encoding.n_grid is None and N_GRID_ARRAY in target.group:
+        yield (
+            f"{label} carries an n array but the manifest declares neither an n plane nor "
+            "encoding.n_grid; a reader following the plan would never read those sample "
+            "sizes (ADR 0067, ADR 0117)"
+        )
 
 
 def se_plan(target: Target) -> list[str]:

@@ -50,6 +50,7 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -62,6 +63,7 @@ from typing import Any
 
 from benchmarks._artifact import LoadSampler, artifact_header, host_load, write_artifact
 from opengwasdb.completion.fill_shards import resolve_unit_bytes
+from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.encoding.memory import worker_bytes
 from opengwasdb.encoding.timing import PhaseTimer
 
@@ -287,10 +289,15 @@ def profile_block(
 
 
 def _checkpoint_fills(checkpoint: Path) -> int:
+    """A block checkpoint's fills: keyed by block row (``f_local``) since #599, by ALID
+    (``f_alid``) in a baseline written before it."""
     import numpy as np
 
     with np.load(checkpoint) as loaded:
-        return int(loaded["f_alid"].shape[0])
+        for key in ("f_local", "f_alid"):
+            if key in loaded.files:
+                return int(loaded[key].shape[0])
+    raise KeyError(f"{checkpoint}: a block checkpoint holds f_local or f_alid, and this neither")
 
 
 def _timed_generator(clock: StageClock, stage: str, original: Callable[..., Any]) -> Any:
@@ -326,13 +333,9 @@ class WorkerMemory:
 
     @staticmethod
     def _children() -> list[int]:
-        pids: list[int] = []
-        for task in Path("/proc/self/task").iterdir():
-            try:
-                pids += [int(pid) for pid in (task / "children").read_text().split()]
-            except OSError:
-                continue
-        return pids
+        from benchmarks._rss import children
+
+        return children(os.getpid())
 
     @staticmethod
     def private_bytes(pid: int) -> int | None:
@@ -396,6 +399,8 @@ def _band_write_table(dense: Any) -> list[tuple[Any, str, str]]:
         (StoreCodec, "encode_se", "band_compute_encode_se"),
         (dense, "_encode_band", "band_compute_encode_other"),
         (dense, "_write_band", "band_write"),
+        # A band written in column parts (#599) writes each part's columns here instead.
+        (dense, "_write_part", "band_write"),
         (dense, "_carried_eaf_baseline", "band_side_arrays"),
         (dense, "_source_se_coefficients", "band_side_arrays"),
         (dense, "_write_side_arrays", "band_side_arrays"),
@@ -477,7 +482,7 @@ def profile_bands(
             layout = dense_layout_records(
                 (axis.n_variants, axis.n_analyses), hint=dense.DEFAULT_CHUNK_SHAPE
             )
-            band_rows = dense.completion_band_rows(int(layout["shard_shape"][0]))
+            band_rows = dense.completion_band_rows(int(layout["shard_shape"][0]), axis.n_analyses)
             slice_rows = min(n_bands * band_rows, axis.n_variants)
             require_slice_fills_pool(-(-slice_rows // band_rows), write_workers)
             blocks = _blocks_covering(axis, slice_rows)
@@ -485,7 +490,8 @@ def profile_bands(
             with stages.stage("ld_block_phase_slice"):
                 blocks_dir = dense._complete_pending_blocks(
                     dataclasses.replace(axis, tsv_paths=blocks), source, work / "checkpoints",
-                    min_cor=DEFAULT_MIN_COR, thresh=DEFAULT_THRESH, n_workers=n_workers,
+                    CompletionOptions(min_cor=DEFAULT_MIN_COR, thresh=DEFAULT_THRESH,
+                                      n_workers=n_workers),
                 )
             largest = max((path.stat().st_size for path in blocks_dir.glob("*.npz")), default=0)
             sliced = dataclasses.replace(
@@ -554,11 +560,11 @@ def _merge_and_write(
     try:
         with _patched(merge, stages), _patched(band, stages):
             with stages.stage("merge_other"):
-                encoding, _, effective_chunks, fill_dir, _ = dense._merge_checkpoint_fills(
+                encoding, _, effective_chunks, fill_dir = dense._merge_checkpoint_fills(
                     staged, sliced, blocks_dir, ld_dir, ancestry, source_encoding, write_workers
-                )
+                )[:4]
             assert dense.completion_band_rows(
-                dense._dense_shard_rows(staged, effective_chunks)
+                dense._dense_shard_rows(staged, effective_chunks), sliced.n_analyses
             ) == band_rows
             outer = "band_write_other" if write_workers <= 1 else "band_write_pool"
             with stages.stage(outer):

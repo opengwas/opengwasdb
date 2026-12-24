@@ -1,39 +1,36 @@
-"""`splice-release --add`: an Increment's Analyses enter a release (ADR 0112 §1-§5, §7, §8b,
-§11, #522).
+"""`splice-release --add`: what an Increment must hold before its Analyses enter a release,
+refused by name before anything is staged, and the steps around the splice (ADR 0112 §1,
+§3, §11, #522, #597).
 
 The release is `splice_releases`' seed; the Increment is `splice_increments`' (`f`, `g`, and
 a new `a`), built with `build-hybrid --increment-of` and completed against the seed's own
-LD panel. One splice, run once through the command line for the module, replaces `a` and
-adds `f` and `g`. Each refusal test copies the Increment or the seed with one recorded fact
+LD panel. Each refusal test copies the Increment or the seed with one recorded fact
 changed, so it reaches exactly the refusal it names. Expected values are read from the seed
 or the Increment through the query surface, or are literals; none comes from splice's code.
 
-The added Analyses' answer proof compares `eaf` within the release's half step in logit,
-ogquery 0.8's `array_differences(eaf_logit_tolerance=)`; the whole proof and `validate` run.
+The splice those refusals guard is `test_splice_add_spliced`'s, its proofs
+`test_splice_add_proof`'s, a legacy source's `test_splice_add_legacy`'s, and the collision
+record's `test_splice_add_collisions`' and `test_splice_add_collision_placement`'s.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
-from contextlib import closing
-from dataclasses import replace
+import re
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-import zarr
 from clump_stores import LD_STORE, panel_rows
 from splice_increments import (
     FLIPPED,
-    I_ONLY,
-    NAMED,
     build_increment_observed,
     increment_rows,
 )
-from splice_increments import analysis_answer as _answer
-from splice_releases import SUBSET, answer_proof_stood_down, copied, subset_list
+from splice_releases import SUBSET, copied, subset_list
 from typer.testing import CliRunner
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
@@ -42,41 +39,26 @@ from opengwasdb.layouts.hybrid import splice, splice_add, splice_proof
 from opengwasdb.layouts.hybrid.increment import PINNED, PinError
 from opengwasdb.layouts.hybrid.splice import (
     SpliceError,
-    SpliceProofError,
     plan_splice,
 )
-from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 from opengwasdb.model.analyses import write_analyses
-from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISION_FILENAMES, KNOWN_FILENAME
+from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISION_FILENAMES
 from opengwasdb.store_reader.analyses import read_analyses
-from opengwasdb.store_reader.guard import ReleaseIdentity
-
-IDS = ["a", "b", "c", "d", "e"]
-ADDED = ["f", "g", "a"]
-SPLICED = ["b", "c", "d", "e", "f", "g", "a"]
-EUR = {"EUR": str(LD_STORE)}
-
-
-def _edited(release: Path, directory: Path, edit: Callable[[dict[str, Any]], None]) -> Path:
-    """A copy of `release` with `edit` applied to both of its manifests."""
-    copy = copied(release, directory)
-    for name in ("manifest.json", "dense/manifest.json"):
-        path = copy / name
-        manifest = json.loads(path.read_text())
-        edit(manifest)
-        path.write_text(json.dumps(manifest))
-    return copy
-
-
-def _manifest(release: Path, name: str = "manifest.json") -> dict[str, Any]:
-    data: dict[str, Any] = json.loads((release / name).read_text())
-    return data
-
-
-def _format_stamps(release: Path) -> tuple[str, str]:
-    return (_manifest(release)["format_version"],
-            _manifest(release, "dense/manifest.json")["format_version"])
-
+from tests.splice_add_cases import (
+    ADDED,
+    DECLARED_INFO,
+    DECLARED_MAF,
+    DENSE,
+    EUR,
+    SOURCE_INFO,
+    SOURCE_MAF,
+    _edited,
+    _edited_one,
+    _manifest,
+    _orientation,
+    _rewrite,
+    _subsets,
+)
 
 # ── the refusals before anything is staged (§1, §3, §11) ─────────────────────
 
@@ -155,16 +137,6 @@ def test_an_increment_not_pinned_to_the_release_is_refused_by_name(
     increment = _edited(splice_increment, tmp_path, other)
     with pytest.raises(SpliceError, match=rf"not an Increment of .*{key}: the Increment's"):
         plan_splice(splice_seed, add=increment, drop=["a"])
-
-
-def _edited_one(release: Path, directory: Path, name: str,
-                edit: Callable[[dict[str, Any]], None]) -> Path:
-    """A copy of `release` with `edit` applied to its manifest `name` alone."""
-    copy = copied(release, directory)
-    manifest = _manifest(copy, name)
-    edit(manifest)
-    (copy / name).write_text(json.dumps(manifest))
-    return copy
 
 
 @pytest.mark.parametrize("key", [*PINNED, "rsid_disputes", "source_assembly",
@@ -348,347 +320,6 @@ def test_d1_an_added_analysis_too_small_to_verify_is_refused(
         build_increment_observed(tmp_path, splice_seed, {"u": panel_rows()[:100]})
 
 
-# ── the splice (§2, §4, §5, §7, §8b) ─────────────────────────────────────────
-
-
-def _subsets(root: Path) -> list[str]:
-    return ["--indexed-subset", f"{SUBSET}={subset_list(root)},skip"]
-
-
-@pytest.fixture(scope="module")
-def replaced(
-    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
-) -> dict[str, Any]:
-    """The seed with `a` replaced and `f`, `g` added, through the command line, once for
-    the module."""
-    root = tmp_path_factory.mktemp("added")
-    destination = root / "spliced.opengwasdb"
-    result = CliRunner().invoke(app, [
-        "splice-release", str(splice_seed), str(destination), "--drop", "a",
-        "--add", str(splice_increment), "--ld-store", f"EUR={LD_STORE}",
-        *_subsets(splice_seed.parent), "--reason", "increment: test",
-    ])
-    assert result.exit_code == 0, result.output
-    return {"path": destination, "report": json.loads(result.stdout)}
-
-
-def _replace_all_args(source: Path, destination: Path, increment: Path) -> list[str]:
-    return [
-        "splice-release", str(source), str(destination), "--drop", ",".join(IDS),
-        "--add", str(increment), "--ld-store", f"EUR={LD_STORE}", *_subsets(source.parent),
-    ]
-
-
-#: The MAF evidence `maf_increment` declares for each added Analysis, which SOURCE never
-#: declared.
-DECLARED_MAF = [{"analysis_id": aid, "maf_state": "filtered", "maf_threshold": 0.01,
-                 "associations_below_threshold": 3, "associations_missing": 1}
-                for aid in ADDED]
-
-
-@pytest.fixture(scope="module")
-def maf_increment(splice_increment: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The Increment with MAF evidence declared for its Analyses (`DECLARED_MAF`)."""
-    def maf(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["maf"] = {"analyses": DECLARED_MAF}
-
-    return _edited_one(splice_increment, tmp_path_factory.mktemp("maf"), "manifest.json", maf)
-
-
-@pytest.fixture(scope="module")
-def replaced_all(
-    splice_seed: Path, maf_increment: Path, tmp_path_factory: pytest.TempPathFactory
-) -> Path:
-    """Every SOURCE Analysis dropped and `maf_increment`'s added, through the command
-    line, once for the module."""
-    destination = tmp_path_factory.mktemp("replace_all") / "spliced.opengwasdb"
-    result = CliRunner().invoke(app, _replace_all_args(splice_seed, destination, maf_increment))
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
-    assert report["proof"]["kept_analyses"] == 0
-    assert report["proof"]["added_analyses"] == len(ADDED)
-    return destination
-
-
-@pytest.mark.parametrize("damaged", ["missing", "different list digest"])
-def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path, damaged: str,
-) -> None:
-    destination = copied(replaced_all, tmp_path)
-    subsets = zarr.open_group(str(destination / "dense/data.zarr/indexed_subsets"), mode="r+")
-    assert int(subsets[SUBSET].attrs["resolved_count"]) > 0
-    if damaged == "missing":
-        del subsets[SUBSET]
-    else:
-        assert subsets[SUBSET].attrs["input_sha256"] != "0" * 64
-        subsets[SUBSET].attrs["input_sha256"] = "0" * 64
-
-    result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
-    )
-
-    assert result.exit_code == 1, result.output
-    assert "Indexed Variant Subset" in result.stderr and SUBSET in result.stderr
-    if damaged == "different list digest":
-        assert "input_sha256" in result.stderr
-
-
-def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
-) -> None:
-    from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
-
-    destination = copied(replaced_all, tmp_path)
-    group_path = destination / f"dense/data.zarr/indexed_subsets/{SUBSET}"
-    subset = zarr.open_group(str(group_path), mode="r")
-    original_index = np.asarray(subset["variant_index"][:])
-    expected_digest = subset.attrs["input_sha256"]
-
-    listing = tmp_path / "alternate.alid.txt"
-    alids = subset_list(splice_seed.parent).read_text().splitlines()
-    assert len(alids) > 1
-    listing.write_text("\n".join(alids[1:]) + "\n")
-    build_indexed_subset(
-        destination, SUBSET, listing, reference_assembly="GRCh38",
-        overwrite=True, overflow_only="skip",
-    )
-    rebuilt = zarr.open_group(str(group_path), mode="r+")
-    assert not np.array_equal(rebuilt["variant_index"][:], original_index)
-    assert rebuilt.attrs["input_sha256"] != expected_digest
-    rebuilt.attrs["input_sha256"] = expected_digest
-
-    result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
-    )
-
-    assert result.exit_code == 1, result.output
-    assert f"Indexed Variant Subset {SUBSET}" in result.stderr
-    assert "variant_index differs from the pinned ALIDs" in result.stderr
-
-
-def test_prove_only_refuses_a_differently_identified_increment_with_the_same_answers(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
-) -> None:
-    new_id = "same-answers-new-release"
-
-    def restamp(manifest: dict[str, Any]) -> None:
-        assert manifest["release_id"] != new_id
-        manifest["release_id"] = new_id
-
-    other = _edited(maf_increment, tmp_path, restamp)
-    expected = _answer(maf_increment, "f")
-    assert expected
-    assert _answer(other, "f") == expected
-    assert _manifest(replaced_all)["provenance"]["lineage"][-1]["increment_release_id"] == (
-        _manifest(maf_increment)["release_id"]
-    )
-
-    result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, replaced_all, other), "--prove-only"]
-    )
-
-    assert result.exit_code == 1, result.output
-    assert "increment_release_id" in result.stderr
-    assert "last lineage entry is not this request's" in result.stderr
-
-
-def test_prove_only_refuses_lineage_that_differs_between_destination_manifests(
-    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
-) -> None:
-    destination = copied(replaced_all, tmp_path)
-    dense_path = destination / "dense/manifest.json"
-    dense = _manifest(destination, "dense/manifest.json")
-    lineage = dense["provenance"]["lineage"]
-    assert lineage == _manifest(destination)["provenance"]["lineage"]
-    lineage[-1]["increment_release_id"] = "different-increment"
-    dense_path.write_text(json.dumps(dense))
-
-    result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
-    )
-
-    assert result.exit_code == 1, result.output
-    assert "manifest.json and dense/manifest.json disagree on provenance.lineage" in result.stderr
-
-
-def _ids(release: Path) -> list[str]:
-    rows = sorted(read_analyses(release / "analyses.tsv").rows,
-                  key=lambda row: int(row["analysis_index"]))
-    return [row["analysis_id"] for row in rows]
-
-
-def test_added_analyses_follow_the_kept_in_the_increments_order(replaced: dict[str, Any]) -> None:
-    assert _ids(replaced["path"]) == SPLICED
-    report = replaced["report"]
-    assert (report["added"], report["replaced"], report["dropped"]) == (ADDED, ["a"], ["a"])
-    assert report["validate"]["ok"] is True
-
-
-def _logit(p: float) -> float:
-    return float(np.log(p / (1 - p)))
-
-
-@pytest.mark.parametrize("analysis_id", ["f", "g", "a"])
-def test_an_added_analysis_answers_as_the_increment_does(
-    replaced: dict[str, Any], splice_increment: Path, splice_seed: Path, analysis_id: str
-) -> None:
-    """z, se and the status exactly, eaf within half the release's step in logit (§8b);
-    the replaced `a` as the Increment's, never as SOURCE's."""
-    half = 0.5 * _manifest(splice_seed)["encoding"]["eaf"]["residual_range"] / 127
-    want, got = _answer(splice_increment, analysis_id), _answer(replaced["path"], analysis_id)
-    assert set(got) == set(want) and len(want) > 400
-    for alid, cell in want.items():
-        assert {k: got[alid][k] for k in ("z", "se", "status")} == {
-            k: cell[k] for k in ("z", "se", "status")}, alid
-        assert abs(_logit(got[alid]["eaf"]) - _logit(cell["eaf"])) <= half + 1e-5, alid
-    if analysis_id == "a":
-        source = _answer(splice_seed, "a")
-        assert all(source[alid]["z"] != got[alid]["z"] for alid in got if alid in source
-                   and abs(source[alid]["z"]) > 0.01)
-
-
-@pytest.mark.parametrize("analysis_id", ["b", "c", "d", "e"])
-def test_a_kept_analysis_answers_exactly_as_the_source_did(
-    replaced: dict[str, Any], splice_seed: Path, analysis_id: str
-) -> None:
-    assert _answer(replaced["path"], analysis_id) == _answer(splice_seed, analysis_id)
-
-
-def test_new_variants_join_the_axis_in_its_order(
-    replaced: dict[str, Any], splice_seed: Path
-) -> None:
-    """§2: the union axis. I's off-panel variants interleave with SOURCE's; the first
-    sorts between two of E_ONLY's."""
-    from opengwasdb.store import open_store
-    from opengwasdb.variants.axis import sorted_alids
-
-    report = replaced["report"]
-    assert sorted(report["variants_added"]) == sorted(row.alid for row in I_ONLY)
-    with closing(open_store(replaced["path"]).variant_axis(aliases=False)) as axis:
-        spliced = [record.alid for record in axis.records()]
-    with closing(open_store(splice_seed).variant_axis(aliases=False)) as axis:
-        source = [record.alid for record in axis.records()]
-    assert spliced == sorted_alids([*source, *(row.alid for row in I_ONLY)])
-    assert report["n_variants_after"] == len(source) + len(I_ONLY)
-
-
-def test_names_at_the_merge(replaced: dict[str, Any]) -> None:
-    """§7: a variant new to the release takes the Increment's name; a SOURCE blank no
-    dispute of SOURCE's build reached takes the Increment's name too, as the union does,
-    and is listed as a change; none is kept blank."""
-    from opengwasdb.store import open_store
-
-    new, blank = (alid for alid in NAMED)
-    with closing(open_store(replaced["path"]).variant_axis(aliases=False)) as axis:
-        names = {record.alid: record.rsid for record in axis.records()}
-    assert names[new] == NAMED[new]
-    assert names[blank] == NAMED[blank]
-    assert replaced["report"]["names"]["kept_blank"] == []
-    assert {"alid": blank, "field": "rsid", "before": None, "after": NAMED[blank],
-            "increment": NAMED[blank], "reason": "only the Increment's sources named it"
-            } in replaced["report"]["names"]["changed"]
-
-
-def test_rho_carries_the_kept_pairs_and_records_the_overflow_only_added(
-    replaced: dict[str, Any], splice_seed: Path
-) -> None:
-    """§4: kept pairs are SOURCE's bytes; `g`, observed only off the panel, is an
-    Overflow-only Analysis."""
-    import zarr
-
-    from opengwasdb.layouts.dense.rho import packed_pair_index
-
-    source = zarr.open_group(str(splice_seed / "dense" / "data.zarr" / "rho"), mode="r")
-    spliced = zarr.open_group(str(replaced["path"] / "dense" / "data.zarr" / "rho"), mode="r")
-    old = {aid: IDS.index(aid) for aid in ["b", "c", "d", "e"]}
-    new = {aid: SPLICED.index(aid) for aid in SPLICED}
-    for i, j in [("c", "b"), ("e", "d"), ("e", "b")]:
-        want = np.asarray(source["rho"][:])[packed_pair_index(old[i], old[j])]
-        got = np.asarray(spliced["rho"][:])[packed_pair_index(new[i], new[j])]
-        assert want.tobytes() == got.tobytes()
-    assert spliced["rho"].shape == (7 * 6 // 2,)
-    assert new["g"] in spliced.attrs["overflow_only"]
-
-
-def test_the_report_carries_each_added_verdict_and_exception_share(
-    replaced: dict[str, Any], splice_increment: Path
-) -> None:
-    """§3, §5, §12.3: the EAF-orientation verdict each added Analysis got against the
-    release's baselines, and its eaf exception share against ADR 0037's budget."""
-    verdicts = {row["analysis_id"]: row["eaf_orientation"]
-                for row in read_analyses(splice_increment / "analyses.tsv").rows}
-    added = replaced["report"]["added_analyses"]
-    assert added["budget"] == 0.02
-    for aid in ADDED:
-        assert added["analyses"][aid]["eaf_orientation"] == verdicts[aid] == "passed"
-        assert added["analyses"][aid]["eaf_cells"] > 400
-    # Every OUTLIER_EVERYth of f's EAFs is far from the release's baseline.
-    assert added["analyses"]["f"]["eaf_exceptions"] > 0
-
-
-def test_the_lineage_and_counts_record_the_increment(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path
-) -> None:
-    """§9: the entry names the Increment; the completion totals are the kept Analyses' and
-    the Increment's (§13's delta: SOURCE's less the dropped columns', plus the
-    Increment's)."""
-    manifest = _manifest(replaced["path"])
-    entry = manifest["provenance"]["lineage"][-1]
-    assert entry["added"] == ADDED and entry["dropped"] == ["a"]
-    assert entry["increment_release_id"] == _manifest(splice_increment)["release_id"]
-    assert entry["source_record"] is None
-    assert (entry["n_analyses_before"], entry["n_analyses_after"]) == (5, 7)
-    dense = _manifest(replaced["path"], "dense/manifest.json")["provenance"]["completion"]
-    source = _manifest(splice_seed, "dense/manifest.json")["provenance"]["completion"]
-    added = _manifest(splice_increment, "dense/manifest.json")["provenance"]["completion"]
-    # SOURCE's `a` holds no imputation-failed cell (test_splice_release.FAILED_HELD).
-    assert dense["n_missing_imputation_failed"] == (
-        source["n_missing_imputation_failed"] + added["n_missing_imputation_failed"])
-    rows = read_analyses(replaced["path"] / "analyses.tsv").rows
-    assert dense["n_imputed"] == sum(int(r["completion_n_imputed_total"]) for r in rows)
-    orientation = manifest["provenance"]["eaf_orientation"]["analyses"]
-    assert [row["analysis_id"] for row in orientation] == SPLICED
-
-
-def test_the_added_answer_proof_holds_the_increments_answers(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """§8b: every added id and the new variants asked of the Increment and the spliced
-    release, `eaf` within half the release's step in logit (§5, D2). The tolerance is what
-    lets them agree: at none, the residual-coded `eaf` differs from the Increment's exact
-    one, so the comparison is not vacuous."""
-    answers = replaced["report"]["proof"]["answer_proof"]["added"]
-    assert answers["differences"] == 0 and answers["questions"] > 0
-    assert answers["new_alids_asked"] == len(I_ONLY)
-    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
-    manifest = _manifest(replaced["path"])
-    identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
-    monkeypatch.setattr(splice_proof, "_half_step", lambda _source: 0.0)
-    _, differences = splice_proof._added_answer_proof(plan, replaced["path"], identity)
-    assert differences and all(d.startswith("added: ") for d in differences)
-    assert any(d.endswith("/eaf") for d in differences), differences
-
-
-def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An added Analysis's z code moved in the spliced plane: the proof names it."""
-    import zarr
-
-    copy = copied(replaced["path"], tmp_path)
-    plane = zarr.open_array(str(copy / "dense" / "data.zarr" / "z"), mode="r+")
-    column = SPLICED.index("f")
-    plane[0, column] = np.int16(int(plane[0, column]) + 7)
-    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
-    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
-    manifest = _manifest(copy)
-    with pytest.raises(SpliceProofError) as refused:
-        prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
-    assert any(d.startswith("Dense z of added f at row 0") for d in refused.value.differences)
-
-
 # ── a checkpointed Increment build pins a release, not a path (#522 fix 1) ────
 
 
@@ -762,124 +393,646 @@ def _splice(source: Path, increment: Path, destination: Path, drop: list[str]) -
     return destination
 
 
-def test_added_orientation_evidence_carries_its_own_method_and_reference(
-    replaced: dict[str, Any], splice_seed: Path
-) -> None:
-    """D1: an added Analysis was verified against the release's baselines, never by
-    SOURCE's consensus; its record says so."""
-    records = {r["analysis_id"]: r for r in _manifest(replaced["path"])["provenance"][
-        "eaf_orientation"]["analyses"]}
-    for aid in ADDED:
-        assert (records[aid]["method"], records[aid]["reference_id"]) == (
-            "reference_panel", f"release:{_manifest(splice_seed)['release_id']}")
-    assert "method" not in records["b"]
+#: The manifests the direct joins below stand for: a 0.4.0 Dense Component, whose crossover
+#: record counts `n_below_floor` too, and a 0.3.1 root.
+SCORED_DENSE = splice_add.ProvenanceManifest("dense/manifest.json", "0.4.0")
+
+UNSCORED_ROOT = splice_add.ProvenanceManifest("manifest.json", "0.3.1")
 
 
-def test_replacing_every_analysis_keeps_both_sides_evidence_and_validates(
-    replaced_all: Path,
-) -> None:
-    """Every SOURCE Analysis dropped, the Increment's added, in one splice that passes full
-    validation (the splice runs it): SOURCE's per-Analysis lists, emptied by the filter,
-    still take the Increment's entries; and the Increment's MAF evidence, which SOURCE
-    never declared, survives with the added records."""
-    provenance = _manifest(replaced_all)["provenance"]
-    assert [r["analysis_id"] for r in provenance["eaf_orientation"]["analyses"]] == ADDED
-    assert [r["analysis_id"] for r in provenance["build_inputs"]["source_assembly"]] == ADDED
-    assert len(provenance["completion"]["se_out_of_range"]["imputed"]) == len(ADDED)
-    assert provenance["maf"]["analyses"] == DECLARED_MAF
+#: Each filter's record of an Analysis whose release wrote no block: no policy declared,
+#: no threshold, every count unknown (#522), every field its build writes.
+REBUILT = {
+    "maf": {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
+            "associations_below_threshold": None, "associations_missing": None},
+    "info_score": {"analysis_id": "b", "info_score_state": "legacy_absent",
+                   "info_score_threshold": None, "associations_observed": None,
+                   "associations_retained": None, "associations_below_threshold": None,
+                   "associations_missing": None, "associations_malformed": None,
+                   "associations_nonfinite": None, "associations_out_of_range": None,
+                   "associations_usable": None},
+}
 
 
-def test_increment_only_maf_evidence_is_rebuilt_for_the_kept() -> None:
-    """Each kept Analysis's record, where SOURCE declared no MAF policy, is rebuilt from
-    what the absent block means (`unavailable`, no threshold), its counts unknown,
-    never 0; the Increment's own records stay as they are."""
+@pytest.mark.parametrize("block", list(REBUILT))
+def test_increment_only_maf_evidence_is_rebuilt_for_the_kept(block: str) -> None:
+    """Each kept Analysis's record, where SOURCE declared no MAF or INFO policy, is
+    rebuilt from what the absent block means (`unavailable`, `legacy_absent`, no
+    threshold), its counts unknown, never 0, as the whole record its build writes; the
+    Increment's own records stay as they are."""
     from opengwasdb.layouts.hybrid.splice_add import Membership, appended_provenance
 
-    declared = [{"analysis_id": "f", "maf_state": "filtered", "maf_threshold": 0.01,
-                 "associations_below_threshold": 3, "associations_missing": 1}]
-    out = appended_provenance({}, {"maf": {"analyses": declared}}, Membership(("b",), ("f",)))
-    assert out["maf"]["analyses"] == [
-        {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
-         "associations_below_threshold": None, "associations_missing": None},
-        *declared,
-    ]
+    declared = {"maf": DECLARED_MAF, "info_score": DECLARED_INFO}[block][:1]
+    out = appended_provenance({}, {block: {"analyses": declared}}, Membership(("b",), ("f",)),
+                              manifest=UNSCORED_ROOT)
+    assert out[block]["analyses"] == [REBUILT[block], *declared]
 
 
+@pytest.mark.parametrize("absent_on", ["SOURCE", "the Increment"])
+def test_an_absent_crossover_record_is_one_of_zeros(absent_on: str) -> None:
+    """A completion writes `crossover_overwritten` only where the fold overwrote a cell
+    (`hybrid.complete._Overwritten.read`), so a side without it overwrote none: it is
+    rebuilt as zeros under the other side's keys, `n_below_floor` included, and joined
+    (#579). Any other indexed record one side lacks is still refused."""
+    from opengwasdb.layouts.hybrid.splice_add import (
+        AddRefused,
+        Membership,
+        appended_provenance,
+    )
+
+    held = {"n_imputed": [1], "n_missing": [2], "n_below_floor": [1]}
+    ids = (Membership(("a", "b"), ("f",)) if absent_on == "SOURCE"
+           else Membership(("a",), ("f", "g")))
+    record = {"completion": {"crossover_overwritten": held}}
+    kept, increment = ({}, record) if absent_on == "SOURCE" else (record, {})
+    out = appended_provenance(kept, increment, ids, manifest=SCORED_DENSE)["completion"][
+        "crossover_overwritten"]
+    if absent_on == "SOURCE":
+        assert out == {"n_imputed": [0, 0, 1], "n_missing": [0, 0, 2], "n_below_floor": [0, 0, 1]}
+    else:
+        assert out == {"n_imputed": [1, 0, 0], "n_missing": [2, 0, 0], "n_below_floor": [1, 0, 0]}
+    counts = [0] * len(ids.added)
+    left_out = {"completion": {"se_out_of_range": {"imputed": counts, "observed": counts}}}
+    with pytest.raises(AddRefused, match="se_out_of_range: SOURCE and the Increment do not"):
+        appended_provenance({}, left_out, ids, manifest=SCORED_DENSE)
+
+
+@pytest.mark.parametrize("held", [
+    None,
+    {"n_imputed": [1], "n_missing": None, "n_below_floor": [1]},
+    {"n_imputed": [1], "n_missing": [2, 3], "n_below_floor": [1]},
+    {"n_imputed": [1], "n_missing": ["2"], "n_below_floor": [1]},
+    {"n_imputed": [1], "n_missing": [-2], "n_below_floor": [1]},
+    [1, 2, 1],
+], ids=["null", "null-list", "too-long", "text", "negative", "not-a-mapping"])
+@pytest.mark.parametrize("on", ["SOURCE", "the Increment"])
+def test_a_crossover_record_held_but_malformed_is_refused(held: Any, on: str) -> None:
+    """Only an absent `crossover_overwritten` key means zeros (#579, fix round 1): a record
+    held as null, or one whose counts are not a non-negative integer per Analysis, is a lost
+    or damaged record, not "nothing overwritten", and the add is refused by name."""
+    from opengwasdb.layouts.hybrid.splice_add import (
+        AddRefused,
+        Membership,
+        appended_provenance,
+    )
+
+    good = {"n_imputed": [1], "n_missing": [2], "n_below_floor": [1]}
+    ids = Membership(("a",), ("f",))
+    damaged = {"completion": {"crossover_overwritten": held}}
+    intact = {"completion": {"crossover_overwritten": good}}
+    absent: dict[str, Any] = {"completion": {}}
+    for other in (intact, absent):
+        kept, increment = (damaged, other) if on == "SOURCE" else (other, damaged)
+        with pytest.raises(AddRefused, match="crossover_overwritten"):
+            appended_provenance(json.loads(json.dumps(kept)), increment, ids,
+                                manifest=SCORED_DENSE)
+
+
+# ── provenance a splice cannot carry, refused before anything is staged (#597) ──
+
+
+#: The writer's outcome for each seed Analysis (`AnalysisRepair`): `b` and `d` flagged, `e`
+#: excluded, so it has no line; the counters each outcome sets, and no others.
+REPAIRED = (("a", "raw_constant", {"rows_read": 41}),
+            ("b", "flagged", {"rows_read": 50, "rows_routed": 47, "rows_matched": 45,
+                              "rows_unmatched": 2}),
+            ("c", "no_n_column", {}),
+            ("d", "flagged", {"rows_read": 30, "rows_routed": 30, "rows_matched": 30}),
+            ("e", "excluded", {}))
+
+
+def _repair_record() -> dict[str, Any]:
+    """SOURCE's `provenance.sample_size_repair` as `repair-sample-sizes` writes it."""
+    from opengwasdb.store.sample_size_repair import AnalysisRepair, RepairInputs, _repair_record
+
+    outcomes = [AnalysisRepair(aid, i, outcome, **counts)
+                for i, (aid, outcome, counts) in enumerate(REPAIRED)]
+    record = _repair_record(outcomes, RepairInputs(Path("m.tsv"), Path("g.2bit"), Path("d")),
+                            "2026-12-13T00:00:00+00:00")
+    assert record["flagged"] == ["b", "d"], "fixture: two flagged, one excluded"
+    assert [line["analysis_id"] for line in record["analyses"]] == ["a", "b", "c", "d"]
+    return record
+
+ROOT = "manifest.json"
+
+
+@pytest.fixture(scope="module")
+def editable(
+    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
+    """Private copies of the seed and the Increment, whose manifests a case edits and
+    restores (`_edited_in_place`); each plans as it is, so a case's refusal is its edit's.
+    The records the cases change one field of are there to change."""
+    root = tmp_path_factory.mktemp("editable")
+    copies = {"SOURCE": copied(splice_seed, root / "source"),
+              "the Increment": copied(splice_increment, root / "increment")}
+    for release in copies.values():
+        completion = _manifest(release, DENSE)["provenance"]["completion"]
+        assert {"se_out_of_range", "crossover_overwritten"} <= set(completion), "fixture"
+        assert _manifest(release, DENSE)["format_version"].startswith("0.3"), "unscored"
+    plan_splice(copies["SOURCE"], drop=["a"])
+    plan_splice(copies["SOURCE"], add=copies["the Increment"], drop=["a"])
+    return copies
+
+
+@contextmanager
+def _edited_in_place(release: Path, name: str, edit: Callable[[dict[str, Any]], None]
+                     ) -> Iterator[None]:
+    path = release / name
+    held = path.read_bytes()
+    _rewrite(path, edit)
+    try:
+        yield
+    finally:
+        path.write_bytes(held)
+
+
+Change = Callable[[dict[str, Any]], Any]
+
+
+def _in(change: Change) -> Callable[[dict[str, Any]], None]:
+    """An edit applying ``change`` to a manifest's `provenance`."""
+    def edit(manifest: dict[str, Any]) -> None:
+        change(manifest["provenance"])
+    return edit
+
+
+def _repair(change: Change) -> Callable[[dict[str, Any]], None]:
+    """An edit giving a manifest the writer's repair record, then ``change`` to it alone."""
+    def edit(manifest: dict[str, Any]) -> None:
+        record = _repair_record()
+        change(record)
+        manifest["provenance"]["sample_size_repair"] = record
+    return edit
+
+
+def _completion(p: dict[str, Any]) -> dict[str, Any]:
+    completion: dict[str, Any] = p["completion"]
+    return completion
+
+
+#: Each case: the input and manifest changed, one field of a valid record changed, the
+#: refusal it meets, and whether the splice replaces `a` (an add) or only drops it. Every
+#: one is planned, the drop-only plan where SOURCE's is enough.
+UNCARRIED: dict[str, tuple[str, str, Callable[[dict[str, Any]], None], str, bool]] = {
+    # The one that began the class (#522): an add cannot append an unknown keyed list.
+    "unknown keyed": ("the Increment", ROOT, _in(lambda p: p.update(mystery={"analyses": [
+        {"analysis_id": "f", "x": 1}]})), r"mystery/analyses holds per-Analysis records", True),
+    # Indexed records, by their writers (LeftOut, the crossover's counts).
+    "short counts": ("SOURCE", DENSE, _in(lambda p: _completion(p)["crossover_overwritten"]
+                     .update(n_imputed=[6])), r"crossover_overwritten is .* each of its 5 ",
+                     False),
+    "short added counts": ("the Increment", DENSE, _in(lambda p: _completion(p)[
+        "se_out_of_range"].update(observed=[0])), r"se_out_of_range does not hold one integer"
+        r" per Analysis for each of its 3 ", True),
+    "count part missing": ("SOURCE", ROOT, _in(lambda p: _completion(p)["se_out_of_range"]
+                           .pop("imputed")), r"not the observed and imputed counts", False),
+    # A 0.3 crossover counts no skips: a drop has no other side to disagree with.
+    "count part added": ("SOURCE", DENSE, _in(lambda p: _completion(p)[
+        "crossover_overwritten"].update(n_below_floor=[0] * 5)),
+        r"not \['n_imputed', 'n_missing'\]", False),
+    "counts null": ("SOURCE", DENSE, _in(lambda p: _completion(p).update(
+        crossover_overwritten=None)), r"crossover_overwritten is None", False),
+    "counts on the root": ("SOURCE", ROOT, _in(lambda p: _completion(p).update(
+        crossover_overwritten={"n_imputed": [0] * 5, "n_missing": [0] * 5})),
+        r"crossover_overwritten is written on the Dense Component only", False),
+    "counts one side lacks": ("the Increment", DENSE, _in(lambda p: _completion(p).pop(
+        "se_out_of_range")), r"se_out_of_range: SOURCE and the Increment do not hold", True),
+    "enclosing block not a mapping": ("the Increment", ROOT, _in(lambda p: p.update(maf=[])),
+                                      r"provenance maf is \[\], not the block that holds", True),
+    # Checked before any planning read uses the block, at either input (#597).
+    "completion null": ("SOURCE", DENSE, _in(lambda p: p.update(completion=None)),
+                        r"SOURCE's dense/manifest\.json: provenance completion is None, not the "
+                        "block that holds", False),
+    "added completion null": ("the Increment", DENSE, _in(lambda p: p.update(completion=None)),
+                              r"the Increment's dense/manifest\.json: provenance completion is "
+                              "None, not the block that holds", True),
+    # Known keyed lists: a list of records, each a distinct Analysis of its own input.
+    "unkeyed list at a known path": ("SOURCE", ROOT, _in(lambda p: p.update(sample_size={
+        "excluded": ["a"]})), r"sample_size/excluded: items \[0\] are not records", False),
+    "keyed path not a list": ("the Increment", ROOT, _in(lambda p: p.update(sample_size={
+        "excluded": {}})), r"sample_size/excluded is \{\}, not a list", True),
+    "keyed row of another input": ("the Increment", ROOT, _in(lambda p: p.update(maf={
+        "analyses": [{**DECLARED_MAF[0], "analysis_id": "b"}]})),
+        r"maf/analyses names \['b'\], none of the Increment's Analyses", True),
+    # A filter's record, as its build writes it: whole, its counts counts (#597).
+    "policy record short": ("the Increment", ROOT, _in(lambda p: p.update(info_score={
+        "analyses": [{k: v for k, v in DECLARED_INFO[0].items() if k != "associations_usable"}
+                     ]})), r"info_score/analyses: 'f' holds .*, not exactly", True),
+    "policy count not a count": ("SOURCE", ROOT, _in(lambda p: p.update(maf={"analyses": [
+        {**SOURCE_MAF[1], "associations_missing": -1}]})),
+        r"maf/analyses: 'b': \['associations_missing'\] are neither null nor", False),
+    "keyed id not text": ("SOURCE", ROOT, _in(lambda p: _orientation(p)[0].update(
+        analysis_id=["a"])), r"eaf_orientation/analyses names \[\['a'\]\], which are not", False),
+    "keyed id twice": ("SOURCE", ROOT, _in(lambda p: _orientation(p).append(
+        dict(_orientation(p)[0]))), r"names \['a'\] more than once: one analyses record", False),
+    "keyed list in a list": ("SOURCE", ROOT, _in(lambda p: p.update(extension=[{"analyses": [
+        {"analysis_id": "a"}]}])), r"extension/\[0\]/analyses holds per-Analysis records "
+        r"splice does not know how to carry for a drop", False),
+    # Positional counts under `completion`, and indices, wherever they are.
+    "positional counts": ("the Increment", DENSE, _in(lambda p: _completion(p).update(
+        extra_counts=[2, 5, 7])), r"completion/extra_counts holds counts by position", True),
+    "nested positional counts": ("SOURCE", DENSE, _in(lambda p: _completion(p).update(
+        extensions=[{"extra_counts": [8, 11, 1, 1, 1]}])),
+        r"completion/extensions/\[0\]/extra_counts holds counts by position", False),
+    "nested index": ("SOURCE", ROOT, _in(lambda p: p.update(extension=[
+        {"detail": {"analysis_index": 1, "count": 7}}])),
+        r"SOURCE's manifest\.json: provenance extension/\[0\]/detail names an analysis_index",
+        False),
+    "explicit index": ("the Increment", ROOT, _in(lambda p: p.update(mystery=[
+        {"analysis_index": 0}])), r"the Increment's manifest\.json: provenance mystery/\[0\] "
+        "names", True),
+    "index in a keyed row": ("SOURCE", ROOT, _in(lambda p: _orientation(p)[1].update(
+        analysis_index=1)), r"eaf_orientation/analyses/\[1\] names an analysis_index", False),
+    # The repair writer's record (`record_faults`), its lines sparse.
+    "repair outcome": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][0].update(
+        outcome=None)), r"analyses\[0\]: 'a': outcome None is none of", False),
+    "repair counter of another outcome": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][
+        2].update(rows_read=5)), r"'c': no_n_column sets \['rows_read'\]", False),
+    "repair cells unreached": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][1].update(
+        cells_unreached=2)), r"'b': flagged sets \['cells_unreached'\]", False),
+    "repair counter text": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][1].update(
+        rows_matched="45")), r"'b': flagged sets \['rows_matched'\]", False),
+    "repair line key missing": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][3].pop(
+        "rows_unmatched")), r"analyses\[3\]: .* does not hold exactly", False),
+    "repair flags disagree": ("SOURCE", ROOT, _repair(lambda r: r.update(flagged=["b"])),
+                              r"flagged \['b'\] is not .* \['b', 'd'\]", False),
+    "repair flag not text": ("SOURCE", ROOT, _repair(lambda r: r["flagged"].__setitem__(0, [])),
+                             r"flagged is \[\[\], 'd'\], not a list of analysis_ids", False),
+    # The producer's bound: matched and unmatched rows are each among those routed.
+    "repair matches beyond routed": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][1].update(
+        rows_routed=0)), r"'b': 45 matched and 2 unmatched rows exceed the 0 routed", False),
+    "repair id twice": ("SOURCE", ROOT, _repair(lambda r: r["analyses"].append(
+        dict(r["analyses"][0]))), r"analyses names \['a'\] more than once", False),
+    "repair id not held": ("SOURCE", ROOT, _repair(lambda r: r["analyses"][0].update(
+        analysis_id="z")), r"analyses names \['z'\], none of SOURCE's Analyses", False),
+    "repair without flagged": ("SOURCE", ROOT, _repair(lambda r: r.pop("flagged")),
+                               r"sample_size_repair is .*not a record holding exactly", False),
+    "repair command": ("SOURCE", ROOT, _repair(lambda r: r.update(command="opengwasdb x")),
+                       r"sample_size_repair command is 'opengwasdb x'", False),
+    "repair version": ("SOURCE", ROOT, _repair(lambda r: r.update(opengwasdb_version=None)),
+                       r"sample_size_repair opengwasdb_version is None", False),
+    "repair inputs": ("SOURCE", ROOT, _repair(lambda r: r["inputs"].pop("dbsnp")),
+                      r"sample_size_repair inputs is .*not the RepairInputs", False),
+    "repair on the Dense Component": ("SOURCE", DENSE, _repair(lambda r: None),
+                                      r"sample_size_repair is written on the root", False),
+    "added repair": ("the Increment", ROOT, _repair(lambda r: None),
+                     r"an Increment is built with its N", True),
+}
+
+
+def _splice_case(editable: dict[str, Path], destination: Path, adds: bool,
+                 *, defer_proof: bool = False) -> None:
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    source = editable["SOURCE"]
+    splice_release(source, destination, drop=["a"], ld_stores=EUR,
+                   add=editable["the Increment"] if adds else None, defer_proof=defer_proof,
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
+
+
+@pytest.mark.parametrize("case", list(UNCARRIED))
 def test_an_unknown_per_analysis_record_is_refused_by_name(
-    splice_seed: Path, splice_increment: Path, tmp_path: Path
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    def unknown(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["mystery"] = {"analyses": [{"analysis_id": "f", "x": 1}]}
+    """A per-Analysis provenance record a splice cannot carry, filtered, renumbered and
+    appended, is refused by the plan, before anything is staged, naming the input, its
+    manifest and the path (ADR 0112 §4, #597): never carried stale or short."""
+    from opengwasdb.store.open import OpenGWASDBStore
 
-    increment = _edited_one(splice_increment, tmp_path, "manifest.json", unknown)
-    with pytest.raises(SpliceError, match=r"mystery/analyses holds per-Analysis records"):
-        _splice(splice_seed, increment, tmp_path / "out.opengwasdb", ["a"])
+    side, name, edit, refusal, adds = UNCARRIED[case]
 
+    def staged(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("staging began")
 
-# ── §8b proves §7's names, and Rho under SOURCE's settings (#522 fix 5) ──────
-
-
-def _renamed(release: Path, directory: Path, names: dict[str, str | None]) -> Path:
-    """A copy of `release` whose shared axis names the ALIDs of `names` as given."""
-    from opengwasdb.variants.axis import write_variant_axis
-    from opengwasdb.variants.normalise import CanonicalVariant
-
-    copy = copied(release, directory)
-    from opengwasdb.store import open_store
-
-    with closing(open_store(copy).variant_axis(aliases=False)) as axis:
-        records = list(axis.records())
-    rsids = {r.alid: r.rsid for r in records if r.rsid}
-    for alid, name in names.items():
-        rsids.pop(alid, None)
-        if name:
-            rsids[alid] = name
-    write_variant_axis(
-        copy, [CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
-               for r in records], rsids, [r.source_alid for r in records])
-    return copy
+    monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
+    with _edited_in_place(editable[side], name, edit), pytest.raises(SpliceError, match=refusal):
+        _splice_case(editable, tmp_path / "out.opengwasdb", adds)
+    assert not any(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("case", ["source blank left blank", "new name withheld",
-                                  "unchanged named"])
-def test_the_proof_holds_every_row_to_section_7s_names(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
-    case: str,
+#: An input's root provenance the join cannot carry, by side: the Increment's orientation
+#: evidence short, the whole list gone, which nothing says how to rebuild (ADR 0112 §4), or
+#: only the row of `f`, which owes one (spec §9.1); SOURCE's INFO evidence with its kept
+#: `b`'s policy one no build writes, `filtered` at no threshold, which read as declared
+#: would keep a block for a policy nothing declared (#597).
+SHORT_EVIDENCE = {
+    "whole list": ("the Increment", lambda p: p["eaf_orientation"].pop("analyses"),
+                   "eaf_orientation.analyses holds per-Analysis records in one release and "
+                   "none in the Increment"),
+    "one required row": ("the Increment", lambda p: p["eaf_orientation"].update(analyses=[
+        r for r in p["eaf_orientation"]["analyses"] if r["analysis_id"] != "f"]),
+        "eaf_orientation.analyses holds no record for ['f'] of the Increment"),
+    "invalid retained policy": ("SOURCE", lambda p: p.update(info_score={"analyses": [
+        {**r, "info_score_state": "filtered"} if r["analysis_id"] == "b" else r
+        for r in SOURCE_INFO]}),
+        "info_score/analyses: 'b': info_score_state 'filtered' with info_score_threshold "
+        "None, which allows ['legacy_absent', 'unavailable']"),
+}
+
+
+@pytest.mark.parametrize("short", list(SHORT_EVIDENCE))
+@pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
+def test_a_keyed_list_one_input_lacks_is_refused_by_the_plan_before_staging(
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    mode: list[str], short: str,
 ) -> None:
-    """A SOURCE blank the Increment names, no dispute of SOURCE's reaching it, takes the
-    Increment's name; a variant only the Increment holds takes its name; a row neither
-    names stays unnamed. Each written otherwise is refused, unchanged rows and
-    Increment-only rows included."""
-    new, blank = (alid for alid in NAMED)
-    unnamed = panel_rows()[20].alid
-    names = {"source blank left blank": {blank: None}, "new name withheld": {new: None},
-             "unchanged named": {unnamed: "rs1"}}[case]
-    copy = _renamed(replaced["path"], tmp_path, names)
-    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
-    found = list(splice_proof._prove_names(plan, copy))
-    alid = next(iter(names))
-    assert len(found) == 1 and found[0].startswith(f"names: {alid}"), found
-    assert list(splice_proof._prove_names(plan, replaced["path"])) == []
+    """The join itself is planned (#597): an Increment without the orientation evidence
+    a spliced Analysis owes, the whole list or one row of it, or a kept Analysis's filter
+    policy that its build would not write, is refused by `--plan` and by the write before
+    anything is staged, never found out after hours of surgery, or never, under
+    `--defer-proof`. The same command, unedited, plans."""
+    from opengwasdb.store.open import OpenGWASDBStore
+
+    increment = editable["the Increment"]
+    assert _orientation(_manifest(editable["SOURCE"])["provenance"]), "fixture: SOURCE holds"
+    owes = {r["analysis_id"]: (r["eaf_scope"], r["eaf_orientation"])
+            for r in read_analyses(increment / "analyses.tsv").rows}
+    assert owes["f"] == ("association", "passed"), "fixture: f owes orientation evidence"
+
+    def staged(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("staging began")
+
+    monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
+    destination = tmp_path / "out" / "spliced.opengwasdb"
+    command = ["splice-release", str(editable["SOURCE"]), str(destination), "--drop", "a",
+               "--add", str(increment), "--ld-store", f"EUR={LD_STORE}",
+               *_subsets(editable["SOURCE"].parent)]
+    control = CliRunner().invoke(app, [*command, "--plan"])
+    assert control.exit_code == 0, control.output
+    side, edit, refusal = SHORT_EVIDENCE[short]
+    with _edited_in_place(editable[side], ROOT, _in(edit)):
+        result = CliRunner().invoke(app, [*command, *mode])
+    assert result.exit_code == 1, result.output
+    assert refusal in " ".join(result.stderr.split())
+    assert not (tmp_path / "out").exists()
 
 
-def test_added_rho_is_proven_under_sources_settings(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+#: The fact `_amended` folds in, which no input holds until it does.
+AMENDMENT = {"catalogue": {"amended": "after planning"}}
+
+
+def _amended(release: Path) -> None:
+    """A fact folded into ``release``'s root manifest by the supported in-place write."""
+    from opengwasdb.store.open import open_store
+
+    open_store(release).amend_provenance(AMENDMENT)
+
+
+def _dense_amended(release: Path) -> None:
+    """`_amended`, to ``release``'s Dense Component's manifest."""
+    _amended(release / "dense")
+
+
+def _clumps_reinstated(release: Path) -> None:
+    """What the in-place Clumps writer does to ``release``'s manifests
+    (`clumps.write_clumps`): each stops declaring the Clumps, then declares the same Clumps
+    again. The bytes are as they were; the files are new (#597)."""
+    from opengwasdb.clumps import MANIFEST_KEY
+    from opengwasdb.store.open import open_store
+
+    holders = [(open_store(release / "dense"), _manifest(release, DENSE)[MANIFEST_KEY]),
+               (open_store(release), _manifest(release)[MANIFEST_KEY])]
+    for holder, _ in holders:
+        holder.set_manifest_entry(MANIFEST_KEY, None)
+    for holder, entry in holders:
+        holder.set_manifest_entry(MANIFEST_KEY, entry)
+
+
+def _gone(name: str) -> Callable[[Path], None]:
+    return lambda release: (release / name).unlink()
+
+
+def _prove_case(editable: dict[str, Path], destination: Path, adds: bool) -> None:
+    """`--prove-only` of `_splice_case`'s request (`prove_staged`)."""
+    from opengwasdb.layouts.hybrid.splice import SpliceRequest, SubsetInput, prove_staged
+
+    source = editable["SOURCE"]
+    prove_staged(source, destination, SpliceRequest(
+        drop=["a"], add=editable["the Increment"] if adds else None, ld_stores=EUR,
+        indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")}))
+
+
+def _judged(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every provenance the add's checks and the names' dispute records read while
+    ``monkeypatch`` holds: the Increment's schema and its indexed records beside SOURCE's
+    (`refuse_unsupported_provenance`, `_paired_indexed`), SOURCE's pins (`source_pins`),
+    and each input's `rsid_disputes` as the merge and the joined record read them
+    (`SourceDisputes.of`, `recorded_disputes`), given a release, its manifest's."""
+    seen: list[Any] = []
+
+    def judging(real: Callable[..., Any]) -> Callable[..., Any]:
+        def judged(*args: Any, **kwargs: Any) -> Any:
+            for arg in args:
+                held = getattr(getattr(arg, "manifest", None), "provenance", arg)
+                if isinstance(held, Mapping):
+                    seen.append(held)
+            return real(*args, **kwargs)
+        return judged
+
+    for name in ("refuse_unsupported_provenance", "_paired_indexed", "source_pins"):
+        monkeypatch.setattr(splice_add, name, judging(getattr(splice_add, name)))
+    for owner in (splice, splice_add):
+        monkeypatch.setattr(owner, "recorded_disputes", judging(owner.recorded_disputes))
+    real_of = splice_add.SourceDisputes.of
+    monkeypatch.setattr(splice_add.SourceDisputes, "of",
+                        classmethod(lambda _cls, source: judging(real_of)(source)))
+    return seen
+
+
+def _began(what: str) -> Callable[..., Any]:
+    def began(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"{what} began")
+    return began
+
+
+#: How the splice refuses an input changed once it read it: the join, as it is written
+#: (`_unchanged_since_planned`), and the manifests it first read, while it plans and before
+#: it publishes (`_require_unchanged_inputs`).
+JOINED = "provenance changed after the splice was planned"
+
+READ = "changed after the splice first read it"
+
+REPLACED = "was replaced, its bytes unchanged, after the splice first read it"
+
+GONE = "is gone since the splice first read it"
+
+#: A manifest changed after it was planned: malformed on each input, and well formed
+#: (a record the join would carry, changed), which no schema check would refuse; then a
+#: fact amended into either input's live manifest (`amend_provenance`) while the splice
+#: plans, once SOURCE is fingerprinted, once the Increment is first read, its root manifest
+#: and its Dense Component's, and once the post steps' inputs are verified, a drop's as the
+#: reviewers' (#597), SOURCE's once fingerprinted for an add too and once an add's names
+#: are planned, before the join reads its dispute record, and once the staged copy no
+#: longer reads it, a deferred proof's splice and a proven one's; then SOURCE's manifests
+#: replaced with their own bytes, as the Clumps writer leaves them, and one gone; last
+#: SOURCE amended while `--prove-only` proves a deferred splice written before it.
+#: Each case: the input, its manifest, the change, the step it follows (SOURCE's
+#: fingerprint, `release_fingerprint`; the Increment's first refusals, `_refuse_increment`;
+#: the Indexed Subsets' verification, `_pinned_subset_lists`; the names, `_union`; the
+#: plan, `preflight`; SOURCE's copy, `copy_release`; the stamped manifests' post steps,
+#: `_post_steps`), whether the splice adds, whether it defers its proof, and the refusal.
+WRITTEN: dict[str, tuple[str, str, Callable[[Path], None], str, bool, bool, str]] = {
+    "SOURCE amended once fingerprinted, deferred": ("SOURCE", ROOT, _amended,
+                                                    "release_fingerprint", False, True, READ),
+    "SOURCE amended once fingerprinted, adding": ("SOURCE", ROOT, _amended,
+                                                  "release_fingerprint", True, True, READ),
+    "Increment amended once first read": ("the Increment", ROOT, _amended, "_refuse_increment",
+                                          True, True, READ),
+    "Increment Dense amended once first read": ("the Increment", DENSE, _dense_amended,
+                                                "_refuse_increment", True, True, READ),
+    "SOURCE amended once its subsets were verified": ("SOURCE", ROOT, _amended,
+                                                      "_pinned_subset_lists", False, True, READ),
+    "SOURCE amended once its names were planned": ("SOURCE", ROOT, _amended, "_union", True,
+                                                   True, READ),
+    "SOURCE malformed": ("SOURCE", ROOT, lambda r: _rewrite(r / ROOT, UNCARRIED[
+        "keyed id not text"][2]), "preflight", True, False, JOINED),
+    "Increment malformed": ("the Increment", DENSE, lambda r: _rewrite(r / DENSE, UNCARRIED[
+        "short added counts"][2]), "preflight", True, False, JOINED),
+    "Increment well formed": ("the Increment", ROOT, lambda r: _rewrite(r / ROOT, _in(
+        lambda p: _orientation(p)[0].update(n_overlap=1))), "preflight", True, False, JOINED),
+    "SOURCE amended after the copy, deferred": ("SOURCE", ROOT, _amended, "copy_release",
+                                                False, True, READ),
+    "SOURCE amended after the copy, proven": ("SOURCE", ROOT, _amended, "copy_release", True,
+                                              False, READ),
+    "Increment amended after the stamp, deferred": ("the Increment", ROOT, _amended,
+                                                    "_post_steps", True, True, READ),
+    "SOURCE Clumps reinstated after the copy, deferred": ("SOURCE", ROOT, _clumps_reinstated,
+                                                          "copy_release", False, True,
+                                                          REPLACED),
+    "SOURCE Dense manifest gone after the stamp, deferred": ("SOURCE", DENSE, _gone(DENSE),
+                                                             "_post_steps", False, True, GONE),
+    "SOURCE amended once its subsets were verified, proving only": (
+        "SOURCE", ROOT, _amended, "_pinned_subset_lists", False, True, READ),
+}
+
+#: The steps of the public plan, `preflight`'s post-step inputs included: a change after
+#: one is refused before anything is staged, and by `--plan`.
+PLANNING = frozenset({"release_fingerprint", "_refuse_increment", "_pinned_subset_lists",
+                      "_union"})
+
+#: The step after which a change is found as the reader's checks open SOURCE again: refused
+#: then, before the add's checks judge anything.
+REOPENED = frozenset({"release_fingerprint"})
+
+#: The step after which a change finds the splice copied, not yet stamped: refused as it
+#: stamps the join, before the post steps rebuild anything or a proof begins.
+COPIED = frozenset({"copy_release"})
+
+#: The cases made while `--prove-only` proves a deferred splice written unchanged: refused
+#: as soon as its post steps' inputs are checked, before the proof begins, writing nothing.
+PROVING = frozenset({"SOURCE amended once its subsets were verified, proving only"})
+
+#: The changes that leave every byte of the manifests as it was: the splice holds the
+#: files, not only their bytes; each is a change it refuses mid-splice and one it does not
+#: once made before the splice reads (the control).
+SAME_BYTES = frozenset({"SOURCE Clumps reinstated after the copy, deferred"})
+
+
+@contextmanager
+def _restored(release: Path) -> Iterator[None]:
+    """``release``'s manifests' bytes put back after the case, the files' themselves kept
+    as they are until then."""
+    held = {name: (release / name).read_bytes() for name in (ROOT, DENSE)}
+    try:
+        yield
+    finally:
+        for name, data in held.items():
+            (release / name).write_bytes(data)
+
+
+def _plan_refused(editable: dict[str, Path], tmp_path: Path, adds: bool, refusal: str) -> None:
+    """`splice-release --plan`, refused with ``refusal``, writing nothing."""
+    source = editable["SOURCE"]
+    command = ["splice-release", str(source), str(tmp_path / "plan" / "out.opengwasdb"),
+               "--drop", "a", "--ld-store", f"EUR={LD_STORE}", *_subsets(source.parent),
+               *(["--add", str(editable["the Increment"])] if adds else []), "--plan"]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 1, result.output
+    assert re.search(refusal, " ".join(result.stderr.split())), result.stderr
+    assert not (tmp_path / "plan").exists()
+
+
+@pytest.mark.parametrize("case", list(WRITTEN))
+def test_the_writer_writes_only_the_join_it_planned(
+    editable: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    """Recomputed with the staged matrix's own settings, a wrong setting agrees with
-    itself; the proof reads SOURCE's and refuses a staged one that differs."""
-    import zarr
+    """The plan makes the join and the writer writes it (#597): a manifest changed after
+    it was planned, on either input, is refused as it is written, and nothing is
+    published: never joined again by a second reading, short or stale. A legacy release's
+    inputs are held to the manifests the splice first read, each before its first planning
+    read, SOURCE's before its fingerprint: a fact amended into one while it plans is
+    refused before anything is staged and by `--plan`, the post steps' inputs' checks
+    included, never written under the fingerprint of the release before it, and one
+    amended once it was copied, at the last step before publishing, with its proof deferred
+    or not, never published without it (spec §20.1). They are held to the files, not only
+    their bytes: a manifest replaced with the same bytes, as the Clumps writer leaves one,
+    or gone, is refused, while the same replacement made before the splice reads changes
+    nothing. The add's checks judge the manifests the splice read, never one amended since;
+    a change once SOURCE is copied is refused as the join is stamped, before the post steps
+    rebuild anything or a proof begins; and `--prove-only` refuses one as soon as it has
+    checked its post steps' inputs, before its proof begins."""
+    from opengwasdb.store.open import OpenGWASDBStore
 
-    copy = copied(replaced["path"], tmp_path)
-    rho = zarr.open_group(str(copy / "dense" / "data.zarr" / "rho"), mode="r+")
-    rho.attrs["window_bp"] = int(rho.attrs["window_bp"]) * 2
-    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
-    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
-    manifest = _manifest(copy)
-    with pytest.raises(SpliceProofError) as refused:
-        prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
-    assert any(d.startswith("Rho settings: the spliced matrix's window_bp")
-               for d in refused.value.differences), refused.value.differences
+    side, name, change, hook, adds, deferred, refusal = WRITTEN[case]
+    assert _manifest(editable["SOURCE"])["format_version"].startswith("0.3"), "fixture: legacy"
+    if case in SAME_BYTES:
+        before = {n: (editable[side] / n).read_bytes() for n in (ROOT, DENSE)}
+        with _restored(editable[side]):
+            change(editable[side])
+            assert before == {n: (editable[side] / n).read_bytes() for n in (ROOT, DENSE)}, \
+                "fixture: the change keeps every byte"
+            control = tmp_path / "control" / "out.opengwasdb"
+            control.parent.mkdir()
+            _splice_case(editable, control, adds, defer_proof=deferred)
+        assert control.is_dir(), "a change made before the splice reads is no change to it"
+    real = getattr(splice, hook)
+    amended = []
+
+    def changed_after_planning(*args: Any, **kwargs: Any) -> Any:
+        done = real(*args, **kwargs)
+        change(editable[side])
+        amended.append(hook)
+        return done
+
+    run = tmp_path / "run"
+    run.mkdir()
+    if case in PROVING:
+        _splice_case(editable, run / "out.opengwasdb", adds, defer_proof=True)
+        written = {n: (run / "out.opengwasdb" / n).read_bytes() for n in (ROOT, DENSE)}
+    monkeypatch.setattr(splice, hook, changed_after_planning)
+    monkeypatch.setattr(splice_proof, "prove_splice", _began("the proof"))
+    if case in PROVING:
+        with _restored(editable[side]), \
+                pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal}"):
+            _prove_case(editable, run / "out.opengwasdb", adds)
+        assert amended, "the change was made"
+        assert written == {n: (run / "out.opengwasdb" / n).read_bytes() for n in (ROOT, DENSE)}
+        return
+    judged = _judged(monkeypatch)
+    if hook in PLANNING:
+        monkeypatch.setattr(OpenGWASDBStore, "staging", _began("staging"))
+        with _restored(editable[side]):
+            _plan_refused(editable, tmp_path, adds, rf"{side}'s {name} {refusal}")
+    if hook in COPIED:
+        monkeypatch.setattr(splice, "_post_steps", _began("the post steps"))
+    with _restored(editable[side]), \
+            pytest.raises(SpliceError, match=rf"{side}'s {name} {refusal}"):
+        _splice_case(editable, run / "out.opengwasdb", adds, defer_proof=deferred)
+    assert amended, "the change was made"
+    assert not any(run.iterdir()), "nothing published, nothing left staged"
+    assert not [p for p in judged if p.get("catalogue") == AMENDMENT["catalogue"]], \
+        "the add's checks and its names judge the manifests the splice read, never one " \
+        "amended since"
+    if hook in REOPENED:
+        assert judged == [], "refused before the add's checks judge anything"
+
+
+def _drop_deferred(source: Path, destination: Path, drop: list[str]) -> None:
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    splice_release(source, destination, drop=drop, ld_stores=EUR, defer_proof=True,
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
 
 
 # ── exact-table merge (#522 fix 8) ───────────────────────────────────────────
@@ -894,6 +1047,53 @@ def test_an_add_with_no_new_entries_keeps_the_kept_buffers() -> None:
     assert out[0] is keys and out[1] is values
 
 
+@pytest.mark.parametrize("n", [0, 1, 5, 199_999, 200_000, 200_001, 450_000])
+def test_a_table_written_run_by_run_is_the_bytes_written_whole(n: int, tmp_path: Path) -> None:
+    """The banded surgery's table writer (`StreamedTable`, #599) writes the bytes
+    `write_exact_table` writes from the whole table, metadata and shard, at every size
+    around the inner chunk (200,000) and with a chunk all fill value, from runs of any
+    length, one of them empty."""
+    from opengwasdb.encoding.codec import write_exact_table
+    from opengwasdb.layouts.hybrid.splice_table import StreamedTable
+    from opengwasdb.store import arrays as store_arrays
+    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    keys = np.arange(n, dtype=np.int64) * 3 + 1
+    values = np.linspace(0.01, 0.99, n, dtype=np.float32)
+    values[200_000:400_000] = 0.0
+    whole = store_arrays.open_group_for_write(tmp_path / "whole.zarr", "w")
+    write_exact_table(EafExceptionTable(index=keys, value=values), whole,
+                      role=ArrayRole.EXCEPTION_TABLE)
+    streamed = store_arrays.open_group_for_write(tmp_path / "streamed.zarr", "w")
+    table = StreamedTable(tmp_path / "streamed.zarr", EafExceptionTable,
+                          ArrayRole.EXCEPTION_TABLE)
+    cuts = sorted({0, n, *np.random.default_rng(n).integers(0, n + 1, size=6).tolist()})
+    for lo, hi in zip([0, *cuts], [*cuts, n], strict=True):
+        table.add(keys[lo:hi], values[lo:hi])
+    table.finish(streamed)
+
+    def files(root: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
+                if p.is_file()}
+
+    assert files(tmp_path / "streamed.zarr") == files(tmp_path / "whole.zarr")
+    assert (n > 0) == (tmp_path / "whole.zarr" / "eaf_exception_index" / "c" / "0").exists()
+
+
+def test_a_table_written_run_by_run_refuses_a_run_out_of_order(tmp_path: Path) -> None:
+    from opengwasdb.layouts.hybrid.splice_table import StreamedTable
+    from opengwasdb.store_reader.encoding.codec import EafExceptionTable
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    table = StreamedTable(tmp_path, EafExceptionTable, ArrayRole.EXCEPTION_TABLE)
+    table.add(np.array([4, 9]), np.array([0.1, 0.2], np.float32))
+    with pytest.raises(ValueError, match="do not ascend"):
+        table.add(np.array([9, 12]), np.array([0.3, 0.4], np.float32))
+    table.discard()
+    assert not list(tmp_path.iterdir())
+
+
 def test_new_entries_merge_into_the_kept_order() -> None:
     from opengwasdb.layouts.hybrid.splice_add import merged_entries
 
@@ -902,325 +1102,6 @@ def test_new_entries_merge_into_the_kept_order() -> None:
     keys, values = merged_entries(kept, added)
     assert keys.tolist() == [0, 1, 5, 6, 7, 9, 12]
     assert values.tolist() == [0, 1, 5, 6, 7, 9, 12]
-
-
-@pytest.fixture(scope="module")
-def legacy(
-    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
-) -> dict[str, Any]:
-    """A SOURCE built before #522 recorded its pins (the seed, its `build_inputs` removed),
-    `a` replaced from the Increment under the registry's attestation, through publication
-    and `validate` (#522 fix round 2, 1). The Increment records a dispute reaching one of
-    its variants, which the published release must keep (fix round 3, 2)."""
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
-
-    root = tmp_path_factory.mktemp("legacy")
-    recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
-    source = copied(splice_seed, root)
-    _make_legacy(source)
-    attested = {key: recorded[key] for key in PINNED} | {
-        "source_assembly": "hg38", "attested_by": "the owner", "evidence": ["records/build.json"],
-    }
-    disputed = panel_rows()[25].alid
-
-    def dispute(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["build_inputs"]["rsid_disputes"] = {
-            "n_keys": 1, "alids": [disputed]}
-
-    increment = _edited_one(splice_increment, root / "i", "manifest.json", dispute)
-    destination = root / "spliced.opengwasdb"
-    with answer_proof_stood_down():  # proven again in full by a test below
-        run = splice_release(source, destination, add=increment, drop=["a"],
-                             source_record=attested, ld_stores=EUR,
-                             indexed_subsets={SUBSET: SubsetInput(
-                                 subset_list(splice_seed.parent), "skip")})
-    return {"source": source, "path": destination, "record": attested, "report": run.report,
-            "subset_list": subset_list(splice_seed.parent), "increment": increment,
-            "disputed": disputed}
-
-
-def test_an_attested_legacy_add_publishes_and_records_the_attestation_as_such(
-    legacy: dict[str, Any]
-) -> None:
-    """The kept Analyses' assembly is the attestation's, recorded as attested, never as
-    SOURCE's own build record; the added are the Increment's; the lineage holds the
-    attested facts."""
-    assert legacy["report"]["validate"]["ok"] is True
-    provenance = _manifest(legacy["path"])["provenance"]
-    records = {r["analysis_id"]: r for r in provenance["build_inputs"]["source_assembly"]}
-    assert all(records[aid] == {"analysis_id": aid, "source_assembly": "hg38", "attested": True}
-               for aid in ["b", "c", "d", "e"])
-    assert all("attested" not in records[aid] for aid in ADDED)
-    assert provenance["lineage"][-1]["source_record"] == legacy["record"]
-    # SOURCE recorded no disputes: the Increment's are kept, their key count unknown, and
-    # the kept rows' disputes are recorded as unknown.
-    assert provenance["build_inputs"]["rsid_disputes"] == {
-        "n_keys": None, "alids": [legacy["disputed"]], "kept_unknown": True}
-
-
-def test_a_legacy_sources_blank_stays_blank_against_an_increment_name(
-    legacy: dict[str, Any]
-) -> None:
-    """A SOURCE that records no disputes (built before #522) cannot say whether its blank
-    was a withheld dispute or a variant no source named, so its blank stays blank against
-    the Increment's name, listed, never filled (§7)."""
-    from opengwasdb.store import open_store
-
-    blank = list(NAMED)[1]
-    with closing(open_store(legacy["path"]).variant_axis(aliases=False)) as axis:
-        names = {record.alid: record.rsid for record in axis.records()}
-    assert names[blank] is None
-    assert legacy["report"]["names"]["kept_blank"] == [{"alid": blank, "increment": NAMED[blank]}]
-
-
-def test_an_attested_legacy_add_is_proven_again_over_its_attestation(
-    legacy: dict[str, Any]
-) -> None:
-    """`--prove-only`'s owner re-proves the genuine legacy splice, planning its pins with
-    the same attestation."""
-    from opengwasdb.layouts.hybrid.splice import SpliceRequest, prove_staged
-
-    run = prove_staged(legacy["source"], legacy["path"], SpliceRequest(
-        drop=["a"], add=legacy["increment"], source_record=legacy["record"], ld_stores=EUR,
-        indexed_subsets=_legacy_subsets(legacy)))
-    assert run.report["validate"]["ok"] is True
-
-
-def test_a_legacy_030_add_uses_031_only_for_the_shared_collision_record(
-    legacy: dict[str, Any], caplog: pytest.LogCaptureFixture,
-) -> None:
-    source, increment, result = (legacy[k] for k in ("source", "increment", "path"))
-    assert _format_stamps(source) == ("0.3.0", "0.3.0")
-    assert _format_stamps(increment) == ("0.3.1", "0.3.0")
-    assert _format_stamps(result) == ("0.3.1", "0.3.0")
-    info = CliRunner().invoke(app, ["info", str(result), "--format", "json"])
-    assert info.exit_code == 0, info.output
-    assert json.loads(info.stdout)["format_version"] == "0.3.1"
-    with caplog.at_level("WARNING", logger="ogquery.format"):
-        mine, theirs = _answer(result, "b"), _answer(source, "b")
-        assert theirs, "the kept Analysis must have associations"
-        assert mine.keys() == theirs.keys()
-        for alid, cells in theirs.items():
-            np.testing.assert_array_equal(list(mine[alid].values()), list(cells.values()))
-    assert any("0.3.1" in entry.message and "not visible here" in entry.message
-               for entry in caplog.records)
-
-
-@pytest.fixture(scope="module")
-def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    """I1 spliced into a legacy SOURCE, and I2 built for the result (#522 fix round 8, 1).
-    SOURCE's blank (`blank`) may be a dispute its build withheld, and the row SOURCE and I1
-    name two ways (`twice`) is withheld by the first merge: a union of B, I1 and I2 never
-    takes I2's name at either (it withholds the first, and keeps B's first-come name at
-    the second, against which a blank is difference 6 and I2's name is wrong). I1 also
-    leaves a known blank and records two collisions, one at an I1-only ALID that a
-    drop of `f` prunes."""
-    from splice_increments import build_increment
-
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
-
-    root = tmp_path_factory.mktemp("chained")
-    blank, twice = list(NAMED)[1], panel_rows()[12].alid
-    known_blank, pruned = (r.alid for r in I_ONLY)
-    collision = panel_rows()[-2].alid
-    recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
-    source = _renamed(splice_seed, root / "b", {twice: "rs800000001"})
-    _make_legacy(source)
-    attested = {key: recorded[key] for key in PINNED} | {
-        "rsid_conflict_policy": "drop", "source_assembly": "hg38",
-        "attested_by": "the owner", "evidence": ["records/build.json"]}
-    subsets = {SUBSET: SubsetInput(subset_list(splice_seed.parent), "skip")}
-    names, chain = {blank: "rs900000002", twice: "rs800000002"}, source
-    rows = increment_rows()
-    i1 = build_increment(
-        root / "i1", source, {"f": rows["f"], "g": [r for r in rows["g"] if r.alid != pruned]},
-        ancestry={"f": "EUR", "g": "EUR"},
-        names={("f", alid): name for alid, name in names.items()},
-        on_rsid_conflict="drop", source_record=attested)
-    i1 = _planted_collisions(i1, root / "recorded-i1", {collision, pruned}, blank=known_blank)
-    chain = root / "s1.opengwasdb"
-    with answer_proof_stood_down():
-        splice_release(source, chain, add=i1, ld_stores=EUR,
-                       indexed_subsets=subsets, source_record=attested)
-    i2 = build_increment(
-        root / "i2", chain, {"m": rows["f"]}, ancestry={"m": "EUR"},
-        names={("m", alid): name for alid, name in names.items()},
-        on_rsid_conflict="drop", source_record=attested)
-    def splice(destination: Path) -> Any:
-        with answer_proof_stood_down():
-            return splice_release(chain, destination, add=i2, ld_stores=EUR,
-                                  indexed_subsets=subsets, source_record=attested)
-
-    def drop(destination: Path, ids: list[str]) -> Any:
-        with answer_proof_stood_down():
-            return splice_release(chain, destination, drop=ids, ld_stores=EUR,
-                                  indexed_subsets=subsets)
-
-    return {"s1": chain, "i1": i1, "i2": i2, "blank": blank, "twice": twice,
-            "known_blank": known_blank, "collision": collision, "pruned": pruned,
-            "splice": splice, "drop": drop}
-
-
-def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
-    chained: dict[str, Any], tmp_path: Path
-) -> None:
-    """The first splice's record says its kept rows' disputes are unknown and lists the
-    row it withheld; the second keeps both blank against I2's names, and its record keeps
-    the first's variants and its flag (#522 fix round 9, 2). Each of them keeps the
-    shared 0.3.1 root stamp over a 0.3.0 Dense Component."""
-    from opengwasdb.store import open_store
-
-    disputes = _manifest(chained["s1"])["provenance"]["build_inputs"]["rsid_disputes"]
-    assert disputes == {"n_keys": None, "alids": [chained["twice"]], "kept_unknown": True}
-    _check_chained_collision_inputs(chained)
-    spliced = tmp_path / "s2.opengwasdb"
-    chained["splice"](spliced)
-    for release in (chained["s1"], chained["i2"], spliced):
-        assert _format_stamps(release) == ("0.3.1", "0.3.0")
-    with closing(open_store(spliced).variant_axis(aliases=False)) as axis:
-        held = {record.alid: record.rsid for record in axis.records()}
-    assert (held[chained["blank"]], held[chained["twice"]]) == (None, None)
-    assert _manifest(spliced)["provenance"]["build_inputs"]["rsid_disputes"] == disputes
-    source_names = _source_names(spliced)
-    assert source_names[chained["known_blank"]] == chained["known_blank"]
-    assert source_names[chained["collision"]] is None
-    assert source_names[chained["pruned"]] is None
-
-
-def _check_chained_collision_inputs(chained: dict[str, Any]) -> None:
-    """The first add carried I1's nonempty record, and I2 offers a name at each blank."""
-    i1, i2, source = (chained[key] for key in ("i1", "i2", "s1"))
-    blank, collision, pruned = (chained[key] for key in ("known_blank", "collision", "pruned"))
-    i1_record, source_record = _record(i1), _record(source)
-    assert _record_alids(i1, i1_record.collided) == {collision, pruned}
-    assert _record_alids(source, source_record.collided) == {collision, pruned}
-    assert source_record.known is not None
-    assert _record_alids(source, source_record.known) == {blank, pruned}
-    assert _source_names(source)[blank] is None
-    offered = _source_names(i2)
-    assert [offered[alid] for alid in (blank, collision, pruned)] == [blank, collision, pruned]
-    # This is an off-panel association, so it records an observation for f.
-    assert blank in _answer(source, "f")
-
-
-def test_a_drop_keeps_a_records_unknown_kept_rows(
-    chained: dict[str, Any], tmp_path: Path
-) -> None:
-    """A drop changes no name, so the record it writes says what SOURCE's said: its
-    variants, and that its kept rows' disputes are unknown; only the key count is
-    unknown too (#522 fix round 9, 3)."""
-    run = chained["drop"](tmp_path / "dropped.opengwasdb", ["e", "f"])
-    assert _manifest(run.destination)["provenance"]["build_inputs"]["rsid_disputes"] == {
-        "n_keys": None, "alids": [chained["twice"]], "kept_unknown": True}
-    assert chained["pruned"] in run.report["variants_removed"]
-    record = _record(run.destination)
-    assert record.known is not None
-    assert _record_alids(run.destination, record.known) == {chained["known_blank"]}
-    assert _record_alids(run.destination, record.collided) == {chained["collision"]}
-    before = _record(chained["s1"])
-    assert _record_alids(chained["s1"], before.known[:1]) == {chained["known_blank"]}
-    assert before.known[0] != record.known[0], "the kept known row must move"
-
-
-def test_a_merge_that_reads_an_incomplete_record_as_complete_fails_the_proof(
-    chained: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The proof reads each dispute record itself, never through the merge's reader: a
-    merge that ignores `kept_unknown` fills both rows with I2's names, and the proof
-    refuses them."""
-    from opengwasdb.layouts.hybrid.splice import SpliceProofError
-
-    def complete(source: Any) -> frozenset[str]:
-        return frozenset(source.manifest.provenance["build_inputs"]["rsid_disputes"]["alids"])
-
-    monkeypatch.setattr(splice, "source_disputes", complete)
-    with pytest.raises(SpliceProofError) as refused:
-        chained["splice"](tmp_path / "s2.opengwasdb")
-    named = {d.split()[1] for d in refused.value.differences if d.startswith("names: ")}
-    assert named == {chained["blank"]}, refused.value.differences
-
-
-def test_a_spliced_dispute_record_lists_every_withheld_row() -> None:
-    """SOURCE's variants, the Increment's, and each row whose name the merge withheld (an
-    rsID change to none), and no other change; `kept_unknown` where SOURCE recorded none
-    or says its own kept rows are unknown, whose listed variants are kept all the same
-    (#522 fix rounds 8 and 9)."""
-    from opengwasdb.layouts.hybrid.splice_add import SourceDisputes, spliced_disputes
-
-    changes = [{"alid": "21:1:A:G", "field": "rsid", "after": None},
-               {"alid": "21:2:A:G", "field": "rsid", "after": "rs1"},
-               {"alid": "21:3:A:G", "field": "source_alid", "after": None}]
-    listed = frozenset({"21:9:A:G"})
-    assert spliced_disputes(SourceDisputes(listed, False), frozenset({"21:8:A:G"}),
-                            changes) == {
-        "n_keys": None, "alids": ["21:1:A:G", "21:8:A:G", "21:9:A:G"], "kept_unknown": False}
-    assert spliced_disputes(SourceDisputes(frozenset(), True), frozenset(), changes) == {
-        "n_keys": None, "alids": ["21:1:A:G"], "kept_unknown": True}
-    assert spliced_disputes(SourceDisputes(listed, True), frozenset(), changes) == {
-        "n_keys": None, "alids": ["21:1:A:G", "21:9:A:G"], "kept_unknown": True}
-
-
-@pytest.mark.parametrize("value", ["yes", None, 1])
-def test_a_kept_unknown_that_is_not_true_or_false_is_refused(
-    splice_seed: Path, tmp_path: Path, value: Any
-) -> None:
-    """Read any other way it would decide which blanks a splice fills by guesswork."""
-    from opengwasdb.layouts.hybrid.splice_add import AddRefused, source_disputes
-    from opengwasdb.store import open_store
-
-    def unknown(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["build_inputs"]["rsid_disputes"]["kept_unknown"] = value
-
-    source = _edited_one(splice_seed, tmp_path, "manifest.json", unknown)
-    with pytest.raises(AddRefused, match="kept_unknown is"):
-        source_disputes(open_store(source))
-
-
-def _legacy_subsets(legacy: dict[str, Any]) -> dict[str, Any]:
-    from opengwasdb.layouts.hybrid.splice import SubsetInput
-
-    return {SUBSET: SubsetInput(Path(legacy["subset_list"]), "skip")}
-
-
-def test_prove_only_hands_an_adds_attestation_to_the_proof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The CLI forwards `--source-record` with `--add --prove-only` (#522 fix 9): checked
-    at the call, with the proof itself stubbed; the proof is the test above's."""
-    from opengwasdb.layouts.hybrid import splice as splice_module
-
-    seen: dict[str, Any] = {}
-
-    def recorded(source: Any, destination: Any, request: Any, **_: Any) -> Any:
-        seen["record"] = request.source_record
-        return splice_module.SpliceRun(Path(destination), {"validate": {"ok": True}})
-
-    monkeypatch.setattr(splice_module, "prove_staged", recorded)
-    record = tmp_path / "source-record.json"
-    record.write_text(json.dumps({"attested_by": "the owner", "source_assembly": "hg38"}))
-    result = CliRunner().invoke(app, [
-        "splice-release", str(tmp_path / "src"), str(tmp_path / "dst"), "--add",
-        str(tmp_path / "inc"), "--source-record", str(record), "--prove-only",
-    ])
-    assert result.exit_code == 0, result.output
-    assert seen["record"] == {"attested_by": "the owner", "source_assembly": "hg38"}
-
-
-def test_an_added_analysis_with_no_eaf_has_no_budget_verdict() -> None:
-    """The exception share is against ADR 0037's own budget (`encoding.EAF_EXCEPTION_BUDGET`);
-    with no eaf cell there is no share, and no verdict either way (#522 fix 10)."""
-    from types import SimpleNamespace
-
-    from opengwasdb.encoding import EAF_EXCEPTION_BUDGET
-    from opengwasdb.layouts.hybrid.splice_add import ExceptionShare
-
-    share = ExceptionShare(np.array([0, 100]), np.array([0, 3]))
-    plan = SimpleNamespace(added_ids=("x", "y"), added_se=None, add=SimpleNamespace(
-        table=SimpleNamespace(rows=({"analysis_id": "x"}, {"analysis_id": "y"}))))
-    report = splice._added_report(plan, share)
-    assert report["budget"] == EAF_EXCEPTION_BUDGET
-    assert report["analyses"]["x"]["over_budget"] is None
-    assert report["analyses"]["y"]["over_budget"] is (0.03 > EAF_EXCEPTION_BUDGET)
 
 
 # ── resume refuses what it cannot verify (#522 fix round 2, item 2) ──────────
@@ -1324,27 +1205,6 @@ def test_a_completion_setting_missing_on_both_sides_is_refused(
         plan_splice(source, add=increment, drop=["a"])
 
 
-def test_the_proof_refuses_a_source_name_kept_where_the_increment_recorded_a_dispute(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path
-) -> None:
-    """§7: SOURCE names a variant the Increment's build recorded a dispute reaching, and
-    left blank: the spliced release withholds the name. One that keeps SOURCE's name is
-    refused; ignoring the withholding list would pass it (#522 fix round 2, 6)."""
-    alid = panel_rows()[25].alid
-
-    def disputed(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["build_inputs"]["rsid_disputes"] = {"n_keys": 1, "alids": [alid]}
-
-    source = _renamed(splice_seed, tmp_path / "s", {alid: "rs555"})
-    increment = _edited_one(splice_increment, tmp_path / "i", "manifest.json", disputed)
-    plan = plan_splice(source, add=increment, drop=["a"])
-    assert {c["alid"] for c in plan.name_changes if c["after"] is None} == {alid}
-    kept = _renamed(replaced["path"], tmp_path / "kept", {alid: "rs555"})
-    found = list(splice_proof._prove_names(plan, kept))
-    assert len(found) == 1 and found[0].startswith(f"names: {alid}"), found
-    assert list(splice_proof._prove_names(plan, replaced["path"])) == []
-
-
 def test_an_add_onto_an_empty_kept_table_keeps_the_added_buffers() -> None:
     """Either side empty: the other is the table, no copy (#522 fix round 2, 9)."""
     from opengwasdb.layouts.hybrid.splice_add import merged_entries
@@ -1427,7 +1287,7 @@ def test_a_literal_dotted_key_is_an_unknown_record() -> None:
 
     dotted = {"build_inputs.source_assembly": [{"analysis_id": "f", "source_assembly": "hg38"}]}
     with pytest.raises(AddRefused, match=r"provenance build_inputs\.source_assembly holds"):
-        appended_provenance({}, dotted, Membership(("b",), ("f",)))
+        appended_provenance({}, dotted, Membership(("b",), ("f",)), manifest=UNSCORED_ROOT)
 
 
 # ── observation readers past their first band (#522 fix round 9, 4) ──────────
@@ -1494,337 +1354,3 @@ def test_the_observation_readers_hold_past_their_first_band(
     assert want[rows].any() and not want[rows].all(), "the edges hold both answers"
     read = splice_add.observed_at if reader == "merge" else splice_proof._observed
     assert read(unobserved_edges, rows).tolist() == want[rows].tolist()
-
-
-def _make_legacy(release: Path) -> None:
-    manifest = _manifest(release)
-    del manifest["provenance"]["build_inputs"]
-    manifest["format_version"] = "0.3.0"
-    (release / "manifest.json").write_text(json.dumps(manifest))
-    for name in COLLISION_FILENAMES:
-        (release / name).unlink(missing_ok=True)
-
-
-def _record(release: Path) -> Any:
-    from opengwasdb.store import open_store
-    from opengwasdb.store.collisions import recorded
-
-    return recorded(open_store(release))
-
-
-def _record_alids(release: Path, rows: Any) -> set[str]:
-    """The ALIDs of `rows` of `release`'s shared axis."""
-    from opengwasdb.store import open_store
-
-    held = set(np.asarray(rows).tolist())
-    with closing(open_store(release).variant_axis(aliases=False)) as axis:
-        return {r.alid for r in axis.records() if r.variant_index in held}
-
-
-def _source_names(release: Path) -> dict[str, str | None]:
-    from opengwasdb.store import open_store
-
-    with closing(open_store(release).variant_axis(aliases=False)) as axis:
-        return {r.alid: r.source_alid for r in axis.records()}
-
-
-def _rewritten_sources(release: Path, directory: Path,
-                       sources: dict[str, str | None]) -> tuple[Path, list[Any]]:
-    """A copy of `release` whose rows of `sources` name those source_alids, through the
-    axis's one writer; with the copy's records as they were."""
-    from opengwasdb.store import open_store
-    from opengwasdb.variants.axis import write_variant_axis
-    from opengwasdb.variants.normalise import CanonicalVariant
-
-    copy = copied(release, directory)
-    with closing(open_store(copy).variant_axis(aliases=False)) as axis:
-        records = list(axis.records())
-    write_variant_axis(
-        copy, [CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
-               for r in records], {r.alid: r.rsid for r in records if r.rsid},
-        [sources[r.alid] if r.alid in sources else r.source_alid
-         for r in records])
-    return copy, records
-
-
-def _planted_collisions(
-    release: Path, directory: Path, alids: set[str], *, blank: str | None = None,
-) -> Path:
-    """A copy of `release` whose sources collided at `alids`: each written with no
-    source_alid, and recorded (the sidecar and its count), as a build records them."""
-    from opengwasdb.store.collisions import CollisionRecord
-
-    missing = alids if blank is None else alids | {blank}
-    copy, records = _rewritten_sources(release, directory, dict.fromkeys(missing))
-    record = CollisionRecord.of([r.variant_index for r in records if r.alid in alids])
-    record.write(copy)
-    manifest = _manifest(copy)
-    manifest["provenance"]["build_inputs"]["source_alid_collisions"] = record.entry()
-    (copy / "manifest.json").write_text(json.dumps(manifest))
-    return copy
-
-
-def test_completion_carries_the_collision_record(splice_seed: Path, tmp_path: Path) -> None:
-    """A build records its collided rows and its completion carries them, renumbered
-    onto the completed axis by ALID (#522 fix rounds 10 and 11): two collisions planted
-    in the seed's observed build come out at the same variants."""
-    from clump_stores import Row, completion_panel
-
-    from opengwasdb.completion.ld_panel import PanelSource
-    from opengwasdb.completion.options import CompletionOptions
-    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-
-    alids = {panel_rows()[5].alid, panel_rows()[-2].alid}
-    observed = _planted_collisions(splice_seed.parent / "observed" / "observed.opengwasdb",
-                                   tmp_path / "observed", alids)
-    original = _record(observed).collided
-    assert _record_alids(observed, original) == alids
-    extra = Row("21", 100, "A", "C", 0.0)
-    assert extra.alid not in _source_names(observed)
-    panel = completion_panel(tmp_path / "ld_panel", extra=extra)
-    completed = tmp_path / "completed.opengwasdb"
-    complete_hybrid_store(observed, completed,
-                          PanelSource(panel, ancestry="EUR"),
-                          CompletionOptions(min_cor=0.0, release_id="carried"))
-    assert extra.alid in _source_names(completed)
-    assert _record_alids(completed, original) != alids, "a collided row must move"
-    assert _format_stamps(completed) == ("0.3.1", "0.3.0")
-    record = _record(completed)
-    assert record.known is None and _record_alids(completed, record.collided) == alids
-    assert _manifest(completed)["provenance"]["build_inputs"]["source_alid_collisions"] == {
-        "n_rows": 2, "kept_unknown": False}
-
-
-def test_a_legacy_hybrid_completion_keeps_030(splice_seed: Path, tmp_path: Path) -> None:
-    from clump_stores import completion_panel
-
-    from opengwasdb.completion.ld_panel import PanelSource
-    from opengwasdb.completion.options import CompletionOptions
-    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-
-    source = copied(splice_seed.parent / "observed" / "observed.opengwasdb", tmp_path / "legacy")
-    _make_legacy(source)
-    completed = tmp_path / "completed.opengwasdb"
-    complete_hybrid_store(source, completed,
-                          PanelSource(completion_panel(tmp_path / "ld_panel"), ancestry="EUR"),
-                          CompletionOptions(min_cor=0.0, release_id="legacy"))
-    assert _format_stamps(completed) == ("0.3.0", "0.3.0")
-    assert _record(completed) is None
-
-
-def test_a_recorded_source_merges_by_the_records(replaced: dict[str, Any]) -> None:
-    """Both builds record their collisions, so the merge reads them, says so, and the
-    spliced release records its own for the next splice (#522 fix round 10): none here,
-    since neither build collided."""
-    assert replaced["report"]["names"]["collisions"] == "recorded"
-    record = _record(replaced["path"])
-    assert record.collided.tolist() == [] and record.known is None
-
-
-def test_the_merge_records_the_collisions_it_makes(
-    splice_seed: Path, splice_increment: Path, tmp_path: Path
-) -> None:
-    """Two builds that name one variant's source two ways collide at the merge: the row
-    is none, and the spliced record holds it, though neither build's record does (#522
-    fix round 11)."""
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
-
-    alid = panel_rows()[5].alid
-    increment, _ = _rewritten_sources(splice_increment, tmp_path / "i", {alid: "21:1:A:C"})
-    destination = tmp_path / "spliced.opengwasdb"
-    with answer_proof_stood_down():
-        splice_release(splice_seed, destination, add=increment, drop=["a"], ld_stores=EUR,
-                       indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
-                                                            "skip")})
-    assert _record(splice_seed).collided.tolist() == _record(increment).collided.tolist() == []
-    assert _record_alids(destination, _record(destination).collided) == {alid}
-
-
-def test_a_drop_keeps_the_kept_rows_collisions(splice_seed: Path, tmp_path: Path) -> None:
-    """A drop's record is SOURCE's at the rows it keeps, renumbered: a collision at a row
-    only the dropped Analysis observed goes with the row (#522 fix round 11)."""
-    from splice_releases import E_ONLY
-
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
-
-    kept, pruned = panel_rows()[40].alid, E_ONLY[0].alid
-    source = _planted_collisions(splice_seed, tmp_path / "b", {kept, pruned})
-    destination = tmp_path / "dropped.opengwasdb"
-    with answer_proof_stood_down():
-        run = splice_release(source, destination, drop=["e"], ld_stores=EUR,
-                             indexed_subsets={SUBSET: SubsetInput(
-                                 subset_list(splice_seed.parent), "skip")})
-    assert pruned in run.report["variants_removed"]
-    assert _record_alids(destination, _record(destination).collided) == {kept}
-
-
-def _break_collision_record(release: Path, fault: str, rows: Any = None) -> None:
-    manifest = _manifest(release)
-    inputs = manifest["provenance"]["build_inputs"]
-    entry = inputs["source_alid_collisions"]
-    path = release / COLLIDED_FILENAME
-    if fault == "orphan":
-        del inputs["source_alid_collisions"]
-    elif fault == "null":
-        inputs["source_alid_collisions"] = None
-    elif fault == "no count":
-        del entry["n_rows"]
-    elif fault == "false count":
-        entry["n_rows"] = True
-    elif fault == "wrong count":
-        entry["n_rows"] += 1
-    elif fault == "missing file":
-        path.unlink()
-    elif fault == "unreadable":
-        path.write_text("this is not a NumPy array")
-    elif fault == "unexpected known":
-        np.save(release / KNOWN_FILENAME, np.array([], dtype="<u4"))
-    elif fault == "missing known":
-        entry.update(kept_unknown=True, n_known=0)
-    else:
-        assert rows is not None
-        np.save(path, rows)
-        entry["n_rows"] = len(rows)
-    (release / "manifest.json").write_text(json.dumps(manifest))
-
-
-@pytest.mark.parametrize(("fault", "rows"), [
-    ("orphan", None),
-    ("null", None),
-    ("no count", None),
-    ("false count", None),
-    ("wrong count", None),
-    ("missing file", None),
-    ("unreadable", None),
-    ("unexpected known", None),
-    ("missing known", None),
-    ("shape", np.array([[0]], dtype="<u4")),
-    ("dtype", np.array([], dtype=">u4")),
-    ("descending", np.array([1, 0], dtype="<u4")),
-    ("duplicate", np.array([0, 0], dtype="<u4")),
-    ("outside axis", np.array([2**32 - 1], dtype="<u4")),
-])
-def test_a_drop_plan_refuses_a_malformed_collision_record(
-    splice_seed: Path, tmp_path: Path, fault: str, rows: Any,
-) -> None:
-    source = copied(splice_seed, tmp_path)
-    _break_collision_record(source, fault, rows)
-    detail = ".*strictly ascending order" if fault in {"descending", "duplicate"} else ""
-    with pytest.raises(SpliceError, match=f"source_alid_collisions{detail}"):
-        plan_splice(source, drop=["a"])
-
-
-@pytest.mark.parametrize("side", ["source", "increment"])
-def test_an_add_plan_refuses_duplicate_collision_rows(
-    splice_seed: Path, splice_increment: Path, tmp_path: Path, side: str
-) -> None:
-    source, increment = splice_seed, splice_increment
-    if side == "source":
-        source = damaged = copied(source, tmp_path)
-    else:
-        increment = damaged = copied(increment, tmp_path)
-    _break_collision_record(damaged, "duplicate", np.array([0, 0], dtype="<u4"))
-    with pytest.raises(SpliceError, match="source_alid_collisions.*strictly ascending order"):
-        plan_splice(source, add=increment, drop=["a"])
-
-
-@pytest.mark.parametrize(("side", "fault"), [
-    ("source", "orphan"),
-    ("increment", "no count"),
-    ("staged", "wrong count"),
-])
-def test_the_proof_refuses_malformed_collision_records_it_reads_from_disk(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
-    side: str, fault: str,
-) -> None:
-    source, increment, staged = splice_seed, splice_increment, replaced["path"]
-    plan = plan_splice(source, add=increment, drop=["a"])
-    damaged = copied({"source": source, "increment": increment, "staged": staged}[side], tmp_path)
-    if side == "source":
-        plan = replace(plan, source=damaged)
-    elif side == "increment":
-        assert plan.add is not None
-        plan = replace(plan, add=replace(plan.add, path=damaged))
-    else:
-        staged = damaged
-    _break_collision_record(damaged, fault)
-    manifest = _manifest(staged)
-    with pytest.raises(SpliceError, match="source_alid_collisions"):
-        prove_splice(plan, staged, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
-
-
-def test_the_proof_detects_a_well_formed_release_missing_its_collision_record(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path
-) -> None:
-    staged = copied(replaced["path"], tmp_path)
-    _break_collision_record(staged, "orphan")
-    (staged / COLLIDED_FILENAME).unlink()
-    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
-    manifest = _manifest(staged)
-    manifest["format_version"] = "0.3.0"
-    (staged / "manifest.json").write_text(json.dumps(manifest))
-    with answer_proof_stood_down(), pytest.raises(SpliceProofError,
-                                                  match="source_alid_collisions"):
-        prove_splice(plan, staged, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
-
-
-@pytest.mark.parametrize(("side", "artifact"), [
-    ("source", "file"), ("increment", "entry"), ("staged", "file"), ("staged", "entry"),
-    ("source", "root data"), ("increment", "dense data"),
-    ("staged", "root data"), ("staged", "dense data"),
-])
-def test_splice_refuses_a_collision_record_misplaced_outside_the_hybrid_root(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
-    side: str, artifact: str,
-) -> None:
-    source, increment, staged = splice_seed, splice_increment, replaced["path"]
-    damaged = copied({"source": source, "increment": increment, "staged": staged}[side], tmp_path)
-    dense = damaged / "dense"
-    where = "dense"
-    if artifact == "file":
-        np.save(dense / COLLIDED_FILENAME, np.array([], dtype="<u4"))
-    elif artifact.endswith("data"):
-        holder = damaged if artifact == "root data" else dense
-        np.save(holder / "data.zarr" / COLLIDED_FILENAME, np.array([], dtype="<u4"))
-        where = "data.zarr/"
-    else:
-        manifest = _manifest(dense)
-        manifest["provenance"].setdefault("build_inputs", {})["source_alid_collisions"] = {
-            "n_rows": 0, "kept_unknown": False,
-        }
-        (dense / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(SpliceError, match=f"{where}.*source_alid_collisions.*Hybrid"):
-        if side == "staged":
-            plan = plan_splice(source, add=increment, drop=["a"])
-            manifest = _manifest(damaged)
-            identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
-            prove_splice(plan, damaged, identity)
-        else:
-            plan_splice(damaged if side == "source" else source,
-                        add=damaged if side == "increment" else increment, drop=["a"])
-
-
-@pytest.mark.parametrize("component", ["", "dense"])
-def test_validation_refuses_collision_files_under_data_zarr(
-    splice_seed: Path, tmp_path: Path, component: str,
-) -> None:
-    from opengwasdb.validation import validate_store
-
-    source = copied(splice_seed, tmp_path)
-    path = source / component / "data.zarr" / COLLIDED_FILENAME
-    np.save(path, np.array([], dtype="<u4"))
-    result = validate_store(source)
-    assert result.failed() == {"manifest.format_stamp"}
-    assert any(f"data.zarr/{COLLIDED_FILENAME}" in error for error in result.errors)
-
-
-def test_a_legacy_source_reports_its_collisions_inferred(legacy: dict[str, Any]) -> None:
-    """A SOURCE built before the collision record (here, no build_inputs at all) is merged
-    by inference from observation, and the report says so. The spliced record keeps the
-    Increment's collisions and decides the rows only it brought, leaving SOURCE's kept
-    rows unknown, so a later splice infers only for those (#522 fix round 11)."""
-    assert legacy["report"]["names"]["collisions"] == "inferred"
-    record = _record(legacy["path"])
-    assert record.collided.tolist() == [] and record.known is not None
-    assert _record_alids(legacy["path"], record.known) == set(legacy["report"]["variants_added"])
-    assert len(record.known) > 0

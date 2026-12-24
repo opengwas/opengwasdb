@@ -197,6 +197,11 @@ class Target:
             self._group = self._open_group()
         return self._group
 
+    @property
+    def reopens(self) -> bool:
+        """Whether another process can open `group` for itself (`reopen`)."""
+        return not self._given_group
+
     def reopen(self) -> Any:
         """Open `group` again, in this process, and read through the new handle from now
         on: a forked worker's own (issue #315). A group handed in cannot be reopened."""
@@ -385,6 +390,16 @@ class Unreadable(Exception):
         self.reported_by = reported_by
 
 
+class PoolFailure(RuntimeError):
+    """The worker pool itself failed -- a fork the host refused, say -- so the pass
+    cannot finish: a failure of the run, not a finding about the Store (issue #315). A
+    pool a rule forks for its own judgement fails the run the same way (#599)."""
+
+
+class WorkerLost(PoolFailure):
+    """A forked worker died -- killed for memory, say -- and broke the pool."""
+
+
 class Skip(Exception):
     """Raised by a rule that cannot judge this target; recorded with its reason.
 
@@ -535,12 +550,18 @@ class Fold(Rule, Generic[B, M]):
     `measure` returns what one block holds (an int, an array, or a value with
     `+`); the runner adds the measures from `zero` in block order and hands the
     total to `judge`. Every fold on one scan shares its single read.
+
+    A fold with a `ride` also takes part of what it judges from another scan's pass, one
+    read before its own, rather than reading it again (#599 round 11): its rider leaves
+    what it took on the target, and its judge reads for itself where no whole pass did.
+    It never waits for that pass, as a riding check may.
     """
 
     scan: Scan[B]
     zero: M
     measure: Callable[[Target, B], M]
     judge: Callable[[Target, M], Iterable[str]]
+    ride: Ride[Any] | None = None
 
     def findings(self, target: Target) -> Iterator[Finding]:
         raise TypeError(f"fold {self.name!r} is judged from its scan, {self.scan.name!r}")

@@ -499,6 +499,8 @@ class FinnGenR13Reader:
     #: Whether the source declares every row's `ref` the reference (`reader_declaration`,
     #: #517): FinnGen's `ref` is the genome's reference (its map is `ref_alt_effect_is_alt`).
     reference_declared: ClassVar[bool] = True
+    #: A FinnGen endpoint file carries no per-row N (`SourceReader.sample_size_column`).
+    sample_size_column: ClassVar[str | None] = None
     path: str | Path
     stored_effect_scale: StoredEffectScale = StoredEffectScale.LOG_OR
 

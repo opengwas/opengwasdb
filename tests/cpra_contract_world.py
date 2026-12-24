@@ -20,10 +20,11 @@ own builders and nothing rewritten after:
   dispute: the lower is chosen), and merged rsids whose current rsid a release holds (the
   alias index, a two-step chain among them).
 - **The Analyses** (`ANALYSES`): `a` and `b` on GRCh38, whose null Z share a correlation
-  (an interior Rho), `b` missing some cells; `c` on hg19, lifted by UCSC's chain
-  (`committed_chain`), so its rows' `source_cpra` is the hg19 locus (state 2); and, in the
-  Hybrid only, `d`, observed only off its Dense Component's panel (an Overflow-only
-  Analysis).
+  (an interior Rho), `b` missing some cells and reporting a per-row N that varies (its
+  GWAS-VCF's FORMAT `SS`, `n_of`), so the Dense release keeps its `n` grid (#585); `c` on
+  hg19, lifted by UCSC's chain (`committed_chain`), so its rows' `source_cpra` is the hg19
+  locus (state 2); and, in the Hybrid only, `d`, observed only off its Dense Component's
+  panel (an Overflow-only Analysis).
 - **An LD panel** (`write_panel`) keyed on read: blocks over the sites and panel-only sites
   between them, which Reference Completion imputes (`source_cpra` state 0).
 
@@ -262,6 +263,25 @@ def eaf_of(site: Site) -> float:
 Row = tuple[str, int, str, str, float, float, float]
 
 
+#: The Analysis whose GWAS-VCF reports each row's N (FORMAT `SS`), and it varies.
+VARIABLE_N = "b"
+
+
+def n_of(site: Site) -> str:
+    """`VARIABLE_N`'s N at a site, as its `SS` spells it: 9,000 to 9,800 by the site's
+    index, and missing (`.`) at every thirteenth, so that it varies and has gaps."""
+    k = site.index
+    return "." if k % 13 == 5 else str(9_000 + 100 * (k % 9))
+
+
+def sample_sizes_of(analysis: str) -> list[str] | None:
+    """Each row's `SS` (`n_of`), in `rows_of`'s order; None for an Analysis whose GWAS-VCF
+    declares no `SS`."""
+    if analysis != VARIABLE_N:
+        return None
+    return [n_of(site) for site in SITES if _observes(analysis, site)]
+
+
 def rows_of(analysis: str) -> list[Row]:
     """An Analysis's rows, each signed for ALT, on its source's assembly: `c`'s on hg19."""
     out = []
@@ -436,12 +456,12 @@ def write_dbsnp(directory: Path, genome: Path) -> Path:
 
 # ── the sources ─────────────────────────────────────────────────────────────────────
 
-def write_vcf(path: Path, rows: Iterable[Row]) -> Path:
+def write_vcf(path: Path, rows: Iterable[Row], sample_sizes: list[str] | None = None) -> Path:
     """A GWAS-VCF of ``rows`` (`pass2_fixtures.write_vcf`): it declares REF, so an indel
-    forms its CPRA."""
+    forms its CPRA. ``sample_sizes``, given, is each row's FORMAT `SS`."""
     from pass2_fixtures import write_vcf as write_gwas_vcf
 
-    return write_gwas_vcf(path, list(rows))
+    return write_gwas_vcf(path, list(rows), sample_sizes=sample_sizes)
 
 
 _VCF_MANIFEST_HEADER = (
@@ -469,7 +489,7 @@ def write_vcf_manifest(directory: Path, analyses: dict[str, str], name: str) -> 
     for analysis, assembly in analyses.items():
         source = directory / f"{analysis}.vcf"
         if not source.exists():
-            write_vcf(source, rows_of(analysis))
+            write_vcf(source, rows_of(analysis), sample_sizes_of(analysis))
         lines.append(
             f"{analysis}\t{source}\t{analysis}\t{SAMPLE_SIZE}\tsd\tdeclared_standardised"
             f"\topengwasdb.gwas-vcf\t{assembly}\t{_ancestry_columns(analysis)}\n"
@@ -858,7 +878,8 @@ def _naming(inputs: Inputs) -> list[str]:
 
 
 def build_dense(inputs: Inputs, out: Path) -> Path:
-    """The Dense release: `a`, `b` and the lifted `c`, from GWAS-VCFs."""
+    """The Dense release: `a`, `b` and the lifted `c`, from GWAS-VCFs, `b` keeping its
+    varying N in the `n` grid."""
     from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 
     sources = _fresh(out.parent / f"{out.name}.sources")
@@ -872,6 +893,7 @@ def build_dense(inputs: Inputs, out: Path) -> Path:
 
 
 def complete_dense(inputs: Inputs, source: Path, out: Path) -> Path:
+    """The Dense release completed, `b` fitted and scored at its N and keeping it (#587)."""
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.dense.complete import complete_dense_store
 
@@ -917,7 +939,9 @@ def complete_ragged(inputs: Inputs, source: Path, out: Path) -> Path:
 def build_hybrid(inputs: Inputs, out: Path) -> Path:
     """The Hybrid release: its Dense Component's panel the Variant Reference extracted from
     `a`, `b`, `c` and `e` (whose sites no built Analysis observes), and `d`, off that panel,
-    in its Ragged Overflow alone."""
+    in its Ragged Overflow alone. `b` keeps its varying N, its rows all on the panel: a
+    column of the Dense Component's `n` grid, and an Overflow `n` plane of missing codes
+    (#586)."""
     sources = _fresh(out.parent / f"{out.name}.sources")
     extraction = write_vcf_manifest(sources, {**ANALYSES, "e": "hg38"}, "extraction")
     reference = sources / "panel.variant-ref.tsv.gz"
@@ -929,7 +953,9 @@ def build_hybrid(inputs: Inputs, out: Path) -> Path:
     # digest, so it is rewritten without it.
     reference.write_bytes(gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0))
     _cli([
-        "build-hybrid", str(write_vcf_manifest(sources, HYBRID_ANALYSES, "manifest")), str(out),
+        "build-hybrid",
+        str(write_vcf_manifest(sources, HYBRID_ANALYSES, "manifest")),
+        str(out),
         "--variant-reference", str(reference), "--store-id", "contract",
         "--release-id", "hybrid_observed", "--chunk-variants", "100",
         "--admission-record", str(out.parent / f"{out.name}.admission"), *_naming(inputs),
@@ -938,6 +964,7 @@ def build_hybrid(inputs: Inputs, out: Path) -> Path:
 
 
 def complete_hybrid(inputs: Inputs, source: Path, out: Path) -> Path:
+    """The Hybrid release completed, `b` fitted and scored at its N and keeping it (#587)."""
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 

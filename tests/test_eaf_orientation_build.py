@@ -148,6 +148,23 @@ def test_validation_rejects_evidence_that_contradicts_the_manifest(checked_store
     assert any("provenance" in error for error in result.errors)
 
 
+def test_validation_rejects_an_outcome_the_manifest_holds_no_record_for(checked_store):
+    """An outcome in analyses.tsv owes its record in manifest.json
+    (`owes_orientation_record`, the rule a splice's plan holds its join to, #597)."""
+    store = checked_store
+    manifest_path = store / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert [r["outcome"] for r in manifest["provenance"]["eaf_orientation"]["analyses"]] == [
+        "passed"], "fixture: one Analysis, its record held"
+    manifest["provenance"]["eaf_orientation"]["analyses"] = []
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    result = validate_store(store)
+
+    assert result.failed() == {"eaf_orientation.evidence"}
+    assert any("has no orientation evidence for it" in error for error in result.errors)
+
+
 def test_audit_reproduces_a_recorded_pass(_checked_seed):
     store, reference = _checked_seed
 

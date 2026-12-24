@@ -7,6 +7,25 @@
 > tag's source N. Everything else below holds, §4 included: an imputed SE in such a
 > release is in the same `float16` plane as every other SE.
 
+> **Superseded in part by [ADR 0117](0117-dense-store-keeps-per-variant-n.md)
+> (epic #579).** "Dense and Hybrid carry no `n`" no longer holds for Dense: a 0.4.0
+> Dense release keeps each Analysis whose stored N varies as a column of a `uint32`
+> `n` grid, declared by `encoding.n_grid`, with this ADR's codes and missing code.
+> From issue #586 a 0.4.0 Hybrid keeps it too: its Dense Component's rows in such a
+> grid, and its Ragged Overflow's in this ADR's `n` plane.
+
+> **Superseded in part by [ADR 0117](0117-dense-store-keeps-per-variant-n.md)
+> (issue #586).** §4's format rule no longer holds: an `n` plane does not decide how
+> `se` is coded. `StoreEncoding.decide` codes `se` from its measurements whether or not
+> the release keeps an `n` plane, `StoreEncoding.from_manifest` reads an `encoding`
+> block that declares `n` beside `int8_residual` (ogquery), and `validate` no longer
+> names the pairing. The SEs are the same values whether or not their rows' N is kept,
+> and ADR 0037's gates bound the residual's error. Keeping the rule would have cost
+> OGS-00011, whose Hybrid Overflow now keeps per-variant N, about 25 GB of SE.
+> `build-ragged-besd --sample-size-table` still keeps `se` in `float16`, by running no SE
+> fit, for the reasons §4 measured on eQTLGen: that is now that builder's choice, not
+> the format's.
+
 Issue [#302](https://github.com/opengwas/opengwasdb/issues/302), stage 3 of
 opengwasdb-stores #282; its consumer is the full eQTLGen cis Store (OGS-00027).
 Additive to [ADR 0036](0036-store-effect-allele-frequency-per-association.md)

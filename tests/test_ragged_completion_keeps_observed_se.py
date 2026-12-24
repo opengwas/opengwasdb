@@ -147,7 +147,25 @@ def _complete(
             cis_window_bp=1_000_000,
             impute_analysis_ids=impute_analysis_ids,
         )
+    if impute_analysis_ids is not None:
+        _record_left_out(root / "comp.opengwasdb", impute_analysis_ids)
     return _Completion(root / "comp.opengwasdb", panel, result.n_imputed, warnings)
+
+
+def _record_left_out(release: Path, imputed: set[str]) -> None:
+    """The library call's explicit impute set leaves Analyses out that the ancestry filter
+    admits, and records no reason; `validate`'s routing rule refuses that (#579), so the
+    fixture records why, as `complete-hybrid --not-imputed` would."""
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    path = release / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["provenance"]["completion"]["not_imputed"] = [
+        {"analysis_id": row["analysis_id"], "reason": "fixture: this completion imputes b only"}
+        for row in read_analyses(release / "analyses.tsv").rows
+        if row["analysis_id"] not in imputed
+    ]
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
 @pytest.fixture(scope="module")

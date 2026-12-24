@@ -1238,6 +1238,432 @@ cannot be mistaken about which format a latency column describes.
 
 ---
 
+### `benchmark_completion_calibration_variable_n.py` (#595)
+
+Calibrates variable-N Reference Completion with held-out observed associations. For each
+selected Analysis and LD block of an **Observed-Only** release, it hides a fifth of the
+observed rows. The holdouts are scattered or in windows of 40 consecutive rows, and both
+schemes run on every pair. The production completion (`completion.block.run_block`, through
+the pinned Dense reader) imputes them under two reference-N rules on the same holdouts:
+- `old`: `sample_size`;
+- `corrected`: the largest stored N over both components.
+
+The fills are compared with the hidden truths:
+- achieved against predicted r2 by band;
+- SE on the reference-N scale;
+- beta slope;
+- beta by MAF bin, and the effective N (N_ref × r2) against the observed N, by band;
+- interval coverage and, apart from it, fill coverage, each with its denominator. Fill
+  coverage counts each hidden target as filled, below its Observed MAF Floor, gated
+  (r < `min_cor`), without r from a fit (`no_r`), unfitted as the fit returned none
+  (`fit_none`; production records no r for both, so the harness watches the fit) or
+  dropped (scored, but code 0 or not admissible, which production removes before its fill
+  rows);
+- false and missed hits, in every cell, with their denominators.
+
+Each T measure of the verdict's cell carries a 95% cluster-bootstrap interval (clusters
+are Analysis × block, drawn with replacement, a repeated cluster counted each time). The
+draws are made in one process, in order, from the seed; their statistics are computed in
+batches across `--workers` forked processes, each draw gathering only the columns its
+statistics read (`METRIC_COLUMNS`, `SIGNAL_DTYPE`), never the target rows, so the result
+is byte for byte the one process's. The
+old and corrected rules are paired on the same targets: the two rules hold out the same
+rows, and a target held out under one rule only stops the run. A target keeps its
+corrected N stratum under both rules, so a target that the changed reference N moves
+between strata is compared with itself; how many moved, and where, is reported. Each
+paired cell gives both rules' fill coverage and signal counts and their differences, and,
+on the targets both rules filled, matched by identity, each measure on the targets in its
+own band or range under both rules: band by band (`BINS`) every measure and its
+difference, then the T measures, T1 on common band members and T3, T4 and each part of T5
+on their own predicted-r2 ranges, with intervals in the verdict's cell. A target whose
+score moves it between bands is counted (`moved`) and compared in neither band, so a
+difference is never of different targets; one crossing a gate's edge inside its band
+(0.571 to 0.630 crosses T5's 0.6) stays in its band and leaves that gate alone. Each rule's own strata and bands are reported apart (`measures`).
+
+The measures are split by N stratum and class:
+- A: reference N changed;
+- B: reference N unchanged;
+- C: no N, the controls.
+
+Classes A and B are also reported each in its own cells, apart from the pooled A and B
+(`variable_n`) the verdict reads; they never gate.
+
+A control whose answer differs between the rules stops the run; the controls count as
+identical only once classes B and C were each compared informatively in each scheme: a
+pair with a defined r and a fill at a hidden target. A pair with nothing held out, no r or
+no prediction at a hidden target compares nothing. Class A, whose reference N changed, must
+feed a judged gate in the verdict's population in each scheme (`contribution`, by class
+and gate): a target in a T1 band judged pass or fail, or in a T3, T4 or T5 range with
+enough evidence. A fill in a band reported only (below 0.5), sparse or undefined is a
+prediction, not evidence. The pooled A and B measures are unchanged. Equal estimates have
+no regression or correlation: `constant` reads equality from the values, since rounding
+leaves 240 copies of 0.1 a std of 1.4e-17. A block that did not load, an
+empty result (its eigensystem did not load) or a selected Analysis without a completion
+row also stops the run. Pairs with too few eligible rows, or too few tags once masked,
+are counted with their reason. A target of a variable-N Analysis needs stored N of its own.
+`evaluate` and `zscale` gather every fit they ask of a block (rules, schemes, production
+counts, scales) and run them on one read of it: its verified eigensystem and its observed Z,
+SE, EAF and stored N at the selected Analyses' columns alone, shared by all its fits, the
+distinct blocks split over `--workers` forked processes (`Harness.fit_all`), the results the
+one process's, in its order. The panel's chromosomes are prepared across the
+same workers, one a process, and kept in panel order (`PanelBlocks.prepare`). A block that is both an extension block (E) and a signal block
+(S) is kept as read through the extension decision, and the extension reads only the
+columns S did not. Isolation is tested from the release files on: a copy of a
+synthetic Hybrid whose stored Z, SE and N are rewritten at the hidden targets, opened
+afresh, gives the same frozen metadata and the same fills under both rules; only N above
+the largest, which is fixed metadata read over every row as production reads it, moves the
+reference N, and a plan drawn before is then refused. The z-scale sensitivity (`zscale`) is reported by class,
+apart from accuracy. Helpers: `_calibration_shared.py` (bands, MAF bins and measures
+shared with #579), `_variable_n_holdout.py` (holdout, masking, comparisons, tolerances,
+offered verdict) and `_variable_n_plan.py` (the protocol, selection and the evaluation
+gate).
+
+**Tolerances: owner ruling of 17 Dec 2026**
+([#595](https://github.com/opengwas/opengwasdb/issues/595#issuecomment-7814335688)). The
+owner approved the proposed tolerances, and they are the defaults of `Tolerances`:
+
+| Gate | Criterion |
+|---|---|
+| T1 r2 overstatement | ≤ 0.05 for bands from 0.8, ≤ 0.10 from 0.5 to 0.8; understatement ≤ 0.10 |
+| T2 weighted mean calibration gap | ≤ 0.05 scattered, ≤ 0.08 contiguous, scores from 0.5 |
+| T3 median scaled SE ratio | 0.90–1.20, scores from 0.5 |
+| T4 beta slope | 0.90–1.10, scores from 0.8 |
+| T5 interval coverage | ≥ 92% from 0.8, ≥ 80% from 0.6 to 0.8 |
+| T6 false significant hits | ≤ 5% of at least 20 imputed hits; fewer is inconclusive |
+
+The ruling also fixes how the gates are applied:
+- The gates judge targets observed at N ≥ 90% of the reference N (protocol D2). The
+  lower-N strata are reported separately and never gate.
+- T6 is judged under the corrected rule on classes A and B, full N, MAF ≥ 1%, random and
+  signal blocks together, and each scheme on its own hits: one scheme cannot rescue the
+  other. Every other cell is reported only.
+- A band with no achieved r2 (no correlation) is undefined: inconclusive, never a fail.
+  A material sparse or undefined band calls for the extension whatever any other band
+  shows.
+- A band is judged only with ≥ 200 targets, ≥ 5 Analysis × block clusters and ≥ 3
+  Analyses. A sparser band is reported but not judged. The harness holds every gate to the
+  same minima on its own targets: T3 (scores from 0.5), T4 (from 0.8) and each part of T5
+  (from 0.8; 0.6 to 0.8), reported apart. A gate short of them is inconclusive, so a
+  single perfect target cannot pass it. The protocol exempts an immaterial sparse band of
+  T1 only; T3–T5 have no such exemption here (a conservative reading, for the owner).
+- In the verdict's cell a gate passing at its point estimate is inconclusive without a
+  complete interval: all 1,000 planned draws must give its statistic. Draws where it is
+  undefined or not finite are counted apart, never redrawn or replaced. So is T6, which
+  cannot pass on one pair's hits. A failure stays a failure; without a complete interval
+  it is not labelled uncertain.
+- If a sparse band from 0.5 holds ≥ 5% of production's fills, the random blocks are
+  extended once, with the plan's 40 predefined blocks `E`. An E short of 40 (a panel with
+  too few autosomal blocks left) is not run: the first summary, inconclusive, stands. Only E is run, and summarised
+  with R's evidence. The bands that called for the extension stay required, whatever the
+  new production shares: if one is still sparse, it stays inconclusive. An unknown share
+  counts as material. An Analysis's targets in an extension block that is one of its own
+  signal blocks stay in S, and never enter accuracy; nor do its full-tag fills there enter
+  the production shares a sparse band is weighed by.
+- Fill coverage and interval coverage are reported separately.
+- Each ancestry and each scheme is evaluated separately, with 95% cluster-bootstrap
+  intervals.
+
+Each result records its tolerances, its bootstrap draws (1,000) and whether they are the
+approved ones. Only a protocol sets them; the command line offers neither, and a test
+protocol's other values are recorded as not approved, so its verdict is never PASS.
+
+The verdict is PASS only on complete passing evidence, identical controls, approved
+inputs and approved tolerances, and, in each scheme, an estimable comparison of class A's
+own targets, of class B's own and of class C's own in a band or range the verdict judges
+(`class_a_informative`, `class_b_informative`, `class_c_informative`): an achieved r2 in
+a judged band or a beta slope in a judged T4 range, each on at least three of the
+class's targets there, every value finite, the residual degree of freedom a regression
+needs (`MIN_REGRESSION_TARGETS`). One target, two (any two distinct pairs correlate
+perfectly, whatever their signs), or targets imputed alike never give one. Class C is
+never pooled with A and B; its comparison is only checked for being estimable there
+(`control_contribution`). The identity checks of B and C stand apart from this. Any fail is FAIL, and anything else
+is INCONCLUSIVE, naming each requirement unmet (`unmet`). A FAIL names
+its uncertain measures (intervals reaching the pass region), and those the controls fail
+too (not N-specific). Results are strict JSON: an absent measure is null, never NaN. The verdict
+is offered for the owner's agreement. The ruling approves no real input and no evaluation:
+**any bounded input rebuild and the real evaluation need separate approval**, and no
+publication is authorised.
+
+The selection, seed, model (the EUR cap of 200, `min_cor` and `thresh`), exclusions,
+forced Analyses and tolerances are `PROTOCOL_595`'s, bound to the protocol document's
+sha256; the command line offers no other. `_variable_n_plan.py` is the one owner of
+drawing a plan and checking one. `plan` draws an unapproved plan, for every ancestry of
+the protocol, at a committed engine revision. It records:
+- each Analysis left out, with its reason (the protocol's exclusions, not completed by
+  production, or no usable sample_size, read by production's `sample_size_reference_n`,
+  so a blank one is left out rather than crashing the census), each class's population and
+  the Analyses drawn from it, A, B then C from one stream `default_rng([595, 0, store_no])`. Production's own `impute_set` decides what it completes: the ancestry filter
+  less the protocol's exclusions, named not imputed as the completion names them;
+- R, exactly 40 autosomal blocks (a Store with fewer has no plan); E, the 40 extension blocks, from the rest; and S, up to 5 blocks
+  per class-A Analysis outside R, by descending peak |z| with ties in genome order. A
+  signal block that the extension also drew stays that Analysis's signal block: its
+  targets are counted once, in S, and the number left out of E is named;
+- the content of every file of the release (planes, maps and indexes included; a linked
+  directory followed and bound, one reached twice refused), the byte genome and the
+  panel's own gate digest;
+- each selected Analysis's frozen metadata: scope, sample_size, reference N under each
+  rule and Observed MAF Floor. These are fixed metadata, read over every row as production
+  reads them, never training inputs;
+- every Analysis's Observed MAF Floor and where it came from (`floors`: `source` and
+  `values`, each floor's text in `analysis_index` order): `recorded`, as the build recorded
+  them in `analyses.tsv` (#568), or `derived`, for a release built before #568 that records
+  none (OGS-00011's 13 Dec release). Derived floors are production's: a Hybrid's each the
+  lower of its Dense Component's grid floor and its Overflow's (`release_floors`, the rule
+  and Analysis order `complete-hybrid` applies through `_floors_to_derive` and
+  `also_observed`), a Dense release's its grid's. They are derived **once, in `plan`**,
+  in the release's band pass (`release_values`) over `--workers` forked processes;
+  `evaluate`, `zscale` and each Store's process read them back from the plan, bound by its
+  sha256 and the release's content digests, and never derive them again; a plan without
+  derived floors for a release that records none is refused.
+- every Analysis's largest stored N over both components (`largest`: `source` `derived`,
+  each Analysis holding N with its largest, in `analysis_index` order): no build records
+  one, so it is always derived, in the same band pass as the floors, and read back the
+  same way. The pass reads the grid's planes once, by row of shards (z and eaf in
+  half-shard column blocks only where floors are derived, the `n` codes whole): a shard's
+  chunks lie in Morton order, so a narrower band of rows fetches the gaps between its
+  chunks too (one shard row of OGS-00011's z: 349.7 MB stored, 518.9 MB read by
+  5,000-row bands). The Overflow is read by contiguous chunk run, each run's bounds
+  set before any cell is read: where floors are derived its `z`, `se`, `eaf` and `n` once each,
+  every cell judged by the owner's association check (`classify`; a band holding an invalid
+  cell, a partial one among them, is refused as `sequence_floors` refuses it), the EAF
+  baseline read once, by chunk run across the workers, and held for every share; the
+  exception table read forward a band at a time, each share's cells cut by its chunks, so
+  a share holds about a band's entries and a chunk is read by at most the two shares it
+  borders, and MAF and N
+  reduced per Analysis span, never per cell; else its `n` plane alone, once. Each band's codes are reduced per Analysis to its least and largest
+  held code and given to the owner (`LargestSampleSizes.add_codes`), which refuses an
+  unreadable code as `grid_largest_sample_sizes` and `sequence_largest_sample_sizes` do;
+  the shares are joined by `larger_sample_sizes` and `ObservedMafFloors.lower`. Recorded floors are read from
+  `analyses.tsv` and must equal the plan's. Never floored over a Hybrid's Dense Component
+  alone. A replay derives the floors of its own input only if it records none (the AFR
+  replay's does).
+
+`evaluate` and `zscale` read the plan once and stop unless all of these hold:
+- its sha256 is given and matches the bytes read;
+- it covers each ancestry of the protocol once, and is complete and the protocol's: classes
+  A, B and C each selected and disjoint, frozen metadata of each Analysis's own class,
+  unique autosomal blocks, R the protocol's count, R and E apart, no S block in R, no set
+  over its count;
+- every Store in it is marked approved;
+- the engine revision is the plan's (the commit and the fingerprint of the `opengwasdb`
+  actually imported), with no uncommitted change. The run's revision is fixed as it
+  starts and holds the whole run: each Store's process, which imports the code afresh,
+  checks its own against the plan's before it opens the release, and refuses a mismatch
+  by name; and a record is not written once the revision has changed since the start (a
+  commit, checkout or re-lock mid-run), so Stores run on other code are never pooled
+  under one revision. Each record carries the run's revision (`engine_rev`) and the
+  plan's (`plan_engine_rev`) beside `plan_sha256`; a replay's, the inputs'
+  (`inputs_engine_rev`) beside `inputs_sha256`;
+- drawn again from the open release, the plan is the same: content digests, panel digest,
+  exclusions, populations, selection, frozen metadata and blocks. The plan's word is never
+  taken for its own membership. The signal stratum's peaks are read from the z plane alone,
+  at the selected Analyses' columns and the blocks' matched rows grouped by row of shards,
+  each band read once for every block it holds, the bands split in contiguous runs over
+  `--workers`. Where `plan` derives floors, the peaks of every Analysis come from the
+  floors' own read of z in the band pass, and nothing reads z for them again. On
+  evaluation the Z this redraw reads of the blocks the plan fits (R, S, E) is kept, and
+  their fits' reader is served it (`_ServedZ`), so no fit reads a Z cell the redraw read.
+  Binding the content hashes the whole release twice
+  (plan and evaluation), file by file over `--workers` forked processes, the digest the
+  one process's. With the files in the page cache, OGS-00011 (149 GB) took 140 s in one
+  process and 18.5 s over 16 workers; OGS-00032 10.5 and 2.3 s; OGS-00033 15.1 and 2.8 s
+  (`resume-20/private595-logs/fix4-digest-*.log` in the #579 orchestration directory).
+
+Each Store of `evaluate`, and of `zscale` (its record `stores` by label, `complete` and
+`pending`, as `evaluate`'s), runs under its own limit, `Protocol.store_hours` (3 h,
+protocol §10), in a spawned process of its own (`_variable_n_supervise.run_supervised`): its verification,
+fits, eigensystem loads and bootstrap summary all count, and the parent waits for its
+result no longer than the limit: one absolute deadline until every byte of the result is
+received (a reader thread takes it off the pipe and records the monotonic time it had it
+all; the parent waits on that thread and accepts only an outcome received by the deadline,
+however late the parent itself wakes), so a result that starts arriving before the limit
+and pauses midway, or completes just after it, is stopped at the limit, never accepted
+late. A limit checked between calls could not stop a call already
+under way. At the limit the parent kills the Store's whole process group, wherever
+it is, so nothing it started outlives it; the child also kills its group if its parent
+dies. A record marked `complete: false`, naming the Stores still to come, is written after
+each Store; a Store reaching its limit writes the finished Stores and the aborted one by
+name (`aborted`, with its reason and the limit), with no result of it, and stops the run
+non-zero. A Store that fails is named with its error (`failed`) and the error raised in the
+parent as itself, the child's traceback a note; a process that ends with no result is a
+`StoreFailed` naming its exit code, as is a result the parent cannot read. The group is
+killed before its leader is reaped, so no signal reaches a reused process id. Only a run that finishes writes `complete: true`. Each
+record, of every command, replaces the last whole or not at all (`replace_record`), and is
+private to the user who ran the command, readable and writable by no one else, from its
+first byte on: an unpublished research record. It is staged beside `--out` in a file of a
+unique name `mkstemp` creates, set to 0600 on its descriptor before its first byte (so a
+restrictive umask cannot leave the run unable to replace its own snapshot), flushed, and
+renamed over `--out` with that mode; no mode, group or ACL is set after the write, so
+neither the umask nor a directory's inherited ACL widens it. A new `--out` is 0600, and so
+is an existing one once replaced, whatever its mode, group or ACL had been: to share a
+record, review it and share a copy.
+
+`--out` is checked before any Store is opened or any input hashed, once the command's
+input document is read (and, for `evaluate`, `zscale` and `replay`, verified against its
+sha256), and again before each record replaces it. It is refused (`PlanRefused`) if it is
+one of the inputs that document declares (the document itself, a byte genome, a refit
+table) or lies within one (a Store, a panel's `ld_dir`, a completed release, a probe's
+dumps): a report never replaces what the run reads (protocol §10), as `zscale --out
+plan.json` once replaced the approved plan. `--out`'s components are followed in
+filesystem order, as the kernel takes them: a link's target replaces the link where it is
+met, and `..` climbs from the directory actually reached, not from the text before it.
+`--out` is refused if it ends at an input file or within an input tree, resolved, or if
+any link it follows on the way lies within an input tree, wherever the path goes after
+it: a release may hold linked directories, and a path that follows one has entered the
+Store, so `<store>/data.zarr/z/c/0/0` is refused though `z` and `c` both link out of the
+Store. A linked parent that leads into an input is refused, as `--out` ends in it. Only `--out`'s
+own components are examined, never the input trees, so a path that follows no link
+inside an input and ends outside every input is an ordinary output: a report beside a
+Store, one reached by climbing out of a Store through its ordinary directories (`..`),
+and the target of a Store's linked directory named by its own path.
+More than 40 links along `--out` is refused (`ELOOP`). It is
+refused as well, before the first Store runs, if its directory cannot be opened, written
+and searched (`EACCES`), or an existing `--out` is one the user may not write (`EACCES`),
+a directory (`EISDIR`) or a symbolic link, FIFO or device (`EINVAL`), which a rename would
+replace rather than write. A write that fails before the rename, on a full disk or a
+file-size limit, removes the stage and raises, the last whole record in place. The rename
+is the commit point: if the directory's flush fails after it, the error is raised and the
+new record is in place whole, but whether it survives a crash is uncertain; nothing is
+rolled back and no recovery copy is kept. Each
+Store's process imports the harness afresh, a few seconds against an evaluation's hour.
+
+`replay` reproduces or explains the AFR regression (protocol §9, Z1 and Z3) on the
+comparison inputs, apart from accuracy: it is labelled outcome-selected and gives no
+verdict. Given the Observed-Only input, the old- and corrected-rule releases completed from
+it, and the dumped fit inputs with the table `dryrun/587-refn/refit.py` printed of them
+(required: the refits are part of the evidence), it reports:
+- the refit of every dump against that table, to its 3 decimals (Z1); each mismatch, and
+  each dump or line missing from the other side, is written with both sides, an undefined
+  r as null, so a failed replay reports why;
+- the public completion with nothing hidden under each rule against that rule's release,
+  r and imputed count block for block, on the blocks whose imputed count differs between
+  the releases and the control blocks named (Z1, "18 + 3 blocks"; r moves on every block
+  of a rescaled Analysis), every expected pair present or named missing;
+- each Analysis's stored fills (`stored`): the cells each completed release holds
+  imputed, read a window at a time through the Association Reader and compared by
+  canonical variant identity (CPRA), never by row or block, so a shifted axis or block
+  changes nothing: how many each holds, how many the corrected retained, lost and gained,
+  with the first 20 of each difference. A release not Reference-Completed, a layout other
+  than Dense or Hybrid, an absent Analysis, unjoinable keys, a key held twice or cells out
+  of variant order are refused. Each lost cell is attributed by its CPRA to the block
+  whose old-rule replay filled it, and each gained cell to the corrected rule's
+  (`attribution`); a cell no replayed block filled is `unassigned`, one two blocks filled
+  `ambiguous` (spec §12: agreeing fills of overlapping blocks are one stored cell), and one
+  a block that was not replayed could have filled `unexamined`, each counted and the first
+  20 named, and each block an ambiguous or unexamined cell could be owned by counted among
+  its `candidates`: no owner is chosen. Replay picks blocks by changed attempt counts, and
+  an overlapping block can share a lost cell with an unchanged count, so every block that
+  could fill a changed cell is first found (`plausible_holders`): each attempted block (a
+  `completion_quality` row with imputed attempts under either rule) that can fill a CPRA a
+  replayed block can, by the panel's own keys less ceded endpoints, and each attempted
+  block whose gate changed. Those not replayed are named (`unexamined_blocks`); they are
+  not replayed, so a cell they could fill is withheld from any owner. The replayed blocks
+  that can hold a cell no replay filled are its `possible` owners, whether the cell is
+  unassigned or, as an unreplayed block can also hold it, unexamined. A side whose replayed blocks filled
+  nothing leaves every cell of it unassigned. Beside the stream only the replayed
+  blocks' fill keys are held. The replayed fills a release does not hold imputed are
+  counted by rule and block (`not_held`: overwritten by a crossover's observation, or held
+  missing, spec §12);
+- the releases' own account per Analysis: blocks whose gate the corrected rule failed
+  (r under the gate, or none), admitted or unchanged (a block without r, or under the
+  gate, under both rules is unchanged); of the failed, those to which stored losses are
+  attributed (`lost`, with `lost_cells` by block) and, apart, those that lost no stored
+  fill (`zero_loss`: no old fill, or only attempts a crossover overwrote, and no unmatched
+  lost cell it could hold); the candidates of an ambiguous or unexamined loss and the
+  possible owners of an unassigned one (`unresolved`, never `zero_loss`); whether every
+  loss is attributed (`loss_complete`, with `unattributed`: the unassigned, ambiguous and
+  unexamined counts, candidates, possible owners and examples); a stored loss on a block whose gate did not fail (`lost_elsewhere`); the
+  blocks to which stored gains are attributed (`gained`) and, apart, openings that gained
+  nothing (`zero_gain`), with `gain_unresolved` and `gain_complete` likewise; the
+  blocks whose count changed with the attempts there under each rule, and in all
+  (`attempts`, `attempted`: `completion_quality` counts attempts, which a Hybrid crossover
+  can overwrite with an observation, spec §12, so they are a diagnostic, never read as
+  fills held); its replayed r by rule and block beside its reference N under each rule,
+  and whether each replayed pair's codes rose, fell, stayed, had no fills or filled other
+  targets, compared target by target;
+- whether the regression is reproduced (`reproduction`), bound to what the comparison
+  observed (`PROTOCOL_595.regression`), each part named: every expected pair agrees; the
+  21 dumps refit to the table, each at both reference Ns to the r replayed on its own
+  block under the rule of that N; GCST90239668's stored losses are attributed to exactly
+  18 blocks whose gate failed, 3 of them without r, none to another block, and every lost
+  or gained cell to one replayed block (`fills_attributed`: none unassigned, ambiguous or
+  unexamined); with a loss unattributed neither
+  the block count nor its undefined subset is judged, and with a gain unattributed no
+  absence of gains is;
+  it gained fills on no block (a gate opening without a fill is not a gain); its stored
+  fills lost exactly 19,783 cells and gained none, so every other is retained
+  (`fills_lost`, `no_fill_gained`). A block whose attempts changed only as a crossover
+  overwrote them is not a lost block, whatever its attempt counts; GCST90239674
+  changed no attempt count and kept the same stored fills (`control_fills_kept`); and on
+  3 control blocks the Analysis's codes rose and the control's
+  stayed identical (protocol §9). Which blocks and dumps those are is an owner-approved
+  `BlockInventory`'s: `PROTOCOL_595`'s is `AFR_INVENTORY`, approved by the owner on
+  21 Dec 2026 (opengwas/opengwasdb#595, comment 7905813112). It was transcribed read-only
+  from `dryrun/587-refn`'s artefacts, not from its report: the 18 blocks whose imputed
+  count went from more than 0 to 0 in the two completed releases' `completion_quality`
+  (no other count changed), the 3 of them without r under the corrected rule
+  (`16/24344311-26119504`, `20/12037214-13707828`, `6/135614756-138017959`), the 3 control
+  blocks (`1/102190802-103548953`, `1/103548953-105886179`, `1/105886179-109703087`), and
+  the 21 dumps and rows of `refit.txt`, each named for its block. A protocol without an
+  inventory reports a replay matching every count `unverified`, never reproduced; none is
+  inferred from its inputs.
+  Any other change is never reproduced;
+- holdouts of the Analysis on the blocks that lost its stored fills (`lost`), rejected and
+  undefined-r apart, by rule and scheme, with fill coverage and the accuracy of what was
+  filled (Z3); a gate change that lost no stored fill, a crossover-only block included, is
+  not among them. Z3 runs only on a complete loss population: with a loss unassigned,
+  ambiguous or unexamined it is withheld (`withheld`), no block read, and the unresolved
+  blocks, counts, candidates, possible owners and examples are reported in its place.
+
+`replay-inputs` records the inputs unapproved, at a committed revision, and refuses inputs
+other than the frozen regression's (its Analysis, control, 3 control blocks, the
+inventory's, reference Ns 29,612 and 99,432, scales 1, 3 and 10,
+each in that order, the order of the refit table's columns):
+the paths, the Analysis, controls and control
+blocks, and the content of the release, the byte genome,
+both completed releases, each probe dump and the refit table, with the panel's digest.
+`replay` reads that record only under its sha256, once the owner has marked it approved,
+and refuses it if any input has changed since. It has run only on synthetic stand-ins (a
+fit whose r follows the scale of z~), whose two-block panel has no control block, so the
+synthetic round trip is never called reproduced; on the real AFR inputs it needs the
+owner's approval, as the evaluation does. The synthetic panel's second block holds only a
+crossover target, so its one attempt is lost while no stored fill is: it is `zero_loss`,
+outside the undefined subset and Z3, and its attempt is `not_held`. Its two blocks share
+no fillable CPRA, so none is left unexamined and Z3 runs; overlapping blocks are tested
+on fills merged by production's own merger (`apply_fill_batch`). Z2, the z-scale breadth
+on R, stays `zscale`.
+
+**Order.** The inventory is part of the code, so it was committed before any `plan` or
+`replay-inputs` is run: both bind the engine revision, and a later commit makes every
+plan or inputs record drawn before it invalid (`load_plan`, `read_replay`).
+
+**Approval.** `approved` is set by hand, in a plan on each Store and in replay inputs on
+`replay_inputs`, and only together with an `approval` beside it naming the owner's
+approval comment (for example `opengwas/opengwasdb#595, comment <id>`): at a plan's top
+level, and in `replay_inputs`. The record's sha256 is then taken again. Each result
+records that reference beside the sha256 it ran under (`plan_approval`, `inputs_approval`;
+null where none was given).
+
+**Usage**, once the owner has approved the inputs (`stores.json` gives each Store's
+`label`, `root`, `ld_dir` and `byte_genome`):
+
+```bash
+H=benchmarks/benchmark_completion_calibration_variable_n.py
+pixi run -e dev python $H plan --stores stores.json --workers 16 --out plan.json  # unapproved draft
+pixi run -e dev python $H evaluate --workers 16 --plan plan.json --plan-sha256 <sha256> --out result.json
+pixi run -e dev python $H zscale --workers 16 --plan plan.json --plan-sha256 <sha256> --out zscale.json
+pixi run -e dev python $H replay-inputs --store afr.json --analysis GCST90239668 \
+  --control GCST90239674 --completed old=<base release> --completed corrected=<new release> \
+  --block <control block> --probe <dumps> --refit refit.txt --reference-n 29612,99432 \
+  --weight-n 29612 --out replay-inputs.json  # unapproved draft
+pixi run -e dev python $H replay --inputs replay-inputs.json --inputs-sha256 <sha256> \
+  --out replay.json
+```
+
+It has been run only on the synthetic fixtures of `tests/test_completion_calibration.py`.
+
+---
+
 ### `benchmark_completion_calibration.py` (#579)
 
 Calibrates Reference Completion on the Pan-UKB EUR panel against the fit size. On real
@@ -1274,6 +1700,865 @@ pixi run -e report quarto render docs/benchmark-output/opengwasdb_579_completion
 A Store root without a checkpoint's `cpra-panel/` stops the run. The checkpoint is a
 completion's working state and is deleted when that completion publishes, so the run
 reproduces only while one exists.
+
+---
+
+### `benchmark_hybrid_finalisation.py` (#591)
+
+Where a Hybrid completion spends its time after the LD blocks, on bounded worlds that need
+no production data, and the baseline #592-#594 are held to.
+
+**The worlds.** `_hybrid_world.py` writes each world (a Byte Genome, a dbSNP table, a
+panel keyed on read, GWAS-VCFs) and builds its Observed-Only Hybrid with the package's own
+extraction and `build_hybrid_from_vcf_manifest`. A world holds Overflow observations
+crossing onto fills, onto failed and onto skipped cells, an Analysis left Observed-Only by
+name, code-range exceptions, Analyses whose N varies (the narrow `n` grid), off-panel
+controls and enough backbone rows for six 100,000-row shards. `sparse` and `dense` put the
+blocks across every row shard or inside the first, which also changes every site's values
+and which blocks the fit fills; `no-crossover` leaves the crossover sites off the panel,
+which changes every block's LD problem. Each world is its own workload: the control shows
+the path with no crossovers, and a crossover cost is never a difference between worlds.
+A world's inputs are byte-identical wherever it is built (`inputs_sha256`); a world is
+reused only after every file is read again and found as recorded. The variant reference
+the world extracts is not an input, but its digest is in the built Store's manifest:
+`extract-variant-reference` stamps each of its two gzip members with the wall clock, so
+for each frozen world the generator writes the frozen members' mtimes into it after
+extraction, and stops unless the file is then the frozen one byte for byte, its digest
+the frozen manifest's (#592; any other change is refused, and the extractor is
+unchanged). The GWAS-VCFs are written by the world's own writer, not `tests/pass2_fixtures.write_vcf`: that writer sits
+in the test tree (beside pytest and `extraction_fixtures`), which a benchmark does not
+import, and takes ES where the world writes ES from z.
+
+**What is measured.** Each completion runs `complete_hybrid_store`, unchanged, in a fresh
+interpreter with BLAS at one thread. The harness wraps the completion's own functions for
+the run and charges each exclusively along its call path, so the phases partition the
+wall time: the Dense pass's axis, LD blocks, merge, band write, finalise and its Dense
+Top-Hit build; Overflow and prior-state reads; mapping and crossover selection; encoding;
+each plane's `write_shard_cells`; side tables; the `n` grid; records; the Dense Top-Hit
+build after the fold, the Overflow's, the hit counts and the Variant Index; the Overflow
+rebuild. Each phase records wall and CPU time, the workers' CPU, `/proc/self/io`, the
+workers' block I/O, the Store's shard writes and their bytes (`count_shard_writes`) and
+the peak RSS of the process tree. Each run's headline figures are its total, its LD block
+time and throughput (imputing Analysis-block pairs a second), its combined finalisation
+(everything after the LD blocks, the Dense pass's band write and index included), its
+Dense index builds and its `analyses.tsv` writes.
+
+**#592's seam** was `store.arrays.write_shard_cells`, which grouped a plane's cells by
+shard with one comparison of every coordinate per touched shard, plane by plane. Since
+#592 the fold partitions its cells once per placement (`store.shard_groups.ShardGroups.of`)
+and `store.arrays.write_shard_groups` reads each touched shard's band, patches it and writes
+it whole, for every plane of that placement. The harness times both, charged to the fold
+phase that calls them (a plane write, `se_exact` or the `n` grid), so no time moves between
+categories; it counts `partitions[<shape>/<shards>]` and `partition_groups[...]` per
+placement, `shard_groups[<plane>]` per plane, and the whole-shard writes and bytes per array
+from the Store's recorder. The baseline's `write_shard_cells[<plane>]` paths keep their
+category.
+
+**Partial and overlapping counters.** The recorder sees this process's writes only. At
+two workers the Dense pass runs in forked workers, so its shard writes and their bytes
+under `dense_pass.*` are partial (the sparse band write records 48 writes at one worker and
+18 at two); nothing infers the missing ones. `/proc/self/io` adds each reaped worker's I/O
+to the parent's, so `rchar`, `wchar`, `read_bytes` and `write_bytes` already hold
+`worker_read_bytes` and `worker_write_bytes`, charged to the phase that reaped the worker:
+never add the two. `cpu_s` is the parent's alone, `worker_cpu_s` the reaped workers'. Every
+record states this per field under `scope`.
+
+**The reference.** Each completion's release is judged in its own invocation, then
+deleted. `validate` and `check-observed-view` must pass; every probe must hold the literal
+answer worked from the world's formulas: a fill (its score a code, its effective N the
+reference N times it, its SE ADR 0116's `s / sqrt(2p(1 - p) N r)` with `s` worked from its
+block's tags, its EAF the panel's), the crossovers in a filled block, on a
+floor-skipped cell and in a failed block, a crossover carrying a stored N beside a fill
+with the fallback N, an exception's exact z and SE, an excluded Analysis's crossover and
+its missing target, the off-panel control and an observed tag. The rest is recorded
+decoded (ADR 0080): each array's metadata and decoded values, the `.npy` tables,
+`analyses.tsv`'s rows, `variants.tsv.gz`'s text, the ordered `completion_quality` rows
+(`ReleaseIndex`), both manifests but for `created_at`, each Analysis's Top-Hit Counts.
+Every run's reference must pass alone and equal every other's. A probe's record must be
+complete, and is judged again from the cell it recorded, so an empty record or a record
+whose own verdict is wrong is refused.
+
+**The budget** is enforced while each invocation (world setup, completion, reference)
+runs: the parent samples the process tree's RSS every 5 ms and the invocation's directory
+every 0.25 s (`TMPDIR` inside it), and kills the process group past 4 GiB RSS, 4 GiB
+scratch or 300 s, then holds the samplers' last readings and the whole wall time to the
+budget again once the child has exited. A sampler still running after its block is
+refused, and a scratch directory that cannot be listed is an error, never zero bytes (a
+temporary tree that vanished holds none). A peak shorter than its interval can be missed,
+so the recorded peaks are lower bounds beside their sample counts. Tree RSS counts a page two forks share in
+each, so it can overstate memory, never understate it. Linux only: `/proc/<pid>/statm`,
+`/proc/<pid>/task/<pid>/children`, `/proc/self/io` and `/proc/meminfo`, checked first.
+
+**Retention.** `run` refuses an `--out` or `--logs` that exists and writes each run under a
+new `WORK/runs/<stamp>`; each release is deleted after its reference
+(`--keep-releases` keeps them). Each invocation's log and result stay under `--logs`.
+The record holds the run's argv and a `replay` command with its paths as placeholders.
+
+**Checking a baseline.** `check` (the default) holds the committed record to the SHA-256
+of the 18 runs' record as `run` wrote it, pinned in the harness (`FROZEN_RAW_SHA256`,
+`e1f19e57…0c15d`, verified against the archived per-run records by both reviews of
+17 Dec): it refuses the record unless, without `scope` and `annotation`, it hashes to that
+digest, its annotation names it, and its `scope` is the harness's, criteria included.
+`check --fresh` holds a new run's record to that verified one: the ruling's protocol
+(`sparse`, `dense` and `no-crossover`, 1 and 2 workers, 3 repetitions, each once), the
+same world inputs, each world's reference equal object for object (every probe's every
+field, the ordered quality rows, Top-Hit Counts, both validators' full verdicts, arrays,
+tables and manifests), each run giving that answer and the same completion result. Both
+also refuse what a record's own evidence cannot carry: NaN or Infinity, a resource
+reading that is negative or missing, no samples, a peak past the budget, an invocation
+without its start or end load, a completion's own sampled RSS that is no whole reading of
+its phases inside the budget, a findings list that is not an explicit list, a worker count
+or repetition that is not a whole number, a digest that is not hex, an `argv` the
+harness's own parser refuses or whose worlds, worker counts and repetitions are not the
+protocol's and the record's, a `replay` that is not its `argv`'s, a probe whose reader
+fields are not valid values, a derived figure that is not its phases'. Passing `check
+--fresh` accepts no performance: it says the answers and evidence are a replay, nothing
+about cost. A record's own digests
+authenticate nothing. `run` holds each known world's reference to the frozen one before
+it reports a run without problems. The `tiny` world is a smoke of `run` only: `check`
+refuses its record, which is not the protocol. Neither command approves performance.
+
+**What the probes can and cannot tell.** A fill's score code and z are the fit's output,
+pinned from the verified baseline; its SE and effective N follow from them by ADR 0116.
+Every Analysis of these worlds has a reference N equal to its declared 20,000, so the
+probes cannot tell the largest-stored-N rule from the declared N; #596 holds distinct
+values.
+
+**Comparing a candidate (#592).** `compare CANDIDATE --out REPORT` holds a fresh record to
+the frozen baseline and writes what it finds; it approves no speedup. It **refuses** when
+the baseline is not the frozen record, when the candidate is no replay of it (every check
+of `check --fresh`, which also refuses a zero wall time or tree RSS, and a run's reference
+record holding anything beside its findings, time and invocation, or a time outside its
+invocation's), when the two are not matched (host, CPU count and memory throughout,
+thread settings, budget, sampling, worker counts, repetitions, and each world built afresh
+or reused alike), and repetition by repetition: when it writes other fold arrays than the
+baseline wrote (one missing, the `n` grid's included, is refused) or any more often than
+the baseline's most for that array, judged array by array and never as a sum; when its
+partition evidence is not exactly one whole `partitions[...]` and `partition_groups[...]`
+counter for each placement its fold arrays have, as the verified reference records their
+shape and shard, one partition each, touching the shards each of its arrays wrote, with
+one `shard_groups[...]` counter per fold array equal to its writes and written shards and
+the cells partitioned counted; and when any category the baseline timed is missing or
+timed at no time, or one it did not time appears. It calls a comparison **inconclusive**
+when a median start or end load is more than twice or less than half the baseline's (the
+ratio #591's first comparison applied), and lists every **regression**, a category, the
+total or the combined finalisation whose median is slower by more than the greater of 10%
+and 0.3 s, whatever else it finds. It reports medians and ranges of time, I/O (the run's
+and the fold's) and each invocation's peak RSS and scratch, before and after, per world
+and worker count.
+
+**#592's measurement.** `opengwasdb_592_hybrid_finalisation_candidate.json` is the
+protocol run at 3118273f, every world built afresh, and
+`opengwasdb_592_hybrid_finalisation_comparison.json` is `compare`'s report on it (both in
+`docs/benchmark-output/`). All 18 runs reproduce the frozen references; nothing is refused
+or inconclusive. Each crossover repetition partitions once per placement (two placements)
+and writes each fold array exactly as often as the baseline's most: 6 times per array on
+`sparse`, once on `dense`. The fold's shard-write bytes are equal, run for run (1,514,017
+on `sparse`, 1,269,678 on `dense`); peak tree RSS (1.04-1.13 GiB at one worker, 2.22-2.51
+at two, before and after) and peak scratch (72.9-73.4 MiB) are comparable, not
+equal. `compare` lists seven regressions, all at one worker:
+
+| World | Figure | Baseline median (s) | Candidate median (s) |
+|---|---|---|---|
+| sparse | total | 138.473 | 152.886 |
+| sparse | `dense_pass.ld_blocks` | 89.655 | 104.639 |
+| dense | total | 138.943 | 157.071 |
+| dense | `dense_pass.ld_blocks` | 89.622 | 104.398 |
+| dense | `dense_pass.other` | 4.673 | 5.158 |
+| dense | `indexing.variant_index` | 1.700 | 2.061 |
+| no-crossover | `dense_pass.ld_blocks` | 88.212 | 100.271 |
+
+Their cause is not established. The product code those phases run is the base's (the
+changed write path runs only in the crossover fold), but the harness around them is not:
+#592 changed `_rss.py` (one statm reader for both samplers) and the instrumentation. The
+`no-crossover` world, which never folds, slowed alike; CPU time in those phases rose more
+than wall time (`ld_blocks` 95 to 123 CPU s at one worker); and the supervisor's RSS
+sampler took 133 readings a second where the baseline's took 184. These are correlations
+from one unpaired run each side, hours apart, not a measured cause; start and end loads
+were within the ratio `compare` accepts. Within the fold, the `n` grid's write rose from
+0.05 to 0.25 s on `sparse` (0.03 to 0.06 s on `dense`), the same bytes now written as six
+whole-shard writes, below the 0.3 s floor; partitioning took about 2 ms a placement. The
+combined finalisation went from 42.0 to 38.8 s on `sparse` at one worker and from 32.3 to
+34.8 s at two, both inside the threshold. #592 has no speed target and claims none;
+proving an improvement is #593's.
+
+**#592's final measurement.** After the review fixes, the protocol ran once more from a
+clean, read-only checkout of f29c5bea, every world built afresh
+(`opengwasdb_592_hybrid_finalisation_final_candidate.json`, `compare`'s report
+`opengwasdb_592_hybrid_finalisation_final_comparison.json`; 02:00-02:57 UTC on 18 Dec). All
+18 runs reproduce the frozen references, and nothing is refused: every crossover
+repetition partitions once per placement, writes each of the five fold arrays exactly as
+often as the baseline's most (6 on `sparse`, 1 on `dense`), and writes the same fold
+shard-write bytes run for run; peak tree RSS and scratch are comparable. Three
+comparisons are **inconclusive** by load: `dense` at one worker (median start load 18.9
+against 9.3, end 28.1 against 9.5) and `no-crossover` at two (median end load 6.0 against
+12.3); `compare` says to rerun them paired, and that rerun has not been made. Five
+regressions are listed; their causes are not established:
+
+| World, workers | Figure | Baseline median (s) | Candidate median, range (s) |
+|---|---|---|---|
+| sparse, 1 | total | 138.473 | 158.355 (116.0-161.1) |
+| sparse, 1 | `dense_pass.ld_blocks` | 89.655 | 104.720 (80.2-108.3) |
+| dense, 1 | `indexing.dense_after_fold` | 5.531 | 6.117 (5.78-6.15) |
+| dense, 2 | `dense_pass.band_write` | 6.020 | 7.188 (4.15-26.15) |
+| no-crossover, 1 | `dense_pass.ld_blocks` | 88.212 | 100.980 (100.3-102.0) |
+
+The `n` grid's write is again 0.05 to 0.24 s on `sparse` and 0.03 to 0.06 s on `dense`.
+
+**#593: the crossovers in the Dense output.** Since #593 the Hybrid hands the Dense pass
+its crossovers, placed on the completed axis before any LD block runs, and each band write
+writes its crossovers' cells in its one write of each shard; the pass then builds the
+Dense Top-Hit Index and counts once, from the final cells. There is no fold: no
+prior-state read, no plane rewrite, no `n` grid rewrite, no second index build. The
+harness times the placement (`crossover_placement`, inside the Dense pass, so
+`dense_pass.other`), the band's crossover write (`crossover_write`,
+`dense_pass.band_write`) and the Hybrid's check of what was written (`crossover_check`,
+`records`); the fold's labels are kept (`RETIRED`) only to summarise the baseline's and
+#592's runs. Each band worker now records its own shard writes (`worker_bands`,
+`worker_shard_writes`) and the run reports every Dense grid's whole-run writes and distinct
+shards, the parent's and the workers' together (`shard_keys_written`; a band whose worker
+recorded nothing is listed in `unrecorded_bands`), so at two workers the writes are no
+longer partial. `crossovers_written` counts the cells the band writes wrote.
+
+**Comparing a #593 candidate.** `compare CANDIDATE --out REPORT --ticket 593` holds a fresh
+record to the frozen baseline. It **refuses** what `compare` refuses for a replay (every
+check of `check --fresh`, matched host and configuration, cache protocol), and each run
+that does not build the Dense Top-Hit Index exactly once; that does not write each shard
+of each Dense grid exactly once over the whole run, workers included, as the verified
+reference's shape and shard give them (z, SE, EAF, `r2_pred` and the `n` grid: six each;
+an `n` grid missing or short is a missing N); that at two workers records no band worker,
+or names a band whose worker recorded nothing; that wrote other than the 73,728
+crossovers the baseline folded (0 for the control); or that lacks a timed category the
+baseline timed, other than those #593 moved into the band write or removed
+(`MOVED_593`: plane writes, `n` grid, side tables, encoding, the after-fold index). It
+reports #593's **criterion** per crossover world and worker count: the median combined
+finalisation at least 10% below the baseline's (sparse 41.96 / 32.34 s, dense 40.65 /
+31.95 s at 1 / 2 workers), the work moved into the band write counted since the band
+write is inside the combined figure. A criterion is **missed** where an upstream phase
+(`dense_pass.axis`, `dense_pass.ld_blocks`) regressed, since work moved there would leave
+the combined figure, wherever the comparison is refused, and where that world and worker
+count is inconclusive by load. It
+lists every regression, as `compare` does, and costs before and after. Counter controls
+in `test_hybrid_finalisation_benchmark.py` show each refusal: an extra build, an extra
+write in the parent or a worker, a missing or short `n` grid, dropped worker evidence, a
+dropped crossover, a missing timing, mismatched inputs or host; work shifted upstream;
+an inconclusive load.
+
+**Whose bytes and whose clocks.** A cost report (`COST_SCOPE`) gives the shard write bytes
+of the parent (`shard_write_bytes_parent`: at two workers none of the band workers'), of the
+band workers (`shard_write_bytes_workers`, from each worker's own record; 0 at one worker)
+and their total apart. The frozen baseline's workers recorded nothing, so its two-worker
+workers' bytes and total are reported **unavailable**, never inferred. Each forked band
+worker also records its own wall and CPU time and the wrapped phases it ran (its
+`crossover_write`), reported as `worker_time_s`: the workers run at once, inside the
+parent's band write, so these overlap each other and the parent's elapsed time and are
+never added to it. The `/proc/self/io` counters (`rchar`, `wchar`, `read_bytes`,
+`write_bytes`) already include every reaped worker's.
+
+**A paired rerun.** `paired MANIFEST --out REPORT` judges a rerun of the #591 baseline's
+own code (9b4a1129) and a candidate's, run in turn: each world, worker count and repetition
+once on each side, adjacent, the side run first alternating. Where the package imported is
+the baseline's fold, the harness wraps it as the baseline's harness did, under the labels
+`RETIRED` keeps (`LEGACY_WRAPPED`, `instrumentation`), and records the band workers' writes
+and timers on both sides alike; a package with some of each code is refused. Each slot's
+`run` record must give the frozen answers and inputs, its code the side's
+(`instrumented_code` 591 or 593) and one package fingerprint a side. The report gives, per
+world and worker count, the medians and ranges of the total, the LD blocks and the combined
+finalisation on each side and the candidate's paired differences, costs, regressions,
+inconclusive loads and #593's criterion against the paired baseline. It is a timing
+diagnostic only: the frozen record stays the frozen reference and `compare --ticket 593`
+the frozen gate (`PAIRED_SCOPE`).
+
+**#593's measurement.** `opengwasdb_593_hybrid_finalisation_candidate.json` is the protocol
+run from a clean, read-only archive of 5bff6e8f, every world built afresh (23:57-00:55 UTC,
+18-19 Dec, load 4.7-9.5 at the starts), and
+`opengwasdb_593_hybrid_finalisation_comparison.json` is `compare --ticket 593`'s report on
+it (the per-world inconclusive rule as committed beside it; the measured code is
+5bff6e8f's). All 18 runs reproduce the frozen references and `check --fresh` passes;
+nothing is refused: every run built the Dense Top-Hit Index once, wrote each shard of z,
+SE, EAF, `r2_pred` and the `n` grid once (six each, the band workers' three bands recorded
+at two workers, none unrecorded) and wrote 73,728 crossovers in each crossover world.
+**The criterion is met at one of four**: dense at two workers. No speedup is accepted for
+the other three:
+
+| World, workers | Baseline median (s) | Target (s) | #593 median, range (s) | Reduction | Verdict |
+|---|---|---|---|---|---|
+| sparse, 1 | 41.96 | 37.76 | 37.10 (28.55-37.53) | 11.6% | missed: inconclusive (end load 6.8 against 13.9), and `dense_pass.ld_blocks` regressed |
+| sparse, 2 | 32.34 | 29.10 | 29.68 (26.04-29.69) | 8.2% | missed |
+| dense, 1 | 40.65 | 36.59 | 36.20 (34.29-36.66) | 10.9% | missed: `dense_pass.ld_blocks` regressed (89.6 to 107.4 s) |
+| dense, 2 | 31.95 | 28.76 | 27.04 (26.28-28.64) | 15.4% | met |
+
+The categories #593 removed or moved are gone (their baseline medians sum to 6.0-6.9 s at
+one worker and 4.0-4.7 s at two, the after-fold index most of it); what replaced them costs
+about 0.17 s: the placement 0.05 s,
+the band's crossover write 0.1 s at one worker, the check 0.016 s. The rest of the
+combined figure ran slower than the baseline in most phases, as in #592's final run. Nine
+regressions are listed; their causes are not established: `dense_pass.ld_blocks` at one
+worker on all three worlds (88-90 s to 101-107 s; the code is unchanged, and the
+`no-crossover` control, which writes no crossover, slowed alike), the total on sparse at
+one worker (138.5 to 152.4 s), `dense_pass.index` on sparse at both worker counts and on
+dense at two (by 0.3-0.8 s), and `indexing.variant_index` on sparse at two and dense at
+one (by 0.3-0.4 s). LD throughput was 13.9-14.7 imputing pairs a second at one worker
+(baseline 16.6-16.9) and 35.2-36.2 at two (34.6-36.8). At one worker, where every shard
+write is the parent's, the run's shard-write bytes fell by 0.90-1.12 MiB (sparse 3.83 to
+2.72 MiB, dense 3.47 to 2.57 MiB). At two workers the candidate's run wrote 2.72 MiB
+(sparse) and 2.57 MiB (dense): the parent 2.13 / 2.07 MiB and the band workers 0.59 /
+0.49 MiB. The baseline's workers recorded nothing, so its two-worker total is
+unavailable and no two-worker reduction is claimed. An earlier version of this paragraph
+and of the comparison file compared parent-only bytes at two workers; the comparison
+file is now `compare --ticket 593` re-derived from the same archived runs, with the bytes
+apart. `write_bytes` (worker-inclusive) fell by 1.4-1.7 MiB; the control's are
+unchanged. Peak tree RSS rose by 0.06-0.08 GiB at one worker (sparse 1.11 to 1.19 GiB)
+and 0.15-0.22 GiB at two (sparse 2.50 to 2.65 GiB): the Hybrid now reads its Overflow
+before the Dense pass and holds it through it, and each forked band worker's RSS counts
+those pages again. Peak scratch is unchanged (72.9-73.4 MiB). The longest invocation took
+159 s.
+
+**#593's paired rerun.** `opengwasdb_593_hybrid_finalisation_paired.json` is `paired`'s
+report on a rerun of the #591 baseline's own code (a read-only archive of 9b4a1129, its
+package fingerprint the frozen record's) and of 6c92e17e, both under 6c92e17e's harness:
+three repetitions of each world at one and two workers, each slot's two runs adjacent, the
+side run first alternating (14:16-16:12 UTC, 19 Dec, load 5.1-70.2 at the starts, median
+10.7; every world built fresh by its first run). All 36 runs reproduce the frozen answers;
+nothing is refused. It is a timing diagnostic, not the frozen gate. Medians, ranges in
+brackets, seconds:
+
+| World, workers | Total: baseline / #593 | LD blocks: baseline / #593 | Combined finalisation: baseline / #593 | Reduction | Verdict |
+|---|---|---|---|---|---|
+| sparse, 1 | 160.5 (153.4-164.2) / 148.4 (144.5-156.9) | 108.1 (103.0-109.5) / 106.6 (105.0-110.1) | 43.06 (40.68-45.98) / 36.17 (28.19-38.19) | 16.0% | met |
+| sparse, 2 | 78.8 (62.1-85.9) / 78.3 (68.6-81.4) | 42.2 (29.5-42.6) / 41.6 (38.8-42.8) | 27.59 (26.38-35.84) / 28.40 (20.67-29.46) | -2.9% | missed; `dense_pass.axis` regressed |
+| dense, 1 | 151.6 (149.5-159.0) / 139.9 (95.9-149.9) | 108.8 (99.6-109.7) / 102.8 (66.4-104.4) | 40.14 (34.08-42.26) / 28.25 (22.11-36.23) | 29.6% | inconclusive: start load 20.5 against 8.9 |
+| dense, 2 | 77.8 (75.3-85.1) / 78.7 (78.4-79.6) | 40.0 (39.9-42.6) / 42.7 (40.0-42.8) | 31.69 (26.46-33.89) / 27.98 (26.67-29.26) | 11.7% | met |
+| no-crossover, 1 | 143.9 (133.5-146.8) / 146.4 (137.5-148.9) | 98.8 (98.4-101.4) / 101.4 (96.0-102.3) | 36.61 (25.46-37.58) / 36.48 (33.05-37.74) | control | |
+| no-crossover, 2 | 76.1 (55.5-79.5) / 72.1 (65.2-79.9) | 39.6 (26.1-42.4) / 37.8 (34.1-41.5) | 27.03 (22.37-28.10) / 28.20 (26.26-29.35) | control | |
+
+**Met at two of four, missed at one, one inconclusive**; no speedup is accepted from it.
+Eight regressions are listed, none of them in the LD blocks; their causes are not
+established: on sparse at two workers `dense_pass.axis` (7.44 to 9.15 s),
+`dense_pass.index` (2.43 to 3.11 s), `dense_pass.other` (3.87 to 4.64 s) and
+`indexing.variant_index` (1.04 to 2.14 s), which did not regress on dense at two; on
+the control `dense_pass.other` and `shared_tables` at one worker and
+`dense_pass.band_write` and `overflow_rebuild` at two. The one-worker LD regression of the
+unpaired run is not reproduced paired: the baseline's own code took 98.4-109.7 s here
+against the frozen record's 88-90 s, the paired LD differences are -1.5, -6.9 and +0.9 s at
+one worker, and imputing pairs a second were 13.6-15.1 (baseline) and 13.5-22.4 (#593).
+Each run built the Dense Top-Hit Index once (twice for the baseline's crossover worlds).
+Shard-write bytes, workers included: sparse 3.83 to 2.72 MiB and dense 3.47 to 2.57 MiB at
+both worker counts (at two, the baseline's workers 0.53 / 0.49 MiB, #593's 0.59 / 0.49);
+the control's are unchanged. Overlapping band-worker wall time, summed over bands, was
+9.0 s against 11.1 s (sparse), 9.7 against 9.9 (dense) and 9.7 against 7.2 (control). Peak
+tree RSS rose by 0.04-0.08 GiB at one worker and 0.04-0.22 GiB at two (largest 2.69 GiB);
+peak scratch at most 97 MiB; the longest invocation 169 s.
+
+**#593's bounded Overflow pass** (20 Dec). A Hybrid completion now decodes its Overflow
+once, in windows: the largest stored N, and a legacy source's (no recorded floors)
+Overflow MAF floors, are taken in that decode, and the decoded columns and placed
+crossovers go to files under the staged release (`.overflow-scratch`, about 24 bytes an
+association and 24 a crossover) rather than staying in memory through the LD fit. The files
+are read a window at a time and never held mapped (`FileColumn`; #593 review): a gather maps
+a file only for itself and releases its pages a run of 4,096 positions at a time, so none
+of their pages is resident as the fit starts, where a mapping kept would have left all of
+them (24 MiB for 1,048,576 associations, 96 MiB for 4,194,304). The scratch must be removed
+before the staging is published: a file that cannot be removed fails the completion, and a
+completion that already failed keeps its own error. `counting_source_reads(source)`
+counts a source's cells read by component (`overflow`, `dense`, root), plane and phase
+(`READ_PHASES`); the tests hold a modern and a legacy source to one Overflow decode, and
+the Dense grid floor pass to legacy sources only. A diagnostic run of 6f43c7e1 (one
+repetition, every world at one and two workers, BLAS at one thread, load 14-43; not a
+protocol run and not compared) reproduced every frozen reference at both worker counts,
+peak tree RSS at most 2.65 GiB, scratch at most 77 MiB, the longest invocation 158 s.
+Its source reads on sparse at two workers: each Overflow association plane once in the
+decode (`variant_index` twice inside the Store Reader's decode), the Overflow's per-variant
+`eaf_baseline` once more for the shared tables, and the Dense `n` grid once for its largest
+N (5,990,688 cells). The 18-run comparison is left to a quiet slot.
+
+**One opening of the source per inline LD pass** (#593). At one worker a single process
+runs every LD block in turn, and each block used to open the source's release twice, its
+arrays and its Dense grid reader again, re-reading the release's metadata each time. The
+pass now opens them once for all its blocks (`_OpenedSource`); each block still opens and
+closes the variant axis it matches its rows on, since an axis kept for the pass left
+97–100% of its key sidecars' pages resident by the pass's end, a cost that grows with the
+source's variants. A pool's workers each open their own per block, as before. On the
+diagnostic sparse world (48 blocks, one worker, no sampler, two alternated runs each):
+block setup 15.3–15.5 s → 6.7 s, the LD step 84.0–85.2 s → 74.1–74.8 s, source openings 96
+→ 1 and grid readers 48 → 1, the pass's RSS growth unchanged (+3 to +14 MiB); under the
+harness's current phase sampler on both sides, 8 blocks took 17.4 and 19.3 s → 15.4 and
+15.7 s. The axis opening left (about 5 s over the 48 blocks, mostly the reader's
+release-level metadata checks) is the reader's and is not changed here. The one-worker
+LD rise against the frozen record is the harness's sampler, not the code; measured apart,
+it is unchanged by this.
+
+**The eliminated pre-pass, charged back** (#593 review). The frozen code (9b4a1129) read
+the Overflow's `n` plane, and its floors, before its Dense pass, inside `dense_pass.other`,
+which the combined finalisation counts; #593 eliminated that pass, and may take no credit
+for it. `prepass --work WORK --frozen-tree ARCHIVE --out PREPASS --logs LOGS` times the
+frozen code's own pre-pass (`_overflow_floors`, then `sequence_largest_sample_sizes`) on
+each crossover world a `run` generated under `WORK`, five times by default, each world in
+one bounded invocation that sees only the archive's `opengwasdb`, refused unless its
+fingerprint is the frozen record's. `charged COMPARISON --prepass PREPASS --out REPORT`
+adds each world's worst duration to the candidate's median and holds it to the
+comparison's own target, naming any criterion met only on the pre-pass's credit; it
+changes no workload, comparator or record, and approves no speedup by itself. On the
+diagnostic worlds (75,264 Overflow associations, 11 Analyses holding N) the worst was
+0.044 s (sparse) and 0.045 s (dense); charged back on the committed #593 comparison it
+changed no verdict (dense at two workers 27.04 + 0.05 s against 28.76 s).
+
+**#593's final measurement** (20 Dec). `opengwasdb_593_hybrid_finalisation_final_candidate.json`
+is the protocol run of **ad66f9fc**, taken from a clean, read-only archive with every world built
+afresh (04:48–05:44 UTC; load 9.1–22.1 at the completion starts). Its package fingerprint
+(`52862118…`) is ad66f9fc's. Beside it are three reports:
+
+- `…_final_comparison.json`: `compare --ticket 593`'s report on the run.
+- `…_final_prepass.json`: the frozen code's pre-pass, timed on the same worlds five times each.
+  The worst time was 0.034 s on sparse and 0.026 s on dense.
+- `…_final_charged.json`: `charged`'s report, from the comparison and the pre-pass.
+
+The harness has not changed since ad66f9fc, and it re-derives both reports byte for byte from the
+archived record. The next commit, 243c102a, only moves the LD pass's task planning and inline
+opening into helpers. It was **not timed**, and its fingerprint differs.
+
+All 18 runs reproduce the frozen references, and `check --fresh` passes. Nothing is refused or
+inconclusive, and no upstream phase regressed. Every run did these things:
+
+- built the Dense Top-Hit Index exactly once;
+- wrote each shard of z, SE, EAF, `r2_pred` and the `n` grid once, six shards each (at two
+  workers, all three band workers' bands were recorded);
+- wrote 73,728 crossovers in each crossover world, and none in the control.
+
+**The criterion is met at all four**, and is still met with the pre-pass's worst time charged
+back:
+
+| World, workers | Baseline median (s) | Target (s) | ad66f9fc median, range (s) | Reduction | Pre-pass charged (s) |
+|---|---|---|---|---|---|
+| sparse, 1 | 41.960 | 37.764 | 30.159 (27.10–36.63) | 28.1% | 30.193 |
+| sparse, 2 | 32.338 | 29.104 | 27.561 (27.08–29.31) | 14.8% | 27.595 |
+| dense, 1 | 40.652 | 36.587 | 29.396 (25.00–30.70) | 27.7% | 29.422 |
+| dense, 2 | 31.950 | 28.755 | 24.994 (22.27–27.49) | 21.8% | 25.020 |
+
+**How much of the reduction the crossovers explain.** The control writes no crossovers, yet it
+also got faster. Its combined finalisation fell from 36.18 to 24.43 s at one worker and from
+29.51 to 26.76 s at two.
+
+- **At one worker,** the crossover worlds fell by 11.80 s (sparse) and 11.26 s (dense). The
+  control fell by 11.75 s. This comparison therefore cannot attribute the one-worker reduction
+  to the crossover work.
+- **At two workers,** the crossover worlds fell by 4.78 and 6.96 s, against the control's
+  2.76 s.
+
+Most of the control's one-worker fall is in two phases whose work it does as before: the band
+write (12.39 to 6.58 s) and the Dense index (5.40 to 3.29 s). At b17cdf14 the same two phases
+took 11.26 and 5.12 s. The cause is not established.
+
+What the record can attribute is the work itself:
+
+- The categories #593 removed had baseline medians of 6.88 / 4.69 s on sparse at one / two
+  workers, and 6.04 / 3.97 s on dense. These are the plane writes, side tables, `n` grid,
+  encoding and the after-fold index.
+- What replaced them took 0.08–0.11 s at the median: the placement (0.02 s), the band's
+  crossover write (0.04–0.05 s) and the check (0.02–0.04 s).
+
+**The one regression: one index build doing the second build's work.** It is
+`dense_pass.index` on sparse at one worker: 5.146 to 5.891 s median (5.45–6.32), above the
+0.515 s threshold. It stays listed.
+
+Comparing the same phase is not comparing the same work:
+
+- **The baseline's first build** indexed the cells before the fold: it read 1.09 MiB (logical)
+  and wrote 0.58 MiB.
+- **The baseline's after-fold build** indexed the final cells: 17.51 MiB read, 1.04 MiB written.
+- **#593's one build** reads 17.48 MiB and writes 1.04 MiB. That is the after-fold build's
+  work, with the crossover cells already present. Dense shows the same pattern: 1.02 and
+  7.23 MiB in the baseline's two builds, 7.20 MiB now.
+- **The control** reads 1.05 MiB in the baseline and 1.03 MiB now.
+- `read_bytes` is 0 throughout, so every read was served from the page cache.
+
+Compared like for like:
+
+- **Same work:** the after-fold build took 5.661 s against 5.891 s now, 0.23 s slower. That is
+  below the regression threshold.
+- **Both builds per run:** the baseline's two builds took 10.806 s at the median (6.74–11.31),
+  against 5.891 s for #593's one, 45.5% less. At the other three crossover worlds and worker
+  counts the saving is 45–57%.
+- **CPU:** 11.45 s for the baseline's two builds, against 7.58 s for the one.
+
+CPU exceeds wall time in every #593 index build, the control's included. This is consistent
+with the harness's process-tree sampler running in the same process: its CPU is charged to
+whichever phase is running (see the source-opening paragraph above). Phase CPU is therefore not comparable
+between the two harnesses.
+
+At b17cdf14 this phase took 5.247 s, under the threshold, and the Top-Hit code is the same in
+both commits. The difference between the two runs is host variability.
+
+**The whole path.** Medians, frozen baseline → ad66f9fc, with the range for ad66f9fc's totals:
+
+| World, workers | Total s | LD blocks s | LD pairs/s | Process CPU s (parent + workers) | Shard-write MiB | `write_bytes` MiB | Peak tree RSS GiB, complete (ad66f9fc reference) | Peak scratch MiB |
+|---|---|---|---|---|---|---|---|---|
+| sparse, 1 | 138.5 → 103.0 (97.4–142.2) | 89.7 → 64.0 | 16.6 → 23.3 | 146.3 → 121.7 | 3.83 → 2.72 | 77.3 → 79.0 | 1.13 → 1.17 (0.94) | 73.4 → 76.7 |
+| sparse, 2 | 82.1 → 78.0 (77.8–79.6) | 40.5 → 41.5 | 36.8 → 35.8 | 35.5 + 100.2 → 49.8 + 95.8 | n/a → 2.72 (workers 0.59) | 77.3 → 79.1 | 2.51 → 2.61 (0.94) | 73.4 → 76.7 |
+| dense, 1 | 138.9 → 129.8 (122.6–137.6) | 89.6 → 95.7 | 16.6 → 15.5 | 146.1 → 152.1 | 3.47 → 2.57 | 76.8 → 78.8 | 1.06 → 1.11 (0.90) | 73.2 → 76.5 |
+| dense, 2 | 84.0 → 75.1 (72.7–79.0) | 43.0 → 42.6 | 34.6 → 35.0 | 36.4 + 102.9 → 46.8 + 95.8 | n/a → 2.57 (workers 0.49) | 76.8 → 78.8 | 2.26 → 2.47 (0.91) | 73.2 → 76.5 |
+| no-crossover, 1 | 132.9 → 123.4 (120.3–124.0) | 88.2 → 90.3 | 16.9 → 16.5 | 141.6 → 143.9 | 1.79 → 1.79 | 75.6 → 77.4 | 1.12 → 1.17 (0.94) | 72.9 → 74.7 |
+| no-crossover, 2 | 79.4 → 76.3 (74.6–77.2) | 41.4 → 40.4 | 35.9 → 36.8 | 34.5 + 96.8 → 50.1 + 91.2 | n/a → 1.79 (workers 0.51) | 75.6 → 77.4 | 2.46 → 2.66 (0.94) | 73.0 → 74.7 |
+
+Notes on the columns:
+
+- **Total and LD.** Full completion, LD included, was 3.9–25.6% faster, but no speedup is
+  claimed from it.
+- **One-worker LD.** The LD code is identical in all three worlds, yet one-worker LD took 64.0 s
+  on sparse (two runs at 64 s, one at 96.5 s), 95.7 s on dense and 90.3 s on the control. The
+  frozen record had 88–90 s on all three. The source has been opened once per pass since
+  de5cdd99, which may explain sparse, but the spread is the host's. No LD speedup is claimed,
+  and the dense rise (+6.1 s) is under its 8.96 s threshold.
+- **CPU.** At two workers the parent's CPU rose by 10–16 s in every world, the control's
+  included. Of that, 12.5–13.5 s is charged to the LD phase while the parent waits on its
+  workers, alike in every world. That fits the sampler, not the crossovers. The workers' CPU fell by
+  4–7 s.
+- **Writes.** One-worker shard writes fell by 1.11 MiB (sparse) and 0.90 MiB (dense); the
+  control's did not change. The frozen record has no two-worker worker bytes, so no two-worker
+  reduction is claimed. `write_bytes` rose by 1.7–2.0 MiB in every world, the control's
+  included. That is about the size of the Overflow scratch: 24 bytes for each of 75,264
+  associations is 1.72 MiB. The record does not attribute it.
+- **Logical reads are matched.** `rchar` varies by at most 0.11% between repetitions of a world,
+  while totals vary by up to 43%. The reads are the same work each time; the time spread is the
+  host's.
+
+**Remaining serial costs** at two workers, all in the parent (ad66f9fc medians). Each is within
+the regression threshold of the baseline. This change adds no concurrency to any of them.
+
+| Phase | Seconds |
+|---|---|
+| Dense axis (upstream of the combined figure) | 8.75–9.10 |
+| `dense_pass.other` | 3.39–3.58 |
+| Dense index | 2.71–3.52 |
+| Shared tables | 2.88–2.94 |
+| Overflow decode (`prior_reads`) | 2.35–2.63 |
+| Mapping | 2.21–2.23 |
+| Variant Index | 1.94–2.07 |
+| Overflow rebuild and its index | 1.29–1.62 |
+| Finalise | 1.11–1.18 |
+
+**Crossover, control, exclusion and Increment.**
+
+- **Probes.** In every run, all 12 reference probes give the frozen answers, at each world's
+  pinned digest. The probes cover crossovers onto filled, failed and floor cells, one with a
+  stored N, one with an exception, and one of an Analysis excluded from completion (left
+  Observed-Only by name), whose target is absent. They also include an off-panel control.
+- **The control.** The same probes resolve to the Overflow, and no crossover is placed or
+  written.
+- **The Increment** is not one of the benchmark's worlds.
+  `test_a_splice_adds_an_increment_that_keeps_n` completes an Increment with a crossover. It
+  checks that the crossover is written once and that its tiers are the final cells. That test
+  passed at 243c102a, together with the benchmark's own unit tests.
+
+**Limits.**
+
+- This is one unpaired run, hours after the frozen record. At one worker, the control's fall
+  shows host and harness variability as large as the reduction itself.
+- Phase CPU includes the sampler's.
+- Peak RSS is sampled across the process tree every 5 ms, so a peak between readings can be
+  missed. Each forked worker's shared pages count again.
+- Physical I/O is not measured.
+- The 39 setup, completion and reference invocations stayed within budget: at most 147 s,
+  2.66 GiB of tree RSS and 99.3 MiB of scratch (at setup).
+
+**History.** The previous protocol run, of b17cdf14 (03:01–04:03 UTC), is not archived here. It
+met the criterion only at two workers. At one worker `dense_pass.ld_blocks` regressed (89.7 s
+to 106.0 s on sparse, 104.8 s on dense), which counts as upstream. That rise is the harness
+sampler's, as diagnosed above.
+
+**No production run and no speedup are approved by this.** The evidence review and #594's
+interruption checks remain.
+
+**#594's fresh-path gate** (20 Dec). `opengwasdb_594_hybrid_finalisation_candidate.json` is
+the protocol run of **94e4e993**, every world built afresh (07:18–08:15 UTC, load 12.0–14.5).
+Its package fingerprint (`da7c0760…`) is 94e4e993's. It measures the fresh path, which since
+#594 also writes the finalisation record: the merge's arrays, a record per band and a marker
+per unit. It does not measure a resume. The two later fixes (b0a325dc and 7005818e) change only
+the resume of a finished Hybrid and where the package version is imported. Beside it are four
+reports:
+
+- `…_comparison.json`: `compare --ticket 593`'s report.
+- `…_prepass.json`: the frozen pre-pass, timed five times. The worst time was 0.037 s on sparse
+  and 0.038 s on dense.
+- `…_charged.json`: `charged`'s report.
+- `…_scaling.json`: [`hybrid_worker_scaling.py`](hybrid-worker-scaling.md)'s report, made from
+  the record and its logs.
+
+All four re-derive byte for byte from the archived record and the run's logs. The run directory
+in the records' arguments reads `<run>`; nothing else changed.
+
+All 18 runs reproduce the frozen references, and `check --fresh` passes. Nothing is refused or
+inconclusive, and **no equivalent phase regressed**: #593's one regression, the one-worker sparse
+index, is 5.254 s here against the baseline's 5.146 s. Every run built the Dense Top-Hit Index
+once and wrote each of six shards of z, SE, EAF, `r2_pred` and the `n` grid once. At two
+workers, every band was written in a worker.
+
+**The criterion is met at all four**, and is still met with the pre-pass charged back. Both this
+run and #593's final run are held to the same frozen baseline, unpaired and hours apart. This
+table does not compare #594 with #593:
+
+| World, workers | Baseline median (s) | Target (s) | 94e4e993 median, range (s) | Reduction | Pre-pass charged (s) | #593 final, ad66f9fc (s) |
+|---|---|---|---|---|---|---|
+| sparse, 1 | 41.960 | 37.764 | 31.693 (25.39–32.44) | 24.5% | 31.730 | 30.159 |
+| sparse, 2 | 32.338 | 29.104 | 28.401 (26.93–28.57) | 12.2% | 28.438 | 27.561 |
+| dense, 1 | 40.652 | 36.587 | 32.029 (31.98–42.58) | 21.2% | 32.067 | 29.396 |
+| dense, 2 | 31.950 | 28.755 | 26.894 (25.29–29.47) | 15.8% | 26.932 | 24.994 |
+| no-crossover, 1 (control) | 36.180 | – | 33.183 | – | – | 24.433 |
+| no-crossover, 2 (control) | 29.514 | – | 26.545 | – | – | 26.758 |
+
+The one-worker control's 24.43 s at ad66f9fc is not repeated here (33.18 s). That fits the
+host variability #593's final run could not attribute. The one-worker band write is 9.8–10.8 s
+here against 6.6–8.7 s there, so no difference between the two commits is claimed. The largest
+of the 39 invocations took 149.7 s, 2.66 GiB of sampled tree RSS and 108.9 MiB of scratch.
+
+**Worker scaling, at the two measured counts** (`…_scaling.json`). Every pool reached the
+capacity requested: 2 at two workers, for the LD blocks, merge, band write and top-hit scan.
+"Worker CPU" is in core equivalents, with utilisation of that capacity in brackets:
+
+| World | Total median, 1 → 2 workers (s) | Speedup | LD blocks worker CPU | Band write worker CPU | Index worker CPU | Peak tree RSS at 2 (GiB) |
+|---|---|---|---|---|---|---|
+| sparse | 131.0 → 78.2 | 1.676× | 1.95 (0.98) | 1.45 (0.73) | 1.35 (0.68) | 2.66 |
+| dense | 139.7 → 79.0 | 1.767× | 1.92 (0.96) | 1.46 (0.73) | 1.34 (0.67) | 2.47 |
+| no-crossover | 128.7 → 76.0 | 1.694× | 1.96 (0.98) | 1.47 (0.73) | 1.34 (0.67) | 2.66 |
+
+The independent units are 48 LD blocks, 3 bands and 3 top-hit bands, so the band write and the
+scan cannot use more than three workers on these worlds. The merge's units are not counted.
+Neither are processes, threads, process limits, per-worker RSS or cache state: the report marks
+them unavailable. Two measured points give no knee, and nothing is extrapolated. The 4, 8, 16
+and 32 worker points are pending an approved budget, and need a world with at least 32 bands.
+
+**What belongs downstream** (ruling of 17 Dec). #592's checks are `compare`'s, above.
+#593 adds worker instrumentation: exactly one Dense index build per run, rewrites
+including the workers', the Increment check and the combined finalisation criterion. #594 interrupts at each
+declared boundary. Splice is #597's. The criteria they apply are the ruling's, recorded
+under `scope.criteria`: a regression is a median slower by more than the greater of 10%
+and 0.3 s, for equivalent phases or in total; #593 needs a median combined finalisation at
+least 10% lower on both crossover worlds at each worker count, work moved into the Dense
+output included; an inconclusive result needs a paired rerun. No speedup has been accepted.
+
+**The baseline**, run at 9b4a1129 on 17 Dec 2026 (19:49-20:48 UTC, a 224-core node at load 9-16, BLAS at one thread). Each world was built fresh: setup took 71-102 s, 1.5 GiB and 99 MiB. All 18 runs passed every check and gave their world's one reference. The medians below have their min-max ranges over 3 repetitions. The longest invocation took 146 s.
+
+| World | Workers | Total s | LD blocks s | LD pairs/s | Combined finalisation s | Dense index builds | Peak tree RSS GiB (complete / reference) | Peak scratch MiB | Start load |
+|---|---|---|---|---|---|---|---|---|---|
+| sparse | 1 | 138.5 (133.4-142.1) | 89.7 (87.7-90.1) | 16.6 | 42.0 (34.8-43.4) | 2 | 1.13 / 0.94 | 73 | 9.7 |
+| sparse | 2 | 82.1 (78.3-85.1) | 40.5 (38.8-42.6) | 36.8 | 32.3 (30.2-34.0) | 2 | 2.51 / 0.94 | 73 | 9.9 |
+| dense | 1 | 138.9 (138.8-139.8) | 89.6 (89.4-92.3) | 16.6 | 40.7 (38.0-42.1) | 2 | 1.06 / 0.91 | 73 | 9.3 |
+| dense | 2 | 84.0 (83.7-84.4) | 43.0 (42.9-43.4) | 34.6 | 31.9 (31.4-32.9) | 2 | 2.26 / 0.89 | 73 | 9.7 |
+| no-crossover | 1 | 132.9 (132.1-133.9) | 88.2 (87.8-88.3) | 16.9 | 36.2 (35.3-37.2) | 1 | 1.12 / 0.94 | 73 | 11.5 |
+| no-crossover | 2 | 79.4 (78.3-80.2) | 41.4 (41.0-41.5) | 35.9 | 29.5 (28.3-29.8) | 1 | 2.46 / 0.94 | 73 | 12.3 |
+
+Each category's median exclusive time, at 1 / 2 workers:
+
+| Category (median s, 1 / 2 workers) | sparse | dense | no-crossover |
+|---|---|---|---|
+| dense_pass.band_write | 11.77 / 6.78 | 11.26 / 6.02 | 12.39 / 7.31 |
+| dense_pass.index | 5.15 / 3.30 | 5.47 / 3.06 | 5.40 / 3.33 |
+| dense_pass.finalise | 0.07 / 0.06 | 0.06 / 0.06 | 0.06 / 0.06 |
+| mapping | 2.57 / 2.67 | 2.66 / 2.77 | 2.73 / 2.71 |
+| prior_reads | 2.67 / 2.79 | 2.69 / 2.79 | 2.40 / 2.52 |
+| plane_writes | 0.91 / 0.93 | 0.31 / 0.32 | 0.00 / 0.00 |
+| side_tables | 0.24 / 0.24 | 0.15 / 0.14 | 0.00 / 0.00 |
+| n_grid | 0.05 / 0.05 | 0.03 / 0.03 | 0.00 / 0.00 |
+| records | 0.10 / 0.10 | 0.10 / 0.10 | 0.02 / 0.02 |
+| indexing.dense_after_fold | 5.66 / 3.46 | 5.53 / 3.46 | 0.00 / 0.00 |
+| indexing.overflow | 0.51 / 0.51 | 0.46 / 0.52 | 0.65 / 0.66 |
+| indexing.hit_counts | 0.04 / 0.04 | 0.04 / 0.04 | 0.05 / 0.04 |
+| indexing.variant_index | 1.80 / 1.81 | 1.70 / 1.76 | 1.89 / 1.84 |
+| overflow_rebuild | 0.70 / 0.72 | 0.70 / 0.73 | 0.77 / 0.76 |
+| shared_tables | 2.77 / 2.84 | 2.81 / 2.93 | 2.89 / 2.89 |
+| finalise | 1.08 / 1.12 | 1.10 / 1.12 | 1.09 / 1.16 |
+| encoding | 0.02 / 0.02 | 0.02 / 0.02 | 0.00 / 0.00 |
+| unattributed | 0.37 / 0.33 | 0.34 / 0.36 | 0.36 / 0.38 |
+
+Both crossover worlds fold 73,728 crossovers and leave none out. `sparse`'s fold writes each of z, SE, EAF and r2_pred 6 whole shards, against `dense`'s 1 (at one worker; at two the parent's writes only). The Dense Top-Hit Index is built twice in a crossover world and once in the control. `sparse` at one worker spans 34.8-43.4 s of combined finalisation.
+
+The committed record is the run's output with two keys appended on 17 Dec, `scope` and `annotation`; no measured value moved. Without them it hashes to the run's raw `e1f19e57…0c15d`, which `check` verifies.
+
+**Output file written to `docs/benchmark-output/`:**
+
+| File | Description |
+|---|---|
+| `opengwasdb_591_hybrid_finalisation_baseline.json` | The baseline: per world, its dimensions, setup, reference and its digest, each run's phases, headline, shard writes, counters and invocation resources, and medians with ranges over repetitions; `scope` (what each counter counts, what is partial, the criteria and who owns each later check) and `annotation` (the raw digest) |
+| `opengwasdb_593_hybrid_finalisation_candidate.json` | #593's protocol run at 5bff6e8f, with each band worker's shard writes and the whole run's per Dense grid |
+| `opengwasdb_593_hybrid_finalisation_comparison.json` | `compare --ticket 593`'s report on it: refusals, inconclusive loads, regressions, the criterion per crossover world and worker count, costs before and after |
+| `opengwasdb_593_hybrid_finalisation_paired.json` | `paired`'s report on #593's paired rerun of 9b4a1129 and 6c92e17e: order, fingerprints, figures per world and worker count per side and paired, costs, regressions, inconclusive loads, the criterion against the paired baseline |
+| `opengwasdb_593_hybrid_finalisation_final_candidate.json` | #593's final protocol run, of ad66f9fc (20 Dec): the record `run` wrote, unedited |
+| `opengwasdb_593_hybrid_finalisation_final_comparison.json` | `compare --ticket 593`'s report on it |
+| `opengwasdb_593_hybrid_finalisation_final_prepass.json` | `prepass`'s timing of the frozen code's Overflow pre-pass on the same run's worlds |
+| `opengwasdb_593_hybrid_finalisation_final_charged.json` | `charged`'s report: the comparison's criterion with that pre-pass charged back |
+| `opengwasdb_594_hybrid_finalisation_candidate.json` | #594's protocol run, of 94e4e993 (20 Dec): the record `run` wrote, the run directory in its arguments read `<run>` |
+| `opengwasdb_594_hybrid_finalisation_comparison.json` | `compare --ticket 593`'s report on it |
+| `opengwasdb_594_hybrid_finalisation_prepass.json` | `prepass`'s timing of the frozen code's Overflow pre-pass on the same run's worlds |
+| `opengwasdb_594_hybrid_finalisation_charged.json` | `charged`'s report: the comparison's criterion with that pre-pass charged back |
+| `opengwasdb_594_hybrid_restart_matrix.json` | `restart`'s record of b0a325dc at every boundary and `--legacy`, 1 and 2 workers: interrupted, resumed and fresh times, ledger, `/proc/self/io`, checkpoint bytes, invocation resources |
+| `opengwasdb_594_hybrid_restart_publish.json` | `restart`'s record of 7005818e at the publish boundary alone, 1 and 2 workers |
+| `opengwasdb_594_hybrid_finalisation_scaling.json` | `hybrid_worker_scaling.py`'s report on the run and its logs: throughput, phase timing, configured capacity, what is unavailable, and the pending 4–32 worker plan |
+
+**Usage**, on a Linux node:
+
+```bash
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py run \
+    --work /path/to/scratch/591 --workers 1 2 --reps 3 --logs /path/to/logs \
+    --out docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py check \
+    docs/benchmark-output/opengwasdb_591_hybrid_finalisation_baseline.json
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py compare OUT.json \
+    --out REPORT.json --ticket 593
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py prepass --work WORK \
+    --frozen-tree FROZEN_ARCHIVE --out PREPASS.json --logs PREPASS_LOGS
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py charged REPORT.json \
+    --prepass PREPASS.json --out CHARGED.json
+```
+
+#### Restart cost (#594): `restart`
+
+`restart` interrupts a completion at each boundary the finalisation record declares
+(`RESTART_BOUNDARIES`: after an LD block, before the merge, after a band, before the side
+tables, the Dense records, the Dense index, inside the Hybrid's own unit, and with the Hybrid
+finished but unpublished), by raising in the function the kill falls in, then resumes it
+with `complete-hybrid-resume`, each in its own bounded invocation (BLAS at one thread,
+300 s, 4 GiB tree RSS and 4 GiB scratch, as `run`'s). Beside them it runs the same
+completion uninterrupted and, with `--legacy`, #569's resume from the blocks alone (the
+record removed after a kill before the Dense index). Every resumed release's reference must
+equal the uninterrupted one's, or the run stops. Each resume records the record's ledger
+(`hybrid_checkpoint.Ledger`) and the process's `/proc/self/io`. What each counts:
+
+- `checked_files` / `checked_bytes`: the staged files held to a marker by `stat` alone,
+  and the sum of their sizes; no byte of them is read. A file checked at two boundaries
+  in one resume is counted twice, so the bytes can exceed the staged release's size.
+- `reread_bytes`: the record's own files the record reads back -- markers, band records,
+  the merge's arrays, the source listing (`source.json`), the copies a replay puts back. A
+  band record counts the fields read, as stored in its archive, not the whole file: past
+  the side tables a resume reads its counts alone, not its side-table entries (since
+  941af2e6; before, every field, counted as the file's size). It is a lower bound on the
+  record's bytes read: `record.json`, read again at each bindings check, is not counted, nor
+  are the staged files a unit copies before it runs, nor a band archive's directory. A
+  system-call trace of a resume through the Hybrid's unit, at 16462112 on the tests' study,
+  counted 104,126 B of record files read where the ledger said 73,446.
+- `source_checked_files` / `source_checked_bytes`: the source's files outside its Dense
+  Component held to the record's `source.json` by `stat` alone, and their sizes (since
+  92b7e340); no byte of them is read for it.
+- `/proc/self/io` (`rchar`, `read_bytes`): everything else the process read, which the
+  ledger does not see -- the input checks (source manifests hashed, the panel, the genome
+  mapped), the axis made again, the Overflow decode, the Hybrid unit's reads of the Dense
+  outputs, and Python's own imports.
+
+Two different fallbacks are easy to confuse. **Observed MAF floors**: a source whose
+`analyses.tsv` records them (#568) is read for none; one built before #568 has its floors
+derived again on every resume, the Dense grid's by `grid_floors` and the Overflow's from
+its decode -- including the resume that finds the Hybrid finished, which otherwise decodes
+nothing. **The old checkpoint**: one without `finalisation/` (#569, or killed before the
+merge was recorded) resumes from its blocks, every unit after them run again (`--legacy`).
+It approves no speedup; the 1- and 2-worker acceptance gate stays `run` and
+`compare --ticket 593`, unchanged.
+
+**Restart is not the scaling experiment.** `restart` measures what an interruption costs, at
+one and two workers, and refuses more. Its record's `scaling` names the worker counts
+`SCALING_WORKERS` declares (1, 2, 4, 8, 16, 32): 1 and 2 measured, 4–32 pending. Worker scaling
+is measured from `run`'s records by its own protocol, [Hybrid finalisation worker
+scaling](hybrid-worker-scaling.md). That protocol has evidence at 1 and 2 workers (#594's
+fresh-path gate, above). The 4–32 points stay pending until a resource budget is approved; a
+larger point may exceed the 4 GiB invocation budget, and the bounded worlds' 3 bands cap the
+band write and top-hit scan at three workers.
+
+```bash
+pixi run -e dev python benchmarks/benchmark_hybrid_finalisation.py restart \
+    --work /path/to/scratch/594 --workloads sparse --workers 1 2 --legacy \
+    --out RESTART.json --logs RESTART_LOGS
+```
+
+**#594's restart evidence** (20 Dec). There are two records, measured separately. In both, the
+run directory reads `<run>`.
+
+- **`opengwasdb_594_hybrid_restart_matrix.json`** covers every boundary, `--legacy` included, on
+  the sparse world at one and two workers. It ran **b0a325dc**: package fingerprint `e8ff56f8…`,
+  from a frozen copy, so its `commit` is empty. At this revision a resume that finds the Hybrid
+  finished checks every staged file by `stat`. It does not yet hold the record's bindings, and
+  it decodes the Overflow. 7005818e corrects both.
+- **`opengwasdb_594_hybrid_restart_publish.json`** covers the publish boundary alone, at
+  **7005818e** (`0fd658d8…`), from a clean checkout.
+
+Every resumed release is the uninterrupted one's (`same_release`).
+
+These are **restart costs**: one repetition each, on a shared host at load 11–29. They are not
+performance figures; the fresh-path timing is the gate above. The times are:
+
+- **Interrupted:** the killed attempt's own time, which is sunk.
+- **Resumed:** the resume's time inside its process, with the whole invocation's time
+  (interpreter and imports included) in brackets.
+- **Fresh:** the same completion uninterrupted, in the same record.
+
+An interruption costs the two together; the restart saves fresh minus resumed. "Bytes checked"
+are the staged files' sizes, held to their markers by `stat` and never read. "Reread" are the
+record's own files read back (`hybrid_checkpoint.Ledger`). Everything else read is in each run's
+`io`.
+
+| Interrupted at | 1 worker: interrupted / resumed / fresh s | 2 workers: interrupted / resumed / fresh s | Reused → replayed | Bands reused / written (1, 2 workers) | Staged files checked (MB) | Record reread (MB) |
+|---|---|---|---|---|---|---|
+| after an LD block | 16.4 / 117.1 (121.5) / 109.7 | 15.4 / 60.1 (64.2) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+| before the merge | 86.4 / 46.1 (50.5) / 109.7 | 55.3 / 36.0 (40.6) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+| after a band | 94.0 / 34.6 (39.0) / 109.7 | 60.9 / 28.8 (33.2) / 50.6 | merge → bands | 1 / 2, 2 / 1 | 316–326 (144.4–144.7) | 2.53–2.88 |
+| before the side tables | 103.3 / 26.8 (31.0) / 109.7 | 64.1 / 25.0 (29.5) / 50.6 | merge → bands | 3 / 0, 3 / 0 | 336 (144.8) | 3.14 |
+| in the Dense records | 102.0 / 26.4 (30.8) / 109.7 | 60.6 / 16.5 (20.6) / 50.6 | merge, bands → records | 0 / 0 | 302 (109.6) | 3.15 |
+| before the Dense index | 94.3 / 28.3 (32.7) / 109.7 | 64.0 / 24.8 (29.5) / 50.6 | merge, bands, records → – | 0 / 0 | 228 (73.7) | 3.16 |
+| in the Hybrid's unit | 109.9 / 21.5 (26.1) / 109.7 | 68.6 / 13.5 (17.1) / 50.6 | the four Dense units → hybrid | 0 / 0 | 153 (37.7) | 3.25 |
+| finished, unpublished | 75.2 / 1.9 (5.4) / 109.7 | 77.5 / 2.7 (7.2) / 50.6 | hybrid → – | 0 / 0 | 208 (39.4) | 0.05 |
+| `--legacy`: no record, from the blocks | 85.1 / 34.8 (37.9) / 109.7 | 58.1 / 25.6 (29.7) / 50.6 | – → – | 0 / 3, 0 / 3 | 31 (34.8) | 0 |
+
+**The finished boundary at 7005818e** (`…_restart_publish.json`, fresh 118.5 s at one worker and
+71.0 s at two):
+
+- The resume took 0.2 s (3.4) and 0.3 s (4.7), against 1.9 s and 2.7 s at b0a325dc.
+- It checked the same 208 files (39.4 MB) by `stat`, held every binding to the record, and read
+  47,389 B of record.
+- The source's floors are recorded, so it decoded nothing and wrote no scratch.
+
+**Reading the matrix:**
+
+- **Before the merge is recorded,** a resume has nothing past the blocks to reuse. Its work is
+  the old checkpoint's resume (`--legacy`), though it took 46.1 / 36.0 s here against 34.8 /
+  25.6 s, in one repetition each. A kill after the first block resumes slower than a fresh run,
+  because its LD pass also restarts the work it lost.
+- **Once the merge is recorded,** a resume writes only the bands not recorded and replays only
+  the unit it was in.
+- **The fresh time** differs between the two records (109.7 and 118.5 s at one worker) and from
+  the gate's medians. That spread is the host's.
+- **The checkpoint** held 41–46 MB of staged release from the merge onward, against 0.6–3.3 MB of
+  blocks before it.
+
+**What it does not cover.** Each kill raises an exception inside the process, at a declared
+function. The record's own files are fsynced; shards and band records are not. A host crash can
+therefore leave a recorded file torn. A stale or torn file is refused by name (the interruption
+tests cover each case), and the recovery is to remove the checkpoint's `finalisation/` and
+`staged/`, which resumes from its blocks, or to use `--overwrite`. The same recovery applies to a
+record from another package version or record format. A checkpoint from before #594 has no
+record and resumes from its blocks, as `--legacy` measures.
+
+**An independent tiny probe at 7005818e** (not archived; it ran under `strace` and call
+counters, so its times only identify repeated work):
+
+- **Design.** It completed the tests' study from two sources, one recording its observed MAF
+  floors and one built before #568. Each was killed twice and resumed twice along two chains:
+  - in a band, then entering the Hybrid's unit, then published;
+  - entering the Hybrid's unit, then at publication, then published.
+- **Answers.** All seven comparisons give the same release, and every resume checks the
+  source's identity, sample sizes, floors and panel again.
+- **Writes.** No Dense plane shard was written by two invocations: 13 + 60 shards across a
+  chain, the fresh run's 73. The only files written more than once are the Hybrid unit's three
+  declared Dense files, `record.json`, `panel-read-version` and the Overflow scratch, which is
+  never recorded.
+- **The finished resume, recorded floors:** no Overflow decode and no Dense cell read. It checked
+  146 staged files by `stat` and read 34,492 B of record and 66,521 B of source (its manifests
+  and tables).
+- **The finished resume, pre-#568 source:** one decode and the 40-cell `grid_floors` pass, which
+  its floors need.
+- **The same resume at earlier revisions.** At 16462112 it checked no staged file before
+  publishing, and decoded the Overflow for both sources; the same trace counted that. b0a325dc
+  added the `stat` check of every staged file against the last marker, which the matrix above
+  records (208 files). 7005818e also holds the record's bindings and decodes the Overflow only
+  where the floors need it.
+- **Ledger limits.** `reread_bytes` is a lower bound: `record.json` is re-read at each bindings
+  check and not counted.
 
 ---
 
@@ -1954,3 +3239,29 @@ is [`opengwasdb_517_ref_alt.json`](../docs/benchmark-output/opengwasdb_517_ref_a
 and ADR 0108's "What REF:ALT changes" reads it. Re-run at `3e9c5c06`, trimming by
 `trim_alleles` and judging strand flips by `span_lift.reverse_complement` (6 min 17 s):
 every count identical; only the timings, taken under host load, differ.
+
+## The Dense `n` grid's encoding: bytes per cell (#585)
+
+`measure_dense_n_encoding.py` measures what ADR 0117 chose the Dense per-variant N grid's
+codes from. Each source's `n` column, in genomic order, is cut into the grid's
+1,000-row inner chunks and compressed with the Store's own codec (`compressor()`), each
+shard index entry counted, as `uint32`, `uint32` through a delta filter, a per-Analysis
+dictionary (`uint8` or `uint16` codes plus the dictionary) and `float32`. `--pick 10`
+lists the first ten GWAS-SSF Analyses of OGS-00011 whose N varies in their first 300,000
+rows, in a shuffle seeded with 585: the eight measured, and the two that replace the
+eight's non-whole GCST005811 and GCST90012007 in the whole-count comparison. Read-only on
+the sources.
+
+    pixi run -e dev python benchmarks/measure_dense_n_encoding.py \
+        --analyses-tsv /data/opengwasdb/stores-0.4.0/OGS-00011/work/analyses.tsv --pick 10
+    pixi run -e dev python benchmarks/measure_dense_n_encoding.py \
+        --analyses-tsv /data/opengwasdb/stores-0.4.0/OGS-00011/work/analyses.tsv \
+        --out docs/benchmark-output/opengwasdb_585_dense_n_encoding.json \
+        GCST003373 GCST005811 GCST90012007 GCST90274782 GCST90310293 GCST90451722 \
+        GCST90451754 GCST90624175 GCST90628013 GCST90809414
+
+The run of 12 Dec 2026 (10 sources, 4 min 16 s; the pick 9 s) is
+[`opengwasdb_585_dense_n_encoding.json`](../docs/benchmark-output/opengwasdb_585_dense_n_encoding.json),
+and ADR 0117's "Evidence" reads it: over the eight whole-count sources' 92,565,377 cells,
+`uint32` takes 1.801 bytes a cell, the dictionary 1.607, the delta filter 1.933 and
+`float32` 1.998.

@@ -1,0 +1,91 @@
+{
+  "issue": 593,
+  "kind": "frozen_prepass",
+  "commit": "94e4e993",
+  "argv": [
+    "prepass",
+    "--work",
+    "<run>/scratch",
+    "--frozen-tree",
+    "<run>/frozen",
+    "--out",
+    "<run>/prepass.json",
+    "--logs",
+    "<run>/prelogs"
+  ],
+  "frozen": {
+    "commit": "9b4a1129",
+    "tree_fingerprint": "1cc8760b008fcdb122ec66ed6033ef7fc4df026b055b80d911255c548d040d93"
+  },
+  "thread_env": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1"
+  },
+  "budget": {
+    "rss_gib": 4.0,
+    "scratch_gib": 4.0,
+    "seconds_per_invocation": 300
+  },
+  "reps": 5,
+  "worlds": {
+    "sparse": {
+      "reps_s": [
+        0.036802,
+        0.029532,
+        0.030909,
+        0.030665,
+        0.027067
+      ],
+      "max_s": 0.036802,
+      "median_s": 0.030665,
+      "n_largest": 11,
+      "invocation": {
+        "wall_s": 3.546,
+        "loadavg_start": [
+          12.24,
+          13.42,
+          14.53
+        ],
+        "loadavg_end": [
+          12.24,
+          13.42,
+          14.53
+        ],
+        "peak_tree_rss_bytes": 218472448,
+        "rss_samples": 475,
+        "peak_scratch_bytes": 0,
+        "scratch_samples": 8
+      }
+    },
+    "dense": {
+      "reps_s": [
+        0.037973,
+        0.028024,
+        0.026179,
+        0.028877,
+        0.028485
+      ],
+      "max_s": 0.037973,
+      "median_s": 0.028485,
+      "n_largest": 11,
+      "invocation": {
+        "wall_s": 2.969,
+        "loadavg_start": [
+          12.24,
+          13.42,
+          14.53
+        ],
+        "loadavg_end": [
+          13.26,
+          13.61,
+          14.59
+        ],
+        "peak_tree_rss_bytes": 208793600,
+        "rss_samples": 520,
+        "peak_scratch_bytes": 0,
+        "scratch_samples": 13
+      }
+    }
+  }
+}

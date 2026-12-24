@@ -44,6 +44,7 @@ from opengwasdb.ld.build.cpra_panel import BlockSpan, DosageSource, SourceRows, 
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.ploidy import Zone
+from tests.cpra_hybrid_cases import _build_hybrid, study
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 from tests.test_cpra_completion import (
     _BLOCK,
@@ -55,7 +56,6 @@ from tests.test_cpra_completion import (
     genome,
     source,
 )
-from tests.test_cpra_hybrid import _build_hybrid, study
 from tests.test_cpra_ragged_completion import _Inputs, make_inputs
 from tests.test_validation_cpra import messages
 
@@ -590,5 +590,5 @@ def test_a_ragged_native_completion_scores_its_fill(
     assert isinstance(result.exception, RuntimeError), (result.output, result.exception)
     [block] = (checkpoint_dir_for(inputs.destination) / "blocks").glob("*.npz")
     with np.load(block) as saved:
-        assert saved["f_alid"].tolist() == [b"1:100016:A:G"]
+        assert saved["b_alid"][saved["f_local"]].tolist() == [b"1:100016:A:G"]
         assert saved["f_r2"].tolist() == [53]

@@ -16,8 +16,9 @@ and ``d`` its row variance, a target ``t``'s score given tags ``T`` weighted by 
 which `predicted_r2` computes.
 
 The tag weight is ``a = min(1, n / reference_n)``, the same weight the elastic net
-fits by; without a source N every tag has ``a = 1``. ``reference_n`` is the
-Analysis's recorded ``sample_size`` (ruling 2, `reference_sample_sizes`).
+fits by; without a source N every tag has ``a = 1``. ``reference_n`` is the largest N an
+Analysis that keeps per-variant N stores, and every other Analysis's recorded
+``sample_size`` (ruling 2, amended for #587 on 14 December; `reference_sample_sizes`).
 """
 
 from __future__ import annotations
@@ -31,14 +32,16 @@ from typing import Protocol, cast
 import numpy as np
 
 from opengwasdb.build.phenotype_sd import usable_sample_sizes
-from opengwasdb.model.analyses import Analysis
+from opengwasdb.model.analyses import Analysis, spell_reference_n
 
 __all__ = [
     "ReferenceNMissing",
     "ReferenceSampleSizes",
     "ScoreBasis",
     "predicted_r2",
+    "reference_n_text",
     "reference_sample_sizes",
+    "sample_size_reference_n",
     "score_basis",
 ]
 
@@ -126,9 +129,10 @@ def _factor(basis: ScoreBasis, tags: np.ndarray, a: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True)
 class ReferenceSampleSizes:
-    """Each Analysis to be completed's reference N by ``analysis_index``: its recorded
-    ``sample_size``, whatever its ``sample_size_kind`` (ruling 2), or, for one whose
-    ``sample_size`` is blank, not a number, or not finite and positive, its name.
+    """Each Analysis to be completed's reference N by ``analysis_index``: the largest N it
+    stores, where it keeps per-variant N, else its recorded ``sample_size``, whatever its
+    ``sample_size_kind`` (ruling 2, #587); or, for one with neither (a ``sample_size`` that
+    is blank, not a number, or not finite and positive), its name.
 
     No default stands in for a missing one: `of` refuses, naming the Analysis, when it
     is asked for the N of an Analysis that has fills to fit (§12.2), since a fill's
@@ -171,22 +175,52 @@ class ReferenceSampleSizes:
         )
 
 
-def reference_sample_sizes(analyses: Iterable[tuple[int, Analysis]]) -> ReferenceSampleSizes:
+def reference_sample_sizes(
+    analyses: Iterable[tuple[int, Analysis]], largest: Mapping[int, float] | None = None
+) -> ReferenceSampleSizes:
     """The `ReferenceSampleSizes` of ``analyses``, the ``(analysis_index, Analysis)`` that
-    would receive fills. Refuses nothing: an Analysis without a usable ``sample_size`` is
-    refused only once it has fills to fit (`ReferenceSampleSizes.of`)."""
+    would receive fills: ``largest[index]``, the largest N the Analysis stores, where it
+    keeps per-variant N (#587, owner ruling of 14 December), else its ``sample_size``.
+    Refuses nothing: an Analysis with neither is refused only once it has fills to fit
+    (`ReferenceSampleSizes.of`)."""
     sizes: dict[int, float] = {}
     missing: dict[int, str] = {}
+    stored = largest or {}
     for index, analysis in analyses:
-        try:
-            n = float(analysis.sample_size)
-        except ValueError:
-            n = float("nan")
-        if usable_sample_sizes(n):
+        n = (sample_size_reference_n(stored[index]) if index in stored
+             else sample_size_reference_n(analysis.sample_size))
+        if n is not None:
             sizes[index] = n
         else:
             missing[index] = f"{analysis.analysis_id} ({analysis.sample_size!r})"
     return ReferenceSampleSizes(sizes, missing)
+
+
+def sample_size_reference_n(sample_size: str | float | None) -> float | None:
+    """A recorded `sample_size` as a reference N: the number, where it reads as a finite
+    positive one; None where it is blank, unreadable or not positive. The one reading of
+    the rule a completion before #587 applied to every Analysis, which a splice restates
+    for an older SOURCE (`splice_reference_n`)."""
+    if sample_size is None:
+        return None
+    try:
+        n = float(sample_size)
+    except ValueError:
+        return None
+    return n if usable_sample_sizes(n) else None
+
+
+def reference_n_text(
+    reference_n: ReferenceSampleSizes | None, analysis: int, completed: bool
+) -> str | None:
+    """Analysis ``analysis``'s `completion_reference_n` (#587): its reference N, a whole
+    count without a decimal point, blank where it was not completed or has none; None for a
+    0.3 completion (``reference_n`` None), which records no column."""
+    if reference_n is None:
+        return None
+    if not completed or not reference_n.known(analysis):
+        return ""
+    return spell_reference_n(reference_n.of(analysis))
 
 
 class _Linalg(Protocol):

@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,9 @@ import numpy as np
 
 from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
+from opengwasdb.completion.schema import CROSSOVER_OVERWRITTEN, crossover_parts
+from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE
+from opengwasdb.completion.se_out_of_range import LeftOut
 from opengwasdb.layouts.hybrid.increment import (
     BUILD_INPUTS,
     CPRA_BUILD_PINS,
@@ -49,10 +54,22 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
-from opengwasdb.store.arrays import SE_EXACT, imputed_flags, mask_plane, observed_cells
+from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_reference_n
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
+from opengwasdb.model.info_score_policy import InfoScoreState
+from opengwasdb.model.maf_policy import MafState
+from opengwasdb.store.arrays import (
+    R2_PRED,
+    SE_EXACT,
+    completed_mask_plane,
+    imputed_flags,
+    mask_plane,
+    observed_cells,
+)
 from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store.sample_size_repair import record_faults
 from opengwasdb.store_reader.analyses import AnalysesTable
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.format import (
@@ -79,6 +96,22 @@ class AddRefused(ValueError):
 
 
 @dataclass(frozen=True)
+class HeldRelease(OpenGWASDBStore):
+    """An input as the splice first read its two manifests (`splice.InputManifests`,
+    #597): its `manifest` and its Dense Component's are those records, typed, never the
+    files read again, so every check of the plan -- the Increment's schema and its indexed
+    records beside SOURCE's, the pins, the planes, the names -- judges the release the join
+    is made from. Its arrays and tables are the release's own files. Build's owner judges
+    SOURCE's pins on it too (`IncrementTarget.of`), never on a second reading."""
+
+    held_dense: OpenGWASDBStore = field(kw_only=True, repr=False, compare=False)
+
+    def dense_component(self) -> OpenGWASDBStore:
+        self._require_hybrid()
+        return self.held_dense
+
+
+@dataclass(frozen=True)
 class AddSide:
     """What an add brings to a splice (`plan_add`, `union_maps`)."""
 
@@ -94,25 +127,30 @@ class AddSide:
 
 
 def plan_add(
-    source: OpenGWASDBStore,
+    source: HeldRelease,
     source_rows: Sequence[Mapping[str, str]],
-    increment: OpenGWASDBStore,
+    increment: HeldRelease,
     increment_table: AnalysesTable,
     drop: Sequence[str],
     record: Mapping[str, Any] | None,
+    source_fingerprint: Mapping[str, Any],
 ) -> AddSide:
     """The add's refusals (§1, §3), in the order a request meets them; the Increment
     itself is already opened by `splice._refuse_increment` (the version gate, the scope,
-    the panel identity)."""
+    the panel identity). Each input is its manifests as the splice first read them
+    (`HeldRelease`), and ``source_fingerprint`` SOURCE's as the splice took it."""
     ids = tuple(row["analysis_id"] for row in increment_table.rows)
     held = {row["analysis_id"] for row in source_rows}
     _refuse_unnamed_replace(ids, held, drop)
+    _refuse_uncarried_records(source, increment, ProvenanceSide(INCREMENT, ids, adding=True),
+                              len(source_rows))
     is_cpra = source.manifest.format_version == CPRA_FORMAT_VERSION
-    pins, found = _input_pins(source, increment, record, source_rows, ids, is_cpra=is_cpra)
+    pins, found = _input_pins(source, increment, record, source_rows, ids,
+                              source_fingerprint, is_cpra=is_cpra)
     if not found:
         found.extend(_pins(source, increment, pins, is_cpra=is_cpra))
         found.extend(_planes(source, increment))
-    found.extend(_columns(source_rows, increment_table))
+    found.extend(_columns(source_rows, increment_table, cpra=is_cpra))
     if found:
         raise AddRefused(
             f"{increment.path} is not an Increment of {source.path} (ADR 0112 §3): "
@@ -125,13 +163,31 @@ def plan_add(
     )
 
 
+def _refuse_uncarried_records(
+    source: HeldRelease, increment: HeldRelease, side: ProvenanceSide, n_source: int,
+) -> None:
+    """The Increment's per-Analysis provenance, by the check its writing meets
+    (`refuse_unsupported_provenance`), on both manifests, and each indexed record beside
+    SOURCE's, before anything is staged rather than hours into the splice (#579, #597).
+    SOURCE's own is `splice.plan_splice`'s, a drop's too."""
+    for theirs, mine, where in ((source, increment, ROOT_MANIFEST), (
+            source.dense_component(), increment.dense_component(), DENSE_MANIFEST)):
+        refuse_unsupported_provenance(
+            mine.manifest.provenance, side,
+            ProvenanceManifest(where, mine.manifest.format_version))
+        for path in INDEXED_RECORDS:
+            _paired_indexed(theirs.manifest.provenance, mine.manifest.provenance, path,
+                            (n_source, len(side.ids)))
+
+
 def _input_pins(
-    source: OpenGWASDBStore, increment: OpenGWASDBStore, record: Mapping[str, Any] | None,
-    source_rows: Sequence[Mapping[str, str]], ids: Sequence[str], *, is_cpra: bool,
+    source: HeldRelease, increment: HeldRelease, record: Mapping[str, Any] | None,
+    source_rows: Sequence[Mapping[str, str]], ids: Sequence[str],
+    source_fingerprint: Mapping[str, Any], *, is_cpra: bool,
 ) -> tuple[SourcePins, list[str]]:
     """Check the build evidence each format's writer actually records."""
     if is_cpra:
-        pins = _cpra_pins(source, increment, record)
+        pins = _cpra_pins(source, increment, record, source_fingerprint)
         return pins, _recorded_cpra_inputs(increment, pins, ids, source.manifest.reference_assembly)
     return _source_pins(source, record, source_rows), _recorded_inputs(increment, ids)
 
@@ -145,15 +201,19 @@ def _recorded_inputs(increment: OpenGWASDBStore, ids: Sequence[str]) -> list[str
 
 
 def _cpra_pins(
-    source: OpenGWASDBStore, increment: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    source: HeldRelease, increment: HeldRelease, record: Mapping[str, Any] | None,
+    fingerprint: Mapping[str, Any],
 ) -> SourcePins:
-    """Use the same source attestation as Build and Completion before joining any CPRAs."""
+    """Use the same source attestation as Build and Completion before joining any CPRAs,
+    through Build's own owner (`IncrementTarget.of`), judged on SOURCE's manifests as the
+    splice first read them and the fingerprint it took then: never on a second reading,
+    nor a second inventory, of SOURCE (#597)."""
     if increment.manifest.store_id != source.manifest.store_id:
         raise AddRefused("the CPRA Increment's store_id differs from SOURCE")
     try:
         require_joinable(source, increment)
         require_joinable(source.dense_component(), increment.dense_component())
-        return IncrementTarget.open(source.path, record, cpra=True).pins
+        return IncrementTarget.of(source, record, cpra=True, fingerprint=fingerprint).pins
     except (KeyError, ValueError) as exc:
         raise AddRefused(str(exc)) from exc
 
@@ -224,7 +284,7 @@ def _refuse_unnamed_replace(ids: Sequence[str], held: set[str], drop: Sequence[s
 
 
 def _source_pins(
-    source: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    source: HeldRelease, record: Mapping[str, Any] | None,
     rows: Sequence[Mapping[str, str]],
 ) -> SourcePins:
     try:
@@ -235,7 +295,7 @@ def _source_pins(
 
 
 def _pins(
-    source: OpenGWASDBStore, increment: OpenGWASDBStore, pins: SourcePins, *, is_cpra: bool,
+    source: HeldRelease, increment: HeldRelease, pins: SourcePins, *, is_cpra: bool,
 ) -> list[str]:
     """§3's recorded pins: the build's (`pin_mismatches`), the panel's, the plan's and
     the release the Increment names as its own."""
@@ -295,7 +355,7 @@ def carries_exact_se(increment: Path) -> bool:
         increment)["ragged"]
 
 
-def _planes(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> list[str]:
+def _planes(source: HeldRelease, increment: HeldRelease) -> list[str]:
     """The plan (§3, §5): `z` SOURCE's, so its codes are carried; `eaf` exact in the
     Increment (`float32`) and `se` `float16`, so each is coded once, under SOURCE's plan;
     into an `int8_residual` `se`, from the Increment's exact SEs (`se_exact`, #355), with
@@ -356,13 +416,20 @@ def _dense_alids(path: Path) -> np.ndarray:
         )
 
 
-def _columns(source_rows: Sequence[Mapping[str, str]], table: AnalysesTable) -> list[str]:
+def _columns(
+    source_rows: Sequence[Mapping[str, str]], table: AnalysesTable, *, cpra: bool,
+) -> list[str]:
     """An `analyses.tsv` column the Increment carries and SOURCE does not: a splice would
-    drop it, or carry a column no kept row fills."""
-    held = set(source_rows[0]) if source_rows else set()
-    extra = [name for name in table.fieldnames if name not in held]
-    return [f"analyses.tsv: the Increment carries {', '.join(extra)}, which SOURCE does not"] \
+    drop it, or carry a column no kept row fills; but for the reference N, which a splice
+    fills for SOURCE's kept rows from what SOURCE's completion applied
+    (`splice_reference_n`), and which an Increment must carry where SOURCE does (#579)."""
+    held = list(source_rows[0]) if source_rows else []
+    fills = fills_reference_n(held, table.fieldnames, cpra=cpra)
+    extra = [name for name in table.fieldnames
+             if name not in held and not (fills and name == COMPLETION_REFERENCE_N)]
+    found = [f"analyses.tsv: the Increment carries {', '.join(extra)}, which SOURCE does not"] \
         if extra else []
+    return [*found, *column_faults(held, table.fieldnames)]
 
 
 def refuse_fallback(
@@ -421,22 +488,37 @@ def increment_holds(increment: Path, alids: Sequence[str]) -> np.ndarray:
 
 def union_axis(source: Path, keep: np.ndarray, increment: Path) -> UnionAxis:
     """The union of SOURCE's kept rows (`keep`, over its shared axis) and the Increment's
-    axis, ordered by `variants.axis.sorted_alids`, the axis's one order (§11), and each
-    side's rows mapped onto it by `AlidIndex`, which confirms every hit by its string."""
-    from opengwasdb.layouts.hybrid.key_table import AlidIndex
-    from opengwasdb.variants.axis import sorted_alids
+    axis, ordered by `variants.axis.alid_order`, the axis's one order (§11), and each
+    side's rows mapped onto it, by string: one sort of both sides together, a run of equal
+    ALIDs one row of the union. Two ALIDs the order holds equal that are not one string are
+    refused. OGS-00011's union took 760 s sorted, then hashed and looked up a row at a time
+    (#599 fix 2)."""
+    from opengwasdb.variants.axis import AlidKeys, alid_text
 
     kept = held_alids(source)[keep]
     added_side = held_alids(increment)
-    merged = sorted_alids([*kept.tolist(), *added_side.tolist()])
-    index = AlidIndex(merged)
+    text = alid_text([*kept.tolist(), *added_side.tolist()])
+    del added_side
+    keys = AlidKeys.of(text)
+    order = keys.order()
+    ordered = text[order]
+    del text
+    begins = np.concatenate(([True], ordered[1:] != ordered[:-1]))
+    starts = np.flatnonzero(begins)
+    tied = keys.tied(order[starts])
+    if tied.any():
+        at = int(np.flatnonzero(tied)[0])
+        raise AddRefused(f"the union holds {str(ordered[starts[at]])!r} and "
+                         f"{str(ordered[starts[at + 1]])!r}, two spellings of one variant")
+    del keys
+    row_of = np.empty(len(order), dtype=np.int64)
+    row_of[order] = np.cumsum(begins) - 1
     source_map = np.full(len(keep), -1, dtype=np.int64)
-    source_map[keep] = index.lookup(kept.tolist())
-    increment_map = index.lookup(added_side.tolist()).astype(np.int64)
-    new = np.ones(len(merged), dtype=bool)
-    new[source_map[keep]] = False
-    return UnionAxis(source_map, increment_map, len(merged),
-                     tuple(merged[int(i)] for i in np.flatnonzero(new)))
+    source_map[keep] = row_of[: len(kept)]
+    new = np.ones(len(starts), dtype=bool)
+    new[row_of[: len(kept)]] = False
+    return UnionAxis(source_map, row_of[len(kept):], len(starts),
+                     tuple(str(alid) for alid in ordered[starts[new]].tolist()))
 
 
 # ── the names at the merge (§7) ──────────────────────────────────────────────
@@ -774,13 +856,95 @@ def recorded_disputes(increment: OpenGWASDBStore) -> frozenset[str]:
 # ── the manifests: SOURCE's lists filtered, the Increment's appended (§4) ─────
 
 
-#: The per-Analysis lists keyed by `analysis_id`, by path, and the state an Analysis's
-#: record takes where its release wrote no block (`build.py`'s `_maf_provenance` and
-#: `_info_score_provenance` write none when every Analysis is `unavailable` or
-#: `legacy_absent`); None where an absent record cannot be reconstructed.
-KEYED_RECORDS: Mapping[tuple[str, ...], tuple[str, str] | None] = {
-    ("maf", "analyses"): ("maf_state", "unavailable"),
-    ("info_score", "analyses"): ("info_score_state", "legacy_absent"),
+def _number(value: Any, top: float) -> bool:
+    return type(value) in (int, float) and isfinite(value) and 0 <= value <= top
+
+
+def _info_states(threshold: Any) -> frozenset[str]:
+    """The `info_score_state`s an INFO record's threshold allows (`InfoScorePolicy`, and
+    `declared_score_state`'s `no_usable_scores` for a declared score); none where the
+    threshold is neither null nor a number in [0, 1]."""
+    if threshold is None:
+        return frozenset({InfoScoreState.LEGACY_ABSENT, InfoScoreState.UNAVAILABLE})
+    if not _number(threshold, 1):
+        return frozenset()
+    numeric = InfoScoreState.DISABLED if threshold == 0 else InfoScoreState.FILTERED
+    return frozenset({numeric, InfoScoreState.NO_USABLE_SCORES})
+
+
+def _maf_states(threshold: Any) -> frozenset[str]:
+    """The `maf_state`s a MAF record's threshold allows (`MafPolicy`); none where the
+    threshold is neither null nor a number in [0, 0.5]."""
+    if threshold is None:
+        return frozenset({MafState.UNAVAILABLE})
+    if not _number(threshold, 0.5):
+        return frozenset()
+    return frozenset({MafState.DISABLED if threshold == 0 else MafState.FILTERED})
+
+
+@dataclass(frozen=True)
+class PolicyRecords:
+    """A filter's per-Analysis record, as its build writes it (`build.py`'s
+    `_info_score_provenance`, `_maf_provenance`): its state and threshold, its counts,
+    which a splice's reconstruction leaves null, unknown (#522), and the state of an
+    Analysis that declared no policy, which a build writes no block for where every
+    Analysis takes it (spec §7a)."""
+
+    state: str
+    threshold: str
+    undeclared: str
+    counts: tuple[str, ...]
+    states: Callable[[Any], frozenset[str]]
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        return ("analysis_id", self.state, self.threshold, *self.counts)
+
+    def absent(self, analysis_id: str) -> dict[str, Any]:
+        """The record an Analysis whose release wrote no block takes: no policy declared,
+        no threshold, every count unknown, never 0."""
+        return {**dict.fromkeys(self.fields), "analysis_id": analysis_id,
+                self.state: self.undeclared}
+
+    def declares(self, record: Mapping[str, Any]) -> bool:
+        return bool(record[self.state] != self.undeclared)
+
+    def faults(self, record: Mapping[str, Any]) -> Iterator[str]:
+        """What a record holds that its build does not write: other fields, a state its
+        threshold does not allow, a count that is neither null nor a non-negative
+        integer."""
+        aid = record["analysis_id"]
+        if set(record) != set(self.fields):
+            yield f"{aid!r} holds {sorted(record)}, not exactly {list(self.fields)}"
+            return
+        state, allowed = record[self.state], self.states(record[self.threshold])
+        if not isinstance(state, str) or state not in allowed:
+            yield (f"{aid!r}: {self.state} {state!r:.40} with {self.threshold} "
+                   f"{record[self.threshold]!r:.40}, which allows {sorted(map(str, allowed))}")
+        if odd := [key for key in self.counts if not _count(record[key])]:
+            yield f"{aid!r}: {odd} are neither null nor a non-negative integer"
+
+
+def _count(value: Any) -> bool:
+    """A filter's count: a non-negative integer, or null, unknown (#522)."""
+    return value is None or (type(value) is int and value >= 0)
+
+
+#: The INFO and MAF filters' records (stores #175, #176).
+INFO_RECORDS = PolicyRecords(
+    "info_score_state", "info_score_threshold", InfoScoreState.LEGACY_ABSENT,
+    ("associations_observed", "associations_retained", "associations_below_threshold",
+     "associations_missing", "associations_malformed", "associations_nonfinite",
+     "associations_out_of_range", "associations_usable"), _info_states)
+MAF_RECORDS = PolicyRecords("maf_state", "maf_threshold", MafState.UNAVAILABLE,
+                            ("associations_below_threshold", "associations_missing"),
+                            _maf_states)
+
+#: The per-Analysis lists keyed by `analysis_id`, by path, and the filter whose records
+#: they are, which an absent record is reconstructed by; None where it cannot be.
+KEYED_RECORDS: Mapping[tuple[str, ...], PolicyRecords | None] = {
+    ("maf", "analyses"): MAF_RECORDS,
+    ("info_score", "analyses"): INFO_RECORDS,
     ("eaf_orientation", "analyses"): None,
     (BUILD_INPUTS, "source_assembly"): None,
     # A residual `se`'s Dense exceptions, which a `float16` Increment never records: the
@@ -791,8 +955,25 @@ KEYED_RECORDS: Mapping[tuple[str, ...], tuple[str, str] | None] = {
 #: Each Analysis's effective assembly, which an attestation may give for SOURCE (§3).
 _ASSEMBLY = (BUILD_INPUTS, "source_assembly")
 
+#: The per-Analysis lists keyed by `analysis_id` that hold a record only for some
+#: Analyses: those keeping per-variant N, and those excluded from it (ADR 0117). A side
+#: without the list holds no such Analysis, so each side's are appended as they are (#587).
+SPARSE_RECORDS: tuple[tuple[str, ...], ...] = (
+    ("sample_size", "analyses"), ("sample_size", "excluded"),
+    # The Analyses a completion left Observed-Only by name, with their reasons (#579).
+    ("completion", "not_imputed"),
+    # `repair-sample-sizes`' line per Analysis it repaired in place (#585): true of a kept
+    # Analysis still; an added one was built with its N, so it holds none (#579).
+    ("sample_size_repair", "analyses"),
+)
+
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
 INDEXED_RECORDS = (("completion", "se_out_of_range"), ("completion", "crossover_overwritten"))
+
+#: The indexed records a completion writes only where it has something to count, so that a
+#: side without one counted zero for each of its Analyses: `crossover_overwritten` is
+#: written only where the Overflow fold overwrote a cell (`hybrid.complete._Overwritten`).
+ABSENT_MEANS_ZEROS = (("completion", "crossover_overwritten"),)
 
 
 @dataclass(frozen=True)
@@ -805,13 +986,15 @@ class Membership:
 
 def appended_provenance(
     kept: dict[str, Any], increment: Mapping[str, Any], ids: Membership,
-    *, orientation: Mapping[str, Any] | None = None, attested_assembly: str | None = None,
+    *, manifest: ProvenanceManifest, orientation: Mapping[str, Any] | None = None,
+    attested_assembly: str | None = None,
 ) -> dict[str, Any]:
     """`kept` (SOURCE's provenance, its per-Analysis lists already filtered) with the
     Increment's per-Analysis entries appended, by the known lists (`KEYED_RECORDS`,
     `INDEXED_RECORDS`), from both sides: a list one side lacks is reconstructed where
-    its absence says what each record is, and refused by name where it does not; any
-    other per-Analysis list is refused by name. An added orientation record carries the
+    its absence says what each record is, and refused by name where it does not; the
+    Increment's ``manifest`` is first held to the check its plan met
+    (`refuse_unsupported_provenance`). An added orientation record carries the
     method and reference it was verified by (`orientation`, D1). Where SOURCE recorded no
     assembly records and the registry attested one assembly for every row
     (`attested_assembly`, §3), each kept Analysis's record is that, marked `attested`:
@@ -819,24 +1002,68 @@ def appended_provenance(
     import copy
 
     out = copy.deepcopy(kept)
-    _refuse_unknown_records(out, ())
-    _refuse_unknown_records(increment, ())
-    for path, absent in KEYED_RECORDS.items():
-        joined = _joined_records(out, increment, path, absent, ids, attested_assembly)
+    refuse_unsupported_provenance(increment, ProvenanceSide(INCREMENT, ids.added, adding=True),
+                                  manifest)
+    for path, policy in KEYED_RECORDS.items():
+        joined = _joined_records(out, increment, path, policy, ids, attested_assembly)
         if joined is None:
             continue
         theirs, mine = joined
         if path[0] == "eaf_orientation" and orientation:
             mine = [{**record, **orientation} for record in mine]
         _put(out, path, [*theirs, *mine])
+    for path in SPARSE_RECORDS:
+        _join_sparse(out, increment, path, ids)
     for path in INDEXED_RECORDS:
-        _join_indexed(out, increment, path)
+        _join_indexed(out, increment, path, ids)
+    omit_undeclared_policies(out)
     return out
+
+
+def omit_undeclared_policies(provenance: dict[str, Any]) -> None:
+    """A filter's block omitted where none of the records a splice leaves declares a
+    policy, its SOURCE's dropped and its Increment's declaring none included: a build
+    writes none then, and an absent block means none was declared, never that a
+    filter dropped nothing (spec §7a, #597). Its presence is the surviving records'."""
+    for path, policy in KEYED_RECORDS.items():
+        records = _at(provenance, path)
+        if policy is None or not isinstance(records, list):
+            continue
+        if not any(policy.declares(record) for record in records):
+            block = _at(provenance, path[:-1])
+            del block[path[-1]]
+            if not block:
+                del provenance[path[0]]
+
+
+def _join_sparse(
+    out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
+    ids: Membership,
+) -> None:
+    """A `SPARSE_RECORDS` list: SOURCE's kept records, then the Increment's, each naming an
+    Analysis of its own side, or refused; left out where neither side holds one."""
+    theirs, mine = _at(out, path), _at(increment, path)
+    if theirs is None and mine is None:
+        return
+    _require_own(theirs or [], "SOURCE", ids.kept, path)
+    _require_own(mine or [], "the Increment", ids.added, path)
+    _put(out, path, [*(theirs or []), *(mine or [])])
+
+
+def _require_own(
+    records: list[Any], side: str, own: Sequence[str], path: tuple[str, ...]
+) -> None:
+    named = {record["analysis_id"] for record in records} - set(own)
+    if named:
+        raise AddRefused(
+            f"provenance {'.'.join(path)}: {side}'s records name {sorted(named)}, none of "
+            "its Analyses"
+        )
 
 
 def _joined_records(
     out: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
-    absent: tuple[str, str] | None, ids: Membership, attested_assembly: str | None,
+    policy: PolicyRecords | None, ids: Membership, attested_assembly: str | None,
 ) -> tuple[list[Any], list[Any]] | None:
     """Each side's records at `path`, a side's missing list rebuilt or refused
     (`_reconstructed`); None where neither side holds one."""
@@ -846,8 +1073,8 @@ def _joined_records(
     if theirs is None and path == _ASSEMBLY and attested_assembly is not None:
         theirs = [{"analysis_id": aid, "source_assembly": attested_assembly, "attested": True}
                   for aid in ids.kept]
-    theirs = _reconstructed(theirs, mine, ids.kept, absent, path, "SOURCE")
-    return theirs, _reconstructed(mine, theirs, ids.added, absent, path, "the Increment")
+    return (_reconstructed(theirs, ids.kept, policy, path, "SOURCE"),
+            _reconstructed(mine, ids.added, policy, path, "the Increment"))
 
 
 def _at(value: Any, path: tuple[str, ...]) -> Any:
@@ -865,40 +1092,110 @@ def _put(value: dict[str, Any], path: tuple[str, ...], item: Any) -> None:
 
 
 def _reconstructed(
-    held: Any, other: Any, ids: Sequence[str], absent: tuple[str, str] | None,
-    path: tuple[str, ...], side: str,
+    held: Any, ids: Sequence[str], policy: PolicyRecords | None, path: tuple[str, ...],
+    side: str,
 ) -> list[Any]:
     """`held`, a side's list; where the side wrote none, its records rebuilt from what
-    the absence means (each state `absent`, no threshold, counts unknown: None, never
-    0), with the other side's fields; refused by name where nothing says what they are."""
+    the absence means, each its filter's whole record (`PolicyRecords.absent`), never
+    another record's fields; refused by name where nothing says what they are."""
     if isinstance(held, list):
         return held
-    if absent is None or not ids:
-        if not ids:
-            return []
+    if not ids:
+        return []
+    if policy is None:
         raise AddRefused(
             f"provenance {'.'.join(path)} holds per-Analysis records in one release and "
             f"none in {side}, and they cannot be reconstructed (ADR 0112 §4)"
         )
-    template = other[0] if other else {"analysis_id": None}
-    state, value = absent
-    return [{**{key: None for key in template}, "analysis_id": aid, state: value} for aid in ids]
+    return [policy.absent(aid) for aid in ids]
 
 
-def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...]) -> None:
-    theirs, mine = _at(out, path), _at(increment, path)
-    if theirs is None and mine is None:
-        return
-    if not isinstance(theirs, Mapping) or not isinstance(mine, Mapping) or set(theirs) != set(mine):
+def _join_indexed(
+    out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...], ids: Membership,
+) -> None:
+    theirs, mine = _paired_indexed(out, increment, path, (len(ids.kept), len(ids.added)))
+    if theirs is not None:
+        _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
+
+
+#: A side whose provenance has no `ABSENT_MEANS_ZEROS` key at all: only that means zeros.
+_ABSENT = object()
+
+
+def _paired_indexed(
+    source: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
+    counts: tuple[int, int],
+) -> tuple[Any, Any]:
+    """Each side's record at an `INDEXED_RECORDS` path, a count per Analysis of its own
+    under each key (``counts``: SOURCE's, the Increment's; `_counts_held`), a side without
+    an `ABSENT_MEANS_ZEROS` key given zeros under the other's keys; (None, None) where
+    neither holds it; refused where the two cannot be appended (§4). The plan and the
+    writer both pair them here."""
+    theirs = _counts_held(source, path, counts[0], "SOURCE")
+    mine = _counts_held(increment, path, counts[1], INCREMENT)
+    if theirs is _ABSENT and mine is _ABSENT:
+        return None, None
+    if path in ABSENT_MEANS_ZEROS:
+        theirs, mine = (_zeros_beside(theirs, mine, counts[0]),
+                        _zeros_beside(mine, theirs, counts[1]))
+    if theirs is _ABSENT or mine is _ABSENT or set(theirs) != set(mine):
         raise AddRefused(
             f"provenance {'.'.join(path)}: SOURCE and the Increment do not hold the same "
             "per-Analysis lists, so the added Analyses' entries cannot be appended (§4)"
         )
-    _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
+    return theirs, mine
+
+
+def _counts_held(tree: Mapping[str, Any], path: tuple[str, ...], n: int, side: str) -> Any:
+    """`_ABSENT` where ``side``'s provenance has no key at ``path``; else its record, which
+    must be a non-negative integer count per Analysis under each key (#579, fix round 1).
+    A record held as null or damaged is a lost record, not "nothing overwritten", so it is
+    refused rather than read as zeros."""
+    parent = _at(tree, path[:-1]) if len(path) > 1 else tree
+    if not isinstance(parent, Mapping) or path[-1] not in parent:
+        return _ABSENT
+    record = parent[path[-1]]
+    if not _counts_per_analysis(record, n):
+        raise AddRefused(
+            f"provenance {'.'.join(path)}: {side} holds {record!r}, not a non-negative "
+            f"integer count for each of its {n} Analyses; only an absent record means none "
+            "was overwritten (§4)"
+        )
+    return record
+
+
+def _counts_per_analysis(record: Any, n: int) -> bool:
+    """Whether ``record`` holds, under each of its keys, a non-negative integer for each of
+    ``n`` Analyses."""
+    return isinstance(record, Mapping) and bool(record) and all(
+        isinstance(counts, list) and len(counts) == n
+        and all(type(count) is int and count >= 0 for count in counts)
+        for counts in record.values()
+    )
+
+
+def _zeros_beside(record: Any, other: Any, n: int) -> Any:
+    """``record``, or where a side holds none (`_ABSENT`), zeros for its ``n`` Analyses
+    under the other side's keys (`ABSENT_MEANS_ZEROS`)."""
+    if record is not _ABSENT:
+        return record
+    return {key: [0] * n for key in other}
 
 
 #: `KEYED_RECORDS`' paths, as tuples of keys.
-_KNOWN = frozenset(KEYED_RECORDS)
+_KNOWN = frozenset(KEYED_RECORDS) | frozenset(SPARSE_RECORDS)
+
+#: `repair-sample-sizes`' record, which it writes on a release's root manifest only
+#: (`store.sample_size_repair`, spec §21.4).
+REPAIR = "sample_size_repair"
+
+#: The lists of `analysis_id`s a splice filters to the kept (`splice._kept_provenance`):
+#: `repair-sample-sizes`' flagged Analyses, beside its lines (`SPARSE_RECORDS`, #597).
+ID_LISTS = ((REPAIR, "flagged"),)
+
+#: The Increment, as a refusal names it; each input's two manifests.
+INCREMENT = "the Increment"
+ROOT_MANIFEST, DENSE_MANIFEST = "manifest.json", "dense/manifest.json"
 
 
 def follows_membership(value: Any) -> bool:
@@ -908,18 +1205,273 @@ def follows_membership(value: Any) -> bool:
         isinstance(item, Mapping) and "analysis_id" in item for item in value)
 
 
-def _refuse_unknown_records(value: Any, path: tuple[str, ...]) -> None:
-    """Refuse a list of `analysis_id`-keyed records at a path splice does not know. Paths
-    are tuples of keys, so a key that spells a dotted path is not that path."""
+@dataclass(frozen=True)
+class ProvenanceSide:
+    """One input of a splice as its provenance is checked: SOURCE or the Increment, its
+    Analyses in `analysis_index` order (the axis its per-Analysis records follow), and
+    whether the splice adds, so an unknown keyed list cannot be appended."""
+
+    name: str
+    ids: tuple[str, ...]
+    adding: bool
+
+
+@dataclass(frozen=True)
+class ProvenanceManifest:
+    """Which of an input's manifests a provenance is, and the format it was written at,
+    which says what shape its writers gave it (a crossover record's counts)."""
+
+    where: str
+    format_version: str | None
+
+    @property
+    def dense(self) -> bool:
+        return self.where == DENSE_MANIFEST
+
+    @property
+    def scored(self) -> bool:
+        return completed_mask_plane(self.format_version) == R2_PRED
+
+
+@dataclass(frozen=True)
+class _Check:
+    side: ProvenanceSide
+    manifest: ProvenanceManifest
+    held: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _At:
+    """Where the traversal is: the keys to a node (a list's item is `[i]`), whether a list
+    lies on the way, so that no filter or append reaches it, and whether it lies inside a
+    record whose contents only the index rule reads (a keyed row, an indexed record's
+    counts, the lineage, which records other releases)."""
+
+    path: tuple[str, ...] = ()
+    listed: bool = False
+    inside: bool = False
+
+    def into(self, key: str, *, listed: bool = False) -> _At:
+        held = not self.listed and (self.path in _CONTENTS_HELD or self.path == ("lineage",))
+        return _At((*self.path, key), self.listed or listed, self.inside or held)
+
+    @property
+    def named(self) -> str:
+        return "/".join(self.path)
+
+    @property
+    def registered(self) -> bool:
+        """Whether this is a registered path, reached through mappings alone."""
+        return not self.listed and not self.inside and self.path in _REGISTERED
+
+
+def refuse_unsupported_provenance(
+    provenance: Mapping[str, Any], side: ProvenanceSide, manifest: ProvenanceManifest,
+) -> None:
+    """Refuse, naming ``side``, its ``manifest`` and each path, the per-Analysis provenance
+    a splice cannot carry (ADR 0112 §4, #597): the one check `--plan` and the writer share,
+    by one traversal of every mapping and list (`_walk`). Lengths are read against
+    ``side``'s own Analyses, never inferred from a list's length."""
+    check = _Check(side, manifest, frozenset(side.ids))
+    _refuse_faults(side.name, manifest.where,
+                   [*_enclosing_faults(provenance), *_walk(provenance, _At(), check)])
+
+
+def refuse_malformed_blocks(provenance: Mapping[str, Any], side: str, where: str) -> None:
+    """Refuse, naming ``side`` and its manifest ``where``, a block on the way to a
+    registered path that is held but is not a mapping (`_enclosing_faults`): the part of
+    `refuse_unsupported_provenance` a splice applies as it first reads an input, before any
+    planning read uses the block, so a null `completion` is refused by name, never met as
+    a raw TypeError (#597)."""
+    _refuse_faults(side, where, list(_enclosing_faults(provenance)))
+
+
+def _refuse_faults(side: str, where: str, faults: list[str]) -> None:
+    if faults:
+        raise AddRefused(f"{side}'s {where}: " + "; ".join(faults)
+                         + "; it is refused rather than carried stale or short (ADR 0112 §4)")
+
+
+def _walk(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """Every fault under ``value``:
+
+    - an `analysis_index` anywhere, lineage and every record included: no writer records
+      one in `provenance`, and no renumbering reaches it (ADR 0112 §2);
+    - at a registered path, reached through mappings alone, what its writer does not
+      write (`_registered_faults`);
+    - elsewhere, a keyed list no filter or append reaches, and positional numbers under
+      `completion` (`_list_faults`); any other value is ordinary metadata, kept whole."""
+    if isinstance(value, Mapping) and "analysis_index" in value:
+        yield (f"provenance {at.named or '(the block)'} names an analysis_index, which no "
+               "splice renumbers: an index is valid only in its own release (ADR 0112 §2)")
+    if at.registered:
+        yield from _REGISTERED[at.path](value, at, check)
+    elif isinstance(value, list) and not at.inside:
+        yield from _list_faults(value, at, check)
+    for item, where in _children(value, at):
+        yield from _walk(item, where, check)
+
+
+def _children(value: Any, at: _At) -> Iterator[tuple[Any, _At]]:
     if isinstance(value, Mapping):
         for key, item in value.items():
-            _refuse_unknown_records(item, (*path, str(key)))
+            yield item, at.into(str(key))
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            yield item, at.into(f"[{i}]", listed=True)
+
+
+def _enclosing_faults(provenance: Mapping[str, Any]) -> Iterator[str]:
+    """Each block on the way to a registered path that is held but is not a mapping, null
+    included: what it would have held is lost, not absent."""
+    seen: set[tuple[str, ...]] = set()
+    for path in _REGISTERED:
+        node: Any = provenance
+        for depth, key in enumerate(path[:-1], start=1):
+            if key not in node:
+                break
+            node = node[key]
+            if not isinstance(node, Mapping) and path[:depth] not in seen:
+                seen.add(path[:depth])
+                yield (f"provenance {'/'.join(path[:depth])} is {node!r:.80}, not the block "
+                       f"that holds {'/'.join(path[depth:])}")
+            if not isinstance(node, Mapping):
+                break
+
+
+def _list_faults(value: list[Any], at: _At, check: _Check) -> Iterator[str]:
+    """A keyed list at an unregistered path: an add cannot append it, and nothing filters
+    one a list holds; a drop filters one a mapping holds, by valid ids of the input. A list
+    of numbers under `completion`, whose writer counts per Analysis only in its
+    `INDEXED_RECORDS`, is a positional count no splice renumbers."""
+    if follows_membership(value):
+        yield from _unknown_keyed(value, at, check)
+    elif at.path[:1] == ("completion",) and _numbers(value):
+        yield _positional(at)
+
+
+def _unknown_keyed(value: list[Any], at: _At, check: _Check) -> Iterator[str]:
+    if check.side.adding or at.listed:
+        yield (f"provenance {at.named} holds per-Analysis records splice does not know "
+               f"how to carry for {'an add' if check.side.adding else 'a drop'}")
+    else:
+        yield from _id_faults(at.named, [row["analysis_id"] for row in value], check)
+
+
+def _positional(at: _At) -> str:
+    return (f"provenance {at.named} holds counts by position, which the completion writes "
+            f"only in {sorted('/'.join(p) for p in INDEXED_RECORDS)}, so no splice "
+            "renumbers them")
+
+
+def _numbers(value: list[Any]) -> bool:
+    return bool(value) and all(type(item) in (int, float) for item in value)
+
+
+def _keyed_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """A known keyed list: a list of records, each naming by `analysis_id` a distinct
+    Analysis of its own input (each writer writes one record per Analysis, some for only
+    some of them); held as anything else it would be rebuilt or dropped, so is refused."""
+    if not isinstance(value, list):
+        yield f"provenance {at.named} is {value!r:.80}, not a list of records keyed by analysis_id"
         return
-    if path not in _KNOWN and follows_membership(value):
-        raise AddRefused(
-            f"provenance {'/'.join(path)} holds per-Analysis records splice does not know "
-            "how to carry for an add; it is refused rather than left short (ADR 0112 §4)"
-        )
+    rows = [i for i, row in enumerate(value) if not isinstance(row, Mapping)
+            or "analysis_id" not in row]
+    if rows:
+        yield f"provenance {at.named}: items {rows[:5]} are not records keyed by analysis_id"
+        return
+    yield from _id_faults(at.named, [row["analysis_id"] for row in value], check,
+                          one_each=at.path[-1])
+
+
+def _policy_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """A filter's keyed list (`KEYED_RECORDS`): a known keyed list, each record the whole
+    record its build writes (`PolicyRecords.faults`), so that what a splice reads as
+    declared, keeps and reconstructs beside it is what the build meant (#597)."""
+    faults = list(_keyed_faults(value, at, check))
+    yield from faults
+    policy = KEYED_RECORDS[at.path]
+    if faults or policy is None:
+        return
+    for record in value:
+        yield from (f"provenance {at.named}: {fault}" for fault in policy.faults(record))
+
+
+def _id_list_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """A known list of `analysis_id`s (`ID_LISTS`): distinct ids of its own input."""
+    if not isinstance(value, list):
+        yield f"provenance {at.named} is {value!r:.80}, not a list of analysis_ids"
+        return
+    yield from _id_faults(at.named, value, check, one_each=at.path[-1])
+
+
+def _id_faults(
+    where: str, named: list[Any], check: _Check, *, one_each: str | None = None,
+) -> Iterator[str]:
+    """Each name that is not text, each named twice where its writer names each Analysis
+    once (``one_each``), and each that is none of the input's Analyses."""
+    text = [aid for aid in named if isinstance(aid, str)]
+    if odd := [aid for aid in named if not isinstance(aid, str)]:
+        yield f"provenance {where} names {odd[:5]!r:.80}, which are not analysis_ids"
+    if one_each is not None:
+        yield from _twice(where, text, one_each)
+    unheld = sorted(set(text) - check.held)
+    if unheld:
+        yield f"provenance {where} names {unheld}, none of {check.side.name}'s Analyses"
+
+
+def _twice(where: str, named: list[str], one_each: str) -> Iterator[str]:
+    if twice := sorted(aid for aid, n in Counter(named).items() if n > 1):
+        yield f"provenance {where} names {twice} more than once: one {one_each} record per Analysis"
+
+
+def _left_out_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """`completion.se_out_of_range`, by its owner (`LeftOut.from_provenance`)."""
+    try:
+        LeftOut.from_provenance({SE_OUT_OF_RANGE: value}, len(check.side.ids))
+    except ValueError as exc:
+        yield f"provenance {at.named}: {exc}"
+
+
+def _crossover_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """`completion.crossover_overwritten`, as `hybrid.complete` writes it: on the Dense
+    Component only, its format's counts (`crossover_parts`), each a non-negative integer
+    per Analysis (`_counts_per_analysis`)."""
+    parts = crossover_parts(scored=check.manifest.scored)
+    if not check.manifest.dense:
+        yield f"provenance {at.named} is written on the Dense Component only"
+    elif not (isinstance(value, Mapping) and set(value) == set(parts)
+              and _counts_per_analysis(value, len(check.side.ids))):
+        yield (f"provenance {at.named} is {value!r:.80}, not {list(parts)} each a "
+               f"non-negative integer count for each of its {len(check.side.ids)} Analyses")
+
+
+def _repair_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """SOURCE's root `sample_size_repair`, held to its writer (`record_faults`); an
+    Increment's, refused: it is built with its N, so no Analysis it adds holds repair
+    evidence; one on a Dense Component, refused: the writer writes the root's only."""
+    if check.side.name == INCREMENT:
+        yield (f"provenance {REPAIR}: an Increment is built with its N, and a repair record "
+               "there describes no Analysis a splice adds")
+    elif check.manifest.dense:
+        yield f"provenance {REPAIR} is written on the root manifest only"
+    else:
+        yield from (f"provenance {REPAIR} {fault}" for fault in record_faults(value))
+
+
+#: What each registered path's writer writes, by its check.
+_REGISTERED: Mapping[tuple[str, ...], Callable[[Any, _At, _Check], Iterator[str]]] = {
+    **{path: _keyed_faults for path in _KNOWN},
+    **{path: _policy_faults for path, policy in KEYED_RECORDS.items() if policy is not None},
+    **{path: _id_list_faults for path in ID_LISTS},
+    ("completion", SE_OUT_OF_RANGE): _left_out_faults,
+    ("completion", CROSSOVER_OVERWRITTEN): _crossover_faults,
+    (REPAIR,): _repair_faults,
+}
+assert set(INDEXED_RECORDS) <= set(_REGISTERED), "every indexed record has its writer's check"
+
+#: The registered paths whose contents are their records' own (rows, counts, ids).
+_CONTENTS_HELD = frozenset(_KNOWN) | frozenset(INDEXED_RECORDS) | frozenset(ID_LISTS)
 
 
 # ── the new cells, coded under SOURCE's plan (§4, §5) ────────────────────────
@@ -975,6 +1527,7 @@ class AddedDense:
                  se_coefficients: np.ndarray | None = None) -> None:
         from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder, StoreCodec
 
+        self.increment = increment
         self.held = release_arrays(increment / "dense")
         self.mask_name = mask_plane(self.held) or "imputed"
         self.n_added = int(self.held["z"].shape[1])
@@ -987,6 +1540,7 @@ class AddedDense:
         self.se_coefficients = se_coefficients
         self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, se_coefficients)
         self.share = share
+        self._held: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     @property
     def n_rows(self) -> int:
@@ -999,15 +1553,18 @@ class AddedDense:
         for r0 in range(0, self.n_rows, step):
             yield r0, min(r0 + step, self.n_rows)
 
-    def append(self, name: str, target: Any, step: int) -> None:
-        """Write the Increment's columns of plane `name` after the kept, a band of `step`
-        rows at a time."""
-        n_rows = int(target.shape[0])
-        for r0 in range(0, n_rows, step):
-            r1 = min(r0 + step, n_rows)
-            target[r0:r1, self.n_kept:] = self._band(name, r0, r1)
+    def fresh(self) -> None:
+        """Start a band of its own (`splice_dense`): new exception builders and a new
+        share, so what `band` codes and counts is that band's alone."""
+        from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder
 
-    def _band(self, name: str, r0: int, r1: int) -> np.ndarray:
+        self.eaf_exceptions, self.se_exceptions = EafExceptionBuilder(), SeExceptionBuilder()
+        self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, self.se_coefficients)
+        self.share = ExceptionShare.none(self.n_added)
+
+    def band(self, name: str, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)` of the Increment's columns of plane `name`, as the spliced plane
+        stores them after the kept."""
         if name == "se" and self.se_coefficients is not None:
             return self._coded_se(r0, r1)
         if name != "eaf":
@@ -1082,14 +1639,18 @@ class AddedDense:
         )
         return coded
 
-    def entries(self, index_name: str) -> tuple[np.ndarray, np.ndarray]:
-        """The new columns' entries of the exact-value table `index_name`, keyed on the
-        spliced grid: the Increment's own `z` entries re-keyed, and the `eaf` (and a
-        residual `se`'s) exceptions `append` made. A table the Increment holds entries in
-        that SOURCE's plan has no place for is refused."""
-        keys, values = _held_entries(self.held, index_name, self.made, "dense")
+    def entries(self, index_name: str, r0: int, r1: int) -> tuple[np.ndarray, np.ndarray]:
+        """The new columns' entries of the exact-value table `index_name` in rows
+        `[r0, r1)`, keyed on the spliced grid: the Increment's own `z` entries re-keyed,
+        and the `eaf` (and a residual `se`'s) exceptions `band` made since `fresh`. A table
+        the Increment holds entries in that SOURCE's plan has no place for is refused."""
         if index_name in self.made:
-            return keys, values
+            return _held_entries(self.held, index_name, self.made, "dense")
+        if index_name not in self._held:
+            self._held[index_name] = _held_entries(self.held, index_name, self.made, "dense")
+        keys, values = self._held[index_name]
+        lo, hi = np.searchsorted(keys, [r0 * self.n_added, r1 * self.n_added])
+        keys, values = keys[lo:hi], values[lo:hi]
         rows, columns = keys // self.n_added, keys % self.n_added
         return rows * self.n_after + self.n_kept + columns, values
 
@@ -1182,16 +1743,15 @@ class AddedOverflow:
         return (np.asarray(self.held["eaf"][:], dtype=np.float32) if "eaf" in self.held
                 else np.full(len(self.variant_index), np.nan, dtype=np.float32))
 
-    def baseline(self, moved: np.ndarray, kept_rows: np.ndarray) -> np.ndarray:
+    def baseline(self, moved: np.ndarray, kept: np.ndarray) -> np.ndarray:
         """The spliced per-variant baseline: SOURCE's moved onto the new axis, NaN on a
-        row no kept association holds; where that leaves NaN, the median of the
-        Increment's frequencies there (a union build's); NaN on a row no association
-        holds (§4)."""
+        row no kept association holds (`kept`, a mask over the new axis); where that leaves
+        NaN, the median of the Increment's frequencies there (a union build's); NaN on a
+        row no association holds (§4)."""
         from opengwasdb.encoding.codec import eaf_baseline_from_pairs
 
         out = np.asarray(moved, dtype=np.float32).copy()
-        held = np.zeros(len(out), dtype=bool)
-        held[kept_rows] = True
+        held = np.asarray(kept, dtype=bool).copy()
         out[~held] = np.nan
         fill = eaf_baseline_from_pairs(self.variant_index, self.eaf_values(), len(out))
         out = np.where(np.isnan(out), fill, out).astype(np.float32)

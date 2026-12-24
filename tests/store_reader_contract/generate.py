@@ -23,7 +23,9 @@ read its sources from; an Indexed Variant Subset also records the package versio
 built it. No build takes these as an input, so `normalise` re-stamps them once the
 release is built, as `format_0_2_3.as_0_2_3` re-stamps a `format_version`: every
 `created_at` is `STAMP`, every `builder_version` is `BUILDER_VERSION` and the build root
-is `BUILD_ROOT`, and it refuses a release in which any of the originals is left.
+is `BUILD_ROOT`, and it refuses a release in which any of the originals is left. A version
+a 0.4.0 build hashes, which no re-stamping can reach, is fixed before the build instead
+(`pinned_version`).
 Threaded Blosc writes a chunk's blocks in the order its threads finish (#243), and c-blosc
 reads `BLOSC_NTHREADS` at every compression. And the package must run on the locked
 environment's numpy: a numpy in the user's site-packages shadows it unless
@@ -35,6 +37,7 @@ this was written on). So the generator runs in `PINNED_ENVIRONMENT`, the test ta
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import os
@@ -42,7 +45,7 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,7 +59,7 @@ for _path in (REPOSITORY / "tests", REPOSITORY, BUNDLE):
         sys.path.insert(0, str(_path))
 
 #: The bundle's own version: raised whenever a release or an expected answer changes.
-BUNDLE_VERSION = "6"
+BUNDLE_VERSION = "7"
 #: The `format_version` every release of the bundle is.
 FORMAT_VERSION = "0.3.0"
 #: What `normalise` stamps in place of each build's time, version and build root.
@@ -594,10 +597,41 @@ def _require_meaningful_rho(name: str, rho: dict[str, Any], edition: Edition) ->
 
 def build_cpra(root: Path) -> dict[str, Path]:
     """The six 0.4.0 releases, as the builders write them from one world's inputs, under
-    `root` (`cpra_contract_world`)."""
+    `root` (`cpra_contract_world`), built as by software of version `BUILDER_VERSION`
+    (`pinned_version`)."""
     from cpra_contract_world import build as build_world
 
-    return build_world(root)
+    with pinned_version(BUILDER_VERSION):
+        return build_world(root)
+
+
+@contextlib.contextmanager
+def pinned_version(stamp: str) -> Iterator[None]:
+    """While the block runs, the opengwasdb version a build in this process records is
+    `stamp`: `opengwasdb.version`'s `__version__`, and the installed distribution's version
+    its `installed_version` reads. Then both are as before.
+
+    A version a build records is hashed where `normalise`, which re-stamps a finished
+    release's text, cannot reach it: the completion panel's provenance names the software
+    that generated it (`opengwasdb/ld/build/cpra_panel.py`), and a completed release records
+    the panel's digest over its files. So a fresh install, whose version names its commit,
+    changed four manifests' `ld_panel_digest` and `ld_panel_id`, and the Ragged releases'
+    Clumps record, which no Indexed Subset's `builder_version` re-stamps. Fixed before the
+    build, as `cpra_contract_world.pin_build_record` fixes the LD resources' software before
+    anything hashes them, the bytes are the same whatever is installed. The generator's
+    alone: what a build records is unchanged."""
+    import opengwasdb.version as installed
+
+    looked_up, recorded = installed.version, installed.__version__
+
+    def version(distribution: str) -> str:
+        return stamp if distribution == "opengwasdb" else looked_up(distribution)
+
+    installed.version, installed.__version__ = version, stamp
+    try:
+        yield
+    finally:
+        installed.version, installed.__version__ = looked_up, recorded
 
 
 #: What the 0.4.0 bundle commits beside its releases, each built from the same world: the
@@ -767,7 +801,7 @@ LEGACY = Edition(
     check=_validated_by_its_test,
 )
 CPRA = Edition(
-    bundle_version="3",
+    bundle_version="9",
     format_version="0.4.0",
     plantings=CPRA_PLANTINGS,
     # No 0.4.0 release holds a state the validator refuses: no 0.4.0 build wrote an

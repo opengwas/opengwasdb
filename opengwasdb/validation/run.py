@@ -29,7 +29,7 @@ from functools import cache, partial
 from typing import Any
 
 from opengwasdb.build.ordered_pool import ordered_map
-from opengwasdb.encoding.memory import pool_workers
+from opengwasdb.encoding.memory import collector_spared, pool_workers, refreeze_heap
 from opengwasdb.encoding.timing import (
     PhaseTimer,
     format_duration,
@@ -42,6 +42,7 @@ from opengwasdb.validation.rule import (
     Check,
     Finding,
     Fold,
+    PoolFailure,
     Rider,
     Rule,
     Scan,
@@ -51,6 +52,7 @@ from opengwasdb.validation.rule import (
     Target,
     Unreadable,
     ValidationResult,
+    WorkerLost,
     failed_words,
 )
 
@@ -226,6 +228,23 @@ class _Run:
         self.scan(scan, i, target)
         return False
 
+    def ride_alone(self, rule: Fold[Any, Any], i: int, target: Target) -> None:
+        """Read the pass a fold about to measure rides, when no fold selected reads it,
+        before the fold's own: a pass of riders alone, on the run's workers, as a
+        check's (`rides`).
+
+        Otherwise the fold's judge would find no part of the pass and read for itself,
+        in the driver: `by_variant.planes` selected alone read every window of the
+        variant-centric index there, 882 on OGS-00011 (#599 round 12).
+        """
+        if rule.ride is None or (rule.ride.scan.name, i) in self.scanned:
+            return
+        scan = rule.ride.scan
+        if any(isinstance(other, Fold) and other.scan is scan and other.name in self.chosen
+               for other in self.rules):
+            return  # a fold selected reads it, in its own order
+        self.scan(scan, i, target)
+
     def settle_waiting(self, scan: Scan[Any], i: int, target: Target) -> None:
         """Judge the checks waiting for `scan`'s pass over target `i`, which is over.
 
@@ -245,15 +264,31 @@ class _Run:
             self.read_alone(scan, i, self.targets[i])
 
     def read_alone(self, scan: Scan[Any], i: int, target: Target) -> None:
-        """The riders' share of a pass no fold reads: what `finish` streams, alone."""
+        """The waiting checks' share of a pass no fold reads, read for them alone.
+
+        A check whose ride reads blocks has the pass read for it, riders only, on the
+        run's workers, as a fold's ride is (`ride_alone`); one that only watches a side
+        table the pass streams has the rest of the table read, on the workers where
+        each watcher judges a page where it is read (`TablePages.finish`). Either read
+        is its own phase: before #599 round 13 `encoding.eaf` alone read OGS-00011's
+        Dense exception table, 24 GB, in the driver, and the phase table charged none
+        of its 110 s.
+        """
         self.scanned.add((scan.name, i))
-        if not self.waiting.get((scan.name, i)):
+        waiting = list(self.waiting.get((scan.name, i), []))
+        if not waiting:
             return
+        label = f"{_scan_label(scan, target)}, for its riders alone"
         try:
-            for rule in self.waiting.get((scan.name, i), []):
-                _board(rule, target)
-            _finish(scan, target)
-            self.settle_waiting(scan, i, target)
+            with log_phase(log, label), self.timer.phase(label) as clock:
+                boarded = [(rule.name, rider) for rule in waiting
+                           if (rider := _board(rule, target)) is not None]
+                if boarded:
+                    log.info("%s: %s", label, ", ".join(_serves([], boarded)))
+                    _Pass(scan, target, [], boarded).drive()
+                _finish(scan, target)
+                with clock.paused():  # each check is its own phase, as after a pass
+                    self.settle_waiting(scan, i, target)
         finally:
             target.release(scan.name)
 
@@ -352,6 +387,8 @@ class _Run:
         self.scanned.add((scan.name, i))
         waiting = {rule.name for rule in self.waiting.get((scan.name, i), [])}
         ready, held = self.ready_folds(scan, i, target, waiting)
+        for fold in ready:
+            self.ride_alone(fold, i, target)
         riders = self.board(scan, i, target, waiting=False)
         if not ready and not riders:
             # Nothing to measure, so no block to read; a waiting check reads alone.
@@ -437,8 +474,9 @@ class _Run:
         or those judged after it that nothing has stopped. Returns what each hands
         the blocks to, for those that read the blocks."""
         boarded: list[_Boarded] = []
+        rules: list[_Riding]
         if waiting:
-            rules = self.waiting.get((scan.name, i), [])
+            rules = list(self.waiting.get((scan.name, i), []))
         else:
             rules = [rule for rule in self.riders_on(scan) if self.may_ride(rule, i, target)]
         for rule in rules:
@@ -447,16 +485,17 @@ class _Run:
                 boarded.append((rule.name, rider))
         return boarded
 
-    def riders_on(self, scan: Scan[Any]) -> list[Check]:
+    def riders_on(self, scan: Scan[Any]) -> list[_Riding]:
         return [
             rule
             for rule in self.rules
-            if isinstance(rule, Check) and rule.ride is not None and rule.ride.scan is scan
+            if isinstance(rule, (Check, Fold)) and rule.ride is not None and rule.ride.scan is scan
         ]
 
-    def may_ride(self, rule: Check, i: int, target: Target) -> bool:
-        """A check judged after the pass rides it unless it is decided, or a
-        prerequisite already decided stops it; nothing undecided is decided here."""
+    def may_ride(self, rule: _Riding, i: int, target: Target) -> bool:
+        """A check, or a fold on another scan, judged after the pass rides it unless it is
+        decided, or a prerequisite already decided stops it; nothing undecided is decided
+        here."""
         if not self.undecided(rule, i, target):
             return False
         for name in rule.after:
@@ -526,6 +565,9 @@ def _blocks(rule: Rule, state: str) -> bool:
 
 #: A riding check boarded on a pass, by name, and what it hands each block to.
 _Boarded = tuple[str, Rider[Any]]
+#: A rule that may ride a pass: a check, or a fold taking part of what it judges from a
+#: scan other than its own.
+_Riding = Check | Fold[Any, Any]
 
 
 def _carries(rule: Check, target: Target) -> bool:
@@ -538,7 +580,7 @@ def _carries(rule: Check, target: Target) -> bool:
         return False
 
 
-def _board(rule: Check, target: Target) -> Rider[Any] | None:
+def _board(rule: _Riding, target: Target) -> Rider[Any] | None:
     """What `rule` hands each block to; a ride that fails to board is no ride, and
     the check reads for itself."""
     assert rule.ride is not None
@@ -556,6 +598,8 @@ def _finish(scan: Scan[Any], target: Target) -> None:
         return
     try:
         scan.finish(target)
+    except PoolFailure:  # the run's failure, not the Store's
+        raise
     except Exception as exc:  # each rider reads for itself instead
         log.info("%s: the riders' remaining read failed (%s)", _scan_label(scan, target), exc)
 
@@ -620,7 +664,7 @@ class _Pass:
         total = self.counted(label)
         overran = False
         try:
-            with closing(self.measured(label, total)) as blocks:
+            with collector_spared(), closing(self.measured(label, total)) as blocks:
                 for done, measured in enumerate(blocks, start=1):
                     if measured.read_failure is not None:
                         self.read_failed(measured.read_failure)
@@ -651,6 +695,7 @@ class _Pass:
         # first block -- a Top-Hit Index's tiers, say -- is loaded once, before the
         # workers fork, and each inherits it rather than loading a copy of its own.
         yield _measure_unit(work, (first, self.stopped()))
+        refreeze_heap()  # what the first block loaded, too, before the workers inherit it
         workers = _pool_size(n_workers, split, label, None if total is None else total - 1)
         yield from self.spread(work, units, workers, label)
 
@@ -661,8 +706,9 @@ class _Pass:
 
         A worker's failure to read its band comes back as that band's outcome, a
         finding like any other. Anything that escapes the pool itself fails the run
-        (`PoolFailure`), naming the band whose result the pass was waiting for: a
-        worker that died and broke the pool (`WorkerLost`), a fork the host refused.
+        (`PoolFailure`), naming the band whose result the pass was waiting for, if it
+        had handed one out: a worker that died and broke the pool (`WorkerLost`), a fork
+        the host refused (made as the pool is, before the first band, #594).
         The Store is not judged on a read that never finished.
         """
         in_flight: deque[tuple[int, Any]] = deque()
@@ -776,15 +822,6 @@ class _Pass:
             self.failures[first.name] = first.finding(self.target, message, Severity.ERROR)
             for fold in measuring[1:]:
                 self.blocked[fold.name] = first.name
-
-
-class PoolFailure(RuntimeError):
-    """The worker pool itself failed -- a fork the host refused, say -- so the pass
-    cannot finish: a failure of the run, not a finding about the Store (issue #315)."""
-
-
-class WorkerLost(PoolFailure):
-    """A forked worker died -- killed for memory, say -- and broke the pool."""
 
 
 def _awaited(
@@ -972,6 +1009,8 @@ def _contained(
         found.extend(findings())
     except Skip as skip:
         return skip
+    except PoolFailure:  # the run's failure, not the Store's (a rule's own pool, #599)
+        raise
     except Exception as exc:  # this rule's failure, and no other's
         found.append(_failure(rule, target, exc))
     return found

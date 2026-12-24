@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import multiprocessing
 import os
+import select
+import signal
+import time
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from opengwasdb.build.ordered_pool import RESULTS_HELD_PER_WORKER, ordered_map
@@ -70,10 +79,49 @@ def test_parallel_results_come_back_in_input_order() -> None:
     assert list(_completion_order)[-1] == 0
 
 
+def _invalid_on_three(i: int) -> int:
+    """ogquery's `InvalidAssociations` at item 3: an error its message cannot rebuild."""
+    from ogquery.associations.record import InvalidAssociations
+
+    if i == 3:
+        raise InvalidAssociations("Ragged Overflow of x", np.array([41]), np.array([7]),
+                                  np.array([3]))
+    return i
+
+
 @pytest.mark.parametrize("n_workers", [3])
 def test_worker_error_propagates(n_workers: int) -> None:
     with pytest.raises(RuntimeError, match="column 3 failed"):
         list(ordered_map(_fail_on_three, range(10), n_workers=n_workers))
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_worker_error_its_message_cannot_rebuild_reaches_the_parent_as_raised(
+    shared: bool,
+) -> None:
+    """An exception built from arguments its message does not hold -- ogquery's
+    `InvalidAssociations`, naming the variant and Analysis -- pickles, then fails to
+    unpickle in the parent, which breaks the pool (`BrokenProcessPool`) and loses the cell
+    (#599 review 2). It arrives as inline: its type, its message, its attributes."""
+    from ogquery.associations.record import InvalidAssociations
+
+    def run(n_workers: int) -> BaseException:
+        fn: Callable[..., int] = (
+            partial(_ignore_shared, _invalid_on_three) if shared else _invalid_on_three)
+        kwargs = {"shared": {"tag": 1}} if shared else {}
+        with pytest.raises(Exception) as caught:
+            list(ordered_map(fn, range(10), n_workers=n_workers, **kwargs))
+        return caught.value
+
+    inline, forked = run(1), run(3)
+    assert type(inline) is InvalidAssociations, inline
+    assert type(forked) is InvalidAssociations, repr(forked)
+    assert str(forked) == str(inline) and "variant 41, analysis 7" in str(forked)
+    assert forked.count == inline.count == 1
+
+
+def _ignore_shared(fn: Callable[[int], int], _shared: Any, i: int) -> int:
+    return fn(i)
 
 
 # ── ordered_map with one shared value (#395) ────────────────────────────────
@@ -101,8 +149,359 @@ def test_shared_value_keeps_input_order_under_a_slow_item() -> None:
     # order really differed from input order: item 0 completed last.
     assert os.getpid() not in {pid for _i, _tag, pid in results}
     assert list(_completion_order)[-1] == 0
+    # A value is held only while its pool forks: with one shared map open, another thread
+    # shares its own with a second, and each pool's workers have their own (#599 round 7:
+    # the splice proof's answer walks run beside its cell proof's banded passes).
+    first = ordered_map(_tagged, range(_ITEMS), n_workers=2, shared={"tag": 1})
+    assert next(first)[:2] == (0, 1)
+    with ThreadPoolExecutor(1) as other:
+        second = other.submit(lambda: list(
+            ordered_map(_tagged, range(_ITEMS), n_workers=2, shared={"tag": 2}))).result()
+    assert [(i, tag) for i, tag, _pid in second] == [(i, 2) for i in range(_ITEMS)]
+    assert [(i, tag) for i, tag, _pid in first] == [(i, 1) for i in range(1, _ITEMS)]
+    assert os.getpid() not in {pid for _i, _tag, pid in second}
+    # A worker still refuses a share of its own: its pool's value is still open to it.
+    with pytest.raises(RuntimeError, match="already with an open pool"):
+        list(ordered_map(_nested_share, range(2), n_workers=2, shared={"tag": 3}))
+
+
+def _tagged(shared: dict[str, Any], i: int) -> tuple[int, int, int]:
+    return i, shared["tag"], os.getpid()
+
+
+def _nested_share(shared: dict[str, Any], i: int) -> list[tuple[int, int, int]]:
+    return list(ordered_map(_tagged, range(2), n_workers=2, shared={"tag": shared["tag"]}))
 
 
 # ── fork_each: one shared value, results in completion order ─────────────────
 
 
+
+
+def _record_and_wait(report: int, i: int) -> int:
+    """A worker that reports its pid and then works on, as a band write does, until killed."""
+    report_pid(report)
+    signal.pause()
+    return i
+
+
+def report_pid(report: int) -> None:
+    """A pool worker's report of its pid to the test watching it (`killed_with_its_workers`)."""
+    os.write(report, f"{os.getpid()}\n".encode())
+
+
+def _alive(pid: int) -> bool:
+    """Whether ``pid`` still runs: neither gone nor a zombie awaiting its reaper."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):  # gone, or going as it is read
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+
+
+def _readable(fd: int, deadline: float) -> bool:
+    """Whether ``fd`` has something to read, or its end, before ``deadline``."""
+    ready, _, _ = select.select([fd], [], [], max(0.0, deadline - time.monotonic()))
+    return bool(ready)
+
+
+def _reported(pids: int, n: int, within: float) -> list[int]:
+    """The pids ``n`` workers reported on ``pids`` within ``within`` seconds."""
+    data, deadline = b"", time.monotonic() + within
+    while data.count(b"\n") < n:
+        assert _readable(pids, deadline), f"{n} workers did not start: {data!r}"
+        chunk = os.read(pids, 4096)
+        assert chunk, f"every reporter exited before {n} workers started: {data!r}"
+        data += chunk
+    return sorted({int(pid) for pid in data.split()})
+
+
+def _ended(held: int, within: float) -> bool:
+    """Whether every process holding the other end of ``held`` exits within ``within``."""
+    deadline = time.monotonic() + within
+    while _readable(held, deadline):
+        if os.read(held, 4096) == b"":
+            return True
+    return False
+
+
+def killed_with_its_workers(target: Callable[[int], Any], n: int, *, within: float) -> None:
+    """Run ``target`` in a forked process, giving it the descriptor its pool's workers report
+    their pids on (`report_pid`). Once ``n`` distinct workers have, kill it by SIGKILL and
+    require every one of them gone within 10 s (#594 review). Waited for, not slept on:
+    every process inherits the write end of a pipe the test does not hold, so its read end
+    ends exactly when the last of them has exited. Every process the test saw is killed at
+    the end whatever happens, so none outlives it."""
+    pids_r, pids_w = os.pipe()
+    held_r, held_w = os.pipe()
+    proc = _fork.Process(target=target, args=(pids_w,))
+    proc.start()
+    os.close(pids_w)
+    os.close(held_w)
+    workers: list[int] = []
+    try:
+        workers = _reported(pids_r, n, within)
+        assert len(workers) == n and all(_alive(pid) for pid in workers), workers
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.join(30)
+        assert proc.exitcode == -signal.SIGKILL
+        assert _ended(held_r, 10), f"workers {workers} outlived their parent"
+    finally:
+        for pid in workers:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(30)
+        os.close(pids_r)
+        os.close(held_r)
+
+
+def _two_waiting_workers(report: int) -> None:
+    list(ordered_map(partial(_record_and_wait, report), range(2), 2))
+
+
+def _two_waiting_workers_on_a_thread(report: int) -> None:
+    """`_two_waiting_workers` on a thread of its own, as a caller's background thread runs a
+    completion: the pool is that thread's, which forks its workers."""
+    import threading
+
+    worker = threading.Thread(target=_two_waiting_workers, args=(report,))
+    worker.start()
+    worker.join()
+
+
+@pytest.mark.parametrize("target", [_two_waiting_workers, _two_waiting_workers_on_a_thread])
+def test_workers_exit_when_their_parent_is_killed_outright(target: Callable[[int], Any]) -> None:
+    """A pool's parent killed by SIGKILL takes its forked workers with it (#594 review):
+    none is left working -- writing, holding what it inherited, the run's lock among it --
+    after the process that would have collected its result is gone; and so whatever thread
+    of it made the pool."""
+    killed_with_its_workers(target, 2, within=30)
+
+
+def test_a_worker_whose_parent_died_before_it_asked_to_die_with_it_exits() -> None:
+    """The race the parent-death signal leaves: a parent dead before its worker set it is
+    never signalled, so the worker checks its parent is still the one that forked it."""
+    from opengwasdb.build.ordered_pool import _exit_with_parent
+
+    child = _fork.Process(target=_exit_with_parent, args=(os.getpid() + 10**7,))
+    child.start()
+    child.join(30)
+    assert child.exitcode == -signal.SIGKILL
+    alive = _fork.Process(target=_exit_with_parent, args=(os.getpid(),))
+    alive.start()
+    alive.join(30)
+    assert alive.exitcode == 0
+
+
+def _reported_then_held(report: int, go: int, i: int) -> int:
+    """Item 0 at once; every later item's worker reports its pid and waits for the word."""
+    if i:
+        report_pid(report)
+        select.select([go], [], [])
+    return i
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_scope_joins_the_workers_of_a_map_its_consumer_abandoned(nested: bool) -> None:
+    """A consumer that raises while its map is suspended -- Ctrl-C as it takes a result --
+    keeps the generator, and with it the pool and its workers, for as long as the traceback
+    lives. Inside `owned_pools` the map is the scope's: as the error leaves the scope, the
+    work in flight is finished and every worker joined (#594 review). So too after a scope
+    nested in it has come and gone, which takes itself, and no other, off (``nested``)."""
+    from opengwasdb.build.ordered_pool import owned_pools
+
+    pids_r, pids_w = os.pipe()
+    go_r, go_w = os.pipe()
+    workers: list[int] = []
+    try:
+        with pytest.raises(RuntimeError, match="consumer failed"), owned_pools():
+            if nested:
+                with owned_pools():
+                    pass
+            results = ordered_map(partial(_reported_then_held, pids_w, go_r), range(6), 2)
+            assert next(results) == 0
+            workers = _reported(pids_r, 2, within=30)
+            assert all(_alive(pid) for pid in workers), "fixture: both workers mid-item"
+            os.write(go_w, b"go")
+            raise RuntimeError("consumer failed")
+        assert not [pid for pid in workers if _alive(pid)], workers
+    finally:
+        for pid in workers:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        for fd in (pids_r, pids_w, go_r, go_w):
+            os.close(fd)
+
+
+def test_a_pool_s_workers_live_as_long_as_the_thread_that_made_it() -> None:
+    """The kernel kills a worker when the *thread* that forked it exits (#594 review), so a
+    pool forks its workers as it is made, on the making thread, not at the first submit
+    wherever that falls: a first submit from a thread that has since exited leaves the
+    pool working for the thread that made it and holds it. One a thread makes and closes
+    leaves the process's SIGINT handler alone."""
+    import threading
+
+    from opengwasdb.build.ordered_pool import fork_pool
+
+    with fork_pool(2) as pool:
+        first: list[int] = []
+        helper = threading.Thread(target=lambda: first.append(pool.submit(os.getpid).result()))
+        helper.start()
+        helper.join()
+        assert first and first[0] != os.getpid(), "fixture: the helper's submit ran"
+        # Each worker still answers, after the helper that first submitted has exited.
+        assert len({pool.submit(os.getpid).result() for _ in range(8)} - {os.getpid()}) >= 1
+    # A pool made and closed on a thread of its own is that thread's alone: the process's
+    # Ctrl-C, which only its main thread takes, is left as it was (#594 review).
+    handler = signal.getsignal(signal.SIGINT)
+    failures: list[BaseException] = []
+
+    def on_a_thread() -> None:
+        try:
+            with fork_pool(2) as own:
+                own.submit(int).result()
+        except BaseException as exc:
+            failures.append(exc)
+
+    thread = threading.Thread(target=on_a_thread)
+    thread.start()
+    thread.join()
+    assert failures == [] and signal.getsignal(signal.SIGINT) is handler
+
+
+def stopped(child: Any, workers: Iterable[int], fds: Iterable[int]) -> None:
+    """The end of a test that ran ``child`` and saw its pool's ``workers``, whatever happened:
+    none of them left running, and ``fds`` closed."""
+    for pid in workers:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    if child.is_alive():
+        child.kill()
+        child.join(30)
+    for fd in fds:
+        os.close(fd)
+
+
+class _Lines:
+    """The lines a process under test writes to ``fd``, read as they come."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd, self.data = fd, b""
+        self.seen: list[str] = []
+
+    def until(self, done: Callable[[list[str]], bool], within: float) -> list[str]:
+        deadline = time.monotonic() + within
+        while not done(self.seen):
+            assert _readable(self.fd, deadline), f"timed out: {self.seen}"
+            chunk = os.read(self.fd, 4096)
+            assert chunk, f"every writer exited: {self.seen}"
+            *lines, self.data = (self.data + chunk).split(b"\n")
+            self.seen.extend(line.decode() for line in lines)
+        return self.seen
+
+
+def _settling(report: int, go: int, start: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In a process of its own, as the CLI runs: two workers held mid-item, by ``go``, while
+    the pool settles -- its map abandoned by a consumer interrupted (``interrupted``) or
+    failed (``failed``) inside `owned_pools`, or a ``with`` block's pool simply leaving it
+    (``exit``, under a SIGINT handler of the caller's own). Says ``joining`` as the join
+    begins, ``deferred`` for an interrupt the settling holds back, and, as the error leaves
+    the scope, ``exited`` and its type."""
+    import concurrent.futures
+    import logging
+
+    from opengwasdb.build.ordered_pool import fork_pool, owned_pools
+
+    def say(line: str) -> None:
+        os.write(report, f"{line}\n".encode())
+
+    real_shutdown = concurrent.futures.ProcessPoolExecutor.shutdown
+
+    def joining(pool: Any, *a: Any, **k: Any) -> None:
+        say("joining")
+        real_shutdown(pool, *a, **k)
+
+    monkeypatch.setattr(concurrent.futures.ProcessPoolExecutor, "shutdown", joining)
+
+    class Deferred(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            say("deferred")
+
+    logging.getLogger("opengwasdb.build.ordered_pool").addHandler(Deferred())
+
+    def own_handler(signum: int, frame: Any) -> None:
+        say("handled")
+        raise KeyboardInterrupt("the caller's own handler")
+
+    try:
+        if start == "exit":
+            signal.signal(signal.SIGINT, own_handler)
+            with fork_pool(2) as pool:
+                for i in (1, 2):
+                    pool.submit(_reported_then_held, report, go, i)
+        else:
+            with owned_pools():
+                results = ordered_map(partial(_reported_then_held, report, go), range(6), 2)
+                assert next(results) == 0
+                say("taking")
+                if start == "interrupted":
+                    signal.pause()
+                raise RuntimeError("consumer failed")
+    except BaseException as exc:
+        say(f"exited {type(exc).__name__}")
+        if start == "exit":
+            say(f"handler {'kept' if signal.getsignal(signal.SIGINT) is own_handler else 'lost'}")
+        return
+    say("exited cleanly")
+
+
+@pytest.mark.parametrize("start", ["interrupted", "failed", "exit"])
+def test_an_interrupt_as_a_pool_settles_waits_for_its_workers(
+    start: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctrl-C while a pool settles -- a second as the run waits on the workers the first left
+    at work (``interrupted``), the first as a failed consumer's map is closed (``failed``),
+    or as a ``with`` block's pool joins its workers (``exit``) -- is held back until every
+    worker has finished the item it is at and exited, then raised as the caller's handler
+    raises it (#594 review): nothing a pool's owner lets go of after it, a staged release
+    handed back, its lock, is let go of with a worker still writing to it."""
+    report_r, report_w = os.pipe()
+    go_r, go_w = os.pipe()
+    child = _fork.Process(target=_settling, args=(report_w, go_r, start, monkeypatch))
+    child.start()
+    assert child.pid is not None
+    os.close(report_w)
+    lines = _Lines(report_r)
+    workers: list[int] = []
+
+    def pids(seen: list[str]) -> list[int]:
+        return sorted({int(line) for line in seen if line.isdigit()})
+
+    try:
+        lines.until(lambda seen: len(pids(seen)) == 2 and "joining" in seen
+                    or "taking" in seen and start == "interrupted" and len(pids(seen)) == 2,
+                    within=30)
+        workers = pids(lines.seen)
+        if start == "interrupted":
+            os.kill(child.pid, signal.SIGINT)
+            lines.until(lambda seen: "joining" in seen, within=30)
+        assert all(_alive(pid) for pid in workers), "fixture: both workers mid-item"
+        os.kill(child.pid, signal.SIGINT)
+        lines.until(lambda seen: any(line.startswith(("exited", "deferred")) for line in seen),
+                    within=30)
+        assert all(_alive(pid) for pid in workers), "fixture: the workers still held"
+        exited = [line for line in lines.seen if line.startswith("exited")]
+        assert not exited, f"{exited} with workers {workers} alive, mid-item"
+        os.write(go_w, b"go")
+        lines.until(lambda seen: any(line.startswith("exited") for line in seen), within=30)
+        assert not [pid for pid in workers if _alive(pid)], workers
+        assert "exited KeyboardInterrupt" in lines.seen, lines.seen
+        if start == "exit":
+            lines.until(lambda seen: seen[-1].startswith("handler"), within=30)
+            assert lines.seen[-3:] == ["handled", "exited KeyboardInterrupt", "handler kept"]
+        child.join(30)
+        assert child.exitcode == 0
+    finally:
+        stopped(child, workers, (report_r, go_r, go_w))

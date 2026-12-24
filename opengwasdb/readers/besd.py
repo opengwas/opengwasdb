@@ -304,6 +304,8 @@ class BesdProbeReader:
     #: Whether the source declares every row's `ref` the reference (`reader_declaration`,
     #: #517): a BESD file set's A1 and A2 name no reference allele.
     reference_declared: ClassVar[bool] = False
+    #: A BESD file set carries no per-row N (`SourceReader.sample_size_column`).
+    sample_size_column: ClassVar[str | None] = None
     prefix: str | Path
     probe_id: str
     stored_effect_scale: StoredEffectScale | None = None

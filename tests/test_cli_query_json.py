@@ -140,16 +140,24 @@ def _diagnostics(stderr: str) -> list[dict[str, object]]:
 @pytest.mark.parametrize(
     ("asked", "reason", "cpra"),
     [
-        ("1:100020:A:C", "cpra_absent", None),  # a SNV the Store lacks, in either spelling
+        # No variant at this chromosome and position, in either spelling (ogquery#65).
+        ("1:100020:A:C", "position_absent", None),
+        # A variant at this position (1:100003:T:C), with other alleles (ogquery#65).
+        ("1:100003:A:G", "cpra_absent", None),
         ("1:100011:T:C", "swapped_alleles", "1:100011:C:T"),  # the stored row, REF-second
         ("rs16", "rsid_absent", None),  # in dbSNP, but at a site this Store does not hold
         ("rs99999999999", "rsid_absent", None),  # not an rsid dbSNP has
     ],
 )
+@pytest.mark.parametrize(
+    "command", [("query-phewas",), ("query-lookup",)], ids=["phewas", "lookup"]
+)
 def test_a_miss_is_named_on_stderr_and_the_command_fails(
-    cpra_dense_store: Path, asked: str, reason: str, cpra: str | None
+    cpra_dense_store: Path, command: tuple[str, ...], asked: str, reason: str, cpra: str | None
 ) -> None:
-    result = _run("query-phewas", str(cpra_dense_store), asked, "--format", "json")
+    # `query-lookup` takes the Analyses beside the identifiers; `a` holds none of these.
+    scope = ("a",) if command == ("query-lookup",) else ()
+    result = _run(*command, str(cpra_dense_store), asked, *scope, "--format", "json")
     assert result.exit_code == 1, (result.stdout, result.stderr)
     assert result.stdout.strip() == "[]"
     [miss] = _diagnostics(result.stderr)
@@ -157,7 +165,7 @@ def test_a_miss_is_named_on_stderr_and_the_command_fails(
         "variant_miss", asked, reason, cpra,
     )
     assert miss["variant_index"] is None or reason == "swapped_alleles"
-    text = _run("query-phewas", str(cpra_dense_store), asked)
+    text = _run(*command, str(cpra_dense_store), asked, *scope)
     assert text.exit_code == 1
     assert asked in text.stderr and reason in text.stderr
 
@@ -217,7 +225,7 @@ def test_diagnostics_follow_the_order_asked_and_repeats_are_each_reported(
         ("rsid_alias", "rs101", "rs14"),
         ("variant_miss", "rs16", "rsid_absent"),
         ("rsid_alias", "rs101", "rs14"),
-        ("variant_miss", "1:100020:A:C", "cpra_absent"),
+        ("variant_miss", "1:100020:A:C", "position_absent"),
         ("variant_miss", "rs16", "rsid_absent"),
     ]
     # The text form is the same lines, in the same order, in ogquery's `describe()` words.
@@ -242,6 +250,45 @@ COMMANDS_0_4_0 = [
     ("query-lookup", ("rs10,1:100015:C:A", "a,b"), {"1:100003:T:C", "1:100015:C:A"}),
     ("query-top-hits", ("--threshold", "5e-06"), {"1:100003:T:C"}),
 ]
+
+
+#: Two hits of one Analysis on 1:100003 (z = 5, p = 5.7e-7) and 1:100011 (z = 4.5, p = 6.8e-6):
+#: the first is in the 5e-6 tier, the second only in the 5e-4 tier.
+THRESHOLD_ROWS = {
+    "a": [
+        ("1", 100_003, "C", "T", 0.5, 0.1, 0.2),
+        ("1", 100_011, "T", "C", 0.45, 0.1, 0.7),
+    ],
+}
+
+
+@pytest.fixture(scope="module")
+def threshold_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from tests.cpra_stores import dense_study
+    from tests.dbsnp_writer_fixtures import primary_genome
+
+    root = tmp_path_factory.mktemp("threshold")
+    return dense_study(root, primary_genome(root / "grch38.bytes"), rows_by_analysis=THRESHOLD_ROWS)
+
+
+@pytest.mark.parametrize(
+    ("threshold", "cpras"),
+    [
+        # None is stored: the 5e-4 tier, cut at 1e-5, keeps both. The 5e-6 tier holds only the
+        # first, so a reader that took a tighter tier than the tightest covering one fails here.
+        ("1e-05", {"1:100003:T:C", "1:100011:C:T"}),
+        ("1e-07", set()),  # the 5e-6 tier, cut at 1e-7: its one hit is not that strong
+    ],
+)
+def test_a_top_hit_threshold_a_stored_tier_covers_is_answered_and_cut(
+    threshold_store: Path, threshold: str, cpras: set[str]
+) -> None:
+    """Spec §18 (ogquery 0.15, #59; #584): a threshold selects the tightest stored tier at or
+    above it and cuts there. Under ogquery 0.13 both were refused."""
+    result = _run("query-top-hits", str(threshold_store), "--threshold", threshold,
+                  "--format", "json")
+    assert result.exit_code == 0, result.stderr
+    assert {row["cpra"] for row in _strict(result.stdout)} == cpras
 
 
 @pytest.mark.parametrize(("command", "args", "cpras"), COMMANDS_0_4_0)

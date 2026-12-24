@@ -15,6 +15,7 @@ from opengwasdb.encoding.codec import (
     eaf_logits_agree,
     exact_eaf_allowance,
     exact_eaf_logits,
+    largest_exact_eaf_allowance,
     stored_eaf_logits,
 )
 from opengwasdb.store_reader.encoding.plan import EAF_EXCEPTION
@@ -86,3 +87,24 @@ def test_the_rounding_allowance_is_the_local_spacing_not_eps_at_one() -> None:
                                                        * (1 - p.astype(np.float64)))
     assert np.array_equal(allowance, expected)
     assert allowance[0] < 1e-6
+    # Its largest, as the splice's answer proof takes it of every answer (#599), is the
+    # whole array's bit for bit: read from the largest value below 1 where one is above
+    # 0.5 and none is subnormal, else from them all.
+    rng = np.random.default_rng(599)
+    below = np.float32(1) - np.float32(2**-24)
+    tiny = np.finfo(np.float32).tiny
+    arrays = [
+        rng.random(100_000).astype(np.float32),
+        np.concatenate([rng.random(1000).astype(np.float32), [np.nan, 0.0, 1.0, below]]),
+        np.array([0.5, 0.25, 1e-9, 0.0, 1.0, np.nan], np.float32),  # none above 0.5
+        np.array([np.nextafter(np.float32(0.5), np.float32(1)), 0.5, 0.1], np.float32),
+        np.array([0.9, 2.0**-149, 0.3], np.float32),  # the subnormal's allowance is largest
+        np.array([0.75, tiny, 0.2], np.float32),
+        np.array([np.nan, 1.0, 0.0], np.float32), np.array([], np.float32),
+        rng.random(1000) * 0.5 + 0.5,  # float64 answers, cast as the allowance casts them
+    ]
+    for values in arrays:
+        whole = exact_eaf_allowance(values).max(initial=0.0)
+        assert largest_exact_eaf_allowance(values) == whole, values
+    assert largest_exact_eaf_allowance(arrays[4]) > exact_eaf_allowance(
+        np.array([0.9], np.float32))[0], "the subnormal is what the largest is"

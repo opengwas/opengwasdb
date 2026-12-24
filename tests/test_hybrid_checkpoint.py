@@ -13,6 +13,7 @@ serial-versus-parallel comparisons use.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,12 @@ from test_hybrid_build import (
     _write_reference_artifact,
 )
 
+from opengwasdb.completion.hybrid_checkpoint import (
+    Finalisation,
+    FinalisationRefused,
+    RunLock,
+    recover_staging,
+)
 from opengwasdb.layouts.hybrid import build as hybrid_build
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest, resume_hybrid_build
 from opengwasdb.layouts.hybrid.checkpoint import (
@@ -332,3 +339,237 @@ class TestRefusals:
 
         assert _build(manifest, reference, store, overwrite=True).n_overflow == 1
         assert not checkpoint_dir_for(store).exists()
+
+
+# ── The Hybrid completion's finalisation record (#594, `completion.hybrid_checkpoint`) ──
+# Its rules on files alone; the completion's interruptions are `test_cpra_hybrid_resume`'s,
+# `test_cpra_hybrid_bands`' and `test_cpra_hybrid_finalisation`'s. The
+# Hybrid build's checkpoint above and the completion's record are separate contracts.
+
+
+def _begun(tmp_path: Path) -> tuple[Finalisation, Path]:
+    """A record begun over a staged release holding a Dense manifest and a band shard."""
+    checkpoint, work = tmp_path / "checkpoint", tmp_path / ".dst.tmp.1"
+    checkpoint.mkdir()
+    (work / "dense").mkdir(parents=True)
+    (work / "dense" / "manifest.json").write_text("{}")
+    (work / "dense" / "shard").write_bytes(b"\0" * 8)
+    fin = Finalisation(checkpoint, work, RunLock(checkpoint))
+    fin.claimed()
+    fin.begin({"package": "x"}, {})
+    return fin, work
+
+
+def test_a_unit_that_changes_a_file_it_does_not_declare_is_refused(tmp_path: Path) -> None:
+    """A unit may change only the files it declares (`Stage.modifies`) and remove only under
+    its prefixes (`Stage.removes`): its replay could put nothing else back. Changing another,
+    or removing one, fails the run before the unit is recorded done."""
+    fin, work = _begun(tmp_path)
+    fin.enter("dense_bands")
+    fin.complete("dense_bands")
+    fin.enter("dense_records")
+    (work / "dense" / "shard").write_bytes(b"\1" * 9)
+    with pytest.raises(RuntimeError, match="dense_records rewrote dense/shard undeclared"):
+        fin.complete("dense_records")
+    assert fin.done("dense_records") is None
+    (work / "dense" / "shard").unlink()
+    with pytest.raises(RuntimeError, match="dense_records removed dense/shard undeclared"):
+        fin.complete("dense_records")
+    fin.lock.release()
+
+
+def test_a_resume_past_the_side_tables_reads_back_only_its_bands_counts(tmp_path: Path) -> None:
+    """Once the side tables are written (``dense_bands`` done), a resume needs of each band's
+    record only its counts: the fields it is told it has no use for -- the band's side-table
+    entries, megabytes a band at scale -- are neither read nor kept, and the bytes it reads
+    back count only what it read (#594 review). The band's files are still held to the
+    record: a shard truncated since is refused by name."""
+    import numpy as np
+
+    from opengwasdb.completion.hybrid_checkpoint import BandRecords
+
+    fin, work = _begun(tmp_path)
+    fin.enter("dense_bands")
+    entries = np.random.default_rng(0).random(1 << 17)  # 1 MiB of side-table entries
+    fin.bands().write(0, {"counts": np.arange(4), "table": entries},
+                      [work / "dense" / "shard"], work)
+    fin.complete("dense_bands")
+    fin.lock.release()
+    record = fin.bands().path(0)
+    assert record.stat().st_size > entries.nbytes, "fixture: the entries dominate the record"
+
+    resumed = Finalisation(fin.checkpoint, work, RunLock(fin.checkpoint))
+    resumed.claimed()
+    with resumed.retained():
+        recorded = resumed.enter_bands(1, unread={"table"})
+    assert sorted(recorded[0]) == sorted(["counts", BandRecords.FILES, BandRecords.BAND])
+    assert recorded[0]["counts"].tolist() == [0, 1, 2, 3]
+    markers = sum((fin.dir / f"{s}.json").stat().st_size for s in ("dense_merge", "dense_bands"))
+    assert resumed.ledger.reread_bytes - markers < entries.nbytes // 8
+    resumed.lock.release()
+
+    (work / "dense" / "shard").write_bytes(b"\0" * 4)
+    again = Finalisation(fin.checkpoint, work, RunLock(fin.checkpoint))
+    again.claimed()
+    with pytest.raises(FinalisationRefused, match="dense/shard, which a finished unit wrote"):
+        with again.retained():
+            again.enter_bands(1, unread={"table"})
+    again.lock.release()
+
+def test_nothing_is_recorded_once_the_package_is_not_the_code_this_process_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process's code is what its package's files held as it loaded the finalisation's
+    writer. With one of them switched since -- its size the same, an editable checkout moved
+    to another revision -- a finalisation is neither opened, begun, nor any unit of it
+    recorded, nor its release published: what the process wrote is not what its files say,
+    nor what a record bound to their digest would claim (#594 review). Put back as it was,
+    the run goes on. Nor is the code's digest read from them."""
+    from opengwasdb.completion import hybrid_checkpoint as hc
+
+    package = tmp_path / "package"
+    package.mkdir()
+    writer = package / "writer.py"
+    writer.write_text("A = 1\n")
+    monkeypatch.setattr(hc, "_PACKAGE", package)
+    monkeypatch.setattr(hc, "_LOADED", hc._package_listing())
+    assert list(hc._LOADED) == ["writer.py"], "fixture: the package loaded"
+    # Bytecode a first run writes, as a fresh checkout's does (CI's), is not the code: the
+    # process is still the one that loaded it, and the digest a resume binds to is the same.
+    digest = hc.implementation.__wrapped__()
+    (package / "__pycache__").mkdir()
+    (package / "__pycache__" / "writer.cpython-312.pyc").write_bytes(b"\0" * 16)
+    (package / "__pycache__" / "writer.f-1.py312.nbi").write_bytes(b"\0" * 16)  # a JIT's
+    (package / "stray.pyc").write_bytes(b"\0" * 16)
+    hc.require_loaded()
+    assert hc.implementation.__wrapped__() == digest
+    loaded = writer.stat()
+    fin, work = _begun(tmp_path)
+    fin.enter("dense_bands")
+    writer.write_text("A = 2\n")
+    switched = "is not the code this process loaded: writer.py is now 6 bytes"
+    with pytest.raises(hc.ImplementationChanged, match=switched):
+        fin.complete("dense_bands")
+    assert fin.done("dense_bands") is None and not (fin.dir / "dense_bands.json").exists()
+    with pytest.raises(hc.ImplementationChanged, match=switched):
+        fin.publishing()
+    assert not (fin.dir / hc._PUBLISHING).exists()
+    writer.write_text("A = 1\n")
+    os.utime(writer, ns=(loaded.st_atime_ns, loaded.st_mtime_ns))
+    fin.complete("dense_bands")
+    assert fin.done("dense_bands") == {}
+    fin.lock.release()
+
+    writer.write_text("A = 2\n")
+    other = tmp_path / "other"
+    other.mkdir()
+    first = Finalisation(other, work, RunLock(other))
+    with pytest.raises(hc.ImplementationChanged, match=switched):
+        first.begin({"package": "x"}, {})
+    assert not first.dir.exists()
+    # Nor is the code's digest taken from files that are not the code running.
+    monkeypatch.setattr(hc, "implementation", hc.implementation.__wrapped__)
+    with pytest.raises(hc.ImplementationChanged, match=switched):
+        hc.implementation()
+    resumed = Finalisation(fin.checkpoint, work, RunLock(fin.checkpoint))
+    resumed.claimed()
+    with pytest.raises(hc.ImplementationChanged, match=switched), resumed.retained():
+        pass
+    assert (fin.checkpoint / hc.STAGED_DIR / "dense" / "shard").is_file(), "handed back"
+    resumed.lock.release()
+
+
+def test_a_checkpoint_without_a_begun_record_resumes_from_its_blocks(tmp_path: Path) -> None:
+    """A run killed before its record was written leaves markers and a staged release no
+    resume can trust: the resume removes both and starts the finalisation again; a #569
+    checkpoint, which holds neither, resumes from its blocks as it did. A second run on a
+    checkpoint is refused while the first holds it."""
+    checkpoint = tmp_path / "checkpoint"
+    (checkpoint / "finalisation").mkdir(parents=True)
+    (checkpoint / "finalisation" / "dense_merge.json").write_text("{}")
+    (checkpoint / "staged").mkdir()
+    lock = RunLock(checkpoint)
+    assert recover_staging(checkpoint, tmp_path / "dst", lock) is None
+    assert sorted(p.name for p in checkpoint.iterdir()) == []
+    with pytest.raises(FileExistsError, match="Another complete-hybrid"):
+        RunLock(checkpoint).acquire()
+    lock.release()
+    assert recover_staging(checkpoint, tmp_path / "dst", RunLock(checkpoint)) is None
+
+
+def test_a_run_lock_outlives_its_checkpoint_and_is_the_file_beside_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock a run holds for its destination is a file beside the checkpoint (#594
+    review): removing the checkpoint does not let a second run in, its holder removes it as
+    it lets go, and a run that opened it just as its last holder removed it locks the file
+    there now -- gone, or made again by another run -- not the one removed."""
+    import fcntl
+
+    from opengwasdb.completion import hybrid_checkpoint
+
+    checkpoint = tmp_path / ".dst.checkpoint"
+    checkpoint.mkdir()
+    lock = RunLock(checkpoint)
+    lock.acquire()
+    shutil.rmtree(checkpoint)
+    with pytest.raises(FileExistsError, match="Another complete-hybrid"):
+        RunLock(checkpoint).acquire()
+    other = RunLock(tmp_path / ".other.checkpoint")  # another destination, not held
+    other.acquire()
+    other.release()
+    lock.release()
+    path = hybrid_checkpoint.lock_path(checkpoint)
+    assert not path.exists()
+
+    real = fcntl.flock
+    for made_again in (False, True):
+        replaced: list[int] = []
+
+        def let_go_meanwhile(
+            fd: int, op: int, replaced: list[int] = replaced, made_again: bool = made_again,
+        ) -> None:
+            if not replaced:
+                replaced.append(1)
+                path.unlink()  # its last holder lets go between this run's open and lock,
+                if made_again:  # and another run opens the path, making the file again
+                    path.touch()
+            real(fd, op)
+
+        monkeypatch.setattr(hybrid_checkpoint.fcntl, "flock", let_go_meanwhile)
+        late = RunLock(checkpoint)
+        late.acquire()
+        assert replaced and late.fd is not None
+        assert os.fstat(late.fd).st_ino == path.stat().st_ino, "the file there now"
+        monkeypatch.undo()
+        with pytest.raises(FileExistsError, match="Another complete-hybrid"):
+            RunLock(checkpoint).acquire()
+        late.release()
+
+    # A process forked while the lock was held -- a worker a run could not join, its second
+    # Ctrl-C cutting the wait short -- holds it too: its holder letting go leaves the file,
+    # so no run takes the destination while that process can still write; once it exits,
+    # the next run does, and removes the file as it lets go.
+    import multiprocessing
+
+    lock = RunLock(checkpoint)
+    lock.acquire()
+    done_r, done_w = os.pipe()
+    child = multiprocessing.get_context("fork").Process(
+        target=os.read, args=(done_r, 1))  # holds the inherited lock until told to go
+    child.start()
+    try:
+        lock.release()
+        assert path.exists(), "the file a living process holds is kept"
+        with pytest.raises(FileExistsError, match="Another complete-hybrid"):
+            RunLock(checkpoint).acquire()
+    finally:
+        os.write(done_w, b"x")
+        child.join(30)
+        os.close(done_r)
+        os.close(done_w)
+    assert child.exitcode == 0
+    after = RunLock(checkpoint)
+    after.acquire()
+    after.release()
+    assert not path.exists()

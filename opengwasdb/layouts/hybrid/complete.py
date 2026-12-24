@@ -21,13 +21,20 @@ would either impute that cell from LD-correlated neighbours or leave it missing,
 while the overflow still carried the real value: the same variant would then
 appear in both components, violating the disjoint-partition invariant
 (``opengwasdb.validation.validate``), and the real observation would be at risk
-of being silently shadowed by a lower-fidelity one. ``_fold_panel_crossovers``
-detects every such crossover after dense completion, writes the real observed
-value into the completed Dense Component (marked ``imputed=0``, a genuine
-observation, not a guess) in place of whatever dense completion computed there,
-and excludes it from the rebuilt overflow -- so no association ever needs to
-choose between the two components, and no real observation is ever discarded in
-favour of an estimate (issue #99).
+of being silently shadowed by a lower-fidelity one. ``_Crossovers`` selects every
+such crossover once the Dense pass has its completed axis, and the pass's band write
+writes the real observed value into the completed Dense Component (marked
+``imputed=0``, a genuine observation, not a guess) in place of whatever dense
+completion computed there, before the band is written; the rebuilt overflow excludes
+it -- so no association ever needs to choose between the two components, and no real
+observation is ever discarded in favour of an estimate (issue #99).
+
+The crossovers are written in the Dense output itself, not over it afterwards (#593):
+every plane's shard is written once, and the pass builds its Top-Hit Index and counts
+once, from the final cells. The fit never sees a crossover: the LD blocks read the
+source's Dense grid alone, and have finished before any band is written. The band write
+reads what each crossover replaces from its own codes before writing them, and the
+Hybrid's records take those cells off the pass's totals (`_publish_crossover_records`).
 
 A 0.4.0 completion checkpoints its Dense pass beside the destination and keeps it until the
 Hybrid is published, so an interrupted one is resumed (`resume_hybrid_completion`, #569):
@@ -37,30 +44,50 @@ the Dense pass from its checkpointed blocks, then the phases above, unchanged.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
-from collections.abc import Mapping
-from contextlib import closing
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 import numpy as np
 
 from opengwasdb import top_hits
 from opengwasdb.admission.membership import read_membership_counts
+from opengwasdb.build.ordered_pool import owned_pools
 from opengwasdb.completion.checkpoint import (
     HYBRID_COMPLETION_KEY,
     SOURCE_IDENTITY_KEY,
     checkpoint_dir_for,
     checkpoint_options,
+    destination_of,
     read_checkpoint_params,
     require_fresh_destination,
     require_recorded,
     source_identity,
 )
+from opengwasdb.completion.crossover_cells import (
+    Column,
+    CrossoverCells,
+    CrossoverSpill,
+    FileColumn,
+    Observations,
+    Overwritten,
+)
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
-from opengwasdb.completion.keys import source_records
+from opengwasdb.completion.hybrid_checkpoint import (
+    DERIVED_BINDINGS,
+    Finalisation,
+    RunLock,
+    adopting,
+    hand_back,
+    recover_staging,
+)
+from opengwasdb.completion.keys import source_keys, source_records
 from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.naming import (
@@ -68,31 +95,34 @@ from opengwasdb.completion.naming import (
     dbsnp_checkpoint_inputs,
     resume_completion_dbsnp,
 )
+from opengwasdb.completion.not_imputed import (
+    NOT_IMPUTED_KEY,
+    impute_set,
+    not_imputed_record,
+    require_reasons,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
-from opengwasdb.completion.schema import N_BELOW_FLOOR
+from opengwasdb.completion.schema import CROSSOVER_OVERWRITTEN, CROSSOVER_PARTS, N_BELOW_FLOOR
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
 from opengwasdb.encoding.association_codec import (
-    AssociationCodec,
     CellValues,
-    Placement,
     log_se_out_of_range,
     storable,
 )
-from opengwasdb.encoding.planes import write_dense_cells
-from opengwasdb.encoding.r2_pred import R2_NONE
+from opengwasdb.encoding.banding import analysis_runs
 from opengwasdb.encoding.sd_units import PhenotypeSd
-from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.layouts.dense.build import write_analyses_tsv
 from opengwasdb.layouts.dense.complete import (
     CompletionResult,
     FloorSkips,
+    check_resumed_pass,
+    finalisation_bindings,
     resume_dense_pass,
     start_dense_completion,
 )
-from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes as build_dense_top_hit_indexes
 from opengwasdb.layouts.hybrid.build import require_panel_mapped, write_variant_table
 from opengwasdb.layouts.hybrid.increment import (
     INCREMENT_OF,
@@ -106,19 +136,20 @@ from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.model.analyses import (
     Analysis,
     read_analysis_records,
-    reset_top_hit_counts,
     with_se_out_of_range,
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
-from opengwasdb.store.arrays import R2_PRED, SE_EXACT, open_group_for_write, write_shard_cells
+from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store.collisions import CollisionRecord, recorded
+from opengwasdb.store.largest_sample_size import LargestSampleSizes, check_sample_sizes
 from opengwasdb.store.observed_maf_floor import (
+    FloorReader,
     ObservedMafFloors,
     below_floor_note,
     below_floor_total,
     recorded_floors,
-    sequence_floors,
 )
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
@@ -131,7 +162,8 @@ from opengwasdb.store.open import (
     envelope_at,
     open_store,
 )
-from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
+from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.associations import Associations, Cells, CsrReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import carries_cpra
@@ -175,7 +207,7 @@ class HybridCompletionResult:
 class _CompletedDense:
     """What phase 1 hands on: the completed Dense Component's own axis (row
     order), the plan ``complete_dense_store`` wrote for it (issue #116), and
-    the imputed count it reported before any panel crossover is folded in."""
+    the imputed count it reported, before the crossovers it wrote are taken off."""
 
     dir: Path
     alids: list[str]
@@ -185,27 +217,35 @@ class _CompletedDense:
     n_below_floor: int | None = None
     #: What judged the cells the Dense pass skipped below the floor (#565); None for 0.3.
     skips: FloorSkips | None = None
+    #: What the crossovers the pass's band write wrote had replaced (#593).
+    overwritten: Overwritten | None = None
 
 
 @dataclass(frozen=True)
 class _SourceOverflow:
     """The observed source's Ragged Overflow Component and shared axis, read
-    once and shared by the crossover fold and the overflow rebuild.
+    once and shared by the crossovers the Dense pass writes and the overflow rebuild.
 
     ``offsets`` partitions the flat association arrays (``variant_index``,
-    ``z``, ``se``, ``eaf``) by Analysis; ``vi_to_key`` maps each overflow
-    association's source shared-axis index to its key.
+    ``z``, ``se``, ``eaf``, and ``n`` where the Overflow keeps per-variant N) by
+    Analysis; ``vi_to_key`` maps each overflow association's source shared-axis
+    index to its key.
     """
 
     offsets: np.ndarray
-    variant_index: np.ndarray
-    z: np.ndarray
-    se: np.ndarray
-    eaf: np.ndarray
+    variant_index: Column
+    z: Column
+    se: Column
+    eaf: Column
     n_analyses: int
     vi_to_key: dict[int, str]
     source_key_by_key: dict[str, str | None]
     rsid_by_alid: dict[str, str]
+    #: Each association's stored N (NaN where it holds none), or None where the source's
+    #: Overflow keeps no `n` plane (ADR 0117): carried through the rebuild and the fold.
+    n: Column | None = None
+    #: What the Dense pass reads of these associations, taken in the one decode (#593).
+    record: _OverflowRecord = field(default_factory=lambda: _OverflowRecord(None, None))
 
 
 @dataclass(frozen=True)
@@ -213,16 +253,19 @@ class _SharedAxis:
     """The completed store's shared union axis and the counts describing it.
 
     ``alids`` are in shared-index order: every completed Dense row plus every
-    overflow variant that did not cross onto the extended panel. ``is_crossover``
-    masks the flat source-overflow associations the fold wrote into the Dense
-    Component, which the overflow rebuild must not rewrite. ``n_imputed`` is
-    the corrected count after the fold reclaimed crossed-over imputed cells.
+    overflow variant that did not cross onto the extended panel. ``crossing`` says which
+    source-overflow associations crossed (each Overflow variant's completed row), which the
+    Dense pass wrote into the Dense Component and the overflow rebuild must not rewrite:
+    asked an Analysis at a time, never held one an association. ``n_imputed`` is
+    the corrected count, less the imputed cells the crossovers replaced.
     """
 
     alids: list[str]
     index: dict[str, int]
     dense_alids: list[str]
-    is_crossover: np.ndarray
+    crossing: _VariantRows
+    #: Each Overflow variant's shared index, by its source shared-axis index (#599).
+    shared: _VariantRows
     n_shared: int
     n_panel: int
     n_off_panel: int
@@ -231,8 +274,8 @@ class _SharedAxis:
 
 def _open_observed_hybrid_source(source_path: Path) -> OpenGWASDBStore:
     """Open the source release and refuse anything but an Observed-Only
-    Hybrid in a writable format, stamped as its features give -- before any
-    work begins (ADR 0038 §4, spec §21.3)."""
+    Hybrid in a writable format, stamped as its features give -- before any work
+    begins, for a start and a resume alike (ADR 0038 §4, spec §21.3)."""
     source = open_store(source_path)
     src_manifest = source.manifest
     check_writable_format_version(src_manifest.format_version, source=str(source_path))
@@ -261,26 +304,53 @@ def complete_hybrid_store(
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
     increment_of: str | Path | None = None,
+    not_imputed: Mapping[str, str] | None = None,
 ) -> HybridCompletionResult:
     """Produce a Reference-Completed Hybrid store from an Observed-Only
     Hybrid source (ADR 0026, issue #058). Format 0.4.0 requires its source's
     verified Byte Genome to key the completed axis by CPRA and sign for ALT
     (spec §2, §21.4). Its shared axis is named from the source's derived dbSNP
-    table. Both options are refused for an older source."""
+    table. Both options are refused for an older source.
+
+    ``not_imputed`` names Analyses the ancestry filter would complete that are left
+    Observed-Only instead, each with its reason, which both manifests record
+    (`completion.not_imputed`, #579)."""
     src = Path(source_path)
     dst = Path(dest_path)
     source = _open_observed_hybrid_source(src)
     src_manifest = source.manifest
-    with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
+    with (
+        completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome,
+        _held_destination(dst, genome) as lock,
+    ):
         naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
-        dense_pass = _StartedPass.of(src, src_manifest, dst, options, genome, naming, increment_of)
+        dense_pass = _StartedPass.of(
+            src, src_manifest, dst, options, genome, naming, increment_of,
+            _NotImputed.of(src, panel, not_imputed),
+        )
         gated = _check_increment_completion(
             src_manifest, dst, panel, options, genome, naming, increment_of
         )
         return _complete_hybrid(
             src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
-            dense_pass,
+            dense_pass, lock=lock,
         )
+
+
+@contextmanager
+def _held_destination(dst: Path, genome: CompletionGenome | None) -> Iterator[RunLock | None]:
+    """A 0.4.0 completion's hold on its destination (`RunLock`), from before it may discard
+    a checkpoint there (``--overwrite``) until its own is removed once it publishes (#594);
+    a 0.3 one keeps no checkpoint, and stages as every release does."""
+    if genome is None:
+        yield None
+        return
+    lock = RunLock(checkpoint_dir_for(dst))
+    lock.acquire()
+    try:
+        yield lock
+    finally:
+        lock.release()
 
 
 def resume_hybrid_completion(
@@ -295,7 +365,46 @@ def resume_hybrid_completion(
     files, a CPRA Increment's pins, and, by the Dense resume's own checks, its component, its
     Analyses' sample sizes and floors (the whole Analysis's, its Overflow's included), its
     and its panel."""
-    checkpoint = Path(checkpoint_dir)
+    # The checkpoint as it is, symlinks resolved, once: every read, the adoption and the
+    # removal once it publishes are of that directory, never of a link to it (#594 review).
+    checkpoint = checkpoint_dir_for(destination_of(checkpoint_dir))
+    # One run works a destination at a time, from before it reads the checkpoint until the
+    # checkpoint is removed once it publishes: the destination is the one the checkpoint is
+    # named for, so nothing is read before the lock that a run holding it could replace
+    # (#594). The staged release an interrupted run left is adopted below.
+    lock = RunLock(checkpoint)
+    try:
+        lock.acquire()
+        params, record = _recorded_hybrid_completion(checkpoint)
+        src, dst = Path(record["source_path"]), Path(record["dest_path"])
+        source = _open_observed_hybrid_source(src)
+        src_manifest = source.manifest
+        require_recorded(record, SOURCE_IDENTITY_KEY, source_identity(src, src_manifest))
+        panel = PanelSource(params["ld_dir"], params["ancestry"], params["ld_panel_id"])
+        options = replace(
+            checkpoint_options(params, n_workers), overwrite=bool(record["overwrite"]))
+        where = f"source release {src}"
+        with completion_genome(src_manifest, params.get("byte_genome"), source=where) as genome:
+            naming = resume_completion_dbsnp(src_manifest, genome, params, layout="Hybrid")
+            gated = _check_increment_completion(
+                src_manifest, dst, panel, options, genome, naming, record["increment_of"]
+            )
+            # Its inputs held to the record, the staged release an interrupted run left is
+            # found, to adopt (#594).
+            adopt = recover_staging(checkpoint, dst, lock)
+            return _complete_hybrid(
+                src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
+                _ResumedPass(checkpoint, params), adopt=adopt, lock=lock,
+            )
+    finally:
+        lock.release()
+
+
+def _recorded_hybrid_completion(
+    checkpoint: Path,
+) -> tuple[dict[str, Any], Mapping[str, Any]]:
+    """The checkpoint's parameters and its Hybrid completion's record, read once, under the
+    lock on the destination it is named for, which the record must name too."""
     params = read_checkpoint_params(checkpoint)
     record = params.get(HYBRID_COMPLETION_KEY)
     if not isinstance(record, Mapping):
@@ -303,22 +412,23 @@ def resume_hybrid_completion(
             f"{checkpoint} records no Hybrid completion ({HYBRID_COMPLETION_KEY}): a Dense "
             "completion's checkpoint is resumed with complete-dense-resume"
         )
-    src, dst = Path(record["source_path"]), Path(record["dest_path"])
-    source = _open_observed_hybrid_source(src)
-    src_manifest = source.manifest
-    require_recorded(record, SOURCE_IDENTITY_KEY, source_identity(src, src_manifest))
-    panel = PanelSource(params["ld_dir"], params["ancestry"], params["ld_panel_id"])
-    options = replace(checkpoint_options(params, n_workers), overwrite=bool(record["overwrite"]))
-    where = f"source release {src}"
-    with completion_genome(src_manifest, params.get("byte_genome"), source=where) as genome:
-        naming = resume_completion_dbsnp(src_manifest, genome, params, layout="Hybrid")
-        gated = _check_increment_completion(
-            src_manifest, dst, panel, options, genome, naming, record["increment_of"]
+    named = destination_of(checkpoint)
+    if Path(record["dest_path"]).resolve() != named:
+        raise ValueError(
+            f"{checkpoint} records the destination {record['dest_path']}, not {named}, the "
+            "one it is named for: it was moved or edited, and is not resumed"
         )
-        return _complete_hybrid(
-            src, dst, src_manifest, panel, options, genome, naming, recorded(source), gated,
-            _ResumedPass(checkpoint, params),
-        )
+    return params, record
+
+
+@dataclass(frozen=True)
+class _OverflowRecord:
+    """What the Dense pass reads of the Overflow's observations, since an Analysis's are of
+    both components: their observed MAF floors (#565; None where `analyses.tsv` records
+    them) and the largest N each Analysis stores there (#587; None for a 0.3 completion)."""
+
+    floors: ObservedMafFloors | None
+    largest: Mapping[int, float] | None
 
 
 @dataclass(frozen=True)
@@ -333,18 +443,20 @@ class _StartedPass:
     checkpoint: Path | None = None
     #: What the pass adds to its checkpoint's `build_params.json`.
     params: dict[str, Any] = field(default_factory=dict)
+    #: The Analyses it leaves Observed-Only by name (#579).
+    not_imputed: _NotImputed = field(default_factory=lambda: _NotImputed())
 
     @classmethod
     def of(
         cls, src: Path, src_manifest: StoreManifest, dst: Path, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None,
-        increment_of: str | Path | None,
+        increment_of: str | Path | None, not_imputed: _NotImputed,
     ) -> _StartedPass:
         """A new pass, refused where its checkpoint is there already, naming the command that
         resumes it, unless ``--overwrite`` discards it, as `complete-dense` refuses its own.
         The pass then claims the checkpoint (`start_checkpoint`), and never discards one."""
         if genome is None:
-            return cls()
+            return cls(not_imputed=not_imputed)
         checkpoint = checkpoint_dir_for(dst)
         require_fresh_destination(
             dst, checkpoint, options.overwrite, f"complete-hybrid-resume {checkpoint}"
@@ -356,19 +468,25 @@ class _StartedPass:
             "overwrite": options.overwrite,
             "increment_of": None if increment_of is None else str(Path(increment_of).resolve()),
             SOURCE_IDENTITY_KEY: source_identity(src, src_manifest),
+            NOT_IMPUTED_KEY: not_imputed.record,
         }
-        return cls(checkpoint, {**dbsnp_checkpoint_inputs(naming), HYBRID_COMPLETION_KEY: record})
+        return cls(
+            checkpoint, {**dbsnp_checkpoint_inputs(naming), HYBRID_COMPLETION_KEY: record},
+            not_imputed,
+        )
 
     def run(
         self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
-        also_observed: ObservedMafFloors | None,
+        overflow: _OverflowRecord, crossovers: _Crossovers, finalisation: Finalisation | None,
     ) -> CompletionResult:
-        """Complete ``source``, the Dense Component, to ``dst`` from the start."""
+        """Complete ``source``, the Dense Component, to ``dst`` from the start, its band
+        write writing ``crossovers`` and its units recorded in ``finalisation`` (#594)."""
         return start_dense_completion(
-            source, dst, panel, options, None, genome, naming=naming,
-            checkpoint_params=self.params, gated=gated, also_observed=also_observed,
-            checkpoint_dir=self.checkpoint,
+            source, dst, panel, options, self.not_imputed.impute, genome, naming=naming,
+            checkpoint_params=self.params, gated=gated, also_observed=overflow.floors,
+            checkpoint_dir=self.checkpoint, also_stored=overflow.largest, crossovers=crossovers,
+            finalisation=finalisation,
         )
 
     def published(self) -> None:
@@ -385,18 +503,35 @@ class _ResumedPass:
     checkpoint: Path
     params: dict[str, Any]
 
+    @property
+    def not_imputed(self) -> _NotImputed:
+        """What the interrupted run left Observed-Only by name: the record its checkpoint
+        holds, and the impute set its Dense pass recorded and resumes with."""
+        return _NotImputed.resumed(self.params)
+
     def run(
         self, source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
         genome: CompletionGenome | None, naming: BuildDbsnp | None, gated: BoundPanel | None,
-        also_observed: ObservedMafFloors | None,
+        overflow: _OverflowRecord, crossovers: _Crossovers, finalisation: Finalisation | None,
     ) -> CompletionResult:
-        """Complete ``source``, the Dense Component, to ``dst`` from the checkpoint. The
-        resumed pass verifies the panel against the checkpoint itself, so ``panel`` and
-        ``gated`` are not read."""
+        """Complete ``source``, the Dense Component, to ``dst`` from the checkpoint, its
+        band write writing ``crossovers`` as a fresh pass does, each band once: a band
+        recorded in ``finalisation`` (#594) is not written again, and one in flight when the
+        run was interrupted is written whole. The resumed pass holds the checkpoint to the
+        panel: an Increment's to the one its preflight gated (``gated``), not hashed again
+        (#599), another's to the one it gates itself. ``panel`` is not read."""
         return resume_dense_pass(
             self.checkpoint, self.params, source, genome, naming, options, dst=dst,
-            also_observed=also_observed,
+            crossovers=crossovers, finalisation=finalisation, gated=gated,
         )
+
+    def check(self, source: OpenGWASDBStore, genome: CompletionGenome | None,
+              gated: BoundPanel | None) -> None:
+        """The pass's inputs held to the checkpoint, as `run` holds them, where its record
+        holds the Hybrid finished and only its publication is left (#594): the floors and
+        largest N are the checkpoint's, so nothing is decoded to check them (#599), and an
+        Increment's panel is the one its preflight gated (``gated``)."""
+        check_resumed_pass(self.checkpoint, self.params, source, genome, gated)
 
     def published(self) -> None:
         """The Hybrid release is published: its checkpoint has nothing left to resume."""
@@ -478,6 +613,22 @@ def _check_increment_panel(
     return gated
 
 
+@dataclass(frozen=True)
+class _HybridRun:
+    """What one Hybrid completion is given, which each of its phases reads."""
+
+    src: Path
+    dst: Path
+    src_manifest: StoreManifest
+    panel: PanelSource
+    options: CompletionOptions
+    genome: CompletionGenome | None
+    naming: BuildDbsnp | None
+    collision_record: CollisionRecord | None
+    gated: BoundPanel | None
+    dense_pass: _DensePass
+
+
 def _complete_hybrid(
     src: Path,
     dst: Path,
@@ -489,55 +640,174 @@ def _complete_hybrid(
     collision_record: CollisionRecord | None,
     gated: BoundPanel | None,
     dense_pass: _DensePass,
+    *,
+    adopt: Path | None = None,
+    lock: RunLock | None = None,
 ) -> HybridCompletionResult:
-    with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:
-        if genome is not None:
-            _carry_admission_counts(src, staged.path)
-        # Phase 1: complete the Dense Component via the dense pipeline.
-        dense = _complete_dense_component(
-            src,
-            staged.path,
-            panel,
-            options,
-            genome,
-            naming,
-            gated,
-            dense_pass,
-        )
-        # Phase 2: read the source overflow once, fold panel crossovers into
-        # the completed component, and rebuild the shared union axis.
-        overflow = _read_source_overflow(src, cpras=genome is not None)
-        axis = _remap_shared_axis(dense, overflow, src, options.n_workers)
-        # Phase 3: shared variant table/dense_to_shared map, then the
-        # overflow CSR rebuilt on the remapped indices.
-        analyses = _read_analyses(dense.dir)
-        written = _write_shared_tables_and_overflow(
-            staged, src, src_manifest, dense, axis, overflow, naming, collision_record
-        )
-        # Phase 4: manifest, overflow top hits and the shared rollups.
-        _finalize_completed_hybrid(
-            staged, src_manifest, options.release_id,
-            _root_analyses(src, analyses, written.left_out), axis, overflow, written,
-        )
+    """Complete the Hybrid in one staged release, published whole. A 0.4.0 completion
+    records each unit after its LD blocks in its checkpoint as it finishes (#594,
+    `completion.hybrid_checkpoint`); a resume adopts the staged release an interrupted
+    run left (``adopt``), reuses every unit recorded, and replays the one it was in. Its
+    caller holds the destination (``lock``) throughout, the checkpoint's removal included."""
+    run = _HybridRun(src, dst, src_manifest, panel, options, genome, naming, collision_record,
+                     gated, dense_pass)
+    if dense_pass.checkpoint is not None and lock is None:
+        raise RuntimeError("a checkpointed Hybrid completion runs holding its destination")
+    result = _staged_hybrid(run, adopt, lock)
     dense_pass.published()
+    return result
 
-    # The skips the fold left: a crossover over a skipped cell takes it off (`_unskipped`).
+
+def _staged_hybrid(
+    run: _HybridRun, adopt: Path | None, lock: RunLock | None,
+) -> HybridCompletionResult:
+    """The completion in its staged release, its record kept where it has one: the record
+    names where an adopted release goes before it moves (`adopting`); every worker the run
+    forks is joined before anything else lets go (`owned_pools`); on any failure, its
+    commit's included, the staged release is kept once the record is begun (`hand_back`);
+    and the record says what it is publishing before it does."""
+    checkpoint = run.dense_pass.checkpoint
+    on_adopt = None if checkpoint is None else partial(adopting, checkpoint)
+    keep = None if checkpoint is None else partial(hand_back, checkpoint)
+    with OpenGWASDBStore.staging(run.dst, overwrite=run.options.overwrite, adopt=adopt,
+                                 on_adopt=on_adopt, hand_back=keep) as staged:
+        fin = None if checkpoint is None or lock is None else (
+            Finalisation(checkpoint, staged.path, lock, source=run.src))
+        # Every pool the run opens is settled, its workers joined, before the staged
+        # release is handed back or the destination let go, however the run ends (#594).
+        with nullcontext() if fin is None else fin.retained(), owned_pools():
+            result = _completed_hybrid(run, staged, fin)
+            if fin is not None:
+                fin.publishing()
+    return result
+
+
+def _completed_hybrid(
+    run: _HybridRun, staged: StagedRelease, fin: Finalisation | None,
+) -> HybridCompletionResult:
+    """The completion's phases in ``staged``, each unit recorded in ``fin``."""
+    if fin is not None and (finished := fin.reuse("hybrid")) is not None:
+        return _finished_hybrid(run, staged, fin, finished)
+    src, genome = run.src, run.genome
+    if genome is not None and not (fin is not None and fin.started):
+        _carry_admission_counts(src, staged.path)
+    with _overflow_scratch(staged.path) as scratch:
+        # Read the source overflow once, into the scratch: the crossovers the Dense pass
+        # writes are its.
+        overflow = _read_source_overflow(
+            src, cpras=genome is not None, scratch=scratch, summarise=_summarises(run),
+            n_workers=run.options.n_workers,
+        )
+        crossovers = _Crossovers.of(overflow, src, scratch)
+        # Phase 1: complete the Dense Component via the dense pipeline, its band
+        # write writing the panel crossovers (#593).
+        dense = _complete_dense_component(
+            src, staged.path, run.panel, run.options, genome, run.naming, run.gated,
+            run.dense_pass, crossovers, fin,
+        )
+        axis, analyses, written = _hybrid_phases(run, staged, fin, dense, crossovers, overflow)
+    # Phase 4: manifest, overflow top hits and the shared rollups.
+    _finalize_completed_hybrid(
+        staged, run.src_manifest, run.options.release_id,
+        _root_analyses(src, analyses, written.left_out), axis, overflow, written,
+        remove=Path.unlink if fin is None else partial(fin.set_aside, "hybrid"),
+        n_workers=run.options.n_workers,
+    )
+    # The skips the crossovers left: one over a skipped cell takes it off (`_unskipped`).
     n_below_floor = None if dense.n_below_floor is None else below_floor_total(analyses)
+    return _recorded_result(fin, HybridCompletionResult(
+        output_path=run.dst, n_variants=axis.n_shared, n_analyses=overflow.n_analyses,
+        n_panel=axis.n_panel, n_off_panel=axis.n_off_panel, n_overflow=written.n_associations,
+        n_imputed=axis.n_imputed, n_below_floor=n_below_floor,
+    ))
+
+
+def _summarises(run: _HybridRun) -> bool:
+    """Whether the Overflow's decode takes its floors and largest N: for a 0.4.0
+    completion's start alone. A resume reads both from its checkpoint (#599)."""
+    return run.genome is not None and isinstance(run.dense_pass, _StartedPass)
+
+
+def _recorded_result(
+    fin: Finalisation | None, result: HybridCompletionResult,
+) -> HybridCompletionResult:
+    """The Hybrid's unit recorded done with its result, which a resume past it reports."""
+    if fin is not None:
+        fin.complete("hybrid", {"result": {
+            k: v for k, v in asdict(result).items() if k != "output_path"}})
+    _say_done(result)
+    return result
+
+
+def _hybrid_phases(
+    run: _HybridRun, staged: StagedRelease, fin: Finalisation | None, dense: _CompletedDense,
+    crossovers: _Crossovers, overflow: _SourceOverflow,
+) -> tuple[_SharedAxis, list[Analysis], _OverflowWrite]:
+    """Phases 2 and 3, the first of the Hybrid's own unit after the Dense pass's (#594):
+    the Analyses left Observed-Only recorded, the crossovers' records and the shared union
+    axis rebuilt, then the shared variant table and map and the Overflow on them."""
+    if fin is not None:
+        fin.enter("hybrid")
+    _record_not_imputed(dense.dir, run.dense_pass.not_imputed)
+    axis = _remap_shared_axis(dense, crossovers, run.src)
+    analyses = _read_analyses(dense.dir)
+    written = _write_shared_tables_and_overflow(
+        staged, run.src, run.src_manifest, dense, axis, overflow, run.naming,
+        run.collision_record, scratch=crossovers.scratch, n_workers=run.options.n_workers,
+    )
+    return axis, analyses, written
+
+
+def _say_done(result: HybridCompletionResult) -> None:
     print(
-        f"Hybrid completion done: {axis.n_imputed:,} imputed dense cells held after the "
-        f"Overflow fold, {written.n_associations:,} overflow associations"
-        f"{below_floor_note(n_below_floor)}"
+        f"Hybrid completion done: {result.n_imputed:,} imputed dense cells held after the "
+        f"Overflow fold, {result.n_overflow:,} overflow associations"
+        f"{below_floor_note(result.n_below_floor)}"
     )
-    return HybridCompletionResult(
-        output_path=dst,
-        n_variants=axis.n_shared,
-        n_analyses=overflow.n_analyses,
-        n_panel=axis.n_panel,
-        n_off_panel=axis.n_off_panel,
-        n_overflow=written.n_associations,
-        n_imputed=axis.n_imputed,
-        n_below_floor=n_below_floor,
-    )
+
+
+def _finished_hybrid(
+    run: _HybridRun, staged: StagedRelease, fin: Finalisation, finished: Mapping[str, Any],
+) -> HybridCompletionResult:
+    """A resume whose record holds the Hybrid finished, its publication all that is left
+    (#594). Its staged files were held to the last marker as it was adopted
+    (`Finalisation`); its parameters, package and record format are held to the record
+    (`DERIVED_BINDINGS`: what it does not make again), and its inputs to the checkpoint as a
+    resume that runs the Dense pass holds them. Its result is the one recorded."""
+    dense_pass = run.dense_pass
+    if not isinstance(dense_pass, _ResumedPass):
+        raise RuntimeError("a Hybrid completion from the start has no finished record")
+    fin.require_bindings(finalisation_bindings(dense_pass.checkpoint), derived=DERIVED_BINDINGS)
+    dense_pass.check(open_store(dense_component_path(run.src)), run.genome, run.gated)
+    result = HybridCompletionResult(output_path=run.dst, **finished["result"])
+    _say_done(result)
+    return result
+
+
+#: Where a Hybrid completion keeps its decoded Overflow and its placed crossovers, in its
+#: staged release (#593): discarded with the staging, and removed before it is published.
+_OVERFLOW_SCRATCH = ".overflow-scratch"
+
+
+@contextmanager
+def _overflow_scratch(staged: Path) -> Iterator[Path]:
+    """A directory in the staged release for the files the Overflow's decode and the
+    crossovers' placement write, so that nothing one an association or a crossover is held
+    in memory through the Dense pass's fit; removed once the Overflow is rebuilt. Its files
+    are read a window at a time and never held mapped (`FileColumn`), so nothing is open
+    when it is removed. A file that cannot be removed fails the completion before anything
+    is published, never a release carrying a decoded column (#593 review); work that failed
+    already keeps its own error, the staging discarded whole. A resume decodes the source
+    again into its own staging: nothing here outlives the run that wrote it, and nothing in
+    a checkpoint names it."""
+    scratch = staged / _OVERFLOW_SCRATCH
+    scratch.mkdir()
+    try:
+        yield scratch
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+    shutil.rmtree(scratch)
 
 
 def _carry_admission_counts(source: Path, staged: Path) -> None:
@@ -560,9 +830,12 @@ def _complete_dense_component(
     naming: BuildDbsnp | None,
     gated: BoundPanel | None,
     dense_pass: _DensePass,
+    crossovers: _Crossovers,
+    fin: Finalisation | None = None,
 ) -> _CompletedDense:
-    """Run the dense reference-completion pipeline unchanged on the Dense
-    Component, then read back the completed axis and plan it recorded.
+    """Run the dense reference-completion pipeline on the Dense Component, its band
+    write writing ``crossovers`` (#593), then read back the completed axis and plan it
+    recorded.
 
     ``start_dense_completion`` derives the per-Analysis ancestry-match filter
     (ADR 0028) itself from the component's own analyses.tsv, so the filter is
@@ -570,23 +843,29 @@ def _complete_dense_component(
     """
     log.info("Completing Dense Component via the dense reference-completion pipeline")
     dense_dir = dense_component_path(staged_path)
-    overflow_floors = None if genome is None else _overflow_floors(src)
+    # Each Analysis's reference N is the largest N it stores in either component (#587),
+    # and its floor of both (#565): the Overflow's, taken in its one decode (#593).
+    overflow = crossovers.overflow.record
     dense_result = dense_pass.run(
         open_store(dense_component_path(src)),
         dense_dir,
         panel,
-        # The Overflow fold replaces some of this pass's imputed cells, so the total is the
+        # The crossovers replace some of this pass's imputed cells, so the total is the
         # Hybrid's to state, after it (#545). The pass never discards a checkpoint: only the
         # caller's --overwrite does, before it starts (`_StartedPass.of`).
         replace(options, report_totals=False),
         genome,
         naming,
         gated,
-        overflow_floors,
+        overflow,
+        crossovers,
+        fin,
     )
     dense = open_store(dense_dir)
+    # Its keys alone: the rest of each row is the Dense Component's own axis files', which
+    # are dropped before publication (#593).
     with closing(dense.variant_axis(aliases=False)) as dense_axis:
-        dense_alids = [row.key for row in source_records(dense_axis, cpra=genome is not None)]
+        dense_alids = source_keys(dense_axis, cpra=genome is not None)
     return _CompletedDense(
         dir=dense_dir,
         alids=dense_alids,
@@ -598,153 +877,548 @@ def _complete_dense_component(
         n_imputed=dense_result.n_imputed,
         n_below_floor=dense_result.n_below_floor,
         skips=dense_result.skips,
+        overwritten=dense_result.overwritten,
     )
 
 
-def _overflow_floors(src: Path) -> ObservedMafFloors | None:
-    """The observed MAF floors of the source's Ragged Overflow (#565): an Analysis's floor
-    is of every association it observes, its Overflow's with its Dense Component's, which
-    the Dense pipeline takes the lower of (`start_dense_completion`'s ``also_observed``).
-    None where the source's `analyses.tsv` records the floors (#568): a Hybrid build records
-    each over both components, and the Dense pipeline reads them from it."""
+@dataclass(frozen=True)
+class _NotImputed:
+    """The Analyses a Hybrid completion leaves Observed-Only by name (#579): the impute set
+    its Dense pass is given (None: the ancestry filter's own, ADR 0028) and the record both
+    manifests carry, `completion.not_imputed` (empty: none named)."""
+
+    impute: set[str] | None = None
+    record: list[dict[str, str]] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, src: Path, panel: PanelSource, named: Mapping[str, str] | None) -> _NotImputed:
+        """``named``, checked against the source's Analyses and the panel's ancestry
+        filter before anything is written (`not_imputed.impute_set`)."""
+        if not named:
+            return cls()
+        named = require_reasons(named, where="--not-imputed")
+        rows = read_analyses(src / "analyses.tsv").rows
+        return cls(impute_set(rows, panel.ancestry, named), not_imputed_record(rows, named))
+
+    @classmethod
+    def resumed(cls, params: Mapping[str, Any]) -> _NotImputed:
+        """What a checkpoint records: the Dense pass resumes with its own recorded impute
+        set; the record is the Hybrid's (none in a checkpoint from before #579)."""
+        record = params[HYBRID_COMPLETION_KEY].get(NOT_IMPUTED_KEY) or []
+        impute = params.get("impute_analysis_ids")
+        return cls(None if impute is None else set(impute), [dict(entry) for entry in record])
+
+
+def _record_not_imputed(dense_dir: Path, not_imputed: _NotImputed) -> None:
+    """Record the Analyses left Observed-Only by name in the completed Dense Component's
+    `provenance.completion`, which the root copies up (`_dense_completion_provenance`)."""
+    if not not_imputed.record:
+        return
+    store = open_store(dense_dir)
+    completion = {**store.manifest.provenance["completion"], NOT_IMPUTED_KEY: not_imputed.record}
+    provenance = {**store.manifest.provenance, "completion": completion}
+    StagedRelease(dense_dir).write_manifest(replace(store.manifest, provenance=provenance))
+
+
+def _floors_to_derive(src: Path) -> list[str] | None:
+    """The Analyses' ids, in ``analysis_index`` order, where the source's `analyses.tsv`
+    records no observed MAF floors (built before #568), whose Overflow floors (#565) the
+    Overflow's decode derives; None where it records them, as a Hybrid build records each
+    over both components, which the Dense pipeline reads (`start_dense_completion`'s
+    ``also_observed``, the lower of the two)."""
     analyses = read_analysis_records(src / "analyses.tsv")
     if recorded_floors(analyses) is not None:
         return None
-    reader = CsrReader.open(
-        src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
-    )
-    return sequence_floors(reader, [a.analysis_id for a in analyses])
+    return [a.analysis_id for a in analyses]
 
 
-# ── Phase 2: crossover fold + shared-axis rebuild ───────────────────────────
+# ── Phase 2: crossover records + shared-axis rebuild ────────────────────────
+# Since #593 the Dense pass writes the crossovers in its band write (`_Crossovers`); this
+# phase checks what it wrote, corrects the records once and rebuilds the shared axis.
+
+
+@dataclass(frozen=True)
+class _OverflowColumns:
+    """The source's Ragged Overflow as `offsets` and whole flat columns (`variant_index`,
+    `z`, `se`, `eaf`, and `n` where it keeps an `n` plane, None otherwise), each a file's,
+    mapped read-only; the variants its associations use (``used``, a byte a variant of the
+    source axis up to the last one used, 1 where one is: never a Python set of every
+    variant, #599); and what the Dense pass
+    reads of them (`record`), all from one windowed decode."""
+
+    offsets: np.ndarray
+    variant_index: Column
+    z: Column
+    se: Column
+    eaf: Column
+    n: Column | None
+    used: bytearray
+    record: _OverflowRecord
+
+
+#: The Overflow decode's window: the reader's scan window (None), or this many cells.
+_DECODE_WINDOW: int | None = None
+#: The windows a band of the Overflow's decode reads, in one worker (#599 review).
+_DECODE_BAND_WINDOWS = 8
+#: What a worker of the decode holds a cell of its window: the reader's decode of Z, SE,
+#: EAF, N, the variant and the Analysis, its classification and the file writes' copies.
+_DECODE_CELL_BYTES = 128
 
 
 def _read_overflow_columns(
-    src: Path,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """The source's Ragged Overflow as `offsets` and whole flat `variant_index`,
-    `z`, `se` and `eaf` columns, read through the Association Reader a window
-    at a time.
+    src: Path, *, summarise: bool, scratch: Path, n_workers: int = 1,
+) -> _OverflowColumns:
+    """The source's Ragged Overflow, read through the Association Reader a window at a time,
+    once, into files under ``scratch``: the columns, and, for a 0.4.0 completion
+    (``summarise``), each Analysis's largest stored N (#587) and, where `analyses.tsv`
+    records none, its Overflow's observed MAF floor (#565), taken from the windows the
+    decode reads (#593), never in a pass of their own. Bands of whole windows run across
+    ``n_workers`` forked workers (`banded_pass`, #599 review), each writing its rows of the
+    columns where they belong and handing back its reductions, which the parent takes
+    together; a worker holds one window at once. The windows are the reader's own,
+    however the bands split them, so every value is the one-process decode's.
 
     D1: the Overflow is carried across, so the reader refuses a cell the
     presence rule calls invalid, as the Dense Component's completion refuses
-    one of its own. The Overflow is observed by construction (ADR 0026), so it
-    owes no imputed mask.
+    one of its own; the decode refuses an N code that is no sample size, which the largest
+    N is never read from. The Overflow is observed by construction (ADR 0026), so it
+    owes no imputed mask. An Increment's exact SEs (`ragged/se_exact`) replace the decoded
+    ones window by window (`_exact_window`).
     """
-    reader = CsrReader.open(
+    reader = _open_overflow(src)
+    total = reader.structure.sequence_length
+    offsets = np.asarray(reader.structure.offsets, dtype=np.int64)
+    if reader.carries_n:
+        _require_n_cells(src, total)
+    _exact_plane(src, total)  # refused here, before any band; each worker opens its own
+    summary = _OverflowSummary(
+        len(offsets) - 1, _floors_to_derive(src) if summarise else None, summarise=summarise)
+    columns = _ColumnFiles(scratch / "overflow", carries_n=reader.carries_n, n_rows=total)
+    window = int(_DECODE_WINDOW or reader.structure.scan_window)
+    step = window * _DECODE_BAND_WINDOWS
+    bands = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+    work = _OverflowDecode(str(src), offsets, window, columns.directory,
+                           summary.floor_ids, summarise, held=reader)
+    used = bytearray()
+    read = 0
+    for band in banded_pass(
+        work, bands, n_workers, what="the Overflow's decode",
+        band_bytes=_DECODE_CELL_BYTES * window + 64 * 1024**2,
+        result_bytes=16 * len(offsets) + 16 * 1024**2,
+    ):
+        read += band.rows
+        summary.take(band)
+        _or_used(used, band.used, band.n_used)
+    if read != total:
+        raise HybridCompletionError(
+            f"{src}: the Overflow's windows read {read:,} associations of {total:,}")
+    return _OverflowColumns(offsets, *columns.columns(), used, summary.record())
+
+
+def _open_overflow(src: Path) -> CsrReader:
+    return CsrReader.open(
         src, source="complete-hybrid, the source's Ragged Overflow", requires_mask=False
     )
-    total = reader.structure.sequence_length
-    variant_index = np.empty(total, dtype=np.int32)
-    z, se, eaf = (np.empty(total, dtype=np.float32) for _ in range(3))
-    for window in reader.windows():
-        assert window.pos is not None
-        rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
-        found = reader.read(window, expect_spaces=reader.spaces)
-        variant_index[rows], z[rows], se[rows], eaf[rows] = (
-            found.variant_index, found.z, found.se, found.eaf
+
+
+@dataclass(frozen=True)
+class _DecodedBand:
+    """What a band of the Overflow's decode hands its parent: the rows it read, its
+    Analyses' smallest observed MAF (None where no floor is derived) and largest N (None
+    where none is reduced), and the variants it used, packed a bit each (`np.packbits`)."""
+
+    rows: int
+    lowest: np.ndarray | None
+    largest: np.ndarray | None
+    used: np.ndarray
+    n_used: int
+
+
+class _OverflowDecode(OpensOnce):
+    """A band of the Overflow's decode: its windows read through the Association Reader,
+    which each process opens once, written to the columns' files at their own rows."""
+
+    def __init__(self, src: str, offsets: np.ndarray, window: int, directory: Path,
+                 floor_ids: tuple[str, ...] | None, summarise: bool, *,
+                 held: CsrReader) -> None:
+        self.src, self.offsets, self.window = src, offsets, window
+        self.directory, self.floor_ids, self.summarise = directory, floor_ids, summarise
+        #: The parent's reader, which a band run in the parent reads through; a forked
+        #: worker opens its own (ADR 0056), and none is pickled.
+        self.held = (os.getpid(), held)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {k: v for k, v in super().__getstate__().items() if k != "held"}
+
+    def _reader(self) -> tuple[CsrReader, Any]:
+        src, total = Path(self.src), int(self.offsets[-1])
+        pid, held = self.__dict__.get("held", (None, None))
+        opened: tuple[CsrReader, Any] = self.opened(lambda: (
+            held if pid == os.getpid() else _open_overflow(src), _exact_plane(src, total)))
+        return opened
+
+    def band(self, lo: int, hi: int) -> _DecodedBand:
+        src = Path(self.src)
+        reader, exact = self._reader()
+        columns = _ColumnFiles.opened(self.directory, carries_n=reader.carries_n)
+        summary = _OverflowSummary(len(self.offsets) - 1, self.floor_ids,
+                                   summarise=self.summarise)
+        used = bytearray()
+        for start in range(lo, hi, self.window):
+            cells = Cells.positions(
+                np.arange(start, min(start + self.window, hi), dtype=np.int64))
+            assert cells.pos is not None
+            rows = slice(int(cells.pos[0]), int(cells.pos[-1]) + 1)
+            found = reader.read(cells, expect_spaces=reader.spaces)
+            se = found.se if exact is None else _exact_window(src, exact, rows, found.se)
+            columns.write(rows.start, found.variant_index, found.z, se, found.eaf, found.n)
+            _mark_used(used, found.variant_index)
+            summary.add(np.searchsorted(self.offsets, cells.pos, side="right") - 1, found)
+        return _DecodedBand(
+            hi - lo,
+            None if summary.floors is None else summary.floors.lowest(),
+            summary.largest.largest if self.summarise else None,
+            np.packbits(np.frombuffer(used, dtype=np.uint8)), len(used),
         )
-    exact = _exact_overflow_se(src, se)
-    return reader.structure.offsets, variant_index, z, se if exact is None else exact, eaf
 
 
-def _exact_overflow_se(src: Path, se: np.ndarray) -> np.ndarray | None:
+def _or_used(used: bytearray, packed: np.ndarray, n: int) -> None:
+    """Mark in ``used`` each variant a band marked (``packed``, ``n`` bytes unpacked)."""
+    if not n:
+        return
+    if n > len(used):
+        used.extend(bytes(n - len(used)))
+    mine = np.frombuffer(used, dtype=np.uint8)[:n]
+    np.bitwise_or(mine, np.unpackbits(packed, count=n), out=mine)
+
+
+def _mark_used(used: bytearray, variant_index: np.ndarray) -> None:
+    """Mark each variant a window's associations use in ``used``, grown to hold the last."""
+    if not len(variant_index):
+        return
+    last = int(np.max(variant_index))
+    if last >= len(used):
+        used.extend(bytes(last + 1 - len(used)))
+    np.frombuffer(used, dtype=np.uint8)[np.asarray(variant_index, dtype=np.int64)] = 1
+
+
+class _OverflowSummary:
+    """What a completion takes from the Overflow's decoded windows besides its columns: each
+    Analysis's largest stored N, refused for a count no code spells whatever the
+    completion, and recorded for a 0.4.0 one (``summarise``); and, where `analyses.tsv`
+    records no floors, each one's observed MAF floor by `sequence_floors`'s rule."""
+
+    def __init__(self, n_analyses: int, floor_ids: Iterable[str] | None, *,
+                 summarise: bool) -> None:
+        self.floor_ids = None if floor_ids is None else tuple(floor_ids)
+        self.floors = None if self.floor_ids is None else FloorReader(self.floor_ids)
+        self.largest = LargestSampleSizes(n_analyses)
+        self.summarise = summarise
+
+    def take(self, band: _DecodedBand) -> None:
+        """A band's reductions, decoded in a worker: the smaller floor, the larger N."""
+        if self.floors is not None and band.lowest is not None:
+            self.floors.add_lowest(band.lowest)
+        if self.summarise and band.largest is not None:
+            self.largest.add_largest(band.largest)
+
+    def add(self, analysis: np.ndarray, found: Associations) -> None:
+        if self.floors is not None:
+            self.floors.add_observed(analysis, found.z, found.eaf)
+        if found.n is None:
+            return
+        if self.summarise:
+            self.largest.add(analysis, found.n)
+        else:  # a resume's checkpoint holds the largest N: refuse a bad N, reduce none
+            check_sample_sizes(analysis, found.n)
+
+    def record(self) -> _OverflowRecord:
+        floors = None if self.floors is None else self.floors.floors()
+        return _OverflowRecord(floors, self.largest.sizes() if self.summarise else None)
+
+
+class _ColumnFiles:
+    """The decoded Overflow's columns, appended a window at a time to files in
+    ``directory`` and mapped back read-only once written: a column of 2.7 billion
+    associations is a file, which the Dense pass's fit never holds."""
+
+    def __init__(self, directory: Path, *, carries_n: bool, n_rows: int,
+                 create: bool = True) -> None:
+        self.directory = directory
+        self.dtypes: dict[str, type] = {
+            "variant_index": np.int32, "z": np.float32, "se": np.float32, "eaf": np.float32,
+            **({"n": np.float64} if carries_n else {}),
+        }
+        self.n_rows = n_rows
+        if not create:
+            return
+        directory.mkdir()
+        for name, dtype in self.dtypes.items():
+            with open(directory / f"{name}.bin", "xb") as handle:
+                handle.truncate(n_rows * np.dtype(dtype).itemsize)
+
+    @classmethod
+    def opened(cls, directory: Path, *, carries_n: bool) -> _ColumnFiles:
+        """The files a parent made, for a worker to write its rows of."""
+        n_rows = (directory / "z.bin").stat().st_size // np.dtype(np.float32).itemsize
+        return cls(directory, carries_n=carries_n, n_rows=n_rows, create=False)
+
+    def write(self, start: int, variant_index: np.ndarray, z: np.ndarray, se: np.ndarray,
+              eaf: np.ndarray, n: np.ndarray | None) -> None:
+        """A window's rows, from ``start``: each band writes its own rows, so the files are
+        written in any order, by any number of workers."""
+        values = {"variant_index": variant_index, "z": z, "se": se, "eaf": eaf, "n": n}
+        if ("n" in self.dtypes) != (n is not None):
+            raise HybridCompletionError("a window of the Overflow read without its n")
+        if start + len(variant_index) > self.n_rows:
+            raise HybridCompletionError(
+                f"a window of the Overflow at {start:,} runs past its {self.n_rows:,} rows")
+        for name, dtype in self.dtypes.items():
+            column: np.ndarray = np.asarray(values[name], dtype=dtype)
+            if len(column) != len(variant_index):
+                raise HybridCompletionError(f"a window of the Overflow's {name} of another length")
+            with open(self.directory / f"{name}.bin", "r+b") as handle:
+                handle.seek(start * column.itemsize)
+                column.tofile(handle)
+
+    def columns(self) -> tuple[Column, Column, Column, Column, Column | None]:
+        """The columns written, each read back a window at a time (`FileColumn`): none held
+        mapped, so none of their pages stays resident through the fit (#593 review)."""
+        arrays = {name: FileColumn(self.directory / f"{name}.bin", dtype, self.n_rows)
+                  for name, dtype in self.dtypes.items()}
+        return (arrays["variant_index"], arrays["z"], arrays["se"], arrays["eaf"],
+                arrays.get("n"))
+
+
+def _require_n_cells(src: Path, total: int) -> None:
+    """Refuse an `n` plane of other than one cell an association, as the Overflow's offsets
+    count them, before a window is read."""
+    cells = int(sequence_arrays(src)["n"].shape[0])
+    if cells != total:
+        raise ValueError(
+            f"{src}: data.zarr/ragged/n has {cells} cells but offsets imply {total}"
+        )
+
+
+def _exact_plane(src: Path, total: int) -> Any | None:
     """The source Overflow's exact SEs (`ragged/se_exact`), which an Increment of a
-    release whose `se` is `int8_residual` carries (ADR 0112 §3, #522), in place of the
-    decoded `float16` ones, refused where they disagree with the plane on which cells
-    hold an SE; None for every other source."""
+    release whose `se` is `int8_residual` carries (ADR 0112 §3, #522), unread; None for
+    every other source. Refused where it is not one SE an association."""
     group = release_arrays(src)["ragged"]
     if SE_EXACT not in group:
         return None
-    exact = np.asarray(group[SE_EXACT][:], dtype=np.float32)
+    plane = group[SE_EXACT]
+    if tuple(plane.shape) != (total,):
+        raise HybridCompletionError(
+            f"{src}: ragged/{SE_EXACT} does not hold an SE exactly where ragged/se does")
+    return plane
+
+
+def _exact_window(src: Path, plane: Any, rows: slice, se: np.ndarray) -> np.ndarray:
+    """A window's exact SEs, in place of the decoded `float16` ones, refused where they
+    disagree with the plane on which cells hold an SE."""
+    exact = np.asarray(plane[rows], dtype=np.float32)
     if exact.shape != se.shape or not np.array_equal(np.isnan(exact), np.isnan(se)):
         raise HybridCompletionError(
             f"{src}: ragged/{SE_EXACT} does not hold an SE exactly where ragged/se does")
     return exact
 
 
-def _read_source_overflow(src: Path, *, cpras: bool) -> _SourceOverflow:
+def _read_source_overflow(
+    src: Path, *, cpras: bool, summarise: bool, scratch: Path, n_workers: int = 1,
+) -> _SourceOverflow:
     """Read the observed source's Ragged Overflow Component and shared axis
-    once: the crossover fold and the overflow rebuild share these arrays."""
-    offsets, variant_index, z, se, eaf = _read_overflow_columns(src)
-    used = set(np.unique(variant_index).tolist())
+    once: the crossovers and the overflow rebuild share these arrays, files in ``scratch``,
+    and the Dense pass the summaries a 0.4.0 completion (``summarise``) takes in the same
+    decode."""
+    columns = _read_overflow_columns(
+        src, summarise=summarise, scratch=scratch, n_workers=n_workers)
+    used = columns.used
     vi_to_key: dict[int, str] = {}
     source_keys: dict[str, str | None] = {}
     rsids: dict[str, str] = {}
     with closing(open_store(src).variant_axis(aliases=False)) as axis:
         for row in source_records(axis, cpra=cpras):
-            if row.variant_index in used:
+            if row.variant_index < len(used) and used[row.variant_index]:
                 vi_to_key[row.variant_index] = row.key
             source_keys[row.key] = row.source_key
             if row.rsid:
                 rsids[row.key] = row.rsid
     return _SourceOverflow(
-        offsets=offsets,
-        variant_index=variant_index,
-        z=z,
-        se=se,
-        eaf=eaf,
-        n_analyses=len(offsets) - 1,
+        offsets=columns.offsets,
+        variant_index=columns.variant_index,
+        z=columns.z,
+        se=columns.se,
+        eaf=columns.eaf,
+        n_analyses=len(columns.offsets) - 1,
         vi_to_key=vi_to_key,
         source_key_by_key=source_keys,
         rsid_by_alid=rsids,
+        n=columns.n,
+        record=columns.record,
     )
 
 
-def _remap_shared_axis(
-    dense: _CompletedDense, overflow: _SourceOverflow, src: Path, n_workers: int,
-) -> _SharedAxis:
-    """Fold panel crossovers into the completed Dense Component and rebuild
-    the shared union axis (issue #99): an off-panel variant that became
-    on-panel after completion has its real observed value folded in (marked
-    ``imputed=0``) and is excluded from the rebuilt overflow."""
-    overflow_alids = (
-        np.array(
-            [overflow.vi_to_key[int(v)] for v in overflow.variant_index],
-            dtype=object,
-        )
-        if len(overflow.variant_index)
-        else np.empty(0, dtype=object)
-    )
-    is_crossover = (
-        np.array([alid in dense.alid_to_row for alid in overflow_alids], dtype=bool)
-        if len(overflow_alids)
-        else np.empty(0, dtype=bool)
-    )
-    folded, left_out = _stored_crossovers(overflow, is_crossover)
-    overwritten = _Overwritten.read(dense, overflow, overflow_alids, folded)  # before the fold
-    folded_se = _fold_panel_crossovers(
-        dense.dir,
-        dense.alid_to_row,
-        overflow.offsets,
-        overflow.z,
-        overflow.se,
-        overflow.eaf,
-        overflow_alids,
-        folded,
-        dense_encoding=dense.encoding,
-    )
-    n_reclaimed_imputed = _publish_crossover_records(dense, src, overwritten, folded_se, left_out)
+@dataclass(frozen=True)
+class _Selection:
+    """What `_Crossovers.place` selected: each Overflow variant's completed row, which says
+    whether an association crossed (``variants``, one a variant: no mask one an association
+    is kept), how many did (``n_crossing``), per Analysis the crossovers `_stored_crossovers`
+    leaves out (``left_out``), and the cells the Dense pass writes (``cells``: each one's
+    completed row and its position in the Overflow, in files)."""
+
+    variants: _VariantRows
+    n_crossing: int
+    left_out: np.ndarray
+    cells: CrossoverCells
+
+
+#: How many Overflow associations `_Crossovers.place` looks up at once: its temporaries
+#: are this many, never one per association of the whole Overflow.
+_PLACEMENT_CHUNK = 1 << 20
+
+
+@dataclass
+class _Crossovers:
+    """The source Overflow's panel crossovers (issue #99), which the Dense pass places on
+    its completed axis once it has built it and writes in its band write (#593): the
+    selection, and the refusal of an N with nowhere to go, are made once, here, before any
+    block runs. What was selected is kept for the phases after the pass (`selected`): the
+    placed cells, in files under ``scratch``, whose observations stay in the Overflow's own
+    until a band writes them, and a completed row for each Overflow variant."""
+
+    overflow: _SourceOverflow
+    #: The source Dense Component's plan, whose `n` grid column map the completed one keeps.
+    dense_encoding: StoreEncoding
+    #: Where the placed cells are written (`CrossoverSpill`).
+    scratch: Path
+    selection: _Selection | None = None
+
+    @classmethod
+    def of(cls, overflow: _SourceOverflow, src: Path, scratch: Path) -> _Crossovers:
+        return cls(overflow, open_store(dense_component_path(src)).manifest.encoding, scratch)
+
+    def place(self, row_of: Mapping[str, int]) -> CrossoverCells:
+        """The crossovers on the completed axis whose row each key names (``row_of``):
+        every Overflow association whose variant it holds, less those `_stored_crossovers`
+        leaves out, each with its N's grid column and its position in the Overflow. Looked
+        up a variant at a time and an `_PLACEMENT_CHUNK` of associations at a time, and
+        written to files as they are found: nothing here is one an association or one a
+        crossover."""
+        overflow = self.overflow
+        variants = _VariantRows.of(overflow.vi_to_key, row_of)
+        observations = Observations(overflow.z, overflow.se, overflow.eaf, overflow.n)
+        spill = CrossoverSpill(self.scratch / "crossovers", observations)
+        left_out = np.zeros(overflow.n_analyses, dtype=np.int64)
+        n_crossing = 0
+        total = len(overflow.variant_index)
+        for start in range(0, total if variants.any_crossing else 0, _PLACEMENT_CHUNK):
+            chunk = overflow.variant_index[start:start + _PLACEMENT_CHUNK]
+            # Each crossover's Analysis, from the offsets: an empty Analysis repeats one.
+            at = start + np.flatnonzero(variants.crossing(chunk))
+            n_crossing += len(at)
+            analyses = np.searchsorted(overflow.offsets[1:], at, side="right").astype(np.int64)
+            kept, out = _stored_crossovers(overflow, at, analyses)
+            left_out += out
+            at, analyses = at[kept], analyses[kept]
+            n = np.full(len(at), np.nan) if overflow.n is None else overflow.n[at]
+            spill.add(variants.rows(overflow.variant_index[at]), analyses,
+                      _crossover_sample_sizes(self.dense_encoding, analyses, n), at)
+        cells = spill.cells()
+        self.selection = _Selection(variants, n_crossing, left_out, cells)
+        return cells
+
+    def selected(self) -> _Selection:
+        if self.selection is None:
+            raise HybridCompletionError("the Dense pass never placed the Overflow's crossovers")
+        return self.selection
+
+
+#: What `_VariantRows.table` holds for a source variant no Overflow association uses.
+_UNUSED = -2
+
+
+@dataclass(frozen=True)
+class _VariantRows:
+    """Each Overflow variant's row on another axis (``table``, by its source shared-axis
+    index: -1 where that axis does not hold it, `_UNUSED` for a variant no Overflow
+    association uses): the completed Dense row, or the completed shared index. Built a
+    variant at a time, once (`of`); asked an association at a time by indexing, never a
+    Python lookup one an association (#599): OGS-00011 asks 1.85 billion crossovers and
+    881 million associations."""
+
+    table: np.ndarray
+
+    @property
+    def any_crossing(self) -> bool:
+        """Whether the completed axis holds any Overflow variant: with none, no association
+        crosses, and placement reads nothing one an association."""
+        return bool((self.table >= 0).any())
+
+    @classmethod
+    def of(cls, vi_to_key: Mapping[int, str], row_of: Mapping[str, int]) -> _VariantRows:
+        variants = np.fromiter(vi_to_key, dtype=np.int64, count=len(vi_to_key))
+        rows = np.fromiter((row_of.get(key, -1) for key in vi_to_key.values()),
+                           dtype=np.int64, count=len(variants))
+        table = np.full(int(variants.max()) + 1 if len(variants) else 0, _UNUSED, np.int64)
+        table[variants] = rows
+        return cls(table)
+
+    def _lookup(self, variant_index: np.ndarray) -> np.ndarray:
+        """Each of ``variant_index``'s row; refused for one the source's shared axis does
+        not name, whose association has no variant to place."""
+        vi = np.asarray(variant_index, dtype=np.int64)
+        inside = (vi >= 0) & (vi < len(self.table))
+        rows = np.full(len(vi), _UNUSED, dtype=np.int64)
+        rows[inside] = self.table[vi[inside]]
+        if (rows == _UNUSED).any():
+            v = int(vi[np.flatnonzero(rows == _UNUSED)[0]])
+            raise HybridCompletionError(
+                f"an Overflow association's variant_index {v} is not on the source's shared axis"
+            )
+        return rows
+
+    def crossing(self, variant_index: np.ndarray) -> np.ndarray:
+        """Whether the completed axis holds each association's variant."""
+        out = np.empty(len(variant_index), dtype=bool)
+        for start in range(0, len(variant_index), _PLACEMENT_CHUNK):
+            chunk = variant_index[start:start + _PLACEMENT_CHUNK]
+            out[start:start + len(chunk)] = self._lookup(chunk) >= 0
+        return out
+
+    def rows(self, variant_index: np.ndarray) -> np.ndarray:
+        """The rows of ``variant_index`` (-1 for one the other axis does not hold)."""
+        return self._lookup(variant_index)
+
+
+def _remap_shared_axis(dense: _CompletedDense, crossovers: _Crossovers, src: Path) -> _SharedAxis:
+    """Bring the Dense Component's records to the crossovers its band write wrote, and
+    rebuild the shared union axis (issue #99): an off-panel variant that became on-panel
+    after completion holds its real observed value in the Dense Component (marked
+    ``imputed=0``) and is excluded from the rebuilt overflow. The pass wrote every crossover
+    it was given, each once, on the row the completed axis names (`_require_written`)."""
+    selection = crossovers.selected()
+    overwritten = _require_written(dense, selection, crossovers.overflow)
+    n_reclaimed_imputed = _publish_crossover_records(dense, src, overwritten, selection.left_out)
     n_imputed = dense.n_imputed - n_reclaimed_imputed
-    if is_crossover.any():
+    if selection.n_crossing:
         log.info(
             "%d off-panel association(s) crossed onto the newly-extended dense "
-            "panel; folded in as real observations (%d had been imputed there, "
+            "panel; written as real observations (%d had been imputed there, "
             "now corrected to the real value)",
-            int(is_crossover.sum()),
+            selection.n_crossing,
             n_reclaimed_imputed,
         )
-        # Rebuild the top-hit index complete_dense_store built from its
-        # pre-patch z, then recount the Dense Component's Top-Hit Counts from it.
-        build_dense_top_hit_indexes(dense.dir, encoding=dense.encoding, n_workers=n_workers)
-        _recount_dense_hits(dense.dir)
 
-    union = sorted_alids(set(dense.alids) | set(overflow_alids.tolist()))
+    # Every Overflow association's variant: `vi_to_key` holds exactly the ones they use.
+    union = sorted_alids(set(dense.alids) | set(crossovers.overflow.vi_to_key.values()))
+    index = {alid: i for i, alid in enumerate(union)}
     return _SharedAxis(
         alids=union,
-        index={alid: i for i, alid in enumerate(union)},
+        index=index,
         dense_alids=dense.alids,
-        is_crossover=is_crossover,
+        crossing=selection.variants,
+        shared=_VariantRows.of(crossovers.overflow.vi_to_key, index),
         n_shared=len(union),
         n_panel=len(dense.alids),
         n_off_panel=len(union) - len(dense.alids),
@@ -752,46 +1426,55 @@ def _remap_shared_axis(
     )
 
 
-def _recount_dense_hits(dense_dir: Path) -> None:
-    """Set the completed Dense Component's `n_hits_*` from its final tiers (#509).
-
-    `complete_dense_store` counted the tiers it built before the crossover fold wrote
-    observed values into the component; the rebuilt tiers then hold other rows. The
-    counts are reset, so they are set rather than added onto, as `complete-ragged`
-    does; the root later adds the Overflow's on top (`_finalize_completed_hybrid`)."""
-    write_analyses_tsv(
-        dense_dir,
-        top_hits.add_hit_counts(dense_dir, reset_top_hit_counts(_read_analyses(dense_dir))),
-    )
+def _require_written(
+    dense: _CompletedDense, selection: _Selection, overflow: _SourceOverflow,
+) -> Overwritten | None:
+    """What the crossovers replaced, None for none; refused unless the pass wrote exactly
+    the crossovers selected, at the rows its published axis gives their variants: one
+    written twice, missed, or at another row is a wrong answer no count would show."""
+    cells = selection.cells
+    written = 0 if dense.overwritten is None else dense.overwritten.n_cells
+    if written != len(cells):
+        raise HybridCompletionError(
+            f"the Dense pass wrote {written:,} crossover(s) of the {len(cells):,} selected"
+        )
+    # The published axis's rows, looked up again from its own keys, not the placement's.
+    rows = _VariantRows.of(overflow.vi_to_key, dense.alid_to_row) if len(cells) else None
+    for part in cells.chunks():
+        assert rows is not None
+        published = rows.rows(overflow.variant_index[cells.positions[part]])
+        if not np.array_equal(published, cells.rows[part]):
+            raise HybridCompletionError(
+                "the completed Dense axis places a crossover at another row than its band "
+                "write did"
+            )
+    return dense.overwritten if written else None
 
 
 def _stored_crossovers(
-    overflow: _SourceOverflow, is_crossover: np.ndarray
+    overflow: _SourceOverflow, at: np.ndarray, analyses: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The crossovers the fold writes, and per Analysis those it leaves out.
+    """Which of the crossovers at Overflow positions ``at`` (of Analyses ``analyses``) the
+    Dense pass writes, and per Analysis those it leaves out.
 
     A crossover is judged as any association is (`storable`): one whose SE is
     above `float16`'s range -- only a source before format 0.2.3 holds one -- is
-    not an association a Store holds (issue #338). It is not folded, so it
+    not an association a Store holds (issue #338). It is not written, so it
     replaces nothing: the Dense cell keeps what Dense completion put there,
     imputed or missing, as it would had the source never held the row. It is
     not in the rebuilt Overflow either, being a crossover, and it is counted.
     """
     n_analyses = overflow.n_analyses
-    at = np.flatnonzero(is_crossover)
     if not len(at):
-        return is_crossover, np.zeros(n_analyses, dtype=np.int64)
-    analysis_of = np.repeat(np.arange(n_analyses), np.diff(overflow.offsets))
+        return np.zeros(0, dtype=bool), np.zeros(n_analyses, dtype=np.int64)
     kept = storable(
         CellValues(overflow.z[at], overflow.se[at], overflow.eaf[at]),
-        analysis_of[at],
+        analyses,
         n_analyses,
         where="complete-hybrid, the crossovers",
         phenotype_sd=PhenotypeSd.APPLIED,
     )
-    folded = is_crossover.copy()
-    folded[at[~kept.stored]] = False
-    return folded, kept.se_out_of_range
+    return kept.stored, kept.se_out_of_range
 
 
 def _root_analyses(
@@ -837,67 +1520,22 @@ def _root_analyses(
     )
 
 
-@dataclass(frozen=True)
-class _Overwritten:
-    """The Dense cells the crossover fold is about to replace, read once before it
-    writes, per Analysis: how many are imputed and how many missing (#362), how many of
-    the missing ones the Dense pass skipped below the Analysis's observed MAF floor rather
-    than failed to impute (#565, `FloorSkips`), and their SE codes counted as the Dense pass
-    counted them (#390), None for a plane with no residual SE."""
-
-    imputed: np.ndarray
-    missing: np.ndarray
-    se: SeExceptionCounts | None
-    skipped: np.ndarray
-
-    @classmethod
-    def read(
-        cls, dense: _CompletedDense, overflow: _SourceOverflow, alids: np.ndarray,
-        folded: np.ndarray,
-    ) -> _Overwritten | None:
-        """The cells ``folded`` selects, located once and read once; None for none."""
-        selected = np.flatnonzero(folded)
-        if not len(selected):
-            return None
-        rows = np.asarray([dense.alid_to_row[alid] for alid in alids[selected]], dtype=np.int64)
-        analyses = np.searchsorted(overflow.offsets[1:], selected, side="right")
-        root = open_store(dense.dir).arrays(mode="r")
-        grid = DenseGridReader.open(root, dense.encoding)
-        status = grid.read(Cells.pairs(rows, analyses), expect_spaces=grid.spaces).status
-        imputed = status == Status.IMPUTED
-        se = None
-        if dense.encoding.se.is_residual:
-            se = SeExceptionCounts.zeros(overflow.n_analyses)
-            se.add(root["se"].vindex[rows, analyses], analyses, imputed.astype(np.uint8))
-        missing = status == Status.MISSING
-        skipped = (
-            missing & dense.skips.skipped(rows, analyses) if dense.skips is not None
-            else np.zeros(len(rows), dtype=bool)
-        )
-        return cls(
-            np.bincount(analyses[imputed], minlength=overflow.n_analyses),
-            np.bincount(analyses[missing], minlength=overflow.n_analyses),
-            se,
-            np.bincount(analyses[skipped], minlength=overflow.n_analyses),
-        )
-
-
 def _publish_crossover_records(
-    dense: _CompletedDense, src: Path, overwritten: _Overwritten | None,
-    folded_se: SeExceptionCounts | None, left_out: np.ndarray,
+    dense: _CompletedDense, src: Path, overwritten: Overwritten | None, left_out: np.ndarray,
 ) -> int:
-    """Bring the Dense Component's records to the cells the fold left, writing
+    """Bring the Dense Component's records to the cells the crossovers left, writing
     `analyses.tsv` once and the manifest once; return how many overwritten cells
     were imputed.
 
     A real Overflow observation replaces a completion attempt, and the Dense phase did
     not see the Overflow, so its records still count the imputed and missing cells the
-    fold overwrote. Each is taken off once, from `_Overwritten`: `analyses.tsv`'s
+    crossovers overwrote. Each is taken off once, from `Overwritten`, which the band
+    write read from its own codes before it wrote the crossovers (#593): `analyses.tsv`'s
     imputed total, with `eaf_scope` derived again from what remains, and the manifest's
     `n_imputed` and `n_missing_imputation_failed` (spec §9). The `completion_quality`
     rows are left as completion wrote them: they are each block's attempts, and an
     overwritten cell is one of them (#362; spec §12). The `se_exceptions` record is the
-    Dense pass's less the cells overwritten, plus the fold's own (#390). The crossovers
+    Dense pass's less the cells overwritten, plus the crossovers' own (#390). The crossovers
     `_stored_crossovers` left out are counted in the component's own count and its
     completion's `observed` part: each would have been a cell of it (#338, ADR 0068)."""
     if overwritten is None and not left_out.any():
@@ -907,9 +1545,7 @@ def _publish_crossover_records(
     completion = dict(store.manifest.provenance["completion"])
     if overwritten is not None:
         analyses = _unskipped(_reclaimed(analyses, dense, src, overwritten.imputed), overwritten)
-        completion |= _less_overwritten(
-            completion, overwritten, folded_se, floored=dense.skips is not None
-        )
+        completion |= _less_overwritten(completion, overwritten, floored=dense.skips is not None)
     if left_out.any():
         log_se_out_of_range(
             left_out, [a.analysis_id for a in analyses], where="complete-hybrid, the crossovers"
@@ -926,11 +1562,10 @@ def _publish_crossover_records(
 
 
 def _less_overwritten(
-    completion: Mapping[str, Any], overwritten: _Overwritten,
-    folded_se: SeExceptionCounts | None, *, floored: bool,
+    completion: Mapping[str, Any], overwritten: Overwritten, *, floored: bool,
 ) -> dict[str, Any]:
-    """The completion record's totals less the cells the fold overwrote, and its
-    `se_exceptions` less theirs plus the fold's own, for a residual SE (#362, #390)."""
+    """The completion record's totals less the cells the crossovers overwrote, and its
+    `se_exceptions` less theirs plus the crossovers' own, for a residual SE (#362, #390)."""
     corrected: dict[str, Any] = {
         "n_imputed": int(completion["n_imputed"]) - int(overwritten.imputed.sum()),
         # A skipped cell is not among the failed ones (#565), so only a failed one is taken off.
@@ -940,25 +1575,24 @@ def _less_overwritten(
         ),
         # What the crossover overwrote, which a block's quality row still counts as an
         # attempt (spec §12): `completion.quality_counts` needs it to judge the row.
-        "crossover_overwritten": {
-            "n_imputed": overwritten.imputed.tolist(),
-            "n_missing": overwritten.missing.tolist(),
-        },
+        CROSSOVER_OVERWRITTEN: dict(zip(
+            CROSSOVER_PARTS, (overwritten.imputed.tolist(), overwritten.missing.tolist()),
+            strict=True)),
     }
     if floored:
         # Of the missing ones, those skipped below the floor: `completion.below_floor_total`
         # holds the skip total to the blocks' rows less these (#565 fix round 2).
-        corrected["crossover_overwritten"][N_BELOW_FLOOR] = overwritten.skipped.tolist()
-    if overwritten.se is not None and folded_se is not None:
+        corrected[CROSSOVER_OVERWRITTEN][N_BELOW_FLOOR] = overwritten.skipped.tolist()
+    if overwritten.se is not None and overwritten.written_se is not None:
         record = corrected_se_exception_record(
-            completion["se_exceptions"], overwritten.se, folded_se
+            completion["se_exceptions"], overwritten.se, overwritten.written_se
         )
         report_se_exceptions(record, where="complete-hybrid")
         corrected["se_exceptions"] = record
     return corrected
 
 
-def _unskipped(analyses: list[Analysis], overwritten: _Overwritten) -> list[Analysis]:
+def _unskipped(analyses: list[Analysis], overwritten: Overwritten) -> list[Analysis]:
     """``analyses`` with each skip total below the floor less the skipped cells the crossover
     filled with an observation (#565); a 0.3 completion's records none."""
     return [
@@ -1026,10 +1660,15 @@ def _write_shared_tables_and_overflow(
     overflow: _SourceOverflow,
     naming: BuildDbsnp | None,
     collision_record: CollisionRecord | None,
+    *,
+    scratch: Path,
+    n_workers: int,
 ) -> _OverflowWrite:
     """Write the shared variant table and dense_to_shared map on the
     completed axis, then rebuild the overflow CSR on its remapped shared
-    indices minus the folded crossovers. Returns the overflow association
+    indices minus the folded crossovers: held in files under ``scratch``, never in
+    memory, and written a region of whole shards at a time across ``n_workers``
+    (`_SpilledWriter`, `RaggedCSRWriter.flush_regions`, #599). Returns the overflow association
     count, and per Analysis the rows the rebuild left out for an SE above
     `float16`'s range -- only a source before format 0.2.3 holds one (#338).
 
@@ -1039,6 +1678,63 @@ def _write_shared_tables_and_overflow(
     completed_against; writing it back at the shared root is the one place
     Analysis metadata is written, not a second provenance carry.
     """
+    dbsnp_provenance = _write_shared_tables(
+        staged, src, src_manifest, axis, overflow, naming, collision_record
+    )
+    csr = _remapped_overflow(overflow, axis, scratch, n_workers)
+    # The Ragged Overflow's per-variant baselines travel with its values
+    # across the shared-axis remap (ADR 0037 §2): recomputing them from the
+    # decoded frequencies would re-quantise every cell against a moved baseline.
+    overflow_baseline = _remapped_overflow_baseline(
+        src, overflow.vi_to_key, axis.index, axis.n_shared
+    )
+    with csr.mapped():
+        csr.flush_regions(
+            staged.path,
+            src_manifest.encoding,
+            eaf_baseline=overflow_baseline,
+            se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
+            exact_se=SE_EXACT in release_arrays(src)["ragged"],
+            n_workers=n_workers,
+        )
+    build_variant_index(staged.path, n_axis=axis.n_shared, n_workers=n_workers)
+    return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
+
+
+def _remapped_overflow(
+    overflow: _SourceOverflow, axis: _SharedAxis, scratch: Path, n_workers: int
+) -> _SpilledWriter:
+    """The Overflow remapped onto the shared axis, held in files under ``scratch``: runs of
+    Analyses remapped and spilled across the workers, each to files of its own, which the
+    writer adopts in Analysis order (#599 review).
+
+    Every Overflow cell is an observation decoded from the source, so it keeps the value it
+    decodes to (#390): re-coded against the shared model, it is an exact exception where
+    no code reaches it."""
+    csr = _SpilledWriter(axis.n_shared, scratch / "rebuilt")
+    runs = analysis_runs(overflow.offsets, _REMAP_RUN_ASSOCIATIONS)
+    parts = scratch / "rebuilt-parts"
+    parts.mkdir()
+    for part in banded_pass(
+        _RemapRun(overflow, axis, parts), runs, n_workers, what="the Overflow's remap",
+        band_bytes=_REMAP_BYTES_A_CELL * _REMAP_RUN_ASSOCIATIONS + 64 * 1024**2,
+        result_bytes=64 * 1024 + 64 * overflow.n_analyses,
+    ):
+        csr.adopt(part)
+    return csr
+
+
+def _write_shared_tables(
+    staged: StagedRelease,
+    src: Path,
+    src_manifest: StoreManifest,
+    axis: _SharedAxis,
+    overflow: _SourceOverflow,
+    naming: BuildDbsnp | None,
+    collision_record: CollisionRecord | None,
+) -> dict[str, Any] | None:
+    """The shared variant table, the carried collision record and the dense_to_shared
+    map on the completed axis; returns the table's dbSNP provenance."""
     source_by_alid = {a: overflow.source_key_by_key.get(a) for a in axis.alids}
     dbsnp_provenance = write_variant_table(
         staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid,
@@ -1049,63 +1745,177 @@ def _write_shared_tables_and_overflow(
     _carry_collisions(src, staged.path, axis, collision_record)
     dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
     np.save(dense_to_shared_path(staged.path), dense_to_shared)
+    return dbsnp_provenance
 
-    # Every Overflow cell is an observation decoded from the source, so it keeps the
-    # value it decodes to (#390): re-coded against the shared model, it is an exact
-    # exception where no code reaches it.
-    csr = RaggedCSRWriter(axis.n_shared, carried=True)
-    # The Ragged Overflow's per-variant baselines travel with its values
-    # across the shared-axis remap (ADR 0037 §2): recomputing them from the
-    # decoded frequencies would re-quantise every cell against a moved baseline.
-    overflow_baseline = _remapped_overflow_baseline(
-        src, overflow.vi_to_key, axis.index, axis.n_shared
-    )
-    for ai in range(overflow.n_analyses):
-        new_vi, z, se, eaf = _remapped_analysis_arrays(ai, overflow, axis)
-        csr.add_analysis(
-            new_vi, z, se, eaf=eaf, where=f"complete-hybrid, the Overflow {ai}",
-            phenotype_sd=PhenotypeSd.APPLIED,
-        )
-    csr.flush(
-        staged.path,
-        src_manifest.encoding,
-        eaf_baseline=overflow_baseline,
-        se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
-        exact_se=SE_EXACT in release_arrays(src)["ragged"],
-    )
-    build_variant_index(staged.path, n_axis=axis.n_shared)
-    return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
+
+#: Where one Analysis's column was spilled: its file, byte offset, values and dtype.
+_Spill = tuple[Path, int, int, np.dtype[Any]]
+
+
+@dataclass(frozen=True)
+class _SpilledPart:
+    """What a worker's `_SpilledWriter` spilled of a run of Analyses (`part`), for the
+    parent's writer to take on as its own (`adopt`): each Analysis's column spills, and the
+    counts `RaggedCSRWriter.add_analysis` keeps of it."""
+
+    spilled: dict[str, list[_Spill | None]]
+    stored: list[int]
+    se_out_of_range: list[int]
+    imputed_out_of_range: list[int]
+
+
+class _SpilledWriter(RaggedCSRWriter):
+    """The Overflow rebuild's writer (a Hybrid completion's: every cell carried), each
+    Analysis's held columns appended to files in ``directory`` as it is added, and read
+    back mapped (`mapped`) for the flush: OGS-00011's 881 million associations are some
+    21 GB held, never in memory at once (#599). The columns are what the writer would
+    hold, byte for byte, so the flush writes what it would from memory. A run of Analyses
+    spilled by a worker's writer of its own is taken on whole (`part`, `adopt`), its
+    files read where that writer wrote them (#599 review)."""
+
+    _COLUMNS = ("_variant_indices", "_zscores", "_ses", "_eafs", "_ns")
+
+    def __init__(self, n_variants: int, directory: Path) -> None:
+        super().__init__(n_variants, carried=True)
+        directory.mkdir()
+        self._directory = directory
+        self._spilled: dict[str, list[_Spill | None]] = {name: [] for name in self._COLUMNS}
+        self._bytes = dict.fromkeys(self._COLUMNS, 0)
+
+    def add_analysis(self, *args: Any, **kwargs: Any) -> None:
+        """`RaggedCSRWriter.add_analysis`, which holds one entry of every column per
+        Analysis, each then moved to its file."""
+        super().add_analysis(*args, **kwargs)
+        for name in self._COLUMNS:
+            held: list[Any] = getattr(self, name)
+            column = held[-1]
+            held[-1] = None
+            if column is None:
+                self._spilled[name].append(None)
+                continue
+            column = np.ascontiguousarray(column)
+            path = self._directory / f"{name}.bin"
+            with open(path, "ab") as handle:
+                column.tofile(handle)
+            self._spilled[name].append((path, self._bytes[name], len(column), column.dtype))
+            self._bytes[name] += column.nbytes
+
+    def part(self) -> _SpilledPart:
+        """What this writer spilled, for another's `adopt`."""
+        counts = np.diff(np.asarray(self._offsets, dtype=np.int64))
+        return _SpilledPart({name: list(spills) for name, spills in self._spilled.items()},
+                            [int(c) for c in counts], list(self._se_out_of_range),
+                            list(self._imputed_out_of_range))
+
+    def adopt(self, part: _SpilledPart) -> None:
+        """Take on a worker's spilled Analyses after this writer's own, in order, as though
+        each had been added here: the Overflow is observed, so none holds a mask."""
+        n = len(part.stored)
+        if any(len(spills) != n for spills in part.spilled.values()) or len(
+                part.se_out_of_range) != n or len(part.imputed_out_of_range) != n:
+            raise HybridCompletionError("a spilled part of the Overflow counts its Analyses "
+                                        "otherwise in one column than another")
+        for name in self._COLUMNS:
+            self._spilled[name].extend(part.spilled[name])
+            getattr(self, name).extend([None] * n)
+        self._imputed.extend([None] * n)
+        self._r2_codes.extend([None] * n)
+        self._se_out_of_range.extend(part.se_out_of_range)
+        self._imputed_out_of_range.extend(part.imputed_out_of_range)
+        for stored in part.stored:
+            self._offsets.append(self._offsets[-1] + stored)
+        self._derived_baseline = None
+
+    def _mapped_column(self, name: str, maps: list[np.memmap]) -> list[np.ndarray | None]:
+        """Each Analysis's ``name`` column, a view of its file mapped read-only (in
+        ``maps``, a map a file); None where the Analysis held none."""
+        whole: dict[Path, np.memmap] = {}
+        columns: list[np.ndarray | None] = []
+        for at in self._spilled[name]:
+            if at is None:
+                columns.append(None)
+                continue
+            path, offset, count, dtype = at
+            if count == 0:
+                columns.append(np.empty(0, dtype=dtype))
+                continue
+            if path not in whole:
+                whole[path] = np.memmap(path, dtype=np.uint8, mode="r")
+                maps.append(whole[path])
+            columns.append(whole[path][offset:offset + count * dtype.itemsize].view(dtype))
+        return columns
+    @contextmanager
+    def mapped(self) -> Iterator[None]:
+        """Inside, every held column is its file's, mapped read-only; after, none is held
+        or open, so the scratch can be removed."""
+        maps: list[np.memmap] = []
+        try:
+            for name in self._COLUMNS:
+                setattr(self, name, self._mapped_column(name, maps))
+            yield
+        finally:
+            # The last references to the maps: dropping them unmaps the files.
+            for name in self._COLUMNS:
+                setattr(self, name, [])
+            maps.clear()
+
+
+#: The associations a run of the Overflow's remap holds, about: whole Analyses, so a run
+#: of one Analysis larger than this holds that Analysis.
+_REMAP_RUN_ASSOCIATIONS = 20_000_000
+#: What the remap holds a cell of its largest Analysis: the columns read (25 bytes), the
+#: remap's keep mask, new indices and order, and `storable`'s judgement and copies.
+_REMAP_BYTES_A_CELL = 96
+
+
+class _RemapRun:
+    """A run of the Overflow's Analyses remapped onto the shared axis and spilled by a
+    `_SpilledWriter` of the run's own (`_SpilledPart`): what each held, written in the files
+    a forked worker reads its columns from (`FileColumn`)."""
+
+    def __init__(self, overflow: _SourceOverflow, axis: _SharedAxis, directory: Path) -> None:
+        self.overflow, self.axis, self.directory = overflow, axis, directory
+
+    def band(self, a0: int, a1: int) -> _SpilledPart:
+        writer = _SpilledWriter(self.axis.n_shared, self.directory / f"{a0:07d}")
+        for ai in range(a0, a1):
+            new_vi, z, se, eaf, n = _remapped_analysis_arrays(ai, self.overflow, self.axis)
+            writer.add_analysis(
+                new_vi, z, se, eaf=eaf, n=n, where=f"complete-hybrid, the Overflow {ai}",
+                phenotype_sd=PhenotypeSd.APPLIED,
+            )
+        return writer.part()
 
 
 def _remapped_analysis_arrays(
     analysis_index: int,
     overflow: _SourceOverflow,
     axis: _SharedAxis,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """The rebuilt overflow arrays for one Analysis: its source associations
     remapped onto the completed shared axis with folded crossovers dropped,
-    sorted ascending by shared index.
+    sorted ascending by shared index, each with its stored N where the Overflow
+    keeps them (``n``, NaN where it holds none; None where it keeps no plane).
 
     ``eaf`` is None when the Analysis's slice carries no usable frequency, so
     the flat EAF array stays aligned with z/se whatever mix an Analysis has
     (ADR 0036); observed EAF itself survives the remap untouched.
     """
     s, e = int(overflow.offsets[analysis_index]), int(overflow.offsets[analysis_index + 1])
-    empty: tuple[np.ndarray, np.ndarray, np.ndarray, None] = (
+    empty: tuple[np.ndarray, np.ndarray, np.ndarray, None, np.ndarray | None] = (
         np.empty(0, dtype=np.int32),
         np.empty(0, dtype=np.float32),
         np.empty(0, dtype=np.float32),
         None,
+        None if overflow.n is None else np.empty(0, dtype=np.float64),
     )
     if e == s:
         return empty
-    keep = ~axis.is_crossover[s:e]
+    variant_index = np.asarray(overflow.variant_index[s:e])
+    keep = ~axis.crossing.crossing(variant_index)
     if not keep.any():
         return empty
-    new_vi = np.array(
-        [axis.index[overflow.vi_to_key[int(v)]] for v in overflow.variant_index[s:e][keep]],
-        dtype=np.int32,
-    )
+    new_vi = axis.shared.rows(variant_index[keep]).astype(np.int32)
     order = np.argsort(new_vi, kind="stable")
     z = overflow.z[s:e][keep].astype(np.float32)[order]
     se = overflow.se[s:e][keep].astype(np.float32)[order]
@@ -1115,6 +1925,7 @@ def _remapped_analysis_arrays(
         z,
         se,
         eaf[order] if np.isfinite(eaf).any() else None,
+        None if overflow.n is None else overflow.n[s:e][keep][order],
     )
 
 
@@ -1148,9 +1959,14 @@ def _finalize_completed_hybrid(
     axis: _SharedAxis,
     overflow: _SourceOverflow,
     written: _OverflowWrite,
+    remove: Callable[[Path], None] = Path.unlink,
+    *,
+    n_workers: int = 1,
 ) -> None:
     """Write the reference-completed Hybrid manifest, the overflow top-hit
-    index, and the shared analyses.tsv rollup over both components."""
+    index (its scan across ``n_workers``), and the shared analyses.tsv rollup over both
+    components. The Dense copies are
+    taken away by ``remove`` (set aside under a finalisation record, #594)."""
     # The manifest precedes analyses.tsv: overview.html reads manifest.json
     # fresh from output_path for its header (ADR 0032).
     new_release = release_id or f"{src_manifest.release_id}-completed"
@@ -1173,7 +1989,8 @@ def _finalize_completed_hybrid(
         written=written,
     )
 
-    build_ragged_top_hit_indexes(staged.path, encoding=src_manifest.encoding)
+    build_ragged_top_hit_indexes(
+        staged.path, encoding=src_manifest.encoding, n_workers=n_workers)
     # Dense Component counts already live on `analyses` (read back from
     # complete_dense_store's already-completed output); add the Ragged
     # Overflow Component's counts on top -- the two partition an Analysis's
@@ -1183,7 +2000,7 @@ def _finalize_completed_hybrid(
     # root manifest was written above, so from here `shared_axis_root` reads the
     # component as one that shares the axis: the copies go next, and nothing between
     # opens it (the order `shared_axis_root` names).
-    _drop_dense_copies(staged.path, axis, manifest.format_version)
+    _drop_dense_copies(staged.path, axis, manifest.format_version, remove)
 
     log.info(
         "Hybrid completion complete: %d shared variants (%d panel + %d off-panel), "
@@ -1196,7 +2013,10 @@ def _finalize_completed_hybrid(
     )
 
 
-def _drop_dense_copies(staged_path: Path, axis: _SharedAxis, version: str) -> None:
+def _drop_dense_copies(
+    staged_path: Path, axis: _SharedAxis, version: str,
+    remove: Callable[[Path], None] = Path.unlink,
+) -> None:
     """Check the shared row map, then drop the Dense writer's standalone copies."""
     dense_dir = dense_component_path(staged_path)
     require_panel_mapped(
@@ -1207,7 +2027,7 @@ def _drop_dense_copies(staged_path: Path, axis: _SharedAxis, version: str) -> No
     standalone = envelope_at(layout, version, state, dense_component=False)
     component = envelope_at(layout, version, state, dense_component=True)
     for name in sorted(standalone - component):
-        (dense_dir / name).unlink()
+        remove(dense_dir / name)
     if carries_cpra(version):
         # Before embedding, the strict reader can open the temporary Dense
         # Store on its own. Only the shared Variant Axis owns dbSNP in the result.
@@ -1217,118 +2037,28 @@ def _drop_dense_copies(staged_path: Path, axis: _SharedAxis, version: str) -> No
         StagedRelease(dense_dir).write_manifest(replace(manifest, provenance=provenance))
 
 
-def _fold_panel_crossovers(
-    dense_dir: Path,
-    dense_alid_to_row: dict[str, int],
-    offsets: np.ndarray,
-    src_z: np.ndarray,
-    src_se: np.ndarray,
-    src_eaf: np.ndarray,
-    overflow_alids: np.ndarray,
-    is_crossover: np.ndarray,
-    dense_encoding: StoreEncoding,
-) -> SeExceptionCounts | None:
-    """Write every crossover association's real observed value into the
-    completed Dense Component at ``(dense_row, analysis)``, marked
-    ``imputed=0``, in place of whatever dense completion computed there.
-
-    ``is_crossover`` is a boolean mask over the flat source-overflow
-    association array (same order/length as ``overflow_alids``/``src_z``/
-    ``src_se``/``src_eaf``); ``offsets`` partitions that flat array by analysis, exactly
-    as the sequence's own ``offsets`` array does. What it overwrites is
-    `_Overwritten`, read before this writes -- see the module docstring
-    (issue #99). Returns the SEs it wrote, per Analysis, for a residual SE (#390).
-    """
-    if not is_crossover.any():
-        return None
-    n_analyses = len(offsets) - 1
-    assoc_ai = np.repeat(np.arange(n_analyses), np.diff(offsets))
-    crossover_idx = np.flatnonzero(is_crossover)
-
-    row_idx = np.fromiter(
-        (dense_alid_to_row[overflow_alids[k]] for k in crossover_idx),
-        dtype=np.int64,
-        count=len(crossover_idx),
-    )
-    col_idx = assoc_ai[crossover_idx].astype(np.int64)
-    values = _Crossed(*(src[crossover_idx].astype(np.float32) for src in (src_z, src_se, src_eaf)))
-    encoded_se = _write_crossover_cells(dense_dir, dense_encoding, row_idx, col_idx, values)
-    return _fold_se_counts(encoded_se, col_idx, n_analyses, dense_encoding)
-
-
-class _Crossed(NamedTuple):
-    """The crossover observations' values, one per cell, each `float32`."""
-
-    z: np.ndarray
-    se: np.ndarray
-    eaf: np.ndarray
-
-
-def _write_crossover_cells(
-    dense_dir: Path,
-    dense_encoding: StoreEncoding,
-    row_idx: np.ndarray,
-    col_idx: np.ndarray,
-    values: _Crossed,
+def _crossover_sample_sizes(
+    dense_encoding: StoreEncoding, cols: np.ndarray, n: np.ndarray,
 ) -> np.ndarray:
-    """Encode the crossover observations at their Dense cells, write them and an
-    Increment's exact SEs with them, and return the SE codes."""
-    root = open_group_for_write(dense_dir / "data.zarr", "a")
-    # One encode under the Dense Component's own plan, and every side table
-    # rewritten with its plane. The crossed-over cell's EAF moves with its z/se
-    # (ADR 0036): the fold writes one real observation, not two. It is coded
-    # against the Dense Component's baseline, and its SE against that decoded
-    # EAF -- the observation's, since the cell is written as observed
-    # (`imputed=0`) and so the panel's frequency never stands in for it.
-    encoded = AssociationCodec.of_component(root, dense_encoding).encode(
-        CellValues(
-            values.z,
-            values.se,
-            values.eaf if "eaf" in root else None,
-            imputed=np.zeros(len(row_idx), dtype=np.uint8) if "imputed" in root else None,
-        ),
-        Placement.pairs(row_idx, col_idx, int(root["z"].shape[1])),
-        where="complete-hybrid, a crossover fold",
-        # Observations decoded from the Ragged source: exact under this plan too (#390).
-        carried=np.ones(len(row_idx), dtype=bool),
-    )
-    _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
-    write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
-    if R2_PRED in root:
-        # A 0.4.0 component marks an observed cell by code 255 and no score (§15.1): the
-        # crossover is an observation, so it stands in place of whatever fill was there.
-        write_shard_cells(root[R2_PRED], row_idx, col_idx, np.full(len(row_idx), R2_NONE, np.uint8))
-    _fold_exact_se(root, row_idx, col_idx, values.se)
-    se_codes: np.ndarray = encoded.se
-    return se_codes
-
-
-def _fold_exact_se(root: Any, rows: np.ndarray, cols: np.ndarray, se: np.ndarray) -> None:
-    """An Increment's exact SEs (`se_exact`, #522) moved with the crossover observations
-    they belong to; nothing for a Dense Component that carries none."""
-    if SE_EXACT in root:
-        root[SE_EXACT].set_coordinate_selection((rows, cols), se)
-
-
-def _fold_se_counts(
-    codes: np.ndarray, analyses: np.ndarray, n_analyses: int, encoding: StoreEncoding
-) -> SeExceptionCounts | None:
-    """The SEs the fold wrote, per Analysis, as observed cells; None without a residual SE."""
-    if not encoding.se.is_residual:
-        return None
-    counts = SeExceptionCounts.zeros(n_analyses)
-    counts.add(codes, analyses, np.zeros(len(analyses), dtype=np.uint8))
-    return counts
-
-
-def _refuse_unjudged_crossovers(left_out: np.ndarray) -> None:
-    """`_stored_crossovers` judged every crossover already; one the fold's own
-    gate leaves out would be written missing over what Dense completion put there."""
-    if left_out.any():
+    """Each crossover's column of the `n` grid its stored N goes to, -1 where it holds none.
+    An Analysis without a column keeps no N, so its Overflow rows hold none either; one that
+    does is refused, by Analysis, whether the Dense Component has a narrow grid or none:
+    dropping it would lose the N the source kept. Judged before the Dense pass runs a block,
+    so the refusal precedes any write."""
+    held = np.isfinite(n)
+    grid = dense_encoding.n_grid
+    columns = np.array([] if grid is None else grid.analysis_index, dtype=np.int64)
+    at = np.searchsorted(columns, cols)
+    flagged = np.zeros(len(cols), dtype=bool)
+    inside = at < len(columns)
+    flagged[inside] = columns[at[inside]] == cols[inside]
+    if (held & ~flagged).any():
+        k = int(np.flatnonzero(held & ~flagged)[0])
         raise HybridCompletionError(
-            f"the crossover fold was handed {int(left_out.sum()):,} crossover(s) with an SE "
-            "above float16's range, which it must not write"
+            f"a crossover of analysis_index {int(cols[k])} holds an N, but the Dense "
+            "Component's n grid has no column for it (ADR 0117)"
         )
+    return np.where(held, at, -1).astype(np.int64)
 
 
 def _read_analyses(dense_dir: Path) -> list[Analysis]:
@@ -1475,25 +2205,38 @@ def _completed_hybrid_provenance(
                 if key != "by_variant"
             },
         ),
-        "completion": {
-            **src_manifest.provenance.get("completion", {}),
-            # The panel this release was completed against, at the top
-            # level and not only inside the Dense Component: "one panel per
-            # completed store" is load-bearing once `eaf_reference` holds
-            # that panel's frequencies, so it is recorded where a reader of
-            # the Hybrid store looks (issue #116).
-            "method": dense_completion["method"],
-            **panel_fields(dense_completion),
-            "ancestry": dense_completion["ancestry"],
-            **(
-                {key: dense_completion[key] for key in ("panel_indels", "panel_snvs_unplaced")}
-                if carries_cpra(src_manifest.format_version) else {}
-            ),
-            "component_completed": "dense",
-            "overflow_completion_state": "observed_only",
-            "n_imputed_dense": imputed,
-            SE_OUT_OF_RANGE_KEY: left_out.provenance(),
-        },
+        "completion": _completed_hybrid_completion(
+            src_manifest, dense_completion, imputed=imputed, left_out=left_out
+        ),
+    }
+
+
+def _completed_hybrid_completion(
+    src_manifest: StoreManifest, dense_completion: Mapping[str, Any], *, imputed: int,
+    left_out: LeftOut,
+) -> dict[str, Any]:
+    """The completed Hybrid root's `provenance.completion`: the source's, with the Dense
+    Component's panel, method and ancestry, and the Analyses it left uncompleted by name."""
+    return {
+        **src_manifest.provenance.get("completion", {}),
+        # The panel this release was completed against, at the top
+        # level and not only inside the Dense Component: "one panel per
+        # completed store" is load-bearing once `eaf_reference` holds
+        # that panel's frequencies, so it is recorded where a reader of
+        # the Hybrid store looks (issue #116).
+        "method": dense_completion["method"],
+        **panel_fields(dense_completion),
+        "ancestry": dense_completion["ancestry"],
+        **(
+            {key: dense_completion[key] for key in ("panel_indels", "panel_snvs_unplaced")}
+            if carries_cpra(src_manifest.format_version) else {}
+        ),
+        "component_completed": "dense",
+        "overflow_completion_state": "observed_only",
+        "n_imputed_dense": imputed,
+        SE_OUT_OF_RANGE_KEY: left_out.provenance(),
+        **({NOT_IMPUTED_KEY: dense_completion[NOT_IMPUTED_KEY]}
+           if NOT_IMPUTED_KEY in dense_completion else {}),
     }
 
 

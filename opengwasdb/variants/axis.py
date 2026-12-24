@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
+import struct
+import zlib
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import batched, repeat
 from pathlib import Path
@@ -106,58 +110,129 @@ def alid_sort_key(alid: str) -> tuple[tuple[int, str], int, str, str]:
 def sorted_alids(alids: Iterable[str]) -> list[str]:
     """Sort unique ALIDs by ``(chromosome_sort_key, position, a1, a2)``.
 
-    Exactly equivalent to ``sorted(set(alids), key=alid_sort_key)`` but built
-    for genome-scale axis construction: the ALIDs are parsed once and each one
-    is re-encoded as a sortable byte key, then ``np.argsort`` orders the byte
-    keys in C rather than calling ``alid_sort_key`` once per element (~21M
-    Python calls on a dense pilot build).
-
-    The sort key is ``fixed-width rank \\x00 chrom \\x00 zero-padded-position
-    \\x00 a1 \\x00 a2``. ``\\x00`` is smaller than every character that can
-    appear in a chromosome, position or allele, so it terminates the variable-
-    length fields and makes lexicographic byte order equal to the Python tuple
-    order ``alid_sort_key`` produces.
+    Exactly equivalent to ``sorted(set(alids), key=alid_sort_key)``, ties in the same
+    order, but built for genome-scale axes: no ALID is split, nor its key built, one at a
+    time in Python (`alid_order`). A union of OGS-00011's ~50M ALIDs took 318 s with a
+    Python key a row (#599 fix 2).
     """
     unique = list(set(alids))
     if not unique:
         return []
+    return [unique[i] for i in alid_order(alid_text(unique)).tolist()]
 
-    n = len(unique)
-    ranks = np.empty(n, dtype=np.int64)
-    chroms: list[str] = [""] * n
-    positions: list[str] = [""] * n
-    a1s: list[str] = [""] * n
-    a2s: list[str] = [""] * n
-    pos_width = 1
-    for i, alid in enumerate(unique):
-        chrom, pos_str, a1, a2 = alid.split(":")
-        canonical_chrom = normalise_chromosome(chrom)
-        chroms[i] = canonical_chrom
-        positions[i] = pos_str
-        a1s[i] = a1
-        a2s[i] = a2
-        ranks[i] = chromosome_sort_key(canonical_chrom)[0]
-        if len(pos_str) > pos_width:
-            pos_width = len(pos_str)
 
-    keys = np.empty(n, dtype=object)
-    rank_width = len(str(int(ranks.max())))
-    for i in range(n):
-        keys[i] = (
-            f"{ranks[i]:0{rank_width}d}".encode()
-            + b"\x00"
-            + chroms[i].encode()
-            + b"\x00"
-            + positions[i].zfill(pos_width).encode()
-            + b"\x00"
-            + a1s[i].encode()
-            + b"\x00"
-            + a2s[i].encode()
-        )
-    del chroms, positions, a1s, a2s
-    order = np.argsort(keys, kind="stable")
-    del keys
-    return [unique[i] for i in order]
+def alid_text(alids: Sequence[str]) -> np.ndarray:
+    """ALIDs as numpy's variable-width strings, which `alid_order` parses."""
+    from numpy.dtypes import StringDType
+
+    return np.array(alids, dtype=StringDType())
+
+
+def alid_order(text: np.ndarray) -> np.ndarray:
+    """The stable order of ALIDs ``text`` (`alid_text`) by `alid_sort_key`, as indices."""
+    return AlidKeys.of(text).order()
+
+
+@dataclass(frozen=True)
+class AlidKeys:
+    """ALIDs' `alid_sort_key`, as arrays: the chromosome's place and the position as one
+    integer, then the two alleles.
+
+    The fields are parsed by numpy's string ufuncs and each chromosome spelling is
+    normalised and ranked once (#593), so no ALID is split in Python. An ALID of other than
+    four fields, or whose position is not an integer, is refused."""
+
+    major: np.ndarray
+    first: np.ndarray
+    second: np.ndarray
+
+    @classmethod
+    def of(cls, text: np.ndarray) -> AlidKeys:
+        from numpy.dtypes import StringDType
+
+        sep = np.array(":", dtype=StringDType())
+        chrom, one, rest = np.strings.partition(text, sep)
+        pos, two, rest = np.strings.partition(rest, sep)
+        first, three, second = np.strings.partition(rest, sep)
+        del rest
+        # Three separators found, and none left in the second allele: four fields.
+        short = (np.strings.str_len(one) + np.strings.str_len(two)
+                 + np.strings.str_len(three)) != 3
+        bad = np.flatnonzero(short | (np.strings.find(second, sep) >= 0))
+        if len(bad):
+            raise ValueError(f"ALID {str(text[int(bad[0])])!r} is not "
+                             "chromosome:position:allele:allele")
+        del one, two, three
+        try:
+            positions = pos.astype(np.int64)
+        except ValueError as exc:
+            raise ValueError(f"an ALID's position is not an integer: {exc}") from exc
+        del pos
+        if positions.size and (positions.min() < 0 or positions.max() >= _POSITION_LIMIT):
+            raise ValueError("an ALID's position is outside 0 .. 2**40")
+        return cls(_chromosome_places(chrom) * _POSITION_LIMIT + positions, first, second)
+
+    def order(self) -> np.ndarray:
+        """The stable order by the key: stable sorts by the second allele, the first, then
+        the place and position, so the last decides and the earlier break its ties."""
+        order = np.argsort(self.second, kind="stable")
+        order = order[np.argsort(self.first[order], kind="stable")]
+        return order[np.argsort(self.major[order], kind="stable")]
+
+    def tied(self, rows: np.ndarray) -> np.ndarray:
+        """Whether each adjacent pair of ``rows`` (indices) holds one key: the alleles
+        compared only where the place and position are one."""
+        a, b = rows[:-1], rows[1:]
+        tied = np.asarray(self.major[a] == self.major[b])
+        at = np.flatnonzero(tied)
+        a, b = a[at], b[at]
+        tied[at] = (self.first[a] == self.first[b]) & (self.second[a] == self.second[b])
+        return tied
+
+
+#: Positions sort as one integer with the chromosome's place: above any real position.
+_POSITION_LIMIT = 1 << 40
+
+
+def _chromosome_places(chrom: np.ndarray) -> np.ndarray:
+    """Each row's chromosome's place in `alid_sort_key`'s order (its rank, then its
+    canonical spelling), each spelling normalised and ranked once: equal places for
+    spellings `alid_sort_key` holds equal. Rows in axis order hold a spelling in long runs,
+    each placed once (OGS-00011's union: ~100 runs of 90M rows); rows in any other order
+    are placed through the distinct spellings, as integers."""
+    begins = np.flatnonzero(np.concatenate(([True], chrom[1:] != chrom[:-1])))
+    if len(begins) <= min(_PLACED_RUNS, len(chrom) // 16):
+        heads = [str(spelling) for spelling in chrom[begins].tolist()]
+        spellings = sorted(set(heads))
+        place = dict(zip(spellings, _places(spellings), strict=True))
+        lengths = np.diff(np.append(begins, len(chrom)))
+        return np.repeat(np.array([place[h] for h in heads], dtype=np.int64), lengths)
+    width = max(int(np.strings.str_len(chrom).max()), 1)
+    spelt = chrom.astype(f"S{width}")
+    if width <= 8:  # unique as one integer each: ~10x a byte string's sort
+        padded = np.zeros(len(spelt), dtype="S8")
+        padded[:] = spelt
+        codes, spelling_of = np.unique(padded.view("<u8"), return_inverse=True)
+        spelt_once = codes.astype("<u8").view("S8")
+    else:
+        spelt_once, spelling_of = np.unique(spelt, return_inverse=True)
+    places = _places([spelling.decode() for spelling in spelt_once.tolist()])
+    return places[np.asarray(spelling_of).reshape(-1)]
+
+
+#: The most runs of one spelling `_chromosome_places` places one at a time; it does so
+#: only where they average 16 rows or more.
+_PLACED_RUNS = 100_000
+
+
+def _places(spellings: Sequence[str]) -> np.ndarray:
+    """Each of ``spellings``' place in `alid_sort_key`'s order, each normalised once."""
+    keyed = []
+    for spelling in spellings:
+        canonical = normalise_chromosome(spelling)
+        keyed.append((chromosome_sort_key(canonical)[0], canonical))
+    rank = {key: at for at, key in enumerate(sorted(set(keyed)))}
+    return np.array([rank[key] for key in keyed], dtype=np.int64)
 
 
 @dataclass(frozen=True)
@@ -210,6 +285,7 @@ def write_variant_axis(
     *,
     series: AxisSeries = ALID_AXIS,
     dbsnp: BuildDbsnp | None = None,
+    n_workers: int = 1,
 ) -> dict[str, Any] | None:
     """Write the Store Variant Table, its tabix index, and the sidecars beside it: the
     ALID sidecar (`opengwasdb.store_reader.alid_sidecar`), the position sidecar
@@ -237,6 +313,7 @@ def write_variant_axis(
     §21.5's names. A supplied ``dbsnp`` names that axis and gives the caller its
     manifest provenance. Until all #524 callers have migrated, a CPRA axis
     without that input writes an unnamed Variant Table without rsid sidecars.
+    ``dbsnp``'s lookup runs on ``n_workers`` forked workers (`BuildDbsnp.lookup`).
     """
 
     rows = variants if isinstance(variants, AxisRows) else AxisRows.of_variants(variants)
@@ -256,8 +333,9 @@ def write_variant_axis(
         return None
     if series != CPRA_AXIS:
         raise ValueError("dbSNP rsids require a 0.4.0 Variant Axis")
-    names = dbsnp.lookup(rows.key)
-    _write_axis_files(store, rows, rsid_by_alid, source_alids, series, dbsnp_rsids=names.rsids)
+    names = dbsnp.lookup(rows.key, n_workers)
+    _write_axis_files(store, rows, rsid_by_alid, source_alids, series, dbsnp_rsids=names.rsids,
+                      n_workers=n_workers)
     return dbsnp.write_indexes(store, names)
 
 
@@ -269,13 +347,16 @@ def _write_axis_files(
     series: AxisSeries,
     *,
     dbsnp_rsids: npt.NDArray[np.uint32] | None = None,
+    n_workers: int = 1,
 ) -> None:
-    """Write the table and key, source and position sidecars for either series."""
+    """Write the table and key, source and position sidecars for either series; the table
+    deflated on ``n_workers`` threads (`_write_bgzf_table`)."""
     sources: list[str | None] = (
         list(source_alids) if source_alids is not None else [None] * len(rows)
     )
     _write_key_sidecars(store, series, rows.key, sources, lambda: _write_table(
-        store, rows, rsid_by_alid, source_alids, series.header, dbsnp_rsids=dbsnp_rsids
+        store, rows, rsid_by_alid, source_alids, series.header, dbsnp_rsids=dbsnp_rsids,
+        n_workers=n_workers,
     ))
     # The position sidecar (format 0.3.0, #468, ADR 0105 §6): every row's position and
     # each chromosome's rows, which answer a range without tabix. It refuses rows out
@@ -384,8 +465,9 @@ def _write_table(
     header: str = VARIANT_HEADER,
     *,
     dbsnp_rsids: npt.NDArray[np.uint32] | None = None,
+    n_workers: int = 1,
 ) -> None:
-    """`variants.tsv.gz` and its tabix index, both written with htslib, under ``header``
+    """`variants.tsv.gz` (`_write_bgzf_table`) and its tabix index, under ``header``
     (a 0.4.0 table's columns stand where 0.3's do, §21.5).
 
     From format 0.3.0 no query reads either (#469): they are a convenience restating the
@@ -403,7 +485,7 @@ def _write_table(
                 _rsid_cells(rows, rsid_by_alid, dbsnp_rsids), sources, strict=True)
         )
     )
-    _write_bgzf_table(variant_table_path(store), header, lines)
+    _write_bgzf_table(variant_table_path(store), header, lines, n_workers)
 
 
 def _rsid_cells(
@@ -417,26 +499,58 @@ def _rsid_cells(
     return (f"rs{number}" if number else "." for number in dbsnp_rsids.tolist())
 
 
-def _write_bgzf_table(table_path: Path, header: str, rows: Iterable[str]) -> None:
-    """Write a Variant Table, ``header`` then ``rows``, as BGZF with htslib, and index it."""
-    import pysam  # on use: importing the axis module, as every query does, loads no htslib
+def _write_bgzf_table(
+    table_path: Path, header: str, rows: Iterable[str], n_workers: int = 1
+) -> None:
+    """Write a Variant Table, ``header`` then ``rows``, as BGZF, and index it with htslib.
 
-    with pysam.BGZFile(str(table_path), "w") as handle:  # type: ignore[call-arg]
-        handle.write(header.encode("utf-8"))
-        # BGZF fills each block from the bytes in order, however they are handed over, so
-        # the lines are written a batch at a time.
+    The blocks are htslib's: the stream cut every `_BGZF_BLOCK` bytes, each deflated
+    alone, raw, at zlib's default level, then the end-of-file block; the bytes are the
+    ones `pysam.BGZFile` writes. They are deflated on ``n_workers`` threads (zlib lets go
+    of the GIL while it deflates) and written in order (#599: htslib's one thread took
+    146 s of OGS-00011's splice axis, 3.4 GB of lines; the threads take 16 s at 24)."""
+    pending: deque[Future[bytes]] = deque()
+    stream = bytearray(header.encode("utf-8"))
+    with table_path.open("wb") as out, ThreadPoolExecutor(max(1, n_workers)) as pool:
         for batch in batched(rows, _TABLE_BATCH_LINES):
-            handle.write("".join(batch).encode("utf-8"))
+            stream += "".join(batch).encode("utf-8")
+            whole = len(stream) // _BGZF_BLOCK * _BGZF_BLOCK
+            for at in range(0, whole, _BGZF_BLOCK):
+                pending.append(pool.submit(_bgzf_block, bytes(stream[at : at + _BGZF_BLOCK])))
+            del stream[:whole]
+            while len(pending) > 4 * max(1, n_workers):
+                out.write(pending.popleft().result())
+        if stream:
+            pending.append(pool.submit(_bgzf_block, bytes(stream)))
+        while pending:
+            out.write(pending.popleft().result())
+        out.write(_BGZF_EOF)
     _index_table(table_path)
 
 
-#: The Variant Table lines `_write_bgzf_table` hands to htslib at a time.
+def _bgzf_block(data: bytes) -> bytes:
+    """One BGZF block of ``data``, as htslib writes it: a gzip member with the `BC` extra
+    field giving its size, raw deflate at zlib's default level, then CRC32 and length."""
+    deflate = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15, 8,
+                               zlib.Z_DEFAULT_STRATEGY)
+    body = deflate.compress(data) + deflate.flush()
+    head = struct.pack("<4BI2BH2BHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(body) + 25)
+    return head + body + struct.pack("<II", zlib.crc32(data), len(data))
+
+
+#: The Variant Table lines `_write_bgzf_table` encodes at a time.
 _TABLE_BATCH_LINES = 65_536
+
+#: The uncompressed bytes of a BGZF block: htslib's `BGZF_BLOCK_SIZE`, 0xff00.
+_BGZF_BLOCK = 0xFF00
+
+#: The empty block that ends every BGZF file (the SAM specification, §4.1.2).
+_BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
 
 
 def _index_table(table_path: Path) -> None:
     """(Re)write the tabix index of the Variant Table at `table_path`."""
-    import pysam  # on use, as in `_write_table`
+    import pysam  # on use: importing the axis module, as every query does, loads no htslib
 
     pysam.tabix_index(
         str(table_path),

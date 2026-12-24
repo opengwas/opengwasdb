@@ -34,7 +34,6 @@ import shutil
 import threading
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +44,7 @@ from ogquery.release import open_release
 
 from opengwasdb.completion.checkpoint import (
     CPRA_CHECKPOINT_FORMAT,
+    LARGEST_N_KEY,
     PREPARED_PANEL_DIR,
     SAMPLE_SIZES_KEY,
     checkpoint_dir_for,
@@ -76,7 +76,6 @@ from opengwasdb.model.ld_panel_files import (
 from opengwasdb.store.observed_maf_floor import (
     FLOORS_KEY,
     ObservedMafFloorMissing,
-    ObservedMafFloors,
 )
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import read_analyses
@@ -461,6 +460,44 @@ def counting(monkeypatch: pytest.MonkeyPatch, module: Any, name: str) -> list[in
     return calls
 
 
+def derivations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each call, by name, of the primitives every derivation of an observed MAF floor or a
+    largest N runs, whichever pass runs it, before #599 and since: a grid band's frequencies
+    (`FloorReader.add_grid`), a decoded sequence's (`FloorReader.add_observed`), and N codes
+    (`largest_sample_size._sizes`) or decoded counts (`LargestSampleSizes.add`). A resume
+    reads both from its checkpoint (#599), so it makes none of these calls; before #599 it
+    made them again. In-process calls only: a forked band worker's are its own."""
+    from opengwasdb.store import largest_sample_size, observed_maf_floor
+
+    calls: list[str] = []
+    for owner, name in ((observed_maf_floor.FloorReader, "add_grid"),
+                        (observed_maf_floor.FloorReader, "add_observed"),
+                        (largest_sample_size, "_sizes"),
+                        (largest_sample_size.LargestSampleSizes, "add")):
+        real = getattr(owner, name)
+
+        def spy(*args: Any, _real: Any = real, _name: str = name, **kwargs: Any) -> Any:
+            calls.append(_name)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, spy)
+    return calls
+
+
+def floor_passes(monkeypatch: pytest.MonkeyPatch, module: Any) -> list[bool]:
+    """Each call of ``module.grid_observations``, which still runs, by whether it derived
+    floors (#599): the one pass over a grid a 0.4.0 completion makes before its blocks."""
+    calls: list[bool] = []
+    real = module.grid_observations
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(bool(kwargs["floors"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "grid_observations", counted)
+    return calls
+
+
 def test_a_recorded_floor_completes_as_a_derived_one_without_the_pre_pass(
     source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -477,11 +514,11 @@ def test_a_recorded_floor_completes_as_a_derived_one_without_the_pre_pass(
     without_observed_floors(older)
     assert set(analyses_column(source, "observed_maf_floor")) == {"a", "b"}, "fixture"
 
-    passes = counting(monkeypatch, complete_module, "grid_floors")
+    passes = floor_passes(monkeypatch, complete_module)
     recorded = _complete(source, tmp_path / "recorded.opengwasdb", panel, genome)
-    assert passes == [], "a completion of a source recording its floors read every frequency"
+    assert passes == [False], "a completion of a source recording its floors read every frequency"
     derived = _complete(older, tmp_path / "derived.opengwasdb", panel, genome)
-    assert passes == [1], "a source recording no floor is completed without one"
+    assert passes == [False, True], "a source recording no floor derives them in its one pass"
 
     assert (recorded.n_below_floor, derived.n_below_floor) == (6, 6), "fixture: it skips"
     assert analyses_rows(tmp_path / "recorded.opengwasdb") == analyses_rows(
@@ -615,6 +652,36 @@ def test_validate_requires_a_0_4_0_quality_table_to_count_its_skips(
     assert "missing columns: n_below_floor" in finding
 
 
+@pytest.mark.parametrize(("edit", "fault"), [
+    ("UPDATE completion_quality SET r2_pred_scoring = 'approximate'",
+     "unknown r2_pred_scoring"),
+    ("UPDATE completion_quality SET r2_pred_scoring = NULL WHERE n_imputed > 0",
+     "imputed cells with no r2_pred_scoring"),
+    ("UPDATE completion_quality SET n_observed = -1", "negative n_observed"),
+    ("UPDATE completion_quality SET n_observed = 0 WHERE r2_pred_scoring IS NOT NULL",
+     "scored with no observed tag"),
+    ("ALTER TABLE completion_quality DROP COLUMN n_observed", "without n_observed"),
+])
+def test_validate_holds_each_quality_row_s_audit_to_its_counts(
+    completed: Path, genome: Path, edit: str, fault: str
+) -> None:
+    """A 0.4.0 completion's `completion_quality` records, per (Analysis, block), the tags
+    its fit was given and how its fills were scored (#587): `validate` fails a row whose
+    audit cannot be what the completion wrote, by name."""
+    import sqlite3
+
+    with closing(sqlite3.connect(completed / "index.sqlite")) as db:
+        rows = db.execute(
+            "SELECT n_imputed, n_observed, r2_pred_scoring FROM completion_quality"
+        ).fetchall()
+        assert any(i > 0 and n == 3 and m == "exact" for i, n, m in rows), rows
+        db.execute(edit)
+        db.commit()
+    verdict = validate_store(completed, byte_genome=genome)
+    assert "completion.quality_table" in verdict.failed(), verdict.findings
+    assert any(fault in finding for finding in messages(verdict, "completion.quality_table"))
+
+
 def test_validate_fails_a_skip_total_its_quality_rows_cannot_hold(
     completed: Path, genome: Path
 ) -> None:
@@ -688,11 +755,11 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
         lambda: resume_dense_completion(checkpoint.checkpoint_dir_for(dst)),
         checkpoint.checkpoint_dir_for(dst),
     )
-    assert_resume_refuses_changed_floors(
-        monkeypatch, lambda: resume_dense_completion(checkpoint.checkpoint_dir_for(dst)),
-        checkpoint.checkpoint_dir_for(dst),
-    )
-    resume_dense_completion(checkpoint.checkpoint_dir_for(dst))  # the table as it was
+    with monkeypatch.context() as patched:  # #599: a resume derives neither again
+        patched.setattr(complete_module, "grid_observations", _never_again)
+        derived = derivations(patched)
+        resume_dense_completion(checkpoint.checkpoint_dir_for(dst))  # the table as it was
+    assert derived == [], "a resume derived a floor or a largest N again"
     cells = _cells(dst)
     assert {k for k, v in cells.items() if v[4]} == set(_IMPUTED)
     for cpra, (z, se, eaf) in _IMPUTED.items():
@@ -781,14 +848,25 @@ def test_a_capped_completion_fits_on_at_most_its_cap_and_resumes_with_it(
 def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> None:
     """Format 4 settled indels through a stale table; format 5's fills carry no
     r2_code (#557); format 6's were scored on the 95% basis, not the components the fit
-    kept (#579). A resume refuses each, naming the format it found."""
+    kept (#579); format 7's were fitted without each tag's per-variant N and its rows
+    count no `n_observed` (#587); format 8's were fitted at an Analysis's sample_size where
+    it keeps N (#587); format 9 keyed each fill by a 64-byte ALID (#599). A resume refuses
+    each, naming the format it found."""
     path = checkpoint / "build_params.json"
     original = path.read_bytes()
-    for old, why in ((4, "stale cached table"), (5, "no r2_pred code"), (6, "95% basis")):
+    for old, why in (
+        (4, "stale cached table"), (5, "no r2_pred code"), (6, "95% basis"),
+        (7, "fitted without each tag's per-variant N"), (8, "fitted at its sample_size"),
+        (9, "64-byte ALID"),
+    ):
         path.write_text(json.dumps({**params, "checkpoint_format": old}))
         before = _checkpoint_bytes(checkpoint)
         with pytest.raises(
-            ValueError, match=f"CPRA checkpoint format {old}; this version needs 7 .*{why}"
+            ValueError,
+            match=(
+                f"CPRA checkpoint format {old}; this version needs {CPRA_CHECKPOINT_FORMAT} "
+                f".*{why}"
+            ),
         ):
             resume_dense_completion(checkpoint)
         assert _checkpoint_bytes(checkpoint) == before
@@ -804,45 +882,45 @@ def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> 
     with pytest.raises(ValueError, match=f"records no {FLOORS_KEY}: its fills were not floored"):
         resume_dense_completion(checkpoint)
     assert _checkpoint_bytes(checkpoint) == before
+    # Nor one without the largest N each Analysis stores, which a resume reads, never derives
+    # again (#599), or with either edited.
+    assert LARGEST_N_KEY in params, "fixture: the start bound them"
+    edited = json.loads(json.dumps(params))
+    edited[LARGEST_N_KEY]["analyses"][0][1] = "1.0"
+    for damaged, refusal in (
+        ({k: v for k, v in params.items() if k != LARGEST_N_KEY},
+         f"records no {LARGEST_N_KEY}: the largest N"),
+        (edited, f"{LARGEST_N_KEY} does not match its own digest"),
+    ):
+        path.write_text(json.dumps(damaged))
+        before = _checkpoint_bytes(checkpoint)
+        with pytest.raises(ValueError, match=refusal):
+            resume_dense_completion(checkpoint)
+        assert _checkpoint_bytes(checkpoint) == before
     path.write_bytes(original)
 
 
 def _assert_uncounted_block_refused(checkpoint: Path) -> None:
     """A 0.4.0 block checkpoint whose rows do not count their targets below the floor is
-    refused by name at the merge, never read as counting none (#565)."""
+    refused by name at the merge, never read as counting none (#565); nor one whose rows
+    record no observed tags or scoring method, never read as no tags and no score (#587)."""
     block = sorted((checkpoint / "blocks").glob("*.npz"))[0]
     saved = block.read_bytes()
-    with np.load(block, allow_pickle=False) as arrays:
-        kept = {name: arrays[name] for name in arrays.files if name != "q_nfloor"}
-    assert len(kept) < len(arrays.files), "fixture: a 0.4.0 checkpoint counts its skips"
-    with open(block, "wb") as handle:
-        np.savez(handle, **kept)
-    with pytest.raises(ValueError, match=r"LD block .* holds no q_nfloor"):
-        resume_dense_completion(checkpoint)
-    block.write_bytes(saved)
+    for dropped in ("q_nfloor", "q_nobs", "q_scoring"):
+        with np.load(block, allow_pickle=False) as arrays:
+            kept = {name: arrays[name] for name in arrays.files if name != dropped}
+        assert len(kept) < len(arrays.files), f"fixture: a 0.4.0 checkpoint holds {dropped}"
+        with open(block, "wb") as handle:
+            np.savez(handle, **kept)
+        with pytest.raises(ValueError, match=rf"LD block .* holds no {dropped}"):
+            resume_dense_completion(checkpoint)
+        block.write_bytes(saved)
 
 
-def assert_resume_refuses_changed_floors(
-    monkeypatch: pytest.MonkeyPatch, resume: Callable[[], object], checkpoint: Path
-) -> None:
-    """A resume whose source gives Analysis a another observed MAF floor than its checkpoint
-    recorded is refused by name, the checkpoint left as it was: its fills were floored by the
-    recorded one (#565, §12.1)."""
-    real = complete_module.observed_maf_floor_of
-
-    def lowered(source: Any) -> ObservedMafFloors:
-        floors = real(source)
-        return replace(floors, floors={**floors.floors, 0: floors.floors[0] / 2})
-
-    before = _checkpoint_bytes(checkpoint)
-    with monkeypatch.context() as patched:
-        patched.setattr(complete_module, "observed_maf_floor_of", lowered)
-        with pytest.raises(ValueError, match=(
-            r"observed MAF floor of Analysis a \('0\.1.*' -> '0\.05.*'\) changed"
-        )):
-            resume()
-    assert _checkpoint_bytes(checkpoint) == before
-
+def _never_again(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError(
+        "a resume derived the floors or largest N its checkpoint binds (#599)"
+    )
 
 def _without_sample_size(source: Path, copy: Path, analysis_id: str) -> Path:
     """A copy of ``source`` whose Analysis ``analysis_id`` records no ``sample_size``."""
@@ -1874,3 +1952,39 @@ def test_a_subset_score_plane_whose_declared_fill_is_not_255_is_refused(
         if "indexed subset 'all' r2_pred has fill value 0, not 255" in f.message
     ]
     assert found
+
+
+@pytest.mark.parametrize("records_floors", [True, False], ids=["recorded", "before-568"])
+def test_a_fresh_completion_reads_each_source_chunk_once_a_pass(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    records_floors: bool,
+) -> None:
+    """The whole of a fresh 0.4.0 completion's reads of its source's Dense planes, in every
+    process (#599 review): each chunk read at most once by each of its passes over them,
+    the blocks' reads and the band write's, and, for a source built before #568, which
+    records no floors, the one banded pre-pass that derives them; a source recording its
+    floors is read by no pre-pass. Planes stored in one-row-band chunks, so a pass reading a
+    chunk twice shows."""
+    from read_counts import counted_reads, rechunked
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    panel = _floored_panel(tmp_path / "panel")
+    copy = tmp_path / "source.opengwasdb"
+    shutil.copytree(source, copy)
+    if not records_floors:
+        without_observed_floors(copy)
+    rechunked(copy, (2, 1), (2, 1), group_path="data.zarr")
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        _complete(copy, tmp_path / "completed.opengwasdb", panel, genome)
+    # The completion's own staging is read too, and renamed away by now: keep the source's.
+    root = f"{copy.resolve()}/"
+    for log in reads.directory.glob("*.tsv"):
+        lines = log.read_text(encoding="utf-8").splitlines(keepends=True)
+        log.write_text("".join(row for row in lines if row.split("\t")[1].startswith(root)),
+                       encoding="utf-8")
+    passes = 2 if records_floors else 3
+    for plane in ("z", "se", "eaf"):
+        counts = reads.chunk_reads(copy, f"data.zarr/{plane}")
+        assert len(counts) == 6, f"fixture: {plane} in six chunks"
+        assert max(counts.values()) == passes, (plane, counts)
+        assert min(counts.values()) >= passes - 1, (plane, counts)

@@ -1,7 +1,8 @@
 """Completion's fill shards and its duplicate rule, shared by Dense and Ragged.
 
-A block checkpoint records each fill by ALID, because the union variant axis is
-built by the parent. Phase 3 resolves those ALIDs to axis rows once and writes
+A block checkpoint records each fill by its block row, and its block's ALIDs once, because
+the union variant axis is built by the parent. Phase 3 resolves the block's ALIDs to axis
+rows once a block, gathers each fill's, and writes
 each fill as a compact ``(row, analysis, z, se, r2_code)`` record to a shard file on
 disk, so it never holds every fill of every block in memory (1954e5d; issue
 #424). The layouts differ only in the key a fill is sharded by, the unit each
@@ -29,8 +30,20 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
-from opengwasdb.completion.checkpoint import ALID_DTYPE, QUALITY_BELOW_FLOOR, is_long
-from opengwasdb.completion.schema import N_BELOW_FLOOR, has_floor_column
+from opengwasdb.completion.checkpoint import (
+    ALID_DTYPE,
+    QUALITY_BELOW_FLOOR,
+    QUALITY_N_OBSERVED,
+    QUALITY_SCORING,
+    is_long,
+    scoring_method,
+)
+from opengwasdb.completion.schema import (
+    N_BELOW_FLOOR,
+    N_OBSERVED,
+    R2_PRED_SCORING,
+    has_floor_column,
+)
 from opengwasdb.encoding import association_codec
 from opengwasdb.encoding.association_codec import CellValues
 from opengwasdb.encoding.memory import pool_workers
@@ -57,8 +70,9 @@ _QUALITY_BATCH_SIZE = 100_000
 #: The shard each fill record goes to, from its axis rows and Analysis indices.
 ShardKey = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
-#: ``(analysis_index, block_id, pearson_r, n_imputed, n_missing, n_below_floor)``.
-_QualityRow = tuple[int, str, float | None, int, int, int]
+#: ``(analysis_index, block_id, pearson_r, n_imputed, n_missing, n_below_floor,
+#: n_observed, r2_pred_scoring)``; the last two a 0.4.0 table's alone (#587).
+_QualityRow = tuple[int, str, float | None, int, int, int, int, str | None]
 
 #: One checkpoint's resolved fills: ``(rows, ai, z, se, r2_code)``.
 _Fills = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -71,6 +85,30 @@ def by_row_band(band_rows: int) -> ShardKey:
         return rows // band_rows
 
     return key
+
+
+def by_row_band_and_column(band_rows: int, columns: int, n_analyses: int) -> ShardKey:
+    """Shard by variant-row band and column shard: Dense writes a band's columns a part at a
+    time (whole column shards of ``columns`` Analyses each), and each part reads the shards
+    of its own columns alone. A band's shards are numbered from ``band * column_shards``
+    (`band_column_shard`); a record keeps its order within its shard."""
+    shards = column_shards(n_analyses, columns)
+
+    def key(rows: np.ndarray, ai: np.ndarray) -> np.ndarray:
+        keys: np.ndarray = (rows // band_rows) * shards + ai // columns
+        return keys
+
+    return key
+
+
+def column_shards(n_analyses: int, columns: int) -> int:
+    """How many column shards of ``columns`` Analyses ``n_analyses`` takes."""
+    return max(-(-n_analyses // columns), 1)
+
+
+def band_column_shard(band: int, column_shard: int, n_analyses: int, columns: int) -> int:
+    """The shard `by_row_band_and_column` keys a band's column shard by."""
+    return band * column_shards(n_analyses, columns) + column_shard
 
 
 def by_analysis_batch(batch_of: np.ndarray) -> ShardKey:
@@ -97,11 +135,18 @@ class UnionMap(NamedTuple):
 
     def resolve(self, d: Any, prefix: str = "f") -> np.ndarray:
         """The union row of each fill of one checkpoint (or each of its records ``prefix``
-        names, `checkpoint._alid_arrays`), ``-1`` where no row has its ALID."""
-        short: np.ndarray = d[f"{prefix}_alid"]
-        rows = _lookup(self.alids, self.rows, short)
-        long_at: np.ndarray = d[f"{prefix}_long_at"]
-        rows[long_at] = _lookup(self.long_alids, self.long_rows, d[f"{prefix}_long_alid"])
+        names), ``-1`` where no row has its ALID: its block row (``{prefix}_local``) of the
+        block's keys, each resolved once (`block_rows`), never once a record (#599)."""
+        local: np.ndarray = d[f"{prefix}_local"]
+        rows: np.ndarray = self.block_rows(d)[local]
+        return rows
+
+    def block_rows(self, d: Any) -> np.ndarray:
+        """The union row of each row of one checkpoint's block (`checkpoint.block_key_arrays`),
+        ``-1`` where no row has its ALID (or the row names none)."""
+        rows = _lookup(self.alids, self.rows, d["b_alid"])
+        long_at: np.ndarray = d["b_long_at"]
+        rows[long_at] = _lookup(self.long_alids, self.long_rows, d["b_long_alid"])
         return rows
 
 
@@ -165,8 +210,8 @@ def insert_completion_quality_batch(db: Any, batch: list[_QualityRow]) -> None:
     if has_floor_column(db):
         db.executemany(
             "INSERT INTO completion_quality "
-            f"(analysis_index, block_id, pearson_r, n_imputed, n_missing, {N_BELOW_FLOOR}) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            f"(analysis_index, block_id, pearson_r, n_imputed, n_missing, {N_BELOW_FLOOR}, "
+            f"{N_OBSERVED}, {R2_PRED_SCORING}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             batch,
         )
     else:
@@ -186,19 +231,17 @@ def insert_completion_quality_batch(db: Any, batch: list[_QualityRow]) -> None:
 
 
 #: What one checkpoint's resolution holds beside the fork's floor
-#: (`FORK_FLOOR_BYTES`, which `pool_workers` adds): per byte of checkpoint
-#: about 3.3 more. A fill is 77 bytes on disk (its 64-byte ALID, its
-#: Analysis, z, SE and r2_pred code), loaded whole; the lookup gathers an ALID
-#: and three `int64`s a fill (89 bytes), the resolved fills and their shard key
-#: take 41, and pickling them back to the parent 50. Rounded up to 4 (#321): on an
-#: 8-band slice of OGS-00009, whose largest checkpoint is 1.64 GB, the budget
-#: is 6.83 GB and its merge workers held at most 4.57 GB private.
-_RESOLVE_BYTES_PER_CHECKPOINT_BYTE = 4
+#: (`FORK_FLOOR_BYTES`, which `pool_workers` adds), per byte of checkpoint. A fill is
+#: 17 bytes on disk since #599 (its block row, Analysis, z, SE and r2_pred code), loaded
+#: whole; the gather of its row and the mask take 9, the resolved fills (rows narrowed
+#: to `int32`) and their shard key 25, and pickling them back to the parent 50: about
+#: 101 bytes a fill, under 6 per byte of checkpoint. Rounded up to 7.
+_RESOLVE_BYTES_PER_CHECKPOINT_BYTE = 7
 #: What the parent holds of one checkpoint's result until it appends it: 25
 #: bytes a fill of records and shard key, pickled and unpickled, against the
-#: 77 a fill takes in the checkpoint.
+#: 17 a fill takes in the checkpoint.
 _RESULT_BYTES_PER_FILL = 50
-_CHECKPOINT_BYTES_PER_FILL = 77
+_CHECKPOINT_BYTES_PER_FILL = 17
 
 
 def resolve_unit_bytes(largest_checkpoint: int) -> int:
@@ -252,7 +295,7 @@ def _require_r2_codes(d: Any, ckpt: Path) -> None:
     narrowed: 257 would read as 1."""
     if "f_r2" not in d.files:
         raise ValueError(f"{ckpt} holds no f_r2: its fills carry no r2_pred code")
-    codes, fills = d["f_r2"], d["f_alid"]
+    codes, fills = d["f_r2"], d["f_local"]
     if codes.dtype != np.uint8:
         raise ValueError(f"{ckpt}: f_r2 is {codes.dtype}, not uint8")
     if codes.shape != fills.shape:
@@ -297,7 +340,7 @@ def _without_se_out_of_range(
     for row in quality:
         k = left_out.get(row[0], 0)
         adjusted.append(
-            row if not k else (row[0], row[1], row[2], row[3] - k, row[4] + k, row[5])
+            row if not k else (*row[:3], row[3] - k, row[4] + k, *row[5:])
         )
     unaccounted = set(left_out) - {row[0] for row in quality}
     if unaccounted or any(row[3] < 0 for row in adjusted):
@@ -421,14 +464,32 @@ def _checkpoint_quality_rows(
             "completion writes and a 0.3 one cannot resume. Restart the completion with "
             "--overwrite"
         )
-    below = d[QUALITY_BELOW_FLOOR] if floored else np.zeros(len(d["q_ai"]), dtype=np.int32)
+    zeros = np.zeros(len(d["q_ai"]), dtype=np.int32)
+    below, observed, scoring = (
+        (d[QUALITY_BELOW_FLOOR], *_audit_arrays(d, bid)) if floored else (zeros, zeros, zeros)
+    )
     return [
-        (int(ai), bid, None if not np.isfinite(p) else float(p), int(ni), int(nm), int(nf))
-        for ai, p, ni, nm, nf in zip(
-            d["q_ai"], d["q_pearson"], d["q_nimp"], d["q_nmiss"], below, strict=True
+        (int(ai), bid, None if not np.isfinite(p) else float(p), int(ni), int(nm), int(nf),
+         int(no), scoring_method(int(sc)))
+        for ai, p, ni, nm, nf, no, sc in zip(
+            d["q_ai"], d["q_pearson"], d["q_nimp"], d["q_nmiss"], below, observed, scoring,
+            strict=True,
         )
         if impute_mask is None or impute_mask[int(ai)]
     ]
+
+
+def _audit_arrays(d: Any, bid: str) -> tuple[np.ndarray, np.ndarray]:
+    """A 0.4.0 checkpoint's ``q_nobs`` and ``q_scoring`` (#587); refused by name where it
+    holds neither, never read as no tags and no score."""
+    missing = [name for name in (QUALITY_N_OBSERVED, QUALITY_SCORING) if name not in d.files]
+    if missing:
+        raise ValueError(
+            f"the checkpoint of LD block {bid} holds no {', '.join(missing)}: it was written "
+            "before completion recorded each row's observed tags and scoring method (#587). "
+            "Restart the completion with --overwrite"
+        )
+    return d[QUALITY_N_OBSERVED], d[QUALITY_SCORING]
 
 
 def _resolved_fills(
@@ -439,8 +500,7 @@ def _resolved_fills(
 ) -> _Fills | None:
     """One checkpoint's fills as ``(rows, ai, z, se, r2_code)``: each ALID resolved to its
     union row, those no row names and the filtered-out Analyses' dropped."""
-    f_alid = d["f_alid"]
-    if not len(f_alid):
+    if not len(d["f_local"]):
         return None
 
     resolved = union.resolve(d)

@@ -9,17 +9,14 @@ import os
 import shutil
 import sqlite3
 from contextlib import closing
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-import zarr
 from ogquery.release import open_release
 from typer.testing import CliRunner, Result
 
-from opengwasdb.admission import admission_record_for
 from opengwasdb.admission.rules import Reason
 from opengwasdb.build.cpra_build import open_cpra_build
 from opengwasdb.cli.main import app
@@ -29,6 +26,7 @@ from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.associations import Cells, DenseGridReader, Status
+from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.dbsnp import PROVENANCE, SNV_RSID, DbsnpError, DbsnpRsids
 from opengwasdb.variants.reference import (
@@ -41,6 +39,8 @@ from opengwasdb.variants.routing import route
 from opengwasdb.variants.routing.cpra import CpraSettlement
 from tests.cli_output import SCORED_TSV_TAIL, normalize_cli_output, tsv_records
 from tests.completion_releases import quality_rows
+from tests.cpra_hybrid_cases import _HEADER, _PANEL, _SSF, _VCF, _build_hybrid, _row, _study
+from tests.cpra_hybrid_cases import study as study
 from tests.cpra_stores import (
     analyses_column,
     assert_records_its_observed_floors,
@@ -51,93 +51,20 @@ from tests.cpra_stores import (
     matches_cpra_pin,
     set_analyses_cells,
     source_cpras,
-    unharmonised_ssf,
     values,
     without_observed_floors,
     zarr_values,
 )
-from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome, study_dbsnp
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.extraction_fixtures import extract_from_manifest
 from tests.liftover_fixtures import STRAND_CHAIN_SIZE, write_collision_chain
 from tests.pass2_fixtures import write_vcf
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
-_PANEL = {
-    "1:100003:T:C": ("vcf", 5.0, 0.2),
-    "1:100004:CA:C": ("vcf", 2.0, 0.3),
-    "1:100009:G:A": ("ssf", -4.0, 0.8),
-    "1:100013:C:T": ("vcf", 2.0, 0.1),
-}
 _OVERFLOW = {"1:100011:C:T": ("extra", -2.0, 0.7)}
+
 _DROPS = {"vcf": {"ref_mismatch": 2}, "ssf": {"allele_not_reference": 1}, "extra": {}}
-_HEADER = (
-    "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
-    "\tsource_reader_capability\tsource_assembly\n"
-)
-_VCF = "opengwasdb.gwas-vcf"
-_SSF = "opengwasdb.gwas-ssf"
-
-
-def _row(trait: str, path: Path, capability: str, assembly: str = "hg38") -> str:
-    return f"{trait}\t{path}\t{trait}\t10000\tsd\tdeclared_standardised\t{capability}\t{assembly}\n"
-
-
-
-@pytest.fixture
-def study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
-    return _study(tmp_path)
-
-
-
-def _study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
-    genome = primary_genome(tmp_path / "grch38.bytes")
-    vcf = write_vcf(tmp_path / "panel.vcf", [
-        ("1", 100_003, "T", "C", 0.5, 0.1, 0.2),
-        ("1", 100_007, "AA", "A", 0.1, 0.05, 0.3),
-        # The SSF declares nothing at these same two tuples. The genome is G at both.
-        ("1", 100_009, "A", "G", 0.4, 0.1, 0.2),
-        ("1", 100_017, "C", "T", 0.3, 0.1, 0.5),
-        ("1", 100_013, "CA", "TA", 0.4, 0.2, 0.1),
-    ])
-    ssf = unharmonised_ssf(tmp_path / "panel.tsv", [
-        ("1", 100_009, "A", "G", 0.4, 0.1, 0.2),
-        ("1", 100_017, "C", "T", 0.3, 0.1, 0.5),
-    ])
-    extra = write_vcf(tmp_path / "overflow.vcf", [("1", 100_011, "C", "T", -0.2, 0.1, 0.7)])
-    rows = _HEADER + _row("vcf", vcf, _VCF) + _row("ssf", ssf, _SSF)
-    extraction_manifest = tmp_path / "extract.tsv"
-    extraction_manifest.write_text(rows, encoding="utf-8")
-    manifest = tmp_path / "build.tsv"
-    manifest.write_text(rows + _row("extra", extra, _VCF), encoding="utf-8")
-    reference = tmp_path / "panel.variant-ref.tsv.gz"
-    result = CliRunner().invoke(app, [
-        "extract-variant-reference", str(extraction_manifest), "--output-path", str(reference),
-        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
-    ])
-    assert result.exit_code == 0, (result.output, result.exception)
-    # Extraction's gzip header records the time it was written, so the digest a build's
-    # manifest records of this input would differ each run; without it, the pinned build
-    # (`matches_cpra_pin`) is the same each run.
-    reference.write_bytes(gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0))
-    return genome, manifest, reference, extraction_manifest
-
-
-
-def _build_hybrid(
-    tmp_path: Path, study: tuple[Path, Path, Path, Path], axis_flag: str = "--variant-reference",
-) -> Path:
-    genome, manifest, reference, _ = study
-    store = tmp_path / "hybrid.opengwasdb"
-    table = dbsnp_writer_table(tmp_path / "dbsnp", genome)
-    result = CliRunner().invoke(app, [
-        "build-hybrid", str(manifest), str(store), axis_flag, str(reference),
-        "--byte-genome", str(genome), "--dbsnp", str(table),
-        "--store-id", "s", "--release-id", "r",
-        "--admission-record", str(admission_record_for(store)),
-    ])
-    assert result.exit_code == 0, (result.output, result.exception)
-    return store
 
 
 
@@ -622,7 +549,6 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     check = check_observed_view(src, dest, seed=2)
     assert check.passed, check.failures()
     _a_scored_crossover_is_named_end_to_end(src, dest, tmp_path, panel_keys.index("1:100011:C:T"))
-    _a_fold_replaces_a_fill_with_an_observation(dest, tmp_path, panel_keys.index("1:100016:A:G"))
     _every_query_agrees_on_the_score(dest)
     _the_reader_gives_each_fill_its_effective_n_and_se(src, dest)
     verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
@@ -675,21 +601,62 @@ def test_a_hybrid_build_records_each_analysis_s_floor_over_both_components(
         assert f"analysis {analysis!r} records observed_maf_floor={floor}, but" in finding
 
 
+def _one_overflow_decode(source: Path) -> dict[str, int]:
+    """The cells of each Overflow plane one windowed decode of the whole Overflow reads, by
+    the Store Reader alone: what a completion that reads it once reads (#593)."""
+    from benchmarks.benchmark_hybrid_finalisation import counting_source_reads
+    from opengwasdb.store_reader.associations import CsrReader
+
+    with counting_source_reads(source) as reads:
+        reader = CsrReader.open(source, source="one decode", requires_mask=False)
+        for window in reader.windows():
+            reader.read(window, expect_spaces=reader.spaces)
+    planes = reads.by_plane("overflow")
+    total = int(reader.structure.sequence_length)
+    assert total > 0 and planes["z"] == planes["se"] == planes["eaf"] == total, (
+        "fixture: the Overflow holds associations, and one decode reads each once", planes)
+    return planes
+
+
+#: The Overflow's planes of one entry an association, which only a pass over the
+#: associations reads (`offsets` is one an Analysis, `eaf_baseline` one a variant).
+_ASSOCIATION_PLANES = frozenset({"variant_index", "z", "se", "eaf", "n", "se_exact"})
+
+
+def _require_one_overflow_pass(reads: Any, source: Path, name: str) -> None:
+    """A completion's reads of its source's Overflow (`counting_source_reads`) make one pass
+    over its associations (#593): its decode reads what one windowed decode by the Store
+    Reader reads, plane for plane, and no other phase reads a plane of an association."""
+    report = json.dumps(reads.report()["overflow"])
+    decode = {plane: cells for (component, plane, phase), cells in reads.cells.items()
+              if component == "overflow" and phase == "_read_source_overflow"}
+    assert decode == _one_overflow_decode(source), (name, report)
+    again = {(plane, phase) for (component, plane, phase) in reads.cells
+             if component == "overflow" and phase != "_read_source_overflow"
+             and plane in _ASSOCIATION_PLANES}
+    assert again == set(), (name, report)
+
+
 def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_passes(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`complete-hybrid` of a source recording its floors (#568) runs neither pre-pass, the
     Dense Component's or the Overflow's; a copy without the column, as built before #568,
-    runs both and takes the lower. Both complete to the same records, skips, quality rows
-    and arrays, `extra`'s
-    floor its Overflow's 0.3 in each, recorded as the completion's: a completed release
-    drops `observed_maf_floor`, an Observed-Only release's record."""
+    derives the Overflow's in the one decode of the Overflow the completion makes anyway
+    (#593) and the Dense Component's in the one pass over the grid that reads its largest N
+    (`grid_observations`, #599), and takes the lower. Every source read is counted by
+    component, plane and phase: the Overflow is read once, every plane of it, by that
+    decode, from either source; only the older one's pass decodes the grid's frequencies
+    before the blocks. Both complete to the same
+    records, skips, quality rows and arrays, `extra`'s floor its Overflow's 0.3 in each,
+    recorded as the completion's: a completed release drops `observed_maf_floor`, an
+    Observed-Only release's record."""
+    from benchmarks.benchmark_hybrid_finalisation import counting_source_reads
     from opengwasdb.layouts.dense import complete as dense_complete
-    from opengwasdb.layouts.hybrid import complete as hybrid_complete
     from tests.test_cpra_completion import (
         _project_on_the_first_eigenvector,
         analyses_rows,
-        counting,
+        floor_passes,
         write_panel,
     )
 
@@ -698,16 +665,22 @@ def test_a_hybrid_recorded_floor_completes_as_a_derived_one_without_the_pre_pass
     without_observed_floors(older)
     panel = write_panel(tmp_path / "ld-panel")
     _project_on_the_first_eigenvector(monkeypatch)
-    grid = counting(monkeypatch, dense_complete, "grid_floors")
-    sequence = counting(monkeypatch, hybrid_complete, "sequence_floors")
+    grid = floor_passes(monkeypatch, dense_complete)
     for name, source in (("recorded", src), ("derived", older)):
-        result = CliRunner().invoke(app, [
-            "complete-hybrid", str(source), str(tmp_path / name), "--ld-panel", str(panel),
-            "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
-            "--release-id", "completed",
-        ])
+        with counting_source_reads(source) as reads:
+            result = CliRunner().invoke(app, [
+                "complete-hybrid", str(source), str(tmp_path / name), "--ld-panel", str(panel),
+                "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+                "--release-id", "completed",
+            ])
         assert result.exit_code == 0, (name, result.output, result.exception)
-        assert (grid, sequence) == (([], []) if name == "recorded" else ([1], [1])), name
+        assert grid == ([False] if name == "recorded" else [False, True]), name
+        _require_one_overflow_pass(reads, source, name)
+        # The Dense fallback, apart: only the older source's pass decodes the grid's
+        # frequencies before the blocks, outside every phase that reads it later.
+        before = {plane for plane, phases in reads.report().get("dense", {}).items()
+                  if "other" in phases}
+        assert ("eaf" in before) is (name == "derived"), reads.report()
 
     recorded, derived = analyses_rows(tmp_path / "recorded"), analyses_rows(tmp_path / "derived")
     assert recorded == derived
@@ -762,270 +735,6 @@ def test_validate_fails_a_hybrid_completion_that_trusted_a_wrong_recorded_floor(
     assert "analysis 'vcf' was completed with completion_observed_maf_floor=0.0999, but" in (
         finding
     )
-
-
-#: The validation rules on a completion's floors and its skips (#565, #568).
-_FLOOR_RULES = frozenset({
-    "analyses.observed_maf_floor", "completion.below_floor", "completion.below_floor_total",
-    "completion.quality_table",
-})
-
-
-def _two_block_panel(root: Path) -> Path:
-    """`test_cpra_completion.write_panel`'s rows over two LD blocks, so a completion can be
-    killed between them."""
-    from tests.test_cpra_completion import _PANEL, _write_panel_block
-
-    for name, rows in (("100003-100011", _PANEL[:3]), ("100016-100022", _PANEL[3:])):
-        _write_panel_block(root, name, rows)
-    return root
-
-
-def _completed_straight_through(
-    src: Path, study: tuple[Path, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> tuple[Path, Path, Result]:
-    """The two-block panel, and ``src`` completed against it uninterrupted, at `straight`."""
-    from tests.test_cpra_completion import _project_on_the_first_eigenvector
-
-    panel = _two_block_panel(tmp_path / "ld-panel")
-    _project_on_the_first_eigenvector(monkeypatch)
-    straight = tmp_path / "straight"
-    done = CliRunner().invoke(app, _complete_hybrid_args(src, straight, panel, study))
-    assert done.exit_code == 0, (done.output, done.exception)
-    return panel, straight, done
-
-
-def _complete_hybrid_args(src: Path, dst: Path, panel: Path, study: tuple[Path, ...]) -> list[str]:
-    return [
-        "complete-hybrid", str(src), str(dst), "--ld-panel", str(panel),
-        "--byte-genome", str(study[0]), "--dbsnp", str(dst.parent / "dbsnp" / "table"),
-        "--release-id", "completed",
-    ]
-
-
-def _killed(
-    monkeypatch: pytest.MonkeyPatch, args: list[str], module: Any, name: str, *, after: int = 0,
-) -> Path:
-    """Run ``args`` with ``module.name`` raising once it has run ``after`` times, as a kill
-    there would; return the checkpoint the completion left (`checkpoint_dir_for`)."""
-    from opengwasdb.completion.checkpoint import checkpoint_dir_for
-
-    real, calls = getattr(module, name), []
-
-    def killed(*a: object, **k: object) -> object:
-        calls.append(1)
-        if len(calls) > after:
-            raise RuntimeError(f"killed in {name}")
-        return real(*a, **k)
-
-    with monkeypatch.context() as kill:
-        kill.setattr(module, name, killed)
-        interrupted = CliRunner().invoke(app, args)
-    assert isinstance(interrupted.exception, RuntimeError), interrupted.output
-    assert f"killed in {name}" in str(interrupted.exception)
-    assert not Path(args[2]).exists()
-    return checkpoint_dir_for(Path(args[2]))
-
-
-def _resumed(checkpoint: Path) -> dict[str, Any]:
-    """`complete-hybrid-resume` of ``checkpoint``, which it removes once it publishes."""
-    resumed = CliRunner().invoke(app, ["complete-hybrid-resume", str(checkpoint)])
-    assert resumed.exit_code == 0, (resumed.output, resumed.exception)
-    assert not checkpoint.exists()
-    return json.loads(resumed.output.splitlines()[-1])
-
-
-def _same_hybrid_release(straight: Path, resumed: Path) -> None:
-    """Every array value, `analyses.tsv`, the quality rows and the manifests but for when
-    each was written, the crossover's record among them, of the root and its Dense
-    Component (`completion_releases.assert_same_release`)."""
-    from tests.completion_releases import assert_same_release
-
-    for component, quality in ((Path("."), False), (Path("dense"), True)):
-        assert_same_release(straight / component, resumed / component, quality=quality)
-        assert zarr_values(straight / component) == zarr_values(resumed / component)
-    assert (straight / "analyses.tsv").read_bytes() == (resumed / "analyses.tsv").read_bytes()
-    overwritten = json.loads((resumed / "dense" / "manifest.json").read_text())["provenance"][
-        "completion"
-    ]["crossover_overwritten"]
-    assert overwritten["n_missing"][2] == 1, "fixture: the crossover lands on extra's skip"
-
-
-def test_an_interrupted_hybrid_completion_resumes_to_the_uninterrupted_release(
-    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A Hybrid completion killed after its first LD block's checkpoint resumes with
-    `complete-hybrid-resume` to the release an uninterrupted run writes (#569), crossover and
-    Overflow carry-through included, and its floors and skips validate. `extra` observes
-    nothing in the Dense Component, so its Observed MAF Floor is its Overflow's, 0.3 (#565):
-    the floors the checkpoint binds are the whole Analysis's, recorded by the build (#568). A
-    fresh start is refused while the checkpoint is there, naming the command that resumes it,
-    and so is `complete-dense-resume`; a second invocation never discards the first's
-    checkpoint. Before it resumes, the resume refuses by name, the checkpoint untouched, what
-    only a Hybrid's checkpoint records (its root, its dbSNP files);
-    the mismatches a Dense resume refuses are its tests'."""
-    from opengwasdb.layouts.dense import complete as dense_complete
-    from opengwasdb.validation.validate import validate_store
-    from tests.test_cpra_completion import counting
-
-    src = _build_hybrid(tmp_path, study)
-    assert float(analyses_column(src, "observed_maf_floor")["extra"]) == pytest.approx(
-        0.3, abs=1e-3
-    ), "fixture: extra's floor is its Overflow's"
-    panel, straight, done = _completed_straight_through(src, study, tmp_path, monkeypatch)
-    dst = tmp_path / "completed"
-    args = _complete_hybrid_args(src, dst, panel, study)
-    _a_second_invocation_keeps_the_first_s_checkpoint(args, monkeypatch)
-    checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
-    assert len(list((checkpoint / "blocks").iterdir())) == 1, "fixture: one block of two"
-    again = CliRunner().invoke(app, args)
-    assert isinstance(again.exception, FileExistsError), again.output
-    assert f"Use complete-hybrid-resume {checkpoint} to continue it" in str(again.exception)
-    _a_dense_resume_refuses_a_hybrid_checkpoint(checkpoint, src, monkeypatch)
-    _a_hybrid_resume_refuses_what_it_must_not_mix(checkpoint, src, panel)
-    blocks = counting(monkeypatch, dense_complete, "_run_block")
-    summary = _resumed(checkpoint)
-    assert blocks == [1], "the resume runs the block the kill left, and only it"
-    _same_hybrid_release(straight, dst)
-    assert summary["n_below_floor"] == json.loads(done.output.splitlines()[-1])["n_below_floor"]
-    assert summary["n_below_floor"] > 0, "fixture: the floors skip targets"
-    # Its arrays, tables and manifests are the uninterrupted run's, which other tests validate
-    # whole (test_hybrid_cli_completes_the_shared_cpra_axis): here, the floors and skips.
-    verdict = validate_store(
-        dst, byte_genome=study[0], dbsnp=tmp_path / "dbsnp" / "table", rules=_FLOOR_RULES,
-    )
-    assert verdict.ok, verdict.findings
-    assert not set(verdict.skipped) & _FLOOR_RULES, verdict.skipped
-
-
-def test_a_hybrid_completion_of_a_source_built_before_568_resumes_too(
-    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A source recording no floor (built before #568): its completion derives each
-    Analysis's floor over both components, the Overflow's `sequence_floors` among them, and
-    the resume derives them again by the same owner, refusing by name an Overflow that now
-    gives `extra` another floor. Killed after a block, or after its whole Dense pass, in the
-    Hybrid's own phases (the checkpoint outlives the pass), it resumes to the uninterrupted
-    run's release."""
-    from opengwasdb.layouts.dense import complete as dense_complete
-    from opengwasdb.layouts.hybrid import complete as hybrid_complete
-    from tests.test_cpra_completion import _checkpoint_bytes, counting
-
-    src = _build_hybrid(tmp_path, study)
-    without_observed_floors(src)
-    panel, straight, _ = _completed_straight_through(src, study, tmp_path, monkeypatch)
-    dst = tmp_path / "completed"
-    args = _complete_hybrid_args(src, dst, panel, study)
-    checkpoint = _killed(monkeypatch, args, dense_complete, "_run_block", after=1)
-    real = hybrid_complete.sequence_floors
-
-    def lowered(*a: Any, **k: Any) -> Any:
-        floors = real(*a, **k)
-        return replace(floors, floors={**floors.floors, 2: floors.floors[2] / 2})
-
-    before = _checkpoint_bytes(checkpoint)
-    with monkeypatch.context() as patched:
-        patched.setattr(hybrid_complete, "sequence_floors", lowered)
-        with pytest.raises(ValueError, match=r"observed MAF floor of Analysis extra \(.*\) chan"):
-            hybrid_complete.resume_hybrid_completion(checkpoint)
-    assert _checkpoint_bytes(checkpoint) == before
-    grid = counting(monkeypatch, dense_complete, "grid_floors")
-    sequence = counting(monkeypatch, hybrid_complete, "sequence_floors")
-    _resumed(checkpoint)
-    assert (grid, sequence) == ([1], [1]), "one derivation of each, as the start made"
-    _same_hybrid_release(straight, dst)
-
-    shutil.rmtree(dst)
-    checkpoint = _killed(monkeypatch, args, hybrid_complete, "_write_shared_tables_and_overflow")
-    assert len(list((checkpoint / "blocks").iterdir())) == 2, "fixture: both blocks"
-    blocks = counting(monkeypatch, dense_complete, "_run_block")
-    _resumed(checkpoint)
-    assert blocks == [], "the resume runs no block: the pass checkpointed each"
-    _same_hybrid_release(straight, dst)
-
-
-def _a_second_invocation_keeps_the_first_s_checkpoint(
-    args: list[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Two invocations for one destination (ADR 0043): this one passes its check for a
-    checkpoint, then another claims the checkpoint before this one's Dense pass does. Without
-    `--overwrite` this one is refused, and the other's checkpoint is kept as it was: only the
-    caller's `--overwrite` discards a checkpoint (#569 fix round 1)."""
-    from opengwasdb.completion.checkpoint import checkpoint_dir_for
-    from opengwasdb.layouts.hybrid import complete as hybrid_complete
-
-    checkpoint = checkpoint_dir_for(Path(args[2]))
-    real = hybrid_complete._overflow_floors
-
-    def claimed_meanwhile(*a: Any, **k: Any) -> Any:
-        checkpoint.mkdir()
-        (checkpoint / "build_params.json").write_text('{"another": "run"}')
-        return real(*a, **k)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(hybrid_complete, "_overflow_floors", claimed_meanwhile)
-        refused = CliRunner().invoke(app, args)
-    assert isinstance(refused.exception, FileExistsError), refused.output
-    assert str(checkpoint) in str(refused.exception)
-    assert (checkpoint / "build_params.json").read_text() == '{"another": "run"}'
-    assert not Path(args[2]).exists()
-    shutil.rmtree(checkpoint)
-
-
-def _a_dense_resume_refuses_a_hybrid_checkpoint(
-    checkpoint: Path, src: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`complete-dense-resume` would complete the Dense pass alone and publish no Hybrid, with
-    neither the crossover nor the Overflow (#569): it refuses, naming the command that
-    resumes it. So it does a Hybrid's Dense pass checkpoint from before #569, left in the
-    staged release, which records no Hybrid: rerun `complete-hybrid`. Each refusal reads no
-    more than the source's manifest: a release that cannot be opened is refused alike."""
-    from opengwasdb.completion.checkpoint import HYBRID_COMPLETION_KEY
-    from opengwasdb.layouts.dense import complete as dense_complete
-    from tests.test_cpra_completion import _checkpoint_bytes
-
-    def unopenable(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("its arrays cannot be opened")
-
-    before = _checkpoint_bytes(checkpoint)
-    older = checkpoint.parent / ".completed.tmp.1.older" / ".dense.checkpoint"
-    shutil.copytree(checkpoint, older)
-    params = json.loads((older / "build_params.json").read_text())
-    params.pop(HYBRID_COMPLETION_KEY)
-    (older / "build_params.json").write_text(json.dumps(params))
-    with monkeypatch.context() as patched:
-        patched.setattr(dense_complete, "open_store", unopenable)
-        refused = CliRunner().invoke(app, ["complete-dense-resume", str(checkpoint)])
-        assert f"complete-hybrid-resume {checkpoint}" in str(refused.exception), refused
-        legacy = CliRunner().invoke(app, ["complete-dense-resume", str(older)])
-        assert f"rerun complete-hybrid on {src}" in str(legacy.exception), legacy
-    assert _checkpoint_bytes(checkpoint) == before
-    shutil.rmtree(older.parent)
-
-
-def _a_hybrid_resume_refuses_what_it_must_not_mix(
-    checkpoint: Path, src: Path, panel: Path,
-) -> None:
-    """What only a Hybrid's checkpoint binds, changed, is refused by name before any write,
-    the checkpoint untouched: the root's manifest and the dbSNP files. Each is restored
-    after."""
-    from opengwasdb.layouts.hybrid.complete import resume_hybrid_completion
-    from tests.test_cpra_completion import _checkpoint_bytes
-
-    before = _checkpoint_bytes(checkpoint)
-    edits: list[tuple[Path, bytes, type[Exception], str]] = [
-        (src / "manifest.json", b"\n", ValueError, "records source_identity="),
-        (src.parent / "dbsnp" / "table" / PROVENANCE, b"\n", DbsnpError, "dbSNP files changed"),
-    ]
-    for path, appended, error, message in edits:
-        original = path.read_bytes()
-        path.write_bytes(original + appended)
-        try:
-            with pytest.raises(error, match=message):
-                resume_hybrid_completion(checkpoint)
-        finally:
-            path.write_bytes(original)
-        assert _checkpoint_bytes(checkpoint) == before, path
 
 
 def _the_floor_is_of_every_association_an_analysis_observes(dest: Path) -> None:
@@ -1185,21 +894,6 @@ def _the_reader_gives_each_fill_its_effective_n_and_se(src: Path, dest: Path) ->
                if row["association_status"] != "imputed")
 
 
-def _a_fold_replaces_a_fill_with_an_observation(dest: Path, tmp_path: Path, row: int) -> None:
-    """The crossover fold writes over whatever completion held at the cell. Onto a cell that
-    held a fill (code 1-254) it leaves an observation: code 255, no score (spec §15.1)."""
-    from opengwasdb.layouts.hybrid.complete import _Crossed, _write_crossover_cells
-
-    folded = tmp_path / "folded"
-    shutil.copytree(dest / "dense", folded)
-    group = zarr.open_group(folded / "data.zarr", mode="r")
-    assert 1 <= int(group["r2_pred"][row, 0]) <= 254, "fixture: the cell holds a scored fill"
-    encoding = open_store(dest).dense_component().manifest.encoding
-    values = _Crossed(*(np.array([v], dtype=np.float32) for v in (1.5, 0.1, 0.3)))
-    _write_crossover_cells(folded, encoding, np.array([row]), np.array([0]), values)
-    assert int(zarr.open_group(folded / "data.zarr", mode="r")["r2_pred"][row, 0]) == 255
-
-
 def _a_scored_crossover_is_named_end_to_end(
     src: Path, dest: Path, tmp_path: Path, crossover_row: int
 ) -> None:
@@ -1290,3 +984,110 @@ def test_hybrid_completion_requires_the_sources_dbsnp_table(
     assert (dest / "previous-release").read_bytes() == b"published"
     assert set(tmp_path.iterdir()) == before
     assert_values(values(src), _PANEL | _OVERFLOW)
+
+
+def test_a_sequence_s_floor_is_of_the_frequencies_of_cells_with_a_z() -> None:
+    """The Overflow's observed MAF floor of a source built before #568 is taken in its one
+    decode (#593) by the rule `sequence_floors` applies (`FloorReader.add_observed`): a
+    cell's frequency counts where it has a Z, so a missing cell, a valid read, floors
+    nothing whatever frequency it carries; nor does an unusable frequency; and an Analysis
+    with none has no floor, named. Pieces in any order give the same floors, as do cells
+    in any order within a piece."""
+    from opengwasdb.store.observed_maf_floor import FloorReader
+
+    nan = np.nan
+    analysis = np.array([0, 0, 0, 1, 1, 2])
+    z = np.array([nan, 1.5, -2.0, 0.3, nan, nan])
+    eaf = np.array([0.001, 0.8, 0.25, 0.97, 0.002, 0.4])
+    whole, pieces = FloorReader(["a", "b", "c"]), FloorReader(["a", "b", "c"])
+    whole.add_observed(analysis, z, eaf)
+    for part in (slice(3, 6), slice(0, 2), slice(2, 3)):
+        pieces.add_observed(analysis[part], z[part], eaf[part])
+    backwards = FloorReader(["a", "b", "c"])
+    backwards.add_observed(analysis[::-1], z[::-1], eaf[::-1])
+    for floors in (whole.floors(), pieces.floors(), backwards.floors()):
+        assert floors.floors == pytest.approx({0: 0.2, 1: 0.03})
+        assert floors.without == {2: "c"}
+
+
+def test_the_completed_dense_axis_is_read_for_its_keys_alone(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After its Dense pass a Hybrid completion holds the completed Dense axis's keys, in
+    row order, to union with the Overflow's (#593). It reads them from the axis's own key
+    index, a window at a time: never every row's coordinates, alleles and source CPRA, which
+    it would discard, and which the Dense Component's own axis files, dropped before
+    publication, are the only record of. The keys are the ones every field of every row
+    names, in the same order, each at its own row."""
+    from ogquery.variant_axis import VariantAxis
+
+    from opengwasdb.completion.keys import source_records
+    from opengwasdb.layouts.hybrid import complete as hybrid_complete
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+
+    src = _build_hybrid(tmp_path, study)
+    panel = write_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+    whole_rows: list[tuple[str, str]] = []
+    for method in ("identity_by_indices", "source_alids_by_indices", "records", "by_indices"):
+        real = getattr(VariantAxis, method)
+
+        def spied(self: Any, *args: Any, _real: Any = real, _method: str = method,
+                  **kwargs: Any) -> Any:
+            whole_rows.append((str(self.store_path), _method))
+            return _real(self, *args, **kwargs)
+
+        monkeypatch.setattr(VariantAxis, method, spied)
+    held: list[tuple[list[str], list[str], dict[str, int]]] = []
+    real_pass = hybrid_complete._complete_dense_component
+
+    def completed(*args: Any, **kwargs: Any) -> Any:
+        dense = real_pass(*args, **kwargs)
+        with closing(open_store(dense.dir).variant_axis(aliases=False)) as axis:
+            every_field = [row.key for row in source_records(axis, cpra=True)]
+        held.append((dense.alids, every_field, dense.alid_to_row))
+        return dense
+
+    monkeypatch.setattr(hybrid_complete, "_complete_dense_component", completed)
+    result = CliRunner().invoke(app, [
+        "complete-hybrid", str(src), str(tmp_path / "completed"), "--ld-panel", str(panel),
+        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+        "--release-id", "completed",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    [(alids, every_field, rows)] = held
+    assert len(every_field) > 1 and every_field == sorted(every_field, key=alid_sort_key)
+    assert alids == every_field
+    assert rows == {key: row for row, key in enumerate(every_field)}
+    # The spy saw the test's own read, of every field; the completion's is of keys alone.
+    staged_dense = [(path, m) for path, m in whole_rows
+                    if Path(path).name == "dense" and Path(path).parent != src]
+    assert staged_dense == [(staged_dense[0][0], "identity_by_indices"),
+                            (staged_dense[0][0], "source_alids_by_indices")], staged_dense
+
+
+def test_a_completed_axis_s_keys_are_refused_from_the_other_series_or_a_row_unnamed() -> None:
+    """The key read refuses an ALID-keyed axis where a 0.4.0 completion's is keyed by CPRA,
+    as reading every field did, and a row its key index leaves without a key, which a
+    0.4.0 axis never does: never a key skipped or invented."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion.keys import WrongSeriesAxis, source_keys
+
+    space = object()
+
+    def index(keys: list[str | None]) -> Any:
+        return SimpleNamespace(alids=lambda rows, expect_space: np.array(
+            [keys[r] for r in rows], dtype=object) if expect_space is space else None)
+
+    alid_keyed = SimpleNamespace(keys_are_cpra=False, store_path="alid.opengwasdb",
+                                 n_variants=1, index_space=space, alid_index=index(["1:5:A:G"]))
+    with pytest.raises(WrongSeriesAxis, match="keyed by ALID"):
+        source_keys(alid_keyed, cpra=True)
+    unnamed = SimpleNamespace(keys_are_cpra=True, store_path="cpra.opengwasdb", n_variants=3,
+                              index_space=space, alid_index=index(["1:5:A:G", None, "1:9:C:T"]))
+    with pytest.raises(ValueError, match="row 1 of cpra.opengwasdb has no key"):
+        source_keys(unnamed, cpra=True)
+    named = SimpleNamespace(keys_are_cpra=True, store_path="cpra.opengwasdb", n_variants=2,
+                            index_space=space, alid_index=index(["1:5:A:G", "1:9:C:T"]))
+    assert source_keys(named, cpra=True) == ["1:5:A:G", "1:9:C:T"]

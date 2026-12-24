@@ -38,7 +38,12 @@ from opengwasdb.readers.gwas_vcf import GWAS_VCF_CAPABILITY
 from opengwasdb.readers.registry import SourceSpec, known_capabilities
 from opengwasdb.store_reader.assembly import normalise_build
 
+#: The manifest column that says an Analysis's source N column is not a sample size,
+#: and why (ADR 0117): the build then reads no N for it and records the reason.
+SAMPLE_SIZE_EXCLUSION = "sample_size_column_exclusion_reason"
+
 __all__ = [
+    "SAMPLE_SIZE_EXCLUSION",
     "ManifestRow",
     "column_map_provenance",
     "manifest_row_to_analysis",
@@ -84,6 +89,10 @@ class ManifestRow:
     # #281); `None` for every other capability. Carried on the row so every
     # pass that resolves this row's reader resolves the same one.
     column_map: ColumnMap | None = None
+    #: Why the row's source N column is not a sample size, from the manifest's
+    #: `sample_size_column_exclusion_reason` (ADR 0117); "" where the column, if any, is one.
+    #: Given, the source's N is never read, and a build records the reason.
+    sample_size_exclusion_reason: str = ""
 
     @property
     def source(self) -> SourceSpec:
@@ -95,6 +104,7 @@ class ManifestRow:
             assembly=self.source_assembly,
             stored_effect_scale=StoredEffectScale(self.stored_effect_scale),
             column_map=self.column_map,
+            sample_size=not self.sample_size_exclusion_reason,
         )
 
 
@@ -325,6 +335,7 @@ def _parse_manifest_row(
         trait_ontology_label=(
             row.get("trait_ontology_label") or row.get("trait_ontology_name") or ""
         ),
+        sample_size_exclusion_reason=(row.get(SAMPLE_SIZE_EXCLUSION) or "").strip(),
     )
 
 

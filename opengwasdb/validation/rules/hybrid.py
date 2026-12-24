@@ -20,10 +20,12 @@ ALIDs are compared with the shared rows the map names.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 
 import numpy as np
 
 from opengwasdb.store.open import check_hybrid_component_format
+from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import UnsupportedFormatVersion
 from opengwasdb.store_reader.hybrid import (
@@ -76,22 +78,47 @@ RULES: tuple[Rule, ...] = (
 
 
 def plan(target: Target) -> Iterator[str]:
-    """Both components declare one statistic encoding.
+    """Both components declare one statistic encoding, and each its own half of the
+    per-variant N's (ADR 0117).
 
     Each carries its own manifest, so nothing but this rule couples them.
     `eaf_reference` is the one field that legitimately differs: it records a
     physical fact about the component that declares it, and only the Dense
     Component has imputed cells for a reference frequency to describe (ADR 0037
-    §4). Compared with it normalised away, so a real disagreement about the
-    *encoding* still fails.
+    §4). The N are the other: the Dense Component declares `n_grid` and no `n`, the
+    root (its Ragged Overflow) `n` and no `n_grid`, both or neither, so a flagged
+    Analysis's N is in both. Compared with those normalised away, so a real
+    disagreement about the *encoding* still fails.
     """
     encoding = component(target).store.manifest.encoding
     release = target.store.manifest.encoding
-    if encoding.with_eaf_reference(False) != release:
+    shared = replace(encoding.with_eaf_reference(False), n_grid=None)
+    if shared != replace(release, n=None):
         yield (
             "the Dense Component and the Hybrid release declare different statistic "
             f"encodings ({encoding.to_manifest()} vs {release.to_manifest()}); both "
             "components of a Hybrid release are written under one plan"
+        )
+    yield from _sample_size_halves(encoding, release)
+
+
+def _sample_size_halves(dense: StoreEncoding, root: StoreEncoding) -> Iterator[str]:
+    """The Dense Component declares the grid and the root the plane: both, or neither."""
+    if dense.n is not None:
+        yield (
+            "the Dense Component declares an n plane; a Hybrid's per-variant N is its "
+            "Dense Component's encoding.n_grid and its root's encoding.n (ADR 0117)"
+        )
+    if root.n_grid is not None:
+        yield (
+            "the Hybrid release declares encoding.n_grid; a Hybrid's per-variant N is its "
+            "Dense Component's encoding.n_grid and its root's encoding.n (ADR 0117)"
+        )
+    if (dense.n_grid is None) != (root.n is None):
+        yield (
+            f"the Dense Component {'declares' if dense.n_grid else 'declares no'} "
+            f"encoding.n_grid but the Hybrid release {'declares' if root.n else 'declares no'} "
+            "encoding.n; a Hybrid keeping N declares both, one per component (ADR 0117)"
         )
 
 

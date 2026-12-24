@@ -588,7 +588,8 @@ bands a worker holds 0.25 to 0.27 GiB of its own.
 **Still one process:** an association sequence's scan -- a Ragged release's, a Hybrid's
 Overflow -- whose windows each carry the cell before them; the Store Variant Table's and
 `by_variant`'s scans; and every check of `analyses.tsv`, the envelope and the side
-tables. `--n-workers 1` reads every band in process.
+tables. `--n-workers 1` reads every band in process. (The sequence's scan, `by_variant`'s
+and a 0.4.0 Store Variant Table's are spread since #599; see the amendment below.)
 
 **Measured** at the head, OGS-00009 at one worker and at 32 started at the same moment,
 side by side, from 00:35 to 01:40 UTC on 13 Nov 2026 (load average 4.8 to 17.9,
@@ -623,6 +624,111 @@ to #314's. #314's two corrupted copies of OGS-00015 -- one Z cell of `hm3` bumpe
 the scan reads its 138th band, and two cells of one unit exchanged -- each gave #314's
 finding at 32 workers, their reports byte-identical. Those runs also found OGS-00011's
 workers over budget, which led to the `locate` fix above.
+
+## Amendment: a sequence's windows, its index's and a 0.4.0 Variant Table's blocks are spread too (issue #599)
+
+A splice of OGS-00011 validates its release before publishing it. At 24 workers that
+validate took 2,740 s, 46 of the run's 131 minutes (#599 round 9). Its longest serial
+reads were:
+- the Store Variant Table's scan, 1,324 s on one thread: 62% of samples parsing rows, 56%
+  in CPython's cyclic collector walking the splice's 18 GB heap;
+- the Overflow's association scan, 406 s at a process median of 3 and no worker line;
+- the Overflow's variant-centric index scan, 61 s in one process.
+
+They now use the pass's workers the way #315 spread a Dense grid's bands: units measured
+wherever they are read and added in order, so the report is the one a single process
+makes.
+
+**A sequence's windows** (`SequenceSplit`). The driver reads the Analysis and variant of
+the cell before each window, and cuts the window's span of the EAF exception table from
+its one read of the table, in order (#314), carrying a table it cannot read as the
+window's failure; a worker opens the sequence's arrays after the fork and reads only its
+window's cells. One process reads the windows through the same split.
+
+**The index's windows** (`IndexSplit`). The driver hands out bounds only; a worker reads
+its window's `analysis_index`. `by_variant.order` measures each window's first and last row
+with its count, so two windows are compared across their edge as they are added and no
+window reads the row before it. `by_variant.planes` keeps its fold over the association
+scan, and rides the index's pass too (`Fold.ride`): each worker digests its window's copied
+planes over the rows it read, the parts joined in window order, so `analysis_index` is read
+once and each copied plane once a window. Selected without any fold on the index, the
+digest has the index's pass read for it, before its own, with riders alone, through the
+same pool (#599 round 12), as a riding check's pass is. The rule reads for itself only
+where no whole pass did. Its sequence side uses the block's one read of `n`, which `sample_size` shares.
+
+**A riding check read alone** (round 13). A check registered before its scan's first fold
+waits for the pass; where no fold reads it on a target, the check's share is read for it
+alone, as its own phase (`… , for its riders alone`). A ride that reads blocks has the pass
+driven for it, riders only, through the pool. `encoding.eaf` reads no block: it watches
+the EAF exception table the pass streams, so the table's remaining pages are read on the
+workers, each judged where it is read (`PageWatcher`), the parts joined in table order.
+A riders-only pass of the grid would have read every band for it. Before, the table was
+read page after page in the driver, and the phase table charged none of it.
+
+**A 0.4.0 table's blocks** (`TableSplit`). One reader, in the driver, cuts the table's
+lines into the blocks one process reads -- 65,536 rows, with the text of the row before
+each -- and a worker parses and judges them. The split is not by byte ranges of the BGZF
+stream or of the offsets sidecar: the sidecar is one of the files the scan judges, so it
+cannot also say where to cut (#308), and the driver reads the 3.4 GB stream as lines in
+about 27 s (1.83 million a second), against the 1,324 s the serial scan took. A 0.3-series
+table is still read in one process.
+
+**After the table's blocks.** `variant_table.cpra_unique` keeps each row's 128-bit hash
+with its row, in 256 partitions by the hash's top byte, cut wherever the block is read; the
+partitions are sorted on a pool, one worker for every 2 million hashes, and their pairs
+taken in partition order, ties in row order: the order one sort of every hash puts them, so
+the finding names the repeat the serial read named. `variant_table.rsid_alias_index` finds
+an alias's rsids in the rising rsid index by binary search, where `np.isin` sorted the
+index's 49.9 million entries twice. The sort's pool fails as a scan's does: a worker
+killed or a fork refused raises `PoolFailure`, which ends the run, and no rule's handler
+makes it a finding about the Store (#599 round 12).
+
+**The collector spared.** A pass runs with the heap frozen out of the cyclic collector
+(`gc.freeze`), and freezes again once its first block has loaded what the folds load,
+before the workers inherit it. The process has one owner of the freeze
+(`encoding.memory.collector_spared`), which counts the passes holding it: the last out
+thaws, on every path, so passes overlapping on threads, or the splice proof's walks, never
+leave it frozen. Round 10 let each pass decide from the freeze count, and two overlapping
+passes left 196,651 objects frozen. The count is each process's own: a child forked
+mid-pass holds nothing, keeps the frozen heap it inherited for its collections to skip,
+and its own last pass out thaws it, as its parent's would have; a worker that freezes
+takes its own hold (round 12: a child inheriting the parent's count never thawed, and
+held more after each validation it ran).
+
+**Measured** on round 9's spliced OGS-00011, validate alone at 24 workers from frozen
+copies of the code, 23 Dec 2026, with round 9's own 171 rules and references; each verdict
+equals round 9's. Round 9's figures are the splice's inline validate, in its larger parent;
+the others are standalone, so the whole run's figure is a projection.
+
+| | round 9, inline | alone, `e2f63ef` | alone, `700a0c7` |
+|---|---|---|---|
+| validate | 2,740 s | 1,182 s | 1,035 s |
+| `scan variant_table` | 1,324.5 s | 224.2 s | 132.9 s |
+| its driver after the last block | | 120 s | 26 s |
+| `scan associations`, Dense | 702.5 s | 610.8 s | 725.5 s |
+| `scan associations`, Overflow | 406.3 s | 127.0 s | 42.6 s |
+| its driver after the last window | | 93 s | 1 s |
+| `scan by_variant` | 61.2 s | 37.1 s | 5.8 s |
+| `by_variant.sample` | 91.0 s | 66.5 s | 53.0 s |
+| peak PSS, every process | 49.9 GiB | 35.9 GiB | 31.2 GiB |
+| load average, mean and most | | 16, 30 | 27, 50 |
+
+At `e2f63ef` the table's driver tail was chiefly the alias rule's two `np.isin` sorts
+(86 s of 103 s in a py-spy profile at round 11's first cut), not the hash sort as first
+supposed; at `700a0c7` the 26 s are the CPRA sidecar's ogquery check (about 16 s), the hash
+pool (2 s) and the rest. The Dense scan's 725 s ran at a load of 27 to 50 on a shared host;
+at round 11's first cut, load 26, it took 618 s. A table worker held 169 MiB at most,
+against the 768 MiB a block is allowed.
+
+At `952655e` (round 12: the forked child's own hold, the sort pool's failures, the digest's
+pass read for it), validate alone took 1,052 s, its verdict equal to round 9's, the
+drivers' tails 29 s, 0 s, 2 s and 19 s. `by_variant.planes` selected alone read the index's
+882 windows on the 24 workers in 5.7 s, riders only.
+
+At `46d35a2` (round 13), `encoding.eaf` selected alone on that release took 6.6 s at 24
+workers, against 108.8 s at `952655e`. The Dense table's 2.02 billion entries were read on
+the workers in 2.7 s, and the phase table charges that read; before, none of it. Validate
+alone took 1,021 s, its verdict equal to round 9's.
 
 ## Alternatives considered
 

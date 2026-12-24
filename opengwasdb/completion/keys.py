@@ -45,10 +45,7 @@ def source_records(axis: AnyVariantAxis, *, cpra: bool) -> Iterator[SourceVarian
                 v.effect_allele, v.other_allele, v.rsid, v.source_alid,
             )
         return
-    if not axis.keys_are_cpra:
-        raise WrongSeriesAxis(
-            f"{axis.store_path} is keyed by ALID, where a 0.4.0 source is keyed by CPRA"
-        )
+    _require_cpra_keyed(axis)
     for start in range(0, axis.n_variants, _WINDOW):
         rows = np.arange(start, min(start + _WINDOW, axis.n_variants), dtype=np.int64)
         identity = axis.identity_by_indices(rows, expect_space=axis.index_space)
@@ -59,6 +56,33 @@ def source_records(axis: AnyVariantAxis, *, cpra: bool) -> Iterator[SourceVarian
                 row, identity["cpra"][k], identity["chromosome"][k], positions[k],
                 identity["ref"][k], identity["alt"][k], None, sources[k],
             )
+
+
+def source_keys(axis: AnyVariantAxis, *, cpra: bool) -> list[str]:
+    """Each row's key, in row order: `source_records`' ``key`` alone. At 0.4.0 the axis's
+    own key index names each row's CPRA, a window at a time, without the coordinates,
+    alleles and source CPRA a record parses and reads beside it (#593); a row it leaves
+    without a key is refused, never skipped. A 0.3 axis's keys are its records'."""
+    if not cpra:
+        return [row.key for row in source_records(axis, cpra=False)]
+    _require_cpra_keyed(axis)
+    keys: list[str] = []
+    for start in range(0, axis.n_variants, _WINDOW):
+        rows = np.arange(start, min(start + _WINDOW, axis.n_variants), dtype=np.int64)
+        window = axis.alid_index.alids(rows, expect_space=axis.index_space).tolist()
+        if None in window:
+            raise ValueError(
+                f"row {start + window.index(None)} of {axis.store_path} has no key in its "
+                "key index")
+        keys.extend(window)
+    return keys
+
+
+def _require_cpra_keyed(axis: AnyVariantAxis) -> None:
+    if not axis.keys_are_cpra:
+        raise WrongSeriesAxis(
+            f"{axis.store_path} is keyed by ALID, where a 0.4.0 source is keyed by CPRA"
+        )
 
 
 class WrongSeriesAxis(TypeError):

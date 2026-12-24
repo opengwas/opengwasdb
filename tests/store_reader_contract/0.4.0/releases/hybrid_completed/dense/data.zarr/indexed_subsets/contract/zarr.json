@@ -17,6 +17,12 @@
         "kind": "int8_residual",
         "residual_range": 0.5,
         "reference": true
+      },
+      "n_grid": {
+        "kind": "uint32",
+        "analysis_index": [
+          1
+        ]
       }
     },
     "reference_assembly": "hg38",

@@ -11,6 +11,7 @@ is a literal; none comes from splice's code.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 from pathlib import Path
@@ -22,10 +23,12 @@ import zarr
 from cli_output import normalize_cli_output
 from clump_stores import LD_STORE
 from ogquery.analyses import UnknownAnalysisError
+from read_counts import OVERFLOW, counted_reads, rechunked
 from splice_releases import E_ONLY, SUBSET, answer_proof_stood_down, copied, subset_list
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
+from opengwasdb.encoding import banding
 from opengwasdb.layouts.hybrid.splice import (
     SpliceError,
     SpliceProofError,
@@ -596,6 +599,260 @@ def test_imputation_failed_is_not_the_kept_quality_rows(
     assert _completion(out)["n_missing_imputation_failed"] == held
 
 
+#: The seed's Dense grid: 465 rows of five Analyses, stored as one chunk.
+DENSE_ROWS = 465
+
+
+def _sharded(release: Path, directory: Path) -> Path:
+    """A copy of ``release`` whose Dense planes are stored in three row shards of two
+    column shards, each of 100 x 2 chunks, and its Overflow planes in chunks of 8 rows: a
+    re-read of a band, a column or a segment cannot hide in one chunk (`read_counts`)."""
+    copy = rechunked(copied(release, directory), shards=(200, 4), chunks=(100, 2))
+    return rechunked(copy, shards=(32,), chunks=(8,), planes=(*OVERFLOW, *_PER_VARIANT),
+                     group_path="data.zarr/ragged")
+
+
+#: The Overflow's arrays read beside its planes: the per-variant baseline its EAF decode
+#: gathers, and its EAF exception table.
+_PER_VARIANT = ("eaf_baseline", "eaf_exception_index", "eaf_exception_value")
+
+
+def _spans_of(monkeypatch: pytest.MonkeyPatch, release: Path) -> int:
+    """Shrink the Overflow proof's windows to about a third of ``release``'s Overflow rows,
+    in whole 8-row chunks, so its pass has several windows to split, and a long Analysis
+    is split across two (`splice_overflow.SPAN_ROWS`); the windows' count."""
+    from opengwasdb.layouts.hybrid import splice_overflow
+
+    ragged = zarr.open_group(str(release / "data.zarr" / "ragged"), mode="r")
+    rows = int(ragged["z"].shape[0])
+    step = rows // 3 // 8 * 8
+    assert step >= 2 * 8, "the Overflow spans several chunks a window"
+    assert int(np.diff(np.asarray(ragged["offsets"][:])).max()) > step, "a long Analysis"
+    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", step)
+    return -(-rows // step)
+
+
+def _bands_of(monkeypatch: pytest.MonkeyPatch, rows: int, columns: int = 5) -> None:
+    """Shrink the decoded-band budget to ``rows`` rows of ``columns`` Analyses, so a pass
+    over the seed's 465-row grid has several bands to split (`banding.band_rows`)."""
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", banding.BYTES_PER_CELL * columns * rows)
+
+
+def test_planning_counts_the_dropped_failures_in_one_pass_across_workers(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dropped Analyses' imputation failures are counted from one banded read of
+    SOURCE's `z` plane, split across the workers, never a read of each column; the count is
+    the serial one (#599, `_failed_dropped`)."""
+    source = _sharded(splice_seed, tmp_path / "source")
+    serial = plan_splice(source, drop=DROPPED).n_failed_dropped
+    assert serial == FAILED_HELD["a"] + FAILED_HELD["e"] > 0
+    _bands_of(monkeypatch, 100, columns=len(DROPPED))
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        plan = plan_splice(source, drop=DROPPED, n_workers=2)
+    assert plan.n_failed_dropped == serial
+    # Each chunk holding a dropped column is read once, and no other chunk is: two columns
+    # a chunk, so a column read twice a band shows here though `times` stays under 1.
+    columns = np.flatnonzero(plan.analysis_map.old_to_new < 0)
+    rows = zarr.open_array(str(source / "dense" / "data.zarr" / "z")).shape[0]
+    expected = {(r, c // 2) for r in range(-(-rows // 100)) for c in columns.tolist()}
+    assert len(expected) >= 2 * 2, "the dropped columns span two row shards and chunks"
+    assert reads.chunk_reads(source, "dense/data.zarr/z") == dict.fromkeys(expected, 1)
+    assert len(reads.processes(source, "dense/data.zarr/z")) == 2
+
+
+def test_the_cell_proof_reads_each_plane_once_across_workers(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every Dense plane of SOURCE and of the spliced release is read once, in bands, the
+    bands split across two workers; the eaf decode takes the band's imputed mask from the
+    one read, never reading it again (#599)."""
+    _without_the_answer_proof(monkeypatch)
+    source = _sharded(splice_seed, tmp_path / "source")
+    got = _sharded(spliced["path"], tmp_path / "got")
+    plan = plan_splice(source, drop=DROPPED)
+    _bands_of(monkeypatch, 100)
+    windows = _spans_of(monkeypatch, got)
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        proof = prove_splice(plan, got, _identity(got), n_workers=2)
+    assert proof["dense_cells"] == DENSE_ROWS * len(KEPT)
+    planes = tuple(f"dense/data.zarr/{plane}" for plane in ("z", "se", "eaf", "imputed"))
+    overflow = tuple(f"data.zarr/ragged/{plane}"
+                     for plane in ("variant_index", "z", "se", "eaf", "n"))
+    for release in (source, got):
+        reads.assert_once(release, planes, tol=1.0)
+        assert len(reads.processes(release, "dense/data.zarr/z")) == 2, release
+        # A small exact table is held whole by each worker, never read again a band.
+        for table in ("z_overflow_index", "se_exception_index"):
+            if (release / "dense" / "data.zarr" / table).exists():
+                assert reads.times(release, f"dense/data.zarr/{table}") <= 2.0, table
+        # Two workers read the windows; the parent, the chunks two windows share.
+        assert len(reads.processes(release, "data.zarr/ragged/z") - {os.getpid()}) == 2, release
+        # The per-variant baseline and the exception table: each chunk once, for the pass.
+        for table in _PER_VARIANT:
+            counts = reads.chunk_reads(release, f"data.zarr/ragged/{table}")
+            assert set(counts.values()) == {1}, (release, table, counts)
+        # The windows are whole chunks of the spliced rows, so each of its chunks is read
+        # once; SOURCE's rows two windows map to may share a chunk, which the parent reads
+        # once and hands to both: every chunk once, of every plane (`variant_index` too).
+        for plane in (p for p in overflow if (release / p).exists()):
+            counts = reads.chunk_reads(release, plane)
+            assert counts and set(counts.values()) == {1}, (release, plane, counts)
+    assert windows > 2
+
+
+def test_the_overflow_proof_reads_only_the_chunks_kept_rows_touch(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`c` dropped between `b` and `d`: a window of the spliced rows maps across `c`'s
+    segment of SOURCE. It reads only the chunk-aligned runs its kept rows touch, each chunk
+    once across windows and workers, never a chunk of `c`'s alone, and no window decodes
+    more SOURCE rows than `SPAN_ROWS` (#599 review 2: on OGS-00011 one 4M-row window
+    decoded 65.0M SOURCE rows across dropped Analyses)."""
+    from opengwasdb.layouts.hybrid import splice_overflow
+
+    _without_the_answer_proof(monkeypatch)
+    out = tmp_path / "spliced.opengwasdb"
+    with answer_proof_stood_down():
+        splice_release(splice_seed, out, drop=["c"], ld_stores=EUR,
+                       indexed_subsets=_subsets(splice_seed))
+    source = _sharded(splice_seed, tmp_path / "source")
+    got = _sharded(out, tmp_path / "got")
+    plan = plan_splice(source, drop=["c"])
+    _bands_of(monkeypatch, 100)
+    # Windows of 400 rows: the one from 800 holds `b`'s last rows and `d`'s first, which
+    # SOURCE holds 599 rows of `c` apart.
+    monkeypatch.setattr(splice_overflow, "SPAN_ROWS", 400)
+    offsets = np.asarray(zarr.open_array(str(source / "data.zarr" / "ragged" / "offsets"))[:])
+    kept = np.flatnonzero(plan.analysis_map.old_to_new >= 0)
+    touched = {(chunk,) for k in kept.tolist() if offsets[k + 1] > offsets[k]
+               for chunk in range(offsets[k] // 8, (offsets[k + 1] - 1) // 8 + 1)}
+    dropped = list(plan.analysis_ids).index("c")
+    alone = set(range(-(-offsets[dropped] // 8), offsets[dropped + 1] // 8))
+    assert len(alone) >= 2 and 0 < dropped < len(offsets) - 2, "c's own chunks, between"
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as reads:
+        prove_splice(plan, got, _identity(got), n_workers=2)
+    for plane in (p for p in (f"data.zarr/ragged/{p}" for p in OVERFLOW)
+                  if (source / p).exists()):
+        assert reads.chunk_reads(source, plane) == dict.fromkeys(touched, 1), plane
+    for plane in (p for p in (f"data.zarr/ragged/{p}" for p in OVERFLOW) if (got / p).exists()):
+        assert set(reads.chunk_reads(got, plane).values()) == {1}, plane
+    # No window decodes more SOURCE rows than the bound, whatever it spans.
+    work = splice_overflow._OverflowWork.of(plan, got)
+    windows = work.layout.windows()
+    assert len(windows) > 2
+    assert max(work.layout.input_rows(a, b) for a, b in windows) <= splice_overflow.SPAN_ROWS
+
+
+def test_the_spliced_overflow_baseline_reads_only_the_kept_segments(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`c` dropped between `b` and `d`: the spliced Overflow `eaf_baseline` marks the rows
+    kept associations hold from the plan's bitmap, marked in its one read of
+    `variant_index` (`SplicePlan.kept_observed`), reading none of the sequence itself, never
+    the whole of it loaded, gathered and sorted (#599: 881M rows as int64 on OGS-00011,
+    twice over)."""
+    from opengwasdb.layouts.hybrid import splice
+
+    source = _sharded(splice_seed, tmp_path / "source")
+    plan = plan_splice(source, drop=["c"])
+    offsets = np.asarray(zarr.open_array(str(source / "data.zarr" / "ragged" / "offsets"))[:])
+    kept = np.flatnonzero(plan.analysis_map.old_to_new >= 0)
+    src = zarr.open_group(str(source / "data.zarr" / "ragged"), mode="r")
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        baseline = splice._spliced_overflow_baseline(plan, src, None)
+    assert not reads.chunk_reads(source, "data.zarr/ragged/variant_index")
+    # The rows SOURCE's kept associations hold keep SOURCE's baseline, moved; no other does.
+    mapped = plan.shared_map.old_to_new
+    variants = np.asarray(src["variant_index"][:], dtype=np.int64)
+    held = np.zeros(plan.n_variants_after, dtype=bool)
+    for k in kept.tolist():
+        held[mapped[variants[offsets[k]:offsets[k + 1]]]] = True
+    moved = np.full(plan.n_variants_after, np.nan, dtype=np.float32)
+    moved[mapped[mapped >= 0]] = np.asarray(src["eaf_baseline"][:])[mapped >= 0]
+    assert 0 < held.sum() < plan.n_variants_after
+    assert np.array_equal(baseline, np.where(held, moved, np.nan), equal_nan=True)
+
+
+def test_the_spliced_tiers_scan_the_overflow_across_the_workers_they_are_given(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The splice rebuilds the Overflow's tiers with its `--n-workers`: the Ragged top-hit
+    scan reads its slices on that many forked workers (#599: on OGS-00011 it took 11.5 min
+    in one process, given 24), and the tiers are the ones one process writes."""
+    from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
+
+    tiers: dict[int, dict[str, np.ndarray]] = {}
+    for n_workers in (1, 2):
+        store = _sharded(splice_seed, tmp_path / f"store-{n_workers}")
+        with counted_reads(monkeypatch, tmp_path / f"reads-{n_workers}",
+                           rendezvous=n_workers) as reads:
+            build_ragged_top_hit_indexes(store, n_workers=n_workers, slice_cells=64)
+        root = zarr.open_group(str(store / "data.zarr" / "top_hits"), mode="r")
+        tiers[n_workers] = {f"{tier}/{name}": np.asarray(root[tier][name][...])
+                            for tier in root.group_keys() for name in root[tier].array_keys()}
+        assert len(reads.processes(store, "data.zarr/ragged/z")) == n_workers
+    assert any(len(values) for values in tiers[1].values()), "the tiers hold hits"
+    assert tiers[1].keys() == tiers[2].keys()
+    for name, values in tiers[1].items():
+        assert np.array_equal(values, tiers[2][name], equal_nan=True), name
+
+
+def test_the_plan_prunes_from_the_overflow_segments_read_once(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`e` dropped: the rows the drop prunes are those `e`'s segment holds and no kept
+    segment or Dense row does, marked from the Overflow's `variant_index` itself, each chunk
+    read at most once, never looked up row by row in `by_variant` (#599: planning sat in
+    `by_variant`'s coordinate selection for minutes on OGS-00011)."""
+    source = _sharded(splice_seed, tmp_path / "source")
+    rechunked(source, (32,), (8,), planes=("analysis_index",),
+              group_path="data.zarr/ragged/by_variant")
+    expected = plan_splice(splice_seed, drop=DROPPED)
+    assert sorted(expected.removed_alids) == sorted(row.alid for row in E_ONLY)
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        plan = plan_splice(source, drop=DROPPED, n_workers=2)
+    assert plan.removed_alids == expected.removed_alids
+    assert np.array_equal(plan.shared_map.old_to_new, expected.shared_map.old_to_new)
+    assert not reads.chunk_reads(source, "data.zarr/ragged/by_variant/analysis_index")
+    assert set(reads.chunk_reads(source, "data.zarr/ragged/variant_index").values()) == {1}
+
+
+def test_the_parallel_cell_proof_names_each_difference_the_serial_one_does(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kept `z` code moved in the third band and an `eaf` code in the fifth, and a kept
+    Overflow `z` code in the last segment: two workers name each, as one process does, the
+    Dense ones by the Analysis and the row in the stored shard (§8b)."""
+    _without_the_answer_proof(monkeypatch)
+    got = copied(spliced["path"], tmp_path)
+    ragged = zarr.open_group(str(got / "data.zarr" / "ragged"), mode="r+")
+    last = int(np.asarray(ragged["offsets"][:])[-1]) - 1
+    ragged["z"][last] = ragged["z"][last] + 1
+    observed = np.flatnonzero(_observed_in_b(got))
+    codes = np.asarray(zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"))[:, 0])
+    z_row = int(observed[(observed >= 200) & (observed < 300)][0])
+    eaf_row = int(next(r for r in observed if r >= 400 and abs(int(codes[r])) < 100))
+    for name, row in (("z", z_row), ("eaf", eaf_row)):
+        plane = zarr.open_array(str(got / "dense" / "data.zarr" / name), mode="r+")
+        plane[row, 0] = int(plane[row, 0]) + 1
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    found = {}
+    for n_workers in (1, 2):
+        _bands_of(monkeypatch, 100)
+        _spans_of(monkeypatch, got)
+        with pytest.raises(SpliceProofError) as refused:
+            prove_splice(plan, got, _identity(got), n_workers=n_workers)
+        found[n_workers] = refused.value.differences
+    assert found[2] == found[1]
+    named = [d for d in found[2] if d.startswith("Dense")]
+    assert [d.split(":")[0] for d in named] == [
+        f"Dense z, rows 0-{DENSE_ROWS}", f"Dense eaf, rows 0-{DENSE_ROWS}"]
+    assert named[0].startswith(f"Dense z, rows 0-{DENSE_ROWS}: b at row {z_row}: ")
+    assert named[1].startswith(f"Dense eaf, rows 0-{DENSE_ROWS}: b at row {eaf_row}: ")
+    assert f"Overflow z of {KEPT[-1]}: its segment differs from the source's" in found[2]
+
+
 def test_a_dropped_analysis_with_observed_cells_left_out_is_refused(
     splice_seed: Path, tmp_path: Path
 ) -> None:
@@ -829,9 +1086,9 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
 ) -> None:
     """A Dense exception table re-keyed with the wrong values, and the Overflow baseline
     left on the old axis: the proof names both, and the staging directory goes."""
-    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.layouts.hybrid import splice, splice_dense
 
-    real = splice.rekey_flat_table
+    real = splice_dense.rekey_run
 
     def doubled(*args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
         keys, values = real(*args, **kwargs)
@@ -841,7 +1098,7 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
                 fill: Any = np.nan) -> np.ndarray:
         return values[:n_after].copy()
 
-    monkeypatch.setattr(splice, "rekey_flat_table", doubled)
+    monkeypatch.setattr(splice_dense, "rekey_run", doubled)
     monkeypatch.setattr(splice, "scatter_onto_axis", unmoved)
     _without_the_answer_proof(monkeypatch)
     with pytest.raises(SpliceProofError) as refused:
@@ -936,8 +1193,11 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
 
     calls: dict[str, Any] = {}
 
-    def proof(plan: Any, destination: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+    def proof(plan: Any, destination: Path, identity: ReleaseIdentity, *,
+              n_workers: int, beside: Any) -> dict[str, Any]:
         calls["proof"] = (plan, destination, identity)
+        calls["proof_workers"] = n_workers
+        beside()  # validate, beside the answer walks
         return {"recorded": "proof"}
 
     def validated(release: Path, inputs: Any, n_workers: int) -> dict[str, Any]:
@@ -955,10 +1215,68 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     assert plan.source == splice_seed.resolve() and list(plan.dropped) == DROPPED
     assert destination == spliced["path"].resolve() == calls["validate"][0]
     assert identity == _identity(spliced["path"])
-    assert calls["validate"][1:] == (EUR, 3)
+    assert calls["validate"][1:] == (EUR, 3) and calls["proof_workers"] == 3
     assert report["proof"] == {"recorded": "proof"} and report["validate"] == {"ok": True}
     assert report["release_id"] == spliced["report"]["release_id"]
     assert [phase["name"] for phase in report["phases"]] == ["proof", "validate"]
+    assert report["phases"][1]["beside"] == "proof"
+    assert release_fingerprint(spliced["path"]) == before
+
+
+def _lost(_item: int) -> int:
+    """A pool worker that dies as it works, as one the kernel kills does."""
+    os._exit(3)
+
+
+@pytest.mark.parametrize("failing", [
+    "validate", "proof", "both", "a validate worker", "an answer walk's worker"])
+def test_prove_only_fails_by_the_name_of_what_failed(
+    splice_seed: Path, spliced: dict[str, Any], monkeypatch: pytest.MonkeyPatch, failing: str,
+) -> None:
+    """`validate` runs beside the proof's answer walks (#599, `_proof_and_verdict`): a
+    validate that fails, a proof that finds a difference, or a worker lost in either fails
+    `--prove-only`, naming which; and where both fail, each is named, neither hidden by
+    the other. The proof's cells and walks are real; validate is stubbed to fail or pass."""
+    from opengwasdb.build.ordered_pool import ordered_map
+    from opengwasdb.layouts.hybrid import splice, splice_proof
+
+    walks = splice_proof._answer_proof
+
+    def answered(*args: Any) -> tuple[dict[str, Any], list[str]]:
+        if failing == "an answer walk's worker":
+            list(ordered_map(_lost, range(2), 2))
+        counts, differences = walks(*args)
+        if failing in ("proof", "both"):
+            differences = [*differences, "a difference planted"]
+        return counts, differences
+
+    def validated(release: Path, _inputs: Any, _n_workers: int) -> dict[str, Any]:
+        if failing == "a validate worker":
+            list(ordered_map(_lost, range(2), 2))
+        if failing in ("validate", "both"):
+            raise SpliceError(f"{release} has 1 validation error(s)")
+        return {"ok": True}
+
+    monkeypatch.setattr(splice_proof, "_answer_proof", answered)
+    monkeypatch.setattr(splice, "_validated", validated)
+    before = release_fingerprint(spliced["path"])
+    result = CliRunner().invoke(
+        app, _command(splice_seed, spliced["path"], "--prove-only", "--n-workers", "2"))
+    assert result.exit_code != 0, result.output
+    if failing.endswith("worker"):
+        from concurrent.futures.process import BrokenProcessPool
+
+        assert isinstance(result.exception, BrokenProcessPool), result.exception
+        named = "validate" if failing == "a validate worker" else "answer walks"
+        assert any(named in note for note in result.exception.__notes__), (
+            result.exception.__notes__)
+    else:
+        assert result.exit_code == 1, result.output
+        assert ("differs: a difference planted" in result.stderr) == (failing != "validate")
+        assert ("1 validation error(s)" in result.stderr) == (failing != "proof"), (
+            result.stderr)
+        if failing == "both":
+            assert "validate failed too" in result.stderr, result.stderr
     assert release_fingerprint(spliced["path"]) == before
 
 

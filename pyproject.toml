@@ -49,7 +49,22 @@ dependencies = [
   # sample mask (#538, opengwas/ogquery#31).
   # 0.13 reads r2_pred and returns effective_n (opengwas/ogquery#35, #556), and gives the
   # CPRA-native panel's Genotype reads (#535: `dosages`, `chromosome_iids`, `adjusted_dosages`).
-  "ogquery>=0.13,<0.14",
+  # 0.14 carries the `ogquery` command line, the clump p1/p2 thresholds and the refusal of a
+  # reversed SNV (opengwas/ogquery#32, #41-#45).
+  # 0.15 makes what a top-hit or PheWAS query means ogquery's (opengwas/ogquery#59: any
+  # threshold a stored tier covers, `rank=`, `Associations.truncated`).
+  # 0.16 records every 0.4.0 CPRA that names no row as a VariantMiss (`position_absent`,
+  # `cpra_absent`; opengwas/ogquery#65, #583, #584).
+  # 0.17 carries the command line's catalogue and several-Store reads (opengwas/ogquery#48-#55).
+  # 0.18 reads per-variant N (the Dense `n_grid`, `n` and `n_basis`), each completion's
+  # `completion_reference_n` and the version 9 contract bundle, and caches the tier thresholds
+  # (opengwas/ogquery#66, #579, #584-#587, #597).
+  # 0.21 streams the release walk (`digests.projected_answers`), reads a release at a stated
+  # reference N (`query_release(reference_ns=...)`), and answers a row with no position
+  # `position_missing` (0.20, opengwas/ogquery#68, #79, #599).
+  # 0.22 adds `ogquery.ld.operations` (opengwas/ogquery#80); 0.22.1, which the lock holds, runs
+  # more of the splice walk on its workers and compares answers in numpy blocks (ogquery#81, #599).
+  "ogquery>=0.22,<0.23",
   "numpy>=2.0,<2.5",
   "zarr>=3.4,<4",
   # 0.17 is the first numcodecs that locks Blosc's global context on decompress
@@ -59,7 +74,10 @@ dependencies = [
   "typer>=0.12",
   "scipy>=1.11",
   "pandas>=2.0",
-  "scikit-learn>=1.3",
+  # The completion's fit calls scikit-learn's private path functions (`_alpha_grid`,
+  # `_pre_fit`, `enet_path`), held bit for bit to `ElasticNetCV` by
+  # tests/test_ragged_impute.py on 1.9.0 and 1.9.1 only: 1.5.2 to 1.8.0 fail it (#599).
+  "scikit-learn>=1.9,<1.10",
   "pyliftover>=0.4",
   "threadpoolctl>=3.0",
   # opengwasdb.ld opens an LD Store over HTTP(S) as well as from disk
@@ -76,7 +94,7 @@ dependencies = [
 # ogquery's reader. Both import pgenlib inside those paths only, so `import opengwasdb.ld` and
 # every LD Store read work without it; a build or a Genotype Store read without it raises
 # ogquery's `GenotypeExtraMissing`, naming `ogquery[genotype]`, which this extra installs.
-ld-build = ["ogquery[genotype]>=0.13,<0.14"]
+ld-build = ["ogquery[genotype]>=0.22,<0.23"]
 # Importing a producer's LD (Pan-UKB's LD matrices, opengwasdb.ld.build.importing).
 # ogld's extra also carried pyliftover, which is a dependency of the package
 # itself here (above), so the extra is lz4 alone.
@@ -99,7 +117,7 @@ dev = [
   "pyyaml>=6",
   "pytest-timeout>=2.3",
   "hypothesis>=6.100",
-  "ogquery[genotype]>=0.13,<0.14",
+  "ogquery[genotype]>=0.22,<0.23",
   "lz4>=4",
 ]
 
@@ -187,6 +205,7 @@ markers = [
   "realdata: reads the HGDP+1kGP panels under /data/opengwasdb/reference/; IEU nodes only, run by `pixi run -e dev ld-test-realdata`",
   "genotype: reads genotypes through ogquery's `genotype` extra (pgenlib, threadpoolctl); ogquery's own suite skips it on Windows, which pgenlib has no wheel for (the Store Reader contract bundle, #576)",
   "assembly_gaps: reads the committed GRCh38 gap table; every other test reads one with no gaps (tests/conftest.py, #410)",
+  "completion_workers: a completion command given no --n-workers asks for every usable CPU (#599); unmarked, tests/conftest.py runs one worker",
   "trial_store: an ADR 0112 §8a case only the Trial Store has; a real-data equivalence run (SPLICE_EQUIVALENCE) selects `-m \"not trial_store\"` (#522)",
 ]
 
@@ -323,7 +342,7 @@ opengwasdb = { path = ".", editable = true }
 # naming it keeps the pin visible beside the conda dependencies (#475).
 # The `genotype` extra gives the dev and test environments pgenlib and threadpoolctl, which the
 # Test Panel's fixtures and every Genotype Store test need.
-ogquery = { version = ">=0.13,<0.14", extras = ["genotype"] }
+ogquery = { version = ">=0.22,<0.23", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store
@@ -335,7 +354,7 @@ numcodecs = ">=0.17"  # threaded Blosc needs its decompress lock; see [project] 
 typer = ">=0.12"
 scipy = ">=1.11"
 pandas = ">=2.0"
-scikit-learn = ">=1.3"
+scikit-learn = ">=1.9,<1.10"  # the versions the completion's fit is verified on; see [project]
 pyliftover = ">=0.4"
 threadpoolctl = ">=3.0"
 fsspec = ">=2024.12"  # opengwasdb.ld reads an LD Store over HTTP(S); see [project]

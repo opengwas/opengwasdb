@@ -25,10 +25,16 @@ rather than the high-water of every unit it has worked (#451).
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
+import gc
 import logging
-from collections.abc import Callable
+import os
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from operator import methodcaller
 from pathlib import Path
 
 from opengwasdb.build.ordered_pool import RESULTS_HELD_PER_WORKER
@@ -107,12 +113,16 @@ def worker_bytes(unit_bytes: int) -> int:
 
 
 def resident_bytes(path: Path = SELF_STATUS) -> int:
-    """This process's resident set (`VmRSS`) in bytes.
+    """What this process holds in memory (`RssAnon` + `RssShmem`) in bytes.
 
-    What a pool's parent already holds when the pool forks. Linux always
-    publishes it, so a status file that does not give it as a whole number of
-    kilobytes is refused rather than counted as nothing held: a parent counted
-    at zero sizes its pool for memory the parent is already using (#321).
+    What a pool's parent already holds when the pool forks: its anonymous and
+    shared-memory pages. Not the files it maps (`RssFile`): clean file pages the kernel
+    reclaims, which `MemAvailable` already counts as available, so counting them again
+    as held took two of OGS-00011's band-write workers for the 15.5 GB of the dbSNP
+    table its parent maps (#599 round 3). Linux publishes both fields (since 4.5), so a
+    status file that does not give each as a whole number of kilobytes is refused rather
+    than counted as nothing held: a parent counted at zero sizes its pool for memory the
+    parent is already using (#321).
     """
     try:
         content = path.read_text(encoding="ascii")
@@ -120,18 +130,29 @@ def resident_bytes(path: Path = SELF_STATUS) -> int:
         raise RuntimeError(
             f"cannot read this process's resident set from {path}: {exc}"
         ) from exc
-    for line in content.splitlines():
-        key, _, rest = line.partition(":")
-        if key.strip() != "VmRSS":
-            continue
-        fields = rest.split()
-        if len(fields) == 2 and fields[1] == "kB" and fields[0].isdigit():
-            return int(fields[0]) * 1024
-        raise RuntimeError(
-            f"cannot read this process's resident set from {path}: VmRSS is {rest.strip()!r}, "
-            "not a whole number of kB"
-        )
-    raise RuntimeError(f"cannot read this process's resident set from {path}: it has no VmRSS")
+    fields = {key.strip(): rest for key, _, rest in map(methodcaller("partition", ":"),
+                                                        content.splitlines())}
+    return sum(_status_kib(fields, name, path) for name in ("RssAnon", "RssShmem")) * 1024
+
+
+def _status_kib(fields: Mapping[str, str], name: str, path: Path) -> int:
+    """The status file's ``name`` field, in kB, or a refusal naming the file."""
+    if name not in fields:
+        raise RuntimeError(f"cannot read this process's resident set from {path}: it has no {name}")
+    value = fields[name].split()
+    if len(value) == 2 and value[1] == "kB" and value[0].isdigit():
+        return int(value[0])
+    raise RuntimeError(
+        f"cannot read this process's resident set from {path}: {name} is "
+        f"{fields[name].strip()!r}, not a whole number of kB"
+    )
+
+
+def usable_cpus() -> int:
+    """The CPUs this process may run on (its affinity, which a scheduler's allocation and
+    ``systemd-run`` set), the workers a pass asks for when its caller names none; at least
+    one. `pool_workers` caps them by memory."""
+    return max(len(os.sched_getaffinity(0)), 1)
 
 
 def pool_workers(
@@ -220,3 +241,91 @@ def release_freed_heap() -> None:
     trim = _malloc_trim()
     if trim is not None:
         trim(0)
+
+
+#: The objects the interpreter itself had frozen when this module was imported (CPython
+#: 3.12 starts with a few hundred): more at a pass's start is a caller's own freeze.
+_FROZEN_AT_IMPORT = gc.get_freeze_count()
+
+
+class _FrozenHeap:
+    """The process's one owner of `gc.freeze`: the passes that run with it, counted.
+
+    The first pass to enter freezes the heap; every later entry, and a pass about to fork
+    its workers (`refreeze`), adds what has been allocated since; only the last pass out
+    thaws it, whichever way it leaves. A heap a caller froze itself before any pass
+    entered is left frozen (#599 round 11: two passes that each decided for themselves
+    from the freeze count left 160,497 objects frozen).
+
+    The count is the process's own. A child forked mid-pass holds nothing: the parent's
+    passes are not its to end. It keeps the frozen heap it inherited -- a worker's
+    collections skip it -- and owes it the thaw the parent's pass would have made, so its
+    own last pass out thaws, and a reused child never keeps what its passes left (#599
+    round 12: a child's validations, inheriting the parent's count, never thawed).
+    `gc.unfreeze` thaws every frozen object, so the inherited snapshot cannot be kept
+    while the child's own are let go.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._thaw = True
+        self._owed = False  # a forked child's: frozen by its parent's pass, thawed by none
+
+    def forked(self) -> None:
+        """A forked child's owner: its own lock -- another thread may have held the
+        parent's -- and no pass of its own; a heap the parent's pass froze is owed a thaw."""
+        self._lock = threading.Lock()
+        self._owed = (self._active > 0 and self._thaw) or (self._active == 0 and self._owed)
+        self._active = 0
+
+    @property
+    def active(self) -> int:
+        """How many passes hold the heap frozen now."""
+        return self._active
+
+    @contextmanager
+    def held(self) -> Iterator[None]:
+        with self._lock:
+            if self._active == 0:
+                self._thaw = self._owed or gc.get_freeze_count() <= _FROZEN_AT_IMPORT
+            self._active += 1
+            gc.freeze()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active -= 1
+                if self._active == 0 and self._thaw:
+                    gc.unfreeze()
+                    self._owed = False
+
+    def refreeze(self) -> None:
+        with self._lock:
+            if self._active:
+                gc.freeze()
+
+
+_HEAP = _FrozenHeap()
+os.register_at_fork(after_in_child=_HEAP.forked)
+
+
+def collector_spared() -> contextlib.AbstractContextManager[None]:
+    """A pass run with the heap frozen out of the cyclic collector (`gc.freeze`).
+
+    A pass builds containers a row or a block at a time, and each full collection they
+    trigger traverses everything the process holds: on OGS-00011's splice, validate's
+    variant-table scan spent 56% of its time collecting an 18 GB parent (#599 round 9),
+    and the splice proof's walks over 90% (round 5). A worker forked during the pass
+    inherits the frozen heap, so its collections skip it too and do not dirty its pages.
+    Frozen objects are still freed by their reference counts. Passes may overlap, on
+    threads or nested: the heap is thawed when the last of them leaves (`_FrozenHeap`).
+    """
+    return _HEAP.held()
+
+
+def refreeze_heap() -> None:
+    """Freeze what a running pass has allocated since it began, before it forks workers
+    that would inherit it; nothing when no pass of this process holds the heap frozen --
+    a forked worker's parent's passes are not its own (`collector_spared` is)."""
+    _HEAP.refreeze()

@@ -1,0 +1,177 @@
+{
+  "tool": "benchmarks/measure_dense_n_encoding.py",
+  "chunk_rows": 1000,
+  "shard_index_bytes": 16,
+  "analyses": [
+    {
+      "analysis_id": "GCST003373",
+      "rows": 2190077,
+      "missing": 0,
+      "distinct": 4390,
+      "non_whole_rows": 0,
+      "min": 3983.0,
+      "max": 11529.0,
+      "bytes": {
+        "uint32": 2517726,
+        "uint32_delta": 2680389,
+        "dictionary": 2623723,
+        "float32": 2549438
+      },
+      "dictionary_kind": "uint16"
+    },
+    {
+      "analysis_id": "GCST005811",
+      "rows": 15996270,
+      "missing": 0,
+      "distinct": 543,
+      "non_whole_rows": 11647984,
+      "min": 63508.0,
+      "max": 63607.3,
+      "bytes": {
+        "uint32": null,
+        "uint32_delta": null,
+        "dictionary": 9363203,
+        "float32": 16749776
+      },
+      "dictionary_kind": "uint16"
+    },
+    {
+      "analysis_id": "GCST90012007",
+      "rows": 13166706,
+      "missing": 0,
+      "distinct": 12480,
+      "non_whole_rows": 3626830,
+      "min": 681.0,
+      "max": 21735.0,
+      "bytes": {
+        "uint32": null,
+        "uint32_delta": null,
+        "dictionary": 23596405,
+        "float32": 32975533
+      },
+      "dictionary_kind": "uint16"
+    },
+    {
+      "analysis_id": "GCST90274782",
+      "rows": 12776142,
+      "missing": 0,
+      "distinct": 8420,
+      "non_whole_rows": 0,
+      "min": 3501.0,
+      "max": 14736.0,
+      "bytes": {
+        "uint32": 22418039,
+        "uint32_delta": 23339866,
+        "dictionary": 22729953,
+        "float32": 23809983
+      },
+      "dictionary_kind": "uint16"
+    },
+    {
+      "analysis_id": "GCST90310293",
+      "rows": 16264820,
+      "missing": 0,
+      "distinct": 723,
+      "non_whole_rows": 0,
+      "min": 2026.0,
+      "max": 941863.0,
+      "bytes": {
+        "uint32": 36295694,
+        "uint32_delta": 42182037,
+        "dictionary": 20783731,
+        "float32": 39563392
+      },
+      "dictionary_kind": "uint16"
+    },
+    {
+      "analysis_id": "GCST90451722",
+      "rows": 8171573,
+      "missing": 0,
+      "distinct": 4,
+      "non_whole_rows": 0,
+      "min": 4756.0,
+      "max": 7795.0,
+      "bytes": {
+        "uint32": 2446424,
+        "uint32_delta": 2827479,
+        "dictionary": 1257784,
+        "float32": 2533704
+      },
+      "dictionary_kind": "uint8"
+    },
+    {
+      "analysis_id": "GCST90451754",
+      "rows": 8170860,
+      "missing": 0,
+      "distinct": 4,
+      "non_whole_rows": 0,
+      "min": 4574.0,
+      "max": 7270.0,
+      "bytes": {
+        "uint32": 2333011,
+        "uint32_delta": 2806890,
+        "dictionary": 1262234,
+        "float32": 2393659
+      },
+      "dictionary_kind": "uint8"
+    },
+    {
+      "analysis_id": "GCST90624175",
+      "rows": 16256576,
+      "missing": 0,
+      "distinct": 388822,
+      "non_whole_rows": 0,
+      "min": 2132.0,
+      "max": 810747.0,
+      "bytes": {
+        "uint32": 41656394,
+        "uint32_delta": 45141186,
+        "dictionary": null,
+        "float32": 47450027
+      },
+      "dictionary_kind": "none"
+    },
+    {
+      "analysis_id": "GCST90628013",
+      "rows": 12404683,
+      "missing": 0,
+      "distinct": 9171,
+      "non_whole_rows": 0,
+      "min": 556.0,
+      "max": 10020.0,
+      "bytes": {
+        "uint32": 20007055,
+        "uint32_delta": 20289228,
+        "dictionary": 19364635,
+        "float32": 21680904
+      },
+      "dictionary_kind": "uint16"
+    },
+    {
+      "analysis_id": "GCST90809414",
+      "rows": 16330646,
+      "missing": 0,
+      "distinct": 201841,
+      "non_whole_rows": 0,
+      "min": 20002.0,
+      "max": 284155.0,
+      "bytes": {
+        "uint32": 39064822,
+        "uint32_delta": 39667069,
+        "dictionary": null,
+        "float32": 44936973
+      },
+      "dictionary_kind": "none"
+    }
+  ],
+  "whole_n_total": {
+    "sources": 8,
+    "cells": 92565377,
+    "bytes_per_cell": {
+      "uint32": 1.801312438883061,
+      "uint32_delta": 1.9330569355321698,
+      "float32": 1.997702445483477,
+      "dictionary": 1.6068996942560931
+    }
+  }
+}

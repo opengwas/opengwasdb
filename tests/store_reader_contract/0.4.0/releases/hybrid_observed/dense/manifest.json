@@ -20,6 +20,12 @@
       "kind": "int8_residual",
       "residual_range": 0.5
     },
+    "n_grid": {
+      "analysis_index": [
+        1
+      ],
+      "kind": "uint32"
+    },
     "se": {
       "kind": "int8_residual",
       "residual_range": 1.0

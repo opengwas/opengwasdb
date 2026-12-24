@@ -52,6 +52,9 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("opengwasdb/ld/build/diagnostic.py", "sampling_rate"): (
         "a chi-square tail of LD sampling; no association involved"
     ),
+    ("benchmarks/_hybrid_world.py", "_write_vcf"): (
+        "a synthetic source's ES written from the z it is to hold, before any build reads it"
+    ),
     ("benchmarks/_hybrid_report.py", "ivw"): _IVW,
     ("benchmarks/benchmark_finngen_dense.py", "run_mr"): _IVW,
     ("benchmarks/benchmark_hybrid_ieua.py", "_ivw"): _IVW,

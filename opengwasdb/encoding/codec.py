@@ -18,6 +18,8 @@ from typing import Any, ClassVar, TypeVar, cast
 
 import numpy as np
 
+from opengwasdb.model.sample_size import WholeSampleSizes as WholeSampleSizes
+from opengwasdb.model.sample_size import whole_sample_sizes as whole_sample_sizes
 from opengwasdb.store.arrays import create_array
 from opengwasdb.store_reader.encoding.codec import (
     EafExceptionTable,
@@ -860,16 +862,70 @@ def write_exact_table(
         (table.index_name, table.index, "int64"),
         (table.value_name, table.value, "float32"),
     ):
-        create_array(
-            group,
-            name,
-            role if role is not None else ArrayRole.EXCEPTION_TABLE,
-            data=np.asarray(data, dtype=dtype),
-            dtype=dtype,
-            compressor=compressor,
-            hint=EXACT_TABLE_CHUNK,
-            overwrite=True,
-        )
+        _write_table_column(group, name, data, dtype, compressor, role)
+
+
+def _write_table_column(
+    group: Any, name: str, data: np.ndarray, dtype: str, compressor: Any,
+    role: ArrayRole | None,
+) -> None:
+    create_array(
+        group,
+        name,
+        role if role is not None else ArrayRole.EXCEPTION_TABLE,
+        data=np.asarray(data, dtype=dtype),
+        dtype=dtype,
+        compressor=compressor,
+        hint=EXACT_TABLE_CHUNK,
+        overwrite=True,
+    )
+
+
+def write_exact_table_runs(
+    table_type: type[SparseExactTable],
+    runs: list[Any],
+    group: Any,
+    *,
+    compressor: Any = None,
+    role: ArrayRole | None = None,
+) -> None:
+    """`write_exact_table` of ``runs`` laid end to end (`table_end_to_end`), each run
+    released as it is copied: ``runs`` is emptied, and a column is assembled only once
+    the runs' share of it is let go, the index first and then the value (#599 round 3).
+
+    A table is written as one shard, so its column is whole before it is written; laid
+    end to end first, OGS-00011's 2.02 G EAF exceptions (24 GB) were held twice, and its
+    completion's parent peaked 36 GiB over what it held. Each run is its own sorted,
+    unique table, so the runs are one when each starts past the last one's end: a run
+    out of order, or overlapping the last, is refused as the table itself would be."""
+    last = -1
+    for run in runs:
+        if len(run.index) and int(run.index[0]) <= last:
+            raise ValueError(
+                f"{table_type.what} table index must be sorted and unique: a run starting at "
+                f"{int(run.index[0])} follows one ending at {last}"
+            )
+        if len(run.index):
+            last = int(run.index[-1])
+    columns = [run.index for run in runs], [run.value for run in runs]
+    runs.clear()
+    for name, parts, dtype in zip(
+        (table_type.index_name, table_type.value_name), columns, ("int64", "float32"),
+        strict=True,
+    ):
+        _write_table_column(group, name, _drained(parts, dtype), dtype, compressor, role)
+
+
+def _drained(parts: list[np.ndarray], dtype: str) -> np.ndarray:
+    """``parts`` laid end to end in one array, each released as it is copied."""
+    column = np.empty(sum(len(part) for part in parts), dtype=dtype)
+    parts.reverse()
+    at = 0
+    while parts:
+        part = parts.pop()
+        column[at : at + len(part)] = part
+        at += len(part)
+    return column
 
 
 # ── `eaf` in logit space, computed in float64 (ADR 0112 §5, #522) ────────────
@@ -914,6 +970,24 @@ def exact_eaf_allowance(values: np.ndarray) -> np.ndarray:
         allowance = np.spacing(p32).astype(np.float64) / 2.0 / (p * (1.0 - p))
     out: np.ndarray = np.where(np.isfinite(allowance) & (p > 0) & (p < 1), allowance, 0.0)
     return out
+
+
+def largest_exact_eaf_allowance(values: np.ndarray) -> float:
+    """`exact_eaf_allowance(values).max()`, 0 for none, read from one value where it can be:
+    the splice's answer proof takes it of both answers of every pair, and the whole array
+    took ~670 s of the Increment's question set on OGS-00011 (#599), its walks waiting.
+
+    In ``[0.5, 1)`` a `float32`'s spacing is 2**-24, so its allowance, 2**-25 over
+    ``p (1 - p)``, rises with ``p`` and is above 2**-23 on ``(0.5, 1)``; a normal ``p`` in
+    ``(0, 0.5]`` spaces at most ``p * 2**-23``, so its allowance is at most 2**-23. With a
+    value in ``(0.5, 1)`` and none subnormal, the largest is therefore the largest value
+    below 1's, by the same arithmetic (``p (1 - p)`` of a `float32` is exact in float64),
+    bit for bit. Else the whole array is taken."""
+    p32 = np.asarray(values, dtype=np.float32)
+    top = np.max(p32, where=p32 < 1, initial=-np.inf)
+    if top > 0.5 and np.min(p32, where=p32 > 0, initial=np.inf) >= np.finfo(np.float32).tiny:
+        return float(exact_eaf_allowance(np.array([top], dtype=np.float32))[0])
+    return float(exact_eaf_allowance(p32).max(initial=0.0))
 
 
 def exact_eaf_logits(values: np.ndarray) -> np.ndarray:
