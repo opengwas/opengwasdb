@@ -630,3 +630,27 @@ def test_gwas_ssf_reader_rejects_an_unsigned_z_score_column(tmp_path):
         list(reader.stream_metric_chunks())
 
 
+def test_gwas_ssf_reader_reads_a_z_score_sign_as_python_does(tmp_path):
+    """A z the source spells negative is negative, whatever pandas' default float parser says.
+
+    The default parser of pandas 2.2 to 3.0 reads `-0.0000000000000000001` as `-0.0`, which is
+    not negative, so the guard refused this signed column; 3.1's reads `-1e-19`. The guard
+    parses as the projections do (`float_precision="round_trip"`), which is Python's `float`.
+    """
+    path = tmp_path / "z-tiny-negative.tsv"
+    _write_metrics_fixture(
+        path,
+        ["1\t100\tA\tG\t-0.0000000000000000001\t0.25\t1000", "1\t200\tA\tC\t1.0\t0.25\t1000"],
+        header=_Z_HEADER,
+    )
+    assert float("-0.0000000000000000001") < 0.0, "the column's only negative value"
+    reader = GwasSsfReader(path, StoredEffectScale.SD)
+
+    assert len(list(reader.stream_associations())) == 2
+    assert sum(len(batch.position) for batch in reader.stream_association_batches()) == 2
+    assert sum(len(chunk.alid) for chunk in reader.stream_metric_chunks()) == 2
+    metrics = _metrics_fields(reader.stream_metrics())
+    assert len(metrics) == 2
+    assert metrics == _reference_metrics_rows(path)
+
+

@@ -988,11 +988,14 @@ def require_signed_z_score(path: SourcePath, column_name: str) -> None:
             sep="\t",
             usecols=[column_name],
             # The same missing-value vocabulary and float rule the projections
-            # use, so a value this guard sees is a value they would see.
+            # use, so a value this guard sees is a value they would see. Without
+            # "round_trip" a pandas before 3.1 reads `-0.0000000000000000001` as
+            # `-0.0`, which is not negative, and refuses a signed column (#579).
             keep_default_na=False,
             na_values={column_name: _MISSING_TOKENS},
             chunksize=DEFAULT_CHUNK_ROWS,
             engine="c",
+            float_precision="round_trip",
         )
         signs = _column_signs(stack.enter_context(frames), column_name)
     if signs == "unsigned":

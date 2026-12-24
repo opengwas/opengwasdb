@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from ld_blocks import compress_indel_reference, write_ld_block
 from benchmarks.compare_top_hits import compare_top_hits
 from opengwasdb.completion import fill_shards
 from opengwasdb.completion.checkpoint import CHECKPOINT_FORMAT, checkpoint_dir_for
+from opengwasdb.completion.impute import ld_pca
 from opengwasdb.completion.ld_panel import (
     LdPanelNotFoundError,
     PanelSource,
@@ -1074,6 +1076,39 @@ class TestPanelArtifacts:
         np.testing.assert_array_equal(values, expected_values)
         np.testing.assert_array_equal(vectors, expected_vectors)
 
+
+    def test_a_matrix_is_read_as_python_reads_its_numbers(self, tmp_path):
+        """A matrix-only block's eigensystem is the one of the numbers its file spells,
+        whatever pandas' default float parser does.
+
+        The default parser of pandas 2.2 to 3.0 reads `0.79999999999999989` one ULP low, and
+        that alone moves the first component's share of this 2x2 block below 0.9, so a second
+        component was kept; 3.1's reads it as Python's `float` does and keeps one.
+        """
+        block_dir = tmp_path / "panel" / "EUR" / "1"
+        write_ld_block(
+            block_dir, "pair",
+            [("1:900000:A:G", 0.35, 900_000), ("1:950000:A:C", 0.32, 950_000)],
+            write_matrix=True, write_npz=False,
+        )
+        cell = "0.79999999999999989"
+        with gzip.open(block_dir / "pair.unphased.vcor1.gz", "wt") as matrix:
+            matrix.write(f"1\t{cell}\n{cell}\t1\n")
+        def pair(r: float) -> np.ndarray:
+            return np.array([[1.0, r], [r, 1.0]])
+        spelt = pair(float(cell))
+        one_ulp_low = pair(np.nextafter(float(cell), 0.0))
+        assert len(ld_pca(spelt, 0.9)[0]) == 1 and len(ld_pca(one_ulp_low, 0.9)[0]) == 2, (
+            "the fixture's component count turns on the cell's last bit"
+        )
+        block = load_block(block_dir / "pair.tsv")
+        assert block is not None and block.ld_path is not None and block.ldeig_npz_path is None
+
+        values, vectors = load_ld_eigenvectors(block, 0.9)
+
+        expected_values, expected_vectors = ld_pca(spelt, 0.9)
+        np.testing.assert_array_equal(values, expected_values)
+        np.testing.assert_array_equal(vectors, expected_vectors)
 
     @pytest.mark.parametrize("table", [True, False], ids=["table", "no_table"])
     def test_a_block_with_no_ld_file_is_no_block(self, tmp_path, table):

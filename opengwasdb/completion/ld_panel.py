@@ -2149,8 +2149,12 @@ def _load_from_ld_matrix(block: LDBlock, thresh: float) -> tuple[np.ndarray, np.
             open(block.ld_path, "rb", opener=panel_file_opener) as handle,
         ):
             compression = "gzip" if block.ld_path.suffix == ".gz" else None
+            # "round_trip" parses each cell as Python's float does under every pandas;
+            # the default parser before pandas 3.1 is off by up to thousands of ULP,
+            # enough to change how many components a block keeps (#579).
             full = pd.read_csv(
                 handle, header=None, delimiter="\t", compression=compression,
+                float_precision="round_trip",
             ).values.astype(np.float64)
     except (PanelInputChanged, PanelInputUnavailable):
         raise
