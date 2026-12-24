@@ -52,6 +52,7 @@ from opengwasdb.layouts.hybrid.splice_cells import (
     cells_differ,
     held_table,
 )
+from opengwasdb.layouts.hybrid.splice_n import chunk_runs
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.banded_pass import OpensOnce, RowWindow, banded_pass
 from opengwasdb.store.open import open_store
@@ -204,26 +205,13 @@ class _Layout:
         start = self._starts(k) + (lo - self.staged[k])
         added = k >= self.n_kept
         sides = {"source": ~added, **({} if self.increment is None else {"increment": added})}
-        return {side: _runs(start[held], start[held] + (hi - lo)[held],
+        return {side: chunk_runs(start[held], start[held] + (hi - lo)[held],
                             self.input_chunks[side])
                 for side, held in sides.items() if held.any()}
 
     def input_rows(self, a: int, b: int) -> int:
         """The input rows window ``[a, b)`` decodes: its `spans`' rows."""
         return sum(int((runs[:, 1] - runs[:, 0]).sum()) for runs in self.spans(a, b).values())
-
-
-def _runs(lo: np.ndarray, hi: np.ndarray, chunk: int) -> np.ndarray:
-    """Intervals ``[lo, hi)`` as runs of rows, those sharing a chunk of ``chunk`` rows one."""
-    if not len(lo):
-        return np.empty((0, 2), dtype=np.int64)
-    order = np.argsort(lo, kind="stable")
-    lo, hi = lo[order], hi[order]
-    reach = np.maximum.accumulate(hi)
-    begins = np.ones(len(lo), dtype=bool)
-    begins[1:] = lo[1:] // chunk > (reach[:-1] - 1) // chunk
-    at = np.flatnonzero(begins)
-    return np.stack([lo[at], np.maximum.reduceat(hi, at)], axis=1).astype(np.int64)
 
 
 class _Windows:

@@ -84,6 +84,10 @@ PANEL = (
     "3:100002:A:C", "3:100003:T:C", "3:100009:G:A", "3:100011:C:T",
 )
 
+#: A distinct `n` for each Analysis, so an N held to another Analysis's shows.
+DISTINCT_SIZES = {"vary": "11000", "cross": "12000", "const": "13000", "notn": "14000",
+                  "offref": "15000"}
+
 #: Each flagged Analysis's stored N by CPRA, by hand from `STUDY`, per component: the
 #: Dense Component's, then the Overflow's.
 DENSE_N = {
@@ -104,8 +108,10 @@ OVERFLOW_N = {
 
 def write_study(
     tmp: Path, study: dict[str, tuple[str, list[Any], list[str]]] = STUDY,
-    *, opt_out: dict[str, str] | None = None,
+    *, opt_out: dict[str, str] | None = None, n_of: dict[str, str] | None = None,
 ) -> Path:
+    """The study's manifest (and its extraction's): each Analysis's `n` 10000, or its
+    ``n_of``, and its ``opt_out`` reason, `notn`'s alone by default."""
     opt_out = {"notn": NOT_N} if opt_out is None else opt_out
     lines = [
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
@@ -115,7 +121,8 @@ def write_study(
     for analysis, (assembly, rows, sizes) in study.items():
         source = write_vcf(tmp / f"{analysis}.vcf", rows, sample_sizes=sizes)
         line = (
-            f"{analysis}\t{source}\t{analysis}\t10000\tsd\tdeclared_standardised"
+            f"{analysis}\t{source}\t{analysis}\t{(n_of or {}).get(analysis, '10000')}"
+            "\tsd\tdeclared_standardised"
             f"\t{assembly}\t{opt_out.get(analysis, '')}\tanalysis_level"
         )
         lines.append(line)
