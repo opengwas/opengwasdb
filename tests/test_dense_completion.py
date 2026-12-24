@@ -20,6 +20,7 @@ from dense_sources import build_dense_fixture, write_dense_manifest
 from format_0_2_3 import follow_stamp
 from ld_blocks import compress_indel_reference, write_ld_block
 
+import opengwasdb.completion.ld_panel as ld_panel_module
 from benchmarks.compare_top_hits import compare_top_hits
 from opengwasdb.completion import fill_shards
 from opengwasdb.completion.checkpoint import CHECKPOINT_FORMAT, checkpoint_dir_for
@@ -1077,23 +1078,46 @@ class TestPanelArtifacts:
         np.testing.assert_array_equal(vectors, expected_vectors)
 
 
-    def test_a_matrix_is_read_as_python_reads_its_numbers(self, tmp_path):
+    @staticmethod
+    def _matrix_only(tmp_path: Path, text: str, variants: int = 2):
+        """A block with no eigendecomposition whose gzipped LD matrix file is ``text``."""
+        block_dir = tmp_path / "panel" / "EUR" / "1"
+        snps = [("1:900000:A:G", 0.35, 900_000), ("1:950000:A:C", 0.32, 950_000)]
+        write_ld_block(block_dir, "blk", snps[:variants], write_matrix=True, write_npz=False)
+        with gzip.open(block_dir / "blk.unphased.vcor1.gz", "wt") as matrix:
+            matrix.write(text)
+        block = load_block(block_dir / "blk.tsv")
+        assert block is not None and block.ld_path is not None and block.ldeig_npz_path is None
+        return block
+
+    @pytest.fixture(params=["loadtxt first", "read_csv"])
+    def route(self, request, monkeypatch) -> tuple[bool, list[bool]]:
+        """Each way `_read_ld_matrix` reads, whichever pandas is installed: `np.loadtxt` first
+        (before pandas 3.1), or `read_csv` alone (from 3.1). Returns which, and, per fast read
+        tried, whether `np.loadtxt` read the matrix."""
+        loadtxt_first = request.param == "loadtxt first"
+        monkeypatch.setattr(ld_panel_module, "_loadtxt_reads_faster", lambda _: loadtxt_first)
+        fast_reads: list[bool] = []
+        loadtxt_matrix = ld_panel_module._loadtxt_matrix
+
+        def recorded(*args, **kwargs):
+            full = loadtxt_matrix(*args, **kwargs)
+            fast_reads.append(full is not None)
+            return full
+
+        monkeypatch.setattr(ld_panel_module, "_loadtxt_matrix", recorded)
+        return loadtxt_first, fast_reads
+
+    def test_a_matrix_is_read_as_python_reads_its_numbers(self, tmp_path, route):
         """A matrix-only block's eigensystem is the one of the numbers its file spells,
-        whatever pandas' default float parser does.
+        whatever pandas' default float parser does, by either read.
 
         The default parser of pandas 2.2 to 3.0 reads `0.79999999999999989` one ULP low, and
         that alone moves the first component's share of this 2x2 block below 0.9, so a second
         component was kept; 3.1's reads it as Python's `float` does and keeps one.
         """
-        block_dir = tmp_path / "panel" / "EUR" / "1"
-        write_ld_block(
-            block_dir, "pair",
-            [("1:900000:A:G", 0.35, 900_000), ("1:950000:A:C", 0.32, 950_000)],
-            write_matrix=True, write_npz=False,
-        )
         cell = "0.79999999999999989"
-        with gzip.open(block_dir / "pair.unphased.vcor1.gz", "wt") as matrix:
-            matrix.write(f"1\t{cell}\n{cell}\t1\n")
+        block = self._matrix_only(tmp_path, f"1\t{cell}\n{cell}\t1\n")
         def pair(r: float) -> np.ndarray:
             return np.array([[1.0, r], [r, 1.0]])
         spelt = pair(float(cell))
@@ -1101,14 +1125,51 @@ class TestPanelArtifacts:
         assert len(ld_pca(spelt, 0.9)[0]) == 1 and len(ld_pca(one_ulp_low, 0.9)[0]) == 2, (
             "the fixture's component count turns on the cell's last bit"
         )
-        block = load_block(block_dir / "pair.tsv")
-        assert block is not None and block.ld_path is not None and block.ldeig_npz_path is None
 
         values, vectors = load_ld_eigenvectors(block, 0.9)
 
         expected_values, expected_vectors = ld_pca(spelt, 0.9)
         np.testing.assert_array_equal(values, expected_values)
         np.testing.assert_array_equal(vectors, expected_vectors)
+        loadtxt_first, fast_reads = route
+        assert fast_reads == ([True] if loadtxt_first else []), "np.loadtxt read it"
+
+    @pytest.mark.parametrize(
+        ("text", "variants", "read", "fast"),
+        [
+            pytest.param("1\t0.5\n0.5\t1\n", 2, [[1.0, 0.5], [0.5, 1.0]], True, id="gzip"),
+            pytest.param("1\n", 1, [[1.0]], True, id="1x1 stays 2-D"),
+            pytest.param("", 2, RuntimeError, False, id="empty file"),
+            pytest.param("1\tNA\nNA\t1\n", 2, ValueError, False, id="NA is NaN"),
+            pytest.param("1\tnan\nnan\t1\n", 2, ValueError, False, id="nan is NaN"),
+            pytest.param("1\t\n0.5\t1\n", 2, ValueError, False, id="blank is NaN"),
+            pytest.param("1\t0.5\n0.5\n", 2, ValueError, False, id="short row padded with NaN"),
+            pytest.param("1\t0.5\n0.5\t1\t2\n", 2, RuntimeError, False, id="long row refused"),
+            pytest.param("1\tx\nx\t1\n", 2, RuntimeError, False, id="non-numeric refused"),
+            pytest.param("# LD\n1\t0.5\n0.5\t1\n", 2, RuntimeError, False, id="comment refused"),
+            pytest.param('1\t"0.5"\n"0.5"\t1\n', 2, [[1.0, 0.5], [0.5, 1.0]], False, id="quoted"),
+        ],
+    )
+    def test_a_matrix_file_reads_as_it_always_did(
+        self, tmp_path, route, text, variants, read, fast
+    ):
+        """What a matrix file gives is what `read_csv` always gave it (#579): its matrix, a
+        `RuntimeError` naming the file it cannot read, or the NaN it reads for a missing
+        cell, which the eigendecomposition refuses with `ValueError`. `np.loadtxt` reads only
+        what it reads the same way; the rest falls back."""
+        block = self._matrix_only(tmp_path, text, variants)
+        if isinstance(read, list):
+            values, vectors = load_ld_eigenvectors(block, 0.9)
+            expected_values, expected_vectors = ld_pca(np.array(read), 0.9)
+            np.testing.assert_array_equal(values, expected_values)
+            np.testing.assert_array_equal(vectors, expected_vectors)
+            assert vectors.ndim == 2
+        else:
+            match = "Cannot load LD matrix" if read is RuntimeError else "infs or NaNs"
+            with pytest.raises(read, match=match):
+                load_ld_eigenvectors(block, 0.9)
+        loadtxt_first, fast_reads = route
+        assert fast_reads == ([fast] if loadtxt_first else []), "which read gave the answer"
 
     @pytest.mark.parametrize("table", [True, False], ids=["table", "no_table"])
     def test_a_block_with_no_ld_file_is_no_block(self, tmp_path, table):

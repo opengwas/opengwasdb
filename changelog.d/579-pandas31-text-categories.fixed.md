@@ -17,8 +17,12 @@
   the pandas installed. Under 3.0.6 a z column whose only negative value was
   `-0.0000000000000000001` read as `-0.0` and was refused as unsigned, and a matrix-only LD
   block whose correlation was `0.79999999999999989` kept two components where 3.1.2 kept
-  one. Both now read with `float_precision="round_trip"`,
-  as the readers do. On a real 9.5-million-row z column and two real UKB LD blocks, nothing
-  changes under 3.0.6.
+  one. The guard now reads with `float_precision="round_trip"`, as the readers do. The
+  matrix read, a fallback for a block whose eigendecomposition is missing or unreadable,
+  reads a well-formed matrix with `np.loadtxt` before pandas 3.1, which is exact and faster
+  than either `read_csv` parser there (1.9 s against 2.4 s for 0.40.0's read of a real
+  3,525-square block), and anything else with `read_csv`'s `"round_trip"`, as before; from
+  3.1 `read_csv` reads it all. On a real 9.5-million-row z column and two real UKB LD
+  blocks, nothing changes under 3.0.6.
 - **`pandas>=2.2.2` (was `>=2.0`).** 2.2.2 is the first pandas built against NumPy 2;
   2.1.1 with NumPy 2.4 fails at `import pandas` (`numpy.dtype size changed`).
