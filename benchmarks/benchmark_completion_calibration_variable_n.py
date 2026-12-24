@@ -3509,7 +3509,7 @@ def _evaluate(
     guard: Callable[[DeclaredInputs], None], rev: str,
 ) -> dict[str, Any]:
     plan = load_plan(args.plan, args.plan_sha256, protocol, rev)
-    guard(_plan_inputs(args.plan, plan["stores"]))
+    guard(_plan_inputs(args.plan, plan["stores"], protocol))
     tol = protocol.tolerances
     bound = _approved(plan, "plan")
 
@@ -3538,7 +3538,7 @@ def _zscale(
     """Each Store's z-scale sensitivity in a process of its own under its limit, the record
     written as each finishes (`evaluate_stores`), as `evaluate` runs them."""
     plan = load_plan(args.plan, args.plan_sha256, protocol, rev)
-    guard(_plan_inputs(args.plan, plan["stores"]))
+    guard(_plan_inputs(args.plan, plan["stores"], protocol))
     scales = [float(c) for c in args.scales.split(",")]
     head: dict[str, Any] = {"status": "z-scale sensitivity: not an accuracy result",
                             **_approved(plan, "plan")}
@@ -3594,7 +3594,7 @@ def _replay_inputs(args: argparse.Namespace, protocol: Protocol,
         "scales": [float(v) for v in args.scales.split(",")],
     }
     require_frozen(record, protocol)
-    guard(_replay_declared(args.store, record))
+    guard(_replay_declared(args.store, record, protocol))
     record["digests"] = replay_digests(record)
     with open_harness(_store_input(label, record, protocol.stores[label],
                                    _panel_digests(args))) as harness:
@@ -3651,7 +3651,7 @@ def _replay(args: argparse.Namespace, protocol: Protocol,
     old-rule fills the corrected rule lost, rejected or left without r
     (`loss_population`)."""
     record = read_replay(args.inputs, args.inputs_sha256, protocol, rev)
-    guard(_replay_declared(args.inputs, record))
+    guard(_replay_declared(args.inputs, record, protocol))
     require_unchanged(args.inputs, record)
     frozen = require_frozen(record, protocol)
     out: dict[str, Any] = {"status": REPLAY_STATUS, **_approved(record, "inputs"),
@@ -3682,7 +3682,7 @@ def _plan(args: argparse.Namespace, protocol: Protocol,
         raise PlanRefused(f"engine revision {rev or 'unknown'}: draw a plan at a commit")
     given = json.loads(Path(args.stores).read_text())
     require_coverage([paths["label"] for paths in given["stores"]], protocol)
-    guard(_plan_inputs(args.stores, given["stores"]))
+    guard(_plan_inputs(args.stores, given["stores"], protocol))
     stores = []
     for paths in given["stores"]:
         label = paths["label"]
@@ -3707,19 +3707,34 @@ class DeclaredInputs:
     trees: tuple[Path, ...]
 
 
-def _plan_inputs(document: Path, stores: Iterable[Mapping[str, Any]]) -> DeclaredInputs:
-    """A plan's (or ``--stores``') inputs: the document and each Store's paths."""
+def _plan_inputs(document: Path, stores: Iterable[Mapping[str, Any]],
+                 protocol: Protocol) -> DeclaredInputs:
+    """A plan's (or ``--stores``') inputs: the document and each Store's paths, its panel's
+    ancestry directory as it resolves among them."""
     stores = list(stores)
     return DeclaredInputs(
         (Path(document), *(Path(e["byte_genome"]) for e in stores)),
-        tuple(Path(e[k]) for e in stores for k in ("root", "ld_dir")))
+        (*(Path(e[k]) for e in stores for k in ("root", "ld_dir")),
+         *(tree for e in stores for tree in _ancestry_trees(e, protocol))))
 
 
-def _replay_declared(document: Path, record: Mapping[str, Any]) -> DeclaredInputs:
-    """A replay's inputs: its document, the Store's paths, both completed releases and,
-    with a probe, its dumps and refit table."""
+def _ancestry_trees(entry: Mapping[str, Any], protocol: Protocol) -> tuple[Path, ...]:
+    """The panel directory a Store's completion reads, ``<ld_dir>/<ancestry>``, resolved: an
+    input wherever a link in ``ld_dir`` puts it, outside ``ld_dir`` as it may be (final
+    review, round 2: a digest cache beneath a linked `EUR` was written into the panel)."""
+    label = entry["label"]
+    if label not in protocol.stores:
+        raise PlanRefused(f"{label}: the protocol has no Store {label}")
+    return ((Path(entry["ld_dir"]) / protocol.stores[label].ancestry).resolve(),)
+
+
+def _replay_declared(document: Path, record: Mapping[str, Any],
+                     protocol: Protocol) -> DeclaredInputs:
+    """A replay's inputs: its document, the Store's paths (its panel's ancestry directory
+    as it resolves among them), both completed releases and, with a probe, its dumps and
+    refit table."""
     files = [Path(document), Path(record["byte_genome"])]
-    trees = [Path(record["root"]), Path(record["ld_dir"]),
+    trees = [Path(record["root"]), Path(record["ld_dir"]), *_ancestry_trees(record, protocol),
              *(Path(p) for p in record["completed"].values())]
     if record.get("probe") is not None:
         trees.append(Path(record["probe"]))
@@ -3739,18 +3754,7 @@ def check_destination(out: Path, inputs: DeclaredInputs) -> None:
     (`_refuse_unwritable`). A path that follows no link inside an input and ends outside
     every input, beside a Store or climbing out of one through ordinary directories, is
     written. The input trees are never listed."""
-    files = {path.resolve() for path in inputs.files}
-    trees = {tree.resolve() for tree in inputs.trees}
-    end, followed = _resolve_in_order(out)
-    if end in files:
-        raise PlanRefused(f"--out {out} is an input of this run ({end})")
-    for tree in trees:
-        if end.is_relative_to(tree):
-            raise PlanRefused(f"--out {out} lies within an input of this run ({tree})")
-        for link in followed:
-            if link.is_relative_to(tree):
-                raise PlanRefused(f"--out {out} follows {link}, within an input of this run "
-                                  f"({tree})")
+    refuse_within_inputs(out, inputs, "--out")
     os.close(os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY))
     if not os.access(out.parent, os.W_OK | os.X_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out.parent))
@@ -3758,15 +3762,24 @@ def check_destination(out: Path, inputs: DeclaredInputs) -> None:
 
 
 def refuse_within_inputs(path: Path, inputs: DeclaredInputs, flag: str) -> None:
-    """Refuse (`PlanRefused`) a directory the run writes to, ``path``, that lies, resolved,
-    within one of ``inputs``' trees or is one of its files: a run never writes into what it
-    reads (protocol §10)."""
-    end = path.resolve()
-    if end in {f.resolve() for f in inputs.files}:
+    """Refuse (`PlanRefused`) a path the run writes, ``path`` (its ``flag``: `--out`, or
+    `--panel-digests`' directory), that, followed in filesystem order
+    (`_resolve_in_order`), ends at one of ``inputs``' files or within one of its trees, or
+    follows a link within one of its trees, wherever the path goes after it: a run never
+    writes into what it reads (protocol §10). A panel's ancestry directory is among the
+    trees as it resolves (`_ancestry_trees`), so a link to it is refused wherever it is."""
+    files = {f.resolve() for f in inputs.files}
+    trees = {tree.resolve() for tree in inputs.trees}
+    end, followed = _resolve_in_order(path)
+    if end in files:
         raise PlanRefused(f"{flag} {path} is an input of this run ({end})")
-    for tree in inputs.trees:
-        if end.is_relative_to(tree.resolve()):
+    for tree in trees:
+        if end.is_relative_to(tree):
             raise PlanRefused(f"{flag} {path} lies within an input of this run ({tree})")
+        for link in followed:
+            if link.is_relative_to(tree):
+                raise PlanRefused(f"{flag} {path} follows {link}, within an input of this "
+                                  f"run ({tree})")
 
 
 #: The links one path resolution follows before ``ELOOP`` (Linux's ``MAXSYMLINKS``).

@@ -4041,6 +4041,29 @@ def test_the_harness_runs_end_to_end_and_offers_no_pass_on_thin_evidence(
                     [linked, elsewhere / "zarr.json", shards / "0" / "0"])
     assert not (shards / "0" / "result.json").exists()
     assert not (elsewhere / "result.json").exists()
+    # A linked ancestry directory (final review, round 2): the Stores name `linked-ld`,
+    # whose `EUR` links to the panel's own. A digest cache beneath the link, or at the
+    # directory it resolves to, would be written inside the panel, which the next command
+    # reads and refuses as changed: both are refused before any Store work, nothing written.
+    linked_ld = tmp_path / "linked-ld"
+    linked_ld.mkdir()
+    (linked_ld / "EUR").symlink_to(panel / "EUR", target_is_directory=True)
+    assert (linked_ld / "EUR").resolve() == (panel / "EUR").resolve(), "fixture: EUR links"
+    linked_panel = tmp_path / "linked-panel-stores.json"
+    linked_panel.write_text(json.dumps({"stores": [{
+        "label": "EUR", "root": str(source), "ld_dir": str(linked_ld),
+        "byte_genome": str(genome),
+    }]}))
+    panel_files = sorted(p for p in (panel / "EUR").rglob("*"))
+    for digests in (linked_ld / "EUR" / "panel-digests", panel / "EUR" / "panel-digests"):
+        with monkeypatch.context() as m:
+            for name in ("open_harness", "evaluate_stores"):
+                m.setattr(driver, name, unopened)
+            with pytest.raises(PlanRefused, match="an input"):
+                main(["plan", "--workers", "1", "--stores", str(linked_panel),
+                      "--out", str(tmp_path / "linked-plan.json"),
+                      "--panel-digests", str(digests)])
+    assert sorted(p for p in (panel / "EUR").rglob("*")) == panel_files
     # Beside the Store, named directly or by climbing out of it, an ordinary output.
     for beside in (elsewhere / "result.json", private / ".." / "elsewhere" / "result.json"):
         with monkeypatch.context() as m, pytest.raises(AssertionError, match="Store work"):
