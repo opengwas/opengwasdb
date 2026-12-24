@@ -71,8 +71,7 @@ def open_ld_store(path: Path) -> Any:
 
 
 def open_genotype_store(path: Path) -> Any:
-    """The Genotype Store at `path`; its pinned genotype inputs must carry their recorded
-    mtime (the 0.4.0 bundle's README, "Local LD")."""
+    """The Genotype Store at `path`, beside the genotype inputs it pins."""
     from ogquery.ld.genotypes.reader import GenotypeReader
 
     return GenotypeReader.open(path)
