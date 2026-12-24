@@ -24,10 +24,11 @@ resume refuses a checkpoint that lost one, by name, and refuses a format-12 chec
 spills hold no N, rather than publish its Analyses as keeping none.
 
 Every `n` plane is made by one writer, `write_sample_size_plane`, which a build's flush, a
-Ragged completion's flush by regions and a repair in place all call, and whose parts
-(`create_sample_size_plane`, `write_sample_size_region`) a splice uses to write the plane in
-windows across its workers; it refuses a segment of float N or holding the code 0, which it
-would otherwise have cast and stored.
+Ragged completion's flush by regions and a repair in place all call, and whose plane
+(`create_sample_size_plane`) and refusal of a code 0 a splice uses to write its plane, kept and
+added segments alike, in windows of whole shards across its workers; it refuses a segment of
+float N or holding the code 0, which it would otherwise have cast and stored. A splice adding
+N to a SOURCE that keeps none writes its first plane, every kept segment the missing code.
 
 `validate` takes a Hybrid's Overflow N, for an empty Dense `n` grid column, from the association
 scan's own pass over the Overflow's plane, rather than reading a segment for each empty column.

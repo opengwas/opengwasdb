@@ -744,11 +744,16 @@ class _SourceJudge:
     """SOURCE's answers and the spliced release's, judged a pair at a time
     (`_answer_proof`): the numbers exactly (`array_differences`), a dropped N
     (`_set_aside_n`) and a filled reference N (`_filled_reference_n`) set aside, and each
-    names answer held to SOURCE's against the merge's list (`_column_names`)."""
+    names answer held to SOURCE's against the merge's list (`_column_names`). A SOURCE
+    keeping no N whose splice gains it from an add answers none where the spliced release
+    answers each kept Analysis's `sample_size`: proved so and set aside, as a dropped N is.
+    Both answers are in the spliced release's numbering (`answer_reference`), so either N
+    is held to the spliced release's `sample_size`."""
 
     def __init__(self, plan: SplicePlan, staged: Path) -> None:
         self.plan = plan
-        self.sizes = _sample_sizes(plan.source) if _dropped_every_n(plan, staged) else None
+        self.sizes = _sample_sizes(staged) if _dropped_every_n(plan, staged) else None
+        self.gained = _sample_sizes(staged) if _gained_n(plan.source, staged) else None
         self.key = "cpra" if plan.source_format_version == CPRA_FORMAT_VERSION else "alid"
         self.listed = {(change["alid"], change["field"]): change["after"]
                        for change in plan.name_changes}
@@ -783,21 +788,25 @@ class _SourceJudge:
         self.questions += 1
         self.keyed = (f"{section}/{name}",
                       theirs.get(self.key) if isinstance(theirs, Mapping) else None)
-        theirs = self._set_aside(section, name, theirs, mine)
+        theirs, mine = self._set_aside(section, name, theirs, mine)
         self.numbers += [d for d in array_differences({section: {name: theirs}},
                                                       {section: {name: mine}})
                          if not d.startswith("names/")]
 
-    def _set_aside(self, section: str, name: str, theirs: Any, mine: Any) -> Any:
-        """``theirs`` without a dropped N, and ``mine`` without a filled reference N, each
-        proved first (`_set_aside_n`, `_filled_reference_n`)."""
+    def _set_aside(self, section: str, name: str, theirs: Any, mine: Any) -> tuple[Any, Any]:
+        """``theirs`` without a dropped N, and ``mine`` without a gained N or a filled
+        reference N, each proved first (`_set_aside_n`, `_filled_reference_n`)."""
         if self.sizes is not None and _answers_n_only_in_source(theirs, mine):
             held = {name: theirs}
             self.set_aside += _set_aside_n(held, name, self.sizes, section, _DROPPED_N)
             theirs = held[name]
+        if self.gained is not None and _answers_n_only_in_source(mine, theirs):
+            held = {name: mine}
+            self.set_aside += _set_aside_n(held, name, self.gained, section, _GAINED_KEPT_N)
+            mine = held[name]
         if (section, name) == ("tables", "analyses_table") and self.plan.reference_n_fill:
             self.set_aside += _filled_reference_n(theirs, mine)
-        return theirs
+        return theirs, mine
 
     def verdict(self, probed: list[str]) -> Judged:
         differences = [*sorted(self.numbers), *self.set_aside, *self.names]
@@ -894,9 +903,10 @@ def _sample_sizes(release: Path) -> np.ndarray:
         release / "analyses.tsv").rows], dtype=np.float64)
 
 
-def _gained_n(increment: Path, staged: Path) -> bool:
-    """Whether the Increment keeps no per-variant N and the spliced release does."""
-    return (open_store(increment).manifest.encoding.n is None
+def _gained_n(release: Path, staged: Path) -> bool:
+    """Whether ``release`` (the Increment, or SOURCE) keeps no per-variant N and the
+    spliced release does."""
+    return (open_store(release).manifest.encoding.n is None
             and open_store(staged).manifest.encoding.n is not None)
 
 
@@ -904,6 +914,8 @@ def _gained_n(increment: Path, staged: Path) -> bool:
 _DROPPED_N = "SOURCE answers a stored N the spliced release, keeping none, does not"
 _GAINED_N = ("the spliced release answers a stored N for an added Analysis that the "
              "Increment, keeping none, does not")
+_GAINED_KEPT_N = ("the spliced release answers a stored N for a kept Analysis that SOURCE, "
+                  "keeping none, does not")
 
 
 def _set_aside_n(

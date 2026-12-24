@@ -5,8 +5,8 @@ A `variant_level` Analysis keeps one grid column and its Overflow segment's N. A
 keeps each kept Analysis's, under its new index, and appends an add's, as the Increment
 holds them; a release left with no such Analysis declares neither (both or neither, as
 `hybrid.plan` checks). The grid is copied a stored shard of rows at a time, and the plane
-is the one writer's (`write_sample_size_plane`), its kept segments carried in windows of
-whole shards across the surgery's workers.
+is the one writer's (`write_sample_size_plane`), kept and added segments alike carried in
+windows of whole shards across the surgery's workers, each input chunk read once.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ from opengwasdb.layouts.ragged.zarr_csr import (
     analyses_spanning,
     create_sample_size_plane,
     refuse_unsized_codes,
-    write_sample_size_region,
 )
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.banded_pass import OpensOnce
@@ -118,55 +117,34 @@ def splice_plane(
     no Analysis keeps N: each kept `variant_level` Analysis's segment as SOURCE stored it,
     and an add's as the Increment did; every other segment holds the missing code.
 
-    SOURCE's `offsets` give its segments, `new_offsets` the spliced ones, the kept first.
-    The kept segments are carried in windows of whole output shards across ``n_workers``
-    forked workers (`_CarriedN`), at most ``segment_read`` codes a window, as every other
-    sequence is (`splice.carry_segments`): SOURCE's plane is read once, never an Analysis
-    at a time, and no window holds more than its own codes (#599 final review). The plane
-    is the one writer's (`write_sample_size_plane`), byte for byte: created by it, and
-    refused as it refuses a segment."""
+    SOURCE's `offsets` give its segments, `new_offsets` the spliced ones, the kept first
+    and an add's after them. The whole plane, kept rows and added alike, is written in
+    windows of whole output shards across ``n_workers`` forked workers, at most
+    ``segment_read`` codes a window (`_SplicedN`), as every other sequence is
+    (`splice.carry_segments`). A window reads each side's codes as runs, the segments that
+    share a chunk one read (`chunk_runs`), and a chunk two windows read is read once, by
+    the parent, before the workers fork (`_shared_chunks`): each chunk of each side's plane
+    is read once. A side's plane is opened only where an Analysis of it keeps N, so a
+    SOURCE keeping none gains the plane from an add (#599 final review 2). The plane is
+    the one writer's (`write_sample_size_plane`), byte for byte: created by it, and each
+    segment refused as it refuses one."""
+    from opengwasdb.store.banded_pass import banded_pass
+
     group = store_arrays.open_group_for_write(staged / "data.zarr" / "ragged", "a")
     if "n" in group:
         del group["n"]
     columns = spliced_columns(plan)
     if not columns:
         return
-    carried = np.zeros(len(offsets) - 1, dtype=bool)
-    carried[[c.old for c in columns if c.side == SOURCE]] = True
-    if carried.any():
-        _require_plane(release_arrays(plan.source)["ragged"], int(np.flatnonzero(carried)[0]))
-    kept_total, total = int(new_offsets[plan.n_kept]), int(new_offsets[-1])
+    layout = _NLayout.of(plan, columns, offsets, new_offsets)
+    total = int(layout.new_offsets[-1])
     target = create_sample_size_plane(group, total)
-    work = _CarriedN(str(plan.source), str(staged), np.asarray(offsets, dtype=np.int64),
-                     np.asarray(new_offsets[:plan.n_kept + 1], dtype=np.int64),
-                     np.asarray(plan.analysis_map.kept), carried)
-    _carry_kept(work, shard_windows_step(target, kept_total, n_workers, segment_read),
-                kept_total, n_workers)
-    if total > kept_total:
-        write_sample_size_region(target, new_offsets, _added_codes(plan, columns),
-                                 kept_total, total)
-
-
-def _added_codes(plan: SplicePlan, columns: list[SplicedColumn]) -> dict[int, np.ndarray]:
-    """An add's segments that keep N, by spliced `analysis_index`, as the Increment holds
-    them: an Increment's Overflow is written whole after the kept, as its other sequences
-    are (`AddedOverflow.values`)."""
-    added = [c for c in columns if c.side == INCREMENT]
-    if not added:
-        return {}
-    ragged = release_arrays(_release(plan, INCREMENT))["ragged"]
-    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
-    return {c.analysis_index: _segment(ragged, offsets, c.old) for c in added}
-
-
-def _carry_kept(work: _CarriedN, step: int, kept_total: int, n_workers: int) -> None:
-    """The kept segments' `[0, kept_total)` of the spliced plane, a window of ``step``
-    rows a band, across ``n_workers`` forked workers."""
-    from opengwasdb.store.banded_pass import banded_pass
-
-    windows = [(lo, min(lo + step, kept_total)) for lo in range(0, kept_total, step)]
-    for _ in banded_pass(work, windows, n_workers, what="the Overflow's `n` carried",
-                         band_bytes=2 * np.dtype(np.uint32).itemsize * step):
+    step = shard_windows_step(target, total, n_workers, segment_read)
+    windows = [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+    work = _SplicedN(str(staged), layout, {})
+    work = _SplicedN(work.staged, layout, _shared_chunks(work, windows))
+    for _ in banded_pass(work, windows, n_workers, what="the Overflow's `n` spliced",
+                         band_bytes=3 * np.dtype(np.uint32).itemsize * step):
         pass
 
 
@@ -177,38 +155,167 @@ def shard_windows_step(target: Any, total: int, n_workers: int, segment_read: in
     return shard * max(1, min(segment_read, -(-total // max(1, n_workers))) // shard)
 
 
-@dataclass(frozen=True)
-class _CarriedN(OpensOnce):
-    """One window of `splice_plane`'s kept segments: the spliced plane's `[lo, hi)`, each
-    kept Analysis's codes that keep N read from SOURCE's plane, the missing code for every
-    other, written whole, its shards no other window's."""
+def chunk_runs(lo: np.ndarray, hi: np.ndarray, chunk: int) -> np.ndarray:
+    """Intervals ``[lo, hi)`` as runs of rows, those sharing a chunk of ``chunk`` rows one:
+    each run read once reads each chunk the intervals touch once."""
+    if not len(lo):
+        return np.empty((0, 2), dtype=np.int64)
+    order = np.argsort(lo, kind="stable")
+    lo, hi = lo[order], hi[order]
+    reach = np.maximum.accumulate(hi)
+    begins = np.ones(len(lo), dtype=bool)
+    begins[1:] = lo[1:] // chunk > (reach[:-1] - 1) // chunk
+    at = np.flatnonzero(begins)
+    return np.stack([lo[at], np.maximum.reduceat(hi, at)], axis=1).astype(np.int64)
 
-    source: str
-    staged: str
-    offsets: np.ndarray
-    new_offsets: np.ndarray
-    kept: np.ndarray
+
+@dataclass(frozen=True)
+class _NLayout:
+    """Where each spliced Analysis's `n` codes come from: its side's plane (`paths`, by
+    side), the row there of its segment's first code (`start`), and whether it keeps N
+    (`carried`); the spliced `new_offsets`, and each side's plane's inner chunk rows."""
+
+    paths: dict[str, str]
+    side: np.ndarray
+    start: np.ndarray
     carried: np.ndarray
+    new_offsets: np.ndarray
+    chunks: dict[str, int]
+
+    @classmethod
+    def of(cls, plan: SplicePlan, columns: list[SplicedColumn], offsets: np.ndarray,
+           new_offsets: np.ndarray) -> _NLayout:
+        n_after = len(new_offsets) - 1
+        side = np.zeros(n_after, dtype=np.int8)
+        start = np.zeros(n_after, dtype=np.int64)
+        kept = np.asarray(plan.analysis_map.kept, dtype=np.int64)
+        start[:plan.n_kept] = np.asarray(offsets, dtype=np.int64)[kept]
+        carried = np.zeros(n_after, dtype=bool)
+        carried[[c.analysis_index for c in columns]] = True
+        sides = [SOURCE]
+        if n_after > plan.n_kept:
+            side[plan.n_kept:] = 1
+            added = release_arrays(_release(plan, INCREMENT))["ragged"]
+            start[plan.n_kept:] = np.asarray(added["offsets"][:-1], dtype=np.int64)
+            sides.append(INCREMENT)
+        paths, chunks = {}, {}
+        for i, name in enumerate(sides):
+            keeping = np.flatnonzero(carried & (side == i))
+            if not len(keeping):
+                continue  # this side's plane, which it may not have, is never opened
+            ragged = release_arrays(_release(plan, name))["ragged"]
+            old = (int(kept[keeping[0]]) if name == SOURCE
+                   else int(keeping[0]) - plan.n_kept)
+            _require_plane(ragged, old)
+            paths[name] = str(_release(plan, name))
+            chunks[name] = int(ragged["n"].chunks[0])
+        return cls(paths, side, start, carried, np.asarray(new_offsets, dtype=np.int64),
+                   chunks)
+
+    def reads(self, lo: int, hi: int) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """Window ``[lo, hi)``'s reads, by side: each member, ``(analysis, input lo, input
+        hi, output lo)``, and the runs that read them (`chunk_runs`)."""
+        n = len(self.new_offsets) - 1
+        spanning = np.asarray(list(analyses_spanning(self.new_offsets, lo, hi, n)),
+                              dtype=np.int64)
+        spanning = spanning[self.carried[spanning]] if len(spanning) else spanning
+        out_lo = np.maximum(lo, self.new_offsets[spanning])
+        out_hi = np.minimum(hi, self.new_offsets[spanning + 1])
+        in_lo = self.start[spanning] + out_lo - self.new_offsets[spanning]
+        members = np.stack([spanning, in_lo, in_lo + out_hi - out_lo, out_lo], axis=1)
+        members = members[out_hi > out_lo]
+        found = {}
+        for i, name in enumerate((SOURCE, INCREMENT)):
+            mine = members[self.side[members[:, 0]] == i] if len(members) else members
+            if len(mine):
+                found[name] = (mine, chunk_runs(mine[:, 1], mine[:, 2], self.chunks[name]))
+        return found
+
+
+#: The chunks two windows read, read once by the parent: by side, by chunk, its codes.
+_Handed = dict[str, dict[int, np.ndarray]]
+
+
+def _shared_chunks(work: _SplicedN, windows: list[tuple[int, int]]) -> _Handed:
+    """Each input chunk two of ``windows`` read, read here, once, before the workers fork,
+    and inherited by them: without it a chunk at a window's edge is read by both."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    first: dict[tuple[str, int], int] = {}
+    shared: set[tuple[str, int]] = set()
+    for i, (lo, hi) in enumerate(windows):
+        for name, (_, runs) in work.layout.reads(lo, hi).items():
+            size = work.layout.chunks[name]
+            for a, b in runs.tolist():
+                for chunk in range(a // size, (b - 1) // size + 1):
+                    if first.setdefault((name, chunk), i) != i:
+                        shared.add((name, chunk))
+    handed: _Handed = {}
+    planes = {name: release_arrays(Path(path))["ragged"]["n"]
+              for name, path in work.layout.paths.items()}
+
+    def read(key: tuple[str, int]) -> np.ndarray:
+        name, chunk = key
+        size = work.layout.chunks[name]
+        return np.asarray(planes[name][chunk * size:(chunk + 1) * size])
+
+    keys = sorted(shared)
+    with ThreadPoolExecutor(max_workers=_SHARED_READERS) as pool:
+        for (name, chunk), codes in zip(keys, pool.map(read, keys), strict=True):
+            handed.setdefault(name, {})[chunk] = codes
+    return handed
+
+
+#: The threads `_shared_chunks` reads in.
+_SHARED_READERS = 16
+
+
+@dataclass(frozen=True)
+class _SplicedN(OpensOnce):
+    """One window of `splice_plane`: the spliced plane's `[lo, hi)`, each Analysis keeping
+    N read from its side's plane as runs, a chunk the parent read (`handed`) taken from it,
+    the missing code for every other Analysis, written whole, its shards no other
+    window's."""
+
+    staged: str
+    layout: _NLayout
+    handed: _Handed
 
     def band(self, lo: int, hi: int) -> None:
-        source, target = self.opened(self._open)
+        planes, target = self.opened(self._open)
         out = np.full(hi - lo, N_MISSING, dtype=np.uint32)
-        for new in analyses_spanning(self.new_offsets, lo, hi, len(self.kept)):
-            old = int(self.kept[new])
-            if not self.carried[old]:
-                continue
-            seg_lo = max(lo, int(self.new_offsets[new]))
-            seg_hi = min(hi, int(self.new_offsets[new + 1]))
-            start = int(self.offsets[old]) + seg_lo - int(self.new_offsets[new])
-            codes = np.asarray(source[start:start + seg_hi - seg_lo])
-            refuse_unsized_codes(new, codes)
-            out[seg_lo - lo:seg_hi - lo] = codes
+        for name, (members, runs) in self.layout.reads(lo, hi).items():
+            read = [self._read(planes[name], name, int(a), int(b)) for a, b in runs.tolist()]
+            at = np.searchsorted(runs[:, 0], members[:, 1], side="right") - 1
+            for (analysis, a, b, o), r in zip(members.tolist(), at.tolist(), strict=True):
+                codes = read[r][a - int(runs[r, 0]):b - int(runs[r, 0])]
+                refuse_unsized_codes(analysis, codes)
+                out[o - lo:o - lo + b - a] = codes
         target[lo:hi] = out
 
-    def _open(self) -> tuple[Any, Any]:
+    def _read(self, plane: Any, name: str, a: int, b: int) -> np.ndarray:
+        """Rows ``[a, b)`` of a side's plane: the chunks the parent read from `handed`, the
+        rest in runs of consecutive chunks."""
+        size, handed = self.layout.chunks[name], self.handed.get(name, {})
+        parts, c = [], a // size
+        while c * size < b:
+            if c in handed:
+                lo = max(a, c * size)
+                parts.append(handed[c][lo - c * size:min(b, (c + 1) * size) - c * size])
+                c += 1
+                continue
+            d = c
+            while (d + 1) * size < b and d + 1 not in handed:
+                d += 1
+            parts.append(np.asarray(plane[max(a, c * size):min(b, (d + 1) * size)]))
+            c = d + 1
+        return np.concatenate(parts) if len(parts) > 1 else parts[0]
+
+    def _open(self) -> tuple[dict[str, Any], Any]:
         group = store_arrays.open_group_for_write(Path(self.staged) / "data.zarr" / "ragged",
                                                   "a")
-        return release_arrays(Path(self.source))["ragged"]["n"], group["n"]
+        return ({name: release_arrays(Path(path))["ragged"]["n"]
+                 for name, path in self.layout.paths.items()}, group["n"])
 
 
 def _require_plane(ragged: Any, analysis: int) -> None:
@@ -225,13 +332,6 @@ def _require_plane(ragged: Any, analysis: int) -> None:
             "codes encode_sample_sizes makes of whole counts; a float N would be cast, "
             "not coded"
         )
-
-
-def _segment(ragged: Any, offsets: np.ndarray, analysis: int) -> np.ndarray:
-    """An Analysis's stored `n` codes; refused where the release keeps a grid column for it
-    and no plane, which `validate` refuses too (both or neither)."""
-    _require_plane(ragged, analysis)
-    return np.asarray(ragged["n"][int(offsets[analysis]):int(offsets[analysis + 1])])
 
 
 @dataclass(frozen=True)

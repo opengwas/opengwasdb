@@ -6,6 +6,7 @@ N an older completion applied (#586, ADR 0117). The study is
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +24,11 @@ from tests.cpra_stores import analyses_column, set_analyses_cells
 from tests.dbsnp_writer_fixtures import genome as genome
 from tests.dbsnp_writer_fixtures import study_dbsnp
 from tests.hybrid_sample_size_study import (
+    DISTINCT_SIZES,
+    NOT_N,
     STUDY_COUNTS,
     _completed,
+    build_study,
     dense_n,
     overflow_n,
     write_study,
@@ -38,18 +42,26 @@ pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalF
 FLAGGED = ("vary", "cross", "offref")
 
 
-@pytest.mark.parametrize("drop", [("cross",), FLAGGED])
+@pytest.mark.parametrize(("drop", "distinct"), [
+    (("cross",), False), (FLAGGED, False), (FLAGGED, True)])
 def test_a_splice_carries_each_kept_analysis_s_n(
     store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    drop: tuple[str, ...],
+    drop: tuple[str, ...], distinct: bool,
 ) -> None:
     """#587's sixth criterion (#586's seam 7 refused this release). A splice of a completed
     Hybrid that keeps N carries each kept Analysis's Dense grid column, under its new
     index, and its Overflow N, code for code, and its provenance; dropping every Analysis
-    that keeps N leaves a release that declares none. The splice proves and validates it."""
+    that keeps N leaves a release that declares none. The splice proves and validates it:
+    with each Analysis's `n` distinct, SOURCE's answered N held to the kept Analysis's own,
+    by its spliced index, not to the Analysis SOURCE had at that index (#599 final review
+    2: the proof read SOURCE's sizes by the spliced index)."""
     from tests.test_cpra_completion import _project_on_the_first_eigenvector
 
     _project_on_the_first_eigenvector(monkeypatch)
+    if distinct:
+        built = tmp_path / "distinct"
+        built.mkdir()
+        store = build_study(built, genome, write_study(built, n_of=DISTINCT_SIZES))
     completed = _completed(store, tmp_path, genome)
     grid, overflow = dense_n(completed), overflow_n(completed)
     assert set(grid) == set(FLAGGED) and grid["cross"], "fixture: the completion kept N"
@@ -134,15 +146,23 @@ def _spliced(
     ])
 
 
+@pytest.mark.parametrize("source_keeps_n", [True, False])
 def test_a_splice_adds_an_increment_that_keeps_n(
     store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    source_keeps_n: bool,
 ) -> None:
     """#587's sixth criterion, for an add. An Increment of a Hybrid that keeps N keeps its
     own Analyses' N, built and completed, and a splice adding it carries both sides' N:
-    SOURCE's columns and segments as they were, and the added Analysis's after them."""
+    SOURCE's columns and segments as they were, and the added Analysis's after them.
+    A SOURCE keeping none, its Overflow cells kept, gains its first `n` plane from the
+    add, every kept cell the missing code (#599 final review 2: the surgery opened SOURCE's
+    plane, which it does not have, and refused the splice with `KeyError: 'n'`)."""
     from tests.test_cpra_completion import _project_on_the_first_eigenvector
 
     _project_on_the_first_eigenvector(monkeypatch)
+    if not source_keeps_n:
+        _adds_the_first_n_plane(genome, tmp_path, monkeypatch)
+        return
     source = _completed(store, tmp_path, genome)
     written, builds = _counting_crossovers_and_builds(monkeypatch)
     increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
@@ -163,6 +183,41 @@ def test_a_splice_adds_an_increment_that_keeps_n(
     _n_is_carried_across_workers(source, increment, record, tmp_path, monkeypatch)
 
 
+def _adds_the_first_n_plane(genome: Path, tmp_path: Path,
+                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """`test_a_splice_adds_an_increment_that_keeps_n` of a SOURCE whose every Analysis
+    opts out of N: it has no `n` plane, and `offref`'s two Overflow rows are kept."""
+    from opengwasdb.store_reader.encoding.plan import N_MISSING
+
+    built = tmp_path / "no-n"
+    built.mkdir()
+    store = build_study(built, genome, write_study(built, n_of=DISTINCT_SIZES, opt_out={
+        analysis: NOT_N for analysis in (*FLAGGED, "notn")}))
+    source = _completed(store, tmp_path, genome)
+    ragged = zarr.open_group(str(source / "data.zarr" / "ragged"), mode="r")
+    assert "n" not in ragged and "n" not in manifest_of(source)["encoding"], (
+        "fixture: SOURCE keeps no N")
+    assert int(np.asarray(ragged["offsets"])[-1]) >= 2, "fixture: Overflow cells are kept"
+    increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
+                                   {"added": ADDED})
+    assert overflow_n(increment)["added"] == {"1:100012:A:G": 4800}, (
+        "fixture: the Increment keeps N in its Overflow")
+    # `vary`, first, dropped: each kept Analysis's spliced index is one less than SOURCE's,
+    # and the N the spliced release answers for it is its own `n` (`DISTINCT_SIZES`).
+    result = _spliced(source, increment, record, genome, tmp_path, "--drop", "vary")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    spliced = tmp_path / "spliced"
+    assert list(analyses_column(spliced, "analysis_id")) == [
+        "cross", "const", "notn", "offref", "added"]
+    assert dense_n(spliced) == {"added": dense_n(increment)["added"]}
+    carried = overflow_n(spliced)
+    assert carried.pop("added") == {"1:100012:A:G": 4800}
+    assert carried and all(code == N_MISSING for cells in carried.values()
+                           for code in cells.values()), carried
+    assert sum(map(len, carried.values())) >= 2, carried
+
+
 def _n_is_carried_across_workers(
     source: Path, increment: Path, record: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -171,7 +226,10 @@ def _n_is_carried_across_workers(
     shards across its workers, as it carries every other sequence (on round 9's offsets the
     plane was read an Analysis at a time in one process, 2,728 chunk touches over 1,873
     chunks, every kept segment held before the write), and the plane it writes is the one
-    writer's (`write_sample_size_plane`) of the segments that hold N, file for file."""
+    writer's (`write_sample_size_plane`) of the segments that hold N, file for file.
+    Review 2: an add's segments too, each window reading its own rows of the Increment's
+    plane, never the driver all of them (193.9M codes on OGS-00011); and each chunk of
+    either plane is read once: a chunk two windows read, by the parent, for both."""
     import shutil
     from dataclasses import replace
 
@@ -197,11 +255,33 @@ def _n_is_carried_across_workers(
         return create(group, name, role, **kwargs)
 
     monkeypatch.setattr(splice.store_arrays, "create_array", small_shards)
+
+    def files(array: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(array)): p.read_bytes()
+                for p in sorted(array.rglob("*")) if p.is_file()}
+
     staged = tmp_path / "n-staged"
     copy_release(copy, staged, splice._left_out(copy))
     with counted_reads(monkeypatch, tmp_path / "n-reads", rendezvous=2) as reads:
         splice._splice_overflow(plan, copy, staged, None, n_workers=2)
-    assert len(reads.processes(copy, "data.zarr/ragged/n")) == 2
+    plane = "data.zarr/ragged/n"
+    assert len(reads.processes(copy, plane)) == 2
+    assert set(reads.chunk_reads(copy, plane).values()) == {1}, reads.chunk_reads(copy, plane)
+    added = reads.processes(increment, plane)
+    assert added and os.getpid() not in added, "the driver read the Increment's N"
+    assert set(reads.chunk_reads(increment, plane).values()) == {1}
+    # SOURCE's segments in one chunk of two rows, its windows one row: read once, by the
+    # parent, and handed to both windows, never by each.
+    wide = tmp_path / "n-source-wide"
+    shutil.copytree(source, wide)
+    rechunked(wide, (2,), (2,), planes=OVERFLOW, group_path="data.zarr/ragged")
+    wide_staged = tmp_path / "n-staged-wide"
+    copy_release(wide, wide_staged, splice._left_out(wide))
+    with counted_reads(monkeypatch, tmp_path / "n-reads-wide", rendezvous=2) as wide_reads:
+        splice._splice_overflow(replace(plan, source=wide), wide, wide_staged, None,
+                                n_workers=2)
+    assert wide_reads.chunk_reads(wide, plane) == {(0,): 1}, wide_reads.chunk_reads(wide, plane)
+    assert files(wide_staged / plane) == files(staged / plane)
     new_offsets = np.asarray(zarr.open_array(str(staged / "data.zarr/ragged/offsets"))[:])
     kept_total = int(splice.kept_offsets(
         np.asarray(zarr.open_array(str(copy / "data.zarr/ragged/offsets"))[:]),
@@ -217,10 +297,6 @@ def _n_is_carried_across_workers(
             held["n"][int(bounds[column.old]):int(bounds[column.old + 1])])
     write_sample_size_plane(zarr.open_group(str(tmp_path / "n-oracle"), mode="w"),
                             new_offsets, codes)
-
-    def files(array: Path) -> dict[str, bytes]:
-        return {str(p.relative_to(array)): p.read_bytes()
-                for p in sorted(array.rglob("*")) if p.is_file()}
 
     written = files(staged / "data.zarr/ragged/n")
     assert written == files(tmp_path / "n-oracle" / "n") and len(written) > 2

@@ -166,20 +166,6 @@ def create_sample_size_plane(root: Any, total: int) -> Any:
     )
 
 
-def write_sample_size_region(
-    plane: Any, offsets: np.ndarray, codes: Mapping[int, np.ndarray], lo: int, hi: int,
-) -> None:
-    """Write flat cells `[lo, hi)` of an `n` plane (`create_sample_size_plane`): each of
-    ``codes``' segments, by `analysis_index`, which the range must hold whole, refused as
-    `write_sample_size_plane` refuses one; the missing code for every other segment."""
-    bounds = np.asarray(offsets, dtype=np.int64)
-    for analysis, segment in codes.items():
-        _require_segment_codes(bounds, analysis, segment)
-        if not lo <= int(bounds[analysis]) <= int(bounds[analysis + 1]) <= hi:
-            raise ValueError(f"analysis_index {analysis}'s segment is not in [{lo}, {hi})")
-    plane[lo:hi] = _segment_codes(bounds, codes, lo, hi, len(bounds) - 1)
-
-
 def refuse_unsized_codes(analysis: int, codes: np.ndarray) -> None:
     """Refuse a run of an Analysis's stored `n` codes holding 0, which is no sample size
     (ADR 0067), as `write_sample_size_plane` refuses its segment."""
