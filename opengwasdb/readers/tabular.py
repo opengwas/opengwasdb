@@ -20,6 +20,7 @@ from typing import IO, TYPE_CHECKING, Protocol, cast, runtime_checkable
 import numpy as np
 import pandas as pd
 
+import opengwasdb.readers.columnar as columnar
 from opengwasdb.readers.effect_source import (
     EffectSourceKind,
     RowCells,
@@ -1119,12 +1120,11 @@ def _category_arrays(
     strings. The rule applied is the shared `normalise_*` function itself, not a
     re-spelling of it, so the two projections cannot drift apart.
     """
-    categories = column.cat.categories
+    categories = columnar.spellings(column)
     normalised = np.empty(len(categories), dtype=object)
     base = np.zeros(len(categories), dtype=np.int8)
     valid = np.zeros(len(categories), dtype=bool)
-    for index, value in enumerate(categories):
-        text = str(value)
+    for index, text in enumerate(categories.tolist()):
         base[index] = _PALINDROME_CODES.get(text.upper(), 0)
         try:
             normalised[index] = normalise(text)
@@ -1470,6 +1470,11 @@ def _unplaced_rows(
     return unplaced
 
 
+def _category_columns(names: dict[str, str]) -> list[str]:
+    """The projected columns `_category_arrays` judges once per distinct cell."""
+    return [names[field] for field in ("chromosome", "ref", "alt")]
+
+
 def _metric_frame_reader(
     path: str | Path | IO[bytes], names: dict[str, str], chunk_rows: int
 ) -> pd.io.parsers.TextFileReader:
@@ -1487,9 +1492,7 @@ def _metric_frame_reader(
     for text_field in ("imputation_score", "reference"):
         if text_field in names:
             dtypes[names[text_field]] = "str"
-    dtypes.update(
-        dict.fromkeys((names[field] for field in ("chromosome", "ref", "alt")), "category")
-    )
+    dtypes.update(dict.fromkeys(_category_columns(names), columnar.TEXT))
     return pd.read_csv(
         path,
         sep="\t",
@@ -1540,6 +1543,7 @@ def stream_projected_metric_chunks(
     with ExitStack() as stack:
         frames = _metric_frame_reader(_pandas_input(path, stack), names, chunk_rows)
         for frame in stack.enter_context(frames):
+            columnar.categorical(frame, _category_columns(names))
             yield _projected_chunk(frame, names, projection.effect_source, projection.declaration)
 
 

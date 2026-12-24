@@ -410,17 +410,18 @@ class _Block:
     def read(cls, lines: bytes, plan: _Plan) -> _Block:
         reads = plan.reads
         statistics = [reads[name] for name in ("beta", "sebeta", "af_alt") if name in reads]
+        text = (reads["ref"], reads["alt"], plan.chromosome)
         frame = pd.read_csv(
             BytesIO(lines),
             names=range(len(plan.names)),
             usecols=sorted(reads.values()),
-            dtype={reads[name]: "category" for name in ("ref", "alt")}
-            | {plan.chromosome: "category"},
+            dtype=dict.fromkeys(text, columnar.TEXT),
             na_values={index: columnar.MISSING_TOKENS for index in statistics},
             # `float()` is correctly rounded and pandas' default converter is not.
             float_precision="round_trip",
             **columnar.PANDAS,
         )
+        columnar.categorical(frame, text)
         return cls(
             columnar.Identity.read(
                 frame, plan.chromosome, reads["ref"], reads["alt"], reads["pos"],

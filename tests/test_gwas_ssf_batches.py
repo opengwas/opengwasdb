@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import math
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -20,10 +21,12 @@ from typing import Any
 
 import batch_fixtures as shared
 import pandas as pd
+import pandas_categories
 import pytest
 import ssf_cases
 from batch_fixtures import Built
 from liftover_fixtures import ALT_LIFTED_ROW, PRIMARY_LIFTED_ROW
+from pandas_categories import infer_categories
 from ssf_cases import CASES, MAIN, Case, row, text
 from test_finngen_batches import Read, _columns, _rows, _tally
 
@@ -36,6 +39,7 @@ from opengwasdb.readers.gwas_ssf import GWAS_SSF_CAPABILITY, GwasSsfReader
 from opengwasdb.readers.interface import (
     StreamTally,
 )
+from opengwasdb.readers.tabular import DeclaredReference
 from opengwasdb.stats import MISSING_STATISTICS
 
 Make = Callable[[Path, StoredEffectScale], Any]
@@ -88,7 +92,7 @@ def ssf_cases_tally(tally: StreamTally) -> tuple[int, int, int]:
 _READ_CASES = (
     "signed z", "stray carriage return",
     "neither harmonised layout", "beta", "hm_ allele columns", "hm_ unplaced rows",
-    "no harmoniser column",
+    "no harmoniser column", "chromosomes and codes spelt as numbers",
 )
 
 
@@ -104,27 +108,34 @@ def test_each_case_holds_what_it_is_named_for(tmp_path: Path) -> None:
 
 #: The reads the identity is held at: a signed z through the Column Map and a stray
 #: carriage return through the reader, each one byte a block so a line is split
-#: across blocks.
+#: across blocks; and every case through the reader with pandas inferring each
+#: category's type, as pandas 3.1 does (`pandas_categories`).
 CASE_READS = [
-    pytest.param(case, block, make, id=f"{label}-{case.name}-{block}B")
+    pytest.param(case, block, make, False, id=f"{label}-{case.name}-{block}B")
     for case in CASES
     for name, block, make, label in (
         ("signed z", 1, _mapped, "column-map"),
         ("stray carriage return", 1, _ssf, "reader"),
     )
     if case.name == name
+] + [
+    pytest.param(case, None, _ssf, True, id=f"reader-{case.name}-pandas-3.1-categories")
+    for case in CASES
 ]
 
 
-@pytest.mark.parametrize(("case", "block", "make"), CASE_READS)
+@pytest.mark.parametrize(("case", "block", "make", "infer"), CASE_READS)
 def test_the_batches_are_the_per_row_associations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Make, case: Case, block: int | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Make, case: Case, block: int | None,
+    infer: bool,
 ) -> None:
     if block is not None:
         monkeypatch.setattr(columnar, "BLOCK_BYTES", block)
+    asked = infer_categories(monkeypatch) if infer else []
     path = case.write(tmp_path)
     scale = StoredEffectScale.SD
     assert _per_row(make, path, scale) == _batched(make, path, scale)
+    assert asked == [], "a block read a column as pandas' category, whose type pandas infers"
 
 
 # ── the block bound, and what the columns decide ─────────────────────────────
@@ -145,6 +156,55 @@ def test_pandas_reads_a_nan_only_from_the_tokens_a_statistic_is_missing_for(cell
     )
     assert frame[0].dtype.kind != "f"
     assert cell not in MISSING_STATISTICS
+
+
+#: Cells pandas 3.1 would read a category of as numbers or bools (GH#56044), each
+#: column one a block could hold; ``inferred`` is how pandas 3.1 types them.
+_NUMERIC_COLUMNS = [
+    (["10", "11", "5"], [10, 11, 5]),
+    (["01", "1", " 1", "+1", "1.0"], [1.0] * 5),
+    (["1", "23", "1"], [1, 23, 1]),
+    (["1.5", "inf"], [1.5, math.inf]),
+    (["True", "false"], [True, False]),
+    (["1", "X"], None),
+    (["", "1"], None),
+    (["1", "nan"], None),
+    (["A", "T"], None),
+]
+
+
+@pytest.mark.parametrize(("cells", "inferred"), _NUMERIC_COLUMNS)
+def test_a_category_is_the_text_the_source_spells_whatever_pandas_infers(
+    cells: list[str], inferred: list[object] | None
+) -> None:
+    """`columnar.TEXT` then `columnar.categorical` keeps every cell as its text,
+    where pandas 3.1 reading the column as ``"category"`` types and merges them;
+    and `pandas_categories.inferred` is pandas 3.1's own answer, wherever it runs."""
+    data = "".join(f"{cell}\n" for cell in cells).encode()
+    frame = columnar.categorical(
+        pd.read_csv(io.BytesIO(data), names=[0], dtype={0: columnar.TEXT}, **columnar.PANDAS),
+        [0],
+    )
+    assert columnar.spellings(frame[0]).tolist() == sorted(set(cells))
+    assert frame[0].astype(object).tolist() == cells
+    as_31 = pandas_categories.inferred(frame[0]).astype(object).tolist()
+    assert as_31 == (cells if inferred is None else inferred)
+    if pandas_categories.INFERS:
+        read = pd.read_csv(io.BytesIO(data), names=[0], dtype={0: "category"}, **columnar.PANDAS)
+        assert read[0].astype(object).tolist() == as_31
+
+
+def test_a_category_pandas_typed_is_refused() -> None:
+    """A category column pandas read as numbers is not the source's cells: each
+    seam that judges distinct cells raises rather than judge a cell never spelt."""
+    numbers = pd.Series(pd.Categorical([10, 11, 10]), name="hm_code")
+    with pytest.raises(TypeError, match="not text"):
+        columnar.spellings(numbers)
+    with pytest.raises(TypeError, match="not text"):
+        columnar.Cells.of(numbers, str)
+    declaration = DeclaredReference(column=b"hm_code", codes=frozenset({b"10"}))
+    with pytest.raises(TypeError, match="not text"):
+        gwas_ssf._declared(pd.DataFrame({0: numbers}), 0, declaration)
 
 
 # ── through a Dense build's Pass 2 ───────────────────────────────────────────
