@@ -7,6 +7,14 @@ and the opengwas/ogld#91 resume ruling on relative paths. This records those rul
 implementation choices they leave to the reader ticket. ADR 0099 remains the
 single arithmetic owner; ADR 0098 remains the ALID companion contract.
 
+> **Clarification (opengwas/ogquery#63, 24 December 2026).** From ogquery 0.23.2, an open
+> no longer compares a file's recorded mtime, by the owner's decision: a copy, a download, an
+> install or a mount that keeps whole seconds changes it and not the content, and a user's own
+> copy was refused. Existence and size are still checked on open, and validation still checks every hash. Whoever copies or
+> downloads the files checks their SHA-256 then; a file replaced by another of exactly its recorded
+> size is not noticed on open. `mtime_ns` is still recorded, so the format is unchanged. "Nanosecond
+> mtime" under Decision, below, is read with this.
+
 ## Context
 
 A public HGDP+1kGP panel's pgens occupy far less space than its LD Store. The

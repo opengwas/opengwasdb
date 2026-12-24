@@ -103,9 +103,9 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/53/9d/b3f5afe61a44cba408160ebfc6b78c8ab962dd09b0f03090927b6ef50fda/ogquery-0.23.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/ea/e4/24d5c6f23cd2fb683310f789b13b665bd0f409eb34c5cbfdd295ee73ccf4/ogquery-0.22.1-py3-none-any.whl
   dev:
     channels:
     - url: https://conda.anaconda.org/conda-forge/
@@ -226,9 +226,9 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/53/9d/b3f5afe61a44cba408160ebfc6b78c8ab962dd09b0f03090927b6ef50fda/ogquery-0.23.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/ea/e4/24d5c6f23cd2fb683310f789b13b665bd0f409eb34c5cbfdd295ee73ccf4/ogquery-0.22.1-py3-none-any.whl
   report:
     channels:
     - url: https://conda.anaconda.org/conda-forge/
@@ -465,9 +465,9 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/wcwidth-0.8.2-pyhd8ed1ab_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/53/9d/b3f5afe61a44cba408160ebfc6b78c8ab962dd09b0f03090927b6ef50fda/ogquery-0.23.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/ea/e4/24d5c6f23cd2fb683310f789b13b665bd0f409eb34c5cbfdd295ee73ccf4/ogquery-0.22.1-py3-none-any.whl
 packages:
 - conda: https://conda.anaconda.org/bioconda/linux-64/bcftools-1.24-h118bc1c_2.conda
   sha256: 00db35c4efca39b9fe4597f5507fa7f248ec16fa71e03c0eb0f0917e9d982c13
@@ -4367,7 +4367,7 @@ packages:
   - fsspec>=2024.12
   - numcodecs>=0.17
   - numpy>=2.0,<2.5
-  - ogquery>=0.22,<0.23
+  - ogquery>=0.23,<0.24
   - pandas>=2.0
   - pyliftover>=0.4
   - pysam>=0.22
@@ -4380,14 +4380,41 @@ packages:
   - lizard>=1.17 ; extra == 'dev'
   - lz4>=4 ; extra == 'dev'
   - mypy>=1.10 ; extra == 'dev'
-  - ogquery[genotype]>=0.22,<0.23 ; extra == 'dev'
+  - ogquery[genotype]>=0.23,<0.24 ; extra == 'dev'
   - pytest-timeout>=2.3 ; extra == 'dev'
   - pytest-xdist>=3.6 ; extra == 'dev'
   - pytest>=8 ; extra == 'dev'
   - pyyaml>=6 ; extra == 'dev'
   - ruff>=0.6 ; extra == 'dev'
-  - ogquery[genotype]>=0.22,<0.23 ; extra == 'ld-build'
+  - ogquery[genotype]>=0.23,<0.24 ; extra == 'ld-build'
   - lz4>=4 ; extra == 'ld-import'
+  requires_python: '>=3.12'
+- pypi: https://files.pythonhosted.org/packages/53/9d/b3f5afe61a44cba408160ebfc6b78c8ab962dd09b0f03090927b6ef50fda/ogquery-0.23.2-py3-none-any.whl
+  name: ogquery
+  version: 0.23.2
+  sha256: 2befab044b5947395d07da4a86a2755c018b3c854c5894d61598c9919af311ef
+  requires_dist:
+  - numcodecs>=0.17
+  - numpy>=2.0,<2.5
+  - zarr>=3.4,<4
+  - aiohttp>=3.10 ; extra == 'dev'
+  - fsspec>=2024.12 ; extra == 'dev'
+  - hypothesis>=6 ; extra == 'dev'
+  - mypy>=1.10 ; extra == 'dev'
+  - pgenlib>=0.94 ; sys_platform != 'win32' and extra == 'dev'
+  - pytest-xdist>=3.6 ; extra == 'dev'
+  - pytest>=8 ; extra == 'dev'
+  - ruff>=0.6 ; extra == 'dev'
+  - scipy>=1.11 ; extra == 'dev'
+  - threadpoolctl>=3.5 ; sys_platform != 'win32' and extra == 'dev'
+  - pgenlib>=0.94 ; extra == 'genotype'
+  - threadpoolctl>=3.5 ; extra == 'genotype'
+  - aiohttp>=3.10 ; extra == 'http'
+  - fsspec>=2024.12 ; extra == 'http'
+  - hypothesis>=6 ; extra == 'test'
+  - pytest-xdist>=3.6 ; extra == 'test'
+  - pytest>=8 ; extra == 'test'
+  - scipy>=1.11 ; extra == 'test'
   requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   name: pysam
@@ -4401,28 +4428,3 @@ packages:
   requires_dist:
   - numpy>=1.21.3
   requires_python: '>=3.10'
-- pypi: https://files.pythonhosted.org/packages/ea/e4/24d5c6f23cd2fb683310f789b13b665bd0f409eb34c5cbfdd295ee73ccf4/ogquery-0.22.1-py3-none-any.whl
-  name: ogquery
-  version: 0.22.1
-  sha256: 7a69eef596dd196b91a392bc6ee104d01e73ef5cdae06a93ec915c36108db81d
-  requires_dist:
-  - numcodecs>=0.17
-  - numpy>=2.0,<2.5
-  - zarr>=3.4,<4
-  - aiohttp>=3.10 ; extra == 'dev'
-  - fsspec>=2024.12 ; extra == 'dev'
-  - hypothesis>=6 ; extra == 'dev'
-  - mypy>=1.10 ; extra == 'dev'
-  - pgenlib>=0.94 ; sys_platform != 'win32' and extra == 'dev'
-  - pytest>=8 ; extra == 'dev'
-  - ruff>=0.6 ; extra == 'dev'
-  - scipy>=1.11 ; extra == 'dev'
-  - threadpoolctl>=3.5 ; sys_platform != 'win32' and extra == 'dev'
-  - pgenlib>=0.94 ; extra == 'genotype'
-  - threadpoolctl>=3.5 ; extra == 'genotype'
-  - aiohttp>=3.10 ; extra == 'http'
-  - fsspec>=2024.12 ; extra == 'http'
-  - hypothesis>=6 ; extra == 'test'
-  - pytest>=8 ; extra == 'test'
-  - scipy>=1.11 ; extra == 'test'
-  requires_python: '>=3.12'
