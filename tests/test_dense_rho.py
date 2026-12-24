@@ -86,6 +86,35 @@ def test_select_thinned_variants_keeps_first_per_window_per_chromosome():
 
 
 
+@pytest.mark.parametrize("window_bp", [250, 1_000_000])
+def test_build_dense_rho_thins_from_the_position_sidecar(rho_store_path, monkeypatch, window_bp):
+    """From format 0.3.0 the build thins the position sidecar's columns, never the
+    Variant Axis's records (#599 post: OGS-00011's 24.4 million spent 300 s and 12 GiB),
+    and keeps the rows that thinning the records keeps. A window wider than a chromosome
+    keeps one row a chromosome: only the chromosomes tell the windows apart."""
+    from contextlib import closing
+
+    release = open_store(rho_store_path)
+    with closing(release.variant_axis(aliases=False)) as axis:
+        assert axis.position_sidecar is not None, "fixture: a position sidecar"
+        records = axis.all()
+        axis_type = type(axis)
+    expected = select_thinned_variants(
+        np.array([r.chromosome for r in records]),
+        np.array([r.position for r in records], dtype=np.int64), window_bp)
+    assert 1 < len(expected) < len(records), "fixture: thinning keeps some rows of each"
+    assert len({records[i].chromosome for i in expected}) == N_CHROM, "fixture: both"
+
+    def built(self: Any) -> Any:
+        raise AssertionError("the Variant Axis's records were built")
+
+    monkeypatch.setattr(axis_type, "records", built)
+    monkeypatch.setattr(axis_type, "all", built)
+    build_dense_rho(rho_store_path, window_bp=window_bp, z_thresh=1.0, min_nulls=5)
+    thinned = open_store(rho_store_path).arrays(mode="r")["rho"]["variant_index"][:]
+    assert np.asarray(thinned).tolist() == expected.tolist()
+
+
 def test_estimate_rho_cml_recovers_known_correlation_and_nan_below_min_nulls():
     rng = np.random.default_rng(1)
     true_rho = 0.5

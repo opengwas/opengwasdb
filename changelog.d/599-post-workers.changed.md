@@ -9,6 +9,10 @@
     on, each pool capped by a quarter of available memory. `--n-workers` still sets it.
   - `build-dense-rho`'s per-pair MLE pool is now capped by memory too, as its banded
     read of the grid already was.
+  - `build-dense-rho` thins the variant axis from the position sidecar's columns (a
+    Hybrid's Dense Component from the shared axis's, at its rows), not from a Python
+    record a row: on OGS-00011, 1 s and 1 GiB instead of 300 s and 12 GiB, keeping the
+    same rows.
   - `build-indexed-subset --n-workers` is new. Each worker copies whole output files of
     the planes, and re-keys the side tables a window of entries at a time; the parent
     sorts the kept entries once. No process holds a whole side table.

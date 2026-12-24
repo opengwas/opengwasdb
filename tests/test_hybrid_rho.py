@@ -183,3 +183,39 @@ def test_the_existing_rho_rules_judge_the_dense_components_matrix(with_rho: Path
     report = validate_store(with_rho)
     assert report.failed() == {"rho.values"}, report.errors
     assert [f.target for f in report.of("rho.values")] == ["dense/data.zarr"], report.errors
+
+
+@pytest.mark.parametrize("window_bp", [RHO_OPTIONS["window_bp"], 10**9])
+def test_the_component_thins_the_shared_sidecar_at_its_rows(
+    hybrid: Path, monkeypatch: pytest.MonkeyPatch, window_bp: int
+):
+    """From format 0.3.0 the component's rows are placed by the shared axis's position
+    sidecar at their shared rows (`dense_to_shared`), never by the axis's records (#599
+    post: OGS-00011's 24.4 million spent 300 s and 12 GiB), and thinning keeps the rows
+    that thinning the records keeps. Off-panel variants interleave the panel's, so a
+    panel row read as a shared row places it wrongly; a window wider than a chromosome
+    keeps one row a chromosome, so only the chromosomes tell the windows apart."""
+    from contextlib import closing
+
+    from opengwasdb.layouts.dense.rho import select_thinned_variants
+    from opengwasdb.store_reader.panel_axis import PanelVariantAxis
+
+    release = open_store(hybrid / "dense")
+    with closing(release.variant_axis(aliases=False)) as axis:
+        assert isinstance(axis, PanelVariantAxis), "fixture: a component on the shared axis"
+        rows = np.asarray(axis.dense_to_shared)
+        assert not np.array_equal(rows, np.arange(rows.size)), "fixture: off-panel rows"
+        records = axis.all()
+    expected = select_thinned_variants(
+        np.array([r.chromosome for r in records]),
+        np.array([r.position for r in records], dtype=np.int64), window_bp)
+    assert 1 < len(expected) < len(records), "fixture: thinning drops rows"
+    assert len({records[i].chromosome for i in expected}) == 2, "fixture: both chromosomes"
+
+    def built(self: object) -> object:
+        raise AssertionError("the Variant Axis's records were built")
+
+    monkeypatch.setattr(PanelVariantAxis, "records", built)
+    monkeypatch.setattr(PanelVariantAxis, "all", built)
+    build_dense_rho(hybrid, **{**RHO_OPTIONS, "window_bp": window_bp})
+    assert _rho_group(hybrid)["variant_index"][:].tolist() == expected.tolist()
