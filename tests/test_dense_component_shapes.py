@@ -12,6 +12,7 @@ exist to separate out).
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,6 +20,7 @@ import numpy as np
 import pytest
 
 from benchmarks import _query_shapes, benchmark_store_comparison
+from opengwasdb.store_reader.variant_axis import CpraVariantRecord
 
 
 def _result() -> dict[str, np.ndarray]:
@@ -103,3 +105,58 @@ def test_dense_only_alids_resolve_against_the_panel_and_refuse_a_partial_selecti
     partial._dense._variant_axis = _PartialAxis(1000)
     with pytest.raises(SystemExit, match="partial selection"):
         benchmark_store_comparison.dense_only_alids(partial)
+
+
+class _CpraAxis(_Axis):
+    """A format-0.4.0 axis: its records are named by CPRA and carry no ALID."""
+
+    def by_index(self, index: int, *, expect_space: object) -> Any:
+        assert expect_space is self.index_space, "read in another index space"
+        self.by_index_calls.append(int(index))
+        position = int(index) + 1
+        return CpraVariantRecord(
+            variant_index=int(index), chromosome="1", position=position, ref="A", alt="C",
+            cpra=f"1:{position}:A:C", rsid=None,
+        )
+
+
+class _CpraStore:
+    """A 0.4.0 Store whose top hit and draws all resolve through `_CpraAxis`."""
+
+    def __init__(self, n_variants: int, n_analyses: int) -> None:
+        self._variant_axis = _CpraAxis(n_variants)
+        self._analyses = {i: {"analysis_id": f"A{i}"} for i in range(n_analyses)}
+
+    def analyses_table(self) -> dict[int, dict[str, Any]]:
+        return self._analyses
+
+    def top_hits(self, **_filters: Any) -> dict[str, np.ndarray]:
+        return {
+            "analysis_index": np.array([0, 0, 1], dtype="int32"),
+            "variant_index": np.array([7, 41, 9], dtype="int32"),
+            "z": np.array([6.0, -9.5, 20.0], dtype="float32"),
+        }
+
+    def close(self) -> None:
+        pass
+
+
+def test_the_selection_names_a_0_4_0_store_s_variants_by_cpra(monkeypatch):
+    # A 0.4.0 record has no `alid` (spec §4.0); every draw and the derived PheWAS
+    # variant must use the row's own key, or the harness cannot run on any 0.4.0 Store.
+    store = _CpraStore(n_variants=1000, n_analyses=200)
+    axis = store._variant_axis
+    assert not hasattr(axis.by_index(0, expect_space=axis.index_space), "alid")
+    monkeypatch.setattr(_query_shapes, "open_benchmark_store", lambda path: (store, None))
+
+    selection = benchmark_store_comparison._resolve_selection(
+        benchmark_store_comparison.StoreSpec("cpra", Path("unused")), exposure="A0",
+    )
+
+    assert selection["phewas_alid"] == "1:42:A:C", "the exposure's strongest hit, |z| 9.5"
+    assert len(selection["random_alids"]) == _query_shapes.RANDOM_AXIS_SIZE
+    assert all(alid.endswith(":A:C") for alid in selection["random_alids"])
+    assert _query_shapes.regional_alids(axis, ("1", 1, 3)) == ["1:1:A:C", "1:2:A:C", "1:3:A:C"]
+    assert len(_query_shapes.resolve_dense_alids(axis, 1000)) == _query_shapes.RANDOM_AXIS_SIZE
+    # With no row reader to ask, the probe falls back to the last sampled variant.
+    assert _query_shapes.probe_variant_alid(SimpleNamespace(_variant_axis=axis)) == "1:1000:A:C"

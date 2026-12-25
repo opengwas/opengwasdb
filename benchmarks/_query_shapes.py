@@ -29,6 +29,7 @@ from benchmarks import _hm3
 from benchmarks._rss import sample_query
 from opengwasdb.query import query_store
 from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.validation.rules.variants import identity
 
 # The random-lookup shapes keep their historical sizes and seed. The committed
 # OGS-00009 and OGS-00016 artifacts were measured with `default_rng(0)` drawing
@@ -53,7 +54,11 @@ def resolve_axis_selections(
     n_variants: int,
     n_analyses: int,
 ) -> tuple[list[str], list[str]]:
-    """The random-lookup variant ALIDs and Analysis ids the shapes query.
+    """The random-lookup variant keys and Analysis ids the shapes query.
+
+    A variant's key is its `identity`: its CPRA on a 0.4.0 Store, its ALID on
+    an earlier one. The selection's `*_alid*` names predate 0.4.0 and are kept,
+    so recorded selections and the release report's anchors still read.
 
     Draw order is part of the measurement: variants first, then Analyses, from
     one `default_rng(0)`. Callers pass the axis sizes explicitly rather than
@@ -62,7 +67,7 @@ def resolve_axis_selections(
     """
     rng = np.random.default_rng(0)
     random_alids = [
-        record.alid
+        identity(record)
         for record in (
             axis.by_index(int(v), expect_space=axis.index_space)
             for v in rng.choice(n_variants, size=RANDOM_AXIS_SIZE, replace=False)
@@ -98,10 +103,10 @@ def strongest_hit_window(
 
 
 def regional_alids(axis: Any, region: tuple[str, int, int]) -> list[str]:
-    """The ALIDs of one chromosome window, in axis order."""
+    """The variant keys (`identity`) of one chromosome window, in axis order."""
     rows = axis.range_indices(*region)
     return [
-        record.alid
+        identity(record)
         for record in (axis.by_index(int(row), expect_space=axis.index_space) for row in rows)
         if record is not None
     ]
@@ -118,7 +123,7 @@ def resolve_dense_alids(dense_axis: Any, n_dense_variants: int) -> list[str]:
     """
     rng = np.random.default_rng(0)
     return [
-        record.alid
+        identity(record)
         for record in (
             dense_axis.by_index(int(v), expect_space=dense_axis.index_space)
             for v in rng.choice(n_dense_variants, size=RANDOM_AXIS_SIZE, replace=False)
@@ -369,7 +374,7 @@ def open_benchmark_store(store: Path) -> tuple[Any, StoreManifest]:
 def probe_variant_alid(
     query: Any, *, off_panel: bool | None = None, samples: int = 2000
 ) -> str | None:
-    """An ALID of a variant the store holds rows for, found in bounded time.
+    """The key (`identity`) of a variant the store holds rows for, found in bounded time.
 
     Deliberately *not* `query.variants_table()`: on OGS-00011's shared axis that
     materialises a ~164,000,000-record dict and is a memory bomb (#252 step 5).
@@ -391,14 +396,14 @@ def probe_variant_alid(
     if off_panel is False and candidates:
         # An on-panel variant: the Dense Component holds its rows, the Overflow
         # index does not, so the row probe below would find nothing and wander.
-        return str(axis.by_index(candidates[0], expect_space=axis.index_space).alid)
+        return identity(axis.by_index(candidates[0], expect_space=axis.index_space))
     reader = getattr(query, "_by_variant", None)
     if reader is not None:
         for index in candidates:
             start, end = reader.rows_for_variant(index, expect_space=reader.index_space)
             if end > start:
-                return str(axis.by_index(index, expect_space=axis.index_space).alid)
-    return str(axis.by_index(candidates[-1], expect_space=axis.index_space).alid)
+                return identity(axis.by_index(index, expect_space=axis.index_space))
+    return identity(axis.by_index(candidates[-1], expect_space=axis.index_space))
 
 
 def start_benchmark(

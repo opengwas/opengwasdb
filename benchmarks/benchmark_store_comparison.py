@@ -72,6 +72,7 @@ from benchmarks._quiet import wait_for_quiet as _wait_for_quiet
 from benchmarks._rss import run_probe
 from opengwasdb.store import query_digests
 from opengwasdb.store.query_digests import digest_array as digest_array
+from opengwasdb.validation.rules.variants import identity
 
 # Selection anchors, matching the OGS-00009 report (benchmark_ukbb_dense.py):
 # the statin-use exposure Analysis, the chr19 APOE/APOC region, and the seeded
@@ -339,7 +340,7 @@ def _resolve_selection(
                 raise SystemExit(
                     f"{spec.path}: top-hit variant index {strongest} does not resolve"
                 )
-            record_alid = record.alid
+            record_alid = identity(record)
         random_alids, random_analyses = _query_shapes.resolve_axis_selections(
             q._variant_axis,
             analyses,
@@ -1113,9 +1114,10 @@ def _parser() -> argparse.ArgumentParser:
         "--phewas-alid",
         action=_AnchorAction,
         default=DEFAULT_PHEWAS_ALID,
-        metavar="ALID",
-        help="pin the PheWAS variant instead of deriving it from the exposure's "
-        "strongest genome-wide top hit",
+        metavar="VARIANT",
+        help="pin the PheWAS variant (its CPRA on a 0.4.0 Store, its ALID on an "
+        "earlier one) instead of deriving it from the exposure's strongest "
+        "genome-wide top hit",
     )
     ap.add_argument(
         "--region",
