@@ -47,7 +47,6 @@ from opengwasdb.ld.build.panukb_source import (
 )
 from opengwasdb.ld.format import cpra_panel as fmt
 
-
 #: Seconds to wait for a connection to the bucket. Some connects hang even to an address that has
 #: answered; one that succeeds takes well under a second, and a build makes thousands.
 _CONNECT_TIMEOUT = 4.0
