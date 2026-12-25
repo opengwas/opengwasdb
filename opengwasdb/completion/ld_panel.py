@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -38,7 +39,8 @@ from dataclasses import dataclass, field
 from decimal import Context, Decimal, localcontext
 from errno import EINVAL
 from functools import lru_cache
-from io import BytesIO
+from gzip import GzipFile
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from typing import Any, BinaryIO, Final, Literal, Protocol, TypeVar
 from zipfile import BadZipFile
@@ -2142,18 +2144,70 @@ def _load_from_ld_matrix(block: LDBlock, thresh: float) -> tuple[np.ndarray, np.
             f"Block {block.block_id} has neither a readable eigendecomposition nor "
             f"an LD matrix to derive one from"
         )
-    import pandas as pd
     try:
         with (
             panel_input_io(block.ld_path),
             open(block.ld_path, "rb", opener=panel_file_opener) as handle,
         ):
-            compression = "gzip" if block.ld_path.suffix == ".gz" else None
-            full = pd.read_csv(
-                handle, header=None, delimiter="\t", compression=compression,
-            ).values.astype(np.float64)
+            full = _read_ld_matrix(handle, gzipped=block.ld_path.suffix == ".gz")
     except (PanelInputChanged, PanelInputUnavailable):
         raise
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Cannot load LD matrix {block.ld_path}: {exc}") from exc
     return ld_pca(full, thresh)
+
+
+def _read_ld_matrix(handle: BinaryIO, *, gzipped: bool) -> np.ndarray:
+    """A block's LD matrix, each cell parsed as Python's `float` parses it (#579).
+
+    `read_csv` with `float_precision="round_trip"` defines the read, under every pandas: the
+    default parser before pandas 3.1 is off by up to thousands of ULP, enough to change how
+    many components a block keeps. Before 3.1, though, "round_trip" parses at half the speed
+    of that default, so there `np.loadtxt`, which is exact and faster, reads a well-formed
+    matrix first (`_loadtxt_matrix`); from 3.1 `read_csv` is the faster exact read and reads
+    every matrix. Anything `np.loadtxt` would not read as `read_csv` does -- an empty file, a
+    blank or `NA` cell, a ragged row, a non-numeric cell, a non-finite value, a `-0` that an
+    integer column reads as `0` -- is read by `read_csv`, which gives the matrix or the error
+    it always gave.
+    """
+    import pandas as pd
+
+    if _loadtxt_reads_faster(pd.__version__):
+        full = _loadtxt_matrix(handle, gzipped=gzipped)
+        if full is not None:
+            return full
+        handle.seek(0)
+    matrix: np.ndarray = pd.read_csv(
+        handle, header=None, delimiter="\t", compression="gzip" if gzipped else None,
+        float_precision="round_trip",
+    ).values.astype(np.float64)
+    return matrix
+
+
+def _loadtxt_reads_faster(pandas_version: str) -> bool:
+    """Whether `np.loadtxt` reads a matrix faster than `read_csv`'s exact parser: before
+    pandas 3.1 (on a real 3,525-square UKB block, 1.6 s against 3.3 s; from 3.1, 1.8 s
+    against 1.4 s)."""
+    major, minor = (int(part) for part in re.findall(r"\d+", pandas_version)[:2])
+    return (major, minor) < (3, 1)
+
+
+def _loadtxt_matrix(handle: BinaryIO, *, gzipped: bool) -> np.ndarray | None:
+    """`_read_ld_matrix`'s fast read, or None for a file it does not read as `read_csv`
+    would."""
+    stream = GzipFile(fileobj=handle, mode="rb") if gzipped else handle
+    text = TextIOWrapper(stream, encoding="ascii")
+    try:
+        if not text.readline().strip():
+            return None
+        text.seek(0)
+        full: np.ndarray = np.loadtxt(
+            text, delimiter="\t", comments=None, dtype=np.float64, ndmin=2
+        )
+    except ValueError:  # a cell, row or byte `loadtxt` refuses; UnicodeDecodeError too
+        return None
+    finally:
+        text.detach()
+    if not np.isfinite(full).all() or bool((full == 0.0)[np.signbit(full)].any()):
+        return None
+    return full

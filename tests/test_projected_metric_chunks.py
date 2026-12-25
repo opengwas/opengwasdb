@@ -22,6 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from pandas_categories import infer_categories
 
 from opengwasdb.readers.gwas_ssf import _METRICS_COLUMNS as _SSF_COLUMNS
 from opengwasdb.readers.gwas_ssf import MAIN_COLUMNS_REFERENCE
@@ -98,6 +99,37 @@ def test_duplicate_projected_column_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="appears 2 times"):
         list(stream_projected_metric_chunks(path, _METRICS_COLUMNS))
+
+
+# --- a column pandas 3.1 would type (GH#56044) ---
+
+#: Every chromosome and harmoniser code a number, spelt several ways only the text
+#: tells apart: `01` names no chromosome, ` 1` is chromosome 1 and `1.0` a contig
+#: of its own, and an indel is placed only where its code is 10 or 11.
+_NUMERIC_ROWS = [
+    [chromosome, str(100 * i), alt, ref, "0.1", "0.05", "0.2", code]
+    for i, (chromosome, alt, ref, code) in enumerate([
+        ("1", "G", "A", "10"), ("01", "G", "A", "10"), ("1.0", "G", "A", "11"),
+        (" 1", "G", "A", "5"), ("23", "G", "A", "10"), ("2", "AT", "A", "10"),
+        ("2", "AT", "A", "5"), ("1", "C", "T", "11"),
+    ], start=1)
+]
+
+
+@pytest.mark.parametrize("chunk_rows", [1, 3, 1_000_000])
+def test_numbers_spelt_as_text_parity_whatever_pandas_infers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunk_rows: int
+) -> None:
+    """With pandas reading a category as pandas 3.1 does, the blocked projection
+    still judges each cell as the source spells it, as the row-wise one does."""
+    path = _write(tmp_path / "numeric.tsv.gz", [*_HEADER, "hm_code"], _NUMERIC_ROWS)
+    reference = _row_wise(path)
+    alids = [row[0] for row in reference]
+    assert alids == ["1:100:A:G", "1.0:300:A:G", "1:400:A:G", "X:500:A:G", "2:600:A:AT",
+                     "1:800:C:T"], "the fixture no longer holds what it is named for"
+    asked = infer_categories(monkeypatch)
+    assert _blocked(path, chunk_rows) == reference
+    assert asked == [], "a chunk read a column as pandas' category, whose type pandas infers"
 
 
 # --- z-score derivation parity (issue #215) ---

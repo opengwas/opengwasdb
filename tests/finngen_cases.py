@@ -143,6 +143,10 @@ def _hash_chrom_wins(_text: str, associations: Sequence[object], _tally: object)
     return bool(associations) and all(a.chromosome != "7" for a in associations)
 
 
+def _chromosomes(*labels: str) -> Holds:
+    return lambda _text, associations, _tally: {a.chromosome for a in associations} == set(labels)
+
+
 def _every(*checks: Holds) -> Holds:
     return lambda text, associations, tally: all(
         check(text, associations, tally) for check in checks
@@ -219,6 +223,13 @@ _CHROMOSOMES = [
     {"chrom": "M"}, {"chrom": "0"}, {"chrom": "25"}, {"chrom": "NA"}, {"chrom": ""},
     {"chrom": "foo"}, {"chrom": "chr1"}, {"chrom": " 2 "}, {"chrom": "."}, {"chrom": "Y"},
     {"chrom": "99"},
+]
+
+#: Every chromosome a number, spelt several ways only the text tells apart: pandas
+#: 3.1 would read the column as numbers and merge them (GH#56044).
+_NUMERIC_CHROMOSOMES = [
+    {"chrom": "1"}, {"chrom": "01"}, {"chrom": "1.0"}, {"chrom": " 2 "}, {"chrom": "+1"},
+    {"chrom": "23"}, {"chrom": "2"}, {"chrom": "1"},
 ]
 
 _POSITIONS = _source(
@@ -316,6 +327,11 @@ CASES: list[Case] = [
             header=HEADER + "\tchrom",
         ),
         _hash_chrom_wins,
+    ),
+    Case(
+        "chromosomes-numeric",
+        _source(*_positions(100, _NUMERIC_CHROMOSOMES)),
+        _every(_has("\n01\t"), _has("\n1.0\t"), _chromosomes("1", "1.0", "+1", "2", "X")),
     ),
     Case("positions", _POSITIONS, _dropped_silently),
     Case("huge-position", _HUGE, _huge),

@@ -158,6 +158,55 @@ jobs:
             --fixture "$GITHUB_WORKSPACE/docs/examples/tiny" \
             --version "$version"
 
+      # The reader regressions, against the wheel and the pandas it resolved (#579). The
+      # locked `checks` job only emulates what a newer pandas does to a read (pandas 3.1
+      # types a "category" column's values); here it really happens. pytest is added
+      # after `pip check` and must change none of the wheel's packages. The tests are
+      # copied out of the checkout and run from the copy, without `-I` because its
+      # conftest imports `tests.*` from the working directory; the run then refuses an
+      # `opengwasdb` the tests imported from anywhere but this environment. About 15 s.
+      - name: The reader regressions against the installed wheel
+        run: |
+          venv="$RUNNER_TEMP/venv"
+          "$venv/bin/python" -m pip freeze --all | sort > "$RUNNER_TEMP/wheel.txt"
+          "$venv/bin/python" -m pip install "pytest>=8"
+          "$venv/bin/python" -m pip freeze --all | sort > "$RUNNER_TEMP/with-pytest.txt"
+          changed=$(comm -23 "$RUNNER_TEMP/wheel.txt" "$RUNNER_TEMP/with-pytest.txt")
+          if [ -n "$changed" ]; then
+            echo "installing pytest changed the wheel's packages: $changed"
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/regressions"
+          cp -r "$GITHUB_WORKSPACE/tests" "$RUNNER_TEMP/regressions/tests"
+          cd "$RUNNER_TEMP/regressions"
+          "$venv/bin/python" - -p no:cacheprovider -q \
+            tests/test_gwas_ssf_batches.py \
+            tests/test_finngen_batches.py \
+            tests/test_projected_metric_chunks.py \
+            tests/test_readers.py::test_gwas_ssf_reader_rejects_an_unsigned_z_score_column \
+            tests/test_readers.py::test_gwas_ssf_reader_reads_a_z_score_sign_as_python_does \
+            <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import pytest
+
+          code = pytest.main(sys.argv[1:])
+          module = sys.modules.get("opengwasdb")
+          if module is None or module.__file__ is None:
+              sys.exit("the tests imported no opengwasdb")
+          where = Path(module.__file__).resolve()
+          venv = Path(sys.prefix).resolve()
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          if not where.is_relative_to(venv) or where.is_relative_to(workspace):
+              sys.exit(f"the tests imported opengwasdb from {where}, not the wheel in {venv}")
+          import pandas
+
+          print(f"opengwasdb {module.__version__} from {where}; pandas {pandas.__version__}")
+          sys.exit(code)
+          PY
+
   changelog:
     name: changelog fragment
     runs-on: ubuntu-latest

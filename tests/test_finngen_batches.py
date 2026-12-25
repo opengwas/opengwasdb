@@ -30,6 +30,7 @@ from batch_fixtures import (
 )
 from finngen_cases import CASES, GOLDEN, _row
 from liftover_fixtures import ALT_LIFTED_ROW, PRIMARY_LIFTED_ROW
+from pandas_categories import infer_categories
 from ssf_cases import implied_p
 
 import opengwasdb.readers.columnar as columnar
@@ -186,6 +187,18 @@ def _batched(path: Path) -> Read:
 # ── the cases hold, and the per-row reader is the one it was ─────────────────
 
 
+def test_each_case_holds_what_it_is_named_for(tmp_path: Path) -> None:
+    for case in CASES:
+        tally = StreamTally()
+        try:
+            associations = list(FinnGenR13Reader(case.write(tmp_path)).stream_associations(tally))
+        except Exception:
+            assert case.refuses, case.name
+            continue
+        assert not case.refuses, case.name
+        assert case.holds(case.text, associations, tally), case.name
+
+
 def test_the_golden_names_every_case() -> None:
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     assert sorted(golden) == sorted(case.name for case in CASES)
@@ -208,25 +221,32 @@ def test_the_per_row_reader_reads_each_case_as_it_did_before_the_batches(
 # ── the batches are the associations ─────────────────────────────────────────
 
 #: The cases whose identity reads a path no other case does, one byte a block so a
-#: line is split across blocks; and the generated source in 4 KiB blocks, about
-#: 200 of them, each parsed as columns with a line carried over.
+#: line is split across blocks; the generated source in 4 KiB blocks, about
+#: 200 of them, each parsed as columns with a line carried over; and every source
+#: with pandas inferring each category's type, as pandas 3.1 does (`pandas_categories`).
 READS = [
-    pytest.param("case empty", 1, id="case empty-1B"),
-    pytest.param("case huge-position", 1, id="case huge-position-1B"),
-    pytest.param("case no-trailing-newline", 1, id="case no-trailing-newline-1B"),
-    pytest.param("generated", 1 << 12, id="generated-4KiB"),
+    pytest.param("case empty", 1, False, id="case empty-1B"),
+    pytest.param("case huge-position", 1, False, id="case huge-position-1B"),
+    pytest.param("case no-trailing-newline", 1, False, id="case no-trailing-newline-1B"),
+    pytest.param("generated", 1 << 12, False, id="generated-4KiB"),
+] + [
+    pytest.param(source, None, True, id=f"{source}-pandas-3.1-categories")
+    for source in SOURCES
 ]
 
 
-@pytest.mark.parametrize(("source", "block"), READS)
+@pytest.mark.parametrize(("source", "block", "infer"), READS)
 def test_the_batches_are_the_per_row_associations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, block: int | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, block: int | None,
+    infer: bool,
 ) -> None:
     if block is not None:
         monkeypatch.setattr(columnar, "BLOCK_BYTES", block)
+    asked = infer_categories(monkeypatch) if infer else []
     path = SOURCES[source](tmp_path)
     per_row, batched = _per_row(path), _batched(path)
     assert per_row == batched
+    assert asked == [], "a block read a column as pandas' category, whose type pandas infers"
 
 
 _CASES = {case.name: case for case in CASES}

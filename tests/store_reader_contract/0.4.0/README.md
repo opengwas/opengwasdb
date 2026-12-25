@@ -174,21 +174,16 @@ insertions and the deletion. The completion panel is generated from them as the 
 composite is (#539): the autosomes' blocks from the LD Store, X's and MT's from the
 Genotype Store.
 
-**A reader places the Genotype Store before opening it.** It pins each input in
-`ld/genotypes/` by its path relative to the store, its size, its SHA-256 and its mtime,
-and refuses one whose mtime differs; git keeps no mtime. So copy `ld/` and give every file
-of `genotypes/` the recorded mtime, `1765000000000000000` ns (2025-12-06T05:46:40Z), as
-`tests/ld/genotype_fixture.py` does for the Test Panel's committed store:
-
-```python
-for path in (ld / "genotypes").iterdir():
-    os.utime(path, ns=(1_765_000_000_000_000_000,) * 2)
-```
+The Genotype Store pins each input in `ld/genotypes/` by its path relative to the store, its
+size, its SHA-256 and its mtime. An open compares the size and not the mtime, which git does not
+keep (opengwas/ogquery#63, from ogquery 0.23.2), so it opens as checked out. An earlier ogquery
+refuses it until every file of `genotypes/` is given the recorded mtime,
+`1765000000000000000` ns.
 
 Each store's root record has its build's time, duration, memory and software versions
 re-stamped (`pin_build_record`: `2026-11-24T00:00:00Z`, `store-reader-contract`) before
 any release is clumped against it, so the hash the Clumps record is the committed
-record's. `opengwasdb ld validate` passes both, placed.
+record's. `opengwasdb ld validate` passes both.
 
 The releases themselves are built as by software of version `store-reader-contract`
 (`../generate.py`, `pinned_version`): the completion panel's provenance names the software

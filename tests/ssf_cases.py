@@ -146,6 +146,19 @@ def _cases() -> list[Case]:
         text(MAIN, [row(chrom=c, pos=str(100 + i)) for i, c in enumerate(_CHROMOSOMES)]),
         lambda r: r.refused is None and 8 < r.associations < len(_CHROMOSOMES) and r.faults >= 1,
     ))
+    # A column pandas 3.1 would read as numbers (GH#56044): every chromosome and
+    # harmoniser code a number, spelt several ways, which only the text tells apart.
+    cases.append(_case(
+        "chromosomes and codes spelt as numbers",
+        text(MAIN, [row(chrom=c, pos=str(100 * i), hm=h) for i, (c, h) in enumerate(
+            [("1", "10"), ("01", "10"), ("1.0", "11"), (" 1", "10"), ("+1", "11"),
+             ("2", "5"), ("23", "10"), ("1", "11")], start=1)]
+            + [row(chrom="2", pos="900", effect="AT", other="A", hm="10"),
+               row(chrom="2", pos="1000", effect="AT", other="A", hm="5")]),
+        lambda r: (
+            r.refused is None and r.associations == 8 and r.faults == 1 and r.kept_by_code == 1
+        ),
+    ))
     # Effect sources.
     odds = [
         ["1", "100", "G", "A", "0.2", "1.5", "0.05", "0.01"],

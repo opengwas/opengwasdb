@@ -1127,16 +1127,18 @@ def _frame(
     missing = {at: columnar.MISSING_TOKENS for at in index.values() if at is not None}
     if index["score"] is not None:
         missing[index["score"]] = list(columnar.MISSING_SCORES)
-    return pd.read_csv(
+    text = (*categories, *([hm] if hm is not None else []))
+    frame = pd.read_csv(
         io.BytesIO(lines),
         names=range(len(plan.names)),
         usecols=sorted({*reads.values()}),
-        dtype={at: "category" for at in (*categories, *([hm] if hm is not None else []))},
+        dtype=dict.fromkeys(text, columnar.TEXT),
         na_values=missing,
         # `float()` is correctly rounded and pandas' default converter is not.
         float_precision="round_trip",
         **columnar.PANDAS,
     )
+    return columnar.categorical(frame, text)
 
 
 def _declared(frame: pd.DataFrame, hm: int | None, declaration: DeclaredReference) -> np.ndarray:
@@ -1162,7 +1164,7 @@ def _by_code(
     if hm is None:
         return np.zeros(rows, dtype=bool)
     column = frame[hm]
-    categories = column.cat.categories.to_numpy(dtype=object)
+    categories = columnar.spellings(column)
     answers = np.array([test(cell) for cell in categories.tolist()], dtype=bool)
     codes = column.cat.codes.to_numpy()
     return np.zeros(rows, dtype=bool) if not len(answers) else answers[codes]
