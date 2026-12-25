@@ -4165,6 +4165,13 @@ MUST refuse panels of different ancestries, Byte Genomes, MAC floors, stored var
 for one kind of source. It MUST publish the joined panel only once the gate has opened it.
 `rules.joined_from` records each input's path, its manifest's SHA-256 and its chromosomes.
 
+*Added with #516 (ADR 0121).* An autosomal block MAY instead come from Pan-UKB's published
+covariance matrix (`opengwasdb ld panukb-panel`; source kind `panukb_matrix`), its r the covariance
+over the root of its two variances, not rounded and with no pair filled, so it records no
+`quantisation`. The generator MUST refuse a block holding a pair the release did not measure, which
+it stores as 0 or not at all. A row past the release's 10 Mb band of the rest of its block MUST be
+dropped. A row's MAC is min(f, 1 − f)·2n of its published ALT frequency.
+
 ## 14. Reference completion method requirements
 
 The Reference Completion Method MUST record:

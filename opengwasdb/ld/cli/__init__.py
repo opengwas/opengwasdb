@@ -1,5 +1,5 @@
 """The `opengwasdb ld` commands: `build`, `import`, `validate`, `info`, `derive-partners`, `panel`,
-`panel-join`, `convert` and `mt-calls` (layer 3).
+`panel-join`, `panukb-panel`, `convert` and `mt-calls` (layer 3).
 
 A thin shell over the public functions, so a job and a person run exactly what a caller of the
 package runs: `build` (ogld#5), `validate` and `info` (ogld#4), `derive-partners` (ogld#69), and
@@ -614,6 +614,49 @@ def _panel_input(given: str) -> PanelInput:
     if named and not chromosomes:
         raise InputError(f"--panel {given}: names no chromosome after `=`")
     return PanelInput(Path(path), chromosomes)
+
+
+@ld_app.command("panukb-panel")
+@_exits("panukb-panel")
+def panukb_panel_command(
+    out: Annotated[Path, typer.Argument(help="the panel root; OUT/ANCESTRY must not exist")],
+    *,
+    ancestry: Annotated[str, typer.Option(help="a Pan-UKB ancestry: AFR, AMR, CSA, EAS, MID")],
+    blocks: Annotated[
+        list[Path],
+        typer.Option(help="a regions file (`chr start end`, optionally `ancestry`); repeat"),
+    ],
+    chain: Annotated[Path, typer.Option(help="the GRCh37 to GRCh38 chain")],
+    byte_genome: _ByteGenome,
+    work: Annotated[
+        Path,
+        typer.Option(help="holds the build until it is done; run again with it to resume"),
+    ],
+    chromosomes: Annotated[
+        list[str] | None,
+        typer.Option("--chromosome", metavar="CHROM", help="only these; repeat; all by default"),
+    ] = None,
+    jobs: Annotated[int, typer.Option(help="blocks decomposed at once", **_THREADS)] = 1,
+    threads: Annotated[int, typer.Option(help="BLAS threads for each block", **_THREADS)] = 4,
+    lift_processes: Annotated[int, typer.Option(help="variant lifts at once", **_THREADS)] = 8,
+    download_workers: Annotated[int, typer.Option(help="downloads at once", **_THREADS)] = 8,
+) -> int:
+    """Generate a completion panel of an ancestry's autosomes from Pan-UKB's published LD matrix
+    (ADR 0121), a chromosome at a time, each one's downloads deleted once it is made.
+
+    X, Y and MT come from another panel (`panel-join`). Prints what `panel` prints."""
+    from opengwasdb.ld.build.cpra_panel import Jobs
+    from opengwasdb.ld.build.panukb_panel import BlockSet, Resources, build_panukb_panel
+    from opengwasdb.ld.build.panukb_source import Reference
+
+    spans, regions = _panel_regions(blocks, ancestry, chromosomes)
+    made = build_panukb_panel(
+        BlockSet(spans, regions), out, ancestry=ancestry,
+        reference=Reference(chain, byte_genome), work=work,
+        resources=Resources(Jobs(jobs, threads), lift_processes, download_workers),
+    )
+    _print_panel(made, out / ancestry)
+    return 0
 
 
 def _print_panel(made: GeneratedPanel, panel: Path) -> None:

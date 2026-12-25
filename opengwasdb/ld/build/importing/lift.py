@@ -285,8 +285,27 @@ def lift_variants(
     Every member of a CPRA collision is dropped, as in opengwas/ogld#89's measured prototype."""
     if not rows or len({row.chrom for row in rows}) != 1:
         raise ValueError("liftover needs one nonempty chromosome")
-    lift = _Lift.of(optional_module("pyliftover").LiftOver(str(chain)))
-    kept, losses = _targets(rows, lift, genome)
+    return lifted_table(*RowLift(chain, genome).project(rows))
+
+
+class RowLift:
+    """A chain and a genome opened once, projecting a chromosome's rows a piece at a time (a
+    worker process each); `lifted_table` makes the pieces one table."""
+
+    def __init__(self, chain: Path, genome: ReferenceSequence) -> None:
+        self._lift = _Lift.of(optional_module("pyliftover").LiftOver(str(chain)))
+        self._genome = genome
+
+    def project(self, rows: list[SourceVariant]) -> tuple[list[LiftedVariant], Counter[str]]:
+        """Each row's place on GRCh38, and the losses by reason; collisions are not yet found."""
+        return _targets(rows, self._lift, self._genome)
+
+
+def lifted_table(
+    kept: list[LiftedVariant], losses: Counter[str]
+) -> tuple[Lifted, dict[str, int]]:
+    """One chromosome's projected rows as a table in CPRA order. Every member of a CPRA collision
+    is dropped and counted, so `kept` must be the whole chromosome's: two pieces can collide."""
     unique, collisions = _without_collisions(kept)
     losses[COLLISION] = collisions
     unique.sort(key=lambda row: alid_sort_key(row.cpra))
