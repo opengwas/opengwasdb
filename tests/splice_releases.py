@@ -210,9 +210,10 @@ def build_published(
             observed, release, PanelSource(completion_panel(root / "ld_panel"), ancestry="EUR"),
             CompletionOptions(min_cor=0.0, release_id="splice-rel"),
         )
-    build_dense_rho(release, window_bp=RHO_WINDOW_BP, min_nulls=RHO_MIN_NULLS)
+    build_dense_rho(release, window_bp=RHO_WINDOW_BP, min_nulls=RHO_MIN_NULLS, n_workers=1)
     build_indexed_subset(
-        release, SUBSET, subset_list(root), reference_assembly="GRCh38", overflow_only="skip"
+        release, SUBSET, subset_list(root), reference_assembly="GRCh38", overflow_only="skip",
+        n_workers=1,
     )
     clump_store(release, {"EUR": LD_STORE})
     return release

@@ -31,7 +31,7 @@ def test_the_fingerprint_is_stable_and_sees_a_post_addition(
     shutil.rmtree(copy / "dense" / "data.zarr" / "rho")
     without = release_fingerprint(copy)
     assert without != before
-    build_dense_rho(copy, window_bp=RHO_WINDOW_BP * 10, min_nulls=RHO_MIN_NULLS)
+    build_dense_rho(copy, window_bp=RHO_WINDOW_BP * 10, min_nulls=RHO_MIN_NULLS, n_workers=1)
     assert release_fingerprint(copy) not in (before, without)
 
 

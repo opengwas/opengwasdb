@@ -3166,6 +3166,20 @@ imputed cell substitutes that panel frequency through the same codec the primary
 plane uses, so an imputed cell reads the panel's value and an observed cell whose
 source reported none stays absent (ADR 0037 §4).
 
+**The build** (`build-indexed-subset`, #599) runs on every CPU the process may use unless
+`--n-workers N` says otherwise, each pool capped by a quarter of available memory; what
+it writes does not depend on the count. The planes are copied a unit a worker: one output
+shard of subset variants (an output chunk on a 0.1.0 release) by a tile of Analyses that
+is a whole number of the primary plane's inner chunks along the Analysis axis, never
+fewer than one, so each primary inner chunk the subset's rows touch is read once.
+`--band-cells` bounds a unit at `max(band_cells, physical write unit x primary inner
+chunk width)` cells. Each side table is read a window of `EXCEPTION_TABLE_WINDOW`
+entries a worker; each worker re-keys its window and sorts it by key, stably, and spills
+it beside the staged group. The parent then merges the runs a range of keys at a time,
+each range holding at most one window's entries, and streams them into the table's one
+shard, a compressed inner chunk at a time. The parent's share is bounded whatever the
+subset's size, and the table is the one a whole-table re-key gives.
+
 ### Attributes
 
 A published group self-describes; validation rejects a group missing any of
@@ -4881,6 +4895,12 @@ empty, as a Dense release's do. A Dense Component's Rho group whose record is ab
 malformed is refused by the reader, and fails `rho.overflow_only`, which also fails a
 record that is not exactly the set the association scan finds.
 
+`build-dense-rho` reads the grid in one banded pass and estimates the pairs on every CPU
+the process may use unless `--n-workers N` says otherwise (#599), each pool capped by a
+quarter of available memory beside what its parent holds: the per-pair MLE's batches,
+their results and the joined estimates are counted in the parent's share. The matrix
+does not depend on the count.
+
 Detailed Reference Completion Quality is not joined onto every imputed association by default. Query APIs MAY expose it when requested.
 
 ### Variant-only reads (issue #484)
@@ -5612,7 +5632,10 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   added columns together, its exception tables re-keyed band by band and streamed into
   their one shard), the Overflow surgery's windows of whole output shards, the spliced
   axis's dbSNP lookup and its Variant Table's BGZF blocks (deflated on threads, the bytes
-  htslib writes), both tiers' top-hit scans, the Dense cell proof's one pass over SOURCE's, the Increment's and
+  htslib writes), both tiers' top-hit scans, an add's Rho pairs (the banded read of the
+  spliced grid at the matrix's thinned rows and the per-pair MLE, in the surgery and again
+  in the proof), each Indexed Variant Subset's rebuild (its plane copy and side-table
+  re-key, §10b), the Dense cell proof's one pass over SOURCE's, the Increment's and
   the spliced grids, the Overflow cell proof's windows of whole chunks of the spliced
   rows (each chunk of each Overflow plane of SOURCE, the Increment and the spliced
   release read at most once, and only SOURCE's chunks its kept segments touch: on

@@ -110,7 +110,7 @@ def test_build_dense_rho_thins_from_the_position_sidecar(rho_store_path, monkeyp
 
     monkeypatch.setattr(axis_type, "records", built)
     monkeypatch.setattr(axis_type, "all", built)
-    build_dense_rho(rho_store_path, window_bp=window_bp, z_thresh=1.0, min_nulls=5)
+    build_dense_rho(rho_store_path, window_bp=window_bp, z_thresh=1.0, min_nulls=5, n_workers=1)
     thinned = open_store(rho_store_path).arrays(mode="r")["rho"]["variant_index"][:]
     assert np.asarray(thinned).tolist() == expected.tolist()
 
@@ -190,7 +190,8 @@ def test_parallel_build_matches_serial_build(rho_store_path, tmp_path, monkeypat
     on three workers, and neither `se` nor `eaf` is read. The final review: the driver
     decoded Z, SE and EAF at the thinned rows, then scanned again for the Analyses they did
     not show. The per-pair MLE forks the workers memory holds (`pool_workers`), never
-    every one asked for: `build-dense-rho` asks for every usable CPU (#599 post)."""
+    every one asked for: `build-dense-rho` asks for every usable CPU (#599 post), counting
+    the parent's buffers beside what it holds when the pool starts."""
     from store_reads import reads_in_every_process
 
     from opengwasdb.build import ordered_pool
@@ -212,7 +213,10 @@ def test_parallel_build_matches_serial_build(rho_store_path, tmp_path, monkeypat
     sized: dict[str, int] = {}
     forked: list[int] = []
 
+    parents: dict[str, int | None] = {}
+
     def capped(requested: int, unit_bytes: int, *, what: str, **kwargs: Any) -> int:
+        parents[what] = kwargs.get("parent_bytes")
         sized[what] = memory.pool_workers(requested, unit_bytes, what=what, **kwargs)
         sized[what] = min(sized[what], 2)  # memory that holds two of the three
         return sized[what]
@@ -222,12 +226,17 @@ def test_parallel_build_matches_serial_build(rho_store_path, tmp_path, monkeypat
         return ordered_pool.single_threaded_fork_pool(n_workers)
 
     monkeypatch.setattr(rho_module, "pool_workers", capped, raising=False)
+    # The parent's resident set, fixed, so what the MLE adds to it is seen exactly.
+    monkeypatch.setattr(rho_module, "resident_bytes", lambda: 2**30, raising=False)
     monkeypatch.setattr(rho_module, "single_threaded_fork_pool", pool)
     with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
         build_dense_rho(parallel_path, z_thresh=1.0, n_workers=3, **options)
     if fixture == "four-analyses":  # six pairs; the residual fixture's one is run here
         assert sized.get("the Rho Matrix's per-pair MLE") == 2, sized
         assert forked == [2], forked
+        # The parent's batches pickled, results and their join, 48 bytes a pair beside
+        # its resident set, are in its budget (#599 workers review: 294 MiB on OGS-00011).
+        assert parents["the Rho Matrix's per-pair MLE"] == 2**30 + 48 * 6, parents
 
     serial_group = open_store(store).arrays(mode="r")["rho"]
     parallel_group = open_store(parallel_path).arrays(mode="r")["rho"]

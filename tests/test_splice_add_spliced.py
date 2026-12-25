@@ -163,6 +163,7 @@ def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
     build_indexed_subset(
         destination, SUBSET, listing, reference_assembly="GRCh38",
         overwrite=True, overflow_only="skip",
+        n_workers=1,
     )
     rebuilt = zarr.open_group(str(group_path), mode="r+")
     assert not np.array_equal(rebuilt["variant_index"][:], original_index)

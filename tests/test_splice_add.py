@@ -1047,42 +1047,61 @@ def test_an_add_with_no_new_entries_keeps_the_kept_buffers() -> None:
     assert out[0] is keys and out[1] is values
 
 
+@pytest.mark.parametrize("kind", ["streamed", "encoded v3", "encoded v2"])
 @pytest.mark.parametrize("n", [0, 1, 5, 199_999, 200_000, 200_001, 450_000])
-def test_a_table_written_run_by_run_is_the_bytes_written_whole(n: int, tmp_path: Path) -> None:
+def test_a_table_written_run_by_run_is_the_bytes_written_whole(
+    n: int, kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The banded surgery's table writer (`StreamedTable`, #599) writes the bytes
     `write_exact_table` writes from the whole table, metadata and shard, at every size
     around the inner chunk (200,000) and with a chunk all fill value, from runs of any
-    length, one of them empty."""
+    length, one of them empty. So does an Indexed Variant Subset's (`EncodedTable`, #599
+    workers review), compressed, in a Zarr v3 shard or v2 chunks; Blosc on one thread,
+    whose output is then the same from one run to the next."""
+    import numcodecs.blosc
+
     from opengwasdb.encoding.codec import write_exact_table
-    from opengwasdb.layouts.hybrid.splice_table import StreamedTable
     from opengwasdb.store import arrays as store_arrays
+    from opengwasdb.store.streamed_table import EncodedTable, StreamedTable
     from opengwasdb.store_reader.encoding.codec import EafExceptionTable
     from opengwasdb.store_reader.layout import ArrayRole
 
+    monkeypatch.setattr(numcodecs.blosc, "use_threads", False)
+    fmt = 2 if kind == "encoded v2" else 3
+    compressor = None if kind == "streamed" else store_arrays.compressor()
     keys = np.arange(n, dtype=np.int64) * 3 + 1
     values = np.linspace(0.01, 0.99, n, dtype=np.float32)
     values[200_000:400_000] = 0.0
-    whole = store_arrays.open_group_for_write(tmp_path / "whole.zarr", "w")
+    whole = store_arrays.open_group_for_write(tmp_path / "whole.zarr", "w", zarr_format=fmt)
     write_exact_table(EafExceptionTable(index=keys, value=values), whole,
-                      role=ArrayRole.EXCEPTION_TABLE)
-    streamed = store_arrays.open_group_for_write(tmp_path / "streamed.zarr", "w")
-    table = StreamedTable(tmp_path / "streamed.zarr", EafExceptionTable,
-                          ArrayRole.EXCEPTION_TABLE)
+                      compressor=compressor, role=ArrayRole.EXCEPTION_TABLE)
+    streamed = store_arrays.open_group_for_write(tmp_path / "streamed.zarr", "w",
+                                                 zarr_format=fmt)
+    table: Any = (
+        StreamedTable(tmp_path / "streamed.zarr", EafExceptionTable, ArrayRole.EXCEPTION_TABLE)
+        if kind == "streamed" else
+        EncodedTable(streamed, tmp_path / "streamed.zarr", EafExceptionTable,
+                     ArrayRole.EXCEPTION_TABLE, n, compressor))
     cuts = sorted({0, n, *np.random.default_rng(n).integers(0, n + 1, size=6).tolist()})
     for lo, hi in zip([0, *cuts], [*cuts, n], strict=True):
         table.add(keys[lo:hi], values[lo:hi])
-    table.finish(streamed)
+    if kind == "streamed":
+        table.finish(streamed)
+    else:
+        table.finish()
 
     def files(root: Path) -> dict[str, bytes]:
         return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
                 if p.is_file()}
 
     assert files(tmp_path / "streamed.zarr") == files(tmp_path / "whole.zarr")
-    assert (n > 0) == (tmp_path / "whole.zarr" / "eaf_exception_index" / "c" / "0").exists()
+    column = tmp_path / "whole.zarr" / "eaf_exception_index"
+    assert (n > 0) == any(p.is_file() and not p.name.startswith((".z", "zarr.json"))
+                          for p in column.rglob("*")), "a chunk is written where an entry is"
 
 
 def test_a_table_written_run_by_run_refuses_a_run_out_of_order(tmp_path: Path) -> None:
-    from opengwasdb.layouts.hybrid.splice_table import StreamedTable
+    from opengwasdb.store.streamed_table import StreamedTable
     from opengwasdb.store_reader.encoding.codec import EafExceptionTable
     from opengwasdb.store_reader.layout import ArrayRole
 

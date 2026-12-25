@@ -81,17 +81,21 @@ class Reads:
         """The processes that read the plane."""
         return {pid for pid, _, _ in self._of(release, plane)}
 
-    def chunk_reads(self, release: Path, plane: str) -> Counter[tuple[int, ...]]:
+    def chunk_reads(self, release: Path, plane: str, *, workers_only: bool = False
+                    ) -> Counter[tuple[int, ...]]:
         """How often each stored chunk of the plane was read, by its chunk coordinates in
         the whole array: a read covering a chunk's payload in its shard (the shard's index
         says where) counts as one read of that chunk. Unlike `times`, a chunk read twice
-        cannot be offset by another left unread."""
+        cannot be offset by another left unread. ``workers_only`` counts the forked
+        workers' reads alone, not this process's."""
         array = Path(release).resolve() / plane
         counts: Counter[tuple[int, ...]] = Counter()
         for log in sorted(self.directory.glob("*.tsv")):
             for line in log.read_text(encoding="utf-8").splitlines():
-                _, path, kind, size, start = line.split("\t")
+                pid, path, kind, size, start = line.split("\t")
                 if kind == "index" or not path.startswith(f"{array}/"):
+                    continue
+                if workers_only and int(pid) == os.getpid():
                     continue
                 first = 0 if kind == "whole" else int(start)
                 for coords, offset, length in _payloads(array, Path(path)):

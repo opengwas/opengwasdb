@@ -2772,7 +2772,8 @@ _INDEXED_SUBSET_BAND_CELLS_OPTION = typer.Option(
     "--band-cells",
     help=(
         "Bounds the largest writer source block to max(requested cells, one "
-        "physical output unit); it is not a whole-process RSS target"
+        "physical output unit by one primary inner chunk of Analyses); it is not a "
+        "whole-process RSS target"
     ),
 )
 _INDEXED_SUBSET_OVERFLOW_ONLY_OPTION = Annotated[

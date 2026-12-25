@@ -235,7 +235,7 @@ _BUILD_RUNNER = (
     "plan = _prepare_subset(store, name, vlist, assembly, band)\n"
     "t1 = time.perf_counter()\n"
     "with count_shard_writes(record_bytes=False) as recorder:\n"
-    "    result = _publish_subset(plan, overwrite=False, band_cells=band)\n"
+    "    result = _publish_subset(plan, overwrite=False, band_cells=band, n_workers=1)\n"
     "t2 = time.perf_counter()\n"
     "counts = recorder.chunk_writes()\n"
     "if not counts:\n"
@@ -252,6 +252,7 @@ _BUILD_RUNNER = (
     "'sample_seed': result.sample_seed, 'sample_cells': result.sample_cells, "
     "'band_cells_effective': result.band_cells_effective, "
     "'physical_write_unit': result.physical_write_unit, "
+    "'source_read_unit': result.source_read_unit, "
     "'max_materialized_cells': result.max_materialized_cells, "
     "'max_materialized_bytes': result.max_materialized_bytes, "
     "'materialized_plane_cells': dict(result.materialized_plane_cells), "
@@ -647,6 +648,7 @@ def run_build(store: Path, name: str, variant_list: Path, assembly: str, band_ce
         "sample_cells": int(phases["sample_cells"]),
         "band_cells_effective": int(phases["band_cells_effective"]),
         "physical_write_unit": int(phases["physical_write_unit"]),
+        "source_read_unit": int(phases.get("source_read_unit", 1)),
         "max_materialized_cells": int(phases["max_materialized_cells"]),
         "max_materialized_bytes": int(phases["max_materialized_bytes"]),
         "materialized_plane_cells": dict(phases["materialized_plane_cells"]),
@@ -758,6 +760,7 @@ def load_prior_build(path: Path) -> dict:
         "sample_cells": int(build["sample_cells"]),
         "band_cells_effective": int(build["band_cells_effective"]),
         "physical_write_unit": int(build["physical_write_unit"]),
+        "source_read_unit": int(build.get("source_read_unit", 1)),
         "max_materialized_cells": int(build["max_materialized_cells"]),
         "max_materialized_bytes": int(build["max_materialized_bytes"]),
         "materialized_plane_cells": dict(build["materialized_plane_cells"]),
@@ -976,11 +979,14 @@ def _memory_bound_problems(build: dict[str, Any]) -> list[str]:
                 f"build.materialized_plane_cells.{plane} is {count}, not "
                 "max_materialized_cells"
             )
-    expected = max(int(build["band_cells"]), int(build["physical_write_unit"]))
+    # A tile is never narrower than one primary inner chunk (#599 workers review); a run
+    # recorded before `source_read_unit` was, at one.
+    expected = max(int(build["band_cells"]),
+                   int(build["physical_write_unit"]) * int(build.get("source_read_unit", 1)))
     if build.get("band_cells_effective") != expected:
         problems.append(
             f"build.band_cells_effective is {build.get('band_cells_effective')!r}, "
-            f"expected max(band_cells, physical_write_unit) = {expected}"
+            f"expected max(band_cells, physical_write_unit * source_read_unit) = {expected}"
         )
     if int(build["max_materialized_cells"]) > expected:
         problems.append(
@@ -1296,6 +1302,7 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "sample_cells": build["sample_cells"],
             "band_cells_effective": build["band_cells_effective"],
             "physical_write_unit": build["physical_write_unit"],
+            "source_read_unit": build.get("source_read_unit", 1),
             "max_materialized_cells": build["max_materialized_cells"],
             "max_materialized_bytes": build["max_materialized_bytes"],
             "materialized_plane_cells": build["materialized_plane_cells"],

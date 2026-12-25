@@ -2157,11 +2157,12 @@ def _write_union_axis(plan: SplicePlan, staged: Path) -> None:
                    merged.collided).write(staged)
 
 
-def _splice_rho(plan: SplicePlan, source: Path, staged: Path) -> None:
+def _splice_rho(plan: SplicePlan, source: Path, staged: Path, n_workers: int) -> None:
     """The Rho Matrix's kept pairs, re-packed byte for byte, never re-estimated (§4), with
     its kept Overflow-only Analyses renumbered (`plan_splice` refused one it cannot carry);
     an add's pairs estimated from the spliced planes at the matrix's thinned rows and
-    appended, its Overflow-only Analyses recorded (`rho.estimate_added_pairs`)."""
+    appended, its Overflow-only Analyses recorded (`rho.estimate_added_pairs`), on the
+    splice's ``n_workers``, each pool capped by memory as on the command (#599)."""
     from opengwasdb.layouts.dense.rho import write_rho_group
 
     if plan.rho_overflow_only is None:
@@ -2173,7 +2174,7 @@ def _splice_rho(plan: SplicePlan, source: Path, staged: Path) -> None:
     values, n_null = np.asarray(rho["rho"][:])[pairs], np.asarray(rho["n_null"][:])[pairs]
     overflow_only = list(plan.rho_overflow_only)
     if plan.add is not None:
-        new, new_n, alone = _added_pairs(plan, staged, thinned, attrs)
+        new, new_n, alone = _added_pairs(plan, staged, thinned, attrs, n_workers)
         values = np.concatenate([values.astype(np.float64), new])
         n_null = np.concatenate([n_null.astype(np.int64), new_n])
         overflow_only += [i for i in alone if i >= plan.n_kept]
@@ -2185,13 +2186,15 @@ def _splice_rho(plan: SplicePlan, source: Path, staged: Path) -> None:
 
 
 def _added_pairs(
-    plan: SplicePlan, staged: Path, thinned: np.ndarray, attrs: Mapping[str, Any]
+    plan: SplicePlan, staged: Path, thinned: np.ndarray, attrs: Mapping[str, Any],
+    n_workers: int,
 ) -> tuple[np.ndarray, np.ndarray, list[int]]:
-    """The pairs an added Analysis is in, estimated from the spliced planes."""
+    """The pairs an added Analysis is in, estimated from the spliced planes on
+    ``n_workers``."""
     from opengwasdb.layouts.dense.rho import estimate_added_pairs
 
     return estimate_added_pairs(staged, thinned, plan.n_kept, z_thresh=attrs["z_thresh"],
-                                min_nulls=attrs["min_nulls"])
+                                min_nulls=attrs["min_nulls"], n_workers=n_workers)
 
 
 def kept_pairs(analysis_map: IndexMap) -> np.ndarray:
@@ -2587,12 +2590,14 @@ def _rebuild_tiers(staged: Path, n_workers: int) -> None:
     build_ragged_top_hit_indexes(staged, n_workers=n_workers)
 
 
-def _rebuild_subsets(staged: Path, subsets: Mapping[str, SubsetInput], assembly: str) -> None:
+def _rebuild_subsets(
+    staged: Path, subsets: Mapping[str, SubsetInput], assembly: str, n_workers: int
+) -> None:
     from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
 
     for name, subset in sorted(subsets.items()):
         build_indexed_subset(staged, name, subset.variant_list, reference_assembly=assembly,
-                             overflow_only=subset.overflow_only)
+                             overflow_only=subset.overflow_only, n_workers=n_workers)
 
 
 # ── the operation ─────────────────────────────────────────────────────────────
@@ -2911,7 +2916,7 @@ def _surgery(
     # the release it now is.
     if plan.rho_overflow_only is not None:
         with phases.phase("rho"):
-            _splice_rho(plan, plan.source, staged)
+            _splice_rho(plan, plan.source, staged, n_workers)
     return _added_report(plan, share), dense
 
 
@@ -2994,7 +2999,7 @@ def _post_steps(
     if inputs.subsets:
         with phases.phase("indexed_subsets"):
             assembly = open_store(staged).manifest.reference_assembly
-            _rebuild_subsets(staged, inputs.subsets, assembly)
+            _rebuild_subsets(staged, inputs.subsets, assembly, n_workers)
     with phases.phase("overview"):
         write_overview_html(staged, read_analyses(staged / "analyses.tsv"))
     rows = read_analyses(staged / "analyses.tsv").rows

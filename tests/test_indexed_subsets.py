@@ -199,6 +199,7 @@ def _build(
         reference_assembly=reference_assembly,
         overwrite=overwrite,
         band_cells=band_cells,
+        n_workers=1,
     )
     return store
 
@@ -236,7 +237,7 @@ def test_read_variant_list_counts_only_nonblank_lines_and_hashes_bytes(tmp_path:
 def test_build_rejects_assembly_mismatch(rich_store: Path, variant_list: Path) -> None:
     with pytest.raises(ValueError, match="assembly"):
         build_indexed_subset(
-            rich_store, "mismatch", variant_list, reference_assembly="GRCh37"
+            rich_store, "mismatch", variant_list, reference_assembly="GRCh37", n_workers=1
         )
 
 
@@ -245,7 +246,7 @@ def test_build_rejects_zero_match(tmp_path: Path, rich_store: Path) -> None:
     only_absent.write_text(ABSENT_ALID + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="no Store variants"):
         build_indexed_subset(
-            rich_store, "empty", only_absent, reference_assembly="GRCh38"
+            rich_store, "empty", only_absent, reference_assembly="GRCh38", n_workers=1
         )
 
 
@@ -346,22 +347,37 @@ def test_a_build_on_workers_writes_the_one_process_build(
     forked workers (hm3 on OGS-00011 ran 5,331 s in one process, holding the EAF exception
     table's 2.02 G entries whole), and writes what one process does, file for file: every
     array and every attribute but the build's time. Units of a few cells and windows of one
-    entry put each plane and the Z overflow table on more than one worker."""
+    entry put the planes and the Z overflow table on more than one worker.
+
+    The planes are stored in inner chunks two Analyses wide in shards of four: a tile is
+    whole inner chunks, never fewer Analyses than one, so the workers read each chunk the
+    subset's rows touch once (#599 workers review: 62-Analysis tiles over OGS-00011's
+    64-wide chunks read hm3's chunks twice), however small the band budget."""
     import json
 
+    from read_counts import counted_reads, rechunked
     from store_reads import reads_in_every_process
 
     from opengwasdb.layouts.dense import indexed_subsets
 
-    one = shutil.copytree(rich_store, tmp_path / "one.opengwasdb")
-    many = shutil.copytree(rich_store, tmp_path / "many.opengwasdb")
+    planes = ("z", "se", "eaf")
+    one, many = (rechunked(shutil.copytree(rich_store, tmp_path / f"{name}.opengwasdb"),
+                           (160, 4), (80, 2), planes=planes, group_path="data.zarr")
+                 for name in ("one", "many"))
     monkeypatch.setattr(indexed_subsets, "EXCEPTION_TABLE_WINDOW", 1)
     options = {"reference_assembly": "GRCh38", "band_cells": 8}
     build_indexed_subset(one, "hm3", variant_list, **options, n_workers=1)
     root = _root(rich_store)
     assert root["z_overflow_index"].shape[0] > 2, "fixture: a Z overflow table of windows"
-    with reads_in_every_process(monkeypatch, tmp_path / "reads") as reads:
+    with (reads_in_every_process(monkeypatch, tmp_path / "reads") as reads,
+          counted_reads(monkeypatch, tmp_path / "chunks") as chunks):
         build_indexed_subset(many, "hm3", variant_list, **options, n_workers=3)
+    rows = np.asarray(_index_group(many, "hm3")["variant_index"][:])
+    touched = {(int(r) // 80, c) for r in rows for c in (0, 1)}
+    assert len({row for row, _ in touched}) > 1, "fixture: the subset spans row chunks"
+    for name in planes:
+        assert chunks.chunk_reads(many, f"data.zarr/{name}", workers_only=True) == (
+            dict.fromkeys(touched, 1)), name
 
     def files(store: Path) -> dict[str, bytes]:
         group = store / "data.zarr" / INDEXED_SUBSETS_GROUP / "hm3"
@@ -375,7 +391,10 @@ def test_a_build_on_workers_writes_the_one_process_build(
     assert len(written) > 8, "fixture: the planes, tables and metadata"
     assert files(many) == written
     primary = _root(many)
-    for name in ("z", "se", "eaf", "z_overflow_index", "z_overflow_value"):
+    planes_read = {read.pid for name in planes
+                   for read in reads.get(str(primary[name].store_path), [])}
+    assert len(planes_read - {os.getpid()}) > 1, f"the planes were read by {planes_read}"
+    for name in ("z_overflow_index", "z_overflow_value"):
         readers = {read.pid for read in reads.get(str(primary[name].store_path), [])}
         assert len(readers) > 1, f"{name} was read by {readers}"
     # The workers' reads of the table are windows; the parent's whole read of it is the
@@ -384,6 +403,70 @@ def test_a_build_on_workers_writes_the_one_process_build(
                if read.pid != os.getpid()]
     assert workers and all(read.rows is not None and read.rows[1] - read.rows[0] == 1
                            for read in workers), workers
+
+
+def test_a_side_table_is_merged_from_sorted_runs_in_bounded_ranges(
+    tmp_path: Path, rich_store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#599 workers review: a side table's windows are re-keyed and sorted by their workers
+    and spilled, and the parent merges them a range of keys at a time, never holding more
+    than a window's entries (`EXCEPTION_TABLE_WINDOW`) whatever the subset's size: the hm3
+    subset's 29.5 M EAF exceptions were sorted whole in the parent, and one covering
+    OGS-00011's axis would have held 2.02 G (60 GiB). The table is the one a whole-table
+    re-key gives (`_remap_side_table`), and the spilled runs are gone after."""
+    from opengwasdb.layouts.dense import indexed_subsets
+    from opengwasdb.store_reader.encoding.codec import ZOverflowTable
+
+    monkeypatch.setattr(indexed_subsets, "EXCEPTION_TABLE_WINDOW", 1)
+    root = _root(rich_store)
+    n_analyses = int(root["z"].shape[1])
+    subset = np.array([OVERFLOW_VARIANT, MISSING_VARIANT, EAF_EXCEPTION_VARIANT, 42, 200])
+    names = ("z_overflow_index", "z_overflow_value")
+    expected = indexed_subsets._remap_side_table(
+        np.asarray(root[names[0]][:]), np.asarray(root[names[1]][:]), subset, n_analyses)
+    assert len(expected[0]) > 2, "fixture: a table of several entries at the subset"
+    parent, held = os.getpid(), []
+    by_key = indexed_subsets._by_key
+
+    def recorded(index: np.ndarray, value: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if os.getpid() == parent:
+            held.append(len(index))
+        return by_key(index, value)
+
+    monkeypatch.setattr(indexed_subsets, "_by_key", recorded)
+    staged = tmp_path / "staged"
+    group = store_arrays.open_group_for_write(staged, "w")
+    source = indexed_subsets._SideSource(
+        root, indexed_subsets._SubsetPaths(rich_store, staged, 3), n_workers=2)
+    indexed_subsets._remap_and_write(group, source, ZOverflowTable, *names, subset, n_analyses)
+    written = zarr.open_group(str(staged), mode="r")
+    assert np.array_equal(written[names[0]][:], expected[0])
+    assert np.array_equal(written[names[1]][:], expected[1])
+    assert held and max(held) <= 1, f"the parent sorted {held} entries at once"
+    assert not [p for p in staged.iterdir() if p.name.startswith(".")], "runs removed"
+
+
+def test_merged_runs_keep_equal_keys_in_table_order() -> None:
+    """A merge of sorted runs in ranges of keys is the runs joined in table order and
+    sorted once, stably: equal keys in run order, then within their run's order, and no
+    range holds more than its budget unless it is one key."""
+    from opengwasdb.layouts.dense import indexed_subsets
+
+    rng = np.random.default_rng(3)
+    joined: list[tuple[np.ndarray, np.ndarray]] = []
+    runs = []
+    for run in range(5):
+        keys = rng.integers(0, 40, size=int(rng.integers(0, 30)))
+        values = (run * 1000 + np.arange(len(keys))).astype(np.float32)
+        joined.append((keys, values))
+        runs.append(indexed_subsets._by_key(keys, values))
+    want = indexed_subsets._by_key(*indexed_subsets._joined(joined))
+    ranges = list(indexed_subsets._merged_runs(runs, 6))
+    keys = np.concatenate([k for k, _ in ranges])
+    assert len(set(keys.tolist())) < len(keys), "fixture: equal keys across runs"
+    assert np.array_equal(keys, want[0])
+    assert np.array_equal(np.concatenate([v for _, v in ranges]), want[1])
+    assert all(len(k) <= 6 or len(set(k.tolist())) == 1 for k, _ in ranges)
 
 
 def test_the_gate_walks_the_eaf_table_across_the_workers(

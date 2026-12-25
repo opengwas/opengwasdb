@@ -454,7 +454,7 @@ def hybrid_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "".join(f"1:{1_000 * (i + 1)}:A:G\n" for i in range(0, PANEL_VARIANTS, 2)),
         encoding="utf-8",
     )
-    build_indexed_subset(store, "hm3", listing, reference_assembly="GRCh38")
+    build_indexed_subset(store, "hm3", listing, reference_assembly="GRCh38", n_workers=1)
     return store
 
 

@@ -1378,7 +1378,7 @@ above left a choice to the code:
   before it)*. Its keys are row-major, so each band of the Dense surgery is handed its run
   of SOURCE's table, in order, re-keys it with the band's added entries, and the parent
   appends the band's run to the spliced table's one shard as the bands come back in
-  order, writing the shard index and checksum last (`splice_table.StreamedTable`): the
+  order, writing the shard index and checksum last (`store.streamed_table.StreamedTable`): the
   bytes a whole write makes, with no Store-sized buffer. (Before #599 the re-key held
   OGS-00011's Dense `eaf` table, 1,160,596,577 entries, about 14 GB, in one preallocated
   buffer, and the planes were carried a column shard at a time in one process.) The

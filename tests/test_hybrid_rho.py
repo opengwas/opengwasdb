@@ -60,7 +60,7 @@ def hybrid(built: Path, tmp_path: Path) -> Path:
 def rho_built(built: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The release with its Dense Component's Rho Matrix built, never written to."""
     release = Path(shutil.copytree(built, tmp_path_factory.mktemp("rho") / "h.opengwasdb"))
-    build_dense_rho(release, **RHO_OPTIONS)
+    build_dense_rho(release, **RHO_OPTIONS, n_workers=1)
     return release
 
 
@@ -84,7 +84,7 @@ def _record(release: Path, overflow_only: list) -> None:
 def test_a_ragged_release_is_refused(range_releases: dict[str, Path], tmp_path: Path):
     ragged = Path(shutil.copytree(range_releases["ragged"], tmp_path / "ragged"))
     with pytest.raises(RhoBuildPathError, match="Ragged"):
-        build_dense_rho(ragged)
+        build_dense_rho(ragged, n_workers=1)
     assert not (ragged / "data.zarr" / "rho").exists()
 
 
@@ -130,7 +130,7 @@ def test_a_completed_component_without_its_mask_is_refused(hybrid: Path):
     """Read without its imputed mask, every imputed Z would pass for observed."""
     _complete_in_name(hybrid, None)
     with pytest.raises(ValueError, match="imputed mask"):
-        build_dense_rho(hybrid, **RHO_OPTIONS)
+        build_dense_rho(hybrid, **RHO_OPTIONS, n_workers=1)
     assert not (hybrid / "dense" / "data.zarr" / "rho").exists()
 
 
@@ -139,7 +139,7 @@ def test_imputed_z_is_never_observed(hybrid: Path):
     """An Analysis whose every Dense cell is imputed has no observed association there:
     it is Overflow-only, and has no null support with anyone."""
     _complete_in_name(hybrid, [0])
-    build_dense_rho(hybrid, **RHO_OPTIONS)
+    build_dense_rho(hybrid, **RHO_OPTIONS, n_workers=1)
     group = _rho_group(hybrid)
     assert group.attrs[OVERFLOW_ONLY_ATTR] == [0, OVERFLOW_ONLY_INDEX]
     assert (group["n_null"][:] == 0).all()
@@ -217,5 +217,5 @@ def test_the_component_thins_the_shared_sidecar_at_its_rows(
 
     monkeypatch.setattr(PanelVariantAxis, "records", built)
     monkeypatch.setattr(PanelVariantAxis, "all", built)
-    build_dense_rho(hybrid, **{**RHO_OPTIONS, "window_bp": window_bp})
+    build_dense_rho(hybrid, **{**RHO_OPTIONS, "window_bp": window_bp}, n_workers=1)
     assert _rho_group(hybrid)["variant_index"][:].tolist() == expected.tolist()

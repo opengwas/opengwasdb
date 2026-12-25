@@ -64,10 +64,11 @@ import logging
 import os
 import secrets
 import shutil
+import tempfile
 import time
 import uuid
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -80,7 +81,6 @@ import zarr
 from ogquery.cpra_query import SWAPPED_ALLELES, VariantMiss, parse_cpra
 
 from opengwasdb.encoding import StoreCodec
-from opengwasdb.encoding.codec import write_exact_table
 from opengwasdb.encoding.r2_pred import (
     R2_DROPPED,
     R2_NONE,
@@ -99,9 +99,10 @@ from opengwasdb.store.open import (
     open_store,
     staged_named_group,
 )
+from opengwasdb.store.streamed_table import EncodedTable
 from opengwasdb.store_reader import layout as store_layout
 from opengwasdb.store_reader.alid import parse_canonical_alid
-from opengwasdb.store_reader.arrays import array_length
+from opengwasdb.store_reader.arrays import array_length, inner_chunk_of
 from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.associations.record import State, Tally
 from opengwasdb.store_reader.encoding.codec import (
@@ -188,7 +189,8 @@ log = logging.getLogger(__name__)
 #: one representative primary Analysis read unit (65,536 x 1,000 = 65,536,000
 #: cells), so a v2 build decodes each primary file once rather than once per
 #: tile.  A smaller budget is honoured: the writer re-reads the source instead
-#: of materialising more than ``max(band_cells, write_unit)`` cells.  This is a
+#: of materialising more than ``max(band_cells, write_unit * read_unit)`` cells
+#: (`_tile_bound`: a tile is never narrower than one primary inner chunk).  This is a
 #: writer-source-block input, not an RSS acceptance target.  The CLI exposes it
 #: as `--band-cells`.
 DEFAULT_BAND_CELLS = 65_536_000
@@ -352,6 +354,7 @@ class IndexedSubsetBuild:
     sample_cells: int = 0
     band_cells_effective: int = 0
     physical_write_unit: int = 0
+    source_read_unit: int = 0
     max_materialized_cells: int = 0
     max_materialized_bytes: int = 0
     materialized_plane_cells: Mapping[str, int] = field(default_factory=dict)
@@ -363,14 +366,15 @@ class IndexedSubsetBuild:
 class _WriteStats:
     """What one chunk-aligned write materialised, for the declared invariant.
 
-    ``band_cells_effective`` is ``max(band_cells, write_unit)`` -- the bound the
-    writer enforces -- and ``max_materialized_cells``/``_bytes`` are the largest
+    ``band_cells_effective`` is ``max(band_cells, write_unit * read_unit)`` -- the bound
+    the writer enforces (`_tile_bound`) -- and ``max_materialized_cells``/``_bytes`` are the largest
     source block it actually held, so a build records both the invariant and the
     measurement.  The per-plane cells, derived bytes and dtype are recorded so a
     reader can recompute each buffer from the other two (#270 review).
     """
 
     physical_write_unit: int
+    source_read_unit: int
     band_cells_effective: int
     max_materialized_cells: int
     max_materialized_bytes: int
@@ -529,15 +533,15 @@ def _physical_write_unit(array: Any) -> int:
 
 
 def _source_read_unit(array: Any) -> int:
-    """The primary plane's Analysis-axis read unit, for source-aligned tiling.
+    """The primary plane's Analysis-axis read unit, for source-aligned tiling: its inner
+    chunk, the unit a read decodes, sharded or not (`inner_chunk_of`).
 
-    A tile that is a whole multiple of this decodes each primary chunk or shard
-    once; a smaller tile re-decodes the same primary file for every tile.
-    Reading is far cheaper than re-encoding a written chunk, but a band that
-    ignored the source geometry would decode the source tens of times more
-    than it must.  It is the same per-file geometry as the output write unit.
+    A tile that is a whole multiple of this decodes each primary chunk once; a tile that
+    is not decodes a chunk it straddles once for every tile it is in (#599 workers review:
+    62-Analysis tiles over OGS-00011's 64-wide chunks selected 2,416,648 chunks a plane for
+    hm3, 1,208,272 of them distinct).
     """
-    return _physical_write_unit(array)
+    return max(1, int(inner_chunk_of(array)[1]))
 
 
 def _output_write_bands(n_subset: int, write_unit: int) -> list[tuple[int, int]]:
@@ -560,23 +564,28 @@ def _analysis_tiles(
 ) -> list[tuple[int, int]]:
     """Analysis tiles that bound a write band's memory.
 
-    A band of ``write_unit`` variants times a tile of Analyses must stay within
-    ``band_cells``.  The tile is the largest whole multiple of the primary's
-    Analysis-axis read unit that fits, but it never grows past the budget to
-    reach that unit: when the budget is below one read unit the writer decodes
-    the primary once per tile rather than materialising ``write_unit *
-    read_unit`` cells.  The true bound is therefore ``max(band_cells,
-    write_unit)`` -- one physical output unit when the budget is smaller than
-    it -- independent of the subset's length.
+    A band of ``write_unit`` variants times a tile of Analyses stays within
+    ``band_cells`` where one primary read unit fits: the tile is the largest whole
+    multiple of the primary's Analysis-axis read unit that does, and never less than
+    one unit, so no primary chunk is decoded by two tiles (`_source_read_unit`). The
+    true bound is therefore ``max(band_cells, write_unit * read_unit)`` -- one output
+    unit by one read unit when the budget is smaller -- independent of the subset's
+    length (`_tile_bound`).
     """
     if n_analyses <= 0:
         return []
     write_unit = max(1, int(write_unit))
-    budget = max(1, int(band_cells) // write_unit)
     unit = max(1, min(int(read_unit), n_analyses))
-    tile = (budget // unit) * unit if budget >= unit else budget
-    tile = max(1, min(tile, n_analyses))
+    tile = max(1, int(band_cells) // write_unit) // unit * unit
+    tile = min(max(tile, unit), n_analyses)
     return [(start, min(start + tile, n_analyses)) for start in range(0, n_analyses, tile)]
+
+
+def _tile_bound(n_analyses: int, write_unit: int, band_cells: int, read_unit: int) -> int:
+    """The most cells one tile of `_analysis_tiles` holds: ``band_cells``, or one output
+    unit by one primary read unit where that is more."""
+    unit = max(1, min(int(read_unit), n_analyses))
+    return max(int(band_cells), max(1, int(write_unit)) * unit)
 
 
 def flat_row(key: np.ndarray, width: int) -> np.ndarray:
@@ -634,14 +643,26 @@ class _SideWindows(OpensOnce):
     subset: np.ndarray
     n_analyses: int
     rekeyed: bool = True
+    #: Where a re-keyed window's entries are spilled, sorted by key, for the parent to
+    #: merge (`_spilled_runs`); the window's entries come back to the parent unspilled
+    #: where it is empty.
+    spill: str = ""
 
-    def band(self, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+    def band(self, lo: int, hi: int) -> Any:
         root = self.opened(lambda: release_arrays(Path(self.release)))
         index_name, value_name = self.names
-        if self.rekeyed:
-            return _remap_side_window(root[index_name][lo:hi], root[value_name][lo:hi],
-                                      self.subset, self.n_analyses)
-        return _primary_window(root, self.names, lo, hi, self.subset, self.n_analyses)
+        if not self.rekeyed:
+            return _primary_window(root, self.names, lo, hi, self.subset, self.n_analyses)
+        entries = _remap_side_window(root[index_name][lo:hi], root[value_name][lo:hi],
+                                     self.subset, self.n_analyses)
+        if not self.spill:
+            return entries
+        keys, values = _by_key(*entries)
+        if len(keys):
+            run = Path(self.spill) / f"{lo:020d}"
+            np.save(f"{run}.keys.npy", keys)
+            np.save(f"{run}.values.npy", values)
+        return lo, len(keys)
 
 
 #: What one entry of a side table's window costs its worker: the key and value read, their
@@ -685,14 +706,75 @@ def _joined(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.
             np.concatenate([part[1] for part in parts]))
 
 
-def _remap_windows(
+def _spilled_runs(
     work: _SideWindows, length: int, n_workers: int
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """A primary side table of ``length`` entries re-keyed into the subset layout: its
+    windows (`EXCEPTION_TABLE_WINDOW`) across ``n_workers`` forked workers, each window's
+    kept entries sorted by key, stably, in its worker and spilled to ``work.spill``; the
+    runs, mapped from there and never read in, in table order (`_merged_runs`)."""
+    windows = [(lo, min(lo + EXCEPTION_TABLE_WINDOW, length))
+               for lo in range(0, length, EXCEPTION_TABLE_WINDOW)]
+    spilled = list(banded_pass(
+        work, windows, n_workers, what=f"the subset's {work.names[0]}",
+        band_bytes=(_SIDE_ENTRY_BYTES + _SORTED_ENTRY_BYTES) * EXCEPTION_TABLE_WINDOW,
+        result_bytes=16))
+    return [(np.load(f"{run}.keys.npy", mmap_mode="r"),
+             np.load(f"{run}.values.npy", mmap_mode="r"))
+            for run in (Path(work.spill) / f"{lo:020d}" for lo, n in spilled if n)]
+
+
+#: What one entry costs a window's worker to sort and spill: its order, and the key and
+#: value it sorts.
+_SORTED_ENTRY_BYTES = 8 + 8 + 4
+
+
+def _merged_runs(
+    runs: list[tuple[np.ndarray, np.ndarray]], budget: int
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Runs each sorted by key, stably, merged into one table in key order, a range of keys
+    at a time holding at most ``budget`` entries (`_key_ranges`): each range's slices of
+    the runs, in run order, sorted stably (`_by_key`). Equal keys keep run order, then
+    their order within the run, so the table is the one the runs' entries joined in table
+    order and sorted once give, at a bound of ``budget`` entries however large it is
+    (#599 workers review: the hm3 subset's 29.5 M EAF exceptions were sorted whole in the
+    parent, and a subset covering OGS-00011's axis would hold its 2.02 G, 60 GiB)."""
+    runs = [(keys, values) for keys, values in runs if len(keys)]
+    lo, hi = _key_span([keys for keys, _ in runs])
+    for a, b in _key_ranges([keys for keys, _ in runs], lo, hi, budget):
+        yield _by_key(*_joined([_key_range(keys, values, a, b) for keys, values in runs]))
+
+
+def _key_span(runs: list[np.ndarray]) -> tuple[int, int]:
+    """The keys ``[lo, hi)`` sorted, non-empty ``runs`` span; ``(0, 0)`` for none."""
+    if not runs:
+        return 0, 0
+    return min(int(keys[0]) for keys in runs), max(int(keys[-1]) for keys in runs) + 1
+
+
+def _key_range(
+    keys: np.ndarray, values: np.ndarray, a: int, b: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """A primary side table of ``length`` entries re-keyed into the subset layout, sorted
-    by key: its windows (`EXCEPTION_TABLE_WINDOW`) across ``n_workers`` forked workers,
-    their kept entries joined in table order and sorted once (`_by_key`), so the table is
-    the one a whole-table re-key (`_remap_side_table`) gives."""
-    return _by_key(*_joined(_side_windows(work, length, n_workers)))
+    """A sorted run's entries with keys in ``[a, b)``, read in from where it is mapped."""
+    i, j = np.searchsorted(keys, [a, b])
+    return np.asarray(keys[i:j]), np.asarray(values[i:j])
+
+
+def _key_ranges(
+    runs: list[np.ndarray], lo: int, hi: int, budget: int
+) -> Iterator[tuple[int, int]]:
+    """Ranges of keys ``[a, b)`` that cover ``[lo, hi)`` in order, each holding at most
+    ``budget`` of the sorted ``runs``' entries, or a single key: halved until they do."""
+    pending = [(lo, hi)] if lo < hi else []
+    while pending:
+        a, b = pending.pop()
+        held = sum(int(np.diff(np.searchsorted(keys, [a, b]))[0]) for keys in runs)
+        if held <= budget or b - a == 1:
+            if held:
+                yield a, b
+            continue
+        middle = a + (b - a) // 2
+        pending.extend([(middle, b), (a, middle)])
 
 
 def _subset_slots(
@@ -810,7 +892,7 @@ def _plane_units(
     """
     write_unit = _physical_write_unit(target)
     read_unit = _source_read_unit(source)
-    bound = max(int(band_cells), write_unit)
+    bound = _tile_bound(n_analyses, write_unit, band_cells, read_unit)
     units = [
         (start, stop, a0, a1)
         for start, stop in _output_write_bands(len(subset), write_unit)
@@ -822,7 +904,7 @@ def _plane_units(
             raise IndexedSubsetError(
                 f"Indexed Variant Subset writer materialised {cells} source cells in "
                 f"one band, above the declared bound of {bound} (band_cells="
-                f"{band_cells}, physical write unit={write_unit})"
+                f"{band_cells}, physical write unit={write_unit}, read unit={read_unit})"
             )
     return units
 
@@ -927,14 +1009,27 @@ def _remap_and_write(
     subset: np.ndarray,
     n_analyses: int,
 ) -> None:
-    """Re-key one primary side table and write it beside the indexed planes."""
-    work = _SideWindows(str(source.paths.release), (index_name, value_name), subset,
-                        n_analyses)
-    index, value = _remap_windows(
-        work, array_length(source.root[index_name]), source.n_workers)
-    write_exact_table(
-        table_type(index=index, value=value), group, compressor=store_arrays.compressor()
-    )
+    """Re-key one primary side table and write it beside the indexed planes: its windows
+    re-keyed and sorted across the workers and spilled beside the staged group
+    (`_spilled_runs`), then merged a bounded range of keys at a time (`_merged_runs`)
+    into the table as `write_exact_table` writes it (`EncodedTable`). The parent holds at
+    most `EXCEPTION_TABLE_WINDOW` entries, whatever the subset's size."""
+    staged = source.paths.staged
+    with tempfile.TemporaryDirectory(dir=staged, prefix=f".{index_name}.runs-") as spill:
+        work = _SideWindows(str(source.paths.release), (index_name, value_name), subset,
+                            n_analyses, spill=spill)
+        runs = _spilled_runs(work, array_length(source.root[index_name]), source.n_workers)
+        table = EncodedTable(group, staged, table_type, ArrayRole.EXCEPTION_TABLE,
+                             sum(len(keys) for keys, _ in runs), store_arrays.compressor())
+        try:
+            for keys, values in _merged_runs(runs, EXCEPTION_TABLE_WINDOW):
+                table.add(keys, values)
+            table.finish()
+        except BaseException:
+            table.discard()
+            raise
+        finally:
+            del runs
 
 
 def _write_z_side_tables(
@@ -1025,7 +1120,7 @@ def write_indexed_subset_group(
     *,
     mask: str | None,
     paths: _SubsetPaths,
-    n_workers: int = 1,
+    n_workers: int,
 ) -> _WriteStats:
     """Write one complete Indexed Variant Subset group from the primary planes.
 
@@ -1036,7 +1131,7 @@ def write_indexed_subset_group(
     memory is one band of one plane rather than the subset matrix (#270).
 
     Returns the invariant and the measured maximum source block for the build
-    result: ``max_materialized <= max(band_cells, write_unit)``.
+    result: ``max_materialized <= max(band_cells, write_unit * read_unit)`` (`_tile_bound`).
 
     ``mask`` is the array the release's Completion State and format say hold its imputed
     cells (`_release_mask`), passed in rather than re-derived from the presence of a primary
@@ -1073,17 +1168,20 @@ def write_indexed_subset_group(
     _write_eaf_side_tables(group, source, encoding, subset, n_analyses)
     _write_se_side_tables(group, source, encoding, subset, n_analyses)
     group.attrs.update(attrs)
-    return _write_stats(z_target, band_cells, max_materialized, buffers)
+    return _write_stats(z_target, root["z"], n_analyses, band_cells, max_materialized, buffers)
 
 
 def _write_stats(
     z_target: Any,
+    z_source: Any,
+    n_analyses: int,
     band_cells: int,
     max_materialized: int,
     buffers: list[tuple[str, int, str]],
 ) -> _WriteStats:
     """The declared band invariant and the measured per-plane raw buffers."""
     write_unit = _physical_write_unit(z_target)
+    read_unit = _source_read_unit(z_source)
     cells = {name: count for name, count, _dtype in buffers}
     dtypes = {name: dtype for name, _count, dtype in buffers}
     byte_sizes = {
@@ -1091,7 +1189,8 @@ def _write_stats(
     }
     return _WriteStats(
         physical_write_unit=write_unit,
-        band_cells_effective=max(int(band_cells), write_unit),
+        source_read_unit=max(1, min(read_unit, n_analyses)),
+        band_cells_effective=_tile_bound(n_analyses, write_unit, band_cells, read_unit),
         max_materialized_cells=max_materialized,
         max_materialized_bytes=max(byte_sizes.values(), default=0),
         materialized_plane_cells=MappingProxyType(cells),
@@ -1399,7 +1498,7 @@ def _ensure_indexed_subset_namespace(store_path: Path, fmt: int) -> None:
 
 
 def _publish_subset(
-    plan: _SubsetPlan, overwrite: bool, band_cells: int, n_workers: int = 1
+    plan: _SubsetPlan, overwrite: bool, band_cells: int, *, n_workers: int
 ) -> IndexedSubsetBuild:
     """Stage, validate and atomically publish one prepared subset."""
     dest = plan.store_path / "data.zarr" / INDEXED_SUBSETS_GROUP / plan.name
@@ -1407,6 +1506,7 @@ def _publish_subset(
     write_seconds = 0.0
     validate_seconds = 0.0
     write_stats = _WriteStats(
+        0,
         0,
         max(int(band_cells), 1),
         0,
@@ -1471,6 +1571,7 @@ def _published_build(
         sample_cells=0 if sample is None else sample.cells,
         band_cells_effective=write_stats.band_cells_effective,
         physical_write_unit=write_stats.physical_write_unit,
+        source_read_unit=write_stats.source_read_unit,
         max_materialized_cells=write_stats.max_materialized_cells,
         max_materialized_bytes=write_stats.max_materialized_bytes,
         materialized_plane_cells=dict(write_stats.materialized_plane_cells),
@@ -1488,7 +1589,7 @@ def build_indexed_subset(
     overwrite: bool = False,
     band_cells: int = DEFAULT_BAND_CELLS,
     overflow_only: str = OverflowOnlyPolicy.REFUSE.value,
-    n_workers: int = 1,
+    n_workers: int,
 ) -> IndexedSubsetBuild:
     """Build, validate and atomically publish one Indexed Variant Subset.
 
@@ -1535,7 +1636,7 @@ def _overflow_only_policy(value: str | OverflowOnlyPolicy) -> OverflowOnlyPolicy
         ) from exc
 
 
-def _validate_staged(plan: _SubsetPlan, work: Path, n_workers: int = 1) -> _SamplePlan | None:
+def _validate_staged(plan: _SubsetPlan, work: Path, n_workers: int) -> _SamplePlan | None:
     """Validate the freshly written group before it may be published.
 
     The publication gate is **sampled**: the structural invariants are checked

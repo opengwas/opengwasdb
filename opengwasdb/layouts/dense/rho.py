@@ -32,7 +32,7 @@ from scipy.stats import multivariate_normal  # type: ignore[import-untyped]
 from opengwasdb.build.ordered_pool import single_threaded_fork_pool
 from opengwasdb.encoding.banding import BYTES_PER_CELL
 from opengwasdb.encoding.codec import require_parallel
-from opengwasdb.encoding.memory import pool_workers
+from opengwasdb.encoding.memory import pool_workers, resident_bytes
 from opengwasdb.layouts.dense.constants import (
     DEFAULT_RHO_MIN_NULLS,
     DEFAULT_RHO_WINDOW_BP,
@@ -434,6 +434,12 @@ def _estimate_pairs_worker(
 #: unpickled, and its estimate.
 _PAIR_BATCH_BYTES_PER_PAIR = 2 * 4 * 8 + 8
 
+#: What one pair costs the parent beside what it holds when the pool starts: its batch's
+#: A, B, C and support pickled for the worker, its estimate returned, and the estimates
+#: joined. Each batch is a view of the flattened pairs, never a copy (#599 workers review:
+#: the copies and the results, up to 294 MiB at OGS-00011's 5.5M pairs, were uncounted).
+_PAIR_PARENT_BYTES_PER_PAIR = 4 * 8 + 8 + 8
+
 
 def _estimate_all_pairs(
     A_flat: np.ndarray,
@@ -447,8 +453,9 @@ def _estimate_all_pairs(
     """Per-pair MLE over every flattened pair. ``n_workers`` is a pure runtime
     knob -- the serial and parallel paths share the same per-pair function and
     the same precomputed grid, so they produce identical results. The pairs are cut
-    into ``n_workers`` batches, run on as many workers as memory holds (`pool_workers`,
-    #599: every usable CPU is the command's default)."""
+    into ``n_workers`` contiguous batches, run on as many workers as memory holds beside
+    the parent's own buffers (`pool_workers`, `_PAIR_PARENT_BYTES_PER_PAIR`, #599: every
+    usable CPU is the command's default)."""
     rho_grid, log_p_grid = compute_rho_grid(z_thresh)
     n_chunks = min(n_workers, len(A_flat))
     if n_chunks > 1:
@@ -457,16 +464,19 @@ def _estimate_all_pairs(
             n_chunks, _PAIR_BATCH_BYTES_PER_PAIR * batch + rho_grid.nbytes + log_p_grid.nbytes,
             what="the Rho Matrix's per-pair MLE", unit="batch of pairs", units=n_chunks,
             result_bytes=np.dtype(np.float64).itemsize * batch,
+            parent_bytes=resident_bytes() + _PAIR_PARENT_BYTES_PER_PAIR * len(A_flat),
         )
     if n_workers <= 1 or len(A_flat) == 0:
         return _estimate_pairs_batch(
             A_flat, B_flat, C_flat, n_flat, min_nulls, rho_grid, log_p_grid
         )
 
-    chunk_index = np.array_split(np.arange(len(A_flat)), n_chunks)
+    # `np.array_split`'s contiguous batches, as slices: views, not copies.
+    size, extra = divmod(len(A_flat), n_chunks)
+    edges = [i * size + min(i, extra) for i in range(n_chunks + 1)]
     tasks = [
-        (A_flat[c], B_flat[c], C_flat[c], n_flat[c], min_nulls, rho_grid, log_p_grid)
-        for c in chunk_index
+        (A_flat[a:b], B_flat[a:b], C_flat[a:b], n_flat[a:b], min_nulls, rho_grid, log_p_grid)
+        for a, b in zip(edges[:-1], edges[1:], strict=True)
     ]
     results: list[np.ndarray | None] = [None] * len(tasks)
     # One BLAS thread a worker, set before they fork (`single_threaded_fork_pool`).
@@ -597,7 +607,7 @@ def build_dense_rho(
     window_bp: int = DEFAULT_RHO_WINDOW_BP,
     z_thresh: float = DEFAULT_RHO_Z_THRESH,
     min_nulls: int = DEFAULT_RHO_MIN_NULLS,
-    n_workers: int = 1,
+    n_workers: int,
 ) -> None:
     """(Re)build the pairwise Rho Matrix for a Dense release, or for a Hybrid release's
     Dense Component, in place (`_rho_component`).
@@ -642,7 +652,7 @@ def estimate_added_pairs(
     *,
     z_thresh: float,
     min_nulls: int,
-    n_workers: int = 1,
+    n_workers: int,
 ) -> tuple[np.ndarray, np.ndarray, list[int]]:
     """Rho for every pair an Analysis from `first_added` on is in, in the packed
     triangle's order after the pairs before it, estimated as `build_dense_rho` estimates

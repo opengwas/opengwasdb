@@ -148,7 +148,7 @@ def _completed_with_subset(
         "\n".join([*(alid(i) for i in range(_SIGNAL_N)), ABSENT_ALID]) + "\n",
         encoding="utf-8",
     )
-    build_indexed_subset(store, "hm3", listing, reference_assembly="GRCh38")
+    build_indexed_subset(store, "hm3", listing, reference_assembly="GRCh38", n_workers=1)
     return store
 
 
