@@ -275,7 +275,7 @@ def build_subset(release: Path) -> int:
     listing.write_text("".join(f"{alid}\n" for alid in alids), encoding="utf-8")
     manifest = json.loads((release / "manifest.json").read_text(encoding="utf-8"))
     build_indexed_subset(
-        release, SUBSET, listing, reference_assembly=manifest["reference_assembly"]
+        release, SUBSET, listing, reference_assembly=manifest["reference_assembly"], n_workers=1
     )
     return len(alids)
 
@@ -326,7 +326,7 @@ def _build_rho(
     from opengwasdb.layouts.dense.rho import build_dense_rho
     from opengwasdb.store_reader.rho import OVERFLOW_ONLY_ATTR
 
-    build_dense_rho(release, **options)
+    build_dense_rho(release, **options, n_workers=1)
     component = release / "dense" if (release / "dense").is_dir() else release
     group = zarr.open_group(component / "data.zarr" / "rho", mode="r")
     rho = np.asarray(group["rho"][:])
@@ -687,7 +687,7 @@ def build_cpra_subset(release: Path) -> int:
     named = [cpras[row] for row in rows[::3]]
     listing = release.parent / f"{release.name}.{SUBSET}.cpra.txt"
     listing.write_text("".join(f"{cpra}\n" for cpra in named), encoding="utf-8")
-    build_indexed_subset(release, SUBSET, listing, reference_assembly="GRCh38")
+    build_indexed_subset(release, SUBSET, listing, reference_assembly="GRCh38", n_workers=1)
     return len(named)
 
 

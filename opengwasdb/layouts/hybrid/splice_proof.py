@@ -92,7 +92,7 @@ def prove_splice(
             found.extend(overflow.added)
             found.extend(overflow.eaf)
         with _step("Rho and the dropped and pruned probes"):
-            found.extend(_prove_rho(plan, staged))
+            found.extend(_prove_rho(plan, staged, n_workers))
             found.extend(_probe_dropped_and_pruned(plan, staged))
         if beside is not None:
             walks.room_for(VALIDATE_BYTES)
@@ -1573,7 +1573,7 @@ def _table_source_alid(source: str | None, increment: str | None,
     return source if increment is None else increment
 
 
-def _prove_rho(plan: SplicePlan, staged: Path) -> Iterator[str]:
+def _prove_rho(plan: SplicePlan, staged: Path, n_workers: int) -> Iterator[str]:
     """Every kept pair is SOURCE's bytes; every pair an added Analysis is in is what the
     estimator gives again from the spliced planes, since no Increment answer exists to
     compare such a pair with (§8b)."""
@@ -1589,7 +1589,7 @@ def _prove_rho(plan: SplicePlan, staged: Path) -> Iterator[str]:
             yield f"Rho {name}: the kept pairs are not the source's bytes"
     if plan.add is not None:
         rest = {name: values[len(pairs):] for name, values in held.items()}
-        yield from _prove_added_pairs(plan, staged, group["rho"], spliced, rest)
+        yield from _prove_added_pairs(plan, staged, group["rho"], spliced, rest, n_workers)
 
 
 #: The Rho settings a spliced matrix must keep from SOURCE's (§4): its added pairs are
@@ -1598,7 +1598,8 @@ _RHO_SETTINGS = ("z_thresh", "min_nulls", "window_bp", "grid_n", "method", "obse
 
 
 def _prove_added_pairs(
-    plan: SplicePlan, staged: Path, source: Any, spliced: Any, held: Mapping[str, np.ndarray]
+    plan: SplicePlan, staged: Path, source: Any, spliced: Any, held: Mapping[str, np.ndarray],
+    n_workers: int,
 ) -> Iterator[str]:
     """An added Analysis's pairs, recomputed with SOURCE's recorded settings at SOURCE's
     thinned rows; a staged matrix whose settings or rows are not SOURCE's is refused."""
@@ -1610,7 +1611,7 @@ def _prove_added_pairs(
     if differing:
         yield f"Rho settings: the spliced matrix's {', '.join(differing)} are not SOURCE's"
         return
-    rho, n_null, _ = _added_pairs(plan, staged, thinned, theirs)
+    rho, n_null, _ = _added_pairs(plan, staged, thinned, theirs, n_workers)
     again = {"rho": rho.astype(held["rho"].dtype), "n_null": n_null.astype(held["n_null"].dtype)}
     for name, values in again.items():
         if not _same(values, held[name]):

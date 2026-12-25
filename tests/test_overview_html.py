@@ -201,6 +201,7 @@ def _build_indexed_subset_store(
         subset_name,
         _indexed_subset_variant_list(tmp_path),
         reference_assembly="GRCh38",
+        n_workers=1,
     )
     return store
 

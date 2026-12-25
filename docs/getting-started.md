@@ -206,6 +206,11 @@ pixi run -e dev opengwasdb build-indexed-subset \
   --reference-assembly GRCh38
 ```
 
+The build copies the planes and re-keys the side tables on every CPU it may use, as
+many workers as a quarter of the host's available memory holds; `--n-workers N` sets
+the count, and the index it writes is the same at any count. `build-dense-rho` does the
+same.
+
 Then read one Analysis through it — the result is identical to filtering the
 ordinary `query-analysis` result to that subset:
 

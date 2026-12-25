@@ -21,7 +21,7 @@ from read_counts import OVERFLOW, counted_reads, rechunked
 from splice_increments import (
     I_ONLY,
 )
-from splice_releases import copied
+from splice_releases import SUBSET, copied, subset_list
 
 from opengwasdb.encoding import banding
 from opengwasdb.layouts.hybrid import splice, splice_overflow, splice_proof
@@ -490,21 +490,38 @@ def test_the_overflow_surgery_carries_the_kept_segments_across_workers(
     for name, values in written[1].items():
         assert np.array_equal(values, written[2][name], equal_nan=True), name
     # The whole surgery hands the by_variant index its workers too (#599 final review: the
-    # round-9 splice spent 456 s indexing OGS-00011's 881M Overflow rows in one process).
+    # round-9 splice spent 456 s indexing OGS-00011's 881M Overflow rows in one process),
+    # and so do the added pairs' Rho, the subsets' rebuild and the proof's Rho (#599 workers
+    # review: at --n-workers 32 the Hamilton splice spent 1,868 s in Rho, 3,652 s in hm3).
+    from opengwasdb.layouts.dense import indexed_subsets, rho
     from opengwasdb.layouts.ragged import by_variant
 
-    given: list[int] = []
-    build = by_variant.build_variant_index
+    given: dict[str, list[int]] = {"by_variant": [], "rho": [], "subsets": []}
 
-    def recorded(*args: Any, **kwargs: Any) -> Any:
-        given.append(kwargs.get("n_workers", 1))
-        return build(*args, **kwargs)
+    def recorded(module: Any, name: str, key: str) -> None:
+        original = getattr(module, name)
 
-    monkeypatch.setattr(by_variant, "build_variant_index", recorded)
-    splice._surgery(plan, tmp_path / "surgery", "spliced",
-                    splice.lineage_entry(plan, reason=None, at="now"), splice._Phases(plan),
-                    None, n_workers=2)
-    assert given == [2]
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            given[key].append(kwargs["n_workers"])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, spy)
+
+    recorded(by_variant, "build_variant_index", "by_variant")
+    recorded(rho, "_estimated_pairs", "rho")
+    recorded(indexed_subsets, "_publish_subset", "subsets")
+    phases = splice._Phases(plan)
+    staged = tmp_path / "surgery"
+    _, dense = splice._surgery(plan, staged, "spliced",
+                               splice.lineage_entry(plan, reason=None, at="now"), phases,
+                               None, n_workers=2)
+    assert given == {"by_variant": [2], "rho": [2], "subsets": []}
+    inputs = splice.PostInputs(
+        None, {SUBSET: splice.SubsetInput(subset_list(tmp_path), "skip")})
+    splice._post_steps(staged, inputs, 2, phases, dense)
+    assert given["subsets"] == [2]
+    assert not list(splice_proof._prove_rho(plan, staged, 2))
+    assert given["rho"] == [2, 2], "the proof re-estimates the added pairs on the workers"
 
 
 def test_the_dense_surgery_reads_each_plane_once_across_workers_and_counts_its_cells(

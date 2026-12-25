@@ -98,15 +98,16 @@ def _real_grch38_gaps(request: pytest.FixtureRequest, monkeypatch: pytest.Monkey
 def _completion_commands_run_inline(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A completion command given no --n-workers runs on one worker here, as it did before
-    #599 made the default every usable CPU: the fixtures' blocks are tiny, and a test's
-    in-process kill or spy reaches only the process it runs in. A test marked
-    `completion_workers` sees the real default."""
+    """A completion command, `build-dense-rho` or `build-indexed-subset` given no
+    --n-workers runs on one worker here, as it did before #599 made the default every
+    usable CPU (`_default_workers`): the fixtures' blocks are tiny, and a test's in-process
+    kill or spy reaches only the process it runs in. A test marked `completion_workers`
+    sees the real default."""
     if request.node.get_closest_marker("completion_workers") is not None:
         return
     from opengwasdb.cli import main
 
-    monkeypatch.setattr(main, "_completion_workers", lambda n_workers: n_workers or 1)
+    monkeypatch.setattr(main, "_default_workers", lambda n_workers: n_workers or 1)
 
 
 #: Test modules whose every GWAS-SSF read is also made as batches and compared
@@ -453,7 +454,7 @@ def hybrid_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "".join(f"1:{1_000 * (i + 1)}:A:G\n" for i in range(0, PANEL_VARIANTS, 2)),
         encoding="utf-8",
     )
-    build_indexed_subset(store, "hm3", listing, reference_assembly="GRCh38")
+    build_indexed_subset(store, "hm3", listing, reference_assembly="GRCh38", n_workers=1)
     return store
 
 

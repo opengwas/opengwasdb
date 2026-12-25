@@ -65,7 +65,7 @@ def _write_list(path: Path, alids: list[str]) -> Path:
 
 def _build(store: Path, name: str, variant_list: Path, **kwargs: object) -> object:
     return build_indexed_subset(
-        store, name, variant_list, reference_assembly=ASSEMBLY, **kwargs
+        store, name, variant_list, reference_assembly=ASSEMBLY, **kwargs, n_workers=1
     )
 
 

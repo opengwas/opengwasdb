@@ -358,6 +358,9 @@ def test_every_builder_requires_its_admission_record_path():
          "opengwasdb.layouts.hybrid.complete", "complete_hybrid_store"),
         (["complete-hybrid-resume", "CKPT"], "opengwasdb.layouts.hybrid.complete",
          "resume_hybrid_completion"),
+        (["build-dense-rho", "SRC"], "opengwasdb.layouts.dense.rho", "build_dense_rho"),
+        (["build-indexed-subset", "SRC", "hm3", "--variant-list", "LIST",
+          "--reference-assembly", "GRCh38"], "opengwasdb.cli.main", "build_indexed_subset"),
     ],
 )
 @pytest.mark.completion_workers
@@ -365,7 +368,10 @@ def test_a_completion_runs_on_every_usable_cpu_unless_told(
     command: list[str], module: str, entry: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#599 policy: a completion command asks for every CPU it may run on (`usable_cpus`)
-    where no --n-workers is given, each pool then capped by memory; one given is kept."""
+    where no --n-workers is given, each pool then capped by memory; one given is kept.
+    So do the post-build passes over a release's grid: `build-dense-rho`, which ran on one
+    worker unless told (2,763 s on OGS-00011 in v0.40.0's re-splice), and
+    `build-indexed-subset`, which had no workers at all (hm3: 5,331 s)."""
     import importlib
 
     from typer.testing import CliRunner

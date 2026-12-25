@@ -317,6 +317,23 @@ class PartialShardWriteError(RuntimeError):
     """A write covers part of a shard; the shard would become a read-modify-write."""
 
 
+def inner_chunk_array(array: Any) -> tuple[Any, dict[str, Any]]:
+    """An in-memory array one of ``array``'s inner chunks long that encodes it as
+    ``array``'s shard does: the shard's inner codecs, its dtype and fill value, every chunk
+    written (`streamed_table.EncodedTable`). Returns it and the mapping its one chunk is
+    written to, under ``c/0``."""
+    from zarr.storage import MemoryStore
+
+    codecs = array.metadata.codecs[0].codecs
+    chunk = int(array.chunks[0])
+    held: dict[str, Any] = {}
+    scratch = zarr.create_array(
+        MemoryStore(held), shape=(chunk,), chunks=(chunk,), dtype=array.dtype,
+        fill_value=array.fill_value, serializer=codecs[0], compressors=codecs[1:],
+        filters=None, config={"write_empty_chunks": True})
+    return scratch, held
+
+
 def _axis_covers_whole_shard(selection: Any, shard: int, dim: int) -> bool:
     """Whether one axis' selection starts and ends on a shard boundary.
 

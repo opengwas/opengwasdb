@@ -1782,7 +1782,7 @@ def _build_subset(store: Path, tmp_path: Path, name: str, members: list[str]) ->
 
     listing = tmp_path / f"{name}.txt"
     listing.write_text("\n".join(members) + "\n", encoding="utf-8")
-    build_indexed_subset(store, name, listing, reference_assembly="GRCh38")
+    build_indexed_subset(store, name, listing, reference_assembly="GRCh38", n_workers=1)
 
 
 def test_the_top_hit_tiers_and_subsets_agree_with_the_grid_on_status_and_score(

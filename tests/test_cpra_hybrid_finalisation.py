@@ -262,7 +262,7 @@ _project_on_the_first_eigenvector(patch)
 # One worker, as tests/conftest.py runs a completion: the switch below patches this process.
 from opengwasdb.cli import main as cli_main
 
-patch.setattr(cli_main, "_completion_workers", lambda n_workers: n_workers or 1)
+patch.setattr(cli_main, "_default_workers", lambda n_workers: n_workers or 1)
 
 
 def switch():

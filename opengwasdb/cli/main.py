@@ -2075,7 +2075,7 @@ _RAGGED_WORKERS_HELP = (
 )
 
 #: A completion command's ``--n-workers``: none given asks for every usable CPU
-#: (`_completion_workers`).
+#: (`_default_workers`).
 _DenseWorkers = Annotated[int | None, typer.Option(help=_DENSE_WORKERS_HELP)]
 _HybridWorkers = Annotated[int | None, typer.Option(help=_HYBRID_WORKERS_HELP)]
 _RaggedWorkers = Annotated[int | None, typer.Option(help=_RAGGED_WORKERS_HELP)]
@@ -2131,14 +2131,15 @@ def _completion_options(
     from opengwasdb.completion.options import CompletionOptions
 
     return CompletionOptions(
-        min_cor=min_cor, release_id=release_id or None, n_workers=_completion_workers(n_workers),
+        min_cor=min_cor, release_id=release_id or None, n_workers=_default_workers(n_workers),
         overwrite=overwrite,
     )
 
 
-def _completion_workers(n_workers: int | None) -> int:
-    """The workers a completion asks for: ``--n-workers`` where given, else every CPU this
-    process may run on (`usable_cpus`, #599); each of its pools is then capped by memory."""
+def _default_workers(n_workers: int | None) -> int:
+    """The workers a command asks for: ``--n-workers`` where given, else every CPU this
+    process may run on (`usable_cpus`, #599); each of its pools is then capped by memory.
+    A completion's default, and `build-dense-rho`'s and `build-indexed-subset`'s."""
     from opengwasdb.encoding import memory
 
     return memory.usable_cpus() if n_workers is None else n_workers
@@ -2241,7 +2242,7 @@ def complete_hybrid_resume_command(
 
     with _hybrid_completion_errors("checkpoint_dir", "checkpoint_dir"):
         result, elapsed = _timed(
-            resume_hybrid_completion, checkpoint_dir, n_workers=_completion_workers(n_workers)
+            resume_hybrid_completion, checkpoint_dir, n_workers=_default_workers(n_workers)
         )
     _echo_hybrid_completion_result(result, elapsed)
 
@@ -2513,7 +2514,7 @@ def complete_ragged_resume_command(
 
     try:
         result, elapsed = _timed(
-            resume_ragged_completion, checkpoint_dir, n_workers=_completion_workers(n_workers)
+            resume_ragged_completion, checkpoint_dir, n_workers=_default_workers(n_workers)
         )
     except DbsnpError as exc:
         raise typer.BadParameter(str(exc), param_hint="checkpoint_dir") from exc
@@ -2606,7 +2607,7 @@ def complete_dense_resume_command(
     from opengwasdb.layouts.dense.complete import resume_dense_completion
 
     result, elapsed = _timed(
-        resume_dense_completion, checkpoint_dir, n_workers=_completion_workers(n_workers)
+        resume_dense_completion, checkpoint_dir, n_workers=_default_workers(n_workers)
     )
     _echo_dense_completion_result(result, elapsed)
 
@@ -2717,12 +2718,15 @@ def build_dense_rho_command(
     min_nulls: int = typer.Option(
         DEFAULT_RHO_MIN_NULLS, help="Minimum shared null-variant support; NaN below this"
     ),
-    n_workers: int = typer.Option(
-        1, help="Process pool size for the banded read of the grid and the per-pair MLE"
+    n_workers: int | None = typer.Option(
+        None,
+        help="Process-pool size (default: every usable CPU) for the banded read of the grid "
+        "and the per-pair MLE; each pool is capped by a quarter of available memory",
     ),
 ) -> None:
     """Build (or rebuild) the pairwise Rho Matrix for a Dense store, or for a Hybrid
-    release's Dense Component: give the Hybrid release, not its `dense/` directory."""
+    release's Dense Component: give the Hybrid release, not its `dense/` directory. It runs
+    on every usable CPU unless told otherwise (`_default_workers`)."""
     from opengwasdb.layouts.dense.rho import RhoBuildPathError, build_dense_rho
     try:
         build_dense_rho(
@@ -2730,7 +2734,7 @@ def build_dense_rho_command(
             window_bp=window_bp,
             z_thresh=z_thresh,
             min_nulls=min_nulls,
-            n_workers=n_workers,
+            n_workers=_default_workers(n_workers),
         )
     except RhoBuildPathError as exc:
         typer.echo(str(exc), err=True)
@@ -2758,12 +2762,18 @@ _INDEXED_SUBSET_ASSEMBLY_OPTION = typer.Option(
 _INDEXED_SUBSET_OVERWRITE_OPTION = typer.Option(
     False, "--overwrite", help="Atomically replace an existing subset of the same name"
 )
+_IndexedSubsetWorkers = Annotated[int | None, typer.Option(
+    "--n-workers",
+    help="Process-pool size (default: every usable CPU) for the copy of the planes and the "
+    "re-key of the side tables; each pool is capped by a quarter of available memory",
+)]
 _INDEXED_SUBSET_BAND_CELLS_OPTION = typer.Option(
     DEFAULT_BAND_CELLS,
     "--band-cells",
     help=(
         "Bounds the largest writer source block to max(requested cells, one "
-        "physical output unit); it is not a whole-process RSS target"
+        "physical output unit by one primary inner chunk of Analyses); it is not a "
+        "whole-process RSS target"
     ),
 )
 _INDEXED_SUBSET_OVERFLOW_ONLY_OPTION = Annotated[
@@ -2789,6 +2799,7 @@ def build_indexed_subset_command(
     overwrite: bool = _INDEXED_SUBSET_OVERWRITE_OPTION,
     band_cells: int = _INDEXED_SUBSET_BAND_CELLS_OPTION,
     overflow_only: _INDEXED_SUBSET_OVERFLOW_ONLY_OPTION = OverflowOnlyPolicy.REFUSE,
+    n_workers: _IndexedSubsetWorkers = None,
 ) -> None:
     """Build one full-statistic Indexed Variant Subset for a Dense store.
 
@@ -2796,6 +2807,7 @@ def build_indexed_subset_command(
     the index is stored under ``<root>/dense/data.zarr/indexed_subsets`` and
     indexes only that component's on-panel variants (issue #271).
     --overflow-only decides how to handle keys only the Overflow carries (#324).
+    It runs on every usable CPU unless told otherwise (`_default_workers`).
     """
     try:
         result = build_indexed_subset(
@@ -2806,6 +2818,7 @@ def build_indexed_subset_command(
             overwrite=overwrite,
             band_cells=band_cells,
             overflow_only=overflow_only,
+            n_workers=_default_workers(n_workers),
         )
     except IndexedSubsetError as exc:
         typer.echo(f"error: {exc}", err=True)

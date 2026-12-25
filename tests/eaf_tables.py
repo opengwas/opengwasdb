@@ -69,7 +69,7 @@ def publish_every_variant(store: Path, variants: int) -> Path:
     listing.write_text(
         "\n".join(f"1:{row + 1}:A:G" for row in range(variants)) + "\n", encoding="utf-8"
     )
-    build_indexed_subset(store, SUBSET, listing, reference_assembly="GRCh38")
+    build_indexed_subset(store, SUBSET, listing, reference_assembly="GRCh38", n_workers=1)
     return store
 
 

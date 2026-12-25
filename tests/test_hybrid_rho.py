@@ -60,7 +60,7 @@ def hybrid(built: Path, tmp_path: Path) -> Path:
 def rho_built(built: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The release with its Dense Component's Rho Matrix built, never written to."""
     release = Path(shutil.copytree(built, tmp_path_factory.mktemp("rho") / "h.opengwasdb"))
-    build_dense_rho(release, **RHO_OPTIONS)
+    build_dense_rho(release, **RHO_OPTIONS, n_workers=1)
     return release
 
 
@@ -84,7 +84,7 @@ def _record(release: Path, overflow_only: list) -> None:
 def test_a_ragged_release_is_refused(range_releases: dict[str, Path], tmp_path: Path):
     ragged = Path(shutil.copytree(range_releases["ragged"], tmp_path / "ragged"))
     with pytest.raises(RhoBuildPathError, match="Ragged"):
-        build_dense_rho(ragged)
+        build_dense_rho(ragged, n_workers=1)
     assert not (ragged / "data.zarr" / "rho").exists()
 
 
@@ -130,7 +130,7 @@ def test_a_completed_component_without_its_mask_is_refused(hybrid: Path):
     """Read without its imputed mask, every imputed Z would pass for observed."""
     _complete_in_name(hybrid, None)
     with pytest.raises(ValueError, match="imputed mask"):
-        build_dense_rho(hybrid, **RHO_OPTIONS)
+        build_dense_rho(hybrid, **RHO_OPTIONS, n_workers=1)
     assert not (hybrid / "dense" / "data.zarr" / "rho").exists()
 
 
@@ -139,7 +139,7 @@ def test_imputed_z_is_never_observed(hybrid: Path):
     """An Analysis whose every Dense cell is imputed has no observed association there:
     it is Overflow-only, and has no null support with anyone."""
     _complete_in_name(hybrid, [0])
-    build_dense_rho(hybrid, **RHO_OPTIONS)
+    build_dense_rho(hybrid, **RHO_OPTIONS, n_workers=1)
     group = _rho_group(hybrid)
     assert group.attrs[OVERFLOW_ONLY_ATTR] == [0, OVERFLOW_ONLY_INDEX]
     assert (group["n_null"][:] == 0).all()
@@ -183,3 +183,39 @@ def test_the_existing_rho_rules_judge_the_dense_components_matrix(with_rho: Path
     report = validate_store(with_rho)
     assert report.failed() == {"rho.values"}, report.errors
     assert [f.target for f in report.of("rho.values")] == ["dense/data.zarr"], report.errors
+
+
+@pytest.mark.parametrize("window_bp", [RHO_OPTIONS["window_bp"], 10**9])
+def test_the_component_thins_the_shared_sidecar_at_its_rows(
+    hybrid: Path, monkeypatch: pytest.MonkeyPatch, window_bp: int
+):
+    """From format 0.3.0 the component's rows are placed by the shared axis's position
+    sidecar at their shared rows (`dense_to_shared`), never by the axis's records (#599
+    post: OGS-00011's 24.4 million spent 300 s and 12 GiB), and thinning keeps the rows
+    that thinning the records keeps. Off-panel variants interleave the panel's, so a
+    panel row read as a shared row places it wrongly; a window wider than a chromosome
+    keeps one row a chromosome, so only the chromosomes tell the windows apart."""
+    from contextlib import closing
+
+    from opengwasdb.layouts.dense.rho import select_thinned_variants
+    from opengwasdb.store_reader.panel_axis import PanelVariantAxis
+
+    release = open_store(hybrid / "dense")
+    with closing(release.variant_axis(aliases=False)) as axis:
+        assert isinstance(axis, PanelVariantAxis), "fixture: a component on the shared axis"
+        rows = np.asarray(axis.dense_to_shared)
+        assert not np.array_equal(rows, np.arange(rows.size)), "fixture: off-panel rows"
+        records = axis.all()
+    expected = select_thinned_variants(
+        np.array([r.chromosome for r in records]),
+        np.array([r.position for r in records], dtype=np.int64), window_bp)
+    assert 1 < len(expected) < len(records), "fixture: thinning drops rows"
+    assert len({records[i].chromosome for i in expected}) == 2, "fixture: both chromosomes"
+
+    def built(self: object) -> object:
+        raise AssertionError("the Variant Axis's records were built")
+
+    monkeypatch.setattr(PanelVariantAxis, "records", built)
+    monkeypatch.setattr(PanelVariantAxis, "all", built)
+    build_dense_rho(hybrid, **{**RHO_OPTIONS, "window_bp": window_bp}, n_workers=1)
+    assert _rho_group(hybrid)["variant_index"][:].tolist() == expected.tolist()

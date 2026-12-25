@@ -11,7 +11,7 @@ moves are written (`_column_target`): the shards before it stay the reflinked co
 Each exact-value table is keyed row-major (spec §6a), so a band's entries are one run of
 it: SOURCE's run is streamed to the band in order (`TablePages`, as the proof's cell pass
 streams it), re-keyed there (`rekey_run`), merged with the band's added entries, and handed
-back in band order to `splice_table.StreamedTable`, which writes it into the table's shard.
+back in band order to `store.streamed_table.StreamedTable`, which writes it into the table's shard.
 Neither the table nor a copy of it is held anywhere: the serial surgery held OGS-00011's
 2.02e9-entry `eaf` table re-keyed and again merged, ~48 GB, and took 8,588 s over its
 planes in turn in one process.
@@ -40,10 +40,10 @@ from opengwasdb.layouts.hybrid.splice_add import (
 )
 from opengwasdb.layouts.hybrid.splice_n import SplicedColumn
 from opengwasdb.layouts.hybrid.splice_n import _band as grid_band
-from opengwasdb.layouts.hybrid.splice_table import StreamedTable
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store.open import open_store
+from opengwasdb.store.streamed_table import StreamedTable
 from opengwasdb.store_reader.encoding.codec import SparseExactTable
 from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY
 from opengwasdb.store_reader.layout import ArrayRole, shard_layout

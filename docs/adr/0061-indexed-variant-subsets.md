@@ -154,6 +154,33 @@ Component, so an off-panel ALID there is absent-and-counted as before. Naming
 the Hybrid root asks for the release's variants, where an off-panel ALID is a
 request the index cannot satisfy.
 
+## Amendment: a build on workers, tiles of whole chunks, a bounded merge (#599)
+
+Issue #599 runs the build on every CPU the process may use by default
+(`--n-workers`), each pool capped by memory, and changes two of #270's
+writer rules below. What the build writes does not change.
+
+- **A tile is never narrower than one primary inner chunk along the Analysis
+  axis.** #270 let a budget below the read unit cut it, and took that unit to be
+  the primary's shard rather than its inner chunk. On OGS-00011 the hm3 build's
+  62-Analysis tiles straddled the 64-wide inner chunks and selected 2,416,648
+  chunks a plane, where 1,208,272 are distinct. A tile is now a whole number of
+  inner chunks, at least one, so each chunk the subset's rows touch is read
+  once. The writer bound is therefore `max(band_cells, write unit x inner chunk
+  width)`. It replaces #270's `max(band_cells, write unit)`, and is what
+  `band_cells_effective` records beside the `source_read_unit`. On a 0.2-series
+  release the default budget (65,536,000 cells) is below one output shard by one
+  inner chunk (1,048,576 x 64 = 67,108,864), so a tile there is one inner chunk,
+  64 Analyses, and a unit holds 2.4% more cells than the budget.
+- **A side table is merged, not sorted whole in the parent.** Each worker
+  re-keys its window of the primary table and sorts it stably. It then spills
+  the run beside the staged group. The parent merges the runs a range of keys at
+  a time, holding at most one window's entries, and streams the merged entries
+  into the table's one compressed shard, a chunk at a time (`EncodedTable`). The
+  hm3 build sorted 29.5 M entries in the parent. A subset covering OGS-00011's
+  axis would have held its 2.02 G (about 60 GiB). Equal keys keep table order,
+  so the table is the one a whole-table re-key gives.
+
 ## Considered options
 
 - **Membership index only.** Rejected: its approximately 11 MB footprint is
