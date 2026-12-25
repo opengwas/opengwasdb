@@ -20,7 +20,20 @@ from typing import Any, BinaryIO, cast
 from opengwasdb.ld.build.record import sha256
 
 BUCKET = "https://pan-ukb-us-east-1.s3.us-east-1.amazonaws.com/"
-PREFIX = "ld_release/UKBB.EUR.ldadj.bm/parts/"
+
+
+def release_prefix(ancestry: str) -> str:
+    """Where the bucket holds `ancestry`'s covariance-adjusted LD: its BlockMatrix under `bm/`
+    and its variant table under `variant.ht/`, each after this prefix."""
+    return f"ld_release/UKBB.{ancestry}.ldadj."
+
+
+def parts_prefix(ancestry: str) -> str:
+    """Where the bucket holds `ancestry`'s BlockMatrix parts."""
+    return release_prefix(ancestry) + "bm/parts/"
+
+
+PREFIX = parts_prefix("EUR")
 Fetch = Callable[[str], BinaryIO]
 
 
@@ -229,10 +242,10 @@ def atomic_json(path: Path, value: object) -> None:
 _S3_NS = {"s": "http://s3.amazonaws.com/doc/2006-03-01/"}
 
 
-def _listing_entry(obj: ET.Element) -> dict[str, Any]:
+def _listing_entry(obj: ET.Element, prefix: str) -> dict[str, Any]:
     key = obj.findtext("s:Key", namespaces=_S3_NS) or ""
     return {
-        "name": key.removeprefix(PREFIX),
+        "name": key.removeprefix(prefix),
         "bytes": int(obj.findtext("s:Size", namespaces=_S3_NS) or "-1"),
     }
 
@@ -241,13 +254,15 @@ def _incomplete() -> ValueError:
     return ValueError("incomplete Pan-UKB bucket listing")
 
 
-def _listing_page(fetch: Fetch, token: str) -> tuple[list[dict[str, Any]], str | None]:
-    query = {"list-type": "2", "prefix": PREFIX}
+def _listing_page(
+    fetch: Fetch, token: str, prefix: str
+) -> tuple[list[dict[str, Any]], str | None]:
+    query = {"list-type": "2", "prefix": prefix}
     if token:
         query["continuation-token"] = token
     with fetch(BUCKET + "?" + urllib.parse.urlencode(query)) as stream:
         root = ET.fromstring(stream.read())
-    entries = [_listing_entry(obj) for obj in root.findall("s:Contents", _S3_NS)]
+    entries = [_listing_entry(obj, prefix) for obj in root.findall("s:Contents", _S3_NS)]
     truncated = root.findtext("s:IsTruncated", namespaces=_S3_NS)
     if truncated == "false":
         return entries, None
@@ -258,12 +273,17 @@ def _listing_page(fetch: Fetch, token: str) -> tuple[list[dict[str, Any]], str |
 
 
 def inventory(fetch: Fetch = https) -> list[dict[str, Any]]:
-    """Paginate the bucket listing; an incomplete page is never a complete inventory."""
+    """EUR's matrix parts, as the bucket lists them (`listing`)."""
+    return listing(PREFIX, fetch)
+
+
+def listing(prefix: str, fetch: Fetch = https) -> list[dict[str, Any]]:
+    """Paginate the bucket listing of `prefix`; an incomplete page is never a complete one."""
     result: list[dict[str, Any]] = []
     token = ""
     seen: set[str] = set()
     while True:
-        entries, following = _listing_page(fetch, token)
+        entries, following = _listing_page(fetch, token, prefix)
         result.extend(entries)
         if following is None:
             return result
@@ -323,8 +343,9 @@ class Parts:
         local: Path | None = None,
         fetch: Fetch = https,
         retry_delay: float = 1,
+        prefix: str = PREFIX,
     ) -> None:
-        self.cache, self.local = cache, local
+        self.cache, self.local, self._prefix = cache, local, prefix
         self._supplied: set[tuple[int, int]] = set()
         if local is not None:
             cache_resolved, local_resolved = cache.resolve(), local.resolve()
@@ -407,7 +428,7 @@ class Parts:
         for attempt in range(ATTEMPTS):
             try:
                 with (
-                    self._fetch(BUCKET + PREFIX + urllib.parse.quote(name)) as stream,
+                    self._fetch(BUCKET + self._prefix + urllib.parse.quote(name)) as stream,
                     temporary.open("wb") as out,
                 ):
                     count = 0
