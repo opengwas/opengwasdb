@@ -295,7 +295,7 @@ def _table_name(block: str) -> str:
 def _save(path: Path, rows: Lifted) -> None:
     v = rows.variants
     np.savez(path, cpra=v.cpra, position=v.position, ref=v.ref, alt=v.alt,
-             alt_frequency=v.alt_frequency, index=rows.index)
+             alt_frequency=v.alt_frequency, matrix_row=rows.index)
 
 
 class _Eigh:
@@ -347,7 +347,7 @@ class PanukbMatrixSource:
         )
 
     def eigensystem(self, span: BlockSpan, rows: npt.NDArray[np.int64]) -> BlockLd:
-        values, vectors = _Eigh()(self._r(span, self._table(span)["index"][rows]))
+        values, vectors = _Eigh()(self._r(span, self._table(span)["matrix_row"][rows]))
         if values[-1] < -_NEGATIVE:
             raise InputError(
                 f"block {span.name}: eigenvalue {values[-1]} is no covariance matrix's"
