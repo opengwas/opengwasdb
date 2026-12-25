@@ -291,7 +291,7 @@ class GeneratedPanel:
 
 
 @dataclass(frozen=True)
-class _SourceGenome:
+class SourceGenome:
     """The Byte Genome a source records, by its sequence digest: the genome a panel just
     generated from it is opened through the gate on (`ld_panel.GenomeIdentity`)."""
 
@@ -384,7 +384,7 @@ def generate_composite(
     if final.exists():
         raise InputError(f"{final} exists: a panel is written once, never over another")
     root.mkdir(parents=True, exist_ok=True)
-    genome = _SourceGenome(sequence_digest)
+    genome = SourceGenome(sequence_digest)
     try:
         with staged_named_group(final) as work:
             provenance = _write_panel(parts, work, ancestry, stored_variance, regions, jobs)
@@ -775,6 +775,7 @@ __all__ = [
     "LdSource",
     "Part",
     "Reopen",
+    "SourceGenome",
     "SourceRows",
     "check_blocks",
     "check_composite",

@@ -1,5 +1,5 @@
 """The `opengwasdb ld` commands: `build`, `import`, `validate`, `info`, `derive-partners`, `panel`,
-`convert` and `mt-calls` (layer 3).
+`panel-join`, `convert` and `mt-calls` (layer 3).
 
 A thin shell over the public functions, so a job and a person run exactly what a caller of the
 package runs: `build` (ogld#5), `validate` and `info` (ogld#4), `derive-partners` (ogld#69), and
@@ -47,6 +47,7 @@ from opengwasdb.store_reader.identity import VariantNormalisationError
 
 if TYPE_CHECKING:
     from opengwasdb.ld.build.cpra_panel import BlockSpan, GeneratedPanel, LdSource, Part
+    from opengwasdb.ld.build.panel_join import PanelInput
     from opengwasdb.ld.format.cpra_panel import RegionsRecord
 
 ld_app = typer.Typer(
@@ -577,6 +578,42 @@ def panel_command(
         made = generate_composite(parts, out, ancestry=ancestry, regions=regions, jobs=workers)
     _print_panel(made, out / ancestry)
     return 0
+
+
+@ld_app.command("panel-join")
+@_exits("panel-join")
+def panel_join_command(
+    out: Annotated[Path, typer.Argument(help="the panel root; OUT/ANCESTRY must not exist")],
+    *,
+    panels: Annotated[
+        list[str],
+        typer.Option(
+            "--panel", metavar="DIR[=CHROM,...]",
+            help="a finished panel's ancestry directory, and the chromosomes it gives (all by "
+            "default); repeat",
+        ),
+    ],
+    ancestry: Annotated[str, typer.Option()],
+) -> int:
+    """Join finished CPRA-native panels of one ancestry into one, decomposing nothing (ADR 0120).
+
+    A chromosome comes from one panel: two giving it are refused. Prints what `panel` prints."""
+    from opengwasdb.ld.build.panel_join import join_panels
+
+    made = join_panels([_panel_input(given) for given in panels], out, ancestry=ancestry)
+    _print_panel(made, out / ancestry)
+    return 0
+
+
+def _panel_input(given: str) -> PanelInput:
+    """`DIR` or `DIR=CHROM,...`; a list naming no chromosome is refused, not read as all."""
+    from opengwasdb.ld.build.panel_join import PanelInput
+
+    path, named, listed = given.partition("=")
+    chromosomes = tuple(filter(None, listed.split(",")))
+    if named and not chromosomes:
+        raise InputError(f"--panel {given}: names no chromosome after `=`")
+    return PanelInput(Path(path), chromosomes)
 
 
 def _print_panel(made: GeneratedPanel, panel: Path) -> None:
