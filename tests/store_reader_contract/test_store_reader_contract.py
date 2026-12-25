@@ -408,9 +408,6 @@ def test_a_miss_says_why(name: str):
 
 # ── the 0.4.0 bundle's Byte Genome, local LD and Clumps (#576) ─────────────────────
 
-#: The mtime every genotype input the Genotype Store pins is given before it is opened: git
-#: keeps no mtime, and the store refuses an input whose mtime is not the one it recorded.
-CPRA_INPUT_MTIME_NS = 1_765_000_000_000_000_000
 #: The chromosomes the LD Store holds; the Genotype Store holds them and MT, at MT's
 #: Effective Keep.
 CPRA_LD_CHROMOSOMES = ("1", "2", "X")
@@ -439,25 +436,25 @@ def test_the_0_4_0_genome_is_the_one_its_releases_were_built_on():
                     assert genome.fetch(chrom, start, start + len(ref)) == ref, row["cpra"]
 
 
-def _place_ld(directory: Path, mtime_ns: int = CPRA_INPUT_MTIME_NS) -> Path:
-    """A copy of the bundle's `ld/` in `directory`, its genotype inputs at `mtime_ns`: at the
-    recorded one, what a reader does before opening the Genotype Store."""
-    placed = Path(shutil.copytree(CPRA / "ld", directory / "ld"))
-    for path in (placed / "genotypes").iterdir():
-        os.utime(path, ns=(mtime_ns, mtime_ns))
-    return placed
-
-
 @pytest.fixture(scope="module")
 def placed_ld(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return _place_ld(tmp_path_factory.mktemp("placed"))
+    """A copy of the bundle's `ld/`, so no test writes in the bundle."""
+    return Path(shutil.copytree(CPRA / "ld", tmp_path_factory.mktemp("placed") / "ld"))
 
 
 @GENOTYPE
-def test_the_genotype_store_refuses_its_inputs_as_git_leaves_them(tmp_path: Path):
-    """Why a reader places it first: an input whose mtime is not the recorded one."""
-    copied = _place_ld(tmp_path, CPRA_INPUT_MTIME_NS + 1)
-    with pytest.raises(InputError, match="mtime_ns changed"):
+def test_the_genotype_store_opens_whatever_its_inputs_mtimes_and_refuses_a_changed_size(
+    tmp_path: Path,
+):
+    """git keeps no mtime, and a copy or a download changes it: an open does not compare it
+    (opengwas/ogquery#63). A truncated input is refused by its size."""
+    copied = Path(shutil.copytree(CPRA / "ld", tmp_path / "ld"))
+    for path in (copied / "genotypes").iterdir():
+        os.utime(path)
+    open_genotype_store(copied / "genotype_store").close()
+    pgen = copied / "genotypes" / "chr1.pgen"
+    pgen.write_bytes(pgen.read_bytes()[:-1])
+    with pytest.raises(InputError, match=r"chr1\.pgen: size changed"):
         open_genotype_store(copied / "genotype_store").close()
 
 

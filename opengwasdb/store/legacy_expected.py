@@ -96,7 +96,7 @@ class _MaskedTier(TopHitTier):
         self._plan = plan
 
     def read(
-        self, analysis_index: int | None = None, *, require: Any = (),
+        self, analysis_index: int | range | None = None, *, require: Any = (),
         expect_space: IndexSpace | None = None,
     ) -> TierRows:
         rows = super().read(analysis_index, require=require, expect_space=expect_space)

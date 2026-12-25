@@ -110,8 +110,12 @@ pair counts.
 `path`, `size`, `mtime_ns` and `sha256`. Paths are written using
 `os.path.relpath(input, sidecar_root)`, POSIX separators, with `..` allowed.
 They resolve against the opened sidecar root, not the working directory.
-Every resolved fileset member must exist and match size/mtime on open. A
+Every resolved fileset member must exist and match its recorded size on open. A
 refusal names the file and changed field. There is no path-override API.
+`mtime_ns` is recorded and not compared: a copy or a download changes it and not the
+content (ADR 0100, clarified). An open does not hash the files either, so whoever copies
+or downloads a Genotype Store's files checks their SHA-256 against these pins then; a
+file replaced by another of its recorded size is otherwise not noticed.
 `inputs` additionally pins the keep file and, at k > 0, PC File. Validation
 checks all input hashes and every adjustment array hash.
 
