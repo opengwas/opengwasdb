@@ -75,7 +75,9 @@ dependencies = [
   "pysam>=0.22",
   "typer>=0.12",
   "scipy>=1.11",
-  "pandas>=2.0",
+  # 2.2.2 is the first pandas built against NumPy 2: 2.1.1 with NumPy 2.4 cannot import
+  # (`numpy.dtype size changed`), and numpy is >=2.0 above (#579).
+  "pandas>=2.2.2",
   # The completion's fit calls scikit-learn's private path functions (`_alpha_grid`,
   # `_pre_fit`, `enet_path`), held bit for bit to `ElasticNetCV` by
   # tests/test_ragged_impute.py on 1.9.0 and 1.9.1 only: 1.5.2 to 1.8.0 fail it (#599).
@@ -355,7 +357,7 @@ zarr = ">=3.4,<4"
 numcodecs = ">=0.17"  # threaded Blosc needs its decompress lock; see [project] (#244)
 typer = ">=0.12"
 scipy = ">=1.11"
-pandas = ">=2.0"
+pandas = ">=2.2.2"  # the first built against NumPy 2; see [project] (#579)
 scikit-learn = ">=1.9,<1.10"  # the versions the completion's fit is verified on; see [project]
 pyliftover = ">=0.4"
 threadpoolctl = ">=3.0"
