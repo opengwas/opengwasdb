@@ -1737,7 +1737,8 @@ def restamp_indexed_subsets(
     release that changes neither the Store Variant Indices nor a stored code -- the
     0.3.0 rewrite (#467-#472) -- holds the same subset of the same cells, so the subset
     is renamed to it, not rebuilt: its `source_release_id` and `source_format_version`
-    become the new release's. Everything else it records is kept. Nothing proves here
+    become the new release's. So is one whose SEs `rescale-effects` rescaled with the
+    primary planes' (ADR 0122). Everything else it records is kept. Nothing proves here
     that the cells are unchanged; the caller's proof and `subsets.indexed`, which
     compares every decoded cell with the primary planes, do.
     """
