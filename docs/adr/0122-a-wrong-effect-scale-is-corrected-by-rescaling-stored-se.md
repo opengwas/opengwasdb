@@ -136,8 +136,8 @@ converted in place to log odds.
     an Analysis, the build's bound. The Dense grid is read in windows one inner chunk high, in
     van der Corput order so any prefix of them is spread along the genome, each window read
     once for every Analysis still short, across the fork pool (`store.banded_pass`). A Hybrid
-    is measured on its Dense Component; a Ragged release has no grid, and is refused. Every
-    refusal is reported together, by Analysis.
+    is measured on its Dense Component; a Ragged release has no grid, and each of its rows a
+    basis would measure is refused by name. Every refusal is reported together, by Analysis.
 11. **A residual plane is rescaled through its coefficients**: the codes do not change; each
     rescaled Analysis's intercept in every `se_coefficients` (the plane's, each Indexed Variant
     Subset's, the Overflow's) moves by `log(factor)`, and each of its exact exceptions is
@@ -153,10 +153,15 @@ converted in place to log odds.
     judged against it as it is multiplied, and the run refused naming each Analysis, as the
     `float16` path is. A residual plane's predicted cells are bounded without decoding one
     (`store.se_bound`): a predicted code is at most 127, and a predicted cell's frequency is
-    within the EAF codes' range of its variant's `eaf_baseline` (observed), its
-    `eaf_reference` (imputed) or in `eaf_exception_value`, so `log(2 f (1 - f))` is at least
-    its value at the most extreme of them. An Analysis whose bound, times a factor above 1,
-    crosses 65,504 is refused at the plan, with every other fault.
+    one of a `float32` plane's own values, within the EAF codes' range of its variant's
+    `eaf_baseline` (observed), its `eaf_reference` (imputed) or in `eaf_exception_value`, so
+    `log(2 f (1 - f))` is at least its value at the most extreme of them. A residual end is
+    rounded to `float32` as a reader rounds a cell; one that rounds to 0 or 1 stands for the
+    cells just inside it and becomes the nearest `float32` inside. An array of frequencies of
+    a kind the bound cannot classify makes it infinite. Each array is reduced once to its
+    extrema, in whole inner chunks across the fork pool, an array two planes share included.
+    An Analysis whose bound, times a factor above 1, crosses 65,504 is refused at the plan,
+    with every other fault.
 14. **Counts the release holds are not restated otherwise.** Where `analyses.tsv` holds
     `n_cases` or `n_controls`, the table's must be blank or equal: OGS-00009's heart attack was
     offered with 8,554 cases where the release holds 10,693, which would have inflated its
@@ -176,8 +181,23 @@ converted in place to log odds.
     rather than stopping the plan at the first.
 18. **An interrupted `--into` restarts.** A run that writes a new release and dies before
     publishing leaves its staged copy alone; the next removes it (`store.swap`'s
-    `recover_interrupted_publish`, under the destination's lock), where the swap's recovery,
-    expecting an original beside it, refused.
+    `recover_interrupted_publish`), where the swap's recovery, expecting an original beside
+    it, refused.
+19. **A run holds its destination from recovery through publication** (`store.swap`'s
+    `held_for_run`): an exclusive `flock` on `.<name>.rescale-effects.lock` beside the
+    destination, one per destination, so runs to others in the directory go on. A second run
+    is refused at once, naming the first, rather than queued behind it. The parent-directory
+    lock (`destination_lock`) still covers each rename. Two overlapping `--into` runs had
+    shared the stage path: the second removed the first's stage and the first published the
+    second's copy under its own success.
+20. **A stage is removed only with proof this command made it.** The lock's file records a
+    stage before one is made and is cleared once it is published, swapped or removed; it
+    outlives a run that dies with a stage. Recovery removes a stage or backup only where a dead
+    holder's record says so, and refuses anything else at those paths, untouched. A source at
+    the stage, backup or lock path is refused before anything is settled: recovery had removed
+    a valid release given as the source there. `repair-sample-sizes` (`ReleaseSwap` with
+    `recover_interrupted_release_swap`) and the array swaps of `repair` and `reencode`
+    (`recover_interrupted_swap`) have the same fault; they are not changed here.
 
 ### Considered options
 
@@ -195,9 +215,13 @@ converted in place to log odds.
   amendment does not change that check. See Consequences.
 - **Decode every residual cell to judge the bound (decision 13).** Exact, and about 35 minutes
   on OGS-00009 at 32 workers (its frequencies decode at about 1 µs a cell), for a correction
-  that takes about a minute. The bound reads 1-D arrays in about 5 seconds; its largest value
-  on OGS-00009 is 105, 1/600th of 65,504. It is an upper bound: an Analysis whose bound crosses
-  may hold no cell that does, and is refused all the same.
+  that takes about a minute. The bound reads 1-D arrays: 2.7 s on OGS-00009 and 1.9 s on
+  OGS-00016 at 32 workers, no worker above 0.26 GiB; its largest value on OGS-00009 is 105,
+  1/600th of 65,504. It is an upper bound: an Analysis whose bound crosses may hold no cell
+  that does, and is refused all the same.
+- **Wait on a held destination** rather than refuse (decision 19). Rejected: a run can hold
+  one for minutes, and a second that waits silently and then finds the destination published
+  is refused anyway.
 - **Transform OGS-00009's 494.7-million-entry exception shard in bounded runs** and verify it
   in bands, and **coalesce the measurement's exception reads by chunk** across windows. Not
   taken, by the owner's ruling: the whole correction takes 68 seconds and 7.6 GB.

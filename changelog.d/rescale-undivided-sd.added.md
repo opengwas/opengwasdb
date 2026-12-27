@@ -13,8 +13,12 @@
   it holds one. A residual plane's intercepts move by `log(factor)` and its exceptions are
   multiplied; its codes are not written. No rescaled SE may exceed 65,504: a `float32`
   exception or tier is judged as it is multiplied, and a residual plane's predicted cells by
-  a bound from its model and frequencies, at the plan. An `--into` run that died before
-  publishing is restarted by the next. `--plan` prints each implied SD, and a record line
+  a bound from its model and every frequency a cell can decode from, each array reduced once
+  across the workers, at the plan. A run holds its destination by a lock from recovery
+  through publication, refusing a second run to it; a stage is removed only where that
+  lock's record proves a run of the command made it, and a source at the stage path is
+  refused. An `--into` run that died before publishing is restarted by the next. A Ragged
+  release's rows that would be measured are refused by Analysis. `--plan` prints each implied SD, and a record line
   carries it as `implied_sd` (with `source_unit` on a `divide_sd` line). On OGS-00009 (2,514
   Analyses) `--plan` took 30.7 s at 32 workers, and rescaling 2,243 of them on a scratch copy
   67.6 s.
