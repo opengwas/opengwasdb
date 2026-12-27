@@ -41,6 +41,7 @@ from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
 from opengwasdb.layouts.hybrid.splice_overflow import prove_overflow_cells
 from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
+from opengwasdb.model.enums import EAF_SOURCE
 from opengwasdb.store.arrays import mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
@@ -806,6 +807,8 @@ class _SourceJudge:
             mine = held[name]
         if (section, name) == ("tables", "analyses_table") and self.plan.reference_n_fill:
             self.set_aside += _filled_reference_n(theirs, mine)
+        if (section, name) == ("tables", "analyses_table"):
+            self.set_aside += _blank_eaf_source(theirs, mine, "SOURCE")
         return theirs, mine
 
     def verdict(self, probed: list[str]) -> Judged:
@@ -871,6 +874,9 @@ class _AddedJudge:
         """The spliced answer ``got``, its `se` and `beta` the Increment's where they hold
         within the bound (`_se_answer`), and a gained N set aside, proved first."""
         mine = _se_answer(theirs, got, self.half, self.codec) if self.half else got
+        if (section, name) == ("tables", "analyses_table"):
+            mine = dict(mine)
+            self.set_aside += _blank_eaf_source(theirs, mine, "the Increment")
         if self.sizes is not None and _answers_n_only_in_source(mine, theirs):
             held = {name: mine}
             self.set_aside += _set_aside_n(held, name, self.sizes, section, _GAINED_N)
@@ -946,6 +952,21 @@ def _filled_reference_n(theirs: Mapping[str, Any], mine: dict[str, Any]) -> list
         f"{value!r}, and SOURCE's row implies {filled_value(row)!r}"
         for i, value, row in zip(theirs["analysis_index"], held, _fill_rows(theirs), strict=True)
         if (value or "") != filled_value(row)
+    ]
+
+
+def _blank_eaf_source(theirs: Mapping[str, Any], mine: dict[str, Any], side: str) -> list[str]:
+    """Where ``side`` records no `eaf_source` and the spliced release does, because the
+    other side records it (`_splice_analyses`), each of ``side``'s rows is proved blank,
+    which is what an absent column means (ADR 0123), and the column set aside (popped
+    from ``mine``). A value is a difference."""
+    if EAF_SOURCE in theirs or EAF_SOURCE not in mine:
+        return []
+    held = mine.pop(EAF_SOURCE)
+    return [
+        f"tables/analyses_table/{EAF_SOURCE}: analysis_index {int(i)} holds {value!r}, and "
+        f"{side} records no {EAF_SOURCE}"
+        for i, value in zip(theirs["analysis_index"], held, strict=True) if value
     ]
 
 

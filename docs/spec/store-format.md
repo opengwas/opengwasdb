@@ -5711,7 +5711,10 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   Increment without SOURCE's `eaf_orientation.analyses`). The joined root
   `eaf_orientation.analyses` must hold a record for every kept and added Analysis that
   owes one, as `validate` requires (§9.1: `eaf_scope=association` with a recorded
-  outcome), or the plan is refused naming the input. The splice reads each input's root
+  outcome), or the plan is refused naming the input. `analyses.tsv`'s `eaf_source` (§7a)
+  is kept where either input records it: the other input's rows are blank, which is
+  what an absent column means, the study's own frequencies, and the answer proof holds
+  them blank and sets the column aside on that side (ADR 0123). The splice reads each input's root
   and Dense manifests once, before anything else of that input, SOURCE's before its
   fingerprint, and refuses by name a block on the way to a checked record that is held
   but is not a mapping (a null Dense `completion` included) before any planning read uses
