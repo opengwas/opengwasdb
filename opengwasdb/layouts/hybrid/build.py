@@ -61,6 +61,7 @@ from opengwasdb.build.eaf_orientation import (
     verify_eaf_orientation,
 )
 from opengwasdb.build.effect_consistency import (
+    EFFECT_CONSISTENCY_RULES,
     ConsistencySource,
     EffectConsistencyReport,
     apply_build_evidence,
@@ -4010,7 +4011,9 @@ def _resumed_consistency(
     rather than the resume failing on a file that run never wrote."""
     path = state.path / EFFECT_CONSISTENCY
     if path.exists():
-        return EffectConsistencyReport.from_payload(read_json(path))
+        payload = read_json(path)
+        if payload.get("rules") == EFFECT_CONSISTENCY_RULES:
+            return EffectConsistencyReport.from_payload(payload)
     consistency = _verify_effect_consistency(manifest_rows, policies, n_workers)
     write_json(path, consistency.payload())
     return consistency

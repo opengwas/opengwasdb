@@ -187,6 +187,12 @@ EFFECT_CONSISTENCY_COLUMNS: tuple[str, ...] = (
     *EFFECT_CONSISTENCY_OUTCOME_COLUMNS,
     *EFFECT_CONSISTENCY_SCAN_COLUMNS,
 )
+# Optional metadata a splice takes from whichever side records it. Absence means
+# unmeasured and becomes blank cells, never a zero-valued measurement (ADRs 0123/0124).
+SPLICE_OPTIONAL_COLUMNS: tuple[str, ...] = (
+    EAF_SOURCE,
+    *EFFECT_CONSISTENCY_SCAN_COLUMNS,
+)
 
 # How many of an Analysis's associations the Store does not hold because their
 # SE is above 65,504, the largest a `float16` plane holds (issue #338, ADR 0068,

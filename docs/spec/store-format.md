@@ -2908,7 +2908,11 @@ read the paper (ADR 0124). `effect_consistency.hits_disagreement` reports the wa
 
 `effect_consistency_n_rows_scanned` is the number of usable rows on which the counts and
 `se_from_p_value` are based. A build reads at most the first 1,000,000 source rows and the
-resolver may stop early, so zero disagreement on that scan is not a whole-file finding.
+resolver may stop early, so zero disagreement on that scan is not a whole-file finding. Nor
+does an unflagged whole-file scan certify an Analysis: 12 of the 19 known-faulty sources
+measured for ADR 0124 were unflagged, including GCST90295950 with 589 far disagreements
+among 24,185 beta/SE hits. The flag selects cases for review; it does not prove the others
+right.
 `se_from_p_value` is the fraction of those rows whose SE was derived from P. Blank means
 not measured. Z and P remain the source's own on those rows, but their null-variant SEs are
 noisy (about 10% median error), which matters when the Analysis is a Mendelian

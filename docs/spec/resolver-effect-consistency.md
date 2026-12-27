@@ -60,7 +60,10 @@ Either side sets `hits_disagree`.
 This flag never changes a verdict or refuses an Analysis. Different valid tests can produce
 this pattern, so a person must read the paper. `n_rows_scanned` says how many usable rows
 these counts describe. A bounded or early-stopping scan with no disagreement is not a
-whole-file pass.
+whole-file pass. Even a whole-file scan with no flag is not evidence that an Analysis is
+correct: 12 of the 19 known-faulty published sources checked for ADR 0124 were unflagged.
+GCST90295950 has 589 far disagreements among 24,185 beta/SE hits but stays below the flag's
+cutoffs. The cutoffs select cases for review; they do not certify the rest.
 
 `se_from_p_value` is the fraction of those scanned usable rows whose SE was derived from P.
 It is null when nothing was measured, never 0 for unmeasured. Z and P are the source's own

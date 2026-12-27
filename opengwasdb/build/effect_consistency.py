@@ -551,13 +551,13 @@ class ConsistencyEvidence:
             skip_reason=None if m["skip_reason"] is None else ConsistencySkip(m["skip_reason"]),
             refused=bool(m["refused"]),
             refused_by=m["refused_by"],
-            n_hits_z=int(m.get("n_hits_z", 0)),
-            n_hits_p=int(m.get("n_hits_p", 0)),
-            n_z_only_far=int(m.get("n_z_only_far", 0)),
-            n_p_only_far=int(m.get("n_p_only_far", 0)),
-            n_rows_scanned=int(m.get("n_rows_scanned", 0)),
-            hits_disagree=bool(m.get("hits_disagree", False)),
-            se_from_p_value=m.get("se_from_p_value"),
+            n_hits_z=int(m["n_hits_z"]),
+            n_hits_p=int(m["n_hits_p"]),
+            n_z_only_far=int(m["n_z_only_far"]),
+            n_p_only_far=int(m["n_p_only_far"]),
+            n_rows_scanned=int(m["n_rows_scanned"]),
+            hits_disagree=bool(m["hits_disagree"]),
+            se_from_p_value=m["se_from_p_value"],
         )
         return cls(
             str(payload["analysis_id"]),
@@ -580,10 +580,18 @@ class EffectConsistencyReport:
 
     def payload(self) -> dict[str, Any]:
         """A JSON form a resumed build reloads (`from_payload`)."""
-        return {"analyses": [e.payload() for e in self.evidence]}
+        return {
+            "rules": EFFECT_CONSISTENCY_RULES,
+            "analyses": [e.payload() for e in self.evidence],
+        }
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> EffectConsistencyReport:
+        if payload.get("rules") != EFFECT_CONSISTENCY_RULES:
+            raise ValueError(
+                f"effect-consistency evidence is {payload.get('rules', 'unversioned')!r}, "
+                f"not {EFFECT_CONSISTENCY_RULES!r}: measure it again"
+            )
         return cls(tuple(ConsistencyEvidence.from_payload(item) for item in payload["analyses"]))
 
 

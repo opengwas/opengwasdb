@@ -3,8 +3,10 @@
 ## Status
 
 **Accepted** by the owner, Gibran Hemani (`explodecomputer`), on 27 December 2026 in
-[opengwasdb-stores#643](https://github.com/opengwas/opengwasdb-stores/issues/643), which
-asked for the significant-variant test in the engine and for the SE-from-P mark.
+[opengwasdb-stores#643](https://github.com/opengwas/opengwasdb-stores/issues/643), for the
+significant-variant test in the engine and the mark for SEs derived from P. Warning rather
+than refusing, the numerical cutoffs and the fraction's representation are implementation
+decisions recorded here, not separate owner rulings.
 Extends [ADR 0069](0069-refuse-an-effect-that-contradicts-its-sources-p-value.md).
 
 ## Context
@@ -42,9 +44,12 @@ means not measured, never zero. On those rows Z and P are the source's own, but 
 variants have about 10% median error, which matters for a Mendelian randomisation outcome.
 
 The columns are additive, so `format_version` does not move. `EFFECT_CONSISTENCY_RULES`
-becomes `effect_consistency/2`. Format 0.4.0 Increment pins do not include `build_rules`, so
-published 0.4.0 Hybrids can still take an Increment; the older ALID pin retains ADR 0112's
-equality rule.
+becomes `effect_consistency/2`. A splice takes the union of these optional columns, leaving
+unmeasured rows blank; both answer proofs treat an absent column as blank while comparing
+every recorded value. Cached checkpoint evidence records the rule version, and a resume
+refreshes an older report through the bounded scan rather than filling missing measurements
+with zeros. Format 0.4.0 Increment pins do not include `build_rules`; the older ALID pin
+retains ADR 0112's equality rule.
 
 ## Real-source check
 
@@ -52,8 +57,12 @@ All 16 published `round_se` and 3 published `se_from_p` sources, plus 30 sources
 calibration counts had no far disagreements, were read through `check_effect_consistency`
 with 16 workers. The 1,000,000-row scans flagged 6 of the 19 targeted sources and none of
 the 30 controls. Whole-file scans flagged 7 targeted sources and no controls, the same 7
-Analyses flagged by applying this rule to `hits-z-vs-p.tsv`'s calibration counts. One
-Analysis, GCST90704630, is therefore flagged only after the prefix. Outputs and logs are in
+Analyses flagged by applying this rule to `hits-z-vs-p.tsv`'s calibration counts.
+GCST90704630 and GCST90704632 gained the flag at full depth, while GCST90103634 lost its
+prefix flag. Thus 12 of the 19 known-faulty sources are unflagged even over the whole file:
+GCST90295950, for example, has 589 far disagreements among 24,185 beta/SE hits but does not
+meet the cutoffs. An unflagged Analysis can still be wrong, at either scan depth. Outputs
+and logs are in
 the orchestration run's `tmp/E2/prefix.json`, `whole.json`, `real-prefix.log` and
 `real-whole.log`.
 
@@ -64,7 +73,9 @@ the orchestration run's `tmp/E2/prefix.json`, `whole.json`, `real-prefix.log` an
   (P only), and can see how much of a source was read.
 - A flagged release remains valid, but validation does not present it as an unqualified pass.
 - Older tables keep the new columns absent on rewrite. Tables with the original five outcome
-  columns remain valid.
+  columns remain valid. A splice unions the optional columns without inventing measurements.
+- The flag is a review prompt, not a clean-bill-of-health test: an unflagged Analysis can
+  still carry a known effect or SE defect.
 
 ## Rejected
 
