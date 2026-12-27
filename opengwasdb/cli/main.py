@@ -3264,8 +3264,10 @@ def rescale_effects_command(
     """Put the Analyses TABLE names on their true Stored Effect Scale without a rebuild
     (ADR 0122, spec §21.4): multiply each one's stored SE, wherever the release holds it, by
     the factor its basis gives, correct its scale columns, and swap the staged copy in.
-    Beta follows, being z times SE; Z, P, EAF and N do not change. Prints, as JSON, each
-    Analysis's factor and the cells rescaled per array."""
+    Beta follows, being z times SE; Z, P, EAF and N do not change. A `divide_sd` row, and a
+    `linear_0_1` row declared standardised, are measured first: the SD the Analysis's own
+    observed cells imply. Prints, as JSON, each Analysis's factor and implied SD, and the
+    cells rescaled per array."""
     from opengwasdb.store.effect_rescale import EffectRescaleRefusal, rescale_effects
 
     try:

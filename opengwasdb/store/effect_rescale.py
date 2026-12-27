@@ -10,12 +10,16 @@ release. An imputed cell takes the same factor, because completion computes its 
 constant times the median of the Analysis's observed SEs (`completion.block`, ADR 0116).
 
 - **The factor is never typed.** The table says *why* the scale is wrong (`Basis`), and the
-  factor is computed from the release's own `original_sd` and the case and control counts.
+  factor is computed from the release's own `original_sd` and the case and control counts,
+  or, for an Analysis declared standardised that no build divided, from the SD its own
+  observed cells imply (`store.implied_sd`), which also guards the declared scale.
 - **Every stored SE.** The release's arrays are walked, and each named `se` is rescaled by
   its layout: the Dense grid, the Overflow in both orders, each Top-Hit tier, and each
-  Indexed Variant Subset. An SE stored any other way (a residual plane, an exception table,
-  an `se` this module does not know) refuses the release: a copy missed would answer one
-  question on the old scale and another on the new.
+  Indexed Variant Subset. A residual plane's codes are not SEs: its Analysis's intercept
+  moves by ``log(factor)`` and its exact exceptions are multiplied, so every cell decodes
+  times the factor. An SE stored any other way (an `se` this module does not know) refuses
+  the release: a copy missed would answer one question on the old scale and another on the
+  new.
 - **Refused before anything is written**: an Analysis the release does not hold, one already
   rescaled (a second run would apply the factor twice), and a basis its metadata contradicts.
 - **Judged as it is written**: a rescaled SE that overflows the plane, becomes 0, or falls
@@ -65,6 +69,14 @@ from opengwasdb.model.enums import (
 from opengwasdb.store import release_edit
 from opengwasdb.store.arrays import open_group_for_write, require_whole_shard_write
 from opengwasdb.store.convert import installed_commit, manifest_paths
+from opengwasdb.store.implied_sd import (
+    METHOD as MEASURED_METHOD,
+)
+from opengwasdb.store.implied_sd import (
+    ImpliedSd,
+    ImpliedSdRefusal,
+    measure_implied_sds,
+)
 from opengwasdb.store.open import open_store
 from opengwasdb.store.rewrite import stamp_manifests
 from opengwasdb.store.swap import (
@@ -102,9 +114,24 @@ class Basis(StrEnum):
     LINEAR_0_1 = "linear_0_1"
     #: The numbers are right and only the label is wrong: 1.
     LABEL_ONLY = "label_only"
+    #: Declared standardised, and on the trait's own scale: no build divided it by the SD,
+    #: which is measured from the release's observed cells (`store.implied_sd`), and the SE
+    #: is divided by it: ``1 / s``. The row then records `s` as a build that estimated it.
+    DIVIDE_SD = "divide_sd"
 
 
 _BASES = frozenset(basis.value for basis in Basis)
+
+#: How far a 0/1 outcome's implied SD may be from ``sqrt(k (1 - k))`` for `linear_0_1` to
+#: accept a row that no build divided: OGS-00009's 1,846 binary traits are within 9%.
+BINARY_WITHIN = 0.15
+#: An implied SD this near 1 is standardised already: `divide_sd` has nothing to undo.
+STANDARDISED_WITHIN = 0.05
+#: The build's own bound on the estimate's dispersion, the MAD of the per-cell implied SDs
+#: (opengwasdb-stores' `effect_scale.dispersion_max`, whose `unstable_implied_sd` it marks).
+DISPERSION_MAX = 0.5
+#: The fewest observed cells an implied SD is accepted from.
+MIN_IMPLIED_CELLS = 100
 _LOG_SCALES = (StoredEffectScale.LOG_OR.value, StoredEffectScale.LOG_HAZARD.value)
 
 #: The `analyses.tsv` columns a rescale may set.
@@ -122,6 +149,10 @@ RECORD_KEYS = frozenset({"command", "analyses"})
 LINE_KEYS = frozenset({
     "analysis_id", "basis", "factor", "from", "to", "source", "reason", "opengwasdb_version", "at",
 })
+#: On a line whose factor or guard read the Analysis's cells: the SD they implied, its
+#: dispersion and how many cells it is a median of (`store.implied_sd`).
+IMPLIED_KEY = "implied_sd"
+IMPLIED_KEYS = frozenset({"sd", "dispersion", "cells"})
 
 _LINE_TEXT = ("analysis_id", "source", "reason", "opengwasdb_version", "at")
 
@@ -141,10 +172,12 @@ class Rescale:
     after: Mapping[str, str]
     source: str
     reason: str
+    #: What its cells implied, where its basis read them.
+    implied: ImpliedSd | None = None
 
     def record(self, at: str) -> dict[str, Any]:
         """Its line of `provenance.effect_rescale.analyses`."""
-        return {
+        line = {
             "analysis_id": self.analysis_id,
             "basis": self.basis.value,
             "factor": self.factor,
@@ -155,6 +188,7 @@ class Rescale:
             "opengwasdb_version": __version__,
             "at": at,
         }
+        return line if self.implied is None else {**line, IMPLIED_KEY: self.implied.as_dict()}
 
 
 def read_table(path: Path) -> list[dict[str, str]]:
@@ -182,10 +216,13 @@ def _stripped(row: Mapping[str, str | None]) -> dict[str, str]:
 
 
 def plan_rescales(
-    rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]], done: set[str]
+    rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]], done: set[str],
+    measured: Mapping[str, ImpliedSd] | None = None,
 ) -> list[Rescale]:
-    """Each table row judged against the release's `analyses.tsv` rows (``held``) and the
-    Analyses it records as already rescaled (``done``); every fault is reported at once."""
+    """Each table row judged against the release's `analyses.tsv` rows (``held``), the
+    Analyses it records as already rescaled (``done``) and, for those `to_measure` names,
+    what their cells imply (``measured``); every fault is reported at once."""
+    measured = measured or {}
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
     plans, faults = [], []
     for row in rows:
@@ -196,7 +233,7 @@ def plan_rescales(
             faults.append(f"{aid!r} was rescaled already ({RECORD}); its factor is applied once")
         else:
             try:
-                plans.append(_judged(row, *by_id[aid]))
+                plans.append(_judged(row, *by_id[aid], measured.get(aid)))
             except ValueError as exc:
                 faults.append(f"{aid!r}: {exc}")
     if faults:
@@ -204,19 +241,41 @@ def plan_rescales(
     return sorted(plans, key=lambda plan: plan.analysis_index)
 
 
-def _judged(row: Mapping[str, str], index: int, held: Mapping[str, str]) -> Rescale:
+def to_measure(
+    rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]]
+) -> list[str]:
+    """The Analyses whose basis reads their cells: every `divide_sd`, and a `linear_0_1`
+    of an Analysis declared standardised that no build divided."""
+    by_id = {row["analysis_id"]: row for row in held}
+    return [row["analysis_id"] for row in rows if row["analysis_id"] in by_id and (
+        row["basis"] == Basis.DIVIDE_SD.value
+        or (row["basis"] == Basis.LINEAR_0_1.value and _undivided(by_id[row["analysis_id"]])))]
+
+
+def _undivided(held: Mapping[str, str]) -> bool:
+    """Whether an Analysis is labelled SD Units because its source said so, and no build
+    divided it by anything (spec §7)."""
+    return (held.get("stored_effect_scale", "") == StoredEffectScale.SD.value
+            and held.get("original_sd_method", "") == OriginalSdMethod.DECLARED_STANDARDISED.value)
+
+
+def _judged(
+    row: Mapping[str, str], index: int, held: Mapping[str, str], implied: ImpliedSd | None
+) -> Rescale:
     _require_vocabulary(row)
     basis, target = Basis(row["basis"]), row["stored_effect_scale"]
     counts = {key: row[key] or held.get(key, "") for key in ("n_cases", "n_controls")}
     if target in _LOG_SCALES:
         _require_counts(counts, target)
-    factor = _FACTOR[basis](target, held, counts)
+    factor = _FACTOR[basis](target, held, counts, implied)
     before = {key: held.get(key, "") for key in SCALE_COLUMNS}
     after = {**before, **counts, **_scale_columns(target, held)}
+    if basis is Basis.DIVIDE_SD:
+        after.update(_estimated_columns(factor, implied))
     if after == before and factor == 1.0:
         raise ValueError("nothing to correct: neither its values nor its label would change")
     return Rescale(row["analysis_id"], index, basis, factor, before, after,
-                   row["source"], row["reason"])
+                   row["source"], row["reason"], implied)
 
 
 def _require_vocabulary(row: Mapping[str, str]) -> None:
@@ -234,7 +293,9 @@ def _require_counts(counts: Mapping[str, str], target: str) -> None:
             raise ValueError(f"{target} needs a positive whole {key}, not {value!r}")
 
 
-def _undo_sd(target: str, held: Mapping[str, str], _counts: Mapping[str, str]) -> float:
+def _undo_sd(
+    target: str, held: Mapping[str, str], _counts: Mapping[str, str], _implied: ImpliedSd | None
+) -> float:
     if target not in _LOG_SCALES:
         raise ValueError(f"undo_sd gives log odds or a log hazard, not {target!r}")
     divided_by = _divided_by(held)
@@ -246,29 +307,110 @@ def _undo_sd(target: str, held: Mapping[str, str], _counts: Mapping[str, str]) -
     return divided_by
 
 
-def _linear_0_1(target: str, held: Mapping[str, str], counts: Mapping[str, str]) -> float:
+def _linear_0_1(
+    target: str, held: Mapping[str, str], counts: Mapping[str, str], implied: ImpliedSd | None
+) -> float:
+    """A row labelled SD Units that no build divided is accepted only where its cells say
+    it is on the 0/1 scale: an implied SD within `BINARY_WITHIN` of ``sqrt(k (1 - k))``.
+    A source that standardised a 0/1 outcome would imply 1, and its factor would differ."""
     if target != StoredEffectScale.LOG_OR.value:
         raise ValueError(f"linear_0_1 gives log odds only, not {target!r}")
     scale, divided_by = held.get("stored_effect_scale", ""), _divided_by(held)
-    if divided_by is None and scale != StoredEffectScale.LOG_OR.value:
-        raise ValueError(
-            f"linear_0_1: a {scale!r} Analysis no SD divided is not on its outcome's 0/1 scale"
-        )
     cases, controls = int(counts["n_cases"]), int(counts["n_controls"])
     k = cases / (cases + controls)
+    if divided_by is None and scale != StoredEffectScale.LOG_OR.value:
+        if not _undivided(held):
+            raise ValueError(
+                f"linear_0_1: a {scale!r} Analysis no SD divided is not on its outcome's 0/1 "
+                "scale"
+            )
+        expected = math.sqrt(k * (1.0 - k))
+        sd = _measured(implied, "linear_0_1")
+        if not abs(sd / expected - 1.0) <= BINARY_WITHIN:
+            raise ValueError(
+                f"linear_0_1: declared standardised, its implied SD {sd:.4g} is "
+                f"{abs(sd / expected - 1.0):.0%} from sqrt(k (1 - k)) = {expected:.4g} "
+                f"(more than {BINARY_WITHIN:.0%}): not on its outcome's 0/1 scale"
+            )
     return (divided_by or 1.0) / (k * (1.0 - k))
 
 
-def _label_only(_target: str, _held: Mapping[str, str], _counts: Mapping[str, str]) -> float:
+def _divide_sd(
+    target: str, held: Mapping[str, str], _counts: Mapping[str, str], implied: ImpliedSd | None
+) -> float:
+    """``1 / s``, with ``s`` the implied SD as the row records it (`_sd_text`), so a later
+    `undo_sd` is its exact inverse. Refused where a build divided already, where ``s`` is
+    within `STANDARDISED_WITHIN` of 1 (nothing to undo), or where its dispersion fails the
+    build's own check."""
+    if target != StoredEffectScale.SD.value:
+        raise ValueError(f"divide_sd gives sd only, not {target!r}")
+    divided_by = _divided_by(held)
+    if divided_by is not None:
+        raise ValueError(f"divide_sd: its SE was divided by {divided_by:g} already")
+    if not _undivided(held):
+        raise ValueError(
+            f"divide_sd: a {held.get('stored_effect_scale', '')!r} Analysis with "
+            f"original_sd_method {held.get('original_sd_method', '')!r} is not one declared "
+            "standardised"
+        )
+    sd = _measured(implied, "divide_sd")
+    assert implied is not None
+    if abs(sd - 1.0) <= STANDARDISED_WITHIN:
+        raise ValueError(
+            f"divide_sd: its implied SD {sd:.4g} is within {STANDARDISED_WITHIN:.0%} of 1: "
+            "it is standardised already, and there is nothing to undo"
+        )
+    if not implied.dispersion <= DISPERSION_MAX:
+        raise ValueError(
+            f"divide_sd: its implied SD {sd:.4g} has dispersion {implied.dispersion:.4g}, "
+            f"above the build's {DISPERSION_MAX}: the estimate is unstable"
+        )
+    return 1.0 / float(_sd_text(sd))
+
+
+def _measured(implied: ImpliedSd | None, basis: str) -> float:
+    """The implied SD, refused where its cells were too few to give one."""
+    if implied is None or not implied.cells >= MIN_IMPLIED_CELLS or not (
+        math.isfinite(implied.sd) and implied.sd > 0
+    ):
+        cells = 0 if implied is None else implied.cells
+        raise ValueError(
+            f"{basis}: {cells} observed cells give no implied SD "
+            f"(at least {MIN_IMPLIED_CELLS} are needed)"
+        )
+    return implied.sd
+
+
+def _sd_text(value: float) -> str:
+    """An SD as `analyses.tsv` holds it: six significant figures, as published releases'
+    estimated `original_sd` are."""
+    return f"{value:.6g}"
+
+
+def _estimated_columns(factor: float, implied: ImpliedSd | None) -> dict[str, str]:
+    """What a build that estimated the SD writes: the SD the factor divides by, its tier
+    and its dispersion."""
+    assert implied is not None
+    return {"original_sd": _sd_text(1.0 / factor), "original_sd_method": MEASURED_METHOD.value,
+            "original_sd_dispersion": _sd_text(implied.dispersion)}
+
+
+def _label_only(
+    _target: str, _held: Mapping[str, str], _counts: Mapping[str, str],
+    _implied: ImpliedSd | None,
+) -> float:
     return 1.0
 
 
 #: What the stored SE is multiplied by, for each basis, from the target scale, the release's
-#: own row and the counts; ValueError where that row contradicts the basis.
-_FACTOR: Mapping[Basis, Callable[[str, Mapping[str, str], Mapping[str, str]], float]] = {
+#: own row, the counts and what its cells imply; ValueError where they contradict the basis.
+_FACTOR: Mapping[
+    Basis, Callable[[str, Mapping[str, str], Mapping[str, str], ImpliedSd | None], float]
+] = {
     Basis.UNDO_SD: _undo_sd,
     Basis.LINEAR_0_1: _linear_0_1,
     Basis.LABEL_ONLY: _label_only,
+    Basis.DIVIDE_SD: _divide_sd,
 }
 
 
@@ -311,6 +453,12 @@ class Layout(StrEnum):
     ROWS = "rows"  # [analysis, variant]: an Indexed Variant Subset
     SEGMENTS = "segments"  # 1-D, each Analysis's run by the sibling `offsets`: the Overflow
     LISTED = "listed"  # 1-D, each element's Analysis in the sibling `analysis_index`
+    #: A residual plane's exact SEs, each at the flat position its sibling
+    #: `se_exception_index` gives in the plane's codes, placed by that plane's layout.
+    EXCEPTIONS = "exceptions"
+    #: A residual plane's `(n_analyses, 2)` model of `log(se)`: an Analysis's intercept moves
+    #: by `log(factor)`, so every cell the plane predicts decodes times the factor.
+    COEFFICIENTS = "coefficients"
 
 
 @dataclass(frozen=True)
@@ -323,6 +471,10 @@ class SeArray:
     shape: tuple[int, ...]
     unit: tuple[int, ...]  # what is written whole: a shard, or a chunk where unsharded
     itemsize: int
+    #: For an exception table: its plane's codes (`se`), their layout and shape.
+    plane: str = ""
+    plane_layout: Layout | None = None
+    plane_shape: tuple[int, ...] = ()
 
     @property
     def files(self) -> str:
@@ -334,27 +486,46 @@ class SeArray:
 
 
 def se_arrays(release: Path) -> list[SeArray]:
-    """Every array of ``release`` that stores an SE, or a refusal where one is stored in a
-    way a factor cannot be applied to."""
+    """Every array of ``release`` a factor is applied to (a floating-point SE, a residual
+    plane's exceptions and coefficients), or a refusal where an SE is stored in a way a
+    factor cannot be applied to. A residual plane's codes are not listed: they do not
+    change."""
     found: list[SeArray] = []
     unknown: list[str] = []
     for group_dir in sorted(path for path in release.rglob("data.zarr") if path.is_dir()):
-        name = group_dir.relative_to(release).as_posix()
-        group = open_group(group_dir)
-        for path in _se_paths(group_dir):
-            placed = _placed(name, path, group)
-            if placed is None:
-                unknown.append(f"{name}/{path}")
-            else:
-                found.append(placed)
+        placed, strange = _group_arrays(group_dir.relative_to(release).as_posix(), group_dir)
+        found.extend(placed)
+        unknown.extend(strange)
     if unknown:
         raise EffectRescaleRefusal(
             f"{release} stores an SE in {', '.join(unknown)}, which {OPERATION} cannot rescale "
-            "in place (it rescales floating-point SE only)"
+            "in place (it rescales floating-point SE and int8_residual planes only)"
         )
     if not found:
         raise EffectRescaleRefusal(f"{release} stores no SE")
     return found
+
+
+def _group_arrays(name: str, group_dir: Path) -> tuple[list[SeArray], list[str]]:
+    """One Zarr group's arrays a factor is applied to, and its SE arrays this command does
+    not know."""
+    group = open_group(group_dir)
+    found: list[SeArray] = []
+    unknown: list[str] = []
+    for path in _se_paths(group_dir):
+        placed, known = _any_placed(name, path, group)
+        found.extend([] if placed is None else [placed])
+        unknown.extend([] if known else [f"{name}/{path}"])
+    return found, unknown
+
+
+def _any_placed(name: str, path: str, group: Any) -> tuple[SeArray | None, bool]:
+    """The array at ``path`` a factor is applied to, if any, and whether it is one this
+    command knows: a floating-point SE, or a residual plane's."""
+    if _residual_part(path, group):
+        return _residual_placed(name, path, group), True
+    placed = _placed(name, path, group)
+    return placed, placed is not None
 
 
 def _se_paths(group_dir: Path) -> Iterator[str]:
@@ -366,6 +537,55 @@ def _se_paths(group_dir: Path) -> Iterator[str]:
             continue
         if json.loads(meta.read_text(encoding="utf-8")).get("node_type") == "array":
             yield meta.parent.relative_to(group_dir).as_posix()
+
+
+#: A residual plane's arrays, by their leaf name.
+_RESIDUAL_LEAVES = ("se", "se_coefficients", "se_exception_index", "se_exception_value")
+
+
+def _residual_part(path: str, group: Any) -> bool:
+    """Whether ``path`` is one of a residual plane's arrays: an `int8` `se` with its
+    coefficients beside it or in the component's Overflow above it (the Overflow by variant
+    decodes with the Overflow's), or that plane's coefficients or exception table."""
+    parent, _, leaf = path.rpartition("/")
+    if leaf not in _RESIDUAL_LEAVES:
+        return False
+    plane = f"{parent}/se".lstrip("/")
+    return (plane in group and group[plane].dtype == np.int8
+            and _coefficients_of(parent, group) is not None)
+
+
+def _coefficients_of(parent: str, group: Any) -> str | None:
+    """The coefficients a residual plane in ``parent`` decodes with: its own, or the
+    nearest above it."""
+    while True:
+        path = f"{parent}/se_coefficients".lstrip("/")
+        if path in group:
+            return path
+        if not parent:
+            return None
+        parent = parent.rpartition("/")[0]
+
+
+def _residual_placed(name: str, path: str, group: Any) -> SeArray | None:
+    """A residual plane's array a factor is applied to, with its layout; None for its codes
+    and its exception positions, which do not change."""
+    parent, _, leaf = path.rpartition("/")
+    if leaf in ("se", "se_exception_index"):
+        return None
+    array = group[path]
+    unit = tuple(map(int, array.shards or array.chunks))
+    if leaf == "se_coefficients":
+        return SeArray(name, path, Layout.COEFFICIENTS, tuple(map(int, array.shape)), unit,
+                       int(array.dtype.itemsize))
+    plane = f"{parent}/se".lstrip("/")
+    layout = _layout_of(plane, group)
+    if layout is None or array.dtype != np.float32:
+        raise EffectRescaleRefusal(f"{name}/{path}: a residual exception table {OPERATION} "
+                                   "cannot place")
+    return SeArray(name, path, Layout.EXCEPTIONS, tuple(map(int, array.shape)), unit, 4,
+                   plane=plane, plane_layout=layout,
+                   plane_shape=tuple(map(int, group[plane].shape)))
 
 
 def _placed(name: str, path: str, group: Any) -> SeArray | None:
@@ -426,17 +646,26 @@ def _units(work: _Work) -> Iterator[Unit]:
     """Each array's write units that can hold a rescaled Analysis: by column or row where the
     layout says so, by the Overflow's offsets, and every unit of a listed array."""
     for number, array in enumerate(work.arrays):
-        spans = [_spans(*axis) for axis in zip(array.shape, array.unit, strict=True)]
-        if array.layout is not Layout.LISTED:
-            axis = 1 if array.layout is Layout.GRID else 0
-            starts, stops = _held_ranges(work, array)
-            spans[axis] = [span for span in spans[axis] if _touches(span, starts, stops)]
-        for region in product(*spans):
-            yield number, region
+        # Coefficients are moved by the parent, a row per Analysis (`_move_intercepts`).
+        if array.layout is not Layout.COEFFICIENTS:
+            for region in product(*_unit_spans(work, array)):
+                yield number, region
+
+
+def _unit_spans(work: _Work, array: SeArray) -> list[list[Span]]:
+    """Each axis's units of ``array``, cut to those holding a rescaled Analysis on the axis
+    that places Analyses; every unit of an array whose elements name their own."""
+    spans = [_spans(*axis) for axis in zip(array.shape, array.unit, strict=True)]
+    if array.layout in (Layout.LISTED, Layout.EXCEPTIONS):
+        return spans
+    axis = 1 if array.layout is Layout.GRID else 0
+    starts, stops = _held_ranges(work, array)
+    spans[axis] = [span for span in spans[axis] if _touches(span, starts, stops)]
+    return spans
 
 
 def _spans(size: int, step: int) -> list[Span]:
-    return [(lo, min(lo + step, size)) for lo in range(0, size, step)]
+    return [(lo, min(lo + step, size)) for lo in range(0, size, max(step, 1))]
 
 
 def _held_ranges(work: _Work, array: SeArray) -> tuple[np.ndarray, np.ndarray]:
@@ -517,7 +746,56 @@ def _places(
         return _segment_places(work, group[array.sibling("offsets")], region[0])
     if array.layout is Layout.LISTED:
         return _listed_places(work, group[array.sibling("analysis_index")], region[0])
+    if array.layout is Layout.EXCEPTIONS:
+        return _exception_places(work, array, group, region[0])
     return _grid_places(work, 1 if array.layout is Layout.GRID else 0, region)
+
+
+#: Exception positions placed at a time: a unit is one shard of the table, which on
+#: OGS-00009 is all 494,694,278 of its entries, so its positions are read a piece at a time
+#: beside the values (held whole, as the shard is written whole).
+_EXCEPTION_PIECE = 4_000_000
+
+
+def _exception_places(
+    work: _Work, array: SeArray, group: Any, span: Span
+) -> Iterator[Place]:
+    """Each exception of a rescaled Analysis in ``span``: its Analysis is its position's
+    place in the plane, by the plane's layout."""
+    positions = group[array.sibling("se_exception_index")]
+    owner = _position_owner(work, array, group)
+    for lo in range(span[0], span[1], _EXCEPTION_PIECE):
+        hi = min(lo + _EXCEPTION_PIECE, span[1])
+        named = owner(np.asarray(positions[lo:hi], dtype=np.int64))
+        here = np.isin(named, list(work.factors))
+        if here.any():
+            by_index = work.by_index(max(int(named.max()), *work.factors) + 1)
+            yield np.flatnonzero(here) + (lo - span[0]), named[here], by_index[named[here]]
+
+
+def _position_owner(
+    work: _Work, array: SeArray, group: Any
+) -> Callable[[np.ndarray], np.ndarray]:
+    """The `analysis_index` of a flat position in ``array``'s plane."""
+    layout, shape = array.plane_layout, array.plane_shape
+    if layout is Layout.GRID:
+        return lambda positions: positions % shape[1]
+    if layout is Layout.ROWS:
+        return lambda positions: positions // shape[1]
+    parent = array.plane.rpartition("/")[0]
+    if layout is Layout.SEGMENTS:
+        offsets = np.asarray(group[f"{parent}/offsets".lstrip("/")][:], dtype=np.int64)
+        return lambda positions: np.searchsorted(offsets, positions, side="right") - 1
+    listed = group[f"{parent}/analysis_index".lstrip("/")]
+
+    def owner(positions: np.ndarray) -> np.ndarray:
+        if not len(positions):
+            return positions
+        lo, hi = int(positions.min()), int(positions.max()) + 1
+        found: np.ndarray = np.asarray(listed[lo:hi], dtype=np.int64)[positions - lo]
+        return found
+
+    return owner
 
 
 def _segment_places(work: _Work, offsets: Any, span: Span) -> Iterator[Place]:
@@ -587,7 +865,8 @@ class RescaleRun:
     def as_dict(self) -> dict[str, Any]:
         analyses = [
             {"analysis_id": a.analysis_id, "basis": a.basis.value, "factor": a.factor,
-             "from": dict(a.before), "to": dict(a.after)}
+             "from": dict(a.before), "to": dict(a.after),
+             IMPLIED_KEY: None if a.implied is None else a.implied.as_dict()}
             for a in self.analyses
         ]
         return {**vars(self), "seconds": round(self.seconds, 3), "analyses": analyses}
@@ -599,12 +878,13 @@ def rescale_effects(
 ) -> RescaleRun:
     """Rescale the Analyses ``table`` names in the release at ``store_path`` (module
     docstring). ``into`` writes the corrected copy there and swaps nothing; ``plan_only``
-    computes every factor and finds every SE array, and writes nothing."""
+    computes every factor, measures every implied SD a basis reads, and finds every SE
+    array, and writes nothing. ``n_workers`` serves both the measuring and the writing."""
     started = time.perf_counter()
     source = Path(store_path).resolve()
     target = source if into is None else Path(into).resolve()
     if plan_only:
-        run = _planned(source, target, Path(table)).run
+        run = _planned(source, target, Path(table), n_workers).run
     else:
         run = _settle_and_write(source, target, Path(table), n_workers)
     return replace(run, seconds=time.perf_counter() - started,
@@ -622,7 +902,7 @@ def _settle_and_write(source: Path, target: Path, table: Path, n_workers: int) -
         return RescaleRun(str(source), str(target), [], recovered=recovered)
     if target != source and target.exists():
         raise EffectRescaleRefusal(f"--into {target} exists; nothing was written")
-    planned = _planned(source, target, table)
+    planned = _planned(source, target, table, n_workers)
     release_edit.refuse_stale_beside(target, swap, EffectRescaleRefusal)
     return replace(_publish(planned, swap, n_workers), recovered=recovered)
 
@@ -637,14 +917,15 @@ class _Planned:
     lines: list[Mapping[str, Any]]
 
 
-def _planned(source: Path, target: Path, table: Path) -> _Planned:
+def _planned(source: Path, target: Path, table: Path, n_workers: int = 1) -> _Planned:
     """Everything the command refuses before it writes."""
     if not (source / "manifest.json").is_file():
         raise EffectRescaleRefusal(f"{source} is not a Store Release")
     release = open_store(source)
     lines = _recorded_lines(source, release.manifest.provenance.get(RECORD))
     held = read_analyses(release.analyses_path).rows
-    plans = plan_rescales(read_table(table), held, {line["analysis_id"] for line in lines})
+    rows, done = read_table(table), {line["analysis_id"] for line in lines}
+    plans = plan_rescales(rows, held, done, _measure(source, held, rows, done, n_workers))
     arrays = se_arrays(source)
     stale = [fault for holder in _subset_holders(source)
              for fault in subset_identity_mismatches(holder)]
@@ -652,6 +933,44 @@ def _planned(source: Path, target: Path, table: Path) -> _Planned:
         raise EffectRescaleRefusal(f"{source}: {'; '.join(stale)}; rebuild or remove it first")
     listed = [{"array": f"{a.group}/{a.path}", "layout": a.layout.value} for a in arrays]
     return _Planned(RescaleRun(str(source), str(target), plans, arrays=listed), arrays, lines)
+
+
+def _measure(
+    source: Path, held: Sequence[Mapping[str, str]], rows: Sequence[Mapping[str, str]],
+    done: set[str], n_workers: int,
+) -> dict[str, ImpliedSd]:
+    """The implied SD of each Analysis whose basis reads it (`to_measure`) and that was not
+    rescaled already, by its `sample_size`, in one read of a sample of the grid
+    (`store.implied_sd`); an Analysis with no usable N is refused by name."""
+    ids = [aid for aid in to_measure(rows, held) if aid not in done]
+    if not ids:
+        return {}
+    sizes = _sample_sizes(held, ids)
+    try:
+        found = measure_implied_sds(source, sizes, n_workers)
+    except ImpliedSdRefusal as exc:
+        raise EffectRescaleRefusal(str(exc)) from exc
+    return {held[index]["analysis_id"]: implied for index, implied in found.items()}
+
+
+def _sample_sizes(held: Sequence[Mapping[str, str]], ids: Sequence[str]) -> dict[int, float]:
+    """Each of ``ids``'s N, by `analysis_index`; every one without a usable N refused."""
+    by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
+    sizes = {by_id[aid][0]: _sample_size(by_id[aid][1]) for aid in ids}
+    faults = [f"{aid!r}: sample_size {by_id[aid][1].get('sample_size', '')!r} gives no N to "
+              "measure its implied SD by" for aid in ids if math.isnan(sizes[by_id[aid][0]])]
+    if faults:
+        raise EffectRescaleRefusal("; ".join(faults))
+    return sizes
+
+
+def _sample_size(row: Mapping[str, str]) -> float:
+    """An Analysis's `sample_size`, NaN where it is no finite positive number."""
+    try:
+        n = float(row.get("sample_size", ""))
+    except ValueError:
+        return math.nan
+    return n if math.isfinite(n) and n > 0 else math.nan
 
 
 def _recorded_lines(source: Path, record: Any) -> list[Mapping[str, Any]]:
@@ -714,16 +1033,62 @@ def _write(
     factors = {a.analysis_index: a.factor for a in run.analyses if a.factor != 1.0}
     if not factors:
         return []
-    plane = min(arrays, key=lambda a: a.itemsize)
-    work = _Work(staged, arrays, np.dtype(f"f{plane.itemsize}"), factors)
+    moved = [_move_intercepts(staged, number, a, factors)
+             for number, a in enumerate(arrays) if a.layout is Layout.COEFFICIENTS]
+    work = _Work(staged, arrays, _held_as(run, arrays, residual=bool(moved)), factors)
     units = list(_units(work))
     unit_bytes = max((_unit_bytes(work, unit) for unit in units), default=0)
     workers = pool_workers(
         n_workers, unit_bytes, what=OPERATION, unit="SE shard", units=len(units), result_bytes=0
     )
-    written = list(ordered_map(_rescale_unit, units, workers, shared=work))
+    written = [*moved, *ordered_map(_rescale_unit, units, workers, shared=work)]
     _refuse_lost(run, arrays, written)
     return written
+
+
+def _held_as(run: RescaleRun, arrays: Sequence[SeArray], *, residual: bool) -> np.dtype:
+    """The type every copy of an SE is rounded in: `float32` beside a residual plane, whose
+    SEs decode so; a `float16` plane's own type beside one."""
+    floats = [a for a in arrays if a.layout is not Layout.COEFFICIENTS]
+    if not residual:
+        return np.dtype(f"f{min(a.itemsize for a in floats)}")
+    if any(a.itemsize != 4 for a in floats):
+        raise EffectRescaleRefusal(
+            f"{run.store} holds a residual SE plane beside a float16 one, which no build writes"
+        )
+    return np.dtype(np.float32)
+
+
+#: How near a moved intercept's effective factor, ``exp(c0' - c0)`` with ``c0'`` held as
+#: `float32`, must be to the factor: within half a `float32` step of an intercept below 16 in
+#: magnitude (an SE above 1e-7). The rule that holds a Top-Hit copy to its plane allows
+#: 1e-6 (`top_hits.se`), and the copy itself is rounded once more, by 6e-8.
+INTERCEPT_RTOL = 5e-7
+
+
+def _move_intercepts(
+    staged: Path, number: int, array: SeArray, factors: Mapping[int, float]
+) -> Written:
+    """A residual plane's coefficients with each rescaled Analysis's intercept moved by
+    ``log(factor)``, written whole and read back. One where `float32` cannot carry the
+    factor within `INTERCEPT_RTOL` is lost, and refuses the run (`_refuse_lost`)."""
+    group = open_group_for_write(staged / array.group, mode="a")
+    coefficients = group[array.path]
+    held = np.asarray(coefficients[:])
+    moved = held.copy()
+    lost: dict[int, int] = {}
+    for index, factor in factors.items():
+        intercept = np.float32(float(held[index, 0]) + math.log(factor))
+        achieved = math.exp(float(intercept) - float(held[index, 0]))
+        if not (np.isfinite(intercept) and abs(achieved / factor - 1.0) <= INTERCEPT_RTOL):
+            lost[index] = 1
+        moved[index, 0] = intercept
+    if not lost:
+        require_whole_shard_write(coefficients, (slice(None), slice(None)))
+        coefficients[:] = moved
+        if not np.array_equal(np.asarray(coefficients[:]), moved):
+            raise EffectRescaleRefusal(f"{array.group}/{array.path}: read back otherwise")
+    return Written(number, 0 if lost else len(factors), held.nbytes, lost)
 
 
 def _refuse_lost(
@@ -839,12 +1204,27 @@ def record_faults(record: Any) -> list[str]:
 
 
 def _is_line(line: Any) -> bool:
+    if isinstance(line, Mapping) and set(line) == LINE_KEYS | {IMPLIED_KEY}:
+        return _is_implied(line[IMPLIED_KEY]) and _is_bare_line(
+            {key: value for key, value in line.items() if key != IMPLIED_KEY})
+    return _is_bare_line(line)
+
+
+def _is_bare_line(line: Any) -> bool:
     return isinstance(line, Mapping) and set(line) == LINE_KEYS and all((
         line["basis"] in _BASES,
         type(line["factor"]) is float and 0 < line["factor"] < math.inf,
         *(isinstance(line[side], Mapping) and set(line[side]) == set(SCALE_COLUMNS)
           for side in ("from", "to")),
         *(isinstance(line[key], str) and bool(line[key]) for key in _LINE_TEXT),
+    ))
+
+
+def _is_implied(value: Any) -> bool:
+    return isinstance(value, Mapping) and set(value) == IMPLIED_KEYS and all((
+        type(value["sd"]) is float and 0 < value["sd"] < math.inf,
+        type(value["dispersion"]) is float and 0 <= value["dispersion"] < math.inf,
+        type(value["cells"]) is int and value["cells"] >= MIN_IMPLIED_CELLS,
     ))
 
 

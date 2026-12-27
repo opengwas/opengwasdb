@@ -10,6 +10,11 @@ the registry half is opengwasdb-stores ADR 0046 §10
 rather than rebuilt. The rest is this ADR's. Implemented by
 `opengwasdb.store.effect_rescale` and `opengwasdb rescale-effects`.
 
+Amended on 27 December 2026 (decisions 8 to 12, below): an Analysis declared standardised
+that no build divided, and a residual SE plane. The owner asked that day for OGS-00009's binary
+traits to be converted in place to log odds; the basis for its quantitative traits is built
+for the owner's review, and is not approved.
+
 ## Context
 
 An Analysis's Stored Effect Scale is declared in its build manifest, and nothing tests it
@@ -32,8 +37,9 @@ stored SE of an Analysis, observed and imputed, gives what a rebuild on the true
 1. **Stored SE is multiplied; nothing else is computed.** The release's arrays are walked, and
    every array named `se` is rescaled by its layout: the Dense grid, the Overflow in both
    orders, each Top-Hit tier, each Indexed Variant Subset. An SE stored in any other form (an
-   `int8_residual` plane and its exceptions, or an array this command does not know) refuses
-   the release. A copy missed would answer one question on the old scale and another on the new.
+   array this command does not know) refuses the release. A copy missed would answer one
+   question on the old scale and another on the new. (An `int8_residual` plane was refused
+   here until decision 11.)
 2. **The factor is computed, never typed.** The reviewed table gives a **basis**, and the
    factor comes from the release's own metadata:
 
@@ -70,8 +76,8 @@ stored SE of an Analysis, observed and imputed, gives what a rebuild on the true
   outcome.
 - **Accept a factor in the table.** One mistyped factor is a silent wrong answer.
 - **Rescale a residual SE plane through its coefficients.** Possible, by adding `log(factor)`
-  to each Analysis's intercept and rescaling its exceptions. Left out: no release that needs
-  correcting has one.
+  to each Analysis's intercept and rescaling its exceptions. Left out at first: no release that
+  needed correcting had one. Taken by decision 11, for OGS-00009.
 
 ## Consequences
 
@@ -88,3 +94,90 @@ stored SE of an Analysis, observed and imputed, gives what a rebuild on the true
   and each is rebuilt instead.
 - The command trusts the review. It cannot tell that a study was log odds; it checks only that
   the table and the release agree.
+
+## Amendment, 27 December 2026: an Analysis declared standardised that was not
+
+### Context
+
+OGS-00009 (UK Biobank `ukb-b`, Dense, 2,514 Analyses) declares every Analysis `sd` with
+`original_sd_method = declared_standardised`, because its source files say `units: SD`. Nothing
+divided its SEs. Its SEs say the label is wrong for most of them: measured from the release's
+own observed cells (decision 10), the 1,846 binary traits imply an SD of `sqrt(k (1 - k))`, a
+linear model on 0/1 (the ratio is 0.919 to 1.004, median 1.0006), and the 412 ordered
+categorical traits are on their raw codes (implied SD 0.05 to 165). Its SE plane is
+`int8_residual`, which decision 1 refused. `linear_0_1` refused such a row too, rightly by its
+rule then: a row labelled SD Units that no build divided claims a scale `linear_0_1` cannot
+undo, unless the cells say otherwise.
+
+The owner, Gibran Hemani, asked on 27 December 2026 for OGS-00009's binary traits to be
+converted in place to log odds.
+
+### Decision
+
+8. **`linear_0_1` accepts a row declared standardised that no build divided**, with the same
+   factor, `1 / (k (1 - k))` (decision 2's, with `original_sd` 1), **once its cells agree**:
+   the Analysis's implied SD must be within 15% of `sqrt(k (1 - k))`. A source that did
+   standardise a 0/1 outcome implies 1, and dividing it by `k (1 - k)` would be wrong by
+   `sqrt(k (1 - k))`. The basis keeps its name: the conversion is the same, and its record line
+   says what was undone, its `from` columns (`declared_standardised`, no `original_sd`: nothing
+   was divided) and its `implied_sd` (the outcome was on its 0/1 scale).
+9. **`divide_sd`**, a new basis, to `sd`: the factor is `1 / s`, with `s` the SD the
+   Analysis's observed cells imply (decision 10). The table never carries `s`. The row becomes
+   what a build that estimated it writes: `original_sd` is `s` to six significant figures, the
+   factor is `1 /` that value (so a later `undo_sd` is its exact inverse),
+   `original_sd_method` is `estimated_from_source_maf` and `original_sd_dispersion` is the
+   measured dispersion. Only a row labelled `sd` and `declared_standardised` is accepted, and it
+   is refused where `s` is within 5% of 1 (nothing to undo), where the dispersion is above 0.5
+   (the build's own `unstable_implied_sd` bound), or where fewer than 100 observed cells give it.
+10. **The implied SD is measured by the build's estimator** (`estimate_phenotype_sd`, the
+    source-MAF tier: the median of `se * sqrt(2 f (1 - f) N)`, the dispersion their MAD), with
+    N the Analysis's `sample_size`, over its **observed cells only** (an imputed cell's SE is a
+    constant times this median, ADR 0116, so it is no evidence), and over at most 20,000 cells
+    an Analysis, the build's bound. The Dense grid is read in windows one inner chunk high, in
+    van der Corput order so any prefix of them is spread along the genome, each window read
+    once for every Analysis still short, across the fork pool (`store.banded_pass`). A Hybrid
+    is measured on its Dense Component; a Ragged release has no grid, and is refused. Every
+    refusal is reported together, by Analysis.
+11. **A residual plane is rescaled through its coefficients**: the codes do not change; each
+    rescaled Analysis's intercept in every `se_coefficients` (the plane's, each Indexed Variant
+    Subset's, the Overflow's) moves by `log(factor)`, and each of its exact exceptions is
+    multiplied, so every cell decodes times the factor. The intercept is `float32`: the run is
+    refused for an Analysis whose factor it cannot carry within 5e-7 (the Top-Hit rule allows a
+    copy 1e-6 from its plane). Top-Hit SEs, `float32` beside a residual plane, are multiplied and
+    rounded to `float32`.
+12. **A record line may carry `implied_sd`** (`sd`, `dispersion`, `cells`), where its basis read
+    the cells; a reader accepts a line with it or without it.
+
+### Considered options
+
+- **A new basis name for decision 8** (say, `linear_0_1_declared`). Rejected: the factor is
+  the same `1 / (k (1 - k))` with no SD undone, and two names for one conversion invite a
+  table that picks the wrong one. What differs is the guard, which the row's state selects.
+- **Take `s` from the table, measured by the reviewer.** Rejected for the reason decision 2
+  gives for a typed factor. The table's reviewer measured OGS-00009 from the VCFs (a MAF 0.05
+  to 0.95 filter); the engine's estimate is within -0.3% and +0.9% of theirs.
+- **Read every observed cell.** Not needed: a build draws 20,000, and the median of 20,000 is
+  as good as the median of 9.8 million for this purpose. Reading OGS-00009's planes whole is
+  hours (validation's association scan); the sample is seconds.
+- **A relative dispersion check** (MAD over the median). It would judge a trait recorded in
+  large units as it does one in small; but it is not the check a build applies, and this
+  amendment does not change that check. See Consequences.
+
+### Consequences
+
+- `--plan` on OGS-00009 (2,514 Analyses: 1,846 `linear_0_1`, 668 `divide_sd`) took 19.6 s at
+  32 workers, with a 1.6 GB peak, reading at most 20,000 observed cells an Analysis. It refused
+  192 `divide_sd` rows: 191 standardised already (177 continuous, 14 ordered categorical), and
+  one whose dispersion is 0.554 (`ukb-b-3291`, tea intake, implied SD 166: 0.3% of it). No
+  `linear_0_1` row was refused. Without them, 2,323 Analyses planned in 25.8 s: binary factors
+  4.0 to 21,046 (median 145), ordered categorical 0.012 to 19 (median 1.5).
+- **The 5% guard does not find every standardised Analysis.** BOLT-LMM's SEs are smaller than
+  a linear regression's by its power gain, so 79 of OGS-00009's 256 rank-normalised continuous
+  traits imply 0.59 to 0.95 and pass it. They are in SD Units, and `divide_sd` would be wrong
+  for them; the table must leave them out. By the same gain, a `divide_sd` factor puts an
+  ordered categorical trait on the scale a build that estimated its SD from these SEs would
+  have used, which is not the trait's own SD. The quantitative basis is for the owner's review.
+- **The dispersion check is in the trait's units**, as the build's is: a trait in large units
+  is refused at a relative spread a small one passes (tea intake, above).
+- SE is rounded once more, at most half a `float32` step of the intercept on a residual plane,
+  and as decision 5 says on a `float16` one.

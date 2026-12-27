@@ -29,7 +29,6 @@ from splice_releases import (
     answer_proof_stood_down,
     build_published,
     copied,
-    varied_se,
 )
 from typer.testing import CliRunner
 
@@ -176,21 +175,24 @@ def test_every_copy_of_every_se_is_the_stored_one_times_its_factor(
 def test_the_reader_answers_with_the_corrected_effect_and_the_same_everything_else(
     mistaken: Path, corrected: dict[str, Any], analysis_id: str
 ) -> None:
-    def answers(release: Path) -> list[Any]:
-        query = query_store(release)
-        try:
-            return [query.analysis(analysis_id),
-                    query.analysis(analysis_id, indexed_subset=SUBSET),
-                    query.top_hits(analysis_id=analysis_id, threshold=5e-4)]
-        finally:
-            query.close()
-
-    for old, new in zip(answers(mistaken), answers(corrected["path"]), strict=True):
+    for old, new in zip(_answers(mistaken, analysis_id), _answers(corrected["path"], analysis_id),
+                        strict=True):
         for name in ("variant_index", "z", "eaf"):
             np.testing.assert_array_equal(np.asarray(_get(new, name)), np.asarray(_get(old, name)))
         se, was = np.asarray(_get(new, "se"), float), np.asarray(_get(old, "se"), float)
         assert len(was)
         np.testing.assert_allclose(se, was * FACTORS[analysis_id], rtol=2**-11)
+
+
+def _answers(release: Path, analysis_id: str) -> list[Any]:
+    """What the reader answers of an Analysis: its column, its subset's, its Top Hits."""
+    query = query_store(release)
+    try:
+        return [query.analysis(analysis_id),
+                query.analysis(analysis_id, indexed_subset=SUBSET),
+                query.top_hits(analysis_id=analysis_id, threshold=5e-4)]
+    finally:
+        query.close()
 
 
 def _get(answer: Any, name: str) -> Any:
@@ -317,12 +319,14 @@ def test_a_plan_writes_nothing(mistaken: Path, corrected: dict[str, Any]) -> Non
     assert sorted(mistaken.parent.iterdir()) == beside
 
 
-def test_a_residual_se_plane_is_refused(tmp_path: Path) -> None:
-    """Its codes are not SEs: multiplying them would be a silent wrong answer."""
-    release = build_published(tmp_path, se=varied_se, residual=True)
-    assert _manifest(release)["encoding"]["se"]["kind"] == "int8_residual"
-    table = write_table(tmp_path / "t.tsv", [("e", "label_only", "log_or", "1", "1", "s", "r")])
-    with pytest.raises(EffectRescaleRefusal, match="cannot rescale in place"):
+def test_an_se_stored_another_way_is_refused(mistaken: Path, tmp_path: Path) -> None:
+    """An SE array the command does not know (here an Increment's `se_exact` beside a
+    release's plane): left as it was, it would answer on the old scale."""
+    release = copied(mistaken, tmp_path)
+    group = zarr.open_group(release / "dense" / "data.zarr", mode="a")
+    group.create_array("se_exact", shape=(4,), dtype="float32")
+    table = write_table(tmp_path / "t.tsv", [TABLE[0]])
+    with pytest.raises(EffectRescaleRefusal, match="se_exact, which .* cannot rescale in place"):
         rescale_effects(release, table, plan_only=True)
 
 
@@ -464,3 +468,303 @@ def test_a_record_the_command_did_not_write_is_faulted(corrected: dict[str, Any]
                    {**line, "basis": "guess"}, {k: v for k, v in line.items() if k != "source"}):
         assert effect_rescale.record_faults({**record, "analyses": [broken]})
     assert effect_rescale.record_faults({**record, "command": "other"})
+
+
+# ── An Analysis declared standardised that was not (OGS-00009's case) ──────────
+#
+# A residual release (`int8_residual` SE in both components, as OGS-00009's is), every
+# Analysis declared `sd`/`declared_standardised`, whose SEs are on each one's own raw scale:
+# ``SD / sqrt(2 f (1 - f) N)`` with N 1,000, a per-row wobble whose median is 1, and an
+# outlier every 97th row that the residual plane holds as an exact exception.
+#
+# - `a` has an SD of 3 that no build divided by (`divide_sd`): factor 1/3;
+# - `b`, which holds the imputed cells, is linear on 0/1 with 100 cases in 1,000, its implied
+#   SD sqrt(0.1 * 0.9) = 0.3 (`linear_0_1`): factor 1 / (0.1 * 0.9);
+# - `c` is standardised already (SD 1.02: nothing to undo);
+# - `d` is called 0/1 with 100 cases but implies an SD of 0.6, twice sqrt(k (1 - k));
+# - `e` has an SD of 2 and is not named: the untouched neighbour.
+
+UNDIVIDED_SD = {"a": 3.0, "b": 0.3, "c": 1.02, "d": 0.6, "e": 2.0}
+UNDIVIDED_N = 1000
+UNDIVIDED_FACTORS = {"a": 1 / 3.0, "b": 1 / (0.1 * 0.9)}
+UNDIVIDED_TABLE = [
+    ("a", "divide_sd", "sd", "", "", "UK Biobank field 47", "raw units: implied SD 3"),
+    ("b", "linear_0_1", "log_or", "100", "900", "UK Biobank field 20002", "linear on 0/1"),
+]
+
+
+def undivided_se(analysis_id: str, eaf: float, row: Row) -> float:
+    wobble = 1.0 + 0.025 * (((row.pos // 11) % 13) - 6)
+    outlier = 6.0 if row.pos % 97 == 0 else 1.0
+    scale = UNDIVIDED_SD[analysis_id] / np.sqrt(2.0 * eaf * (1.0 - eaf) * UNDIVIDED_N)
+    return round(float(scale * wobble * outlier), 7)
+
+
+@pytest.fixture(scope="module")
+def undivided(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    release = build_published(tmp_path_factory.mktemp("undivided"), se=undivided_se,
+                              residual=True)
+    table = release / "analyses.tsv"
+    rows = read_analyses(table).rows
+    counts = {"b": ("100", "900"), "d": ("100", "900")}
+    write_analysis_columns(table, {
+        "stored_effect_scale": ["sd"] * len(rows), "original_effect_scale": ["sd"] * len(rows),
+        "original_sd_method": ["declared_standardised"] * len(rows),
+        "original_sd": [""] * len(rows), "original_sd_dispersion": [""] * len(rows),
+        "sample_size": [str(UNDIVIDED_N)] * len(rows),
+        "sample_size_kind": ["case_control" if r["analysis_id"] in counts else "total"
+                             for r in rows],
+        "n_cases": [counts.get(r["analysis_id"], ("", ""))[0] for r in rows],
+        "n_controls": [counts.get(r["analysis_id"], ("", ""))[1] for r in rows],
+    })  # fmt: skip
+    return release
+
+
+@pytest.fixture(scope="module")
+def standardised(undivided: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    root = tmp_path_factory.mktemp("standardised")
+    table = write_table(root / "table.tsv", UNDIVIDED_TABLE)
+    result = CliRunner().invoke(app, [
+        OPERATION, str(undivided), str(table), "--into", str(root / "fixed"), "--n-workers", "2",
+    ])  # fmt: skip
+    assert result.exit_code == 0, result.output
+    return {"path": root / "fixed", "report": json.loads(result.stdout), "table": table}
+
+
+def _exception_owners(release: Path, group: str) -> set[int]:
+    """The Analyses an SE exception table holds an entry of, its group's plane a Dense grid
+    (`[variant, analysis]`) or an Overflow (by its offsets)."""
+    opened = zarr.open_group(release / group, mode="r")
+    positions = np.asarray(opened["se_exception_index"][:])
+    if "offsets" in opened:
+        offsets = np.asarray(opened["offsets"][:])
+        return set((np.searchsorted(offsets, positions, side="right") - 1).tolist())
+    return set((positions % opened["se"].shape[1]).tolist())
+
+
+def test_the_undivided_fixture_is_residual_with_exceptions_and_imputes(undivided: Path) -> None:
+    assert _manifest(undivided)["encoding"]["se"]["kind"] == "int8_residual"
+    assert _manifest(undivided, DENSE_MANIFEST)["encoding"]["se"]["kind"] == "int8_residual"
+    for group in ("dense/data.zarr", "data.zarr/ragged"):
+        assert {0, 1} <= _exception_owners(undivided, group), group
+    assert int(_rows(undivided)["b"]["completion_n_imputed_total"]) > 0
+
+
+def test_each_undivided_analysis_is_put_on_its_true_scale(
+    undivided: Path, standardised: dict[str, Any]
+) -> None:
+    lines = {a["analysis_id"]: a for a in standardised["report"]["analyses"]}
+    assert lines["a"]["implied_sd"]["sd"] == pytest.approx(3.0, rel=3e-3)
+    assert lines["b"]["implied_sd"]["sd"] == pytest.approx(0.3, rel=3e-3)
+    assert lines["a"]["factor"] == pytest.approx(UNDIVIDED_FACTORS["a"], rel=3e-3)
+    assert lines["b"]["factor"] == UNDIVIDED_FACTORS["b"]
+    rows = _rows(standardised["path"])
+    assert lines["a"]["factor"] == 1 / float(rows["a"]["original_sd"])
+    assert rows["a"]["original_sd_method"] == "estimated_from_source_maf"
+    assert float(rows["a"]["original_sd_dispersion"]) == pytest.approx(3 * 0.075, rel=0.05)
+    assert (rows["a"]["stored_effect_scale"], rows["b"]["stored_effect_scale"]) == ("sd", "log_or")
+    assert rows["b"]["original_sd_method"] == "binary_trait"
+    for aid in "cde":
+        assert rows[aid] == _rows(undivided)[aid]
+
+
+@pytest.mark.parametrize("analysis_id", IDS)
+def test_every_copy_of_an_undivided_se_takes_its_factor(
+    undivided: Path, standardised: dict[str, Any], analysis_id: str
+) -> None:
+    """Through the reader: both components, the subset and every Top-Hit tier, observed,
+    imputed and exceptional cells alike; Z and EAF untouched, and the neighbours exact."""
+    lines = {a["analysis_id"]: a["factor"] for a in standardised["report"]["analyses"]}
+    factor = lines.get(analysis_id, 1.0)
+
+    for old, new in zip(_answers(undivided, analysis_id),
+                        _answers(standardised["path"], analysis_id), strict=True):
+        for name in ("variant_index", "z", "eaf"):
+            np.testing.assert_array_equal(np.asarray(_get(new, name)), np.asarray(_get(old, name)))
+        se, was = np.asarray(_get(new, "se"), float), np.asarray(_get(old, "se"), float)
+        assert len(was)
+        if factor == 1.0:
+            np.testing.assert_array_equal(se, was)
+        else:
+            np.testing.assert_allclose(se, was * factor, rtol=1e-6)
+
+
+def test_a_residual_plane_is_rescaled_through_its_coefficients_and_exceptions(
+    undivided: Path, standardised: dict[str, Any]
+) -> None:
+    """The codes are not written; each intercept moves by log(factor) and each exact
+    exception of a rescaled Analysis is multiplied; nothing of `c`, `d` or `e` moves."""
+    def files(release: Path) -> dict[str, bytes]:
+        return {p.relative_to(release).as_posix(): p.read_bytes()
+                for p in release.rglob("*") if p.is_file()}
+
+    old, new = files(undivided), files(standardised["path"])
+    changed = {name.rpartition("/c/")[0] for name in old if old[name] != new[name]
+               and "/c/" in name}
+    assert {name.rpartition("/")[2] for name in changed} == {
+        "se_coefficients", "se_exception_value", "se"}
+    assert all(name.endswith("top_hits/" + name.split("top_hits/")[-1]) for name in changed
+               if name.endswith("/se")), changed
+    groups = ("dense/data.zarr", "data.zarr/ragged", f"dense/data.zarr/indexed_subsets/{SUBSET}")
+    for group in groups:
+        def coefficients(release: Path, group: str = group) -> np.ndarray:
+            opened = zarr.open_group(release / group, mode="r")
+            return np.asarray(opened["se_coefficients"][:], float)
+
+        was, now = coefficients(undivided), coefficients(standardised["path"])
+        shift = np.log([1 / float(_rows(standardised["path"])["a"]["original_sd"]),
+                        UNDIVIDED_FACTORS["b"], 1, 1, 1])
+        np.testing.assert_allclose(now[:, 0], was[:, 0] + shift, atol=1e-6, err_msg=group)
+        np.testing.assert_array_equal(now[:, 1], was[:, 1])
+        np.testing.assert_array_equal(now[2:], was[2:])
+
+
+def test_the_estimate_reads_observed_cells_only(
+    undivided: Path, standardised: dict[str, Any]
+) -> None:
+    """`b`'s imputed cells take its factor but are not evidence: its estimate is a median
+    over exactly its observed cells of the Dense Component."""
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.associations import Cells, DenseGridReader
+
+    component = open_store(undivided / "dense")
+    reader = DenseGridReader.open(component.arrays(), component.manifest.encoding,
+                                  requires_mask=True)
+    rows = np.arange(reader.n_variants)
+    cells = Cells.cross(rows, [1])
+    held = reader.read(cells, expect_spaces=reader.spaces)
+    observed = reader.read(cells, observed_only=True, expect_spaces=reader.spaces)
+    assert len(observed.se) < len(held.se), "the fixture must impute a Dense cell of b"
+    lines = {a["analysis_id"]: a for a in standardised["report"]["analyses"]}
+    assert lines["b"]["implied_sd"]["cells"] == len(observed.se)
+
+
+def test_the_undivided_release_validates_and_records_each_estimate(
+    standardised: dict[str, Any]
+) -> None:
+    release = standardised["path"]
+    assert validate_store(release).ok
+    record = _manifest(release)["provenance"]["effect_rescale"]
+    assert effect_rescale.record_faults(record) == []
+    lines = {line["analysis_id"]: line for line in record["analyses"]}
+    assert set(lines["a"]["implied_sd"]) == {"sd", "dispersion", "cells"}
+    assert lines["a"]["from"]["original_sd_method"] == "declared_standardised"
+    assert lines["b"]["basis"] == "linear_0_1"
+    broken = {**lines["a"], "implied_sd": {"sd": "3"}}
+    assert effect_rescale.record_faults({**record, "analyses": [broken]})
+
+
+@pytest.mark.parametrize("rows, message", [
+    ([("c", "divide_sd", "sd", "", "", "s", "r")], r"'c': divide_sd: .*within 5% of 1"),
+    ([("d", "linear_0_1", "log_or", "", "", "s", "r")],
+     r"'d': linear_0_1: .*implied SD 0.\d+ is 100% from sqrt\(k \(1 - k\)\) = 0.3"),
+    ([("a", "divide_sd", "log_or", "1", "1", "s", "r")], "divide_sd gives sd only"),
+    ([("c", "divide_sd", "sd", "", "", "s", "r"), ("d", "linear_0_1", "log_or", "", "", "s", "r")],
+     r"'c': .*; 'd': "),
+])  # fmt: skip
+def test_an_undivided_row_its_cells_contradict_is_refused_by_name(
+    undivided: Path, tmp_path: Path, rows: list[tuple[str, ...]], message: str
+) -> None:
+    with pytest.raises(EffectRescaleRefusal, match=message):
+        rescale_effects(undivided, write_table(tmp_path / "bad.tsv", rows), plan_only=True)
+
+
+def test_an_unstable_estimate_is_refused(
+    undivided: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The build's own check on the estimate's dispersion (a MAD of the implied SDs above
+    0.5 is `unstable_implied_sd`): `a`'s is 0.225, so a bound of 0.2 refuses it."""
+    monkeypatch.setattr(effect_rescale, "DISPERSION_MAX", 0.2)
+    with pytest.raises(EffectRescaleRefusal, match=r"'a': divide_sd: .*dispersion 0.2\d+"):
+        rescale_effects(undivided, write_table(tmp_path / "t.tsv", UNDIVIDED_TABLE[:1]),
+                        plan_only=True)
+
+
+def test_divide_sd_refuses_an_analysis_a_build_divided(mistaken: Path, tmp_path: Path) -> None:
+    table = write_table(tmp_path / "t.tsv", [("d", "divide_sd", "sd", "", "", "s", "r")])
+    with pytest.raises(EffectRescaleRefusal, match="'d': divide_sd: .*divided by 0.4 already"):
+        rescale_effects(mistaken, table, plan_only=True)
+
+
+def test_a_dense_release_is_corrected_alike(tmp_path: Path) -> None:
+    """A Dense release (OGS-00009's layout) of one Analysis of each kind: `x` linear on 0/1
+    with 200 cases in 1,000, `y` with an SD of 2 no build divided by, and `z` untouched."""
+    from dense_sources import build_dense_from_records
+
+    from opengwasdb.layouts.dense.build import NormalisedAssociation
+    from opengwasdb.variants import CanonicalVariant
+
+    sds = {"x": 0.4, "y": 2.0, "z": 1.5}
+    records = []
+    for col, (aid, sd) in enumerate(sorted(sds.items())):
+        for row in range(3000):
+            eaf = 0.05 + 0.9 * ((row * 37 + col) % 1000) / 1000
+            wobble = 1.0 + 0.025 * ((row % 13) - 6)
+            se = sd / np.sqrt(2 * eaf * (1 - eaf) * UNDIVIDED_N) * wobble
+            records.append(NormalisedAssociation(
+                analysis_id=aid, variant=CanonicalVariant("1", 1000 + 10 * row, "A", "G"),
+                z=0.5 + (row % 7) * 0.3, se=float(se), eaf=float(eaf)))
+    release = tmp_path / "dense.opengwasdb"
+    build_dense_from_records(records, release, store_id="d", release_id="d-v1",
+                             reference_assembly="GRCh38", chunk_shape=(1000, 3))
+    write_analysis_columns(release / "analyses.tsv", {
+        "sample_size": [str(UNDIVIDED_N)] * 3,
+        "sample_size_kind": ["case_control", "total", "total"],
+        "n_cases": ["200", "", ""], "n_controls": ["800", "", ""]})  # fmt: skip
+    table = write_table(tmp_path / "t.tsv", [("x", "linear_0_1", "log_or", "", "", "s", "r"),
+                                             ("y", "divide_sd", "sd", "", "", "s", "r")])
+    run = rescale_effects(release, table, into=tmp_path / "fixed", n_workers=2)
+    factors = {a.analysis_id: a.factor for a in run.analyses}
+    assert factors["x"] == 1 / (0.2 * 0.8)
+    assert factors["y"] == pytest.approx(0.5, rel=3e-3)
+    for aid in "xyz":
+        old = query_store(release).analysis(aid)
+        new = query_store(tmp_path / "fixed").analysis(aid)
+        np.testing.assert_array_equal(new["z"], old["z"])
+        np.testing.assert_allclose(new["se"], old["se"] * factors.get(aid, 1.0), rtol=2**-11)
+    assert validate_store(tmp_path / "fixed").ok
+
+
+def test_a_splice_keeps_an_estimated_line(
+    undivided: Path, standardised: dict[str, Any], tmp_path: Path
+) -> None:
+    with answer_proof_stood_down():
+        result = CliRunner().invoke(app, [
+            "splice-release", str(standardised["path"]), str(tmp_path / "spliced"),
+            "--drop", "c", *_splice_inputs(undivided.parent), "--reason", "t"])
+    assert result.exit_code == 0, result.output
+    record = _manifest(tmp_path / "spliced")["provenance"]["effect_rescale"]
+    assert [line["analysis_id"] for line in record["analyses"]] == ["a", "b"]
+    assert effect_rescale.record_faults(record) == []
+
+
+def test_the_estimate_reads_each_window_once_for_every_analysis_it_measures(
+    undivided: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One read of each window of the grid, every Analysis being measured in it, never one
+    read an Analysis, and none read again in a later round. Windows of 50 rows and rounds of
+    4 give the fixture's 465 rows ten windows over three rounds; none reaches the bound, so
+    every window is needed."""
+    from opengwasdb.store import implied_sd
+
+    reads: list[tuple[tuple[int, int], tuple[int, ...]]] = []
+    real = implied_sd._Window.band
+
+    def counted(self: Any, r0: int, r1: int) -> Any:
+        reads.append(((r0, r1), self.columns))
+        return real(self, r0, r1)
+
+    monkeypatch.setattr(implied_sd._Window, "band", counted)
+    monkeypatch.setattr(implied_sd, "inner_chunk_of", lambda _array: (50,))
+    monkeypatch.setattr(implied_sd, "_FIRST_ROUND", 4)
+    table = write_table(tmp_path / "t.tsv", [*UNDIVIDED_TABLE,
+                                             ("c", "label_only", "log_or", "1", "1", "s", "r")])
+    run = rescale_effects(undivided, table, plan_only=True, n_workers=1)
+    windows = [window for window, _ in reads]
+    n_rows = zarr.open_group(undivided / "dense" / "data.zarr", mode="r")["z"].shape[0]
+    assert n_rows > 400, "the fixture must span several windows"
+    assert len(windows) == len(set(windows)) == -(-n_rows // 50)
+    assert {columns for _, columns in reads} == {(0, 1)}
+    assert sorted(windows)[0] == (0, 50) and windows[1] != (50, 100), "spread, not in order"
+    lines = {a.analysis_id: a.implied for a in run.analyses}
+    assert lines["a"] is not None and lines["a"].sd == pytest.approx(3.0, rel=3e-3)
