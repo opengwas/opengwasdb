@@ -10,10 +10,11 @@ the registry half is opengwasdb-stores ADR 0046 §10
 rather than rebuilt. The rest is this ADR's. Implemented by
 `opengwasdb.store.effect_rescale` and `opengwasdb rescale-effects`.
 
-Amended on 27 December 2026 (decisions 8 to 18, below; 13 to 18 after review): an Analysis
+Amended on 27 December 2026 (decisions 8 to 20, below; 13 to 20 after review): an Analysis
 declared standardised that no build divided, and a residual SE plane. The owner asked that day for OGS-00009's binary
-traits to be converted in place to log odds; the basis for its quantitative traits is built
-for the owner's review, and is not approved.
+traits to be converted in place to log odds, and approved `divide_sd` for its 397 ordered-category and
+count traits (opengwasdb-stores#643). Its 256 continuous traits are not to be changed. The release itself
+needs the owner's separate approval.
 
 ## Context
 
@@ -110,7 +111,10 @@ rule then: a row labelled SD Units that no build divided claims a scale `linear_
 undo, unless the cells say otherwise.
 
 The owner, Gibran Hemani, asked on 27 December 2026 for OGS-00009's binary traits to be
-converted in place to log odds.
+converted in place to log odds, and approved `divide_sd` (decision 9) for the 397 ordered-category
+and count traits it accepts, in the same release; the 256 continuous traits stay as they are
+(opengwasdb-stores#643). The engineering limits below, accuracy among them, were set in review of
+this change and are not the owner's rulings.
 
 ### Decision
 
@@ -164,7 +168,7 @@ converted in place to log odds.
     with every other fault.
 14. **Counts the release holds are not restated otherwise.** Where `analyses.tsv` holds
     `n_cases` or `n_controls`, the table's must be blank or equal: OGS-00009's heart attack was
-    offered with 8,554 cases where the release holds 10,693, which would have inflated its
+    offered, in a review's probe, with 8,554 cases where the release holds 10,693, which would have inflated its
     effects by 24%.
 15. **`divide_sd` needs the unit its source measured the trait in**, in a `source_unit` column
     the table adds for it (and refuses on any other basis). The numbers cannot tell a trait in
@@ -224,7 +228,7 @@ converted in place to log odds.
   is refused anyway.
 - **Transform OGS-00009's 494.7-million-entry exception shard in bounded runs** and verify it
   in bands, and **coalesce the measurement's exception reads by chunk** across windows. Not
-  taken, by the owner's ruling: the whole correction takes 68 seconds and 7.6 GB.
+  taken in review: the whole correction takes 68 seconds and 7.6 GB.
 
 ### Consequences
 
@@ -241,7 +245,7 @@ converted in place to log odds.
 - Rescaling those 2,243 on a reflinked scratch copy of OGS-00009 took 67.6 s at 32 workers,
   read 2.26 GB, and peaked at 7.6 GB: the one shard holding all 494,694,278 exceptions is read,
   multiplied, written and read back whole by one worker (see Considered options).
-- **Accuracy is the plane's own half step**, by the owner's ruling. A residual plane stores
+- **Accuracy is the plane's own half step**, accepted in review of this change. A residual plane stores
   each SE to within half its step of the source's (`exp(step / 2)`: 0.197% at
   `residual_range` 0.5), and a rescale multiplies that error, adding none: ten rescaled
   OGS-00009 Analyses (about 5,000 observed cells each), against their source VCFs times the
@@ -253,7 +257,7 @@ converted in place to log odds.
   for them: decision 15 asks the table for the source's unit, which no reviewer can state for
   them. By the same gain, a `divide_sd` factor puts an ordered categorical trait on the scale a
   build that estimated its SD from these SEs would have used, which is not the trait's own SD.
-  The quantitative basis is for the owner's review.
+  The owner approved the quantitative basis for the ordered-category and count traits only.
 - **The dispersion check is in the trait's units**, as the build's is: a trait in large units
   is refused at a relative spread a small one passes (tea intake, above).
 - SE is rounded once more, at most half a `float32` step of the intercept on a residual plane,
