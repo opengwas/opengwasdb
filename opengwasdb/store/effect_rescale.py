@@ -1028,7 +1028,7 @@ def _planned(source: Path, target: Path, table: Path, n_workers: int = 1) -> _Pl
     rows, done = read_table(table), {line["analysis_id"] for line in lines}
     arrays = se_arrays(source)
     plans, faults = plan_rescales(rows, held, done, *_measure(source, held, rows, done, n_workers))
-    faults += _beyond_the_bound(source, arrays, plans)
+    faults += _beyond_the_bound(source, arrays, plans, n_workers)
     if faults:
         raise EffectRescaleRefusal("; ".join(faults))
     stale = [fault for holder in _subset_holders(source)
@@ -1101,7 +1101,7 @@ def _sample_size(row: Mapping[str, str]) -> float:
 
 
 def _beyond_the_bound(
-    source: Path, arrays: Sequence[SeArray], plans: Sequence[Rescale]
+    source: Path, arrays: Sequence[SeArray], plans: Sequence[Rescale], n_workers: int = 1
 ) -> list[str]:
     """Each Analysis a residual plane could decode an SE for above the format's bound once
     rescaled (`store.se_bound`), named with the plane and the bound. A factor below 1 only
@@ -1109,21 +1109,31 @@ def _beyond_the_bound(
     exception, are judged where they are multiplied (`rescaled`)."""
     growing = [plan for plan in plans if plan.factor > 1.0]
     faults = []
-    for array in arrays if growing else ():
-        if array.layout is not Layout.COEFFICIENTS:
-            continue
-        largest = largest_decodable((source / array.group).parent, array.path)
-        plane = f"{array.group}/{array.sibling('se')}"
+    for plane, largest in _plane_bounds(source, arrays, n_workers) if growing else ():
         for plan in growing:
-            bound = float(largest[plan.analysis_index]) * plan.factor * (1.0 + BOUND_SLACK)
-            if not bound <= SE_FLOAT16_MAX:
-                faults.append(
-                    f"{plan.analysis_id!r}: {plan.basis.value}: {plane} could decode an SE of up "
-                    f"to {largest[plan.analysis_index]:.4g}, which its factor "
-                    f"{plan.factor:.4g} carries past {SE_FLOAT16_MAX:,.0f}, the most a release "
-                    "holds (a bound from its model and frequencies); leave it out and rebuild it"
-                )
+            bound = float(largest[plan.analysis_index])
+            if not bound * plan.factor * (1.0 + BOUND_SLACK) <= SE_FLOAT16_MAX:
+                faults.append(_past_the_bound(plan, plane, bound))
     return faults
+
+
+def _plane_bounds(
+    source: Path, arrays: Sequence[SeArray], n_workers: int
+) -> list[tuple[str, np.ndarray]]:
+    """Each residual SE plane, by its path in the release, and its bound per Analysis."""
+    residual = [array for array in arrays if array.layout is Layout.COEFFICIENTS]
+    bounds = largest_decodable([((source / a.group).parent, a.path) for a in residual], n_workers)
+    return [(f"{array.group}/{array.sibling('se')}", bound)
+            for array, bound in zip(residual, bounds, strict=True)]
+
+
+def _past_the_bound(plan: Rescale, plane: str, largest: float) -> str:
+    return (
+        f"{plan.analysis_id!r}: {plan.basis.value}: {plane} could decode an SE of up to "
+        f"{largest:.4g}, which its factor {plan.factor:.4g} carries past "
+        f"{SE_FLOAT16_MAX:,.0f}, the most a release holds (a bound from its model and "
+        "frequencies); leave it out and rebuild it"
+    )
 
 
 def _recorded_lines(source: Path, record: Any) -> list[Mapping[str, Any]]:

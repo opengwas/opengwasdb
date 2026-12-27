@@ -33,6 +33,7 @@ from splice_releases import (
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
+from opengwasdb.encoding.codec import SE_FLOAT16_MAX
 from opengwasdb.layouts.hybrid.splice_add import (
     DENSE_MANIFEST,
     INCREMENT,
@@ -50,6 +51,7 @@ from opengwasdb.store.effect_rescale import (
     se_arrays,
 )
 from opengwasdb.store.open import open_store
+from opengwasdb.store.se_bound import largest_decodable
 from opengwasdb.store.swap import ReleaseSwap
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.validation.validate import validate_store
@@ -748,11 +750,7 @@ def test_a_residual_se_its_factor_carries_past_the_formats_bound_is_refused(
 ) -> None:
     """`e`'s SEs, near 0.1, times an `original_sd` of 1e6 are 1e5: past the 65,504 a release
     holds. Its residual planes' model bounds every cell they predict without decoding one
-    (`store.se_bound`), so the plan names it, beside every other fault; and the bound bounds
-    every cell the fixture decodes, in each plane."""
-    from opengwasdb.store.se_bound import largest_decodable
-    from opengwasdb.store_reader.associations import Cells, DenseGridReader
-
+    (`store.se_bound`), so the plan names it in each plane, beside every other fault."""
     release = copied(undivided, tmp_path)
     rows = read_analyses(release / "analyses.tsv").rows
     write_analysis_columns(release / "analyses.tsv", {
@@ -771,20 +769,226 @@ def test_a_residual_se_its_factor_carries_past_the_formats_bound_is_refused(
         assert f"'e': undo_sd: {plane} could decode an SE of up to" in said, plane
     assert "'zz' is not in the release" in said
 
-    component = open_store(release / "dense")
-    reader = DenseGridReader.open(component.arrays(), component.manifest.encoding,
-                                  requires_mask=True)
-    held = reader.read(Cells.cross(np.arange(reader.n_variants), list(range(len(IDS)))),
-                       expect_spaces=reader.spaces)
-    bound = largest_decodable(release / "dense", "se_coefficients")
-    se, owner = np.asarray(held.se, float), np.asarray(held.analysis_index)
-    codes = zarr.open_group(release / "dense" / "data.zarr", mode="r")["se"][:]
-    predicted = codes[np.asarray(held.variant_index), owner] != -127  # not an exception
-    assert (~predicted).any() and predicted.sum() > 1000, "fixture: both kinds of cell"
-    for index in range(len(IDS)):
-        mine = se[predicted & (owner == index)]
-        assert mine.max() <= bound[index], index
-        assert bound[index] < 100 * np.median(mine), "a bound that refuses nothing real"
+
+@pytest.fixture(scope="module")
+def bounded(
+    undivided: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
+    """A residual SE plane of each layout over each EAF encoding, completed and not, with
+    frequencies at both extremes: the reviewers' probes (opengwasdb-stores#643)."""
+    root = tmp_path_factory.mktemp("bounded")
+    return {"hybrid": undivided, **{kind: _extreme_release(root, kind) for kind in
+                                    ("residual", "float32", "float32-completed")}}
+
+
+@pytest.mark.parametrize("kind", ["hybrid", "residual", "float32", "float32-completed"])
+def test_the_bound_holds_every_cell_a_residual_plane_decodes(
+    bounded: dict[str, Path], kind: str, tmp_path: Path
+) -> None:
+    """The bound (`store.se_bound`) is at least every SE a residual plane's predicted cells
+    decode to, Analysis by Analysis, in each plane: a Hybrid's Dense grid (completed, its
+    frequencies residual with the panel's), its Indexed Subset and its Ragged Overflow; a
+    Dense grid whose residual frequencies decode to the `float32` nearest 1; and `float32`
+    frequencies from 1e-5 to 1 - 1e-5, observed and completed. Each fell short before: the
+    rounded endpoint was dropped (62.18 bounding 101.20), the observed `float32` plane was
+    not read (0.203 bounding 18.25). It refuses nothing real: under 10x the plane's largest
+    SE (frequencies are pooled across Analyses, so one Analysis's bound can stand far above
+    its own cells). A factor carrying the largest SE past 65,504 is refused by name."""
+    release = bounded[kind]
+    planes = _decoded_planes(release)
+    assert {path for _, path, _, _ in planes} >= (
+        {"se_coefficients", f"indexed_subsets/{SUBSET}/se_coefficients",
+         "ragged/se_coefficients"} if kind == "hybrid" else {"se_coefficients"})
+    bounds = largest_decodable([(component, path) for component, path, _, _ in planes], 2)
+    worst: tuple[float, str] = (0.0, "")
+    for (_, path, se, owner), bound in zip(planes, bounds, strict=True):
+        assert len(se) > 400, f"fixture: {path} decodes cells"
+        for index in np.unique(owner):
+            mine = se[owner == index]
+            assert mine.max() <= bound[index], (path, index, mine.max(), bound[index])
+        assert bound.max() < 10 * se.max(), "a bound that refuses nothing real"
+        if se.max() > worst[0]:
+            worst = (float(se.max()), _analysis_ids(release)[int(owner[np.argmax(se)])])
+    if kind != "hybrid":
+        eaf = _decoded_eaf(release)
+        assert eaf.min() < 1e-4 and eaf.max() > 1 - 1e-4, "fixture: frequencies at both ends"
+
+    largest, analysis_id = worst
+    copy = copied(release, tmp_path)
+    rows = read_analyses(copy / "analyses.tsv").rows
+    write_analysis_columns(copy / "analyses.tsv", {
+        "original_sd_method": ["source_provided"] * len(rows),
+        "original_sd": [f"{SE_FLOAT16_MAX / largest * 1.001:.6g}"] * len(rows)})  # fmt: skip
+    table = write_table(tmp_path / "t.tsv",
+                        [(analysis_id, "undo_sd", "log_or", "100", "900", "s", "r")])
+    with pytest.raises(EffectRescaleRefusal,
+                       match=rf"'{analysis_id}': undo_sd: .*could decode an SE of up to"):
+        rescale_effects(copy, table, plan_only=True)
+
+
+def test_the_bound_reads_each_frequency_array_once_across_the_workers(
+    undivided: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Hybrid's three residual planes bounded together: every chunk of every array that
+    holds frequencies is read once, by the workers, an array two planes share included (the
+    Dense grid's group holds its subset's); an `int8` plane its baseline bounds, and a Top-Hit
+    tier's copies, are not read."""
+    from read_counts import counted_reads, rechunked
+
+    from opengwasdb.store import se_bound
+
+    release = copied(undivided, tmp_path)
+    rechunked(release, (1000,), (250,), ("eaf_baseline", "eaf_reference"))
+    monkeypatch.setattr(se_bound, "_UNIT_ELEMENTS", 250)
+    planes = [(release / "dense", "se_coefficients"),
+              (release / "dense", f"indexed_subsets/{SUBSET}/se_coefficients"),
+              (release, "ragged/se_coefficients")]
+    frequencies = sorted(
+        meta.parent.relative_to(release).as_posix()
+        for meta in release.rglob("zarr.json")
+        if meta.parent.name in ("eaf_baseline", "eaf_reference", "eaf_exception_value"))
+    assert len(frequencies) >= 8, f"fixture: frequencies in every plane: {frequencies}"
+    with counted_reads(monkeypatch, tmp_path / "reads") as reads:
+        largest_decodable(planes, 2)
+    for array in frequencies:
+        every = reads.chunk_reads(release, array)
+        by_workers = reads.chunk_reads(release, array, workers_only=True)
+        assert every and set(every.values()) == {1} and by_workers == every, (array, every)
+    baseline = zarr.open_array(release / "dense/data.zarr/eaf_baseline", mode="r")
+    assert baseline.shape[0] > 250, "fixture: a baseline of several chunks and units"
+    assert len(reads.chunk_reads(release, "dense/data.zarr/eaf_baseline")) == -(
+        -baseline.shape[0] // 250)
+    for plane in ("dense/data.zarr/eaf", "data.zarr/ragged/eaf",
+                  f"dense/data.zarr/indexed_subsets/{SUBSET}/eaf",
+                  "dense/data.zarr/top_hits/p_5e_04/eaf"):
+        assert reads.bytes_read(release, plane) == 0, plane
+
+
+def _extreme_release(root: Path, kind: str) -> Path:
+    """A Dense release of residual SEs (`bounded`): 17 Analyses whose residual frequencies
+    run to the `float32` nearest 1 (`residual`), or one whose `float32` frequencies run from
+    1e-5 to 1 - 1e-5 (`float32`), completed against the signal panel (`-completed`)."""
+    from dense_sources import StreamTally, _batch
+    from test_dense_completion import _SIGNAL_MISSING_IDX, _SIGNAL_POSITIONS, write_signal_panel
+
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.dense.build import (
+        AnalysisRules,
+        AnalysisSource,
+        NormalisedAssociation,
+        build_dense_observed_store,
+    )
+    from opengwasdb.layouts.dense.complete import complete_dense_store
+    from opengwasdb.model.analyses import Analysis
+    from opengwasdb.variants import CanonicalVariant
+
+    top = float(np.nextafter(np.float32(1), np.float32(0)))
+    n = 3000
+    if kind == "residual":
+        shifts = np.linspace(-1.6, 1.6, 17)
+        eafs = [expit_of(shift + np.linspace(-1.4, 1.4, n)) for shift in shifts]
+        for eaf in eafs:  # every Analysis, so each end is its variant's baseline
+            eaf[0], eaf[1] = top, 5e-5
+        positions: list[int] = []
+    else:
+        eafs = [np.linspace(1e-5, 1 - 1e-5, n)]
+        positions = [p for i, p in enumerate(_SIGNAL_POSITIONS) if i != _SIGNAL_MISSING_IDX]
+    sources = []
+    for col, eaf in enumerate(eafs):
+        aid = f"a{col:02}"
+        frequencies = np.concatenate([np.full(len(positions), 0.3), eaf])
+        sites = [*positions, *(5_000_000 + 10 * i for i in range(n))]
+        se = 0.035 / np.sqrt(2 * frequencies * (1 - frequencies))
+        se *= 1 + 0.12 * np.sin(np.arange(len(se)) * 0.27)
+        rows = [NormalisedAssociation(analysis_id=aid, variant=CanonicalVariant("1", pos, "A", "G"),
+                                      z=1.0 + (i % 5), se=float(s), eaf=float(f))
+                for i, (pos, f, s) in enumerate(zip(sites, frequencies, se, strict=True))]
+        study = Analysis(analysis_id=aid, stored_effect_scale="sd", assigned_ancestry="EUR",
+                         sample_size="1000", sample_size_kind="total",
+                         sample_size_scope="analysis_level")
+        sources.append(AnalysisSource(study, AnalysisRules(aid), 1.0, [_batch(rows)],
+                                      StreamTally()))
+    observed = root / f"{kind}.observed.opengwasdb"
+    build_dense_observed_store(sources, observed, store_id=kind, release_id="observed",
+                               reference_assembly="GRCh38", chunk_shape=(1000, len(eafs)))
+    if not kind.endswith("-completed"):
+        return observed
+    completed = root / f"{kind}.opengwasdb"
+    complete_dense_store(observed, completed,
+                         PanelSource(write_signal_panel(root / "panel"), ancestry="EUR"),
+                         CompletionOptions(min_cor=0.0, release_id="completed"))
+    return completed
+
+
+def expit_of(x: np.ndarray) -> np.ndarray:
+    result: np.ndarray = 1.0 / (1.0 + np.exp(-x))
+    return result
+
+
+def _decoded_planes(release: Path) -> list[tuple[Path, str, np.ndarray, np.ndarray]]:
+    """Each residual SE plane of ``release`` (component, coefficients) with the SE and the
+    `analysis_index` of every predicted cell it decodes, through the Store Reader: a cell
+    whose SE is one of its plane's exact exceptions is left out."""
+    from opengwasdb.store_reader.associations import (
+        Cells,
+        CsrReader,
+        DenseGridReader,
+        SubsetReader,
+    )
+
+    found = []
+    hybrid = (release / "dense" / "data.zarr").is_dir()
+    for component in (release / "dense", release) if hybrid else (release,):
+        store = open_store(component)
+        group = store.arrays()
+        encoding = store.manifest.encoding
+        if "se_coefficients" in group:
+            grid = DenseGridReader.open(group, encoding, requires_mask=_completed(group))
+            cells = Cells.cross(np.arange(grid.n_variants), list(range(group["se"].shape[1])))
+            found.append((component, "se_coefficients", grid.read(cells,
+                                                                  expect_spaces=grid.spaces)))
+        if f"indexed_subsets/{SUBSET}/se_coefficients" in group:
+            subset = SubsetReader.open(component, SUBSET)
+            found.append((component, f"indexed_subsets/{SUBSET}/se_coefficients", [
+                subset.read(Cells.analysis(i), expect_spaces=subset.spaces)
+                for i in range(group["se_coefficients"].shape[1])]))
+        if "ragged/se_coefficients" in group:
+            csr = CsrReader.open(component, encoding, requires_mask=False if hybrid else None,
+                                 read_n=False)
+            found.append((component, "ragged/se_coefficients", [
+                csr.read(Cells.analysis(i), expect_spaces=csr.spaces)
+                for i in range(group["ragged/se_coefficients"].shape[0])]))
+    return [(component, path, *_predicted(component, path, read))
+            for component, path, read in found]
+
+
+def _completed(group: Any) -> bool:
+    return "imputed" in group or "r2_pred" in group
+
+
+def _predicted(component: Path, path: str, read: Any) -> tuple[np.ndarray, np.ndarray]:
+    parts = read if isinstance(read, list) else [read]
+    se = np.concatenate([np.asarray(part.se, dtype=float) for part in parts])
+    owner = np.concatenate([np.asarray(part.analysis_index) for part in parts])
+    group = zarr.open_group(component / "data.zarr", mode="r")
+    parent = path.rpartition("/")[0]
+    exact = [np.asarray(group[name][:], dtype=np.float32)
+             for name in (f"{parent}/se_exception_value".lstrip("/"),
+                          f"{parent}/by_variant/se_exception_value".lstrip("/"))
+             if name in group]
+    keep = np.isfinite(se) & ~np.isin(se.astype(np.float32), np.concatenate([[], *exact]))
+    return se[keep], owner[keep]
+
+
+def _decoded_eaf(release: Path) -> np.ndarray:
+    eaf = np.concatenate([np.asarray(query_store(release).analysis(aid).eaf, dtype=float)
+                          for aid in _analysis_ids(release)])
+    return eaf[np.isfinite(eaf)]
+
+
+def _analysis_ids(release: Path) -> list[str]:
+    return [row["analysis_id"] for row in read_analyses(release / "analyses.tsv").rows]
 
 
 def test_an_exception_its_factor_carries_past_the_formats_bound_is_refused(
