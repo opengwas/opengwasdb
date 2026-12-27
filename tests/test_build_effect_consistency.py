@@ -15,6 +15,7 @@ writing `exp(beta)` into `beta` (an odds ratio, GCST002047's defect) does not.
 from __future__ import annotations
 
 import gzip
+import json
 import shutil
 from pathlib import Path
 
@@ -339,7 +340,95 @@ def test_a_release_with_some_of_the_columns_fails(ragged_store: Path):
     assert "but not effect_consistency_reason" in error
 
 
+def test_hit_disagreement_is_stamped_logged_and_a_validation_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from test_resolve_effect_consistency import _rounded_se_file
+
+    source = _rounded_se_file(tmp_path)
+    with caplog.at_level("WARNING"):
+        store = _build("ragged", tmp_path, {"rounded": source})
+
+    row = _rows(store)["rounded"]
+    assert row["effect_consistency"] == "passed", "the median outcome is unchanged"
+    assert row["effect_consistency_n_hits_z"] == "17"
+    assert row["effect_consistency_n_hits_p"] == "7"
+    assert row["effect_consistency_n_z_only_far"] == "10"
+    assert row["effect_consistency_n_p_only_far"] == "0"
+    assert row["effect_consistency_n_rows_scanned"] == "117"
+    assert row["effect_consistency_hits_disagree"] == "true"
+    assert row["se_from_p_value"] == "0"
+    assert "rounded" in caplog.text and "disagree" in caplog.text
+
+    result = validate_store(store)
+    warnings = _warned(result, "effect_consistency.hits_disagreement")
+    assert len(warnings) == 1 and "rounded" in warnings[0]
+    assert "10" in warnings[0] and "117" in warnings[0]
+
+
 # --- a resumed Hybrid build ---
+
+
+def test_an_older_checkpoint_report_keeps_its_verdict_and_leaves_the_scan_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Missing scan keys mean not measured: blank, never 0 or false, and the study files
+    are not read again (a file replaced since would give evidence about other rows)."""
+    from test_hybrid_checkpoint import _crashing_fit
+    from test_resolve_effect_consistency import _rounded_se_file
+
+    from opengwasdb.layouts.hybrid import build as hybrid_build
+    from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest, resume_hybrid_build
+    from opengwasdb.layouts.hybrid.checkpoint import checkpoint_dir_for
+    from opengwasdb.model.analyses import EFFECT_CONSISTENCY_SCAN_COLUMNS
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    source = _rounded_se_file(tmp_path)
+    manifest = _hybrid_manifest(tmp_path, {"rounded": source})
+    panel = tmp_path / "panel.txt"
+    panel.write_text("".join(f"1:{1000 + i}:A:C\n" for i in range(0, N_ROWS, 2)), "utf-8")
+    plain = tmp_path / "plain.opengwasdb"
+    settings = dict(reference_panel=panel, store_id="s", release_id="r")
+    build_hybrid_from_vcf_manifest(manifest, plain, **settings)
+    assert _rows(plain)["rounded"]["effect_consistency_n_rows_scanned"] == "117"
+    store = tmp_path / "resumed.opengwasdb"
+    _crashing_fit(monkeypatch)
+    with pytest.raises(RuntimeError, match="simulated crash in the joint SE fit"):
+        build_hybrid_from_vcf_manifest(manifest, store, checkpoint=True, **settings)
+    monkeypatch.undo()
+    checkpoint = checkpoint_dir_for(store)
+    recorded = checkpoint / hybrid_build.EFFECT_CONSISTENCY
+    payload = json.loads(recorded.read_text(encoding="utf-8"))
+    assert payload["analyses"], "fixture: the first phase recorded evidence"
+    payload.pop("rules", None)
+    for evidence in payload["analyses"]:
+        for key in (
+            "n_hits_z", "n_hits_p", "n_z_only_far", "n_p_only_far",
+            "n_rows_scanned", "hits_disagree", "se_from_p_value",
+        ):
+            evidence["measured"].pop(key, None)
+    recorded.write_text(json.dumps(payload), encoding="utf-8")
+
+    # The study file changes while the build is stopped: a resume must not read it.
+    monkeypatch.setattr(
+        hybrid_build, "_verify_effect_consistency",
+        lambda *a, **k: pytest.fail("a legacy checkpoint's study files were scanned again"),
+    )
+    resume_hybrid_build(checkpoint)
+
+    expected = {r["analysis_id"]: r for r in read_analyses(plain / "analyses.tsv").rows}
+    actual = {r["analysis_id"]: r for r in read_analyses(store / "analyses.tsv").rows}
+    assert actual.keys() == expected.keys()
+    for analysis_id, row in actual.items():
+        for column in EFFECT_CONSISTENCY_SCAN_COLUMNS:
+            assert row[column] == "", (analysis_id, column, row[column])
+        for column in ("effect_consistency", "effect_consistency_reason",
+                       "effect_consistency_median_abs_delta", "effect_consistency_median_delta"):
+            assert row[column] == expected[analysis_id][column], (analysis_id, column)
+    # Blank scan columns validate, and are neither a warning nor a recorded pass.
+    result = validate_store(store)
+    assert result.ok
+    assert not result.of("effect_consistency.hits_disagreement")
 
 
 def test_a_checkpoint_written_before_the_check_measures_it_on_resume(

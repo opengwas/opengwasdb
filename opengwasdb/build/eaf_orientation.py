@@ -57,7 +57,7 @@ import gzip
 import hashlib
 import heapq
 import logging
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -66,7 +66,7 @@ import numpy as np
 
 from opengwasdb.encoding.timing import log_phase
 from opengwasdb.model.analyses import Analysis
-from opengwasdb.model.enums import EafOrientationMethod, EafOrientationOutcome
+from opengwasdb.model.enums import EafOrientationMethod, EafOrientationOutcome, EafSource
 from opengwasdb.model.ld_panel_files import (
     chromosome_tables,
     list_chromosomes,
@@ -98,6 +98,7 @@ __all__ = [
     "correlate_frequencies",
     "enforce_eaf_orientation",
     "iter_eaf_reference",
+    "panel_frequency_ids",
     "load_eaf_reference",
     "sample_column",
     "select_rows",
@@ -187,9 +188,14 @@ class OrientationEvidence:
     # unverifiable *frequency*, so it never blocks a build the way one is
     # entitled to.
     stores_eaf: bool = True
+    # True when the Analysis's frequencies are the LD panel's (`eaf_source =
+    # reference_panel`, ADR 0123). It is `unverified` whatever the baseline, since
+    # those frequencies agree with any panel of their ancestry by construction, and
+    # that is not a failure to verify: it never blocks a build either.
+    panel_frequencies: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        record = {
             "analysis_id": self.analysis_id,
             "outcome": self.outcome.value,
             "n_overlap": self.n_overlap,
@@ -197,6 +203,10 @@ class OrientationEvidence:
             "stores_eaf": self.stores_eaf,
             "note": self.note,
         }
+        # Only where it is so, so a build with no panel Analysis records what it did.
+        if self.panel_frequencies:
+            record["eaf_source"] = EafSource.REFERENCE_PANEL.value
+        return record
 
 
 @dataclass(frozen=True)
@@ -221,13 +231,21 @@ class EafOrientationReport:
         """Analyses whose stored frequencies could not be verified.
 
         Excludes Analyses that store no frequency: nothing about those is
-        unverified, and folding them in here would bury the ones that are.
+        unverified, and folding them in here would bury the ones that are. Excludes
+        those whose frequencies are the LD panel's too (`panel_frequencies`): those
+        were never put to the check, which is not the same as failing to pass it.
         """
         return tuple(
             e
             for e in self.evidence
             if e.outcome is EafOrientationOutcome.UNVERIFIED and e.stores_eaf
+            and not e.panel_frequencies
         )
+
+    @property
+    def panel_frequencies(self) -> tuple[OrientationEvidence, ...]:
+        """Analyses whose stored frequencies are the LD panel's, left unchecked."""
+        return tuple(e for e in self.evidence if e.panel_frequencies)
 
     def provenance(self, *, allow_unverified: bool = False) -> dict[str, Any]:
         """The `provenance["eaf_orientation"]` sub-dict a store records.
@@ -849,6 +867,8 @@ def check_eaf_orientation(
     n_sites: int = 0,
     min_overlap: int = DEFAULT_MIN_OVERLAP,
     min_variance: float = DEFAULT_MIN_VARIANCE,
+    panel_frequencies: Collection[str] = (),
+    panel_stores: Collection[str] | None = None,
 ) -> EafOrientationReport:
     """Correlate each Analysis's A1-oriented EAF against the best baseline there is.
 
@@ -861,7 +881,29 @@ def check_eaf_orientation(
     Analyses disagree but not which is right, which is why the caller fails such
     a build rather than dropping an Analysis. With neither, every Analysis is
     `unverified` — recorded and warned about, never silently `passed`.
+
+    `panel_frequencies` names the Analyses whose frequencies are the LD panel's
+    (`eaf_source = reference_panel`, ADR 0123). Each is `unverified`, against a
+    reference or not, and is left out of the consensus and of the count a consensus
+    needs: the panel's frequencies agree with any panel of their ancestry, and with
+    each other, whatever the study's effect direction. A caller that need not collect
+    their observations names those that store a frequency in ``panel_stores`` (default:
+    those with an observation).
     """
+    panel = frozenset(panel_frequencies) & observations.keys()
+    if panel:
+        report = check_eaf_orientation(
+            {a: o for a, o in observations.items() if a not in panel},
+            reference=reference, n_sites=n_sites, min_overlap=min_overlap,
+            min_variance=min_variance,
+        )
+        checked = {e.analysis_id: e for e in report.evidence}
+        evidence = tuple(
+            _panel_evidence(a, stores_eaf=bool(o) if panel_stores is None else a in panel_stores)
+            if a in panel else checked[a]
+            for a, o in observations.items()
+        )
+        return replace(report, evidence=evidence)
     with_eaf = {a: o for a, o in observations.items() if o}
     order = list(observations)
 
@@ -940,6 +982,34 @@ def check_eaf_orientation(
     )
 
 
+def _panel_evidence(analysis_id: str, *, stores_eaf: bool) -> OrientationEvidence:
+    """An Analysis whose frequencies are the LD panel's is never correlated with anything.
+
+    `unverified`, and marked as such so that it is reported apart from an Analysis
+    whose own frequencies the check could not verify (ADR 0123).
+    """
+    return OrientationEvidence(
+        analysis_id=analysis_id,
+        outcome=EafOrientationOutcome.UNVERIFIED,
+        n_overlap=0,
+        r=float("nan"),
+        note=(
+            "its frequencies are the LD panel's (eaf_source=reference_panel), which agree "
+            "with any panel of its ancestry by construction, so they cannot show its effect "
+            "direction"
+        ),
+        stores_eaf=stores_eaf,
+        panel_frequencies=True,
+    )
+
+
+def panel_frequency_ids(analyses: Iterable[Analysis]) -> frozenset[str]:
+    """The Analyses whose `eaf_source` says their frequencies are the LD panel's."""
+    return frozenset(
+        a.analysis_id for a in analyses if a.eaf_source == EafSource.REFERENCE_PANEL.value
+    )
+
+
 def _no_eaf(analysis_id: str) -> OrientationEvidence:
     """An Analysis whose source reported no frequency has nothing to orient.
 
@@ -998,6 +1068,11 @@ def enforce_eaf_orientation(
             f"{report.reference_id or 'none'}"
         )
 
+    for evidence in report.panel_frequencies:
+        log.info(
+            "EAF orientation not checked for analysis %s: %s", evidence.analysis_id,
+            evidence.note,
+        )
     unverified = report.unverified
     for evidence in unverified:
         log.warning(
@@ -1061,6 +1136,7 @@ def verify_eaf_orientation(
     min_overlap: int = DEFAULT_MIN_OVERLAP,
     min_variance: float = DEFAULT_MIN_VARIANCE,
     keys_are_cpras: bool = False,
+    panel_frequencies: Collection[str] = (),
 ) -> EafOrientationReport:
     """Load the reference, run the check, and stop the build if it does not pass.
 
@@ -1074,8 +1150,15 @@ def verify_eaf_orientation(
     ``keys_are_cpras``, a 0.4.0 build's, says the observations are ALT frequencies by
     CPRA: they are checked as they are, against each other and against the reference's
     ALT frequencies (`alt_reference`), never turned to A1 first (spec §9.1).
+
+    ``panel_frequencies`` names the Analyses whose frequencies are the LD panel's
+    (`check_eaf_orientation`); the reference is not loaded at their sites.
     """
-    sites = sorted({key for observed in observations.values() for key in observed})
+    panel = frozenset(panel_frequencies)
+    sites = sorted({
+        key for analysis_id, observed in observations.items() if analysis_id not in panel
+        for key in observed
+    })
     reference = (
         None
         if eaf_reference is None
@@ -1090,6 +1173,7 @@ def verify_eaf_orientation(
             n_sites=len(sites),
             min_overlap=min_overlap,
             min_variance=min_variance,
+            panel_frequencies=panel,
         )
         enforce_eaf_orientation(report, allow_unverified=allow_unverified)
     return report

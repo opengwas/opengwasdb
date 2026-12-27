@@ -27,7 +27,7 @@ from __future__ import annotations
 import csv
 import io
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -36,14 +36,17 @@ from typing import Any
 import numpy as np
 
 from opengwasdb.model.enums import (
+    EAF_SOURCE,
     AncestryAssignmentMethod,
     EafOrientationOutcome,
     EafScope,
+    EafSource,
     EffectConsistencyOutcome,
     OriginalSdMethod,
     SampleSizeKind,
     SampleSizeScope,
     StoredEffectScale,
+    parse_eaf_source,
 )
 from opengwasdb.model.files import replace_durably
 from opengwasdb.model.info_score_policy import INFO_SCORE_COLUMNS, parse_info_score_policy
@@ -79,6 +82,9 @@ SHARED_CORE_COLUMNS: tuple[str, ...] = (
     "original_sd",
     "original_sd_method",
     "original_sd_dispersion",
+    # Whose frequencies the Analysis's `eaf` cells are (ADR 0123): a manifest supplies
+    # it and a build copies it, so it is in both.
+    EAF_SOURCE,
     "info_score_threshold",
     "imputation_score_column",
     "imputation_score_kind",
@@ -121,8 +127,8 @@ EAF_ORIENTATION_COLUMNS: tuple[str, ...] = (
 # or the rule that refused; blank on a pass), both medians of Delta = log10 p
 # implied - log10 p reported, and how many rows they were taken over. Persisted
 # per Analysis because a Store keeps no source p-value, so nothing can repeat the
-# check once it is built. Every build writes all five on every row; a release
-# built before #510 has none of them, and keeps none when it is rewritten.
+# check once it is built. Every build writes the original five outcome columns on every row;
+# ADR 0124 adds seven scan columns, independently absent on releases built before them.
 EFFECT_CONSISTENCY = "effect_consistency"
 
 # A 0.4.0 Reference Completion's observed MAF floor (#565, spec §7a and §12.2): the
@@ -159,12 +165,33 @@ def spell_reference_n(n: float) -> str:
 # as `completion_observed_maf_floor` and drops this one), and from every 0.3.x release,
 # whose `analyses.tsv` is unchanged.
 OBSERVED_MAF_FLOOR = "observed_maf_floor"
-EFFECT_CONSISTENCY_COLUMNS: tuple[str, ...] = (
+EFFECT_CONSISTENCY_OUTCOME_COLUMNS: tuple[str, ...] = (
     EFFECT_CONSISTENCY,
     "effect_consistency_reason",
     "effect_consistency_median_abs_delta",
     "effect_consistency_median_delta",
     "effect_consistency_n",
+)
+# Exact tail counts, the scan's extent and the SE derivation fraction (stores #643).
+# These are independently optional: a release built before them keeps them absent.
+EFFECT_CONSISTENCY_SCAN_COLUMNS: tuple[str, ...] = (
+    "effect_consistency_n_hits_z",
+    "effect_consistency_n_hits_p",
+    "effect_consistency_n_z_only_far",
+    "effect_consistency_n_p_only_far",
+    "effect_consistency_n_rows_scanned",
+    "effect_consistency_hits_disagree",
+    "se_from_p_value",
+)
+EFFECT_CONSISTENCY_COLUMNS: tuple[str, ...] = (
+    *EFFECT_CONSISTENCY_OUTCOME_COLUMNS,
+    *EFFECT_CONSISTENCY_SCAN_COLUMNS,
+)
+# Optional metadata a splice takes from whichever side records it. Absence means
+# unmeasured and becomes blank cells, never a zero-valued measurement (ADRs 0123/0124).
+SPLICE_OPTIONAL_COLUMNS: tuple[str, ...] = (
+    EAF_SOURCE,
+    *EFFECT_CONSISTENCY_SCAN_COLUMNS,
 )
 
 # How many of an Analysis's associations the Store does not hold because their
@@ -252,6 +279,7 @@ _VOCABULARIES: dict[str, type[StrEnum]] = {
     "original_sd_method": OriginalSdMethod,
     "ancestry_assignment_method": AncestryAssignmentMethod,
     "eaf_scope": EafScope,
+    EAF_SOURCE: EafSource,
     "eaf_orientation": EafOrientationOutcome,
     EFFECT_CONSISTENCY: EffectConsistencyOutcome,
 }
@@ -309,6 +337,33 @@ def owes_orientation_record(row: Mapping[str, str]) -> bool:
     none; a blank outcome is a fault of its own (`validation.rules.analyses`)."""
     return (row.get("eaf_scope", "") == EafScope.ASSOCIATION.value
             and bool(row.get("eaf_orientation", "")))
+
+
+#: What an Analysis whose frequencies are the LD panel's must not record, and why: each
+#: would treat those frequencies as evidence about the study (ADR 0123).
+_PANEL_FREQUENCY_CONTRADICTIONS: tuple[tuple[str, str, str], ...] = (
+    ("eaf_orientation", EafOrientationOutcome.PASSED.value,
+     "the panel's frequencies agree with any panel of its ancestry, so they cannot show "
+     "its effect direction"),
+    ("ancestry_assignment_method", AncestryAssignmentMethod.AF_ASSIGNED.value,
+     "a fit to the panel's frequencies returns the panel's ancestry, whatever the study's"),
+    ("original_sd_method", OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF.value,
+     "an SD estimated from the panel's frequencies is estimated_from_reference_maf"),
+)
+
+
+def panel_frequency_contradictions(row: Mapping[str, str | None]) -> Iterator[str]:
+    """Why a manifest or `analyses.tsv` row whose frequencies are the LD panel's
+    (`eaf_source = reference_panel`) contradicts itself, one reason per column; none for
+    any other row. A manifest refuses the first, and `validate` reports each."""
+    if (row.get(EAF_SOURCE) or "") != EafSource.REFERENCE_PANEL.value:
+        return
+    for column, refused, why in _PANEL_FREQUENCY_CONTRADICTIONS:
+        if (row.get(column) or "") == refused:
+            yield (
+                f"analysis {row.get('analysis_id', '')!r} has {EAF_SOURCE}="
+                f"{EafSource.REFERENCE_PANEL.value} but {column}={refused}: {why}"
+            )
 
 
 def write_analyses(path: str | Path, table: AnalysesTable) -> Path:
@@ -519,6 +574,7 @@ ANALYSIS_COLUMNS: tuple[str, ...] = (
     "n_cases",
     "n_controls",
     "eaf_scope",
+    EAF_SOURCE,
     "original_effect_scale",
     "original_sd",
     "original_sd_method",
@@ -599,6 +655,11 @@ class Analysis:
     # from a manifest, which cannot know what the source file turned out to
     # contain.
     eaf_scope: str = ""
+    # Whose frequencies those cells are (ADR 0123): `study` or `reference_panel`, as
+    # the manifest row said (a blank cell there is `study`). None is an Analysis whose
+    # manifest or `analyses.tsv` has no such column; a table of only such Analyses is
+    # written without it, so a Store built or rewritten without it stays without it.
+    eaf_source: str | None = None
     original_effect_scale: str = ""
     original_sd: str = ""
     original_sd_method: str = ""
@@ -643,6 +704,13 @@ class Analysis:
     effect_consistency_median_abs_delta: str = ""
     effect_consistency_median_delta: str = ""
     effect_consistency_n: str = ""
+    effect_consistency_n_hits_z: str | None = None
+    effect_consistency_n_hits_p: str | None = None
+    effect_consistency_n_z_only_far: str | None = None
+    effect_consistency_n_p_only_far: str | None = None
+    effect_consistency_n_rows_scanned: str | None = None
+    effect_consistency_hits_disagree: str | None = None
+    se_from_p_value: str | None = None
     n_hits_5e8: str = ""
     n_hits_5e6: str = ""
     n_hits_5e4: str = ""
@@ -671,6 +739,17 @@ PASSTHROUGH_MANIFEST_COLUMNS: tuple[str, ...] = (
     "consortium",
     "first_author",
 )
+
+
+def _manifest_eaf_source(row: Mapping[str, str | None], analysis_id: str) -> str | None:
+    """A manifest row's `eaf_source`, None where the manifest has no such column; refused
+    where unknown, or where the row records what panel frequencies cannot mean."""
+    if EAF_SOURCE not in row:
+        return None
+    source = parse_eaf_source(row[EAF_SOURCE], analysis_id).value
+    for reason in panel_frequency_contradictions({**row, "analysis_id": analysis_id}):
+        raise ValueError(reason)
+    return source
 
 
 @dataclass(frozen=True)
@@ -703,10 +782,18 @@ class PassthroughMetadata:
     consortium: str = ""
     first_author: str = ""
     ancestry_prop: dict[str, str] = field(default_factory=dict)
+    #: Whose frequencies the Analysis's `eaf` cells are (ADR 0123), parsed rather than
+    #: copied: `study` for a blank cell, and refused, naming the Analysis, for a value
+    #: that is neither. None where the manifest has no such column, so a Store built
+    #: from it has none either. A builder also reads it, to keep panel frequencies out
+    #: of the EAF orientation check (`build.eaf_orientation`).
+    eaf_source: str | None = None
 
     @classmethod
-    def from_manifest_row(cls, row: Mapping[str, str]) -> PassthroughMetadata:
-        """Read the passthrough columns out of one raw manifest row."""
+    def from_manifest_row(
+        cls, row: Mapping[str, str | None], *, analysis_id: str
+    ) -> PassthroughMetadata:
+        """Read the passthrough columns out of one raw manifest row, `analysis_id`'s."""
         return cls(
             **{column: row.get(column) or "" for column in PASSTHROUGH_MANIFEST_COLUMNS},
             ancestry_prop={
@@ -714,6 +801,7 @@ class PassthroughMetadata:
                 for key, value in row.items()
                 if key.startswith(ANCESTRY_PROP_PREFIX) and value
             },
+            eaf_source=_manifest_eaf_source(row, analysis_id),
         )
 
     def applied_to(self, analysis: Analysis) -> Analysis:
@@ -722,19 +810,32 @@ class PassthroughMetadata:
 
 
 def _written_columns(analyses: list[Analysis]) -> tuple[str, ...]:
-    """`ANALYSIS_COLUMNS`, without the effect-consistency columns for a table read from
-    a release built before #510 (`Analysis.effect_consistency`), which keeps none, and
-    without the observed MAF floor's, or the reference N (#587), unless a 0.4.0 build or
-    completion recorded them (#565, #568)."""
+    """`ANALYSIS_COLUMNS`, without optional columns a release predates: EAF source
+    (ADR 0123), effect consistency (#510 and ADR 0124), the observed MAF floor, and the
+    reference N (#587), unless a build or completion recorded them."""
     consistency = not analyses or any(a.effect_consistency is not None for a in analyses)
+    scanned = _consistency_scanned(analyses)
     optional = (
-        (consistency, EFFECT_CONSISTENCY_COLUMNS),
+        (_eaf_source_recorded(analyses), (EAF_SOURCE,)),
+        (consistency, EFFECT_CONSISTENCY_OUTCOME_COLUMNS),
+        (scanned, EFFECT_CONSISTENCY_SCAN_COLUMNS),
         (_floored(analyses), COMPLETION_FLOOR_COLUMNS),
         (_observed_floored(analyses), (OBSERVED_MAF_FLOOR,)),
         (_reference_n_recorded(analyses), (COMPLETION_REFERENCE_N,)),
     )
     dropped = {column for kept, columns in optional if not kept for column in columns}
     return tuple(c for c in ANALYSIS_COLUMNS if c not in dropped)
+
+
+def _consistency_scanned(analyses: list[Analysis]) -> bool:
+    return not analyses or any(
+        a.effect_consistency_hits_disagree is not None for a in analyses
+    )
+
+
+def _eaf_source_recorded(analyses: list[Analysis]) -> bool:
+    """Whether some Analysis says whose allele frequencies it holds (ADR 0123)."""
+    return any(a.eaf_source is not None for a in analyses)
 
 
 def _reference_n_recorded(analyses: list[Analysis]) -> bool:
@@ -809,6 +910,7 @@ def _analysis_row(index: int, a: Analysis, fieldnames: tuple[str, ...]) -> dict[
         "n_cases": a.n_cases,
         "n_controls": a.n_controls,
         "eaf_scope": a.eaf_scope,
+        EAF_SOURCE: a.eaf_source or "",
         "original_effect_scale": a.original_effect_scale,
         "original_sd": a.original_sd,
         "original_sd_method": a.original_sd_method,
@@ -835,11 +937,18 @@ def _analysis_row(index: int, a: Analysis, fieldnames: tuple[str, ...]) -> dict[
         "effect_consistency_median_abs_delta": a.effect_consistency_median_abs_delta,
         "effect_consistency_median_delta": a.effect_consistency_median_delta,
         "effect_consistency_n": a.effect_consistency_n,
+        **_analysis_scan_row(a),
         "n_hits_5e8": a.n_hits_5e8,
         "n_hits_5e6": a.n_hits_5e6,
         "n_hits_5e4": a.n_hits_5e4,
     }
     return _fitted_row(row, a, fieldnames)
+
+
+def _analysis_scan_row(a: Analysis) -> dict[str, str]:
+    return {
+        column: getattr(a, column) or "" for column in EFFECT_CONSISTENCY_SCAN_COLUMNS
+    }
 
 
 def _fitted_row(row: dict[str, str], a: Analysis, fieldnames: tuple[str, ...]) -> dict[str, str]:
@@ -849,12 +958,13 @@ def _fitted_row(row: dict[str, str], a: Analysis, fieldnames: tuple[str, ...]) -
         if column.startswith(ANCESTRY_PROP_PREFIX):
             row[column] = a.ancestry_prop.get(column[len(ANCESTRY_PROP_PREFIX):], "")
     optional = (
-        *EFFECT_CONSISTENCY_COLUMNS, *COMPLETION_FLOOR_COLUMNS, COMPLETION_REFERENCE_N,
-        OBSERVED_MAF_FLOOR,
+        EAF_SOURCE, *EFFECT_CONSISTENCY_COLUMNS, *COMPLETION_FLOOR_COLUMNS,
+        COMPLETION_REFERENCE_N, OBSERVED_MAF_FLOOR,
     )
     for column in optional:
-        # a release built before #510, not floored (#565), without a recorded reference N
-        # (#587), or built before #568
+        # no Analysis says whose its frequencies are (ADR 0123), a release built before
+        # #510, not floored (#565), without a recorded reference N (#587), or built
+        # before #568
         if column not in fieldnames:
             del row[column]
     return row
@@ -885,6 +995,7 @@ def _analysis_from_row(row: dict[str, str], fieldnames: tuple[str, ...]) -> Anal
         n_cases=row.get("n_cases", ""),
         n_controls=row.get("n_controls", ""),
         eaf_scope=row.get("eaf_scope", ""),
+        eaf_source=row.get(EAF_SOURCE),
         original_effect_scale=row.get("original_effect_scale", ""),
         original_sd=row.get("original_sd", ""),
         original_sd_method=row.get("original_sd_method", ""),
@@ -912,10 +1023,15 @@ def _analysis_from_row(row: dict[str, str], fieldnames: tuple[str, ...]) -> Anal
         effect_consistency_median_abs_delta=row.get("effect_consistency_median_abs_delta", ""),
         effect_consistency_median_delta=row.get("effect_consistency_median_delta", ""),
         effect_consistency_n=row.get("effect_consistency_n", ""),
+        **_analysis_scan_from_row(row),
         n_hits_5e8=row.get("n_hits_5e8", ""),
         n_hits_5e6=row.get("n_hits_5e6", ""),
         n_hits_5e4=row.get("n_hits_5e4", ""),
     )
+
+
+def _analysis_scan_from_row(row: dict[str, str]) -> dict[str, str | None]:
+    return {column: row.get(column) for column in EFFECT_CONSISTENCY_SCAN_COLUMNS}
 
 
 def analyses_table_from_records(analyses: list[Analysis]) -> AnalysesTable:

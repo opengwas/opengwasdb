@@ -25,6 +25,7 @@ from opengwasdb.ancestry import (
     read_source_manifest,
 )
 from opengwasdb.ancestry import pipeline as ancestry_pipeline
+from opengwasdb.ancestry.catalogue import read_catalogue
 from opengwasdb.cli.main import app
 from opengwasdb.readers.gwas_ssf import GWAS_SSF_CAPABILITY
 
@@ -236,6 +237,68 @@ def test_assign_ancestry_cli(scenario):
 
     rows = catalogue.read_text().splitlines()[1:]
     assert [r.split("\t")[0] for r in rows] == ["eur1", "afr1", "mix1"]
+
+
+def _with_panel_frequencies(manifest: Path, cells: dict[str, tuple[str, str]]) -> Path:
+    """`manifest` with `eaf_source` and `assigned_ancestry` columns, from `cells`
+    (`{trait_id: (eaf_source, assigned_ancestry)}`); a row not named is blank in both."""
+    header, *rows = manifest.read_text(encoding="utf-8").splitlines()
+    lines = [header + "\teaf_source\tassigned_ancestry"]
+    for row in rows:
+        source, ancestry = cells.get(row.split("\t")[0], ("", ""))
+        lines.append(f"{row}\t{source}\t{ancestry}")
+    out = manifest.with_name("marked_" + manifest.name)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out
+
+
+def test_a_catalogue_makes_no_fit_to_frequencies_that_are_the_panels(scenario, monkeypatch):
+    """`afr1`'s frequencies fit AFR; marked as the LD panel's and declared EUR, its
+    declaration stands unfitted and its file is never read; `mix1`, marked with no
+    declaration, is Unassigned (ADR 0123). The Catalogue keeps the column, so a build
+    from it records the marking too."""
+    tmp_path, reference, manifest, freqs_path, groups_path = scenario
+    marked = _with_panel_frequencies(manifest, {
+        "afr1": ("reference_panel", "EUR"), "mix1": ("reference_panel", "")})
+    read: list[str] = []
+
+    def _counted(context: Any, task: tuple[str, str, str]) -> Any:
+        read.append(task[0])
+        return _REAL_ANNOTATE_ONE(context, task)
+
+    monkeypatch.setattr(ancestry_pipeline, "_annotate_one", _counted)
+    catalogue = tmp_path / "marked.tsv"
+
+    result = CliRunner().invoke(app, _assign_ancestry_args(
+        marked, catalogue, freqs_path, groups_path, "--n-workers", "1"))
+
+    assert result.exit_code == 0, result.output
+    rows = {r["trait_id"]: r for r in read_catalogue(catalogue)}
+    assert {t: (r["assigned_ancestry"], r["ancestry_assignment_method"], r["gate_reason"],
+                r["af_overlap"], r["eaf_source"]) for t, r in rows.items()} == {
+        "eur1": ("EUR", "af_assigned", "ok", str(N_VARIANTS), "study"),
+        "afr1": ("EUR", "source_trusted_no_af", "panel_frequencies", "0", "reference_panel"),
+        "mix1": ("Unassigned", "unassigned", "panel_frequencies", "0", "reference_panel"),
+    }
+    assert read == [str(row.file_path) for row in read_source_manifest(manifest)[:1]]
+
+    plain = tmp_path / "plain.tsv"
+    assert CliRunner().invoke(app, _assign_ancestry_args(
+        manifest, plain, freqs_path, groups_path)).exit_code == 0
+    assert "eaf_source" not in read_catalogue(plain)[0], (
+        "a manifest without the column writes a Catalogue without it")
+
+
+def test_a_catalogue_refuses_a_declared_ancestry_outside_the_reference(scenario):
+    tmp_path, reference, manifest, _fp, _gp = scenario
+    marked = _with_panel_frequencies(manifest, {"afr1": ("reference_panel", "European")})
+
+    with pytest.raises(ValueError, match="'afr1' declares ancestry 'European'"):
+        annotate_catalogue(
+            read_source_manifest(marked), reference, _gates(), tmp_path / "refused.tsv",
+            catalogue_version="v", ancestry_reference_version="r", reference_build="GRCh38",
+        )
+    assert not (tmp_path / "refused.tsv").exists()
 
 
 def test_read_source_manifest_falls_back_to_analysis_id_when_label_blank(tmp_path):

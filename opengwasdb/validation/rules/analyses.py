@@ -27,18 +27,21 @@ from typing import Any
 from opengwasdb.build.effect_consistency import ConsistencySkip
 from opengwasdb.model.analyses import (
     EFFECT_CONSISTENCY,
-    EFFECT_CONSISTENCY_COLUMNS,
+    EFFECT_CONSISTENCY_OUTCOME_COLUMNS,
     N_MISSING_SE_OUT_OF_RANGE,
     NON_NEGATIVE_INTEGER_OR_BLANK,
     RETIRED_ANALYSIS_COLUMNS,
     TOP_HIT_COUNT_COLUMNS,
     owes_orientation_record,
+    panel_frequency_contradictions,
 )
 from opengwasdb.model.enums import (
+    EAF_SOURCE,
     SD_RESCALING_METHODS,
     AncestryAssignmentMethod,
     EafOrientationOutcome,
     EafScope,
+    EafSource,
     EffectConsistencyOutcome,
     OriginalSdMethod,
     StoredEffectScale,
@@ -175,6 +178,7 @@ _VOCABULARIES: tuple[tuple[str, type[StrEnum]], ...] = (
     ("original_sd_method", OriginalSdMethod),
     ("ancestry_assignment_method", AncestryAssignmentMethod),
     ("eaf_orientation", EafOrientationOutcome),
+    (EAF_SOURCE, EafSource),
     (EFFECT_CONSISTENCY, EffectConsistencyOutcome),
 )
 
@@ -190,6 +194,14 @@ def vocabularies(target: Target) -> Iterator[str]:
                     f"analyses.tsv analysis {row.get('analysis_id')!r} has invalid "
                     f"{column} {value!r}"
                 )
+
+
+def eaf_source(target: Target) -> Iterator[str]:
+    """An Analysis whose frequencies are the LD panel's (`eaf_source = reference_panel`)
+    records nothing that treats them as the study's own (ADR 0123): no `passed`
+    orientation, no ancestry measured from them, no SD estimated from the source's MAF."""
+    for row in target.analyses.rows:
+        yield from panel_frequency_contradictions(row)
 
 
 def original_sd_recorded(target: Target) -> Iterator[str]:
@@ -529,15 +541,32 @@ def orientation_evidence(target: Target) -> Iterator[str]:
             )
 
 
+def _panel_frequencies(row: dict[str, str]) -> bool:
+    return row.get(EAF_SOURCE, "") == EafSource.REFERENCE_PANEL.value
+
+
 def orientation_unverified(target: Target) -> Iterator[str]:
-    """`unverified` is honestly recorded, and still not evidence of correctness."""
+    """`unverified` is honestly recorded, and still not evidence of correctness. An
+    Analysis whose frequencies are the LD panel's is `orientation_panel_frequencies`'."""
     by_id = _recorded_evidence(target)
-    for analysis_id, outcome, _row in _checked_rows(target):
-        if outcome == EafOrientationOutcome.UNVERIFIED.value:
+    for analysis_id, outcome, row in _checked_rows(target):
+        if outcome == EafOrientationOutcome.UNVERIFIED.value and not _panel_frequencies(row):
             entry = by_id.get(analysis_id, {})
             yield (
                 f"analysis {analysis_id!r} stores EAF whose orientation is unverified"
                 + (f": {entry['note']}" if entry.get("note") else "")
+            )
+
+
+def orientation_panel_frequencies(target: Target) -> Iterator[str]:
+    """An Analysis whose stored frequencies are the LD panel's was never checked, and is
+    said so apart from one whose own frequencies the check could not verify (ADR 0123)."""
+    for analysis_id, _outcome, row in _checked_rows(target):
+        if _panel_frequencies(row):
+            yield (
+                f"analysis {analysis_id!r} stores the LD panel's frequencies "
+                f"({EAF_SOURCE}={EafSource.REFERENCE_PANEL.value}), so its effect direction "
+                "has not been checked against them"
             )
 
 
@@ -585,7 +614,7 @@ def effect_consistency_evidence(target: Target) -> Iterator[str]:
     names a skip reason and carries no measurement.
     """
     fieldnames = target.analyses.fieldnames
-    if not any(c in fieldnames for c in EFFECT_CONSISTENCY_COLUMNS):
+    if not any(c in fieldnames for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS):
         return
     partial = _partial_columns(fieldnames)
     if partial:
@@ -603,10 +632,10 @@ def effect_consistency_evidence(target: Target) -> Iterator[str]:
 
 def _partial_columns(fieldnames: tuple[str, ...]) -> str:
     """Why a table with some of the effect-consistency columns is wrong, or ""."""
-    missing = [c for c in EFFECT_CONSISTENCY_COLUMNS if c not in fieldnames]
+    missing = [c for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS if c not in fieldnames]
     if not missing:
         return ""
-    present = [c for c in EFFECT_CONSISTENCY_COLUMNS if c in fieldnames]
+    present = [c for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS if c in fieldnames]
     return (
         f"analyses.tsv has {', '.join(present)} but not {', '.join(missing)}: a "
         "build writes all five effect-consistency columns or, before #510, none"
@@ -632,7 +661,7 @@ def _outcome_problems(analysis_id: str, outcome: str, row: dict[str, str]) -> It
         yield from judge(
             analysis_id,
             row.get("effect_consistency_reason", ""),
-            {c: row.get(c, "") for c in EFFECT_CONSISTENCY_COLUMNS[2:]},
+            {c: row.get(c, "") for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS[2:]},
         )
 
 
@@ -681,6 +710,22 @@ def _is_measurement(column: str, value: str) -> bool:
         return False
 
 
+def effect_consistency_hits_disagreement(target: Target) -> Iterator[str]:
+    """A flagged Analysis is visible without changing the original three outcomes."""
+    for row in target.analyses.rows:
+        if row.get("effect_consistency_hits_disagree", "") != "true":
+            continue
+        yield (
+            f"analysis {row.get('analysis_id', '')!r} disagrees in its significant variants: "
+            f"beta/SE has {row.get('effect_consistency_n_hits_z', '')} hits "
+            f"({row.get('effect_consistency_n_z_only_far', '')} far), source P has "
+            f"{row.get('effect_consistency_n_hits_p', '')} hits "
+            f"({row.get('effect_consistency_n_p_only_far', '')} far), over "
+            f"{row.get('effect_consistency_n_rows_scanned', '')} scanned usable rows "
+            "(stores #643)"
+        )
+
+
 def effect_consistency_unchecked(target: Target) -> Iterator[str]:
     """A release with none of the effect-consistency columns was built before builds
     checked effects (#510).
@@ -690,7 +735,7 @@ def effect_consistency_unchecked(target: Target) -> Iterator[str]:
     A release that has the columns is `effect_consistency.evidence`'s to judge.
     """
     fieldnames = target.analyses.fieldnames
-    if any(c in fieldnames for c in EFFECT_CONSISTENCY_COLUMNS):
+    if any(c in fieldnames for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS):
         return
     yield (
         f"analyses.tsv has none of the effect-consistency columns, so none of its "
@@ -746,6 +791,7 @@ TABLE_RULES: tuple[Rule, ...] = (
     _table_rule("analyses.vocabularies", vocabularies),
     _table_rule("analyses.original_sd_recorded", original_sd_recorded),
     _table_rule("analyses.sd_scale_standardised", sd_scale_standardised),
+    _table_rule("analyses.eaf_source", eaf_source),
     _table_rule("analyses.top_hit_count_columns", top_hit_count_columns),
     # An error on a release this package's builders write, a warning before (#509).
     SeverityByFormat(
@@ -766,6 +812,11 @@ TABLE_RULES: tuple[Rule, ...] = (
     ),
     _table_rule("effect_consistency.evidence", effect_consistency_evidence),
     Check(
+        name="effect_consistency.hits_disagreement", kinds=Kind.RELEASE,
+        when=_validated_table, after=(READABLE,), severity=Severity.WARNING,
+        run=effect_consistency_hits_disagreement,
+    ),
+    Check(
         name="effect_consistency.unchecked", kinds=Kind.RELEASE, when=_validated_table,
         after=(READABLE,), severity=Severity.WARNING, run=effect_consistency_unchecked,
     ),
@@ -782,4 +833,7 @@ ORIENTATION_RULES: tuple[Rule, ...] = (
     _orientation_rule("eaf_scope.plan", eaf_scope_plan),
     _orientation_rule("eaf_orientation.evidence", orientation_evidence),
     _orientation_rule("eaf_orientation.unverified", orientation_unverified, Severity.WARNING),
+    _orientation_rule(
+        "eaf_orientation.panel_frequencies", orientation_panel_frequencies, Severity.WARNING
+    ),
 )

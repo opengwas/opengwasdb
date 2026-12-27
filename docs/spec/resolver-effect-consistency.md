@@ -48,6 +48,28 @@ that carries no signal (SPACox's `beta` 9.0 beside `se` 1000, or a squared-up
 standard error) gives Δ ≈ -log10 p_source, whose null median is log10 2 = 0.30:
 the |Δ| rule cannot refuse it, and every clean source's signed median is near 0.
 
+## Exact significant-variant counts (stores #643, ADR 0124)
+
+The same scan also counts disagreement in the tails over every usable row, not the hash
+sample. Rows whose SE came from P are excluded, and a declared `joint_2df` Analysis has no
+tail counts. `n_hits_z` and `n_hits_p` count rows past 5e-8 by beta/SE and by source P.
+`n_z_only_far` counts rows past 5e-8 by beta/SE whose P fails 5e-7; `n_p_only_far` is the
+reverse. At least 5 far rows, strictly more than 5% of that side's hits, flags that side.
+Either side sets `hits_disagree`.
+
+This flag never changes a verdict or refuses an Analysis. Different valid tests can produce
+this pattern, so a person must read the paper. `n_rows_scanned` says how many usable rows
+these counts describe. A bounded or early-stopping scan with no disagreement is not a
+whole-file pass. Even a whole-file scan with no flag is not evidence that an Analysis is
+correct: 12 of the 19 known-faulty published sources checked for ADR 0124 were unflagged.
+GCST90295950 has 589 far disagreements among 24,185 beta/SE hits but stays below the flag's
+cutoffs. The cutoffs select cases for review; they do not certify the rest.
+
+`se_from_p_value` is the fraction of those scanned usable rows whose SE was derived from P.
+It is null when nothing was measured, never 0 for unmeasured. Z and P are the source's own
+on these rows, but their null-variant SEs have about 10% median error, which matters for a
+Mendelian randomisation outcome.
+
 ## Verdicts
 
 | | |
@@ -99,6 +121,11 @@ error derived from the p-value, too few rows). A source never read is never
 | `skip_reason` | `null` when compared, else one of the four reasons above |
 | `refused` | whether either statistic exceeded its threshold |
 | `refused_by` | `"median_abs_delta"` or `"median_delta"` when refused, else `null` |
+| `n_hits_z`, `n_hits_p` | exact 5e-8 hit counts by beta/SE and source P over the scan |
+| `n_z_only_far`, `n_p_only_far` | exact far-disagreement counts on each side |
+| `n_rows_scanned` | scanned usable rows behind those counts and the SE fraction |
+| `hits_disagree` | whether either side has at least 5 far rows above 5% of its hits; never a refusal |
+| `se_from_p_value` | fraction of scanned usable rows whose SE was derived from P; `null` when not measured |
 
 `fingerprints.resolution_config.effect_consistency` is `{"max_median_abs_delta",
 "max_median_delta", "min_compared_rows"}`, the policy the verdict was drawn under.

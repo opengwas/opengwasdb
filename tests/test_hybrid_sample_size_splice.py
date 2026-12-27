@@ -494,3 +494,119 @@ def test_a_splice_refuses_an_increment_that_records_no_reference_n_where_source_
     assert result.exit_code != 0
     assert "completion_reference_n" in str(result.exception) + result.output, result.output
     assert not spliced.exists()
+
+
+# ── whose frequencies an Analysis's are (opengwasdb#609, ADR 0123) ────────────
+
+
+def _record_eaf_source(release: Path, panel: str) -> None:
+    """``release``'s `analyses.tsv` given an `eaf_source` column, as a build from a manifest
+    carrying one writes it: `reference_panel` for ``panel`` and `study` for the rest. The
+    panel Analysis's orientation is then `unverified`, as such a build records it."""
+    from opengwasdb.model.analyses import write_analyses
+    from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+
+    path = release / "analyses.tsv"
+    table = read_analyses(path)
+    assert "eaf_source" not in table.fieldnames, "fixture: built without the column"
+    assert panel in {row["analysis_id"] for row in table.rows}, f"fixture: {panel} is held"
+    rows = tuple(
+        {**row, "eaf_source": "study"} if row["analysis_id"] != panel
+        else {**row, "eaf_source": "reference_panel",
+              "eaf_orientation": "unverified" if row["eaf_orientation"] else ""}
+        for row in table.rows
+    )
+    write_analyses(path, AnalysesTable(fieldnames=(*table.fieldnames, "eaf_source"), rows=rows))
+    manifest_path = release / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    for entry in manifest["provenance"].get("eaf_orientation", {}).get("analyses", []):
+        if entry["analysis_id"] == panel:
+            entry.update(outcome="unverified", eaf_source="reference_panel")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+@pytest.mark.parametrize("recorded_by", ["source", "increment"])
+def test_a_splice_keeps_eaf_source_whichever_side_records_it(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    recorded_by: str,
+) -> None:
+    """A blank or absent cell means the study's own frequencies, so the side without the
+    column contributes blanks, and the column the other side records is kept."""
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    source = _completed(store, tmp_path, genome)
+    kept = [aid for aid in analyses_column(source, "analysis_id") if aid != REPLACED]
+    if recorded_by == "source":
+        _record_eaf_source(source, panel="const")
+    increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
+                                   {REPLACED: ADDED})
+    if recorded_by == "increment":
+        _record_eaf_source(increment, panel=REPLACED)
+
+    result = _spliced(source, increment, record, genome, tmp_path, "--drop", REPLACED)
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    if recorded_by == "source":
+        expected = {aid: "reference_panel" if aid == "const" else "study" for aid in kept}
+        expected[REPLACED] = ""
+    else:
+        expected = {**dict.fromkeys(kept, ""), REPLACED: "reference_panel"}
+    assert analyses_column(tmp_path / "spliced", "eaf_source") == expected
+
+
+# ── effect-consistency scans across schema versions (stores #643, ADR 0124) ──
+
+
+def _drop_effect_scan(release: Path) -> None:
+    from opengwasdb.model.analyses import EFFECT_CONSISTENCY_SCAN_COLUMNS, write_analyses
+    from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+
+    path = release / "analyses.tsv"
+    table = read_analyses(path)
+    assert set(EFFECT_CONSISTENCY_SCAN_COLUMNS) <= set(table.fieldnames)
+    fieldnames = tuple(c for c in table.fieldnames if c not in EFFECT_CONSISTENCY_SCAN_COLUMNS)
+    write_analyses(path, AnalysesTable(
+        fieldnames, tuple({c: row[c] for c in fieldnames} for row in table.rows)
+    ))
+
+
+@pytest.mark.parametrize("recorded_by", ["source", "increment", "both", "neither"])
+def test_a_splice_unites_optional_effect_scan_columns(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    recorded_by: str,
+) -> None:
+    """An absent optional column is blank on that side, never zero or a proof mismatch."""
+    from opengwasdb.model.analyses import EFFECT_CONSISTENCY_SCAN_COLUMNS
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    source = _completed(store, tmp_path, genome)
+    if recorded_by in ("increment", "neither"):
+        _drop_effect_scan(source)
+    increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
+                                   {REPLACED: ADDED})
+    if recorded_by in ("source", "neither"):
+        _drop_effect_scan(increment)
+
+    result = _spliced(source, increment, record, genome, tmp_path, "--drop", REPLACED)
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    spliced = tmp_path / "spliced"
+    from opengwasdb.store_reader.analyses import read_analyses
+    table = read_analyses(spliced / "analyses.tsv")
+    if recorded_by == "neither":
+        assert not set(EFFECT_CONSISTENCY_SCAN_COLUMNS) & set(table.fieldnames)
+        return
+    assert set(EFFECT_CONSISTENCY_SCAN_COLUMNS) <= set(table.fieldnames)
+    kept = [aid for aid in analyses_column(source, "analysis_id") if aid != REPLACED]
+    if recorded_by == "increment":
+        added = analyses_column(increment, "effect_consistency_n_rows_scanned")[REPLACED]
+        expected = {**dict.fromkeys(kept, ""), REPLACED: added}
+    else:
+        expected = analyses_column(source, "effect_consistency_n_rows_scanned")
+        if recorded_by == "source":
+            expected[REPLACED] = ""
+    assert analyses_column(spliced, "effect_consistency_n_rows_scanned") == expected

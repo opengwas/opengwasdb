@@ -158,6 +158,7 @@ from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
 from opengwasdb.model.analyses import (
     COMPLETION_N_BELOW_FLOOR_TOTAL,
     COMPLETION_REFERENCE_N,
+    SPLICE_OPTIONAL_COLUMNS,
     owes_orientation_record,
     write_analyses,
 )
@@ -2246,7 +2247,9 @@ def _quality_rows(release: Path) -> tuple[list[str], list[tuple[Any, ...]]]:
 def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
     """`analyses.tsv` with the kept rows renumbered and an add's rows after them, each with
     its own EAF-orientation evidence (§3); counts are recounted later (§4). A column
-    SOURCE carries and the Increment does not is left blank for its post step to fill."""
+    SOURCE carries and the Increment does not is left blank for its post step to fill.
+    Optional metadata is kept from whichever side records it, the other side's rows blank,
+    which is what an absent column means: unmeasured, never zero (ADRs 0123/0124)."""
     table = _analyses_in_order(open_store(plan.source))
     kept_rows = [table.rows[int(old)] for old in plan.analysis_map.kept]
     fieldnames = list(table.fieldnames)
@@ -2254,6 +2257,7 @@ def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
         assert plan.add is not None, "only an add fills the reference N"
         fieldnames = spliced_fieldnames(fieldnames, plan.add.table.fieldnames)
         kept_rows = [{**row, COMPLETION_REFERENCE_N: filled_value(row)} for row in kept_rows]
+    fieldnames = _with_optional_columns(fieldnames, plan)
     added = () if plan.add is None else plan.add.table.rows
     rows = []
     for new, source_row in enumerate([*kept_rows, *added]):
@@ -2263,6 +2267,16 @@ def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
     kept = AnalysesTable(fieldnames=tuple(fieldnames), rows=tuple(rows))
     write_analyses(staged / "analyses.tsv", kept)
     return kept
+
+
+def _with_optional_columns(fieldnames: list[str], plan: SplicePlan) -> list[str]:
+    """Take optional metadata from whichever side records it, preserving its position."""
+    if plan.add is None:
+        return fieldnames
+    for column in SPLICE_OPTIONAL_COLUMNS:
+        if column in plan.add.table.fieldnames and column not in fieldnames:
+            fieldnames = spliced_fieldnames(fieldnames, plan.add.table.fieldnames, column)
+    return fieldnames
 
 
 # ── the manifests and the lineage entry (§4, §9) ─────────────────────────────

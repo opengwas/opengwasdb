@@ -1,5 +1,9 @@
 # Refuse an effect that contradicts its source's own p-value
 
+> **Extended by [ADR 0124](0124-record-significant-variant-disagreement-in-effect-consistency.md),**
+> which adds exact significant-variant disagreement counts and an SE-from-P fraction without
+> changing these refusal outcomes.
+
 The resolver reads a source's effect and standard error and counts the rows a
 build would store. Nothing in that reading can tell a beta from an odds ratio:
 both are finite numbers, and a column called `beta` that holds `exp(beta)` yields

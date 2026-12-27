@@ -174,6 +174,57 @@ def test_reference_af_source_recovers_known_sd(tmp_path):
     assert float(rows[0]["original_sd"]) == pytest.approx(_SD_TRUE, rel=1e-6)
 
 
+def _with_eaf_source(manifest: Path, value: str) -> Path:
+    """`manifest` with an `eaf_source` column holding `value` on its one row."""
+    header, row = manifest.read_text(encoding="utf-8").splitlines()
+    manifest.write_text(f"{header}\teaf_source\n{row}\t{value}\n", encoding="utf-8")
+    return manifest
+
+
+@pytest.mark.parametrize("with_reference", [True, False], ids=["reference", "no_reference"])
+def test_panel_frequencies_estimate_the_sd_from_the_files_own_frequencies(
+    tmp_path, with_reference
+):
+    """A file whose frequencies are the LD panel's holds the frequencies of the population
+    the estimate wants, by variant: they are used, not a reference looked up by ALID,
+    and the tier is `estimated_from_reference_maf` (ADR 0123)."""
+    manifest = _standard_manifest(
+        tmp_path, sample_size="20000", method="estimated_from_reference_maf")
+    other = np.clip(_af_series() * 0.5 + 0.2, 0.01, 0.99)
+    reference = tmp_path / "ref.tsv"
+    reference.write_text("alid\teaf\n" + "".join(
+        f"1:{100_000 + i}:A:G\t{float(f):.10g}\n" for i, f in enumerate(other)),
+        encoding="utf-8")
+    control = tmp_path / "control.tsv"
+    assert _run(manifest, control, "--af-source", "reference",
+                "--af-reference", str(reference)).exit_code == 0
+    assert float(_read_tsv(control)[1][0]["original_sd"]) == pytest.approx(
+        2.711840779, rel=1e-6), "fixture: the reference's frequencies give another SD"
+    _with_eaf_source(manifest, "reference_panel")
+    extra = ("--af-source", "reference", "--af-reference", str(reference)) if (
+        with_reference) else ()
+    out = tmp_path / "sd.tsv"
+
+    result = _run(manifest, out, *extra)
+
+    assert result.exit_code == 0, result.output
+    _header, rows = _read_tsv(out)
+    assert rows[0]["original_sd_method"] == "estimated_from_reference_maf"
+    assert float(rows[0]["original_sd"]) == pytest.approx(_SD_TRUE, rel=1e-6)
+
+
+def test_panel_frequencies_refuse_a_source_maf_estimate(tmp_path):
+    """An SD from the LD panel's frequencies is not the source's MAF tier (ADR 0123)."""
+    from opengwasdb.build.phenotype_sd_pipeline import read_sd_manifest
+
+    manifest = _with_eaf_source(_standard_manifest(
+        tmp_path, sample_size="20000", method="estimated_from_source_maf"),
+        "reference_panel")
+
+    with pytest.raises(ValueError, match="'a1'.*reference_panel.*estimated_from_reference_maf"):
+        read_sd_manifest(manifest)
+
+
 def test_af_source_must_match_the_requested_tier(tmp_path):
     """Issue #176: reference AF must not be labelled with a source-MAF tier."""
     from opengwasdb.build.phenotype_sd_pipeline import (

@@ -40,7 +40,7 @@ from opengwasdb.layouts.hybrid.splice_cells import prove_cells
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
 from opengwasdb.layouts.hybrid.splice_overflow import prove_overflow_cells
 from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
-from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N, SPLICE_OPTIONAL_COLUMNS
 from opengwasdb.store.arrays import mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
@@ -806,6 +806,8 @@ class _SourceJudge:
             mine = held[name]
         if (section, name) == ("tables", "analyses_table") and self.plan.reference_n_fill:
             self.set_aside += _filled_reference_n(theirs, mine)
+        if (section, name) == ("tables", "analyses_table"):
+            self.set_aside += _blank_optional_columns(theirs, mine, "SOURCE")
         return theirs, mine
 
     def verdict(self, probed: list[str]) -> Judged:
@@ -871,6 +873,9 @@ class _AddedJudge:
         """The spliced answer ``got``, its `se` and `beta` the Increment's where they hold
         within the bound (`_se_answer`), and a gained N set aside, proved first."""
         mine = _se_answer(theirs, got, self.half, self.codec) if self.half else got
+        if (section, name) == ("tables", "analyses_table"):
+            mine = dict(mine)
+            self.set_aside += _blank_optional_columns(theirs, mine, "the Increment")
         if self.sizes is not None and _answers_n_only_in_source(mine, theirs):
             held = {name: mine}
             self.set_aside += _set_aside_n(held, name, self.sizes, section, _GAINED_N)
@@ -947,6 +952,24 @@ def _filled_reference_n(theirs: Mapping[str, Any], mine: dict[str, Any]) -> list
         for i, value, row in zip(theirs["analysis_index"], held, _fill_rows(theirs), strict=True)
         if (value or "") != filled_value(row)
     ]
+
+
+def _blank_optional_columns(
+    theirs: Mapping[str, Any], mine: dict[str, Any], side: str,
+) -> list[str]:
+    """Prove each optional column ``side`` lacks is blank in the spliced answer, then set
+    it aside. Columns both record still go through the ordinary value comparison."""
+    differences = []
+    for column in SPLICE_OPTIONAL_COLUMNS:
+        if column in theirs or column not in mine:
+            continue
+        held = mine.pop(column)
+        differences.extend(
+            f"tables/analyses_table/{column}: analysis_index {int(i)} holds {value!r}, and "
+            f"{side} records no {column}"
+            for i, value in zip(theirs["analysis_index"], held, strict=True) if value
+        )
+    return differences
 
 
 def _fill_rows(table: Mapping[str, Any]) -> list[dict[str, str]]:

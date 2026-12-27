@@ -22,7 +22,7 @@
     "build_inputs": {
       "build_rules": {
         "admission": "admission/18",
-        "effect_consistency": "effect_consistency/1",
+        "effect_consistency": "effect_consistency/2",
         "unassociated_off_panel": "unassociated_off_panel/1"
       },
       "reference_panel_sha256": "e6a81b50a370659ba5740df740619ca7a9eda5ff58a019fde897f72a91d155d4",

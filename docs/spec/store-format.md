@@ -2322,6 +2322,7 @@ sample_size
 n_cases
 n_controls
 eaf_scope                    (see §9; blank or `absent` when the build stored no EAF)
+eaf_source                   (see §9.1; `study` or `reference_panel`: whose frequencies the `eaf` cells are; blank means `study`; present exactly when the build manifest carried the column, or a splice kept it, ADR 0123)
 original_effect_scale
 original_sd
 original_sd_method
@@ -2348,6 +2349,13 @@ effect_consistency_reason             (when skipped, one of `no_source_p_value`,
 effect_consistency_median_abs_delta   (finite float: median |log10 p implied − log10 p reported|; blank when skipped)
 effect_consistency_median_delta       (finite float: the median signed difference; blank when skipped)
 effect_consistency_n                  (positive integer: source rows the medians were taken over; blank when skipped)
+effect_consistency_n_hits_z           (non-negative integer: scanned rows past 5e-8 by beta/SE)
+effect_consistency_n_hits_p           (non-negative integer: scanned rows past 5e-8 by source P)
+effect_consistency_n_z_only_far       (non-negative integer: past 5e-8 by beta/SE but failing 5e-7 by P)
+effect_consistency_n_p_only_far       (non-negative integer: past 5e-8 by P but failing 5e-7 by beta/SE)
+effect_consistency_n_rows_scanned     (non-negative integer: scanned usable rows, SEs derived from P included)
+effect_consistency_hits_disagree      (`true` when either side meets §9.2's disagreement rule, else `false`)
+se_from_p_value                       (fraction of scanned usable rows whose SE was derived from P; blank when not measured, never 0 for unmeasured)
 n_hits_5e8   (count of associations at p <= 5e-8, genome-wide significant)
 n_hits_5e6   (count of associations at p <= 5e-6, suggestive)
 n_hits_5e4   (count of associations at p <= 5e-4, nominal)
@@ -2473,6 +2481,42 @@ resolver's, where every row declares one: an Analysis with no column or a blank
 cell is checked as `wald_1df`, and if its p is a joint test after all the build
 is refused naming the declaration that would skip it. Any other value refuses the
 build, naming its Analysis.
+
+A build-input manifest MAY carry `eaf_source`, per Analysis (ADR 0123): `study`, the
+Analysis's own frequencies, or `reference_panel`, the LD panel's, which the registry gives
+a study that reported none (opengwas/opengwasdb-stores#640). An absent column or a blank
+cell is `study`; any other value refuses the build, naming its Analysis. Every builder
+copies it into `analyses.tsv`, a blank cell as `study`, and keeps a `reference_panel`
+Analysis out of the EAF orientation check (§9.1). A manifest without the column builds a
+Store without it, so a Store built before the column existed, or without it, is unchanged.
+A row that pairs `reference_panel` with `ancestry_assignment_method=af_assigned` or
+`original_sd_method=estimated_from_source_maf` is refused before any source is read, as
+`analyses.eaf_source` (§20.0) would refuse the Store; `build-ragged-besd` refuses
+`reference_panel` outright, since a BESD file's frequencies are its `.esi`'s, shared by
+every probe. `resolve-analyses` reads the column too: a `reference_panel` Analysis gets no
+ancestry fit, since one would return the panel's ancestry whatever the study's; the
+manifest's `assigned_ancestry`, the publication's super-population, stands unfitted
+(`gate_reason=panel_frequencies`, `source_trusted_no_af`), or it is Unassigned; and its
+phenotype SD, which it must declare `estimated_from_reference_maf`, is estimated from the
+frequencies its file holds (opengwasdb-stores ADR 0046 §8); the beta-distribution tier
+reads no frequency and is unchanged. `assign-ancestry` reads the same two columns from a
+source manifest: it reads no `reference_panel` source, records the same unfitted
+assignment, and writes `eaf_source` into the Catalogue when the manifest had it, so a
+build from the Catalogue carries it; `calibrate-ancestry` keeps such a row as it is.
+`estimate-phenotype-sd` estimates a `reference_panel` row's reference tier from the
+frequencies its file holds, whatever `--af-source` says, and refuses its source-MAF tier.
+
+What a manifest generator writes for an Analysis whose frequencies are the LD panel's
+(ADR 0123):
+
+- `eaf_source=reference_panel` in the build manifest and in the resolve manifest;
+- `assigned_ancestry`, the publication's super-population, in the resolve manifest, and
+  blank where the publication gives none;
+- `original_sd_method=estimated_from_reference_maf` for a quantitative Analysis whose SD is
+  estimated from frequencies; never `estimated_from_source_maf`, which a blank method also
+  means for a quantitative one, and which is refused;
+- `ancestry_assignment_method=source_trusted_no_af` where `assigned_ancestry` is given, and
+  `unassigned` where it is not; never `af_assigned`, which is refused.
 
 A build-input manifest MAY carry `sample_size_column_exclusion_reason`, per Analysis
 (#585): non-blank, it says the source's sample-size column (GWAS-SSF's `n`/`N`, a
@@ -2745,6 +2789,12 @@ whose every frequency is wrong by `1 - f`, with nothing in the row to show it:
 not hypothetical — `GCST003566` in the `gwas-catalog-eur-hybrid` pilot does
 exactly this (ADR 0037 §6, issue #115).
 
+An Analysis added to a Hybrid is checked against SOURCE's EAF Baselines, which can include
+panel frequencies. That is sound: the added study's own frequencies are compared with a
+reference, as a reference-panel check does. A panel Analysis (`eaf_source =
+reference_panel`) is never checked, so the circular case, a panel Analysis against a panel,
+does not arise (ADR 0123 decision 9).
+
 Builders MUST therefore correlate each Analysis's A1-oriented EAF (from 0.4.0,
 ALT-oriented, §5) against a reference, oriented to the same allele, over a deterministic sample of the overlapping variants, and MUST
 fail the build when the correlation is negative. The reference is an external
@@ -2796,6 +2846,23 @@ correlate weakly with a reference panel — `GCST007320` in the
 other nine read above +0.99 — so a floor on `|r|` would reject real data while
 adding nothing: the defect this catches sits at −0.999.
 
+An Analysis whose frequencies are the LD panel's (`eaf_source=reference_panel`,
+§7a, ADR 0123) is not checked at all, under any baseline, a supplied reference
+included: the panel's frequencies agree with any panel of that ancestry, and with
+one another, by construction, so a check of them would read `passed` whatever the
+study's effect direction. It records `unverified`, with no `r` and an `n` of 0, and
+its provenance record carries `eaf_source: "reference_panel"` and a note that says
+why. It joins no consensus and does not count towards the three a consensus needs,
+nor does a variant only it holds take a place in the sample another Analysis is
+checked over. A Ragged build draws that sample from the variants the other Analyses'
+admitted rows reach, before a conflicting duplicate pair drops a variant from an
+Analysis's records, as it does when no panel Analysis is present, so an Analysis is
+checked over the same variants with or without one. Since nobody failed to verify it, it does not make a build with a reference
+need `allow_unverified`. Validation reports it apart from an Analysis whose own
+frequencies could not be verified (`eaf_orientation.panel_frequencies`, §20.0), and
+refuses a `passed` beside it (`analyses.eaf_source`). An Increment's check against
+its release's EAF Baselines leaves it out the same way.
+
 The outcome is Analytical Metadata: `eaf_orientation` (`passed`/`failed`/
 `unverified`), `eaf_orientation_r` and `eaf_orientation_n` in `analyses.tsv`,
 with the reference's identity and checksum, the sample size, and each
@@ -2803,7 +2870,9 @@ Analysis's evidence in `manifest.json`'s `provenance.eaf_orientation`.
 Validation checks the recorded evidence rather than the panel, since a Store
 Release must stay interpretable after the panel it was built against has moved;
 re-deriving the answer from the store's arrays is a separate audit that takes a
-panel as input.
+panel as input. That audit (`audit-eaf-orientation`) does not read an Analysis whose
+`eaf_source` is `reference_panel`: it reports it `unverified`, marked as the panel's,
+and lists it under `panel_frequencies`.
 
 A correlation is deliberately used in preference to any threshold on the *size*
 of the difference: a bottlenecked cohort's frequencies legitimately differ from
@@ -2835,7 +2904,33 @@ The outcome is Analytical Metadata, one row per Analysis (§7a):
 `skipped`, with the reason the check could not be made — `no_source_p_value`
 (the source carries no p-value: see above), `all_se_from_p_value`,
 `too_few_rows` (fewer than 50 compared) or `joint_test_p_value` (the build
-manifest declares `p_value_test=joint_2df`, §7a, ADR 0085). No build writes
+manifest declares `p_value_test=joint_2df`, §7a, ADR 0085). The scan also counts significant-variant disagreement exactly, over every usable row it
+reads rather than the hash sample. A row whose SE was derived from P is left out of these
+counts, and a declared `joint_2df` Analysis has none. `n_hits_z` and `n_hits_p` count rows
+at P ≤ 5e-8 by beta/SE and by the source's P respectively. `n_z_only_far` counts rows past
+5e-8 by beta/SE whose source P is above 5e-7; `n_p_only_far` is the reverse. A side
+disagrees when at least 5 such rows are more than 5% of that side's hits. Either side sets
+`effect_consistency_hits_disagree=true`. This is a warning, never a refusal, and does not
+change `effect_consistency`: Firth and saddlepoint P-values, genomic control on P and
+BOLT-LMM's non-infinitesimal P can disagree beside valid effects and SEs, so a person must
+read the paper (ADR 0124). `effect_consistency.hits_disagreement` reports the warning.
+
+`effect_consistency_n_rows_scanned` is the number of usable rows on which the counts and
+`se_from_p_value` are based. A build reads at most the first 1,000,000 source rows and the
+resolver may stop early, so zero disagreement on that scan is not a whole-file finding. Nor
+does an unflagged whole-file scan certify an Analysis: 12 of the 19 known-faulty sources
+measured for ADR 0124 were unflagged, including GCST90295950 with 589 far disagreements
+among 24,185 beta/SE hits. The flag selects cases for review; it does not prove the others
+right.
+A Hybrid resumed from a checkpoint written before these columns existed keeps that
+checkpoint's recorded verdict and leaves all seven blank (not measured, not a pass); the study
+files are not scanned again.
+`se_from_p_value` is the fraction of those rows whose SE was derived from P. Blank means
+not measured. Z and P remain the source's own on those rows, but their null-variant SEs are
+noisy (about 10% median error), which matters when the Analysis is a Mendelian
+randomisation outcome.
+
+No build writes
 `refused`; validation fails a release that records it. Every build since #510
 writes all five columns on every row, so the columns' presence says a release was
 built after the check: a release with none of them was built before #510 and is
@@ -5179,12 +5274,14 @@ change to this table, which the test suite holds to the registry, in its order.
 | `analyses.vocabularies` | release | check | each controlled column holds only its vocabulary's values |
 | `analyses.original_sd_recorded` | release | check | an Analysis whose `original_sd_method` rescales records a finite, positive `original_sd`, at every `format_version` (§7a) |
 | `analyses.sd_scale_standardised` | release | check | an Analysis with `stored_effect_scale=sd` has a rescaling `original_sd_method` or `declared_standardised`, at every `format_version` (§7) |
+| `analyses.eaf_source` | release | check | an Analysis with `eaf_source=reference_panel` records no `eaf_orientation=passed`, no `ancestry_assignment_method=af_assigned` and no `original_sd_method=estimated_from_source_maf`: each would treat the LD panel's frequencies as the study's (§7a, §9.1, ADR 0123) |
 | `analyses.top_hit_count_columns` | release | check | the Top-Hit Count columns are present and non-negative integers |
 | `analyses.top_hit_counts` | release | check | each Analysis's `n_hits_5e8`, `n_hits_5e6` and `n_hits_5e4` equals the rows its tier holds for it (by `analysis_index`), in every `analyses.tsv` the release carries: a Dense or Ragged release's own tiers, a Hybrid root's both components', a Dense Component that carries its own table (before 0.3.0) its own; a counted component without a Top-Hit Index, or a row whose `analysis_index` names no Analysis, fails it; an error from `format_version` 0.2.2, a warning before it (#509, ADR 0107). Catches the counts `complete-hybrid` left stale after its crossover fold (OGS-00011) |
 | `analyses.se_out_of_range_count` | release | check | `n_missing_se_out_of_range` holds a non-negative integer on every row from `format_version` 0.2.3, a Hybrid root's included; below it, blank (unknown) or a non-negative integer (§7a) |
 | `analyses.se_out_of_range_partition` | release | check | a Hybrid root's `n_missing_se_out_of_range` is at least its Dense Component's, Analysis by Analysis (§7a); from 0.3.0 the component counts none of its own, so nothing is compared (§16) |
 | `regions.table` | release | check | `regions.tsv`, when present or declared, is declared by the manifest's `regions` entry, has its SHA-256, parses as a region table and names only Analyses the release holds (§2, §17) |
 | `effect_consistency.evidence` | release | check | on a release with the effect-consistency columns: all five are present, and every Analysis carries an outcome (a blank is a build since #510 that stamped none); each outcome says what the build measured: `refused` fails (the Analysis's stored z contradicts its source's p-value); `passed` carries both medians and a positive row count and no reason; `skipped` names a skip reason and no measurement (§9.2, #510). A release with none of the columns is not judged |
+| `effect_consistency.hits_disagreement` | release | check, warning | an Analysis whose exact scan counts meet §9.2's significant-variant disagreement rule; the finding names the Analysis, both hit counts, both far counts and the rows scanned. It does not change the `effect_consistency` outcome (stores #643, ADR 0124) |
 | `effect_consistency.unchecked` | release | check, warning | a release whose `analyses.tsv` has none of the effect-consistency columns was built before #510: nothing in it says its Analyses' effects are on the scale they claim (§9.2) |
 | `csr.arrays` | sequence | check | `offsets`, `variant_index`, `z` and `se` are present |
 | `csr.lengths` | sequence | check | each parallel array, `eaf` included, holds one entry per association |
@@ -5298,7 +5395,8 @@ change to this table, which the test suite holds to the registry, in its order.
 | `eaf_orientation.readable` | release | check | the table the orientation rules read can be read |
 | `eaf_scope.plan` | release | check | `eaf_scope` and the plan's `eaf` kind agree |
 | `eaf_orientation.evidence` | release | check | every Analysis storing EAF carries orientation evidence, recorded alike twice |
-| `eaf_orientation.unverified` | release | check, warning | names each Analysis whose orientation is `unverified` |
+| `eaf_orientation.unverified` | release | check, warning | names each Analysis whose orientation is `unverified`, but for one whose frequencies are the LD panel's |
+| `eaf_orientation.panel_frequencies` | release | check, warning | names each Analysis storing the LD panel's frequencies (`eaf_source=reference_panel`), whose effect direction was not checked (§9.1, ADR 0123) |
 | `fidelity.unsupported` | release | check | a source is given only for a Dense release |
 | `fidelity.source` | grid | check | sampled source associations equal the stored ones |
 
@@ -5677,7 +5775,10 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   Increment without SOURCE's `eaf_orientation.analyses`). The joined root
   `eaf_orientation.analyses` must hold a record for every kept and added Analysis that
   owes one, as `validate` requires (§9.1: `eaf_scope=association` with a recorded
-  outcome), or the plan is refused naming the input. The splice reads each input's root
+  outcome), or the plan is refused naming the input. `analyses.tsv`'s `eaf_source` (§7a)
+  is kept where either input records it: the other input's rows are blank, which is
+  what an absent column means, the study's own frequencies, and the answer proof holds
+  them blank and sets the column aside on that side (ADR 0123). The splice reads each input's root
   and Dense manifests once, before anything else of that input, SOURCE's before its
   fingerprint, and refuses by name a block on the way to a checked record that is held
   but is not a mapping (a null Dense `completion` included) before any planning read uses
@@ -5745,6 +5846,10 @@ arrays (issue #176):
   `original_sd_method=unavailable` with a blank `original_sd` — an explicit
   unresolved outcome, never a fabricated value.
 - Results are order-preserving and independent of `--n-workers`.
+- An optional `eaf_source` column of `reference_panel` says a source's frequencies are
+  the LD panel's (§7a, ADR 0123). Such a row's `estimated_from_reference_maf` is
+  estimated from the frequencies its own file holds, which are the panel's, whatever
+  `--af-source` says; its `estimated_from_source_maf` is refused, naming the Analysis.
 
 The command **computes** the number; it does not choose the method tier, the
 tolerance, or whether a disagreement blocks a release. Those remain registry

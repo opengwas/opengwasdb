@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from opengwasdb.ancestry.catalogue import assignment_method
 from opengwasdb.ancestry.mixture import Gates
 from opengwasdb.ancestry.reference import AncestryReference, load_reference
 from opengwasdb.build.phenotype_sd import estimate_phenotype_sd
@@ -37,7 +38,12 @@ from opengwasdb.build.resolve import (
     SdStatus,
     resolve_analysis,
 )
-from opengwasdb.model.enums import OriginalSdMethod, StoredEffectScale
+from opengwasdb.model.enums import (
+    AncestryAssignmentMethod,
+    EafSource,
+    OriginalSdMethod,
+    StoredEffectScale,
+)
 from opengwasdb.model.p_value_test import PValueTest
 from opengwasdb.readers.gwas_ssf import GwasSsfReader
 from opengwasdb.readers.gwas_vcf import (
@@ -544,6 +550,105 @@ def test_fixture_standard_deviation_is_recovered_to_ten_significant_figures(tmp_
     assert frequencies.min() > 0.0 and frequencies.max() < 1.0, "frequencies must be usable"
     assert frequencies.max() - frequencies.min() > 0.5, "frequencies must genuinely vary"
     assert math.isclose(float(np.median(implied)), _TRUE_SD, rel_tol=1e-9)
+
+
+# --- frequencies that are the LD panel's (opengwasdb#609, ADR 0123) ---------
+
+
+def _resolve_panel_frequencies(
+    path: Path,
+    panel: AncestryReference,
+    declared_ancestry: str | None,
+    af_references: Mapping[str, AfReference] | None = None,
+    method: OriginalSdMethod = OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF,
+) -> AnalysisResolution:
+    return resolve_analysis(
+        AnalysisRequest(
+            "GCST000001", path, _STUDY_N, method,
+            p_value_test=PValueTest.WALD_1DF, eaf_source=EafSource.REFERENCE_PANEL,
+            declared_ancestry=declared_ancestry,
+        ),
+        reader=GwasSsfReader(path),
+        reference=panel,
+        gates=_GATES,
+        af_references=af_references,
+    )
+
+
+@pytest.mark.parametrize(
+    ("declared", "assigned", "method"),
+    [
+        ("EUR", "EUR", AncestryAssignmentMethod.SOURCE_TRUSTED_NO_AF),
+        (None, None, AncestryAssignmentMethod.UNASSIGNED),
+    ],
+)
+def test_panel_frequencies_are_not_fitted_for_ancestry(
+    tmp_path, panel, declared, assigned, method
+):
+    """A fit would return whatever ancestry the frequencies were taken from, so none is
+    made: the publication's ancestry stands, or the Analysis is Unassigned."""
+    path = _study_file(tmp_path, panel, {"Africa (West)": 1.0})
+    fitted = _resolve(path, panel).ancestry
+    assert fitted is not None and fitted.assigned_ancestry == "AFR", "fixture: a fit says AFR"
+
+    resolution = _resolve_panel_frequencies(path, panel, declared)
+
+    assert not resolution.error
+    assert resolution.ancestry is not None
+    assert resolution.ancestry.assigned_ancestry == assigned
+    assert resolution.ancestry.gate_reason == "panel_frequencies"
+    assert resolution.ancestry.af_overlap == 0
+    assert resolution.ancestry.superpop_composition == {}
+    # The scan still reads as far as it would have, so its cost is unchanged.
+    assert resolution.diagnostics.ancestry_sites == fitted.af_overlap
+    assert assignment_method(resolution.ancestry) is method
+
+
+def test_a_declared_ancestry_outside_the_reference_is_refused(tmp_path, panel):
+    path = _study_file(tmp_path, panel, {"United Kingdom": 1.0})
+
+    resolution = _resolve_panel_frequencies(path, panel, "European")
+
+    assert "'European'" in resolution.error and "AFR, EAS, EUR" in resolution.error
+
+
+@pytest.mark.parametrize("declared_reference", [False, True])
+def test_panel_frequencies_estimate_the_sd_from_the_files_own_frequencies(
+    tmp_path, panel, declared_reference
+):
+    """The SD is `estimated_from_reference_maf`, from the frequencies the file holds
+    (they are the panel's): never from a declared reference, which needs an ancestry
+    no fit established. `_se_for` makes the file's frequencies give exactly 2.0."""
+    path = _assigned_european(tmp_path, panel)
+    elsewhere = {_alid(index): 0.5 for index in range(N_VARIANTS)}
+    references = {"EUR": AfReference("panel-eur", elsewhere)} if declared_reference else None
+
+    resolution = _resolve_panel_frequencies(path, panel, "EUR", references)
+
+    sd = resolution.phenotype_sd
+    assert sd is not None and sd.status is SdStatus.ESTIMATED
+    assert sd.estimate is not None
+    assert sd.estimate.method is OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF
+    assert math.isclose(sd.estimate.sd, _TRUE_SD, rel_tol=1e-9)
+    assert sd.n_estimate_inputs == N_VARIANTS
+    assert sd.reference_id == ""
+
+
+def test_panel_frequencies_leave_the_beta_tier_as_it_is(tmp_path, panel):
+    """Only the reference-MAF tier reads frequencies, so only it takes the file's: a
+    beta-distribution estimate is the same whoever's frequencies the file holds."""
+    path = _assigned_european(tmp_path, panel)
+    beta = OriginalSdMethod.ESTIMATED_FROM_BETA_DISTRIBUTION
+    study = resolve_analysis(
+        AnalysisRequest("GCST000001", path, _STUDY_N, beta, p_value_test=PValueTest.WALD_1DF),
+        reader=GwasSsfReader(path), reference=panel, gates=_GATES,
+    ).phenotype_sd
+    assert study is not None and study.status is SdStatus.ESTIMATED, (
+        "fixture: the study's betas give an estimate")
+
+    marked = _resolve_panel_frequencies(path, panel, "EUR", method=beta).phenotype_sd
+
+    assert marked == study
 
 
 # --- bounded scans (issue #209) -------------------------------------------
