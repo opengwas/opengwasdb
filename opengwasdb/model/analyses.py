@@ -127,8 +127,8 @@ EAF_ORIENTATION_COLUMNS: tuple[str, ...] = (
 # or the rule that refused; blank on a pass), both medians of Delta = log10 p
 # implied - log10 p reported, and how many rows they were taken over. Persisted
 # per Analysis because a Store keeps no source p-value, so nothing can repeat the
-# check once it is built. Every build writes all five on every row; a release
-# built before #510 has none of them, and keeps none when it is rewritten.
+# check once it is built. Every build writes the original five outcome columns on every row;
+# ADR 0124 adds seven scan columns, independently absent on releases built before them.
 EFFECT_CONSISTENCY = "effect_consistency"
 
 # A 0.4.0 Reference Completion's observed MAF floor (#565, spec §7a and §12.2): the
@@ -165,12 +165,33 @@ def spell_reference_n(n: float) -> str:
 # as `completion_observed_maf_floor` and drops this one), and from every 0.3.x release,
 # whose `analyses.tsv` is unchanged.
 OBSERVED_MAF_FLOOR = "observed_maf_floor"
-EFFECT_CONSISTENCY_COLUMNS: tuple[str, ...] = (
+EFFECT_CONSISTENCY_OUTCOME_COLUMNS: tuple[str, ...] = (
     EFFECT_CONSISTENCY,
     "effect_consistency_reason",
     "effect_consistency_median_abs_delta",
     "effect_consistency_median_delta",
     "effect_consistency_n",
+)
+# Exact tail counts, the scan's extent and the SE derivation fraction (stores #643).
+# These are independently optional: a release built before them keeps them absent.
+EFFECT_CONSISTENCY_SCAN_COLUMNS: tuple[str, ...] = (
+    "effect_consistency_n_hits_z",
+    "effect_consistency_n_hits_p",
+    "effect_consistency_n_z_only_far",
+    "effect_consistency_n_p_only_far",
+    "effect_consistency_n_rows_scanned",
+    "effect_consistency_hits_disagree",
+    "se_from_p_value",
+)
+EFFECT_CONSISTENCY_COLUMNS: tuple[str, ...] = (
+    *EFFECT_CONSISTENCY_OUTCOME_COLUMNS,
+    *EFFECT_CONSISTENCY_SCAN_COLUMNS,
+)
+# Optional metadata a splice takes from whichever side records it. Absence means
+# unmeasured and becomes blank cells, never a zero-valued measurement (ADRs 0123/0124).
+SPLICE_OPTIONAL_COLUMNS: tuple[str, ...] = (
+    EAF_SOURCE,
+    *EFFECT_CONSISTENCY_SCAN_COLUMNS,
 )
 
 # How many of an Analysis's associations the Store does not hold because their
@@ -683,6 +704,13 @@ class Analysis:
     effect_consistency_median_abs_delta: str = ""
     effect_consistency_median_delta: str = ""
     effect_consistency_n: str = ""
+    effect_consistency_n_hits_z: str | None = None
+    effect_consistency_n_hits_p: str | None = None
+    effect_consistency_n_z_only_far: str | None = None
+    effect_consistency_n_p_only_far: str | None = None
+    effect_consistency_n_rows_scanned: str | None = None
+    effect_consistency_hits_disagree: str | None = None
+    se_from_p_value: str | None = None
     n_hits_5e8: str = ""
     n_hits_5e6: str = ""
     n_hits_5e4: str = ""
@@ -782,21 +810,27 @@ class PassthroughMetadata:
 
 
 def _written_columns(analyses: list[Analysis]) -> tuple[str, ...]:
-    """`ANALYSIS_COLUMNS`, without the effect-consistency columns for a table read from
-    a release built before #510 (`Analysis.effect_consistency`), which keeps none, and
-    without the observed MAF floor's, or the reference N (#587), unless a 0.4.0 build or
-    completion recorded them (#565, #568), and without `eaf_source` unless some Analysis
-    says whose its frequencies are (ADR 0123)."""
+    """`ANALYSIS_COLUMNS`, without optional columns a release predates: EAF source
+    (ADR 0123), effect consistency (#510 and ADR 0124), the observed MAF floor, and the
+    reference N (#587), unless a build or completion recorded them."""
     consistency = not analyses or any(a.effect_consistency is not None for a in analyses)
+    scanned = _consistency_scanned(analyses)
     optional = (
         (_eaf_source_recorded(analyses), (EAF_SOURCE,)),
-        (consistency, EFFECT_CONSISTENCY_COLUMNS),
+        (consistency, EFFECT_CONSISTENCY_OUTCOME_COLUMNS),
+        (scanned, EFFECT_CONSISTENCY_SCAN_COLUMNS),
         (_floored(analyses), COMPLETION_FLOOR_COLUMNS),
         (_observed_floored(analyses), (OBSERVED_MAF_FLOOR,)),
         (_reference_n_recorded(analyses), (COMPLETION_REFERENCE_N,)),
     )
     dropped = {column for kept, columns in optional if not kept for column in columns}
     return tuple(c for c in ANALYSIS_COLUMNS if c not in dropped)
+
+
+def _consistency_scanned(analyses: list[Analysis]) -> bool:
+    return not analyses or any(
+        a.effect_consistency_hits_disagree is not None for a in analyses
+    )
 
 
 def _eaf_source_recorded(analyses: list[Analysis]) -> bool:
@@ -903,11 +937,18 @@ def _analysis_row(index: int, a: Analysis, fieldnames: tuple[str, ...]) -> dict[
         "effect_consistency_median_abs_delta": a.effect_consistency_median_abs_delta,
         "effect_consistency_median_delta": a.effect_consistency_median_delta,
         "effect_consistency_n": a.effect_consistency_n,
+        **_analysis_scan_row(a),
         "n_hits_5e8": a.n_hits_5e8,
         "n_hits_5e6": a.n_hits_5e6,
         "n_hits_5e4": a.n_hits_5e4,
     }
     return _fitted_row(row, a, fieldnames)
+
+
+def _analysis_scan_row(a: Analysis) -> dict[str, str]:
+    return {
+        column: getattr(a, column) or "" for column in EFFECT_CONSISTENCY_SCAN_COLUMNS
+    }
 
 
 def _fitted_row(row: dict[str, str], a: Analysis, fieldnames: tuple[str, ...]) -> dict[str, str]:
@@ -982,10 +1023,15 @@ def _analysis_from_row(row: dict[str, str], fieldnames: tuple[str, ...]) -> Anal
         effect_consistency_median_abs_delta=row.get("effect_consistency_median_abs_delta", ""),
         effect_consistency_median_delta=row.get("effect_consistency_median_delta", ""),
         effect_consistency_n=row.get("effect_consistency_n", ""),
+        **_analysis_scan_from_row(row),
         n_hits_5e8=row.get("n_hits_5e8", ""),
         n_hits_5e6=row.get("n_hits_5e6", ""),
         n_hits_5e4=row.get("n_hits_5e4", ""),
     )
+
+
+def _analysis_scan_from_row(row: dict[str, str]) -> dict[str, str | None]:
+    return {column: row.get(column) for column in EFFECT_CONSISTENCY_SCAN_COLUMNS}
 
 
 def analyses_table_from_records(analyses: list[Analysis]) -> AnalysesTable:

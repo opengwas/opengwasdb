@@ -1,7 +1,7 @@
 {
  "ragged_residual": {
   "store": {
-   "analyses.tsv": "5ce12a8b61489bd5609b33a3ea912bb02daf5b339243c38c611fe5fc302f9fe9",
+   "analyses.tsv": "8f3e9214f40a8d2a1cb91271ec4daea180267d54bc9d9d4a6ed208a1b8975b33",
    "attrs": {
     "data.zarr": {},
     "data.zarr/ragged": {
@@ -1255,6 +1255,6 @@
   "totals": {
    "n_imputed": 10
   },
-  "written_by": "1ab2b09, re-derived at #430: its source is a cis Store, so the manifest's association_coverage reads cis; format_version and the panel placement record #381 writes; the count column, format_version 0.2.3 and provenance.completion.se_out_of_range #338 writes; format_version 0.3.0 and the ALID sidecar in place of variant_alid_bytes.npy/variant_alid_rows.npy #467 writes (turned back into 0.2.3, the release matches the previous pin in every entry but the Dense overview.html, which lists the files); the position sidecar's three files #468 writes (every other entry is the previous pin's but the Dense overview.html, which lists the files); each tier's abs_z and p_value dropped, and the Dense index.sqlite without its metadata table and variant_aliases, as #471 writes (every other entry unchanged; the Dense index.sqlite with the pre-#471 metadata added back, and its overview.html re-rendered with the pre-#471 file-guide wording, hash to the previous pin); no variant_offsets.npy, which #469 stops writing (every other entry is the previous pin's but the file list); plus the source_alid sidecar's three files, which #470 adds (every other entry is the previous pin's but the file list); and the five effect_consistency columns #510 stamps on every Analysis (with them stripped, every entry of every pin, the Dense overview.html included, hashes to the previous pin)"
+  "written_by": "1ab2b09, re-derived at #430: its source is a cis Store, so the manifest's association_coverage reads cis; format_version and the panel placement record #381 writes; the count column, format_version 0.2.3 and provenance.completion.se_out_of_range #338 writes; format_version 0.3.0 and the ALID sidecar in place of variant_alid_bytes.npy/variant_alid_rows.npy #467 writes (turned back into 0.2.3, the release matches the previous pin in every entry but the Dense overview.html, which lists the files); the position sidecar's three files #468 writes (every other entry is the previous pin's but the Dense overview.html, which lists the files); each tier's abs_z and p_value dropped, and the Dense index.sqlite without its metadata table and variant_aliases, as #471 writes (every other entry unchanged; the Dense index.sqlite with the pre-#471 metadata added back, and its overview.html re-rendered with the pre-#471 file-guide wording, hash to the previous pin); no variant_offsets.npy, which #469 stops writing (every other entry is the previous pin's but the file list); plus the source_alid sidecar's three files, which #470 adds (every other entry is the previous pin's but the file list); and the five effect_consistency columns #510 stamps on every Analysis (with them stripped, every entry of every pin, the Dense overview.html included, hashes to the previous pin); and the seven effect-consistency scan columns #643 adds"
  }
 }

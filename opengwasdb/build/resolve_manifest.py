@@ -741,6 +741,13 @@ def effect_consistency_to_dict(m: EffectConsistency | None) -> dict[str, Any] | 
         "skip_reason": m.skip_reason.value if m.skip_reason is not None else None,
         "refused": m.refused,
         "refused_by": m.refused_by,
+        "n_hits_z": m.n_hits_z,
+        "n_hits_p": m.n_hits_p,
+        "n_z_only_far": m.n_z_only_far,
+        "n_p_only_far": m.n_p_only_far,
+        "n_rows_scanned": m.n_rows_scanned,
+        "hits_disagree": m.hits_disagree,
+        "se_from_p_value": _optional_float(m.se_from_p_value),
     }
 
 

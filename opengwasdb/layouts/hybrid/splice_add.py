@@ -55,8 +55,7 @@ from opengwasdb.layouts.hybrid.increment import (
     source_pins,
 )
 from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_reference_n
-from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
-from opengwasdb.model.enums import EAF_SOURCE
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N, SPLICE_OPTIONAL_COLUMNS
 from opengwasdb.model.info_score_policy import InfoScoreState
 from opengwasdb.model.maf_policy import MafState
 from opengwasdb.store import effect_rescale
@@ -425,12 +424,12 @@ def _columns(
     drop it, or carry a column no kept row fills; but for the reference N, which a splice
     fills for SOURCE's kept rows from what SOURCE's completion applied
     (`splice_reference_n`), and which an Increment must carry where SOURCE does (#579);
-    and but for `eaf_source`, whose absence from SOURCE means its kept rows' frequencies
-    are their studies' own, so a splice keeps it with those rows blank (ADR 0123)."""
+    and but for optional metadata, whose absence means unmeasured: a splice takes the
+    union and leaves that side's rows blank (ADRs 0123/0124)."""
     held = list(source_rows[0]) if source_rows else []
     fills = fills_reference_n(held, table.fieldnames, cpra=cpra)
     extra = [name for name in table.fieldnames
-             if name not in held and name != EAF_SOURCE
+             if name not in held and name not in SPLICE_OPTIONAL_COLUMNS
              and not (fills and name == COMPLETION_REFERENCE_N)]
     found = [f"analyses.tsv: the Increment carries {', '.join(extra)}, which SOURCE does not"] \
         if extra else []

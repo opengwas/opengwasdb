@@ -4007,7 +4007,9 @@ def _resumed_consistency(
     """The effect-consistency report the first run recorded before it prepared
     anything. A checkpoint written before builds ran the check (#510) records
     none: the check reads only the sources, so it is measured again, and recorded,
-    rather than the resume failing on a file that run never wrote."""
+    rather than the resume failing on a file that run never wrote. A report recorded
+    before the scan counts existed keeps its verdict and leaves them blank: the study
+    files are not read again, for they may have changed since (ADR 0124)."""
     path = state.path / EFFECT_CONSISTENCY
     if path.exists():
         return EffectConsistencyReport.from_payload(read_json(path))

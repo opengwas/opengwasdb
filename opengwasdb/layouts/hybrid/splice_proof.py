@@ -40,8 +40,7 @@ from opengwasdb.layouts.hybrid.splice_cells import prove_cells
 from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
 from opengwasdb.layouts.hybrid.splice_overflow import prove_overflow_cells
 from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
-from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
-from opengwasdb.model.enums import EAF_SOURCE
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N, SPLICE_OPTIONAL_COLUMNS
 from opengwasdb.store.arrays import mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
@@ -808,7 +807,7 @@ class _SourceJudge:
         if (section, name) == ("tables", "analyses_table") and self.plan.reference_n_fill:
             self.set_aside += _filled_reference_n(theirs, mine)
         if (section, name) == ("tables", "analyses_table"):
-            self.set_aside += _blank_eaf_source(theirs, mine, "SOURCE")
+            self.set_aside += _blank_optional_columns(theirs, mine, "SOURCE")
         return theirs, mine
 
     def verdict(self, probed: list[str]) -> Judged:
@@ -876,7 +875,7 @@ class _AddedJudge:
         mine = _se_answer(theirs, got, self.half, self.codec) if self.half else got
         if (section, name) == ("tables", "analyses_table"):
             mine = dict(mine)
-            self.set_aside += _blank_eaf_source(theirs, mine, "the Increment")
+            self.set_aside += _blank_optional_columns(theirs, mine, "the Increment")
         if self.sizes is not None and _answers_n_only_in_source(mine, theirs):
             held = {name: mine}
             self.set_aside += _set_aside_n(held, name, self.sizes, section, _GAINED_N)
@@ -955,19 +954,22 @@ def _filled_reference_n(theirs: Mapping[str, Any], mine: dict[str, Any]) -> list
     ]
 
 
-def _blank_eaf_source(theirs: Mapping[str, Any], mine: dict[str, Any], side: str) -> list[str]:
-    """Where ``side`` records no `eaf_source` and the spliced release does, because the
-    other side records it (`_splice_analyses`), each of ``side``'s rows is proved blank,
-    which is what an absent column means (ADR 0123), and the column set aside (popped
-    from ``mine``). A value is a difference."""
-    if EAF_SOURCE in theirs or EAF_SOURCE not in mine:
-        return []
-    held = mine.pop(EAF_SOURCE)
-    return [
-        f"tables/analyses_table/{EAF_SOURCE}: analysis_index {int(i)} holds {value!r}, and "
-        f"{side} records no {EAF_SOURCE}"
-        for i, value in zip(theirs["analysis_index"], held, strict=True) if value
-    ]
+def _blank_optional_columns(
+    theirs: Mapping[str, Any], mine: dict[str, Any], side: str,
+) -> list[str]:
+    """Prove each optional column ``side`` lacks is blank in the spliced answer, then set
+    it aside. Columns both record still go through the ordinary value comparison."""
+    differences = []
+    for column in SPLICE_OPTIONAL_COLUMNS:
+        if column in theirs or column not in mine:
+            continue
+        held = mine.pop(column)
+        differences.extend(
+            f"tables/analyses_table/{column}: analysis_index {int(i)} holds {value!r}, and "
+            f"{side} records no {column}"
+            for i, value in zip(theirs["analysis_index"], held, strict=True) if value
+        )
+    return differences
 
 
 def _fill_rows(table: Mapping[str, Any]) -> list[dict[str, str]]:
