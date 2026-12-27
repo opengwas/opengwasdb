@@ -23,7 +23,12 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.admission import AdmissionRecord, AnalysisRules, admission_record_for
+from opengwasdb.admission import (
+    AdmissionRecord,
+    AnalysisRules,
+    admission_record_for,
+    require_associations,
+)
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.duplicates import record_duplicates
 from opengwasdb.admission.rules import AdmissionCounts
@@ -753,7 +758,7 @@ def _spill_columns(
     record.write_lift_collisions(
         prepared.lift_drops.among(seen), cpra_keys=prepared.cpra is not None
     )
-    return left_out, record.finish().counts
+    return left_out, require_associations(record.finish().counts)
 
 
 def _verify_effect_consistency(

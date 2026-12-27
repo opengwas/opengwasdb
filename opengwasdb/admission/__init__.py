@@ -18,6 +18,7 @@ from opengwasdb.admission.cells import (
     admissible,
     require_admitted,
 )
+from opengwasdb.admission.empty import EmptyAnalysisError, require_associations
 from opengwasdb.admission.gate import Gate, RoutedBatch, counting_gate
 from opengwasdb.admission.record import (
     ADMISSION_RULES,
@@ -34,6 +35,7 @@ __all__ = [
     "AdmissionRecord",
     "AdmissionSummary",
     "AnalysisRules",
+    "EmptyAnalysisError",
     "Gate",
     "NotAdmitted",
     "Reason",
@@ -44,4 +46,5 @@ __all__ = [
     "admission_record_for",
     "counting_gate",
     "require_admitted",
+    "require_associations",
 ]

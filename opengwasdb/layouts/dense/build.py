@@ -406,7 +406,7 @@ def _admitted_records(
             gate.streamed(source.tally)
             if at:
                 keep[at] = _admitted(records, at, gate, settled)
-    counts = record_.finish().counts
+    counts = admission.require_associations(record_.finish().counts)
     kept_at = np.flatnonzero(keep).tolist()
     names = {} if cpra is not None else _harvested_names(sources, records, kept_at)
     return _Admitted([records[i] for i in kept_at], names, counts)

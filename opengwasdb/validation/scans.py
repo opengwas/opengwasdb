@@ -47,6 +47,7 @@ from opengwasdb.encoding.r2_pred import score_plane_problem as score_plane_probl
 from opengwasdb.store.arrays import R2_PRED, SE_COEFFICIENTS, SE_EXACT
 from opengwasdb.store_reader.arrays import array_length, inner_chunk_of
 from opengwasdb.store_reader.associations import Tally, non_canonical
+from opengwasdb.store_reader.associations.record import State, states
 from opengwasdb.store_reader.encoding.codec import (
     EAF_BASELINE,
     EAF_REFERENCE,
@@ -505,6 +506,15 @@ class Block:
             return held
         counts: np.ndarray = np.asarray(mask).sum(axis=0, dtype=np.int64)
         return counts
+
+    @cached_property
+    def observed(self) -> np.ndarray:
+        """Where the block holds an observed association (spec §15 `states`): present, and
+        not flagged imputed. Judged once for every rule that counts them."""
+        held: np.ndarray = (
+            states(self.z_missing, np.isnan(self.se), self.imputed) == State.OBSERVED
+        )
+        return held
 
     @cached_property
     def imputed_cells(self) -> np.ndarray:

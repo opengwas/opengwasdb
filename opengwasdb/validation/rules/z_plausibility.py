@@ -44,12 +44,11 @@ rewrites (#367).
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
 
-from opengwasdb.store_reader.associations.record import State, states
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.store_reader.stats import z_critical
 from opengwasdb.validation.rule import Kind, Rule, Target
@@ -63,8 +62,11 @@ __all__ = [
     "RULE",
     "RULES",
     "ZPlausibility",
+    "analysis_ids",
     "block_counts",
+    "counting_rule",
     "implausible",
+    "release_total",
 ]
 
 RULE = "associations.z_plausible"
@@ -114,26 +116,25 @@ def _measure(_target: Target, block: Block) -> np.ndarray:
 
 def block_counts(block: Block) -> np.ndarray:
     """Per Analysis: observed associations, and those at 5e-8."""
-    observed = states(block.z_missing, np.isnan(block.se), block.imputed) == State.OBSERVED
     with np.errstate(invalid="ignore"):
         abs_z = np.abs(block.z)
     counts = np.zeros((2, block.n_analyses), dtype=np.int64)
-    counts[_OBSERVED] = block.per_analysis(observed)
-    counts[_GENOME_WIDE] = block.per_analysis(observed & (abs_z >= _Z_GENOME_WIDE))
+    counts[_OBSERVED] = block.per_analysis(block.observed)
+    counts[_GENOME_WIDE] = block.per_analysis(block.observed & (abs_z >= _Z_GENOME_WIDE))
     return counts
 
 
 def _judge(target: Target, counts: np.ndarray) -> Iterator[str]:
     """A standalone component's Analyses on its own counts; a Hybrid's on both
     components' counts summed, judged when the second component's pass ends."""
-    summed = _hybrid_total(target, np.asarray(counts).reshape(2, -1))
+    summed = release_total(target, np.asarray(counts).reshape(2, -1), _WAITING)
     if summed is None:
         return
     label, total = summed
     flagged = implausible(total)
     if not flagged:
         return
-    ids = _analysis_ids(target)
+    ids = analysis_ids(target)
     named = "; ".join(
         f"{ids.get(m.analysis_index, f'analysis_index {m.analysis_index}')!r}: "
         f"{m.share_genome_wide:.1%} of {m.observed:,} observed associations at 5e-8"
@@ -148,7 +149,9 @@ def _judge(target: Target, counts: np.ndarray) -> Iterator[str]:
     )
 
 
-def _hybrid_total(target: Target, counts: np.ndarray) -> tuple[str, np.ndarray] | None:
+def release_total(
+    target: Target, counts: np.ndarray, waiting_as: str
+) -> tuple[str, np.ndarray] | None:
     """The counts to judge, and what they describe; None while a Hybrid waits.
 
     A Hybrid's Analysis is one Analysis over two components, so it is judged on its
@@ -158,13 +161,14 @@ def _hybrid_total(target: Target, counts: np.ndarray) -> tuple[str, np.ndarray] 
     (#510). The first component's counts wait on the release; the second's pass
     sums and judges. If the other component's pass never ends -- its fold skipped
     behind a failed prerequisite -- that skip is the record, as for any fold.
+    ``waiting_as`` is the rule's own name for the counts it leaves.
     """
     root = target.outer_release()
     if root.layout is not PrimaryStorageLayout.HYBRID:
         return target.label, counts
-    waiting = root.forget(_WAITING)
+    waiting = root.forget(waiting_as)
     if waiting is None:
-        root.remember(_WAITING, lambda: (target.label, counts))
+        root.remember(waiting_as, lambda: (target.label, counts))
         return None
     other_label, other = waiting
     return f"{other_label} and {target.label}", _summed(other, counts)
@@ -184,7 +188,7 @@ def _summed(one: np.ndarray, two: np.ndarray) -> np.ndarray:
     )
 
 
-def _analysis_ids(target: Target) -> dict[int, str]:
+def analysis_ids(target: Target) -> dict[int, str]:
     """Each Analysis's id by index, from the outer release's `analyses.tsv`, which
     every layout's release carries (a Hybrid's root, its Analyses' copy)."""
     ids: dict[int, str] = {}
@@ -203,16 +207,29 @@ def _genome_wide(target: Target) -> bool:
     return target.store.manifest.association_coverage is AssociationCoverage.GWAS
 
 
-RULES: tuple[Rule, ...] = (
-    FoldByFormat(
-        name=RULE,
+def counting_rule(
+    name: str,
+    n_counts: int,
+    *,
+    when: Callable[[Target], bool],
+    measure: Callable[[Target, Block], np.ndarray],
+    judge: Callable[[Target, np.ndarray], Iterator[str]],
+) -> Rule:
+    """A rule that judges ``n_counts`` counts per Analysis, `measure`d over the
+    association scan and summed over a Hybrid's components (`release_total`)."""
+    return FoldByFormat(
+        name=name,
         deviation_lowers=True,
         kinds=Kind.GRID | Kind.CSR,
         after=VALUES_AFTER,
-        when=_genome_wide,
+        when=when,
         scan=ASSOCIATIONS,
-        zero=np.zeros((2, 1), dtype=np.int64),
-        measure=_measure,
-        judge=_judge,
-    ),
+        zero=np.zeros((n_counts, 1), dtype=np.int64),
+        measure=measure,
+        judge=judge,
+    )
+
+
+RULES: tuple[Rule, ...] = (
+    counting_rule(RULE, 2, when=_genome_wide, measure=_measure, judge=_judge),
 )

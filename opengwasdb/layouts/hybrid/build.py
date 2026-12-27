@@ -42,6 +42,7 @@ from opengwasdb.admission import (
     Gate,
     Reason,
     admission_record_for,
+    require_associations,
 )
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.duplicates import record_duplicates
@@ -2424,7 +2425,7 @@ def _route_studies(
     return _RoutedSpills(
         id_by_col=id_by_col,
         pass2_start=pass2_start,
-        info_counts=record.finish().counts,
+        info_counts=require_associations(record.finish().counts),
         left_out=left_out,
     )
 
@@ -3118,7 +3119,7 @@ def _recorded_routing(
     return _RoutedSpills(
         id_by_col={col: row.trait_id for col, row in enumerate(prepared.manifest_rows)},
         pass2_start=time.monotonic(),
-        info_counts=record.finish().counts,
+        info_counts=require_associations(record.finish().counts),
         left_out=_LeftOut.from_payload(
             read_json(state.path / SE_OUT_OF_RANGE), prepared.n_analyses
         ),

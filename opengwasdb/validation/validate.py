@@ -47,6 +47,7 @@ from opengwasdb.validation.rules import completion as completion_rules
 from opengwasdb.validation.rules import cpra_manifest, cpra_reference, cpra_rsid, cpra_table
 from opengwasdb.validation.rules import csr as csr_rules
 from opengwasdb.validation.rules import dense_sample_size as dense_sample_size_rules
+from opengwasdb.validation.rules import empty_analyses as empty_analyses_rules
 from opengwasdb.validation.rules import encoding as encoding_rules
 from opengwasdb.validation.rules import floors as floor_rules
 from opengwasdb.validation.rules import hybrid as hybrid_rules
@@ -268,6 +269,7 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *association_rules.EAF_RULES,
     *floor_rules.RULES,
     *z_plausibility_rules.RULES,
+    *empty_analyses_rules.RULES,
     *side_table_rules.RULES,
     *se_exact_rules.FOLDS,
     *sample_size_rules.RULES,
