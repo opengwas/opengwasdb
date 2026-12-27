@@ -531,3 +531,75 @@ def test_git_hash_falls_back_to_the_checkout_when_the_distribution_is_unknown(
     assert resolve_manifest._get_git_hash() == "b" * 40
 
 
+
+
+# --- frequencies that are the LD panel's (opengwasdb#609, ADR 0123) ---------
+
+
+def _panel_frequency_manifest(setup: dict[str, Any], rows: Mapping[str, tuple[str, str, str]]
+                              ) -> Path:
+    """A resolve manifest with `eaf_source` and `assigned_ancestry` columns: per Analysis,
+    (`eaf_source`, `assigned_ancestry`, `original_sd_method`)."""
+    sources = {"GCST_EUR_QUANT": setup["src_eur_quant"], "GCST_EAS_QUANT": setup["src_eas_quant"]}
+    lines = [
+        "analysis_id\tsource_file\tsource_reader_capability\tstored_effect_scale\t"
+        "original_sd_method\tsample_size\tp_value_test\teaf_source\tassigned_ancestry\n"
+    ]
+    for analysis_id, (eaf_source, ancestry, method) in rows.items():
+        lines.append(
+            f"{analysis_id}\t{sources[analysis_id]}\topengwasdb.gwas-ssf\tsd\t{method}\t"
+            f"{int(_STUDY_N)}\twald_1df\t{eaf_source}\t{ancestry}\n"
+        )
+    path = setup["tmp_path"] / "analyses_panel.tsv"
+    path.write_text("".join(lines), encoding="utf-8")
+    return path
+
+
+def test_a_panel_frequency_analysis_is_resolved_without_a_fit(test_setup: dict[str, Any]
+                                                             ) -> None:
+    """GCST_EAS_QUANT's frequencies fit EAS; marked as the panel's, with the publication's
+    EUR, it is EUR without a fit, and its SD comes from its file's frequencies."""
+    manifest = _panel_frequency_manifest(test_setup, {
+        "GCST_EUR_QUANT": ("", "EAS", "estimated_from_source_maf"),
+        "GCST_EAS_QUANT": ("reference_panel", "EUR", "estimated_from_reference_maf"),
+    })
+    records = test_setup["tmp_path"] / "records_panel"
+
+    summary = _run_standard_resolve(test_setup, records, manifest_path=manifest)
+
+    assert summary.n_success == 2
+    study = json.loads((records / "GCST_EUR_QUANT.json").read_text())
+    panel = json.loads((records / "GCST_EAS_QUANT.json").read_text())
+    # A study row's assigned_ancestry is not read: its fit stands.
+    assert study["ancestry"]["assigned_ancestry"] == "EUR"
+    assert study["ancestry"]["gate_reason"] == "ok"
+    assert panel["ancestry"]["assigned_ancestry"] == "EUR"
+    assert panel["ancestry"]["gate_reason"] == "panel_frequencies"
+    assert panel["ancestry"]["af_overlap"] == 0
+    assert panel["phenotype_sd"]["status"] == "estimated"
+    assert panel["phenotype_sd"]["estimate"]["method"] == "estimated_from_reference_maf"
+    assert panel["phenotype_sd"]["estimate"]["sd"] == pytest.approx(_TRUE_SD, rel=1e-2)
+    # Bound into the fingerprint where it is declared, and absent elsewhere, so a
+    # study row's digest is what it was.
+    assert panel["fingerprints"]["resolution_config"]["eaf_source"] == "reference_panel"
+    assert panel["fingerprints"]["resolution_config"]["declared_ancestry"] == "EUR"
+    assert "eaf_source" not in study["fingerprints"]["resolution_config"]
+    assert "declared_ancestry" not in study["fingerprints"]["resolution_config"]
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        (("panel", "EUR", "estimated_from_reference_maf"),
+         "analysis 'GCST_EAS_QUANT' has invalid eaf_source 'panel'"),
+        (("reference_panel", "EUR", "estimated_from_source_maf"),
+         "analysis 'GCST_EAS_QUANT'.*estimated_from_reference_maf"),
+    ],
+)
+def test_a_resolve_manifest_refuses_what_panel_frequencies_cannot_mean(
+    test_setup: dict[str, Any], row: tuple[str, str, str], message: str
+) -> None:
+    manifest = _panel_frequency_manifest(test_setup, {"GCST_EAS_QUANT": row})
+
+    with pytest.raises(ValueError, match=message):
+        resolve_manifest.read_resolve_manifest(manifest, default_source_build="GRCh38")

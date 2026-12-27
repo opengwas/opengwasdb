@@ -118,6 +118,35 @@ class EafScope(StrEnum):
     ASSOCIATION = "association"
 
 
+# Whose allele frequencies an Analysis's `eaf` cells are (opengwasdb#609, ADR 0123):
+# the study's own, or the LD panel's, given by the registry to a study that reported
+# none. Panel frequencies agree with any panel of their ancestry by construction, so
+# they are evidence neither of the study's effect direction nor of its ancestry.
+class EafSource(StrEnum):
+    STUDY = "study"
+    REFERENCE_PANEL = "reference_panel"
+
+
+#: The column that carries it, in a build or resolve manifest and in `analyses.tsv`.
+EAF_SOURCE = "eaf_source"
+
+
+def parse_eaf_source(raw: str | None, analysis_id: str) -> EafSource:
+    """A manifest's or a Store's `eaf_source` cell: blank, or a column that is not there
+    (``None``), is the study's own frequencies; any other value but the two is refused,
+    naming the Analysis."""
+    if raw is None or not raw.strip():
+        return EafSource.STUDY
+    try:
+        return EafSource(raw)
+    except ValueError as exc:
+        allowed = ", ".join(source.value for source in EafSource)
+        raise ValueError(
+            f"analysis {analysis_id!r} has invalid {EAF_SOURCE} {raw!r}; expected one of "
+            f"{allowed}, or blank for the study's own frequencies"
+        ) from exc
+
+
 # EAF orientation verification (issue #115, ADR 0037 §6). A source that reports
 # `effect_allele_frequency` against the *other* allele produces a store whose
 # frequency column is systematically wrong with nothing in the row to show it,

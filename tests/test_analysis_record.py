@@ -51,6 +51,7 @@ _FULL_ANALYSIS = Analysis(
     n_cases="60801",
     n_controls="123504",
     eaf_scope="association",
+    eaf_source="study",
     license="CC0",
     publication_doi="10.1000/example",
     publication_pmid="12345678",
@@ -92,7 +93,9 @@ def test_analysis_columns_match_the_adr_0035_order():
     # `completion_observed_maf_floor` and `completion_n_below_floor_total` for #565,
     # after the completion counts, then `completion_reference_n` for #587;
     # `observed_maf_floor` for #568, beside the orientation
-    # evidence, the other build-time fact about the frequencies a release stores.
+    # evidence, the other build-time fact about the frequencies a release stores;
+    # `eaf_source` for opengwasdb#609 (ADR 0123), beside `eaf_scope`, the other thing
+    # that says how to read the `eaf` cells.
     assert ANALYSIS_COLUMNS == (
         "analysis_index",
         "analysis_id",
@@ -112,6 +115,7 @@ def test_analysis_columns_match_the_adr_0035_order():
         "n_cases",
         "n_controls",
         "eaf_scope",
+        "eaf_source",
         "original_effect_scale",
         "original_sd",
         "original_sd_method",

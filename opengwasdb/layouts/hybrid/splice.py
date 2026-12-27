@@ -161,6 +161,7 @@ from opengwasdb.model.analyses import (
     owes_orientation_record,
     write_analyses,
 )
+from opengwasdb.model.enums import EAF_SOURCE
 from opengwasdb.model.file_stamp import FileStamp, file_stamp
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store import arrays as store_arrays
@@ -2246,7 +2247,9 @@ def _quality_rows(release: Path) -> tuple[list[str], list[tuple[Any, ...]]]:
 def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
     """`analyses.tsv` with the kept rows renumbered and an add's rows after them, each with
     its own EAF-orientation evidence (§3); counts are recounted later (§4). A column
-    SOURCE carries and the Increment does not is left blank for its post step to fill."""
+    SOURCE carries and the Increment does not is left blank for its post step to fill.
+    `eaf_source` is kept from whichever side records it, the other side's rows blank,
+    which is what an absent column means: the study's own frequencies (ADR 0123)."""
     table = _analyses_in_order(open_store(plan.source))
     kept_rows = [table.rows[int(old)] for old in plan.analysis_map.kept]
     fieldnames = list(table.fieldnames)
@@ -2254,6 +2257,7 @@ def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
         assert plan.add is not None, "only an add fills the reference N"
         fieldnames = spliced_fieldnames(fieldnames, plan.add.table.fieldnames)
         kept_rows = [{**row, COMPLETION_REFERENCE_N: filled_value(row)} for row in kept_rows]
+    fieldnames = _with_eaf_source(fieldnames, plan)
     added = () if plan.add is None else plan.add.table.rows
     rows = []
     for new, source_row in enumerate([*kept_rows, *added]):
@@ -2263,6 +2267,16 @@ def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
     kept = AnalysesTable(fieldnames=tuple(fieldnames), rows=tuple(rows))
     write_analyses(staged / "analyses.tsv", kept)
     return kept
+
+
+def _with_eaf_source(fieldnames: list[str], plan: SplicePlan) -> list[str]:
+    """`fieldnames` with the Increment's `eaf_source` column where SOURCE has none: a blank
+    on a kept row then means the study's own frequencies, as its absence did (ADR 0123)."""
+    if plan.add is None or EAF_SOURCE not in plan.add.table.fieldnames:
+        return fieldnames
+    if EAF_SOURCE in fieldnames:
+        return fieldnames
+    return spliced_fieldnames(fieldnames, plan.add.table.fieldnames, EAF_SOURCE)
 
 
 # ── the manifests and the lineage entry (§4, §9) ─────────────────────────────

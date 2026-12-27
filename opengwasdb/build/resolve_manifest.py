@@ -74,7 +74,13 @@ from opengwasdb.build.resolve_besd import (
     resolve_besd_analysis,
 )
 from opengwasdb.model.digests import compute_file_sha256
-from opengwasdb.model.enums import OriginalSdMethod, StoredEffectScale
+from opengwasdb.model.enums import (
+    EAF_SOURCE,
+    EafSource,
+    OriginalSdMethod,
+    StoredEffectScale,
+    parse_eaf_source,
+)
 from opengwasdb.model.info_score_policy import (
     INFO_SCORE_COLUMNS,
     InfoScorePolicy,
@@ -152,6 +158,12 @@ class ResolveManifestRow:
     maf_policy: MafPolicy = MafPolicy()
     #: The `.epi` probe a BESD Analysis is; `None` for every other format.
     source_probe_id: str | None = None
+    #: Whose frequencies the source's are (ADR 0123); `study` where the manifest has no
+    #: `eaf_source` column or a blank cell.
+    eaf_source: EafSource = EafSource.STUDY
+    #: The publication's super-population, the manifest's `assigned_ancestry`, read only
+    #: for an Analysis whose frequencies are the LD panel's, where it stands unfitted.
+    declared_ancestry: str | None = None
 
 
 @dataclass(frozen=True)
@@ -421,6 +433,9 @@ def _parse_manifest_row(
         )
     scale = _parse_effect_scale(raw.get("stored_effect_scale"))
     method = _parse_sd_method(raw.get("original_sd_method"), scale)
+    eaf_source, declared_ancestry = _panel_frequency_declaration(
+        raw, analysis_id, cap, method, path
+    )
     sample_size = _parse_sample_size_val(
         raw.get(cols.sample_size) if cols.sample_size else None, analysis_id, path
     )
@@ -463,7 +478,40 @@ def _parse_manifest_row(
         info_score_policy=info_score_policy,
         maf_policy=maf_policy,
         source_probe_id=_parse_probe_id(raw, cap, analysis_id, path),
+        eaf_source=eaf_source,
+        declared_ancestry=declared_ancestry,
     )
+
+
+def _panel_frequency_declaration(
+    raw: dict[str, str], analysis_id: str, cap: str, method: OriginalSdMethod, path: Path,
+) -> tuple[EafSource, str | None]:
+    """The row's `eaf_source`, and for the LD panel's frequencies the ancestry it declares.
+
+    Frequencies that are the panel's are refused for a BESD probe, whose frequencies are
+    its file's `.esi`, and beside `estimated_from_source_maf` (declared, or the default
+    for a blank method): an SD estimated from them is `estimated_from_reference_maf`
+    (ADR 0123)."""
+    context = f"analyses manifest {path}"
+    try:
+        source = parse_eaf_source(raw.get(EAF_SOURCE), analysis_id)
+    except ValueError as exc:
+        raise ValueError(f"{context}: {exc}") from exc
+    if source is EafSource.STUDY:
+        return source, None
+    if cap == BESD_CAPABILITY:
+        raise ValueError(
+            f"{context}: analysis {analysis_id!r} has {EAF_SOURCE}={source.value}, which a "
+            "BESD probe cannot: its frequencies are its file's .esi, shared by every probe"
+        )
+    if method is OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF:
+        raise ValueError(
+            f"{context}: analysis {analysis_id!r} has {EAF_SOURCE}={source.value} and "
+            f"original_sd_method={method.value}: its frequencies are the LD panel's, so an SD "
+            f"estimated from them is {OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF.value}; "
+            "declare that"
+        )
+    return source, (raw.get("assigned_ancestry") or "").strip() or None
 
 
 def _declared_build(raw: dict[str, str]) -> str | None:
@@ -846,6 +894,12 @@ def _build_analysis_fingerprints(
         # record measured under one map is never resumed under another. Absent,
         # not null, for every other row, so their digests are what they were.
         fp["resolution_config"]["column_map"] = column_map.fingerprint()
+    if row.eaf_source is EafSource.REFERENCE_PANEL:
+        # ADR 0123: whether the frequencies are the panel's decides whether a fit is
+        # made and where an SD's frequencies come from. Absent for every other row, so
+        # their digests are what they were.
+        fp["resolution_config"]["eaf_source"] = row.eaf_source.value
+        fp["resolution_config"]["declared_ancestry"] = row.declared_ancestry
     _bind_besd_identity(fp, row)
     fp["fingerprint_digest"] = compute_fingerprint_digest(fp)
     return fp
@@ -937,6 +991,8 @@ def _analysis_request(task: dict[str, Any]) -> AnalysisRequest:
         maf_policy=task.get("maf_policy", MafPolicy()),
         effect_consistency_policy=_WORKER_EFFECT_CONSISTENCY,
         p_value_test=PValueTest(task["p_value_test"]),
+        eaf_source=EafSource(task.get("eaf_source", EafSource.STUDY.value)),
+        declared_ancestry=task.get("declared_ancestry"),
     )
 
 
@@ -1251,6 +1307,8 @@ def _build_single_task(
             column_map if row.source_reader_capability == COLUMN_MAP_CAPABILITY else None
         ),
         "source_probe_id": row.source_probe_id,
+        "eaf_source": row.eaf_source.value,
+        "declared_ancestry": row.declared_ancestry,
         "fingerprints": fp,
         "record_path": str(rec_path),
         "size_weight": size_weight,

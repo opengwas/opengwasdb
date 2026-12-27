@@ -13,8 +13,8 @@ import csv
 from dataclasses import dataclass
 from pathlib import Path
 
-from opengwasdb.ancestry.mixture import AncestryAssignment, Gates
-from opengwasdb.model.enums import AncestryAssignmentMethod
+from opengwasdb.ancestry.mixture import PANEL_FREQUENCIES, AncestryAssignment, Gates
+from opengwasdb.model.enums import EAF_SOURCE, AncestryAssignmentMethod, EafSource
 from opengwasdb.readers.gwas_vcf import GWAS_VCF_CAPABILITY
 
 # The build-manifest columns, first and in this order (superset invariant).
@@ -66,17 +66,34 @@ class CatalogueRow:
     reported_population: str
     assignment: AncestryAssignment
     source_reader_capability: str = GWAS_VCF_CAPABILITY
+    # `eaf_source` as the source manifest gave it, blank read as `study`; None where it
+    # had no such column, and the Catalogue then has none (ADR 0123).
+    eaf_source: str | None = None
+
+
+def assignment_method(assignment: AncestryAssignment) -> AncestryAssignmentMethod:
+    """How ``assignment`` was reached: a fit that admitted an ancestry is `af_assigned`;
+    one that admitted none, `unassigned`. An Analysis whose frequencies are the LD
+    panel's was not fitted (`unfitted_assignment`): the publication's ancestry, where
+    it has one, is `source_trusted_no_af`, and none is `unassigned` (ADR 0123)."""
+    if not assignment.assigned_ancestry:
+        return AncestryAssignmentMethod.UNASSIGNED
+    if assignment.gate_reason == PANEL_FREQUENCIES:
+        return AncestryAssignmentMethod.SOURCE_TRUSTED_NO_AF
+    return AncestryAssignmentMethod.AF_ASSIGNED
 
 
 def _prop_column(superpop: str) -> str:
     return f"ancestry_prop_{superpop}"
 
 
-def catalogue_fieldnames(superpops: list[str]) -> list[str]:
-    """Full Catalogue header for the given super-population set."""
+def catalogue_fieldnames(superpops: list[str], *, eaf_source: bool = False) -> list[str]:
+    """Full Catalogue header for the given super-population set; with ``eaf_source``, the
+    column a build reads to know whose frequencies a source holds (ADR 0123)."""
     return [
         *BUILD_COLUMNS,
         *_ANNOTATION_COLUMNS,
+        *([EAF_SOURCE] if eaf_source else []),
         *[_prop_column(sp) for sp in superpops],
         *_VERSION_COLUMNS,
         *_GATE_COLUMNS,
@@ -98,11 +115,7 @@ def _row_to_dict(
         "trait_name": row.trait_name,
         "n": str(row.n),
         "assigned_ancestry": a.assigned_ancestry or UNASSIGNED,
-        "ancestry_assignment_method": (
-            AncestryAssignmentMethod.AF_ASSIGNED.value
-            if a.assigned_ancestry
-            else AncestryAssignmentMethod.UNASSIGNED.value
-        ),
+        "ancestry_assignment_method": assignment_method(a).value,
         "reported_population": row.reported_population,
         "af_overlap": str(a.af_overlap),
         "nnls_residual": _fmt(a.residual),
@@ -121,6 +134,8 @@ def _row_to_dict(
         "gate_residual_max": _fmt(gates.residual_max),
         "gate_orientation_flip_r": _fmt(gates.orientation_flip_r),
     }
+    if row.eaf_source is not None:
+        out[EAF_SOURCE] = row.eaf_source or EafSource.STUDY.value
     for sp in superpops:
         out[_prop_column(sp)] = _fmt(a.superpop_composition.get(sp, 0.0))
     return out
@@ -142,7 +157,9 @@ def write_catalogue(
     """
     path = Path(path)
     gates = gates or Gates()
-    fieldnames = catalogue_fieldnames(superpops)
+    fieldnames = catalogue_fieldnames(
+        superpops, eaf_source=any(row.eaf_source is not None for row in rows)
+    )
     with open(path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames, delimiter="\t")
         writer.writeheader()

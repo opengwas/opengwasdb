@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from opengwasdb.ancestry.catalogue import UNASSIGNED
-from opengwasdb.ancestry.mixture import Gates, apply_gates
+from opengwasdb.ancestry.mixture import PANEL_FREQUENCIES, Gates, apply_gates
 
 # Free-text Reported Population → comparison category. Substring-matched, longest
 # first, lower-cased. "Mixed"/"Unknown" are non-routing categories used only to
@@ -121,11 +121,16 @@ def relabel(rows: list[dict[str, str]], gates: Gates) -> list[dict[str, str]]:
     other allele -- that verdict is not a threshold anyone is calibrating. A
     Catalogue written before the column existed has no value there, and
     ``apply_gates`` skips the gate rather than failing it, so those rows relabel
-    exactly as they did before.
+    exactly as they did before. A row whose frequencies are the LD panel's was not
+    fitted (`gate_reason = panel_frequencies`, ADR 0123) and is kept as it is.
     """
     out: list[dict[str, str]] = []
     for row in rows:
         new = dict(row)
+        if row.get("gate_reason") == PANEL_FREQUENCIES:
+            # Never fitted (ADR 0123): its stored stats measure nothing a gate can judge.
+            out.append(new)
+            continue
         overlap = int(row.get("af_overlap") or 0)
         residual = _to_float(row.get("nnls_residual"))
         dominant_proportion = _to_float(row.get("dominant_proportion"))

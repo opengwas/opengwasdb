@@ -70,7 +70,7 @@ from opengwasdb.layouts.ragged.trait_positions import (
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model.analyses import Analysis, PassthroughMetadata, write_analysis_records
-from opengwasdb.model.enums import EafScope, SampleSizeScope, coverage_for_layout
+from opengwasdb.model.enums import EafScope, EafSource, SampleSizeScope, coverage_for_layout
 from opengwasdb.model.maf_policy import MafState
 from opengwasdb.model.manifest_columns import manifest_column
 from opengwasdb.readers.besd import (
@@ -1344,9 +1344,25 @@ def _overlay_probe_analysis(
         stored_effect_scale=_opt(r.get("stored_effect_scale")) or "",
         assigned_ancestry=_opt(r.get("assigned_ancestry")) or "",
         original_sd=original_sd,
-        metadata=PassthroughMetadata.from_manifest_row(r),
+        metadata=_overlay_metadata(r, analysis_id, analyses_path),
     )
     return analysis, se_divisor
+
+
+def _overlay_metadata(
+    r: dict[str, str], analysis_id: str, analyses_path: str | Path | None
+) -> PassthroughMetadata:
+    """The probe's passthrough columns; refused where it says its frequencies are the LD
+    panel's (ADR 0123). A BESD file's frequencies are its `.esi`'s, one per variant for
+    every probe, and checked once for the file, so no probe's can be the panel's alone."""
+    metadata = PassthroughMetadata.from_manifest_row(r, analysis_id=analysis_id)
+    if metadata.eaf_source == EafSource.REFERENCE_PANEL.value:
+        raise ValueError(
+            f"{analyses_path or 'the analyses table'}: analysis {analysis_id!r} has "
+            f"eaf_source {metadata.eaf_source!r}, which a BESD build cannot keep: its "
+            "frequencies are the .esi's, shared by every probe and checked once"
+        )
+    return metadata
 
 
 def _analysis_record_for_probe(
