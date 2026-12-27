@@ -27,7 +27,7 @@ from typing import Any
 from opengwasdb.build.effect_consistency import ConsistencySkip
 from opengwasdb.model.analyses import (
     EFFECT_CONSISTENCY,
-    EFFECT_CONSISTENCY_COLUMNS,
+    EFFECT_CONSISTENCY_OUTCOME_COLUMNS,
     N_MISSING_SE_OUT_OF_RANGE,
     NON_NEGATIVE_INTEGER_OR_BLANK,
     RETIRED_ANALYSIS_COLUMNS,
@@ -585,7 +585,7 @@ def effect_consistency_evidence(target: Target) -> Iterator[str]:
     names a skip reason and carries no measurement.
     """
     fieldnames = target.analyses.fieldnames
-    if not any(c in fieldnames for c in EFFECT_CONSISTENCY_COLUMNS):
+    if not any(c in fieldnames for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS):
         return
     partial = _partial_columns(fieldnames)
     if partial:
@@ -603,10 +603,10 @@ def effect_consistency_evidence(target: Target) -> Iterator[str]:
 
 def _partial_columns(fieldnames: tuple[str, ...]) -> str:
     """Why a table with some of the effect-consistency columns is wrong, or ""."""
-    missing = [c for c in EFFECT_CONSISTENCY_COLUMNS if c not in fieldnames]
+    missing = [c for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS if c not in fieldnames]
     if not missing:
         return ""
-    present = [c for c in EFFECT_CONSISTENCY_COLUMNS if c in fieldnames]
+    present = [c for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS if c in fieldnames]
     return (
         f"analyses.tsv has {', '.join(present)} but not {', '.join(missing)}: a "
         "build writes all five effect-consistency columns or, before #510, none"
@@ -632,7 +632,7 @@ def _outcome_problems(analysis_id: str, outcome: str, row: dict[str, str]) -> It
         yield from judge(
             analysis_id,
             row.get("effect_consistency_reason", ""),
-            {c: row.get(c, "") for c in EFFECT_CONSISTENCY_COLUMNS[2:]},
+            {c: row.get(c, "") for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS[2:]},
         )
 
 
@@ -681,6 +681,22 @@ def _is_measurement(column: str, value: str) -> bool:
         return False
 
 
+def effect_consistency_hits_disagreement(target: Target) -> Iterator[str]:
+    """A flagged Analysis is visible without changing the original three outcomes."""
+    for row in target.analyses.rows:
+        if row.get("effect_consistency_hits_disagree", "") != "true":
+            continue
+        yield (
+            f"analysis {row.get('analysis_id', '')!r} disagrees in its significant variants: "
+            f"beta/SE has {row.get('effect_consistency_n_hits_z', '')} hits "
+            f"({row.get('effect_consistency_n_z_only_far', '')} far), source P has "
+            f"{row.get('effect_consistency_n_hits_p', '')} hits "
+            f"({row.get('effect_consistency_n_p_only_far', '')} far), over "
+            f"{row.get('effect_consistency_n_rows_scanned', '')} scanned usable rows "
+            "(stores #643)"
+        )
+
+
 def effect_consistency_unchecked(target: Target) -> Iterator[str]:
     """A release with none of the effect-consistency columns was built before builds
     checked effects (#510).
@@ -690,7 +706,7 @@ def effect_consistency_unchecked(target: Target) -> Iterator[str]:
     A release that has the columns is `effect_consistency.evidence`'s to judge.
     """
     fieldnames = target.analyses.fieldnames
-    if any(c in fieldnames for c in EFFECT_CONSISTENCY_COLUMNS):
+    if any(c in fieldnames for c in EFFECT_CONSISTENCY_OUTCOME_COLUMNS):
         return
     yield (
         f"analyses.tsv has none of the effect-consistency columns, so none of its "
@@ -765,6 +781,11 @@ TABLE_RULES: tuple[Rule, ...] = (
         run=regions_table,
     ),
     _table_rule("effect_consistency.evidence", effect_consistency_evidence),
+    Check(
+        name="effect_consistency.hits_disagreement", kinds=Kind.RELEASE,
+        when=_validated_table, after=(READABLE,), severity=Severity.WARNING,
+        run=effect_consistency_hits_disagreement,
+    ),
     Check(
         name="effect_consistency.unchecked", kinds=Kind.RELEASE, when=_validated_table,
         after=(READABLE,), severity=Severity.WARNING, run=effect_consistency_unchecked,

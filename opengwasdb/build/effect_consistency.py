@@ -52,7 +52,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 from scipy.stats import norm
@@ -109,7 +109,7 @@ __all__ = [
 
 #: The check's rule set, recorded in every Hybrid build's `build_inputs` (ADR 0112 §3):
 #: each change to what it refuses or how it stamps `analyses.tsv` moves it (#510).
-EFFECT_CONSISTENCY_RULES = "effect_consistency/1"
+EFFECT_CONSISTENCY_RULES = "effect_consistency/2"
 
 #: Refusal threshold on the median |Δ| (orders of magnitude of p). Chosen from
 #: measurement; see ADR 0069 for the calibration.
@@ -145,6 +145,8 @@ _MR_MEGA_REFUSAL_TEXT = (
 
 _LN2 = math.log(2.0)
 _LN10 = math.log(10.0)
+_Z_5E8 = float(norm.isf(2.5e-8))
+_Z_5E7 = float(norm.isf(2.5e-7))
 
 
 @dataclass(frozen=True)
@@ -211,6 +213,15 @@ class EffectConsistency:
     refused: bool = False
     #: Which rule refused: `"median_abs_delta"` or `"median_delta"`; `None` unless refused.
     refused_by: str | None = None
+    #: Exact counts over the scan, not its hash sample (opengwasdb-stores#643).
+    n_hits_z: int = 0
+    n_hits_p: int = 0
+    n_z_only_far: int = 0
+    n_p_only_far: int = 0
+    n_rows_scanned: int = 0
+    hits_disagree: bool = False
+    #: Fraction of scanned usable rows whose SE came from P; None means not measured.
+    se_from_p_value: float | None = None
 
 
 def check_sample_bound(evidence_sample: int, policy: EffectConsistencyPolicy) -> None:
@@ -230,7 +241,17 @@ def check_sample_bound(evidence_sample: int, policy: EffectConsistencyPolicy) ->
 
 def log10_two_sided_p(z: np.ndarray) -> np.ndarray:
     """log10 of the two-sided normal p-value for `z`, computed in log space."""
-    return (_LN2 + norm.logsf(np.abs(z))) / _LN10
+    return np.asarray((_LN2 + norm.logsf(np.abs(z))) / _LN10)
+
+
+class _TailCounts(TypedDict):
+    n_hits_z: int
+    n_hits_p: int
+    n_z_only_far: int
+    n_p_only_far: int
+    n_rows_scanned: int
+    hits_disagree: bool
+    se_from_p_value: float | None
 
 
 class ConsistencySample:
@@ -240,6 +261,10 @@ class ConsistencySample:
         self._sample: HashSample[tuple[float, float]] = HashSample(k)
         self.n_with_source_p = 0
         self.n_p_derived = 0
+        self.n_hits_z = 0
+        self.n_hits_p = 0
+        self.n_z_only_far = 0
+        self.n_p_only_far = 0
 
     def admit(self, chunk: MetricsChunk, keep: np.ndarray | None = None) -> None:
         """Offer one block of rows the build would admit: all of them, or those `keep` marks."""
@@ -252,7 +277,15 @@ class ConsistencySample:
         self.n_with_source_p += int(np.count_nonzero(usable))
         derived = usable & chunk.se_from_p_value
         self.n_p_derived += int(np.count_nonzero(derived))
-        rows = np.flatnonzero(usable & ~chunk.se_from_p_value)
+        compared = usable & ~chunk.se_from_p_value
+        abs_z = np.abs(z)
+        hits_z = compared & (abs_z >= _Z_5E8)
+        hits_p = compared & (p <= 5e-8)
+        self.n_hits_z += int(np.count_nonzero(hits_z))
+        self.n_hits_p += int(np.count_nonzero(hits_p))
+        self.n_z_only_far += int(np.count_nonzero(hits_z & (p > 5e-7)))
+        self.n_p_only_far += int(np.count_nonzero(hits_p & (abs_z < _Z_5E7)))
+        rows = np.flatnonzero(compared)
         log_p = np.log10(p[rows])
         for index, value in zip(rows.tolist(), log_p.tolist(), strict=True):
             self._sample.offer(chunk.alid[index], (float(z[index]), value))
@@ -262,7 +295,9 @@ class ConsistencySample:
         retained = self._sample.retained()
         skip = self._skip(considered, len(retained), policy)
         if skip is not None:
-            return EffectConsistency(considered, 0, False, None, None, skip)
+            return EffectConsistency(
+                considered, 0, False, None, None, skip, **self._tail_counts()
+            )
         z = np.array([row[0] for row in retained])
         delta = log10_two_sided_p(z) - np.array([row[1] for row in retained])
         median_abs = float(np.median(np.abs(delta)))
@@ -281,11 +316,27 @@ class ConsistencySample:
             skip_reason=None,
             refused=refused_by is not None,
             refused_by=refused_by,
+            **self._tail_counts(),
         )
 
     def skipped(self, reason: ConsistencySkip) -> EffectConsistency:
         """A recorded skip for a reason the caller knows, over the rows the scan saw."""
         return EffectConsistency(self._sample.offered, 0, False, None, None, reason)
+
+    def _tail_counts(self) -> _TailCounts:
+        z_flag = self.n_z_only_far >= 5 and self.n_z_only_far > 0.05 * self.n_hits_z
+        p_flag = self.n_p_only_far >= 5 and self.n_p_only_far > 0.05 * self.n_hits_p
+        return {
+            "n_hits_z": self.n_hits_z,
+            "n_hits_p": self.n_hits_p,
+            "n_z_only_far": self.n_z_only_far,
+            "n_p_only_far": self.n_p_only_far,
+            "n_rows_scanned": self.n_with_source_p,
+            "hits_disagree": z_flag or p_flag,
+            "se_from_p_value": (
+                self.n_p_derived / self.n_with_source_p if self.n_with_source_p else None
+            ),
+        }
 
     def _skip(
         self, considered: int, compared: int, policy: EffectConsistencyPolicy
@@ -452,10 +503,28 @@ class ConsistencyEvidence:
                 "median_delta": f"{m.median_delta:.6g}",
                 "n": str(m.n_rows_compared),
             }
+        scanned: dict[str, str] = {
+            "n_hits_z": "", "n_hits_p": "", "n_z_only_far": "", "n_p_only_far": "",
+            "n_rows_scanned": "", "hits_disagree": "",
+        }
+        fraction = ""
+        if m is not None:
+            scanned = {
+                "n_hits_z": str(m.n_hits_z),
+                "n_hits_p": str(m.n_hits_p),
+                "n_z_only_far": str(m.n_z_only_far),
+                "n_p_only_far": str(m.n_p_only_far),
+                "n_rows_scanned": str(m.n_rows_scanned),
+                "hits_disagree": str(m.hits_disagree).lower(),
+            }
+            if m.se_from_p_value is not None:
+                fraction = f"{m.se_from_p_value:.6g}"
         return {
             "effect_consistency": self.outcome.value,
             "effect_consistency_reason": self.reason,
             **{f"effect_consistency_{name}": value for name, value in measured.items()},
+            **{f"effect_consistency_{name}": value for name, value in scanned.items()},
+            "se_from_p_value": fraction,
         }
 
     def payload(self) -> dict[str, Any]:
@@ -482,6 +551,13 @@ class ConsistencyEvidence:
             skip_reason=None if m["skip_reason"] is None else ConsistencySkip(m["skip_reason"]),
             refused=bool(m["refused"]),
             refused_by=m["refused_by"],
+            n_hits_z=int(m.get("n_hits_z", 0)),
+            n_hits_p=int(m.get("n_hits_p", 0)),
+            n_z_only_far=int(m.get("n_z_only_far", 0)),
+            n_p_only_far=int(m.get("n_p_only_far", 0)),
+            n_rows_scanned=int(m.get("n_rows_scanned", 0)),
+            hits_disagree=bool(m.get("hits_disagree", False)),
+            se_from_p_value=m.get("se_from_p_value"),
         )
         return cls(
             str(payload["analysis_id"]),
@@ -607,6 +683,14 @@ def enforce_effect_consistency(report: EffectConsistencyReport) -> None:
                 "Effect consistency skipped for analysis %s: %s",
                 evidence.analysis_id, evidence.reason,
             )
+        measured = evidence.measured
+        if measured is not None and measured.hits_disagree:
+            log.warning(
+                "Effect consistency hits disagree for analysis %s: "
+                "beta/SE %d hits (%d far), source P %d hits (%d far), %d rows scanned",
+                evidence.analysis_id, measured.n_hits_z, measured.n_z_only_far,
+                measured.n_hits_p, measured.n_p_only_far, measured.n_rows_scanned,
+            )
     refusals = report.refusals
     if not refusals:
         return
@@ -691,6 +775,13 @@ def apply_consistency_evidence(
                 effect_consistency_median_abs_delta=cells["effect_consistency_median_abs_delta"],
                 effect_consistency_median_delta=cells["effect_consistency_median_delta"],
                 effect_consistency_n=cells["effect_consistency_n"],
+                effect_consistency_n_hits_z=cells["effect_consistency_n_hits_z"],
+                effect_consistency_n_hits_p=cells["effect_consistency_n_hits_p"],
+                effect_consistency_n_z_only_far=cells["effect_consistency_n_z_only_far"],
+                effect_consistency_n_p_only_far=cells["effect_consistency_n_p_only_far"],
+                effect_consistency_n_rows_scanned=cells["effect_consistency_n_rows_scanned"],
+                effect_consistency_hits_disagree=cells["effect_consistency_hits_disagree"],
+                se_from_p_value=cells["se_from_p_value"],
             )
         )
     return stamped

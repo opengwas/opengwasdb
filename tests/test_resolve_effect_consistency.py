@@ -229,7 +229,103 @@ def test_implied_p_survives_a_z_where_the_naive_form_underflows(tmp_path: Path, 
 # --- a FinnGen source, through its map and through its reader -----------------
 
 
+# --- disagreement among significant variants (stores #643) -------------------
+
+
+def _rounded_se_file(tmp_path: Path) -> Path:
+    """A rounded SE leaves the median comparison clean but moves many tail rows."""
+    z = np.array(
+        [0.0] * 100
+        + [2.5, 2.7, 2.9, 3.1, 3.3, 3.5, 3.7, 3.9, 4.1, 4.3]
+        + [5.5, 5.7, 5.9, 6.1, 6.3, 6.5, 6.7]
+    )
+    p = _two_sided_p(z)
+    rounded_se = np.array([0.1] * 100 + [0.02] * 17)
+    beta = z * 0.05
+    return _write(
+        tmp_path / "rounded-se.tsv",
+        [*_BASE, "beta", "standard_error", "p_value", "effect_allele_frequency"],
+        {
+            "beta": [f"{value:.10g}" for value in beta],
+            "standard_error": [f"{value:.10g}" for value in rounded_se],
+            "p_value": [f"{value:.10g}" for value in p],
+        },
+    )
+
+
+def test_rounded_standard_errors_flag_disagreement_without_refusing(
+    tmp_path: Path, panel
+):
+    path = _rounded_se_file(tmp_path)
+    columns = _projected(path)
+    assert len(columns["beta"]) == 117
+    assert not columns["se_from_p_value"].any()
+
+    result = _resolve(path, panel)
+
+    assert result.error == "", "the median comparison still passes this source"
+    measured = result.diagnostics.effect_consistency
+    assert measured is not None and not measured.refused
+    assert measured.n_hits_z == 17
+    assert measured.n_hits_p == 7
+    assert measured.n_z_only_far == 10
+    assert measured.n_p_only_far == 0
+    assert measured.n_rows_scanned == 117
+    assert measured.hits_disagree
+    assert measured.se_from_p_value == 0.0
+
+
 # --- skips are recorded ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("n_z_only", "n_p_only", "flagged"),
+    [(0, 0, False), (4, 0, False), (5, 0, False), (0, 6, True)],
+)
+def test_hit_disagreement_needs_five_rows_and_more_than_five_percent(
+    tmp_path: Path, panel, n_z_only: int, n_p_only: int, flagged: bool
+):
+    shared = 100 - n_z_only - n_p_only
+    source_z = np.array([6.0] * shared + [2.0] * n_z_only + [6.0] * n_p_only + [0.0] * 100)
+    stored_z = np.array([6.0] * shared + [6.0] * n_z_only + [2.0] * n_p_only + [0.0] * 100)
+    path = _write(
+        tmp_path / "tail.tsv",
+        [*_BASE, "beta", "standard_error", "p_value", "effect_allele_frequency"],
+        {
+            "beta": [f"{value:.10g}" for value in stored_z * 0.1],
+            "standard_error": ["0.1"] * len(source_z),
+            "p_value": [f"{value:.10g}" for value in _two_sided_p(source_z)],
+        },
+    )
+    assert shared + n_z_only == 100 or n_p_only == 6
+
+    measured = _resolve(path, panel).diagnostics.effect_consistency
+
+    assert measured is not None
+    assert measured.hits_disagree is flagged
+    assert measured.n_z_only_far == n_z_only
+    assert measured.n_p_only_far == n_p_only
+
+
+def test_the_se_from_p_fraction_counts_some_derived_rows(tmp_path: Path, panel):
+    standard_errors = ["" if index % 2 else "0.05" for index in range(N_ROWS)]
+    path = _write(
+        tmp_path / "mixed-se.tsv",
+        [*_BASE, "beta", "standard_error", "p_value", "effect_allele_frequency"],
+        {
+            "beta": [f"{value:.8g}" for value in _Z * _SE],
+            "standard_error": standard_errors,
+            "p_value": [f"{value:.6g}" for value in _two_sided_p(_Z)],
+        },
+    )
+    columns = _projected(path)
+    assert columns["se_from_p_value"].sum() == 60
+
+    measured = _resolve(path, panel).diagnostics.effect_consistency
+
+    assert measured is not None
+    assert measured.se_from_p_value == 0.5
+    assert measured.n_rows_scanned == N_ROWS
 
 
 def test_a_source_with_no_p_value_column_is_skipped_with_a_reason(tmp_path: Path, panel):
@@ -247,6 +343,7 @@ def test_a_source_with_no_p_value_column_is_skipped_with_a_reason(tmp_path: Path
     assert measured is not None and not measured.refused
     assert measured.skip_reason is ConsistencySkip.NO_SOURCE_P_VALUE
     assert measured.median_abs_delta is None
+    assert measured.se_from_p_value is None
 
 
 def test_a_source_whose_every_se_comes_from_its_p_value_is_skipped(tmp_path: Path, panel):
@@ -267,6 +364,20 @@ def test_a_source_whose_every_se_comes_from_its_p_value_is_skipped(tmp_path: Pat
     measured = result.diagnostics.effect_consistency
     assert measured is not None and not measured.refused
     assert measured.skip_reason is ConsistencySkip.ALL_SE_FROM_P_VALUE
+    assert measured.se_from_p_value == 1.0
+
+
+def test_the_hit_counts_and_se_provenance_reach_the_resolution_record(tmp_path: Path):
+    records = _records(tmp_path, {"ROUNDED": _rounded_se_file(tmp_path)})
+
+    measured = records["ROUNDED"]["diagnostics"]["effect_consistency"]
+    assert measured["n_hits_z"] == 17
+    assert measured["n_hits_p"] == 7
+    assert measured["n_z_only_far"] == 10
+    assert measured["n_p_only_far"] == 0
+    assert measured["n_rows_scanned"] == 117
+    assert measured["hits_disagree"] is True
+    assert measured["se_from_p_value"] == 0.0
 
 
 # --- the Resolution Record ---------------------------------------------------
@@ -488,6 +599,9 @@ def test_a_declaration_given_as_its_string_is_the_declaration(tmp_path: Path, pa
     joint = _resolve_request(_untyped_request("joint_2df", path), path, panel)
     assert not joint.error
     assert joint.diagnostics.effect_consistency.skip_reason is ConsistencySkip.JOINT_TEST_P_VALUE
+    assert joint.diagnostics.effect_consistency.n_hits_z == 0
+    assert joint.diagnostics.effect_consistency.n_hits_p == 0
+    assert joint.diagnostics.effect_consistency.n_rows_scanned == 0
 
 
 @pytest.mark.parametrize("value", ["MR_MEGA"])

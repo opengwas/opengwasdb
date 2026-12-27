@@ -15,7 +15,8 @@ import pytest
 
 from opengwasdb.model.analyses import (
     ANALYSIS_COLUMNS,
-    EFFECT_CONSISTENCY_COLUMNS,
+    EFFECT_CONSISTENCY_OUTCOME_COLUMNS,
+    EFFECT_CONSISTENCY_SCAN_COLUMNS,
     RETIRED_ANALYSIS_COLUMNS,
     AnalysesTable,
     Analysis,
@@ -74,6 +75,13 @@ _FULL_ANALYSIS = Analysis(
     effect_consistency_median_abs_delta="29.6",
     effect_consistency_median_delta="-29.6",
     effect_consistency_n="20000",
+    effect_consistency_n_hits_z="45",
+    effect_consistency_n_hits_p="44",
+    effect_consistency_n_z_only_far="5",
+    effect_consistency_n_p_only_far="4",
+    effect_consistency_n_rows_scanned="50000",
+    effect_consistency_hits_disagree="true",
+    se_from_p_value="0.25",
     n_hits_5e8="42",
     n_hits_5e6="120",
     n_hits_5e4="900",
@@ -138,6 +146,7 @@ def test_analysis_columns_match_the_adr_0035_order():
         "effect_consistency_median_abs_delta",
         "effect_consistency_median_delta",
         "effect_consistency_n",
+        *EFFECT_CONSISTENCY_SCAN_COLUMNS,
         "n_hits_5e8",
         "n_hits_5e6",
         "n_hits_5e4",
@@ -195,19 +204,19 @@ def test_a_table_written_before_the_effect_consistency_columns_is_rewritten_with
     pre-check (a warning) rather than gaining blanks a build since #510 never writes
     (an error). A table that has them keeps them, blank or not (#510)."""
     built = analyses_table_from_records([Analysis(analysis_id="a"), Analysis(analysis_id="b")])
-    assert set(EFFECT_CONSISTENCY_COLUMNS) <= set(built.fieldnames)
-    kept = tuple(c for c in built.fieldnames if c not in EFFECT_CONSISTENCY_COLUMNS)
+    assert set(EFFECT_CONSISTENCY_OUTCOME_COLUMNS) <= set(built.fieldnames)
+    kept = tuple(c for c in built.fieldnames if c not in EFFECT_CONSISTENCY_OUTCOME_COLUMNS)
     old = tmp_path / "old.tsv"
     write_analyses(old, AnalysesTable(kept, tuple({c: r[c] for c in kept} for r in built.rows)))
-    assert not set(EFFECT_CONSISTENCY_COLUMNS) & set(read_analyses(old).fieldnames)
+    assert not set(EFFECT_CONSISTENCY_OUTCOME_COLUMNS) & set(read_analyses(old).fieldnames)
 
     rewritten = tmp_path / "rewritten.tsv"
     write_analysis_records(rewritten, read_analysis_records(old))
-    assert not set(EFFECT_CONSISTENCY_COLUMNS) & set(read_analyses(rewritten).fieldnames)
+    assert not set(EFFECT_CONSISTENCY_OUTCOME_COLUMNS) & set(read_analyses(rewritten).fieldnames)
 
     new = tmp_path / "new.tsv"
     write_analyses(new, built)
     again = tmp_path / "again.tsv"
     write_analysis_records(again, read_analysis_records(new))
-    assert set(EFFECT_CONSISTENCY_COLUMNS) <= set(read_analyses(again).fieldnames)
+    assert set(EFFECT_CONSISTENCY_OUTCOME_COLUMNS) <= set(read_analyses(again).fieldnames)
 

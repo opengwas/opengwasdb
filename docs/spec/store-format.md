@@ -2348,6 +2348,13 @@ effect_consistency_reason             (when skipped, one of `no_source_p_value`,
 effect_consistency_median_abs_delta   (finite float: median |log10 p implied − log10 p reported|; blank when skipped)
 effect_consistency_median_delta       (finite float: the median signed difference; blank when skipped)
 effect_consistency_n                  (positive integer: source rows the medians were taken over; blank when skipped)
+effect_consistency_n_hits_z           (non-negative integer: scanned rows past 5e-8 by beta/SE)
+effect_consistency_n_hits_p           (non-negative integer: scanned rows past 5e-8 by source P)
+effect_consistency_n_z_only_far       (non-negative integer: past 5e-8 by beta/SE but failing 5e-7 by P)
+effect_consistency_n_p_only_far       (non-negative integer: past 5e-8 by P but failing 5e-7 by beta/SE)
+effect_consistency_n_rows_scanned     (non-negative integer: scanned usable rows, SEs derived from P included)
+effect_consistency_hits_disagree      (`true` when either side meets §9.2's disagreement rule, else `false`)
+se_from_p_value                       (fraction of scanned usable rows whose SE was derived from P; blank when not measured, never 0 for unmeasured)
 n_hits_5e8   (count of associations at p <= 5e-8, genome-wide significant)
 n_hits_5e6   (count of associations at p <= 5e-6, suggestive)
 n_hits_5e4   (count of associations at p <= 5e-4, nominal)
@@ -2835,7 +2842,26 @@ The outcome is Analytical Metadata, one row per Analysis (§7a):
 `skipped`, with the reason the check could not be made — `no_source_p_value`
 (the source carries no p-value: see above), `all_se_from_p_value`,
 `too_few_rows` (fewer than 50 compared) or `joint_test_p_value` (the build
-manifest declares `p_value_test=joint_2df`, §7a, ADR 0085). No build writes
+manifest declares `p_value_test=joint_2df`, §7a, ADR 0085). The scan also counts significant-variant disagreement exactly, over every usable row it
+reads rather than the hash sample. A row whose SE was derived from P is left out of these
+counts, and a declared `joint_2df` Analysis has none. `n_hits_z` and `n_hits_p` count rows
+at P ≤ 5e-8 by beta/SE and by the source's P respectively. `n_z_only_far` counts rows past
+5e-8 by beta/SE whose source P is above 5e-7; `n_p_only_far` is the reverse. A side
+disagrees when at least 5 such rows are more than 5% of that side's hits. Either side sets
+`effect_consistency_hits_disagree=true`. This is a warning, never a refusal, and does not
+change `effect_consistency`: Firth and saddlepoint P-values, genomic control on P and
+BOLT-LMM's non-infinitesimal P can disagree beside valid effects and SEs, so a person must
+read the paper (ADR 0124). `effect_consistency.hits_disagreement` reports the warning.
+
+`effect_consistency_n_rows_scanned` is the number of usable rows on which the counts and
+`se_from_p_value` are based. A build reads at most the first 1,000,000 source rows and the
+resolver may stop early, so zero disagreement on that scan is not a whole-file finding.
+`se_from_p_value` is the fraction of those rows whose SE was derived from P. Blank means
+not measured. Z and P remain the source's own on those rows, but their null-variant SEs are
+noisy (about 10% median error), which matters when the Analysis is a Mendelian
+randomisation outcome.
+
+No build writes
 `refused`; validation fails a release that records it. Every build since #510
 writes all five columns on every row, so the columns' presence says a release was
 built after the check: a release with none of them was built before #510 and is
@@ -5185,6 +5211,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `analyses.se_out_of_range_partition` | release | check | a Hybrid root's `n_missing_se_out_of_range` is at least its Dense Component's, Analysis by Analysis (§7a); from 0.3.0 the component counts none of its own, so nothing is compared (§16) |
 | `regions.table` | release | check | `regions.tsv`, when present or declared, is declared by the manifest's `regions` entry, has its SHA-256, parses as a region table and names only Analyses the release holds (§2, §17) |
 | `effect_consistency.evidence` | release | check | on a release with the effect-consistency columns: all five are present, and every Analysis carries an outcome (a blank is a build since #510 that stamped none); each outcome says what the build measured: `refused` fails (the Analysis's stored z contradicts its source's p-value); `passed` carries both medians and a positive row count and no reason; `skipped` names a skip reason and no measurement (§9.2, #510). A release with none of the columns is not judged |
+| `effect_consistency.hits_disagreement` | release | check, warning | an Analysis whose exact scan counts meet §9.2's significant-variant disagreement rule; the finding names the Analysis, both hit counts, both far counts and the rows scanned. It does not change the `effect_consistency` outcome (stores #643, ADR 0124) |
 | `effect_consistency.unchecked` | release | check, warning | a release whose `analyses.tsv` has none of the effect-consistency columns was built before #510: nothing in it says its Analyses' effects are on the scale they claim (§9.2) |
 | `csr.arrays` | sequence | check | `offsets`, `variant_index`, `z` and `se` are present |
 | `csr.lengths` | sequence | check | each parallel array, `eaf` included, holds one entry per association |

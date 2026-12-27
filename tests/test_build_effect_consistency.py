@@ -339,6 +339,32 @@ def test_a_release_with_some_of_the_columns_fails(ragged_store: Path):
     assert "but not effect_consistency_reason" in error
 
 
+def test_hit_disagreement_is_stamped_logged_and_a_validation_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from test_resolve_effect_consistency import _rounded_se_file
+
+    source = _rounded_se_file(tmp_path)
+    with caplog.at_level("WARNING"):
+        store = _build("ragged", tmp_path, {"rounded": source})
+
+    row = _rows(store)["rounded"]
+    assert row["effect_consistency"] == "passed", "the median outcome is unchanged"
+    assert row["effect_consistency_n_hits_z"] == "17"
+    assert row["effect_consistency_n_hits_p"] == "7"
+    assert row["effect_consistency_n_z_only_far"] == "10"
+    assert row["effect_consistency_n_p_only_far"] == "0"
+    assert row["effect_consistency_n_rows_scanned"] == "117"
+    assert row["effect_consistency_hits_disagree"] == "true"
+    assert row["se_from_p_value"] == "0"
+    assert "rounded" in caplog.text and "disagree" in caplog.text
+
+    result = validate_store(store)
+    warnings = _warned(result, "effect_consistency.hits_disagreement")
+    assert len(warnings) == 1 and "rounded" in warnings[0]
+    assert "10" in warnings[0] and "117" in warnings[0]
+
+
 # --- a resumed Hybrid build ---
 
 
