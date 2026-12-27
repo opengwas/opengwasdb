@@ -133,6 +133,13 @@ WRITER_FUNCTIONS = {
         "streams the staged copy's Variant Table, before it is a release: its steps are "
         "replacing the search indexes a Variant Axis would open (#468)"
     ),
+    ("opengwasdb/store/effect_rescale.py", "se_arrays"): (
+        "finds which arrays of the release store an SE, and each one's shape, shards and type, "
+        "to plan their rewrite; it reads no stored value (ADR 0122)"
+    ),
+    ("opengwasdb/store/effect_rescale.py", "_offsets"): (
+        "reads the Overflow's offsets in the copy it staged and is rescaling (ADR 0122)"
+    ),
 }
 
 #: Every read-mode `StoreRelease.arrays()` call outside the Store Reader and the

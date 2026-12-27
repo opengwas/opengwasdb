@@ -47,13 +47,11 @@ import json
 import logging
 import os
 import pickle
-import resource
 import shutil
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields, replace
 from datetime import UTC, datetime
-from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -97,10 +95,11 @@ from opengwasdb.readers.interface import (
     association_batches,
     reader_declaration,
 )
+from opengwasdb.store import release_edit
 from opengwasdb.store.arrays import open_group_for_write
 from opengwasdb.store.banded_pass import OpensOnce, banded_pass, grid_bands
 from opengwasdb.store.open import OpenGWASDBStore, open_store
-from opengwasdb.store.rewrite import copy_release, stamp_manifests
+from opengwasdb.store.rewrite import stamp_manifests
 from opengwasdb.store.swap import (
     ReleaseSwap,
     publish_staged,
@@ -833,59 +832,10 @@ def _carried_n(release: OpenGWASDBStore) -> list[str]:
 
 
 def refuse_stale_beside(target: Path, swap: ReleaseSwap) -> None:
-    """Refuse a sibling of ``target`` named for it (``.{name}.*``) that this command does
-    not own: another tool's staging, checkpoint or backup, which only its owner can say
-    is dead. A release lock under a parent's `.release-locks/` naming a live process
-    refuses too; one naming a dead process is ignored, and the log says so."""
-    owned = {path.name for path in swap.owned()} | {f".{target.name}.{OPERATION}.spill"}
-    stale = sorted(
-        entry.name for entry in target.parent.iterdir()
-        if entry.name.startswith(f".{target.name}.") and entry.name not in owned
+    """`release_edit.refuse_stale_beside`, the repair's own spill beside the swap's names."""
+    release_edit.refuse_stale_beside(
+        target, swap, SampleSizeRepairRefusal, also_owned=(_spill_dir(target).name,)
     )
-    if stale:
-        raise SampleSizeRepairRefusal(
-            f"beside {target} lie {', '.join(stale)}, which {OPERATION} does not own; "
-            "their owner must remove them first"
-        )
-    for lock in _release_locks(target):
-        _judge_lock(lock)
-
-
-def _release_locks(target: Path) -> list[Path]:
-    store_id = _store_id(target)
-    return [
-        parent / ".release-locks" / f"{store_id}.lock"
-        for parent in (target.parent, target.parent.parent)
-        if store_id and (parent / ".release-locks" / f"{store_id}.lock").is_file()
-    ]
-
-
-def _store_id(target: Path) -> str | None:
-    try:
-        return str(json.loads((target / "manifest.json").read_text(encoding="utf-8"))["store_id"])
-    except (OSError, KeyError, ValueError):
-        return None
-
-
-def _judge_lock(lock: Path) -> None:
-    """Refuse a release lock whose process is alive; say so where it is dead."""
-    words = lock.read_text(encoding="utf-8").replace(",", " ").split()
-    pid = int(words[1]) if len(words) > 1 and words[0] == "pid" and words[1].isdigit() else None
-    if pid is None:
-        raise SampleSizeRepairRefusal(f"{lock} names no pid; inspect it and remove it")
-    if _alive(pid):
-        raise SampleSizeRepairRefusal(f"{lock} is held by the live process {pid}")
-    log.warning("ignoring the stale release lock %s: its process %d is not running", lock, pid)
-
-
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
 
 
 # ── The build's inputs, held to what the release recorded ───────────────────────
@@ -1379,7 +1329,7 @@ def _run(
             outcomes = list(ordered_map(_repair_analysis, selected, n_workers, shared=context))
         if mode.prove_only:
             return RepairRun(str(release.path), str(swap.release), 0.0, None, outcomes,
-                             peak_rss_bytes=_peak_rss())
+                             peak_rss_bytes=release_edit.peak_rss())
         return _publish(release, swap, outcomes, context, inputs, mode, n_workers)
     finally:
         shutil.rmtree(spill_dir, ignore_errors=True)
@@ -1412,23 +1362,6 @@ def _selected(context: _Context, analyses: Sequence[str] | None) -> list[int]:
     return sorted(by_id[a] for a in analyses)
 
 
-@dataclass(frozen=True)
-class _Copied:
-    seconds: float
-    bytes_consumed: int
-
-
-def _staged_copy(release: Path, staged: Path) -> _Copied:
-    """The release copied to ``staged``, a reflink where the filesystem can: the free
-    space the copy consumed says whether it fell back to a full copy."""
-    if staged.exists():
-        raise SampleSizeRepairRefusal(f"{staged} exists; a copy is never written over another")
-    free = shutil.disk_usage(release.parent).free
-    started = time.perf_counter()
-    copy_release(release, staged)
-    return _Copied(time.perf_counter() - started, free - shutil.disk_usage(release.parent).free)
-
-
 def _publish(
     release: OpenGWASDBStore, swap: ReleaseSwap, outcomes: list[AnalysisRepair],
     context: _Context, inputs: RepairInputs, mode: _Mode, n_workers: int,
@@ -1436,12 +1369,14 @@ def _publish(
     """Stage the copy, write it on ``n_workers``, stamp it, hold it to what the repair
     writes, and swap or publish it."""
     flagged = [o.analysis_index for o in outcomes if o.flagged]
-    copied = _staged_copy(release.path, swap.staged)
+    copied = release_edit.staged_copy(release.path, swap.staged, SampleSizeRepairRefusal)
     try:
-        before = _inventory(swap.staged)
+        before = release_edit.inventory(swap.staged)
         context.sink.write(swap.staged, flagged, context.spill_dir, n_workers)
         release_id = _stamp(release, swap.staged, outcomes, context, inputs)
-        _require_only_written(swap.staged, before, context.sink.writes())
+        release_edit.require_only_written(
+            swap.staged, before, context.sink.writes(), SampleSizeRepairRefusal
+        )
     except Exception:
         shutil.rmtree(swap.staged, ignore_errors=True)
         raise
@@ -1452,50 +1387,8 @@ def _publish(
     return RepairRun(
         str(release.path), str(swap.release), 0.0, None, outcomes,
         copy={"seconds": round(copied.seconds, 3), "bytes_consumed": copied.bytes_consumed},
-        release_id=release_id, peak_rss_bytes=_peak_rss(),
+        release_id=release_id, peak_rss_bytes=release_edit.peak_rss(),
     )
-
-
-#: What a repair writes in any release, beside its sink's arrays (`SampleSizeSink.writes`):
-#: each manifest, for the plan and provenance; `analyses.tsv`, for the scopes; and the
-#: overview page that shows them.
-STAMPED = ("manifest.json", "analyses.tsv", "overview.html")
-
-
-def _inventory(store: Path) -> dict[str, tuple[int, int]]:
-    """Every file of ``store``: its path, size and modification time (ns)."""
-    found = {}
-    for path in store.rglob("*"):
-        if path.is_file():
-            stat = path.stat()
-            found[path.relative_to(store).as_posix()] = (stat.st_size, stat.st_mtime_ns)
-    return found
-
-
-def _require_only_written(
-    staged: Path, before: Mapping[str, tuple[int, int]], writes: Sequence[str]
-) -> None:
-    """Refuse a staged copy in which a file the repair does not write was added, changed
-    or removed: the repair writes N and its metadata and leaves every other byte of the
-    release as it was, so full validation is not needed (owner, 12 Dec)."""
-    after = _inventory(staged)
-    touched = sorted(
-        path for path in set(before) | set(after) if before.get(path) != after.get(path)
-    )
-    allowed = (*STAMPED, *writes)
-    stray = [path for path in touched if not any(fnmatch(path, pattern) for pattern in allowed)]
-    if stray:
-        raise SampleSizeRepairRefusal(
-            f"{staged}: the repair changed {len(stray)} file(s) it does not write "
-            f"({', '.join(stray)}); nothing was swapped"
-        )
-
-
-def _peak_rss() -> int:
-    """The largest resident set of this process or any child it waited for, in bytes."""
-    own = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    children = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return int(max(own, children)) * 1024
 
 
 def _stamp(

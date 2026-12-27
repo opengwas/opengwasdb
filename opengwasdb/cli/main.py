@@ -3230,6 +3230,50 @@ def repair_sample_sizes_command(
     typer.echo(json.dumps(run.as_dict(), sort_keys=True))
 
 
+_RESCALE_PATH = Annotated[Path, typer.Argument(help="The Store Release to correct.")]
+_RESCALE_TABLE = Annotated[
+    Path,
+    typer.Argument(
+        help="The reviewed TSV: analysis_id, basis (undo_sd, linear_0_1 or label_only), "
+        "stored_effect_scale, n_cases, n_controls, source, reason."
+    ),
+]
+_RESCALE_INTO = Annotated[
+    Path | None,
+    typer.Option("--into", help="Write the corrected copy to this new path, and swap nothing."),
+]
+_RESCALE_PLAN = Annotated[
+    bool,
+    typer.Option("--plan", help="Print every factor and SE array; write nothing."),
+]
+_RESCALE_WORKERS = Annotated[
+    int, typer.Option("--n-workers", min=1, help="How many SE shards are rescaled at once.")
+]
+
+
+@app.command("rescale-effects")
+def rescale_effects_command(
+    store_path: _RESCALE_PATH,
+    table: _RESCALE_TABLE,
+    into: _RESCALE_INTO = None,
+    plan: _RESCALE_PLAN = False,
+    n_workers: _RESCALE_WORKERS = 1,
+) -> None:
+    """Put the Analyses TABLE names on their true Stored Effect Scale without a rebuild
+    (ADR 0122, spec §21.4): multiply each one's stored SE, wherever the release holds it, by
+    the factor its basis gives, correct its scale columns, and swap the staged copy in.
+    Beta follows, being z times SE; Z, P, EAF and N do not change. Prints, as JSON, each
+    Analysis's factor and the cells rescaled per array."""
+    from opengwasdb.store.effect_rescale import EffectRescaleRefusal, rescale_effects
+
+    try:
+        run = rescale_effects(store_path, table, into=into, n_workers=n_workers, plan_only=plan)
+    except EffectRescaleRefusal as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(run.as_dict(), sort_keys=True))
+
+
 _CONVERT_LEGACY_OPTION = typer.Option(
     False,
     "--convert-legacy",

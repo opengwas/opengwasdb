@@ -58,6 +58,7 @@ from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_re
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N
 from opengwasdb.model.info_score_policy import InfoScoreState
 from opengwasdb.model.maf_policy import MafState
+from opengwasdb.store import effect_rescale
 from opengwasdb.store.arrays import (
     R2_PRED,
     SE_EXACT,
@@ -965,6 +966,9 @@ SPARSE_RECORDS: tuple[tuple[str, ...], ...] = (
     # `repair-sample-sizes`' line per Analysis it repaired in place (#585): true of a kept
     # Analysis still; an added one was built with its N, so it holds none (#579).
     ("sample_size_repair", "analyses"),
+    # `rescale-effects`' line per Analysis it corrected in place (ADR 0122): true of a kept
+    # Analysis still; an added one was built on its own scale, so it holds none.
+    (effect_rescale.RECORD, "analyses"),
 )
 
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
@@ -1459,6 +1463,19 @@ def _repair_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
         yield from (f"provenance {REPAIR} {fault}" for fault in record_faults(value))
 
 
+def _rescale_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """SOURCE's root `effect_rescale`, held to its writer (`effect_rescale.record_faults`);
+    an Increment's, or one on a Dense Component, refused, as a repair's is."""
+    record = effect_rescale.RECORD
+    if check.side.name == INCREMENT:
+        yield (f"provenance {record}: an Increment is built on its true scale, and a rescale "
+               "record there describes no Analysis a splice adds")
+    elif check.manifest.dense:
+        yield f"provenance {record} is written on the root manifest only"
+    else:
+        yield from (f"provenance {record} {fault}" for fault in effect_rescale.record_faults(value))
+
+
 #: What each registered path's writer writes, by its check.
 _REGISTERED: Mapping[tuple[str, ...], Callable[[Any, _At, _Check], Iterator[str]]] = {
     **{path: _keyed_faults for path in _KNOWN},
@@ -1467,6 +1484,7 @@ _REGISTERED: Mapping[tuple[str, ...], Callable[[Any, _At, _Check], Iterator[str]
     ("completion", SE_OUT_OF_RANGE): _left_out_faults,
     ("completion", CROSSOVER_OVERWRITTEN): _crossover_faults,
     (REPAIR,): _repair_faults,
+    (effect_rescale.RECORD,): _rescale_faults,
 }
 assert set(INDEXED_RECORDS) <= set(_REGISTERED), "every indexed record has its writer's check"
 
