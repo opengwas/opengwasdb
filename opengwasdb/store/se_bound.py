@@ -48,10 +48,8 @@ __all__ = ["largest_decodable"]
 _CODE_MAX = int(np.iinfo(np.int8).max)
 _LOG_HALF = math.log(0.5)
 #: The frequencies a `float16` plane can hold in (0, 1) nearest its ends.
-_FLOAT16_ENDS = np.asarray(
-    [np.finfo(np.float16).smallest_subnormal, np.nextafter(np.float16(1), np.float16(0))],
-    dtype=np.float32,
-)
+_HALF = np.finfo(np.float16)
+_FLOAT16_ENDS = np.asarray([_HALF.smallest_subnormal, 1 - _HALF.epsneg], dtype=np.float32)
 _FREQUENCY_LEAVES = (EAF_BASELINE, EAF_REFERENCE, EAF_EXCEPTION_VALUE)
 
 
