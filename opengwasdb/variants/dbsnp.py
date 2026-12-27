@@ -81,6 +81,8 @@ from ogquery.cpra import (
 from ogquery.genome import ByteGenome
 from ogquery.identity import VALID_BASES, chromosome_rank
 
+from opengwasdb.build.ordered_pool import fork_pool
+
 #: dbSNP's RefSeq accessions for GRCh38's 25 primary contigs, and their CPRA labels.
 #: Every other contig (patches, alts, unplaced scaffolds) names no CPRA and is dropped.
 PRIMARY_ACCESSIONS: Final[dict[str, str]] = {
@@ -1623,7 +1625,7 @@ def derive_dbsnp_rsids(
     partial = output.parent / f".{output.name}.partial-{os.getpid()}"
     partial.mkdir(parents=True)
     jobs = _contig_jobs(vcf, byte_genome, partial / "parts")
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    with fork_pool(workers) as pool:
         checks = [pool.submit(file_checksums, p) for p in (vcf, index, merged_json)]
         merges = pool.submit(_merge_job, merged_json)
         excluded = pool.submit(count_excluded_records, vcf)
@@ -1632,7 +1634,7 @@ def derive_dbsnp_rsids(
         merged, current, merge_tally = merges.result()
         excluded_counts = excluded.result()
     provenance = _finish(partial, jobs, contigs, merged, current, merge_tally)
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    with fork_pool(workers) as pool:
         outputs = _output_checksums(pool, partial)
     provenance.update(
         {

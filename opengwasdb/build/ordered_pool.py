@@ -41,7 +41,9 @@ process killed outright (SIGTERM, SIGKILL) takes its workers with it (`fork_pool
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import logging
+import mmap
 import multiprocessing
 import os
 import pickle
@@ -111,12 +113,45 @@ def fork_pool(n_workers: int, *, keep_freed: bool = False) -> ProcessPoolExecuto
         initializer=_start_worker, initargs=(os.getpid(), keep_freed),
     )
     try:
+        _fit_workers_to_exit_pipe(pool)
         # The first submit forks them all (the fork start method); this one, on this thread.
         pool.submit(int).result()
     except BaseException:
         pool.shutdown(wait=True, cancel_futures=True)
         raise
     return pool
+
+
+#: What `_process_worker` puts on the result queue as a worker exits: its pid, pickled, and
+#: the 4-byte length `SimpleQueue` frames it with. Sized for the largest pid Linux allows.
+_EXIT_MESSAGE_BYTES = len(multiprocessing.reduction.ForkingPickler.dumps(2**31 - 1)) + 4
+_F_GETPIPE_SZ = getattr(fcntl, "F_GETPIPE_SZ", 1032)
+
+
+def _fit_workers_to_exit_pipe(pool: ProcessPoolExecutor) -> None:
+    """Keep ``pool``'s worker count to what its result pipe holds of exit messages.
+
+    As each worker exits it writes its pid to the result queue, and the parent's manager
+    thread, joining the workers, no longer reads it. A pipe normally holds 64 KiB; past
+    a user's ``pipe-user-pages-soft`` the kernel gives new ones one page, which 196
+    workers' messages overfill: the 196th blocks in its write for good and the join never
+    ends (27 Dec 2026, 224 workers, 35 minutes). Raising the pipe's size is refused for an
+    unprivileged user in that state, so the count is cut instead, and a warning says so.
+    Results in flight cannot take the room: the manager reads every result of submitted
+    work before it joins. Read before the first submit, which forks the workers."""
+    # Read directly: a Python that renames these raises here, and the tests see it, rather
+    # than the hang coming back unseen.
+    reader = pool._result_queue._reader  # type: ignore[attr-defined]
+    # Linux appends a message to a page whole or starts a new one, so a page's tail goes
+    # unused: the count is the whole messages a page holds, times the pages.
+    pages = fcntl.fcntl(reader.fileno(), _F_GETPIPE_SZ) // mmap.PAGESIZE
+    capacity = pages * (mmap.PAGESIZE // _EXIT_MESSAGE_BYTES)
+    wanted = pool._max_workers  # type: ignore[attr-defined]
+    if capacity < wanted:
+        log.warning("The result pipe of this pool holds the exit messages of %d workers, not "
+                    "the %d asked for (the kernel gives a user's new pipes one page past its "
+                    "pipe-user-pages-soft): running %d", capacity, wanted, max(capacity, 1))
+        pool._max_workers = max(capacity, 1)  # type: ignore[attr-defined]
 
 
 class _SettlingPool(ProcessPoolExecutor):
