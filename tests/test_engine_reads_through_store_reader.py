@@ -133,7 +133,7 @@ WRITER_FUNCTIONS = {
         "streams the staged copy's Variant Table, before it is a release: its steps are "
         "replacing the search indexes a Variant Axis would open (#468)"
     ),
-    ("opengwasdb/store/effect_rescale.py", "se_arrays"): (
+    ("opengwasdb/store/effect_rescale.py", "_group_arrays"): (
         "finds which arrays of the release store an SE, and each one's shape, shards and type, "
         "to plan their rewrite; it reads no stored value (ADR 0122)"
     ),
@@ -155,6 +155,11 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/layouts/dense/rho.py", "_open_grid"),
         ("opengwasdb/layouts/dense/rho.py", "_RhoBand._open"),
         ("opengwasdb/layouts/dense/rho.py", "_thinned_statistics"),
+        ("opengwasdb/store/implied_sd.py", "_Window._open"),
+        ("opengwasdb/store/implied_sd.py", "measure_implied_sds"),
+        ("opengwasdb/store/se_bound.py", "_Reduce.group"),
+        ("opengwasdb/store/se_bound.py", "_largest"),
+        ("opengwasdb/store/se_bound.py", "_sources"),
         ("opengwasdb/store/largest_sample_size.py", "grid_largest_sample_sizes"),
         ("opengwasdb/store/legacy_conversion.py", "_grid"),
         ("opengwasdb/store/legacy_conversion.py", "_rounded_se"),
