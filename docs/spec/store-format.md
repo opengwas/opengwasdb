@@ -2822,7 +2822,8 @@ one another, by construction, so a check of them would read `passed` whatever th
 study's effect direction. It records `unverified`, with no `r` and an `n` of 0, and
 its provenance record carries `eaf_source: "reference_panel"` and a note that says
 why. It joins no consensus and does not count towards the three a consensus needs,
-and since nobody failed to verify it, it does not make a build with a reference
+nor does a variant only it holds take a place in the sample another Analysis is
+checked over, and since nobody failed to verify it, it does not make a build with a reference
 need `allow_unverified`. Validation reports it apart from an Analysis whose own
 frequencies could not be verified (`eaf_orientation.panel_frequencies`, §20.0), and
 refuses a `passed` beside it (`analyses.eaf_source`). An Increment's check against
@@ -2835,7 +2836,9 @@ Analysis's evidence in `manifest.json`'s `provenance.eaf_orientation`.
 Validation checks the recorded evidence rather than the panel, since a Store
 Release must stay interpretable after the panel it was built against has moved;
 re-deriving the answer from the store's arrays is a separate audit that takes a
-panel as input.
+panel as input. That audit (`audit-eaf-orientation`) does not read an Analysis whose
+`eaf_source` is `reference_panel`: it reports it `unverified`, marked as the panel's,
+and lists it under `panel_frequencies`.
 
 A correlation is deliberately used in preference to any threshold on the *size*
 of the difference: a bottlenecked cohort's frequencies legitimately differ from

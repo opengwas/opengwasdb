@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import csv
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1120,7 +1120,11 @@ def _verify_eaf_orientation(
     sampled `wanted_sites`, so the check compares what the store will read
     back, over the sites the report records.
     """
-    eaf_sites = select_sites(alid_variant.keys())
+    panel = {
+        a.analysis_id for a in analytes
+        if a.metadata.eaf_source == EafSource.REFERENCE_PANEL.value
+    }
+    eaf_sites = select_sites(_checked_variants(analytes, per_analysis, alid_variant, panel))
     wanted_sites = set(eaf_sites)
     reference = (
         None
@@ -1139,13 +1143,27 @@ def _verify_eaf_orientation(
         },
         reference=reference,
         n_sites=len(eaf_sites),
-        panel_frequencies={
-            a.analysis_id for a in analytes
-            if a.metadata.eaf_source == EafSource.REFERENCE_PANEL.value
-        },
+        panel_frequencies=panel,
     )
     enforce_eaf_orientation(report, allow_unverified=allow_unverified_eaf)
     return report
+
+
+def _checked_variants(
+    analytes: list[AnalyteInput],
+    per_analysis: list[list[_Assoc]],
+    alid_variant: dict[str, CanonicalVariant],
+    panel: set[str],
+) -> Iterable[str]:
+    """The variants the orientation sample is drawn from: those of the Analyses the check
+    reads. A variant only a panel Analysis holds would take a place in the sample that no
+    checked Analysis can use (ADR 0123)."""
+    if not panel:
+        return alid_variant.keys()
+    return {
+        r.alid for a, recs in zip(analytes, per_analysis, strict=True)
+        if a.analysis_id not in panel for r in recs
+    }
 
 
 def _build_variant_axis(

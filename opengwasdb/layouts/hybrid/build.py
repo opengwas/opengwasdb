@@ -4421,6 +4421,7 @@ def _report_payload(report: EafOrientationReport) -> dict[str, Any]:
                 "r": repr(float(item.r)),
                 "stores_eaf": bool(item.stores_eaf),
                 "note": item.note,
+                "panel_frequencies": bool(item.panel_frequencies),
             }
             for item in report.evidence
         ],
@@ -4439,6 +4440,8 @@ def _report_from_payload(payload: Mapping[str, Any]) -> EafOrientationReport:
                 r=float(item["r"]),
                 note=item["note"],
                 stores_eaf=bool(item["stores_eaf"]),
+                # A checkpoint written before ADR 0123 marked no Analysis.
+                panel_frequencies=bool(item.get("panel_frequencies", False)),
             )
             for item in payload["evidence"]
         ),

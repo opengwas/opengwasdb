@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -37,7 +37,7 @@ from opengwasdb.build.eaf_orientation import (
     select_rows,
     site_hash,
 )
-from opengwasdb.model.enums import EafOrientationOutcome, EafScope
+from opengwasdb.model.enums import EafOrientationOutcome, EafScope, EafSource
 from opengwasdb.query import query_store
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import read_analyses
@@ -95,6 +95,36 @@ def _alids_at(store_path: Path, rows: set[int]) -> dict[int, str]:
         }
 
 
+def _sampled(
+    path: Path, analysis_ids: list[str], panel: set[str], n_sites: int
+) -> dict[str, dict[int, float]]:
+    """`{analysis_id: {variant_index: eaf}}`, each Analysis's own sample: a panel
+    Analysis's is empty, as it is not read (ADR 0123)."""
+    hashes = _axis_hashes(path)
+    query = query_store(path)
+    sampled: dict[str, dict[int, float]] = {}
+    for analysis_id in analysis_ids:
+        if analysis_id in panel:
+            sampled[analysis_id] = {}
+            continue
+        result = query.analysis(analysis_id, observed_only=True)
+        rows = np.asarray(result["variant_index"], dtype=np.int64)
+        eaf = np.asarray(result["eaf"], dtype=np.float64)
+        finite = np.isfinite(eaf)
+        chosen = select_rows(hashes, rows[finite], k=n_sites)
+        by_row = dict(zip(rows[finite].tolist(), eaf[finite].tolist(), strict=True))
+        sampled[analysis_id] = {int(row): by_row[row] for row in chosen.tolist()}
+    return sampled
+
+
+def _panel_ones_store_eaf(report: EafOrientationReport) -> EafOrientationReport:
+    """Each audited Analysis stores frequencies (`eaf_scope = association`), panel ones
+    included, though theirs were not read."""
+    return replace(report, evidence=tuple(
+        replace(e, stores_eaf=True) if e.panel_frequencies else e for e in report.evidence
+    ))
+
+
 def audit_eaf_orientation(
     store_path: str | Path,
     reference_path: str | Path,
@@ -109,6 +139,11 @@ def audit_eaf_orientation(
     Only Analyses whose `eaf_scope` is `association` are audited: one that
     stores no frequency has no orientation, and reporting `unverified` for it
     would bury the Analyses that genuinely could not be checked.
+
+    An Analysis whose `eaf_source` says its frequencies are the LD panel's is not read:
+    they agree with any panel of its ancestry by construction, so a correlation would
+    pass whatever its effect direction. It is reported `unverified`, marked apart from
+    one whose own frequencies could not be verified (ADR 0123).
     """
     path = Path(store_path)
     store = open_store(path)
@@ -118,6 +153,10 @@ def audit_eaf_orientation(
         for row in table.rows
         if row.get("eaf_scope", "") == EafScope.ASSOCIATION.value
     ]
+    panel = {
+        row["analysis_id"] for row in table.rows
+        if row.get("eaf_source", "") == EafSource.REFERENCE_PANEL.value
+    }
     if not analysis_ids:
         log.warning("No analysis in %s stores per-association EAF; nothing to audit", path)
 
@@ -125,18 +164,7 @@ def audit_eaf_orientation(
     # the same rule the builders apply, and for the same reason: an Analysis
     # covering a fraction of a percent of the axis would barely appear in a
     # sample of the axis.
-    hashes = _axis_hashes(path)
-    query = query_store(path)
-    sampled: dict[str, dict[int, float]] = {}
-    for analysis_id in analysis_ids:
-        result = query.analysis(analysis_id, observed_only=True)
-        rows = np.asarray(result["variant_index"], dtype=np.int64)
-        eaf = np.asarray(result["eaf"], dtype=np.float64)
-        finite = np.isfinite(eaf)
-        chosen = select_rows(hashes, rows[finite], k=n_sites)
-        by_row = dict(zip(rows[finite].tolist(), eaf[finite].tolist(), strict=True))
-        sampled[analysis_id] = {int(row): by_row[row] for row in chosen.tolist()}
-
+    sampled = _sampled(path, analysis_ids, panel, n_sites)
     alid_by_row = _alids_at(path, {row for s in sampled.values() for row in s})
     observations = {
         analysis_id: {alid_by_row[row]: value for row, value in rows.items()}
@@ -151,7 +179,9 @@ def audit_eaf_orientation(
         n_sites=len(sites),
         min_overlap=min_overlap,
         min_variance=min_variance,
+        panel_frequencies=panel,
     )
+    report = _panel_ones_store_eaf(report)
 
     recorded = {
         row["analysis_id"]: row.get("eaf_orientation", "")

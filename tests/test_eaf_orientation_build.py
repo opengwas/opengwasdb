@@ -21,6 +21,7 @@ import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
+import numpy as np
 import pytest
 from eaf_fixtures import (
     dense_manifest,
@@ -29,8 +30,10 @@ from eaf_fixtures import (
     reference_table,
     write_ssf,
 )
+from typer.testing import CliRunner
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
+from opengwasdb.cli.main import app
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.model.analyses import read_analyses, write_analyses
@@ -286,6 +289,38 @@ def test_a_build_does_not_verify_frequencies_that_are_the_panels(
     assert validate_store(store).ok
 
 
+@pytest.mark.parametrize("builder", _BUILDERS)
+def test_an_analysis_is_checked_alike_whatever_panel_analyses_are_beside_it(
+    tmp_path, builder
+):
+    """A panel Analysis takes no part in the check, so it must not take part in choosing
+    the variants another Analysis is checked over: 40,000 variants only the panel
+    Analyses hold once cut a Ragged build's ordinary Analysis from 900 to 427 sampled
+    variants, under the 500 a reference needs. 25,000 are enough to move it from 900:
+    more than the 20,000-site sample less its 900."""
+    own_freqs = frequencies(seed=44)
+    rng = np.random.default_rng(45)
+    panel_freqs = {f"2:{100_000 + i * 41}:A:G": float(f)
+                   for i, f in enumerate(rng.uniform(0.025, 0.975, size=25_000))}
+    every = {**own_freqs, **panel_freqs}
+    reference = reference_table(tmp_path / "reference.tsv", every)
+    filtered = tmp_path / "filtered"
+    filtered.mkdir()
+    own = {_OWN: write_ssf(filtered / "own.tsv.gz", own_freqs, flipped=False, seed=25)}
+    alone = _evidence(_build_with(builder, tmp_path, every, own, None, reference, "alone"))
+    assert (alone[_OWN]["outcome"], alone[_OWN]["n_overlap"]) == ("passed", len(own_freqs)), (
+        "fixture: alone, the ordinary Analysis is checked over every one of its variants")
+    panel = {a: write_ssf(filtered / f"{a}.tsv.gz", panel_freqs, flipped=False, seed=i)
+             for i, a in enumerate(_PANEL)}
+
+    beside = _evidence(_build_with(
+        builder, tmp_path, every, {**own, **panel}, _PANEL_SOURCE, reference, "beside"))
+
+    assert {k: beside[_OWN][k] for k in ("outcome", "n_overlap", "r")} == {
+        k: alone[_OWN][k] for k in ("outcome", "n_overlap", "r")}
+    assert {beside[a]["outcome"] for a in _PANEL} == {"unverified"}
+
+
 def _marked_store(root: Path) -> Path:
     freqs = frequencies(seed=3)
     reference = reference_table(root / "reference.tsv", freqs)
@@ -353,6 +388,29 @@ def test_validation_accepts_what_a_panel_analysis_may_record(tmp_path, _marked_s
     # Reported apart from an Analysis whose own frequencies could not be verified.
     assert not result.of("eaf_orientation.unverified")
     assert len(result.of("eaf_orientation.panel_frequencies")) == len(_PANEL)
+
+
+def test_an_audit_does_not_check_frequencies_that_are_the_panels(_marked_seed):
+    """`audit-eaf-orientation` correlates against a panel too, so a panel Analysis's
+    frequencies would pass it whatever its effect direction (ADR 0123)."""
+    store = _marked_seed
+    assert {a: r["eaf_orientation"] for a, r in _rows(store).items()} == {
+        _OWN: "passed", **dict.fromkeys(_PANEL, "unverified")}, "fixture: as built"
+
+    audit = audit_eaf_orientation(store, store.parent / "reference.tsv")
+
+    by_id = {e.analysis_id: e for e in audit.report.evidence}
+    assert by_id[_OWN].outcome is EafOrientationOutcome.PASSED
+    assert {a: (by_id[a].outcome, by_id[a].panel_frequencies, by_id[a].n_overlap)
+            for a in _PANEL} == dict.fromkeys(
+        _PANEL, (EafOrientationOutcome.UNVERIFIED, True, 0))
+    assert audit.report.unverified == ()
+    assert audit.ok
+    reference = str(store.parent / "reference.tsv")
+    printed = CliRunner().invoke(
+        app, ["audit-eaf-orientation", str(store), "--eaf-reference", reference])
+    assert printed.exit_code == 0, printed.output
+    assert json.loads(printed.output)["panel_frequencies"] == list(_PANEL)
 
 
 def test_validation_refuses_an_eaf_source_outside_its_vocabulary(tmp_path, _marked_seed):

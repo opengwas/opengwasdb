@@ -1002,7 +1002,8 @@ def audit_eaf_orientation_command(
     second reference rather than taken on trust (issue #115).
 
     Exits non-zero when an Analysis correlates negatively, or when the audit
-    does not reproduce what the store recorded.
+    does not reproduce what the store recorded. An Analysis whose frequencies are the
+    LD panel's is not checked, and is listed under `panel_frequencies` (ADR 0123).
     """
     from opengwasdb.validation.eaf_audit import audit_eaf_orientation
 
@@ -1018,6 +1019,7 @@ def audit_eaf_orientation_command(
                 "store_path": str(store_path),
                 "recorded": result.recorded,
                 "disagreements": list(result.disagreements),
+                "panel_frequencies": [e.analysis_id for e in result.report.panel_frequencies],
                 **result.report.provenance(),
             },
             indent=2,
