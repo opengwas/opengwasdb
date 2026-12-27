@@ -1159,7 +1159,7 @@ def _verify_eaf_orientation(
     sampled `wanted_sites`, so the check compares what the store will read
     back, over the sites the report records. A variant only panel Analyses reach
     (``panel_only``) is left out of the sample: no checked Analysis could use its place
-    (ADR 0123).
+    (ADR 0123). A panel Analysis's records are not visited at all: it is never checked.
     """
     panel = {
         a.analysis_id for a in analytes
@@ -1176,18 +1176,34 @@ def _verify_eaf_orientation(
         )
     )
     report = check_eaf_orientation(
-        {
-            a.analysis_id: {
-                r.alid: r.eaf for r in recs if r.eaf is not None and r.alid in wanted_sites
-            }
-            for a, recs in zip(analytes, per_analysis, strict=True)
-        },
+        _orientation_observations(analytes, per_analysis, panel, wanted_sites),
         reference=reference,
         n_sites=len(eaf_sites),
         panel_frequencies=panel,
+        # The panel gives each row it admits a frequency, so one with rows stores one.
+        panel_stores={
+            a.analysis_id for a, recs in zip(analytes, per_analysis, strict=True)
+            if a.analysis_id in panel and recs
+        },
     )
     enforce_eaf_orientation(report, allow_unverified=allow_unverified_eaf)
     return report
+
+
+def _orientation_observations(
+    analytes: list[AnalyteInput],
+    per_analysis: list[list[_Assoc]],
+    panel: set[str],
+    wanted_sites: set[str],
+) -> dict[str, dict[str, float]]:
+    """Each checked Analysis's A1-oriented EAF at the sampled sites; a panel Analysis's
+    records are not visited."""
+    return {
+        a.analysis_id: {} if a.analysis_id in panel else {
+            r.alid: r.eaf for r in recs if r.eaf is not None and r.alid in wanted_sites
+        }
+        for a, recs in zip(analytes, per_analysis, strict=True)
+    }
 
 
 def _sample_sites(alid_variant: dict[str, CanonicalVariant], panel_only: set[str]) -> list[str]:

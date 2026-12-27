@@ -78,7 +78,12 @@ so it took the panel's frequencies for the study's:
    rule it uses with none: over the variants admitted rows reach, before deduplication
    drops a conflicting pair. A build with no panel Analysis samples what it did before, and
    a mixed one makes no second pass over its records. `audit-eaf-orientation` reports it apart, as not
-   checked. A resumed Hybrid build keeps the marker its checkpoint recorded.
+   checked. A resumed Hybrid build keeps the marker its checkpoint recorded. A Ragged build
+   does not visit a panel Analysis's records to orient them, and takes it as storing a
+   frequency when it has admitted rows. An Analysis added to a Hybrid is checked against
+   SOURCE's EAF Baselines, which can include panel frequencies. That is sound: the added
+   study's own frequencies are compared with a reference, as a reference-panel check
+   does. The circular case, a panel Analysis checked against a panel, is never checked.
 10. **Two meanings stay apart.** `provenance.eaf_orientation.method = reference_panel` says
    what a whole build's check compared against (an Increment's pin, ADR 0112 §3).
    `eaf_source = reference_panel` says whose one Analysis's frequencies are.

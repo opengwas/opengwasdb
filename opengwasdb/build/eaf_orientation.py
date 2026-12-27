@@ -868,6 +868,7 @@ def check_eaf_orientation(
     min_overlap: int = DEFAULT_MIN_OVERLAP,
     min_variance: float = DEFAULT_MIN_VARIANCE,
     panel_frequencies: Collection[str] = (),
+    panel_stores: Collection[str] | None = None,
 ) -> EafOrientationReport:
     """Correlate each Analysis's A1-oriented EAF against the best baseline there is.
 
@@ -885,7 +886,9 @@ def check_eaf_orientation(
     (`eaf_source = reference_panel`, ADR 0123). Each is `unverified`, against a
     reference or not, and is left out of the consensus and of the count a consensus
     needs: the panel's frequencies agree with any panel of their ancestry, and with
-    each other, whatever the study's effect direction.
+    each other, whatever the study's effect direction. A caller that need not collect
+    their observations names those that store a frequency in ``panel_stores`` (default:
+    those with an observation).
     """
     panel = frozenset(panel_frequencies) & observations.keys()
     if panel:
@@ -896,7 +899,8 @@ def check_eaf_orientation(
         )
         checked = {e.analysis_id: e for e in report.evidence}
         evidence = tuple(
-            _panel_evidence(a, stores_eaf=bool(o)) if a in panel else checked[a]
+            _panel_evidence(a, stores_eaf=bool(o) if panel_stores is None else a in panel_stores)
+            if a in panel else checked[a]
             for a, o in observations.items()
         )
         return replace(report, evidence=evidence)
