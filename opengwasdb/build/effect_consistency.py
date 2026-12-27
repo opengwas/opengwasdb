@@ -222,6 +222,9 @@ class EffectConsistency:
     hits_disagree: bool = False
     #: Fraction of scanned usable rows whose SE came from P; None means not measured.
     se_from_p_value: float | None = None
+    #: False for evidence a checkpoint recorded before these counts existed: the counts
+    #: above are then not measured, and every column built from them stays blank.
+    scan_measured: bool = True
 
 
 def check_sample_bound(evidence_sample: int, policy: EffectConsistencyPolicy) -> None:
@@ -508,7 +511,7 @@ class ConsistencyEvidence:
             "n_rows_scanned": "", "hits_disagree": "",
         }
         fraction = ""
-        if m is not None:
+        if m is not None and m.scan_measured:
             scanned = {
                 "n_hits_z": str(m.n_hits_z),
                 "n_hits_p": str(m.n_hits_p),
@@ -532,11 +535,14 @@ class ConsistencyEvidence:
         # On use: the Resolution Record's writer imports this module.
         from opengwasdb.build.resolve_manifest import effect_consistency_to_dict
 
+        measured = effect_consistency_to_dict(self.measured)
+        if measured is not None and self.measured is not None and not self.measured.scan_measured:
+            measured = {k: v for k, v in measured.items() if k not in _SCAN_KEYS}
         return {
             "analysis_id": self.analysis_id,
             "outcome": self.outcome.value,
             "reason": self.reason,
-            "measured": effect_consistency_to_dict(self.measured),
+            "measured": measured,
         }
 
     @classmethod
@@ -551,13 +557,7 @@ class ConsistencyEvidence:
             skip_reason=None if m["skip_reason"] is None else ConsistencySkip(m["skip_reason"]),
             refused=bool(m["refused"]),
             refused_by=m["refused_by"],
-            n_hits_z=int(m["n_hits_z"]),
-            n_hits_p=int(m["n_hits_p"]),
-            n_z_only_far=int(m["n_z_only_far"]),
-            n_p_only_far=int(m["n_p_only_far"]),
-            n_rows_scanned=int(m["n_rows_scanned"]),
-            hits_disagree=bool(m["hits_disagree"]),
-            se_from_p_value=m["se_from_p_value"],
+            **_scan_from_payload(m),
         )
         return cls(
             str(payload["analysis_id"]),
@@ -565,6 +565,29 @@ class ConsistencyEvidence:
             str(payload["reason"]),
             measured,
         )
+
+
+_SCAN_KEYS = (
+    "n_hits_z", "n_hits_p", "n_z_only_far", "n_p_only_far",
+    "n_rows_scanned", "hits_disagree", "se_from_p_value",
+)
+
+
+def _scan_from_payload(m: Mapping[str, Any]) -> dict[str, Any]:
+    """The scan fields of a recorded measurement. A checkpoint written before they
+    existed has none of them: they are not measured, never 0 or false, and the study
+    files are not read again (they may have changed since that run)."""
+    if not any(key in m for key in _SCAN_KEYS):
+        return {"scan_measured": False}
+    return {
+        "n_hits_z": int(m["n_hits_z"]),
+        "n_hits_p": int(m["n_hits_p"]),
+        "n_z_only_far": int(m["n_z_only_far"]),
+        "n_p_only_far": int(m["n_p_only_far"]),
+        "n_rows_scanned": int(m["n_rows_scanned"]),
+        "hits_disagree": bool(m["hits_disagree"]),
+        "se_from_p_value": m["se_from_p_value"],
+    }
 
 
 @dataclass(frozen=True)
@@ -587,11 +610,6 @@ class EffectConsistencyReport:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> EffectConsistencyReport:
-        if payload.get("rules") != EFFECT_CONSISTENCY_RULES:
-            raise ValueError(
-                f"effect-consistency evidence is {payload.get('rules', 'unversioned')!r}, "
-                f"not {EFFECT_CONSISTENCY_RULES!r}: measure it again"
-            )
         return cls(tuple(ConsistencyEvidence.from_payload(item) for item in payload["analyses"]))
 
 

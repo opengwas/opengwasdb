@@ -46,9 +46,11 @@ variants have about 10% median error, which matters for a Mendelian randomisatio
 The columns are additive, so `format_version` does not move. `EFFECT_CONSISTENCY_RULES`
 becomes `effect_consistency/2`. A splice takes the union of these optional columns, leaving
 unmeasured rows blank; both answer proofs treat an absent column as blank while comparing
-every recorded value. Cached checkpoint evidence records the rule version, and a resume
-refreshes an older report through the bounded scan rather than filling missing measurements
-with zeros. Format 0.4.0 Increment pins do not include `build_rules`; the older ALID pin
+every recorded value. Cached checkpoint evidence records the rule version. A resume of a
+checkpoint written before these columns existed keeps its recorded verdict (outcome, reason,
+medians) and leaves all seven columns blank: it does not scan the study files again, because
+a file replaced since would give evidence about rows the Store does not hold. Blank means not
+measured, never 0 or `false`; validation accepts it, neither warning nor recording a pass. Format 0.4.0 Increment pins do not include `build_rules`; the older ALID pin
 retains ADR 0112's equality rule.
 
 ## Real-source check

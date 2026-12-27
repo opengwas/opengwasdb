@@ -2913,6 +2913,9 @@ does an unflagged whole-file scan certify an Analysis: 12 of the 19 known-faulty
 measured for ADR 0124 were unflagged, including GCST90295950 with 589 far disagreements
 among 24,185 beta/SE hits. The flag selects cases for review; it does not prove the others
 right.
+A Hybrid resumed from a checkpoint written before these columns existed keeps that
+checkpoint's recorded verdict and leaves all seven blank (not measured, not a pass); the study
+files are not scanned again.
 `se_from_p_value` is the fraction of those rows whose SE was derived from P. Blank means
 not measured. Z and P remain the source's own on those rows, but their null-variant SEs are
 noisy (about 10% median error), which matters when the Analysis is a Mendelian

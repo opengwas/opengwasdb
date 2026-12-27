@@ -61,7 +61,6 @@ from opengwasdb.build.eaf_orientation import (
     verify_eaf_orientation,
 )
 from opengwasdb.build.effect_consistency import (
-    EFFECT_CONSISTENCY_RULES,
     ConsistencySource,
     EffectConsistencyReport,
     apply_build_evidence,
@@ -4008,12 +4007,12 @@ def _resumed_consistency(
     """The effect-consistency report the first run recorded before it prepared
     anything. A checkpoint written before builds ran the check (#510) records
     none: the check reads only the sources, so it is measured again, and recorded,
-    rather than the resume failing on a file that run never wrote."""
+    rather than the resume failing on a file that run never wrote. A report recorded
+    before the scan counts existed keeps its verdict and leaves them blank: the study
+    files are not read again, for they may have changed since (ADR 0124)."""
     path = state.path / EFFECT_CONSISTENCY
     if path.exists():
-        payload = read_json(path)
-        if payload.get("rules") == EFFECT_CONSISTENCY_RULES:
-            return EffectConsistencyReport.from_payload(payload)
+        return EffectConsistencyReport.from_payload(read_json(path))
     consistency = _verify_effect_consistency(manifest_rows, policies, n_workers)
     write_json(path, consistency.payload())
     return consistency
