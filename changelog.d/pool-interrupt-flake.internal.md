@@ -1,0 +1,1 @@
+The ordered-pool interrupt test no longer parks its child in `signal.pause()`, where an interrupt delivered just before the call was lost and the test timed out; the pool's handling of Ctrl-C was not at fault.

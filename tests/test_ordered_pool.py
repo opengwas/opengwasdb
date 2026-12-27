@@ -449,7 +449,14 @@ def _settling(report: int, go: int, start: str, monkeypatch: pytest.MonkeyPatch)
                 assert next(results) == 0
                 say("taking")
                 if start == "interrupted":
-                    signal.pause()
+                    # Not `signal.pause()`: a SIGINT delivered between the interpreter's
+                    # last check for signals and the call is lost, and it sleeps for ever.
+                    # The wakeup fd is written by the C handler itself, so the select
+                    # returns whenever the signal came, and the handler then raises.
+                    wake_r, wake_w = os.pipe()
+                    os.set_blocking(wake_w, False)
+                    signal.set_wakeup_fd(wake_w)
+                    select.select([wake_r], [], [])
                 raise RuntimeError("consumer failed")
     except BaseException as exc:
         say(f"exited {type(exc).__name__}")
