@@ -56,6 +56,7 @@ from opengwasdb.build.eaf_orientation import (
     OrientationEvidence,
     check_eaf_orientation,
     enforce_eaf_orientation,
+    panel_frequency_ids,
     site_hashes,
     verify_eaf_orientation,
 )
@@ -2475,7 +2476,9 @@ def _verify_eaf_orientation(
         observations = dense_survey.observations
         for analysis_id, off_panel in overflow_survey.observations.items():
             observations[analysis_id].update(off_panel)
-        report = _orientation_report(observations, options)
+        report = _orientation_report(
+            observations, options, panel_frequencies=panel_frequency_ids(prepared.analyses)
+        )
     return _EafEvidence(
         dense_survey=dense_survey,
         overflow_survey=overflow_survey,
@@ -2484,10 +2487,12 @@ def _verify_eaf_orientation(
 
 
 def _orientation_report(
-    observations: Mapping[str, Mapping[str, float]], options: _BuildOptions
+    observations: Mapping[str, Mapping[str, float]], options: _BuildOptions,
+    *, panel_frequencies: frozenset[str] = frozenset(),
 ) -> EafOrientationReport:
     """The orientation check, against `--eaf-reference` or the build's consensus; an
-    Increment's against its release's EAF Baselines (ADR 0112 §3, D1)."""
+    Increment's against its release's EAF Baselines (ADR 0112 §3, D1). Either way an
+    Analysis whose frequencies are the LD panel's is not checked (ADR 0123)."""
     target = options.increment_of
     if target is None:
         return verify_eaf_orientation(
@@ -2496,10 +2501,15 @@ def _orientation_report(
             eaf_reference_ancestry=options.eaf_reference_ancestry,
             allow_unverified=options.allow_unverified_eaf,
             keys_are_cpras=options.cpra is not None,
+            panel_frequencies=panel_frequencies,
         )
-    sites = sorted({alid for observed in observations.values() for alid in observed})
+    sites = sorted({
+        alid for analysis_id, observed in observations.items()
+        if analysis_id not in panel_frequencies for alid in observed
+    })
     report = check_eaf_orientation(
-        observations, reference=target.eaf_reference(sites), n_sites=len(sites)
+        observations, reference=target.eaf_reference(sites), n_sites=len(sites),
+        panel_frequencies=panel_frequencies,
     )
     enforce_eaf_orientation(report, allow_unverified=options.allow_unverified_eaf)
     return report

@@ -75,7 +75,7 @@ from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model import coverage_for_layout
 from opengwasdb.model.analyses import PassthroughMetadata, write_analysis_records
-from opengwasdb.model.enums import EafScope, StoredEffectScale
+from opengwasdb.model.enums import EafScope, EafSource, StoredEffectScale
 from opengwasdb.model.manifest_columns import (
     ManifestColumns,
     require_columns,
@@ -205,7 +205,7 @@ def _analyte_from_row(
         se_divisor=se_divisor,
         original_sd=_opt(r.get("original_sd")) or "",
         stored_effect_scale=scale,
-        metadata=PassthroughMetadata.from_manifest_row(r),
+        metadata=PassthroughMetadata.from_manifest_row(r, analysis_id=analysis_id),
         sample_size_exclusion_reason=(r.get(SAMPLE_SIZE_EXCLUSION) or "").strip(),
     )
 
@@ -1139,6 +1139,10 @@ def _verify_eaf_orientation(
         },
         reference=reference,
         n_sites=len(eaf_sites),
+        panel_frequencies={
+            a.analysis_id for a in analytes
+            if a.metadata.eaf_source == EafSource.REFERENCE_PANEL.value
+        },
     )
     enforce_eaf_orientation(report, allow_unverified=allow_unverified_eaf)
     return report

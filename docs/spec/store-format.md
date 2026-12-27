@@ -2322,6 +2322,7 @@ sample_size
 n_cases
 n_controls
 eaf_scope                    (see §9; blank or `absent` when the build stored no EAF)
+eaf_source                   (see §9.1; `study` or `reference_panel`: whose frequencies the `eaf` cells are; blank means `study`; present exactly when the build manifest carried the column, or a splice kept it, ADR 0123)
 original_effect_scale
 original_sd
 original_sd_method
@@ -2473,6 +2474,19 @@ resolver's, where every row declares one: an Analysis with no column or a blank
 cell is checked as `wald_1df`, and if its p is a joint test after all the build
 is refused naming the declaration that would skip it. Any other value refuses the
 build, naming its Analysis.
+
+A build-input manifest MAY carry `eaf_source`, per Analysis (ADR 0123): `study`, the
+Analysis's own frequencies, or `reference_panel`, the LD panel's, which the registry gives
+a study that reported none (opengwas/opengwasdb-stores#640). An absent column or a blank
+cell is `study`; any other value refuses the build, naming its Analysis. Every builder
+copies it into `analyses.tsv`, a blank cell as `study`, and keeps a `reference_panel`
+Analysis out of the EAF orientation check (§9.1). A manifest without the column builds a
+Store without it, so a Store built before the column existed, or without it, is unchanged.
+A row that pairs `reference_panel` with `ancestry_assignment_method=af_assigned` or
+`original_sd_method=estimated_from_source_maf` is refused before any source is read, as
+`analyses.eaf_source` (§20.0) would refuse the Store; `build-ragged-besd` refuses
+`reference_panel` outright, since a BESD file's frequencies are its `.esi`'s, shared by
+every probe.
 
 A build-input manifest MAY carry `sample_size_column_exclusion_reason`, per Analysis
 (#585): non-blank, it says the source's sample-size column (GWAS-SSF's `n`/`N`, a
@@ -2795,6 +2809,19 @@ correlate weakly with a reference panel — `GCST007320` in the
 `gwas-catalog-eur-hybrid` pilot reads +0.878 against the UKB EUR panel where the
 other nine read above +0.99 — so a floor on `|r|` would reject real data while
 adding nothing: the defect this catches sits at −0.999.
+
+An Analysis whose frequencies are the LD panel's (`eaf_source=reference_panel`,
+§7a, ADR 0123) is not checked at all, under any baseline, a supplied reference
+included: the panel's frequencies agree with any panel of that ancestry, and with
+one another, by construction, so a check of them would read `passed` whatever the
+study's effect direction. It records `unverified`, with no `r` and an `n` of 0, and
+its provenance record carries `eaf_source: "reference_panel"` and a note that says
+why. It joins no consensus and does not count towards the three a consensus needs,
+and since nobody failed to verify it, it does not make a build with a reference
+need `allow_unverified`. Validation reports it apart from an Analysis whose own
+frequencies could not be verified (`eaf_orientation.panel_frequencies`, §20.0), and
+refuses a `passed` beside it (`analyses.eaf_source`). An Increment's check against
+its release's EAF Baselines leaves it out the same way.
 
 The outcome is Analytical Metadata: `eaf_orientation` (`passed`/`failed`/
 `unverified`), `eaf_orientation_r` and `eaf_orientation_n` in `analyses.tsv`,
@@ -5179,6 +5206,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `analyses.vocabularies` | release | check | each controlled column holds only its vocabulary's values |
 | `analyses.original_sd_recorded` | release | check | an Analysis whose `original_sd_method` rescales records a finite, positive `original_sd`, at every `format_version` (§7a) |
 | `analyses.sd_scale_standardised` | release | check | an Analysis with `stored_effect_scale=sd` has a rescaling `original_sd_method` or `declared_standardised`, at every `format_version` (§7) |
+| `analyses.eaf_source` | release | check | an Analysis with `eaf_source=reference_panel` records no `eaf_orientation=passed`, no `ancestry_assignment_method=af_assigned` and no `original_sd_method=estimated_from_source_maf`: each would treat the LD panel's frequencies as the study's (§7a, §9.1, ADR 0123) |
 | `analyses.top_hit_count_columns` | release | check | the Top-Hit Count columns are present and non-negative integers |
 | `analyses.top_hit_counts` | release | check | each Analysis's `n_hits_5e8`, `n_hits_5e6` and `n_hits_5e4` equals the rows its tier holds for it (by `analysis_index`), in every `analyses.tsv` the release carries: a Dense or Ragged release's own tiers, a Hybrid root's both components', a Dense Component that carries its own table (before 0.3.0) its own; a counted component without a Top-Hit Index, or a row whose `analysis_index` names no Analysis, fails it; an error from `format_version` 0.2.2, a warning before it (#509, ADR 0107). Catches the counts `complete-hybrid` left stale after its crossover fold (OGS-00011) |
 | `analyses.se_out_of_range_count` | release | check | `n_missing_se_out_of_range` holds a non-negative integer on every row from `format_version` 0.2.3, a Hybrid root's included; below it, blank (unknown) or a non-negative integer (§7a) |
@@ -5298,7 +5326,8 @@ change to this table, which the test suite holds to the registry, in its order.
 | `eaf_orientation.readable` | release | check | the table the orientation rules read can be read |
 | `eaf_scope.plan` | release | check | `eaf_scope` and the plan's `eaf` kind agree |
 | `eaf_orientation.evidence` | release | check | every Analysis storing EAF carries orientation evidence, recorded alike twice |
-| `eaf_orientation.unverified` | release | check, warning | names each Analysis whose orientation is `unverified` |
+| `eaf_orientation.unverified` | release | check, warning | names each Analysis whose orientation is `unverified`, but for one whose frequencies are the LD panel's |
+| `eaf_orientation.panel_frequencies` | release | check, warning | names each Analysis storing the LD panel's frequencies (`eaf_source=reference_panel`), whose effect direction was not checked (§9.1, ADR 0123) |
 | `fidelity.unsupported` | release | check | a source is given only for a Dense release |
 | `fidelity.source` | grid | check | sampled source associations equal the stored ones |
 

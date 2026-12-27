@@ -15,6 +15,7 @@ from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations
 from opengwasdb.build.eaf_orientation import (
     EafOrientationReport,
     apply_orientation_evidence,
+    panel_frequency_ids,
     sample_column,
     site_hashes,
     verify_eaf_orientation,
@@ -772,7 +773,9 @@ def _orient_analyses(
         column = eaf[:, col]
         rows = np.flatnonzero(np.isfinite(column))
         observations[analysis.analysis_id] = sample_column(rows, column[rows], keys, hashes)
-    report = verify_eaf_orientation(observations, keys_are_cpras=True)
+    report = verify_eaf_orientation(
+        observations, keys_are_cpras=True, panel_frequencies=panel_frequency_ids(analyses)
+    )
     return apply_orientation_evidence(analyses, report), report
 
 
