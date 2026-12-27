@@ -263,7 +263,7 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
 
     A second Analysis, `twice`, reports 3:100011 T/C twice with different values: the count
     is taken before duplicates resolve, so it counts two rows, and both are then dropped
-    as `duplicate_conflicting`, leaving it no stored cell (spec §4.1). A Hybrid build of the
+    as `duplicate_conflicting` (spec §4.1), leaving it its one other row. A Hybrid build of the
     same study keeps, drops and counts the same."""
     lifted = write_vcf(tmp_path / "lifted.vcf", [
         ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
@@ -272,6 +272,7 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
     twice = write_vcf(tmp_path / "twice.vcf", [
         ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
         ("3", 100_011, "T", "C", 0.9, 0.1, 0.25),
+        ("3", 100_009, "G", "A", 0.3, 0.1, 0.5),
     ])
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
@@ -293,29 +294,28 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
             match=r"^Analysis 'lifted': source site 3:100011:T:C: 1 lifted SNV",
         ):
             _build_lifted_dense(tmp_path / "refused", manifest, genome)
+    kept = {"3:100009:G:A": ("twice", 3.0, 0.5), "3:100011:C:T": ("lifted", -6.0, 0.75)}
     store = _build_lifted_dense(tmp_path, manifest, genome)
-    assert_values(values(store), {"3:100011:C:T": ("lifted", -6.0, 0.75)})
+    assert_values(values(store), kept)
     axis = open_release(store).variant_axis(aliases=False)
     rows = np.arange(axis.n_variants, dtype=np.int64)
-    assert axis.source_alids_by_indices(rows, expect_space=axis.index_space).tolist() == [
-        "3:100011:C:T"
-    ]
+    assert axis.source_alids_by_indices(rows, expect_space=axis.index_space).tolist() == list(kept)
     assert dropped(store) == {
         "lifted": {"lift_reference_mismatch": 1}, "twice": {"duplicate_conflicting": 2},
     }
     record = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
     assert [row["lift_reference_changed"] for row in record["analyses"]] == [1, 2]
     # A Hybrid build counts its own rows: the same study, on a plain Variant Reference
-    # holding the CPRA it keeps, keeps, drops and counts the same.
+    # holding the CPRAs it keeps, keeps, drops and counts the same.
     panel = tmp_path / "panel.txt"
-    panel.write_text(CPRA_MARKER + "3:100011:C:T\n", encoding="utf-8")
+    panel.write_text(CPRA_MARKER + "\n".join(kept) + "\n", encoding="utf-8")
     hybrid = tmp_path / "hybrid.opengwasdb"
     build_hybrid_from_vcf_manifest(
         manifest, hybrid, variant_reference=panel, store_id="cpra", release_id="r1",
         chain_file=write_two_strand_chain(tmp_path / "hybrid.chain"), byte_genome=genome,
         dbsnp=study_dbsnp(genome),
     )
-    assert_values(values(hybrid), {"3:100011:C:T": ("lifted", -6.0, 0.75)})
+    assert_values(values(hybrid), kept)
     assert dropped(hybrid) == dropped(store)
     record = json.loads((admission_record_for(hybrid) / "admission.json").read_text("utf-8"))
     assert [row["lift_reference_changed"] for row in record["analyses"]] == [1, 2]

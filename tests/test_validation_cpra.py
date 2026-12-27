@@ -767,9 +767,10 @@ def _judged_rules(store: Path) -> set[str]:
 
 
 def test_a_0_3_0_release_is_judged_by_the_0_3_rules_and_by_none_of_0_4_0s(tmp_path: Path) -> None:
+    from tests.test_cpra_builds import _HG19_ROWS
     from tests.test_cpra_builds import build_study as build
 
-    bundle = build(tmp_path / "bundle", None, hg19_rows=[])
+    bundle = build(tmp_path / "bundle", None, hg19_rows=_HG19_ROWS[1:])
     assert _read_manifest(bundle)["format_version"] == "0.3.0"
     judged = _judged_rules(bundle)
     assert {

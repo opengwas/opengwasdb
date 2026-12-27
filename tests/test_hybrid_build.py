@@ -984,13 +984,17 @@ class TestVariantReferenceRsids:
             tmp_path,
             "hg19_unnamed",
             # The same identity, lifted to a different locus and unnamed.
-            [f"1\t1000000\t.\t{ref19}\t{alt19}\t.\tPASS\t.\tES:SE\t1.5:0.3\n"],
+            [
+                f"1\t1000000\t.\t{ref19}\t{alt19}\t.\tPASS\t.\tES:SE\t1.5:0.3\n",
+                # On the panel once lifted, so the Dense-only build stores the Analysis.
+                f"1\t{HG19_POS_3}\t.\tG\tA\t.\tPASS\t.\tES:SE\t0.6:0.2\n",
+            ],
         )
         manifest = _manifest_with_source_assembly(
             tmp_path, [("a38", hg38, "A hg38", "hg38"), ("b19", hg19, "B hg19", "hg19")]
         )
         panel = tmp_path / "cross-panel.txt"
-        panel.write_text(f"{HG38_ALID_1}\n", encoding="utf-8")
+        panel.write_text(f"{HG38_ALID_1}\n{HG38_ALID_3}\n", encoding="utf-8")
         two_pass = tmp_path / "cross-two.opengwasdb"
         single_pass = tmp_path / "cross-one.opengwasdb"
         build_hybrid_from_vcf_manifest(

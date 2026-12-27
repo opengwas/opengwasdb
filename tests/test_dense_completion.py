@@ -438,13 +438,14 @@ class TestSourceFidelity:
         ), result.errors
 
     def test_fidelity_reports_associations_the_store_dropped(self, observed_store, tmp_path):
-        # The five a1 cells are all below every top-hit cutoff, so nulling them
-        # leaves internal validation green and the fidelity check reachable --
-        # the silent "dropped associations" failure only the check can see.
+        # The a1 cells are all below every top-hit cutoff, so nulling the four the
+        # source file names leaves internal validation green and the fidelity check
+        # reachable -- the silent "dropped associations" failure only the check can
+        # see. The fifth stays: an Analysis with no association at all fails
+        # `associations.every_analysis` (#613).
         cells = [
             ("1:900000:A:G", 1.0, 0.15), ("1:950000:A:C", 1.8, 0.15),
             ("1:1000000:A:G", 2.0, 0.15), ("1:1100000:A:C", 3.0, 0.20),
-            ("1:1200000:A:G", 1.5, 0.30),
         ]
         src = tmp_path / "a1-observed.tsv"
         lines = []
@@ -472,7 +473,7 @@ class TestSourceFidelity:
             for row in read_analyses(observed_store / "analyses.tsv").rows
             if row["analysis_id"] == "a1"
         )
-        assert len(row_by_alid) == 5  # fixture sanity
+        assert len(row_by_alid) == 4  # fixture sanity
 
         codec = StoreCodec(open_store(observed_store).manifest.encoding)
         root = open_store(observed_store).arrays(mode="a")
@@ -491,7 +492,7 @@ class TestSourceFidelity:
         result = validate_store(observed_store, source=manifest)
         assert not result.ok
         assert any(
-            "source-fidelity: matched 5 source associations but the store held no "
+            "source-fidelity: matched 4 source associations but the store held no "
             "finite value at any of those cells (possible dropped associations)" in e
             for e in result.errors
         ), result.errors

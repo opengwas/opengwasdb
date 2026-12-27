@@ -17,6 +17,7 @@ import pytest
 from ogquery.release import open_release
 from typer.testing import CliRunner, Result
 
+from opengwasdb.admission import EmptyAnalysisError
 from opengwasdb.admission.rules import Reason
 from opengwasdb.build.cpra_build import open_cpra_build
 from opengwasdb.cli.main import app
@@ -198,12 +199,25 @@ def test_dense_vcf_uses_the_same_v2_routes_but_only_the_reference_axis(
 ) -> None:
     genome, manifest, reference, _ = study
     store = tmp_path / "dense.opengwasdb"
-    build_dense_from_vcf_manifest(
-        manifest, store, variant_reference=reference, byte_genome=genome,
-        store_id="s", release_id="r",
-        dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
-    )
-    assert_values(values(store), _PANEL)
+    table = dbsnp_writer_table(tmp_path / "dbsnp", genome)
+
+    def build() -> None:
+        build_dense_from_vcf_manifest(
+            manifest, store, variant_reference=reference, byte_genome=genome,
+            store_id="s", release_id="r", dbsnp=table,
+        )
+
+    # "extra" has its one row off the reference axis, so a Dense build would store it empty.
+    with pytest.raises(EmptyAnalysisError, match=r"^1 Analysis.*'extra' \(1 rows .*off_axis 1\)"):
+        build()
+    assert not store.exists()
+    write_vcf(tmp_path / "overflow.vcf", [
+        ("1", 100_011, "C", "T", -0.2, 0.1, 0.7), ("1", 100_016, "A", "G", 0.3, 0.1, 0.4),
+    ])
+    reference = tmp_path / "wider.txt"
+    reference.write_text(CPRA_MARKER + "\n".join([*_PANEL, "1:100016:A:G"]) + "\n", "utf-8")
+    build()
+    assert_values(values(store), _PANEL | {"1:100016:A:G": ("extra", 3.0, 0.4)})
     assert dropped(store) == {**_DROPS, "extra": {"off_axis": 1}}
 
 

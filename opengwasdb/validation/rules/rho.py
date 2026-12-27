@@ -14,7 +14,6 @@ from collections.abc import Callable, Iterable, Iterator
 import numpy as np
 
 from opengwasdb.store_reader.arrays import array_length
-from opengwasdb.store_reader.associations.record import State, states
 from opengwasdb.store_reader.rho import OVERFLOW_ONLY_ATTR, packed_rho, recorded_overflow_only
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER, grid_counts
@@ -113,8 +112,7 @@ def _observed_per_analysis(target: Target, block: Block) -> np.ndarray:
     judgement reads only the group's attributes: its cells are not counted."""
     if not target.is_component:
         return np.zeros((), dtype=np.int64)
-    observed = states(block.z_missing, np.isnan(block.se), block.imputed) == State.OBSERVED
-    return block.per_analysis(observed)
+    return block.per_analysis(block.observed)
 
 
 def _judge_overflow_only(target: Target, observed: np.ndarray) -> Iterator[str]:
