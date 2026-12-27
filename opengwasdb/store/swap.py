@@ -160,6 +160,29 @@ def recover_interrupted_release_swap(swap: ReleaseSwap) -> str | None:
         return _settle(swap, present)
 
 
+def recover_interrupted_publish(swap: ReleaseSwap) -> str | None:
+    """`recover_interrupted_release_swap` for a run that publishes a new release where none
+    lay (`publish_staged`, `--into`): a staged copy alone is what one that died before
+    publishing leaves, and it goes. A release, alone or not, is the caller's to judge; a
+    backup is no state such a run leaves, and is refused with nothing touched."""
+    release, staged, backup = swap.release, swap.staged, swap.backup
+    with destination_lock(release):
+        present = frozenset(
+            name for name, path in (("release", release), ("staged", staged), ("backup", backup))
+            if path.exists()
+        )
+        if present == {"staged"}:
+            shutil.rmtree(staged)
+            return f"removed {staged}, left unpublished by an interrupted {swap.operation}"
+        if "backup" not in present:
+            return None
+    raise ReleaseSwapRefusal(
+        f"{release}: found {', '.join(sorted(present))} of a {swap.operation} publish, a state "
+        f"no interrupted run that publishes a new release leaves. Inspect {release}, "
+        f"{staged} and {backup} and remove the stale ones."
+    )
+
+
 def _settle(swap: ReleaseSwap, present: frozenset[str]) -> str | None:
     """What `recover_interrupted_release_swap` does in each state it is found in."""
     if present <= {"release"}:

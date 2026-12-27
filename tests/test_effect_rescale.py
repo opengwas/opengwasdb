@@ -44,10 +44,12 @@ from opengwasdb.store import effect_rescale, swap
 from opengwasdb.store.effect_rescale import (
     OPERATION,
     TABLE_COLUMNS,
+    UNIT_TABLE_COLUMNS,
     EffectRescaleRefusal,
     rescale_effects,
     se_arrays,
 )
+from opengwasdb.store.open import open_store
 from opengwasdb.store.swap import ReleaseSwap
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.validation.validate import validate_store
@@ -107,7 +109,11 @@ def mistaken(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def write_table(path: Path, rows: list[tuple[str, ...]]) -> Path:
-    path.write_text("\n".join("\t".join(line) for line in [TABLE_COLUMNS, *rows]) + "\n")
+    """The table, with a `source_unit` column where a row states one (a `divide_sd` row)."""
+    columns = UNIT_TABLE_COLUMNS if any(len(row) > len(TABLE_COLUMNS) for row in rows) else (
+        TABLE_COLUMNS)
+    padded = [(*row, *[""] * (len(columns) - len(row))) for row in rows]
+    path.write_text("\n".join("\t".join(line) for line in [columns, *padded]) + "\n")
     return path
 
 
@@ -290,6 +296,14 @@ def test_an_analysis_is_rescaled_once(corrected: dict[str, Any], tmp_path: Path)
     (("e", "linear_0_1", "log_or", "1", "1", "s", "r"), "not on its outcome's 0/1 scale"),
     (("b", "linear_0_1", "log_hazard", "", "", "s", "r"), "gives log odds only"),
     (("b", "label_only", "log_or", "", "", "s", "r"), "nothing to correct"),
+    # The release holds b's 100 cases in 1,000: a table that restates them otherwise would
+    # change its factor (OGS-00009's heart attack, 24%).
+    (("b", "linear_0_1", "log_or", "120", "900", "s", "r"),
+     "'b': n_cases 120 contradicts the release's 100"),
+    (("b", "linear_0_1", "log_or", "100", "880", "s", "r"),
+     "'b': n_controls 880 contradicts the release's 900"),
+    (("a", "undo_sd", "log_or", "250", "750", "s", "r", "metres"),
+     "source_unit is stated for divide_sd only, not undo_sd"),
 ])  # fmt: skip
 def test_a_row_the_release_contradicts_is_refused_by_name(
     mistaken: Path, tmp_path: Path, row: tuple[str, ...], message: str
@@ -330,13 +344,19 @@ def test_an_se_stored_another_way_is_refused(mistaken: Path, tmp_path: Path) -> 
         rescale_effects(release, table, plan_only=True)
 
 
-@pytest.mark.parametrize("stored, factor, bad", [
-    (1.0, 4.0, False), (60_000.0, 2.0, True), (1e-4, 0.5, True), (1e-7, 0.1, True),
-    (0.0, 4.0, False), (float("nan"), 4.0, False),
+@pytest.mark.parametrize("stored, factor, bad, held_as", [
+    (1.0, 4.0, False, np.float16), (60_000.0, 2.0, True, np.float16),
+    (1e-4, 0.5, True, np.float16), (1e-7, 0.1, True, np.float16),
+    (0.0, 4.0, False, np.float16), (float("nan"), 4.0, False, np.float16),
+    # A residual plane's exception, or a tier beside it, is a `float32`, which holds 375,000;
+    # no release holds an SE above 65,504 (spec §15), and validation fails one that does.
+    (60_000.0, 6.25, True, np.float32), (10_000.0, 6.25, False, np.float32),
 ])  # fmt: skip
-def test_an_se_the_plane_cannot_hold_is_found(stored: float, factor: float, bad: bool) -> None:
-    half = np.dtype(np.float16)
-    _new, lost = effect_rescale.rescaled(np.array([stored], half), factor, half)
+def test_an_se_the_plane_cannot_hold_is_found(
+    stored: float, factor: float, bad: bool, held_as: type
+) -> None:
+    dtype = np.dtype(held_as)
+    _new, lost = effect_rescale.rescaled(np.array([stored], dtype), factor, dtype)
     assert lost.tolist() == [bad]
 
 
@@ -360,6 +380,26 @@ def test_an_overflowing_rescale_leaves_the_release_as_it_was(
         rescale_effects(release, write_table(tmp_path / "t.tsv", [TABLE[0]]))
     assert _manifest(release) == before
     assert not ReleaseSwap(release, OPERATION).staged.exists()
+
+
+def test_an_into_that_dies_before_publishing_is_settled_by_the_next(
+    mistaken: Path, corrected: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that writes a new release leaves its staged copy alone if it dies before
+    publishing it; the next run removes it and starts again, where a swap's recovery, which
+    expects an original beside it, would refuse."""
+    into = tmp_path / "out"
+    with monkeypatch.context() as patch:
+        patch.setattr(effect_rescale, "publish_staged", lambda _swap: (_ for _ in ()).throw(
+            KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            rescale_effects(mistaken, corrected["table"], into=into)
+    staged = ReleaseSwap(into, OPERATION).staged
+    assert staged.is_dir() and not into.exists(), "the fixture must leave the stage alone"
+    run = rescale_effects(mistaken, corrected["table"], into=into)
+    assert "left unpublished" in str(run.recovered) and not staged.exists()
+    for array in se_arrays(into):
+        np.testing.assert_array_equal(_values(into, array), _values(corrected["path"], array))
 
 
 def test_in_place_swaps_the_corrected_copy_in(
@@ -487,8 +527,10 @@ def test_a_record_the_command_did_not_write_is_faulted(corrected: dict[str, Any]
 UNDIVIDED_SD = {"a": 3.0, "b": 0.3, "c": 1.02, "d": 0.6, "e": 2.0}
 UNDIVIDED_N = 1000
 UNDIVIDED_FACTORS = {"a": 1 / 3.0, "b": 1 / (0.1 * 0.9)}
+#: The unit `a`'s source measured its trait in, as a reviewed table states it.
+UNIT = "count of days per week"
 UNDIVIDED_TABLE = [
-    ("a", "divide_sd", "sd", "", "", "UK Biobank field 47", "raw units: implied SD 3"),
+    ("a", "divide_sd", "sd", "", "", "UK Biobank field 47", "raw units: implied SD 3", UNIT),
     ("b", "linear_0_1", "log_or", "100", "900", "UK Biobank field 20002", "linear on 0/1"),
 ]
 
@@ -561,6 +603,7 @@ def test_each_undivided_analysis_is_put_on_its_true_scale(
     rows = _rows(standardised["path"])
     assert lines["a"]["factor"] == 1 / float(rows["a"]["original_sd"])
     assert rows["a"]["original_sd_method"] == "estimated_from_source_maf"
+    assert rows["a"]["original_effect_scale"] == UNIT, "the unit the SD is of, as stated"
     assert float(rows["a"]["original_sd_dispersion"]) == pytest.approx(3 * 0.075, rel=0.05)
     assert (rows["a"]["stored_effect_scale"], rows["b"]["stored_effect_scale"]) == ("sd", "log_or")
     assert rows["b"]["original_sd_method"] == "binary_trait"
@@ -648,25 +691,116 @@ def test_the_undivided_release_validates_and_records_each_estimate(
     assert effect_rescale.record_faults(record) == []
     lines = {line["analysis_id"]: line for line in record["analyses"]}
     assert set(lines["a"]["implied_sd"]) == {"sd", "dispersion", "cells"}
+    assert lines["a"]["source_unit"] == UNIT
     assert lines["a"]["from"]["original_sd_method"] == "declared_standardised"
-    assert lines["b"]["basis"] == "linear_0_1"
-    broken = {**lines["a"], "implied_sd": {"sd": "3"}}
-    assert effect_rescale.record_faults({**record, "analyses": [broken]})
+    assert (lines["b"]["basis"], "source_unit" in lines["b"]) == ("linear_0_1", False)
+    unitless = {key: value for key, value in lines["a"].items() if key != "source_unit"}
+    for broken in ({**lines["a"], "implied_sd": {"sd": "3"}}, {**lines["a"], "source_unit": ""},
+                   unitless, {**lines["b"], "source_unit": UNIT}):
+        assert effect_rescale.record_faults({**record, "analyses": [broken]}), broken
 
 
 @pytest.mark.parametrize("rows, message", [
-    ([("c", "divide_sd", "sd", "", "", "s", "r")], r"'c': divide_sd: .*within 5% of 1"),
+    ([("c", "divide_sd", "sd", "", "", "s", "r", UNIT)], r"'c': divide_sd: .*within 5% of 1"),
     ([("d", "linear_0_1", "log_or", "", "", "s", "r")],
      r"'d': linear_0_1: .*implied SD 0.\d+ is 100% from sqrt\(k \(1 - k\)\) = 0.3"),
-    ([("a", "divide_sd", "log_or", "1", "1", "s", "r")], "divide_sd gives sd only"),
-    ([("c", "divide_sd", "sd", "", "", "s", "r"), ("d", "linear_0_1", "log_or", "", "", "s", "r")],
-     r"'c': .*; 'd': "),
+    ([("a", "divide_sd", "log_or", "1", "1", "s", "r", UNIT)], "divide_sd gives sd only"),
+    ([("c", "divide_sd", "sd", "", "", "s", "r", UNIT),
+      ("d", "linear_0_1", "log_or", "", "", "s", "r")], r"'c': .*; 'd': "),
+    # The numbers cannot tell a trait in raw units from one rank-normalised before its
+    # model, which `divide_sd` would shrink: the table states the unit, and it is no SD.
+    ([("a", "divide_sd", "sd", "", "", "s", "r")], r"'a': divide_sd needs the source_unit"),
+    ([("a", "divide_sd", "sd", "", "", "s", "r", "SD")], r"'a': divide_sd: source_unit 'SD' is"),
+    ([("a", "divide_sd", "sd", "", "", "s", "r", "rank-normalised")], "is not a raw unit"),
+    ([("a", "divide_sd", "sd", "", "", "s", "r", "standard deviations")], "is not a raw unit"),
 ])  # fmt: skip
 def test_an_undivided_row_its_cells_contradict_is_refused_by_name(
     undivided: Path, tmp_path: Path, rows: list[tuple[str, ...]], message: str
 ) -> None:
     with pytest.raises(EffectRescaleRefusal, match=message):
         rescale_effects(undivided, write_table(tmp_path / "bad.tsv", rows), plan_only=True)
+
+
+def test_rows_that_cannot_be_measured_are_refused_with_every_other(
+    undivided: Path, tmp_path: Path
+) -> None:
+    """`a`'s frequencies are a panel's, so its SD cannot be measured from its source's (the
+    build would estimate it by `estimated_from_reference_maf`); `b` has no N to measure by;
+    `zz` is not in the release. Each is named, together, before anything is measured."""
+    release = copied(undivided, tmp_path)
+    rows = read_analyses(release / "analyses.tsv").rows
+    write_analysis_columns(release / "analyses.tsv", {
+        "eaf_source": ["reference_panel" if r["analysis_id"] == "a" else "" for r in rows],
+        "sample_size": ["" if r["analysis_id"] == "b" else r["sample_size"] for r in rows],
+    })  # fmt: skip
+    table = write_table(tmp_path / "t.tsv", [
+        *UNDIVIDED_TABLE, ("zz", "label_only", "sd", "", "", "s", "r")])
+    with pytest.raises(EffectRescaleRefusal) as refused:
+        rescale_effects(release, table, plan_only=True)
+    said = str(refused.value)
+    assert "'a': divide_sd: its eaf_source is reference_panel" in said
+    assert "'b': linear_0_1: sample_size '' gives no N" in said
+    assert "'zz' is not in the release" in said
+
+
+def test_a_residual_se_its_factor_carries_past_the_formats_bound_is_refused(
+    undivided: Path, tmp_path: Path
+) -> None:
+    """`e`'s SEs, near 0.1, times an `original_sd` of 1e6 are 1e5: past the 65,504 a release
+    holds. Its residual planes' model bounds every cell they predict without decoding one
+    (`store.se_bound`), so the plan names it, beside every other fault; and the bound bounds
+    every cell the fixture decodes, in each plane."""
+    from opengwasdb.store.se_bound import largest_decodable
+    from opengwasdb.store_reader.associations import Cells, DenseGridReader
+
+    release = copied(undivided, tmp_path)
+    rows = read_analyses(release / "analyses.tsv").rows
+    write_analysis_columns(release / "analyses.tsv", {
+        "original_sd_method": ["source_provided" if r["analysis_id"] == "e"
+                               else r["original_sd_method"] for r in rows],
+        "original_sd": ["1e6" if r["analysis_id"] == "e" else r["original_sd"] for r in rows],
+    })  # fmt: skip
+    table = write_table(tmp_path / "t.tsv", [
+        ("e", "undo_sd", "log_or", "100", "900", "s", "r"), ("zz", "label_only", "sd", "", "",
+                                                          "s", "r")])
+    with pytest.raises(EffectRescaleRefusal) as refused:
+        rescale_effects(release, table, plan_only=True)
+    said = str(refused.value)
+    for plane in ("dense/data.zarr/se", "data.zarr/ragged/se",
+                  f"dense/data.zarr/indexed_subsets/{SUBSET}/se"):
+        assert f"'e': undo_sd: {plane} could decode an SE of up to" in said, plane
+    assert "'zz' is not in the release" in said
+
+    component = open_store(release / "dense")
+    reader = DenseGridReader.open(component.arrays(), component.manifest.encoding,
+                                  requires_mask=True)
+    held = reader.read(Cells.cross(np.arange(reader.n_variants), list(range(len(IDS)))),
+                       expect_spaces=reader.spaces)
+    bound = largest_decodable(release / "dense", "se_coefficients")
+    se, owner = np.asarray(held.se, float), np.asarray(held.analysis_index)
+    codes = zarr.open_group(release / "dense" / "data.zarr", mode="r")["se"][:]
+    predicted = codes[np.asarray(held.variant_index), owner] != -127  # not an exception
+    assert (~predicted).any() and predicted.sum() > 1000, "fixture: both kinds of cell"
+    for index in range(len(IDS)):
+        mine = se[predicted & (owner == index)]
+        assert mine.max() <= bound[index], index
+        assert bound[index] < 100 * np.median(mine), "a bound that refuses nothing real"
+
+
+def test_an_exception_its_factor_carries_past_the_formats_bound_is_refused(
+    tmp_path: Path
+) -> None:
+    """A Dense release whose `x`, linear on 0/1 with 200 cases in 1,000 (factor 6.25), holds
+    one SE of 60,000: an exact exception of its residual plane, which 6.25 carries to 375,000.
+    The model's bound is far below it, so the write judges the exception, and refuses naming
+    `x` with nothing published."""
+    release = _dense_release(tmp_path, big={"x": 60_000.0})
+    table = write_table(tmp_path / "t.tsv", [("x", "linear_0_1", "log_or", "", "", "s", "r")])
+    with pytest.raises(EffectRescaleRefusal,
+                       match=r"1 Analysis.*: x \(1 in data.zarr/se_exception_value\)"):
+        rescale_effects(release, table, into=tmp_path / "fixed")
+    assert not (tmp_path / "fixed").exists()
+    assert not ReleaseSwap(tmp_path / "fixed", OPERATION).staged.exists()
 
 
 def test_an_unstable_estimate_is_refused(
@@ -681,14 +815,15 @@ def test_an_unstable_estimate_is_refused(
 
 
 def test_divide_sd_refuses_an_analysis_a_build_divided(mistaken: Path, tmp_path: Path) -> None:
-    table = write_table(tmp_path / "t.tsv", [("d", "divide_sd", "sd", "", "", "s", "r")])
+    table = write_table(tmp_path / "t.tsv", [("d", "divide_sd", "sd", "", "", "s", "r", UNIT)])
     with pytest.raises(EffectRescaleRefusal, match="'d': divide_sd: .*divided by 0.4 already"):
         rescale_effects(mistaken, table, plan_only=True)
 
 
-def test_a_dense_release_is_corrected_alike(tmp_path: Path) -> None:
+def _dense_release(root: Path, big: dict[str, float] | None = None) -> Path:
     """A Dense release (OGS-00009's layout) of one Analysis of each kind: `x` linear on 0/1
-    with 200 cases in 1,000, `y` with an SD of 2 no build divided by, and `z` untouched."""
+    with 200 cases in 1,000, `y` with an SD of 2 no build divided by, and `z` untouched;
+    ``big`` gives an Analysis one SE far off its model, at its first variant."""
     from dense_sources import build_dense_from_records
 
     from opengwasdb.layouts.dense.build import NormalisedAssociation
@@ -701,18 +836,26 @@ def test_a_dense_release_is_corrected_alike(tmp_path: Path) -> None:
             eaf = 0.05 + 0.9 * ((row * 37 + col) % 1000) / 1000
             wobble = 1.0 + 0.025 * ((row % 13) - 6)
             se = sd / np.sqrt(2 * eaf * (1 - eaf) * UNDIVIDED_N) * wobble
+            if row == 0 and aid in (big or {}):
+                se = (big or {})[aid]
             records.append(NormalisedAssociation(
                 analysis_id=aid, variant=CanonicalVariant("1", 1000 + 10 * row, "A", "G"),
                 z=0.5 + (row % 7) * 0.3, se=float(se), eaf=float(eaf)))
-    release = tmp_path / "dense.opengwasdb"
+    release = root / "dense.opengwasdb"
     build_dense_from_records(records, release, store_id="d", release_id="d-v1",
                              reference_assembly="GRCh38", chunk_shape=(1000, 3))
     write_analysis_columns(release / "analyses.tsv", {
         "sample_size": [str(UNDIVIDED_N)] * 3,
         "sample_size_kind": ["case_control", "total", "total"],
         "n_cases": ["200", "", ""], "n_controls": ["800", "", ""]})  # fmt: skip
+    return release
+
+
+def test_a_dense_release_is_corrected_alike(tmp_path: Path) -> None:
+    """`_dense_release`'s three Analyses: `x` and `y` corrected, `z` untouched."""
+    release = _dense_release(tmp_path)
     table = write_table(tmp_path / "t.tsv", [("x", "linear_0_1", "log_or", "", "", "s", "r"),
-                                             ("y", "divide_sd", "sd", "", "", "s", "r")])
+                                             ("y", "divide_sd", "sd", "", "", "s", "r", UNIT)])
     run = rescale_effects(release, table, into=tmp_path / "fixed", n_workers=2)
     factors = {a.analysis_id: a.factor for a in run.analyses}
     assert factors["x"] == 1 / (0.2 * 0.8)

@@ -40,6 +40,7 @@ import csv
 import json
 import logging
 import math
+import re
 import shutil
 import time
 from collections import Counter
@@ -54,6 +55,7 @@ from typing import Any
 import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
+from opengwasdb.encoding.codec import SE_FLOAT16_MAX
 from opengwasdb.encoding.memory import pool_workers
 from opengwasdb.layouts.dense.indexed_subsets import (
     restamp_indexed_subsets,
@@ -61,10 +63,13 @@ from opengwasdb.layouts.dense.indexed_subsets import (
 )
 from opengwasdb.model.analyses import write_analysis_columns
 from opengwasdb.model.enums import (
+    EAF_SOURCE,
     SD_RESCALING_METHODS,
+    EafSource,
     OriginalSdMethod,
     SampleSizeKind,
     StoredEffectScale,
+    parse_eaf_source,
 )
 from opengwasdb.store import release_edit
 from opengwasdb.store.arrays import open_group_for_write, require_whole_shard_write
@@ -79,9 +84,11 @@ from opengwasdb.store.implied_sd import (
 )
 from opengwasdb.store.open import open_store
 from opengwasdb.store.rewrite import stamp_manifests
+from opengwasdb.store.se_bound import largest_decodable
 from opengwasdb.store.swap import (
     ReleaseSwap,
     publish_staged,
+    recover_interrupted_publish,
     recover_interrupted_release_swap,
     swap_release,
 )
@@ -114,9 +121,11 @@ class Basis(StrEnum):
     LINEAR_0_1 = "linear_0_1"
     #: The numbers are right and only the label is wrong: 1.
     LABEL_ONLY = "label_only"
-    #: Declared standardised, and on the trait's own scale: no build divided it by the SD,
-    #: which is measured from the release's observed cells (`store.implied_sd`), and the SE
-    #: is divided by it: ``1 / s``. The row then records `s` as a build that estimated it.
+    #: Declared standardised, and on the trait's own scale, in the unit the table's
+    #: `source_unit` states: no build divided it by the SD, which is measured from the
+    #: release's observed cells (`store.implied_sd`), and the SE is divided by it: ``1 / s``.
+    #: The row then records `s` as a build that estimated it. The result is per SD as the
+    #: study's own SEs imply it, of a trait measured in that unit.
     DIVIDE_SD = "divide_sd"
 
 
@@ -140,10 +149,23 @@ SCALE_COLUMNS = (
     "original_sd_dispersion", "sample_size_kind", "n_cases", "n_controls",
 )  # fmt: skip
 
-#: The table's columns; the counts may be blank where the release already holds them.
+#: The table's columns; the counts may be blank where the release already holds them, and
+#: must equal them where it does.
 TABLE_COLUMNS = (
     "analysis_id", "basis", "stored_effect_scale", "n_cases", "n_controls", "source", "reason",
 )  # fmt: skip
+#: The column a table with a `divide_sd` row adds after them: the unit the source measured
+#: the trait in ("ordered category code", "count of days per week"). The numbers cannot tell
+#: a trait in raw units from one rank-normalised before its model, which `divide_sd` would
+#: shrink (standing height, by 1.586); so a reviewer states it, and it is recorded.
+SOURCE_UNIT = "source_unit"
+UNIT_TABLE_COLUMNS = (*TABLE_COLUMNS, SOURCE_UNIT)
+#: A `source_unit` that says the trait was standardised already: refused.
+_SAYS_STANDARDISED = re.compile(
+    r"\bs\.?d\.?s?\b|standard[\s_-]*deviation|standardi[sz]|z[\s_-]*score|\brank|normali[sz]"
+    r"|inverse[\s_-]*normal",
+    re.IGNORECASE,
+)
 
 RECORD_KEYS = frozenset({"command", "analyses"})
 LINE_KEYS = frozenset({
@@ -153,6 +175,9 @@ LINE_KEYS = frozenset({
 #: dispersion and how many cells it is a median of (`store.implied_sd`).
 IMPLIED_KEY = "implied_sd"
 IMPLIED_KEYS = frozenset({"sd", "dispersion", "cells"})
+#: How much a model's bound on an SE (`store.se_bound`) is widened for its rounding: the moved
+#: intercept's `INTERCEPT_RTOL` and the `float32` an SE decodes to.
+BOUND_SLACK = 2e-6
 
 _LINE_TEXT = ("analysis_id", "source", "reason", "opengwasdb_version", "at")
 
@@ -174,6 +199,8 @@ class Rescale:
     reason: str
     #: What its cells implied, where its basis read them.
     implied: ImpliedSd | None = None
+    #: The unit its source measured the trait in, for `divide_sd` only.
+    source_unit: str = ""
 
     def record(self, at: str) -> dict[str, Any]:
         """Its line of `provenance.effect_rescale.analyses`."""
@@ -188,16 +215,23 @@ class Rescale:
             "opengwasdb_version": __version__,
             "at": at,
         }
-        return line if self.implied is None else {**line, IMPLIED_KEY: self.implied.as_dict()}
+        if self.implied is not None:
+            line[IMPLIED_KEY] = self.implied.as_dict()
+        if self.basis is Basis.DIVIDE_SD:
+            line[SOURCE_UNIT] = self.source_unit
+        return line
 
 
 def read_table(path: Path) -> list[dict[str, str]]:
     """The reviewed table's rows, its columns and ids checked."""
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
-        if tuple(reader.fieldnames or ()) != TABLE_COLUMNS:
-            raise EffectRescaleRefusal(f"{path}: its columns are not {', '.join(TABLE_COLUMNS)}")
-        rows = [_stripped(row) for row in reader]
+        if tuple(reader.fieldnames or ()) not in (TABLE_COLUMNS, UNIT_TABLE_COLUMNS):
+            raise EffectRescaleRefusal(
+                f"{path}: its columns are not {', '.join(TABLE_COLUMNS)}, then optionally "
+                f"{SOURCE_UNIT}"
+            )
+        rows = [{SOURCE_UNIT: "", **_stripped(row)} for row in reader]
     _require_one_row_each(path, rows)
     return rows
 
@@ -218,27 +252,39 @@ def _stripped(row: Mapping[str, str | None]) -> dict[str, str]:
 def plan_rescales(
     rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]], done: set[str],
     measured: Mapping[str, ImpliedSd] | None = None,
-) -> list[Rescale]:
+    unmeasured: Mapping[str, str] | None = None,
+) -> tuple[list[Rescale], list[str]]:
     """Each table row judged against the release's `analyses.tsv` rows (``held``), the
     Analyses it records as already rescaled (``done``) and, for those `to_measure` names,
-    what their cells imply (``measured``); every fault is reported at once."""
-    measured = measured or {}
+    what their cells imply (``measured``) or why they were not measured (``unmeasured``):
+    the plans, and every fault, each naming its Analysis."""
+    measured, unmeasured = measured or {}, unmeasured or {}
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
     plans, faults = [], []
     for row in rows:
         aid = row["analysis_id"]
-        if aid not in by_id:
-            faults.append(f"{aid!r} is not in the release")
-        elif aid in done:
-            faults.append(f"{aid!r} was rescaled already ({RECORD}); its factor is applied once")
-        else:
+        fault = _unplannable(aid, row, by_id, done, unmeasured)
+        if fault is None:
             try:
                 plans.append(_judged(row, *by_id[aid], measured.get(aid)))
             except ValueError as exc:
-                faults.append(f"{aid!r}: {exc}")
-    if faults:
-        raise EffectRescaleRefusal("; ".join(faults))
-    return sorted(plans, key=lambda plan: plan.analysis_index)
+                fault = f"{aid!r}: {exc}"
+        faults.extend([] if fault is None else [fault])
+    return sorted(plans, key=lambda plan: plan.analysis_index), faults
+
+
+def _unplannable(
+    aid: str, row: Mapping[str, str], by_id: Mapping[str, Any], done: set[str],
+    unmeasured: Mapping[str, str],
+) -> str | None:
+    """Why a row is refused before its basis is judged, or None."""
+    if aid not in by_id:
+        return f"{aid!r} is not in the release"
+    if aid in done:
+        return f"{aid!r} was rescaled already ({RECORD}); its factor is applied once"
+    if aid in unmeasured:
+        return f"{aid!r}: {row['basis']}: {unmeasured[aid]}"
+    return None
 
 
 def to_measure(
@@ -264,6 +310,8 @@ def _judged(
 ) -> Rescale:
     _require_vocabulary(row)
     basis, target = Basis(row["basis"]), row["stored_effect_scale"]
+    unit = _source_unit(row, basis)
+    _require_counts_agree(row, held)
     counts = {key: row[key] or held.get(key, "") for key in ("n_cases", "n_controls")}
     if target in _LOG_SCALES:
         _require_counts(counts, target)
@@ -271,11 +319,52 @@ def _judged(
     before = {key: held.get(key, "") for key in SCALE_COLUMNS}
     after = {**before, **counts, **_scale_columns(target, held)}
     if basis is Basis.DIVIDE_SD:
-        after.update(_estimated_columns(factor, implied))
+        after.update(_estimated_columns(factor, implied), original_effect_scale=unit)
     if after == before and factor == 1.0:
         raise ValueError("nothing to correct: neither its values nor its label would change")
     return Rescale(row["analysis_id"], index, basis, factor, before, after,
-                   row["source"], row["reason"], implied)
+                   row["source"], row["reason"], implied, unit)
+
+
+def _source_unit(row: Mapping[str, str], basis: Basis) -> str:
+    """The unit a `divide_sd` row states its source measured the trait in; refused where it
+    is missing or says the trait was standardised, and on any other basis."""
+    unit = row.get(SOURCE_UNIT, "")
+    if basis is not Basis.DIVIDE_SD:
+        if unit:
+            raise ValueError(f"{SOURCE_UNIT} is stated for divide_sd only, not {basis.value}")
+        return ""
+    if not unit:
+        raise ValueError(
+            f"divide_sd needs the {SOURCE_UNIT} its source measured the trait in: its numbers "
+            "cannot tell raw units from a trait rank-normalised before its model"
+        )
+    if _SAYS_STANDARDISED.search(unit) or any(ord(char) < 32 for char in unit):
+        raise ValueError(
+            f"divide_sd: {SOURCE_UNIT} {unit!r} is not a raw unit: a trait standardised "
+            "before its model has no SD left to divide by"
+        )
+    return unit
+
+
+def _require_counts_agree(row: Mapping[str, str], held: Mapping[str, str]) -> None:
+    """A count the table gives equals the one the release holds, where it holds one: the
+    factor of a log scale rests on them, and a table that restates them otherwise would
+    change it (OGS-00009's heart attack, 8,554 cases where the release holds 10,693: 24%)."""
+    for key in ("n_cases", "n_controls"):
+        given, stored = row[key], held.get(key, "").strip()
+        if given and stored and _count(given) != _count(stored):
+            raise ValueError(
+                f"{key} {given} contradicts the release's {stored}: leave it blank to keep "
+                "the release's"
+            )
+
+
+def _count(text: str) -> float:
+    try:
+        return float(text)
+    except ValueError:
+        return math.nan
 
 
 def _require_vocabulary(row: Mapping[str, str]) -> None:
@@ -828,8 +917,9 @@ def rescaled(
     stored: np.ndarray, factor: Any, rounded_as: np.dtype
 ) -> tuple[np.ndarray, np.ndarray]:
     """``stored`` SEs times ``factor``, rounded once as the SE plane holds them, and a mask of
-    those it cannot hold as the stored one was held: no longer finite, 0, or below the
-    type's normal range where the stored SE was within it.
+    those it cannot hold as the stored one was held: no longer finite, above the format's
+    `SE_FLOAT16_MAX` (65,504, which a `float32` exception or tier would otherwise carry), 0,
+    or below the type's normal range where the stored SE was within it.
 
     A Top-Hit tier holds each SE as `float32`, at the plane's own value; rounding it as the
     plane does keeps the copies equal, so a tier SE that is not a plane value is refused."""
@@ -839,7 +929,8 @@ def rescaled(
         off_plane = stored.astype(rounded_as).astype(np.float64) != wide
     tiny = float(np.finfo(rounded_as).tiny)
     held = np.isfinite(wide) & (wide > 0)
-    bad = held & (~np.isfinite(new) | (new == 0) | ((new < tiny) & (wide >= tiny)) | off_plane)
+    beyond = ~np.isfinite(new) | (new > SE_FLOAT16_MAX) | (new == 0)
+    bad = held & (beyond | ((new < tiny) & (wide >= tiny)) | off_plane)
     return new, bad
 
 
@@ -866,7 +957,8 @@ class RescaleRun:
         analyses = [
             {"analysis_id": a.analysis_id, "basis": a.basis.value, "factor": a.factor,
              "from": dict(a.before), "to": dict(a.after),
-             IMPLIED_KEY: None if a.implied is None else a.implied.as_dict()}
+             IMPLIED_KEY: None if a.implied is None else a.implied.as_dict(),
+             SOURCE_UNIT: a.source_unit or None}
             for a in self.analyses
         ]
         return {**vars(self), "seconds": round(self.seconds, 3), "analyses": analyses}
@@ -894,9 +986,7 @@ def rescale_effects(
 def _settle_and_write(source: Path, target: Path, table: Path, n_workers: int) -> RescaleRun:
     swap = ReleaseSwap(target, OPERATION)
     landed = target.exists() and swap.backup.exists() and not swap.staged.exists()
-    recovered = recover_interrupted_release_swap(swap)
-    if recovered:
-        log.warning("%s", recovered)
+    recovered = _recovered(swap, in_place=target == source)
     if landed and target == source:
         # The last run died after its swap, before removing the original: it is done.
         return RescaleRun(str(source), str(target), [], recovered=recovered)
@@ -905,6 +995,17 @@ def _settle_and_write(source: Path, target: Path, table: Path, n_workers: int) -
     planned = _planned(source, target, table, n_workers)
     release_edit.refuse_stale_beside(target, swap, EffectRescaleRefusal)
     return replace(_publish(planned, swap, n_workers), recovered=recovered)
+
+
+def _recovered(swap: ReleaseSwap, *, in_place: bool) -> str | None:
+    """What an interrupted run left, settled. `--into` publishes a staged copy where nothing
+    lay: a run that died before publishing leaves the copy alone, which the swap's recovery,
+    expecting an original, refuses."""
+    recovered = (recover_interrupted_release_swap if in_place else recover_interrupted_publish)(
+        swap)
+    if recovered:
+        log.warning("%s", recovered)
+    return recovered
 
 
 @dataclass(frozen=True)
@@ -925,8 +1026,11 @@ def _planned(source: Path, target: Path, table: Path, n_workers: int = 1) -> _Pl
     lines = _recorded_lines(source, release.manifest.provenance.get(RECORD))
     held = read_analyses(release.analyses_path).rows
     rows, done = read_table(table), {line["analysis_id"] for line in lines}
-    plans = plan_rescales(rows, held, done, _measure(source, held, rows, done, n_workers))
     arrays = se_arrays(source)
+    plans, faults = plan_rescales(rows, held, done, *_measure(source, held, rows, done, n_workers))
+    faults += _beyond_the_bound(source, arrays, plans)
+    if faults:
+        raise EffectRescaleRefusal("; ".join(faults))
     stale = [fault for holder in _subset_holders(source)
              for fault in subset_identity_mismatches(holder)]
     if stale:
@@ -938,30 +1042,53 @@ def _planned(source: Path, target: Path, table: Path, n_workers: int = 1) -> _Pl
 def _measure(
     source: Path, held: Sequence[Mapping[str, str]], rows: Sequence[Mapping[str, str]],
     done: set[str], n_workers: int,
-) -> dict[str, ImpliedSd]:
+) -> tuple[dict[str, ImpliedSd], dict[str, str]]:
     """The implied SD of each Analysis whose basis reads it (`to_measure`) and that was not
     rescaled already, by its `sample_size`, in one read of a sample of the grid
-    (`store.implied_sd`); an Analysis with no usable N is refused by name."""
-    ids = [aid for aid in to_measure(rows, held) if aid not in done]
-    if not ids:
-        return {}
-    sizes = _sample_sizes(held, ids)
+    (`store.implied_sd`); and, for each that cannot be measured, why (`_unmeasurable`),
+    which is judged with every other row."""
+    sizes, unmeasured = _measurable([aid for aid in to_measure(rows, held) if aid not in done],
+                                    held)
+    if not sizes:
+        return {}, unmeasured
     try:
         found = measure_implied_sds(source, sizes, n_workers)
     except ImpliedSdRefusal as exc:
         raise EffectRescaleRefusal(str(exc)) from exc
-    return {held[index]["analysis_id"]: implied for index, implied in found.items()}
+    return {held[index]["analysis_id"]: implied for index, implied in found.items()}, unmeasured
 
 
-def _sample_sizes(held: Sequence[Mapping[str, str]], ids: Sequence[str]) -> dict[int, float]:
-    """Each of ``ids``'s N, by `analysis_index`; every one without a usable N refused."""
+def _measurable(
+    ids: Sequence[str], held: Sequence[Mapping[str, str]]
+) -> tuple[dict[int, float], dict[str, str]]:
+    """The N of each of ``ids`` that can be measured, by `analysis_index`, and why each other
+    cannot."""
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
-    sizes = {by_id[aid][0]: _sample_size(by_id[aid][1]) for aid in ids}
-    faults = [f"{aid!r}: sample_size {by_id[aid][1].get('sample_size', '')!r} gives no N to "
-              "measure its implied SD by" for aid in ids if math.isnan(sizes[by_id[aid][0]])]
-    if faults:
-        raise EffectRescaleRefusal("; ".join(faults))
-    return sizes
+    sizes, unmeasured = {}, {}
+    for aid in ids:
+        index, row = by_id[aid]
+        why = _unmeasurable(row)
+        if why is None:
+            sizes[index] = _sample_size(row)
+        else:
+            unmeasured[aid] = why
+    return sizes, unmeasured
+
+
+def _unmeasurable(row: Mapping[str, str]) -> str | None:
+    """Why an Analysis's SD cannot be measured from its cells, or None: no usable N, or
+    frequencies that are a reference panel's, from which the build would estimate by
+    another tier (`estimated_from_reference_maf`) than the source-MAF one this records."""
+    if parse_eaf_source(row.get(EAF_SOURCE), row["analysis_id"]) is EafSource.REFERENCE_PANEL:
+        return (
+            f"its {EAF_SOURCE} is {EafSource.REFERENCE_PANEL.value}: its frequencies are a "
+            "panel's, and an implied SD is measured from the source's own"
+        )
+    if math.isnan(_sample_size(row)):
+        return (
+            f"sample_size {row.get('sample_size', '')!r} gives no N to measure its implied SD by"
+        )
+    return None
 
 
 def _sample_size(row: Mapping[str, str]) -> float:
@@ -971,6 +1098,32 @@ def _sample_size(row: Mapping[str, str]) -> float:
     except ValueError:
         return math.nan
     return n if math.isfinite(n) and n > 0 else math.nan
+
+
+def _beyond_the_bound(
+    source: Path, arrays: Sequence[SeArray], plans: Sequence[Rescale]
+) -> list[str]:
+    """Each Analysis a residual plane could decode an SE for above the format's bound once
+    rescaled (`store.se_bound`), named with the plane and the bound. A factor below 1 only
+    shrinks SEs the release held within it. A floating-point SE, and a residual plane's exact
+    exception, are judged where they are multiplied (`rescaled`)."""
+    growing = [plan for plan in plans if plan.factor > 1.0]
+    faults = []
+    for array in arrays if growing else ():
+        if array.layout is not Layout.COEFFICIENTS:
+            continue
+        largest = largest_decodable((source / array.group).parent, array.path)
+        plane = f"{array.group}/{array.sibling('se')}"
+        for plan in growing:
+            bound = float(largest[plan.analysis_index]) * plan.factor * (1.0 + BOUND_SLACK)
+            if not bound <= SE_FLOAT16_MAX:
+                faults.append(
+                    f"{plan.analysis_id!r}: {plan.basis.value}: {plane} could decode an SE of up "
+                    f"to {largest[plan.analysis_index]:.4g}, which its factor "
+                    f"{plan.factor:.4g} carries past {SE_FLOAT16_MAX:,.0f}, the most a release "
+                    "holds (a bound from its model and frequencies); leave it out and rebuild it"
+                )
+    return faults
 
 
 def _recorded_lines(source: Path, record: Any) -> list[Mapping[str, Any]]:
@@ -1203,11 +1356,29 @@ def record_faults(record: Any) -> list[str]:
     return faults
 
 
+#: The keys a line holds beyond `LINE_KEYS`, by its basis: a `linear_0_1` line whose guard read
+#: the cells adds `implied_sd`, and a `divide_sd` line adds it and the `source_unit` stated.
+_EXTRA_KEYS: Mapping[str, frozenset[frozenset[str]]] = {
+    Basis.LINEAR_0_1.value: frozenset({frozenset(), frozenset({IMPLIED_KEY})}),
+    Basis.DIVIDE_SD.value: frozenset({frozenset({IMPLIED_KEY, SOURCE_UNIT})}),
+}
+
+
 def _is_line(line: Any) -> bool:
-    if isinstance(line, Mapping) and set(line) == LINE_KEYS | {IMPLIED_KEY}:
-        return _is_implied(line[IMPLIED_KEY]) and _is_bare_line(
-            {key: value for key, value in line.items() if key != IMPLIED_KEY})
-    return _is_bare_line(line)
+    """One of the three shapes the command writes: a bare line; a `linear_0_1` line whose
+    guard read the cells, with `implied_sd`; a `divide_sd` line, with `implied_sd` and the
+    `source_unit` the table stated."""
+    if not isinstance(line, Mapping):
+        return False
+    extra = frozenset(line) - LINE_KEYS
+    if not _is_bare_line({key: value for key, value in line.items() if key not in extra}):
+        return False
+    return extra in _EXTRA_KEYS.get(line["basis"], frozenset({frozenset()})) and all(
+        _EXTRA_HOLDS[key](line[key]) for key in extra)
+
+
+def _is_unit(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
 
 
 def _is_bare_line(line: Any) -> bool:
@@ -1226,6 +1397,12 @@ def _is_implied(value: Any) -> bool:
         type(value["dispersion"]) is float and 0 <= value["dispersion"] < math.inf,
         type(value["cells"]) is int and value["cells"] >= MIN_IMPLIED_CELLS,
     ))
+
+
+_EXTRA_HOLDS: Mapping[str, Callable[[Any], bool]] = {
+    IMPLIED_KEY: _is_implied,
+    SOURCE_UNIT: _is_unit,
+}
 
 
 __all__ = [

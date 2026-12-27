@@ -3236,8 +3236,9 @@ _RESCALE_PATH = Annotated[Path, typer.Argument(help="The Store Release to correc
 _RESCALE_TABLE = Annotated[
     Path,
     typer.Argument(
-        help="The reviewed TSV: analysis_id, basis (undo_sd, linear_0_1 or label_only), "
-        "stored_effect_scale, n_cases, n_controls, source, reason."
+        help="The reviewed TSV: analysis_id, basis (undo_sd, linear_0_1, label_only or "
+        "divide_sd), stored_effect_scale, n_cases, n_controls, source, reason, and, for a "
+        "divide_sd row, source_unit: the unit its source measured the trait in."
     ),
 ]
 _RESCALE_INTO = Annotated[
