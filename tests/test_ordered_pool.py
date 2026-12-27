@@ -11,8 +11,10 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -505,3 +507,54 @@ def test_an_interrupt_as_a_pool_settles_waits_for_its_workers(
         assert child.exitcode == 0
     finally:
         stopped(child, workers, (report_r, go_r, go_w))
+
+
+#: The size every worker's exit message is made in the test below, a frame of the kernel's
+#: 4,096-byte page two to a page (a pid's own is 19 or 21 bytes, by how large it is).
+_FRAME = 2000
+
+
+def _close_a_pool_with_a_one_page_result_pipe(workers: int, report: Any) -> None:
+    import concurrent.futures.process as futures_process
+    import fcntl
+    import types
+
+    from opengwasdb.build import ordered_pool
+
+    frame = ForkingPickler
+    padding = b"\0" * (_FRAME - 4 - len(frame.dumps(b"\0" * _FRAME)) + _FRAME)
+    assert len(frame.dumps(padding)) + 4 == _FRAME
+    original = ordered_pool._SettlingPool.__init__
+
+    def small_pipe(self: Any, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        # A real kernel pipe, shrunk to the one page an over-quota user's new pipes get.
+        fcntl.fcntl(self._result_queue._reader.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+
+    # `_process_worker` writes `os.getpid()` as it exits: here, a padded one of known size.
+    shim = types.SimpleNamespace(getpid=lambda: padding)
+    patched_os = types.ModuleType("os")
+    patched_os.__dict__.update(os.__dict__, getpid=shim.getpid)
+    with (
+        mock.patch.object(ordered_pool._SettlingPool, "__init__", small_pipe),
+        mock.patch.object(ordered_pool, "_EXIT_MESSAGE_BYTES", _FRAME),
+        mock.patch.object(futures_process, "os", patched_os),
+    ):
+        with ordered_pool.fork_pool(workers) as pool:
+            assert pool.submit(int).result() == 0
+            report.value = len(pool._processes)
+            signal.alarm(5)  # the close below is what hung; the clock starts as the task ends
+
+
+def test_a_pool_with_more_workers_than_its_result_pipe_holds_exit_messages_closes() -> None:
+    """A page holds two 2,000-byte exit messages, so a third worker used to block in its write
+    for good as the pool closed (27 Dec 2026: 195 of 21 bytes). The pool now runs two."""
+    started = _fork.Value("i", -1)
+    child = _fork.Process(target=_close_a_pool_with_a_one_page_result_pipe, args=(4, started))
+    child.start()
+    child.join(30)
+    if child.is_alive():
+        child.kill()  # its workers die with it
+        child.join()
+    assert child.exitcode == 0, f"closing the pool hung or failed ({child.exitcode})"
+    assert started.value == 2

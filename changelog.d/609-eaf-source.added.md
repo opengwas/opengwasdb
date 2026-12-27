@@ -16,7 +16,8 @@
   source manifest, reads no panel source, and keeps the column in the Catalogue;
   `calibrate-ancestry` leaves such a row as it is. `estimate-phenotype-sd` takes a panel
   row's reference-tier frequencies from its own file. A variant only panel Analyses hold no
-  longer takes a place in a Ragged build's orientation sample, and a resumed Hybrid build
+  longer takes a place in a Ragged build's orientation sample, and an ordinary Analysis is
+  sampled by the same rule beside one as alone, and a resumed Hybrid build
   keeps the panel marker. A splice keeps the column from whichever side records it. `build-ragged-besd` refuses
   `reference_panel`. The column is additive: `format_version` does not move, and a manifest
   without it builds the Store it built before.

@@ -73,7 +73,11 @@ so it took the panel's frequencies for the study's:
    be the panel's alone.
 9. **The orientation check and its audit never read it.** It takes no place in the sample of
    variants another Analysis is checked over, so an ordinary Analysis's evidence does not
-   depend on the panel Analyses beside it. `audit-eaf-orientation` reports it apart, as not
+   depend on the panel Analyses beside it. A Ragged build notes, as its harvest registers
+   variants, those only panel Analyses' admitted rows reach, and samples the rest by the
+   rule it uses with none: over the variants admitted rows reach, before deduplication
+   drops a conflicting pair. A build with no panel Analysis samples what it did before, and
+   a mixed one makes no second pass over its records. `audit-eaf-orientation` reports it apart, as not
    checked. A resumed Hybrid build keeps the marker its checkpoint recorded.
 10. **Two meanings stay apart.** `provenance.eaf_orientation.method = reference_panel` says
    what a whole build's check compared against (an Increment's pin, ADR 0112 §3).

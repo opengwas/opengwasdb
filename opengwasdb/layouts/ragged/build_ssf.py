@@ -20,6 +20,7 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -521,7 +522,7 @@ def _build_ssf_release(
     consistency = _verify_effect_consistency(manifest_path, analytes, request.n_workers)
     analytes, ingested = _read_sources(manifest_path, analytes, request)
     eaf_report = _verify_eaf_orientation(
-        analytes, ingested.per_analysis, ingested.alid_variant,
+        analytes, ingested.per_analysis, ingested.alid_variant, ingested.panel_only,
         eaf_reference=request.eaf_reference,
         eaf_reference_ancestry=request.eaf_reference_ancestry,
         allow_unverified_eaf=request.allow_unverified_eaf,
@@ -679,6 +680,8 @@ class _Ingested:
     admission: Mapping[str, admission.AdmissionCounts] = field(default_factory=dict)
     #: The column each Analysis's reader read N from, in Manifest Row order (ADR 0117).
     sample_size_columns: list[str | None] = field(default_factory=list)
+    #: The variants only panel Analyses' admitted rows reach (`_PanelOnly`, ADR 0123).
+    panel_only: set[str] = field(default_factory=set)
 
 
 def _ingest_ssf_sources(
@@ -710,24 +713,56 @@ def _ingest_ssf_sources(
     per_analysis: list[list[_Assoc]] = []
     columns: list[str | None] = []
     harvest = _Harvest()
+    found = harvest if settled is None else settled.harvest
+    panel_only = _PanelOnly(found.alid_variant)
     for rank, a in enumerate(analytes):
         with record.gate(rules[a.analysis_id].judging_positions_on(a.source_build)) as gate:
             batches, every_row, column = _admitted_batches(a, gate)
             columns.append(column)
+            before = len(found.alid_variant)
             if settled is not None:
                 batches = settled.placed(batches, every_row, HeldRows([]), gate, rank)
             else:
                 for batch in batches:
                     harvest.add(batch)
+            panel_only.harvested(a, before, batches)
             recs, n_consistent, n_conflicting = _dedupe_per_analysis(batches, gate)
         per_analysis.append(recs)
         _print_ingest_summary(a, recs, n_consistent, n_conflicting)
     counts = record.finish().counts
-    found = harvest if settled is None else settled.harvest
     return _Ingested(
         per_analysis, found.alid_variant, found.names(), source_alid_by_alid=found.origin,
-        admission=counts, sample_size_columns=columns,
+        admission=counts, sample_size_columns=columns, panel_only=panel_only.keys,
     )
+
+
+@dataclass
+class _PanelOnly:
+    """The variants only panel Analyses' admitted rows reach, noted as the harvest
+    registers them (ADR 0123).
+
+    The orientation sample is drawn from the variants the checked Analyses' admitted rows
+    reach, before deduplication drops a conflicting pair's variant from an Analysis's
+    records, so an Analysis is sampled alike whatever panel Analyses are beside it. A
+    variant a panel Analysis registers is noted, and dropped again once an ordinary
+    Analysis's row reaches it. A build with no panel Analysis notes nothing and pays
+    nothing; a mixed one pays one set difference per ordinary batch read after a panel
+    Analysis, in C, and no pass over records.
+    """
+
+    #: The harvest's variants, registered in the order rows first reach them.
+    alid_variant: dict[str, CanonicalVariant]
+    keys: set[str] = field(default_factory=set)
+
+    def harvested(self, a: AnalyteInput, before: int, batches: Iterable[ReaderBatch]) -> None:
+        """Note what Analysis ``a``'s harvested ``batches`` reach; ``before`` is how many
+        variants the harvest held before them."""
+        if a.metadata.eaf_source == EafSource.REFERENCE_PANEL.value:
+            fresh = len(self.alid_variant) - before
+            self.keys.update(islice(reversed(self.alid_variant), fresh))
+        elif self.keys:
+            for batch in batches:
+                self.keys.difference_update(batch.alid.tolist())
 
 
 @dataclass
@@ -798,23 +833,26 @@ def _ingest_lifted(
             _targets(settled, every_row, [a.analysis_id for a in analytes]),
         )
         harvest = _Harvest()
+        found: _Harvest | CpraHarvest = harvest if settled is None else settled.harvest
+        panel_only = _PanelOnly(found.alid_variant)
         per_analysis: list[list[_Assoc]] = []
         for index, (a, gate) in enumerate(zip(analytes, gates, strict=True)):
             batches, held[index] = held[index], []
             into = _harvest_for(harvest, settled, every_row[index], index)
-            recs, n_consistent, n_conflicting = _place_analysis(
-                batches, lifted[index], placement, gate, into
-            )
+            before = len(found.alid_variant)
+            batches = _place_analysis(batches, lifted[index], placement, gate, into)
+            panel_only.harvested(a, before, batches)
+            recs, n_consistent, n_conflicting = _dedupe_per_analysis(batches, gate)
             per_analysis.append(recs)
             _print_ingest_summary(a, recs, n_consistent, n_conflicting)
     summary = record.finish()
     record.write_lift_collisions(placement.collisions.sources, cpra_keys=settled is not None)
-    found: _Harvest | CpraHarvest = harvest if settled is None else settled.harvest
     if not found.alid_variant:
         raise ValueError(_nothing_placed(summary))
     return _Ingested(
         per_analysis, found.alid_variant, found.names(),
         placement.provenance(options.chain_file), found.origin, summary.counts, columns,
+        panel_only.keys,
     )
 
 
@@ -889,21 +927,21 @@ def _place_analysis(
     placement: SitePlacement,
     gate: admission.Gate,
     harvest: _Harvest | _SettledAnalysis,
-) -> tuple[list[_Assoc], int, int]:
-    """One Analysis's admitted rows on GRCh38: the lift's drops counted in its
-    gate, the rows that remain harvested and then deduplicated; on a 0.4.0 build
-    (`_SettledAnalysis`) settled to CPRAs first."""
+) -> list[ReaderBatch]:
+    """One Analysis's admitted rows on GRCh38, harvested, for its caller to deduplicate:
+    the lift's drops counted in its gate; on a 0.4.0 build (`_SettledAnalysis`) settled to
+    CPRAs first."""
     placed = [place_batch(batch, lifted, placement) for batch in batches]
     for one in placed:
         _count_lift_drops(one, gate)
     if isinstance(harvest, _SettledAnalysis):
-        return _dedupe_per_analysis(harvest.kept(placed, lifted, placement, gate), gate)
+        return harvest.kept(placed, lifted, placement, gate)
     for one in placed:
         if lifted:
             harvest.add_lifted(one.batch, one.source_alid)
         else:
             harvest.add(one.batch)
-    return _dedupe_per_analysis([one.batch for one in placed], gate)
+    return [one.batch for one in placed]
 
 
 def _count_lift_drops(one: PlacedBatch, gate: admission.Gate) -> None:
@@ -1103,6 +1141,7 @@ def _verify_eaf_orientation(
     analytes: list[AnalyteInput],
     per_analysis: list[list[_Assoc]],
     alid_variant: dict[str, CanonicalVariant],
+    panel_only: set[str],
     *,
     eaf_reference: str | Path | None,
     eaf_reference_ancestry: str | None,
@@ -1118,13 +1157,15 @@ def _verify_eaf_orientation(
     anti-correlated is refused (issue #115). `select_sites` samples each
     Analysis over its own variants and the observations only ever carry the
     sampled `wanted_sites`, so the check compares what the store will read
-    back, over the sites the report records.
+    back, over the sites the report records. A variant only panel Analyses reach
+    (``panel_only``) is left out of the sample: no checked Analysis could use its place
+    (ADR 0123).
     """
     panel = {
         a.analysis_id for a in analytes
         if a.metadata.eaf_source == EafSource.REFERENCE_PANEL.value
     }
-    eaf_sites = select_sites(_checked_variants(analytes, per_analysis, alid_variant, panel))
+    eaf_sites = _sample_sites(alid_variant, panel_only)
     wanted_sites = set(eaf_sites)
     reference = (
         None
@@ -1149,21 +1190,12 @@ def _verify_eaf_orientation(
     return report
 
 
-def _checked_variants(
-    analytes: list[AnalyteInput],
-    per_analysis: list[list[_Assoc]],
-    alid_variant: dict[str, CanonicalVariant],
-    panel: set[str],
-) -> Iterable[str]:
-    """The variants the orientation sample is drawn from: those of the Analyses the check
-    reads. A variant only a panel Analysis holds would take a place in the sample that no
-    checked Analysis can use (ADR 0123)."""
-    if not panel:
-        return alid_variant.keys()
-    return {
-        r.alid for a, recs in zip(analytes, per_analysis, strict=True)
-        if a.analysis_id not in panel for r in recs
-    }
+def _sample_sites(alid_variant: dict[str, CanonicalVariant], panel_only: set[str]) -> list[str]:
+    """`select_sites` over the variants the build's admitted rows reach, less those only
+    panel Analyses reach; with none, over the harvest's keys as they stand."""
+    if not panel_only:
+        return select_sites(alid_variant.keys())
+    return select_sites(k for k in alid_variant if k not in panel_only)
 
 
 def _build_variant_axis(

@@ -16,6 +16,7 @@ distinguishes the two.
 
 from __future__ import annotations
 
+import gzip
 import json
 import shutil
 from collections.abc import Mapping
@@ -32,7 +33,11 @@ from eaf_fixtures import (
 )
 from typer.testing import CliRunner
 
-from opengwasdb.build.eaf_orientation import EafOrientationError
+from opengwasdb.build.eaf_orientation import (
+    DEFAULT_SAMPLE_SITES,
+    EafOrientationError,
+    site_hash,
+)
 from opengwasdb.cli.main import app
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
@@ -319,6 +324,52 @@ def test_an_analysis_is_checked_alike_whatever_panel_analyses_are_beside_it(
     assert {k: beside[_OWN][k] for k in ("outcome", "n_overlap", "r")} == {
         k: alone[_OWN][k] for k in ("outcome", "n_overlap", "r")}
     assert {beside[a]["outcome"] for a in _PANEL} == {"unverified"}
+
+
+def test_a_ragged_analysis_with_a_conflicting_duplicate_is_checked_alike_beside_a_panel(
+    tmp_path,
+):
+    """A Ragged sample is drawn from the variants a build's admitted rows reach, before a
+    conflicting duplicate pair drops its variant from the Analysis's records. Beside a panel
+    Analysis, a sample once drawn from the records instead let a variant the Analysis holds
+    no record for give its place to one it does, raising 499 overlaps to 500 and turning a
+    refusal into a pass. The conflicting variant has the lowest hash, so every sample
+    holds it."""
+    rng = np.random.default_rng(489)
+    own_freqs = {f"1:{1_000_000 + i}:A:G": float(f)
+                 for i, f in enumerate(rng.uniform(0.05, 0.95, size=DEFAULT_SAMPLE_SITES + 1))}
+    conflict = min(own_freqs, key=site_hash)
+    kept = sorted(own_freqs, key=site_hash)[1:]
+    panel_freqs = {k.replace("1:", "2:", 1): v for k, v in frequencies(seed=44).items()}
+    every = {**own_freqs, **panel_freqs}
+    # The reference holds 499 of the sample's variants, and the one variant a sample of
+    # the Analysis's records would take in place of the conflicting one.
+    shared = {k: own_freqs[k] for k in [*kept[:499], kept[-1]]}
+    reference = reference_table(tmp_path / "reference.tsv", {**shared, **panel_freqs})
+    filtered = tmp_path / "filtered"
+    filtered.mkdir()
+    own = write_ssf(filtered / "own.tsv.gz", {conflict: own_freqs[conflict], **own_freqs},
+                    flipped=False, seed=2)
+    with gzip.open(own, "rt") as stream:
+        stream.readline()
+        first = stream.readline().strip().split("\t")
+    assert ":".join([first[0], first[1], first[3], first[2]]) == conflict, "fixture"
+    first[4] = str(-float(first[4]))  # the duplicate's effect contradicts the first row's
+    with gzip.open(own, "at") as stream:
+        stream.write("\t".join(first) + "\n")
+    panel = write_ssf(filtered / "panel.tsv.gz", panel_freqs, flipped=False, seed=3)
+
+    refusals = {}
+    for name, sources, eaf_source in (
+        ("alone", {_OWN: own}, None),
+        ("beside", {_OWN: own, _PANEL[0]: panel}, {_PANEL[0]: "reference_panel"}),
+    ):
+        with pytest.raises(EafOrientationError) as refused:
+            _build_with("ragged", tmp_path, every, sources, eaf_source, reference, name)
+        refusals[name] = str(refused.value)
+
+    assert f"{_OWN}: only 499 variants overlap" in refusals["alone"], "fixture"
+    assert f"{_OWN}: only 499 variants overlap" in refusals["beside"]
 
 
 def _marked_store(root: Path) -> Path:
