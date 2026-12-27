@@ -2,11 +2,11 @@
 
 ## Status
 
-**Accepted** by the owner, Gibran Hemani (`explodecomputer`), on 27 December 2026 in
-[opengwasdb-stores#643](https://github.com/opengwas/opengwasdb-stores/issues/643), for the
-significant-variant test in the engine and the mark for SEs derived from P. Warning rather
-than refusing, the numerical cutoffs and the fraction's representation are implementation
-decisions recorded here, not separate owner rulings.
+**Accepted** by the owner, Gibran Hemani (`explodecomputer`), on 27 December 2026. They asked
+for the significant-variant test in the engine and the mark for SEs derived from P in
+[opengwasdb-stores#643](https://github.com/opengwas/opengwasdb-stores/issues/643), and accepted
+the behaviour below as built: a warning and a record rather than a refusal, and a flag at 5 or
+more variants and more than 5%. The fraction's representation is an implementation decision.
 Extends [ADR 0069](0069-refuse-an-effect-that-contradicts-its-sources-p-value.md).
 
 ## Context
