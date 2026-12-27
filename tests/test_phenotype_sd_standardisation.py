@@ -56,6 +56,16 @@ def _divisions_by_an_sd(path: Path) -> list[str]:
     return found
 
 
+#: Modules that divide by an SD that are not a writer of a source's SEs, each with its
+#: reason; a builder is never one.
+_MAY_DIVIDE: dict[str, str] = {
+    "store/effect_rescale.py": (
+        "`divide_sd`'s factor is the reciprocal of the SD it records, and multiplies the SEs a "
+        "release already stores, never a source's (ADR 0122 §9)"
+    ),
+}
+
+
 def test_nothing_outside_the_owner_divides_by_a_phenotype_sd() -> None:
     """A builder that restates the divide is how #366 happened: two builders
     never had it. The owner must be found by the scan, or the scan sees nothing."""
@@ -64,8 +74,11 @@ def test_nothing_outside_the_owner_divides_by_a_phenotype_sd() -> None:
         hit
         for path in sorted(_PACKAGE.rglob("*.py"))
         if path != _OWNER and _LD_ENGINE not in path.parents
+        and path.relative_to(_PACKAGE).as_posix() not in _MAY_DIVIDE
         for hit in _divisions_by_an_sd(path)
     ]
+    assert all(_divisions_by_an_sd(_PACKAGE / name) for name in _MAY_DIVIDE), (
+        "an exemption that excuses no division is stale")
     assert elsewhere == [], f"SE divided by a phenotype SD outside {_OWNER.name}: {elsewhere}"
 
 
