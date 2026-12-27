@@ -2841,7 +2841,10 @@ study's effect direction. It records `unverified`, with no `r` and an `n` of 0, 
 its provenance record carries `eaf_source: "reference_panel"` and a note that says
 why. It joins no consensus and does not count towards the three a consensus needs,
 nor does a variant only it holds take a place in the sample another Analysis is
-checked over, and since nobody failed to verify it, it does not make a build with a reference
+checked over. A Ragged build draws that sample from the variants the other Analyses'
+admitted rows reach, before a conflicting duplicate pair drops a variant from an
+Analysis's records, as it does when no panel Analysis is present, so an Analysis is
+checked over the same variants with or without one. Since nobody failed to verify it, it does not make a build with a reference
 need `allow_unverified`. Validation reports it apart from an Analysis whose own
 frequencies could not be verified (`eaf_orientation.panel_frequencies`, §20.0), and
 refuses a `passed` beside it (`analyses.eaf_source`). An Increment's check against
