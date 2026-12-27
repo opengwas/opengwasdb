@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed. Issue [opengwasdb-stores#643](https://github.com/opengwas/opengwasdb-stores/issues/643);
+Accepted by the owner on 27 December 2026
+([#610](https://github.com/opengwas/opengwasdb/pull/610)). Issue [opengwasdb-stores#643](https://github.com/opengwas/opengwasdb-stores/issues/643);
 the registry half is opengwasdb-stores ADR 0046 §10
 ([#646](https://github.com/opengwas/opengwasdb-stores/pull/646)). The owner, Gibran Hemani
 (`explodecomputer`), asked on 26 December 2026 for the Analyses to be transformed in place
