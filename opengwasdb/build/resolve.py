@@ -52,7 +52,12 @@ from pathlib import Path
 import numpy as np
 
 from opengwasdb.admission import AdmissionCounts, AnalysisRules
-from opengwasdb.ancestry.mixture import AncestryAssignment, Gates, assign_ancestry
+from opengwasdb.ancestry.mixture import (
+    AncestryAssignment,
+    Gates,
+    assign_ancestry,
+    unfitted_assignment,
+)
 from opengwasdb.ancestry.reference import AncestryReference
 from opengwasdb.build.effect_consistency import (
     DEFAULT_EFFECT_CONSISTENCY_POLICY,
@@ -75,7 +80,7 @@ from opengwasdb.build.phenotype_sd import (
     has_usable_sample_size,
     se_scale_samples,
 )
-from opengwasdb.model.enums import OriginalSdMethod, StoredEffectScale
+from opengwasdb.model.enums import EafSource, OriginalSdMethod, StoredEffectScale
 from opengwasdb.model.info_score_policy import InfoScorePolicy, InfoScoreState
 from opengwasdb.model.maf_policy import MafPolicy, MafState
 from opengwasdb.model.p_value_test import PValueTest
@@ -248,6 +253,13 @@ class AnalysisRequest:
     #: by the Source Collection, never inferred, and with no default: it decides
     #: whether the Analysis is refused, checked against its p-value, or not.
     p_value_test: PValueTest = field(kw_only=True)
+    #: Whose frequencies the source's are (ADR 0123). The LD panel's are evidence of
+    #: neither ancestry nor effect direction: no ancestry fit is made, and a
+    #: reference-MAF phenotype SD is taken from the frequencies the file holds.
+    eaf_source: EafSource = field(default=EafSource.STUDY, kw_only=True)
+    #: The publication's super-population, which stands as the Assigned Ancestry of
+    #: an Analysis whose frequencies are the panel's. Not read for any other.
+    declared_ancestry: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         # The resolver compares the declaration by identity, so a caller's string
@@ -982,20 +994,24 @@ def _resolve_phenotype_sd(
     if skipped is not None:
         return _no_sd(SdStatus.SKIPPED, skipped, evidence, reference_id="")
     method = request.original_sd_method
+    panel_frequencies = request.eaf_source is EafSource.REFERENCE_PANEL
     reference = (
         _reference_for_ancestry(ancestry, af_references)
-        if method is OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF
+        if method is OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF and not panel_frequencies
         else None
     )
-    if method is OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF and reference is None:
+    if (method is OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF and reference is None
+            and not panel_frequencies):
         return _no_sd(
             SdStatus.SKIPPED, SdReason.NO_REFERENCE_RESOURCE_FOR_ANCESTRY, evidence, ""
         )
     reference_id = "" if reference is None else reference.reference_id
     if not has_usable_sample_size(request.sample_size):
         return _no_sd(SdStatus.UNAVAILABLE, SdReason.NO_USABLE_SAMPLE_SIZE, evidence, reference_id)
+    # The file's frequencies are the panel's, so they are the reference-MAF tier's.
     se, af, beta = _tier_arrays(
-        method, evidence.retained(), None if reference is None else reference.frequencies
+        OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF if panel_frequencies else method,
+        evidence.retained(), None if reference is None else reference.frequencies,
     )
     n_inputs = _estimate_inputs(method, se, af, beta)
     if n_inputs == 0:
@@ -1060,10 +1076,29 @@ def _ancestry(
     reference: AncestryReference,
     gates: Gates | None,
     source_ancestry: SourceAncestryMeasurement | None,
+    request: AnalysisRequest,
 ) -> AncestryAssignment:
     if source_ancestry is not None:
         return source_ancestry.assignment
+    if request.eaf_source is EafSource.REFERENCE_PANEL:
+        return unfitted_assignment(request.declared_ancestry)
     return assign_ancestry(scan.panel_af, reference, gates)
+
+
+def _undeclarable_ancestry(request: AnalysisRequest, reference: AncestryReference) -> str:
+    """Why a panel-frequency Analysis's declared ancestry cannot stand, or "": it must be
+    one of the reference's super-populations, the vocabulary Assigned Ancestry uses."""
+    declared = request.declared_ancestry
+    if request.eaf_source is not EafSource.REFERENCE_PANEL or declared is None:
+        return ""
+    if declared in reference.superpops:
+        return ""
+    return (
+        f"analysis {request.analysis_id!r} declares ancestry {declared!r}, which is not one "
+        f"of the ancestry reference's super-populations ({', '.join(sorted(reference.superpops))})"
+        ": an Analysis whose frequencies are the LD panel's takes its Assigned Ancestry "
+        "from that declaration"
+    )
 
 
 def _consistency_refusal(measured: EffectConsistency | None, request: AnalysisRequest) -> str:
@@ -1136,7 +1171,9 @@ def resolve_analysis(
     check_sample_bound(evidence_sample, request.effect_consistency_policy)
     if scan_limit is not None:
         scan_limit.validate()
-    declared = declared_refusal(request.p_value_test)
+    declared = declared_refusal(request.p_value_test) or _undeclarable_ancestry(
+        request, reference
+    )
     if declared:
         return unresolved(
             request.analysis_id, request.source_file, declared, source_ancestry=source_ancestry
@@ -1173,7 +1210,7 @@ def resolve_analysis(
             ancestry=None if source_ancestry is None else source_ancestry.assignment,
             error=refusal,
         )
-    ancestry = _ancestry(scan, reference, gates, source_ancestry)
+    ancestry = _ancestry(scan, reference, gates, source_ancestry, request)
     return AnalysisResolution(
         analysis_id=request.analysis_id,
         diagnostics=diagnostics,

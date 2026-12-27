@@ -13,7 +13,7 @@ import csv
 from dataclasses import dataclass
 from pathlib import Path
 
-from opengwasdb.ancestry.mixture import AncestryAssignment, Gates
+from opengwasdb.ancestry.mixture import PANEL_FREQUENCIES, AncestryAssignment, Gates
 from opengwasdb.model.enums import AncestryAssignmentMethod
 from opengwasdb.readers.gwas_vcf import GWAS_VCF_CAPABILITY
 
@@ -68,6 +68,18 @@ class CatalogueRow:
     source_reader_capability: str = GWAS_VCF_CAPABILITY
 
 
+def assignment_method(assignment: AncestryAssignment) -> AncestryAssignmentMethod:
+    """How ``assignment`` was reached: a fit that admitted an ancestry is `af_assigned`;
+    one that admitted none, `unassigned`. An Analysis whose frequencies are the LD
+    panel's was not fitted (`unfitted_assignment`): the publication's ancestry, where
+    it has one, is `source_trusted_no_af`, and none is `unassigned` (ADR 0123)."""
+    if not assignment.assigned_ancestry:
+        return AncestryAssignmentMethod.UNASSIGNED
+    if assignment.gate_reason == PANEL_FREQUENCIES:
+        return AncestryAssignmentMethod.SOURCE_TRUSTED_NO_AF
+    return AncestryAssignmentMethod.AF_ASSIGNED
+
+
 def _prop_column(superpop: str) -> str:
     return f"ancestry_prop_{superpop}"
 
@@ -98,11 +110,7 @@ def _row_to_dict(
         "trait_name": row.trait_name,
         "n": str(row.n),
         "assigned_ancestry": a.assigned_ancestry or UNASSIGNED,
-        "ancestry_assignment_method": (
-            AncestryAssignmentMethod.AF_ASSIGNED.value
-            if a.assigned_ancestry
-            else AncestryAssignmentMethod.UNASSIGNED.value
-        ),
+        "ancestry_assignment_method": assignment_method(a).value,
         "reported_population": row.reported_population,
         "af_overlap": str(a.af_overlap),
         "nnls_residual": _fmt(a.residual),

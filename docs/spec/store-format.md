@@ -2486,7 +2486,12 @@ A row that pairs `reference_panel` with `ancestry_assignment_method=af_assigned`
 `original_sd_method=estimated_from_source_maf` is refused before any source is read, as
 `analyses.eaf_source` (§20.0) would refuse the Store; `build-ragged-besd` refuses
 `reference_panel` outright, since a BESD file's frequencies are its `.esi`'s, shared by
-every probe.
+every probe. `resolve-analyses` reads the column too: a `reference_panel` Analysis gets no
+ancestry fit, since one would return the panel's ancestry whatever the study's; the
+manifest's `assigned_ancestry`, the publication's super-population, stands unfitted
+(`gate_reason=panel_frequencies`, `source_trusted_no_af`), or it is Unassigned; and its
+phenotype SD, which it must declare `estimated_from_reference_maf`, is estimated from the
+frequencies its file holds (opengwasdb-stores ADR 0046 §8).
 
 A build-input manifest MAY carry `sample_size_column_exclusion_reason`, per Analysis
 (#585): non-blank, it says the source's sample-size column (GWAS-SSF's `n`/`N`, a

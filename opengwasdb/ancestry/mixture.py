@@ -75,7 +75,8 @@ class AncestryAssignment:
     runner_up_margin: float
     af_overlap: int
     residual: float
-    # "ok" | "overlap" | "eaf_orientation" | "residual" | "proportion" | "margin"
+    # "ok" | "overlap" | "eaf_orientation" | "residual" | "proportion" | "margin", or
+    # PANEL_FREQUENCIES where no fit was made (`unfitted_assignment`)
     gate_reason: str
     # Issue #115: the sign of the correlation between this study's A1-oriented
     # frequencies and the reference's. `passed`/`failed`/`unverified`, recorded
@@ -84,6 +85,32 @@ class AncestryAssignment:
     eaf_orientation_r: float = float("nan")
     superpop_composition: dict[str, float] = field(default_factory=dict)
     fine_composition: dict[str, float] = field(default_factory=dict)
+
+
+#: The `gate_reason` of an Analysis whose frequencies are the LD panel's
+#: (`eaf_source = reference_panel`, ADR 0123): a fit would return the panel's own
+#: ancestry, so none is made (opengwasdb-stores ADR 0046 §8).
+PANEL_FREQUENCIES = "panel_frequencies"
+
+
+def unfitted_assignment(declared_ancestry: str | None) -> AncestryAssignment:
+    """The Assignment of an Analysis whose frequencies are the LD panel's: no fit.
+
+    ``declared_ancestry``, the publication's super-population where the manifest gives
+    one, stands as its Assigned Ancestry (`source_trusted_no_af`); with none it is
+    Unassigned. Either way `gate_reason` says its ancestry cannot be measured from the
+    frequencies it holds, and no composition, overlap or residual is recorded, since
+    none was measured.
+    """
+    return AncestryAssignment(
+        assigned_ancestry=declared_ancestry,
+        dominant_superpop=None,
+        dominant_proportion=0.0,
+        runner_up_margin=0.0,
+        af_overlap=0,
+        residual=float("nan"),
+        gate_reason=PANEL_FREQUENCIES,
+    )
 
 
 def _overlap_rejected() -> AncestryAssignment:
