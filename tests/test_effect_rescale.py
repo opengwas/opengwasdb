@@ -16,6 +16,7 @@ Indexed Variant Subset. Its `analyses.tsv` is then given the mistakes the comman
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ from opengwasdb.query import query_store
 from opengwasdb.store import effect_rescale, swap
 from opengwasdb.store.effect_rescale import (
     OPERATION,
+    RECORD,
     TABLE_COLUMNS,
     UNIT_TABLE_COLUMNS,
     EffectRescaleRefusal,
@@ -444,6 +446,69 @@ def test_a_leftover_of_another_tool_refuses(
         rescale_effects(release, corrected["table"])
 
 
+def test_a_second_run_to_one_destination_is_refused_while_the_first_holds_it(
+    mistaken: Path, corrected: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two `--into` runs to one destination (the reviewers' race): the second, started as the
+    first is about to publish, is refused naming the first and touches neither its stage nor
+    its destination; the first publishes its own release, with its record, and its lock goes.
+    Before, the second removed the first's stage and published its own copy under the
+    first's success."""
+    into = tmp_path / "out"
+    held = ReleaseSwap(into, OPERATION)
+    publish = effect_rescale.publish_staged
+    second: list[BaseException] = []
+    seen: list[tuple[bool, bool]] = []
+
+    def overlapped(swapping: ReleaseSwap) -> None:
+        try:
+            rescale_effects(mistaken, corrected["table"], into=into)
+        except EffectRescaleRefusal as exc:
+            second.append(exc)
+        seen.append((held.staged.is_dir(), into.exists()))
+        publish(swapping)
+
+    monkeypatch.setattr(effect_rescale, "publish_staged", overlapped)
+    run = rescale_effects(mistaken, corrected["table"], into=into)
+    assert len(second) == 1, "the second run is refused"
+    assert f"another {OPERATION} is writing {into} (process " in str(second[0])
+    assert seen == [(True, False)], "the first run's stage, untouched, and nothing published"
+    manifest = _manifest(into)
+    assert manifest["release_id"] == run.release_id and RECORD in manifest["provenance"]
+    assert not held.lock.exists() and not held.staged.exists()
+
+
+def test_a_source_at_the_stage_path_is_refused_untouched(
+    mistaken: Path, corrected: dict[str, Any], tmp_path: Path
+) -> None:
+    """A release given as the source at the path `--into` stages at would be settled as a
+    dead run's stage: it is refused with nothing touched, where recovery removed it."""
+    from opengwasdb.store import release_edit
+
+    into = tmp_path / "out"
+    source = Path(shutil.copytree(mistaken, ReleaseSwap(into, OPERATION).staged))
+    before = release_edit.inventory(source)
+    with pytest.raises(EffectRescaleRefusal, match="where rescale-effects stages or keeps"):
+        rescale_effects(source, corrected["table"], into=into)
+    assert release_edit.inventory(source) == before and not into.exists()
+
+
+def test_a_stage_nothing_proves_this_command_made_is_refused_untouched(
+    mistaken: Path, corrected: dict[str, Any], tmp_path: Path
+) -> None:
+    """A directory at the stage path that no run of this command recorded making (its lock's
+    file says so only for a run that died with a stage) is not removed: the run is refused
+    naming it, and leaves no lock behind."""
+    into = tmp_path / "out"
+    held = ReleaseSwap(into, OPERATION)
+    held.staged.mkdir()
+    (held.staged / "kept").write_text("someone's", encoding="utf-8")
+    with pytest.raises(EffectRescaleRefusal, match="nothing records that rescale-effects made"):
+        rescale_effects(mistaken, corrected["table"], into=into)
+    assert (held.staged / "kept").read_text(encoding="utf-8") == "someone's"
+    assert not into.exists() and not held.lock.exists()
+
+
 def test_a_stray_write_refuses(
     mistaken: Path, corrected: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -742,6 +807,25 @@ def test_rows_that_cannot_be_measured_are_refused_with_every_other(
     said = str(refused.value)
     assert "'a': divide_sd: its eaf_source is reference_panel" in said
     assert "'b': linear_0_1: sample_size '' gives no N" in said
+    assert "'zz' is not in the release" in said
+
+
+def test_rows_a_ragged_release_cannot_measure_are_refused_with_every_other(
+    ragged_store_path: Path, tmp_path: Path
+) -> None:
+    """A Ragged release has no grid to measure an implied SD on (OGS-00027): its `divide_sd`
+    row is named by Analysis beside `zz`, which is not in it, where one release-level error
+    once dropped both names."""
+    release = ragged_store_path
+    rows = read_analyses(release / "analyses.tsv").rows
+    assert [r["analysis_id"] for r in rows] == ["t1"], "fixture: one Analysis, t1"
+    write_analysis_columns(release / "analyses.tsv", {"sample_size": ["10000"]})
+    table = write_table(tmp_path / "t.tsv", [("t1", "divide_sd", "sd", "", "", "s", "r", UNIT),
+                                             ("zz", "label_only", "sd", "", "", "s", "r")])
+    with pytest.raises(EffectRescaleRefusal) as refused:
+        rescale_effects(release, table, plan_only=True)
+    said = str(refused.value)
+    assert "'t1': divide_sd: a ragged release has no grid to measure an implied SD on" in said
     assert "'zz' is not in the release" in said
 
 

@@ -43,7 +43,7 @@ from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.associations import Cells, DenseGridReader
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 
-__all__ = ["METHOD", "ImpliedSd", "ImpliedSdRefusal", "measure_implied_sds"]
+__all__ = ["METHOD", "ImpliedSd", "ImpliedSdRefusal", "NoGrid", "measure_implied_sds"]
 
 #: The tier a measured SD is recorded under: the release's EAF on an observed cell is the
 #: source's, as the build's source-MAF tier reads it.
@@ -56,6 +56,23 @@ _FIRST_ROUND = 64
 
 class ImpliedSdRefusal(Exception):
     """A release whose cells cannot be measured: no grid, or no usable sample size."""
+
+
+class NoGrid(ImpliedSdRefusal):
+    """A release of a layout with no grid (Ragged): no Analysis of it can be measured, and
+    each that a run would measure is refused by name (`reason`)."""
+
+    def __init__(self, layout: str, release: Path) -> None:
+        super().__init__(f"{release} is a {layout} release: it has no grid to measure an "
+                         "implied SD on")
+        self.layout, self.release = layout, release
+
+    @property
+    def reason(self) -> str:
+        return f"a {self.layout} release has no grid to measure an implied SD on"
+
+    def __reduce__(self) -> tuple[type[NoGrid], tuple[str, Path]]:
+        return (type(self), (self.layout, self.release))
 
 
 @dataclass(frozen=True)
@@ -126,9 +143,7 @@ def _grid_component(release: Path) -> Path:
         return release
     if layout is PrimaryStorageLayout.HYBRID:
         return release / "dense"
-    raise ImpliedSdRefusal(
-        f"{release} is a {layout.value} release: it has no grid to measure an implied SD on"
-    )
+    raise NoGrid(layout.value, release)
 
 
 def _spread_windows(n_rows: int, height: int) -> list[tuple[int, int]]:

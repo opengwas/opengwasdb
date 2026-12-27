@@ -20,10 +20,15 @@ but nothing reads a killed commit's ``.{name}.old`` back; this one does.
 
 from __future__ import annotations
 
+import errno
+import fcntl
+import json
 import logging
+import os
 import shutil
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +113,11 @@ class ReleaseSwap:
     @property
     def backup(self) -> Path:
         return self.release.with_name(f".{self.release.name}.{self.operation}.old")
+
+    @property
+    def lock(self) -> Path:
+        """The file a run holds (`held_for_run`): one per destination and operation."""
+        return self.release.with_name(f".{self.release.name}.{self.operation}.lock")
 
     def owned(self) -> tuple[Path, Path]:
         """The two paths beside the release that are this operation's own."""
@@ -204,3 +214,108 @@ def _settle(swap: ReleaseSwap, present: frozenset[str]) -> str | None:
         "interrupted run leaves; it cannot tell which is the original. Inspect "
         f"{swap.release}, {swap.staged} and {swap.backup} and remove the stale ones."
     )
+
+
+class ReleaseRunHeld(ReleaseSwapRefusal):
+    """Another live run of the operation holds the destination; nothing was touched."""
+
+
+@dataclass
+class RunLock:
+    """A run's hold on its destination (`held_for_run`), and what the file it holds says:
+    whether a run that held it before began a stage there and died before it settled one
+    (`inherited`), the only proof that a stage or backup at the swap's paths is the
+    operation's own. A run records its own stage before it makes one (`staging`) and clears
+    the record once the stage is published, swapped or removed (`settled`)."""
+
+    swap: ReleaseSwap
+    fd: int
+    inherited: bool
+    staged: bool = field(default=False)
+
+    def staging(self) -> None:
+        self._write({"pid": os.getpid(), "staged": True})
+        self.staged = True
+
+    def settled(self) -> None:
+        self._write({"pid": os.getpid(), "staged": False})
+        self.staged = False
+        self.inherited = False
+
+    def leftovers(self) -> list[Path]:
+        """The stage and backup a run of the operation would leave, present now."""
+        return [path for path in self.swap.owned() if path.exists()]
+
+    def _write(self, record: dict[str, Any]) -> None:
+        data = json.dumps(record).encode()
+        os.ftruncate(self.fd, 0)
+        os.pwrite(self.fd, data, 0)
+        os.fsync(self.fd)
+
+
+@contextmanager
+def held_for_run(swap: ReleaseSwap) -> Iterator[RunLock]:
+    """Hold ``swap``'s destination for a whole run, recovery through publication: an
+    exclusive ``flock`` on `ReleaseSwap.lock`, beside the destination and named for it and
+    the operation, so runs to other destinations in the directory go on. A second run is
+    refused at once, naming the holder, rather than waiting on it.
+
+    The file outlives a run that dies with a stage recorded (`RunLock.staging`), and so
+    tells the next holder the stage is the operation's own; otherwise it is removed on the
+    way out, by its holder while it holds it. A run that opened the file just before it was
+    removed holds an inode no path names: it sees that and opens it again.
+
+    Advisory and host-local, as `directory_lock` is."""
+    fd = _locked(swap)
+    lock = RunLock(swap, fd, inherited=_record(fd).get("staged") is True)
+    try:
+        lock._write({"pid": os.getpid(), "staged": lock.inherited})
+        yield lock
+    finally:
+        if not (lock.staged or lock.inherited) or not lock.leftovers():
+            swap.lock.unlink(missing_ok=True)
+        os.close(fd)
+
+
+def _locked(swap: ReleaseSwap) -> int:
+    """An open descriptor of `ReleaseSwap.lock` this process holds the ``flock`` on, the path
+    still naming it; `ReleaseRunHeld` where another holds it."""
+    while True:
+        fd = os.open(swap.lock, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise
+            raise ReleaseRunHeld(
+                f"another {swap.operation} is writing {swap.release} ({_holder(swap.lock)}); "
+                "nothing was touched"
+            ) from None
+        if _names(swap.lock, fd):
+            return fd
+        os.close(fd)
+
+
+def _names(path: Path, fd: int) -> bool:
+    """Whether ``path`` still names the file ``fd`` holds."""
+    try:
+        return os.stat(path).st_ino == os.fstat(fd).st_ino
+    except FileNotFoundError:
+        return False
+
+
+def _record(fd: int) -> dict[str, Any]:
+    raw = os.pread(fd, 4096, 0)
+    try:
+        found = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def _holder(lock: Path) -> str:
+    try:
+        return f"process {json.loads(lock.read_text(encoding='utf-8'))['pid']}"
+    except (OSError, ValueError, KeyError, TypeError):
+        return f"it holds {lock}"

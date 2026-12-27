@@ -80,6 +80,7 @@ from opengwasdb.store.implied_sd import (
 from opengwasdb.store.implied_sd import (
     ImpliedSd,
     ImpliedSdRefusal,
+    NoGrid,
     measure_implied_sds,
 )
 from opengwasdb.store.open import open_store
@@ -87,6 +88,9 @@ from opengwasdb.store.rewrite import stamp_manifests
 from opengwasdb.store.se_bound import largest_decodable
 from opengwasdb.store.swap import (
     ReleaseSwap,
+    ReleaseSwapRefusal,
+    RunLock,
+    held_for_run,
     publish_staged,
     recover_interrupted_publish,
     recover_interrupted_release_swap,
@@ -978,31 +982,57 @@ def rescale_effects(
     if plan_only:
         run = _planned(source, target, Path(table), n_workers).run
     else:
-        run = _settle_and_write(source, target, Path(table), n_workers)
+        try:
+            run = _settle_and_write(source, target, Path(table), n_workers)
+        except ReleaseSwapRefusal as exc:  # another run holds it, or a state none leaves
+            raise EffectRescaleRefusal(str(exc)) from exc
     return replace(run, seconds=time.perf_counter() - started,
                    peak_rss_bytes=release_edit.peak_rss())
 
 
 def _settle_and_write(source: Path, target: Path, table: Path, n_workers: int) -> RescaleRun:
+    """One run, holding its destination from settling what the last left to publishing
+    (`held_for_run`): a second run to the same destination is refused while it holds it."""
     swap = ReleaseSwap(target, OPERATION)
-    landed = target.exists() and swap.backup.exists() and not swap.staged.exists()
-    recovered = _recovered(swap, in_place=target == source)
-    if landed and target == source:
-        # The last run died after its swap, before removing the original: it is done.
-        return RescaleRun(str(source), str(target), [], recovered=recovered)
-    if target != source and target.exists():
-        raise EffectRescaleRefusal(f"--into {target} exists; nothing was written")
-    planned = _planned(source, target, table, n_workers)
-    release_edit.refuse_stale_beside(target, swap, EffectRescaleRefusal)
-    return replace(_publish(planned, swap, n_workers), recovered=recovered)
+    _refuse_a_source_the_swap_owns(source, swap)
+    with held_for_run(swap) as lock:
+        landed = target.exists() and swap.backup.exists() and not swap.staged.exists()
+        recovered = _recovered(swap, lock, in_place=target == source)
+        if landed and target == source:
+            # The last run died after its swap, before removing the original: it is done.
+            return RescaleRun(str(source), str(target), [], recovered=recovered)
+        if target != source and target.exists():
+            raise EffectRescaleRefusal(f"--into {target} exists; nothing was written")
+        planned = _planned(source, target, table, n_workers)
+        release_edit.refuse_stale_beside(target, swap, EffectRescaleRefusal,
+                                         also_owned=[swap.lock.name])
+        return replace(_publish(planned, swap, n_workers, lock), recovered=recovered)
 
 
-def _recovered(swap: ReleaseSwap, *, in_place: bool) -> str | None:
-    """What an interrupted run left, settled. `--into` publishes a staged copy where nothing
-    lay: a run that died before publishing leaves the copy alone, which the swap's recovery,
-    expecting an original, refuses."""
+def _refuse_a_source_the_swap_owns(source: Path, swap: ReleaseSwap) -> None:
+    """A source at the path a run stages, backs up or locks at would be settled, renamed or
+    removed as the run's own: it is refused, with nothing touched."""
+    if source.resolve() in {path.resolve() for path in (*swap.owned(), swap.lock)}:
+        raise EffectRescaleRefusal(
+            f"{source} is where {OPERATION} stages or keeps a copy of {swap.release}; give "
+            "a release at another path"
+        )
+
+
+def _recovered(swap: ReleaseSwap, lock: RunLock, *, in_place: bool) -> str | None:
+    """What an interrupted run left, settled, where the lock's file proves a run of this
+    command left it (`RunLock.inherited`); a stage or backup nothing proves is refused.
+    `--into` publishes a staged copy where nothing lay: a run that died before publishing
+    leaves the copy alone, which the swap's recovery, expecting an original, refuses."""
+    found = lock.leftovers()
+    if found and not lock.inherited:
+        raise EffectRescaleRefusal(
+            f"{', '.join(str(path) for path in found)}: nothing records that {OPERATION} "
+            "made it, so it is not removed; inspect it and remove it"
+        )
     recovered = (recover_interrupted_release_swap if in_place else recover_interrupted_publish)(
         swap)
+    lock.settled()
     if recovered:
         log.warning("%s", recovered)
     return recovered
@@ -1053,6 +1083,8 @@ def _measure(
         return {}, unmeasured
     try:
         found = measure_implied_sds(source, sizes, n_workers)
+    except NoGrid as exc:  # each Analysis it would measure, named with the other faults
+        return {}, {**unmeasured, **{held[index]["analysis_id"]: exc.reason for index in sizes}}
     except ImpliedSdRefusal as exc:
         raise EffectRescaleRefusal(str(exc)) from exc
     return {held[index]["analysis_id"]: implied for index, implied in found.items()}, unmeasured
@@ -1145,10 +1177,11 @@ def _recorded_lines(source: Path, record: Any) -> list[Mapping[str, Any]]:
     return list(record["analyses"])
 
 
-def _publish(planned: _Planned, swap: ReleaseSwap, n_workers: int) -> RescaleRun:
-    """Stage the copy, rescale it, stamp it, hold it to what the command writes, and swap or
-    publish it."""
+def _publish(planned: _Planned, swap: ReleaseSwap, n_workers: int, lock: RunLock) -> RescaleRun:
+    """Stage the copy (recorded first, so a run that dies leaves proof it is this command's),
+    rescale it, stamp it, hold it to what the command writes, and swap or publish it."""
     run, source = planned.run, Path(planned.run.store)
+    lock.staging()
     try:
         copied = release_edit.staged_copy(source, swap.staged, EffectRescaleRefusal)
         before = release_edit.inventory(swap.staged)
@@ -1160,11 +1193,13 @@ def _publish(planned: _Planned, swap: ReleaseSwap, n_workers: int) -> RescaleRun
         )
     except BaseException:
         shutil.rmtree(swap.staged, ignore_errors=True)
+        lock.settled()
         raise
     if swap.release == source:
         swap_release(swap)
     else:
         publish_staged(swap)
+    lock.settled()
     return replace(
         run, release_id=release_id, arrays=_counted(run.arrays, written),
         bytes_read=sum(w.bytes_read for w in written),
