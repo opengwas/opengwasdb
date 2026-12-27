@@ -514,3 +514,40 @@ def test_a_manifest_row_contradicting_its_panel_frequencies_is_refused_before_re
     with pytest.raises(ValueError, match=f"{_PANEL[0]}.*reference_panel.*{column}={value}"):
         build_dense_from_vcf_manifest(manifest, tmp_path / "s.opengwasdb", store_id="s",
                                       release_id="r")
+
+
+def test_a_ragged_build_of_only_panel_analyses_reads_none_of_their_records_to_orient(
+    tmp_path, monkeypatch, freqs, reference_path
+):
+    """The orientation check never puts a panel Analysis's records to it, so it does not
+    visit them, and the evidence still says the Analysis stores its frequencies."""
+    from opengwasdb.layouts.ragged import build_ssf
+
+    visited = 0
+
+    class Counted(list):
+        def __iter__(self):
+            nonlocal visited
+            for item in super().__iter__():
+                visited += 1
+                yield item
+
+    original = build_ssf._verify_eaf_orientation
+
+    def counting(analytes, per_analysis, *args, **kwargs):
+        assert all(per_analysis), "fixture: every Analysis has records"
+        return original(analytes, [Counted(recs) for recs in per_analysis], *args, **kwargs)
+
+    monkeypatch.setattr(build_ssf, "_verify_eaf_orientation", counting)
+    filtered = tmp_path / "filtered"
+    filtered.mkdir()
+    sources = {"only": write_ssf(filtered / "only.tsv.gz", freqs, flipped=False, seed=0)}
+
+    store = _build_with(
+        "ragged", tmp_path, freqs, sources, {"only": "reference_panel"}, reference_path, "only"
+    )
+
+    assert _rows(store)["only"]["eaf_scope"] == "association", "fixture: it stores a frequency"
+    assert visited == 0
+    assert _evidence(store)["only"]["stores_eaf"] is True
+    assert validate_store(store).ok

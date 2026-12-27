@@ -79,6 +79,11 @@ the orchestration run's `tmp/E2/prefix.json`, `whole.json`, `real-prefix.log` an
 - The flag is a review prompt, not a clean-bill-of-health test: an unflagged Analysis can
   still carry a known effect or SE defect.
 
+- Rule equality (ADR 0112) stays for format 0.3.x. An Increment built under
+  `effect_consistency/2` is refused by a SOURCE built under `effect_consistency/1`, so a
+  0.3.x Hybrid needs the engine it was built with to take Increments. 0.4.0 Hybrids are
+  not affected.
+
 ## Rejected
 
 - **Refuse on disagreement.** Rejected because the named statistical methods can produce

@@ -2789,6 +2789,12 @@ whose every frequency is wrong by `1 - f`, with nothing in the row to show it:
 not hypothetical — `GCST003566` in the `gwas-catalog-eur-hybrid` pilot does
 exactly this (ADR 0037 §6, issue #115).
 
+An Analysis added to a Hybrid is checked against SOURCE's EAF Baselines, which can include
+panel frequencies. That is sound: the added study's own frequencies are compared with a
+reference, as a reference-panel check does. A panel Analysis (`eaf_source =
+reference_panel`) is never checked, so the circular case, a panel Analysis against a panel,
+does not arise (ADR 0123 decision 9).
+
 Builders MUST therefore correlate each Analysis's A1-oriented EAF (from 0.4.0,
 ALT-oriented, §5) against a reference, oriented to the same allele, over a deterministic sample of the overlapping variants, and MUST
 fail the build when the correlation is negative. The reference is an external
