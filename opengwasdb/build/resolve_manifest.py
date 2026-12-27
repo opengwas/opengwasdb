@@ -34,13 +34,12 @@ import hashlib
 import json
 import logging
 import math
-import multiprocessing
 import os
 import subprocess
 import time
 import tracemalloc
 from collections.abc import Collection, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -55,6 +54,7 @@ from opengwasdb.build.effect_consistency import (
     EffectConsistencyPolicy,
     check_sample_bound,
 )
+from opengwasdb.build.ordered_pool import fork_pool
 from opengwasdb.build.phenotype_sd_pipeline import load_af_reference
 from opengwasdb.build.resolve import (
     DEFAULT_EVIDENCE_SAMPLE,
@@ -1287,8 +1287,7 @@ def _run_tasks(tasks: list[dict[str, Any]], n_workers: int) -> dict[str, dict[st
             results[res_dict["analysis_id"]] = res_dict
         return results
 
-    fork_ctx = multiprocessing.get_context("fork")
-    with ProcessPoolExecutor(max_workers=n_workers, mp_context=fork_ctx) as pool:
+    with fork_pool(n_workers) as pool:
         futures = [pool.submit(_worker_resolve_one, task) for task in tasks]
         for future in as_completed(futures):
             res_dict = future.result()

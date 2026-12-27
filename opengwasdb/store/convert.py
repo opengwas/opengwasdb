@@ -52,7 +52,6 @@ import subprocess
 import time
 import uuid
 from collections.abc import Iterator, Mapping
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,6 +59,7 @@ from typing import Any, TextIO, TypedDict, Unpack
 
 import numpy as np
 
+from opengwasdb.build.ordered_pool import fork_pool
 from opengwasdb.encoding.codec import SE_FLOAT16_MAX, se_above_bound
 from opengwasdb.index.sqlite import connect, get_metadata, set_metadata
 from opengwasdb.model.manifest import normalise_coverage
@@ -731,7 +731,9 @@ def _write_shards(
         for plan, starts in tasks:
             _write_shard(str(source), str(destination), plan, starts)
         return
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    if not tasks:
+        return
+    with fork_pool(min(workers, len(tasks))) as pool:
         futures = [
             pool.submit(_write_shard, str(source), str(destination), plan, starts)
             for plan, starts in tasks
