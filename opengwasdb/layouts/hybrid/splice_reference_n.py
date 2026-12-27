@@ -72,13 +72,14 @@ def filled_value(row: Mapping[str, str]) -> str:
 
 def spliced_fieldnames(
     source_fieldnames: Sequence[str], increment_fieldnames: Sequence[str],
+    column: str = COMPLETION_REFERENCE_N,
 ) -> list[str]:
-    """SOURCE's columns with the reference N's where the Increment places it: after the
-    nearest column before it that SOURCE holds too."""
+    """SOURCE's columns with ``column`` (the reference N's, unless named) where the
+    Increment places it: after the nearest column before it that SOURCE holds too."""
     out = list(source_fieldnames)
-    at = list(increment_fieldnames).index(COMPLETION_REFERENCE_N)
+    at = list(increment_fieldnames).index(column)
     before = [name for name in increment_fieldnames[:at] if name in out]
-    out.insert(out.index(before[-1]) + 1 if before else len(out), COMPLETION_REFERENCE_N)
+    out.insert(out.index(before[-1]) + 1 if before else len(out), column)
     return out
 
 

@@ -33,12 +33,15 @@ from opengwasdb.model.analyses import (
     RETIRED_ANALYSIS_COLUMNS,
     TOP_HIT_COUNT_COLUMNS,
     owes_orientation_record,
+    panel_frequency_contradictions,
 )
 from opengwasdb.model.enums import (
+    EAF_SOURCE,
     SD_RESCALING_METHODS,
     AncestryAssignmentMethod,
     EafOrientationOutcome,
     EafScope,
+    EafSource,
     EffectConsistencyOutcome,
     OriginalSdMethod,
     StoredEffectScale,
@@ -175,6 +178,7 @@ _VOCABULARIES: tuple[tuple[str, type[StrEnum]], ...] = (
     ("original_sd_method", OriginalSdMethod),
     ("ancestry_assignment_method", AncestryAssignmentMethod),
     ("eaf_orientation", EafOrientationOutcome),
+    (EAF_SOURCE, EafSource),
     (EFFECT_CONSISTENCY, EffectConsistencyOutcome),
 )
 
@@ -190,6 +194,14 @@ def vocabularies(target: Target) -> Iterator[str]:
                     f"analyses.tsv analysis {row.get('analysis_id')!r} has invalid "
                     f"{column} {value!r}"
                 )
+
+
+def eaf_source(target: Target) -> Iterator[str]:
+    """An Analysis whose frequencies are the LD panel's (`eaf_source = reference_panel`)
+    records nothing that treats them as the study's own (ADR 0123): no `passed`
+    orientation, no ancestry measured from them, no SD estimated from the source's MAF."""
+    for row in target.analyses.rows:
+        yield from panel_frequency_contradictions(row)
 
 
 def original_sd_recorded(target: Target) -> Iterator[str]:
@@ -529,15 +541,32 @@ def orientation_evidence(target: Target) -> Iterator[str]:
             )
 
 
+def _panel_frequencies(row: dict[str, str]) -> bool:
+    return row.get(EAF_SOURCE, "") == EafSource.REFERENCE_PANEL.value
+
+
 def orientation_unverified(target: Target) -> Iterator[str]:
-    """`unverified` is honestly recorded, and still not evidence of correctness."""
+    """`unverified` is honestly recorded, and still not evidence of correctness. An
+    Analysis whose frequencies are the LD panel's is `orientation_panel_frequencies`'."""
     by_id = _recorded_evidence(target)
-    for analysis_id, outcome, _row in _checked_rows(target):
-        if outcome == EafOrientationOutcome.UNVERIFIED.value:
+    for analysis_id, outcome, row in _checked_rows(target):
+        if outcome == EafOrientationOutcome.UNVERIFIED.value and not _panel_frequencies(row):
             entry = by_id.get(analysis_id, {})
             yield (
                 f"analysis {analysis_id!r} stores EAF whose orientation is unverified"
                 + (f": {entry['note']}" if entry.get("note") else "")
+            )
+
+
+def orientation_panel_frequencies(target: Target) -> Iterator[str]:
+    """An Analysis whose stored frequencies are the LD panel's was never checked, and is
+    said so apart from one whose own frequencies the check could not verify (ADR 0123)."""
+    for analysis_id, _outcome, row in _checked_rows(target):
+        if _panel_frequencies(row):
+            yield (
+                f"analysis {analysis_id!r} stores the LD panel's frequencies "
+                f"({EAF_SOURCE}={EafSource.REFERENCE_PANEL.value}), so its effect direction "
+                "has not been checked against them"
             )
 
 
@@ -762,6 +791,7 @@ TABLE_RULES: tuple[Rule, ...] = (
     _table_rule("analyses.vocabularies", vocabularies),
     _table_rule("analyses.original_sd_recorded", original_sd_recorded),
     _table_rule("analyses.sd_scale_standardised", sd_scale_standardised),
+    _table_rule("analyses.eaf_source", eaf_source),
     _table_rule("analyses.top_hit_count_columns", top_hit_count_columns),
     # An error on a release this package's builders write, a warning before (#509).
     SeverityByFormat(
@@ -803,4 +833,7 @@ ORIENTATION_RULES: tuple[Rule, ...] = (
     _orientation_rule("eaf_scope.plan", eaf_scope_plan),
     _orientation_rule("eaf_orientation.evidence", orientation_evidence),
     _orientation_rule("eaf_orientation.unverified", orientation_unverified, Severity.WARNING),
+    _orientation_rule(
+        "eaf_orientation.panel_frequencies", orientation_panel_frequencies, Severity.WARNING
+    ),
 )

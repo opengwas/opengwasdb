@@ -4,6 +4,7 @@ files whose frequency column is, or is not, reported against the other allele.""
 from __future__ import annotations
 
 import gzip
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -49,15 +50,21 @@ def write_ssf(path: Path, freqs: dict[str, float], *, flipped: bool, seed: int =
     return path
 
 
-def dense_manifest(path: Path, sources: dict[str, Path]) -> Path:
-    lines = [
+def dense_manifest(
+    path: Path, sources: dict[str, Path], eaf_source: Mapping[str, str] | None = None
+) -> Path:
+    """A Dense or Hybrid build manifest of `sources`; `eaf_source`, given, adds that
+    column, each Analysis's cell from it (blank where it names none)."""
+    header = (
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
         "\tsource_assembly\tsource_reader_capability"
-    ]
+    )
+    lines = [header + ("" if eaf_source is None else "\teaf_source")]
     for trait_id, source in sources.items():
+        cell = "" if eaf_source is None else "\t" + eaf_source.get(trait_id, "")
         lines.append(
             f"{trait_id}\t{source}\t{trait_id}\t10000\tsd\tdeclared_standardised"
-            "\thg38\topengwasdb.gwas-ssf"
+            "\thg38\topengwasdb.gwas-ssf" + cell
         )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path

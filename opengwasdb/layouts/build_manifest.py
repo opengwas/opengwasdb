@@ -330,7 +330,7 @@ def _parse_manifest_row(
         source_assembly=assembly,
         original_sd=row.get("original_sd", ""),
         assigned_ancestry=row.get("assigned_ancestry") or "",
-        metadata=PassthroughMetadata.from_manifest_row(row),
+        metadata=PassthroughMetadata.from_manifest_row(row, analysis_id=trait_id),
         trait_ontology_id=row.get("trait_ontology_id") or "",
         trait_ontology_label=(
             row.get("trait_ontology_label") or row.get("trait_ontology_name") or ""

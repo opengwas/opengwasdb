@@ -17,9 +17,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from opengwasdb.ancestry.catalogue import CatalogueRow, write_catalogue
-from opengwasdb.ancestry.mixture import AncestryAssignment, Gates, assign_from_source
+from opengwasdb.ancestry.mixture import (
+    AncestryAssignment,
+    Gates,
+    assign_from_source,
+    declared_ancestry_refusal,
+    unfitted_assignment,
+)
 from opengwasdb.ancestry.reference import AncestryReference
 from opengwasdb.build.ordered_pool import ordered_map
+from opengwasdb.model.enums import EAF_SOURCE, EafSource, parse_eaf_source
 from opengwasdb.model.manifest_columns import (
     manifest_n,
     manifest_trait_name,
@@ -46,6 +53,29 @@ class SourceRow:
     reported_population: str
     source_genome_build: str
     source_reader_capability: str = GWAS_VCF_CAPABILITY
+    # Whose allele frequencies the source holds (ADR 0123); None where the manifest has
+    # no `eaf_source` column, which then means the study's own.
+    eaf_source: EafSource | None = None
+    # The publication's super-population, from `assigned_ancestry`: read only for a row
+    # whose frequencies are the LD panel's, which takes it unfitted.
+    declared_ancestry: str | None = None
+
+    @property
+    def panel_frequencies(self) -> bool:
+        return self.eaf_source is EafSource.REFERENCE_PANEL
+
+
+def _panel_declaration(
+    raw: dict[str, str], analysis_id: str, columns: set[str]
+) -> tuple[EafSource | None, str | None]:
+    """The row's `eaf_source` (None without the column) and, for the LD panel's
+    frequencies, the ancestry its `assigned_ancestry` declares (ADR 0123)."""
+    if EAF_SOURCE not in columns:
+        return None, None
+    source = parse_eaf_source(raw.get(EAF_SOURCE), analysis_id)
+    if source is not EafSource.REFERENCE_PANEL:
+        return source, None
+    return source, (raw.get("assigned_ancestry") or "").strip() or None
 
 
 def read_source_manifest(
@@ -66,14 +96,20 @@ def read_source_manifest(
     default. ``source_assembly`` remains a readable alias, but two populated
     spellings must agree after normalisation. No filename, coordinate, or VCF
     header is used to guess a missing build (issue #277).
+
+    ``eaf_source`` is optional (ADR 0123): `study`, blank, or `reference_panel`, for a
+    source whose frequencies are the LD panel's; such a row's ``assigned_ancestry`` is
+    the publication's super-population, blank for none.
     """
     with open(path, newline="", encoding="utf-8") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         fieldnames = set(reader.fieldnames or ())
         cols = resolve_manifest_columns(fieldnames, path)
         raw_rows = list(reader)
-    rows = [
-        SourceRow(
+    rows = []
+    for r in raw_rows:
+        eaf_source, declared_ancestry = _panel_declaration(r, r[cols.analysis_id], fieldnames)
+        rows.append(SourceRow(
             trait_id=r[cols.analysis_id],
             file_path=r[cols.source_file],
             trait_name=manifest_trait_name(
@@ -89,9 +125,9 @@ def read_source_manifest(
             source_reader_capability=(
                 r.get("source_reader_capability") or GWAS_VCF_CAPABILITY
             ),
-        )
-        for r in raw_rows
-    ]
+            eaf_source=eaf_source,
+            declared_ancestry=declared_ancestry,
+        ))
     if not rows:
         raise ValueError(f"empty source manifest: {path}")
     return rows
@@ -162,8 +198,38 @@ def _catalogue_rows(
             reported_population=source.reported_population,
             assignment=assignment,
             source_reader_capability=source.source_reader_capability,
+            eaf_source=None if source.eaf_source is None else source.eaf_source.value,
         )
         for source, assignment in zip(source_rows, assignments, strict=True)
+    ]
+
+
+def _refuse_undeclarable(source_rows: list[SourceRow], reference: AncestryReference) -> None:
+    """Refuse, before any source is read, every panel-frequency row whose declared ancestry
+    is not one of the reference's super-populations (ADR 0123)."""
+    refusals = [
+        refusal for row in source_rows if row.panel_frequencies
+        if (refusal := declared_ancestry_refusal(
+            row.trait_id, row.declared_ancestry, reference.superpops))
+    ]
+    if refusals:
+        raise ValueError("; ".join(refusals))
+
+
+def _assignments(
+    source_rows: list[SourceRow], context: _AnnotationContext, n_workers: int
+) -> list[AncestryAssignment]:
+    """Each row's Assignment, in input order. A source whose frequencies are the LD panel's
+    is not read: a fit would return the panel's ancestry whatever the study's, so its
+    declaration stands unfitted (ADR 0123)."""
+    tasks = [
+        (row.file_path, row.source_reader_capability, row.source_genome_build)
+        for row in source_rows if not row.panel_frequencies
+    ]
+    fits = iter(ordered_map(_annotate_one, tasks, n_workers, shared=context))
+    return [
+        unfitted_assignment(row.declared_ancestry) if row.panel_frequencies else next(fits)
+        for row in source_rows
     ]
 
 
@@ -191,6 +257,7 @@ def annotate_catalogue(
     Catalogue does not depend on worker count or completion order.
     """
     out_path = Path(out_path)
+    _refuse_undeclarable(source_rows, reference)
     if regions_file is None:
         regions_file = write_regions_file(
             reference.index.keys(), out_path.with_suffix(".regions.txt")
@@ -203,11 +270,7 @@ def annotate_catalogue(
     )
 
     t0 = time.monotonic()
-    tasks = [
-        (row.file_path, row.source_reader_capability, row.source_genome_build)
-        for row in source_rows
-    ]
-    assignments = list(ordered_map(_annotate_one, tasks, n_workers, shared=context))
+    assignments = _assignments(source_rows, context, n_workers)
 
     rows = _catalogue_rows(source_rows, assignments)
 

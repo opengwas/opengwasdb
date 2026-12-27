@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import csv
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -75,7 +75,7 @@ from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model import coverage_for_layout
 from opengwasdb.model.analyses import PassthroughMetadata, write_analysis_records
-from opengwasdb.model.enums import EafScope, StoredEffectScale
+from opengwasdb.model.enums import EafScope, EafSource, StoredEffectScale
 from opengwasdb.model.manifest_columns import (
     ManifestColumns,
     require_columns,
@@ -205,7 +205,7 @@ def _analyte_from_row(
         se_divisor=se_divisor,
         original_sd=_opt(r.get("original_sd")) or "",
         stored_effect_scale=scale,
-        metadata=PassthroughMetadata.from_manifest_row(r),
+        metadata=PassthroughMetadata.from_manifest_row(r, analysis_id=analysis_id),
         sample_size_exclusion_reason=(r.get(SAMPLE_SIZE_EXCLUSION) or "").strip(),
     )
 
@@ -1120,7 +1120,11 @@ def _verify_eaf_orientation(
     sampled `wanted_sites`, so the check compares what the store will read
     back, over the sites the report records.
     """
-    eaf_sites = select_sites(alid_variant.keys())
+    panel = {
+        a.analysis_id for a in analytes
+        if a.metadata.eaf_source == EafSource.REFERENCE_PANEL.value
+    }
+    eaf_sites = select_sites(_checked_variants(analytes, per_analysis, alid_variant, panel))
     wanted_sites = set(eaf_sites)
     reference = (
         None
@@ -1139,9 +1143,27 @@ def _verify_eaf_orientation(
         },
         reference=reference,
         n_sites=len(eaf_sites),
+        panel_frequencies=panel,
     )
     enforce_eaf_orientation(report, allow_unverified=allow_unverified_eaf)
     return report
+
+
+def _checked_variants(
+    analytes: list[AnalyteInput],
+    per_analysis: list[list[_Assoc]],
+    alid_variant: dict[str, CanonicalVariant],
+    panel: set[str],
+) -> Iterable[str]:
+    """The variants the orientation sample is drawn from: those of the Analyses the check
+    reads. A variant only a panel Analysis holds would take a place in the sample that no
+    checked Analysis can use (ADR 0123)."""
+    if not panel:
+        return alid_variant.keys()
+    return {
+        r.alid for a, recs in zip(analytes, per_analysis, strict=True)
+        if a.analysis_id not in panel for r in recs
+    }
 
 
 def _build_variant_axis(

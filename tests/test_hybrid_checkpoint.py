@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from eaf_fixtures import dense_manifest, frequencies, panel_alids, reference_table
 from store_assertions import assert_hybrid_stores_match
+from test_eaf_orientation_build import _PANEL_SOURCE, _evidence, _one_study_four_times
 from test_hybrid_build import (
     _hybrid_manifest,
     _write_reference_artifact,
@@ -188,6 +190,57 @@ class TestCheckpointedBuild:
         assert_hybrid_stores_match(plain, store)
         _assert_manifests_match(plain, store)
 
+
+    def test_a_resume_keeps_which_analyses_hold_the_panels_frequencies(
+        self, tmp_path, monkeypatch
+    ):
+        """The orientation evidence a resume restores from its checkpoint still says which
+        Analyses' frequencies are the LD panel's (ADR 0123): a resumed release otherwise
+        kept `eaf_source=reference_panel` in `analyses.tsv` and lost the marker from its
+        provenance."""
+        freqs = frequencies(seed=3)
+        sources = _one_study_four_times(tmp_path, freqs)
+        manifest = dense_manifest(tmp_path / "build.tsv", sources, _PANEL_SOURCE)
+        settings = dict(
+            reference_panel=panel_alids(tmp_path / "panel.txt", freqs), store_id="s",
+            release_id="r", eaf_reference=reference_table(tmp_path / "reference.tsv", freqs),
+        )
+        plain = tmp_path / "plain.opengwasdb"
+        build_hybrid_from_vcf_manifest(manifest, plain, **settings)
+        assert [e.get("eaf_source") for e in _evidence(plain).values()] == [
+            None, *_PANEL_SOURCE.values()], "fixture: the uninterrupted build marks them"
+
+        def _fail(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("simulated crash after the plan")
+
+        store = tmp_path / "resumed.opengwasdb"
+        monkeypatch.setattr(hybrid_build, "_dense_bands_phase", _fail)
+        with pytest.raises(RuntimeError, match="simulated crash after the plan"):
+            build_hybrid_from_vcf_manifest(manifest, store, checkpoint=True, **settings)
+        monkeypatch.undo()
+        checkpoint_dir = checkpoint_dir_for(store)
+        assert (checkpoint_dir / "orientation.done").exists(), "fixture: evidence recorded"
+
+        resume_hybrid_build(checkpoint_dir)
+
+        assert validate_store(store).ok
+        assert_hybrid_stores_match(plain, store)
+        _assert_manifests_match(plain, store)
+
+    def test_an_older_checkpoints_evidence_holds_no_panel_frequencies(self):
+        """A checkpoint written before ADR 0123 records no `panel_frequencies`: none of its
+        Analyses was marked, so each restores as the study's own frequencies."""
+        payload = {
+            "method": "reference_panel", "reference_id": "ref", "reference_checksum": "c",
+            "n_reference_variants": 900, "n_sites": 900, "min_overlap": 500,
+            "min_variance": 0.001,
+            "evidence": [{"analysis_id": "a", "outcome": "passed", "n_overlap": 900,
+                          "r": "0.99", "stores_eaf": True, "note": ""}],
+        }
+
+        (evidence,) = hybrid_build._report_from_payload(payload).evidence
+
+        assert evidence.panel_frequencies is False
 
 
 class TestRefusals:

@@ -31,6 +31,7 @@ from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
 from opengwasdb.build.eaf_orientation import (
     DEFAULT_SAMPLE_SITES,
     EafOrientationReport,
+    panel_frequency_ids,
     sample_column_rows,
     site_hashes,
     verify_eaf_orientation,
@@ -813,6 +814,9 @@ def _survey_and_verify_eaf(
         eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified=allow_unverified_eaf,
         keys_are_cpras=keys_are_cpras,
+        panel_frequencies=panel_frequency_ids(
+            manifest_row_to_analysis(row) for row in manifest_rows
+        ),
     )
     return eaf_survey, eaf_report
 

@@ -30,7 +30,13 @@ import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.build.phenotype_sd import ESTIMATION_METHODS, AfSource, estimate_phenotype_sd
-from opengwasdb.model.enums import OriginalSdMethod, StoredEffectScale
+from opengwasdb.model.enums import (
+    EAF_SOURCE,
+    EafSource,
+    OriginalSdMethod,
+    StoredEffectScale,
+    parse_eaf_source,
+)
 from opengwasdb.model.manifest_columns import require_columns, resolve_manifest_columns
 from opengwasdb.readers.gwas_vcf import GWAS_VCF_CAPABILITY
 from opengwasdb.readers.interface import ReaderAssociation, SourceReader
@@ -70,6 +76,10 @@ class SdManifestRow:
     source_reader_capability: str
     sample_size: float | None
     method: OriginalSdMethod
+    # The source's frequencies are the LD panel's (`eaf_source = reference_panel`, ADR
+    # 0123): the population's frequencies by variant, which the reference tier reads
+    # from the file itself.
+    panel_frequencies: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,6 +121,9 @@ def read_sd_manifest(path: str | Path) -> list[SdManifestRow]:
     not compute is a caller error and fails loudly, naming both. A repeated
     ``analysis_id`` is refused rather than silently over-written and merged
     twice: `analysis_id` keys the output, so a duplicate is an ambiguous row.
+    An optional ``eaf_source`` of `reference_panel` says the source's frequencies are
+    the LD panel's (ADR 0123): its reference tier reads them from the file, and the
+    source-MAF tier is refused for it.
     """
     with open(path, newline="", encoding="utf-8") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
@@ -159,11 +172,34 @@ def read_sd_manifest(path: str | Path) -> list[SdManifestRow]:
                 source_reader_capability=capability,
                 sample_size=_parse_sample_size(raw.get(cols.sample_size), analysis_id, path),
                 method=method,
+                panel_frequencies=_panel_frequencies(raw, analysis_id, method, path),
             )
         )
     if not rows:
         raise ValueError(f"analyses manifest {path} contains no rows")
     return rows
+
+
+def _panel_frequencies(
+    raw: dict[str, str], analysis_id: str, method: OriginalSdMethod, path: str | Path
+) -> bool:
+    """Whether the row's `eaf_source` says its frequencies are the LD panel's; such a row
+    is refused the source-MAF tier, since an SD from the panel's frequencies is
+    `estimated_from_reference_maf` (ADR 0123)."""
+    try:
+        source = parse_eaf_source(raw.get(EAF_SOURCE), analysis_id)
+    except ValueError as exc:
+        raise ValueError(f"analyses manifest {path}: {exc}") from exc
+    if source is not EafSource.REFERENCE_PANEL:
+        return False
+    if method is OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF:
+        raise ValueError(
+            f"analyses manifest {path}: analysis {analysis_id!r} has "
+            f"{EAF_SOURCE}={source.value} and original_sd_method={method.value}: its "
+            "frequencies are the LD panel's, so an SD estimated from them is "
+            f"{OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF.value}; declare that"
+        )
+    return True
 
 
 def _parse_sample_size(
@@ -228,6 +264,8 @@ def _gather_evidence(
     reader: SourceReader,
     method: OriginalSdMethod,
     reference: Mapping[str, float] | None,
+    *,
+    panel_frequencies: bool = False,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """``(se, af, beta)`` the chosen tier needs, from one source read.
 
@@ -235,7 +273,9 @@ def _gather_evidence(
     to the stored effect allele, ADR 0036) serve `estimated_from_source_maf`;
     the reference table serves `estimated_from_reference_maf`, keyed by the
     association's canonical ALID; `estimated_from_beta_distribution` needs
-    only `beta = z * se`. Rows without the evidence a tier needs are left out
+    only `beta = z * se`. A source whose frequencies are the LD panel's
+    (``panel_frequencies``) serves the reference tier itself (ADR 0123). Rows without
+    the evidence a tier needs are left out
     of the arrays -- the estimator reports ``unavailable`` when too few
     survive, rather than a fabricated number.
     """
@@ -253,7 +293,7 @@ def _gather_evidence(
         # A row with no effect is not an association, whatever its SE.
         if not (math.isfinite(association.se) and math.isfinite(association.z)):
             continue
-        if method is OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF:
+        if method is OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF or panel_frequencies:
             frequency = association.eaf
         else:
             assert reference is not None, "reference AF required for this tier"
@@ -293,12 +333,17 @@ def _estimate_one(
     context: _EstimationContext, row: SdManifestRow
 ) -> PhenotypeSdRow:
     """Worker: read one Analysis's source and estimate its phenotype SD."""
-    _check_af_source(row, context.af_source)
+    if not row.panel_frequencies:
+        # A panel-frequency row reads its frequencies from its file, whichever source
+        # `--af-source` names for the others.
+        _check_af_source(row, context.af_source)
     try:
         reader = resolve_reader(
             row.source_reader_capability, row.source_file, StoredEffectScale.SD
         )
-        se, af, beta = _gather_evidence(reader, row.method, context.af_reference)
+        se, af, beta = _gather_evidence(
+            reader, row.method, context.af_reference, panel_frequencies=row.panel_frequencies
+        )
     except OSError as exc:
         raise ValueError(
             f"analysis {row.analysis_id!r} source {row.source_file!r} could not be read: {exc}"
