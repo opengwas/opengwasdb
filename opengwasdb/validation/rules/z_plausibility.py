@@ -44,7 +44,7 @@ rewrites (#367).
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -64,6 +64,7 @@ __all__ = [
     "ZPlausibility",
     "analysis_ids",
     "block_counts",
+    "counting_rule",
     "implausible",
     "release_total",
 ]
@@ -206,16 +207,29 @@ def _genome_wide(target: Target) -> bool:
     return target.store.manifest.association_coverage is AssociationCoverage.GWAS
 
 
-RULES: tuple[Rule, ...] = (
-    FoldByFormat(
-        name=RULE,
+def counting_rule(
+    name: str,
+    n_counts: int,
+    *,
+    when: Callable[[Target], bool],
+    measure: Callable[[Target, Block], np.ndarray],
+    judge: Callable[[Target, np.ndarray], Iterator[str]],
+) -> Rule:
+    """A rule that judges ``n_counts`` counts per Analysis, `measure`d over the
+    association scan and summed over a Hybrid's components (`release_total`)."""
+    return FoldByFormat(
+        name=name,
         deviation_lowers=True,
         kinds=Kind.GRID | Kind.CSR,
         after=VALUES_AFTER,
-        when=_genome_wide,
+        when=when,
         scan=ASSOCIATIONS,
-        zero=np.zeros((2, 1), dtype=np.int64),
-        measure=_measure,
-        judge=_judge,
-    ),
+        zero=np.zeros((n_counts, 1), dtype=np.int64),
+        measure=measure,
+        judge=judge,
+    )
+
+
+RULES: tuple[Rule, ...] = (
+    counting_rule(RULE, 2, when=_genome_wide, measure=_measure, judge=_judge),
 )

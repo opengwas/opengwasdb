@@ -16,11 +16,13 @@ from collections.abc import Iterator
 import numpy as np
 
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
-from opengwasdb.validation.rule import Kind, Rule, Target
-from opengwasdb.validation.rules.associations import VALUES_AFTER
-from opengwasdb.validation.rules.release import FoldByFormat
-from opengwasdb.validation.rules.z_plausibility import analysis_ids, release_total
-from opengwasdb.validation.scans import ASSOCIATIONS, Block
+from opengwasdb.validation.rule import Rule, Target
+from opengwasdb.validation.rules.z_plausibility import (
+    analysis_ids,
+    counting_rule,
+    release_total,
+)
+from opengwasdb.validation.scans import Block
 
 __all__ = ["RULE", "RULES"]
 
@@ -58,15 +60,5 @@ def _judge(target: Target, counts: np.ndarray) -> Iterator[str]:
 
 
 RULES: tuple[Rule, ...] = (
-    FoldByFormat(
-        name=RULE,
-        deviation_lowers=True,
-        kinds=Kind.GRID | Kind.CSR,
-        after=VALUES_AFTER,
-        when=_judged,
-        scan=ASSOCIATIONS,
-        zero=np.zeros((1, 1), dtype=np.int64),
-        measure=_measure,
-        judge=_judge,
-    ),
+    counting_rule(RULE, 1, when=_judged, measure=_measure, judge=_judge),
 )
