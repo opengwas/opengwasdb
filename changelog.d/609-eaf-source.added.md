@@ -11,6 +11,12 @@
   SD is `estimated_from_reference_maf`, from its file's frequencies. `validate` refuses
   `passed`, `af_assigned` or `estimated_from_source_maf` beside `reference_panel`
   (`analyses.eaf_source`) and reports panel Analyses apart (`eaf_orientation.panel_frequencies`).
-  A splice keeps the column from whichever side records it. `build-ragged-besd` refuses
+  `audit-eaf-orientation` does not read a panel Analysis and lists it under
+  `panel_frequencies`. `assign-ancestry` reads `eaf_source` and `assigned_ancestry` from a
+  source manifest, reads no panel source, and keeps the column in the Catalogue;
+  `calibrate-ancestry` leaves such a row as it is. `estimate-phenotype-sd` takes a panel
+  row's reference-tier frequencies from its own file. A variant only panel Analyses hold no
+  longer takes a place in a Ragged build's orientation sample, and a resumed Hybrid build
+  keeps the panel marker. A splice keeps the column from whichever side records it. `build-ragged-besd` refuses
   `reference_panel`. The column is additive: `format_version` does not move, and a manifest
   without it builds the Store it built before.

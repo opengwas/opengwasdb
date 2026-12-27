@@ -560,10 +560,11 @@ def _resolve_panel_frequencies(
     panel: AncestryReference,
     declared_ancestry: str | None,
     af_references: Mapping[str, AfReference] | None = None,
+    method: OriginalSdMethod = OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF,
 ) -> AnalysisResolution:
     return resolve_analysis(
         AnalysisRequest(
-            "GCST000001", path, _STUDY_N, OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF,
+            "GCST000001", path, _STUDY_N, method,
             p_value_test=PValueTest.WALD_1DF, eaf_source=EafSource.REFERENCE_PANEL,
             declared_ancestry=declared_ancestry,
         ),
@@ -631,6 +632,23 @@ def test_panel_frequencies_estimate_the_sd_from_the_files_own_frequencies(
     assert math.isclose(sd.estimate.sd, _TRUE_SD, rel_tol=1e-9)
     assert sd.n_estimate_inputs == N_VARIANTS
     assert sd.reference_id == ""
+
+
+def test_panel_frequencies_leave_the_beta_tier_as_it_is(tmp_path, panel):
+    """Only the reference-MAF tier reads frequencies, so only it takes the file's: a
+    beta-distribution estimate is the same whoever's frequencies the file holds."""
+    path = _assigned_european(tmp_path, panel)
+    beta = OriginalSdMethod.ESTIMATED_FROM_BETA_DISTRIBUTION
+    study = resolve_analysis(
+        AnalysisRequest("GCST000001", path, _STUDY_N, beta, p_value_test=PValueTest.WALD_1DF),
+        reader=GwasSsfReader(path), reference=panel, gates=_GATES,
+    ).phenotype_sd
+    assert study is not None and study.status is SdStatus.ESTIMATED, (
+        "fixture: the study's betas give an estimate")
+
+    marked = _resolve_panel_frequencies(path, panel, "EUR", method=beta).phenotype_sd
+
+    assert marked == study
 
 
 # --- bounded scans (issue #209) -------------------------------------------

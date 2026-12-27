@@ -2491,7 +2491,25 @@ ancestry fit, since one would return the panel's ancestry whatever the study's; 
 manifest's `assigned_ancestry`, the publication's super-population, stands unfitted
 (`gate_reason=panel_frequencies`, `source_trusted_no_af`), or it is Unassigned; and its
 phenotype SD, which it must declare `estimated_from_reference_maf`, is estimated from the
-frequencies its file holds (opengwasdb-stores ADR 0046 §8).
+frequencies its file holds (opengwasdb-stores ADR 0046 §8); the beta-distribution tier
+reads no frequency and is unchanged. `assign-ancestry` reads the same two columns from a
+source manifest: it reads no `reference_panel` source, records the same unfitted
+assignment, and writes `eaf_source` into the Catalogue when the manifest had it, so a
+build from the Catalogue carries it; `calibrate-ancestry` keeps such a row as it is.
+`estimate-phenotype-sd` estimates a `reference_panel` row's reference tier from the
+frequencies its file holds, whatever `--af-source` says, and refuses its source-MAF tier.
+
+What a manifest generator writes for an Analysis whose frequencies are the LD panel's
+(ADR 0123):
+
+- `eaf_source=reference_panel` in the build manifest and in the resolve manifest;
+- `assigned_ancestry`, the publication's super-population, in the resolve manifest, and
+  blank where the publication gives none;
+- `original_sd_method=estimated_from_reference_maf` for a quantitative Analysis whose SD is
+  estimated from frequencies; never `estimated_from_source_maf`, which a blank method also
+  means for a quantitative one, and which is refused;
+- `ancestry_assignment_method=source_trusted_no_af` where `assigned_ancestry` is given, and
+  `unassigned` where it is not; never `af_assigned`, which is refused.
 
 A build-input manifest MAY carry `sample_size_column_exclusion_reason`, per Analysis
 (#585): non-blank, it says the source's sample-size column (GWAS-SSF's `n`/`N`, a
@@ -5785,6 +5803,10 @@ arrays (issue #176):
   `original_sd_method=unavailable` with a blank `original_sd` — an explicit
   unresolved outcome, never a fabricated value.
 - Results are order-preserving and independent of `--n-workers`.
+- An optional `eaf_source` column of `reference_panel` says a source's frequencies are
+  the LD panel's (§7a, ADR 0123). Such a row's `estimated_from_reference_maf` is
+  estimated from the frequencies its own file holds, which are the panel's, whatever
+  `--af-source` says; its `estimated_from_source_maf` is refused, naming the Analysis.
 
 The command **computes** the number; it does not choose the method tier, the
 tolerance, or whether a disagreement blocks a release. Those remain registry

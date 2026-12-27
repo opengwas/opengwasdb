@@ -28,6 +28,7 @@ Two things it buys, neither of which the residual gate delivers on its own:
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -110,6 +111,22 @@ def unfitted_assignment(declared_ancestry: str | None) -> AncestryAssignment:
         af_overlap=0,
         residual=float("nan"),
         gate_reason=PANEL_FREQUENCIES,
+    )
+
+
+def declared_ancestry_refusal(
+    analysis_id: str, declared_ancestry: str | None, superpops: Collection[str]
+) -> str:
+    """Why an Analysis whose frequencies are the LD panel's cannot take
+    ``declared_ancestry`` as its Assigned Ancestry, or "": it must be one of the ancestry
+    reference's super-populations, the vocabulary Assigned Ancestry uses (ADR 0123)."""
+    if declared_ancestry is None or declared_ancestry in superpops:
+        return ""
+    return (
+        f"analysis {analysis_id!r} declares ancestry {declared_ancestry!r}, which is not one "
+        f"of the ancestry reference's super-populations ({', '.join(sorted(superpops))}): an "
+        "Analysis whose frequencies are the LD panel's takes its Assigned Ancestry from that "
+        "declaration"
     )
 
 

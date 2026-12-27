@@ -360,6 +360,31 @@ def test_calibrate_cli_prints_crosstab_and_relabels(tmp_path):
     assert relabelled["eur2"]["gate_tau"] == "0.85"
 
 
+def test_calibration_leaves_an_unfitted_panel_frequency_row_as_it_was(tmp_path):
+    """A row whose frequencies are the LD panel's was never fitted (ADR 0123): its zero
+    overlap is no measurement, so new gates must not turn its declared ancestry into
+    `Unassigned` beside a `source_trusted_no_af` method."""
+    panel_row = {**_catalogue_row("pan1", "European", "EUR", "", 0.0, 0.0, overlap=0,
+                                  residual=float("nan")),
+                 "gate_reason": "panel_frequencies",
+                 "ancestry_assignment_method": "source_trusted_no_af"}
+    rows = [{**row, "ancestry_assignment_method": "af_assigned"} for row in _catalogue_rows()]
+    out = tmp_path / "relabelled.tsv"
+
+    result = CliRunner().invoke(app, [
+        "calibrate-ancestry", str(_write_catalogue(tmp_path, [*rows, panel_row])),
+        "--tau", "0.85", "--delta", "0.2", "--out", str(out),
+        "--report", str(tmp_path / "disagreements.tsv")])
+
+    assert result.exit_code == 0, result.output
+    relabelled = {r["trait_id"]: r for r in read_catalogue(out)}
+    assert relabelled["eur2"]["assigned_ancestry"] == "EUR", "fixture: the gates moved"
+    assert {k: relabelled["pan1"][k] for k in (
+        "assigned_ancestry", "gate_reason", "ancestry_assignment_method")} == {
+        "assigned_ancestry": "EUR", "gate_reason": "panel_frequencies",
+        "ancestry_assignment_method": "source_trusted_no_af"}
+
+
 # --- store routing: reported fallback and the coverage gate ----------------
 
 

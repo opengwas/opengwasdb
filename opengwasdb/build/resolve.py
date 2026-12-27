@@ -56,6 +56,7 @@ from opengwasdb.ancestry.mixture import (
     AncestryAssignment,
     Gates,
     assign_ancestry,
+    declared_ancestry_refusal,
     unfitted_assignment,
 )
 from opengwasdb.ancestry.reference import AncestryReference
@@ -994,7 +995,12 @@ def _resolve_phenotype_sd(
     if skipped is not None:
         return _no_sd(SdStatus.SKIPPED, skipped, evidence, reference_id="")
     method = request.original_sd_method
-    panel_frequencies = request.eaf_source is EafSource.REFERENCE_PANEL
+    # The reference-MAF tier alone reads frequencies, so it alone takes the file's where
+    # they are the panel's (ADR 0123).
+    panel_frequencies = (
+        request.eaf_source is EafSource.REFERENCE_PANEL
+        and method is OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF
+    )
     reference = (
         _reference_for_ancestry(ancestry, af_references)
         if method is OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF and not panel_frequencies
@@ -1088,16 +1094,10 @@ def _ancestry(
 def _undeclarable_ancestry(request: AnalysisRequest, reference: AncestryReference) -> str:
     """Why a panel-frequency Analysis's declared ancestry cannot stand, or "": it must be
     one of the reference's super-populations, the vocabulary Assigned Ancestry uses."""
-    declared = request.declared_ancestry
-    if request.eaf_source is not EafSource.REFERENCE_PANEL or declared is None:
+    if request.eaf_source is not EafSource.REFERENCE_PANEL:
         return ""
-    if declared in reference.superpops:
-        return ""
-    return (
-        f"analysis {request.analysis_id!r} declares ancestry {declared!r}, which is not one "
-        f"of the ancestry reference's super-populations ({', '.join(sorted(reference.superpops))})"
-        ": an Analysis whose frequencies are the LD panel's takes its Assigned Ancestry "
-        "from that declaration"
+    return declared_ancestry_refusal(
+        request.analysis_id, request.declared_ancestry, reference.superpops
     )
 
 

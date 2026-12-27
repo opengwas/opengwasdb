@@ -2,11 +2,20 @@
 
 ## Status
 
-Proposed. Issue [#609](https://github.com/opengwas/opengwasdb/issues/609), implementing the
-owner's ruling recorded in opengwasdb-stores ADR 0046 §8 (Gibran Hemani, `explodecomputer`,
-26 December 2026) for [opengwasdb-stores#643](https://github.com/opengwas/opengwasdb-stores/issues/643).
-The ruling settles what a study with no allele frequency of its own is given and how its
-ancestry and effect direction are judged. How the engine carries that is this ADR's.
+Accepted, as the record of rulings the owner, Gibran Hemani (`explodecomputer`), has already
+made: on 26 December 2026, that a study with no allele frequency of its own is given the LD
+panel's, marked as the panel's (opengwasdb-stores#640); and opengwasdb-stores ADR 0046 §8,
+accepted on 27 December 2026. Issue [#609](https://github.com/opengwas/opengwasdb/issues/609),
+for [opengwasdb-stores#643](https://github.com/opengwas/opengwasdb-stores/issues/643).
+
+The owner's are these, and no more: the panel's frequency stands in and is marked as the
+panel's in the Store (point 1's marking, not its column or vocabulary); Assigned Ancestry is
+the publication's, `source_trusted_no_af`, and no fit is made (point 4); such an Analysis is
+admitted `unverified`, never `passed` (point 3's outcome); and checking its effect direction
+against an independent study is the registry's (Consequences). Everything else here is
+implementation: the column and its values, `format_version`, how the check, the audit, the
+resolver, the Catalogue and the SD estimate leave the panel's frequencies out, validation,
+the splice, BESD, and what a generator writes.
 
 ## Context
 
@@ -41,16 +50,18 @@ so it took the panel's frequencies for the study's:
    verify it, so it never makes a build need `allow_unverified`, and `validate` reports it
    under `eaf_orientation.panel_frequencies`, apart from `eaf_orientation.unverified`.
 4. **No ancestry fit is made.** The resolver still reads the source as far as it would have,
-   so its cost is unchanged, but fits nothing. Where the resolve manifest's
+   so its cost is unchanged, but fits nothing; `assign-ancestry` does not read the source at
+   all, and `calibrate-ancestry` does not re-gate the row. Where the resolve manifest's
    `assigned_ancestry` names the publication's super-population it stands, with
    `gate_reason = panel_frequencies`, which `ancestry.catalogue.assignment_method` reads as
    `source_trusted_no_af`. Without one the Analysis is Unassigned, for the same reason. A
    declared ancestry that is not one of the reference's super-populations is a controlled
    failure naming the Analysis.
 5. **Its phenotype SD is `estimated_from_reference_maf`**, from the frequencies its file
-   holds, since those are the panel's. No declared reference is looked up: that needs an
-   ancestry no fit established. A resolve manifest that pairs `reference_panel` with
-   `estimated_from_source_maf`, declared or defaulted, is refused.
+   holds, since those are the panel's, in `resolve-analyses` and `estimate-phenotype-sd`
+   alike. No declared reference is looked up: that needs an ancestry no fit established.
+   The beta-distribution tier reads no frequency and is unchanged. A manifest that pairs
+   `reference_panel` with `estimated_from_source_maf`, declared or defaulted, is refused.
 6. **Validation refuses each contradiction** beside `reference_panel`: `eaf_orientation =
    passed`, `ancestry_assignment_method = af_assigned`, `original_sd_method =
    estimated_from_source_maf` (`analyses.eaf_source`). A build manifest row that pairs it
@@ -60,18 +71,39 @@ so it took the panel's frequencies for the study's:
 8. **BESD refuses `reference_panel`.** A BESD file's frequencies are its `.esi`'s, one per
    variant for every probe and checked once for the file (ADR 0067), so one probe's cannot
    be the panel's alone.
-9. **Two meanings stay apart.** `provenance.eaf_orientation.method = reference_panel` says
+9. **The orientation check and its audit never read it.** It takes no place in the sample of
+   variants another Analysis is checked over, so an ordinary Analysis's evidence does not
+   depend on the panel Analyses beside it. `audit-eaf-orientation` reports it apart, as not
+   checked. A resumed Hybrid build keeps the marker its checkpoint recorded.
+10. **Two meanings stay apart.** `provenance.eaf_orientation.method = reference_panel` says
    what a whole build's check compared against (an Increment's pin, ADR 0112 §3).
    `eaf_source = reference_panel` says whose one Analysis's frequencies are.
+
+## What a manifest generator writes
+
+For an Analysis whose frequencies are the LD panel's:
+
+- `eaf_source = reference_panel`, in the build manifest and in the resolve manifest;
+- `assigned_ancestry`, the publication's super-population, in the resolve manifest (and in a
+  source manifest for `assign-ancestry`), blank where the publication gives none;
+- `original_sd_method = estimated_from_reference_maf` for a quantitative Analysis whose SD is
+  estimated from frequencies. `estimated_from_source_maf` is refused, and a blank method
+  defaults to it for a quantitative Analysis, so a blank is refused too;
+- `ancestry_assignment_method = source_trusted_no_af` where `assigned_ancestry` is given, and
+  `unassigned` where it is not; never `af_assigned`, which is refused.
 
 ## Consequences
 
 - An Analysis given the panel's frequencies is never certified by them. A Store built from
   such a manifest says, per Analysis, which frequencies are a study's.
-- The registry must write `eaf_source` into both manifests, and `assigned_ancestry` into the
-  resolve manifest, for the Analyses #640 filled. The resolution record carries the
+- The registry writes what the section above lists for the Analyses #640 filled. The
+  resolution record carries the
   declaration in its fingerprint only where it is `reference_panel`, so every other
   record's digest is unchanged and resumes.
 - The Data API and `opengwasr` do not show the column yet (#609, point 5).
 - Not done: checking a panel Analysis's effect direction against an independent study of
   the same trait (ADR 0046 §8) is the registry's, before the build.
+- Not done: ADR 0046 §8 sets such an Analysis's observed MAF floor at 1%, not from the
+  panel's frequencies. The engine derives every floor from the stored frequencies, and has
+  no input that sets one; a declared MAF threshold of 1% keeps the derived floor at or above
+  1%, but not at exactly 1%.
