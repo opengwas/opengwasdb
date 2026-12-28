@@ -16,6 +16,7 @@ Indexed Variant Subset. Its `analyses.tsv` is then given the mistakes the comman
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,7 @@ from opengwasdb.store.se_bound import largest_decodable
 from opengwasdb.store.swap import ReleaseSwap
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.validation.validate import validate_store
+from tests.dbsnp_writer_fixtures import genome as genome
 
 IDS = ["a", "b", "c", "d", "e"]
 
@@ -113,9 +115,10 @@ def mistaken(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def write_table(path: Path, rows: list[tuple[str, ...]]) -> Path:
-    """The table, with a `source_unit` column where a row states one (a `divide_sd` row)."""
-    columns = UNIT_TABLE_COLUMNS if any(len(row) > len(TABLE_COLUMNS) for row in rows) else (
-        TABLE_COLUMNS)
+    """The table, with a `source_unit` column where a row states one (a `divide_sd` row),
+    and a `stored_n_evidence` column after it where a row states that (a `correct_sd` row)."""
+    widest = max((len(row) for row in rows), default=len(TABLE_COLUMNS))
+    columns = (*UNIT_TABLE_COLUMNS, "stored_n_evidence")[:max(widest, len(TABLE_COLUMNS))]
     padded = [(*row, *[""] * (len(columns) - len(row))) for row in rows]
     path.write_text("\n".join("\t".join(line) for line in [columns, *padded]) + "\n")
     return path
@@ -1199,3 +1202,290 @@ def test_the_estimate_reads_each_window_once_for_every_analysis_it_measures(
     assert sorted(windows)[0] == (0, 50) and windows[1] != (50, 100), "spread, not in order"
     lines = {a.analysis_id: a.implied for a in run.analyses}
     assert lines["a"] is not None and lines["a"].sd == pytest.approx(3.0, rel=3e-3)
+
+
+# ── correct_sd: an SD estimated at the wrong N, corrected by the N the release holds ──
+#
+# A Dense release (as OGS-00011's Dense Component is) whose Analyses were divided by an SD
+# a build estimated at a recorded `sample_size` of 20,000, which their per-variant N
+# contradict (opengwasdb-stores#647):
+# - `p` holds N of 4,000 to 6,000, one cell in 50 without one: its stored effects have an
+#   SD of 0.5 at their own N, so its `original_sd` of 2.4 is twice the trait's 1.2;
+# - `q` holds N near 20,000: its SD at them is 1.01, and there is nothing to correct;
+# - `r` holds one N throughout, so the release keeps none for it (ADR 0117);
+# - `u` is as `p` and is not named: the untouched neighbour;
+# - `w` is declared standardised: no build estimated its SD;
+# - `o` is as `r`, and its manifest row opted its N column out (ADR 0117 decision 6).
+
+N_RECORDED = 20_000
+N_SD = {"o": 0.5, "p": 0.5, "q": 1.01, "r": 0.5, "u": 0.5, "w": 0.5}
+N_ORIGINAL = {
+    "o": ("2.4", "estimated_from_source_maf"), "p": ("2.4", "estimated_from_source_maf"),
+    "q": ("1.3", "estimated_from_source_maf"), "r": ("2.4", "estimated_from_source_maf"),
+    "u": ("2.4", "estimated_from_source_maf"),
+    "w": ("", "declared_standardised"),
+}  # fmt: skip
+N_ROWS = 3000
+#: What a reviewer states for `correct_sd`: why the stored N, not the recorded total, is
+#: the study's. The numbers cannot always tell (BOLT-LMM's effective N, opengwasdb-stores#647).
+EVIDENCE = "file n is each variant's total N; the paper's Table 1 gives 4,000 to 6,000"
+P_ROW = ("p", "correct_sd", "sd", "", "", "PMID 5", "SD estimated at 20,000", "", EVIDENCE)
+
+
+def _stored_n(analysis_id: str, row: int) -> float:
+    if analysis_id in "ro":
+        return 5000.0
+    if analysis_id == "q":
+        return 19_000.0 + (row * 53) % 2001
+    return math.nan if row % 50 == 0 else 4000.0 + (row * 53) % 2001
+
+
+def _n_release(root: Path, genome: Path) -> Path:
+    """A 0.4.0 Dense release built from association TSVs with an `n` column: each site a
+    T/C SNV at the test genome's `T` (every 20th base from 20,001), and `o`'s column opted
+    out by its manifest row (ADR 0117 decision 6). Every Analysis is built undivided and
+    then given the scale columns a build that estimated its SD at 20,000 wrote."""
+    from opengwasdb.build.observed import build_dense_observed_from_manifest
+    from tests.dbsnp_writer_fixtures import study_dbsnp
+
+    root.mkdir(parents=True, exist_ok=True)
+    lines = ["trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+             "\tsource_assembly\tsample_size_column_exclusion_reason"]
+    for col, (aid, sd) in enumerate(sorted(N_SD.items())):
+        out = ["chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\teaf\tn"]
+        for row in range(N_ROWS):
+            eaf = 0.05 + 0.9 * ((row * 37 + col) % 1000) / 1000
+            wobble = 1.0 + 0.025 * ((row % 13) - 6)
+            n = _stored_n(aid, row)
+            se = sd / np.sqrt(2 * eaf * (1 - eaf) * (5000.0 if math.isnan(n) else n)) * wobble
+            z = 0.5 + (row % 7) * 0.3
+            out.append(f"1\t{20_001 + 20 * row}\tC\tT\t{z * se:.8g}\t{se:.8g}\t{eaf:.6g}"
+                       f"\t{'NA' if math.isnan(n) else f'{n:.0f}'}")
+        source = root / f"{aid}.tsv"
+        source.write_text("\n".join(out) + "\n", encoding="utf-8")
+        opted = "n column holds a count of studies" if aid == "o" else ""
+        lines.append(f"{aid}\t{source}\t{aid}\t{N_RECORDED}\tsd\tdeclared_standardised\thg38"
+                     f"\t{opted}")
+    manifest = root / "manifest.tsv"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    release = root / "n.opengwasdb"
+    build_dense_observed_from_manifest(
+        manifest, release, store_id="n", release_id="n-v1", reference_assembly="GRCh38",
+        byte_genome=genome, dbsnp=study_dbsnp(genome))
+    aids = sorted(N_SD)
+    write_analysis_columns(release / "analyses.tsv", {
+        "sample_size_kind": ["total"] * len(aids),
+        "original_sd": [N_ORIGINAL[aid][0] for aid in aids],
+        "original_sd_method": [N_ORIGINAL[aid][1] for aid in aids],
+        "original_sd_dispersion": ["0.1" if N_ORIGINAL[aid][0] else "" for aid in aids],
+    })  # fmt: skip
+    return release
+
+
+@pytest.fixture(scope="module")
+def stored_n(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _n_release(tmp_path_factory.mktemp("stored-n"), genome)
+
+
+@pytest.fixture(scope="module")
+def n_corrected(stored_n: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    root = tmp_path_factory.mktemp("n-corrected")
+    table = write_table(root / "table.tsv", [P_ROW])
+    result = CliRunner().invoke(app, [
+        OPERATION, str(stored_n), str(table), "--into", str(root / "fixed"), "--n-workers", "2",
+    ])  # fmt: skip
+    assert result.exit_code == 0, result.output
+    return {"path": root / "fixed", "report": json.loads(result.stdout), "table": table}
+
+
+def test_the_stored_n_fixture_keeps_per_variant_n_where_it_varies(stored_n: Path) -> None:
+    rows = _rows(stored_n)
+    assert {aid: rows[aid]["sample_size_scope"] for aid in N_SD} == {
+        "o": "analysis_level", "p": "variant_level", "q": "variant_level",
+        "r": "analysis_level", "u": "variant_level", "w": "variant_level"}
+    assert {aid: rows[aid]["sample_size"] for aid in N_SD} == dict.fromkeys(N_SD, "20000")
+    assert _manifest(stored_n)["format_version"].startswith("0.4")
+    assert _manifest(stored_n)["encoding"]["n_grid"]["analysis_index"] == [1, 2, 4, 5]
+    assert _manifest(stored_n)["provenance"]["sample_size"]["excluded"] == [
+        {"analysis_id": "o", "reason": "n column holds a count of studies"}]
+    grid = zarr.open_group(stored_n / "data.zarr", mode="r")["n"]
+    p = np.asarray(grid[:, 0])
+    missing = p == np.iinfo(np.uint32).max
+    assert len(p) == N_ROWS and int(missing.sum()) == N_ROWS // 50, "p's cells without an N"
+    assert (int(p[~missing].min()), int(p[~missing].max())) == (4000, 6000)
+
+
+def test_correct_sd_divides_by_the_sd_each_cell_s_own_n_implies(
+    stored_n: Path, n_corrected: dict[str, Any]
+) -> None:
+    """`p`'s cells at their own N imply 0.5: its SE is multiplied by `original_sd /
+    (original_sd * s)`, 2, and the row records the SD a build that read each variant's N
+    would have estimated, 1.2, with its dispersion in the trait's units. At the recorded
+    20,000 the same cells imply 1.0, and the report shows both."""
+    line = {a["analysis_id"]: a for a in n_corrected["report"]["analyses"]}["p"]
+    rows, was = _rows(n_corrected["path"]), _rows(stored_n)
+    assert line["implied_sd"]["sd"] == pytest.approx(0.5, rel=3e-3)
+    assert line["implied_sd"]["cells"] == N_ROWS - N_ROWS // 50, "each cell with its own N"
+    median = float(np.median([_stored_n("p", row) for row in range(N_ROWS) if row % 50]))
+    assert line["implied_sd"]["n"] == {"min": 4000, "median": median, "max": 6000}
+    assert line["implied_sd_at_sample_size"]["sd"] == pytest.approx(1.0, rel=0.01)
+    assert line["implied_sd_at_sample_size"]["cells"] == line["implied_sd"]["cells"]
+    assert line["stored_n_evidence"] == EVIDENCE
+    assert float(rows["p"]["original_sd"]) == pytest.approx(1.2, rel=3e-3)
+    assert line["factor"] == 2.4 / float(rows["p"]["original_sd"]), "a later undo_sd inverts it"
+    assert float(rows["p"]["original_sd_dispersion"]) == pytest.approx(
+        2.4 * line["implied_sd"]["dispersion"], rel=1e-5)
+    changed = {"original_sd", "original_sd_dispersion"}
+    assert {k: v for k, v in rows["p"].items() if k not in changed} == {
+        k: v for k, v in was["p"].items() if k not in changed}, "sample_size and the rest kept"
+    for aid in "oqruw":
+        assert rows[aid] == was[aid]
+
+
+def test_every_se_of_the_corrected_analysis_takes_its_factor_and_nothing_else_moves(
+    stored_n: Path, n_corrected: dict[str, Any]
+) -> None:
+    factor = {a["analysis_id"]: a["factor"] for a in n_corrected["report"]["analyses"]}["p"]
+    for aid in N_SD:
+        old = query_store(stored_n).analysis(aid)
+        new = query_store(n_corrected["path"]).analysis(aid)
+        np.testing.assert_array_equal(new["z"], old["z"])
+        np.testing.assert_array_equal(new["eaf"], old["eaf"])
+        expected = old["se"] * (factor if aid == "p" else 1.0)
+        np.testing.assert_allclose(new["se"], expected, rtol=0 if aid != "p" else 2**-11)
+    assert validate_store(n_corrected["path"]).ok
+
+
+def test_a_corrected_line_is_read_back_and_told_from_the_other_three(
+    n_corrected: dict[str, Any]
+) -> None:
+    record = _manifest(n_corrected["path"])["provenance"]["effect_rescale"]
+    assert effect_rescale.record_faults(record) == []
+    (line,) = record["analyses"]
+    assert set(line) - effect_rescale.LINE_KEYS == {
+        "implied_sd", "implied_sd_at_sample_size", "stored_n_evidence"}
+    assert set(line["implied_sd"]) == {"sd", "dispersion", "cells", "n"}
+    without_n = {**line, "implied_sd": {k: v for k, v in line["implied_sd"].items() if k != "n"}}
+    as_divide = {**line, "basis": "divide_sd"}
+    for broken in (
+        without_n, as_divide, {**line, "stored_n_evidence": ""},
+        {k: v for k, v in line.items() if k != "implied_sd_at_sample_size"},
+        {**line, "implied_sd": {**line["implied_sd"], "n": {"min": 4000}}},
+        {**line, "implied_sd_at_sample_size": line["implied_sd"]},
+    ):
+        assert effect_rescale.record_faults({**record, "analyses": [broken]}), broken
+
+
+@pytest.mark.parametrize("rows, message", [
+    ([("q", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE)],
+     r"'q': correct_sd: at each cell's own N its implied SD 1.01\d* is within \d+% of 1"),
+    ([("r", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE)],
+     r"'r': correct_sd: the release holds no per-variant N for it"),
+    ([("w", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE)],
+     r"'w': correct_sd: its original_sd_method 'declared_standardised' is no SD estimated"),
+    ([("p", "correct_sd", "log_or", "1", "1", "s", "r", "", EVIDENCE)],
+     "correct_sd gives sd only"),
+    # Loh's BOLT-LMM studies record the effective N in their file's n: there the stored N
+    # is the wrong one, which the numbers cannot always tell; the reviewer states why not.
+    ([("p", "correct_sd", "sd", "", "", "s", "r")], r"'p': correct_sd needs the stored_n_evidence"),
+    ([("p", "correct_sd", "sd", "", "", "s", "r", "", "n is the effective N")],
+     r"'p': correct_sd: stored_n_evidence 'n is the effective N' says"),
+    ([("p", "correct_sd", "sd", "", "", "s", "r", "", "BOLT-LMM Neff")], "says"),
+    ([("p", "correct_sd", "sd", "", "", "s", "r", "metres", EVIDENCE)],
+     "source_unit is stated for divide_sd only, not correct_sd"),
+    ([("q", "undo_sd", "log_or", "1", "1", "s", "r", "", EVIDENCE)],
+     "stored_n_evidence is stated for correct_sd only, not undo_sd"),
+    ([("q", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE),
+      ("r", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE),
+      ("w", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE)], r"'q': .*; 'r': .*; 'w': "),
+])  # fmt: skip
+def test_a_correct_sd_row_the_release_contradicts_is_refused_by_name(
+    stored_n: Path, tmp_path: Path, rows: list[tuple[str, ...]], message: str
+) -> None:
+    with pytest.raises(EffectRescaleRefusal, match=message):
+        rescale_effects(stored_n, write_table(tmp_path / "bad.tsv", rows), plan_only=True)
+
+
+def test_correct_sd_rows_that_cannot_be_measured_are_refused_with_every_other(
+    stored_n: Path, tmp_path: Path
+) -> None:
+    """`p`'s frequencies are a panel's; `q`'s SD was estimated from one; `o`'s N column was
+    opted out (ADR 0117 decision 6), its reason named; `u` is an interaction test, whose SE
+    depends on how common its exposure is too; `zz` is not in the release."""
+    release = copied(stored_n, tmp_path)
+    rows = read_analyses(release / "analyses.tsv").rows
+    write_analysis_columns(release / "analyses.tsv", {
+        "eaf_source": ["reference_panel" if r["analysis_id"] == "p" else "" for r in rows],
+        "original_sd_method": ["estimated_from_reference_maf" if r["analysis_id"] == "q"
+                               else r["original_sd_method"] for r in rows],
+        "analysis_label": ["HDL x anxiety interaction (1df test)" if r["analysis_id"] == "u"
+                           else r["analysis_label"] for r in rows],
+    })  # fmt: skip
+    table = write_table(tmp_path / "t.tsv", [
+        P_ROW, *[(aid, "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE) for aid in "qou"],
+        ("zz", "label_only", "sd", "", "", "s", "r")])
+    with pytest.raises(EffectRescaleRefusal) as refused:
+        rescale_effects(release, table, plan_only=True)
+    said = str(refused.value)
+    assert "'p': correct_sd: its eaf_source is reference_panel" in said
+    assert "'q': correct_sd: its original_sd_method 'estimated_from_reference_maf'" in said
+    assert ("'o': correct_sd: its N column was opted out (n column holds a count of studies)"
+            in said)
+    assert ("'u': correct_sd: its analysis_label 'HDL x anxiety interaction (1df test)' names "
+            "an interaction or joint test") in said
+    assert "'zz' is not in the release" in said
+
+
+def test_correct_sd_refuses_too_few_cells_and_an_unstable_estimate(
+    stored_n: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bounds `divide_sd` keeps: `p` has 2,940 cells with an N, and a dispersion, in its
+    trait's units as the build's check is, of 2.4 times about 0.03."""
+    table = write_table(tmp_path / "t.tsv", [P_ROW])
+    monkeypatch.setattr(effect_rescale, "MIN_IMPLIED_CELLS", 3000)
+    with pytest.raises(EffectRescaleRefusal, match=r"'p': correct_sd: 2940 observed cells"):
+        rescale_effects(stored_n, table, plan_only=True)
+    monkeypatch.setattr(effect_rescale, "MIN_IMPLIED_CELLS", 100)
+    monkeypatch.setattr(effect_rescale, "DISPERSION_MAX", 0.01)
+    with pytest.raises(EffectRescaleRefusal, match=r"'p': correct_sd: .*dispersion 0.0\d+"):
+        rescale_effects(stored_n, table, plan_only=True)
+
+
+def test_a_table_without_a_source_unit_may_state_stored_n_evidence(
+    stored_n: Path, tmp_path: Path
+) -> None:
+    path = tmp_path / "t.tsv"
+    row = [*P_ROW[:7], EVIDENCE]
+    path.write_text("\t".join([*TABLE_COLUMNS, "stored_n_evidence"]) + "\n" + "\t".join(row)
+                    + "\n")
+    (plan,) = rescale_effects(stored_n, path, plan_only=True).analyses
+    assert plan.factor == pytest.approx(2.0, rel=3e-3)
+
+
+def test_the_stored_n_estimate_reads_each_window_once_with_its_n(
+    stored_n: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One read of each window of the grid, `z`, `se`, `eaf` and the `n` columns together,
+    for every Analysis measured, whichever basis measures it."""
+    from opengwasdb.store import implied_sd
+
+    reads: list[tuple[int, int]] = []
+    real = implied_sd._Window.band
+
+    def counted(self: Any, r0: int, r1: int) -> Any:
+        reads.append((r0, r1))
+        return real(self, r0, r1)
+
+    monkeypatch.setattr(implied_sd._Window, "band", counted)
+    monkeypatch.setattr(implied_sd, "inner_chunk_of", lambda _array: (500,))
+    rows = read_analyses(stored_n / "analyses.tsv").rows
+    release = copied(stored_n, tmp_path)
+    write_analysis_columns(release / "analyses.tsv", {  # `w` at 5,000 implies about 0.5
+        "sample_size": ["5000" if r["analysis_id"] == "w" else r["sample_size"] for r in rows]})
+    table = write_table(tmp_path / "t.tsv", [
+        P_ROW, ("w", "divide_sd", "sd", "", "", "s", "r", UNIT)])
+    run = rescale_effects(release, table, plan_only=True, n_workers=1)
+    assert sorted(reads) == [(lo, lo + 500) for lo in range(0, N_ROWS, 500)]
+    implied = {a.analysis_id: a.implied for a in run.analyses}
+    assert implied["p"] is not None and implied["p"].n is not None
+    assert implied["w"] is not None and implied["w"].n is None

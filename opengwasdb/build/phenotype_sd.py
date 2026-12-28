@@ -233,6 +233,21 @@ def _estimate_from_allele_frequency(
     )
 
 
+def estimate_at_each_n(se: np.ndarray, af: np.ndarray, n: np.ndarray) -> PhenotypeSdEstimate:
+    """The source-MAF tier with each variant's own N in place of one `sample_size`: the
+    median of `se * sqrt(2 af (1 - af) n)` (`se_scale_samples`), its dispersion their MAD.
+    `rescale-effects`' `correct_sd` measures an Analysis whose recorded `sample_size` its
+    per-variant N contradict (ADR 0122 amendment of 28 December 2026); no build calls it.
+    Every `n` a valid variant uses must be finite and positive, or this raises."""
+    implied = se_scale_samples(se, af, n)
+    if implied.size == 0:
+        return _unavailable("no variant had both a finite se and an af strictly within (0, 1)")
+    return PhenotypeSdEstimate(
+        sd=float(np.median(implied)), method=OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF,
+        dispersion=_mad(implied),
+    )
+
+
 _MAD_TO_SD = 1.4826  # consistency constant for MAD as a normal-SD estimator
 
 

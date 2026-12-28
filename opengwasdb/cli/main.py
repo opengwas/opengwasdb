@@ -3236,9 +3236,11 @@ _RESCALE_PATH = Annotated[Path, typer.Argument(help="The Store Release to correc
 _RESCALE_TABLE = Annotated[
     Path,
     typer.Argument(
-        help="The reviewed TSV: analysis_id, basis (undo_sd, linear_0_1, label_only or "
-        "divide_sd), stored_effect_scale, n_cases, n_controls, source, reason, and, for a "
-        "divide_sd row, source_unit: the unit its source measured the trait in."
+        help="The reviewed TSV: analysis_id, basis (undo_sd, linear_0_1, label_only, "
+        "divide_sd or correct_sd), stored_effect_scale, n_cases, n_controls, source, reason, "
+        "and, for a divide_sd row, source_unit: the unit its source measured the trait in; "
+        "then, for a correct_sd row, stored_n_evidence: why the stored per-variant N, not "
+        "the recorded sample_size, is the study's."
     ),
 ]
 _RESCALE_INTO = Annotated[
@@ -3267,7 +3269,9 @@ def rescale_effects_command(
     the factor its basis gives, correct its scale columns, and swap the staged copy in.
     Beta follows, being z times SE; Z, P, EAF and N do not change. A `divide_sd` row, and a
     `linear_0_1` row declared standardised, are measured first: the SD the Analysis's own
-    observed cells imply. Prints, as JSON, each Analysis's factor and implied SD, and the
+    observed cells imply. A `correct_sd` row is measured at each cell's own stored N, for an
+    SD a build estimated at a sample_size those N contradict, and states its
+    `stored_n_evidence`. Prints, as JSON, each Analysis's factor and implied SD, and the
     cells rescaled per array."""
     from opengwasdb.store.effect_rescale import EffectRescaleRefusal, rescale_effects
 
