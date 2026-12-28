@@ -565,3 +565,142 @@ def test_a_pool_with_more_workers_than_its_result_pipe_holds_exit_messages_close
         child.join()
     assert child.exitcode == 0, f"closing the pool hung or failed ({child.exitcode})"
     assert started.value == 2
+
+
+def _square_and_pid(i: int) -> tuple[int, int]:
+    return i * i, os.getpid()
+
+
+def _square_band(band: tuple[int, int]) -> int:
+    return band[0] * band[0]
+
+
+def _fork_beside_another_threads_submit(which: str, done: Any) -> None:
+    """In a child: a fork pool open, another thread inside its submit -- holding its wakeup's
+    lock, as the splice proof's main thread did beside the answer walks (28 Dec 2026) -- and
+    then, on this thread, a pool of ``which`` forked, run and closed. ``done``: 1 where the
+    lock was held as it forked and every result came back, the pool closed."""
+    import threading
+    from concurrent.futures import process as futures_process
+
+    from ogquery.banded import bands_of, pooled
+
+    from opengwasdb.build import ordered_pool
+
+    ordered_pool.EXIT_GRACE_SECONDS = 3600.0  # no bounded wait: the fork's own fix alone
+    with ordered_pool.fork_pool(2) as beside:
+        wakeup = futures_process._threads_wakeups[beside._executor_manager_thread]
+        held, release = threading.Event(), threading.Event()
+
+        def submitting() -> None:
+            with wakeup._lock:
+                held.set()
+                release.wait()
+
+        threading.Thread(target=submitting, daemon=True).start()
+        held.wait()
+        try:
+            held_as_it_forked = wakeup._lock.locked()
+            if which == "ordered_map":
+                got = [square for square, _ in ordered_pool.ordered_map(
+                    _square_and_pid, range(8), 2)]
+            else:
+                got = [square for _, square in pooled(_square_band, bands_of(8, 1), 2)]
+        finally:
+            release.set()
+    done.value = int(held_as_it_forked and got == [i * i for i in range(8)])
+
+
+def _descendants(pid: int) -> list[int]:
+    """Every process under ``pid``, from /proc."""
+    found: list[int] = []
+    for task in Path(f"/proc/{pid}/task").glob("*"):
+        with contextlib.suppress(OSError):
+            for child in (task / "children").read_text().split():
+                found += [int(child), *_descendants(int(child))]
+    return found
+
+
+def _ran_within(target: Callable[..., None], args: tuple[Any, ...], within: float) -> Any:
+    """``target(*args)`` run in a forked child; the child, ended with everything under it
+    where it has not finished ``within`` seconds."""
+    child = _fork.Process(target=target, args=args)
+    child.start()
+    child.join(within)
+    if child.is_alive():
+        for pid in _descendants(child.pid):  # an ogquery pool's workers outlive it
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        child.kill()
+        child.join()
+    return child
+
+
+@pytest.mark.parametrize("which", ["ordered_map", "pooled"])
+def test_a_pool_forked_as_another_thread_submits_to_a_fork_pool_closes(which: str) -> None:
+    """A worker forked while another thread of its parent held a process pool's wakeup lock
+    waited on its copy for good as it exited, and its pool's close with it: the splice
+    proof's answer walk, 1 h 56 min (28 Dec 2026). Every child forked in an engine process
+    now forgets the parent's pools (`opengwasdb.forked_exit`): the engine's pools and
+    ogquery's `pooled` alike."""
+    done = _fork.Value("i", -1)
+    child = _ran_within(_fork_beside_another_threads_submit, (which, done), 30)
+    assert child.exitcode == 0, f"the {which} pool's close hung or failed ({child.exitcode})"
+    assert done.value == 1, "fixture: the lock was held as the pool forked, every result back"
+
+
+def _square_never_exiting(i: int) -> tuple[int, int]:
+    """``i * i`` from a worker that, done, never exits: its interpreter's exit joins a thread
+    that never ends, as it would wait on a held lock's copy."""
+    import threading
+
+    threading.Thread(target=threading.Event().wait).start()
+    return i * i, os.getpid()
+
+
+#: Set in `_close_a_pool_whose_workers_never_exit` before its pool forks; its workers inherit it.
+_told: Any = None
+
+
+def _square_once_told(i: int) -> int:
+    assert _told.wait(30)
+    return i * i
+
+
+def _close_a_pool_whose_workers_never_exit(done: Any, warned: Any) -> None:
+    import logging
+    import threading
+
+    from opengwasdb.build import ordered_pool
+
+    ordered_pool.EXIT_GRACE_SECONDS = 1.0
+
+    class Counted(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if "has not exited" in record.getMessage():
+                warned.value += 1
+
+    logging.getLogger(ordered_pool.__name__).addHandler(Counted(logging.WARNING))
+    got = list(ordered_pool.ordered_map(_square_never_exiting, range(8), 2))
+    # A worker still at work is waited for, however far past the grace its work runs: told
+    # to finish three graces after its pool began to close.
+    global _told
+    _told = _fork.Event()
+    with ordered_pool.fork_pool(2) as pool:
+        slow = pool.submit(_square_once_told, 3)
+        threading.Timer(3 * ordered_pool.EXIT_GRACE_SECONDS, _told.set).start()
+    ended = len({pid for _, pid in got})
+    done.value = ended if [square for square, _ in got] == [i * i for i in range(8)] and (
+        slow.result() == 9) else 0
+
+
+def test_a_finished_worker_that_does_not_exit_is_ended_with_a_warning() -> None:
+    """Whatever holds a finished worker's exit -- the lock above, or another a fork inherits
+    held -- its pool's close no longer waits on it for good: past `EXIT_GRACE_SECONDS` it is
+    ended and named. It has returned every result and its exit message; one at work is not
+    touched."""
+    done, warned = _fork.Value("i", -1), _fork.Value("i", 0)
+    child = _ran_within(_close_a_pool_whose_workers_never_exit, (done, warned), 30)
+    assert child.exitcode == 0, f"the pool's close hung or failed ({child.exitcode})"
+    assert done.value >= 1, "fixture: every result back, from at least one worker"
+    assert warned.value == done.value, (done.value, warned.value)

@@ -45,11 +45,13 @@ import fcntl
 import logging
 import mmap
 import multiprocessing
+import multiprocessing.connection
 import os
 import pickle
 import signal
 import sys
 import threading
+import time
 import weakref
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
@@ -157,14 +159,82 @@ def _fit_workers_to_exit_pipe(pool: ProcessPoolExecutor) -> None:
 class _SettlingPool(ProcessPoolExecutor):
     """A pool whose join of its workers Ctrl-C does not cut short (`interrupts_held`): it
     returns, however it was reached -- a ``with`` block left, a map's generator closed --
-    only once every worker has finished the work it is at and exited (#594 review)."""
+    only once every worker has finished the work it is at and exited (#594 review). A
+    worker that has finished but does not exit is ended (`_exits_bounded`)."""
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         if not wait:
             super().shutdown(wait=False, cancel_futures=cancel_futures)
             return
-        with interrupts_held():
+        with interrupts_held(), _exits_bounded(self):
             super().shutdown(wait=True, cancel_futures=cancel_futures)
+
+
+#: How long a worker that has finished -- its pool closing, its exit message read -- has to
+#: exit before it is ended (`_exits_bounded`). A worker exits in well under a second, freeing
+#: tens of GiB included; one past this waits on something that will never come.
+EXIT_GRACE_SECONDS = 60.0
+
+
+@contextmanager
+def _exits_bounded(pool: ProcessPoolExecutor) -> Iterator[None]:
+    """For as long as ``pool`` closes: each worker that has finished but not exited within
+    `EXIT_GRACE_SECONDS` is ended (SIGKILL) and named in a warning, rather than holding the
+    close, and the run, for good (28 Dec 2026: 1 h 56 min of a splice, on a worker's copy of
+    a lock another thread of its parent held as it forked; `forked_exit`).
+
+    Finished means one of two things the pool's manager thread acts on. Its exit message
+    read: a worker puts its pid on the result queue as it leaves its loop, its last result
+    there before it, and the manager takes it out of the pool's table and joins it. Or no
+    work left: every result in -- the pool's pending work empty, as it closes, so none can be
+    added -- the manager tells each worker to stop and joins them all, the messages unread.
+    Either way a worker ended here has delivered all it was given and has nothing left to
+    run: it holds no task, and no queue lock past the moment it takes to read its stop or
+    write its message, a grace of a minute away; nothing it would still do -- its
+    interpreter's exit hooks -- is read by any process. A worker at work keeps the pool's
+    work pending and stays in the table: it is waited for, however long it takes. The kill goes
+    through the worker's own process object, which the manager's join reaps and marks: one
+    already reaped is not signalled, so a reused pid is not either."""
+    live: dict[int, Any] | None = getattr(pool, "_processes", None)
+    pending: dict[int, Any] = getattr(pool, "_pending_work_items", {})
+    if not live:  # never forked, or already closed
+        yield
+        return
+    done = threading.Event()
+    watch = threading.Thread(target=_end_stuck_exits, args=(dict(live), live, pending, done),
+                             name="pool exit watch", daemon=True)
+    watch.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watch.join()
+
+
+def _end_stuck_exits(workers: dict[int, Any], live: dict[int, Any], pending: dict[int, Any],
+                     done: threading.Event) -> None:
+    """Until ``done``: end each of ``workers`` that has not exited `EXIT_GRACE_SECONDS` after
+    it finished -- gone from ``live``, the pool's own table of them, or ``pending``, the
+    pool's work not yet returned, empty (`_exits_bounded`)."""
+    finished: dict[int, float] = {}
+    while workers and not done.wait(min(1.0, EXIT_GRACE_SECONDS / 4)):
+        now = time.monotonic()
+        for pid, process in list(workers.items()):
+            if pid in live and pending:
+                continue  # at work, or not yet told to stop
+            if multiprocessing.connection.wait([process.sentinel], 0):
+                del workers[pid]  # exited
+                continue
+            since = finished.setdefault(pid, now)
+            if now - since >= EXIT_GRACE_SECONDS:
+                log.warning(
+                    "Worker %d of this pool finished -- every result it was given returned, "
+                    "nothing left for it to run -- but has not exited %.0f s later: ended "
+                    "(SIGKILL) so the pool can close. Nothing it holds is still read; a "
+                    "forked child's exit waiting on a lock its parent held as it forked is "
+                    "the known cause (opengwasdb.forked_exit)", pid, now - since)
+                process.kill()
+                del workers[pid]
 
 
 #: Whether this process's main thread holds Ctrl-C back now (`interrupts_held`).
