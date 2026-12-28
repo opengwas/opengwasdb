@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13" role="img" aria-label="Two thirds of the faults were a wrong effect scale">
+<rect width="760" height="320" fill="#ffffff"/>
+<text x="20" y="28" font-size="17" fill="#1a1a1a">Two thirds of the faults were a wrong effect scale</text>
+<text x="20" y="52" fill="#595959">271 of 398 studies, 68%</text>
+<text x="318" y="94" text-anchor="end" fill="#1a1a1a">Wrong effect scale</text>
+<rect x="330" y="78" width="330.0" height="24" fill="#2a78d6"/>
+<text x="668.0" y="94" fill="#1a1a1a">271</text>
+<text x="318" y="132" text-anchor="end" fill="#1a1a1a">Not a variant effect (joint or interaction test)</text>
+<rect x="330" y="116" width="57.2" height="24" fill="#b8b8b0"/>
+<text x="395.2" y="132" fill="#1a1a1a">47</text>
+<text x="318" y="170" text-anchor="end" fill="#1a1a1a">Effect direction</text>
+<rect x="330" y="154" width="39.0" height="24" fill="#b8b8b0"/>
+<text x="377.0" y="170" fill="#1a1a1a">32</text>
+<text x="318" y="208" text-anchor="end" fill="#1a1a1a">SE and P-value disagree</text>
+<rect x="330" y="192" width="37.7" height="24" fill="#b8b8b0"/>
+<text x="375.7" y="208" fill="#1a1a1a">31</text>
+<text x="318" y="246" text-anchor="end" fill="#1a1a1a">Only significant variants</text>
+<rect x="330" y="230" width="11.0" height="24" fill="#b8b8b0"/>
+<text x="349.0" y="246" fill="#1a1a1a">9</text>
+<text x="318" y="284" text-anchor="end" fill="#1a1a1a">Wrong data under the label</text>
+<rect x="330" y="268" width="9.7" height="24" fill="#b8b8b0"/>
+<text x="347.7" y="284" fill="#1a1a1a">8</text>
+</svg>
