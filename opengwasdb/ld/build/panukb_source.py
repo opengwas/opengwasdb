@@ -61,6 +61,9 @@ from opengwasdb.store_reader.identity import AUTOSOMES
 from opengwasdb.variants.ploidy import Zone
 
 KIND: Final = "panukb_matrix"
+#: The release's group for a panel's ancestry, where Pan-UKB names it otherwise: it puts South
+#: Asians in Central/South Asian (CSA), and an Analysis, a Store and the other panels say SAS.
+_GROUPS: Final = {"SAS": "CSA"}
 LD_FROM: Final = (
     "the eigendecomposition of Pan-UKB's published covariance normalised to r, at float64: no r "
     "rounded, masked or filled; a pair the release did not measure is refused"
@@ -83,11 +86,22 @@ _METADATA: Final = {
 }
 
 
+def group_of(ancestry: str) -> str:
+    """The Pan-UKB group `ancestry`'s panel is read from, refused where `ancestry` is itself a
+    group another name stands for: its panel could be neither joined nor completed against."""
+    for panel, group in _GROUPS.items():
+        if ancestry == group:
+            raise InputError(f"Pan-UKB's {group} is read as {panel}: ask for {panel}")
+    return _GROUPS.get(ancestry, ancestry)
+
+
 class Release:
-    """One ancestry's published LD: its metadata and variant table, fetched once into `cache`."""
+    """One ancestry's published LD: its metadata and variant table, fetched once into `cache`.
+    `group` is Pan-UKB's name for it (`group_of`)."""
 
     def __init__(self, ancestry: str, cache: Path, fetch: Fetch, *, retry_delay: float = 1) -> None:
         self.ancestry, self._cache, self._fetch, self._delay = ancestry, cache, fetch, retry_delay
+        self.group = group_of(ancestry)
 
     def read(self, name: str) -> bytes:
         path = self._cache / name
@@ -100,7 +114,7 @@ class Release:
         return path.read_bytes()
 
     def _fetched(self, name: str) -> bytes:
-        url = BUCKET + urllib.parse.quote(release_prefix(self.ancestry) + name)
+        url = BUCKET + urllib.parse.quote(release_prefix(self.group) + name)
         for attempt in range(ATTEMPTS):
             try:
                 with self._fetch(url) as stream:
@@ -122,7 +136,7 @@ class Release:
 
     @cached_property
     def n(self) -> int:
-        return variant_table.sample_size(self.read(_METADATA["globals"]), self.ancestry)
+        return variant_table.sample_size(self.read(_METADATA["globals"]), self.group)
 
     @cached_property
     def partitions(self) -> list[variant_table.Partition]:
@@ -150,9 +164,9 @@ class Release:
         identity = {"files": files, "chain": sha256(chain)}
         return {
             "kind": KIND,
-            "id": release_prefix(self.ancestry).rpartition("/")[2].rstrip("."),
+            "id": release_prefix(self.group).rpartition("/")[2].rstrip("."),
             "digest": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),
-            "location": BUCKET + release_prefix(self.ancestry),
+            "location": BUCKET + release_prefix(self.group),
         }
 
 
@@ -198,7 +212,7 @@ def _lifted(
     before collisions are sought, since two partitions' rows can land on one CPRA."""
     jobs = [(p, chrom) for p in variant_table.of_chromosome(release.partitions, chrom)]
     if not jobs:
-        raise InputError(f"Pan-UKB {release.ancestry} holds no variant on chromosome {chrom}")
+        raise InputError(f"Pan-UKB {release.group} holds no variant on chromosome {chrom}")
     held = release.held(chrom, processes)
     kept: list[LiftedVariant] = []
     losses: Counter[str] = Counter()
