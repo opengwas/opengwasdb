@@ -265,11 +265,18 @@ def test_the_answer_walks_run_beside_the_cells_only_where_that_costs_them_no_set
     """The answer proof begins beside the cell proof only where memory holds its question
     sets there as many at once as it would after the cells (#599 round 7: on OGS-00011 a
     set's pair peaked at 63 GB; beside the cells only one fit, and the sets in turns took
-    longer than the cells and the sets at once)."""
+    longer than the cells and the sets at once). While they walk, this process's BLAS runs
+    on one thread: a walk's fork beside a multi-threaded DGEMM -- Rho's sums -- stopped both
+    for good (review of 12c3f8d8); before they begin, and once they end, BLAS is as it was."""
     import threading
     from types import SimpleNamespace
 
+    from threadpoolctl import threadpool_info, threadpool_limits
+
     from opengwasdb.encoding import memory
+
+    def blas_threads() -> set[int]:
+        return {i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"}
 
     gib = 2**30
     monkeypatch.setattr(memory, "available_memory_bytes", lambda *_: 4 * budget_gib * gib)
@@ -277,19 +284,27 @@ def test_the_answer_walks_run_beside_the_cells_only_where_that_costs_them_no_set
     monkeypatch.setattr(splice_proof, "PAIR_BYTES", {"source": 12 * gib, "added": 10 * gib})
     monkeypatch.setattr(splice_proof, "CELL_PROOF_WORKER_BYTES", gib)
     ran: list[str] = []
+    walking: list[set[int]] = []
 
     def answered(*_args: Any) -> tuple[dict[str, Any], list[str]]:
         ran.append(threading.current_thread().name)
+        walking.append(blas_threads())
         return {}, []
 
     monkeypatch.setattr(splice_proof, "_answer_proof", answered)
     plan: Any = SimpleNamespace(add=object())
-    with splice_proof._walks_begun(plan, Path("staged"), Any, 8) as walks:
-        # The cells' 8 GiB (8 workers) and a set's 12.5 GiB beside the parent's 2 GiB.
-        assert ran == ([] if not beside else ran)
-        assert walks.verdict() == ({}, [])
+    with threadpool_limits(limits=4, user_api="blas"):
+        assert blas_threads() == {4}, "fixture: BLAS on four threads"
+        with splice_proof._walks_begun(plan, Path("staged"), Any, 8) as walks:
+            # The cells' 8 GiB (8 workers) and a set's 12.5 GiB beside the parent's 2 GiB.
+            assert ran == ([] if not beside else ran)
+            # The cells' own BLAS, Rho's among it: on one thread only beside the walks.
+            assert blas_threads() == ({1} if beside else {4})
+            assert walks.verdict() == ({}, [])
+        assert blas_threads() == {4}
     # Begun after the cells or beside them, on a thread of its own: validate runs beside it.
     assert ran == ["answer proof"], ran
+    assert walking == [{1}]
 
 
 @pytest.mark.parametrize(("budget_gib", "walking"), [
