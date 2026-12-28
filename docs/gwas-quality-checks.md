@@ -22,6 +22,7 @@ Three lessons shaped the set:
 | Correlation with other studies of the trait | Positive | A study reversed throughout, duplicates, swapped files | Traits nobody else has studied | Judgement |
 | Implied trait SD | The value its scale predicts | Wrong effect scale | A scale that happens to give a similar SD | Automatic |
 | SE against allele frequency | Slope of -1 on log scales | Effects per SD of genotype | Faults that scale every SE equally | Automatic |
+| SE under each genetic model | Constant under the additive model | Recessive, dominant and dominance effects | Interaction effects | Script, by hand |
 | Rounding step of the SE | Small next to the SE | SEs with too few figures | Rounded effects | Automatic |
 | Effect against P, typical variant | Median difference near 0 | Odds ratios read as betas, wrong SE column | Faults only at strong variants | Automatic |
 | Effect against P, Top Hits | The same variants pass | False or missing Top Hits | Faults with few hits, or under 5% of them | Automatic |
@@ -103,6 +104,33 @@ Without case counts, the implied SD can rule log odds out but can't prove them. 
 A per-allele SE shrinks as a variant gets more common: on log scales, SE against √(2p(1-p)) has a slope of -1. If effects are per standard deviation of *genotype*, every SE is about the same and the slope is near 0.
 
 The screen holds a study when the slope is above -0.2. No single factor can correct these: each variant needs its own.
+
+### Recessive and other non-additive effects
+
+The Store reads every effect as the change per copy of the allele. A recessive study instead compares people with two copies against everyone else. Its numbers look ordinary, and the GWAS Catalog may not say which model was used.
+
+The SE shows the model, because it depends on how much the tested genotype varies. With p as the frequency of the effect allele, SE × √V should be the same at every frequency when V is the variance for the model used:
+
+| Model | V |
+| --- | --- |
+| Additive | 2p(1-p) |
+| Recessive | p²(1-p²) |
+| Dominant | (1-p)²(1-(1-p)²) |
+| Dominance deviation | (2p(1-p))² |
+
+**How we detect it.** Take variants with a minor allele frequency of at least 10% and group them into bands of *effect* allele frequency, each 0.05 wide. Find the median of SE × √V in each band, then divide the largest by the smallest. A study is non-additive when that ratio is below 1.1 for a non-additive model and above 1.3 for the additive one.
+
+| Studies | Additive | Best non-additive model |
+| --- | --- | --- |
+| Typical study | 1.01 | About 1.5 |
+| Six leptin studies (GCST90007316 to 318, 328 to 330) | 3.3 | 1.06 (recessive) |
+| GCST006801 and GCST006802 | 1.5 | 1.01 (dominance deviation) |
+
+These eight were the only ones among the 4,259 published and planned studies the test could judge. The leptin paper ran both additive and recessive models, and its additive results pass.
+
+**Why the slope isn't enough.** The slope in the previous section can miss these studies. It was about -2.5 for the leptin studies, but in a simulation where the effect allele was the common one at half the variants, a recessive study gave -0.5, which the screen accepts. A steep slope isn't proof either: 118 published studies are below -1.3, and only these eight are non-additive.
+
+**What we do.** These studies are removed. The average per-copy effect of a recessive allele is p times its recessive effect, so no single factor converts a study. Swapping the alleles doesn't just change the sign either: a recessive effect of one allele is a dominant effect of the other. The P-values are still valid tests of their own model, so the studies could return once the Store can label them ([issue 679](https://github.com/opengwas/opengwasdb-stores/issues/679)).
 
 ### Values that aren't effects at all
 
@@ -191,6 +219,10 @@ At least 36 legacy files were like this.
 
 662 GWAS Catalog studies had been left out of OGS-00011 only because they report no frequencies. Where the variant is on the linkage disequilibrium panel, we use the panel's frequency and record that it isn't the study's.
 
+### A placeholder
+
+One planned legacy study, `ieu-a-1008` (platelet count), gives a frequency of 0.5 for every variant. Its implied SD came out at 101. With frequencies from the panel it is 76, so its effects would have been about 25% too small. The scale screen passed it, because a slope can't be calculated when the frequency never changes. A constant frequency should be treated as missing.
+
 ### What you lose without the study's own frequencies
 
 | Check | Borrowed or filled frequencies |
@@ -246,7 +278,7 @@ The paper decides, not the number. A correction needs the statistical model, the
 | Per SD of genotype, Z-scores or misfiled effects | Convert a copy of the file, then rebuild | The guard for that fault passes on the whole file |
 | Rounded SE | Recover the SE from P in a copy, then rebuild | P from the same test as beta |
 | Effects reversed, in whole or in part | Reverse them in a copy, then rebuild | Linked variants agree afterwards, and an independent study or a known variant confirms direction |
-| No sign, joint test, cohorts misaligned, only significant variants | Remove | Nothing: the file can't be corrected |
+| No sign, joint test, non-additive model, cohorts misaligned, only significant variants | Remove | Nothing: the file can't be corrected |
 
 Three habits kept the repairs safe:
 
@@ -259,21 +291,23 @@ Three habits kept the repairs safe:
 The order matters: later checks assume the earlier ones passed.
 
 1. **Columns and completeness.** Alleles, effect, SE and P are present. The share of &#124;z&#124; below 1 is near 0.68. The checksum and z-scores match no other study.
-2. **Frequencies.** Find out whose they are: the study's, a small panel's, or none. If they are the study's own, correlate them with a reference.
+2. **Frequencies.** Check that they vary. Find out whose they are: the study's, a small panel's, or none. If they are the study's own, correlate them with a reference.
 3. **Effect against P.** Compare across the file, then at the Top Hits.
 4. **Precision.** Check the SE's rounding step.
-5. **Scale.** Check that the SE falls with allele frequency, then compare the implied SD with what the stated scale predicts.
+5. **Scale.** Check that the SE falls with allele frequency as the additive model predicts, then compare the implied SD with what the stated scale predicts.
 6. **Direction within the study.** Check linked variants, then the share of minor alleles with a positive effect.
 7. **Direction against others.** Correlate with independent studies of the trait, or look up variants of known effect.
 8. **Read the paper** for anything flagged, and record the decision with its evidence.
 
-Steps 3 to 5 run in the registry's scale screen and in the engine, and so does the frequency correlation in step 2. The linked-variant test, the minor-allele share, the &#124;z&#124; share and the comparison with other studies are still scripts run by hand. Building them into the release workflow is [issue 654](https://github.com/opengwas/opengwasdb-stores/issues/654).
+Steps 3 to 5 run in the registry's scale screen and in the engine, except the genetic model comparison in step 5. So does the frequency correlation in step 2. The genetic model comparison, the linked-variant test, the minor-allele share, the &#124;z&#124; share and the comparison with other studies are still scripts run by hand. Building them into the release workflow is [issue 654](https://github.com/opengwas/opengwasdb-stores/issues/654).
 
 The minor-allele share and the &#124;z&#124; share need no judgement, so they could refuse a study automatically. Comparison with other studies will always need a person.
 
 ## What the checks found
 
 In OGS-00011, 398 of 3,317 published studies have a fault that is now decided: 216 will be rescaled in place, 101 rebuilt and 81 removed. The changes go out with the Store's next release.
+
+The six recessive leptin studies were found after this count. They bring the removals to 87, and aren't in the figures or the chart here.
 
 ![Bar chart of 398 studies by the fault that decided what happens to them. Wrong effect scale 271, not a variant effect 47, effect direction 32, SE and P-value disagree 31, only significant variants 9, wrong data under the label 8.](assets/gwas-quality-checks-faults.svg)
 
@@ -301,6 +335,7 @@ Faults that belong to the source files are being compiled for the GWAS Catalog: 
 
 - **Lone studies can't be checked for a full reversal.** 439 planned studies correlate with nothing published at 0.15 or more. If the paper reports a lead variant, comparing it by hand is the only test left.
 - **Small or sparse studies give weak answers.** Two of the legacy studies excluded for direction had only 28 and 42 usable linked pairs. Below some number the result should read "not tested". That number isn't set.
+- **The genetic model test needs correct frequencies for the effect allele,** and a sample size that doesn't change much with frequency. 28 studies couldn't be judged by it.
 - **The implied SD can't separate every scale.** A trait in raw units can match a log odds prediction by chance.
 - **Conversion from a 0/1 scale is approximate,** and worst for strong effects and rare outcomes.
 - **Direction tests need a panel of the right ancestry.** They have been run with European and East Asian panels only.
@@ -314,4 +349,5 @@ The rules and thresholds come from the code and decision records:
 - Repairs: [ADR 0046](https://github.com/opengwas/opengwasdb-stores/blob/main/docs/adr/0046-shared-hybrids-take-analyses-from-several-source-collections.md), section 9
 - Effect against P: [ADR 0069](adr/0069-refuse-an-effect-that-contradicts-its-sources-p-value.md) and [ADR 0124](adr/0124-record-significant-variant-disagreement-in-effect-consistency.md)
 - Whose frequencies: [ADR 0123](adr/0123-a-store-says-whose-allele-frequencies-an-analysis-holds.md) and [issue 640](https://github.com/opengwas/opengwasdb-stores/issues/640)
+- Genetic model: [issue 679](https://github.com/opengwas/opengwasdb-stores/issues/679)
 - Direction tests: [issue 654](https://github.com/opengwas/opengwasdb-stores/issues/654)
