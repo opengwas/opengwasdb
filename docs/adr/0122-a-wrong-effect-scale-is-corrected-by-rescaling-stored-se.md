@@ -16,6 +16,11 @@ traits to be converted in place to log odds, and approved `divide_sd` for its 39
 count traits (opengwasdb-stores#643). Its 256 continuous traits are not to be changed. The release itself
 needs the owner's separate approval.
 
+Amended on 28 December 2026 (decisions 21 to 27, below): an SD a build estimated at a recorded
+`sample_size` that the Analysis's per-variant N contradict. The owner decided that day that 75
+of OGS-00011's published quantitative Analyses are corrected in place by the sample size the Store
+holds for each variant (opengwasdb-stores#647); the limits are this change's.
+
 ## Context
 
 An Analysis's Stored Effect Scale is declared in its build manifest, and nothing tests it
@@ -262,3 +267,229 @@ this change and are not the owner's rulings.
   is refused at a relative spread a small one passes (tea intake, above).
 - SE is rounded once more, at most half a `float32` step of the intercept on a residual plane,
   and as decision 5 says on a `float16` one.
+
+## Amendment, 28 December 2026: an SD estimated at the wrong sample size
+
+### Context
+
+A build estimates an Analysis's phenotype SD (ADR 0029, the source-MAF tier) with its
+recorded `sample_size`, even where the source has an N per variant. In OGS-00011 that
+scalar contradicts the file's own N for 155 published quantitative Analyses
+(`n-published-verdicts.tsv`, opengwasdb-stores#647), so each was divided by an SD that is
+off by about `sqrt(sample_size / n)`. Measured from the release's own cells at each one's
+stored N, the stored effects of GCST90012043 have an SD of 0.33 where 1 is right. Z, P and
+Top Hits are unaffected.
+
+The owner, Gibran Hemani, decided on 28 December 2026 (opengwasdb-stores#647) that the 75
+whose file N is right are corrected in place, using the sample size the Store holds for
+each variant, with `sample_size` left as recorded; that the 30 whose recorded total is
+right are left; and that those still unclear are left and named in the erratum unless a
+paper settles them. The limits below were set in this change, not by the owner.
+
+Measured since, by the data session's count: 37 more published studies, among 533 judged
+free of other faults, are over 10% off at their own N, and so are 22 of the 202 testable
+Analyses of the splice that follows, their recorded total being the largest n while most
+variants have far fewer (GIANT's waist and BMI studies record 322,154 against a typical
+233,524). The plan is one in-place correction, after that splice, of the 69, the 22 and
+those of the 37 found sound, so `correct_sd` must work on a spliced Store.
+
+### Decision
+
+21. **`correct_sd`**, a new basis, to `sd`: the factor is `original_sd / (original_sd s)`,
+    with `s` the SD the Analysis's observed cells imply by decision 10's estimator, read in
+    the same bounded pass, with each cell's own stored N (`encoding.n_grid`, ADR 0117, read
+    in the same windows as the planes) in place of `sample_size`, over the cells that hold
+    one and whose minor allele frequency is at least 10% (decision 27)
+    (`build.phenotype_sd.estimate_at_each_n`, the median of `se * sqrt(2 f (1 - f) n)`).
+    `original_sd s` is written to six significant figures, and the factor divides the old
+    `original_sd` by that figure, so a later `undo_sd` is exact. `original_sd_dispersion`
+    becomes the new measurement's, in the trait's units (`original_sd` times its MAD);
+    `original_sd_method`, `original_effect_scale` and `sample_size` stand. The table never
+    carries `s`.
+22. **It is refused, by Analysis and with every other fault**, where the release keeps no
+    per-variant N for the Analysis (its stored N do not vary, so it is `analysis_level`)
+    and the table types none (decision 26), where its N column was opted out
+    (`provenance.sample_size.excluded`, named with its reason) and no N is typed, where its `original_sd_method` is not `estimated_from_source_maf` (an SD from
+    a panel's frequencies included), where its `eaf_source` is `reference_panel`, where
+    `s` is within 5% of 1, where the dispersion in the trait's units exceeds 0.5, or where
+    fewer than 100 cells give it. The 5% is the estimate's own reproducibility: OGS-00011's
+    800 `variant_level` Analyses estimated from source frequencies, measured again at their
+    recorded `sample_size` (1 by construction), are within 5% of 1 for 94%, within 1% for 87%.
+    Measured as decision 27 measures, at each one's own N above 10% frequency, a limit of
+    5% would let 298 of those 800 (37%) be corrected and one of 10% 183 (23%); the 115
+    between hold none of the 106 of the 112 published studies the probe covers, whose
+    nearest is 10.05% from 1 (GCST90435416). The 183 are not the studies the command can
+    correct: 106 are those listed, 66 are refused by their interaction labels (decision
+    24), and 11 have no reviewed row (GCST007429, GCST007431, GCST007432, GCST007436,
+    GCST90239649, GCST90239661, GCST90239667, GCST90239670, GCST90267578, GCST90435417,
+    GCST90672019; GCST007431's verdict is that its recorded N is right). Six of the 66 say
+    "main effect" (GCST90624167 to GCST90624172, blood pressure by short or long sleep): their
+    source's notes give the main genetic effect of the 1 df GxE model, `Y ~ G + E + G x E`,
+    whose SE depends on how common the exposure is as well, so the label rule refuses them
+    rightly. The same cells at the recorded `sample_size`
+    lie beyond 5% for 167 (21%) and beyond 10% for 78 (10%): above 10% frequency the
+    recorded N no longer gives 1 by construction, the build having taken every frequency.
+    The 5% stands: a 10% limit would refuse GCST90013422, whose typed N gives 0.947
+    (decision 26), 5.3% from 1, while its source's own factor agrees with this one to
+    0.03%. The limit refuses; it chooses nothing: only a reviewed row is corrected.
+23. **The table states its evidence** in `stored_n_evidence`, a column after `source_unit`
+    (and refused on any other basis): why the stored N, not the recorded total, is the
+    study's. Loh's BOLT-LMM studies put the effective N in their file's `n`, and there the
+    stored N is the wrong one; the numbers alone cannot always tell. A row without it, or
+    whose evidence says effective, Neff or BOLT, is refused. It is recorded.
+24. **An interaction or joint test is refused** where its `analysis_label` says so
+    (`interaction`, `2df`, `joint test`, `GxE`; 169 of OGS-00011's labels, none of them a
+    body joint): an interaction term's SE also depends on how common the exposure is, so
+    the SD its cells imply proves nothing about the trait's.
+25. **Both SDs are reported.** The same cells are measured at `sample_size` too, and
+    `--plan` and the record line carry both: the line's `implied_sd` adds `n` (the least,
+    median and most stored N it used), and the line adds `implied_sd_at_sample_size` and
+    `stored_n_evidence`. A reader tells this fourth shape from decision 12's three by its
+    basis, and refuses an `implied_sd` with `n` on any other.
+26. **A typed N, for an Analysis whose release keeps none per variant.** Where every row of
+    its file holds one N, ADR 0117 stores no per-variant N, and six of the 75 are so. The
+    table may then give that N in `n`, a column after `stored_n_evidence`: a whole number
+    of people, refused where the release keeps per-variant N for the Analysis (it is then
+    measured at its own), where it is no whole number, and on any other basis. Its
+    Analysis's observed cells are measured as if each stored it, with decision 21's
+    estimator and decision 22's limits; an Analysis whose N column was opted out may be
+    given one too. The line records it as typed (`n`, a string), and its `implied_sd`'s
+    `n` is that N least, median and most, which a reader holds it to. The typed N must be
+    a number its row's `stored_n_evidence` states (with or without thousands separators,
+    never a decimal's digits), and no more people than the release records for the study:
+    its `sample_size`, and its `n_cases` and `n_controls` together where it holds both.
+    GCST90013422 typed 39,410, twice the 19,705 its evidence states, planned 0.747 where
+    1.056 is right, past both limits; it is refused, as half of it is. Below the total,
+    the fault corrected is the N the SD was estimated at. Equal to it, the N stands and
+    the fault is the frequencies the SD was estimated over, and the evidence must say so
+    (frequency, rare, MAF): GCST90824165 (HIV set-point viral load) has no n column and a
+    right total, 10,723, and its SD of 1.41977 was pulled up by rare variants' SEs; typed
+    10,723, it plans 0.942195 above 10% frequency on the live OGS-00011, against the data
+    session's 0.94341 (-0.13%). Above the total is a recorded total to correct instead,
+    and is refused. **What this cannot
+    catch:** a typed N its evidence states that is not the file's one N (another figure
+    the evidence quotes below the total, such as a cohort's or a case count); evidence
+    that misreads the file; or a file whose one N is not the N its model used (decision
+    23's effective N). The command never reads the source file: a typed N is as right as
+    the reviewer's reading of it, which is why the evidence is recorded beside it.
+27. **Only cells of a minor allele frequency of at least 10% are measured.** This departs
+    from the build's estimator (decision 10, ADR 0029), which takes every frequency, on
+    purpose. In some studies rarer variants have SEs far larger than their N explains
+    (Surendran's three, about five times below 5% frequency, by the data session's
+    tracing), and they pull the median up; above 10% the SD is 1.00 at every N. Measured
+    over all variants above 1%, seven of the published studies would be under-corrected by
+    5 to 10% (the data session's figure). In the Store, the SD over every frequency of the
+    same windows exceeds the one above 10% by more than 5% for 10 of the 112, by 7.5% at
+    most (GCST005348). The bound of 20,000 cells counts the cells above the floor; every
+    usable cell read up to the last of them is measured too, at its own N, and reported
+    beside it (`implied_sd_all_frequencies`, on `--plan` and the line), so a reviewer sees
+    where the two disagree. The floor is recorded on the line (`implied_sd.maf_min`,
+    `0.1`). An Analysis with fewer than 100 cells above it is refused. `divide_sd` and
+    `linear_0_1` keep the build's estimator.
+28. **Frequencies from a panel are measured where the panel is the study's ancestry's and
+    the SD is flat.** By the orchestrator's ruling of 28 December 2026, which carries out the
+    owner's approval that day to correct the 22 spliced studies, a `correct_sd` row whose SD a
+    build estimated from a panel's frequencies (`estimated_from_reference_maf`, its
+    `eaf_source` `reference_panel`, ADR 0123) is measured from the cells that hold them, as
+    decision 16 otherwise refuses, on three conditions: the release records the panel it was
+    completed on (`provenance.completion`'s `ld_panel_id` and `ancestry`) and its ancestry
+    is the study's `assigned_ancestry`; the row's `stored_n_evidence` names that panel and
+    ancestry; and the SD is flat across the minor allele frequency bands 10–20%, 20–30%,
+    30–40% and 40–50%, each within 2% of the SD over them all and from at least 100 cells.
+    Where a panel's frequencies differ from the study's, the SD they imply drifts with
+    frequency; flat, the ratio to the SD estimated at the recorded total no longer depends
+    on them. The bands, and the limit, are on the line (`implied_sd_by_frequency`) beside
+    the panel (`frequency_panel`), and a reader holds each band to the limit. Of the 106
+    published OGS-00011 studies corrected from their own frequencies, the bands depart from
+    the SD by a median of 0.56% and 25 by over 2% (4.9% at most); ieu-a-1006 and ieu-a-29,
+    read from their files on OGL-00007 (Pan-UKB EUR), by 0.3% and 0.15%. The tier,
+    `estimated_from_reference_maf`, stands. Every other panel-frequency row is refused as
+    before. ieu-a-29's own source is in SD scores against an external growth reference (van
+    der Valk 2015, PMC4447786), so its right correction undoes the build's division, a
+    basis this command does not have (`undo_sd` gives log scales only); see Consequences.
+
+### Considered options
+
+- **Estimate from per-variant N at resolve.** The lasting fix: a build would then never
+  write the wrong SD. It changes `resolve_manifest.py` and `resolve.py`, on which the
+  registry's receipts rest, and the SD of every Store built since: of the 533 published
+  studies the data session judged free of other faults, 37 are over 10% off at their own
+  N, and so are 22 of the splice's 202 testable Analyses. It is the next engine change
+  after the splice, which goes ahead on 0.47.0 unchanged.
+- **Take the factor from the verdict file** (`recorded_over_right_sd`). Rejected for decision
+  2's reason; it is the yardstick the result is compared with.
+- **Leave an `analysis_level` Analysis uncorrected.** The Store does not hold its one file
+  N (ADR 0117 keeps none for an N that does not vary). Rejected for decision 26: the N is
+  typed, with its evidence, and measured by the same estimator and limits.
+
+### Consequences
+
+- **ieu-a-29 is not corrected by `correct_sd`.** Its paper standardised birth length with
+  Growth Analyser into sex- and gestational-age-adjusted SD scores against the North-European
+  1991 reference, and its betas are SD scores; the paper gives no SD in cm, so OpenGWAS's
+  unit "SD (cm)" and SD of 1.96 are its metadata alone. The build divided those betas by an
+  SD of 1.1999 estimated at the recorded total; the right factor is that 1.1999, back to SD
+  scores, where `correct_sd` would give 1.1354, the SD its cells imply at their own N being
+  1.0567. That 5.7% is within the estimator's reach on a trait whose SD is 1 by
+  construction: EGG's birth weight, z-scored within each study, measures 0.956 (ieu-a-27)
+  and 0.993 (ieu-a-1083) by the same estimator on the same panel. Until a basis that undoes
+  an estimated SD to `sd` exists, it stays uncorrected and is named in the erratum.
+- **With the floor of decision 27**, `--plan` on the live OGS-00011 of the 112 published
+  studies (the 75 and the 37, each with its stated evidence; the six of one N typed), 28
+  December 2026, at 32 workers: all 112 plan, at factors 0.649 to 3.170, within -0.26% to
+  +0.55% (median +0.01%) of the factor the source file itself gives above 10% frequency at
+  its own per-variant N (`manifest_sd / own_common`, `n-common.tsv`). Each measured 20,000
+  cells above the floor, from at least 25,164 read; the largest dispersion in the trait's
+  units is 0.050. GCST90012043 goes from an `original_sd` of 3.388 to 1.069, GCST004488
+  from 0.665 to 1.025, GCST90013422 (typed 19,705) from 1.119 to 1.059. Cold, on a host
+  at load 130, planning took 18 min 28 s; the same table again took 2 min 42 s; the
+  parent peaked at 0.44 GB.
+- **The side tables are read once.** A window's decode looked its cells up in the EAF
+  and SE exception tables and the Z overflow through the reader's lazy tables, which
+  bisected each table on disk in every worker and read the same chunks again for every
+  window: on six windows of the first round, 701 MB of exception chunks for 17 MB that
+  held them (N2 review, round 1). Now each round's chunks are found from the ends of
+  those already read, read whole by one worker each, the entries of the Analyses still
+  measured kept, and each window handed its own (`store.exception_runs`); a test counts
+  every chunk read once, by one worker, and none by a window's worker. For the 112 (16
+  workers, 28 December 2026), each plan read every one of the EAF table's 10,103 chunks
+  once (the sparse Surendran studies' late rounds sample the whole grid), at the same
+  factors to the last digit: 75.5 s with OGS-00011's 176 GiB evicted from the page cache
+  and 64.4 to 105.9 s warm (host load 34 to 93), against 116.9 s evicted and 128.4 to
+  153.8 s warm before (load 50 to 54); the parent's peak went from 0.48 to 1.06 GB.
+- Before the floor, at every frequency (the figures below), on scratch tables built from
+  the verdict file (opengwasdb-stores#647), at 32 workers on a shared host:
+  - **The 75 "file n right"**: 69 plan; their factors, 0.643 to 3.077, are within -0.96% to
+    +1.41% (median +0.57%) of each one's `recorded_over_right_sd`, the factor the source
+    file gives with its own per-variant N. Measured at the recorded `sample_size` the same
+    cells give 0.980 to 1.003, as they should. The other 6 hold one N on every row, so the
+    release keeps none for them, and are refused (GCST90013422 among them: its file gives
+    1.06 at its N and 1.12 at the recorded total). Planning took 83 s, of which 40 s is the
+    measurement's 128 windows (cold chunk reads in the Association Reader); the parent
+    peaked at 0.3 GB.
+  - **The same 6, each given its file's one N (decision 26)**, plan too: factors 1.054 to
+    2.101, within -0.22% to 0.00% of `recorded_over_right_sd`, the recorded `sample_size`
+    giving 1.000 to 1.002 on the same cells, dispersion at most 0.016. GCST90013422 measures
+    0.949 at 19,705, so its `original_sd` goes from 1.119 to 1.061. Planning them took 28 s.
+  - **The 30 "recorded right"**: 29 are refused, 22 for holding no per-variant N and 7 as
+    interaction tests; GCST007431 would plan, at a factor of 0.897. Its stored N is the
+    wrong one by its verdict, so only a reviewer's `stored_n_evidence` stops it.
+  - **The 50 "unclear"**: 43 are refused (13 hold no per-variant N, 29 are interaction tests,
+    GCST90446645 measures 0.984 at its own N); 7 would plan, at 0.897 to 1.301.
+- The SD at each cell's own N is steadier: GCST90012043's dispersion is 0.021 at its stored
+  N and 0.253 at the recorded 21,758.
+- A full scratch rescale on a reflinked copy of OGS-00011, the 216 approved rows and the 69
+  together (285 Analyses), before the floor (which changes the factors, not the write),
+  took 16 min 22 s at 32 workers with the host's load at 45 to 95
+  (the 238-row trial of 26 December took 2 min 22 s to 5 min 47 s), read 166.6 GB of SE once,
+  rescaled 3.44 billion SEs and peaked at 1.25 GB a process; the copy was then deleted.
+- Ten of them, before the floor, against their sources (GCST004488, GCST005314, GCST006679, GCST90011996,
+  GCST90012030, GCST90012043, GCST90012050, GCST90012055, GCST90012061, GCST90012079; about
+  3,500 to 4,000 observed cells each, sampled from the source and found by CPRA): the
+  rescaled SE over the source's SE divided by the SD the whole source gives at its own
+  per-variant N has a median of 0.9937 to 1.0082, and its 1st to 99th percentiles lie within
+  0.07% of that median; |beta| alike. The offset is the estimate's: 20,000 on-panel cells
+  of the Dense Component against every row of the source.
+- An Analysis a splice added, its index after SOURCE's, is measured by its own column of the
+  spliced Dense grid, and every SE it has, Dense, imputed and Overflow alike, takes the
+  factor (`tests/test_effect_rescale.py`).

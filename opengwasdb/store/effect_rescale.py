@@ -12,7 +12,13 @@ constant times the median of the Analysis's observed SEs (`completion.block`, AD
 - **The factor is never typed.** The table says *why* the scale is wrong (`Basis`), and the
   factor is computed from the release's own `original_sd` and the case and control counts,
   or, for an Analysis declared standardised that no build divided, from the SD its own
-  observed cells imply (`store.implied_sd`), which also guards the declared scale.
+  observed cells imply (`store.implied_sd`), which also guards the declared scale; or, for
+  an SD a build estimated at a `sample_size` the Analysis's per-variant N contradict, from
+  the SD its cells imply at each one's own stored N (`correct_sd`), or, where the release
+  keeps none per variant, at the one N the table types (`TYPED_N`), which the factor is
+  still measured from; an SD estimated from a panel's frequencies, from the cells that hold
+  them, where the panel is of the study's ancestry and the SD is flat across frequency
+  bands (`PANEL_FLAT_WITHIN`).
 - **Every stored SE.** The release's arrays are walked, and each named `se` is rescaled by
   its layout: the Dense grid, the Overflow in both orders, each Top-Hit tier, and each
   Indexed Variant Subset. A residual plane's codes are not SEs: its Analysis's intercept
@@ -75,13 +81,15 @@ from opengwasdb.store import release_edit
 from opengwasdb.store.arrays import open_group_for_write, require_whole_shard_write
 from opengwasdb.store.convert import installed_commit, manifest_paths
 from opengwasdb.store.implied_sd import (
-    METHOD as MEASURED_METHOD,
-)
-from opengwasdb.store.implied_sd import (
+    FREQUENCY_BANDS,
     ImpliedSd,
     ImpliedSdRefusal,
     NoGrid,
+    grid_n_analyses,
     measure_implied_sds,
+)
+from opengwasdb.store.implied_sd import (
+    METHOD as MEASURED_METHOD,
 )
 from opengwasdb.store.open import open_store
 from opengwasdb.store.rewrite import stamp_manifests
@@ -131,6 +139,13 @@ class Basis(StrEnum):
     #: The row then records `s` as a build that estimated it. The result is per SD as the
     #: study's own SEs imply it, of a trait measured in that unit.
     DIVIDE_SD = "divide_sd"
+    #: Divided by an SD a build estimated from allele frequency at the Analysis's recorded
+    #: `sample_size`, which its per-variant N, kept by the release, contradict: ``s`` is
+    #: the SD its observed cells imply at each one's own stored N, the SE is divided by it,
+    #: ``1 / s``, and the row records the SD the build would have estimated, its
+    #: `original_sd` times ``s``. The table's `stored_n_evidence` says why the stored N, not
+    #: the recorded total, is the study's (opengwasdb-stores#647).
+    CORRECT_SD = "correct_sd"
 
 
 _BASES = frozenset(basis.value for basis in Basis)
@@ -145,6 +160,28 @@ STANDARDISED_WITHIN = 0.05
 DISPERSION_MAX = 0.5
 #: The fewest observed cells an implied SD is accepted from.
 MIN_IMPLIED_CELLS = 100
+#: An implied SD at each cell's own N this near 1: the SD it was divided by stands, and
+#: `correct_sd` has nothing to correct. Set from OGS-00011's 800 `variant_level` Analyses
+#: whose SD a build estimated from source frequencies: measured again at their recorded
+#: `sample_size`, which gives 1 by construction, 94% are within 5% of 1, so a smaller
+#: correction is within the estimate's own reproducibility; the nearest of the 112 published
+#: studies to be corrected is 10.05% from 1 above the frequency floor, and one whose N is
+#: typed 5.3% (ADR 0122 amendment of 28 December 2026, decision 22).
+CORRECTED_WITHIN = 0.05
+#: The least minor allele frequency a cell `correct_sd` measures has: a departure from the
+#: build's estimator, which takes every frequency. In some studies rarer variants' SEs are
+#: far larger than their N explains (Surendran's three, about five times below 5%), and
+#: they pull the median up; above 10% the SD is 1.00 at every N (opengwasdb-stores#647,
+#: ADR 0122 decision 27). `divide_sd` and `linear_0_1` keep the build's estimator.
+CORRECT_SD_MAF_MIN = 0.1
+#: How far the SD a `correct_sd` row measures from a panel's frequencies may be, in each of
+#: the `FREQUENCY_BANDS`, from the SD over them all. Panel frequencies are not the study's,
+#: and where they differ from them the implied SD drifts with frequency; flat, the ratio to
+#: the SD estimated at the recorded total no longer depends on them. Of the 106 published
+#: OGS-00011 studies corrected from their own frequencies, the median is 0.56% and 25 exceed
+#: 2% (at most 4.9%); ieu-a-1006 and ieu-a-29 read from their files are within 0.3% (ADR
+#: 0122 decision 28, the orchestrator's ruling of 28 December 2026).
+PANEL_FLAT_WITHIN = 0.02
 _LOG_SCALES = (StoredEffectScale.LOG_OR.value, StoredEffectScale.LOG_HAZARD.value)
 
 #: The `analyses.tsv` columns a rescale may set.
@@ -164,6 +201,34 @@ TABLE_COLUMNS = (
 #: shrink (standing height, by 1.586); so a reviewer states it, and it is recorded.
 SOURCE_UNIT = "source_unit"
 UNIT_TABLE_COLUMNS = (*TABLE_COLUMNS, SOURCE_UNIT)
+#: The column a table with a `correct_sd` row adds, after `source_unit` where it has one:
+#: why the N the release stores for each variant, not the recorded `sample_size`, is the
+#: study's. The numbers cannot always tell: a BOLT-LMM file's `n` can be the effective N,
+#: and then the stored N is the wrong one (opengwasdb-stores#647). It is recorded.
+STORED_N_EVIDENCE = "stored_n_evidence"
+#: The column after it: the one N a `correct_sd` row measures by where the release keeps no
+#: per-variant N for its Analysis (one N on every row of its file, or a column opted out),
+#: as the reviewer typed it, a whole number. It is recorded so, on the line's `n`.
+TYPED_N = "n"
+_TABLE_HEADERS = (
+    TABLE_COLUMNS, UNIT_TABLE_COLUMNS, (*TABLE_COLUMNS, STORED_N_EVIDENCE),
+    (*UNIT_TABLE_COLUMNS, STORED_N_EVIDENCE), (*TABLE_COLUMNS, STORED_N_EVIDENCE, TYPED_N),
+    (*UNIT_TABLE_COLUMNS, STORED_N_EVIDENCE, TYPED_N),
+)  # fmt: skip
+_WHOLE = re.compile(r"[1-9][0-9]*")
+#: A whole number as evidence states one: with or without thousands separators, never a
+#: decimal's digits ("19,705" and "19705", not the 1 or 06 of "1.06").
+_STATED_NUMBER = re.compile(r"(?<![\w.,])(\d{1,3}(?:,\d{3})+|\d+)(?![\w,]?\d|\.\d)")
+#: An `analysis_label` that names an interaction or joint test (OGS-00011's "HDL x anxiety
+#: interaction (2df test)"): its SE depends on how common the exposure is as well, so the
+#: SD its cells imply is no evidence of the trait's, and `correct_sd` refuses it. A joint
+#: in the body ("Joint pain") is not one.
+_SAYS_INTERACTION = re.compile(
+    r"interaction|\bjoint\s+(?:test|analysis|model)|\b\d\s*df\b|\bg\s*x\s*e\b", re.IGNORECASE)
+#: A `stored_n_evidence` that says the stored N is an effective one: refused.
+#: Evidence that names the frequencies an SD was estimated over as its fault.
+_SAYS_FREQUENCY = re.compile(r"frequenc|\brare\b|\bmaf\b", re.IGNORECASE)
+_SAYS_EFFECTIVE = re.compile(r"effective|\bn[\s_-]*eff\b|\bneff|\bbolt", re.IGNORECASE)
 #: A `source_unit` that says the trait was standardised already: refused.
 _SAYS_STANDARDISED = re.compile(
     r"\bs\.?d\.?s?\b|standard[\s_-]*deviation|standardi[sz]|z[\s_-]*score|\brank|normali[sz]"
@@ -176,9 +241,24 @@ LINE_KEYS = frozenset({
     "analysis_id", "basis", "factor", "from", "to", "source", "reason", "opengwasdb_version", "at",
 })
 #: On a line whose factor or guard read the Analysis's cells: the SD they implied, its
-#: dispersion and how many cells it is a median of (`store.implied_sd`).
+#: dispersion and how many cells it is a median of (`store.implied_sd`); on a `correct_sd`
+#: line also the stored N it used (`n`: least, median, most).
 IMPLIED_KEY = "implied_sd"
 IMPLIED_KEYS = frozenset({"sd", "dispersion", "cells"})
+STORED_N_KEYS = frozenset({"min", "median", "max"})
+#: On a `correct_sd` line: the same cells measured at the recorded `sample_size`.
+IMPLIED_AT_KEY = "implied_sd_at_sample_size"
+#: On a `correct_sd` line: every usable cell of the same windows at its own N, whatever its
+#: frequency, beside `implied_sd`'s above the floor (its `maf_min`).
+IMPLIED_ALL_KEY = "implied_sd_all_frequencies"
+#: On a `correct_sd` line whose frequencies are a panel's: the release's panel, its id and
+#: ancestry (`provenance.completion`), which the study's assigned ancestry and its evidence
+#: name; and `implied_sd`'s cells in each of the `FREQUENCY_BANDS` (`bands`) with the limit
+#: each was held to (`within`, `PANEL_FLAT_WITHIN`).
+PANEL_KEY = "frequency_panel"
+PANEL_KEYS = frozenset({"ld_panel_id", "ancestry"})
+BANDS_KEY = "implied_sd_by_frequency"
+BAND_KEYS = frozenset({"maf_min", "maf_max", "sd", "dispersion", "cells", "n"})
 #: How much a model's bound on an SE (`store.se_bound`) is widened for its rounding: the moved
 #: intercept's `INTERCEPT_RTOL` and the `float32` an SE decodes to.
 BOUND_SLACK = 2e-6
@@ -205,6 +285,12 @@ class Rescale:
     implied: ImpliedSd | None = None
     #: The unit its source measured the trait in, for `divide_sd` only.
     source_unit: str = ""
+    #: Why its stored N are the study's, for `correct_sd` only.
+    stored_n_evidence: str = ""
+    #: The N typed for it, for a `correct_sd` row whose Analysis keeps no per-variant N.
+    typed_n: str = ""
+    #: The release's panel whose frequencies its cells hold, for a `correct_sd` row of one.
+    panel: Mapping[str, str] | None = None
 
     def record(self, at: str) -> dict[str, Any]:
         """Its line of `provenance.effect_rescale.analyses`."""
@@ -223,19 +309,38 @@ class Rescale:
             line[IMPLIED_KEY] = self.implied.as_dict()
         if self.basis is Basis.DIVIDE_SD:
             line[SOURCE_UNIT] = self.source_unit
+        if self.basis is Basis.CORRECT_SD:
+            assert self.implied is not None and self.implied.at_sample_size is not None
+            assert self.implied.all_frequencies is not None
+            line[IMPLIED_AT_KEY] = self.implied.at_sample_size.as_dict()
+            line[IMPLIED_ALL_KEY] = self.implied.all_frequencies.as_dict()
+            line[STORED_N_EVIDENCE] = self.stored_n_evidence
+            if self.typed_n:
+                line[TYPED_N] = self.typed_n
+            if self.panel is not None:
+                line[PANEL_KEY] = dict(self.panel)
+                line[BANDS_KEY] = _bands_record(self.implied)
         return line
+
+
+def _bands_record(implied: ImpliedSd) -> dict[str, Any]:
+    """`implied_sd`'s cells in each frequency band, and the limit each was held to."""
+    return {"bands": [{"maf_min": low, "maf_max": high, **band.as_dict()}
+                      for (low, high), band in zip(FREQUENCY_BANDS, implied.by_band, strict=True)],
+            "within": PANEL_FLAT_WITHIN}
 
 
 def read_table(path: Path) -> list[dict[str, str]]:
     """The reviewed table's rows, its columns and ids checked."""
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
-        if tuple(reader.fieldnames or ()) not in (TABLE_COLUMNS, UNIT_TABLE_COLUMNS):
+        if tuple(reader.fieldnames or ()) not in _TABLE_HEADERS:
             raise EffectRescaleRefusal(
                 f"{path}: its columns are not {', '.join(TABLE_COLUMNS)}, then optionally "
-                f"{SOURCE_UNIT}"
+                f"{SOURCE_UNIT}, then optionally {STORED_N_EVIDENCE} and after it {TYPED_N}"
             )
-        rows = [{SOURCE_UNIT: "", **_stripped(row)} for row in reader]
+        rows = [{SOURCE_UNIT: "", STORED_N_EVIDENCE: "", TYPED_N: "", **_stripped(row)}
+                for row in reader]
     _require_one_row_each(path, rows)
     return rows
 
@@ -257,11 +362,13 @@ def plan_rescales(
     rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]], done: set[str],
     measured: Mapping[str, ImpliedSd] | None = None,
     unmeasured: Mapping[str, str] | None = None,
+    panel: Mapping[str, str] | None = None,
 ) -> tuple[list[Rescale], list[str]]:
     """Each table row judged against the release's `analyses.tsv` rows (``held``), the
     Analyses it records as already rescaled (``done``) and, for those `to_measure` names,
-    what their cells imply (``measured``) or why they were not measured (``unmeasured``):
-    the plans, and every fault, each naming its Analysis."""
+    what their cells imply (``measured``) or why they were not measured (``unmeasured``),
+    and the panel the release was completed on (``panel``), whose frequencies an Analysis
+    that reported none holds: the plans, and every fault, each naming its Analysis."""
     measured, unmeasured = measured or {}, unmeasured or {}
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
     plans, faults = [], []
@@ -270,7 +377,7 @@ def plan_rescales(
         fault = _unplannable(aid, row, by_id, done, unmeasured)
         if fault is None:
             try:
-                plans.append(_judged(row, *by_id[aid], measured.get(aid)))
+                plans.append(_judged(row, *by_id[aid], measured.get(aid), panel))
             except ValueError as exc:
                 fault = f"{aid!r}: {exc}"
         faults.extend([] if fault is None else [fault])
@@ -294,11 +401,11 @@ def _unplannable(
 def to_measure(
     rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]]
 ) -> list[str]:
-    """The Analyses whose basis reads their cells: every `divide_sd`, and a `linear_0_1`
-    of an Analysis declared standardised that no build divided."""
+    """The Analyses whose basis reads their cells: every `divide_sd` and `correct_sd`, and a
+    `linear_0_1` of an Analysis declared standardised that no build divided."""
     by_id = {row["analysis_id"]: row for row in held}
     return [row["analysis_id"] for row in rows if row["analysis_id"] in by_id and (
-        row["basis"] == Basis.DIVIDE_SD.value
+        row["basis"] in (Basis.DIVIDE_SD.value, Basis.CORRECT_SD.value)
         or (row["basis"] == Basis.LINEAR_0_1.value and _undivided(by_id[row["analysis_id"]])))]
 
 
@@ -310,24 +417,63 @@ def _undivided(held: Mapping[str, str]) -> bool:
 
 
 def _judged(
-    row: Mapping[str, str], index: int, held: Mapping[str, str], implied: ImpliedSd | None
+    row: Mapping[str, str], index: int, held: Mapping[str, str], implied: ImpliedSd | None,
+    panel: Mapping[str, str] | None = None,
 ) -> Rescale:
     _require_vocabulary(row)
     basis, target = Basis(row["basis"]), row["stored_effect_scale"]
     unit = _source_unit(row, basis)
+    evidence = _stored_n_evidence(row, basis)
     _require_counts_agree(row, held)
     counts = {key: row[key] or held.get(key, "") for key in ("n_cases", "n_controls")}
     if target in _LOG_SCALES:
         _require_counts(counts, target)
     factor = _FACTOR[basis](target, held, counts, implied)
+    panel = _flat_panel(basis, held, implied, panel)
     before = {key: held.get(key, "") for key in SCALE_COLUMNS}
-    after = {**before, **counts, **_scale_columns(target, held)}
-    if basis is Basis.DIVIDE_SD:
-        after.update(_estimated_columns(factor, implied), original_effect_scale=unit)
+    after = {**before, **counts, **_after(basis, target, factor, held, implied, unit)}
     if after == before and factor == 1.0:
         raise ValueError("nothing to correct: neither its values nor its label would change")
     return Rescale(row["analysis_id"], index, basis, factor, before, after,
-                   row["source"], row["reason"], implied, unit)
+                   row["source"], row["reason"], implied, unit, evidence, row.get(TYPED_N, ""),
+                   panel)
+
+
+def _flat_panel(
+    basis: Basis, held: Mapping[str, str], implied: ImpliedSd | None,
+    panel: Mapping[str, str] | None,
+) -> Mapping[str, str] | None:
+    """The panel whose frequencies a `correct_sd` Analysis's cells hold, once the SD they
+    imply is found flat (`_require_flat`); None for any other row."""
+    if basis is not Basis.CORRECT_SD or not _is_panels(held):
+        return None
+    _require_flat(implied, panel)
+    return panel
+
+
+def _is_panels(held: Mapping[str, str]) -> bool:
+    """Whether an Analysis's `eaf` cells are a reference panel's (`eaf_source`)."""
+    return parse_eaf_source(held.get(EAF_SOURCE), held["analysis_id"]) is EafSource.REFERENCE_PANEL
+
+
+def _require_flat(implied: ImpliedSd | None, panel: Mapping[str, str] | None) -> None:
+    """A `correct_sd` SD measured from a panel's frequencies is flat across the frequency
+    bands, each band within `PANEL_FLAT_WITHIN` of the SD over them all and measured from
+    enough cells; refused otherwise, naming each band."""
+    assert implied is not None and panel is not None
+    faults = []
+    for (low, high), band in zip(FREQUENCY_BANDS, implied.by_band, strict=True):
+        if not band.cells >= MIN_IMPLIED_CELLS:
+            faults.append(f"{band.cells} cells between {low:.0%} and {high:.0%}")
+        elif not abs(band.sd / implied.sd - 1.0) <= PANEL_FLAT_WITHIN:
+            faults.append(f"{band.sd:.4g} between {low:.0%} and {high:.0%}")
+    if len(implied.by_band) != len(FREQUENCY_BANDS) or faults:
+        raise ValueError(
+            f"correct_sd: its frequencies are {panel['ld_panel_id']}'s, and the SD they imply "
+            f"({implied.sd:.4g}) is not flat across frequency bands within "
+            f"{PANEL_FLAT_WITHIN:.0%}, each from at least {MIN_IMPLIED_CELLS} cells: "
+            f"{'; '.join(faults) or 'no bands measured'}"
+        )
 
 
 def _source_unit(row: Mapping[str, str], basis: Basis) -> str:
@@ -349,6 +495,46 @@ def _source_unit(row: Mapping[str, str], basis: Basis) -> str:
             "before its model has no SD left to divide by"
         )
     return unit
+
+
+def _after(
+    basis: Basis, target: str, factor: float, held: Mapping[str, str],
+    implied: ImpliedSd | None, unit: str,
+) -> dict[str, str]:
+    """The scale columns a basis sets: a `correct_sd` row's SD and dispersion alone; any
+    other's what a build on ``target`` writes, a `divide_sd` row's estimate and unit too."""
+    if basis is Basis.CORRECT_SD:
+        return _corrected_columns(factor, held, implied)
+    columns = _scale_columns(target, held)
+    if basis is Basis.DIVIDE_SD:
+        columns.update(_estimated_columns(factor, implied), original_effect_scale=unit)
+    return columns
+
+
+def _stored_n_evidence(row: Mapping[str, str], basis: Basis) -> str:
+    """Why a `correct_sd` row's stored N are the study's, as the table states it; refused
+    where it is missing or says the stored N is an effective one, and on any other basis,
+    as an N typed for it is (`TYPED_N`, judged with its release by `_no_n_to_measure_by`)."""
+    evidence = row.get(STORED_N_EVIDENCE, "")
+    if basis is not Basis.CORRECT_SD:
+        if evidence:
+            raise ValueError(
+                f"{STORED_N_EVIDENCE} is stated for correct_sd only, not {basis.value}")
+        if row.get(TYPED_N, ""):
+            raise ValueError(f"{TYPED_N} is typed for correct_sd only, not {basis.value}")
+        return ""
+    if not evidence:
+        raise ValueError(
+            f"correct_sd needs the {STORED_N_EVIDENCE} that the N the release stores for each "
+            "variant, not the recorded sample_size, is the study's: a BOLT-LMM file's n can "
+            "be the effective N, and its numbers cannot always tell"
+        )
+    if _SAYS_EFFECTIVE.search(evidence) or any(ord(char) < 32 for char in evidence):
+        raise ValueError(
+            f"correct_sd: {STORED_N_EVIDENCE} {evidence!r} says the stored N may be an "
+            "effective one: then the recorded sample_size, not the stored N, is the study's"
+        )
+    return evidence
 
 
 def _require_counts_agree(row: Mapping[str, str], held: Mapping[str, str]) -> None:
@@ -461,14 +647,62 @@ def _divide_sd(
     return 1.0 / float(_sd_text(sd))
 
 
-def _measured(implied: ImpliedSd | None, basis: str) -> float:
+def _correct_sd(
+    target: str, held: Mapping[str, str], _counts: Mapping[str, str], implied: ImpliedSd | None
+) -> float:
+    """``original_sd / (original_sd s)``, with ``s`` the SD the Analysis's cells imply at each
+    one's own stored N and ``original_sd s`` as the row records it (`_sd_text`), so a later
+    `undo_sd` divides by exactly what the SE then carries. Refused where ``s`` is within
+    `CORRECTED_WITHIN` of 1 (nothing to correct) or its dispersion, in the trait's units as
+    the build's check is, fails that check. Which Analyses can be measured so is judged
+    before (`_unmeasurable`)."""
+    if target != StoredEffectScale.SD.value:
+        raise ValueError(f"correct_sd gives sd only, not {target!r}")
+    divided_by = _divided_by(held)
+    if divided_by is None or held.get("stored_effect_scale", "") != StoredEffectScale.SD.value:
+        raise ValueError(
+            f"correct_sd: a {held.get('stored_effect_scale', '')!r} Analysis with "
+            f"original_sd_method {held.get('original_sd_method', '')!r} was not divided by "
+            "an estimated SD"
+        )
+    sd = _measured(implied, "correct_sd", (
+        f" with a minor allele frequency of at least {CORRECT_SD_MAF_MIN:.0%}"))
+    assert implied is not None and implied.n is not None
+    if abs(sd - 1.0) <= CORRECTED_WITHIN:
+        raise ValueError(
+            f"correct_sd: at each cell's own N its implied SD {sd:.4g} is within "
+            f"{CORRECTED_WITHIN:.0%} of 1: the SD it was divided by stands, and there is "
+            "nothing to correct"
+        )
+    dispersion = divided_by * implied.dispersion
+    if not dispersion <= DISPERSION_MAX:
+        raise ValueError(
+            f"correct_sd: at each cell's own N its implied SD {sd:.4g} has dispersion "
+            f"{dispersion:.4g} in the trait's units, above the build's {DISPERSION_MAX}: the "
+            "estimate is unstable"
+        )
+    return divided_by / float(_sd_text(divided_by * sd))
+
+
+def _corrected_columns(
+    factor: float, held: Mapping[str, str], implied: ImpliedSd | None
+) -> dict[str, str]:
+    """What a build that estimated the SD at each variant's own N writes: the SD the SE now
+    carries, and its dispersion in the trait's units. Its tier, and `sample_size`, stand."""
+    assert implied is not None
+    divided_by = float(held["original_sd"])
+    return {"original_sd": _sd_text(divided_by / factor),
+            "original_sd_dispersion": _sd_text(divided_by * implied.dispersion)}
+
+
+def _measured(implied: ImpliedSd | None, basis: str, which: str = "") -> float:
     """The implied SD, refused where its cells were too few to give one."""
     if implied is None or not implied.cells >= MIN_IMPLIED_CELLS or not (
         math.isfinite(implied.sd) and implied.sd > 0
     ):
         cells = 0 if implied is None else implied.cells
         raise ValueError(
-            f"{basis}: {cells} observed cells give no implied SD "
+            f"{basis}: {cells} observed cells{which} give no implied SD "
             f"(at least {MIN_IMPLIED_CELLS} are needed)"
         )
     return implied.sd
@@ -504,6 +738,7 @@ _FACTOR: Mapping[
     Basis.LINEAR_0_1: _linear_0_1,
     Basis.LABEL_ONLY: _label_only,
     Basis.DIVIDE_SD: _divide_sd,
+    Basis.CORRECT_SD: _correct_sd,
 }
 
 
@@ -961,11 +1196,22 @@ class RescaleRun:
         analyses = [
             {"analysis_id": a.analysis_id, "basis": a.basis.value, "factor": a.factor,
              "from": dict(a.before), "to": dict(a.after),
-             IMPLIED_KEY: None if a.implied is None else a.implied.as_dict(),
-             SOURCE_UNIT: a.source_unit or None}
+             **_measurements(a.implied),
+             SOURCE_UNIT: a.source_unit or None,
+             STORED_N_EVIDENCE: a.stored_n_evidence or None, TYPED_N: a.typed_n or None}
             for a in self.analyses
         ]
         return {**vars(self), "seconds": round(self.seconds, 3), "analyses": analyses}
+
+
+def _measurements(implied: ImpliedSd | None) -> dict[str, Any]:
+    """A planned Analysis's measurements as `--plan` reports them, None where not taken."""
+    def given(found: ImpliedSd | None) -> dict[str, Any] | None:
+        return None if found is None else found.as_dict()
+
+    return {IMPLIED_KEY: given(implied),
+            IMPLIED_AT_KEY: given(implied and implied.at_sample_size),
+            IMPLIED_ALL_KEY: given(implied and implied.all_frequencies)}
 
 
 def rescale_effects(
@@ -1057,7 +1303,9 @@ def _planned(source: Path, target: Path, table: Path, n_workers: int = 1) -> _Pl
     held = read_analyses(release.analyses_path).rows
     rows, done = read_table(table), {line["analysis_id"] for line in lines}
     arrays = se_arrays(source)
-    plans, faults = plan_rescales(rows, held, done, *_measure(source, held, rows, done, n_workers))
+    plans, faults = plan_rescales(
+        rows, held, done, *_measure(source, release.manifest.provenance, held, rows, done,
+                                    n_workers))
     faults += _beyond_the_bound(source, arrays, plans, n_workers)
     if faults:
         raise EffectRescaleRefusal("; ".join(faults))
@@ -1070,36 +1318,97 @@ def _planned(source: Path, target: Path, table: Path, n_workers: int = 1) -> _Pl
 
 
 def _measure(
-    source: Path, held: Sequence[Mapping[str, str]], rows: Sequence[Mapping[str, str]],
-    done: set[str], n_workers: int,
-) -> tuple[dict[str, ImpliedSd], dict[str, str]]:
+    source: Path, provenance: Mapping[str, Any], held: Sequence[Mapping[str, str]],
+    rows: Sequence[Mapping[str, str]], done: set[str], n_workers: int,
+) -> tuple[dict[str, ImpliedSd], dict[str, str], Mapping[str, str] | None]:
     """The implied SD of each Analysis whose basis reads it (`to_measure`) and that was not
-    rescaled already, by its `sample_size`, in one read of a sample of the grid
-    (`store.implied_sd`); and, for each that cannot be measured, why (`_unmeasurable`),
-    which is judged with every other row."""
+    rescaled already, by its `sample_size`, or a `correct_sd` row's at each cell's own stored
+    N, in one read of a sample of the grid (`store.implied_sd`); for each that cannot be
+    measured, why (`_unmeasurable`), which is judged with every other row; and the panel
+    the release was completed on, whose frequencies an Analysis that reported none holds."""
+    correcting = _correcting(rows)
+    stored = _StoredN(grid_n_analyses(source), _opted_out(provenance), _panel(provenance))
     sizes, unmeasured = _measurable([aid for aid in to_measure(rows, held) if aid not in done],
-                                    held)
+                                    held, correcting, stored)
     if not sizes:
-        return {}, unmeasured
+        return {}, unmeasured, stored.panel
+    own_n, typed = _by_n(sizes, held, correcting)
     try:
-        found = measure_implied_sds(source, sizes, n_workers)
+        found = measure_implied_sds(source, sizes, n_workers, own_n=own_n, typed_n=typed,
+                                    maf_min=CORRECT_SD_MAF_MIN)
     except NoGrid as exc:  # each Analysis it would measure, named with the other faults
-        return {}, {**unmeasured, **{held[index]["analysis_id"]: exc.reason for index in sizes}}
+        return {}, {**unmeasured, **{held[index]["analysis_id"]: exc.reason
+                                     for index in sizes}}, stored.panel
     except ImpliedSdRefusal as exc:
         raise EffectRescaleRefusal(str(exc)) from exc
-    return {held[index]["analysis_id"]: implied for index, implied in found.items()}, unmeasured
+    return ({held[index]["analysis_id"]: implied for index, implied in found.items()},
+            unmeasured, stored.panel)
+
+
+def _correcting(rows: Sequence[Mapping[str, str]]) -> dict[str, Mapping[str, str]]:
+    """The Analyses a `correct_sd` row names, each with its row, which may type an N: each is
+    measured at its own stored N, or at the N typed for it."""
+    return {row["analysis_id"]: row for row in rows if row["basis"] == Basis.CORRECT_SD.value}
+
+
+def _by_n(
+    sizes: Mapping[int, float], held: Sequence[Mapping[str, str]],
+    correcting: Mapping[str, Mapping[str, str]],
+) -> tuple[list[int], dict[int, int]]:
+    """Of the Analyses measured, by `analysis_index`, those measured at their own stored N,
+    and those at the N typed for them, with it."""
+    given = {index: correcting.get(held[index]["analysis_id"], {}).get(TYPED_N, "")
+             for index in sizes}
+    typed = {index: int(n) for index, n in given.items() if n}
+    return [index for index in sizes
+            if held[index]["analysis_id"] in correcting and index not in typed], typed
+
+
+@dataclass(frozen=True)
+class _StoredN:
+    """What a release keeps of its Analyses' per-variant N: the Analyses its grid holds a
+    column of (None for a layout with no grid, which `NoGrid` refuses by name), and the
+    reason each Analysis's N column was opted out (ADR 0117 decision 6); and the panel it
+    was completed on, whose frequencies a study that reported none holds (`_panel`)."""
+
+    grid: frozenset[int] | None
+    opted_out: Mapping[str, str]
+    panel: Mapping[str, str] | None = None
+
+
+def _panel(provenance: Mapping[str, Any]) -> dict[str, str] | None:
+    """The LD panel a release was completed on, its id and ancestry
+    (`provenance.completion`), or None where it records no such panel: the panel whose
+    frequencies a build gives an Analysis that reported none (ADR 0123)."""
+    completion = provenance.get("completion") or {}
+    found = {"ld_panel_id": completion.get("ld_panel_id"), "ancestry": completion.get("ancestry")}
+    if not all(isinstance(value, str) and value for value in found.values()):
+        return None
+    return {key: str(value) for key, value in found.items()}
+
+
+def _opted_out(provenance: Mapping[str, Any]) -> dict[str, str]:
+    """`provenance.sample_size.excluded`, by Analysis: why its N column is not one."""
+    block = provenance.get("sample_size") or {}
+    return {str(entry["analysis_id"]): str(entry.get("reason", ""))
+            for entry in block.get("excluded") or ()}
 
 
 def _measurable(
-    ids: Sequence[str], held: Sequence[Mapping[str, str]]
+    ids: Sequence[str], held: Sequence[Mapping[str, str]],
+    correcting: Mapping[str, Mapping[str, str]] | None = None, stored: _StoredN | None = None,
 ) -> tuple[dict[int, float], dict[str, str]]:
     """The N of each of ``ids`` that can be measured, by `analysis_index`, and why each other
-    cannot."""
+    cannot; each of ``correcting`` (`correct_sd`, by its table row) at its own stored N, which
+    ``stored`` says whether the release keeps, or at the N its row types where it keeps none."""
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
+    correcting = correcting or {}
     sizes, unmeasured = {}, {}
     for aid in ids:
         index, row = by_id[aid]
-        why = _unmeasurable(row)
+        why = _unmeasurable(row, panels_allowed=aid in correcting)
+        if why is None and aid in correcting:
+            why = _no_stored_n(index, row, stored or _StoredN(None, {}), correcting[aid])
         if why is None:
             sizes[index] = _sample_size(row)
         else:
@@ -1107,11 +1416,164 @@ def _measurable(
     return sizes, unmeasured
 
 
-def _unmeasurable(row: Mapping[str, str]) -> str | None:
+def _no_stored_n(
+    index: int, row: Mapping[str, str], stored: _StoredN, given: Mapping[str, str]
+) -> str | None:
+    """Why a `correct_sd` row (``given``, the table's) cannot be measured at its Analysis's
+    own stored N (``row``, the release's), or at the N it types, or None: an SD no build
+    estimated from its source's frequencies, an interaction test, or an N that is not there
+    to measure by (`_no_n_to_measure_by`)."""
+    method = row.get("original_sd_method", "")
+    if method == OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF.value:
+        why = _no_panel(row, given.get(STORED_N_EVIDENCE, ""), stored.panel)
+        if why is not None:
+            return why
+    elif method != OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF.value:
+        return (
+            f"its original_sd_method {method!r} is no SD estimated from its source's allele "
+            "frequencies: correct_sd corrects such an estimate only"
+        )
+    elif _is_panels(row):
+        return (
+            f"its {EAF_SOURCE} is {EafSource.REFERENCE_PANEL.value} and its original_sd_method "
+            f"{method!r}: the release says its SD came from frequencies its cells do not hold"
+        )
+    if _SAYS_INTERACTION.search(row.get("analysis_label", "")):
+        return (
+            f"its analysis_label {row.get('analysis_label', '')!r} names an interaction or "
+            "joint test: its SE depends on how common the exposure is too, so the SD its cells "
+            "imply is no evidence of the trait's"
+        )
+    return _no_n_to_measure_by(index, row, stored, given)
+
+
+def _no_n_to_measure_by(
+    index: int, row: Mapping[str, str], stored: _StoredN, given: Mapping[str, str]
+) -> str | None:
+    """Why a `correct_sd` row has no N to measure by, or None. Without a typed N: an N column
+    opted out, or none kept per variant. With one: a typed N that is no whole number, an
+    Analysis whose per-variant N the release keeps, by which it is measured instead, or an N
+    its evidence does not state or its release contradicts (`_no_typed_n`)."""
+    keeps = row["analysis_id"] not in stored.opted_out and (
+        stored.grid is None or index in stored.grid)
+    typed = given.get(TYPED_N, "")
+    if typed:
+        if not _WHOLE.fullmatch(typed):
+            return f"the table's {TYPED_N} {typed!r} is no whole number of people"
+        if keeps:
+            return (
+                f"the release holds per-variant N for it: the table's {TYPED_N} {typed} is "
+                "for an Analysis it keeps none for, and this one is measured at its own"
+            )
+        return _no_typed_n(int(typed), given.get(STORED_N_EVIDENCE, ""), row)
+    if row["analysis_id"] in stored.opted_out:
+        return (
+            f"its N column was opted out ({stored.opted_out[row['analysis_id']]}): it holds no "
+            f"N to measure by, unless the table types its {TYPED_N}"
+        )
+    if not keeps:
+        return (
+            "the release holds no per-variant N for it (sample_size_scope "
+            f"{row.get('sample_size_scope', '')!r}): there is no N but the recorded one, "
+            f"unless the table types its {TYPED_N}"
+        )
+    return None
+
+
+def _no_panel(row: Mapping[str, str], evidence: str, panel: Mapping[str, str] | None) -> str | None:
+    """Why a `correct_sd` row whose SD a build estimated from a panel's frequencies cannot be
+    measured from the cells that hold them, or None. Its `eaf` cells must be the panel's
+    (`eaf_source`), the release must record the panel it was completed on, of the study's
+    assigned ancestry, and the row's evidence must name that panel and ancestry: the
+    orchestrator's ruling of 28 December 2026 (ADR 0122 decision 28). How flat the SD is
+    across frequency bands is judged once it is measured (`_require_flat`)."""
+    method = row.get("original_sd_method", "")
+    if not _is_panels(row):
+        return (
+            f"its original_sd_method {method!r} is an SD estimated from a panel's frequencies, "
+            f"but its {EAF_SOURCE} is not {EafSource.REFERENCE_PANEL.value}: its cells do not "
+            "hold the frequencies that SD was estimated from"
+        )
+    if panel is None:
+        return (
+            "its frequencies are a panel's, and the release records no panel it was completed "
+            "on (provenance.completion's ld_panel_id and ancestry) to judge them by"
+        )
+    ancestry = row.get("assigned_ancestry", "")
+    if ancestry != panel["ancestry"]:
+        return (
+            f"its frequencies are {panel['ld_panel_id']}'s, of {panel['ancestry']} ancestry, "
+            f"and its assigned_ancestry is {ancestry!r}: a panel's frequencies stand for a "
+            "study's of its own ancestry only"
+        )
+    unnamed = [what for what in (panel["ld_panel_id"], panel["ancestry"])
+               if not re.search(rf"(?<!\w){re.escape(what)}(?!\w)", evidence, re.IGNORECASE)]
+    if unnamed:
+        return (
+            f"its frequencies are {panel['ld_panel_id']}'s ({panel['ancestry']}), and its "
+            f"{STORED_N_EVIDENCE} does not say so: it must name {' and '.join(unnamed)}"
+        )
+    return None
+
+
+def _no_typed_n(typed: int, evidence: str, row: Mapping[str, str]) -> str | None:
+    """Why an N typed for an Analysis is not the one N its file holds, as far as the table
+    and the release can tell, or None. The table's `stored_n_evidence` must state it as a
+    number, as the reviewer read it in the file (GCST90013422 typed 39,410 where its evidence
+    says 19,705 would plan 0.747 in place of 1.056: a correction reversed); and it must be no
+    more people than the release records for the study, its `sample_size` and, where it
+    holds both, its `n_cases` and `n_controls` together: one above is a recorded total to
+    correct instead. Below the total, the fault corrected is the N the SD was estimated at;
+    equal to it, the N stands and the fault is the frequencies it was estimated over, which
+    the evidence must then say (GCST90824165: no n column, its total right, its SD pulled up
+    by rare variants' SEs; ADR 0122 decision 26)."""
+    stated = {int(found.replace(",", "")) for found in _STATED_NUMBER.findall(evidence)}
+    if typed not in stated:
+        return (
+            f"the table's {TYPED_N} {typed:,} is not a number its {STORED_N_EVIDENCE} "
+            f"states ({', '.join(f'{n:,}' for n in sorted(stated)) or 'none'}): a typed N is "
+            "the file's one N, as its evidence reads it there"
+        )
+    return _beyond_the_totals(typed, evidence, row)
+
+
+def _beyond_the_totals(typed: int, evidence: str, row: Mapping[str, str]) -> str | None:
+    """Why a typed N disagrees with the totals the release records for the study, or None:
+    more people than one of them, or its `sample_size` with evidence that does not name the
+    frequencies the SD was estimated over as the fault."""
+    totals = _recorded_totals(row)
+    for what, total in totals:
+        if not typed <= total:
+            return (
+                f"the table's {TYPED_N} {typed:,} is more than the {total:,.0f} people the "
+                f"release records for the study ({what}): a recorded total that is itself "
+                "wrong is corrected there, not by correct_sd"
+            )
+    if typed == totals[0][1] and not _SAYS_FREQUENCY.search(evidence):
+        return (
+            f"the table's {TYPED_N} {typed:,} is the study's recorded sample_size, so the N "
+            f"the SD was estimated at stands; its {STORED_N_EVIDENCE} must say the fault is "
+            "the allele frequencies it was estimated over (rare variants, frequency)"
+        )
+    return None
+
+
+def _recorded_totals(row: Mapping[str, str]) -> list[tuple[str, float]]:
+    """The totals a release records for a study: its `sample_size`, and its `n_cases` and
+    `n_controls` together where it holds both."""
+    totals = [("sample_size", _sample_size(row))]
+    counts = [_count(row.get(key, "").strip() or "nan") for key in ("n_cases", "n_controls")]
+    if all(math.isfinite(count) for count in counts):
+        totals.append(("n_cases and n_controls", counts[0] + counts[1]))
+    return totals
+
+
+def _unmeasurable(row: Mapping[str, str], *, panels_allowed: bool = False) -> str | None:
     """Why an Analysis's SD cannot be measured from its cells, or None: no usable N, or
     frequencies that are a reference panel's, from which the build would estimate by
-    another tier (`estimated_from_reference_maf`) than the source-MAF one this records."""
-    if parse_eaf_source(row.get(EAF_SOURCE), row["analysis_id"]) is EafSource.REFERENCE_PANEL:
+    another tier (`estimated_from_reference_maf`) than the source-MAF one this records;
+    a `correct_sd` row's (``panels_allowed``) are judged by `_no_panel` instead."""
+    if not panels_allowed and _is_panels(row):
         return (
             f"its {EAF_SOURCE} is {EafSource.REFERENCE_PANEL.value}: its frequencies are a "
             "panel's, and an implied SD is measured from the source's own"
@@ -1402,24 +1864,62 @@ def record_faults(record: Any) -> list[str]:
 
 
 #: The keys a line holds beyond `LINE_KEYS`, by its basis: a `linear_0_1` line whose guard read
-#: the cells adds `implied_sd`, and a `divide_sd` line adds it and the `source_unit` stated.
+#: the cells adds `implied_sd`, a `divide_sd` line adds it and the `source_unit` stated, and a
+#: `correct_sd` line adds it (with the stored N it used), the same cells measured at the
+#: recorded `sample_size` and the `stored_n_evidence` stated, the `n` typed where it was,
+#: and, where its frequencies are a panel's, the panel and `implied_sd` by frequency band.
 _EXTRA_KEYS: Mapping[str, frozenset[frozenset[str]]] = {
     Basis.LINEAR_0_1.value: frozenset({frozenset(), frozenset({IMPLIED_KEY})}),
     Basis.DIVIDE_SD.value: frozenset({frozenset({IMPLIED_KEY, SOURCE_UNIT})}),
+    Basis.CORRECT_SD.value: frozenset(
+        frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, IMPLIED_ALL_KEY, STORED_N_EVIDENCE}) | typed | panel
+        for typed in (frozenset(), frozenset({TYPED_N}))
+        for panel in (frozenset(), frozenset({PANEL_KEY, BANDS_KEY}))),
 }
 
 
 def _is_line(line: Any) -> bool:
-    """One of the three shapes the command writes: a bare line; a `linear_0_1` line whose
+    """One of the four shapes the command writes: a bare line; a `linear_0_1` line whose
     guard read the cells, with `implied_sd`; a `divide_sd` line, with `implied_sd` and the
-    `source_unit` the table stated."""
+    `source_unit` the table stated; a `correct_sd` line, whose `implied_sd` alone carries the
+    stored N it used, with `implied_sd_at_sample_size` and the `stored_n_evidence` stated,
+    the `n` typed where it was measured by one, and, where its frequencies are a panel's,
+    the panel and `implied_sd` by frequency band, each band within the limit recorded."""
     if not isinstance(line, Mapping):
         return False
     extra = frozenset(line) - LINE_KEYS
     if not _is_bare_line({key: value for key, value in line.items() if key not in extra}):
         return False
-    return extra in _EXTRA_KEYS.get(line["basis"], frozenset({frozenset()})) and all(
-        _EXTRA_HOLDS[key](line[key]) for key in extra)
+    holds = _holds(line["basis"])
+    shaped = extra in _EXTRA_KEYS.get(line["basis"], frozenset({frozenset()})) and all(
+        holds[key](line[key]) for key in extra)
+    return shaped and _measurements_agree(line)
+
+
+def _holds(basis: str) -> Mapping[str, Callable[[Any], bool]]:
+    """What each extra key of a line of ``basis`` must hold: a `correct_sd` line's
+    `implied_sd` carries the N it was measured by."""
+    if basis == Basis.CORRECT_SD.value:
+        return {**_EXTRA_HOLDS, IMPLIED_KEY: _is_implied_at_own_n}
+    return _EXTRA_HOLDS
+
+
+def _measurements_agree(line: Mapping[str, Any]) -> bool:
+    """A `correct_sd` line's measurements of one sample: its cells of every frequency at
+    least those above the floor, and, where it types an N, both measured by it alone, least
+    to most. Any other line holds what its shape allows."""
+    if IMPLIED_ALL_KEY not in line:
+        return True
+    every = line[IMPLIED_ALL_KEY]
+    if every["cells"] < line[IMPLIED_KEY]["cells"]:
+        return False
+    if BANDS_KEY in line and not _flat(line[BANDS_KEY], line[IMPLIED_KEY]):
+        return False
+    if TYPED_N not in line:
+        return True
+    typed = int(line[TYPED_N])
+    alone = {"min": typed, "median": float(typed), "max": typed}
+    return bool(line[IMPLIED_KEY]["n"] == alone and every["n"] == alone)
 
 
 def _is_unit(value: Any) -> bool:
@@ -1444,9 +1944,75 @@ def _is_implied(value: Any) -> bool:
     ))
 
 
+def _is_implied_at_own_n(value: Any) -> bool:
+    """A `correct_sd` line's `implied_sd`: one measured at each cell's own stored N, with
+    the least, median and most of them, over cells above a minor allele frequency
+    (`maf_min`, of 0.5 at most)."""
+    if not isinstance(value, Mapping) or set(value) != IMPLIED_KEYS | {"n", "maf_min"}:
+        return False
+    floor = value["maf_min"]
+    return _is_implied_with_n({key: value[key] for key in IMPLIED_KEYS | {"n"}}) and (
+        type(floor) is float and 0 < floor <= 0.5)
+
+
+def _is_implied_with_n(value: Any) -> bool:
+    """An implied SD measured at each cell's own N, with the least, median and most."""
+    if not isinstance(value, Mapping) or set(value) != IMPLIED_KEYS | {"n"}:
+        return False
+    return _is_implied({key: value[key] for key in IMPLIED_KEYS}) and _is_stored_n(value["n"])
+
+
+def _is_stored_n(n: Any) -> bool:
+    """The stored N an implied SD used: whole least and most, a median between them."""
+    if not isinstance(n, Mapping) or set(n) != STORED_N_KEYS:
+        return False
+    least, median, most = n["min"], n["median"], n["max"]
+    return (type(least) is int and type(most) is int and type(median) is float
+            and 1 <= least <= median <= most)
+
+
+def _is_panel(value: Any) -> bool:
+    """A panel a line names: its id and ancestry, each a string."""
+    return isinstance(value, Mapping) and set(value) == PANEL_KEYS and all(
+        _is_unit(value[key]) for key in PANEL_KEYS)
+
+
+def _is_bands(value: Any) -> bool:
+    """`implied_sd` by frequency band: one measurement at each cell's own N in each of the
+    `FREQUENCY_BANDS`, in order, and the limit (`within`) they were held to."""
+    if not isinstance(value, Mapping) or set(value) != {"bands", "within"}:
+        return False
+    bands, within = value["bands"], value["within"]
+    return (type(within) is float and 0 < within < 1 and isinstance(bands, list)
+            and len(bands) == len(FREQUENCY_BANDS)
+            and all(_is_band(band, edges) for band, edges in zip(bands, FREQUENCY_BANDS,
+                                                                  strict=True)))
+
+
+def _is_band(band: Any, edges: tuple[float, float]) -> bool:
+    """One frequency band's measurement, at each cell's own N, between ``edges``."""
+    return (isinstance(band, Mapping) and set(band) == BAND_KEYS
+            and (band["maf_min"], band["maf_max"]) == edges
+            and _is_implied_with_n({key: band[key] for key in IMPLIED_KEYS | {"n"}}))
+
+
+def _flat(bands: Mapping[str, Any], implied: Mapping[str, Any]) -> bool:
+    """Each band's SD within the recorded limit of `implied_sd`'s, and the bands holding
+    exactly the cells it is a median of: they divide the frequencies above its floor."""
+    within, sd = bands["within"], implied["sd"]
+    return (sum(band["cells"] for band in bands["bands"]) == implied["cells"] and all(
+        abs(band["sd"] / sd - 1.0) <= within for band in bands["bands"]))
+
+
 _EXTRA_HOLDS: Mapping[str, Callable[[Any], bool]] = {
     IMPLIED_KEY: _is_implied,
+    IMPLIED_AT_KEY: _is_implied,
+    IMPLIED_ALL_KEY: _is_implied_with_n,
     SOURCE_UNIT: _is_unit,
+    STORED_N_EVIDENCE: _is_unit,
+    TYPED_N: lambda value: isinstance(value, str) and bool(_WHOLE.fullmatch(value)),
+    PANEL_KEY: _is_panel,
+    BANDS_KEY: _is_bands,
 }
 
 
