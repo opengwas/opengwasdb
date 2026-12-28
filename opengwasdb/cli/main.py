@@ -3270,7 +3270,8 @@ def rescale_effects_command(
     the factor its basis gives, correct its scale columns, and swap the staged copy in.
     Beta follows, being z times SE; Z, P, EAF and N do not change. A `divide_sd` row, and a
     `linear_0_1` row declared standardised, are measured first: the SD the Analysis's own
-    observed cells imply. A `correct_sd` row is measured at each cell's own stored N, for an
+    observed cells imply. A `correct_sd` row is measured at each cell's own stored N, over
+    cells of a minor allele frequency of at least 10%, for an
     SD a build estimated at a sample_size those N contradict, and states its
     `stored_n_evidence`; or, where the release keeps no per-variant N, at the `n` it
     types. Prints, as JSON, each Analysis's factor and implied SD, and the cells rescaled

@@ -161,9 +161,16 @@ MIN_IMPLIED_CELLS = 100
 #: `correct_sd` has nothing to correct. Set from OGS-00011's 800 `variant_level` Analyses
 #: whose SD a build estimated from source frequencies: measured again at their recorded
 #: `sample_size`, which gives 1 by construction, 94% are within 5% of 1, so a smaller
-#: correction is within the estimate's own reproducibility; the nearest of the 75 the owner
-#: had corrected measures 0.859 (ADR 0122 amendment of 28 December 2026).
+#: correction is within the estimate's own reproducibility; the nearest of the 112 published
+#: studies to be corrected is 10.05% from 1 above the frequency floor, and one whose N is
+#: typed 5.3% (ADR 0122 amendment of 28 December 2026, decision 22).
 CORRECTED_WITHIN = 0.05
+#: The least minor allele frequency a cell `correct_sd` measures has: a departure from the
+#: build's estimator, which takes every frequency. In some studies rarer variants' SEs are
+#: far larger than their N explains (Surendran's three, about five times below 5%), and
+#: they pull the median up; above 10% the SD is 1.00 at every N (opengwasdb-stores#647,
+#: ADR 0122 decision 27). `divide_sd` and `linear_0_1` keep the build's estimator.
+CORRECT_SD_MAF_MIN = 0.1
 _LOG_SCALES = (StoredEffectScale.LOG_OR.value, StoredEffectScale.LOG_HAZARD.value)
 
 #: The `analyses.tsv` columns a rescale may set.
@@ -225,6 +232,9 @@ IMPLIED_KEYS = frozenset({"sd", "dispersion", "cells"})
 STORED_N_KEYS = frozenset({"min", "median", "max"})
 #: On a `correct_sd` line: the same cells measured at the recorded `sample_size`.
 IMPLIED_AT_KEY = "implied_sd_at_sample_size"
+#: On a `correct_sd` line: every usable cell of the same windows at its own N, whatever its
+#: frequency, beside `implied_sd`'s above the floor (its `maf_min`).
+IMPLIED_ALL_KEY = "implied_sd_all_frequencies"
 #: How much a model's bound on an SE (`store.se_bound`) is widened for its rounding: the moved
 #: intercept's `INTERCEPT_RTOL` and the `float32` an SE decodes to.
 BOUND_SLACK = 2e-6
@@ -275,7 +285,9 @@ class Rescale:
             line[SOURCE_UNIT] = self.source_unit
         if self.basis is Basis.CORRECT_SD:
             assert self.implied is not None and self.implied.at_sample_size is not None
+            assert self.implied.all_frequencies is not None
             line[IMPLIED_AT_KEY] = self.implied.at_sample_size.as_dict()
+            line[IMPLIED_ALL_KEY] = self.implied.all_frequencies.as_dict()
             line[STORED_N_EVIDENCE] = self.stored_n_evidence
             if self.typed_n:
                 line[TYPED_N] = self.typed_n
@@ -575,7 +587,8 @@ def _correct_sd(
             f"original_sd_method {held.get('original_sd_method', '')!r} was not divided by "
             "an estimated SD"
         )
-    sd = _measured(implied, "correct_sd")
+    sd = _measured(implied, "correct_sd", (
+        f" with a minor allele frequency of at least {CORRECT_SD_MAF_MIN:.0%}"))
     assert implied is not None and implied.n is not None
     if abs(sd - 1.0) <= CORRECTED_WITHIN:
         raise ValueError(
@@ -604,14 +617,14 @@ def _corrected_columns(
             "original_sd_dispersion": _sd_text(divided_by * implied.dispersion)}
 
 
-def _measured(implied: ImpliedSd | None, basis: str) -> float:
+def _measured(implied: ImpliedSd | None, basis: str, which: str = "") -> float:
     """The implied SD, refused where its cells were too few to give one."""
     if implied is None or not implied.cells >= MIN_IMPLIED_CELLS or not (
         math.isfinite(implied.sd) and implied.sd > 0
     ):
         cells = 0 if implied is None else implied.cells
         raise ValueError(
-            f"{basis}: {cells} observed cells give no implied SD "
+            f"{basis}: {cells} observed cells{which} give no implied SD "
             f"(at least {MIN_IMPLIED_CELLS} are needed)"
         )
     return implied.sd
@@ -1105,14 +1118,22 @@ class RescaleRun:
         analyses = [
             {"analysis_id": a.analysis_id, "basis": a.basis.value, "factor": a.factor,
              "from": dict(a.before), "to": dict(a.after),
-             IMPLIED_KEY: None if a.implied is None else a.implied.as_dict(),
-             IMPLIED_AT_KEY: (None if a.implied is None or a.implied.at_sample_size is None
-                              else a.implied.at_sample_size.as_dict()),
+             **_measurements(a.implied),
              SOURCE_UNIT: a.source_unit or None,
              STORED_N_EVIDENCE: a.stored_n_evidence or None, TYPED_N: a.typed_n or None}
             for a in self.analyses
         ]
         return {**vars(self), "seconds": round(self.seconds, 3), "analyses": analyses}
+
+
+def _measurements(implied: ImpliedSd | None) -> dict[str, Any]:
+    """A planned Analysis's measurements as `--plan` reports them, None where not taken."""
+    def given(found: ImpliedSd | None) -> dict[str, Any] | None:
+        return None if found is None else found.as_dict()
+
+    return {IMPLIED_KEY: given(implied),
+            IMPLIED_AT_KEY: given(implied and implied.at_sample_size),
+            IMPLIED_ALL_KEY: given(implied and implied.all_frequencies)}
 
 
 def rescale_effects(
@@ -1234,7 +1255,8 @@ def _measure(
         return {}, unmeasured
     own_n, typed = _by_n(sizes, held, correcting)
     try:
-        found = measure_implied_sds(source, sizes, n_workers, own_n=own_n, typed_n=typed)
+        found = measure_implied_sds(source, sizes, n_workers, own_n=own_n, typed_n=typed,
+                                    maf_min=CORRECT_SD_MAF_MIN)
     except NoGrid as exc:  # each Analysis it would measure, named with the other faults
         return {}, {**unmeasured, **{held[index]["analysis_id"]: exc.reason for index in sizes}}
     except ImpliedSdRefusal as exc:
@@ -1659,8 +1681,8 @@ _EXTRA_KEYS: Mapping[str, frozenset[frozenset[str]]] = {
     Basis.LINEAR_0_1.value: frozenset({frozenset(), frozenset({IMPLIED_KEY})}),
     Basis.DIVIDE_SD.value: frozenset({frozenset({IMPLIED_KEY, SOURCE_UNIT})}),
     Basis.CORRECT_SD.value: frozenset({
-        frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, STORED_N_EVIDENCE}),
-        frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, STORED_N_EVIDENCE, TYPED_N})}),
+        frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, IMPLIED_ALL_KEY, STORED_N_EVIDENCE}),
+        frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, IMPLIED_ALL_KEY, STORED_N_EVIDENCE, TYPED_N})}),
 }
 
 
@@ -1678,7 +1700,7 @@ def _is_line(line: Any) -> bool:
     holds = _holds(line["basis"])
     shaped = extra in _EXTRA_KEYS.get(line["basis"], frozenset({frozenset()})) and all(
         holds[key](line[key]) for key in extra)
-    return shaped and _measured_by_its_typed_n(line)
+    return shaped and _measurements_agree(line)
 
 
 def _holds(basis: str) -> Mapping[str, Callable[[Any], bool]]:
@@ -1689,13 +1711,20 @@ def _holds(basis: str) -> Mapping[str, Callable[[Any], bool]]:
     return _EXTRA_HOLDS
 
 
-def _measured_by_its_typed_n(line: Mapping[str, Any]) -> bool:
-    """A line that types an N measured by it alone: its `implied_sd`'s N that one, least to
-    most. A line that types none holds anything `_is_implied_at_own_n` allows."""
+def _measurements_agree(line: Mapping[str, Any]) -> bool:
+    """A `correct_sd` line's measurements of one sample: its cells of every frequency at
+    least those above the floor, and, where it types an N, both measured by it alone, least
+    to most. Any other line holds what its shape allows."""
+    if IMPLIED_ALL_KEY not in line:
+        return True
+    every = line[IMPLIED_ALL_KEY]
+    if every["cells"] < line[IMPLIED_KEY]["cells"]:
+        return False
     if TYPED_N not in line:
         return True
     typed = int(line[TYPED_N])
-    return bool(line[IMPLIED_KEY]["n"] == {"min": typed, "median": float(typed), "max": typed})
+    alone = {"min": typed, "median": float(typed), "max": typed}
+    return bool(line[IMPLIED_KEY]["n"] == alone and every["n"] == alone)
 
 
 def _is_unit(value: Any) -> bool:
@@ -1722,7 +1751,17 @@ def _is_implied(value: Any) -> bool:
 
 def _is_implied_at_own_n(value: Any) -> bool:
     """A `correct_sd` line's `implied_sd`: one measured at each cell's own stored N, with
-    the least, median and most of them."""
+    the least, median and most of them, over cells above a minor allele frequency
+    (`maf_min`, of 0.5 at most)."""
+    if not isinstance(value, Mapping) or set(value) != IMPLIED_KEYS | {"n", "maf_min"}:
+        return False
+    floor = value["maf_min"]
+    return _is_implied_with_n({key: value[key] for key in IMPLIED_KEYS | {"n"}}) and (
+        type(floor) is float and 0 < floor <= 0.5)
+
+
+def _is_implied_with_n(value: Any) -> bool:
+    """An implied SD measured at each cell's own N, with the least, median and most."""
     if not isinstance(value, Mapping) or set(value) != IMPLIED_KEYS | {"n"}:
         return False
     return _is_implied({key: value[key] for key in IMPLIED_KEYS}) and _is_stored_n(value["n"])
@@ -1740,6 +1779,7 @@ def _is_stored_n(n: Any) -> bool:
 _EXTRA_HOLDS: Mapping[str, Callable[[Any], bool]] = {
     IMPLIED_KEY: _is_implied,
     IMPLIED_AT_KEY: _is_implied,
+    IMPLIED_ALL_KEY: _is_implied_with_n,
     SOURCE_UNIT: _is_unit,
     STORED_N_EVIDENCE: _is_unit,
     TYPED_N: lambda value: isinstance(value, str) and bool(_WHOLE.fullmatch(value)),

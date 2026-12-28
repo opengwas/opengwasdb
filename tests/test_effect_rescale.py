@@ -1216,7 +1216,11 @@ def test_the_estimate_reads_each_window_once_for_every_analysis_it_measures(
 # - `r` holds one N throughout, so the release keeps none for it (ADR 0117);
 # - `u` is as `p` and is not named: the untouched neighbour;
 # - `w` is declared standardised: no build estimated its SD;
-# - `o` is as `r`, and its manifest row opted its N column out (ADR 0117 decision 6).
+# - `o` is as `r`, and its manifest row opted its N column out (ADR 0117 decision 6);
+# - in `o`, `p`, `r` and `u` a variant rarer than 9% has an SE five times what its N
+#   explains (Surendran's studies, opengwasdb-stores#647), which `correct_sd`'s frequency
+#   floor of 10% leaves out; between 9% and 10% none is, so a stored EAF a rounding away
+#   from 10% changes nothing.
 
 N_RECORDED = 20_000
 N_SD = {"o": 0.5, "p": 0.5, "q": 1.01, "r": 0.5, "u": 0.5, "w": 0.5}
@@ -1227,6 +1231,22 @@ N_ORIGINAL = {
     "w": ("", "declared_standardised"),
 }  # fmt: skip
 N_ROWS = 3000
+RARE_INFLATION = 5.0
+
+
+def _measured_cells(
+    release: Path, aid: str, *, own_n: bool, floor: float = 0.1
+) -> tuple[np.ndarray, np.ndarray]:
+    """Which of an Analysis's cells `correct_sd` measures, as its decoded EAF has them: a
+    minor allele frequency of at least ``floor`` and, measured at its own N, a stored N; and
+    every cell's N as the release answers it."""
+    answer = query_store(release).analysis(aid)
+    eaf = np.asarray(answer["eaf"], dtype=np.float64)
+    keep = np.isfinite(np.asarray(answer["se"], dtype=np.float64)) & (eaf > 0) & (eaf < 1)
+    keep &= np.minimum(eaf, 1 - eaf) >= floor
+    if own_n:
+        keep &= np.asarray(answer["n_basis"]) == "stored"
+    return keep, np.asarray(answer["n"], dtype=np.float64)
 #: What a reviewer states for `correct_sd`: why the stored N, not the recorded total, is
 #: the study's. The numbers cannot always tell (BOLT-LMM's effective N, opengwasdb-stores#647).
 EVIDENCE = "file n is each variant's total N; the paper's Table 1 gives 4,000 to 6,000"
@@ -1259,6 +1279,8 @@ def _n_release(root: Path, genome: Path) -> Path:
             wobble = 1.0 + 0.025 * ((row % 13) - 6)
             n = _stored_n(aid, row)
             se = sd / np.sqrt(2 * eaf * (1 - eaf) * (5000.0 if math.isnan(n) else n)) * wobble
+            if aid in "opru" and min(eaf, 1 - eaf) < 0.09:
+                se *= RARE_INFLATION
             z = 0.5 + (row % 7) * 0.3
             out.append(f"1\t{20_001 + 20 * row}\tC\tT\t{z * se:.8g}\t{se:.8g}\t{eaf:.6g}"
                        f"\t{'NA' if math.isnan(n) else f'{n:.0f}'}")
@@ -1325,12 +1347,20 @@ def test_correct_sd_divides_by_the_sd_each_cell_s_own_n_implies(
     20,000 the same cells imply 1.0, and the report shows both."""
     line = {a["analysis_id"]: a for a in n_corrected["report"]["analyses"]}["p"]
     rows, was = _rows(n_corrected["path"]), _rows(stored_n)
-    assert line["implied_sd"]["sd"] == pytest.approx(0.5, rel=3e-3)
-    assert line["implied_sd"]["cells"] == N_ROWS - N_ROWS // 50, "each cell with its own N"
-    median = float(np.median([_stored_n("p", row) for row in range(N_ROWS) if row % 50]))
-    assert line["implied_sd"]["n"] == {"min": 4000, "median": median, "max": 6000}
+    keep, n = _measured_cells(stored_n, "p", own_n=True)
+    assert 0.8 * N_ROWS < keep.sum() < 0.9 * N_ROWS, "fixture: about one cell in nine rarer"
+    assert line["implied_sd"]["sd"] == pytest.approx(0.5, rel=3e-3), "the rare cells left out"
+    assert line["implied_sd"]["cells"] == int(keep.sum()), "each common cell with its own N"
+    assert line["implied_sd"]["maf_min"] == 0.1
+    assert line["implied_sd"]["n"] == {
+        "min": int(n[keep].min()), "median": float(np.median(n[keep])), "max": int(n[keep].max())}
     assert line["implied_sd_at_sample_size"]["sd"] == pytest.approx(1.0, rel=0.01)
     assert line["implied_sd_at_sample_size"]["cells"] == line["implied_sd"]["cells"]
+    every, (held, _) = line["implied_sd_all_frequencies"], _measured_cells(
+        stored_n, "p", own_n=True, floor=0.0)
+    assert every["cells"] == int(held.sum()) == N_ROWS - N_ROWS // 50, "every cell with an N"
+    assert every["n"] == {"min": 4000, "median": float(np.median(n[held])), "max": 6000}
+    assert every["sd"] > 1.02 * line["implied_sd"]["sd"], "the rare cells' SEs pull it up"
     assert line["stored_n_evidence"] == EVIDENCE
     assert float(rows["p"]["original_sd"]) == pytest.approx(1.2, rel=3e-3)
     assert line["factor"] == 2.4 / float(rows["p"]["original_sd"]), "a later undo_sd inverts it"
@@ -1364,15 +1394,25 @@ def test_a_corrected_line_is_read_back_and_told_from_the_other_three(
     assert effect_rescale.record_faults(record) == []
     (line,) = record["analyses"]
     assert set(line) - effect_rescale.LINE_KEYS == {
-        "implied_sd", "implied_sd_at_sample_size", "stored_n_evidence"}
-    assert set(line["implied_sd"]) == {"sd", "dispersion", "cells", "n"}
-    without_n = {**line, "implied_sd": {k: v for k, v in line["implied_sd"].items() if k != "n"}}
-    as_divide = {**line, "basis": "divide_sd"}
+        "implied_sd", "implied_sd_at_sample_size", "implied_sd_all_frequencies",
+        "stored_n_evidence"}
+    assert set(line["implied_sd"]) == {"sd", "dispersion", "cells", "n", "maf_min"}
+    assert set(line["implied_sd_all_frequencies"]) == {"sd", "dispersion", "cells", "n"}
+
+    def without(key: str, inner: str = "implied_sd") -> dict[str, Any]:
+        return {**line, inner: {k: v for k, v in line[inner].items() if k != key}}
+
+    every = line["implied_sd_all_frequencies"]
     for broken in (
-        without_n, as_divide, {**line, "stored_n_evidence": ""},
+        without("n"), without("maf_min"), without("n", "implied_sd_all_frequencies"),
+        {**line, "basis": "divide_sd"}, {**line, "stored_n_evidence": ""},
         {k: v for k, v in line.items() if k != "implied_sd_at_sample_size"},
+        {k: v for k, v in line.items() if k != "implied_sd_all_frequencies"},
         {**line, "implied_sd": {**line["implied_sd"], "n": {"min": 4000}}},
+        {**line, "implied_sd": {**line["implied_sd"], "maf_min": 0.0}},
+        {**line, "implied_sd": {**line["implied_sd"], "maf_min": "0.1"}},
         {**line, "implied_sd_at_sample_size": line["implied_sd"]},
+        {**line, "implied_sd_all_frequencies": {**every, "cells": line["implied_sd"]["cells"] - 1}},
     ):
         assert effect_rescale.record_faults({**record, "analyses": [broken]}), broken
 
@@ -1444,7 +1484,10 @@ def test_correct_sd_measures_by_a_typed_n_where_the_release_keeps_none(
     for aid in "ro":
         line = lines[aid]
         assert line["implied_sd"]["sd"] == pytest.approx(0.5, rel=3e-3)
-        assert line["implied_sd"]["cells"] == N_ROWS, "every cell, at the one n"
+        keep, _ = _measured_cells(stored_n, aid, own_n=False)
+        assert line["implied_sd"]["cells"] == int(keep.sum()), "every common cell, at the one n"
+        assert line["implied_sd_all_frequencies"]["cells"] == N_ROWS
+        assert line["implied_sd_all_frequencies"]["n"] == line["implied_sd"]["n"]
         assert line["implied_sd"]["n"] == {"min": 5000, "median": 5000.0, "max": 5000}
         assert line["implied_sd_at_sample_size"]["sd"] == pytest.approx(1.0, rel=3e-3)
         assert line["n"] == "5000"
@@ -1466,11 +1509,14 @@ def test_a_typed_line_is_read_back_and_held_to_its_n(n_typed: dict[str, Any]) ->
     assert effect_rescale.record_faults(record) == []
     line = {a["analysis_id"]: a for a in record["analyses"]}["r"]
     assert set(line) - effect_rescale.LINE_KEYS == {
-        "implied_sd", "implied_sd_at_sample_size", "stored_n_evidence", "n"}
+        "implied_sd", "implied_sd_at_sample_size", "implied_sd_all_frequencies",
+        "stored_n_evidence", "n"}
+    other = {"min": 4000, "median": 5000.0, "max": 6000}
     for broken in (
         {**line, "n": "5001"}, {**line, "n": 5000}, {**line, "n": ""}, {**line, "n": "5,000"},
-        {**line, "implied_sd": {**line["implied_sd"],
-                                "n": {"min": 4000, "median": 5000.0, "max": 6000}}},
+        {**line, "implied_sd": {**line["implied_sd"], "n": other}},
+        {**line, "implied_sd_all_frequencies": {**line["implied_sd_all_frequencies"],
+                                                "n": other}},
         {**line, "basis": "divide_sd"},
     ):
         assert effect_rescale.record_faults({**record, "analyses": [broken]}), broken
@@ -1581,11 +1627,15 @@ def test_correct_sd_rows_that_cannot_be_measured_are_refused_with_every_other(
 def test_correct_sd_refuses_too_few_cells_and_an_unstable_estimate(
     stored_n: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The bounds `divide_sd` keeps: `p` has 2,940 cells with an N, and a dispersion, in its
-    trait's units as the build's check is, of 2.4 times about 0.03."""
+    """The bounds `divide_sd` keeps, over the cells above the frequency floor: `p` has 2,940
+    cells with an N, fewer of them common, and a dispersion, in its trait's units as the
+    build's check is, of 2.4 times about 0.03."""
     table = write_table(tmp_path / "t.tsv", [P_ROW])
-    monkeypatch.setattr(effect_rescale, "MIN_IMPLIED_CELLS", 3000)
-    with pytest.raises(EffectRescaleRefusal, match=r"'p': correct_sd: 2940 observed cells"):
+    common = int(_measured_cells(stored_n, "p", own_n=True)[0].sum())
+    monkeypatch.setattr(effect_rescale, "MIN_IMPLIED_CELLS", common + 1)
+    with pytest.raises(EffectRescaleRefusal, match=(
+            rf"'p': correct_sd: {common} observed cells with a minor allele frequency of at "
+            r"least 10% give no implied SD")):
         rescale_effects(stored_n, table, plan_only=True)
     monkeypatch.setattr(effect_rescale, "MIN_IMPLIED_CELLS", 100)
     monkeypatch.setattr(effect_rescale, "DISPERSION_MAX", 0.01)

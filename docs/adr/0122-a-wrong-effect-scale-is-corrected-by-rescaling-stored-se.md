@@ -16,7 +16,7 @@ traits to be converted in place to log odds, and approved `divide_sd` for its 39
 count traits (opengwasdb-stores#643). Its 256 continuous traits are not to be changed. The release itself
 needs the owner's separate approval.
 
-Amended on 28 December 2026 (decisions 21 to 26, below): an SD a build estimated at a recorded
+Amended on 28 December 2026 (decisions 21 to 27, below): an SD a build estimated at a recorded
 `sample_size` that the Analysis's per-variant N contradict. The owner decided that day that 75
 of OGS-00011's published quantitative Analyses are corrected in place by the sample size the Store
 holds for each variant (opengwasdb-stores#647); the limits are this change's.
@@ -299,7 +299,8 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
     with `s` the SD the Analysis's observed cells imply by decision 10's estimator, read in
     the same bounded pass, with each cell's own stored N (`encoding.n_grid`, ADR 0117, read
     in the same windows as the planes) in place of `sample_size`, over the cells that hold
-    one (`build.phenotype_sd.estimate_at_each_n`, the median of `se * sqrt(2 f (1 - f) n)`).
+    one and whose minor allele frequency is at least 10% (decision 27)
+    (`build.phenotype_sd.estimate_at_each_n`, the median of `se * sqrt(2 f (1 - f) n)`).
     `original_sd s` is written to six significant figures, and the factor divides the old
     `original_sd` by that figure, so a later `undo_sd` is exact. `original_sd_dispersion`
     becomes the new measurement's, in the trait's units (`original_sd` times its MAD);
@@ -314,11 +315,15 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
     fewer than 100 cells give it. The 5% is the estimate's own reproducibility: OGS-00011's
     800 `variant_level` Analyses estimated from source frequencies, measured again at their
     recorded `sample_size` (1 by construction), are within 5% of 1 for 94%, within 1% for 87%.
-    At each one's own N, a limit of 5% leaves 199 of those 800 (25%) correctable and one of
-    10% 178 (22%); the 21 between are none of the 69, whose nearest is 14% from 1. At the
-    recorded N, where any distance is the estimate's own scatter, 46 (5.8%) lie beyond 5%
-    and 17 (2.1%) beyond 10%. The 5% stands: a 10% limit would refuse GCST90013422, whose
-    typed N gives 0.949 (decision 26), and the factor its source gives agrees to 0.03%.
+    Measured as decision 27 measures, at each one's own N above 10% frequency, a limit of
+    5% would let 298 of those 800 (37%) be corrected and one of 10% 183 (23%); the 115
+    between hold none of the 106 of the 112 published studies the probe covers, whose
+    nearest is 10.05% from 1 (GCST90435416). The same cells at the recorded `sample_size`
+    lie beyond 5% for 167 (21%) and beyond 10% for 78 (10%): above 10% frequency the
+    recorded N no longer gives 1 by construction, the build having taken every frequency.
+    The 5% stands: a 10% limit would refuse GCST90013422, whose typed N gives 0.947
+    (decision 26), 5.3% from 1, while its source's own factor agrees with this one to
+    0.03%. The limit refuses; it chooses nothing: only a reviewed row is corrected.
 23. **The table states its evidence** in `stored_n_evidence`, a column after `source_unit`
     (and refused on any other basis): why the stored N, not the recorded total, is the
     study's. Loh's BOLT-LMM studies put the effective N in their file's `n`, and there the
@@ -342,6 +347,20 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
     estimator and decision 22's limits; an Analysis whose N column was opted out may be
     given one too. The line records it as typed (`n`, a string), and its `implied_sd`'s
     `n` is that N least, median and most, which a reader holds it to.
+27. **Only cells of a minor allele frequency of at least 10% are measured.** This departs
+    from the build's estimator (decision 10, ADR 0029), which takes every frequency, on
+    purpose. In some studies rarer variants have SEs far larger than their N explains
+    (Surendran's three, about five times below 5% frequency, by the data session's
+    tracing), and they pull the median up; above 10% the SD is 1.00 at every N. Measured
+    over all variants above 1%, seven of the published studies would be under-corrected by
+    5 to 10% (the data session's figure). In the Store, the SD over every frequency of the
+    same windows exceeds the one above 10% by more than 5% for 10 of the 112, by 7.5% at
+    most (GCST005348). The bound of 20,000 cells counts the cells above the floor; every
+    usable cell read up to the last of them is measured too, at its own N, and reported
+    beside it (`implied_sd_all_frequencies`, on `--plan` and the line), so a reviewer sees
+    where the two disagree. The floor is recorded on the line (`implied_sd.maf_min`,
+    `0.1`). An Analysis with fewer than 100 cells above it is refused. `divide_sd` and
+    `linear_0_1` keep the build's estimator.
 
 ### Considered options
 
@@ -359,8 +378,18 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
 
 ### Consequences
 
-- `--plan` on the live OGS-00011, with scratch tables built from the verdict file
-  (opengwasdb-stores#647), 28 December 2026, at 32 workers on a shared host:
+- **With the floor of decision 27**, `--plan` on the live OGS-00011 of the 112 published
+  studies (the 75 and the 37, each with its stated evidence; the six of one N typed), 28
+  December 2026, at 32 workers: all 112 plan, at factors 0.649 to 3.170, within -0.26% to
+  +0.55% (median +0.01%) of the factor the source file itself gives above 10% frequency at
+  its own per-variant N (`manifest_sd / own_common`, `n-common.tsv`). Each measured 20,000
+  cells above the floor, from at least 25,164 read; the largest dispersion in the trait's
+  units is 0.050. GCST90012043 goes from an `original_sd` of 3.388 to 1.069, GCST004488
+  from 0.665 to 1.025, GCST90013422 (typed 19,705) from 1.119 to 1.059. Cold, on a host
+  at load 130, planning took 18 min 28 s; the same table again took 2 min 42 s; the
+  parent peaked at 0.44 GB.
+- Before the floor, at every frequency (the figures below), on scratch tables built from
+  the verdict file (opengwasdb-stores#647), at 32 workers on a shared host:
   - **The 75 "file n right"**: 69 plan; their factors, 0.643 to 3.077, are within -0.96% to
     +1.41% (median +0.57%) of each one's `recorded_over_right_sd`, the factor the source
     file gives with its own per-variant N. Measured at the recorded `sample_size` the same
@@ -381,10 +410,11 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
 - The SD at each cell's own N is steadier: GCST90012043's dispersion is 0.021 at its stored
   N and 0.253 at the recorded 21,758.
 - A full scratch rescale on a reflinked copy of OGS-00011, the 216 approved rows and the 69
-  together (285 Analyses), took 16 min 22 s at 32 workers with the host's load at 45 to 95
+  together (285 Analyses), before the floor (which changes the factors, not the write),
+  took 16 min 22 s at 32 workers with the host's load at 45 to 95
   (the 238-row trial of 26 December took 2 min 22 s to 5 min 47 s), read 166.6 GB of SE once,
   rescaled 3.44 billion SEs and peaked at 1.25 GB a process; the copy was then deleted.
-- Ten of them, against their sources (GCST004488, GCST005314, GCST006679, GCST90011996,
+- Ten of them, before the floor, against their sources (GCST004488, GCST005314, GCST006679, GCST90011996,
   GCST90012030, GCST90012043, GCST90012050, GCST90012055, GCST90012061, GCST90012079; about
   3,500 to 4,000 observed cells each, sampled from the source and found by CPRA): the
   rescaled SE over the source's SE divided by the SD the whole source gives at its own

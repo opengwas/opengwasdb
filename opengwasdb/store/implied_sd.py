@@ -25,7 +25,11 @@ cells, its dispersion the MAD of the same values, and N its `sample_size`.
   observed cells that hold one, the grid's codes read in the same window as the planes.
   The same cells are measured at its `sample_size` as well (`ImpliedSd.at_sample_size`),
   so a reviewer sees both. An Analysis whose per-variant N the release does not keep is
-  measured so at one N a reviewer typed (`typed_n`), over all its observed cells.
+  measured so at one N a reviewer typed (`typed_n`), over all its observed cells. Measured
+  so, only cells whose minor allele frequency reaches ``maf_min`` count (`correct_sd`'s
+  floor, ADR 0122 decision 27): the bound is on those, and every usable cell read up to the
+  last of them is measured too (`ImpliedSd.all_frequencies`), so a reviewer sees where
+  rarer variants' SEs disagree with their N.
 """
 
 from __future__ import annotations
@@ -104,30 +108,42 @@ class StoredN:
 class ImpliedSd:
     """One Analysis's measured SD, its dispersion and how many cells it is a median of;
     where it was measured at each cell's own stored N, the N it used (`n`) and the same
-    cells measured at the Analysis's `sample_size` (`at_sample_size`)."""
+    cells measured at the Analysis's `sample_size` (`at_sample_size`); where only cells
+    above a minor allele frequency counted, that floor (`maf_min`) and every usable cell of
+    the same windows measured at its own N (`all_frequencies`)."""
 
     sd: float
     dispersion: float
     cells: int
     n: StoredN | None = None
     at_sample_size: ImpliedSd | None = None
+    maf_min: float | None = None
+    all_frequencies: ImpliedSd | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        """Its measurement, with the N it used where that was each cell's own; not its
-        measurement at `sample_size`, which a caller records beside it."""
-        found = {"sd": self.sd, "dispersion": self.dispersion, "cells": self.cells}
-        return found if self.n is None else {**found, "n": self.n.as_dict()}
+        """Its measurement, with the N it used where that was each cell's own and the
+        frequency floor it kept to; not its other measurements, which a caller records
+        beside it."""
+        found: dict[str, Any] = {"sd": self.sd, "dispersion": self.dispersion,
+                                 "cells": self.cells}
+        if self.n is not None:
+            found["n"] = self.n.as_dict()
+        if self.maf_min is not None:
+            found["maf_min"] = self.maf_min
+        return found
 
 
 def measure_implied_sds(
     release: Path, sample_sizes: Mapping[int, float], n_workers: int = 1,
     own_n: Collection[int] = (), typed_n: Mapping[int, int] | None = None,
+    maf_min: float = 0.0,
 ) -> dict[int, ImpliedSd]:
     """The implied SD of each Analysis ``sample_sizes`` names (by `analysis_index`, with
     its N), from ``release``'s observed cells (module docstring); of those ``own_n`` names,
     at each cell's own stored N, over the cells that hold one; of those ``typed_n`` names,
-    at the N it gives, as if each cell had stored it. An Analysis with no usable cell has a
-    NaN SD and 0 cells: the caller judges it."""
+    at the N it gives, as if each cell had stored it; and those two over the cells whose
+    minor allele frequency is at least ``maf_min`` (all frequencies beside). An Analysis
+    with no usable cell has a NaN SD and 0 cells: the caller judges it."""
     typed = dict(typed_n or {})
     if not _require_usable(sample_sizes):
         return {}
@@ -136,14 +152,22 @@ def measure_implied_sds(
     z = store.arrays()["z"]
     columns = _grid_columns(store, sorted(own_n))
     order = _spread_windows(int(z.shape[0]), inner_chunk_of(z)[0])
-    samples = {index: _Sample(own_n=index in columns or index in typed, typed_n=typed.get(index))
-               for index in sample_sizes}
+    samples = _samples(sample_sizes, set(columns) | set(typed), typed, maf_min)
     taken = 0
     while taken < len(order) and not _all_full(samples):
         windows = order[taken : taken + max(_FIRST_ROUND, taken)]
         taken += len(windows)
         _read_round(component, windows, samples, columns, n_workers)
     return {index: samples[index].estimate(sample_sizes[index]) for index in sample_sizes}
+
+
+def _samples(
+    sample_sizes: Mapping[int, float], own: set[int], typed: Mapping[int, int], maf_min: float
+) -> dict[int, _Sample]:
+    """An empty sample for each Analysis: of those measured at their own N (``own``), the N
+    typed for it if one was, and the frequency floor."""
+    return {index: _Sample(own_n=True, typed_n=typed.get(index), maf_min=maf_min)
+            if index in own else _Sample() for index in sample_sizes}
 
 
 def grid_n_analyses(release: Path) -> frozenset[int] | None:
@@ -238,6 +262,9 @@ class _Sample:
 
     own_n: bool = False
     typed_n: int | None = None
+    #: The least minor allele frequency a cell counts at; every usable cell is kept, up to
+    #: the last that counts.
+    maf_min: float = 0.0
     se: list[np.ndarray] = field(default_factory=list)
     eaf: list[np.ndarray] = field(default_factory=list)
     n: list[np.ndarray] = field(default_factory=list)
@@ -248,26 +275,48 @@ class _Sample:
         return self.held >= DEFAULT_EVIDENCE_SAMPLE
 
     def add(self, se: np.ndarray, eaf: np.ndarray, n: np.ndarray) -> None:
+        """A window's usable cells, up to the one that fills the bound on counted cells."""
         room = DEFAULT_EVIDENCE_SAMPLE - self.held
-        if room > 0 and len(se):
-            self.se.append(se[:room])
-            self.eaf.append(eaf[:room])
-            self.n.append(n[:room] if self.typed_n is None
-                          else np.full(min(room, len(se)), float(self.typed_n)))
-            self.held += min(room, len(se))
+        if room <= 0 or not len(se):
+            return
+        counted = np.cumsum(_common(eaf, self.maf_min))
+        cut = int(np.searchsorted(counted, room)) + 1 if counted[-1] > room else len(se)
+        self.se.append(se[:cut])
+        self.eaf.append(eaf[:cut])
+        self.n.append(n[:cut] if self.typed_n is None else np.full(cut, float(self.typed_n)))
+        self.held += min(room, int(counted[-1]))
 
     def estimate(self, sample_size: float) -> ImpliedSd:
         if not self.held:
             return ImpliedSd(math.nan, math.nan, 0)
         se, eaf = np.concatenate(self.se), np.concatenate(self.eaf)
+        if not self.own_n:
+            found = estimate_phenotype_sd(METHOD, sample_size, se=se, af=eaf)
+            return ImpliedSd(found.sd, found.dispersion, self.held)
+        n = np.concatenate(self.n)
+        every = _at_own_n(se, eaf, n)
+        common = _common(eaf, self.maf_min)
+        se, eaf, n = se[common], eaf[common], n[common]
         found = estimate_phenotype_sd(METHOD, sample_size, se=se, af=eaf)
         recorded = ImpliedSd(found.sd, found.dispersion, self.held)
-        if not self.own_n:
-            return recorded
-        n = np.concatenate(self.n)
-        own = estimate_at_each_n(se, eaf, n)
-        used = StoredN(int(n.min()), float(np.median(n)), int(n.max()))
-        return ImpliedSd(own.sd, own.dispersion, self.held, used, recorded)
+        own = _at_own_n(se, eaf, n)
+        return ImpliedSd(own.sd, own.dispersion, own.cells, own.n, recorded,
+                         self.maf_min, every)
+
+
+def _common(eaf: np.ndarray, maf_min: float) -> np.ndarray:
+    """Which cells' minor allele frequency is at least ``maf_min``."""
+    common: np.ndarray = np.minimum(eaf, 1.0 - eaf) >= maf_min
+    return common
+
+
+def _at_own_n(se: np.ndarray, eaf: np.ndarray, n: np.ndarray) -> ImpliedSd:
+    """The implied SD of these cells, each at its own N, with the N it used."""
+    if not len(se):
+        return ImpliedSd(math.nan, math.nan, 0)
+    found = estimate_at_each_n(se, eaf, n)
+    return ImpliedSd(found.sd, found.dispersion, len(se),
+                     StoredN(int(n.min()), float(np.median(n)), int(n.max())))
 
 
 @dataclass(frozen=True)
