@@ -3274,8 +3274,10 @@ def rescale_effects_command(
     cells of a minor allele frequency of at least 10%, for an
     SD a build estimated at a sample_size those N contradict, and states its
     `stored_n_evidence`; or, where the release keeps no per-variant N, at the `n` it
-    types. Prints, as JSON, each Analysis's factor and implied SD, and the cells rescaled
-    per array."""
+    types; an SD estimated from a panel's frequencies only where the panel is of the
+    study's ancestry, the evidence names it, and the SD is flat across frequency bands
+    (ADR 0122 decision 28). Prints, as JSON, each Analysis's factor and implied SD, and
+    the cells rescaled per array."""
     from opengwasdb.store.effect_rescale import EffectRescaleRefusal, rescale_effects
 
     try:

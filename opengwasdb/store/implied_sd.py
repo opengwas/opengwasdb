@@ -108,13 +108,20 @@ class StoredN:
         return {"min": self.min, "median": self.median, "max": self.max}
 
 
+#: The minor allele frequency bands an SD measured at each cell's own N is measured in too
+#: (`ImpliedSd.by_band`): above `correct_sd`'s floor, a tenth wide, the last holding 0.5.
+FREQUENCY_BANDS: tuple[tuple[float, float], ...] = ((0.1, 0.2), (0.2, 0.3), (0.3, 0.4), (0.4, 0.5))
+
+
 @dataclass(frozen=True)
 class ImpliedSd:
     """One Analysis's measured SD, its dispersion and how many cells it is a median of;
     where it was measured at each cell's own stored N, the N it used (`n`) and the same
     cells measured at the Analysis's `sample_size` (`at_sample_size`); where only cells
     above a minor allele frequency counted, that floor (`maf_min`) and every usable cell of
-    the same windows measured at its own N (`all_frequencies`)."""
+    the same windows measured at its own N (`all_frequencies`), and the same cells in each
+    of the `FREQUENCY_BANDS` (`by_band`), where frequencies that are a panel's are judged
+    by how flat it is."""
 
     sd: float
     dispersion: float
@@ -123,6 +130,7 @@ class ImpliedSd:
     at_sample_size: ImpliedSd | None = None
     maf_min: float | None = None
     all_frequencies: ImpliedSd | None = None
+    by_band: tuple[ImpliedSd, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """Its measurement, with the N it used where that was each cell's own and the
@@ -310,13 +318,24 @@ class _Sample:
         recorded = ImpliedSd(found.sd, found.dispersion, self.held)
         own = _at_own_n(se, eaf, n)
         return ImpliedSd(own.sd, own.dispersion, own.cells, own.n, recorded,
-                         self.maf_min, every)
+                         self.maf_min, every, _by_band(se, eaf, n))
 
 
 def _common(eaf: np.ndarray, maf_min: float) -> np.ndarray:
     """Which cells' minor allele frequency is at least ``maf_min``."""
     common: np.ndarray = np.minimum(eaf, 1.0 - eaf) >= maf_min
     return common
+
+
+def _by_band(se: np.ndarray, eaf: np.ndarray, n: np.ndarray) -> tuple[ImpliedSd, ...]:
+    """These cells' implied SD in each of the `FREQUENCY_BANDS`, each at its own N."""
+    maf = np.minimum(eaf, 1.0 - eaf)
+    last = len(FREQUENCY_BANDS) - 1
+    found = []
+    for band, (low, high) in enumerate(FREQUENCY_BANDS):
+        inside = (maf >= low) & ((maf <= high) if band == last else (maf < high))
+        found.append(_at_own_n(se[inside], eaf[inside], n[inside]))
+    return tuple(found)
 
 
 def _at_own_n(se: np.ndarray, eaf: np.ndarray, n: np.ndarray) -> ImpliedSd:

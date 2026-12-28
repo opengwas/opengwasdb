@@ -356,11 +356,17 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
     given one too. The line records it as typed (`n`, a string), and its `implied_sd`'s
     `n` is that N least, median and most, which a reader holds it to. The typed N must be
     a number its row's `stored_n_evidence` states (with or without thousands separators,
-    never a decimal's digits), and fewer people than the release records for the study:
+    never a decimal's digits), and no more people than the release records for the study:
     its `sample_size`, and its `n_cases` and `n_controls` together where it holds both.
     GCST90013422 typed 39,410, twice the 19,705 its evidence states, planned 0.747 where
-    1.056 is right, past both limits; it is refused, as half of it is. A typed N equal to
-    the recorded total measures within 5% of 1 and is refused there. **What this cannot
+    1.056 is right, past both limits; it is refused, as half of it is. Below the total,
+    the fault corrected is the N the SD was estimated at. Equal to it, the N stands and
+    the fault is the frequencies the SD was estimated over, and the evidence must say so
+    (frequency, rare, MAF): GCST90824165 (HIV set-point viral load) has no n column and a
+    right total, 10,723, and its SD of 1.41977 was pulled up by rare variants' SEs; typed
+    10,723, it plans 0.942195 above 10% frequency on the live OGS-00011, against the data
+    session's 0.94341 (-0.13%). Above the total is a recorded total to correct instead,
+    and is refused. **What this cannot
     catch:** a typed N its evidence states that is not the file's one N (another figure
     the evidence quotes below the total, such as a cohort's or a case count); evidence
     that misreads the file; or a file whose one N is not the N its model used (decision
@@ -380,6 +386,27 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
     where the two disagree. The floor is recorded on the line (`implied_sd.maf_min`,
     `0.1`). An Analysis with fewer than 100 cells above it is refused. `divide_sd` and
     `linear_0_1` keep the build's estimator.
+28. **Frequencies from a panel are measured where the panel is the study's ancestry's and
+    the SD is flat.** By the orchestrator's ruling of 28 December 2026, which carries out the
+    owner's approval that day to correct the 22 spliced studies, a `correct_sd` row whose SD a
+    build estimated from a panel's frequencies (`estimated_from_reference_maf`, its
+    `eaf_source` `reference_panel`, ADR 0123) is measured from the cells that hold them, as
+    decision 16 otherwise refuses, on three conditions: the release records the panel it was
+    completed on (`provenance.completion`'s `ld_panel_id` and `ancestry`) and its ancestry
+    is the study's `assigned_ancestry`; the row's `stored_n_evidence` names that panel and
+    ancestry; and the SD is flat across the minor allele frequency bands 10–20%, 20–30%,
+    30–40% and 40–50%, each within 2% of the SD over them all and from at least 100 cells.
+    Where a panel's frequencies differ from the study's, the SD they imply drifts with
+    frequency; flat, the ratio to the SD estimated at the recorded total no longer depends
+    on them. The bands, and the limit, are on the line (`implied_sd_by_frequency`) beside
+    the panel (`frequency_panel`), and a reader holds each band to the limit. Of the 106
+    published OGS-00011 studies corrected from their own frequencies, the bands depart from
+    the SD by a median of 0.56% and 25 by over 2% (4.9% at most); ieu-a-1006 and ieu-a-29,
+    read from their files on OGL-00007 (Pan-UKB EUR), by 0.3% and 0.15%. The tier,
+    `estimated_from_reference_maf`, stands. Every other panel-frequency row is refused as
+    before. ieu-a-29's own source is in SD scores against an external growth reference (van
+    der Valk 2015, PMC4447786), so its right correction undoes the build's division, a
+    basis this command does not have (`undo_sd` gives log scales only); see Consequences.
 
 ### Considered options
 
@@ -397,6 +424,16 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
 
 ### Consequences
 
+- **ieu-a-29 is not corrected by `correct_sd`.** Its paper standardised birth length with
+  Growth Analyser into sex- and gestational-age-adjusted SD scores against the North-European
+  1991 reference, and its betas are SD scores; the paper gives no SD in cm, so OpenGWAS's
+  unit "SD (cm)" and SD of 1.96 are its metadata alone. The build divided those betas by an
+  SD of 1.1999 estimated at the recorded total; the right factor is that 1.1999, back to SD
+  scores, where `correct_sd` would give 1.1354, the SD its cells imply at their own N being
+  1.0567. That 5.7% is within the estimator's reach on a trait whose SD is 1 by
+  construction: EGG's birth weight, z-scored within each study, measures 0.956 (ieu-a-27)
+  and 0.993 (ieu-a-1083) by the same estimator on the same panel. Until a basis that undoes
+  an estimated SD to `sd` exists, it stays uncorrected and is named in the erratum.
 - **With the floor of decision 27**, `--plan` on the live OGS-00011 of the 112 published
   studies (the 75 and the 37, each with its stated evidence; the six of one N typed), 28
   December 2026, at 32 workers: all 112 plan, at factors 0.649 to 3.170, within -0.26% to

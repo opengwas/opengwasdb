@@ -12,10 +12,15 @@
   every other fault, where the release keeps no per-variant N for it or its N column was
   opted out and the table types no `n` (a whole N, for such an Analysis only, measured by
   as if every cell stored it and recorded as typed; it must be a number its evidence states
-  and fewer people than the release records for the study), its SD came from a panel's frequencies or any other method, its label names an
+  and no more people than the release records for the study, and where it is the recorded
+  total the evidence must name the frequencies as the fault), its SD came from any method but the source's or a panel's frequencies, its label names an
   interaction or joint test, the SD at its own N is within 5% of 1, or the estimate is too
   sparse or unstable. `--plan` and the record line give the SD at the stored N and at the
   recorded total; the line's `implied_sd` adds `n`, the stored N it used. The measurement
   reads each chunk of a grid's EAF and SE exception tables and Z overflow once, by one
   worker, where each sampled window read them again (701 MB for 17 MB on six windows of
   OGS-00011): planning the 112 took 75.5 s cold, against 116.9 s.
+  An SD estimated from a panel's frequencies is corrected where the release's completion
+  panel is of the study's assigned ancestry, the evidence names it, and the SD is flat
+  across four frequency bands within 2%, each band recorded on the line (ADR 0122 decision
+  28, the orchestrator's ruling of 28 December 2026); otherwise it is refused as before.

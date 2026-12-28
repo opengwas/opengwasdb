@@ -1461,11 +1461,15 @@ def test_a_corrected_line_is_read_back_and_told_from_the_other_three(
       for typed in ("10000", "2500", "4000")],
     ([("r", "correct_sd", "sd", "", "", "s", "r", "", "one n; it gives an SD of 1.06", "1")],
      r"the table's n 1 is not a number its stored_n_evidence states \(none\)"),  # a decimal's
-    # ... and fewer people than the release records for the study: N_RECORDED is 20,000.
-    *[([("r", "correct_sd", "sd", "", "", "s", "r", "", f"one n of {n:,} throughout", str(n))],
-       rf"'r': correct_sd: the table's n {n:,} is not fewer than the 20,000 people the "
-       r"release records for the study \(sample_size\)")
-      for n in (20000, 40000)],
+    # ... and no more people than the release records for the study: N_RECORDED is 20,000.
+    ([("r", "correct_sd", "sd", "", "", "s", "r", "", "one n of 40,000 throughout", "40000")],
+     r"'r': correct_sd: the table's n 40,000 is more than the 20,000 people the release "
+     r"records for the study \(sample_size\)"),
+    # Equal to it, the N stands, and the evidence must say the fault is the frequencies.
+    ([("r", "correct_sd", "sd", "", "", "s", "r", "", "one n of 20,000 throughout", "20000")],
+     r"'r': correct_sd: the table's n 20,000 is the study's recorded sample_size, so the N "
+     r"the SD was estimated at stands; its stored_n_evidence must say the fault is the allele "
+     r"frequencies"),
 ])  # fmt: skip
 def test_a_correct_sd_row_the_release_contradicts_is_refused_by_name(
     stored_n: Path, tmp_path: Path, rows: list[tuple[str, ...]], message: str
@@ -1474,11 +1478,14 @@ def test_a_correct_sd_row_the_release_contradicts_is_refused_by_name(
         rescale_effects(stored_n, write_table(tmp_path / "bad.tsv", rows), plan_only=True)
 
 
-def test_a_typed_n_is_fewer_than_the_cases_and_controls_a_release_records(
+def test_a_typed_n_is_held_to_the_totals_a_release_records(
     stored_n: Path, tmp_path: Path
 ) -> None:
-    """Where the release holds both counts, a typed n is held below them too: `r` recorded
-    as 2,000 cases and 2,000 controls cannot hold one N of 5,000."""
+    """Where the release holds both counts, a typed n is held to them too: `r` recorded as
+    2,000 cases and 2,000 controls cannot hold one N of 5,000. Recorded as 5,000 people, a
+    typed 5,000 is its total: the N stands and the SD's fault is the frequencies it was
+    estimated over, rare variants' SEs inflated five times (GCST90824165, whose file has no
+    n), which its evidence says; it is measured above the floor at that N."""
     release = copied(stored_n, tmp_path)
     rows = read_analyses(release / "analyses.tsv").rows
     assert rows[[r["analysis_id"] for r in rows].index("r")]["sample_size"] == "20000"
@@ -1487,8 +1494,29 @@ def test_a_typed_n_is_fewer_than_the_cases_and_controls_a_release_records(
         for key in ("n_cases", "n_controls")})
     table = write_table(tmp_path / "t.tsv", [TYPED_ROWS[0]])
     with pytest.raises(EffectRescaleRefusal, match=r"'r': correct_sd: the table's n 5,000 is "
-                       r"not fewer than the 4,000 people .* \(n_cases and n_controls\)"):
+                       r"more than the 4,000 people .* \(n_cases and n_controls\)"):
         rescale_effects(release, table, plan_only=True)
+    write_analysis_columns(release / "analyses.tsv", {
+        "n_cases": [r.get("n_cases", "") if r["analysis_id"] != "r" else "" for r in rows],
+        "n_controls": [r.get("n_controls", "") if r["analysis_id"] != "r" else "" for r in rows],
+        "sample_size": ["5000" if r["analysis_id"] == "r" else r["sample_size"] for r in rows]})
+    frequency = ("no n column; the recorded total of 5,000 is right, and rare variants' larger "
+                 "SEs pulled the SD up: above 10% frequency it is half")
+    for evidence, refused in (("one n of 5,000 throughout", "must say the fault is the allele "
+                               "frequencies"), (frequency, None)):
+        table = write_table(tmp_path / "t.tsv", [
+            ("r", "correct_sd", "sd", "", "", "s", "r", "", evidence, "5000")])
+        if refused:
+            with pytest.raises(EffectRescaleRefusal, match=refused):
+                rescale_effects(release, table, plan_only=True)
+            continue
+        (line,) = rescale_effects(release, table, plan_only=True).analyses
+        assert line.implied is not None and line.implied.at_sample_size is not None
+        assert line.implied.sd == pytest.approx(0.5, rel=3e-3)
+        assert line.implied.at_sample_size.sd == line.implied.sd, "measured at the total"
+        assert line.implied.all_frequencies is not None
+        assert line.implied.all_frequencies.sd > 1.01 * line.implied.sd, "rare variants pull it"
+        assert line.factor == pytest.approx(1 / 0.5, rel=3e-3)
 
 
 TYPED_ROWS = [(aid, "correct_sd", "sd", "", "", "PMID 7", "SD estimated at 20,000", "",
@@ -1656,6 +1684,94 @@ def test_correct_sd_rows_that_cannot_be_measured_are_refused_with_every_other(
     assert ("'u': correct_sd: its analysis_label 'HDL x anxiety interaction (1df test)' names "
             "an interaction or joint test") in said
     assert "'zz' is not in the release" in said
+
+
+PANEL = {"ld_panel_id": "OGL-00007", "ancestry": "EUR"}
+PANEL_EVIDENCE = ("file n is each variant's total N; its frequencies are OGL-00007's, the "
+                  "EUR panel, as the study is")
+
+
+def _panel_release(stored_n: Path, tmp_path: Path, *, completion: dict[str, str] | None,
+                   ancestry: str = "EUR") -> Path:
+    """`p` given a panel's frequencies, as a build does a study that reported none (ADR
+    0123): its `eaf_source`, its SD's tier, its assigned ancestry and its orientation
+    unverified; and the release's manifest the panel it was completed on
+    (`provenance.completion`), where one is given."""
+    release = copied(stored_n, tmp_path)
+    rows = read_analyses(release / "analyses.tsv").rows
+    mine = {"eaf_source": "reference_panel", "original_sd_method": "estimated_from_reference_maf",
+            "assigned_ancestry": ancestry, "eaf_orientation": "unverified"}
+    write_analysis_columns(release / "analyses.tsv", {
+        key: [value if r["analysis_id"] == "p" else r.get(key, "") if key != "original_sd_method"
+              else r[key] for r in rows] for key, value in mine.items()})
+    manifest = json.loads((release / "manifest.json").read_text(encoding="utf-8"))
+    for entry in manifest["provenance"]["eaf_orientation"]["analyses"]:
+        if entry["analysis_id"] == "p":
+            entry["outcome"] = "unverified"
+    if completion is not None:
+        manifest["provenance"]["completion"] = {**manifest["provenance"].get("completion", {}),
+                                                **completion}
+    (release / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return release
+
+
+def test_correct_sd_measures_a_panels_frequencies_of_the_studys_ancestry_where_flat(
+    stored_n: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The orchestrator's ruling of 28 December 2026 (ADR 0122 decision 28): an SD estimated
+    from a panel's frequencies is corrected from the cells that hold them where the panel the
+    release was completed on is of the study's assigned ancestry, the evidence names it, and
+    the SD is flat across frequency bands within 2%, each band recorded on the line; refused
+    otherwise, case by case."""
+    release = _panel_release(stored_n, tmp_path / "a", completion=PANEL)
+    row = ("p", "correct_sd", "sd", "", "", "PMID 5", "SD estimated at 20,000", "", PANEL_EVIDENCE)
+    run = rescale_effects(release, write_table(tmp_path / "t.tsv", [row]), into=tmp_path / "fixed")
+    (plan,) = run.analyses
+    assert plan.implied is not None and plan.implied.sd == pytest.approx(0.5, rel=3e-3)
+    assert plan.after["original_sd_method"] == "estimated_from_reference_maf", "its tier stands"
+    record = _manifest(tmp_path / "fixed")["provenance"]["effect_rescale"]
+    assert effect_rescale.record_faults(record) == []
+    (line,) = record["analyses"]
+    assert line["frequency_panel"] == PANEL
+    bands = line["implied_sd_by_frequency"]
+    assert bands["within"] == 0.02
+    assert [(b["maf_min"], b["maf_max"]) for b in bands["bands"]] == [
+        (0.1, 0.2), (0.2, 0.3), (0.3, 0.4), (0.4, 0.5)]
+    assert sum(b["cells"] for b in bands["bands"]) == line["implied_sd"]["cells"]
+    assert max(abs(b["sd"] / line["implied_sd"]["sd"] - 1) for b in bands["bands"]) < 0.02
+    assert validate_store(tmp_path / "fixed").ok
+    first = bands["bands"][0]
+    for broken in (
+        {k: v for k, v in line.items() if k != "frequency_panel"},
+        {k: v for k, v in line.items() if k != "implied_sd_by_frequency"},
+        {**line, "frequency_panel": {"ld_panel_id": "OGL-00007"}},
+        {**line, "implied_sd_by_frequency": {**bands, "bands": bands["bands"][1:]}},
+        {**line, "implied_sd_by_frequency": {**bands, "within": 0.0001}},
+        {**line, "implied_sd_by_frequency": {**bands, "bands": [
+            {**first, "cells": first["cells"] + 1}, *bands["bands"][1:]]}},
+        {**line, "implied_sd_by_frequency": {**bands, "bands": [
+            {**first, "maf_min": 0.05}, *bands["bands"][1:]]}},
+    ):
+        assert effect_rescale.record_faults({**record, "analyses": [broken]}), broken
+    for case, where, evidence, refused in (
+        ("no panel recorded", _panel_release(stored_n, tmp_path / "b", completion=None),
+         PANEL_EVIDENCE, "the release records no panel it was completed on"),
+        ("another ancestry", _panel_release(stored_n, tmp_path / "c", completion=PANEL,
+                                            ancestry="AFR"),
+         PANEL_EVIDENCE, "of EUR ancestry, and its assigned_ancestry is 'AFR'"),
+        ("evidence silent", release, EVIDENCE,
+         "its stored_n_evidence does not say so: it must name OGL-00007 and EUR"),
+        ("evidence half", release, EVIDENCE + "; OGL-00007", "it must name EUR"),
+    ):
+        table = write_table(tmp_path / "t.tsv", [(*row[:-1], evidence)])
+        with pytest.raises(EffectRescaleRefusal, match=refused):
+            rescale_effects(where, table, plan_only=True)
+        assert case
+    monkeypatch.setattr(effect_rescale, "PANEL_FLAT_WITHIN", 1e-4)
+    with pytest.raises(EffectRescaleRefusal, match=r"'p': correct_sd: its frequencies are "
+                       r"OGL-00007's, and the SD they imply \(0.5\d*\) is not flat across "
+                       r"frequency bands within 0%, each from at least 100 cells: 0.\d+ between"):
+        rescale_effects(release, write_table(tmp_path / "t.tsv", [row]), plan_only=True)
 
 
 def test_correct_sd_refuses_too_few_cells_and_an_unstable_estimate(
