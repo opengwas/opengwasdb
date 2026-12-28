@@ -40,6 +40,11 @@ unstored pairs past the Near Band as 0.
 6. **Autosomes only.** Pan-UKB's non-PAR X frequencies weigh a male twice (ADR 0115), and X, Y and
    MT come from the ancestry's HGDP+1kGP panel by `panel-join`.
 
+7. **SAS is read from Pan-UKB's CSA group** (28 Dec 2026). Pan-UKB has one Central/South Asian
+   group. The panel says SAS, as Stores and the HGDP+1kGP panel it is joined with do, and its
+   source's id says `UKBB.CSA.ldadj`. Asking for CSA is refused: that panel could be neither joined
+   nor completed against.
+
 ## Consequences
 
 - AFR (n = 6,637): 1,580 blocks, 17,399,827 rows, 215 GB, from 17,836 parts (about 2.2 TB), in 10.6

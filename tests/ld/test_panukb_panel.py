@@ -95,17 +95,18 @@ class Bucket:
 
     folder: Path
     asked: list[str]
+    group: str = "AFR"
 
     def __call__(self, url: str) -> io.BytesIO:
         path, _, query = url.partition("?")
-        name = urllib.parse.unquote(path).rpartition("UKBB.AFR.ldadj.")[2]
+        name = urllib.parse.unquote(path).rpartition(f"UKBB.{self.group}.ldadj.")[2]
         self.asked.append(name or "listing")
         if query:
             return io.BytesIO(self._listing(urllib.parse.parse_qs(query)["prefix"][0]))
         return io.BytesIO((self.folder / name).read_bytes())
 
     def _listing(self, prefix: str) -> bytes:
-        parts = self.folder / prefix.rpartition("UKBB.AFR.ldadj.")[2]
+        parts = self.folder / prefix.rpartition(f"UKBB.{self.group}.ldadj.")[2]
         entries = "".join(
             f"<Contents><Key>{prefix}{p.name}</Key><Size>{p.stat().st_size}</Size></Contents>"
             for p in sorted(parts.iterdir()))
@@ -113,7 +114,7 @@ class Bucket:
                 "<IsTruncated>false</IsTruncated></R>").encode()
 
 
-def _bucket(folder: Path, rows: list[SourceVariant]) -> Bucket:
+def _bucket(folder: Path, rows: list[SourceVariant], group: str = "AFR") -> Bucket:
     """The release, its table cut so its middle partition straddles the two chromosomes."""
     pieces = [rows[:2], rows[2:4], rows[4:]]
     table, row_document = _documents(pieces)
@@ -123,14 +124,14 @@ def _bucket(folder: Path, rows: list[SourceVariant]) -> Bucket:
         "bm/parts/part-1": (FIXTURE / "part-1").read_bytes(),
         "variant.ht/metadata.json.gz": gzip.compress(json.dumps(table).encode()),
         "variant.ht/rows/metadata.json.gz": gzip.compress(json.dumps(row_document).encode()),
-        "variant.ht/globals/parts/part-0": _stream(b"\x01" + _leb(N) + _text("AFR") + b"\x00"),
+        "variant.ht/globals/parts/part-0": _stream(b"\x01" + _leb(N) + _text(group) + b"\x00"),
     }
     for i, piece in enumerate(pieces):
         files[f"variant.ht/rows/parts/rows-{i}"] = _encoded(piece, None if i == 1 else "rs1")
     for name, data in files.items():
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
         (folder / name).write_bytes(data)
-    return Bucket(folder, [])
+    return Bucket(folder, [], group)
 
 
 @pytest.fixture
@@ -142,10 +143,12 @@ def _reference() -> Reference:
     return Reference(FIXTURE / "identity.chain", fasta_genome(FIXTURE / "reference.fa.gz"))
 
 
-def _build(bucket: Bucket, tmp_path: Path, spans: list[BlockSpan] = SPANS) -> Any:
+def _build(
+    bucket: Bucket, tmp_path: Path, spans: list[BlockSpan] = SPANS, ancestry: str = "AFR"
+) -> Any:
     return build_panukb_panel(
         BlockSet(spans, [{"path": "regions.tsv", "sha256": "0" * 64}]), tmp_path / "out",
-        ancestry="AFR", reference=_reference(), work=tmp_path / "work",
+        ancestry=ancestry, reference=_reference(), work=tmp_path / "work",
         resources=Resources(Jobs(1, 1), 1, 2), fetch=bucket,
     )
 
@@ -175,6 +178,20 @@ def test_a_panel_s_blocks_are_the_published_covariance_as_r(
     opened = open_cpra_panel_at(panel, "AFR", SourceGenome(made.provenance["sequence_digest"]))
     assert opened.digest == made.digest
     assert not list((tmp_path / "work" / "stages").iterdir())  # no part outlives its chromosome
+
+
+def test_a_sas_panel_is_read_from_the_release_s_csa_group(tmp_path: Path) -> None:
+    """Pan-UKB names South Asians in its CSA group; a Store, and the panel X, Y and MT come from,
+    say SAS. The panel is SAS's and its source says which release it was."""
+    bucket = _bucket(tmp_path / "bucket", _rows(), "CSA")
+    made = _build(bucket, tmp_path, ancestry="SAS")
+    assert made.provenance["ancestry"] == "SAS"
+    [source] = made.provenance["sources"]
+    assert source["id"] == "UKBB.CSA.ldadj" and "UKBB.CSA.ldadj." in source["location"]
+    genome = SourceGenome(made.provenance["sequence_digest"])
+    assert open_cpra_panel_at(tmp_path / "out" / "SAS", "SAS", genome).digest == made.digest
+    with pytest.raises(InputError, match="ask for SAS"):
+        _build(bucket, tmp_path / "again", ancestry="CSA")
 
 
 def test_a_row_below_the_panel_s_floor_is_dropped_and_counted(tmp_path: Path) -> None:
